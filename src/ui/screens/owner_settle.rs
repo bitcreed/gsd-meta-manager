@@ -52,6 +52,18 @@ pub const NOTE_CLOSE: &str = "\u{201d}\u{201d}\u{201d}";
 /// Said right after the recorded reason when there is a note (D-07), so the
 /// agent copies the owner's words verbatim and keeps the delimiters.
 const VERBATIM_SENTENCE: &str = " Record that reason exactly, up to and including the closing triple quotes, with the owner\u{2019}s note between them copied verbatim.";
+/// What every settle instruction ends with (quick 261127-0ko): gsd-core's
+/// verify-work `complete_session` step goes on, on zero issues, to the
+/// `verify:post` step hooks, a verification report regeneration through
+/// execute-phase's verify-phase-goal step and `transition.md`. A settle records
+/// the outcome only; closing the phase stays a separate owner action. A function,
+/// not a const, because the sentence names the settled (source) phase `n`, also
+/// for a Move.
+fn stop_clause(n: &str) -> String {
+    format!(
+        " Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks such as /gsd-secure-phase or /gsd-ui-review, do not regenerate or edit the verification report, and do not run the phase transition or mark phase {n} complete."
+    )
+}
 /// The most characters of a check name or file name in the instruction (D-08).
 pub const NAME_MAX_CHARS: usize = 80;
 /// The most check numbers of one file listed before `all N open tests` (D-08).
@@ -498,8 +510,9 @@ pub fn instruction(target: &SettleTarget, choice: &SettleChoice) -> String {
         Outcome::Move => return move_instruction(target, choice, &r, (&each, it, upper_it)),
     };
     let recorded = recorded_clause(choice);
+    let stop = stop_clause(n);
     format!(
-        "{lead} Resume the UAT session of phase {n} without restarting it and record {each} as result: skipped, reason: {recorded} {upper_it} must not block phase {n} or be asked again. Keep {it} in the UAT file and do not promote {it} to the 999.x backlog."
+        "{lead} Resume the UAT session of phase {n} without restarting it and record {each} as result: skipped, reason: {recorded} {upper_it} must not block phase {n} or be asked again. Keep {it} in the UAT file and do not promote {it} to the 999.x backlog.{stop}"
     )
 }
 
@@ -532,8 +545,9 @@ fn move_instruction(
     };
     let recorded = recorded_clause(choice);
     let comes = if it == "it" { "it comes" } else { "they come" };
+    let stop = stop_clause(n);
     format!(
-        "The user moves {r} to phase {m}{quoted}. Resume the UAT session of phase {n} without restarting it and record {each} as result: skipped, reason: {recorded} {upper_it} must not block phase {n}. Then add one todo as /gsd-capture does, titled \u{201c}Phase {m}{bare}: rerun {from} from phase {n}\u{201d}, so {comes} up again when phase {m} runs. Do not promote {it} to the 999.x backlog."
+        "The user moves {r} to phase {m}{quoted}. Resume the UAT session of phase {n} without restarting it and record {each} as result: skipped, reason: {recorded} {upper_it} must not block phase {n}. Then add one todo as /gsd-capture does, titled \u{201c}Phase {m}{bare}: rerun {from} from phase {n}\u{201d}, so {comes} up again when phase {m} runs. Do not promote {it} to the 999.x backlog.{stop}"
     )
 }
 
@@ -1053,7 +1067,7 @@ mod tests {
         let n = cmd.split(' ').nth(1).unwrap();
         let (up, lc) = pronoun;
         format!(
-            "{cmd} {lead} Resume the UAT session of phase {n} without restarting it and record {each} as result: skipped, reason: Deferred follow-up: {outcome}.{clause} {up} must not block phase {n} or be asked again. Keep {lc} in the UAT file and do not promote {lc} to the 999.x backlog."
+            "{cmd} {lead} Resume the UAT session of phase {n} without restarting it and record {each} as result: skipped, reason: Deferred follow-up: {outcome}.{clause} {up} must not block phase {n} or be asked again. Keep {lc} in the UAT file and do not promote {lc} to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks such as /gsd-secure-phase or /gsd-ui-review, do not regenerate or edit the verification report, and do not run the phase transition or mark phase {n} complete."
         )
     }
 
@@ -1859,7 +1873,7 @@ mod tests {
         assert_eq!(phase.checks.len(), 7);
         assert_eq!(
             prompt(&phase, &move_choice("", sync())),
-            "/gsd-verify-work 01 The user moves tests 1, 2, 3, 4, 5, 6, 7 in 01-UAT.md to phase 02 \u{201c}Sync\u{201d}. Resume the UAT session of phase 01 without restarting it and record each of them as result: skipped, reason: Deferred follow-up: moved to phase 02. They must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 02 Sync: rerun 7 checks from phase 01\u{201d}, so they come up again when phase 02 runs. Do not promote them to the 999.x backlog."
+            "/gsd-verify-work 01 The user moves tests 1, 2, 3, 4, 5, 6, 7 in 01-UAT.md to phase 02 \u{201c}Sync\u{201d}. Resume the UAT session of phase 01 without restarting it and record each of them as result: skipped, reason: Deferred follow-up: moved to phase 02. They must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 02 Sync: rerun 7 checks from phase 01\u{201d}, so they come up again when phase 02 runs. Do not promote them to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks such as /gsd-secure-phase or /gsd-ui-review, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete."
         );
         let id = ctx.owner_digest(ALIAS).unwrap().groups[0].items[3]
             .id
@@ -1872,7 +1886,7 @@ mod tests {
         };
         assert_eq!(
             prompt(&one, &move_choice("after the redesign", unknown)),
-            "/gsd-verify-work 01 The user moves test 4 (\u{201c}Looks OK on a phone\u{201d}) in 01-UAT.md to phase 7. Resume the UAT session of phase 01 without restarting it and record test 4 as result: skipped, reason: Deferred follow-up: moved to phase 7. Owner\u{2019}s note: \u{201c}\u{201c}\u{201c}after the redesign\u{201d}\u{201d}\u{201d} Record that reason exactly, up to and including the closing triple quotes, with the owner\u{2019}s note between them copied verbatim. It must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 7: rerun test 4 from phase 01\u{201d}, so it comes up again when phase 7 runs. Do not promote it to the 999.x backlog."
+            "/gsd-verify-work 01 The user moves test 4 (\u{201c}Looks OK on a phone\u{201d}) in 01-UAT.md to phase 7. Resume the UAT session of phase 01 without restarting it and record test 4 as result: skipped, reason: Deferred follow-up: moved to phase 7. Owner\u{2019}s note: \u{201c}\u{201c}\u{201c}after the redesign\u{201d}\u{201d}\u{201d} Record that reason exactly, up to and including the closing triple quotes, with the owner\u{2019}s note between them copied verbatim. It must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 7: rerun test 4 from phase 01\u{201d}, so it comes up again when phase 7 runs. Do not promote it to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks such as /gsd-secure-phase or /gsd-ui-review, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete."
         );
         // A backlog phase is named by its slug words, and never promoted.
         let parked = MoveTarget {
@@ -1893,6 +1907,71 @@ mod tests {
         );
         // The app runs no todo command: the instruction only asks.
         assert!(!text.contains("gsd-tools"), "{text}");
+    }
+
+    /// Every settle prompt ends with the stop sentence, naming the settled phase
+    /// and never the Move's target (quick 261127-0ko). Spelled out here so the
+    /// wording is pinned independently of `stop_clause`.
+    #[test]
+    fn every_settle_prompt_stops_once_the_rows_are_recorded() {
+        const STOP: &str = " Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks such as /gsd-secure-phase or /gsd-ui-review, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete.";
+        let check = |text: &str| {
+            assert!(text.ends_with(STOP), "{text}");
+            assert_eq!(text.matches("uat.complete-session").count(), 1, "{text}");
+            for other in ["02", "7", "999.1"] {
+                assert!(
+                    !text.contains(&format!("mark phase {other} complete")),
+                    "{text}"
+                );
+            }
+        };
+        // Won't do and deferred permanently: phase scope (Test lane), check scope
+        // (Blocked lane).
+        let (_d1, root) = temp_fixture("uat-pending");
+        let ctx = fixture_ctx(&root, ALIAS);
+        for lane in [Lane::Test, Lane::Blocked] {
+            let key = group_key(&ctx, lane, None);
+            let item = ctx
+                .owner_digest(ALIAS)
+                .unwrap()
+                .groups
+                .iter()
+                .find(|g| g.lane == lane)
+                .unwrap()
+                .items[0]
+                .id
+                .clone();
+            for item in [None, Some(item.as_str())] {
+                let t = target(&ctx, &key, item, false).unwrap();
+                for outcome in [Outcome::WontDo, Outcome::DeferPermanently] {
+                    check(&prompt(&t, &choice(outcome, "")));
+                    check(&prompt(&t, &choice(outcome, "a reason")));
+                }
+            }
+        }
+        // Move to a known, an unknown and a parked phase: phase scope and one check.
+        let (_d2, root) = temp_fixture("heuristic-labels");
+        let ctx = fixture_ctx(&root, ALIAS);
+        let key = group_key(&ctx, Lane::Test, None);
+        let id = ctx.owner_digest(ALIAS).unwrap().groups[0].items[3]
+            .id
+            .clone();
+        let unknown = MoveTarget {
+            number: "7".to_owned(),
+            name: None,
+            known: false,
+        };
+        let parked = MoveTarget {
+            number: "999.1".to_owned(),
+            name: Some("later idea".to_owned()),
+            known: true,
+        };
+        for to in [sync(), unknown, parked] {
+            for item in [None, Some(id.as_str())] {
+                let t = target(&ctx, &key, item, false).unwrap();
+                check(&prompt(&t, &move_choice("", to.clone())));
+            }
+        }
     }
 
     #[test]

@@ -1127,7 +1127,7 @@ mod tests {
     const ALIAS: &str = "alder-api";
 
     /// The prompt of the Won't do tracer flow on `uat-pending` (D-08).
-    const TRACER_PROMPT: &str = "/gsd-verify-work 01 The user will not perform tests 2, 3 in 01-UAT.md. Resume the UAT session of phase 01 without restarting it and record each of them as result: skipped, reason: Deferred follow-up: will not do. Owner\u{2019}s note: \u{201c}\u{201c}\u{201c}no device here\u{201d}\u{201d}\u{201d} Record that reason exactly, up to and including the closing triple quotes, with the owner\u{2019}s note between them copied verbatim. They must not block phase 01 or be asked again. Keep them in the UAT file and do not promote them to the 999.x backlog.";
+    const TRACER_PROMPT: &str = "/gsd-verify-work 01 The user will not perform tests 2, 3 in 01-UAT.md. Resume the UAT session of phase 01 without restarting it and record each of them as result: skipped, reason: Deferred follow-up: will not do. Owner\u{2019}s note: \u{201c}\u{201c}\u{201c}no device here\u{201d}\u{201d}\u{201d} Record that reason exactly, up to and including the closing triple quotes, with the owner\u{2019}s note between them copied verbatim. They must not block phase 01 or be asked again. Keep them in the UAT file and do not promote them to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks such as /gsd-secure-phase or /gsd-ui-review, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete.";
 
     /// A small screen stack: `Push`, `Replace` and `Pop` as the App applies them.
     pub(crate) struct Stack(Vec<Box<dyn Screen>>, Option<String>);
@@ -1566,7 +1566,7 @@ mod tests {
     }
 
     /// The prompt of the Move flow on `heuristic-labels` phase 01 to phase 02 (D-08).
-    const MOVE_PROMPT: &str = "/gsd-verify-work 01 The user moves tests 1, 2, 3, 4, 5, 6, 7 in 01-UAT.md to phase 02 \u{201c}Sync\u{201d}. Resume the UAT session of phase 01 without restarting it and record each of them as result: skipped, reason: Deferred follow-up: moved to phase 02. They must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 02 Sync: rerun 7 checks from phase 01\u{201d}, so they come up again when phase 02 runs. Do not promote them to the 999.x backlog.";
+    const MOVE_PROMPT: &str = "/gsd-verify-work 01 The user moves tests 1, 2, 3, 4, 5, 6, 7 in 01-UAT.md to phase 02 \u{201c}Sync\u{201d}. Resume the UAT session of phase 01 without restarting it and record each of them as result: skipped, reason: Deferred follow-up: moved to phase 02. They must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 02 Sync: rerun 7 checks from phase 01\u{201d}, so they come up again when phase 02 runs. Do not promote them to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks such as /gsd-secure-phase or /gsd-ui-review, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete.";
 
     #[test]
     fn the_inbox_move_flow_launches_the_move_prompt_and_writes_nothing() {
@@ -1807,14 +1807,20 @@ mod tests {
         let (inner_w, room) = confirm_popup::body_room(Rect::new(0, 0, 80, 24));
         let (rows, plain) = rows_of_body(&settle_body(&plan, inner_w), inner_w);
         assert!(rows <= room && plain, "{rows} rows, room {room}");
+        // The full view needs 80x30 since the stop sentence (quick 261127-0ko, I-03);
+        // at 80x24 it clips and `d` goes back to the summary, which fits.
         let (rows, _) = rows_of_body(&settle_full_body(&plan, inner_w), inner_w);
-        assert!(rows <= room, "full: {rows} rows > {room}");
+        assert!(rows > room, "full: {rows} rows <= {room}");
+        let (_, room30) = confirm_popup::body_room(Rect::new(0, 0, 80, 30));
+        assert!(rows <= room30, "full: {rows} rows > {room30}");
         let mut screen = SettleConfirmScreen::new(AckHost::Inbox, plan);
-        for full in [false, true] {
-            screen.full = full;
-            let text = draw_screen(&screen, &ctx, 80, 24);
-            assert!(!screen.popup.clipped(), "full {full}\n{text}");
-        }
+        let text = draw_screen(&screen, &ctx, 80, 24);
+        assert!(!screen.popup.clipped(), "compact\n{text}");
+        screen.full = true;
+        let text = draw_screen(&screen, &ctx, 80, 24);
+        assert!(screen.popup.clipped(), "full at 80x24\n{text}");
+        let text = draw_screen(&screen, &ctx, 80, 30);
+        assert!(!screen.popup.clipped(), "full at 80x30\n{text}");
     }
 
     #[test]
@@ -1983,7 +1989,7 @@ mod tests {
     }
 
     #[test]
-    fn the_popup_fits_80x24_as_a_summary_and_as_the_exact_argv() {
+    fn the_popup_fits_80x24_as_a_summary_and_80x30_as_the_exact_argv() {
         let (_dir, root) = temp_fixture("uat-pending");
         let mut ctx = fixture_ctx(&root, ALIAS);
         let plan = tracer_plan(&ctx, Outcome::WontDo, "no device here");
@@ -2017,7 +2023,13 @@ mod tests {
             screen.handle_key(KeyCode::Char('d'), KeyModifiers::NONE, &mut ctx),
             ScreenAction::None
         ));
-        let full = draw_screen(&screen, &ctx, 80, 24);
+        // The stop sentence (quick 261127-0ko) makes the whole argv too tall for 80x24:
+        // it is cut off there, with the way back, and unclipped at 80x30.
+        let cut = draw_screen(&screen, &ctx, 80, 24);
+        assert!(screen.popup.clipped(), "{cut}");
+        assert!(cut.contains("Cut off"), "{cut}");
+        assert!(cut.contains("d summary"), "{cut}");
+        let full = draw_screen(&screen, &ctx, 80, 30);
         assert!(!screen.popup.clipped(), "{full}");
         let joined: String = drawn_argv(&plan).split_whitespace().collect();
         assert!(
@@ -2046,23 +2058,24 @@ mod tests {
         let plan = tracer_plan(&ctx, Outcome::WontDo, "no device here");
         let joined: String = drawn_argv(&plan).split_whitespace().collect();
         let mut screen = SettleConfirmScreen::new(AckHost::Inbox, plan);
-        let compact = draw_screen(&screen, &ctx, 80, 24);
+        // 80x30: the full view needs it since the stop sentence (quick 261127-0ko).
+        let compact = draw_screen(&screen, &ctx, 80, 30);
         assert!(!squashed(&compact).contains(&joined));
         // A chorded `d` is not the toggle.
         for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
             screen.handle_key(KeyCode::Char('d'), modifiers, &mut ctx);
-            assert_eq!(draw_screen(&screen, &ctx, 80, 24), compact);
+            assert_eq!(draw_screen(&screen, &ctx, 80, 30), compact);
         }
         assert!(matches!(
             screen.handle_key(KeyCode::Char('d'), KeyModifiers::NONE, &mut ctx),
             ScreenAction::None
         ));
-        assert!(squashed(&draw_screen(&screen, &ctx, 80, 24)).contains(&joined));
+        assert!(squashed(&draw_screen(&screen, &ctx, 80, 30)).contains(&joined));
         assert!(matches!(
             screen.handle_key(KeyCode::Char('d'), KeyModifiers::NONE, &mut ctx),
             ScreenAction::None
         ));
-        assert_eq!(draw_screen(&screen, &ctx, 80, 24), compact, "and back");
+        assert_eq!(draw_screen(&screen, &ctx, 80, 30), compact, "and back");
         assert!(ctx.status_message.is_none(), "d sets no status");
         assert!(take_settle_launches().is_empty(), "d launches nothing");
         assert_eq!(tree(&root), before);
@@ -2081,13 +2094,15 @@ mod tests {
         assert_eq!(tree(&root), before);
     }
 
-    /// The tracer plans fit the 19 body rows an 80x24 terminal gives the popup, in both
-    /// views, and the summary draws exactly the rows it has lines (no re-wrap).
+    /// The tracer summaries fit the 19 body rows an 80x24 terminal gives the popup and
+    /// draw exactly the rows they have lines (no re-wrap); the full view needs the 25
+    /// rows of 80x30 (the stop sentence, quick 261127-0ko).
     #[test]
     fn the_tracer_popups_fit_the_body_room_at_80x24() {
         let (_dir, root) = temp_fixture("uat-pending");
         let ctx = fixture_ctx(&root, ALIAS);
         let (inner_w, room) = confirm_popup::body_room(Rect::new(0, 0, 80, 24));
+        let (_, room30) = confirm_popup::body_room(Rect::new(0, 0, 80, 30));
         for (outcome, reason) in [
             (Outcome::WontDo, "no device here"),
             (Outcome::DeferPermanently, ""),
@@ -2097,7 +2112,8 @@ mod tests {
             assert!(rows <= room, "{outcome:?}: {rows} rows > {room}");
             assert!(plain, "{outcome:?}: the summary is re-wrapped");
             let (rows, _) = rows_of_body(&settle_full_body(&plan, inner_w), inner_w);
-            assert!(rows <= room, "{outcome:?} full: {rows} rows > {room}");
+            assert!(rows > room, "{outcome:?} full: {rows} rows <= {room}");
+            assert!(rows <= room30, "{outcome:?} full: {rows} rows > {room30}");
         }
     }
 
@@ -2557,19 +2573,15 @@ mod tests {
             let text = draw_screen(&screen, ctx, 80, 24);
             assert!(!screen.popup.clipped(), "{label}\n{text}");
             eprintln!("{label}: {rows} rows of {room}");
-            // The full view fits too, except an unknown phase's, which needs one row
-            // more than 80x24 has (as it always did), and a Move's with a reason,
-            // whose quoted note and verbatim sentence (quick 261125-khh, D-07) need
-            // two more: they clip and `d` goes back to the summary, which fits.
+            // The full view no longer fits 80x24 for any case: the stop sentence of
+            // quick 261127-0ko adds about four rows, 21-25 against the 19 of 80x24,
+            // and 80x30 has 25. It clips and `d` goes back to the summary, which fits.
             screen.full = true;
             let text = draw_screen(&screen, ctx, 80, 24);
+            assert!(screen.popup.clipped(), "{label} (full at 80x24)\n{text}");
+            let text = draw_screen(&screen, ctx, 80, 30);
+            assert!(!screen.popup.clipped(), "{label} (full at 80x30)\n{text}");
             let unknown_phase = plan.choice.move_to.as_ref().is_some_and(|to| !to.known);
-            let reasoned_move = plan.choice.move_to.is_some() && !plan.choice.reason.is_empty();
-            assert_eq!(
-                screen.popup.clipped(),
-                unknown_phase || reasoned_move,
-                "{label} (full)\n{text}"
-            );
             // The unknown-phase warning keeps its Yellow and its words in both views.
             if unknown_phase {
                 let warning =
