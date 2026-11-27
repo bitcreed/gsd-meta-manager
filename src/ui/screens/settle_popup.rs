@@ -572,16 +572,20 @@ impl SettleConfirmScreen {
 /// Width of the label column of the popup's header rows.
 const LABEL_W: usize = 11;
 
-/// The one footer both views end with, as the popup shows it when the project has
-/// no live Claude session.
-const FOOTER_NEW: &str =
-    "Yes starts a new session \u{b7} GSD records it \u{b7} this app writes nothing";
+/// The confirm button of the settle popup (quick 261127-0ko, I-05): it names what
+/// confirming does. `y` still confirms and Enter activates the focused button.
+const LAUNCH_LABEL: &str = "[ Launch prompt session ]";
 
-/// The footer when Claude already runs in the project (D-02): Yes still starts a
-/// new session, beside the live one. Same width as the footer it replaced (70
-/// cells), so the 80x24 fit holds.
+/// The one footer both views end with, as the popup shows it when the project has
+/// no live Claude session. At most 70 display cells, the inner width at 80 columns,
+/// so the 80x24 fit holds.
+const FOOTER_NEW: &str =
+    "Starts a new session \u{b7} GSD records it \u{b7} this app writes nothing";
+
+/// The footer when Claude already runs in the project (D-02): launching still starts
+/// a new session, beside the live one. At most 70 display cells, like [`FOOTER_NEW`].
 const FOOTER_BESIDE_LIVE: &str =
-    "Yes starts a new session beside the live one \u{b7} this app writes nothing";
+    "Starts a new session beside the live one \u{b7} this app writes nothing";
 
 /// `label` (BOLD, in the label column) and `value` wrapped at separators under it.
 fn field(label: &str, value: &str, inner_w: usize) -> Vec<Line<'static>> {
@@ -977,7 +981,7 @@ impl Screen for SettleConfirmScreen {
             (settle_body(&self.plan, inner_w), "d full command")
         };
         self.popup
-            .record(confirm_popup::render_confirm_popup_hinted(
+            .record(confirm_popup::render_confirm_popup_labeled(
                 frame,
                 area,
                 "Settle via /gsd-verify-work",
@@ -985,6 +989,7 @@ impl Screen for SettleConfirmScreen {
                 Color::Yellow,
                 self.popup.focus,
                 hint,
+                LAUNCH_LABEL,
             ));
     }
 
@@ -2006,9 +2011,9 @@ mod tests {
             "Outcome    Won't do",
             "Reason     \u{201c}\u{201c}\u{201c}no device here\u{201d}\u{201d}\u{201d}",
             &format!("Runs       claude /gsd-verify-work 01 \u{b7} env -u ({n} session vars)"),
-            "Yes starts a new session \u{b7} GSD records it \u{b7} this app writes nothing",
+            "Starts a new session \u{b7} GSD records it \u{b7} this app writes nothing",
             "d full command \u{b7} y/n \u{b7} \u{2190}/\u{2192} move \u{b7} Enter select \u{b7} Esc cancel",
-            "[ Yes ]",
+            "[ Launch prompt session ]",
             "[ No ]",
         ] {
             assert!(text.contains(want), "{want:?} missing from\n{text}");
@@ -2044,9 +2049,57 @@ mod tests {
         assert!(full.contains("d summary \u{b7} y/n"), "{full}");
         assert!(!full.contains("d full command"), "{full}");
         assert!(
-            full.contains("Yes starts a new session \u{b7} GSD records it"),
+            full.contains("Starts a new session \u{b7} GSD records it"),
             "{full}"
         );
+    }
+
+    /// The settle confirm button is named for what it does (quick 261127-0ko, I-05
+    /// and I-06): `[ Launch prompt session ]` and `[ No ]`, no `[ Yes ]`. A click
+    /// anywhere on the wider button launches exactly one settle, a click just past
+    /// it launches nothing, and `y` still launches.
+    #[test]
+    fn the_confirm_button_reads_launch_prompt_session() {
+        let label = "[ Launch prompt session ]";
+        let click = |column: u16, row: u16| MouseInput::Click {
+            column,
+            row,
+            double: false,
+        };
+        let (_dir, root) = temp_fixture("uat-pending");
+        let mut ctx = fixture_ctx(&root, ALIAS);
+        let plan = tracer_plan(&ctx, Outcome::WontDo, "no device here");
+        let fresh = |plan: &SettlePlan| SettleConfirmScreen::new(AckHost::Inbox, plan.clone());
+
+        let screen = fresh(&plan);
+        let text = draw_screen(&screen, &ctx, 80, 24);
+        assert!(text.contains(label) && text.contains("[ No ]"), "{text}");
+        assert!(!text.contains("[ Yes ]"), "{text}");
+        assert!(!text.contains("Yes starts"), "{text}");
+        let (x, y) = confirm_popup::locate(&text, label).expect("button drawn");
+        let width = u16::try_from(label.chars().count()).unwrap();
+
+        // Every cell of the wider button launches once; a cell past it does not.
+        for dx in [0, width / 2, width - 1] {
+            take_settle_launches();
+            let mut screen = fresh(&plan);
+            draw_screen(&screen, &ctx, 80, 24);
+            screen.handle_mouse(click(x + dx, y), &mut ctx);
+            assert_eq!(take_settle_launches().len(), 1, "click at +{dx}");
+        }
+        take_settle_launches();
+        let mut screen = fresh(&plan);
+        draw_screen(&screen, &ctx, 80, 24);
+        screen.handle_mouse(click(x + width, y), &mut ctx);
+        assert!(take_settle_launches().is_empty(), "past the button");
+
+        // `y` is still the accelerator.
+        let mut screen = fresh(&plan);
+        draw_screen(&screen, &ctx, 80, 24);
+        screen.handle_key(KeyCode::Char('y'), KeyModifiers::NONE, &mut ctx);
+        let launches = take_settle_launches();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].prompt(), TRACER_PROMPT);
     }
 
     #[test]

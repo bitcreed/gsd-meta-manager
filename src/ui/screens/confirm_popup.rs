@@ -219,9 +219,11 @@ const YES_LABEL: &str = "[ Yes ]";
 const NO_LABEL: &str = "[ No ]";
 const BUTTON_GAP: u16 = 3;
 
-/// The button rects `Alignment::Center` gives the buttons line in `row`.
-fn button_rects(row: Rect) -> ConfirmButtons {
-    let (yw, nw) = (YES_LABEL.len() as u16, NO_LABEL.len() as u16);
+/// The button rects `Alignment::Center` gives the buttons line in `row`, for a
+/// confirm button labeled `yes_label`.
+fn button_rects(row: Rect, yes_label: &str) -> ConfirmButtons {
+    let yw = u16::try_from(Span::raw(yes_label).width()).unwrap_or(u16::MAX);
+    let nw = NO_LABEL.len() as u16;
     let total = yw + BUTTON_GAP + nw;
     let x0 = row.x + row.width.saturating_sub(total) / 2;
     let clip = |x: u16, w: u16| Rect::new(x, row.y, w, 1).intersection(row);
@@ -261,6 +263,27 @@ pub fn render_confirm_popup_hinted(
     focus: ConfirmFocus,
     extra_hint: &str,
 ) -> PopupLayout {
+    render_confirm_popup_labeled(
+        frame, area, title, body, accent, focus, extra_hint, YES_LABEL,
+    )
+}
+
+/// [`render_confirm_popup_hinted`] with the confirm button named `yes_label` (for
+/// example `[ Launch prompt session ]`) instead of `[ Yes ]`. The recorded button
+/// rects follow the label's display width, so a click lands on the wider button. The
+/// keys are unchanged: `y` still confirms, `n` and Esc cancel, and Enter activates the
+/// focused button.
+#[allow(clippy::too_many_arguments)]
+pub fn render_confirm_popup_labeled(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    body: Vec<Line<'static>>,
+    accent: Color,
+    focus: ConfirmFocus,
+    extra_hint: &str,
+    yes_label: &'static str,
+) -> PopupLayout {
     let inner_w = popup_width(area).saturating_sub(2);
     let body_rows = wrapped_rows(&body, inner_w);
     let popup = popup_rect(area, body_rows);
@@ -292,13 +315,13 @@ pub fn render_confirm_popup_hinted(
     let mut rects = None;
     if inner.height >= 2 {
         let buttons = Line::from(vec![
-            button(YES_LABEL, focus == ConfirmFocus::Yes, accent),
+            button(yes_label, focus == ConfirmFocus::Yes, accent),
             Span::raw(" ".repeat(BUTTON_GAP as usize)),
             button(NO_LABEL, focus == ConfirmFocus::No, accent),
         ]);
         let row = Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1);
         frame.render_widget(Paragraph::new(buttons).alignment(Alignment::Center), row);
-        rects = Some(button_rects(row));
+        rects = Some(button_rects(row, yes_label));
     }
     // The body is clipped when it needs more rows than the popup has, or when the popup
     // has no room for its buttons at all. A clipped popup cannot be confirmed, and says

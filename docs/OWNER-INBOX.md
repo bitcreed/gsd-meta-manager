@@ -96,8 +96,8 @@ check, that check. You pick an outcome (won't do, deferred permanently, or move 
 phase M) and an optional reason. A default-No popup sums it up: project, target,
 outcome, your reason, and the command it runs (`d` shows every argv element verbatim;
 the full command needs a terminal about 30 rows tall, on a shorter one it is cut off, so
-confirm from the summary).
-Confirming launches `/gsd-verify-work N <instruction>` in the project (`--ws NAME` for a
+confirm from the summary). Confirming (the **Launch prompt session** button, or `y`)
+launches `/gsd-verify-work N <instruction>` in the project (`--ws NAME` for a
 workstream) in a **new** session through your multiplexer; it never types into a live
 session or touches the clipboard. The instruction asks GSD to resume the UAT session,
 record each check as `result: skipped` with a `Deferred follow-up:` reason (which
