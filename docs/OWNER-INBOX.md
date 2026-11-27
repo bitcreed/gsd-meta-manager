@@ -94,12 +94,17 @@ the file changes.
 **`x` settle.** On a TEST or BLOCKED group it settles the whole phase; on one expanded
 check, that check. You pick an outcome (won't do, deferred permanently, or move to
 phase M) and an optional reason. A default-No popup sums it up: project, target,
-outcome, your reason, and the command it runs (`d` shows every argv element verbatim).
+outcome, your reason, and the command it runs (`d` shows every argv element verbatim;
+the full command needs a terminal about 30 rows tall, on a shorter one it is cut off, so
+confirm from the summary).
 Confirming launches `/gsd-verify-work N <instruction>` in the project (`--ws NAME` for a
 workstream) in a **new** session through your multiplexer; it never types into a live
 session or touches the clipboard. The instruction asks GSD to resume the UAT session,
 record each check as `result: skipped` with a `Deferred follow-up:` reason (which
-gsd-core counts as non-blocking), and not to promote it to the 999.x backlog. Your
+gsd-core counts as non-blocking), and not to promote it to the 999.x backlog. It then
+asks GSD to stop once the UAT file and any todo are committed: no `verify:post` hooks
+such as `/gsd-secure-phase` or `/gsd-ui-review`, no regenerated verification report, and
+the phase is not marked complete. Closing the phase stays a separate step you take. Your
 reason is quoted verbatim as `Owner’s note: “““…”””`, with double quotes turned into
 typographic ones so they cannot end the note early. Move also asks for one todo naming
 phase M, so the check comes up again when phase M runs.
