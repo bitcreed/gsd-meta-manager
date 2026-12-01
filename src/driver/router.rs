@@ -76,11 +76,16 @@ pub const REASON_STATE_UNVERIFIED: &str = "router_state_unverified";
 /// A dependency the target phase declares is not satisfied.
 pub const REASON_DEPENDENCY_UNSATISFIED: &str = "router_dependency_unsatisfied";
 
-/// G0: a pause is recorded (a non-empty `HANDOFF.json`, or STATE.md `paused_at`).
+/// G0: a pause the launched session would own is recorded (STATE.md `paused_at`,
+/// or a legacy `HANDOFF.json` object naming no role).
 ///
-/// Mirrors gsd-core v1.23.0's `next.md` Gate 0 (#6431 / PR #6477), which routes
-/// to `/gsd-resume-work` before every other gate and route. That verb is not in
-/// this router's command alphabet, so the run parks instead.
+/// Mirrors gsd-core's `next.md` Gate 0 (#6431 / PR #6477, v1.23.0), which routes
+/// to `/gsd-resume-work` before every other gate and route. Since v1.24.0 that
+/// gate pauses only the calling session's OWN handoff (#6797 / PR #6819,
+/// ADR-4962); the session this driver launches is new and role-less, so a keyed
+/// `HANDOFF.<session_id>.json` or `HANDOFF.latest.<role_id>.json` does not park
+/// it. That verb is not in this router's command alphabet, so the run parks
+/// instead.
 pub const REASON_GATE_PAUSED: &str = "gate_paused";
 /// G1: the target's verification concluded a human is needed.
 pub const REASON_GATE_VERIFICATION_HUMAN_NEEDED: &str = "gate_verification_human_needed";
@@ -564,9 +569,12 @@ pub fn is_goal_met(inference: &DiskInference) -> bool {
 /// than a safety one, and it is why the most *specific* statement about the
 /// target outranks the more general ones:
 ///
-/// 0. **G0 recorded pause** — gsd-core v1.23.0 `next.md` Gate 0 (#6431),
-///    checked before every other gate and route, so it precedes G11. Upstream
-///    routes it to `/gsd-resume-work`, which this router cannot emit; it parks.
+/// 0. **G0 recorded pause** — gsd-core `next.md` Gate 0 (#6431, v1.23.0; owned
+///    by the calling session since v1.24.0, #6797), checked before every other
+///    gate and route, so it precedes G11. The launched session is new and
+///    role-less, so only STATE.md `paused_at` or a legacy `HANDOFF.json` naming
+///    no role counts. Upstream routes it to `/gsd-resume-work`, which this
+///    router cannot emit; it parks.
 /// 1. **G11 project status `error`/`failed`** — `next.md:60-69`'s hard stop. A
 ///    project that declares itself broken is not a project to route inside.
 /// 2. **G10 root `.continue-here.md`** — `next.md:46-58`'s hard stop, whose only
@@ -603,7 +611,8 @@ fn gate_for(
     target_phase: &str,
     inference: &DiskInference,
 ) -> Option<(RouterReason, String)> {
-    // 0. G0. Upstream checks a recorded pause before everything else, even a
+    // 0. G0. Upstream checks a pause the calling session owns before everything
+    //    else (#6797, v1.24.0: the launched session is new and role-less), even a
     //    handoff this build's dashboard reads as stale. The detail is a fixed
     //    token, never any handoff content.
     if state.pause_recorded {
