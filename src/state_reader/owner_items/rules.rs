@@ -130,19 +130,74 @@ pub(crate) fn command_phase(state: &ProjectState, workstream: Option<&str>, phas
         .map_or_else(|| phase.to_owned(), |roadmap| roadmap.number.clone())
 }
 
-/// R10: the command that works on a group, if any.
+/// `^[A-Za-z0-9._-]+$` as a phase argument: the identity alphabet, not flag-shaped
+/// (a leading `-` would read as an option in gsd-tools' argv, CWE-88) and not only
+/// dots. This is the re-validation every phase argv element passes before it is
+/// launched or handed to gsd-tools (40 D-12): a numeric token, a custom id and a
+/// bracket token all pass it, `[GSD.02] 05`, `x;y`, spaces and slashes never do.
+pub(crate) fn is_phase_argument(token: &str) -> bool {
+    is_workstream_name(token)
+}
+
+/// The phase spelling a group's command carries (40 D-12, D-13): the phase the
+/// directory token `phase` names, spelled the way gsd-core accepts it, or `None`
+/// when there is no safe spelling (then no command is built and the phase is not
+/// offered as a move target).
+///
+/// A numeric token is kept verbatim ([`command_phase`], byte-identical to what the
+/// owner always launched). Anything else is spelled by the scope's
+/// [`crate::state_reader::phase_identity::IdentityContext::command_spelling`]: a
+/// custom id, a bracket token (`05` in the active milestone, `GSD.01-05`
+/// elsewhere) or a milestone-prefixed `3-01`. Only a phase the roadmap declares gets
+/// one, so a stray directory never becomes a command, and the result must pass
+/// [`is_phase_argument`].
+pub(crate) fn command_token(
+    state: &ProjectState,
+    workstream: Option<&str>,
+    phase: &str,
+) -> Option<String> {
+    let token = command_phase(state, workstream, phase);
+    if is_command_token(&token) {
+        return Some(token);
+    }
+    let scope = scope_state(state, workstream);
+    scope.roadmap_phase(&token)?;
+    scope
+        .identity
+        .command_spelling(&token)
+        .filter(|spelled| is_phase_argument(spelled))
+}
+
+/// R10: the command that works on a group, if any, for a phase number the caller
+/// holds as a plain command token (the tests' direct entry; the builders call
+/// [`run_for_spelled`] with [`command_token`]).
+#[cfg(test)]
 fn run_for(
     lane: Lane,
     file: &AuditFile,
     phase_number: &str,
     unreadable: usize,
 ) -> Option<RunCommand> {
+    run_for_spelled(
+        lane,
+        file,
+        is_command_token(phase_number).then_some(phase_number),
+        unreadable,
+    )
+}
+
+/// [`run_for`] with the phase already spelled (see [`command_token`]): the token
+/// gate is `spelled` being present and passing [`is_phase_argument`].
+fn run_for_spelled(
+    lane: Lane,
+    file: &AuditFile,
+    spelled: Option<&str>,
+    unreadable: usize,
+) -> Option<RunCommand> {
     if !matches!(file.scope, Scope::Current) || unreadable > 0 {
         return None;
     }
-    if !is_command_token(phase_number) {
-        return None;
-    }
+    let phase_number = spelled.filter(|token| is_phase_argument(token))?;
     let workstream = match file.workstream.as_deref() {
         Some(name) if is_workstream_name(name) => Some(name.to_owned()),
         Some(_) => return None,
@@ -416,6 +471,8 @@ struct GroupContext<'a> {
     file: &'a AuditFile,
     kind: Kind,
     labels: &'a (String, String),
+    /// The phase spelled for a command ([`command_token`]), `None` when it has none.
+    spelled: Option<String>,
     supersedes: &'a [String],
     now: DateTime<Utc>,
     stale_days: u32,
@@ -429,7 +486,7 @@ fn new_group(
 ) -> OwnerGroup {
     let file = ctx.file;
     let counts = counts_of(&entries, unreadable);
-    let run = run_for(lane, file, &ctx.labels.1, unreadable);
+    let run = run_for_spelled(lane, file, ctx.spelled.as_deref(), unreadable);
     let mut items: Vec<OwnerItem> = entries
         .iter()
         .map(|entry| {
@@ -599,6 +656,7 @@ fn apply_r7(digest: &mut OwnerDigest, files: &[AuditFile], state: &ProjectState,
                     file,
                     kind: Kind::Uat,
                     labels: &labels,
+                    spelled: command_token(state, file.workstream.as_deref(), &file.phase),
                     supersedes: &[],
                     now: ctx.now,
                     stale_days: ctx.stale_days,
@@ -1122,6 +1180,7 @@ pub(super) fn build_digest_with(
             file,
             kind: kind_of(file.kind),
             labels: &labels,
+            spelled: command_token(state, file.workstream.as_deref(), &file.phase),
             supersedes: &supersedes[at],
             now,
             stale_days,
@@ -1143,7 +1202,7 @@ pub(super) fn build_digest_with(
             }
             let mut group = new_group(&group_ctx, lane, entries, group_unreadable);
             if empty_gaps && lane == Lane::Fix {
-                group.run = run_for(Lane::Fix, file, &labels.1, 0);
+                group.run = run_for_spelled(Lane::Fix, file, group_ctx.spelled.as_deref(), 0);
                 group.command = group.run.as_ref().map(ToString::to_string);
             }
             digest.groups.push(group);
@@ -2802,5 +2861,94 @@ mod tests {
         let mut gap = gap(None, Origin::VerificationGap);
         gap.fields = fields(Some("3"), None, Some("Header lost"));
         assert_eq!(owner_item(&gap, String::new()).name, "Header lost");
+    }
+
+    /// A committed owner fixture's digest, read in place (nothing is written).
+    fn fixture_digest(name: &str) -> OwnerDigest {
+        let planning = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/owner")
+            .join(name)
+            .join(".planning");
+        let state = crate::state_reader::parse_project_state(&planning);
+        crate::state_reader::owner_items::read_owner_digest(&planning, &state, now(), 30)
+    }
+
+    #[test]
+    fn the_phase_argument_check_is_the_identity_alphabet_that_is_not_flag_shaped() {
+        for ok in ["1", "07.1", "3-01", "AUTH", "GSD.01-05", "PRODUCT-BOUNDARY"] {
+            assert!(is_phase_argument(ok), "{ok}");
+        }
+        for bad in ["", "-x", "..", ".", "a/b", "a b", "x;y", "[GSD.02] 05"] {
+            assert!(!is_phase_argument(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_custom_phase_is_listed_and_runs_with_its_declared_id() {
+        let digest = fixture_digest("custom-ids");
+        let tests: Vec<&OwnerGroup> = digest
+            .groups
+            .iter()
+            .filter(|g| g.lane == Lane::Test)
+            .collect();
+        assert_eq!(
+            tests.len(),
+            2,
+            "AUTH-UAT.md and BILLING-UAT.md; ZETA is no phase"
+        );
+        for group in tests {
+            assert_eq!(group.phase, "AUTH");
+            assert_eq!(group.phase_name, "Login");
+            assert_eq!(
+                group.run,
+                Some(RunCommand {
+                    verb: RunVerb::VerifyWork,
+                    phase: Some("AUTH".to_owned()),
+                    workstream: None,
+                    role: None,
+                })
+            );
+            assert_eq!(group.command.as_deref(), Some("/gsd-verify-work AUTH"));
+        }
+        assert!(digest.groups.iter().all(|g| !g.file.contains("ZETA")));
+    }
+
+    #[test]
+    fn command_token_keeps_numeric_tokens_and_spells_the_rest_through_the_identity() {
+        // Numeric: verbatim, whatever the roadmap spells (byte-identical).
+        let numeric = state();
+        assert_eq!(command_token(&numeric, None, "01").as_deref(), Some("01"));
+        assert_eq!(command_token(&numeric, None, "1").as_deref(), Some("01"));
+        assert_eq!(
+            command_token(&numeric, None, "notoken"),
+            None,
+            "a directory no roadmap phase names has no command"
+        );
+        // Custom: the declared id; an unsafe declared id has none.
+        let custom_dir = tempfile::tempdir().unwrap();
+        let planning = custom_dir.path().join(".planning");
+        std::fs::create_dir_all(&planning).unwrap();
+        std::fs::write(
+            planning.join("config.json"),
+            r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            planning.join("ROADMAP.md"),
+            "# Roadmap\n\n## Phases\n\n- [ ] **Phase AUTH: Login** - a\n- [ ] **Phase AUTH$X: Odd** - b\n\n### Phase AUTH: Login\n\n**Goal**: a\n\n### Phase AUTH$X: Odd\n\n**Goal**: b\n",
+        )
+        .unwrap();
+        std::fs::write(planning.join("STATE.md"), "---\nstatus: in_progress\n---\n").unwrap();
+        let custom = crate::state_reader::parse_project_state(&planning);
+        assert_eq!(
+            command_token(&custom, None, "AUTH").as_deref(),
+            Some("AUTH")
+        );
+        assert_eq!(
+            command_token(&custom, None, "auth").as_deref(),
+            Some("AUTH")
+        );
+        assert_eq!(command_token(&custom, None, "AUTH$X"), None);
+        assert_eq!(command_token(&custom, None, "CCM-NOPE"), None, "undeclared");
     }
 }

@@ -25,8 +25,8 @@
 
 use crate::session_detector::ClaudeSession;
 use crate::state_reader::owner_items::{
-    is_command_token, is_workstream_name, Kind, Lane, OwnerDigest, OwnerGroup, OwnerItem,
-    RunCommand, RunVerb, Scope,
+    is_command_token, is_phase_argument, is_workstream_name, Kind, Lane, OwnerDigest, OwnerGroup,
+    OwnerItem, RunCommand, RunVerb, Scope,
 };
 use crate::state_reader::queue_md::GsdToolsCmd;
 use crate::state_reader::ProjectState;
@@ -72,7 +72,9 @@ pub(crate) fn run_plan(
     let command = group.run.clone().ok_or_else(no_command)?;
     if takes_phase(command.verb) {
         let token = command.phase.as_deref().ok_or_else(no_command)?;
-        if !is_command_token(token) {
+        // CWE-88: any phase argv element (a numeric token, a custom id, a bracket
+        // token) passes the one re-validation, whoever built the command.
+        if !is_phase_argument(token) {
             return Err(format!(
                 "Refused: {token} is not a safe phase token; nothing started"
             ));
@@ -1309,6 +1311,53 @@ mod tests {
             run_plan(&ctx, "nobody", &ok).unwrap_err(),
             "No command for this row"
         );
+    }
+
+    #[test]
+    fn run_plan_revalidates_every_phase_argument_with_is_phase_argument() {
+        // CWE-88 (40 D-12): a custom id and a bracket token launch; anything outside
+        // the identity alphabet, flag-shaped or made only of dots never does, and
+        // the display form `[GSD.02] 05` is not a phase argument.
+        let ctx = ctx_with_aliases(&["alder-api"]);
+        for ok in [
+            "AUTH",
+            "PRODUCT-BOUNDARY",
+            "GSD.01-05",
+            "05",
+            "3-01",
+            "07.1",
+        ] {
+            let g = group(Lane::Test, Some(verify(Some(ok), None)));
+            let got = run_group(&ctx, "alder-api", &g, &mut |plan| plan.command.to_string());
+            assert_eq!(got, format!("/gsd-verify-work {ok}"), "{ok}");
+        }
+        let fix = group(
+            Lane::Fix,
+            Some(RunCommand {
+                verb: RunVerb::PlanPhaseGaps,
+                phase: Some("AUTH".to_owned()),
+                workstream: None,
+                role: None,
+            }),
+        );
+        let got = run_group(&ctx, "alder-api", &fix, &mut |plan| {
+            plan.command.to_string()
+        });
+        assert_eq!(got, "/gsd-plan-phase AUTH --gaps");
+        for bad in ["x;y", "-x", "..", ".", "a/b", "a b", "[GSD.02] 05", ""] {
+            let g = group(Lane::Test, Some(verify(Some(bad), None)));
+            let mut launched = 0;
+            let got = run_group(&ctx, "alder-api", &g, &mut |_| {
+                launched += 1;
+                "launched".to_owned()
+            });
+            assert_eq!(
+                got,
+                format!("Refused: {bad} is not a safe phase token; nothing started"),
+                "{bad:?}"
+            );
+            assert_eq!(launched, 0, "{bad:?}: nothing may start");
+        }
     }
 
     fn session_in(dir: &str) -> ClaudeSession {

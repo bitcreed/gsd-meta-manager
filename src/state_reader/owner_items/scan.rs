@@ -23,11 +23,11 @@ use chrono::{DateTime, Utc};
 
 use std::sync::Arc;
 
+use super::rules::scope_state;
 use super::{
     deferred, frontmatter, uat, verification, AuditFile, AuditKind, CacheKey, ParseCache, Parsed,
     ParsedFile, Scope, Unreadable,
 };
-use crate::state_reader::phase_num::same_phase;
 use crate::state_reader::ProjectState;
 
 /// The largest audit file read: 1 MiB.
@@ -51,6 +51,21 @@ pub(super) fn dir_token(name: &str) -> String {
         }
     }
     name[..end].to_owned()
+}
+
+/// The phase a directory of `scope`'s `phases/` (or archive) belongs to: **the one
+/// owner-side directory-to-phase helper** (40 D-15). It asks the scope's identity
+/// context ([`crate::state_reader::phase_identity::IdentityContext::dir_phase_id`]) and
+/// falls back to today's [`dir_token`] when the name carries no phase id, so a numeric
+/// directory reads exactly as before (`dir_token("notoken") == "notoken"` stays),
+/// a milestone-prefixed `03-01-alpha` reads `03-01` (it used to read `03`), a custom
+/// `CCM-AUTH-login` reads `AUTH` and a bracket `GSD.02-05-real-work` reads
+/// `GSD.02-05`.
+pub(super) fn phase_of_dir(scope: &ProjectState, dir_name: &str) -> String {
+    scope
+        .identity
+        .dir_phase_id(dir_name)
+        .unwrap_or_else(|| dir_token(dir_name))
 }
 
 // `is_phase_artifact`: whether a file belongs to a phase directory. It is the one shared
@@ -141,7 +156,10 @@ pub(super) fn posix_relative(root: &Path, path: &Path) -> String {
 }
 
 /// The current milestone's phase directories: real directories (a symlinked one is
-/// skipped) whose token names a roadmap phase of the current milestone.
+/// skipped) whose phase ([`phase_of_dir`]) names a roadmap phase of the current
+/// milestone. A custom directory enters through its declared owner id, so an
+/// undeclared custom directory stays out, as in gsd-core's `audit-uat` (custom
+/// membership is the directory owner's declaration, `roadmap-parser.cts:3034-3041`).
 pub(super) fn current_phase_dirs(phases_dir: &Path, state: &ProjectState) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(phases_dir) else {
         return Vec::new();
@@ -151,9 +169,9 @@ pub(super) fn current_phase_dirs(phases_dir: &Path, state: &ProjectState) -> Vec
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| {
-            let token = dir_token(name);
+            let id = phase_of_dir(state, name);
             state.phases.iter().any(|phase| {
-                same_phase(&phase.number, &token) && state.in_current_milestone(&phase.number)
+                state.identity.same(&phase.number, &id) && state.in_current_milestone(&phase.number)
             })
         })
         .collect();
@@ -256,6 +274,7 @@ fn read_audit(
     cache: &ParseCache<AuditKind, Parsed>,
     root: &Path,
     root_real: &Path,
+    state: &ProjectState,
     target: &Target,
     file_name: &str,
     kind: AuditKind,
@@ -267,7 +286,10 @@ fn read_audit(
         kind,
         scope: target.scope.clone(),
         workstream: target.workstream.clone(),
-        phase: dir_token(&target.dir),
+        phase: phase_of_dir(
+            scope_state(state, target.workstream.as_deref()),
+            &target.dir,
+        ),
         phase_dir: target.dir.clone(),
         status: "unknown".to_owned(),
         source: Vec::new(),
@@ -497,7 +519,7 @@ pub(super) fn scan_planning(
             .filter(|name| name.as_str() == DEFERRED_NAME)
             .map(|name| (name, AuditKind::Deferred));
         for (name, kind) in uats.chain(verifications).chain(deferred) {
-            if let Some(file) = read_audit(cache, root, &root_real, &target, name, kind) {
+            if let Some(file) = read_audit(cache, root, &root_real, state, &target, name, kind) {
                 if seen.insert(file.rel_path.clone()) {
                     files.push(file);
                 }
@@ -1205,6 +1227,7 @@ mod tests {
                 &ParseCache::new(16),
                 root,
                 &root_real,
+                &state,
                 target,
                 "01-UAT.md",
                 AuditKind::Uat,
@@ -1366,5 +1389,68 @@ mod tests {
             "nothing is cached while the lock is poisoned"
         );
         cache.evict_under(dir.path());
+    }
+
+    /// A committed owner fixture, parsed in place (read only: nothing is written).
+    fn fixture_state(name: &str) -> ProjectState {
+        let planning = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/owner")
+            .join(name)
+            .join(".planning");
+        parse_project_state(&planning)
+    }
+
+    #[test]
+    fn the_directory_phase_is_dir_token_for_numeric_names_and_the_identity_otherwise() {
+        use crate::state_reader::phase_identity::{IdentityConfig, IdentityContext};
+        use crate::state_reader::phase_num::PhaseIdConvention;
+        // Legacy: exactly today's `dir_token`, for every name that test pins.
+        let legacy = ProjectState::default();
+        for name in [
+            "12A.1-x",
+            "notoken",
+            "01-alpha",
+            "07.1-alpha",
+            "7-x",
+            "03-01-alpha",
+            "",
+        ] {
+            assert_eq!(phase_of_dir(&legacy, name), dir_token(name), "{name:?}");
+        }
+        assert_eq!(phase_of_dir(&legacy, "notoken"), "notoken");
+        // Milestone-prefixed: the whole `M-NN` token (the pre-existing misread).
+        let prefixed = ProjectState {
+            identity: IdentityContext {
+                config: IdentityConfig {
+                    convention: PhaseIdConvention::MilestonePrefixed,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(dir_token("03-01-alpha"), "03", "the old reading");
+        assert_eq!(phase_of_dir(&prefixed, "03-01-alpha"), "03-01");
+        assert_eq!(phase_of_dir(&prefixed, "03-alpha"), "03");
+        // Custom: the declared owner of `CCM-AUTH-login`.
+        let custom = fixture_state("custom-ids");
+        assert_eq!(phase_of_dir(&custom, "CCM-AUTH-login"), "AUTH");
+        assert_eq!(
+            phase_of_dir(&custom, "CCM-ZETA-x"),
+            "CCM-ZETA-x",
+            "an undeclared custom directory reads as its name, as before"
+        );
+    }
+
+    #[test]
+    fn a_custom_directory_enters_through_its_declared_owner_only() {
+        let custom = fixture_state("custom-ids");
+        let phases = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/owner/custom-ids/.planning/phases");
+        assert_eq!(
+            current_phase_dirs(&phases, &custom),
+            ["CCM-AUTH-login"],
+            "CCM-ZETA-x declares no roadmap phase"
+        );
     }
 }
