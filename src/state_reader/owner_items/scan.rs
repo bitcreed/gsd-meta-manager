@@ -881,13 +881,13 @@ mod tests {
             &dir.path().join(".planning/phases/01-alpha/01-UAT.md"),
             &head,
         );
-        let started = std::time::Instant::now();
+        // No clock: a loaded machine must not fail this (quick 261201-bw9). That the
+        // refusal comes before `serde_yml` is proven deterministically, without
+        // timing, by `frontmatter::tests::an_anchor_or_alias_refuses_the_whole_block`
+        // (a parsed anchor reads as non-empty there, so removing the refusal fails it
+        // at once). This test keeps the end-to-end shape: the block reads as unknown
+        // and the rows are still read.
         let files = scan_of(dir.path());
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(1),
-            "took {:?}",
-            started.elapsed()
-        );
         assert_eq!(files[0].status, "unknown", "the block was refused");
         assert_eq!(files[0].items.len(), 1, "the rows are still read");
     }
