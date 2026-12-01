@@ -1020,7 +1020,13 @@ impl AgentView {
 
     /// The ladder of a running view, before the unmerged count is appended.
     fn active_forms(&self) -> Vec<String> {
-        let executor_mode = match &self.active_phase {
+        // A custom or bracket active phase has no `PhaseNum`; its id is the
+        // phase the executor ladder keys on (`active_phase_id`, 40-05).
+        let active = match &self.active_phase {
+            Some(num) => Some(PlanPhase::Num(num.clone())),
+            None => self.active_phase_id.as_deref().map(PlanPhase::from_id),
+        };
+        let executor_mode = match &active {
             Some(phase) => {
                 self.plan_total > 0
                     && self.agents.iter().any(|r| {
@@ -1048,11 +1054,13 @@ impl AgentView {
             }];
         }
 
-        let p = self
-            .active_phase
-            .as_ref()
-            .map(PhaseNum::padded)
-            .unwrap_or_default();
+        // `P13` for a number; a non-numeric id reads as itself (`AUTH`,
+        // `GSD.02-05`), since `P` stands for a phase number.
+        let p = match &active {
+            Some(PlanPhase::Num(num)) => format!("P{}", num.padded()),
+            Some(PlanPhase::Id(id)) => id.clone(),
+            None => String::new(),
+        };
         let r = self.running;
         // Main only (UX-SPEC (d)): work finished on a worktree is the separate
         // `∆N` segment, never folded into `done`.
@@ -1060,7 +1068,7 @@ impl AgentView {
         let t = self.plan_total;
         match (self.current_wave, self.max_wave) {
             (Some(c), Some(m)) => vec![
-                format!("P{p} \u{2219} w{c}/{m} \u{2219} {r} run \u{2219} {d}/{t} done"),
+                format!("{p} \u{2219} w{c}/{m} \u{2219} {r} run \u{2219} {d}/{t} done"),
                 format!("w{c}/{m} \u{2219} {r} run \u{2219} {d}/{t} done"),
                 format!("w{c}/{m} \u{2219} {r} run \u{2219} {d}/{t}"),
                 format!("w{c}/{m} \u{2219} {r} run"),
@@ -1068,7 +1076,7 @@ impl AgentView {
                 format!("{r}run"),
             ],
             _ => vec![
-                format!("P{p} \u{2219} {r} run \u{2219} {d}/{t} done"),
+                format!("{p} \u{2219} {r} run \u{2219} {d}/{t} done"),
                 format!("{r} run \u{2219} {d}/{t} done"),
                 format!("{r} run \u{2219} {d}/{t}"),
                 format!("{r}run"),
@@ -1765,6 +1773,56 @@ mod tests {
         for pair in forms.windows(2) {
             assert!(width(&pair[1]) < width(&pair[0]), "{forms:?}");
         }
+    }
+
+    /// A custom or bracket active phase has no `PhaseNum`, so the ladder keys
+    /// on `active_phase_id`: its executor gets the wave ladder, headed by the id.
+    #[test]
+    fn a_custom_or_bracket_active_phase_gets_the_executor_ladder() {
+        for id in ["AUTH", "GSD.02-05"] {
+            let view = AgentView {
+                active_phase: None,
+                active_phase_id: Some(id.to_string()),
+                current_wave: Some(1),
+                max_wave: Some(2),
+                plan_total: 3,
+                done: 1,
+                running: 1,
+                agents: vec![AgentRow {
+                    path: PathBuf::from("/wt/a"),
+                    liveness: AgentLiveness::Live,
+                    plan: Some(PlanRef {
+                        phase: PlanPhase::Id(id.to_string()),
+                        plan: 2,
+                    }),
+                    ..AgentRow::default()
+                }],
+                ..AgentView::default()
+            };
+            let forms = view.summary_forms();
+            assert_eq!(
+                forms[0],
+                format!("{id} {SEP} w1/2 {SEP} 1 run {SEP} 1/3 done"),
+                "{forms:?}"
+            );
+            assert_eq!(forms.last().map(String::as_str), Some("1run"));
+        }
+        // A numeric phase keeps its `P` segment.
+        let numeric = AgentView {
+            active_phase: PhaseNum::parse("13"),
+            active_phase_id: Some("13".to_string()),
+            current_wave: Some(1),
+            max_wave: Some(2),
+            plan_total: 3,
+            done: 1,
+            running: 1,
+            agents: vec![row("/wt/a", AgentLiveness::Live, Some("13-02"))],
+            ..AgentView::default()
+        };
+        assert_eq!(
+            numeric.summary_forms()[0],
+            format!("P13 {SEP} w1/2 {SEP} 1 run {SEP} 1/3 done")
+        );
     }
 
     #[test]
