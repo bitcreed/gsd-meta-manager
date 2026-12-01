@@ -58,6 +58,13 @@ pub enum Action {
         entries: Vec<GitLogEntry>,
         planning_only: bool,
     },
+    /// The answer of the Config tab's gitignore probe for one project: is
+    /// `.planning` ignored by git there (quick task 261201-89j, gsd-core
+    /// #4071's commit_docs rung).
+    PlanningGitignoreProbed {
+        alias: String,
+        ignored: bool,
+    },
     /// One commit's message AND file stat, loaded together (260916-vr1).
     ///
     /// **`hash` is the hash the load was ASKED for**, carried back so the

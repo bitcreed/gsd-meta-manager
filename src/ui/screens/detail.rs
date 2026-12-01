@@ -4535,6 +4535,12 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
         // A returning operator lands on the whole list, not in typing mode.
         cache.defaults_filter.clear();
         cache.defaults_filter_typing = false;
+        // The gitignored-`.planning/` rung is answered off the UI thread
+        // (quick task 261201-89j, I-89j-5); no rung until it does.
+        cache.defaults_planning_gitignored = None;
+        if let Some(project) = ctx.config.projects.get(alias) {
+            ctx.schedule_planning_gitignore_probe(alias, &project.path);
+        }
     }
 
     // Lazy-init the docs browser on first visit: resolve the active phase
@@ -6259,6 +6265,11 @@ impl Screen for DetailScreen {
                     .and_then(crate::state_reader::config_json::load_user_defaults_from);
                 // The pass-through row set may have changed under the filter.
                 snap_defaults_selection(cache);
+                // Re-ask the gitignore probe (I-89j-5).
+                cache.defaults_planning_gitignored = None;
+                if let Some(project) = ctx.config.projects.get(&self.alias) {
+                    ctx.schedule_planning_gitignore_probe(&self.alias, &project.path);
+                }
                 ctx.status_message =
                     Some(("Config reloaded".to_string(), std::time::Instant::now()));
                 ctx.needs_redraw = true;
@@ -12965,7 +12976,6 @@ enum InheritedFrom {
     GlobalFile,
     /// gsd-core's gitignored-`.planning/` rung for an unset `commit_docs`
     /// (`config-loader.cts:1226-1233`): `false`, outranking the global file.
-    #[allow(dead_code)] // constructed by the rung added in the next commit
     GitignoredPlanning,
 }
 
@@ -14556,7 +14566,10 @@ fn apply_global_layer(
 /// carries the global file's value in `inherited`, every other unset row shows
 /// GSD's built-in default. A merged family only the global file carries gets its
 /// own read-only `Not modelled` row (I-89j-1); one both files carry shows the
-/// project's value only (I-89j-2). When target=Global: defaults_user_config is primary
+/// project's value only (I-89j-2). Last, the gitignored-`.planning/` rung
+/// ([`apply_planning_gitignore_rung`]) outranks the global file and the built-in
+/// default for an unset `commit_docs`, once its probe has answered `true`,
+/// with or without a global file (I-89j-5). When target=Global: defaults_user_config is primary
 /// with no fallback.
 fn entries_for_cache(cache: &super::ProjectViewCache) -> Vec<ConfigEntry> {
     use super::DefaultsEditTarget;
@@ -14572,8 +14585,53 @@ fn entries_for_cache(cache: &super::ProjectViewCache) -> Vec<ConfigEntry> {
         ) {
             apply_global_layer(&mut entries, project, global);
         }
+        if let (Some(project), Some(true)) = (
+            cache.defaults_config.as_ref(),
+            cache.defaults_planning_gitignored,
+        ) {
+            apply_planning_gitignore_rung(&mut entries, project);
+        }
     }
     entries
+}
+
+/// gsd-core's rung for an unset `commit_docs` (`config-loader.cts:1226-1233`):
+/// when the project sets neither spelling and `.planning/` is gitignored, the
+/// loader resolves `false`, outranking the global file and the built-in default.
+/// Both `commit_docs` rows show it as [`InheritedFrom::GitignoredPlanning`].
+///
+/// `:1320` (`_removeBlockedSectionDefaults`) drops the projection when the
+/// project's `planning` is a non-object barrier, so a null `planning` section
+/// shows no rung (I-89j-5). Project view only; the saved file never sees it.
+fn apply_planning_gitignore_rung(
+    entries: &mut [ConfigEntry],
+    project: &crate::state_reader::config_json::GsdConfig,
+) {
+    let sets_either = project.commit_docs.is_some()
+        || project
+            .planning
+            .as_ref()
+            .is_some_and(|p| p.commit_docs.is_some());
+    if sets_either
+        || project
+            .null_barrier_sections
+            .iter()
+            .any(|s| s == "planning")
+    {
+        return;
+    }
+    for entry in entries.iter_mut() {
+        let is_row = matches!(entry.key.as_ref(), "commit_docs" | "planning.commit_docs")
+            && entry.category != PASSTHROUGH_CATEGORY;
+        let unset = matches!(
+            entry.kind,
+            ConfigValueKind::Unset(_) | ConfigValueKind::Null
+        ) || entry.value.is_empty();
+        if is_row && unset {
+            entry.inherited = Some("false".to_string());
+            entry.inherited_from = InheritedFrom::GitignoredPlanning;
+        }
+    }
 }
 
 /// Does `entry` match the Config tab's `/` filter? `q_lower` is the filter,
@@ -36071,6 +36129,102 @@ mod tests {
             r#"{"agent_skills":{"gsd-planner":["skills/x"]}}"#,
         );
         assert_eq!(inherited_of(&entries, "agent_skills"), None);
+    }
+
+    fn rung_entries(
+        project: &str,
+        global: Option<&str>,
+        probe: Option<bool>,
+        target: super::super::DefaultsEditTarget,
+    ) -> Vec<ConfigEntry> {
+        use crate::state_reader::config_json::parse_gsd_config;
+        entries_for_cache(&super::super::ProjectViewCache {
+            defaults_config: Some(parse_gsd_config(project).unwrap()),
+            defaults_user_config: global.map(|g| parse_gsd_config(g).unwrap()),
+            defaults_planning_gitignored: probe,
+            defaults_edit_target: target,
+            ..Default::default()
+        })
+    }
+
+    /// Quick task 261201-89j (I-89j-5, I-89j-6): gsd-core resolves an unset
+    /// `commit_docs` to `false` for a gitignored `.planning/`, outranking the
+    /// global file and the built-in default.
+    #[test]
+    fn the_gitignored_planning_rung_outranks_the_global_commit_docs() {
+        use super::super::DefaultsEditTarget::{Global, Project};
+        let both = |entries: &[ConfigEntry]| {
+            ["commit_docs", "planning.commit_docs"].map(|k| {
+                let e = entries
+                    .iter()
+                    .find(|e| e.key.as_ref() == k && e.category != PASSTHROUGH_CATEGORY)
+                    .unwrap_or_else(|| panic!("no {k} row"));
+                (e.inherited.clone(), e.inherited_from)
+            })
+        };
+        let rung = (Some("false".to_string()), InheritedFrom::GitignoredPlanning);
+
+        // The rung outranks the global value, and its line says so.
+        let global = r#"{"commit_docs":true}"#;
+        let entries = rung_entries("{}", Some(global), Some(true), Project);
+        assert_eq!(both(&entries), [rung.clone(), rung.clone()]);
+        let text = render_defaults_cache_to_text(|cache| {
+            use crate::state_reader::config_json::parse_gsd_config;
+            cache.defaults_config = Some(parse_gsd_config("{}").unwrap());
+            cache.defaults_user_config = Some(parse_gsd_config(global).unwrap());
+            cache.defaults_planning_gitignored = Some(true);
+            cache.defaults_selected = entries
+                .iter()
+                .position(|e| e.key.as_ref() == "commit_docs")
+                .unwrap();
+        });
+        let line = text
+            .lines()
+            .find(|l| l.contains("commit_docs") && !l.contains("planning.commit_docs"))
+            .unwrap_or_else(|| panic!("ARRIVAL: no commit_docs line:\n{text}"));
+        assert!(line.contains("(.planning/ gitignored: false)"), "{line}");
+        assert!(
+            !line.contains("(global:") && !line.contains("(GSD default:"),
+            "{line}"
+        );
+
+        // A probe that answered "not ignored": the global value, as before.
+        let entries = rung_entries("{}", Some(global), Some(false), Project);
+        let from_global = (Some("true".to_string()), InheritedFrom::GlobalFile);
+        assert_eq!(both(&entries), [from_global.clone(), from_global]);
+
+        // No global file: the rung still shows on both rows.
+        let entries = rung_entries("{}", None, Some(true), Project);
+        assert_eq!(both(&entries), [rung.clone(), rung.clone()]);
+
+        // The project sets a spelling: the rung is out of play.
+        let entries = rung_entries(
+            r#"{"planning":{"commit_docs":true}}"#,
+            None,
+            Some(true),
+            Project,
+        );
+        let [flat, nested] = both(&entries);
+        assert_eq!(flat.0, None);
+        assert_eq!(
+            nested.0, None,
+            "a set row shows its own value, annotated by nothing"
+        );
+        let entries = rung_entries(r#"{"commit_docs":true}"#, None, Some(true), Project);
+        assert_eq!(both(&entries)[0].0, None);
+
+        // A null `planning` section is a barrier: no rung on either row.
+        let entries = rung_entries(r#"{"planning":null}"#, None, Some(true), Project);
+        assert_eq!(both(&entries).map(|(v, _)| v), [None, None]);
+
+        // Probe pending: the global value, as before.
+        let entries = rung_entries("{}", Some(global), None, Project);
+        assert_eq!(both(&entries)[0].1, InheritedFrom::GlobalFile);
+        assert_eq!(both(&entries)[0].0.as_deref(), Some("true"));
+
+        // The Global view never shows the rung.
+        let entries = rung_entries("{}", Some(global), Some(true), Global);
+        assert!(entries.iter().all(|e| e.inherited.is_none()));
     }
 
     fn filter_entries(config_json: &str, q: &str) -> Vec<String> {
