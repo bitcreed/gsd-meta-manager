@@ -2,13 +2,13 @@
 gsd_state_version: "1.0"
 milestone: v2.7.0
 milestone_name: Owner Inbox
-current_phase: 34
-current_phase_name: Owner items reader + inbox CLI
+current_phase: 39
+current_phase_name: Check actions through GSD
 status: verifying
-stopped_at: Phase 40 complete, ready to verify Phase 34
+stopped_at: Phase 40 complete (UAT test 14 awaits a human); Phase 39 ready to verify
 last_updated: "2026-12-01T19:04:44.088Z"
 last_activity: 2026-12-01
-last_activity_desc: Phase 40 complete, transitioned to Phase 34
+last_activity_desc: Phase 40 complete; position restored to Phase 39 (verifying)
 state_head: 38c526ad6118c8c36c523c444f6c9ca8427cabdf
 progress:
   total_phases: 7
@@ -25,14 +25,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-14)
 
 **Core value:** See the state of every GSD project at a glance and act on any of them without leaving the TUI.
-**Current focus:** Phase 40 — Custom and bracket phase identity
+**Current focus:** Phase 39 — Check actions through GSD
 
 ## Current Position
 
-Phase: 34 — Owner items reader + inbox CLI
-Plan: 6
+Phase: 39 (Check actions through GSD) — EXECUTING
+Plan: 3 of 3
 Status: Phase complete — ready for verification
-Last activity: 2026-12-01 — Phase 40 complete, transitioned to Phase 34
+Last activity: 2026-12-01 — Phase 40 (Custom and bracket phase identity) complete: 7/7 plans, verification passed 8/8, UAT 13/14 with test 14 (label readability) awaiting a human; position restored to Phase 39, which phase.complete had moved to 34 [inferred]
 
 
 ## Deferred Verification

@@ -1,7 +1,7 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v2.7.0 — Owner Inbox",
+  "milestone": "v2.7.0 \u2014 Owner Inbox",
   "phases": [
     {
       "number": "14",
@@ -91,7 +91,7 @@
     {
       "number": "34",
       "name": "Owner items reader + inbox CLI",
-      "status": "in_progress"
+      "status": "pending"
     },
     {
       "number": "35",
@@ -116,7 +116,7 @@
     {
       "number": "39",
       "name": "Check actions through GSD",
-      "status": "pending"
+      "status": "in_progress"
     },
     {
       "number": "40",
@@ -127,7 +127,7 @@
   "next": {
     "command": "/gsd-progress --next",
     "label": "Advance to the next step (verify)",
-    "reason": "Phase 1 of 7 · 14% · ready to verify"
+    "reason": "Phase 6 of 7 \u00b7 14% \u00b7 ready to verify"
   },
   "updated_at": "2026-12-01T19:04:44.130Z"
 }
