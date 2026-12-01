@@ -203,6 +203,26 @@ fn config_set_saves_every_edit_kind_exactly() {
             .get_or_insert_with(Default::default)
             .max_prompt_tokens_per_reviewer = Some(serde_json::json!({"claude": 100_000}))
     });
+    apply(&oracle, |c| {
+        c.review
+            .get_or_insert_with(Default::default)
+            .default_reviewers = Some(serde_json::json!(["codex", "claude"]))
+    });
+    apply(&oracle, |c| {
+        c.review.get_or_insert_with(Default::default).parallel_lanes = Some(true)
+    });
+    apply(&oracle, |c| {
+        c.review.get_or_insert_with(Default::default).ollama_host =
+            Some("http://192.168.1.10:11434".into())
+    });
+    apply(&oracle, |c| {
+        c.review.get_or_insert_with(Default::default).lm_studio_host =
+            Some("http://localhost:1235".into())
+    });
+    apply(&oracle, |c| {
+        c.review.get_or_insert_with(Default::default).llama_cpp_host =
+            Some("http://localhost:8081".into())
+    });
 }
 
 /// The lanes of `review-lane plan --selected`: the ten first-party prompt-fed
@@ -279,6 +299,26 @@ fn a_coercing_value_is_refused_and_nothing_runs() {
             stored_as: "number"
         }
     );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".planning/config.json")).unwrap(),
+        FIXTURE
+    );
+}
+
+/// Quick task 261201-89m, T-89m-04: a host value that starts with `-` would be
+/// read by `gsd-tools` as a flag, so the plan refuses it before anything runs.
+#[test]
+fn a_flag_shaped_host_is_refused_and_nothing_runs() {
+    let (_dir, root) = temp_project();
+    let before = on_disk(&root);
+    let mut after = before.clone();
+    after
+        .review
+        .get_or_insert_with(Default::default)
+        .ollama_host = Some("--help".into());
+    let refusal = plan_config_set(&before, &after).unwrap_err();
+    assert_eq!(refusal.key, "review.ollama_host");
+    assert_eq!(refusal.reason, RefusalReason::FlagShaped);
     assert_eq!(
         std::fs::read_to_string(root.join(".planning/config.json")).unwrap(),
         FIXTURE

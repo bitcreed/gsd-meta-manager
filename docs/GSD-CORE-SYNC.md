@@ -1223,8 +1223,13 @@ v1.24.0.
 
 | Key | Type / default upstream | Row kind here | since | Introducing commit |
 |---|---|---|---|---|
+| `review.default_reviewers` | `string[] \| null`, `null` (all detected reviewers); config-set lowercases and de-duplicates it and rejects `[]` | ReadOnly | v1.01.0 | 245d5f66a (#3464) |
 | `review.max_prompt_tokens` | `number \| null`, `null` | Integer | v1.01.0 | 6a5fa5912 (#3708) |
 | `review.max_prompt_tokens_per_reviewer` | object keyed by reviewer slug, `{}`; -1 inherits, 0 = no cap for that lane | ReadOnly | v1.01.0 | 6a5fa5912 (#3708) |
+| `review.parallel_lanes` | boolean, `false` | Bool | v1.12.0 | a2387a054 (#3034 / #3822; `describe` v1.11.0-55-ga2387a054) |
+| `review.ollama_host` | string, effective `http://localhost:11434` | String | v1.01.0 | b40110111 (#2718) |
+| `review.lm_studio_host` | string, effective `http://localhost:1234` | String | v1.01.0 | b40110111 |
+| `review.llama_cpp_host` | string, effective `http://localhost:8080` | String | v1.01.0 | b40110111 |
 
 **Derived default.** Upstream's `resolveLaneCap`
 (`src/review-lane-invocation.cts:496-532`, `CONTEXT_WINDOW_HEADROOM = 0.65` at
@@ -1283,8 +1288,18 @@ on five fixtures (empty, window overrides, a global, the flat alias, a global of
   declare none); overlay and third-party lanes are not modelled. If the oracle
   test disagrees with upstream, fix the replica, never the expectation.
 - **I-89m-6** (INFERRED): placement. The Review rows come in upstream's table
-  order and before `review.reviewer_instances`, so the two cap rows lead the
-  category for now.
+  order (`default_reviewers`, the two caps, `parallel_lanes`, the three hosts)
+  and before `review.reviewer_instances`; `review.context_window_tokens` sits in
+  that table too but stays a templated pass-through family.
+- **I-89m-7** (INFERRED): the three host rows' built-in defaults come from the
+  capability manifests' `invoke.defaultHost` (`capabilities/{ollama,lm-studio,
+  llama-cpp}/capability.json:26`), not from `config-defaults.manifest.json`
+  (whose value is `""`; `src/review-lane-invocation.cts:226-231` treats blank as
+  unset and :723-727 resolves `configured ?? declaredDefault`).
+  `builtin_default_for_key`'s doc comment says so. A host is where the full
+  review prompt is sent, so its help summary says that (T-89m-01); editing it
+  needs a typed value (no cycle), and a value starting with `-` is refused by
+  `plan_config_set` (`a_flag_shaped_host_is_refused_and_nothing_runs`).
 - **I-89m-8** (INFERRED, max_prompt_tokens part): Enter on
   `review.max_prompt_tokens` cycles from `as_u64().unwrap_or(0)` by 50000 and
   wraps from 400000 to 0, the documented "cap off"; `x` clears to unset.
@@ -1381,19 +1396,19 @@ in another value, is displayed like any other value (T-jnf-07, accepted).
 
 ## Modelled
 
-Every key `build_defaults_entries` pushes a row for, in display order. **152
+Every key `build_defaults_entries` pushes a row for, in display order. **157
 rows**: **51** carry a `since` measured at the 1.14.0 re-sync (260916-vqw
 measured 57; six were retired at 261012-jqb), **2** carry `v1.15.0` (added by
 260926-gtk, measured against the v1.15.0 tag at 261012-jqb), **7** carry a
 `since` measured when quick task 260926-jnf promoted them, **2** carry
 `v1.16.0` (261012-jqb), **1** carries `v1.6.0`, measured at 261019-guw, **1**
 carries `v1.19.0` (261027-184), **2** carry `v1.10.0`, measured when quick task
-261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), **6** carry `v1.01.0`, measured when quick task 261201-89l promoted them, **2** carry a `since` measured when quick task 261201-89m promoted them, and the **72** without one predate this record
+261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), **6** carry `v1.01.0`, measured when quick task 261201-89l promoted them, **7** carry a `since` measured when quick task 261201-89m promoted them, and the **72** without one predate this record
 and were not retro-measured.
 
-`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 152
+`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 157
 (132 -> 139 at 260926-jnf, 139 -> 135 at 261012-jqb, 135 -> 136 at 261027-184,
-136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5, 144 -> 150 at 261201-89l, 150 -> 152 at 261201-89m),
+136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5, 144 -> 150 at 261201-89l, 150 -> 157 at 261201-89m),
 `RESYNCED_KEYS` / `RESYNCED_KEYS_1_15_0` / `RESYNCED_KEYS_1_16_0` /
 `RESYNCED_KEYS_1_19_0` / `PROMOTED_PLANNER_KEYS_1_20_0` /
 `PROMOTED_PARALLELIZATION_KEYS` / `RESYNCED_KEYS_1_21_0` /
@@ -1684,8 +1699,13 @@ preserved verbatim and flagged as malformed rather than making the whole
 
 | Key | since |
 |---|---|
+| `review.default_reviewers` | v1.01.0 |
 | `review.max_prompt_tokens` | v1.01.0 |
 | `review.max_prompt_tokens_per_reviewer` | v1.01.0 |
+| `review.parallel_lanes` | v1.12.0 |
+| `review.ollama_host` | v1.01.0 |
+| `review.lm_studio_host` | v1.01.0 |
+| `review.llama_cpp_host` | v1.01.0 |
 | `review.reviewer_instances` | |
 
 ### Gates
@@ -1737,8 +1757,7 @@ the tab follows `loadConfig` (I-89j-8).
 
 | Family | Why no typed row |
 |---|---|
-| `review.models.<cli>`, `review.effort.<slug>`, `review.context_window_tokens.<slug>`, `review.reviewer_instances.<name>.*` | Templated by CLI / reviewer-lane slug / instance name; a typed field per unknown name is not expressible. The effort family is owned by each lane's capability manifest (`effortConfigKey`). `review.context_window_tokens` (gsd-core 1.20.0, #4559) is a per-reviewer-slug object (10 capability-registered slugs at v1.20.0) that derives the default cap of `review.max_prompt_tokens*`; it round-trips losslessly through `ReviewConfig`'s flatten `extra`. |
-| `review.default_reviewers`, `review.*_host`, `review.parallel_lanes` | Would be typeable; deferred because the whole `review.*` block is one editing surface and splitting it half-and-half reads worse than leaving it whole. |
+| `review.models.<cli>`, `review.effort.<slug>`, `review.context_window_tokens.<slug>`, `review.timeouts.<slug>`, `review.reviewer_instances.<name>.*` | Templated by CLI / reviewer-lane slug / instance name; a typed field per unknown name is not expressible. The effort family is owned by each lane's capability manifest (`effortConfigKey`). `review.context_window_tokens` (gsd-core 1.20.0, #4559) is a per-reviewer-slug object (10 capability-registered slugs at v1.20.0) that derives the default cap of `review.max_prompt_tokens*`; it round-trips losslessly through `ReviewConfig`'s flatten `extra`. `review.timeouts.<slug>` (CONFIGURATION.md:301-316, #3274) is a per-lane timeout map and was missing from this table until 261201-89m (I-89m-12). |
 | `model_policy.*`, `model_profile_overrides.<runtime>.<tier>`, `execute.models.<runtime>` | Keyed by runtime and tier; templated. gsd-core v1.22.0 (#6302) registered `execute.models.<runtime>` (the model id handed to a foreign executor of that runtime); `dispatch-isolation` reads it since v1.23.0 for a plan that declares `executor_runtime`, and passes it only when the target declares a model flag; the whole top-level `execute` object shows as one read-only row, unmasked, and is preserved on save. |
 | `effort.*`, `fast_mode.*` | Both carry `agent_overrides.<agent-id>` and `routing_tier_defaults.*`; templated. |
 | `dynamic_routing.tier_models.<tier>` | Templated by tier name. |
@@ -1818,7 +1837,10 @@ Then, in priority order:
    v1.24.0 (174 before; 140 unique `push(cat, "…"` keys, 134 before).
 3. **Promote the flat `review.*` keys** (`default_reviewers`, the three `*_host`
    keys, `max_prompt_tokens`, `max_prompt_tokens_per_reviewer`,
-   `parallel_lanes`). All are scalars; only the `models.<cli>`,
+   `parallel_lanes`). **Done at quick task 261201-89m.** Seven typed rows (two
+   read-only), the derived 65% default on the two cap rows pinned by the
+   review-lane plan oracle, the templated families still pass-through. The
+   original description followed. All are scalars; only the `models.<cli>`,
    `effort.<slug>`, `context_window_tokens.<slug>` and
    `reviewer_instances.<name>.*` families have to stay pass-through.
    `review.max_prompt_tokens*` now REFUSES an oversized prompt instead of

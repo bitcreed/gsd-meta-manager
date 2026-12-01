@@ -14119,8 +14119,15 @@ fn build_defaults_entries(
     // (CONFIGURATION.md:1220-1227), before `review.reviewer_instances` (quick
     // task 261201-89m, I-89m-6).
     let prv = config.review.as_ref();
+    let (v, k) = opt_json_readonly(
+        "review.default_reviewers",
+        prv.and_then(|r| r.default_reviewers.as_ref()),
+    );
+    push(cat, "review.default_reviewers", v, k, true, ConfigHelp::new(
+        "Which reviewer CLIs a no-flag /gsd-review runs, by slug or instance name; unset runs every detected one. Shown here, edited in the config file.",
+    ).since("v1.01.0"));
     let (v, k) = opt_number(prv.and_then(|r| r.max_prompt_tokens.as_ref()));
-    push(cat, "review.max_prompt_tokens", v, k, true, ConfigHelp::new(
+    push(cat, "review.max_prompt_tokens", v, k, false, ConfigHelp::new(
         "Cap, in estimated tokens, on each review prompt; a larger one is refused, not trimmed. 0 turns it off; unset derives 65% of each lane's window.",
     ).since("v1.01.0"));
     let (v, k) = opt_json_readonly(
@@ -14129,6 +14136,22 @@ fn build_defaults_entries(
     );
     push(cat, "review.max_prompt_tokens_per_reviewer", v, k, false, ConfigHelp::new(
         "Per-lane caps by reviewer slug that override the global one; -1 inherits it, 0 turns that lane's cap off. Shown here, edited in the config file.",
+    ).since("v1.01.0"));
+    let (v, k) = opt_bool(prv.and_then(|r| r.parallel_lanes));
+    push(cat, "review.parallel_lanes", v, k, false, ConfigHelp::new(
+        "Runs the selected reviewer lanes at once within one /gsd-review pass instead of one after another; leave off if a provider rate-limits.",
+    ).since("v1.12.0"));
+    let (v, k) = opt_str(prv.and_then(|r| r.ollama_host.as_deref()));
+    push(cat, "review.ollama_host", v, k, false, ConfigHelp::new(
+        "Base URL of the Ollama server the review prompt is sent to; pointing it at another machine sends the prompt there.",
+    ).since("v1.01.0"));
+    let (v, k) = opt_str(prv.and_then(|r| r.lm_studio_host.as_deref()));
+    push(cat, "review.lm_studio_host", v, k, false, ConfigHelp::new(
+        "Base URL of the LM Studio server the review prompt is sent to; pointing it at another machine sends the prompt there.",
+    ).since("v1.01.0"));
+    let (v, k) = opt_str(prv.and_then(|r| r.llama_cpp_host.as_deref()));
+    push(cat, "review.llama_cpp_host", v, k, false, ConfigHelp::new(
+        "Base URL of the llama.cpp server (llama-server) the review prompt is sent to; another machine receives the prompt.",
     ).since("v1.01.0"));
     let (v, k) = opt_json_readonly(
         "review.reviewer_instances",
@@ -14271,7 +14294,9 @@ fn review_prompt_cap_default(
 }
 
 /// GSD's built-in default for a row key, from gsd-core's
-/// `config-defaults.manifest.json` (keyed by the row's displayed key). Only
+/// `config-defaults.manifest.json` (keyed by the row's displayed key), plus the
+/// three `review.*_host` URLs, which come from the capability manifests'
+/// `invoke.defaultHost` instead (quick task 261201-89m, I-89m-7). Only
 /// non-null, non-secret defaults are listed; a key absent here has no
 /// documented built-in value and keeps showing `(unset)` alone.
 fn builtin_default_for_key(key: &str) -> Option<&'static str> {
@@ -14312,6 +14337,7 @@ fn builtin_default_for_key(key: &str) -> Option<&'static str> {
         | "workflow.deep_verify"
         | "workflow.deep_verify_all_phases"
         | "workflow.advisor_prefilter"
+        | "review.parallel_lanes"
         | "graphify.auto_update"
         | "auto_advance"
         | "auto_chain_active"
@@ -14344,6 +14370,13 @@ fn builtin_default_for_key(key: &str) -> Option<&'static str> {
         "milestone_branch_template" => "gsd/{milestone}-{slug}",
         "discuss_mode" => "discuss",
         "phase_naming" => "sequential",
+        // The review hosts' defaults are the capability manifests'
+        // `invoke.defaultHost` (capabilities/{ollama,lm-studio,llama-cpp}/
+        // capability.json:26), not config-defaults.manifest.json, whose value
+        // is "" (quick task 261201-89m, I-89m-7).
+        "review.ollama_host" => "http://localhost:11434",
+        "review.lm_studio_host" => "http://localhost:1234",
+        "review.llama_cpp_host" => "http://localhost:8080",
         _ => return None,
     })
 }
@@ -15773,6 +15806,13 @@ fn set_config_value(
                     .advisor_prefilter = Some(b);
                 return true;
             }
+            "review.parallel_lanes" => {
+                config
+                    .review
+                    .get_or_insert_with(ReviewConfig::default)
+                    .parallel_lanes = Some(b);
+                return true;
+            }
             "workflow.ui_interaction_capture" => {
                 config
                     .workflow
@@ -16111,6 +16151,29 @@ fn set_string_value(
         }
         "response_language" => {
             config.response_language = Some(value.to_string());
+            true
+        }
+        // The three review hosts are where the review prompt is sent (quick
+        // task 261201-89m, T-89m-01): typed text only, never cycled.
+        "review.ollama_host" => {
+            config
+                .review
+                .get_or_insert_with(ReviewConfig::default)
+                .ollama_host = Some(value.to_string());
+            true
+        }
+        "review.lm_studio_host" => {
+            config
+                .review
+                .get_or_insert_with(ReviewConfig::default)
+                .lm_studio_host = Some(value.to_string());
+            true
+        }
+        "review.llama_cpp_host" => {
+            config
+                .review
+                .get_or_insert_with(ReviewConfig::default)
+                .llama_cpp_host = Some(value.to_string());
             true
         }
         "base_branch" => {
@@ -16820,6 +16883,34 @@ fn clear_config_value(config: &mut crate::state_reader::config_json::GsdConfig, 
                 .advisor_prefilter = None;
             true
         }
+        "review.parallel_lanes" => {
+            config
+                .review
+                .get_or_insert_with(ReviewConfig::default)
+                .parallel_lanes = None;
+            true
+        }
+        "review.ollama_host" => {
+            config
+                .review
+                .get_or_insert_with(ReviewConfig::default)
+                .ollama_host = None;
+            true
+        }
+        "review.lm_studio_host" => {
+            config
+                .review
+                .get_or_insert_with(ReviewConfig::default)
+                .lm_studio_host = None;
+            true
+        }
+        "review.llama_cpp_host" => {
+            config
+                .review
+                .get_or_insert_with(ReviewConfig::default)
+                .llama_cpp_host = None;
+            true
+        }
         "workflow.deep_verify_all_phases" => {
             config
                 .workflow
@@ -17434,6 +17525,11 @@ fn mutate_config_entry(
                 "workflow.advisor_prefilter" => {
                     let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
                     wf.advisor_prefilter = Some(!wf.advisor_prefilter.unwrap_or(false));
+                    true
+                }
+                "review.parallel_lanes" => {
+                    let r = config.review.get_or_insert_with(ReviewConfig::default);
+                    r.parallel_lanes = Some(!r.parallel_lanes.unwrap_or(false));
                     true
                 }
                 "workflow.deep_verify_all_phases" => {
@@ -18110,6 +18206,11 @@ mod tests {
             },
             "review": {
                 "reviewer_instances": {},
+                "default_reviewers": ["codex", "claude"],
+                "parallel_lanes": false,
+                "ollama_host": "http://localhost:11434",
+                "lm_studio_host": "http://localhost:1234",
+                "llama_cpp_host": "http://localhost:8080",
                 "max_prompt_tokens": 120000,
                 "max_prompt_tokens_per_reviewer": { "claude": 100000 }
             },
@@ -18147,9 +18248,9 @@ mod tests {
     /// 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at
     /// 261124-fox, 142 -> 144 at 261130-mh5 and 144 -> 150 at quick task
     /// 261201-89l (the six `parallelization.*` members promoted from
-    /// pass-through) and 150 -> 152 at quick task 261201-89m
-    /// (`review.max_prompt_tokens` and `review.max_prompt_tokens_per_reviewer`
-    /// promoted from pass-through). It is
+    /// pass-through) and 150 -> 157 at quick task 261201-89m
+    /// (the flat `review.*` keys promoted from pass-through; 152 after its
+    /// first commit). It is
     /// asserted rather than trusted so a 139th option cannot slip past the
     /// coverage assertions below by being added to a list nobody counted.
     ///
@@ -18158,7 +18259,7 @@ mod tests {
     /// carrying such a key would make this number a property of the fixture
     /// rather than of the tab. [`populated_gsd_config`] is therefore kept free
     /// of unmodelled keys, and the pass-through rows have their own fixture.
-    const DEFAULTS_OPTION_COUNT: usize = 152;
+    const DEFAULTS_OPTION_COUNT: usize = 157;
 
     #[test]
     fn every_config_entry_carries_a_non_empty_summary() {
@@ -19647,6 +19748,11 @@ mod tests {
     const PROMOTED_SMALL_BLOCK_KEYS: &[(&str, &str)] = &[
         ("review.max_prompt_tokens", "integer"),
         ("review.max_prompt_tokens_per_reviewer", "readonly"),
+        ("review.default_reviewers", "readonly"),
+        ("review.parallel_lanes", "bool"),
+        ("review.ollama_host", "string"),
+        ("review.lm_studio_host", "string"),
+        ("review.llama_cpp_host", "string"),
     ];
 
     /// `docs/GSD-CORE-SYNC.md` is the baseline a future sync DIFFS FROM, so a
@@ -19847,8 +19953,8 @@ mod tests {
         );
         assert_eq!(
             PROMOTED_SMALL_BLOCK_KEYS.len(),
-            2,
-            "quick task 261201-89m promoted exactly 2 keys so far; re-measure \
+            7,
+            "quick task 261201-89m promoted exactly 7 keys so far; re-measure \
              against gsd-core and update docs/GSD-CORE-SYNC.md in the SAME commit"
         );
         assert_eq!(
@@ -29237,6 +29343,110 @@ mod tests {
         );
         let (max, _, _, _) = rows_of("{}");
         assert!(config_row_matches(&max, "176800"));
+    }
+
+    /// Quick task 261201-89m: the flat `review.*` keys are typed rows in
+    /// upstream's table order (CONFIGURATION.md:1220-1227), before
+    /// `review.reviewer_instances`, with the kinds, `since` values and defaults
+    /// the record names.
+    #[test]
+    fn the_flat_review_keys_are_typed_rows_in_upstream_order() {
+        let entries = all_config_entries();
+        let review: Vec<&ConfigEntry> = entries.iter().filter(|e| e.category == "Review").collect();
+        let keys: Vec<&str> = review.iter().map(|e| e.key.as_ref()).collect();
+        assert_eq!(
+            keys,
+            [
+                "review.default_reviewers",
+                "review.max_prompt_tokens",
+                "review.max_prompt_tokens_per_reviewer",
+                "review.parallel_lanes",
+                "review.ollama_host",
+                "review.lm_studio_host",
+                "review.llama_cpp_host",
+                "review.reviewer_instances",
+            ]
+        );
+        let shown: Vec<bool> = review.iter().map(|e| e.show_category).collect();
+        assert_eq!(
+            shown,
+            [true, false, false, false, false, false, false, false]
+        );
+        let kinds: Vec<&str> = review.iter().map(|e| kind_name(&e.kind)).collect();
+        assert_eq!(
+            kinds,
+            ["readonly", "integer", "readonly", "bool", "string", "string", "string", "readonly"]
+        );
+        for e in &review[..7] {
+            let since = if e.key.as_ref() == "review.parallel_lanes" {
+                "v1.12.0"
+            } else {
+                "v1.01.0"
+            };
+            assert_eq!(e.help.since, since, "{}", e.key);
+        }
+
+        // Built-in defaults on an empty config.
+        let empty = build_defaults_entries(&crate::state_reader::config_json::GsdConfig::default());
+        let row = |k: &str| empty.iter().find(|e| e.key.as_ref() == k).unwrap();
+        assert_eq!(row("review.parallel_lanes").builtin_default, Some("false"));
+        assert_eq!(
+            row("review.ollama_host").builtin_default,
+            Some("http://localhost:11434")
+        );
+        assert_eq!(
+            row("review.lm_studio_host").builtin_default,
+            Some("http://localhost:1234")
+        );
+        assert_eq!(
+            row("review.llama_cpp_host").builtin_default,
+            Some("http://localhost:8080")
+        );
+        assert_eq!(row("review.default_reviewers").value, "(unset)");
+        assert_eq!(row("review.default_reviewers").builtin_default, None);
+
+        // Edits land at their own JSON path and clear back to unset.
+        let mut config = crate::state_reader::config_json::GsdConfig::default();
+        let at = |c: &crate::state_reader::config_json::GsdConfig, p: &str| {
+            serde_json::to_value(c).unwrap().pointer(p).cloned()
+        };
+        assert!(set_string_value(
+            &mut config,
+            "review.ollama_host",
+            "http://192.168.1.10:11434"
+        ));
+        assert_eq!(
+            at(&config, "/review/ollama_host"),
+            Some(serde_json::json!("http://192.168.1.10:11434"))
+        );
+        assert!(mutate_config_entry(
+            &mut config,
+            "review.parallel_lanes",
+            &ConfigValueKind::Bool
+        ));
+        assert_eq!(
+            at(&config, "/review/parallel_lanes"),
+            Some(serde_json::json!(true))
+        );
+        for key in [
+            "review.parallel_lanes",
+            "review.ollama_host",
+            "review.lm_studio_host",
+            "review.llama_cpp_host",
+            "review.max_prompt_tokens",
+        ] {
+            assert!(clear_config_value(&mut config, key), "{key}");
+            let text = crate::state_reader::config_json::serialize_gsd_config(&config).unwrap();
+            let leaf = key.trim_start_matches("review.");
+            assert!(!text.contains(leaf), "{key} still serialized: {text}");
+        }
+        // The list row has no arm at all.
+        assert!(!clear_config_value(&mut config, "review.default_reviewers"));
+        assert!(!set_string_value(
+            &mut config,
+            "review.default_reviewers",
+            "x"
+        ));
     }
 
     /// Task 2: the NAME heuristic masks keys this build does not model —

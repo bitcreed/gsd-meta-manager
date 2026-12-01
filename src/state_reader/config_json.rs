@@ -554,7 +554,13 @@ pub struct ReviewConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer_instances: Option<serde_json::Value>,
     // --- flat review.* keys promoted (quick task 261201-89m) ---
-    /// `review.max_prompt_tokens`: `number | null`, default null (gsd-core
+    /// `review.default_reviewers`: `string[] | null`, default null (all
+    /// detected reviewers); the default subset for a no-flag `/gsd-review`
+    /// (gsd-core v1.24.0 CONFIGURATION.md:1220). A list, so surfaced read-only
+    /// (I-89m-1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reviewers: Option<serde_json::Value>,
+    /// `review.max_prompt_tokens`:`number | null`, default null (gsd-core
     /// v1.24.0 CONFIGURATION.md:1221). A lane whose prompt exceeds its cap is
     /// refused, not trimmed; 0 turns the cap off for every lane that inherits
     /// it. A [`serde_json::Number`], not a `u32`, because upstream's own
@@ -566,6 +572,26 @@ pub struct ReviewConfig {
     /// that lane (CONFIGURATION.md:1222). Surfaced read-only (I-89m-1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_prompt_tokens_per_reviewer: Option<serde_json::Value>,
+    /// `review.parallel_lanes`: boolean, default false (CONFIGURATION.md:1224).
+    /// Dispatches independent reviewer lanes concurrently in one `/gsd-review`
+    /// pass instead of one after another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_lanes: Option<bool>,
+    /// `review.ollama_host`: base URL of the Ollama server, default
+    /// `http://localhost:11434` (CONFIGURATION.md:1225). The review prompt is
+    /// SENT to this URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ollama_host: Option<String>,
+    /// `review.lm_studio_host`: base URL of the LM Studio server, default
+    /// `http://localhost:1234` (CONFIGURATION.md:1226). The review prompt is
+    /// SENT to this URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lm_studio_host: Option<String>,
+    /// `review.llama_cpp_host`: base URL of the `llama-server`, default
+    /// `http://localhost:8080` (CONFIGURATION.md:1227). The review prompt is
+    /// SENT to this URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llama_cpp_host: Option<String>,
     /// See [`ExtraKeys`]. This block carries gsd-core's templated families
     /// `review.models.<cli>`, `review.effort.<slug>`,
     /// `review.context_window_tokens.<slug>` and `review.timeouts.<slug>`,
@@ -2655,6 +2681,11 @@ mod tests {
     fn the_promoted_review_keys_parse_and_round_trip_losslessly() {
         let input = serde_json::json!({
             "review": {
+                "default_reviewers": ["codex", "claude"],
+                "parallel_lanes": true,
+                "ollama_host": "http://192.168.1.10:11434",
+                "lm_studio_host": "http://localhost:1235",
+                "llama_cpp_host": "http://localhost:8081",
                 "max_prompt_tokens": 120000,
                 "max_prompt_tokens_per_reviewer": {"claude": 100000, "codex": -1},
                 "models": {"claude": "opus"},
@@ -2674,10 +2705,35 @@ mod tests {
             review.max_prompt_tokens_per_reviewer,
             Some(serde_json::json!({"claude": 100000, "codex": -1}))
         );
+        assert_eq!(
+            review.default_reviewers,
+            Some(serde_json::json!(["codex", "claude"]))
+        );
+        assert_eq!(review.parallel_lanes, Some(true));
+        assert_eq!(
+            review.ollama_host.as_deref(),
+            Some("http://192.168.1.10:11434")
+        );
+        assert_eq!(
+            review.lm_studio_host.as_deref(),
+            Some("http://localhost:1235")
+        );
+        assert_eq!(
+            review.llama_cpp_host.as_deref(),
+            Some("http://localhost:8081")
+        );
         for family in ["models", "effort", "context_window_tokens", "timeouts"] {
             assert!(review.extra.contains_key(family), "{family} left extra");
         }
-        for typed in ["max_prompt_tokens", "max_prompt_tokens_per_reviewer"] {
+        for typed in [
+            "default_reviewers",
+            "max_prompt_tokens",
+            "max_prompt_tokens_per_reviewer",
+            "parallel_lanes",
+            "ollama_host",
+            "lm_studio_host",
+            "llama_cpp_host",
+        ] {
             assert!(!review.extra.contains_key(typed), "{typed} leaked to extra");
         }
         let again = parse_gsd_config(&serialize_gsd_config(&config).unwrap()).unwrap();
