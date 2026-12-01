@@ -326,24 +326,27 @@ Plans:
 **Requirements**: PID-01, PID-02, PID-03, PID-04, PID-05, PID-06
 **Depends on:** Nothing (independent of the Owner Inbox phases; tracks docs/GSD-CORE-SYNC.md "Next sync" item 8) [inferred]
 **Verification:** Automatic (reader unit tests against upstream-shaped fixtures, router conformance against the installed gsd-core 1.24.0 oracle on custom and bracket fixtures, unchanged numeric pins)
-**Plans:** 6 plans
+**Plans:** 7 plans
 
 Plans:
 **Wave 1**
 - [ ] 40-01-PLAN.md — Tracer: the identity layer and custom ids end to end (config, headings, `.phase-id` markers, ownership, STATE, router command spelling, 9 custom oracle fixtures)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 40-02-PLAN.md — Bracket ids: `Bracket` convention, reader intros, qualified keys, M2 dependencies, sentinels, milestones, the bracket report branch, 6 bracket oracle fixtures
+- [ ] 40-02-PLAN.md — Bracket ids routed end to end: `Bracket` convention, qualified keys, reader intros, `vX.Y` milestones, STATE and directories, the bracket report branch and plan stems, 4 bracket oracle fixtures
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 40-03-PLAN.md — Owner inbox on custom and bracket ids: audit membership, spelled run/settle/move commands, display ids, 3 owner oracle fixtures
-- [ ] 40-04-PLAN.md — driverctl gap rounds, archive, workstreams, worktrees, agents attribution and browser through the identity layer
+- [ ] 40-03-PLAN.md — Bracket grammar in full and ids in free text: M2 dependencies, M4 headings, checklists, sentinels, name-only milestones, STATE prose, handoffs, router prose gates, `dir_phase_id`, `plan_scope`, 2 bracket oracle fixtures
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 40-05-PLAN.md — `status --json`, `next --json`, `inbox --json` identity strings and additive `display_id`; docs/SCRIPTING.md
+- [ ] 40-04-PLAN.md — Owner inbox on custom and bracket ids: audit membership, spelled run/settle/move commands, display ids, 3 owner oracle fixtures
+- [ ] 40-05-PLAN.md — driverctl gap rounds, archive, workstreams, worktrees, agents attribution and browser through the identity layer
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 40-06-PLAN.md — TUI labels, roadmap graph, spelled hints and queue fallback; GSD-CORE-SYNC item 8 closed; final fmt, clippy (incl. cross targets) and full test gates
+- [ ] 40-06-PLAN.md — `status --json`, `next --json`, `inbox --json` identity strings and additive `display_id`; docs/SCRIPTING.md
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 40-07-PLAN.md — TUI labels, roadmap graph, spelled hints and queue fallback; GSD-CORE-SYNC item 8 closed; final fmt, clippy (incl. cross targets) and full test gates
 
 ---
 
