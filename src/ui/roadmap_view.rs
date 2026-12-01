@@ -55,8 +55,6 @@ const DETAIL_STACKED_MIN_ROWS: u16 = 6;
 const MIN_LANE_CELLS: usize = 8;
 /// The marker column (` ► `).
 const MARK_CELLS: usize = 3;
-/// The widest id column; longer ids are truncated.
-const MAX_ID_CELLS: usize = 8;
 /// The plans column (`  0/3`, right-aligned).
 const PLANS_CELLS: usize = 5;
 /// The wave column (`W4`).
@@ -666,7 +664,7 @@ impl RoadmapView<'_> {
             .map(|p| cells(&p.id))
             .max()
             .unwrap_or(1)
-            .clamp(1, MAX_ID_CELLS);
+            .clamp(1, self.model.id_cap());
         let fixed = lane + MARK_CELLS + id + GAP.len() + PLANS_CELLS + GAP.len() + WAVE_CELLS;
         Cols {
             lane,
@@ -1203,7 +1201,7 @@ impl RoadmapView<'_> {
             .map(|(_, p)| cells(&p.id))
             .max()
             .unwrap_or(0)
-            .min(MAX_ID_CELLS);
+            .min(self.model.id_cap());
         let tail_w = facts.iter().map(|(e, _)| cells(&e.tail)).max().unwrap_or(0);
         let name_max = facts.iter().map(|(_, p)| cells(&p.name)).max().unwrap_or(0);
         let fixed = 2 + id_w + 1 + if tail_w > 0 { 1 + tail_w } else { 0 };

@@ -557,6 +557,10 @@ pub struct RoadmapModel {
     pub total: usize,
     /// At most one bounded cycle line (WR-01).
     pub notes: Vec<String>,
+    /// The ids are custom or bracket ids as the project writes them (phase 40
+    /// D-17), set by the Roadmap's identity post-pass: the id column may then be
+    /// wider than a numeric one ([`RoadmapModel::id_cap`]).
+    pub wide_ids: bool,
 }
 
 /// Whether `key` is folded: only the shipped summary is folded by default,
@@ -1149,6 +1153,7 @@ pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> Ro
         notes: cycle_note(&cycles).into_iter().collect(),
         phases,
         bands,
+        wide_ids: false,
     }
 }
 
@@ -1259,6 +1264,18 @@ fn open_band(key: &BandKey, fold_toggles: &mut HashSet<BandKey>) {
 /// fold-hidden phase (`h`/`l`, `[`/`]`); the caller then calls
 /// [`RoadmapModel::unfold_for`].
 impl RoadmapModel {
+    /// The widest the id column grows: 8 cells for numeric, decimal and `M-NN`
+    /// ids (unchanged), 16 for custom and bracket ids, so `[GSD.02] 05` and
+    /// `PRODUCT-BOUNDARY` are drawn whole rather than as one shared prefix
+    /// (phase-40 review WR-02).
+    pub fn id_cap(&self) -> usize {
+        if self.wide_ids {
+            16
+        } else {
+            8
+        }
+    }
+
     /// Re-status phase `node` after layout, keeping its lane glyph in step:
     /// the glyph `layout_list` baked into the phase row's `lanes` at cell
     /// `2 * lane` is replaced by the new status's glyph (quick 260929-szq's

@@ -4147,6 +4147,12 @@ pub(crate) fn roadmap_model_at(
             facts.id = display;
         }
     }
+    // A custom or bracket scope draws ids wider than the numeric 8-cell column
+    // (`[GSD.02] 05`, `PRODUCT-BOUNDARY`); every other model keeps that column
+    // byte for byte (phase-40 review WR-02).
+    model.wide_ids = state
+        .scopes()
+        .any(|(_, scope)| scope.identity.is_bracket() || scope.identity.is_custom());
     model
 }
 
@@ -38596,6 +38602,39 @@ mod tests {
         let model = roadmap_model_at(&custom, None, false, None, chrono::Utc::now());
         let ids: Vec<&str> = model.phases.iter().map(|f| f.id.as_str()).collect();
         assert_eq!(ids, ["AUTH", "BILLING"]);
+    }
+
+    /// WR-02 (phase-40 review): the Roadmap list and the phase panel draw a
+    /// bracket or long custom id whole, not as an 8-cell prefix every phase of a
+    /// milestone shares (`[GSD.02…`).
+    #[test]
+    fn the_roadmap_tab_draws_bracket_and_long_custom_ids_whole() {
+        let render = |state: state_reader::ProjectState| {
+            let mut ctx = test_ctx();
+            ctx.project_states.insert(TEST_ALIAS.to_string(), state);
+            ctx.detail_sub_view_per_project
+                .insert(TEST_ALIAS.to_string(), DetailSubView::RoadmapViz);
+            render_detail_to_text_at(&DetailScreen::new(TEST_ALIAS.to_string()), &ctx, 120, 30)
+        };
+        let (_td, bracket) = bracket_identity_state(&[]);
+        let text = render(bracket);
+        assert!(!text.contains("[GSD.02\u{2026}"), "{text}");
+        for row in ["[GSD.02] 01  Setup", "[GSD.02] 05  Real work"] {
+            assert!(text.contains(row), "{row}: {text}");
+        }
+        assert!(text.contains("[GSD.01] 05 Old"), "{text}");
+        let (_td, custom) = custom_identity_state(
+            "Ready to plan",
+            &[(
+                "ROADMAP.md",
+                "# Roadmap\n\n### Phase PRODUCT-BOUNDARY: Boundary\n\n**Goal**: b\n\n\
+                 ### Phase PRODUCT-PRICING: Pricing\n\n**Goal**: p\n",
+            )],
+        );
+        let text = render(custom);
+        for id in ["PRODUCT-BOUNDARY", "PRODUCT-PRICING"] {
+            assert!(text.contains(id), "{id}: {text}");
+        }
     }
 
     #[test]
