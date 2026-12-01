@@ -33,6 +33,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use super::{AgentLiveness, AgentRow};
+use crate::state_reader::phase_identity::IdentityContext;
 use crate::state_reader::phase_num::{same_phase, PhaseNum};
 use crate::state_reader::{disk_status, git_ops};
 use crate::text::Untrusted;
@@ -349,8 +350,14 @@ pub fn estimate(
     };
     estimate.phase = Some(phase.clone());
 
-    let Some(phase_dir) =
-        disk_status::find_phase_dir(&project_root.join(".planning"), &phase.padded())
+    // The numeric phase of a fixer is found under the project's identity, so a
+    // milestone-prefixed or bracket project (`GSD.02-05-real-work`) resolves.
+    // A custom project's fixer names no numeric phase, so it reports `phase:
+    // None` above and never reaches here [inferred: `FixerEstimate` is pinned by
+    // tests/agents_fixers.rs literals and gains no field].
+    let planning = project_root.join(".planning");
+    let identity = IdentityContext::load(&planning);
+    let Some(phase_dir) = disk_status::find_phase_dir_with(&planning, &phase.padded(), &identity)
     else {
         return Some(estimate);
     };

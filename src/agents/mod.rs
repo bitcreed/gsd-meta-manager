@@ -59,7 +59,7 @@ use worktrees::BranchPlan;
 
 use crate::session_detector::{NoProcessProbe, ProcessProbe};
 use crate::state_reader::disk_status;
-use crate::state_reader::phase_num::PhaseNum;
+use crate::state_reader::phase_identity::IdentityContext;
 use crate::text::Untrusted;
 
 /// What the core concluded about one agent from its adapter's facts.
@@ -361,7 +361,11 @@ fn run_adapter(
 /// matches 13-02); FIX and GAPCLOSURE summaries are never plan partners, the
 /// same exclusion the main-worktree pairing makes. An unreadable or missing
 /// directory is `false`.
-fn worktree_holds_summary(phase_dir: &Path, plan: &waves::PlanRef) -> bool {
+fn worktree_holds_summary(
+    phase_dir: &Path,
+    plan: &waves::PlanRef,
+    identity: &IdentityContext,
+) -> bool {
     let Ok(entries) = std::fs::read_dir(phase_dir) else {
         return false;
     };
@@ -374,8 +378,8 @@ fn worktree_holds_summary(phase_dir: &Path, plan: &waves::PlanRef) -> bool {
             return false;
         }
         name.strip_suffix("-SUMMARY.md")
-            .and_then(disk_status::plan_index)
-            .is_some_and(|(phase, number)| phase == plan.phase && number == plan.plan)
+            .and_then(|stem| waves::plan_ref_of_stem(identity, stem))
+            .is_some_and(|found| found == *plan)
     })
 }
 
@@ -449,10 +453,16 @@ pub fn scan_project_with_probe(
     let base_sha = core.base_sha.as_deref();
     let planning = project_root.join(".planning");
     let workstream_names = workstream_scope::names(&planning);
+    // The phase identity of the project and of each workstream, read once per
+    // scan (T-40-11): custom and bracket ids are attributed and looked up
+    // through it (D-15, D-16).
+    let scopes = workstream_scope::ScopeIdentities::load(&planning, &workstream_names);
+    let identity = scopes.get(None);
     // (Scope, phase) → its directory relative to the scope's planning
     // directory in main, or `None` when main has no directory for it.
-    // `find_phase_dir` runs at most once per distinct pair per scan.
-    let mut phase_dirs: HashMap<(Option<String>, PhaseNum), Option<PathBuf>> = HashMap::new();
+    // `find_phase_dir_with` runs at most once per distinct pair per scan.
+    let mut phase_dirs: HashMap<(Option<String>, waves::PlanPhase), Option<PathBuf>> =
+        HashMap::new();
     let mut rows: Vec<AgentRow> = core
         .worktrees
         .iter()
@@ -470,17 +480,19 @@ pub fn scan_project_with_probe(
             // Tiers 1-3 cost nothing; only a row they leave unattributed pays
             // for one `git log` to read its commit scopes (tier 4) before the
             // ledger is consulted (tier 5).
-            let plan = waves::attribute(description, branch_plan, None, None).or_else(|| {
-                let scope = base_sha
-                    .map(|base| worktrees::commit_subjects(wt, base))
-                    .and_then(|subjects| waves::commit_scope_plan(&subjects));
-                waves::attribute(
-                    description,
-                    branch_plan,
-                    scope.as_deref(),
-                    wt.ledger_plan.as_deref(),
-                )
-            });
+            let plan = waves::attribute_with(identity, description, branch_plan, None, None)
+                .or_else(|| {
+                    let scope = base_sha
+                        .map(|base| worktrees::commit_subjects(wt, base))
+                        .and_then(|subjects| waves::commit_scope_plan_with(identity, &subjects));
+                    waves::attribute_with(
+                        identity,
+                        description,
+                        branch_plan,
+                        scope.as_deref(),
+                        wt.ledger_plan.as_deref(),
+                    )
+                });
             // The scope the plan belongs to (quick 261023-05i): names only,
             // from the row's description and branch plus the directory
             // listings of main and of this worktree. A project with no
@@ -488,12 +500,13 @@ pub fn scan_project_with_probe(
             let workstream = plan.as_ref().and_then(|plan| {
                 let branch = wt.branch.as_ref().map(Untrusted::as_raw_for_logic_only);
                 let texts: Vec<&str> = description.into_iter().chain(branch).collect();
-                workstream_scope::resolve(
+                workstream_scope::resolve_with(
                     plan,
                     &texts,
                     &wt.path.join(".planning"),
                     &planning,
                     &workstream_names,
+                    &scopes,
                 )
             });
             // One `read_dir` per attributed row; the phase directory is
@@ -505,9 +518,12 @@ pub fn scan_project_with_probe(
                 let relative = phase_dirs
                     .entry((workstream.clone(), plan.phase.clone()))
                     .or_insert_with(|| {
-                        disk_status::find_phase_dir(&main_scope, &plan.phase.padded()).and_then(
-                            |dir| dir.strip_prefix(&main_scope).ok().map(Path::to_path_buf),
+                        disk_status::find_phase_dir_with(
+                            &main_scope,
+                            &plan.phase.padded(),
+                            scopes.get(workstream.as_deref()),
                         )
+                        .and_then(|dir| dir.strip_prefix(&main_scope).ok().map(Path::to_path_buf))
                     });
                 let wt_scope = workstream_scope::scope_planning(
                     &wt.path.join(".planning"),
@@ -515,7 +531,11 @@ pub fn scan_project_with_probe(
                 );
                 !wt.prunable
                     && relative.as_deref().is_some_and(|relative| {
-                        worktree_holds_summary(&wt_scope.join(relative), plan)
+                        worktree_holds_summary(
+                            &wt_scope.join(relative),
+                            plan,
+                            scopes.get(workstream.as_deref()),
+                        )
                     })
             });
             let evidence = processes::worktree_evidence(wt, probe, &roots);

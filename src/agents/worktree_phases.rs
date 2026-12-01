@@ -305,7 +305,7 @@ mod tests {
     const BRACKET: &str = r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#;
 
     #[test]
-    fn split_dir_with_reads_the_identity_layer_spelling() {
+    fn splitting_a_dir_reads_the_identity_layer_spelling() {
         // Numeric: exactly `split_dir`.
         let (_t, legacy) = identity_of("{}", "");
         for name in [
