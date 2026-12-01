@@ -1285,23 +1285,24 @@ in another value, is displayed like any other value (T-jnf-07, accepted).
 
 ## Modelled
 
-Every key `build_defaults_entries` pushes a row for, in display order. **144
+Every key `build_defaults_entries` pushes a row for, in display order. **150
 rows**: **51** carry a `since` measured at the 1.14.0 re-sync (260916-vqw
 measured 57; six were retired at 261012-jqb), **2** carry `v1.15.0` (added by
 260926-gtk, measured against the v1.15.0 tag at 261012-jqb), **7** carry a
 `since` measured when quick task 260926-jnf promoted them, **2** carry
 `v1.16.0` (261012-jqb), **1** carries `v1.6.0`, measured at 261019-guw, **1**
 carries `v1.19.0` (261027-184), **2** carry `v1.10.0`, measured when quick task
-261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), and the **72** without one predate this record
+261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), **6** carry `v1.01.0`, measured when quick task 261201-89l promoted them, and the **72** without one predate this record
 and were not retro-measured.
 
-`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 144
+`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 150
 (132 -> 139 at 260926-jnf, 139 -> 135 at 261012-jqb, 135 -> 136 at 261027-184,
-136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5),
+136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5, 144 -> 150 at 261201-89l),
 `RESYNCED_KEYS` / `RESYNCED_KEYS_1_15_0` / `RESYNCED_KEYS_1_16_0` /
 `RESYNCED_KEYS_1_19_0` / `PROMOTED_PLANNER_KEYS_1_20_0` /
-`RESYNCED_KEYS_1_21_0` / `RESYNCED_KEYS_1_22_0` / `RESYNCED_KEYS_1_23_0` /
-`RESYNCED_KEYS_1_24_0` / `PROMOTED_TOP_LEVEL_KEYS` pin the ten key lists,
+`PROMOTED_PARALLELIZATION_KEYS` / `RESYNCED_KEYS_1_21_0` /
+`RESYNCED_KEYS_1_22_0` / `RESYNCED_KEYS_1_23_0` /
+`RESYNCED_KEYS_1_24_0` / `PROMOTED_TOP_LEVEL_KEYS` pin the eleven key lists,
 `REMOVED_KEYS_1_16_0` pins the six retired ones, and three coverage assertions
 refuse a row with no `ConfigHelp`.
 
@@ -1430,6 +1431,12 @@ gsd-core v1.24.0 registers `workflow.advisor_prefilter` through the advisor-pref
 | `context_profile` | v1.01.0 |
 | `agent_skills` | v1.01.0 |
 | `parallelization` | |
+| `parallelization.enabled` | v1.01.0 |
+| `parallelization.plan_level` | v1.01.0 |
+| `parallelization.task_level` | v1.01.0 |
+| `parallelization.skip_checkpoints` | v1.01.0 |
+| `parallelization.max_concurrent_agents` | v1.01.0 |
+| `parallelization.min_plans_for_parallel` | v1.01.0 |
 | `auto_advance` | |
 | `auto_chain_active` | |
 | `branching_strategy` | |

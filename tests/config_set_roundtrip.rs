@@ -322,3 +322,53 @@ fn config_set_saves_parallelization_as_one_whole_value() {
     assert_eq!(keys, vec!["parallelization".to_owned()]);
     assert_eq!(saved.pointer("/parallelization"), Some(&Value::Bool(false)));
 }
+
+/// Quick task 261201-89l, I-89l-2 / I-89l-3: member edits go through the same
+/// whole-value call; setting one on a boolean converts it losslessly.
+#[test]
+fn config_set_saves_parallelization_members_through_the_whole_value() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    // (a) a member set on the six-member object.
+    let (keys, saved) = apply_on(&oracle, PARALLELIZATION_OBJECT, |c| {
+        c.parallelization_block_mut().unwrap().max_concurrent_agents = Some(5);
+    });
+    assert_eq!(keys, vec!["parallelization".to_owned()]);
+    assert_eq!(
+        saved.pointer("/parallelization/max_concurrent_agents"),
+        Some(&Value::from(5))
+    );
+    assert_eq!(
+        saved.pointer("/parallelization/min_plans_for_parallel"),
+        Some(&Value::from(2)),
+        "a sibling member was dropped: {saved}"
+    );
+    assert_eq!(
+        saved.pointer("/parallelization/enabled"),
+        Some(&Value::Bool(true))
+    );
+
+    // (b) clearing one member removes only it.
+    let (keys, saved) = apply_on(&oracle, PARALLELIZATION_OBJECT, |c| {
+        c.parallelization_block_mut().unwrap().task_level = None;
+    });
+    assert_eq!(keys, vec!["parallelization".to_owned()]);
+    assert_eq!(saved.pointer("/parallelization/task_level"), None);
+    assert_eq!(
+        saved.pointer("/parallelization/plan_level"),
+        Some(&Value::Bool(true))
+    );
+
+    // (c) a member on a boolean converts it to `{enabled, member}`.
+    let (keys, saved) = apply_on(
+        &oracle,
+        r#"{"mode":"interactive","parallelization":false}"#,
+        |c| c.parallelization_block_mut().unwrap().task_level = Some(true),
+    );
+    assert_eq!(keys, vec!["parallelization".to_owned()]);
+    assert_eq!(
+        saved.pointer("/parallelization"),
+        Some(&serde_json::json!({"enabled": false, "task_level": true}))
+    );
+}
