@@ -585,7 +585,9 @@ against v1.22.0 (one more than before, for the new pass-through family
   zero-padded spelling, so `XR-03-demo` and `5-demo` read `03-` / `05-UAT.md`
   and `-VERIFICATION.md` even when a sibling sorts first. Bare `VERIFICATION.md`
   is read only when no dashed report exists (fix commit `a8a4a2ca`; I-ikn-7).
-  The phase-scoped fallback of #3511 is not ported; see "Next sync".
+  The phase-scoped fallback of #3511 was ported later, at quick task
+  261201-89i ("Next sync" item 9); since then the bare `VERIFICATION.md` is read
+  when no dashed report of this phase exists.
 - **Decimal `02.1` vs `2.1` dedup (#5895 / PR #6252).** Already equivalent:
   `phase_key` makes them one phase and keeps the first-seen spelling (I-ikn-6).
 
@@ -1684,6 +1686,26 @@ Then, in priority order:
    #3511's scoping of `resolvePhaseArtifactFile`'s sorted-first tier
    (`scopeToPhase`), so another phase's stray `NN-VERIFICATION.md` in a
    directory can no longer become this phase's report.
+   **Done at quick task 261201-89i.** The sorted-first tier of
+   `select_phase_report` now keeps only this phase's own files, through
+   `upstream_is_phase_artifact`, a port of v1.24.0's non-bracket
+   `isPhaseArtifact` / `scopeToPhase` (`phase-id.cts:1432-1487`, `:1656-1658`;
+   `verification.cts:1693-1726`), and falls through to the bare report or to
+   missing. The VERIFICATION/UAT presence flags and the CONTEXT/RESEARCH flags
+   follow it (`core-utils.cts:353-360`, `roadmap.cts:176-183`); the Owner Inbox
+   audit scan shares the predicate (`uat.cts:125-127`). The bracket branch stays
+   with item 8. Fix commit `6d5acb01`. Decisions (all inferred):
+   I-89i-1 port only the non-bracket body, so a bracket directory gets
+   upstream's include-everything fail-safe; I-89i-2 `has_verification` and
+   `has_uat` mean "this phase's own report exists" (true exactly when the scoped
+   pick returns a name); I-89i-3 `has_context` and `has_research` are scoped by
+   the same predicate while plan and summary counting stays unscoped, as
+   upstream; I-89i-4 the audit scan uses the same predicate, which changes
+   behavior only for decimal-phase and letter-leading directories (`07.1-alpha`
+   no longer admits `07-UAT.md`); I-89i-5 an unavailable directory name keeps the
+   selection unscoped; I-89i-6 de-padding strips leading zeros rather than
+   round-tripping through a float (differs from JS only for 16-digit-plus
+   tokens).
 10. **Global layer for pass-through families (deferred at 261124-fox).**
     **Done at quick task 261201-89j**, against gsd-core v1.24.0
     (`src/config-loader.cts:583-605` `_globalDefaultsLayer`, `:703-710`
