@@ -5,33 +5,38 @@ titles: json
 findings:
   - id: WR-01
     severity: warning
-    disposition: fixed
-    title: "`IdentityContext::cmp` is not a total order under the bracket convention"
+    disposition: open
+    title: "the 16-cell id cap re-creates the shared-prefix truncation for longer project codes and custom ids"
+  - id: IN-01
+    severity: info
+    disposition: open
+    title: "stale and unresolvable rustdoc on `IdentityContext::cmp` after the WR-01 rewrite"
+  - id: IN-02
+    severity: info
+    disposition: open
+    title: "the Start-now line prefixes a display id with `P`, giving `P[GSD.02] 05`"
+  - id: IN-03
+    severity: info
+    disposition: open
+    title: "`display_gate` clones the gate it then overwrites, and a new phase-list field would silently stay canonical"
   - id: WR-02
     severity: warning
     disposition: fixed
     title: "Roadmap id column truncates every bracket display id to the same prefix"
-  - id: IN-01
-    severity: info
-    disposition: skipped
-    title: "The `inbox` CLI text spells a bracket phase by its canonical key"
-  - id: IN-02
-    severity: info
-    disposition: fixed
-    title: "The dashboard agents cell names a bracket phase by its canonical key"
-open: 0
-total: 4
-recorded: 2026-12-01T18:55:43.515Z
+open: 4
+total: 5
+recorded: 2026-12-01T19:37:13.580Z
 ---
 
 # Phase 40: Code Review Disposition
 
 | Finding | Severity | Disposition | Source |
 |---------|----------|-------------|--------|
-| WR-01 | warning | fixed | 40-REVIEW-FIX.md |
-| WR-02 | warning | fixed | 40-REVIEW-FIX.md |
-| IN-01 | info | skipped | 40-REVIEW-FIX.md |
-| IN-02 | info | fixed | 40-REVIEW-FIX.md |
+| WR-01 | warning | open | - |
+| IN-01 | info | open | - |
+| IN-02 | info | open | - |
+| IN-03 | info | open | - |
+| WR-02 | warning | fixed | 40-REVIEW-FIX.md (not in the current review) |
 
 Dispositions: `open` (recorded, not yet triaged), `fixed`, `skipped`, `deferred`.
 Set `deferred` by hand and put the reason in the Source cell; both are preserved. A `|` in the reason is kept as prose and escaped on the next run.
