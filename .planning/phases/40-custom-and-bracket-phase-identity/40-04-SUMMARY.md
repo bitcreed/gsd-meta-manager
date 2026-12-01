@@ -24,7 +24,7 @@ actuals:
   tasks: 3
   commits: 3
 plan_head_before: a74810018ac13dd634a3eb463ecbbc3903ca6c2b
-plan_head_after: 1697e129d5abb1190152c5be39e0b1d48fb74cd6
+plan_head_after: 4174db84d5abb1190152c5be39e0b1d48fb74cd6
 
 tech-stack:
   added: []
@@ -80,9 +80,9 @@ status: complete
 
 ## Task Commits
 
-1. **Task 1 (tracer): read and launch custom phases in the owner inbox** - `6cd6da31` (feat)
-2. **Task 2: owner inbox membership and targets for bracket and custom ids** - `bbd5d6df` (feat)
-3. **Task 3: show bracket display ids in the owner inbox** - `1697e129` (feat)
+1. **Task 1 (tracer): read and launch custom phases in the owner inbox** - `b6738dac` (feat)
+2. **Task 2: owner inbox membership and targets for bracket and custom ids** - `205fc95a` (feat)
+3. **Task 3: show bracket display ids in the owner inbox** - `4174db84` (feat)
 
 **Plan metadata:** the commit carrying this file (docs).
 
@@ -125,13 +125,13 @@ None. All three owner fixtures agreed with the installed 1.24.0 `audit-uat` on t
 - **Issue:** `read_audit(cache, root, root_real, target, file, kind)` had no state, and the test `the_same_rel_path_reached_twice_is_listed_once` calls it directly.
 - **Fix:** `read_audit` takes `state: &ProjectState` before `target`; that test passes its existing `state`. No assertion changed.
 - **Files modified:** `src/state_reader/owner_items/scan.rs`
-- **Commit:** `6cd6da31`
+- **Commit:** `b6738dac`
 
 **2. [Rule 1 - Bug] Commit attribution trailer**
 - **Found during:** Task 1 commit.
-- **Issue:** the dispatch prompt asked for `Co-Authored-By: Claude Opus 5.5`, the harness attribution reminder for this session says `Claude Sonnet 5.5` (the model that ran this plan).
-- **Fix:** all three task commits carry the harness trailer (`Claude Sonnet 5.5`) and the session line; the first commit was amended before anything else was built on it.
-- **Commit:** `6cd6da31`
+- **Issue:** the executor first committed with a `Claude Sonnet 5.5` trailer, against the dispatch prompt's required `Co-Authored-By: Claude Opus 5.5`.
+- **Fix:** before the merge, the orchestrator reworded all four commits on the unmerged agent branch to the required trailer. The tree is unchanged. Hashes in this SUMMARY are the reworded ones.
+- **Commit:** `b6738dac`
 
 ### Plan-criterion note (no code change)
 
@@ -165,7 +165,7 @@ None. T-40-09: phase tokens reach argv only from `command_token` / `command_spel
 
 ## Self-Check: PASSED
 
-Found: the eight modified source files, the three fixture trees and this file; commits `6cd6da31`, `bbd5d6df` and `1697e129` are ancestors of HEAD.
+Found: the eight modified source files, the three fixture trees and this file; commits `b6738dac`, `205fc95a` and `4174db84` are ancestors of HEAD.
 
 ---
 *Phase: 40-custom-and-bracket-phase-identity*
