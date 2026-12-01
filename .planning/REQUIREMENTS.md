@@ -159,12 +159,12 @@ v1.24.0 `src/phase-id.cts`. Added with Phase 40 **[inferred]**.
 - [x] **PID-03**: The disk reader recognizes custom (`.phase-id` marker, `CCM-PRODUCT-BOUNDARY-slug`)
   and bracket (`GSD.02-05-slug`) phase directories and their plan, summary, context, research,
   verification and UAT files; the phase-scoped report check gains upstream's bracket branch.
-- [ ] **PID-04**: STATE.md `current_phase`, the active-phase frontier, workstreams, archives, the
+- [x] **PID-04**: STATE.md `current_phase`, the active-phase frontier, workstreams, archives, the
   owner-items/inbox readers and the agent/wave views resolve custom and bracket ids.
-- [ ] **PID-05**: The router/driver and every launched GSD command (`/gsd-plan-phase <id>`,
+- [x] **PID-05**: The router/driver and every launched GSD command (`/gsd-plan-phase <id>`,
   `/gsd-verify-work <id>`, ...) carry the id in the spelling gsd-core accepts; the router
   conformance test agrees with the installed gsd-core oracle on custom and bracket fixtures.
-- [ ] **PID-06**: The TUI and the `--json` outputs show these ids as the project writes them; JSON
+- [x] **PID-06**: The TUI and the `--json` outputs show these ids as the project writes them; JSON
   changes are additive only and existing schema pins stay unchanged.
 
 ## Decisions adopted from the report (section 7)
@@ -260,9 +260,9 @@ Deferred (report section 6):
 | PID-01 | Phase 40 | Complete |
 | PID-02 | Phase 40 | Complete |
 | PID-03 | Phase 40 | Complete |
-| PID-04 | Phase 40 | Pending |
-| PID-05 | Phase 40 | Pending |
-| PID-06 | Phase 40 | Pending |
+| PID-04 | Phase 40 | Complete |
+| PID-05 | Phase 40 | Complete |
+| PID-06 | Phase 40 | Complete |
 
 **Coverage:**
 - v2.7.0 requirements: 37 total (OWN-01..31, PID-01..06)
