@@ -918,6 +918,71 @@ const FIXTURES: &[Fixture] = &[
             )
         },
     },
+    // An executed bracket phase whose own `05-VERIFICATION.md` is `gaps_found`
+    // beside another phase's passed `03-VERIFICATION.md`: the bracket report
+    // scope picks the phase's own, so upstream names the human's verify command
+    // and this router parks at the gate.
+    Fixture {
+        name: "bracket_executed_gaps",
+        target: "05",
+        upstream: Upstream::VerifyGate,
+        build: |root| {
+            bracket_tree(
+                root,
+                BRACKET_MILESTONES,
+                &[
+                    ("GSD.02-05-real-work/05-01-PLAN.md", PLAN_BODY),
+                    ("GSD.02-05-real-work/05-01-SUMMARY.md", SUMMARY_BODY),
+                    (
+                        "GSD.02-05-real-work/05-VERIFICATION.md",
+                        "---\nphase: 05\nstatus: gaps_found\n---\n\n# Verification\n",
+                    ),
+                    (
+                        "GSD.02-05-real-work/03-VERIFICATION.md",
+                        "---\nphase: 03\nstatus: passed\n---\n\n# Verification\n",
+                    ),
+                ],
+                "",
+            )
+        },
+    },
+    // Only another phase's passed report is in the directory: scoped out, so the
+    // phase has no report of its own (status missing) and is not complete.
+    Fixture {
+        name: "bracket_foreign_report",
+        target: "05",
+        upstream: Upstream::VerifyGate,
+        build: |root| {
+            bracket_tree(
+                root,
+                BRACKET_MILESTONES,
+                &[
+                    ("GSD.02-05-real-work/05-01-PLAN.md", PLAN_BODY),
+                    ("GSD.02-05-real-work/05-01-SUMMARY.md", SUMMARY_BODY),
+                    (
+                        "GSD.02-05-real-work/03-VERIFICATION.md",
+                        "---\nphase: 03\nstatus: passed\n---\n\n# Verification\n",
+                    ),
+                ],
+                "",
+            )
+        },
+    },
+    // CONTEXT is scoped without the convention (the router's reading, amendment
+    // C2): another phase's `03-CONTEXT.md` still makes this phase discussed.
+    Fixture {
+        name: "bracket_foreign_context",
+        target: "05",
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            bracket_tree(
+                root,
+                BRACKET_MILESTONES,
+                &[("GSD.02-05-real-work/03-CONTEXT.md", "# Context\n")],
+                "",
+            )
+        },
+    },
 ];
 
 /// A built fixture tree. The `TempDir` is held for its `Drop`.
@@ -1306,6 +1371,11 @@ fn every_fixture_reaches_the_state_it_is_named_for() {
                         // `GSD.02-05-real-work` holds a plan (the other
                         // milestone's `GSD.01-05-old` is not this phase's).
                         "planned" => "planned",
+                        // A plan and its summary, and a report that is not the
+                        // phase's own or a `gaps_found` one.
+                        "executed_gaps" | "foreign_report" => "executed",
+                        // `03-CONTEXT.md` alone, scoped convention-less.
+                        "foreign_context" => "discussed",
                         other => {
                             panic!("bracket fixture shape `{other}` has no expected state mapped")
                         }
