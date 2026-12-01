@@ -91,7 +91,7 @@
     {
       "number": "34",
       "name": "Owner items reader + inbox CLI",
-      "status": "pending"
+      "status": "in_progress"
     },
     {
       "number": "35",
@@ -121,13 +121,13 @@
     {
       "number": "40",
       "name": "Custom and bracket phase identity",
-      "status": "in_progress"
+      "status": "complete"
     }
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 7 of 7 · 14% · executing"
+    "label": "Advance to the next step (verify)",
+    "reason": "Phase 1 of 7 · 14% · ready to verify"
   },
-  "updated_at": "2026-12-01T15:34:11.698Z"
+  "updated_at": "2026-12-01T19:04:44.130Z"
 }

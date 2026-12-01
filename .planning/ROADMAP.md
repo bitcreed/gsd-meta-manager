@@ -134,7 +134,7 @@ Requirements: `.planning/REQUIREMENTS.md` (OWN-01..OWN-31). Source of truth: `.p
 - [ ] **Phase 37: Inbox screen and actions** - Cross-project inbox screen (`i`) with run command (`v`), acknowledge via gsd-core (`A`) and copy checklist (`y`) (UI, human UAT)
 - [ ] **Phase 38: Inbox digest and triage hygiene** - Short `inbox` digest with ranked next actions, `inbox <alias>`/`--lane`/`--all`, phases collapsed in multi-project views, stale fold, duplicate-UAT merge, `decision?`/`looks resolved` labels
 - [ ] **Phase 39: Check actions through GSD** - Won't-do and defer/move actions on a check or phase that launch a GSD command with a plain-language instruction and file a todo for the target phase (UI, human UAT)
-- [ ] **Phase 40: Custom and bracket phase identity** - Recognize gsd-core custom (`phase_naming: "custom"`, `.phase-id`) and bracket (`[GSD.02] 05`) phase ids in every reader, the router/driver and the TUI; numeric, decimal and `M-NN` phases unchanged (GSD-CORE-SYNC Next sync item 8)
+- [x] **Phase 40: Custom and bracket phase identity** - Recognize gsd-core custom (`phase_naming: "custom"`, `.phase-id`) and bracket (`[GSD.02] 05`) phase ids in every reader, the router/driver and the TUI; numeric, decimal and `M-NN` phases unchanged (GSD-CORE-SYNC Next sync item 8) (completed 2026-12-01)
 
 ### Phase 34: Owner items reader + inbox CLI
 
@@ -326,7 +326,7 @@ Plans:
 **Requirements**: PID-01, PID-02, PID-03, PID-04, PID-05, PID-06
 **Depends on:** Nothing (independent of the Owner Inbox phases; tracks docs/GSD-CORE-SYNC.md "Next sync" item 8) [inferred]
 **Verification:** Automatic (reader unit tests against upstream-shaped fixtures, router conformance against the installed gsd-core 1.24.0 oracle on custom and bracket fixtures, unchanged numeric pins)
-**Plans:** 7/7 plans executed
+**Plans:** 7/7 plans complete
 
 Plans:
 **Wave 1**
