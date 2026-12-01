@@ -370,6 +370,10 @@ pub struct AgentView {
     /// custom project). Always set by [`derive`]; for a numeric project it is
     /// `active_phase`'s canonical spelling.
     pub active_phase_id: Option<String>,
+    /// [`Self::active_phase_id`] as the project writes it, when that differs
+    /// from the id: the bracket display form `[GSD.02] 05` (phase 40 D-17).
+    /// Display only; `None` for every numeric and custom phase.
+    pub active_phase_display: Option<String>,
     /// The lowest numbered wave holding a plan not done in main.
     pub current_wave: Option<u32>,
     /// The highest numbered wave; the `w?` bucket never counts.
@@ -701,6 +705,7 @@ fn derive_scope(
         .unwrap_or_else(|| PlanPhase::from_id(&state.active_phase_id()));
     let active_phase = active.as_num().cloned();
     let active_phase_id = Some(active.to_string());
+    let active_phase_display = state.identity.display_id(&active.to_string());
 
     let empty = DiskInference::default();
     let di = disk_for(state, &active).unwrap_or(&empty);
@@ -799,6 +804,7 @@ fn derive_scope(
     AgentView {
         active_phase,
         active_phase_id,
+        active_phase_display,
         current_wave,
         max_wave,
         plan_total: di.plan_count,
@@ -1054,11 +1060,11 @@ impl AgentView {
             }];
         }
 
-        // `P13` for a number; a non-numeric id reads as itself (`AUTH`,
-        // `GSD.02-05`), since `P` stands for a phase number.
+        // `P13` for a number; a non-numeric id reads as the project writes it
+        // (`AUTH`, `[GSD.02] 05`), since `P` stands for a phase number.
         let p = match &active {
             Some(PlanPhase::Num(num)) => format!("P{}", num.padded()),
-            Some(PlanPhase::Id(id)) => id.clone(),
+            Some(PlanPhase::Id(id)) => self.active_phase_display.clone().unwrap_or(id.clone()),
             None => String::new(),
         };
         let r = self.running;
@@ -2540,6 +2546,14 @@ mod tests {
                 &state,
             );
             assert_eq!(view.active_phase_id.as_deref(), Some("GSD.02-05"));
+            // The dashboard cell heads the ladder with the display form, as the
+            // label beside it does (phase-40 review IN-02).
+            assert_eq!(view.active_phase_display.as_deref(), Some("[GSD.02] 05"));
+            assert!(
+                view.summary_forms()[0].starts_with("[GSD.02] 05 \u{2219} "),
+                "{:?}",
+                view.summary_forms()
+            );
             assert_eq!(view.plan_total, 2);
             assert_eq!(view.running, 1);
             assert_eq!(view.plan_state("05-01"), Some(PlanState::Running));
