@@ -5,25 +5,25 @@ titles: json
 findings:
   - id: WR-01
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "the 16-cell id cap re-creates the shared-prefix truncation for longer project codes and custom ids"
   - id: IN-01
     severity: info
-    disposition: open
+    disposition: fixed
     title: "stale and unresolvable rustdoc on `IdentityContext::cmp` after the WR-01 rewrite"
   - id: IN-02
     severity: info
-    disposition: open
+    disposition: skipped
     title: "the Start-now line prefixes a display id with `P`, giving `P[GSD.02] 05`"
   - id: IN-03
     severity: info
-    disposition: open
+    disposition: fixed
     title: "`display_gate` clones the gate it then overwrites, and a new phase-list field would silently stay canonical"
   - id: WR-02
     severity: warning
     disposition: fixed
     title: "Roadmap id column truncates every bracket display id to the same prefix"
-open: 4
+open: 0
 total: 5
 recorded: 2026-12-01T19:37:13.580Z
 ---
@@ -32,10 +32,10 @@ recorded: 2026-12-01T19:37:13.580Z
 
 | Finding | Severity | Disposition | Source |
 |---------|----------|-------------|--------|
-| WR-01 | warning | open | - |
-| IN-01 | info | open | - |
-| IN-02 | info | open | - |
-| IN-03 | info | open | - |
+| WR-01 | warning | fixed | commit 52f170a1 (UAT session) |
+| IN-01 | info | fixed | commit 626b99e8 (UAT session) |
+| IN-02 | info | skipped | D-17 locks the `P{id}` label layout; legibility is open as human UAT test 14 |
+| IN-03 | info | fixed | commit 626b99e8 (UAT session) |
 | WR-02 | warning | fixed | 40-REVIEW-FIX.md (not in the current review) |
 
 Dispositions: `open` (recorded, not yet triaged), `fixed`, `skipped`, `deferred`.
