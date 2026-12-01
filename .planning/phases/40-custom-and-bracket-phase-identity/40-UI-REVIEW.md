@@ -108,6 +108,15 @@ shows the full id), so there is no BLOCKER. Findings are WARNINGs unless marked 
 
 ---
 
+## Follow-up
+
+The code review carried these findings forward (40-REVIEW.md, 40-REVIEW-FIX.md): Top fix 1 is
+WR-02, fixed in `0eee2b5a` (id column 16 cells for custom and bracket models, 8 otherwise); Top fix
+3 is IN-02, fixed in `0327ec8f`; Top fix 2 is IN-01, skipped (D-17 scopes the display form to the
+TUI; the CLI text is also the TUI's copy text). Scores above are as audited, before those fixes.
+
+---
+
 ## Files Audited
 - `src/app.rs` (`phase_display_label`, workstream line)
 - `src/ui/screens/detail.rs` (`shown_phase`, `hint_token`, roadmap post-pass, hints, Waves crumb)
