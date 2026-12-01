@@ -760,6 +760,68 @@ fn handoff_workstreams_carry_ws_commands() {
     assert_eq!(doc["summary"]["decide"], 3);
 }
 
+/// Quick task 261201-aox: each per-session handoff of gsd-core v1.24.0 is one
+/// decision, with the command upstream gives it (I-aox-1..6).
+#[test]
+fn keyed_handoffs_are_one_decision_each_with_upstreams_commands() {
+    let (_g, entry) = entry_of("handoff-keyed", "keyed");
+    assert_eq!(entry.digest.decide, 4);
+    let doc = build_document(std::slice::from_ref(&entry), &include_all(), FOLD_DAYS);
+    assert_eq!(doc["summary"]["decide"], 4);
+    let found = handoff_groups_of(&doc);
+    assert_eq!(found.len(), 4, "{found:?}");
+    let by_file = |file: &str| {
+        *found
+            .iter()
+            .find(|g| g["file"] == file)
+            .unwrap_or_else(|| panic!("{file}"))
+    };
+    let item_ids = |group: &Value| -> Vec<String> {
+        group["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let legacy = by_file(".planning/HANDOFF.json");
+    assert_eq!(legacy["command"], "/gsd-resume-work");
+    assert_eq!(legacy["stale"], true);
+
+    let latest = by_file(".planning/HANDOFF.latest.coordinator.json");
+    assert_eq!(latest["command"], "/gsd-resume-work --role coordinator");
+    assert_eq!(latest["phase_name"], "Coordinate the release");
+    assert_eq!(latest["file_status"], "paused");
+    assert!(latest["workstream"].is_null());
+    assert_eq!(latest["stale"], false);
+    assert_eq!(item_ids(latest), ["HANDOFF.latest.coordinator.json#a1"]);
+
+    let session = by_file(".planning/HANDOFF.s1.json");
+    assert!(session["command"].is_null());
+    assert_eq!(session["stale"], false);
+
+    let claimed = by_file(".planning/HANDOFF.claimed.reviewer.s2.json");
+    assert!(claimed["command"].is_null());
+    assert_eq!(claimed["stale"], true);
+    assert_eq!(item_ids(claimed), ["HANDOFF.claimed.reviewer.s2.json#b1"]);
+
+    for refused in ["HANDOFF.s3.json", "HANDOFF.latest.json"] {
+        assert!(
+            groups(&doc)
+                .iter()
+                .all(|g| !g["file"].as_str().unwrap().ends_with(refused)),
+            "{refused}"
+        );
+    }
+    assert!(groups(&doc).iter().all(|g| g["kind"] != "checkpoint"));
+    let text = render_text(std::slice::from_ref(&entry), &Filters::default());
+    assert!(
+        text.contains("/gsd-resume-work --role coordinator"),
+        "{text}"
+    );
+}
+
 #[test]
 fn checkpoint_phase_lists_only_the_open_checkpoint() {
     let (_g, entry) = entry_of("checkpoint-phase", "cp");

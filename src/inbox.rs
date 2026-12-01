@@ -1744,6 +1744,7 @@ mod tests {
                 verb: crate::state_reader::owner_items::RunVerb::VerifyWork,
                 phase: Some("01".into()),
                 workstream: None,
+                role: None,
             }),
             command: Some("/gsd-verify-work 01".into()),
             supersedes: Vec::new(),

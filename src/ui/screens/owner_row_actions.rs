@@ -859,6 +859,7 @@ pub(crate) mod fixture {
             verb,
             phase: phase.map(str::to_owned),
             workstream: workstream.map(str::to_owned),
+            role: None,
         })
     }
 

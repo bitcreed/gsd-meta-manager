@@ -326,6 +326,7 @@ mod tests {
                 verb: RunVerb::VerifyWork,
                 phase: Some(phase.to_owned()),
                 workstream: ws.map(str::to_owned),
+                role: None,
             }),
             command: Some(format!("/gsd-verify-work {phase}")),
             supersedes: Vec::new(),

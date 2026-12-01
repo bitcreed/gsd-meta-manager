@@ -1,0 +1,15 @@
+{
+  "status": "paused",
+  "phase": "04",
+  "next_action": "Coordinate the release",
+  "timestamp": "2026-11-10T00:00:00.000Z",
+  "role": "Coordinator",
+  "role_id": "coordinator",
+  "human_actions_pending": [
+    {
+      "action": "Approve the plan",
+      "context": "owner only"
+    }
+  ],
+  "blockers": []
+}

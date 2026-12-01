@@ -1,5 +1,6 @@
-//! Layer A for the pause files: `HANDOFF.json` / `HANDOFF.md` per scope and
-//! `phases/<p>/.continue-here.md` checkpoints (Phase 35, D-05, D-06, D-10).
+//! Layer A for the pause files: `HANDOFF.json` / `HANDOFF.md` per scope, the root's
+//! per-session handoffs and `phases/<p>/.continue-here.md` checkpoints (Phase 35,
+//! D-05, D-06, D-10; quick task 261201-aox).
 //!
 //! gsd-core has no audit reader for these files, so there is no oracle to port: the
 //! field set follows gsd-core's `pause-work` template (`status`, `next_action`,
@@ -17,11 +18,13 @@
 //!    `detect_handoff`. Staleness is not decided here: the record keeps its written
 //!    time and Layer B compares it with the scope's `legacy_handoff_stale` (the legacy
 //!    pair's own verdict, which a current per-session handoff does not clear) and
-//!    the caller's `stale_days`. Per-session handoffs (`HANDOFF.<session_id>.json`,
-//!    `HANDOFF.latest.<role_id>.json`, `HANDOFF.claimed.*`; gsd-core v1.24.0) are not
-//!    listed here: the dashboard reads them for its pause state (quick task
-//!    261201-89h), and docs/GSD-CORE-SYNC.md Next-sync item 11 records what listing
-//!    them needs.
+//!    the caller's `stale_days`. The root's per-session handoffs
+//!    (`HANDOFF.<session_id>.json`, `HANDOFF.latest.<role_id>.json`,
+//!    `HANDOFF.claimed.*`; gsd-core v1.24.0) are listed through `session_handoffs`,
+//!    the enumeration and bounded read the dashboard and the prompt-input
+//!    disclosure share (quick tasks 261201-89h, 261201-aox): one record per
+//!    readable file, none for a refused one (upstream skips it). Layer B picks the
+//!    command and the stale rule by the record's kind.
 //! 3. **Checkpoints.** Only phase directories of the current milestone are read. A
 //!    checkpoint of a ROADMAP-complete phase, or whose `status` is terminal, is not a
 //!    record.
@@ -38,6 +41,9 @@ use super::scan::{
     contained, current_phase_dirs, dir_token, open_checked, posix_relative, read_text,
 };
 use super::{frontmatter, Unreadable};
+use crate::state_reader::session_handoffs::{
+    classify_keyed_handoff_name, keyed_handoff_names, read_keyed_handoff, KeyedHandoff,
+};
 use crate::state_reader::ProjectState;
 
 /// The most entries read from one `human_actions_pending` or `blockers` list.
@@ -68,6 +74,9 @@ pub(super) struct HandoffRecord {
     pub written: Option<DateTime<Utc>>,
     pub modified: Option<DateTime<Utc>>,
     pub unreadable: bool,
+    /// The per-session kind of a root `HANDOFF.<...>.json`, `None` for the
+    /// legacy `HANDOFF.json` / `HANDOFF.md` pair.
+    pub keyed: Option<KeyedHandoff>,
 }
 
 /// One `.continue-here.md` of an open phase.
@@ -155,6 +164,7 @@ fn unreadable_handoff(rel_path: String, workstream: Option<String>) -> HandoffRe
         written: None,
         modified: None,
         unreadable: true,
+        keyed: None,
     }
 }
 
@@ -167,6 +177,17 @@ fn parse_json(
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return unreadable_handoff(rel_path, workstream);
     };
+    handoff_from_value(&value, rel_path, workstream, modified, None)
+}
+
+/// The record of a parsed handoff body (a non-object value reads as no fields).
+fn handoff_from_value(
+    value: &Value,
+    rel_path: String,
+    workstream: Option<String>,
+    modified: Option<DateTime<Utc>>,
+    keyed: Option<KeyedHandoff>,
+) -> HandoffRecord {
     let text_of = |key: &str| {
         value
             .get(key)
@@ -186,6 +207,7 @@ fn parse_json(
         workstream,
         modified,
         unreadable: false,
+        keyed,
     }
 }
 
@@ -210,6 +232,7 @@ fn parse_markdown(
         written: None,
         modified,
         unreadable: false,
+        keyed: None,
     }
 }
 
@@ -260,7 +283,34 @@ pub(super) fn read_handoffs(planning_dir: &Path, state: &ProjectState) -> Vec<Ha
             }
         }
     }
+    records.extend(read_keyed_records(planning_dir, root));
     records
+}
+
+/// The root's per-session handoffs (quick task 261201-aox, I-aox-1, I-aox-3,
+/// I-aox-5): the first 64 grammar-valid names in byte order, one record per
+/// readable JSON object, none for a refused one. Root only: upstream writes them
+/// to the project-root `.planning/` and never to a workstream.
+fn read_keyed_records(planning_dir: &Path, root: &Path) -> Vec<HandoffRecord> {
+    keyed_handoff_names(planning_dir)
+        .into_iter()
+        .filter_map(|name| {
+            let kind = classify_keyed_handoff_name(&name)?;
+            let path = planning_dir.join(&name);
+            let map = read_keyed_handoff(&path)?;
+            let modified = std::fs::symlink_metadata(&path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .map(DateTime::<Utc>::from);
+            Some(handoff_from_value(
+                &Value::Object(map),
+                posix_relative(root, &path),
+                None,
+                modified,
+                Some(kind),
+            ))
+        })
+        .collect()
 }
 
 /// D-06: the open `.continue-here.md` checkpoints of the current milestone's phases.

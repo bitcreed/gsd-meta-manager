@@ -32,6 +32,7 @@ use super::{
 };
 use crate::state_reader::disk_status::{DiskStatus, VerificationStatus};
 use crate::state_reader::phase_num::{phase_key, same_phase, PhaseNum};
+use crate::state_reader::session_handoffs::KeyedHandoff;
 use crate::state_reader::ProjectState;
 
 /// Where an item is listed, or that it is only counted.
@@ -156,6 +157,7 @@ fn run_for(
         verb,
         phase: Some(phase_number.to_owned()),
         workstream,
+        role: None,
     })
 }
 
@@ -638,6 +640,7 @@ fn debug_run() -> RunCommand {
         verb: RunVerb::Debug,
         phase: None,
         workstream: None,
+        role: None,
     }
 }
 
@@ -918,12 +921,20 @@ fn resume_run(workstream: Option<&str>) -> Option<RunCommand> {
             verb: RunVerb::ResumeWork,
             phase: None,
             workstream: workstream.map(str::to_owned),
+            role: None,
         }),
     }
 }
 
 /// D-05, D-11, R10: one Decide group per non-empty handoff, stale or not (a stale one
 /// is flagged, never dropped, [INFERRED] F1). It counts 1 however many items it lists.
+///
+/// The record's kind picks the command and the stale rule (quick task 261201-aox):
+/// the legacy pair resumes with `/gsd-resume-work [--ws <name>]` and is stale by the
+/// scope's legacy verdict or its age; a `latest` role slot resumes with
+/// `/gsd-resume-work --role <role_id>`; a session or claimed handoff has no command
+/// (I-aox-4). A keyed handoff is stale by the inbox age rule only, because upstream
+/// has no staleness for it (I-aox-6).
 fn handoff_groups(
     digest: &mut OwnerDigest,
     handoffs: &[HandoffRecord],
@@ -963,7 +974,23 @@ fn handoff_groups(
             .written
             .or(handoff.modified)
             .map(|moment| days_since(moment, ctx.now));
-        let resume = resume_run(handoff.workstream.as_deref());
+        let aged = age_days.is_some_and(|days| days > i64::from(ctx.stale_days));
+        let (resume, stale) = match &handoff.keyed {
+            None => (
+                resume_run(handoff.workstream.as_deref()),
+                scope.legacy_handoff_stale || aged,
+            ),
+            Some(KeyedHandoff::Latest { role_id }) => (
+                Some(RunCommand {
+                    verb: RunVerb::ResumeWork,
+                    phase: None,
+                    workstream: None,
+                    role: Some(role_id.clone()),
+                }),
+                aged,
+            ),
+            Some(KeyedHandoff::Session | KeyedHandoff::Claimed) => (None, aged),
+        };
         digest.groups.push(OwnerGroup {
             lane: Lane::Decide,
             kind: Kind::Handoff,
@@ -977,8 +1004,7 @@ fn handoff_groups(
             bookkeeping_only: false,
             acknowledged: false,
             age_days,
-            stale: scope.legacy_handoff_stale
-                || age_days.is_some_and(|days| days > i64::from(ctx.stale_days)),
+            stale,
             command: resume.as_ref().map(ToString::to_string),
             run: resume,
             supersedes: Vec::new(),
@@ -1515,6 +1541,7 @@ mod tests {
             verb,
             phase: phase.map(str::to_owned),
             workstream: ws.map(str::to_owned),
+            role: None,
         })
     }
 
@@ -2389,6 +2416,7 @@ mod tests {
             written: Some(now() - chrono::Duration::days(2)),
             modified: None,
             unreadable: false,
+            keyed: None,
         }
     }
 

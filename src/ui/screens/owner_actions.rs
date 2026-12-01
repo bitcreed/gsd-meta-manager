@@ -85,6 +85,13 @@ pub(crate) fn run_plan(
             ));
         }
     }
+    if let Some(role) = command.role.as_deref() {
+        if !crate::state_reader::session_handoffs::is_role_id(role) {
+            return Err(format!(
+                "Refused: {role} is not a safe role id; nothing started"
+            ));
+        }
+    }
     let project = ctx.config.projects.get(alias).ok_or_else(no_command)?;
     // Exact path equality (T-37-06): a sibling directory that merely shares the
     // project path as a string prefix is a different project.
@@ -1194,6 +1201,7 @@ mod tests {
             verb: RunVerb::VerifyWork,
             phase: phase.map(str::to_owned),
             workstream: ws.map(str::to_owned),
+            role: None,
         }
     }
 
@@ -1213,6 +1221,7 @@ mod tests {
                 verb: RunVerb::PlanPhaseGaps,
                 phase: None,
                 workstream: None,
+                role: None,
             }),
         );
         let cases: Vec<(OwnerGroup, &str)> = vec![
@@ -1272,6 +1281,7 @@ mod tests {
                 verb: RunVerb::Debug,
                 phase: None,
                 workstream: None,
+                role: None,
             }),
         );
         assert!(run_plan(&ctx, "alder-api", &debug).is_ok());

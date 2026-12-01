@@ -2197,6 +2197,7 @@ pub(crate) fn sample_owner_digest() -> OwnerDigest {
             verb: RunVerb::VerifyWork,
             phase: Some(phase.to_owned()),
             workstream: None,
+            role: None,
         }),
         command: Some(format!("/gsd-verify-work {phase}")),
         supersedes: Vec::new(),

@@ -26708,16 +26708,19 @@ mod tests {
                 verb: RunVerb::VerifyWork,
                 phase: Some("24".to_owned()),
                 workstream: None,
+                role: None,
             },
             RunCommand {
                 verb: RunVerb::PlanPhaseGaps,
                 phase: Some("16".to_owned()),
                 workstream: Some("v14".to_owned()),
+                role: None,
             },
             RunCommand {
                 verb: RunVerb::Debug,
                 phase: None,
                 workstream: None,
+                role: None,
             },
         ];
         for (term, expected_separator) in [
@@ -26784,6 +26787,7 @@ mod tests {
                         verb: RunVerb::VerifyWork,
                         phase: Some("03".to_owned()),
                         workstream: Some("alpha".to_owned()),
+                        role: None,
                     },
                     scope: SettleScope::Phase,
                     checks: vec![CheckRef {

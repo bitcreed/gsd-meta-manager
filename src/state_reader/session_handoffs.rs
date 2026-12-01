@@ -10,8 +10,9 @@
 //! is this build's follower of upstream's grammar, which has one owner,
 //! `classifyHandoffName` in `src/session-store.cts` (v1.24.0, lines 167-190);
 //! the statusline (`hooks/gsd-statusline.js`) carries the other follower. The
-//! dashboard reads them as an observer with no session identity, so ownership
-//! (`isOwnHandoff`) is not consulted here and stays the router's question.
+//! dashboard and the owner inbox (quick task 261201-aox) read them as an
+//! observer with no session identity, so ownership (`isOwnHandoff`) is not
+//! consulted here and stays the router's question.
 //!
 //! Upstream facts followed:
 //!
@@ -80,34 +81,55 @@ fn is_session_id(s: &str) -> bool {
     !matches!(first_segment, "latest" | "claimed" | "json")
 }
 
-/// Whether `name` is a per-session handoff file name: upstream's `latest`,
-/// `session` or `claimed` kind. The legacy `HANDOFF.json` is not keyed.
-pub(crate) fn is_keyed_handoff_name(name: &str) -> bool {
+/// The kind of a per-session handoff file name (upstream `classifyHandoffName`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeyedHandoff {
+    /// `HANDOFF.<session_id>.json`: a role-less session's pause.
+    Session,
+    /// `HANDOFF.latest.<role_id>.json`: a role slot waiting to be claimed.
+    Latest { role_id: String },
+    /// `HANDOFF.claimed.<role_id>.<session_id>.json`: a slot a session claimed
+    /// and has not consumed.
+    Claimed,
+}
+
+/// The kind of `name` when it is a per-session handoff file name: upstream's
+/// `latest`, `session` or `claimed` kind. The legacy `HANDOFF.json` is not
+/// keyed and gives `None`.
+pub(crate) fn classify_keyed_handoff_name(name: &str) -> Option<KeyedHandoff> {
     if name == LEGACY_HANDOFF {
-        return false;
+        return None;
     }
-    let Some(rest) = name.strip_prefix(HANDOFF_PREFIX) else {
-        return false;
-    };
-    let Some(middle) = rest.strip_suffix(HANDOFF_SUFFIX) else {
-        return false;
-    };
+    let rest = name.strip_prefix(HANDOFF_PREFIX)?;
+    let middle = rest.strip_suffix(HANDOFF_SUFFIX)?;
     if middle.is_empty() {
-        return false;
+        return None;
     }
     match middle.split('.').next().unwrap_or("") {
-        "latest" => middle.strip_prefix("latest.").is_some_and(is_role_id),
+        "latest" => {
+            let role_id = middle.strip_prefix("latest.").filter(|r| is_role_id(r))?;
+            Some(KeyedHandoff::Latest {
+                role_id: role_id.to_owned(),
+            })
+        }
         "claimed" => {
-            let Some(rest) = middle.strip_prefix("claimed.") else {
-                return false;
-            };
+            let rest = middle.strip_prefix("claimed.")?;
             match rest.find('.') {
-                Some(dot) if dot > 0 => is_role_id(&rest[..dot]) && is_session_id(&rest[dot + 1..]),
-                _ => false,
+                Some(dot)
+                    if dot > 0 && is_role_id(&rest[..dot]) && is_session_id(&rest[dot + 1..]) =>
+                {
+                    Some(KeyedHandoff::Claimed)
+                }
+                _ => None,
             }
         }
-        _ => is_session_id(middle),
+        _ => is_session_id(middle).then_some(KeyedHandoff::Session),
     }
+}
+
+/// Whether `name` is a per-session handoff file name.
+pub(crate) fn is_keyed_handoff_name(name: &str) -> bool {
+    classify_keyed_handoff_name(name).is_some()
 }
 
 /// The keyed handoff names in `planning_dir`: grammar-valid only, in byte

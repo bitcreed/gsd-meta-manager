@@ -1,0 +1,13 @@
+{
+  "status": "paused",
+  "phase": "04",
+  "next_action": "Review the diff",
+  "timestamp": "2026-09-01T00:00:00.000Z",
+  "role_id": "reviewer",
+  "blockers": [
+    {
+      "description": "CI is red",
+      "workaround": "rerun"
+    }
+  ]
+}
