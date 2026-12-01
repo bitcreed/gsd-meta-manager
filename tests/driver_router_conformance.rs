@@ -983,6 +983,51 @@ const FIXTURES: &[Fixture] = &[
             )
         },
     },
+    // A sub-phase of a name-only milestone (`## [GSD.02] Foundation`, no `vX.Y`
+    // heading anywhere): STATE.md's `v2.0` finds the section by its `MM`, and the
+    // sub-phase directory `GSD.02-05.03-sub` holds its plan. The command is the
+    // bare `05.03`.
+    Fixture {
+        name: "bracket_subphase",
+        target: "05.03",
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            bracket_tree(
+                root,
+                &[(
+                    "## [GSD.02] Foundation",
+                    &[
+                        ("GSD.02", "05", "Real work", "Nothing"),
+                        ("GSD.02", "05.03", "Sub", "Nothing"),
+                    ],
+                )],
+                &[("GSD.02-05.03-sub/05.03-01-PLAN.md", PLAN_BODY)],
+                "",
+            )
+        },
+    },
+    // A bracket phase that depends on `[GSD.02] 05`, which is planned but not
+    // complete: upstream withholds the action (deps_satisfied false, RESEARCH M2)
+    // and this router parks `dependency_unsatisfied`.
+    Fixture {
+        name: "bracket_qualified_dep",
+        target: "07",
+        upstream: Upstream::NoAction,
+        build: |root| {
+            bracket_tree(
+                root,
+                &[(
+                    "## [GSD.02] v2.0",
+                    &[
+                        ("GSD.02", "05", "Real work", "Nothing"),
+                        ("GSD.02", "07", "Next", "[GSD.02] 05"),
+                    ],
+                )],
+                &[("GSD.02-05-real-work/05-01-PLAN.md", PLAN_BODY)],
+                "",
+            )
+        },
+    },
 ];
 
 /// A built fixture tree. The `TempDir` is held for its `Drop`.
@@ -1376,6 +1421,11 @@ fn every_fixture_reaches_the_state_it_is_named_for() {
                         "executed_gaps" | "foreign_report" => "executed",
                         // `03-CONTEXT.md` alone, scoped convention-less.
                         "foreign_context" => "discussed",
+                        // `GSD.02-05.03-sub` holds the sub-phase's plan.
+                        "subphase" => "planned",
+                        // `07` is declared and has no directory; its
+                        // dependency `05` is what holds it back.
+                        "qualified_dep" => "no_directory",
                         other => {
                             panic!("bracket fixture shape `{other}` has no expected state mapped")
                         }

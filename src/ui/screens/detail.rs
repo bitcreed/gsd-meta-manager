@@ -31744,6 +31744,8 @@ mod tests {
             state_phase: state_reader::phase_num::PhaseNum::parse("13"),
             written: Some(written),
             reason: state_reader::StaleHandoffReason::PhaseBehind,
+            phase_id: None,
+            state_phase_id: None,
         };
         let line = stale_handoff_line(&stale, now);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -31759,6 +31761,8 @@ mod tests {
             state_phase: None,
             written: None,
             reason: state_reader::StaleHandoffReason::StateNewer,
+            phase_id: None,
+            state_phase_id: None,
         };
         let text: String = stale_handoff_line(&newer, now)
             .spans

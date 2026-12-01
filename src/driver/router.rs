@@ -679,11 +679,11 @@ fn gate_for(
     // an absent one: it also answers "how often did this stop a run?" with a
     // zero that has nothing to do with the posture.
     let convention = state.phase_id_convention;
-    let target_id = phase_identity(target_phase, convention);
+    let target_id = phase_identity(target_phase, &state.identity, convention);
     if state
         .deferred_verification_phases
         .iter()
-        .any(|phase| phase_identity(phase, convention) == target_id)
+        .any(|phase| phase_identity(phase, &state.identity, convention) == target_id)
     {
         return Some((
             RouterReason::GateDeferredVerification,
@@ -712,10 +712,29 @@ fn gate_for(
 /// `autonomous.md:172-176` drops only the phase whose number a Deferred
 /// Verification row names, and those numbers are `init.manager`'s whole `M-NN`
 /// ids, so a row for `3-02` must not gate target `3-01`.
+///
+/// **A custom or bracket project reduces the text through its identity context**
+/// (D-09, D-13): [`phase_from_prose`](crate::state_reader::phase_identity::IdentityContext::phase_from_prose)
+/// finds the declared id (`Phase AUTH`, `auth`) or the qualified bracket key
+/// (`[GSD.02] 05: Real work`, a bare `05` of the active milestone), and
+/// [`key`](crate::state_reader::phase_identity::IdentityContext::key) folds it, so
+/// a Deferred Verification row gates the target however either side spells the
+/// phase. Every other project keeps the path above byte for byte.
 fn phase_identity(
     text: &str,
+    identity: &crate::state_reader::phase_identity::IdentityContext,
     convention: crate::state_reader::phase_num::PhaseIdConvention,
 ) -> String {
+    if identity.is_custom() || identity.is_bracket() {
+        // Emphasis and a heading mark around the cell (`**AUTH**`, `#19`) are not
+        // part of the id, as `extract_phase_id` strips them on the other path.
+        let clean = text.replace(['*', '`', '~'], "");
+        let clean = clean.trim().trim_start_matches('#').trim_start();
+        return match identity.phase_from_prose(clean) {
+            Some(id) => identity.key(&id),
+            None => text.to_string(),
+        };
+    }
     match crate::state_reader::roadmap_md::extract_phase_id(text, convention) {
         Some(id) => crate::state_reader::phase_num::phase_key(&id),
         None => text.to_string(),
@@ -2354,6 +2373,115 @@ mod tests {
                 assert_eq!(command, "/gsd-execute-phase GSD.02-05")
             }
             other => panic!("expected a Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bracket_phase_waits_for_the_qualified_phase_it_depends_on() {
+        // `GSD.02-07` declares `**Depends on**: [GSD.02] 05`, which the reader
+        // stores as `GSD.02-05`; the router finds it through the identity context.
+        let mut state = bracket_state(
+            &["GSD.02-05", "GSD.02-07"],
+            &[
+                ("GSD.02-05", DiskStatus::Planned),
+                ("GSD.02-07", DiskStatus::Planned),
+            ],
+        );
+        state.phases[1].depends_on = vec!["GSD.02-05".to_string()];
+        assert_eq!(
+            decide(&state, "07"),
+            Decision::Park {
+                reason: RouterReason::DependencyUnsatisfied,
+                detail: "GSD.02-05".to_string(),
+            }
+        );
+        // The same dependency, spelled with another case and padding, is the
+        // same phase.
+        state.phases[1].depends_on = vec!["gsd.02-5".to_string()];
+        assert_eq!(
+            park_reason(&decide(&state, "07")),
+            RouterReason::DependencyUnsatisfied
+        );
+        // Ticked complete, the dependency is satisfied and the phase routes.
+        state.phases[0].completed = true;
+        match decide(&state, "07") {
+            Decision::Run { command, .. } => assert_eq!(command, "/gsd-execute-phase 07"),
+            other => panic!("expected a Run, got {other:?}"),
+        }
+        // A dependency on another milestone's phase is that phase, not `05` here.
+        let mut other_milestone = bracket_state(
+            &["GSD.01-05", "GSD.02-05", "GSD.02-07"],
+            &[
+                ("GSD.01-05", DiskStatus::Planned),
+                ("GSD.02-05", DiskStatus::Planned),
+                ("GSD.02-07", DiskStatus::Planned),
+            ],
+        );
+        other_milestone.phases[0].completed = true;
+        other_milestone.phases[2].depends_on = vec!["GSD.01-05".to_string()];
+        assert!(matches!(
+            decide(&other_milestone, "07"),
+            Decision::Run { .. }
+        ));
+    }
+
+    #[test]
+    fn a_custom_deferred_verification_row_gates_its_declared_id_in_any_spelling() {
+        for cell in ["Phase AUTH", "AUTH", "auth", "CCM-AUTH", "**AUTH**"] {
+            let mut state = custom_state(&["AUTH", "BILLING"], &[("AUTH", DiskStatus::Discussed)]);
+            state.deferred_verification_phases = vec![cell.to_string()];
+            for target in ["AUTH", "auth", "CCM-AUTH"] {
+                let decision = decide(&state, target);
+                assert!(
+                    matches!(
+                        decision,
+                        Decision::Park {
+                            reason: RouterReason::GateDeferredVerification,
+                            ..
+                        }
+                    ),
+                    "row `{cell}` gates target `{target}`, got {decision:?}"
+                );
+            }
+        }
+        // Another declared id's row is not this phase's gate.
+        let mut other = custom_state(&["AUTH", "BILLING"], &[("AUTH", DiskStatus::Discussed)]);
+        other.deferred_verification_phases = vec!["Phase BILLING".to_string()];
+        assert!(matches!(decide(&other, "AUTH"), Decision::Run { .. }));
+    }
+
+    #[test]
+    fn a_bracket_deferred_verification_row_gates_its_phase_in_any_spelling() {
+        for cell in [
+            "[GSD.02] 05: Real work",
+            "[GSD.02] Phase 05",
+            "Phase 05",
+            "05",
+        ] {
+            let mut state = bracket_state(
+                &["GSD.01-05", "GSD.02-05"],
+                &[
+                    ("GSD.01-05", DiskStatus::Discussed),
+                    ("GSD.02-05", DiskStatus::Discussed),
+                ],
+            );
+            state.deferred_verification_phases = vec![cell.to_string()];
+            let decision = decide(&state, "05");
+            assert!(
+                matches!(
+                    decision,
+                    Decision::Park {
+                        reason: RouterReason::GateDeferredVerification,
+                        ..
+                    }
+                ),
+                "row `{cell}` gates target 05, got {decision:?}"
+            );
+            // The same number in another milestone is another phase.
+            assert!(
+                matches!(decide(&state, "GSD.01-05"), Decision::Run { .. }),
+                "row `{cell}` must not gate GSD.01-05"
+            );
         }
     }
 

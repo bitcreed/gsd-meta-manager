@@ -1777,7 +1777,7 @@ pub(crate) fn upstream_normalize_phase_name(phase: &str) -> String {
 
 /// gsd-core's `stripProjectCodePrefix` (`phase-id.cts:45,536-540`): a leading
 /// `[A-Za-z][A-Za-z0-9_]*-` is removed only when a digit follows it.
-fn strip_project_code_prefix(name: &str) -> &str {
+pub(crate) fn strip_project_code_prefix(name: &str) -> &str {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| regex::Regex::new(r"(?is)^[A-Z][A-Z0-9_]*-([0-9].*)$").unwrap());
     re.captures(name)
@@ -1835,7 +1835,7 @@ fn derive_phase_token_segments(name: &str) -> TokenSegments {
 
 /// gsd-core's non-bracket `extractPhaseToken` (`phase-id.cts:1230-1287`) over
 /// [`derive_phase_token_segments`].
-fn upstream_dir_token(name: &str) -> String {
+pub(crate) fn upstream_dir_token(name: &str) -> String {
     let TokenSegments {
         prefix,
         mut segments,
