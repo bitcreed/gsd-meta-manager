@@ -1536,14 +1536,17 @@ pub(crate) mod tests {
         use crate::driver::direction::direction_lock;
         let dir = tempfile::tempdir().expect("temp dir");
         let block = write_run(dir.path(), TWO_ITEMS);
-        // The lock is held by a different thread for longer than the 2 s budget.
+        // The lock is held by a different thread until the main thread signals, so
+        // `lock_timed_out` depends only on steer's own 2 s budget. The guard is
+        // reached only if `steer_run` never returns.
+        const HOLDER_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
         let (taken_tx, taken_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let run_dir = dir.path().to_path_buf();
         let holder = std::thread::spawn(move || {
             let guard = direction_lock(&run_dir).expect("the holder takes the lock");
             taken_tx.send(()).expect("signal");
-            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(3));
+            let _ = release_rx.recv_timeout(HOLDER_GUARD);
             drop(guard);
         });
         taken_rx.recv().expect("the lock is held");

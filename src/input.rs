@@ -385,7 +385,9 @@ mod tests {
         let mut handoff = FakeHandoff(Arc::clone(&fake));
         handoff.release_terminal();
         let at_start = fake.calls();
-        std::thread::sleep(CHILD);
+        wait_until("a tty read while the terminal is released", || {
+            fake.calls() > at_start && fake.violations() > 0
+        });
         let at_end = fake.calls();
         handoff.reclaim_terminal();
 
@@ -442,7 +444,12 @@ mod tests {
         wait_until("first poll", || fake.calls() > 0);
 
         drop(reader);
-        std::thread::sleep(Duration::from_millis(100));
+        // The reader thread owns the only other clone, inside its `FakeSource`, and
+        // drops it when the thread returns. A count of 1 therefore means the thread
+        // has exited, which is the property, because `Drop` does not join.
+        wait_until("the reader thread to exit", || {
+            Arc::strong_count(&fake) == 1
+        });
         let settled = fake.calls();
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(fake.calls(), settled, "polling continued after drop");
