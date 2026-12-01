@@ -72,22 +72,95 @@ const PHASE_ID_MILESTONE_PREFIXED: &str =
 /// strings it compiled before (upstream `phaseHeadingPrefixSrcFor`'s rule).
 fn phase_id_source(convention: PhaseIdConvention) -> &'static str {
     match convention {
-        PhaseIdConvention::Legacy => PHASE_ID,
+        // Bracket reads the legacy token too: a `### Phase 09:` heading still
+        // reads under it (the migration window), and the bracket intro below
+        // decides whether the token is a qualified bracket phase.
+        PhaseIdConvention::Legacy | PhaseIdConvention::Bracket => PHASE_ID,
         PhaseIdConvention::MilestonePrefixed => PHASE_ID_MILESTONE_PREFIXED,
     }
 }
 
-/// One compiled regex per convention. `build` receives the id token source.
+/// One compiled regex per convention (Legacy, `M-NN`, bracket). `build`
+/// receives the id token source.
 fn per_convention(
-    slots: &'static [OnceLock<Regex>; 2],
+    slots: &'static [OnceLock<Regex>; 3],
     convention: PhaseIdConvention,
     build: impl FnOnce(&'static str) -> String,
 ) -> &'static Regex {
     let slot = match convention {
         PhaseIdConvention::Legacy => &slots[0],
         PhaseIdConvention::MilestonePrefixed => &slots[1],
+        PhaseIdConvention::Bracket => &slots[2],
     };
     slot.get_or_init(|| Regex::new(&build(phase_id_source(convention))).unwrap())
+}
+
+/// The bracket reader intro: `[CODE.MM]`, then optional blanks and an optional
+/// `Phase` label, or a bare `Phase` label (the migration window). The bracket
+/// interior is `{CODE}.{MM}` with the canonical milestone width
+/// (`BRACKET_ID_SRC`, `src/phase-id.cts:247`, v1.24.0) and is matched
+/// case-insensitively and ASCII-only, as upstream compiles `/i` without `/u`.
+///
+/// Port of `bracketAltIntroSrcFor` / `phaseHeadingPrefixSrcFor`
+/// (`src/phase-id.cts:359-363`, `:385-404`, v1.24.0). Upstream's intro is
+/// `\[ID\][ \t]*(?:Phase\s+|(?=\d))`; the `regex` crate has no lookahead, so the
+/// `(?=\d)` arm becomes an optional `Phase` label directly before the id token.
+/// The two are equivalent for every input a scanner accepts: the token that
+/// follows is digit-led for a bracket line (a letter-led token after a bracket
+/// is dropped by [`bracket_number`]). The interior is not captured; the number
+/// is read back from the text before the id token ([`bracket_lead`]), so the
+/// capture-group numbering of the Legacy and `M-NN` patterns is untouched.
+const BRACKET_INTRO: &str = r"(?:\[[A-Za-z][A-Za-z0-9_]*\.(?:[1-9][0-9]{2,}|[0-9]{2})\][ \t]*(?:(?i-u:phase)\s+)?|(?i-u:phase)\s+)";
+
+/// What precedes the id token of a phase line: `Phase ` for Legacy and `M-NN`
+/// (so their pattern strings are exactly what they were), the bracket intro
+/// under bracket.
+fn phase_intro(convention: PhaseIdConvention) -> &'static str {
+    match convention {
+        PhaseIdConvention::Bracket => BRACKET_INTRO,
+        PhaseIdConvention::Legacy | PhaseIdConvention::MilestonePrefixed => "Phase ",
+    }
+}
+
+/// The `[CODE.MM]` a phase line's text before its id token ends with, as
+/// `(CODE, MM)`: `- [ ] **[GSD.02] ` and `### [GSD.02] Phase ` both do. `None`
+/// for a legacy `Phase ` lead.
+fn bracket_lead(before_token: &str) -> Option<(String, String)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"\[([A-Za-z][A-Za-z0-9_]*)\.([1-9][0-9]{2,}|[0-9]{2})\][ \t]*(?:(?i-u:phase)\s+)?$",
+        )
+        .unwrap()
+    });
+    let caps = re.captures(before_token)?;
+    Some((caps[1].to_string(), caps[2].to_string()))
+}
+
+/// The identity a phase line's id token names. Under Legacy and `M-NN` the token
+/// as written. Under bracket: a `[CODE.MM]` lead makes it the canonical
+/// qualified key (`GSD.02-05`, code upper-cased), or `None` when a segment is
+/// not canonical or the token is not digit-led (`[GSD.2] 5:`, `[GSD.02] 12A:`
+/// are no bracket phase, D-03); a bare `Phase 09` lead keeps the numeric token
+/// (the migration window).
+fn bracket_number(
+    convention: PhaseIdConvention,
+    line: &str,
+    caps: &regex::Captures<'_>,
+    group: usize,
+) -> Option<String> {
+    let token = caps.get(group)?;
+    if convention != PhaseIdConvention::Bracket {
+        return Some(token.as_str().to_string());
+    }
+    match bracket_lead(&line[..token.start()]) {
+        None => Some(token.as_str().to_string()),
+        Some((code, milestone)) => super::phase_identity::qualified_key(
+            &code,
+            &milestone,
+            token.as_str().trim_end_matches(['.', ',']),
+        ),
+    }
 }
 
 /// A custom-grammar phase heading (`phase_naming: "custom"`): `##`-`####`,
@@ -279,7 +352,7 @@ impl CustomScan {
 /// (`phase-id.cts:2173-2187`, `:2225-2247`; #5626 / #5675 / #5676). The legacy
 /// pattern string is unchanged.
 pub fn extract_phase_id(text: &str, convention: PhaseIdConvention) -> Option<String> {
-    static ID_AT_START: [OnceLock<Regex>; 2] = [OnceLock::new(), OnceLock::new()];
+    static ID_AT_START: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     let id_at_start = per_convention(&ID_AT_START, convention, |id| format!(r"^({id})"));
 
     let trimmed = text
@@ -560,12 +633,13 @@ const PHASE_ENTRY_BOLD_OPEN: &str = r"(?:\*\*|__)[ \t]*";
 /// captures. It closes on `**` only: a `__` wrapper closes only at the end of
 /// the line and so never has this grammar's dash tail.
 fn checklist_re(convention: PhaseIdConvention) -> &'static Regex {
-    static RE: [OnceLock<Regex>; 2] = [OnceLock::new(), OnceLock::new()];
+    static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     per_convention(&RE, convention, |id| {
         format!(
-            r"{open}(~~)?{bold}Phase ({id})(?:\s*\([^)]*\))?:\s*(.+?)\*\*(~~)?\s*[-\x{{2014}}]\s*(.*)",
+            r"{open}(~~)?{bold}{intro}({id})(?:\s*\([^)]*\))?:\s*(.+?)\*\*(~~)?\s*[-\x{{2014}}]\s*(.*)",
             open = phase_entry_open("-", true),
             bold = PHASE_ENTRY_BOLD_OPEN,
+            intro = phase_intro(convention),
             id = id
         )
     })
@@ -580,12 +654,13 @@ fn checklist_re(convention: PhaseIdConvention) -> &'static Regex {
 /// `__` close consumes its trailing blanks and asserts `$`; groups 5 and 6 then
 /// match empty.
 fn bold_checkbox_re(convention: PhaseIdConvention) -> &'static Regex {
-    static RE: [OnceLock<Regex>; 2] = [OnceLock::new(), OnceLock::new()];
+    static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     per_convention(&RE, convention, |id| {
         format!(
-            r"{open}(~~)?{bold}Phase ({id})(?:\s*\([^)]*\))?:\s*(.+?)(?:\*\*|__[ \t]*$)(~~)?(.*)$",
+            r"{open}(~~)?{bold}{intro}({id})(?:\s*\([^)]*\))?:\s*(.+?)(?:\*\*|__[ \t]*$)(~~)?(.*)$",
             open = phase_entry_open("[-*]", true),
             bold = PHASE_ENTRY_BOLD_OPEN,
+            intro = phase_intro(convention),
             id = id
         )
     })
@@ -595,9 +670,13 @@ fn bold_checkbox_re(convention: PhaseIdConvention) -> &'static Regex {
 /// own v1.0-v1.2 shape. Consulted ONLY inside a closed collapse: anywhere
 /// else a bare line is prose. Groups: 1=id, 2=the text after the colon.
 fn bare_phase_re(convention: PhaseIdConvention) -> &'static Regex {
-    static RE: [OnceLock<Regex>; 2] = [OnceLock::new(), OnceLock::new()];
+    static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     per_convention(&RE, convention, |id| {
-        format!(r"^\s*Phase ({id})(?:\s*\([^)]*\))?:\s+(.+?)\s*$", id = id)
+        format!(
+            r"^\s*{intro}({id})(?:\s*\([^)]*\))?:\s+(.+?)\s*$",
+            intro = phase_intro(convention),
+            id = id
+        )
     })
 }
 
@@ -644,11 +723,22 @@ fn recognize_phase_line(
         }
     };
 
+    // A line that opens an entry but names no phase (a malformed bracket id):
+    // not returned, yet it still ends the entry above it.
+    let dropped = |shape: EntryShape| RecognizedLine {
+        phase: None,
+        tally: None,
+        shape,
+    };
+
     if let Some(caps) = checklist_re(convention).captures(line) {
         // Strikethrough (`~~...~~`) marks a retired phase → exclude entirely.
         let retired = caps.get(2).is_some() || caps.get(5).is_some() || line.contains("~~");
+        let Some(number) = bracket_number(convention, line, &caps, 3) else {
+            return Some(dropped(EntryShape::Checklist));
+        };
         return Some(entry(
-            &caps[3],
+            &number,
             caps[4].trim().to_string(),
             caps[6].trim().to_string(),
             &caps[1] != " ",
@@ -665,8 +755,11 @@ fn recognize_phase_line(
             name.push(' ');
             name.push_str(&tag);
         }
+        let Some(number) = bracket_number(convention, line, &caps, 3) else {
+            return Some(dropped(EntryShape::Checklist));
+        };
         return Some(entry(
-            &caps[3],
+            &number,
             name,
             description,
             &caps[1] != " ",
@@ -678,8 +771,11 @@ fn recognize_phase_line(
     if let Some(caps) = plain_checkbox_re(convention).captures(line) {
         let retired = caps.get(2).is_some() || line.contains("~~");
         let (name, description, tally) = split_summary_rest(&caps[4]);
+        let Some(number) = bracket_number(convention, line, &caps, 3) else {
+            return Some(dropped(EntryShape::Checklist));
+        };
         return Some(entry(
-            &caps[3],
+            &number,
             name,
             description,
             &caps[1] != " ",
@@ -689,9 +785,12 @@ fn recognize_phase_line(
         ));
     }
     if let Some(caps) = phase_heading_re(convention).captures(line) {
+        let Some(number) = bracket_number(convention, line, &caps, 1) else {
+            return Some(dropped(EntryShape::Heading));
+        };
         // `###`-style headings carry no checkbox and no inline description.
         return Some(entry(
-            &caps[1],
+            &number,
             caps[2].trim().to_string(),
             String::new(),
             false,
@@ -704,8 +803,11 @@ fn recognize_phase_line(
         if let Some(caps) = bare_phase_re(convention).captures(line) {
             let (name, description, tally) = split_summary_rest(&caps[2]);
             let completed = tally.is_some_and(|t| t.says_complete);
+            let Some(number) = bracket_number(convention, line, &caps, 1) else {
+                return Some(dropped(EntryShape::Bare));
+            };
             return Some(entry(
-                &caps[1],
+                &number,
                 name,
                 description,
                 completed,
@@ -822,14 +924,22 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
 /// and its writers emit `03-01-01-PLAN.md` rows for M-NN phases, so this local
 /// counter reads the filename upstream writes.
 fn plan_checklist_re(convention: PhaseIdConvention) -> &'static Regex {
-    static RE: [OnceLock<Regex>; 2] = [OnceLock::new(), OnceLock::new()];
-    per_convention(&RE, convention, |_| match convention {
+    static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    per_convention(&RE, convention, |_| {
+        match convention {
         PhaseIdConvention::Legacy => {
             r"^\s*- \[([ xX])\] (?:\d+[A-Za-z]?(?:\.\d+)*-\d+-)?PLAN\.md".to_string()
         }
         PhaseIdConvention::MilestonePrefixed => {
             r"^\s*- \[([ xX])\] (?:\d+(?:-\d+)?[A-Za-z]?(?:\.\d+)*-\d+-)?PLAN\.md".to_string()
         }
+        // Bracket: the legacy row, or the milestone-qualified one
+        // (`GSD.02-05-01-PLAN.md`) a bracket project's writers emit.
+        PhaseIdConvention::Bracket => {
+            r"^\s*- \[([ xX])\] (?:(?:[A-Za-z][A-Za-z0-9_]*\.[0-9]+-)?\d+[A-Za-z]?(?:\.\d+)*-\d+-)?PLAN\.md"
+                .to_string()
+        }
+    }
     })
 }
 
@@ -1068,11 +1178,12 @@ fn split_summary_rest(rest: &str) -> (String, String, Option<PlanTally>) {
 /// [`phase_entry_open`], so `- [ ]Phase 1: Name` (no gap after the box) counts.
 /// Groups: 1=checkbox, 2=strike-open, 3=id, 4=the text after the colon.
 fn plain_checkbox_re(convention: PhaseIdConvention) -> &'static Regex {
-    static RE: [OnceLock<Regex>; 2] = [OnceLock::new(), OnceLock::new()];
+    static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     per_convention(&RE, convention, |id| {
         format!(
-            r"{open}(~~)?Phase ({id})(?:\s*\([^)]*\))?:\s+(.+?)\s*$",
+            r"{open}(~~)?{intro}({id})(?:\s*\([^)]*\))?:\s+(.+?)\s*$",
             open = phase_entry_open("[-*]", true),
+            intro = phase_intro(convention),
             id = id
         )
     })
@@ -1182,11 +1293,23 @@ fn any_heading_re() -> &'static Regex {
 /// callers through [`fenced_line_mask`]. A port of gsd-core #5880 / PR #6291
 /// (v1.22.0, `tokenizeHeadings`).
 fn phase_heading_re(convention: PhaseIdConvention) -> &'static Regex {
-    static RE: [OnceLock<Regex>; 2] = [OnceLock::new(), OnceLock::new()];
+    static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     per_convention(&RE, convention, |id| {
+        // Under bracket the separator is the colon only: upstream's heading scan
+        // is `…<token><tag>:\s*(title)` (`buildPhaseHeadingScanRegex`,
+        // `src/phase-id.cts:475-484`, v1.24.0), so the spaced-dash form
+        // (`### [GSD.02] 06 - Name`) is no phase (a declaration-only scan there).
+        let separator = match convention {
+            PhaseIdConvention::Bracket => r"(?::\s*)",
+            PhaseIdConvention::Legacy | PhaseIdConvention::MilestonePrefixed => {
+                r"(?::\s+|\s+(?:--|[-\x{2013}\x{2014}])\s+)"
+            }
+        };
         format!(
-            r"^ {{0,3}}#{{2,4}}[ \t]+Phase ({id})(?:\s*\([^)]*\))?(?::\s+|\s+(?:--|[-\x{{2013}}\x{{2014}}])\s+)(.+?)\s*$",
-            id = id
+            r"^ {{0,3}}#{{2,4}}[ \t]+{intro}({id})(?:\s*\([^)]*\))?{separator}(.+?)\s*$",
+            intro = phase_intro(convention),
+            id = id,
+            separator = separator
         )
     })
 }
@@ -1442,7 +1565,11 @@ pub fn parse_phase_goals(
             open = phase_heading
                 .captures(line)
                 .or_else(|| build_heading.captures(line))
-                .map(|caps| phase_key(caps[1].trim_end_matches(['.', ','])))
+                // Under bracket the key is the qualified identity the phase list
+                // stores (`GSD.02-05`); a malformed bracket heading opens no
+                // entry. `phase_key` leaves a qualified key as written.
+                .and_then(|caps| bracket_number(mode.convention, line, &caps, 1))
+                .map(|number| phase_key(number.trim_end_matches(['.', ','])))
                 // Custom naming: a custom heading opens an entry too, keyed by
                 // its declared id (`phase_key` leaves a custom id as written).
                 .or_else(|| {
@@ -1543,6 +1670,9 @@ fn locate_phase_section(content: &str, phase_id: &str) -> Option<(usize, String)
     let want = phase_key(phase_id);
     let want_custom = is_custom_shaped(&want);
     let want_fold = custom_fold(&want);
+    // A qualified bracket id (`GSD.02-05`) is found through the bracket heading
+    // grammar, folded (`gsd.02-5` finds `### [GSD.02] 05:`).
+    let want_bracket = super::phase_identity::bracket_key(phase_id.trim());
     let mut in_fence = false;
     // (the entry's heading level, its 1-based heading line, its lines) once
     // the entry has opened.
@@ -1561,13 +1691,24 @@ fn locate_phase_section(content: &str, phase_id: &str) -> Option<(usize, String)
                 if phase_key(caps[1].trim_end_matches(['.', ','])) == want {
                     section = Some((heading_level(line), idx + 1, Vec::new()));
                 }
-            } else if want_custom {
-                // A custom-shaped id is found through the custom heading
-                // grammar, folded (`auth` finds `### Phase AUTH:`). A numeric
-                // wanted id never reaches this branch.
-                if let Some((id, _)) = custom_heading(line, false) {
-                    if custom_fold(&id) == want_fold {
+            } else {
+                if let Some(wanted) = want_bracket.as_deref() {
+                    let found = phase_heading_re(PhaseIdConvention::Bracket)
+                        .captures(line)
+                        .and_then(|caps| bracket_number(PhaseIdConvention::Bracket, line, &caps, 1))
+                        .and_then(|number| super::phase_identity::bracket_key(&number));
+                    if found.as_deref() == Some(wanted) {
                         section = Some((heading_level(line), idx + 1, Vec::new()));
+                    }
+                }
+                if section.is_none() && want_custom {
+                    // A custom-shaped id is found through the custom heading
+                    // grammar, folded (`auth` finds `### Phase AUTH:`). A numeric
+                    // wanted id never reaches this branch.
+                    if let Some((id, _)) = custom_heading(line, false) {
+                        if custom_fold(&id) == want_fold {
+                            section = Some((heading_level(line), idx + 1, Vec::new()));
+                        }
                     }
                 }
             }
@@ -2175,8 +2316,15 @@ pub fn roadmap_milestones(content: &str, mode: impl Into<ScanMode>) -> Vec<Roadm
     // of its own, and its id never joins the enclosing milestone's scope.
     // A spaced-dash heading (`### Phase 2 - Migrate to v2 API`) is a phase
     // heading too, never a `v2` milestone (quick 260926-fi9).
+    // Under bracket the `[Pp]hase ` lead is the bracket reader intro
+    // ([`BRACKET_INTRO`]); the other conventions keep their exact pattern.
+    let local_intro = match convention {
+        PhaseIdConvention::Bracket => BRACKET_INTRO,
+        PhaseIdConvention::Legacy | PhaseIdConvention::MilestonePrefixed => "[Pp]hase ",
+    };
     let phase_heading = Regex::new(&format!(
-        r"^ {{0,3}}#{{2,4}}[ \t]+(?:(?i:build)\s+)?[Pp]hase ({id})(?:\s*\([^)]*\))?(?::|\s+(?:--|[-\x{{2013}}\x{{2014}}])\s)",
+        r"^ {{0,3}}#{{2,4}}[ \t]+(?:(?i:build)\s+)?{intro}({id})(?:\s*\([^)]*\))?(?::|\s+(?:--|[-\x{{2013}}\x{{2014}}])\s)",
+        intro = local_intro,
         id = phase_id_source(convention)
     ))
     .unwrap();
@@ -2184,9 +2332,10 @@ pub fn roadmap_milestones(content: &str, mode: impl Into<ScanMode>) -> Vec<Roadm
     // here (I-10): widening the milestone scope to plain bullets is not part of
     // this port.
     let phase_checklist = Regex::new(&format!(
-        r"{open}(?:~~)?{bold}Phase ({id})",
+        r"{open}(?:~~)?{bold}{intro}({id})",
         open = phase_entry_open("[-*]", false),
         bold = PHASE_ENTRY_BOLD_OPEN,
+        intro = phase_intro(convention),
         id = phase_id_source(convention)
     ))
     .unwrap();
@@ -2209,7 +2358,17 @@ pub fn roadmap_milestones(content: &str, mode: impl Into<ScanMode>) -> Vec<Roadm
     let endpoint = |text: &str| {
         extract_phase_id(text, PhaseIdConvention::Legacy).and_then(|id| PhaseNum::parse(&id))
     };
+    // Under bracket a milestone heading may lead with its `[CODE.MM]` id
+    // (`## [GSD.02] v2.0`): the id is the section's identity, not its label, so
+    // the label is `v2.0` and STATE.md's `milestone: v2.0` finds it.
+    let bracket_id =
+        Regex::new(r"\[[A-Za-z][A-Za-z0-9_]*\.(?:[1-9][0-9]{2,}|[0-9]{2})\][ \t]*").unwrap();
     let cut_label = |text: &str| -> String {
+        let text = if convention == PhaseIdConvention::Bracket {
+            bracket_id.replacen(text, 1, "")
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
         let t = text
             .trim()
             .trim_start_matches(|c: char| !c.is_alphanumeric());
@@ -2300,7 +2459,10 @@ pub fn roadmap_milestones(content: &str, mode: impl Into<ScanMode>) -> Vec<Roadm
         let phase_id = phase_heading
             .captures(line)
             .or_else(|| phase_checklist.captures(line))
-            .map(|caps| caps[1].trim_end_matches(['.', ',']).to_string())
+            // Under bracket the scope holds the qualified key the phase list
+            // stores (`GSD.02-05`), a malformed bracket id none.
+            .and_then(|caps| bracket_number(convention, line, &caps, 1))
+            .map(|number| number.trim_end_matches(['.', ',']).to_string())
             .or_else(|| {
                 custom.as_ref().and_then(|c| {
                     c.declared_id(line)
@@ -5086,5 +5248,171 @@ Plans:
                        ### Phase OLD: Old\n\n</details>\n\n### Phase NEW: New\n";
         assert_eq!(numbers(&parse_roadmap_phases(roadmap, CUSTOM)), ["NEW"]);
         assert_eq!(numbers(&parse_shipped_phases(roadmap, CUSTOM)), ["OLD"]);
+    }
+
+    // ---- bracket ids (ADR-612) ------------------------------------------------
+
+    const BRACKET: PhaseIdConvention = PhaseIdConvention::Bracket;
+
+    /// The pattern strings the Legacy and `M-NN` slots compiled before the
+    /// bracket slot existed, written out literally: the bracket work widened the
+    /// caches to three slots and must not have moved either of these two.
+    #[test]
+    fn the_legacy_and_milestone_prefixed_slots_compile_their_original_patterns() {
+        const LEGACY_ID: &str = r"(?:[A-Za-z]{1,4}-)?[0-9][0-9.]*[A-Za-z]?(?:\.[0-9]+)*";
+        const MP_ID: &str = r"(?:[A-Za-z]{1,4}-)?[0-9]+(?:-[0-9]+)?[0-9.]*[A-Za-z]?(?:\.[0-9]+)*";
+        const OPEN_DASH: &str = r"^\x{FEFF}?[ \t]*-[ \t]{1,4}\[([ xX])\][ \t]*";
+        const OPEN_ANY: &str = r"^\x{FEFF}?[ \t]*[-*][ \t]{1,4}\[([ xX])\][ \t]*";
+        const BOLD: &str = r"(?:\*\*|__)[ \t]*";
+        for (convention, id) in [
+            (PhaseIdConvention::Legacy, LEGACY_ID),
+            (PhaseIdConvention::MilestonePrefixed, MP_ID),
+        ] {
+            assert_eq!(
+                checklist_re(convention).as_str(),
+                format!(
+                    r"{OPEN_DASH}(~~)?{BOLD}Phase ({id})(?:\s*\([^)]*\))?:\s*(.+?)\*\*(~~)?\s*[-\x{{2014}}]\s*(.*)"
+                )
+            );
+            assert_eq!(
+                bold_checkbox_re(convention).as_str(),
+                format!(
+                    r"{OPEN_ANY}(~~)?{BOLD}Phase ({id})(?:\s*\([^)]*\))?:\s*(.+?)(?:\*\*|__[ \t]*$)(~~)?(.*)$"
+                )
+            );
+            assert_eq!(
+                plain_checkbox_re(convention).as_str(),
+                format!(r"{OPEN_ANY}(~~)?Phase ({id})(?:\s*\([^)]*\))?:\s+(.+?)\s*$")
+            );
+            assert_eq!(
+                bare_phase_re(convention).as_str(),
+                format!(r"^\s*Phase ({id})(?:\s*\([^)]*\))?:\s+(.+?)\s*$")
+            );
+            assert_eq!(
+                phase_heading_re(convention).as_str(),
+                format!(
+                    r"^ {{0,3}}#{{2,4}}[ \t]+Phase ({id})(?:\s*\([^)]*\))?(?::\s+|\s+(?:--|[-\x{{2013}}\x{{2014}}])\s+)(.+?)\s*$"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_bracket_heading_is_the_qualified_phase_of_its_intro() {
+        // gsd-core's reader intros (`[ID] PP:`, `[ID]PP:`, `[ID] Phase PP:`, a
+        // bare `Phase PP:` in the migration window) are phases; the writer-side
+        // declaration scans (`Phase [ID] PP:`, `[ID] PP - Name`), a non-canonical
+        // milestone or phase width and a letter suffix are not (D-03, C1).
+        let roadmap = "## [GSD.02] v2.0\n\n\
+            ### [GSD.02] Phase 01: Word form\n\n\
+            ### Phase [GSD.02] 02: Word first\n\n\
+            ### [gsd.02] 03: Lower\n\n\
+            ### [GSD.2] 04: Unpadded milestone\n\n\
+            ### Phase 09: Legacy in window\n\n\
+            ### [GSD.02] 06 - Dash form\n\n\
+            ### [GSD.02] 05.03: Sub\n\n\
+            ### [GSD.02]08: Glued\n\n\
+            ### [GSD.02] 4: Unpadded phase\n\n\
+            ### [GSD.02] 12A: Letter suffix\n\n\
+            ### [GSD.02] 07 Words without a colon\n";
+        let phases = parse_roadmap_phases(roadmap, BRACKET);
+        assert_eq!(
+            numbers(&phases),
+            ["GSD.02-01", "GSD.02-03", "09", "GSD.02-05.03", "GSD.02-08"]
+        );
+        assert_eq!(phases[0].name, "Word form");
+        // The Legacy and `M-NN` conventions read no bracket phase at all.
+        for other in [
+            PhaseIdConvention::Legacy,
+            PhaseIdConvention::MilestonePrefixed,
+        ] {
+            assert_eq!(numbers(&parse_roadmap_phases(roadmap, other)), ["09"]);
+        }
+    }
+
+    #[test]
+    fn a_bracket_checklist_row_is_its_phase_s_status() {
+        let roadmap = "## [GSD.02] v2.0\n\n\
+            - [ ] **[GSD.02] 05: Real work**\n\
+            - [x] **[GSD.02] 01: Setup** - the setup\n\
+            - [x] [GSD.02] 02: Plain row\n\
+            - [ ] **Phase 09: Old numbering**\n\
+            - [ ] **[GSD.2] 03: Unpadded**\n\n\
+            ### [GSD.02] 05: Real work\n\n**Goal**: g\n";
+        let phases = parse_roadmap_phases(roadmap, BRACKET);
+        assert_eq!(
+            numbers(&phases),
+            ["GSD.02-05", "GSD.02-01", "GSD.02-02", "09"]
+        );
+        let by = |id: &str| phases.iter().find(|p| p.number == id).unwrap();
+        assert!(!by("GSD.02-05").completed);
+        assert_eq!(by("GSD.02-05").name, "Real work");
+        assert!(by("GSD.02-01").completed);
+        assert_eq!(by("GSD.02-01").description, "the setup");
+        assert!(by("GSD.02-02").completed);
+        // A bracket phase and its heading are one phase: the entry merges.
+        assert_eq!(phases.iter().filter(|p| p.number == "GSD.02-05").count(), 1);
+    }
+
+    #[test]
+    fn two_milestones_never_merge_a_shared_bracket_phase_number() {
+        let roadmap = "## [GSD.01] v1.0\n\n### [GSD.01] 05: Old\n\n\
+                       ## [GSD.02] v2.0\n\n### [GSD.02] 05: New\n";
+        let phases = parse_roadmap_phases(roadmap, BRACKET);
+        assert_eq!(numbers(&phases), ["GSD.01-05", "GSD.02-05"]);
+        assert_eq!(phases[0].name, "Old");
+        assert_eq!(phases[1].name, "New");
+    }
+
+    #[test]
+    fn a_bracket_milestone_section_is_found_by_its_version_heading() {
+        let roadmap = "## [GSD.01] v1.0\n\n### [GSD.01] 05: Old\n\n\
+                       ## [GSD.02] v2.0\n\n### [GSD.02] 01: Setup\n\n### [GSD.02] 05: New\n\n\
+                       ### Phase 09: Legacy\n";
+        let milestones = roadmap_milestones(roadmap, BRACKET);
+        let labels: Vec<&str> = milestones
+            .iter()
+            .map(|m| m.label.as_raw_for_logic_only())
+            .collect();
+        assert_eq!(labels, ["v1.0", "v2.0"]);
+        assert_eq!(milestones[0].scoped_phases, ["GSD.01-05"]);
+        // A legacy numeric heading in the window scopes by its `phase_key`.
+        assert_eq!(milestones[1].scoped_phases, ["GSD.02-01", "GSD.02-05", "9"]);
+        assert_eq!(milestone_index_of(&milestones, "GSD.02-05"), Some(1));
+        assert_eq!(milestone_index_of(&milestones, "GSD.01-05"), Some(0));
+        assert_eq!(milestone_index_of(&milestones, "GSD.03-05"), None);
+        // STATE.md's `milestone: v2.0` finds the section by that label.
+        assert_eq!(active_milestone_index(&milestones, "v2.0"), Some(1));
+    }
+
+    #[test]
+    fn a_bracket_goal_is_keyed_by_the_qualified_phase() {
+        let roadmap = "## [GSD.01] v1.0\n\n### [GSD.01] 05: Old\n\n**Goal**: old goal\n\n\
+                       ## [GSD.02] v2.0\n\n### [GSD.02] 05: New\n\n**Goal**: new goal\n";
+        let goals = parse_phase_goals(roadmap, BRACKET);
+        assert_eq!(
+            goals.get("GSD.01-05").map(|g| g.as_raw_for_logic_only()),
+            Some("old goal")
+        );
+        assert_eq!(
+            goals.get("GSD.02-05").map(|g| g.as_raw_for_logic_only()),
+            Some("new goal")
+        );
+        assert_eq!(goals.len(), 2);
+    }
+
+    #[test]
+    fn a_bracket_phase_section_is_found_by_any_spelling_of_its_key() {
+        let roadmap = "## [GSD.01] v1.0\n\n### [GSD.01] 05: Old\n\nold body\n\n\
+                       ## [GSD.02] v2.0\n\n### [GSD.02] 05: New\n\nnew body\n";
+        for query in ["GSD.02-05", "gsd.02-5"] {
+            let section = phase_section(roadmap, query).expect(query);
+            assert!(section.starts_with("### [GSD.02] 05: New"), "{query}");
+            assert!(section.contains("new body"), "{query}");
+        }
+        assert!(phase_section(roadmap, "GSD.01-05")
+            .unwrap()
+            .contains("old body"));
+        assert_eq!(phase_section(roadmap, "GSD.03-05"), None);
     }
 }

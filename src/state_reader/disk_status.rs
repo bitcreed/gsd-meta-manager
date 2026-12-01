@@ -1,4 +1,6 @@
-use super::phase_identity::{custom_fold, is_custom_shaped, IdentityContext};
+use super::phase_identity::{
+    bracket_dir_token, bracket_key, custom_fold, is_custom_shaped, IdentityContext,
+};
 use super::phase_num::{PhaseIdConvention, PhaseNum};
 use super::plan_waves;
 use std::collections::{HashMap, HashSet};
@@ -721,6 +723,24 @@ pub(crate) fn plan_index(stem: &str) -> Option<(super::phase_num::PhaseNum, u32)
     Some((phase, plan))
 }
 
+/// [`plan_index`] for a bracket project's milestone-qualified stem
+/// (`GSD.02-05-01`, `GSD.02-05.03-01-setup`): the `(phase, plan)` index of the
+/// part after `CODE.MM-`, but only when the stem's qualified key is the
+/// directory's own (`dir_key`, [`bracket_key`] of its name), so a stem of
+/// another milestone or phase pairs with nothing here. An unqualified stem
+/// (`05-01`) is [`plan_index`]'s already.
+fn bracket_plan_index(
+    stem: &str,
+    dir_key: Option<&str>,
+) -> Option<(super::phase_num::PhaseNum, u32)> {
+    let dir_key = dir_key?;
+    if bracket_key(stem)? != dir_key {
+        return None;
+    }
+    let (_, rest) = stem.split_once('-')?;
+    plan_index(rest)
+}
+
 /// The plan number a plan or summary stem carries under a custom owner:
 /// `AUTH-01-login` and `AUTH-01` are plan `1` of owner `AUTH`; for a
 /// legacy-shaped owner the normalized spelling counts too (`SETUP-2` writes
@@ -918,10 +938,23 @@ fn read_verification_status(phase_dir: &Path, picked: Option<&str>) -> Verificat
 /// When the directory name is unavailable (not UTF-8), step 3 stays unscoped,
 /// as upstream with `phaseDirName` omitted (I-89i-5).
 ///
+/// **Under [`PhaseIdConvention::Bracket`]** (D-11, amendment C2; the VERIFICATION
+/// and UAT pick is the only place the convention is threaded) step 2 reads the
+/// directory's token as `extractPhaseToken(baseName, 'bracket')` does
+/// (`locatePhaseReport`, `src/verification.cts:1399-1418`, v1.24.0): the bracket
+/// directory's `PP[.SS]` ([`bracket_dir_token`]), else the non-bracket token;
+/// and step 3 filters through [`upstream_is_phase_artifact_with`]'s bracket
+/// branch. Every other convention is unchanged.
+///
 /// Only a name that the directory listing produced is returned: the token
 /// derived from the untrusted directory name is compared with listed names and
 /// never joined into a path on its own.
-fn select_phase_report<'a>(phase_dir: &Path, names: &'a [String], bare: &str) -> Option<&'a str> {
+fn select_phase_report<'a>(
+    phase_dir: &Path,
+    names: &'a [String],
+    bare: &str,
+    convention: PhaseIdConvention,
+) -> Option<&'a str> {
     let suffix = format!("-{bare}");
     let mut dashed: Vec<&'a str> = names
         .iter()
@@ -932,7 +965,14 @@ fn select_phase_report<'a>(phase_dir: &Path, names: &'a [String], bare: &str) ->
     if !dashed.is_empty() {
         let dir_name = phase_dir.file_name().and_then(|n| n.to_str());
         if let Some(dir_name) = dir_name {
-            let token = upstream_dir_token(dir_name);
+            let token = match convention {
+                PhaseIdConvention::Bracket => {
+                    bracket_dir_token(dir_name).unwrap_or_else(|| upstream_dir_token(dir_name))
+                }
+                PhaseIdConvention::Legacy | PhaseIdConvention::MilestonePrefixed => {
+                    upstream_dir_token(dir_name)
+                }
+            };
             let normalized = upstream_normalize_phase_name(&token);
             for spelling in [token, normalized] {
                 let wanted = format!("{spelling}{suffix}");
@@ -941,10 +981,9 @@ fn select_phase_report<'a>(phase_dir: &Path, names: &'a [String], bare: &str) ->
                 }
             }
         }
-        let own = dashed
-            .iter()
-            .copied()
-            .find(|n| dir_name.is_none_or(|dir| upstream_is_phase_artifact(n, dir)));
+        let own = dashed.iter().copied().find(|n| {
+            dir_name.is_none_or(|dir| upstream_is_phase_artifact_with(n, dir, convention))
+        });
         if own.is_some() {
             return own;
         }
@@ -1207,6 +1246,16 @@ pub(crate) fn infer_disk_status_owned(
     let phase_dir_name = phase_dir.file_name().and_then(|n| n.to_str());
     let is_own =
         |name: &str| phase_dir_name.is_none_or(|dir| upstream_is_phase_artifact(name, dir));
+    // A bracket project's plans and summaries may carry the milestone-qualified
+    // stem (`GSD.02-05-01-PLAN.md`) as well as the unqualified one (`05-01`,
+    // which is what gsd-core's executors write): both pair through the same
+    // `(phase, plan)` index.
+    let dir_bracket_key = (convention == PhaseIdConvention::Bracket)
+        .then(|| phase_dir_name.and_then(bracket_key))
+        .flatten();
+    let index_of = |stem: &str| {
+        plan_index(stem).or_else(|| bracket_plan_index(stem, dir_bracket_key.as_deref()))
+    };
     let mut has_context = false;
     let mut has_research = false;
     let mut has_patterns = false;
@@ -1352,7 +1401,7 @@ pub(crate) fn infer_disk_status_owned(
                 .strip_suffix("-PLAN.md")
                 .map(str::to_string)
                 .unwrap_or_default();
-            if let Some(index) = plan_index(&id) {
+            if let Some(index) = index_of(&id) {
                 plan_indices.entry(index).or_default().push(id.clone());
             } else if let Some(index) = owner.and_then(|o| plan_pair_key(&id, o)) {
                 owner_plan_indices
@@ -1412,10 +1461,19 @@ pub(crate) fn infer_disk_status_owned(
 
     // `has_verification` / `has_uat` mean "this phase's own report exists": true
     // exactly when the scoped pick returned a name (I-89i-2).
-    let verification_pick = select_phase_report(phase_dir, &verification_names, "VERIFICATION.md");
+    //
+    // The convention is threaded into this pick only (D-11, amendment C2): the
+    // CONTEXT / RESEARCH flags above stay convention-less, as upstream's router
+    // reading scopes them (`init.cts:3188`).
+    let verification_pick = select_phase_report(
+        phase_dir,
+        &verification_names,
+        "VERIFICATION.md",
+        convention,
+    );
     let has_verification = verification_pick.is_some();
     let verification_status = read_verification_status(phase_dir, verification_pick);
-    let uat_pick = select_phase_report(phase_dir, &uat_names, "UAT.md");
+    let uat_pick = select_phase_report(phase_dir, &uat_names, "UAT.md", convention);
     let has_uat = uat_pick.is_some();
     let uat_status = read_uat_status(phase_dir, uat_pick);
     let continue_here_blocking = phase_continue_here_blocking(phase_dir);
@@ -1462,7 +1520,7 @@ pub(crate) fn infer_disk_status_owned(
         let id = name.strip_suffix("-SUMMARY.md").unwrap_or("");
         let matched = if let Some(exact) = plan_ids.get(id) {
             Some(exact.clone())
-        } else if let Some(index) = plan_index(id).filter(|_| {
+        } else if let Some(index) = index_of(id).filter(|_| {
             convention != PhaseIdConvention::MilestonePrefixed || id.matches('-').count() == 1
         }) {
             match plan_indices.get(&index).map(Vec::as_slice) {
@@ -1813,11 +1871,13 @@ fn upstream_dir_token(name: &str) -> String {
 /// unfiltered fallback: an empty result is a real answer). Pure string
 /// comparison, no I/O; quick task 261201-89i.
 ///
-/// The bracket-convention branch (`:1432-1469`) is the Next-sync item 8
-/// surface (custom/bracket phase identity) and is not ported: a bracket
-/// directory derives no token segments and so gets the include-everything
-/// fail-safe, as upstream's convention-less callers do. Three fail-safes keep
-/// inclusion the safe direction:
+/// This two-argument form is the **convention-less** reading, as upstream's
+/// convention-less callers (`init.cts:3188`, `core-utils.cts:353`, `uat.cts:125`
+/// pass no convention): a bracket directory derives no token segments and so
+/// gets the include-everything fail-safe. The bracket branch (`:1432-1469`)
+/// lives in [`upstream_is_phase_artifact_with`], which only the VERIFICATION and
+/// UAT pick calls with the snapshot's convention (D-11, amendment C2). Three
+/// fail-safes keep inclusion the safe direction:
 ///
 /// 1. a directory with no token segments admits every file (`:1471`);
 /// 2. a token-less file name (`VERIFICATION.md`, `CORRECTION-VERIFICATION.md`)
@@ -1830,6 +1890,35 @@ fn upstream_dir_token(name: &str) -> String {
 /// run), each in its as-written, `normalizePhaseName` and de-padded forms,
 /// followed by `-`, `.` or `_` (`:1497-1555`).
 pub(crate) fn upstream_is_phase_artifact(file: &str, dir: &str) -> bool {
+    upstream_is_phase_artifact_with(file, dir, PhaseIdConvention::Legacy)
+}
+
+/// [`upstream_is_phase_artifact`] under an explicit convention: upstream's
+/// `isPhaseArtifact(fileName, phaseDirName, convention)`.
+///
+/// Under [`PhaseIdConvention::Bracket`], for a directory the bracket grammar
+/// reads ([`bracket_dir_token`]) this is the bracket branch verbatim
+/// (`src/phase-id.cts:1438-1468`, v1.24.0): a file whose name carries a
+/// well-formed qualified stem is the phase's own exactly when its
+/// [`bracket_key`] is the directory's, or the directory's followed by `.` (the
+/// dotted sub-phase continuation); a file with no qualified stem (the common,
+/// unqualified `05-VERIFICATION.md`) is compared on the directory's bare token
+/// through the same candidate matcher the non-bracket body uses, FIX 2
+/// included. Every other case (any other convention, a directory that is not a
+/// bracket one) runs the non-bracket body unchanged.
+pub(crate) fn upstream_is_phase_artifact_with(
+    file: &str,
+    dir: &str,
+    convention: PhaseIdConvention,
+) -> bool {
+    if convention == PhaseIdConvention::Bracket {
+        if let Some(token) = bracket_dir_token(dir) {
+            if let (Some(file_key), Some(dir_key)) = (bracket_key(file), bracket_key(dir)) {
+                return file_key == dir_key || file_key.starts_with(&format!("{dir_key}."));
+            }
+            return matches_phase_token_candidates(file, &[token]);
+        }
+    }
     let dir_segments = derive_phase_token_segments(dir);
     if dir_segments.segments.is_empty() {
         return true;
@@ -1854,12 +1943,24 @@ pub(crate) fn upstream_is_phase_artifact(file: &str, dir: &str) -> bool {
         String::new()
     };
 
+    matches_phase_token_candidates(file, &[literal, stripped_token, leading_run])
+        || dir_segments.first_letter_prefixed
+}
+
+/// `matchesPhaseTokenCandidates` (`src/phase-id.cts:1512-1520`, v1.24.0), the
+/// candidate comparison both entry paths of `isPhaseArtifact` share: the
+/// upper-cased file name must start with one of the candidate readings, each in
+/// its as-written, `normalizePhaseName` and de-padded forms, followed by `-`,
+/// `.` or `_` (`:1497-1555`); failing that, FIX 2 (`:1517-1519`) admits a
+/// token-less file name (`VERIFICATION.md`), whose containment in this phase's
+/// own directory is sufficient. An empty candidate is skipped.
+fn matches_phase_token_candidates(file: &str, raw_candidates: &[String]) -> bool {
     let upper = file.to_uppercase();
-    for raw in [literal, stripped_token, leading_run] {
+    for raw in raw_candidates {
         if raw.is_empty() {
             continue;
         }
-        let normalized = upstream_normalize_phase_name(&raw);
+        let normalized = upstream_normalize_phase_name(raw);
         let depadded = if raw.chars().all(|c| c.is_ascii_digit()) {
             let keep = raw.len().saturating_sub(1);
             let zeros = raw.bytes().take(keep).take_while(|b| *b == b'0').count();
@@ -1867,7 +1968,7 @@ pub(crate) fn upstream_is_phase_artifact(file: &str, dir: &str) -> bool {
         } else {
             raw.clone()
         };
-        for candidate in [raw, normalized, depadded] {
+        for candidate in [raw.clone(), normalized, depadded] {
             let candidate = candidate.to_uppercase();
             if let Some(rest) = upper.strip_prefix(candidate.as_str()) {
                 if ["-", ".", "_"].iter().any(|sep| rest.starts_with(sep)) {
@@ -1876,10 +1977,7 @@ pub(crate) fn upstream_is_phase_artifact(file: &str, dir: &str) -> bool {
             }
         }
     }
-    if derive_phase_token_segments(file).segments.is_empty() {
-        return true;
-    }
-    dir_segments.first_letter_prefixed
+    derive_phase_token_segments(file).segments.is_empty()
 }
 
 /// `^[A-Za-z]{1,3}[0-9]` (`phase-id.cts:1189`).
@@ -2040,6 +2138,9 @@ pub fn find_phase_dir_with(
     phase_number: &str,
     identity: &IdentityContext,
 ) -> Option<PathBuf> {
+    if identity.is_bracket() {
+        return find_phase_dir_bracket(planning_dir, phase_number, identity);
+    }
     if !identity.is_custom() {
         return find_phase_dir_in(planning_dir, phase_number, identity.config.convention);
     }
@@ -2059,6 +2160,80 @@ pub fn find_phase_dir_with(
     for (dir, names) in archived_listings(planning_dir) {
         let markers = archive_markers(identity, &dir);
         match select_custom_dir(&names, phase_number, identity, markers, convention) {
+            DirSelection::One(name) => return Some(dir.join(name)),
+            DirSelection::Ambiguous => return None,
+            DirSelection::Missing => {}
+        }
+    }
+    None
+}
+
+/// Resolve `phase_number` against the directory names of ONE listing under the
+/// bracket convention (D-10). Port of `matchPhaseDirs`' bracket handling
+/// (`src/phase-id.cts:2038-2110`, v1.24.0, `matchPhaseDirs` :2085-2090):
+///
+/// 1. The query is qualified when it already is (`GSD.02-05`, padding and case
+///    folded) or when it is a bare token and the active milestone qualifies it
+///    (`05`, `5` -> `GSD.02-05`). Every directory whose [`bracket_key`] is that
+///    key matches: one is the directory, two or more are ambiguous. A bare query
+///    therefore never reaches another milestone's `GSD.01-05-*`.
+/// 2. A qualified query that found nothing is [`DirSelection::Missing`]: falling
+///    through would re-admit the cross-milestone match the qualification exists
+///    to prevent (`phaseTokenMatches` returns unconditionally on a qualified
+///    query, `:1693-1697`).
+/// 3. Otherwise (a bare token, or a qualified one of the active milestone) the
+///    migration window: the legacy matcher over the directories that are not
+///    bracket-qualified, so a project mid-migration still finds `05-real-work`.
+///
+/// A display-form query (`[GSD.02] 05`) and a bare token with no active
+/// milestone reach no bracket directory.
+fn select_bracket_dir(
+    names: &[String],
+    phase_number: &str,
+    identity: &IdentityContext,
+) -> DirSelection {
+    if let Some(want) = identity.bracket_query_key(phase_number) {
+        let hits: Vec<&String> = names
+            .iter()
+            .filter(|name| bracket_key(name).as_deref() == Some(want.as_str()))
+            .collect();
+        match hits.as_slice() {
+            [] => {}
+            [one] => return DirSelection::One((*one).clone()),
+            _ => return DirSelection::Ambiguous,
+        }
+    }
+    let query = phase_number.trim();
+    if bracket_key(query).is_some() && identity.bracket_bare_token(query).is_none() {
+        // A qualified query of another milestone has no unqualified spelling.
+        return DirSelection::Missing;
+    }
+    let Some(token) = identity.bracket_bare_token(query) else {
+        return DirSelection::Missing;
+    };
+    let legacy: Vec<String> = names
+        .iter()
+        .filter(|name| bracket_key(name).is_none())
+        .cloned()
+        .collect();
+    select_phase_dir(&legacy, &token, PhaseIdConvention::Bracket)
+}
+
+/// [`find_phase_dir_with`] for a bracket project: `phases/` first, then each
+/// archived milestone's listing, an ambiguous live result stopping the search.
+fn find_phase_dir_bracket(
+    planning_dir: &Path,
+    phase_number: &str,
+    identity: &IdentityContext,
+) -> Option<PathBuf> {
+    let phases_dir = planning_dir.join("phases");
+    match select_bracket_dir(&subdir_names(&phases_dir), phase_number, identity) {
+        DirSelection::One(name) => return Some(phases_dir.join(name)),
+        DirSelection::Ambiguous => return None,
+        DirSelection::Missing => {}
+    }
+    for (dir, names) in archived_listings(planning_dir) {
+        match select_bracket_dir(&names, phase_number, identity) {
             DirSelection::One(name) => return Some(dir.join(name)),
             DirSelection::Ambiguous => return None,
             DirSelection::Missing => {}
@@ -2154,6 +2329,25 @@ pub fn infer_phase_status_with(
     identity: &IdentityContext,
 ) -> DiskInference {
     let convention = identity.config.convention;
+    if identity.is_bracket() {
+        for (_, names) in archived_listings(planning_dir) {
+            if let DirSelection::One(_) = select_bracket_dir(&names, phase_number, identity) {
+                // Archived: always Complete, as in `infer_phase_status`.
+                return DiskInference {
+                    status: DiskStatus::Complete,
+                    ..Default::default()
+                };
+            }
+        }
+        let phases_dir = planning_dir.join("phases");
+        return match select_bracket_dir(&subdir_names(&phases_dir), phase_number, identity) {
+            DirSelection::One(name) => infer_disk_status_with(&phases_dir.join(name), convention),
+            DirSelection::Ambiguous | DirSelection::Missing => DiskInference {
+                status: DiskStatus::NoDirectory,
+                ..Default::default()
+            },
+        };
+    }
     if !identity.is_custom() {
         return infer_phase_status(planning_dir, phase_number, convention);
     }
@@ -5099,6 +5293,311 @@ actuals:
         assert_eq!(
             infer_phase_status_with(&planning, "5", &identity),
             infer_phase_status(&planning, "5", PhaseIdConvention::Legacy)
+        );
+    }
+
+    // ---- bracket ids (ADR-612): directories, report scope, stems -------------
+
+    const BRACKET: PhaseIdConvention = PhaseIdConvention::Bracket;
+
+    /// A bracket project's planning dir (`GSD`, STATE milestone `v2.0`, so
+    /// `GSD.02` is active) with `files` (relative to `.planning/`) written.
+    fn bracket_tree(
+        files: &[(&str, &str)],
+    ) -> (tempfile::TempDir, std::path::PathBuf, IdentityContext) {
+        let td = tempdir().unwrap();
+        let planning = td.path().join(".planning");
+        fs::create_dir_all(planning.join("phases")).unwrap();
+        for (rel, body) in files {
+            let path = planning.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let config = IdentityConfig {
+            convention: BRACKET,
+            naming: PhaseNaming::Sequential,
+            project_code: Some("GSD".to_string()),
+        };
+        let identity = IdentityContext::build(config, None, &planning, "v2.0");
+        (td, planning, identity)
+    }
+
+    fn report(status: &str) -> String {
+        format!("---\nstatus: {status}\n---\n\n# Report\n")
+    }
+
+    #[test]
+    fn the_bracket_branch_of_is_phase_artifact_scopes_on_the_qualified_key() {
+        let dir = "GSD.02-05-real-work";
+        for own in [
+            "05-VERIFICATION.md",
+            "5-VERIFICATION.md",
+            "05.1-CONTEXT.md",
+            "GSD.02-05-VERIFICATION.md",
+            "gsd.02-5-VERIFICATION.md",
+            "GSD.02-05.1-UAT.md",
+            "VERIFICATION.md",
+            "05-01-PLAN.md",
+        ] {
+            assert!(upstream_is_phase_artifact_with(own, dir, BRACKET), "{own}");
+        }
+        for foreign in [
+            "03-VERIFICATION.md",
+            "GSD.01-05-VERIFICATION.md",
+            "GSD.02-06-VERIFICATION.md",
+            "02-01-VERIFICATION.md",
+        ] {
+            assert!(
+                !upstream_is_phase_artifact_with(foreign, dir, BRACKET),
+                "{foreign}"
+            );
+        }
+        // A sub-phase directory owns its own dotted files, not its parent's.
+        assert!(upstream_is_phase_artifact_with(
+            "05.03-VERIFICATION.md",
+            "GSD.02-05.03-sub",
+            BRACKET
+        ));
+        assert!(!upstream_is_phase_artifact_with(
+            "05-VERIFICATION.md",
+            "GSD.02-05.03-sub",
+            BRACKET
+        ));
+    }
+
+    #[test]
+    fn the_bracket_convention_changes_nothing_for_a_directory_that_is_not_a_bracket_one() {
+        for (file, dir) in [
+            ("03-VERIFICATION.md", "05-real-work"),
+            ("05-VERIFICATION.md", "05-real-work"),
+            ("VERIFICATION.md", "XR-03-x"),
+            ("02-VERIFICATION.md", "P0.3-2-slug"),
+            ("03-VERIFICATION.md", "GSD.2-05-malformed"),
+        ] {
+            let legacy = upstream_is_phase_artifact(file, dir);
+            assert_eq!(
+                upstream_is_phase_artifact_with(file, dir, PhaseIdConvention::Legacy),
+                legacy
+            );
+            assert_eq!(
+                upstream_is_phase_artifact_with(file, dir, BRACKET),
+                legacy,
+                "{file} in {dir}"
+            );
+        }
+        // And a bracket directory read WITHOUT the convention keeps upstream's
+        // include-everything fail-safe, as its convention-less callers do.
+        assert!(upstream_is_phase_artifact(
+            "03-VERIFICATION.md",
+            "GSD.02-05-real-work"
+        ));
+    }
+
+    #[test]
+    fn a_bracket_directory_picks_its_own_report_and_ignores_a_foreign_one() {
+        let (_td, planning, identity) = bracket_tree(&[
+            ("phases/GSD.02-05-real-work/05-01-PLAN.md", "---\n---\n"),
+            ("phases/GSD.02-05-real-work/05-01-SUMMARY.md", "---\n---\n"),
+            (
+                "phases/GSD.02-05-real-work/05-VERIFICATION.md",
+                &report("gaps_found"),
+            ),
+            (
+                "phases/GSD.02-05-real-work/03-VERIFICATION.md",
+                &report("passed"),
+            ),
+        ]);
+        let r = infer_phase_status_with(&planning, "05", &identity);
+        assert_eq!(r.status, DiskStatus::Executed);
+        assert!(r.has_verification);
+        assert_eq!(r.verification_status, VerificationStatus::GapsFound);
+
+        // Only another phase's passed report: the phase has none of its own.
+        let (_td, planning, identity) = bracket_tree(&[
+            ("phases/GSD.02-05-real-work/05-01-PLAN.md", "---\n---\n"),
+            ("phases/GSD.02-05-real-work/05-01-SUMMARY.md", "---\n---\n"),
+            (
+                "phases/GSD.02-05-real-work/03-VERIFICATION.md",
+                &report("passed"),
+            ),
+        ]);
+        let r = infer_phase_status_with(&planning, "GSD.02-05", &identity);
+        assert_eq!(r.status, DiskStatus::Executed);
+        assert!(!r.has_verification);
+        assert_eq!(r.verification_status, VerificationStatus::Missing);
+
+        // The qualified artifact of the phase itself is its own.
+        let (_td, planning, identity) = bracket_tree(&[
+            ("phases/GSD.02-05-real-work/05-01-PLAN.md", "---\n---\n"),
+            ("phases/GSD.02-05-real-work/05-01-SUMMARY.md", "---\n---\n"),
+            (
+                "phases/GSD.02-05-real-work/GSD.02-05-VERIFICATION.md",
+                &report("passed"),
+            ),
+            (
+                "phases/GSD.02-05-real-work/GSD.01-05-VERIFICATION.md",
+                &report("gaps_found"),
+            ),
+        ]);
+        let r = infer_phase_status_with(&planning, "05", &identity);
+        assert_eq!(r.verification_status, VerificationStatus::Passed);
+        assert_eq!(r.status, DiskStatus::Complete);
+    }
+
+    #[test]
+    fn a_foreign_context_still_makes_a_bracket_phase_discussed() {
+        // CONTEXT stays convention-less (amendment C2): gsd-core's router reading
+        // scopes it without the convention (`init.cts:3188`), so a foreign
+        // `03-CONTEXT.md` is this phase's.
+        let (_td, planning, identity) =
+            bracket_tree(&[("phases/GSD.02-05-real-work/03-CONTEXT.md", "# C\n")]);
+        let r = infer_phase_status_with(&planning, "05", &identity);
+        assert!(r.has_context);
+        assert_eq!(r.status, DiskStatus::Discussed);
+    }
+
+    #[test]
+    fn bracket_plans_and_summaries_pair_by_unqualified_and_qualified_stem() {
+        let plan = "---\n---\n";
+        let counts = |query: &str, dir: &str, files: &[&str]| {
+            let owned: Vec<(String, &str)> = files
+                .iter()
+                .map(|f| (format!("phases/{dir}/{f}"), plan))
+                .collect();
+            let borrowed: Vec<(&str, &str)> = owned.iter().map(|(p, b)| (p.as_str(), *b)).collect();
+            let (_td, planning, identity) = bracket_tree(&borrowed);
+            let r = infer_phase_status_with(&planning, query, &identity);
+            (r.plan_count, r.summary_count)
+        };
+        let dir = "GSD.02-05-real-work";
+        let phase = "GSD.02-05";
+        assert_eq!(
+            counts(phase, dir, &["05-01-PLAN.md", "05-01-SUMMARY.md"]),
+            (1, 1)
+        );
+        assert_eq!(
+            counts(
+                phase,
+                dir,
+                &["GSD.02-05-01-PLAN.md", "GSD.02-05-01-SUMMARY.md"]
+            ),
+            (1, 1)
+        );
+        // Mixed spellings of one plan index pair.
+        assert_eq!(
+            counts(
+                phase,
+                dir,
+                &["05-01-login-PLAN.md", "GSD.02-05-01-SUMMARY.md"]
+            ),
+            (1, 1)
+        );
+        // A summary qualified for another milestone or phase pairs with nothing.
+        assert_eq!(
+            counts(phase, dir, &["05-01-PLAN.md", "GSD.01-05-01-SUMMARY.md"]),
+            (1, 0)
+        );
+        assert_eq!(
+            counts(phase, dir, &["05-01-PLAN.md", "GSD.02-06-01-SUMMARY.md"]),
+            (1, 0)
+        );
+        // A sub-phase directory counts its own dotted plans, qualified or not.
+        assert_eq!(
+            counts(
+                "GSD.02-05.03",
+                "GSD.02-05.03-sub",
+                &["05.03-01-PLAN.md", "GSD.02-05.03-01-SUMMARY.md"]
+            ),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn a_bracket_query_selects_the_directory_of_its_own_milestone() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (_td, _planning, identity) = bracket_tree(&[]);
+        let one = |s: &str| DirSelection::One(s.to_string());
+        let dirs = names(&[
+            "GSD.01-05-old",
+            "GSD.02-05-real-work",
+            "GSD.02-05.03-sub",
+            "GSD.2-05-malformed",
+            "GSD.02-12A-letter",
+        ]);
+        for (query, want) in [
+            ("05", one("GSD.02-05-real-work")),
+            ("5", one("GSD.02-05-real-work")),
+            ("GSD.02-05", one("GSD.02-05-real-work")),
+            ("gsd.02-5", one("GSD.02-05-real-work")),
+            ("GSD.01-05", one("GSD.01-05-old")),
+            ("05.03", one("GSD.02-05.03-sub")),
+            ("GSD.02-05.03", one("GSD.02-05.03-sub")),
+            // No directory of its own, and no borrowing across milestones.
+            ("07", DirSelection::Missing),
+            ("GSD.01-07", DirSelection::Missing),
+            ("GSD.03-05", DirSelection::Missing),
+            ("12", DirSelection::Missing),
+            // The display form names nothing.
+            ("[GSD.02] 05", DirSelection::Missing),
+        ] {
+            assert_eq!(select_bracket_dir(&dirs, query, &identity), want, "{query}");
+        }
+        // Two directories of one phase refuse, as `searchPhaseInDir` does.
+        let two = names(&["GSD.02-05-a", "GSD.02-05-b"]);
+        assert_eq!(
+            select_bracket_dir(&two, "05", &identity),
+            DirSelection::Ambiguous
+        );
+    }
+
+    #[test]
+    fn a_bracket_project_in_the_migration_window_still_finds_a_numbered_directory() {
+        let (_td, _planning, identity) = bracket_tree(&[]);
+        let dirs: Vec<String> = ["05-legacy", "GSD.01-05-old", "GSD.01-07-old"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let one = |s: &str| DirSelection::One(s.to_string());
+        // A bare token, and the active milestone's own key, reach the legacy
+        // directory; another milestone's key (or bare token) never does.
+        for query in ["05", "GSD.02-05"] {
+            assert_eq!(
+                select_bracket_dir(&dirs, query, &identity),
+                one("05-legacy")
+            );
+        }
+        assert_eq!(
+            select_bracket_dir(&dirs, "GSD.01-05", &identity),
+            one("GSD.01-05-old")
+        );
+        assert_eq!(
+            select_bracket_dir(&dirs, "GSD.01-06", &identity),
+            DirSelection::Missing
+        );
+        assert_eq!(
+            select_bracket_dir(&dirs, "07", &identity),
+            DirSelection::Missing,
+            "07 is GSD.02-07, not GSD.01-07"
+        );
+    }
+
+    #[test]
+    fn an_archived_bracket_phase_is_complete_and_never_borrowed_by_a_bare_token() {
+        let (_td, planning, identity) = bracket_tree(&[(
+            "milestones/v1.0-phases/GSD.01-05-old/05-01-PLAN.md",
+            "---\n---\n",
+        )]);
+        assert_eq!(
+            infer_phase_status_with(&planning, "GSD.01-05", &identity).status,
+            DiskStatus::Complete
+        );
+        assert_eq!(
+            infer_phase_status_with(&planning, "05", &identity).status,
+            DiskStatus::NoDirectory
+        );
+        assert_eq!(
+            dir_name(find_phase_dir_with(&planning, "GSD.01-05", &identity)).as_deref(),
+            Some("GSD.01-05-old")
         );
     }
 }

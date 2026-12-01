@@ -325,10 +325,26 @@ impl ProjectState {
     /// argv target, a `**Depends on**:` reference, a STATE.md table cell —
     /// goes through this rather than `==` on `RoadmapPhase::number`, which is
     /// the roadmap's first-seen spelling and nothing more.
+    ///
+    /// **Bracket projects** store a phase by its qualified key (`GSD.02-05`) but
+    /// gsd-core prints, and a person types, the bare token (`05`): when no phase
+    /// is written like `id`, a bare token is qualified with the active milestone
+    /// and looked up again ([`phase_identity::IdentityContext::resolve`]). A
+    /// qualified id reaches any milestone's phase; the display form
+    /// (`[GSD.02] 05`) and a bare token with no active milestone reach none.
     pub fn roadmap_phase(&self, id: &str) -> Option<&roadmap_md::RoadmapPhase> {
         self.phases
             .iter()
             .find(|phase| self.identity.same(&phase.number, id))
+            .or_else(|| {
+                if !self.identity.is_bracket() {
+                    return None;
+                }
+                let resolved = self.identity.resolve(id)?;
+                self.phases
+                    .iter()
+                    .find(|phase| self.identity.same(&phase.number, &resolved))
+            })
     }
 
     /// The disk inference for a written phase id, pad-insensitively.
@@ -1278,10 +1294,32 @@ pub fn parse_project_state_with(
     let mut current_phase_number: Option<phase_num::PhaseNum> = None;
     let mut current_phase_id: Option<String> = None;
     // The non-numeric twin of `current_phase_number`: only a custom project's
-    // frontier can be a non-numeric id (D-09).
+    // frontier, or a bracket project's (its qualified key), can be a non-numeric
+    // id (D-09).
     let frontier_id = |identity: &phase_identity::IdentityContext, number: &str| {
-        (identity.is_custom() && phase_num::PhaseNum::parse(number).is_none())
-            .then(|| number.to_string())
+        let custom = identity.is_custom() && phase_num::PhaseNum::parse(number).is_none();
+        let bracket = identity.is_bracket() && phase_identity::bracket_key(number).is_some();
+        (custom || bracket).then(|| number.to_string())
+    };
+    // The bare in-milestone number of the frontier: a bracket key reads as its
+    // `PP[.SS]` token when it belongs to the active milestone [inferred], every
+    // other id as `PhaseNum` always did.
+    let frontier_number = |identity: &phase_identity::IdentityContext, number: &str| {
+        if identity.is_bracket() && phase_identity::bracket_key(number).is_some() {
+            return identity
+                .bracket_bare_token(number)
+                .and_then(|token| phase_num::PhaseNum::parse(&token));
+        }
+        phase_num::PhaseNum::parse(number)
+    };
+    // The frontier is a phase of the active milestone: a bracket phase of any
+    // other milestone is history or future, and with no active milestone no
+    // bracket phase can be told apart [inferred]. Every other phase, and every
+    // phase of a project that is not bracket, is in scope.
+    let in_frontier_scope = |identity: &phase_identity::IdentityContext, number: &str| {
+        !identity.is_bracket()
+            || phase_identity::bracket_key(number).is_none()
+            || identity.bracket_bare_token(number).is_some()
     };
     for phase in &state.phases {
         let inference =
@@ -1312,10 +1350,12 @@ pub fn parse_project_state_with(
         // below `Executed` is included automatically and one inserted above it
         // is not — which is the behaviour a threshold wants and the reason this
         // is a comparison rather than a list of variants.
-        if current_phase_inference.is_none() && inference.status < disk_status::DiskStatus::Executed
+        if current_phase_inference.is_none()
+            && inference.status < disk_status::DiskStatus::Executed
+            && in_frontier_scope(&state.identity, &phase.number)
         {
             current_phase_inference = Some(inference.clone());
-            current_phase_number = phase_num::PhaseNum::parse(&phase.number);
+            current_phase_number = frontier_number(&state.identity, &phase.number);
             current_phase_id = frontier_id(&state.identity, &phase.number);
         }
         state
@@ -1326,9 +1366,14 @@ pub fn parse_project_state_with(
     // when some of them are still awaiting verification, which is the same
     // threshold the loop above uses and for the same reason.
     if current_phase_inference.is_none() && !state.phases.is_empty() {
-        if let Some(last) = state.phases.last() {
+        if let Some(last) = state
+            .phases
+            .iter()
+            .rev()
+            .find(|phase| in_frontier_scope(&state.identity, &phase.number))
+        {
             current_phase_inference = state.phase_disk_statuses.get(&last.number).cloned();
-            current_phase_number = phase_num::PhaseNum::parse(&last.number);
+            current_phase_number = frontier_number(&state.identity, &last.number);
             current_phase_id = frontier_id(&state.identity, &last.number);
         }
     }
@@ -1345,6 +1390,16 @@ pub fn parse_project_state_with(
             .filter(|id| {
                 phase_num::PhaseNum::parse(id).is_none() && state.identity.is_declared(id)
             });
+    }
+    // A bracket `current_phase: 05` stays bare in STATE.md and names a phase of
+    // the active milestone: it resolves to the qualified key (`GSD.02-05`), while
+    // `state_md_phase_number` keeps the in-milestone number. Text the active
+    // milestone cannot qualify names no bracket phase.
+    if state.identity.is_bracket() {
+        state.state_md_phase_id = state_md_current_phase_text
+            .as_deref()
+            .and_then(|text| state.identity.phase_from_prose(text))
+            .filter(|id| phase_identity::bracket_key(id).is_some());
     }
 
     // Count backlog items
@@ -2793,7 +2848,8 @@ mod tests {
             "{}",
             "{\"phase_id_convention\": \"\"}",
             "{\"phase_id_convention\": \"sequential\"}",
-            "{\"phase_id_convention\": \"bracket\"}",
+            "{\"phase_id_convention\": \"Bracket\"}",
+            "{\"phase_id_convention\": \"BRACKET\"}",
             "{\"phase_id_convention\": \"Milestone-Prefixed\"}",
             "{\"phase_id_convention\": 7}",
         ] {
@@ -2804,6 +2860,12 @@ mod tests {
                 "{config}"
             );
         }
+        // Only the exact string `bracket` opts in (ADR-612).
+        let td = mp_tree(Some("{\"phase_id_convention\": \"bracket\"}"));
+        assert_eq!(
+            phase_id_convention(&td.path().join(".planning")),
+            phase_num::PhaseIdConvention::Bracket
+        );
     }
 
     #[test]
@@ -3018,5 +3080,190 @@ mod tests {
         };
         assert_eq!(state.active_phase_id(), "4");
         assert_eq!(state.identity, phase_identity::IdentityContext::default());
+    }
+
+    // ---- bracket ids (ADR-612) ------------------------------------------------
+
+    const BRACKET_CODE: &str = "{\"phase_id_convention\":\"bracket\",\"project_code\":\"GSD\"}";
+    const PLAN_FILE: &str = "---\nphase: x\n---\n\n# Plan\n";
+    const SUMMARY_FILE: &str = "---\nphase: x\nstatus: complete\n---\n\n# Summary\n";
+
+    /// A bracket project: milestone `v1.0` (`[GSD.01] 05`) and the active `v2.0`
+    /// (`[GSD.02] 01` and `05`), STATE.md naming `milestone: v2.0` plus
+    /// `state_extra` frontmatter lines, and `files` under `.planning/phases/`.
+    fn bracket_project(config: &str, state_extra: &str, files: &[(&str, &str)]) -> TempDir {
+        let td = TempDir::new().unwrap();
+        let planning = td.path().join(".planning");
+        fs::create_dir_all(planning.join("phases")).unwrap();
+        fs::write(planning.join("config.json"), config).unwrap();
+        fs::write(
+            planning.join("ROADMAP.md"),
+            "# Roadmap\n\n## [GSD.01] v1.0\n\n\
+             - [ ] **[GSD.01] 05: Old** - a\n\n\
+             ### [GSD.01] 05: Old\n\n**Goal**: old goal\n\n\
+             ## [GSD.02] v2.0\n\n\
+             - [ ] **[GSD.02] 01: Setup** - b\n- [ ] **[GSD.02] 05: Real work** - c\n\n\
+             ### [GSD.02] 01: Setup\n\n**Goal**: setup goal\n\n\
+             ### [GSD.02] 05: Real work\n\n**Goal**: real goal\n",
+        )
+        .unwrap();
+        fs::write(
+            planning.join("STATE.md"),
+            format!("---\nmilestone: v2.0\nstatus: executing\n{state_extra}---\n\n# State\n"),
+        )
+        .unwrap();
+        for (rel, body) in files {
+            let path = planning.join("phases").join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        td
+    }
+
+    #[test]
+    fn a_bracket_phase_is_stored_by_its_qualified_key_per_milestone() {
+        let td = bracket_project(BRACKET_CODE, "", &[]);
+        let state = parse_project_state(&td.path().join(".planning"));
+        let numbers: Vec<&str> = state.phases.iter().map(|p| p.number.as_str()).collect();
+        assert_eq!(numbers, ["GSD.01-05", "GSD.02-01", "GSD.02-05"]);
+        assert_eq!(state.identity.active_milestone.as_deref(), Some("GSD.02"));
+        assert_eq!(
+            state.phase_id_convention,
+            phase_num::PhaseIdConvention::Bracket
+        );
+        // The two `05`s never merge, and each keeps its own name and goal.
+        let real = state.roadmap_phase("GSD.02-05").unwrap();
+        assert_eq!(real.name, "Real work");
+        assert_eq!(
+            state
+                .phase_goals
+                .get("GSD.02-05")
+                .map(|g| g.as_raw_for_logic_only()),
+            Some("real goal")
+        );
+        assert_eq!(
+            state
+                .phase_goals
+                .get("GSD.01-05")
+                .map(|g| g.as_raw_for_logic_only()),
+            Some("old goal")
+        );
+        // The milestone section is found by its `vX.Y` heading, so STATE's
+        // `milestone: v2.0` makes exactly its keys current.
+        assert!(state.in_current_milestone("GSD.02-05"));
+        assert!(state.in_current_milestone("GSD.02-01"));
+        assert!(!state.in_current_milestone("GSD.01-05"));
+    }
+
+    #[test]
+    fn a_bare_bracket_token_names_the_active_milestone_s_phase() {
+        let td = bracket_project(BRACKET_CODE, "", &[]);
+        let state = parse_project_state(&td.path().join(".planning"));
+        let number = |id: &str| state.roadmap_phase(id).map(|p| p.number.as_str());
+        for bare in ["05", "5", "GSD.02-05", "gsd.02-5", "GSD.02-05-real-work"] {
+            assert_eq!(number(bare), Some("GSD.02-05"), "{bare}");
+        }
+        assert_eq!(number("GSD.01-05"), Some("GSD.01-05"));
+        // The display form is no identity (T-40-06), a malformed id names none.
+        for none in ["[GSD.02] 05", "GSD.2-05", "05A", "07", "05.03.07"] {
+            assert_eq!(number(none), None, "{none}");
+        }
+    }
+
+    #[test]
+    fn a_bracket_project_without_an_active_milestone_resolves_no_bare_token() {
+        for (config, state_extra) in [
+            // No project code: no `CODE.MM`.
+            ("{\"phase_id_convention\":\"bracket\"}", ""),
+            // A STATE milestone that does not parse.
+            (BRACKET_CODE, "milestone: next\n"),
+        ] {
+            let td = bracket_project(config, state_extra, &[]);
+            let state = parse_project_state(&td.path().join(".planning"));
+            assert_eq!(state.identity.active_milestone, None, "{config}");
+            assert!(state.roadmap_phase("05").is_none(), "{config}");
+            // A qualified id still names its phase.
+            assert!(state.roadmap_phase("GSD.02-05").is_some(), "{config}");
+        }
+    }
+
+    #[test]
+    fn a_bare_bracket_token_reads_its_own_milestone_s_directory() {
+        let td = bracket_project(
+            BRACKET_CODE,
+            "",
+            &[
+                ("GSD.01-05-old/05-01-PLAN.md", PLAN_FILE),
+                ("GSD.02-05-real-work/05-01-PLAN.md", PLAN_FILE),
+            ],
+        );
+        let planning = td.path().join(".planning");
+        let state = parse_project_state(&planning);
+        for id in ["05", "GSD.02-05"] {
+            assert_eq!(
+                state.disk_status_for(id).map(|i| i.status),
+                Some(disk_status::DiskStatus::Planned),
+                "{id}"
+            );
+            let dir = disk_status::find_phase_dir_with(&planning, id, &state.identity)
+                .unwrap_or_else(|| panic!("{id} finds a directory"));
+            assert!(dir.ends_with("GSD.02-05-real-work"), "{id}: {dir:?}");
+        }
+        let old = disk_status::find_phase_dir_with(&planning, "GSD.01-05", &state.identity)
+            .expect("a qualified query reaches another milestone");
+        assert!(old.ends_with("GSD.01-05-old"));
+        // A phase with no directory of its own never borrows a sibling's.
+        assert_eq!(
+            state.disk_status_for("GSD.02-01").map(|i| i.status),
+            Some(disk_status::DiskStatus::NoDirectory)
+        );
+    }
+
+    #[test]
+    fn a_bracket_current_phase_resolves_against_the_active_milestone() {
+        let td = bracket_project(
+            BRACKET_CODE,
+            "current_phase: 05\n",
+            &[
+                ("GSD.02-01-setup/01-01-PLAN.md", PLAN_FILE),
+                ("GSD.02-01-setup/01-01-SUMMARY.md", SUMMARY_FILE),
+                ("GSD.02-05-real-work/05-01-PLAN.md", PLAN_FILE),
+            ],
+        );
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert_eq!(state.state_md_phase_id.as_deref(), Some("GSD.02-05"));
+        // The in-milestone number stays what STATE.md wrote.
+        assert_eq!(state.state_md_phase_number, phase_num::PhaseNum::parse("5"));
+        // The frontier skips the other milestone's undirectoried `GSD.01-05`
+        // and the executed `GSD.02-01`: it is the planned `GSD.02-05`.
+        assert_eq!(state.current_phase_id.as_deref(), Some("GSD.02-05"));
+        assert_eq!(state.current_phase_number, phase_num::PhaseNum::parse("5"));
+        assert_eq!(state.active_phase_id(), "GSD.02-05");
+        let real = state.roadmap_phase("05").unwrap();
+        assert_eq!(state.phase_marker(real), PhaseMarker::Current);
+        let setup = state.roadmap_phase("01").unwrap();
+        assert_eq!(state.phase_marker(setup), PhaseMarker::Done);
+    }
+
+    #[test]
+    fn bracket_wins_over_custom_naming() {
+        let config = "{\"phase_id_convention\":\"bracket\",\"phase_naming\":\"custom\",\"project_code\":\"GSD\"}";
+        let td = bracket_project(
+            config,
+            "",
+            &[
+                ("GSD.02-05-real-work/.phase-id", "AUTH\n"),
+                ("GSD.02-05-real-work/05-01-PLAN.md", PLAN_FILE),
+            ],
+        );
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert!(!state.identity.is_custom());
+        assert!(state.identity.markers.is_empty(), "no .phase-id is read");
+        assert!(state.identity.declared.is_empty());
+        assert_eq!(state.phases.len(), 3);
+        assert_eq!(
+            state.disk_status_for("05").map(|i| i.status),
+            Some(disk_status::DiskStatus::Planned)
+        );
     }
 }

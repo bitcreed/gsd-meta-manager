@@ -1009,8 +1009,14 @@ pub fn decide(state: &ProjectState, target_phase: &str) -> Decision {
     // context (D-12, D-13): the declared id, verbatim, when it is command-safe;
     // an id outside `[A-Za-z0-9._-]` (or led by `-`) is never launched, and no
     // shell quoting is invented (T-40-04).
-    let spelled = if state.identity.is_custom()
-        && crate::state_reader::phase_num::PhaseNum::parse(&roadmap_phase.number).is_none()
+    //
+    // **A bracket project always spells the command from the resolved phase**
+    // (D-12), whatever the argv spelling: `5`, `05` and `GSD.02-05` all run
+    // `/gsd-execute-phase 05`, a phase of another milestone `GSD.01-05`. The
+    // display form `[GSD.02] 05` never reaches a command (T-40-06).
+    let spelled = if state.identity.is_bracket()
+        || (state.identity.is_custom()
+            && crate::state_reader::phase_num::PhaseNum::parse(&roadmap_phase.number).is_none())
     {
         match state.identity.command_spelling(&roadmap_phase.number) {
             Some(spelling) => spelling,
@@ -2272,6 +2278,103 @@ mod tests {
                 assert_eq!(detail, "GHOST");
             }
             other => panic!("expected a Park, got {other:?}"),
+        }
+    }
+
+    /// A bracket-convention state (ADR-612) for project code `GSD` and STATE
+    /// milestone `v2.0` (so `GSD.02` is active), whose roadmap holds `ids`
+    /// (qualified keys, as the reader stores them).
+    fn bracket_state(ids: &[&str], statuses: &[(&str, DiskStatus)]) -> ProjectState {
+        use crate::state_reader::phase_identity::{IdentityConfig, IdentityContext};
+        use crate::state_reader::phase_num::PhaseIdConvention;
+        let mut state = state_with(ids, statuses);
+        state.phase_id_convention = PhaseIdConvention::Bracket;
+        state.identity = IdentityContext {
+            config: IdentityConfig {
+                convention: PhaseIdConvention::Bracket,
+                project_code: Some("GSD".to_string()),
+                ..Default::default()
+            },
+            active_milestone: Some("GSD.02".to_string()),
+            ..Default::default()
+        };
+        state
+    }
+
+    #[test]
+    fn a_bracket_target_runs_the_bare_command_gsd_core_prints_for_the_active_milestone() {
+        let state = bracket_state(
+            &["GSD.01-05", "GSD.02-05"],
+            &[
+                ("GSD.01-05", DiskStatus::Planned),
+                ("GSD.02-05", DiskStatus::Planned),
+            ],
+        );
+        // One phase, spelled any way: one decision, one command.
+        for target in ["5", "05", "GSD.02-05", "gsd.02-5"] {
+            match decide(&state, target) {
+                Decision::Run { command, .. } => {
+                    assert_eq!(command, "/gsd-execute-phase 05", "target {target}")
+                }
+                other => panic!("target {target}: expected a Run, got {other:?}"),
+            }
+        }
+        // The same number in another milestone is another phase and command.
+        match decide(&state, "GSD.01-05") {
+            Decision::Run { command, .. } => assert_eq!(command, "/gsd-execute-phase GSD.01-05"),
+            other => panic!("expected a Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bracket_display_form_or_unqualifiable_target_is_unverified_and_never_launched() {
+        let state = bracket_state(&["GSD.02-05"], &[("GSD.02-05", DiskStatus::Planned)]);
+        for target in ["[GSD.02] 05", "GSD.2-5", "07", "05A"] {
+            match decide(&state, target) {
+                Decision::Park { reason, detail } => {
+                    assert_eq!(reason, RouterReason::StateUnverified, "{target}");
+                    assert_eq!(detail, target);
+                }
+                other => panic!("{target}: expected a Park, got {other:?}"),
+            }
+        }
+        // Without an active milestone a bare token resolves to nothing: the
+        // router parks rather than guess, while a qualified target still runs.
+        let mut no_milestone = bracket_state(&["GSD.02-05"], &[("GSD.02-05", DiskStatus::Planned)]);
+        no_milestone.identity.active_milestone = None;
+        assert!(matches!(
+            decide(&no_milestone, "05"),
+            Decision::Park {
+                reason: RouterReason::StateUnverified,
+                ..
+            }
+        ));
+        match decide(&no_milestone, "GSD.02-05") {
+            Decision::Run { command, .. } => {
+                assert_eq!(command, "/gsd-execute-phase GSD.02-05")
+            }
+            other => panic!("expected a Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bracket_project_never_puts_the_display_form_on_a_command_line() {
+        let state = bracket_state(
+            &["GSD.01-05", "GSD.02-05", "GSD.02-05.03"],
+            &[
+                ("GSD.01-05", DiskStatus::NoDirectory),
+                ("GSD.02-05", DiskStatus::Discussed),
+                ("GSD.02-05.03", DiskStatus::Planned),
+            ],
+        );
+        for target in ["GSD.01-05", "GSD.02-05", "GSD.02-05.03", "05", "05.03"] {
+            match decide(&state, target) {
+                Decision::Run { command, .. } => {
+                    assert!(!command.contains(['[', ']']), "{command}");
+                    assert_eq!(command.matches(' ').count(), 1, "{command}");
+                }
+                other => panic!("{target}: expected a Run, got {other:?}"),
+            }
         }
     }
 }

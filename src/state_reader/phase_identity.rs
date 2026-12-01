@@ -19,12 +19,26 @@
 //! [`IdentityContext::key`] is exactly [`phase_key`] and
 //! [`IdentityContext::cmp`] is the [`PhaseNum`] order; a test pins that.
 //!
+//! **Bracket ids (ADR-612).** Under `phase_id_convention: "bracket"` a phase
+//! is `[GSD.02] 05` in a heading and `GSD.02-05-real-work` on disk. Its stored
+//! identity (what `RoadmapPhase::number` and every map key hold) is the
+//! canonical qualified key `GSD.02-05` ([`qualified_key`]); two spellings of one
+//! phase compare equal through [`bracket_key`], which folds the code's case and
+//! the padding (`GSD.02-05` = `gsd.02-05` = `GSD.02-5`). The display form
+//! `[GSD.02] 05` is produced only by [`display_for`] / [`IdentityContext::display_id`]
+//! and is never an identity, a map key, a path or a command argument.
+//! Segments are de-padded as text and compared by length then digits, never
+//! through an integer parse, so a hostile digit run cannot wrap or panic.
+//!
 //! **Read-only.** Markers and config are only ever read. Nothing here writes a
 //! GSD file, and no function runs `gsd-tools`.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
+
+use regex::Regex;
 
 use super::phase_num::{phase_key, PhaseIdConvention, PhaseNum};
 
@@ -74,11 +88,14 @@ pub struct IdentityConfig {
 }
 
 impl IdentityConfig {
-    /// The scan mode the ROADMAP parsers read under.
+    /// The scan mode the ROADMAP parsers read under. **Bracket wins** (D-02):
+    /// under the bracket convention custom headings are not read, whatever
+    /// `phase_naming` says.
     pub fn scan_mode(&self) -> ScanMode {
         ScanMode {
             convention: self.convention,
-            custom: self.naming == PhaseNaming::Custom,
+            custom: self.naming == PhaseNaming::Custom
+                && self.convention != PhaseIdConvention::Bracket,
         }
     }
 }
@@ -133,6 +150,13 @@ pub struct IdentityContext {
     /// The names of `phases/` subdirectories that carry no marker, sorted. The
     /// directory-basename step of [`Self::resolve`] looks queries up here.
     pub unmarked_dirs: Vec<String>,
+    /// The active bracket milestone as `CODE.MM` (`GSD.02`), under the bracket
+    /// convention only: `project_code` upper-cased plus STATE.md's `milestone:`
+    /// major padded to two digits (`v2.0` -> `02`, upstream
+    /// `renderBracketPhaseDisplay`'s `milestoneToken`, `phase-id-display.cts:20-47`).
+    /// `None` without a project code, or when the STATE milestone does not parse:
+    /// a bare bracket token then resolves to nothing (readers abstain).
+    pub active_milestone: Option<String>,
 }
 
 /// Whether `id` has the legacy numeric shape upstream calls
@@ -276,23 +300,260 @@ pub fn read_markers(root: &Path) -> BTreeMap<String, String> {
     scan_root(root).0
 }
 
+// ---------------------------------------------------------------------------
+// Bracket ids (ADR-612)
+// ---------------------------------------------------------------------------
+
+/// The pieces of a `CODE.MM-PP[.SS]` bracket token, as written.
+struct BracketParts<'a> {
+    code: &'a str,
+    milestone: &'a str,
+    phase: &'a str,
+    sub: Option<&'a str>,
+}
+
+/// `BRACKET_DIR_TOKEN_RE` / `BRACKET_QUALIFIED_KEY_RE` (gsd-core v1.24.0
+/// `src/phase-id.cts:295`, `:301-303`): `^CODE.MM-PP[.SS](?:-|$)`, the code
+/// `[A-Z][A-Z0-9_]*` (ASCII, case-insensitive), the milestone the canonical
+/// width `(?:[1-9]\d{2,}|\d{2})` (`BRACKET_CANONICAL_NUMERIC_SOURCE`, `:150`),
+/// the phase digits of any width with at most one `.SS` sub-phase and no letter
+/// suffix. The upstream lookahead `(?=-|$)` becomes a consumed `(?:-|$)`; only
+/// the groups are read. Groups: 1=code, 2=milestone, 3=the phase token.
+fn bracket_token_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^([A-Za-z][A-Za-z0-9_]*)\.([1-9][0-9]{2,}|[0-9]{2})-([0-9]+(?:\.[0-9]+)?)(?:-|$)",
+        )
+        .unwrap()
+    })
+}
+
+/// A stored (canonical) bracket key, whole string: `CODE.MM-PP[.SS]` with every
+/// segment the canonical width. Groups: 1=code, 2=milestone, 3=phase, 4=sub.
+fn canonical_key_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^([A-Za-z][A-Za-z0-9_]*)\.([1-9][0-9]{2,}|[0-9]{2})-([1-9][0-9]{2,}|[0-9]{2})(?:\.([1-9][0-9]{2,}|[0-9]{2}))?$",
+        )
+        .unwrap()
+    })
+}
+
+fn bracket_parts(text: &str) -> Option<BracketParts<'_>> {
+    let caps = bracket_token_re().captures(text)?;
+    let token = caps.get(3)?.as_str();
+    let (phase, sub) = match token.split_once('.') {
+        Some((phase, sub)) => (phase, Some(sub)),
+        None => (token, None),
+    };
+    Some(BracketParts {
+        code: caps.get(1)?.as_str(),
+        milestone: caps.get(2)?.as_str(),
+        phase,
+        sub,
+    })
+}
+
+/// Leading zeros stripped as text, never through an integer parse, so a digit
+/// run of any length neither wraps nor panics. An all-zero run is `0`.
+fn depad(digits: &str) -> &str {
+    let stripped = digits.trim_start_matches('0');
+    if stripped.is_empty() {
+        "0"
+    } else {
+        stripped
+    }
+}
+
+/// Order two de-padded digit runs numerically without parsing them: by length,
+/// then by text.
+fn cmp_digits(a: &str, b: &str) -> Ordering {
+    let (a, b) = (depad(a), depad(b));
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+/// Whether `s` is one canonical bracket numeric segment: `^(?:[1-9]\d{2,}|\d{2})$`
+/// (two digits, or three or more with no leading zero; upstream's `pad2` output).
+fn is_canonical_segment(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit())
+        && match s.len() {
+            0 | 1 => false,
+            2 => true,
+            _ => !s.starts_with('0'),
+        }
+}
+
+/// The padded canonical spelling of a digit run: zeros stripped, then padded to
+/// two (`5` -> `05`, `105` -> `105`, `0` -> `00`).
+fn canonical_pad(digits: &str) -> String {
+    format!("{:0>2}", depad(digits))
+}
+
+/// The comparison key of a bracket id or directory name: the code upper-cased,
+/// the milestone, phase and sub-phase de-padded, so `GSD.02-05-real-work`,
+/// `gsd.02-5` and `GSD.02-05` share `GSD.2-5`. Port of `bracketQualifiedKey`
+/// (`src/phase-id.cts:1672-1683`, v1.24.0), which gives `None` for an
+/// unqualified or malformed id (`05`, `GSD.2-05-x`, `GSD.02-12A-x`,
+/// `GSD.002-01`, `GSD.02-05.03.07`).
+///
+/// Unlike upstream, a digit run past `Number.MAX_SAFE_INTEGER` still gets a key
+/// (it is de-padded as text), so two hostile ids neither collide nor panic.
+/// The key is for equality and ordering only; it is not itself a stored id.
+pub fn bracket_key(s: &str) -> Option<String> {
+    let parts = bracket_parts(s)?;
+    let mut key = format!(
+        "{}.{}-{}",
+        parts.code.to_ascii_uppercase(),
+        depad(parts.milestone),
+        depad(parts.phase)
+    );
+    if let Some(sub) = parts.sub {
+        key.push('.');
+        key.push_str(depad(sub));
+    }
+    Some(key)
+}
+
+/// The phase token (`PP` or `PP.SS`, as written) of a bracket directory name:
+/// group 1 of `BRACKET_DIR_TOKEN_RE` (`src/phase-id.cts:295`, v1.24.0). `None`
+/// for a name that is not a bracket directory (`GSD.2-05-x`, `GSD.02-12A-x`,
+/// `GSD.002-01`, `GSD.02-05.03.07-x`, `05-real-work`).
+pub fn bracket_dir_token(dir: &str) -> Option<String> {
+    let caps = bracket_token_re().captures(dir)?;
+    Some(caps.get(3)?.as_str().to_string())
+}
+
+/// The canonical stored spelling `CODE.MM-PP[.SS]` of a phase: the code
+/// upper-cased, every segment as written. `None` unless the code is a project
+/// code and the milestone, the phase and the optional sub-phase are all
+/// canonical ([`is_canonical_segment`]), so a qualified key is only ever built
+/// from canonical segments (an unpadded `[GSD.2] 5:` is no bracket id).
+pub fn qualified_key(code: &str, milestone: &str, token: &str) -> Option<String> {
+    let mut chars = code.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    if !is_canonical_segment(milestone) {
+        return None;
+    }
+    let mut segments = token.split('.');
+    let phase = segments.next()?;
+    let sub = segments.next();
+    if segments.next().is_some() || !is_canonical_segment(phase) {
+        return None;
+    }
+    if sub.is_some_and(|sub| !is_canonical_segment(sub)) {
+        return None;
+    }
+    let mut key = format!("{}.{milestone}-{phase}", code.to_ascii_uppercase());
+    if let Some(sub) = sub {
+        key.push('.');
+        key.push_str(sub);
+    }
+    Some(key)
+}
+
+/// The `[CODE.MM]` display form's `(CODE.MM, PP[.SS])` of a canonical stored
+/// key, code upper-cased; `None` for anything that is not a canonical key.
+fn split_canonical(id: &str) -> Option<(String, String)> {
+    let caps = canonical_key_re().captures(id.trim())?;
+    let code = caps.get(1)?.as_str().to_ascii_uppercase();
+    let milestone = caps.get(2)?.as_str();
+    let mut token = caps.get(3)?.as_str().to_string();
+    if let Some(sub) = caps.get(4) {
+        token.push('.');
+        token.push_str(sub.as_str());
+    }
+    Some((format!("{code}.{milestone}"), token))
+}
+
+/// The display form of a bracket phase id: `[GSD.02] 05`, `[GSD.02] 05.03`,
+/// rendered from the canonical (upper-cased) key. Port of `renderPhaseId`'s
+/// display branch (`src/phase-id-display.cts:48-63`, v1.24.0). `None` unless the
+/// convention is [`PhaseIdConvention::Bracket`] and `id` is a canonical key.
+///
+/// **Display only (T-40-06).** The result holds brackets and a space; it is
+/// never an identity, a map key, a path or a command argument.
+pub fn display_for(convention: PhaseIdConvention, id: &str) -> Option<String> {
+    if convention != PhaseIdConvention::Bracket {
+        return None;
+    }
+    let (milestone, token) = split_canonical(id)?;
+    Some(format!("[{milestone}] {token}"))
+}
+
+/// The active bracket milestone `CODE.MM` from `project_code` and STATE.md's
+/// `milestone:` (see [`IdentityContext::active_milestone`]). The milestone is
+/// read whole as upstream's `milestoneToken` does: an optional `v`, one or two
+/// dot-separated digit runs, the first padded to two digits; anything else
+/// (`v2.0 Foundation`, `next`) is no milestone.
+fn active_bracket_milestone(project_code: Option<&str>, state_milestone: &str) -> Option<String> {
+    let code = project_code?.trim();
+    let mut chars = code.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let raw = state_milestone.trim();
+    let raw = raw.strip_prefix(['v', 'V']).unwrap_or(raw);
+    let mut parts = raw.split('.');
+    let major = parts.next()?;
+    let minor = parts.next();
+    if parts.next().is_some()
+        || major.is_empty()
+        || !major.bytes().all(|b| b.is_ascii_digit())
+        || minor.is_some_and(|m| m.is_empty() || !m.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(format!(
+        "{}.{}",
+        code.to_ascii_uppercase(),
+        canonical_pad(major)
+    ))
+}
+
+/// Order two bracket tokens by (milestone, phase, sub-phase), numerically and
+/// without an integer parse ([`cmp_digits`]); no sub-phase sorts before any.
+fn cmp_bracket(a: &BracketParts<'_>, b: &BracketParts<'_>) -> Ordering {
+    cmp_digits(a.milestone, b.milestone)
+        .then_with(|| cmp_digits(a.phase, b.phase))
+        .then_with(|| match (a.sub, b.sub) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(x), Some(y)) => cmp_digits(x, y),
+        })
+        .then_with(|| {
+            a.code
+                .to_ascii_uppercase()
+                .cmp(&b.code.to_ascii_uppercase())
+        })
+}
+
 impl IdentityContext {
     /// Resolve the context for one snapshot. `roadmap` is ROADMAP.md's text
     /// (`None` when unreadable); `planning_dir` is the directory holding
     /// `phases/` and `milestones/`. Declared ids and markers are read only when
-    /// the project is custom; `state_milestone` is carried for the bracket
-    /// convention (40-02) and unused here.
+    /// the project is custom; `state_milestone` (STATE.md's `milestone:`) names
+    /// the active milestone of a bracket project ([`Self::active_milestone`]).
     pub fn build(
         config: IdentityConfig,
         roadmap: Option<&str>,
         planning_dir: &Path,
         state_milestone: &str,
     ) -> Self {
-        let _ = state_milestone;
         let mut ctx = IdentityContext {
             config,
             ..Default::default()
         };
+        if ctx.is_bracket() {
+            ctx.active_milestone =
+                active_bracket_milestone(ctx.config.project_code.as_deref(), state_milestone);
+        }
         if !ctx.is_custom() {
             return ctx;
         }
@@ -332,11 +593,12 @@ impl IdentityContext {
 
     /// The context of the project in `planning_dir`, resolved from its files:
     /// for a consumer that holds no [`super::ProjectState`]. Reads the config
-    /// always; ROADMAP, STATE and the marker directories only for a custom
-    /// project.
+    /// always; STATE for a bracket project (its active milestone); ROADMAP,
+    /// STATE and the marker directories only for a custom project.
     pub fn load(planning_dir: &Path) -> Self {
         let config = super::phase_identity_config(planning_dir);
-        if config.naming != PhaseNaming::Custom {
+        let bracket = config.convention == PhaseIdConvention::Bracket;
+        if config.naming != PhaseNaming::Custom && !bracket {
             return IdentityContext {
                 config,
                 ..Default::default()
@@ -359,8 +621,99 @@ impl IdentityContext {
     }
 
     /// Whether ids are read under custom naming (and so every custom path runs).
+    /// **Bracket wins** (D-02): under the bracket convention every custom path is
+    /// skipped, as upstream skips them (`phase-id.cts:2045-2074`, `:2173`), so a
+    /// bracket project that also says `phase_naming: "custom"` is not custom.
     pub fn is_custom(&self) -> bool {
-        self.config.naming == PhaseNaming::Custom
+        self.config.naming == PhaseNaming::Custom && !self.is_bracket()
+    }
+
+    /// Whether ids are read under the bracket convention (ADR-612).
+    pub fn is_bracket(&self) -> bool {
+        self.config.convention == PhaseIdConvention::Bracket
+    }
+
+    /// The `[CODE.MM] PP[.SS]` display form of a bracket phase id, rendered from
+    /// its canonical (upper-cased) key; `None` outside a bracket project and for
+    /// a non-canonical id. Display only: see [`display_for`].
+    pub fn display_id(&self, id: &str) -> Option<String> {
+        display_for(self.config.convention, id)
+    }
+
+    /// The comparison key of the bracket phase `query` names, folded and de-padded
+    /// ([`bracket_key`]): a qualified query (`GSD.02-05`, `gsd.02-5`) as itself, a
+    /// bare token (`5`, `05`, `05.03`) qualified with the active milestone. `None` outside a bracket project, for a display-form or
+    /// malformed query, and for a bare token when there is no active milestone.
+    pub fn bracket_query_key(&self, query: &str) -> Option<String> {
+        self.resolve_bracket(query)
+            .and_then(|resolved| bracket_key(&resolved))
+    }
+
+    /// The bare `PP[.SS]` token a bracket query reads in the migration window: a
+    /// bare query as written, a qualified one only when it names the active
+    /// milestone (a phase of any other milestone has no unqualified spelling).
+    /// `None` for a display-form query.
+    pub fn bracket_bare_token(&self, query: &str) -> Option<String> {
+        let query = query.trim();
+        if query.is_empty() || query.starts_with('[') {
+            return None;
+        }
+        match bracket_parts(query) {
+            Some(parts) => {
+                let milestone = format!("{}.{}", parts.code.to_ascii_uppercase(), parts.milestone);
+                (self.active_milestone.as_deref() == Some(milestone.as_str())).then(|| match parts
+                    .sub
+                {
+                    Some(sub) => format!("{}.{sub}", parts.phase),
+                    None => parts.phase.to_string(),
+                })
+            }
+            None => Some(query.to_string()),
+        }
+    }
+
+    /// The canonical qualified spelling of the bracket phase `query` names: a
+    /// qualified query with its phase segments padded canonically, a bare
+    /// `PP[.SS]` token qualified with [`Self::active_milestone`].
+    fn resolve_bracket(&self, query: &str) -> Option<String> {
+        let query = query.trim();
+        if query.is_empty() || query.starts_with('[') {
+            return None;
+        }
+        let pad = |parts: &BracketParts<'_>| {
+            let mut token = canonical_pad(parts.phase);
+            if let Some(sub) = parts.sub {
+                token.push('.');
+                token.push_str(&canonical_pad(sub));
+            }
+            token
+        };
+        if let Some(parts) = bracket_parts(query) {
+            return Some(format!(
+                "{}.{}-{}",
+                parts.code.to_ascii_uppercase(),
+                parts.milestone,
+                pad(&parts)
+            ));
+        }
+        // A bare token: digits, at most one sub-phase level, no letter suffix.
+        let mut segments = query.split('.');
+        let phase = segments.next()?;
+        let sub = segments.next();
+        if segments.next().is_some()
+            || phase.is_empty()
+            || !phase.bytes().all(|b| b.is_ascii_digit())
+            || sub.is_some_and(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        let active = self.active_milestone.as_deref()?;
+        let mut key = format!("{active}-{}", canonical_pad(phase));
+        if let Some(sub) = sub {
+            key.push('.');
+            key.push_str(&canonical_pad(sub));
+        }
+        Some(key)
     }
 
     /// The declared ids and the phases-root marker values: upstream's `ids`
@@ -491,7 +844,16 @@ impl IdentityContext {
     /// declared id with the same [`phase_key`]. Always `None` outside custom
     /// naming and for a `[`-led or path-unsafe query. A numeric query that no
     /// heading declares stays numeric (`None`).
+    ///
+    /// **Under the bracket convention** it is the canonical qualified spelling
+    /// (`GSD.02-05`): a qualified query as itself with its phase padded, a bare
+    /// token (`5`, `05`, `05.03`) qualified with the active milestone. A
+    /// display-form (`[GSD.02] 05`) or malformed query, and a bare token without
+    /// an active milestone, resolve to `None`.
     pub fn resolve(&self, query: &str) -> Option<String> {
+        if self.is_bracket() {
+            return self.resolve_bracket(query);
+        }
         if !self.is_custom() {
             return None;
         }
@@ -534,6 +896,17 @@ impl IdentityContext {
     /// [`phase_key`]; for a custom id it is the [`custom_fold`] of the declared
     /// spelling [`Self::resolve`] finds (or of the text itself).
     pub fn key(&self, id: &str) -> String {
+        if self.is_bracket() {
+            // A qualified bracket id folds case and padding ([`bracket_key`]);
+            // every other id (a legacy numeric one in the migration window, a
+            // display form, text) keeps [`phase_key`]. The folded key carries a
+            // NUL prefix, so no written id (`GSD.2-5`, which is malformed and
+            // names nothing, T-40-06) can ever equal the key of a real one.
+            return match bracket_key(id.trim()) {
+                Some(folded) => format!("\u{0}{folded}"),
+                None => phase_key(id),
+            };
+        }
         if !self.is_custom() {
             return phase_key(id);
         }
@@ -560,7 +933,31 @@ impl IdentityContext {
     /// `[A-Za-z0-9._-]` ([`crate::text::is_identity_char`]) and it does not
     /// start with `-`; otherwise `None`, and a caller must not launch a command
     /// (D-12, D-13, T-40-04: no quoting is invented).
+    ///
+    /// **Under the bracket convention** a canonical key in the active milestone
+    /// is spelled by its bare token as written (`GSD.02-05` -> `05`,
+    /// `GSD.02-05.03` -> `05.03`, byte-equal to what gsd-core prints), a canonical
+    /// key of any other milestone by the key itself (`GSD.01-05`), and a legacy
+    /// numeric id (the migration window) as it is. A sentinel, a display form
+    /// (`[GSD.02] 05`) and anything malformed get `None`: the display form never
+    /// reaches a command line (D-12, T-40-06).
     pub fn command_spelling(&self, id: &str) -> Option<String> {
+        if self.is_bracket() {
+            let id = id.trim();
+            if self.is_sentinel(id) {
+                return None;
+            }
+            if let Some((milestone, token)) = split_canonical(id) {
+                let spelled = if self.active_milestone.as_deref() == Some(milestone.as_str()) {
+                    token
+                } else {
+                    let (code, mm) = milestone.split_once('.')?;
+                    format!("{code}.{mm}-{token}")
+                };
+                return Some(spelled);
+            }
+            return PhaseNum::parse(id).map(|_| id.to_string());
+        }
         if PhaseNum::parse(id).is_some() || !self.is_custom() {
             return Some(id.to_string());
         }
@@ -615,7 +1012,18 @@ impl IdentityContext {
     /// of any other project, order as [`PhaseNum`] does (`7 < 7.1 < 7.10 < 8`,
     /// `3-01` after `3.1`), a non-numeric id after every numeric one, and two
     /// non-numeric ids by their trimmed text.
+    ///
+    /// **Bracket keys** order by (milestone, phase, sub-phase) numerically
+    /// ([`cmp_digits`]: by length, then text, so no integer parse can wrap):
+    /// `GSD.01-99 < GSD.02-05 < GSD.02-05.03 < GSD.02-10 < GSD.100-01`. A bracket
+    /// key against any other id falls to the numeric rule below (the full
+    /// ordering table and the migration-window rule are 40-03's).
     pub fn cmp(&self, a: &str, b: &str) -> Ordering {
+        if self.is_bracket() {
+            if let (Some(x), Some(y)) = (bracket_parts(a.trim()), bracket_parts(b.trim())) {
+                return cmp_bracket(&x, &y);
+            }
+        }
         if self.has_custom_order() {
             let identity = |text: &str| {
                 self.resolve(text)
@@ -657,7 +1065,18 @@ impl IdentityContext {
     /// ordinary word such as `complete` is not one). Anything else, and every
     /// non-custom project, reads the numeric rule
     /// ([`super::roadmap_md::extract_phase_id`] under the convention).
+    ///
+    /// **Under the bracket convention** STATE.md's `current_phase: 05` stays bare
+    /// upstream and names a phase of the active milestone: the numeric rule reads
+    /// the token and [`Self::resolve`] qualifies it (`05` with active `GSD.02` is
+    /// `GSD.02-05`). A token that cannot be qualified (no active milestone) is
+    /// returned as the numeric id it is. (Bracket prose forms such as
+    /// `[GSD.02] 05` are 40-03's.)
     pub fn phase_from_prose(&self, text: &str) -> Option<String> {
+        if self.is_bracket() {
+            let id = super::roadmap_md::extract_phase_id(text, self.config.convention)?;
+            return Some(self.resolve_bracket(&id).unwrap_or(id));
+        }
         if self.is_custom() {
             let trimmed = text.trim();
             let body = match trimmed.get(..5) {
@@ -1173,6 +1592,306 @@ mod tests {
                 .phase_from_prose("Phase 7.1")
                 .as_deref(),
             Some("7.1")
+        );
+    }
+
+    // ---- bracket ids (ADR-612) ---------------------------------------------
+
+    /// A bracket context for project code `GSD` and STATE milestone `milestone`.
+    fn bracket_ctx(milestone: &str) -> IdentityContext {
+        let config = IdentityConfig {
+            convention: PhaseIdConvention::Bracket,
+            naming: PhaseNaming::Sequential,
+            project_code: Some("GSD".to_string()),
+        };
+        IdentityContext::build(config, None, Path::new("/nonexistent"), milestone)
+    }
+
+    #[test]
+    fn a_bracket_key_folds_case_and_padding_and_rejects_malformed_ids() {
+        for (text, key) in [
+            ("GSD.02-05-real-work", "GSD.2-5"),
+            ("gsd.02-05.03-x", "GSD.2-5.3"),
+            ("GSD.02-5", "GSD.2-5"),
+            ("GSD.02-05", "GSD.2-5"),
+            ("GSD.100-01", "GSD.100-1"),
+            ("GSD.02-005-x", "GSD.2-5"),
+            ("GSD.00-00", "GSD.0-0"),
+        ] {
+            assert_eq!(bracket_key(text).as_deref(), Some(key), "{text}");
+        }
+        // Unqualified, or malformed: a non-canonical milestone, a letter suffix,
+        // a second sub-phase level, a leading-zero 3-digit milestone.
+        for text in [
+            "05",
+            "GSD.2-05-x",
+            "GSD.02-12A-x",
+            "GSD.002-01",
+            "GSD.02-05.03.07-x",
+            "[GSD.02] 05",
+            "",
+        ] {
+            assert_eq!(bracket_key(text), None, "{text:?}");
+        }
+        assert_eq!(
+            bracket_dir_token("GSD.02-05-real-work").as_deref(),
+            Some("05")
+        );
+        assert_eq!(
+            bracket_dir_token("GSD.02-05.03-sub").as_deref(),
+            Some("05.03")
+        );
+        assert_eq!(bracket_dir_token("05-real-work"), None);
+        assert_eq!(bracket_dir_token("GSD.02-05.03.07-x"), None);
+    }
+
+    #[test]
+    fn a_hostile_digit_run_gets_a_key_without_a_panic_and_orders_by_length() {
+        let wide = "9".repeat(30);
+        let long_phase = format!("GSD.02-{}", "9".repeat(20));
+        assert_eq!(
+            bracket_key(&long_phase),
+            Some(format!("GSD.2-{}", "9".repeat(20)))
+        );
+        let long_milestone = format!("GSD.{wide}-01");
+        assert_eq!(bracket_key(&long_milestone), Some(format!("GSD.{wide}-1")));
+        assert!(qualified_key("GSD", &wide, "05").is_some());
+        let ctx = bracket_ctx("v2.0");
+        let ordered: [&str; 7] = [
+            "GSD.01-99",
+            "GSD.02-05",
+            "GSD.02-05.03",
+            "GSD.02-10",
+            &long_phase,
+            "GSD.100-01",
+            &long_milestone,
+        ];
+        for pair in ordered.windows(2) {
+            assert_eq!(ctx.cmp(pair[0], pair[1]), Ordering::Less, "{pair:?}");
+            assert_eq!(ctx.cmp(pair[1], pair[0]), Ordering::Greater, "{pair:?}");
+        }
+        // Two spellings of one key compare equal.
+        assert_eq!(ctx.cmp("GSD.02-05", "gsd.02-5"), Ordering::Equal);
+        assert!(ctx.same("GSD.02-05", "gsd.02-5"));
+        assert!(!ctx.same("GSD.01-05", "GSD.02-05"));
+    }
+
+    #[test]
+    fn a_qualified_key_is_only_built_from_canonical_segments() {
+        assert_eq!(
+            qualified_key("gsd", "02", "05").as_deref(),
+            Some("GSD.02-05")
+        );
+        assert_eq!(
+            qualified_key("GSD", "02", "05.03").as_deref(),
+            Some("GSD.02-05.03")
+        );
+        assert_eq!(
+            qualified_key("GSD", "100", "105").as_deref(),
+            Some("GSD.100-105")
+        );
+        for (code, mm, token) in [
+            ("GSD", "2", "05"),
+            ("GSD", "002", "05"),
+            ("GSD", "02", "5"),
+            ("GSD", "02", "005"),
+            ("GSD", "02", "05.3"),
+            ("GSD", "02", "05.03.07"),
+            ("GSD", "02", "12A"),
+            ("GSD", "02", ""),
+            ("", "02", "05"),
+            ("1SD", "02", "05"),
+            ("G.D", "02", "05"),
+        ] {
+            assert_eq!(qualified_key(code, mm, token), None, "{code}.{mm}-{token}");
+        }
+    }
+
+    #[test]
+    fn the_display_form_is_rendered_from_the_canonical_key_for_bracket_only() {
+        let bracket = PhaseIdConvention::Bracket;
+        assert_eq!(
+            display_for(bracket, "GSD.02-05").as_deref(),
+            Some("[GSD.02] 05")
+        );
+        assert_eq!(
+            display_for(bracket, "gsd.02-05.03").as_deref(),
+            Some("[GSD.02] 05.03"),
+            "rendered from the upper-cased key"
+        );
+        for id in ["05", "GSD.2-5", "[GSD.02] 05", "GSD.02-05-x"] {
+            assert_eq!(display_for(bracket, id), None, "{id}");
+        }
+        for other in [
+            PhaseIdConvention::Legacy,
+            PhaseIdConvention::MilestonePrefixed,
+        ] {
+            assert_eq!(display_for(other, "GSD.02-05"), None);
+        }
+        let ctx = bracket_ctx("v2.0");
+        assert_eq!(ctx.display_id("GSD.02-05").as_deref(), Some("[GSD.02] 05"));
+        assert_eq!(IdentityContext::default().display_id("GSD.02-05"), None);
+    }
+
+    #[test]
+    fn the_active_milestone_is_the_project_code_and_the_padded_state_major() {
+        for (state, active) in [
+            ("v2.0", Some("GSD.02")),
+            ("2.0", Some("GSD.02")),
+            ("V10.1", Some("GSD.10")),
+            ("v002", Some("GSD.02")),
+            ("v100.0", Some("GSD.100")),
+            ("v0.9", Some("GSD.00")),
+            ("v2.0 Foundation", None),
+            ("next", None),
+            ("", None),
+            ("v1.2.3", None),
+            ("v.", None),
+        ] {
+            assert_eq!(
+                bracket_ctx(state).active_milestone.as_deref(),
+                active,
+                "{state:?}"
+            );
+        }
+        // No project code, or one that is no project code: no active milestone.
+        for code in [None, Some(""), Some("1X"), Some("G.D")] {
+            let config = IdentityConfig {
+                convention: PhaseIdConvention::Bracket,
+                naming: PhaseNaming::Sequential,
+                project_code: code.map(str::to_string),
+            };
+            let ctx = IdentityContext::build(config, None, Path::new("/nonexistent"), "v2.0");
+            assert_eq!(ctx.active_milestone, None, "{code:?}");
+        }
+        // Lower-case project codes are folded; other conventions carry none.
+        let config = IdentityConfig {
+            convention: PhaseIdConvention::Bracket,
+            naming: PhaseNaming::Sequential,
+            project_code: Some("gsd".to_string()),
+        };
+        let ctx = IdentityContext::build(config, None, Path::new("/nonexistent"), "v2.0");
+        assert_eq!(ctx.active_milestone.as_deref(), Some("GSD.02"));
+        assert_eq!(IdentityContext::default().active_milestone, None);
+    }
+
+    #[test]
+    fn a_bracket_query_resolves_against_the_active_milestone() {
+        let ctx = bracket_ctx("v2.0");
+        for (query, resolved) in [
+            ("05", Some("GSD.02-05")),
+            ("5", Some("GSD.02-05")),
+            ("05.03", Some("GSD.02-05.03")),
+            ("GSD.02-05", Some("GSD.02-05")),
+            ("gsd.02-5", Some("GSD.02-05")),
+            ("GSD.01-05", Some("GSD.01-05")),
+            ("  05  ", Some("GSD.02-05")),
+            // Display form, malformed and non-bracket text name nothing.
+            ("[GSD.02] 05", None),
+            ("GSD.2-05", None),
+            ("05A", None),
+            ("05.03.07", None),
+            ("AUTH", None),
+            ("", None),
+        ] {
+            assert_eq!(ctx.resolve(query).as_deref(), resolved, "{query:?}");
+        }
+        // Without an active milestone a bare token names nothing; a qualified
+        // one still does.
+        let none = bracket_ctx("not a milestone");
+        assert_eq!(none.resolve("05"), None);
+        assert_eq!(none.resolve("GSD.02-05").as_deref(), Some("GSD.02-05"));
+        // Key: bracket ids fold, everything else is `phase_key`.
+        assert_eq!(ctx.key("GSD.02-05"), ctx.key("gsd.02-5"));
+        assert_ne!(
+            ctx.key("GSD.02-05"),
+            ctx.key("GSD.2-5"),
+            "a folded key is never re-spellable as a written id"
+        );
+        assert!(!ctx.same("GSD.02-05", "GSD.2-5"));
+        assert_eq!(ctx.key("07.1"), "7.1");
+        assert_eq!(ctx.key("[GSD.02] 05"), "[GSD.02] 05");
+    }
+
+    #[test]
+    fn bracket_commands_are_spelled_bare_in_the_active_milestone_and_qualified_elsewhere() {
+        let ctx = bracket_ctx("v2.0");
+        assert_eq!(ctx.command_spelling("GSD.02-05").as_deref(), Some("05"));
+        assert_eq!(
+            ctx.command_spelling("gsd.02-05.03").as_deref(),
+            Some("05.03")
+        );
+        assert_eq!(
+            ctx.command_spelling("GSD.01-05").as_deref(),
+            Some("GSD.01-05")
+        );
+        // A legacy numeric id keeps its spelling; the display form and
+        // malformed text are never launched.
+        assert_eq!(ctx.command_spelling("09").as_deref(), Some("09"));
+        for never in ["[GSD.02] 05", "GSD.2-5", "05A", "$(x)", "--x", ""] {
+            assert_eq!(ctx.command_spelling(never), None, "{never:?}");
+        }
+        // No active milestone: every qualified key spells itself.
+        let none = bracket_ctx("next");
+        assert_eq!(
+            none.command_spelling("GSD.02-05").as_deref(),
+            Some("GSD.02-05")
+        );
+        // Every spelling is inside the command-safe alphabet.
+        for id in ["GSD.02-05", "GSD.01-05.03", "GSD.100-105"] {
+            let spelled = ctx.command_spelling(id).unwrap();
+            assert!(
+                spelled.chars().all(crate::text::is_identity_char),
+                "{spelled}"
+            );
+            assert!(!spelled.contains('['), "{spelled}");
+        }
+    }
+
+    #[test]
+    fn bracket_prose_names_the_active_milestone_s_phase() {
+        let ctx = bracket_ctx("v2.0");
+        assert_eq!(ctx.phase_from_prose("05").as_deref(), Some("GSD.02-05"));
+        assert_eq!(
+            ctx.phase_from_prose("Phase 05").as_deref(),
+            Some("GSD.02-05")
+        );
+        assert_eq!(ctx.phase_from_prose("5.3").as_deref(), Some("GSD.02-05.03"));
+        assert_eq!(ctx.phase_from_prose("complete"), None);
+        // Nothing to qualify with: the numeric id is returned as written.
+        assert_eq!(
+            bracket_ctx("next").phase_from_prose("05").as_deref(),
+            Some("05")
+        );
+    }
+
+    #[test]
+    fn bracket_wins_over_custom_naming_in_the_scan_mode_and_the_context() {
+        let config = IdentityConfig {
+            convention: PhaseIdConvention::Bracket,
+            naming: PhaseNaming::Custom,
+            project_code: Some("GSD".to_string()),
+        };
+        assert!(!config.scan_mode().custom);
+        let td = TempDir::new().unwrap();
+        let planning = td.path().join(".planning");
+        write(&planning.join("phases/GSD.02-05-x/.phase-id"), "AUTH\n");
+        let ctx =
+            IdentityContext::build(config, Some("### Phase AUTH: Login\n"), &planning, "v2.0");
+        assert!(!ctx.is_custom());
+        assert!(ctx.markers.is_empty());
+        assert!(ctx.declared.is_empty());
+        assert_eq!(ctx.active_milestone.as_deref(), Some("GSD.02"));
+        // A custom project that is not bracket is unchanged.
+        let custom = IdentityConfig {
+            convention: PhaseIdConvention::Legacy,
+            naming: PhaseNaming::Custom,
+            project_code: None,
+        };
+        assert!(custom.scan_mode().custom);
+        assert_eq!(
+            IdentityContext::build(custom, None, &planning, "v2.0").active_milestone,
+            None
         );
     }
 }
