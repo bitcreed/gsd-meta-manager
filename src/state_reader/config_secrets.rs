@@ -13,6 +13,12 @@
 //! in display", adding `tavily_search`, `ref_search`, `perplexity` and `jina`.
 //! This build honours the documented promise: all seven are secret here.
 //!
+//! An eighth, `serply_search` (gsd-core v1.24.0, #4942), is secret here too:
+//! it is an API-key slot of that same "Search API keys" table (eight rows at
+//! v1.24.0, seven "Masked in display"), but its row carries no masking claim
+//! and its name trips no [`SECRET_NAME_MARKERS`] entry, so without an explicit
+//! entry a stored key would be drawn in clear (quick task 261130-mh5, I-mh5-2).
+//!
 //! **The name heuristic (INFERRED I-4)** covers keys this build does not model
 //! — pass-through rows and members inside read-only JSON values — by a
 //! case-insensitive substring match of [`SECRET_NAME_MARKERS`] against the FULL
@@ -30,7 +36,9 @@ use serde_json::Value;
 
 /// The config keys whose value IS an API key (or a `true`/`false` override of
 /// the provider's auto-detection) — upstream code's three plus upstream docs'
-/// four (INFERRED I-3).
+/// four (INFERRED I-3), plus `serply_search` (gsd-core v1.24.0, #4942: an
+/// API-key slot of the same table with no masking claim and no heuristic
+/// marker; INFERRED I-mh5-2).
 pub const SECRET_CONFIG_KEYS: &[&str] = &[
     "brave_search",
     "firecrawl",
@@ -39,6 +47,7 @@ pub const SECRET_CONFIG_KEYS: &[&str] = &[
     "ref_search",
     "perplexity",
     "jina",
+    "serply_search",
 ];
 
 /// Keys whose names trip [`SECRET_NAME_MARKERS`] but which hold budgets or
@@ -172,8 +181,8 @@ mod tests {
     fn the_secret_key_lists_are_pinned() {
         assert_eq!(
             SECRET_CONFIG_KEYS.len(),
-            7,
-            "upstream code (3) + upstream docs table (4)"
+            8,
+            "upstream code (3) + upstream docs table (5, incl. serply_search)"
         );
         assert_eq!(
             NON_SECRET_CONFIG_KEYS.len(),

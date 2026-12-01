@@ -2,14 +2,14 @@ use serde::{Deserialize, Serialize};
 
 /// The latest gsd-core release PUBLISHED ON NPM at or below
 /// [`GSD_CORE_SYNCED_COMMIT`] — MEASURED rather than remembered (quick tasks
-/// 260916-vqw ID-1/ID-4, 260926-gtk, 261012-kee, 261016-dx3, 261019-foc, 261027-184, 261103-f5i, 261105-e7u, 261113-fi0, 261119-ikn, 261124-fox).
+/// 260916-vqw ID-1/ID-4, 260926-gtk, 261012-kee, 261016-dx3, 261019-foc, 261027-184, 261103-f5i, 261105-e7u, 261113-fi0, 261119-ikn, 261124-fox, 261130-mh5).
 ///
 /// **It is the conformance-oracle pin.** `scripts/install-conformance-oracle.sh`
 /// greps this declaration and npm-installs `@opengsd/gsd-core@<this>` — in the
 /// publish job (`.github/workflows/release.yml`) and in
 /// `./scripts/pre-tag-check.sh --container`. It can only name a version that is
 /// on npm, so it lags [`GSD_CORE_SYNCED_TREE_VERSION`] whenever a sync targets
-/// an unpublished, untagged tree. At the v1.23.0 sync (261124-fox) the target is
+/// an unpublished, untagged tree. At the v1.24.0 sync (261130-mh5) the target is
 /// a published tag, so all three constants name the same release.
 ///
 /// **What a future syncer does with the trio.** gsd-core adds config keys every
@@ -24,23 +24,23 @@ use serde::{Deserialize, Serialize};
 /// the local checkout's working-tree HEAD is not necessarily the sync target:
 ///
 /// ```text
-/// CORE=~/projects/node/gsd-core REF=v1.23.0
+/// CORE=~/projects/node/gsd-core REF=v1.24.0
 /// git -C "$CORE" describe --tags --always "$REF"   # -> GSD_CORE_SYNCED_COMMIT
 /// git -C "$CORE" show "$REF:package.json"          # -> GSD_CORE_SYNCED_TREE_VERSION
 /// npm view @opengsd/gsd-core version               # -> GSD_CORE_SYNCED_VERSION
 /// ```
-pub const GSD_CORE_SYNCED_VERSION: &str = "1.23.0";
+pub const GSD_CORE_SYNCED_VERSION: &str = "1.24.0";
 
 /// The exact gsd-core revision this build's config surface was synced
 /// against, as `git describe --tags --always` spells it.
 ///
-/// The `v1.23.0` release tag, full sha
-/// `e3dcca27e73c3b50d9063192f67fc159769c9f9a`. Because the target is a tag, the
+/// The `v1.24.0` release tag, full sha
+/// `9302bb79b05978f2f061cbaf0cfe4e9929dac960`. Because the target is a tag, the
 /// describe is the bare tag name and contains [`GSD_CORE_SYNCED_VERSION`]. A
 /// future sync to an untagged tree past the last published release gets a
 /// `vX.Y.Z-N-g<sha>` describe that names the older tag — still containing the
 /// oracle pin, which is what `the_gsd_core_sync_baseline_is_recorded` checks.
-pub const GSD_CORE_SYNCED_COMMIT: &str = "v1.23.0";
+pub const GSD_CORE_SYNCED_COMMIT: &str = "v1.24.0";
 
 /// The `package.json` version of the gsd-core tree at
 /// [`GSD_CORE_SYNCED_COMMIT`], measured with `git -C "$CORE" show
@@ -55,7 +55,7 @@ pub const GSD_CORE_SYNCED_COMMIT: &str = "v1.23.0";
 /// Named so that the declaration regex `scripts/install-conformance-oracle.sh`
 /// greps for [`GSD_CORE_SYNCED_VERSION`] cannot match it: that grep must keep
 /// matching exactly one line, the oracle pin.
-pub const GSD_CORE_SYNCED_TREE_VERSION: &str = "1.23.0";
+pub const GSD_CORE_SYNCED_TREE_VERSION: &str = "1.24.0";
 
 /// Every key of a parsed block that this build has no typed field for.
 ///
@@ -76,8 +76,9 @@ pub type ExtraKeys = serde_json::Map<String, serde_json::Value>;
 
 /// The value of one gsd-core search-provider slot (`brave_search`,
 /// `firecrawl`, `exa_search`, `tavily_search`, `ref_search`, `perplexity`,
-/// `jina`) — upstream types each `string | boolean | null` (quick task
-/// 260926-jnf).
+/// `jina`, `serply_search`) — upstream types each `string | boolean | null`
+/// (quick task 260926-jnf; `serply_search` since gsd-core v1.24.0, quick task
+/// 261130-mh5).
 ///
 /// - `Key(s)` — the provider's API KEY itself. SECRET.
 /// - `Flag(b)` — the legacy sentinel overriding auto-detection from the
@@ -207,6 +208,12 @@ pub struct GsdConfig {
     /// gsd-core treats an unset `jina` as available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jina: Option<ApiKeySetting>,
+    // --- gsd-core v1.24.0 (#4942, quick task 261130-mh5) ---
+    /// A search-provider slot — see [`ApiKeySetting`]. May hold an API key.
+    /// gsd-core auto-detects it from `SERPLY_API_KEY` or
+    /// `$GSD_HOME/.gsd/serply_api_key` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serply_search: Option<ApiKeySetting>,
     /// gsd-core's OWN runtime selector (`claude`, `codex`, or any string).
     ///
     /// **This manager does not read it (ID-2).** The manager's own legacy
@@ -678,6 +685,12 @@ pub struct WorkflowConfig {
     /// without `deep_verify`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deep_verify_all_phases: Option<bool>,
+    // --- gsd-core v1.24.0 (#4795, quick task 261130-mh5) ---
+    /// Opt-in advisor-prefilter capability: before the verify and ship review
+    /// gates, consult the session advisor once. Sends the transcript to the
+    /// advisor model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_prefilter: Option<bool>,
     /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
@@ -1781,6 +1794,7 @@ mod tests {
                 "context_drift_precheck": false,
                 "deep_verify": true,
                 "deep_verify_all_phases": false,
+                "advisor_prefilter": true,
                 "cross_ai_command": "codex exec -",
                 "cross_ai_execution": true,
                 "cross_ai_timeout": 600,
@@ -1823,6 +1837,7 @@ mod tests {
         assert_eq!(wf.context_drift_precheck, Some(false));
         assert_eq!(wf.deep_verify, Some(true));
         assert_eq!(wf.deep_verify_all_phases, Some(false));
+        assert_eq!(wf.advisor_prefilter, Some(true));
         assert_eq!(wf.cross_ai_command.as_deref(), Some("codex exec -"));
         assert_eq!(wf.cross_ai_execution, Some(true));
         assert_eq!(wf.cross_ai_timeout, Some(600));
@@ -1855,6 +1870,7 @@ mod tests {
         assert_eq!(rwf.cross_runtime_execution, Some(true));
         assert_eq!(rwf.deep_verify, Some(true));
         assert_eq!(rwf.deep_verify_all_phases, Some(false));
+        assert_eq!(rwf.advisor_prefilter, Some(true));
         assert_eq!(rwf.smart_zone_tokens, Some(125000));
         assert_eq!(rwf.human_verify_mode.as_deref(), Some("mid-flight"));
         assert_eq!(
@@ -1880,6 +1896,7 @@ mod tests {
         assert!(wf.cross_runtime_execution.is_none());
         assert!(wf.deep_verify.is_none());
         assert!(wf.deep_verify_all_phases.is_none());
+        assert!(wf.advisor_prefilter.is_none());
         assert!(wf.build_command.is_none());
         assert!(wf.code_review_point.is_none());
         assert!(wf.compact_content.is_none());
@@ -1889,6 +1906,7 @@ mod tests {
         assert!(!serialized.contains("agent_hint_routing"));
         assert!(!serialized.contains("cross_runtime_execution"));
         assert!(!serialized.contains("deep_verify"));
+        assert!(!serialized.contains("advisor_prefilter"));
         assert!(!serialized.contains("smart_zone_tokens"));
     }
 
@@ -2145,6 +2163,38 @@ mod tests {
                 "an unset `{key}` was invented on save"
             );
         }
+    }
+
+    /// Quick task 261130-mh5 (gsd-core v1.24.0, #4942): `serply_search` is a
+    /// search-provider slot that may hold an API key, typed like its
+    /// neighbours, never pass-through, and never printed.
+    #[test]
+    fn serply_search_is_an_api_key_slot_not_extra() {
+        let config = parse_gsd_config(r#"{"serply_search":"S-SECRET-N2N2"}"#)
+            .expect("a key in the serply_search slot parses");
+        assert_eq!(
+            config.serply_search,
+            Some(ApiKeySetting::Key("S-SECRET-N2N2".to_string()))
+        );
+        assert!(
+            config.extra.is_empty(),
+            "serply_search fell through to the pass-through map: {:?}",
+            config.extra.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !format!("{config:?}").contains("S-SECRET"),
+            "the Debug output of a config carries a serply_search key"
+        );
+
+        let flag = parse_gsd_config(r#"{"serply_search":false}"#).unwrap();
+        assert_eq!(flag.serply_search, Some(ApiKeySetting::Flag(false)));
+        assert!(flag.extra.is_empty());
+
+        let empty = serialize_gsd_config(&parse_gsd_config("{}").unwrap()).unwrap();
+        assert!(
+            !empty.contains("serply_search"),
+            "an unset `serply_search` was invented on save"
+        );
     }
 
     /// T-jnf-03: serde's Display quotes the offending value, so logging it

@@ -178,14 +178,21 @@ pub struct ProjectState {
     /// [`detect_handoff`] already sets in this file: a file trimmed to nothing
     /// is a leftover, not a signal.
     pub continue_here_present: bool,
-    /// G0: a pause is recorded. Gate 0 of gsd-core v1.23.0's `next` workflow
-    /// (#6431 / PR #6477, quick task 261124-fox): a **non-empty**
-    /// `HANDOFF.json` in the planning directory, or a non-empty STATE.md
-    /// frontmatter `paused_at`. Upstream routes any recorded pause to
-    /// `/gsd-resume-work` before every other gate, so this is independent of the
-    /// staleness rule that decides [`ProjectState::paused`]: a handoff the
-    /// dashboard reads as stale is still a recorded pause. The content check
-    /// follows G10's precedent rather than upstream's bare existence test.
+    /// G0: a pause the launched session would own. Gate 0 of gsd-core's `next`
+    /// workflow (#6431 / PR #6477, v1.23.0, quick task 261124-fox) routes a
+    /// recorded pause to `/gsd-resume-work` before every other gate; since
+    /// v1.24.0 it pauses only the calling session's OWN handoff (#6797 /
+    /// PR #6819, ADR-4962, quick task 261130-mh5). The session the driver
+    /// launches is new and role-less, so it owns only a legacy `HANDOFF.json`
+    /// that is a JSON object naming no valid `role_id`, or a non-empty STATE.md
+    /// frontmatter `paused_at`. `HANDOFF.<session_id>.json` and
+    /// `HANDOFF.latest.<role_id>.json` belong to other sessions and never set
+    /// this; neither does a malformed or non-object legacy file, nor one that
+    /// names a role. The read follows a symlink and reads up to `READ_TEXT_CAP`
+    /// where upstream refuses a symlink and caps at 256 KiB: a divergence in the
+    /// park direction (fail-safe). Independent of the staleness rule that
+    /// decides [`ProjectState::paused`] (the dashboard's observer view): a
+    /// handoff the dashboard reads as stale still parks the driver.
     pub pause_recorded: bool,
     /// G15: the phases carrying a `## Deferred Verification` row in STATE.md.
     ///
@@ -847,6 +854,37 @@ pub(crate) fn phase_id_convention(planning_dir: &Path) -> phase_num::PhaseIdConv
     phase_num::PhaseIdConvention::from_config_value(value.as_deref())
 }
 
+/// Whether `content` (a legacy `HANDOFF.json`) is a pause the session the
+/// driver launches would own — gsd-core v1.24.0 session ownership (#6797 /
+/// PR #6819, `isOwnHandoff` in `src/session-store.cts`, quick task
+/// 261130-mh5, I-mh5-5).
+///
+/// The launched session is new and role-less, so upstream treats the legacy
+/// file as its own only when the body is a JSON **object** that names no valid
+/// `role_id`: the key absent, not a string, longer than 80 characters, or not a
+/// lowercase-slug (`^[a-z0-9]+(?:-[a-z0-9]+)*$`). A file naming a role belongs
+/// to that role's session; a malformed, empty or non-object file belongs to
+/// nobody.
+fn legacy_handoff_is_a_new_sessions_pause(content: &str) -> bool {
+    let Ok(serde_json::Value::Object(body)) = serde_json::from_str::<serde_json::Value>(content)
+    else {
+        return false;
+    };
+    let names_a_role = body
+        .get("role_id")
+        .and_then(|v| v.as_str())
+        .is_some_and(|role| {
+            role.len() <= 80
+                && role.split('-').all(|segment| {
+                    !segment.is_empty()
+                        && segment
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                })
+        });
+    !names_a_role
+}
+
 /// Parse a GSD project's .planning/ directory into a ProjectState.
 /// Gracefully handles missing or malformed files -- never panics.
 ///
@@ -1002,13 +1040,16 @@ pub fn parse_project_state_with(
         .map(|content| !content.trim().is_empty())
         .unwrap_or(false);
 
-    // G0: a recorded pause. STATE.md's `paused_at` was read above; a non-empty
-    // `HANDOFF.json` also records one, whether or not the dashboard reads it as
-    // stale (#6431).
+    // G0: a pause the launched session would own (gsd-core #6431, narrowed to
+    // the caller's own handoff by #6797 in v1.24.0). STATE.md's `paused_at` was
+    // read above; a legacy `HANDOFF.json` that is a JSON object naming no valid
+    // role also records one, whether or not the dashboard reads it as stale. The
+    // keyed `HANDOFF.<session_id>.json` / `HANDOFF.latest.<role_id>.json` belong
+    // to other sessions and are not read here.
     // Read through the hardened reader: a FIFO or oversized file must not park or
     // balloon the `inbox`/`status` parse of a project the user does not own (WR-02).
     if disk_status::read_text_file(planning_dir.join("HANDOFF.json"))
-        .is_ok_and(|content| !content.trim().is_empty())
+        .is_ok_and(|content| legacy_handoff_is_a_new_sessions_pause(&content))
     {
         state.pause_recorded = true;
     }
@@ -1365,8 +1406,9 @@ mod tests {
         assert_eq!(stale.state_phase, Some(pn("13")));
     }
 
-    /// G0 input (gsd-core v1.23.0 `next` Gate 0, #6431): any non-empty
-    /// `HANDOFF.json` or STATE.md `paused_at` records a pause, stale or not.
+    /// G0 input (gsd-core `next` Gate 0, #6431; owned-by-session since v1.24.0,
+    /// #6797): a legacy `HANDOFF.json` object naming no role, or STATE.md
+    /// `paused_at`, records a pause, stale or not.
     #[test]
     fn a_handoff_json_or_paused_at_records_a_pause_even_when_stale() {
         let pause = |files: &[(&str, &str)]| {
@@ -1400,6 +1442,49 @@ mod tests {
 
         let state = pause(&[("STATE.md", "---\nstatus: executing\n---\n")]);
         assert!(!state.pause_recorded);
+    }
+
+    /// Quick task 261130-mh5 (gsd-core v1.24.0, #6797, I-mh5-5): Gate 0 pauses
+    /// only the calling session's OWN handoff. The session the driver launches
+    /// is new and role-less.
+    #[test]
+    fn pause_recorded_follows_session_ownership_of_gsd_core_v1_24_0() {
+        let recorded = |files: &[(&str, &str)]| {
+            let td = make_planning(files);
+            parse_project_state(&td.path().join(".planning"))
+        };
+        for (body, expected) in [
+            (r#"{"next_action":"x"}"#, true),
+            ("{}", true),
+            (r#"{"role_id":"reviewer","next_action":"x"}"#, false),
+            (r#"{"role_id":"Not A Slug"}"#, true),
+            (r#"{"role_id":7}"#, true),
+            ("not json", false),
+            ("[1,2]", false),
+        ] {
+            let state = recorded(&[("HANDOFF.json", body)]);
+            assert_eq!(state.pause_recorded, expected, "legacy HANDOFF.json {body}");
+        }
+        // The dashboard's observer view is unchanged: a legacy file naming a
+        // role still reads as paused there.
+        let state = recorded(&[(
+            "HANDOFF.json",
+            r#"{"role_id":"reviewer","next_action":"x"}"#,
+        )]);
+        assert!(state.paused && !state.pause_recorded);
+
+        // Keyed handoffs belong to other sessions.
+        let state = recorded(&[("HANDOFF.sess-abc123.json", r#"{"next_action":"x"}"#)]);
+        assert!(!state.pause_recorded);
+        let state = recorded(&[("HANDOFF.latest.reviewer.json", r#"{"next_action":"x"}"#)]);
+        assert!(!state.pause_recorded);
+
+        // STATE.md `paused_at` still pauses.
+        let state = recorded(&[(
+            "STATE.md",
+            "---\nstatus: executing\npaused_at: 2026-11-20\n---\n",
+        )]);
+        assert!(state.pause_recorded);
     }
 
     /// WR-02: a `HANDOFF.json` that is a FIFO (a hostile project tree) must not park
