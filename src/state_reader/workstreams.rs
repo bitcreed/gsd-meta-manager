@@ -48,6 +48,11 @@ const MILESTONE_LOCK_READ_CAP: u64 = 64 * 1024;
 pub struct MilestoneClaim {
     /// The claimed phase, when the lock names a parseable one.
     pub phase: Option<PhaseNum>,
+    /// The claimed phase as an id, when it is a declared custom id or a
+    /// canonical bracket key: reader-validated through the workstream's
+    /// identity, never raw lock text (T-40-17). `None` for a numeric claim,
+    /// which `phase` carries.
+    pub phase_id: Option<String>,
     /// The last heartbeat, when the lock carries a parseable `updated_at`
     /// (epoch milliseconds, as GSD writes it).
     pub updated_at: Option<DateTime<Utc>>,
@@ -56,7 +61,21 @@ pub struct MilestoneClaim {
 /// Read `<planning_dir>/milestone.lock`. `None` when it is absent, unreadable,
 /// not JSON, or not an object — never an error: a claim is a hint, and a
 /// project without one is the common case.
+#[cfg(test)]
 fn read_milestone_claim(planning_dir: &Path) -> Option<MilestoneClaim> {
+    read_milestone_claim_with(
+        planning_dir,
+        &super::phase_identity::IdentityContext::load(planning_dir),
+    )
+}
+
+/// [`read_milestone_claim`] under the workstream's already-resolved identity
+/// (its parsed state's, D-01): a non-numeric phase is kept as an id only when
+/// that identity validates it.
+fn read_milestone_claim_with(
+    planning_dir: &Path,
+    identity: &super::phase_identity::IdentityContext,
+) -> Option<MilestoneClaim> {
     let mut text = String::new();
     std::fs::File::open(planning_dir.join("milestone.lock"))
         .ok()?
@@ -71,11 +90,18 @@ fn read_milestone_claim(planning_dir: &Path) -> Option<MilestoneClaim> {
     let phase = object
         .get("phase")
         .and_then(|v| super::handoff_phase(v, convention));
+    let phase_id = object
+        .get("phase")
+        .and_then(|v| super::handoff_phase_id(v, identity));
     let updated_at = object
         .get("updated_at")
         .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
         .and_then(DateTime::<Utc>::from_timestamp_millis);
-    Some(MilestoneClaim { phase, updated_at })
+    Some(MilestoneClaim {
+        phase,
+        phase_id,
+        updated_at,
+    })
 }
 
 /// One workstream discovered under `.planning/workstreams/`.
@@ -183,14 +209,87 @@ impl WorkstreamState {
         )
     }
 
-    /// The roadmap entry [`Self::focus_phase_number`] names, when the roadmap
+    /// The phase a LIVE claim names, as an id (D-01, D-05): the claim's custom
+    /// or bracket id, else its number, under the same liveness and
+    /// listed-in-the-roadmap rules as [`Self::live_claim_phase`].
+    fn live_claim_phase_id(&self, now: DateTime<Utc>) -> Option<String> {
+        let claim = self.claim.as_ref()?;
+        let age = now.signed_duration_since(claim.updated_at?);
+        if age >= MILESTONE_CLAIM_TTL || age <= -MILESTONE_CLAIM_TTL {
+            return None;
+        }
+        let id = match (&claim.phase_id, &claim.phase) {
+            (Some(id), _) => id.clone(),
+            (None, Some(phase)) => phase.to_string(),
+            (None, None) => return None,
+        };
+        self.state.roadmap_phase(&id).map(|_| id)
+    }
+
+    /// [`Self::real_unfinished_phase`] over ids: the most advanced stage first,
+    /// then the earliest phase in [`super::phase_identity::IdentityContext::cmp`]
+    /// order. A numeric project skips a phase whose number does not parse, as
+    /// the numeric form does, so the two agree on every numeric workstream.
+    fn real_unfinished_phase_id(&self) -> Option<String> {
+        let identity = &self.state.identity;
+        let wide = identity.is_custom() || identity.is_bracket();
+        let mut best: Option<(DiskStatus, &str)> = None;
+        for phase in &self.state.phases {
+            if !wide && PhaseNum::parse(&phase.number).is_none() {
+                continue;
+            }
+            if wide && identity.is_sentinel(&phase.number) {
+                continue;
+            }
+            let Some(inference) = self.state.phase_disk_statuses.get(&phase.number) else {
+                continue;
+            };
+            let status = inference.status;
+            if status <= DiskStatus::NoDirectory || status >= DiskStatus::Executed {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((best_status, best_id)) => {
+                    status > best_status
+                        || (status == best_status
+                            && identity.cmp(&phase.number, best_id) == std::cmp::Ordering::Less)
+                }
+            };
+            if better {
+                best = Some((status, phase.number.as_str()));
+            }
+        }
+        best.map(|(_, id)| {
+            // The numeric form answers with the canonical spelling.
+            PhaseNum::parse(id).map_or_else(|| id.to_string(), |num| num.to_string())
+        })
+    }
+
+    /// The phase this workstream is working on, as an id: the three steps of
+    /// [`Self::focus_phase_number`] (a live claim, else the most advanced real
+    /// unfinished phase ranked through the identity order, else
+    /// [`ProjectState::active_phase_id`]) for numeric, decimal, `M-NN`, custom
+    /// and bracket workstreams alike. For a numeric workstream this is exactly
+    /// `focus_phase_number(now).map(|n| n.to_string())`.
+    ///
+    /// [`ProjectState::active_phase_id`]: super::ProjectState::active_phase_id
+    pub fn focus_phase_id(&self, now: DateTime<Utc>) -> Option<String> {
+        if self.state.phases.is_empty() {
+            return None;
+        }
+        Some(
+            self.live_claim_phase_id(now)
+                .or_else(|| self.real_unfinished_phase_id())
+                .unwrap_or_else(|| self.state.active_phase_id()),
+        )
+    }
+
+    /// The roadmap entry [`Self::focus_phase_id`] names, when the roadmap
     /// lists it.
     pub fn focus_phase(&self, now: DateTime<Utc>) -> Option<&super::roadmap_md::RoadmapPhase> {
-        let focus = self.focus_phase_number(now)?;
-        self.state
-            .phases
-            .iter()
-            .find(|p| PhaseNum::parse(&p.number).as_ref() == Some(&focus))
+        let focus = self.focus_phase_id(now)?;
+        self.state.roadmap_phase(&focus)
     }
 
     /// The disk inference of the focus phase, which is what the dashboard's
@@ -283,7 +382,7 @@ pub fn load_workstreams(planning_dir: &Path) -> Vec<WorkstreamState> {
             let name = e.file_name().to_str()?.to_string();
             let active = active_name.as_deref() == Some(name.as_str());
             let state = super::parse_project_state(&e.path());
-            let claim = read_milestone_claim(&e.path());
+            let claim = read_milestone_claim_with(&e.path(), &state.identity);
             Some(WorkstreamState {
                 name,
                 active,
@@ -1090,5 +1189,147 @@ mod tests {
         .unwrap();
         // The JSON begins past the cap, so what was read is only whitespace.
         assert!(read_milestone_claim(td.path()).is_none());
+    }
+
+    // ── D-01/D-05 (40-05): custom and bracket workstream focus ──────────────
+
+    /// For a numeric workstream the id focus is the number focus, at every
+    /// instant the sentriq fixture's claim and fallback steps cover.
+    #[test]
+    fn focus_phase_id_equals_the_number_focus_for_numeric_workstreams() {
+        let (_td, root, now) = sentriq();
+        for name in ["v0-13-public-beta", "v0-14-voice-assistant"] {
+            let w = ws(&root, name);
+            for at in [
+                now,
+                now + MILESTONE_CLAIM_TTL,
+                now + Duration::minutes(1),
+                now - Duration::days(30),
+            ] {
+                assert_eq!(
+                    w.focus_phase_id(at),
+                    w.focus_phase_number(at).map(|n| n.to_string()),
+                    "{name} at {at}"
+                );
+                // The row drawn is the row that number names.
+                assert_eq!(
+                    w.focus_phase(at).and_then(|p| PhaseNum::parse(&p.number)),
+                    w.focus_phase_number(at),
+                    "{name} at {at}"
+                );
+            }
+        }
+        // A workstream with no phases names nothing.
+        let empty = WorkstreamState::default();
+        assert_eq!(empty.focus_phase_id(now), None);
+    }
+
+    /// A custom project (`phase_naming: "custom"`) with one workstream `ws`
+    /// declaring `AUTH` and `PRODUCT-BOUNDARY`; `files` are written under the
+    /// workstream directory.
+    fn custom_workstream(files: &[(&str, &str)]) -> (TempDir, super::super::ProjectState) {
+        let td = TempDir::new().unwrap();
+        let planning = td.path().join(".planning");
+        let wsdir = planning.join("workstreams/ws");
+        fs::create_dir_all(&wsdir).unwrap();
+        fs::write(
+            planning.join("config.json"),
+            r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+        )
+        .unwrap();
+        fs::write(
+            planning.join("STATE.md"),
+            "---\nstatus: executing\nmilestone: v1.0\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            wsdir.join("ROADMAP.md"),
+            "# Roadmap\n\n### Phase AUTH: Login\n\n**Goal:** log in\n\n\
+             ### Phase PRODUCT-BOUNDARY: Boundary\n\n**Goal:** bound\n",
+        )
+        .unwrap();
+        fs::write(
+            wsdir.join("STATE.md"),
+            "---\nstatus: executing\nmilestone: v1.0\n---\n",
+        )
+        .unwrap();
+        for (rel, body) in files {
+            let path = wsdir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let state = parse_project_state(&planning);
+        (td, state)
+    }
+
+    #[test]
+    fn a_custom_workstream_without_a_claim_focuses_its_active_phase() {
+        let (_td, root) = custom_workstream(&[]);
+        let w = ws(&root, "ws");
+        let now = Utc::now();
+        assert!(w.claim.is_none());
+        let id = w.focus_phase_id(now).expect("the roadmap lists phases");
+        assert_eq!(id, w.state.active_phase_id());
+        // The dashboard's pipeline cell draws a real roadmap row.
+        assert_eq!(w.focus_phase(now).map(|p| p.number.as_str()), Some("AUTH"));
+    }
+
+    #[test]
+    fn a_live_custom_claim_wins_and_an_undeclared_one_is_ignored() {
+        let now = Utc::now();
+        let lock = |phase: &str| {
+            format!(
+                "{{\"phase\":\"{phase}\",\"session\":\"s\",\"pid\":1,\"updated_at\":{}}}",
+                now.timestamp_millis()
+            )
+        };
+        let (_td, root) = custom_workstream(&[("milestone.lock", &lock("PRODUCT-BOUNDARY"))]);
+        let w = ws(&root, "ws");
+        let claim = w.claim.as_ref().expect("the lock parses");
+        assert_eq!(claim.phase_id.as_deref(), Some("PRODUCT-BOUNDARY"));
+        assert_eq!(claim.phase, None);
+        assert_eq!(w.focus_phase_id(now).as_deref(), Some("PRODUCT-BOUNDARY"));
+        assert_eq!(
+            w.focus_phase(now).map(|p| p.number.as_str()),
+            Some("PRODUCT-BOUNDARY")
+        );
+        // The claim lapses after the TTL.
+        assert_eq!(
+            w.focus_phase_id(now + MILESTONE_CLAIM_TTL).as_deref(),
+            Some(w.state.active_phase_id().as_str())
+        );
+
+        let (_td, root) = custom_workstream(&[("milestone.lock", &lock("GHOST"))]);
+        let w = ws(&root, "ws");
+        assert_eq!(w.claim.as_ref().unwrap().phase_id, None);
+        assert_eq!(
+            w.focus_phase_id(now).as_deref(),
+            Some(w.state.active_phase_id().as_str())
+        );
+    }
+
+    #[test]
+    fn the_most_advanced_custom_phase_leads_the_focus_without_a_claim() {
+        let (_td, root) = custom_workstream(&[
+            ("phases/CCM-AUTH-login/AUTH-CONTEXT.md", "# c\n"),
+            (
+                "phases/CCM-PRODUCT-BOUNDARY-boundary/PRODUCT-BOUNDARY-01-PLAN.md",
+                "# p\n",
+            ),
+            (
+                "phases/CCM-PRODUCT-BOUNDARY-boundary/PRODUCT-BOUNDARY-02-PLAN.md",
+                "# p\n",
+            ),
+            (
+                "phases/CCM-PRODUCT-BOUNDARY-boundary/PRODUCT-BOUNDARY-01-SUMMARY.md",
+                "# s\n",
+            ),
+        ]);
+        let w = ws(&root, "ws");
+        assert_eq!(
+            w.focus_phase_id(Utc::now()).as_deref(),
+            Some("PRODUCT-BOUNDARY")
+        );
+        assert!(w.focus_inference(Utc::now()).is_some());
     }
 }

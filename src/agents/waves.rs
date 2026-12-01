@@ -36,14 +36,83 @@ use super::fixers::FixerEstimate;
 use super::unmerged::{UnmergedItem, UnmergedKey, UnmergedState, GLYPH_UNMERGED, LABEL_UNMERGED};
 use super::{AgentLiveness, AgentRow, ProjectAgents};
 use crate::state_reader::disk_status::{plan_index, DiskInference};
+use crate::state_reader::phase_identity::{self, IdentityContext};
 use crate::state_reader::phase_num::{same_phase, PhaseNum};
 use crate::state_reader::ProjectState;
+
+/// The phase half of a [`PlanRef`] (D-15, D-16): a numeric, decimal or `M-NN`
+/// [`PhaseNum`], or the reader-validated id of a custom phase (`AUTH`) or the
+/// qualified key of a bracket phase (`GSD.02-05`) that is not a number.
+///
+/// `Num` orders before `Id`, so every numeric ordering is the one `PhaseNum`
+/// gave. An `Id` is only ever produced by [`IdentityContext::plan_scope`], which
+/// returns a declared or canonical spelling and never the third-party text.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PlanPhase {
+    Num(PhaseNum),
+    Id(String),
+}
+
+impl PlanPhase {
+    /// The phase of a reader-validated id: a [`PhaseNum`] when it parses as one,
+    /// else the id as it is.
+    pub fn from_id(id: &str) -> PlanPhase {
+        match PhaseNum::parse(id) {
+            Some(num) => PlanPhase::Num(num),
+            None => PlanPhase::Id(id.to_string()),
+        }
+    }
+
+    /// GSD's directory spelling: [`PhaseNum::padded`] for a number, the id as
+    /// it is otherwise.
+    pub fn padded(&self) -> String {
+        match self {
+            PlanPhase::Num(num) => num.padded(),
+            PlanPhase::Id(id) => id.clone(),
+        }
+    }
+
+    /// The number, when the phase is one.
+    pub fn as_num(&self) -> Option<&PhaseNum> {
+        match self {
+            PlanPhase::Num(num) => Some(num),
+            PlanPhase::Id(_) => None,
+        }
+    }
+}
+
+/// The canonical, unpadded spelling: [`PhaseNum`]'s for a number, the id for
+/// an id. This is also what a phase lookup (`find_phase_dir_with`,
+/// `roadmap_phase`) takes.
+impl std::fmt::Display for PlanPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlanPhase::Num(num) => write!(f, "{num}"),
+            PlanPhase::Id(id) => f.write_str(id),
+        }
+    }
+}
+
+/// A number equals the phase only when the phase is that number.
+impl PartialEq<PhaseNum> for PlanPhase {
+    fn eq(&self, other: &PhaseNum) -> bool {
+        matches!(self, PlanPhase::Num(num) if num == other)
+    }
+}
+
+/// The other direction of [`PlanPhase`]` == `[`PhaseNum`], so `phase == plan.phase`
+/// compiles with the number on the left (`ui::screens::detail`).
+impl PartialEq<PlanPhase> for PhaseNum {
+    fn eq(&self, other: &PlanPhase) -> bool {
+        other == self
+    }
+}
 
 /// A validated plan identity: the pad-insensitive join key every attribution
 /// tier resolves to. `13-1` and `13-01` are one `PlanRef`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PlanRef {
-    pub phase: PhaseNum,
+    pub phase: PlanPhase,
     pub plan: u32,
 }
 
@@ -73,6 +142,30 @@ fn commit_scope_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[a-z]+\((\d+(?:\.\d+)?-\d+)\):").expect("static regex"))
 }
 
+/// Tier 2 under a custom or bracket project: `plan PRODUCT-BOUNDARY-01`,
+/// `plans 05-02 and 05-03`. The captured token is only a candidate: it becomes a
+/// join key after [`IdentityContext::plan_scope`] resolves it.
+fn plan_token_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\bplans? ([A-Za-z0-9][A-Za-z0-9._-]*)").expect("static regex")
+    })
+}
+
+/// Tier 4 under a custom or bracket project: `feat(PRODUCT-BOUNDARY-01): …`.
+fn commit_scope_wide_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^[a-z]+\(([A-Za-z0-9][A-Za-z0-9._-]*-\d+)\):").expect("static regex")
+    })
+}
+
+/// Whether plan ids are read through the identity layer: a custom or bracket
+/// project. Every other project keeps the numeric-only grammar byte for byte.
+fn reads_identity(identity: &IdentityContext) -> bool {
+    identity.is_custom() || identity.is_bracket()
+}
+
 impl PlanRef {
     /// GSD's spelling: `13-02`, `07.1-03` — the phase padded, the plan two digits.
     pub fn label(&self) -> String {
@@ -88,14 +181,116 @@ impl PlanRef {
             return None;
         }
         let (phase, plan) = plan_index(id)?;
-        Some(PlanRef { phase, plan })
+        Some(PlanRef {
+            phase: PlanPhase::Num(phase),
+            plan,
+        })
     }
 
     /// The plan a `*-PLAN.md` / `*-SUMMARY.md` stem names (slug allowed).
     fn from_stem(stem: &str) -> Option<PlanRef> {
         let (phase, plan) = plan_index(stem)?;
-        Some(PlanRef { phase, plan })
+        Some(PlanRef {
+            phase: PlanPhase::Num(phase),
+            plan,
+        })
     }
+
+    /// The plan a commit scope or plan id names under the project's identity
+    /// (D-16): [`IdentityContext::plan_scope`], so a custom `{id}-NN`, an
+    /// unqualified bracket `05-01` (the active milestone's `05`) and a numeric
+    /// `05-01` all resolve, and an ambiguous text (`02-01` with `SETUP-2` and `2`
+    /// both declared) abstains. A project that reads neither a custom nor a
+    /// bracket identity answers [`PlanRef::from_id`] exactly.
+    pub fn from_scope(identity: &IdentityContext, text: &str) -> Option<PlanRef> {
+        if !reads_identity(identity) {
+            return PlanRef::from_id(text);
+        }
+        let (phase, plan) = identity.plan_scope(text)?;
+        Some(PlanRef {
+            phase: PlanPhase::from_id(&phase),
+            plan,
+        })
+    }
+}
+
+/// The plan a `*-PLAN.md` / `*-SUMMARY.md` stem names under the project's
+/// identity. A numeric, decimal or `M-NN` project reads the stem as before
+/// ([`plan_index`]); a custom or bracket one reads the longest prefix of the
+/// stem that is a scope (`AUTH-2-01-login` is plan 1 of `AUTH-2`, never of
+/// `AUTH`, `05-01-setup` is plan 1 of the active milestone's `05`).
+pub(crate) fn plan_ref_of_stem(identity: &IdentityContext, stem: &str) -> Option<PlanRef> {
+    if !reads_identity(identity) {
+        return PlanRef::from_stem(stem);
+    }
+    let mut cuts: Vec<usize> = stem.match_indices('-').map(|(at, _)| at).collect();
+    cuts.push(stem.len());
+    cuts.iter().rev().find_map(|&end| {
+        let candidate = &stem[..end];
+        let last = candidate.rsplit('-').next()?;
+        if last.is_empty() || !last.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        PlanRef::from_scope(identity, candidate)
+    })
+}
+
+/// The plan `p` is when `stem` names it: [`plan_ref_of_stem`] without an
+/// identity for a numeric ref, the owner's own stem forms for an id.
+fn plan_matches_stem(p: &PlanRef, stem: &str) -> bool {
+    match &p.phase {
+        PlanPhase::Num(_) => PlanRef::from_stem(stem).as_ref() == Some(p),
+        PlanPhase::Id(id) => {
+            if let Some(number) = crate::state_reader::disk_status::plan_pair_key(stem, id) {
+                return number == p.plan;
+            }
+            // A bracket key: the qualified stem (`GSD.02-05-01-x`), or the
+            // unqualified one (`05-01-x`) when its phase token is the key's.
+            let Some((_, token)) = phase_identity::split_canonical(id) else {
+                return false;
+            };
+            if let Some(rest) = stem.strip_prefix(&format!("{id}-")) {
+                return rest
+                    .split('-')
+                    .next()
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|n| n == p.plan);
+            }
+            plan_index(stem).is_some_and(|(phase, plan)| {
+                plan == p.plan && PhaseNum::parse(&token).is_some_and(|t| t == phase)
+            })
+        }
+    }
+}
+
+/// The `(phase, plan)` index of a milestone-qualified bracket label
+/// (`GSD.02-05-01` is (`5`, `1`)): the index of the text after `CODE.MM-`.
+/// `None` for anything that does not start with such a qualifier.
+fn unqualified_plan_index(id: &str) -> Option<(PhaseNum, u32)> {
+    let (qualifier, rest) = id.split_once('-')?;
+    let (code, milestone) = qualifier.split_once('.')?;
+    let mut chars = code.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || milestone.is_empty()
+        || !milestone.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    plan_index(rest)
+}
+
+/// Whether two ids name one custom or bracket phase (a declared spelling folded
+/// as the identity layer folds it, or one bracket key).
+fn same_id(a: &str, b: &str) -> bool {
+    if let (Some(x), Some(y)) = (
+        phase_identity::bracket_key(a),
+        phase_identity::bracket_key(b),
+    ) {
+        return x == y;
+    }
+    phase_identity::custom_fold(a) == phase_identity::custom_fold(b)
 }
 
 /// The one state each plan of the active phase is in (D-C10, amended by
@@ -166,7 +361,15 @@ impl WaveRow {
 /// [`AgentView::summary_forms`] only.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentView {
+    /// The active phase when it is a number (the vote's winner, else the
+    /// project's active phase); `None` for a custom or bracket phase, which
+    /// [`Self::active_phase_id`] carries.
     pub active_phase: Option<PhaseNum>,
+    /// The active phase as an id: the vote's winner, else
+    /// `ProjectState::active_phase_id()` (never `completed_phases + 1` for a
+    /// custom project). Always set by [`derive`]; for a numeric project it is
+    /// `active_phase`'s canonical spelling.
+    pub active_phase_id: Option<String>,
     /// The lowest numbered wave holding a plan not done in main.
     pub current_wave: Option<u32>,
     /// The highest numbered wave; the `w?` bucket never counts.
@@ -225,12 +428,41 @@ fn strip_trailing_punct(s: &str) -> &str {
 ///
 /// The first tier that yields a valid [`PlanRef`] wins; a tier whose capture
 /// fails validation falls through to the next rather than ending the search.
+///
+/// The numeric-only form: [`attribute_with`] reads custom and bracket ids too.
 pub fn attribute(
     description: Option<&str>,
     branch_plan: Option<&str>,
     commit_scope: Option<&str>,
     ledger_plan: Option<&str>,
 ) -> Option<PlanRef> {
+    attribute_with(
+        &IdentityContext::default(),
+        description,
+        branch_plan,
+        commit_scope,
+        ledger_plan,
+    )
+}
+
+/// [`attribute`] under the project's identity (D-16, best effort).
+///
+/// Tiers 1, 2, 4 and 5 resolve their text through [`PlanRef::from_scope`], so a
+/// custom `feat(PRODUCT-BOUNDARY-01)`, `Execute plan 01 of phase
+/// PRODUCT-BOUNDARY` or `plan PRODUCT-BOUNDARY-01` attributes to plan 1 of
+/// `PRODUCT-BOUNDARY`, an unqualified bracket `05-01` to the active milestone's
+/// `05`, and an ambiguous text (`02-01` with `SETUP-2` and `2` declared) to
+/// nothing. Tier 3, the Codex branch's `p{plan}`, stays numeric: the branch
+/// component is numeric by construction. A project that reads neither identity
+/// answers [`attribute`] exactly.
+pub fn attribute_with(
+    identity: &IdentityContext,
+    description: Option<&str>,
+    branch_plan: Option<&str>,
+    commit_scope: Option<&str>,
+    ledger_plan: Option<&str>,
+) -> Option<PlanRef> {
+    let wide = reads_identity(identity);
     if let Some(desc) = description {
         if let Some(caps) = plan_of_phase_re().captures(desc) {
             let plan = strip_trailing_punct(&caps[1]);
@@ -240,20 +472,26 @@ pub fn attribute(
             } else {
                 plan.to_string()
             };
-            if let Some(found) = PlanRef::from_id(&id) {
+            if let Some(found) = PlanRef::from_scope(identity, &id) {
                 return Some(found);
             }
         }
-        if let Some(caps) = plan_dashed_re().captures(desc) {
+        if wide {
+            if let Some(caps) = plan_token_re().captures(desc) {
+                if let Some(found) = PlanRef::from_scope(identity, strip_trailing_punct(&caps[1])) {
+                    return Some(found);
+                }
+            }
+        } else if let Some(caps) = plan_dashed_re().captures(desc) {
             if let Some(found) = PlanRef::from_id(&caps[1]) {
                 return Some(found);
             }
         }
     }
-    [branch_plan, commit_scope, ledger_plan]
-        .into_iter()
-        .flatten()
-        .find_map(PlanRef::from_id)
+    branch_plan
+        .and_then(PlanRef::from_id)
+        .or_else(|| commit_scope.and_then(|text| PlanRef::from_scope(identity, text)))
+        .or_else(|| ledger_plan.and_then(|text| PlanRef::from_scope(identity, text)))
 }
 
 /// The plan named by the first subject carrying a `type(N-M):` scope, newest
@@ -263,6 +501,21 @@ pub fn commit_scope_plan(subjects: &[String]) -> Option<String> {
     subjects
         .iter()
         .find_map(|s| commit_scope_re().captures(s).map(|c| c[1].to_string()))
+}
+
+/// [`commit_scope_plan`] under the project's identity: a custom or bracket
+/// project also accepts a `[A-Za-z0-9._-]+-NN` scope, but only one
+/// [`IdentityContext::plan_scope`] resolves (`feat(app-2)` is no plan, and an
+/// ambiguous `feat(02-01)` abstains, D-16). Any other project answers
+/// [`commit_scope_plan`] exactly.
+pub fn commit_scope_plan_with(identity: &IdentityContext, subjects: &[String]) -> Option<String> {
+    if !reads_identity(identity) {
+        return commit_scope_plan(subjects);
+    }
+    subjects.iter().find_map(|s| {
+        let scope = commit_scope_wide_re().captures(s)?[1].to_string();
+        PlanRef::from_scope(identity, &scope).map(|_| scope)
+    })
 }
 
 /// Display rank: what is happening now first, what ended last.
@@ -293,7 +546,12 @@ fn display_key(row: &AgentRow) -> (u8, bool, Option<&PlanRef>, &std::path::Path)
 /// resolves through the roadmap; a map populated with another spelling of the
 /// same phase (`5` for `05`) is found by the sorted key scan, so the choice is
 /// deterministic whatever the `HashMap`'s order.
-fn disk_for<'a>(state: &'a ProjectState, phase: &PhaseNum) -> Option<&'a DiskInference> {
+fn disk_for<'a>(state: &'a ProjectState, phase: &PlanPhase) -> Option<&'a DiskInference> {
+    // A custom id or a bracket key resolves through the roadmap alone (its
+    // spelling is the roadmap's).
+    let PlanPhase::Num(phase) = phase else {
+        return state.disk_status_for(&phase.to_string());
+    };
     let padded = phase.padded();
     state.disk_status_for(&padded).or_else(|| {
         let mut keys: Vec<&String> = state
@@ -408,26 +666,44 @@ fn derive_scope(
             .iter()
             .filter(move |r| r.workstream.as_deref() == workstream)
     };
-    let vote = |counted: fn(AgentLiveness) -> bool| -> Option<PhaseNum> {
-        let mut by_phase: BTreeMap<&PhaseNum, u32> = BTreeMap::new();
+    let identity = &state.identity;
+    let vote = |counted: fn(AgentLiveness) -> bool| -> Option<PlanPhase> {
+        let mut by_phase: Vec<(&PlanPhase, u32)> = Vec::new();
         for row in scope_rows() {
             if let (true, Some(plan)) = (counted(row.liveness), &row.plan) {
-                *by_phase.entry(&plan.phase).or_default() += 1;
+                match by_phase.iter_mut().find(|(phase, _)| **phase == plan.phase) {
+                    Some((_, count)) => *count += 1,
+                    None => by_phase.push((&plan.phase, 1)),
+                }
             }
         }
-        // BTreeMap iterates ascending, and `max_by_key` keeps the LAST maximum,
-        // so a tie goes to the higher phase.
+        // The most votes wins and a tie goes to the later phase under the
+        // identity order (the numeric order for a numeric project, D-05).
         by_phase
-            .iter()
-            .max_by_key(|(_, count)| **count)
-            .map(|(phase, _)| (*phase).clone())
+            .into_iter()
+            .reduce(|best, next| match next.1.cmp(&best.1) {
+                std::cmp::Ordering::Greater => next,
+                std::cmp::Ordering::Less => best,
+                std::cmp::Ordering::Equal => {
+                    if identity.cmp(&next.0.to_string(), &best.0.to_string())
+                        == std::cmp::Ordering::Greater
+                    {
+                        next
+                    } else {
+                        best
+                    }
+                }
+            })
+            .map(|(phase, _)| phase.clone())
     };
-    let active_phase = vote(|l| l.is_running())
+    let active = vote(|l| l.is_running())
         .or_else(|| vote(|l| matches!(l, AgentLiveness::Finished | AgentLiveness::Stalled)))
-        .unwrap_or_else(|| state.active_phase_number());
+        .unwrap_or_else(|| PlanPhase::from_id(&state.active_phase_id()));
+    let active_phase = active.as_num().cloned();
+    let active_phase_id = Some(active.to_string());
 
     let empty = DiskInference::default();
-    let di = disk_for(state, &active_phase).unwrap_or(&empty);
+    let di = disk_for(state, &active).unwrap_or(&empty);
 
     let rows_for = |plan: &PlanRef| -> Vec<&AgentRow> {
         scope_rows()
@@ -442,7 +718,7 @@ fn derive_scope(
     };
     let is_done = |stem: &str| di.summarized_plans.iter().any(|s| s == stem);
     let state_of = |stem: &str| {
-        let plan = PlanRef::from_stem(stem);
+        let plan = plan_ref_of_stem(identity, stem);
         let rows = plan.as_ref().map(rows_for).unwrap_or_default();
         let listed = plan.as_ref().is_some_and(is_listed);
         plan_state(is_done(stem), listed, &rows)
@@ -456,7 +732,7 @@ fn derive_scope(
         // PlanRef so a summarized `13-01-slug` and an agent on `13-01` are one.
         let mut universe: BTreeMap<Result<PlanRef, String>, bool> = BTreeMap::new();
         for stem in &di.summarized_plans {
-            let key = PlanRef::from_stem(stem).ok_or_else(|| stem.clone());
+            let key = plan_ref_of_stem(identity, stem).ok_or_else(|| stem.clone());
             universe.insert(key, true);
         }
         let listed_plans = agents.unmerged.iter().filter_map(|i| match &i.key {
@@ -467,7 +743,7 @@ fn derive_scope(
             .filter_map(|r| r.plan.as_ref())
             .chain(listed_plans)
         {
-            if plan.phase == active_phase {
+            if plan.phase == active {
                 universe.entry(Ok(plan.clone())).or_insert(false);
             }
         }
@@ -481,7 +757,7 @@ fn derive_scope(
                 Ok(plan) => di
                     .summarized_plans
                     .iter()
-                    .find(|stem| PlanRef::from_stem(stem).as_ref() == Some(plan))
+                    .find(|stem| plan_ref_of_stem(identity, stem).as_ref() == Some(plan))
                     .cloned()
                     .unwrap_or_else(|| plan.label()),
                 Err(stem) => stem.clone(),
@@ -521,7 +797,8 @@ fn derive_scope(
     rows.sort_by(|a, b| display_key(a).cmp(&display_key(b)));
 
     AgentView {
-        active_phase: Some(active_phase),
+        active_phase,
+        active_phase_id,
         current_wave,
         max_wave,
         plan_total: di.plan_count,
@@ -592,9 +869,23 @@ impl AgentView {
         if let Some(found) = all().find(|p| p.id == stem) {
             return Some(found.state);
         }
-        let index = plan_index(stem)?;
+        if let Some(index) = plan_index(stem) {
+            let by_index = all().find(|p| {
+                plan_index(&p.id).as_ref() == Some(&index)
+                    || unqualified_plan_index(&p.id).as_ref() == Some(&index)
+            });
+            if let Some(found) = by_index {
+                return Some(found.state);
+            }
+        }
+        // A plan known only from an agent carries its `PlanRef::label` (a
+        // custom `AUTH-02`, a qualified bracket `GSD.02-05-01`); a stem follows
+        // the label with its slug.
         all()
-            .find(|p| plan_index(&p.id).as_ref() == Some(&index))
+            .find(|p| {
+                stem.strip_prefix(p.id.as_str())
+                    .is_some_and(|rest| rest.starts_with('-'))
+            })
             .map(|p| p.state)
     }
 
@@ -612,23 +903,28 @@ impl AgentView {
     /// The unmerged item for the plan `stem` names (`13-02-slug` finds
     /// `Plan(13-02)`), in either state.
     pub fn unmerged_plan(&self, stem: &str) -> Option<&UnmergedItem> {
-        let (phase, plan) = plan_index(stem)?;
-        let wanted = PlanRef { phase, plan };
         self.unmerged
             .iter()
-            .find(|i| matches!(&i.key, UnmergedKey::Plan(p) if *p == wanted))
+            .find(|i| matches!(&i.key, UnmergedKey::Plan(p) if plan_matches_stem(p, stem)))
     }
 
     /// How many unmerged plans (either state) belong to the phase `phase_key`
-    /// names, pad-insensitively; 0 for a non-numeric key.
+    /// names, pad-insensitively. A key that is not a number names a custom id or
+    /// a bracket key: it counts the plans of that one phase (`AUTH` and `AUTH-2`
+    /// stay apart: the ids are compared whole, never by prefix).
     pub fn unmerged_in_phase(&self, phase_key: &str) -> u32 {
-        let Some(phase) = PhaseNum::parse(phase_key) else {
-            return 0;
-        };
+        let numeric = PhaseNum::parse(phase_key);
+        let wanted = phase_key.trim();
         let n = self
             .unmerged
             .iter()
-            .filter(|i| matches!(&i.key, UnmergedKey::Plan(p) if p.phase == phase))
+            .filter(|i| match (&i.key, &numeric) {
+                (UnmergedKey::Plan(p), Some(phase)) => p.phase == *phase,
+                (UnmergedKey::Plan(p), None) => {
+                    matches!(&p.phase, PlanPhase::Id(id) if same_id(id, wanted))
+                }
+                (UnmergedKey::Quick(_), _) => false,
+            })
             .count();
         u32::try_from(n).unwrap_or(u32::MAX)
     }
@@ -1858,5 +2154,388 @@ mod tests {
             "{:?}",
             own.summary_forms()
         );
+    }
+
+    /// Custom and bracket attribution, the active-phase vote and the phase-dir joins
+    /// (PID-04, D-15, D-16).
+    mod identity_tests {
+        use super::*;
+        use crate::state_reader::parse_project_state;
+        use std::path::PathBuf;
+
+        const CUSTOM_CONFIG: &str = r#"{"phase_naming":"custom","project_code":"CCM"}"#;
+        const CUSTOM_ROADMAP: &str = "# Roadmap\n\n### Phase AUTH: Login\n\n### Phase AUTH-2: More\n\n### Phase PRODUCT-BOUNDARY: Edges\n";
+        const BRACKET_CONFIG: &str = r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#;
+        const BRACKET_STATE: &str =
+            "---\nstatus: executing\nmilestone: v2.0\ncurrent_phase: 05\n---\n";
+        const BRACKET_ROADMAP: &str = "# Roadmap\n\n## v2.0\n\n### [GSD.02] 05: Real work\n";
+
+        /// A parsed `.planning/` holding `files`.
+        fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, ProjectState) {
+            let dir = tempfile::tempdir().unwrap();
+            let planning = dir.path().join(".planning");
+            for (rel, body) in files {
+                let path = planning.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, body).unwrap();
+            }
+            let state = parse_project_state(&planning);
+            (dir, state)
+        }
+
+        fn custom(extra: &[(&str, &str)]) -> (tempfile::TempDir, ProjectState) {
+            let mut files = vec![
+                ("config.json", CUSTOM_CONFIG),
+                ("ROADMAP.md", CUSTOM_ROADMAP),
+            ];
+            files.extend_from_slice(extra);
+            project(&files)
+        }
+
+        fn bracket(extra: &[(&str, &str)]) -> (tempfile::TempDir, ProjectState) {
+            let mut files = vec![
+                ("config.json", BRACKET_CONFIG),
+                ("STATE.md", BRACKET_STATE),
+                ("ROADMAP.md", BRACKET_ROADMAP),
+            ];
+            files.extend_from_slice(extra);
+            project(&files)
+        }
+
+        fn label(plan: Option<PlanRef>) -> Option<String> {
+            plan.map(|p| p.label())
+        }
+
+        fn id_plan(id: &str, plan: u32) -> PlanRef {
+            PlanRef {
+                phase: PlanPhase::Id(id.to_string()),
+                plan,
+            }
+        }
+
+        fn running(path: &str, plan: PlanRef) -> AgentRow {
+            AgentRow {
+                path: PathBuf::from(path),
+                liveness: AgentLiveness::Live,
+                plan: Some(plan),
+                ..AgentRow::default()
+            }
+        }
+
+        fn agents(rows: Vec<AgentRow>) -> ProjectAgents {
+            ProjectAgents {
+                rows,
+                ..ProjectAgents::default()
+            }
+        }
+
+        #[test]
+        fn a_plan_phase_equals_a_number_in_both_directions() {
+            let five = PhaseNum::from(5);
+            assert!(PlanPhase::Num(five.clone()) == five);
+            assert!(five == PlanPhase::Num(five.clone()));
+            assert!(PlanPhase::Id("AUTH".into()) != five);
+            assert!(five != PlanPhase::Id("AUTH".into()));
+            assert!(PlanPhase::Num(PhaseNum::from(2)) < PlanPhase::Id("A".into()));
+            assert_eq!(
+                PlanPhase::from_id("07.1"),
+                PlanPhase::Num(PhaseNum::parse("7.1").unwrap())
+            );
+            assert_eq!(PlanPhase::from_id("AUTH"), PlanPhase::Id("AUTH".into()));
+            assert_eq!(PlanPhase::Id("GSD.02-05".into()).padded(), "GSD.02-05");
+            assert_eq!(PlanPhase::Num(PhaseNum::from(5)).padded(), "05");
+        }
+
+        #[test]
+        fn a_numeric_project_attributes_exactly_as_the_numeric_form() {
+            let (_td, state) = project(&[("ROADMAP.md", "# Roadmap\n")]);
+            let identity = &state.identity;
+            for (d, b, c, l) in [
+                (Some("Execute plan 13-13 of phase 13"), None, None, None),
+                (Some("Execute plans 05-02 and 05-03"), None, None, None),
+                (None, Some("13-02"), Some("13-05"), None),
+                (None, None, Some("13-03"), Some("13-04")),
+                (Some("plan PRODUCT-BOUNDARY-01"), None, None, None),
+                (Some("Execute plan 01 of phase AUTH"), None, None, None),
+                (None, None, Some("feat-01"), None),
+            ] {
+                assert_eq!(
+                    attribute_with(identity, d, b, c, l),
+                    attribute(d, b, c, l),
+                    "{d:?} {b:?} {c:?} {l:?}"
+                );
+            }
+            let subjects = vec!["feat(13-17): x".to_string(), "feat(app-2): y".to_string()];
+            assert_eq!(
+                commit_scope_plan_with(identity, &subjects),
+                commit_scope_plan(&subjects)
+            );
+        }
+
+        #[test]
+        fn custom_ids_attribute_from_a_description_a_plan_id_and_a_commit_scope() {
+            let (_td, state) = custom(&[]);
+            let identity = &state.identity;
+            let a = |d: &str| label(attribute_with(identity, Some(d), None, None, None));
+            let some = |s: &str| Some(s.to_string());
+
+            assert_eq!(
+                a("Execute plan 01 of phase PRODUCT-BOUNDARY"),
+                some("PRODUCT-BOUNDARY-01")
+            );
+            assert_eq!(
+                a("Execute plan PRODUCT-BOUNDARY-01 of phase PRODUCT-BOUNDARY."),
+                some("PRODUCT-BOUNDARY-01")
+            );
+            assert_eq!(
+                a("Close out plan PRODUCT-BOUNDARY-01 now"),
+                some("PRODUCT-BOUNDARY-01")
+            );
+            // The longest declared id owns the text: AUTH-2, never AUTH.
+            assert_eq!(a("Close out plan AUTH-2-02."), some("AUTH-2-02"));
+            assert_eq!(a("Close out plan AUTH-01"), some("AUTH-01"));
+            // A numeric plan id keeps working beside the custom ones.
+            assert_eq!(a("Execute plan 13-02 of phase 13"), some("13-02"));
+            // An undeclared id attributes to nothing.
+            assert_eq!(a("Execute plan 01 of phase GHOST"), None);
+
+            let subjects = vec![
+                "feat(app-2): not a plan".to_string(),
+                "feat(PRODUCT-BOUNDARY-01): x".to_string(),
+            ];
+            let scope = commit_scope_plan_with(identity, &subjects);
+            assert_eq!(scope.as_deref(), Some("PRODUCT-BOUNDARY-01"));
+            let found = attribute_with(identity, None, None, scope.as_deref(), None).unwrap();
+            assert_eq!(found, id_plan("PRODUCT-BOUNDARY", 1));
+            assert_eq!(
+                attribute_with(identity, None, None, None, Some("AUTH-2-01")),
+                Some(id_plan("AUTH-2", 1)),
+                "the ledger names a custom plan too"
+            );
+            // The Codex branch component stays numeric.
+            assert_eq!(
+                attribute_with(identity, None, Some("PRODUCT-BOUNDARY-01"), None, None),
+                None
+            );
+        }
+
+        #[test]
+        fn an_ambiguous_scope_attributes_to_nothing() {
+            let both = "# Roadmap\n\n### Phase SETUP-2: Setup\n\n### Phase 2: Two\n";
+            let only = "# Roadmap\n\n### Phase SETUP-2: Setup\n";
+            let (_a, ambiguous) = project(&[("config.json", CUSTOM_CONFIG), ("ROADMAP.md", both)]);
+            let subjects = vec!["feat(02-01): x".to_string()];
+            assert_eq!(commit_scope_plan_with(&ambiguous.identity, &subjects), None);
+            assert_eq!(
+                attribute_with(&ambiguous.identity, None, None, Some("02-01"), None),
+                None
+            );
+            assert_eq!(
+                attribute_with(
+                    &ambiguous.identity,
+                    Some("Execute plan 01 of phase 02"),
+                    None,
+                    None,
+                    None
+                ),
+                None
+            );
+
+            let (_b, unique) = project(&[("config.json", CUSTOM_CONFIG), ("ROADMAP.md", only)]);
+            assert_eq!(
+                commit_scope_plan_with(&unique.identity, &subjects).as_deref(),
+                Some("02-01")
+            );
+            assert_eq!(
+                attribute_with(&unique.identity, None, None, Some("02-01"), None),
+                Some(id_plan("SETUP-2", 1))
+            );
+        }
+
+        #[test]
+        fn an_unqualified_bracket_scope_belongs_to_the_active_milestone() {
+            let (_td, state) = bracket(&[]);
+            let identity = &state.identity;
+            let expected = id_plan("GSD.02-05", 1);
+            assert_eq!(
+                attribute_with(identity, None, None, Some("05-01"), None),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                attribute_with(
+                    identity,
+                    Some("Execute plan 01 of phase 05"),
+                    None,
+                    None,
+                    None
+                ),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                attribute_with(identity, None, None, Some("GSD.01-05-01"), None),
+                Some(id_plan("GSD.01-05", 1))
+            );
+            let subjects = vec!["feat(05-01): x".to_string()];
+            assert_eq!(
+                commit_scope_plan_with(identity, &subjects).as_deref(),
+                Some("05-01")
+            );
+            // Stems of the active phase join the same plan.
+            assert_eq!(
+                plan_ref_of_stem(identity, "05-01-setup"),
+                Some(expected.clone())
+            );
+            assert_eq!(plan_ref_of_stem(identity, "GSD.02-05-01"), Some(expected));
+            assert_eq!(
+                plan_ref_of_stem(identity, "05.03-02"),
+                Some(id_plan("GSD.02-05.03", 2))
+            );
+        }
+
+        #[test]
+        fn the_vote_names_a_custom_phase_and_a_tie_goes_to_the_later_declared_one() {
+            let (_td, state) = custom(&[]);
+            let view = derive(
+                &agents(vec![
+                    running("/wt/a", id_plan("AUTH", 1)),
+                    running("/wt/b", id_plan("AUTH", 2)),
+                    running("/wt/c", id_plan("PRODUCT-BOUNDARY", 1)),
+                ]),
+                &state,
+            );
+            assert_eq!(view.active_phase, None);
+            assert_eq!(view.active_phase_id.as_deref(), Some("AUTH"));
+
+            let tie = derive(
+                &agents(vec![
+                    running("/wt/a", id_plan("AUTH", 1)),
+                    running("/wt/c", id_plan("PRODUCT-BOUNDARY", 1)),
+                ]),
+                &state,
+            );
+            assert_eq!(tie.active_phase_id.as_deref(), Some("PRODUCT-BOUNDARY"));
+        }
+
+        #[test]
+        fn with_no_vote_a_custom_project_falls_back_to_its_active_phase_id() {
+            let (_td, state) = custom(&[(
+                "STATE.md",
+                "---\nstatus: executing\ncurrent_phase: PRODUCT-BOUNDARY\n---\n",
+            )]);
+            let view = derive(&agents(Vec::new()), &state);
+            assert_eq!(view.active_phase, None);
+            assert_eq!(view.active_phase_id, Some(state.active_phase_id()));
+            assert_eq!(view.active_phase_id.as_deref(), Some("PRODUCT-BOUNDARY"));
+
+            // A numeric project keeps the number and the same spelling as its id.
+            let (_n, numeric) = project(&[("ROADMAP.md", "# Roadmap\n")]);
+            let view = derive(&agents(Vec::new()), &numeric);
+            assert_eq!(view.active_phase, Some(numeric.active_phase_number()));
+            assert_eq!(
+                view.active_phase_id.as_deref(),
+                Some(numeric.active_phase_number().to_string().as_str())
+            );
+        }
+
+        #[test]
+        fn a_custom_phase_joins_its_directory_plans_and_agent() {
+            let (_td, state) = custom(&[
+                (
+                    "STATE.md",
+                    "---\nstatus: executing\ncurrent_phase: PRODUCT-BOUNDARY\n---\n",
+                ),
+                (
+                    "phases/CCM-PRODUCT-BOUNDARY-edges/PRODUCT-BOUNDARY-01-PLAN.md",
+                    "# p\n",
+                ),
+                (
+                    "phases/CCM-PRODUCT-BOUNDARY-edges/PRODUCT-BOUNDARY-02-PLAN.md",
+                    "# p\n",
+                ),
+                (
+                    "phases/CCM-PRODUCT-BOUNDARY-edges/PRODUCT-BOUNDARY-01-SUMMARY.md",
+                    "# s\n",
+                ),
+            ]);
+            let view = derive(
+                &agents(vec![running("/wt/a", id_plan("PRODUCT-BOUNDARY", 2))]),
+                &state,
+            );
+            assert_eq!(view.active_phase_id.as_deref(), Some("PRODUCT-BOUNDARY"));
+            assert_eq!(view.plan_total, 2);
+            assert_eq!(view.done, 1);
+            assert_eq!(view.running, 1);
+            assert_eq!(
+                view.plan_state("PRODUCT-BOUNDARY-02"),
+                Some(PlanState::Running)
+            );
+        }
+
+        #[test]
+        fn a_bracket_phase_resolves_through_the_roadmap_and_its_directory() {
+            let (_td, state) = bracket(&[
+                ("phases/GSD.02-05-real-work/05-01-PLAN.md", "# p\n"),
+                ("phases/GSD.02-05-real-work/05-02-PLAN.md", "# p\n"),
+            ]);
+            let view = derive(
+                &agents(vec![running("/wt/a", id_plan("GSD.02-05", 1))]),
+                &state,
+            );
+            assert_eq!(view.active_phase_id.as_deref(), Some("GSD.02-05"));
+            assert_eq!(view.plan_total, 2);
+            assert_eq!(view.running, 1);
+            assert_eq!(view.plan_state("05-01"), Some(PlanState::Running));
+            // Without `wave:` metadata the unwaved list holds only the plans
+            // something is known about (as for a numeric phase).
+            assert_eq!(view.plan_state("05-02"), None);
+        }
+
+        fn unmerged_view(keys: Vec<PlanRef>) -> AgentView {
+            AgentView {
+                unmerged: keys
+                    .into_iter()
+                    .map(|plan| UnmergedItem {
+                        key: UnmergedKey::Plan(plan),
+                        worktree: PathBuf::from("/wt"),
+                        branch: None,
+                        short_ref: crate::text::Untrusted::from_untrusted_source("wt".to_string()),
+                        commits_ahead: None,
+                        dirty: None,
+                        state: UnmergedState::AwaitingMerge,
+                    })
+                    .collect(),
+                ..AgentView::default()
+            }
+        }
+
+        #[test]
+        fn unmerged_counts_keep_auth_and_auth_2_apart() {
+            let view = unmerged_view(vec![
+                id_plan("PRODUCT-BOUNDARY", 1),
+                id_plan("AUTH", 1),
+                id_plan("AUTH-2", 1),
+                id_plan("AUTH-2", 2),
+                PlanRef::from_id("13-01").unwrap(),
+                id_plan("GSD.02-05", 1),
+            ]);
+            assert_eq!(view.unmerged_in_phase("PRODUCT-BOUNDARY"), 1);
+            assert_eq!(view.unmerged_in_phase("AUTH"), 1);
+            assert_eq!(view.unmerged_in_phase("auth-2"), 2);
+            assert_eq!(view.unmerged_in_phase("13"), 1);
+            assert_eq!(view.unmerged_in_phase("GSD.02-05"), 1);
+            assert_eq!(view.unmerged_in_phase("GHOST"), 0);
+            assert!(view.unmerged_plan("PRODUCT-BOUNDARY-01-login").is_some());
+            assert!(view.unmerged_plan("PRODUCT-BOUNDARY-02").is_none());
+            assert!(view.unmerged_plan("AUTH-2-02-more").is_some());
+            assert!(view.unmerged_plan("13-01-slug").is_some());
+            assert!(
+                view.unmerged_plan("05-01-x").is_some(),
+                "unqualified bracket stem"
+            );
+            assert!(
+                view.unmerged_plan("GSD.02-05-01-x").is_some(),
+                "qualified bracket stem"
+            );
+        }
     }
 }

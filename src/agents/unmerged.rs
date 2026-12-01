@@ -23,9 +23,9 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use super::waves::PlanRef;
+use super::waves::{plan_ref_of_stem, PlanRef};
 use super::{worktrees, AgentLiveness, AgentRow};
-use crate::state_reader::disk_status;
+use crate::state_reader::phase_identity::IdentityContext;
 use crate::text::Untrusted;
 
 /// The glyph every surface draws for unmerged work (U+2206 INCREMENT, one cell).
@@ -95,14 +95,19 @@ pub(super) fn subdirs(dir: &Path) -> Vec<(String, PathBuf)> {
 /// The plan a SUMMARY file name completes. FIX and GAPCLOSURE summaries are
 /// never plan partners — `worktree_holds_summary`'s exclusion — and a
 /// phase-level or remediation summary has no plan index.
+#[cfg(test)]
 fn summary_plan(name: &str) -> Option<PlanRef> {
+    summary_plan_with(name, &IdentityContext::default())
+}
+
+/// [`summary_plan`] under the project's identity: a custom `PRODUCT-BOUNDARY-01`
+/// summary is plan 1 of `PRODUCT-BOUNDARY`, a bracket `05-01` one of the active
+/// milestone's `05` (D-16); a numeric project reads the stem exactly as before.
+fn summary_plan_with(name: &str, identity: &IdentityContext) -> Option<PlanRef> {
     if name.contains("-FIX-") || name.ends_with("-GAPCLOSURE-SUMMARY.md") {
         return None;
     }
-    let (phase, plan) = name
-        .strip_suffix("-SUMMARY.md")
-        .and_then(disk_status::plan_index)?;
-    Some(PlanRef { phase, plan })
+    plan_ref_of_stem(identity, name.strip_suffix("-SUMMARY.md")?)
 }
 
 /// The `YYMMDD-xxx` id a quick dir name starts with: six digits, a dash, three
@@ -127,12 +132,12 @@ fn holds_summary(dir: &Path) -> bool {
 }
 
 /// The plan keys every SUMMARY in `phases_root/*/` completes.
-fn phase_keys(phases_root: &Path, out: &mut BTreeSet<UnmergedKey>) {
+fn phase_keys(phases_root: &Path, out: &mut BTreeSet<UnmergedKey>, identity: &IdentityContext) {
     for (_, dir) in subdirs(phases_root) {
         out.extend(
             names(&dir)
                 .iter()
-                .filter_map(|n| summary_plan(n))
+                .filter_map(|n| summary_plan_with(n, identity))
                 .map(UnmergedKey::Plan),
         );
     }
@@ -142,11 +147,19 @@ fn phase_keys(phases_root: &Path, out: &mut BTreeSet<UnmergedKey>) {
 /// `milestones/*-phases/*/`, and quick ids whose `quick/<id>-*/` dir holds a
 /// SUMMARY (I-1, I-5, I-6).
 pub fn main_done_keys(main_planning: &Path) -> BTreeSet<UnmergedKey> {
+    main_done_keys_with(main_planning, &IdentityContext::default())
+}
+
+/// [`main_done_keys`] under the project's identity (D-15, D-16).
+pub fn main_done_keys_with(
+    main_planning: &Path,
+    identity: &IdentityContext,
+) -> BTreeSet<UnmergedKey> {
     let mut keys = BTreeSet::new();
-    phase_keys(&main_planning.join("phases"), &mut keys);
+    phase_keys(&main_planning.join("phases"), &mut keys, identity);
     for (name, dir) in subdirs(&main_planning.join("milestones")) {
         if name.ends_with("-phases") {
-            phase_keys(&dir, &mut keys);
+            phase_keys(&dir, &mut keys, identity);
         }
     }
     for (name, dir) in subdirs(&main_planning.join("quick")) {
@@ -163,8 +176,17 @@ pub fn main_done_keys(main_planning: &Path) -> BTreeSet<UnmergedKey> {
 /// Only `phases/*/` and `quick/*/` are read; a quick dir whose id main already
 /// holds is skipped without listing it (I-5's cost prune).
 pub fn worktree_done_keys(wt_planning: &Path, main: &BTreeSet<UnmergedKey>) -> Vec<UnmergedKey> {
+    worktree_done_keys_with(wt_planning, main, &IdentityContext::default())
+}
+
+/// [`worktree_done_keys`] under the project's identity.
+pub fn worktree_done_keys_with(
+    wt_planning: &Path,
+    main: &BTreeSet<UnmergedKey>,
+    identity: &IdentityContext,
+) -> Vec<UnmergedKey> {
     let mut keys = BTreeSet::new();
-    phase_keys(&wt_planning.join("phases"), &mut keys);
+    phase_keys(&wt_planning.join("phases"), &mut keys, identity);
     for (name, dir) in subdirs(&wt_planning.join("quick")) {
         let Some(id) = quick_id(&name) else {
             continue;
@@ -262,7 +284,9 @@ pub fn detect_in(
     }
     live.sort_by(|a, b| a.path.cmp(&b.path));
     let main_root = core.main_worktree.as_deref().unwrap_or(project_root);
-    let main = main_done_keys(&main_root.join(planning_rel));
+    // One identity read per scan (T-40-11), the main project's.
+    let identity = IdentityContext::load(&main_root.join(planning_rel));
+    let main = main_done_keys_with(&main_root.join(planning_rel), &identity);
     let agent_ids: Vec<&str> = core
         .worktrees
         .iter()
@@ -271,7 +295,7 @@ pub fn detect_in(
 
     let mut items: Vec<UnmergedItem> = Vec::new();
     for wt in live {
-        let keys = worktree_done_keys(&wt.path.join(planning_rel), &main);
+        let keys = worktree_done_keys_with(&wt.path.join(planning_rel), &main, &identity);
         if keys.is_empty() {
             continue;
         }
@@ -378,6 +402,95 @@ mod tests {
         assert!(summary_plan("14-REMEDIATION-SUMMARY.md").is_none());
         assert!(summary_plan("13-01-PLAN.md").is_none());
         assert_eq!(summary_plan("13-1-SUMMARY.md"), PlanRef::from_id("13-01"));
+    }
+
+    /// A project whose `.planning/` holds `config` and `roadmap`.
+    fn identity_of(
+        config: &str,
+        roadmap: &str,
+        state: &str,
+    ) -> (tempfile::TempDir, IdentityContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let planning = tmp.path().join(".planning");
+        std::fs::create_dir_all(&planning).unwrap();
+        std::fs::write(planning.join("config.json"), config).unwrap();
+        std::fs::write(planning.join("ROADMAP.md"), roadmap).unwrap();
+        std::fs::write(planning.join("STATE.md"), state).unwrap();
+        let identity = IdentityContext::load(&planning);
+        (tmp, identity)
+    }
+
+    #[test]
+    fn a_custom_summary_is_a_plan_of_its_owner_and_auth_stays_apart_from_auth_2() {
+        let (_tmp, custom) = identity_of(
+            r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+            "### Phase AUTH: A\n\n### Phase AUTH-2: B\n\n### Phase PRODUCT-BOUNDARY: C\n",
+            "",
+        );
+        let plan = |name: &str| summary_plan_with(name, &custom);
+        let expect = |id: &str, n: u32| {
+            Some(PlanRef {
+                phase: crate::agents::waves::PlanPhase::Id(id.to_string()),
+                plan: n,
+            })
+        };
+        assert_eq!(
+            plan("PRODUCT-BOUNDARY-01-SUMMARY.md"),
+            expect("PRODUCT-BOUNDARY", 1)
+        );
+        assert_eq!(plan("AUTH-02-SUMMARY.md"), expect("AUTH", 2));
+        assert_eq!(plan("AUTH-2-02-more-SUMMARY.md"), expect("AUTH-2", 2));
+        assert_eq!(plan("PRODUCT-BOUNDARY-01-FIX-SUMMARY.md"), None);
+        assert_eq!(plan("PRODUCT-BOUNDARY-SUMMARY.md"), None);
+        // A numeric stem keeps its number in a custom project.
+        assert_eq!(plan("13-01-SUMMARY.md"), PlanRef::from_id("13-01"));
+    }
+
+    #[test]
+    fn a_bracket_summary_is_a_plan_of_the_active_milestone_phase() {
+        let (_tmp, bracket) = identity_of(
+            r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,
+            "## v2.0\n\n### [GSD.02] 05: Real work\n",
+            "---\nstatus: executing\nmilestone: v2.0\n---\n",
+        );
+        let expect = |id: &str, n: u32| {
+            Some(PlanRef {
+                phase: crate::agents::waves::PlanPhase::Id(id.to_string()),
+                plan: n,
+            })
+        };
+        assert_eq!(
+            summary_plan_with("05-01-SUMMARY.md", &bracket),
+            expect("GSD.02-05", 1)
+        );
+        assert_eq!(
+            summary_plan_with("GSD.01-05-02-SUMMARY.md", &bracket),
+            expect("GSD.01-05", 2)
+        );
+    }
+
+    #[test]
+    fn done_keys_read_custom_summaries_under_the_project_identity() {
+        let (tmp, custom) = identity_of(
+            r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+            "### Phase AUTH: A\n\n### Phase PRODUCT-BOUNDARY: C\n",
+            "",
+        );
+        let planning = tmp.path().join(".planning");
+        let phase = planning.join("phases/CCM-PRODUCT-BOUNDARY-edges");
+        std::fs::create_dir_all(&phase).unwrap();
+        std::fs::write(phase.join("PRODUCT-BOUNDARY-01-SUMMARY.md"), "x").unwrap();
+        let keys = main_done_keys_with(&planning, &custom);
+        assert_eq!(keys.len(), 1);
+        assert!(matches!(
+            keys.iter().next(),
+            Some(UnmergedKey::Plan(PlanRef { plan: 1, .. }))
+        ));
+        // A numeric reading of the same tree finds nothing.
+        assert!(main_done_keys(&planning).is_empty());
+        // No `.planning/phases/` at all: nothing, and no panic.
+        let empty = tempfile::tempdir().unwrap();
+        assert!(main_done_keys_with(empty.path(), &custom).is_empty());
     }
 
     fn row(locked: bool, liveness: AgentLiveness) -> AgentRow {

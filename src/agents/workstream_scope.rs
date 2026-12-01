@@ -13,11 +13,13 @@
 //! scope's planning directory under any base) and, for agent rows,
 //! [`resolve`] (which scope a plan belongs to).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::unmerged;
-use super::waves::PlanRef;
+use super::waves::{plan_ref_of_stem, PlanRef};
 use crate::state_reader::disk_status;
+use crate::state_reader::phase_identity::IdentityContext;
 
 /// The UTF-8 sub-directory names of `planning/workstreams`, sorted. Files are
 /// skipped; an unreadable or missing directory gives an empty list.
@@ -44,10 +46,45 @@ pub fn scope_planning(base: &Path, workstream: Option<&str>) -> PathBuf {
     }
 }
 
+/// The phase identity of the project and of each workstream, read once per scan
+/// (T-40-11, D-15): a scope's phase directories are looked up under that scope's
+/// own identity, never one read per lookup.
+#[derive(Default)]
+pub struct ScopeIdentities {
+    project: IdentityContext,
+    workstreams: BTreeMap<String, IdentityContext>,
+}
+
+impl ScopeIdentities {
+    /// Read the identity of `planning` and of each workstream in `names`.
+    pub fn load(planning: &Path, names: &[String]) -> Self {
+        ScopeIdentities {
+            project: IdentityContext::load(planning),
+            workstreams: names
+                .iter()
+                .map(|name| {
+                    (
+                        name.clone(),
+                        IdentityContext::load(&scope_planning(planning, Some(name))),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// The identity of `scope` (`None` is the project; an unknown workstream
+    /// reads as the project).
+    pub fn get(&self, scope: Option<&str>) -> &IdentityContext {
+        scope
+            .and_then(|name| self.workstreams.get(name))
+            .unwrap_or(&self.project)
+    }
+}
+
 /// Whether `dir` (a phase directory in some scope) holds an entry name that is
 /// a PLAN or SUMMARY of `plan`. FIX and GAPCLOSURE entries are never plan
 /// partners, the same exclusion the SUMMARY pairing makes.
-fn plan_entries(dir: &Path, plan: &PlanRef) -> Vec<String> {
+fn plan_entries(dir: &Path, plan: &PlanRef, identity: &IdentityContext) -> Vec<String> {
     unmerged::names(dir)
         .into_iter()
         .filter(|name| {
@@ -57,8 +94,8 @@ fn plan_entries(dir: &Path, plan: &PlanRef) -> Vec<String> {
             let stem = name
                 .strip_suffix("-PLAN.md")
                 .or_else(|| name.strip_suffix("-SUMMARY.md"));
-            stem.and_then(disk_status::plan_index)
-                .is_some_and(|(phase, number)| phase == plan.phase && number == plan.plan)
+            stem.and_then(|stem| plan_ref_of_stem(identity, stem))
+                .is_some_and(|found| found == *plan)
         })
         .collect()
 }
@@ -90,6 +127,7 @@ fn names_token(text: &str, name: &str) -> bool {
 ///
 /// Entry names only; no file is opened, and the names come from `read_dir`,
 /// never from agent text. With no workstreams nothing is read at all.
+#[cfg(test)]
 pub fn resolve(
     plan: &PlanRef,
     texts: &[&str],
@@ -97,12 +135,36 @@ pub fn resolve(
     main_planning: &Path,
     names: &[String],
 ) -> Option<String> {
+    resolve_with(
+        plan,
+        texts,
+        wt_planning,
+        main_planning,
+        names,
+        &ScopeIdentities::default(),
+    )
+}
+
+/// [`resolve`] under the scopes' phase identities (D-15): a custom or bracket
+/// plan finds its phase directory in each scope through that scope's identity.
+pub fn resolve_with(
+    plan: &PlanRef,
+    texts: &[&str],
+    wt_planning: &Path,
+    main_planning: &Path,
+    names: &[String],
+    identities: &ScopeIdentities,
+) -> Option<String> {
     if names.is_empty() {
         return None;
     }
     let padded = plan.phase.padded();
     let find = |base: &Path, scope: Option<&str>| {
-        disk_status::find_phase_dir(&scope_planning(base, scope), &padded)
+        disk_status::find_phase_dir_with(
+            &scope_planning(base, scope),
+            &padded,
+            identities.get(scope),
+        )
     };
     let scopes = std::iter::once(None).chain(names.iter().map(|n| Some(n.as_str())));
     let candidates: Vec<Option<&str>> = scopes
@@ -128,9 +190,9 @@ pub fn resolve(
                 return false;
             };
             let main_has: Vec<String> = find(main_planning, *scope)
-                .map(|dir| plan_entries(&dir, plan))
+                .map(|dir| plan_entries(&dir, plan, identities.get(*scope)))
                 .unwrap_or_default();
-            plan_entries(&wt_dir, plan)
+            plan_entries(&wt_dir, plan, identities.get(*scope))
                 .iter()
                 .any(|entry| !main_has.contains(entry))
         })
@@ -229,6 +291,52 @@ mod tests {
         assert_eq!(resolve("99-01", &[]), None);
         // No workstreams: never a workstream, and nothing is read.
         assert_eq!(super::resolve(&pr("26-01"), &[], &wt, &main, &[]), None);
+    }
+
+    /// A custom plan finds its phase directory in a workstream through that
+    /// workstream's own identity (its config and ROADMAP), and not without it.
+    #[test]
+    fn resolve_with_finds_a_custom_phase_through_the_scope_identity() {
+        use crate::agents::waves::PlanPhase;
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        for base in [&main, &wt] {
+            touch(
+                base,
+                "workstreams/ws-a/phases/CCM-AUTH-login/AUTH-01-PLAN.md",
+            );
+            touch(base, "workstreams/ws-b/phases/CCM-OTHER-x/OTHER-01-PLAN.md");
+        }
+        std::fs::write(
+            main.join("workstreams/ws-a/config.json"),
+            r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            main.join("workstreams/ws-a/ROADMAP.md"),
+            "### Phase AUTH: Login\n",
+        )
+        .unwrap();
+        let names = vec!["ws-a".to_string(), "ws-b".to_string()];
+        let plan = PlanRef {
+            phase: PlanPhase::Id("AUTH".to_string()),
+            plan: 1,
+        };
+        let identities = ScopeIdentities::load(&main, &names);
+        assert!(identities.get(Some("ws-a")).is_custom());
+        assert!(!identities.get(None).is_custom());
+        assert_eq!(
+            resolve_with(&plan, &[], &wt, &main, &names, &identities),
+            Some("ws-a".to_string())
+        );
+        // Without the identity layer no scope holds that phase.
+        assert_eq!(
+            resolve_with(&plan, &[], &wt, &main, &names, &ScopeIdentities::default()),
+            None
+        );
+        // No workstreams: never a workstream.
+        assert_eq!(resolve_with(&plan, &[], &wt, &main, &[], &identities), None);
     }
 
     #[test]
