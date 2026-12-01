@@ -38638,6 +38638,73 @@ mod tests {
     }
 
     #[test]
+    fn the_roadmap_tab_draws_long_project_codes_and_custom_ids_whole() {
+        let render = |state: state_reader::ProjectState| {
+            let mut ctx = test_ctx();
+            ctx.project_states.insert(TEST_ALIAS.to_string(), state);
+            ctx.detail_sub_view_per_project
+                .insert(TEST_ALIAS.to_string(), DetailSubView::RoadmapViz);
+            render_detail_to_text_at(&DetailScreen::new(TEST_ALIAS.to_string()), &ctx, 120, 30)
+        };
+        // A bracket project code of 10 characters and a sub-phase: the display ids are
+        // 18 and 21 cells, wider than the old fixed 16-cell cap.
+        let td = identity_planning(&[
+            (
+                "config.json",
+                r#"{"phase_id_convention":"bracket","project_code":"WORDOCLOCK"}"#,
+            ),
+            (
+                "ROADMAP.md",
+                "# Roadmap\n\n## [WORDOCLOCK.02] v2.0\n\n\
+                 - [x] **[WORDOCLOCK.02] 01: Setup** - b\n\
+                 - [ ] **[WORDOCLOCK.02] 05: Real work** - c\n\
+                 - [ ] **[WORDOCLOCK.02] 05.03: Sub work** - d\n\n\
+                 ### [WORDOCLOCK.02] 01: Setup\n\n**Goal**: setup\n\n\
+                 ### [WORDOCLOCK.02] 05: Real work\n\n**Goal**: real\n\n\
+                 ### [WORDOCLOCK.02] 05.03: Sub work\n\n**Goal**: sub\n",
+            ),
+            (
+                "STATE.md",
+                "---\nmilestone: v2.0\nstatus: executing\ncurrent_phase: 05\n---\n\n# State\n",
+            ),
+        ]);
+        let state = state_reader::parse_project_state(&td.path().join(".planning"));
+        let text = render(state);
+        for id in [
+            "[WORDOCLOCK.02] 01",
+            "[WORDOCLOCK.02] 05 ",
+            "[WORDOCLOCK.02] 05.03",
+        ] {
+            assert!(text.contains(id), "{id}: {text}");
+        }
+        // The narrow detail pane has no room for the whole ids: they are cut from
+        // the front so each Parallel row still names its own phase, never the
+        // shared `[WORDOCLOCK.02]` prefix (the `Start now` line is cut as a line).
+        assert!(text.contains("\u{2026}RDOCLOCK.02] 01 Setup"), "{text}");
+        assert!(text.contains("\u{2026}CLOCK.02] 05.03 Sub work"), "{text}");
+        assert!(
+            text.lines()
+                .filter(|l| !l.contains("Start now"))
+                .all(|l| !l.contains("[WORDOCLOCK.02\u{2026}")
+                    && !l.contains("[WORDOCLOCK.02]\u{2026}")),
+            "{text}"
+        );
+        // A custom id wider than 16 cells is drawn whole too.
+        let (_td, custom) = custom_identity_state(
+            "Ready to plan",
+            &[(
+                "ROADMAP.md",
+                "# Roadmap\n\n### Phase PRODUCT-PRICING-TIERS: Tiers\n\n**Goal**: t\n\n\
+                 ### Phase PRODUCT-PRICING-TRIALS: Trials\n\n**Goal**: t\n",
+            )],
+        );
+        let text = render(custom);
+        for id in ["PRODUCT-PRICING-TIERS", "PRODUCT-PRICING-TRIALS"] {
+            assert!(text.contains(id), "{id}: {text}");
+        }
+    }
+
+    #[test]
     fn the_pipeline_list_label_draws_custom_and_bracket_ids() {
         let (_td, custom) = custom_identity_state("Ready to plan", &[]);
         let auth = custom.roadmap_phase("AUTH").unwrap();

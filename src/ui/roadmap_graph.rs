@@ -156,6 +156,10 @@ fn break_cycles(parents: &mut ParentLists, labels: &[String], cycles: &mut Vec<S
 /// Most cycle paths [`cycle_note`] spells out before a `+K more` suffix.
 const MAX_CYCLES_SHOWN: usize = 3;
 
+/// The cells a phase name keeps beside a long custom or bracket id
+/// ([`RoadmapModel::id_cap`]).
+const MIN_NAME_CELLS: usize = 12;
+
 /// ONE footer line for every broken cycle (WR-01), so a malformed roadmap with
 /// many back edges cannot grow the footer over the graph body. A single cycle
 /// keeps the singular form; several collapse into a count, the first
@@ -1264,13 +1268,16 @@ fn open_band(key: &BandKey, fold_toggles: &mut HashSet<BandKey>) {
 /// fold-hidden phase (`h`/`l`, `[`/`]`); the caller then calls
 /// [`RoadmapModel::unfold_for`].
 impl RoadmapModel {
-    /// The widest the id column grows: 8 cells for numeric, decimal and `M-NN`
-    /// ids (unchanged), 16 for custom and bracket ids, so `[GSD.02] 05` and
-    /// `PRODUCT-BOUNDARY` are drawn whole rather than as one shared prefix
-    /// (phase-40 review WR-02).
-    pub fn id_cap(&self) -> usize {
+    /// The widest the id column grows when the id and name columns share `room`
+    /// cells: 8 for numeric, decimal and `M-NN` ids (unchanged); for custom and
+    /// bracket ids everything but [`MIN_NAME_CELLS`] of the room, never under 16.
+    /// The column still grows only to the widest id, so `[GSD.02] 05`,
+    /// `[WORDOCLOCK.02] 05.03` and `PRODUCT-PRICING-TIERS` are drawn whole rather
+    /// than as one shared prefix (phase-40 review WR-02, and its re-review's WR-01:
+    /// a fixed 16 still cut a long project code or custom id).
+    pub fn id_cap(&self, room: usize) -> usize {
         if self.wide_ids {
-            16
+            room.saturating_sub(MIN_NAME_CELLS).max(16)
         } else {
             8
         }

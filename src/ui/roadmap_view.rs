@@ -222,6 +222,24 @@ fn truncate(text: &str, cols: usize) -> String {
     out
 }
 
+/// `text` cut from the front to `cols` cells, marked with a leading `…`: a long
+/// custom or bracket id keeps its distinguishing tail (`…02] 05.03`) where a
+/// tail cut would draw every phase of a milestone as the same prefix
+/// (phase-40 re-review WR-01).
+fn truncate_head(text: &str, cols: usize) -> String {
+    if cols == 0 {
+        return String::new();
+    }
+    if cells(text) <= cols {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let keep = cols - 1;
+    let mut out = String::from(ELLIPSIS);
+    out.extend(&chars[chars.len().saturating_sub(keep)..]);
+    out
+}
+
 /// `text` truncated to `cols` and left-aligned in exactly `cols` cells.
 fn pad_right(text: &str, cols: usize) -> String {
     let mut out = truncate(text, cols);
@@ -664,7 +682,12 @@ impl RoadmapView<'_> {
             .map(|p| cells(&p.id))
             .max()
             .unwrap_or(1)
-            .clamp(1, self.model.id_cap());
+            .clamp(
+                1,
+                self.model.id_cap(w.saturating_sub(
+                    lane + MARK_CELLS + GAP.len() + PLANS_CELLS + GAP.len() + WAVE_CELLS,
+                )),
+            );
         let fixed = lane + MARK_CELLS + id + GAP.len() + PLANS_CELLS + GAP.len() + WAVE_CELLS;
         Cols {
             lane,
@@ -994,7 +1017,7 @@ impl RoadmapView<'_> {
         spans.push(Span::styled(
             format!(
                 "{}{GAP}{}{}{GAP}{}",
-                pad_left(&p.id, cols.id),
+                pad_left(&self.fit_id(&p.id, cols.id), cols.id),
                 pad_right(&p.name, cols.name),
                 pad_left(&plans, PLANS_CELLS),
                 pad_right(&format!("W{}", p.wave), WAVE_CELLS),
@@ -1190,26 +1213,41 @@ impl RoadmapView<'_> {
             .map(|b| b.short.as_str())
     }
 
+    /// `id` fitted to `cols` cells: a custom or bracket id is cut from the front
+    /// ([`truncate_head`]); a numeric id keeps the tail cut it always had.
+    fn fit_id(&self, id: &str, cols: usize) -> String {
+        if self.model.wide_ids {
+            truncate_head(id, cols)
+        } else {
+            truncate(id, cols)
+        }
+    }
+
     /// Aligned entry rows: `{glyph} {id} {name…} {tail}`.
     fn entry_rows(&self, entries: &[Entry], avail: usize) -> Vec<Vec<Span<'static>>> {
         let facts: Vec<(&Entry, &PhaseFacts)> = entries
             .iter()
             .filter_map(|e| self.phase(e.node).map(|p| (e, p)))
             .collect();
+        let tail_w = facts.iter().map(|(e, _)| cells(&e.tail)).max().unwrap_or(0);
+        let tail_cells = if tail_w > 0 { 1 + tail_w } else { 0 };
         let id_w = facts
             .iter()
             .map(|(_, p)| cells(&p.id))
             .max()
             .unwrap_or(0)
-            .min(self.model.id_cap());
-        let tail_w = facts.iter().map(|(e, _)| cells(&e.tail)).max().unwrap_or(0);
+            .min(self.model.id_cap(avail.saturating_sub(2 + 1 + tail_cells)));
         let name_max = facts.iter().map(|(_, p)| cells(&p.name)).max().unwrap_or(0);
-        let fixed = 2 + id_w + 1 + if tail_w > 0 { 1 + tail_w } else { 0 };
+        let fixed = 2 + id_w + 1 + tail_cells;
         let name_w = name_max.min(avail.saturating_sub(fixed));
         let mut rows = Vec::with_capacity(facts.len());
         for (e, p) in facts {
             let text_style = if e.dimmed { dim() } else { Style::default() };
-            let mut text = format!("{} {}", pad_right(&p.id, id_w), pad_right(&p.name, name_w));
+            let mut text = format!(
+                "{} {}",
+                pad_right(&self.fit_id(&p.id, id_w), id_w),
+                pad_right(&p.name, name_w)
+            );
             if tail_w > 0 {
                 text.push(' ');
                 text.push_str(&e.tail);
