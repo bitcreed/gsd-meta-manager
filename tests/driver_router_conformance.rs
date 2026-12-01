@@ -367,6 +367,47 @@ fn milestone_prefixed_tree(
     }
 }
 
+/// The config of every `custom_*` fixture: custom phase naming with a project
+/// code, so a directory is `CCM-<id>-<slug>`.
+const CUSTOM_CONFIG: &str = "{\n  \"phase_naming\": \"custom\",\n  \"project_code\": \"CCM\"\n}\n";
+
+/// A plan file's body, and a completed summary's.
+const PLAN_BODY: &str = "---\nphase: x\n---\n\n# Plan\n";
+const SUMMARY_BODY: &str = "---\nphase: x\nstatus: complete\n---\n\n# Summary\n";
+
+/// A project on gsd-core's `phase_naming: "custom"` (free-form ids): `config`
+/// as its `config.json`, a roadmap of `(id, name, depends-on)` headings, and
+/// `files` — `(path under .planning/phases/, body)` pairs, among them
+/// `.phase-id` markers. Written as files, like [`skeleton`]; `state_extra` is
+/// appended to the skeleton STATE.md.
+fn custom_tree(
+    root: &Path,
+    config: &str,
+    headings: &[(&str, &str, &str)],
+    files: &[(&str, &str)],
+    state_extra: &str,
+) {
+    write(&root.join(".planning/config.json"), config);
+    let mut roadmap = String::from("# Roadmap\n\n## Phases\n\n");
+    for (id, name, _) in headings {
+        roadmap.push_str(&format!("- [ ] **Phase {id}: {name}** - d\n"));
+    }
+    for (id, name, depends) in headings {
+        roadmap.push_str(&format!(
+            "\n### Phase {id}: {name}\n\n**Goal**: g\n**Depends on**: {depends}\n"
+        ));
+    }
+    write(&root.join(".planning/ROADMAP.md"), &roadmap);
+    write(
+        &root.join(".planning/STATE.md"),
+        &format!("---\nstatus: in_progress\n---\n\n# State\n{state_extra}"),
+    );
+    std::fs::create_dir_all(root.join(".planning/phases")).expect("the phases dir is creatable");
+    for (rel, body) in files {
+        write(&root.join(".planning/phases").join(rel), body);
+    }
+}
+
 fn phase_dir(root: &Path) -> PathBuf {
     root.join(".planning/phases/01-alpha")
 }
@@ -628,6 +669,171 @@ const FIXTURES: &[Fixture] = &[
             plan(root, "01");
             summary(root, "01");
             verification(root, "passed");
+        },
+    },
+    // gsd-core's `phase_naming: "custom"` ids (PID-01..05). The oracle's `phase`
+    // is the id as the ROADMAP heading declares it, so that is each `target`.
+    // A heading with no directory.
+    Fixture {
+        name: "custom_no_directory",
+        target: "AUTH",
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            custom_tree(
+                root,
+                CUSTOM_CONFIG,
+                &[("AUTH", "Login", "Nothing")],
+                &[],
+                "",
+            )
+        },
+    },
+    // A directory whose `.phase-id` marker names its owner.
+    Fixture {
+        name: "custom_planned_marker",
+        target: "PRODUCT-BOUNDARY",
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            custom_tree(
+                root,
+                CUSTOM_CONFIG,
+                &[("PRODUCT-BOUNDARY", "Product boundary", "Nothing")],
+                &[
+                    (
+                        "CCM-PRODUCT-BOUNDARY-product-boundary/.phase-id",
+                        "PRODUCT-BOUNDARY\n",
+                    ),
+                    (
+                        "CCM-PRODUCT-BOUNDARY-product-boundary/PRODUCT-BOUNDARY-01-PLAN.md",
+                        PLAN_BODY,
+                    ),
+                ],
+                "",
+            )
+        },
+    },
+    // A directory the heading owns (no marker): `CCM-AUTH-login`.
+    Fixture {
+        name: "custom_planned_unmarked",
+        target: "AUTH",
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            custom_tree(
+                root,
+                CUSTOM_CONFIG,
+                &[("AUTH", "Login", "Nothing")],
+                &[("CCM-AUTH-login/AUTH-01-PLAN.md", PLAN_BODY)],
+                "",
+            )
+        },
+    },
+    // `AUTH` and `AUTH-2` both prefix `CCM-AUTH-2-login`; the marker says AUTH.
+    Fixture {
+        name: "custom_marker_disambiguates",
+        target: "AUTH",
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            custom_tree(
+                root,
+                CUSTOM_CONFIG,
+                &[("AUTH", "One", "Nothing"), ("AUTH-2", "Two", "Nothing")],
+                &[
+                    ("CCM-AUTH-2-login/.phase-id", "AUTH\n"),
+                    ("CCM-AUTH-2-login/AUTH-01-PLAN.md", PLAN_BODY),
+                ],
+                "",
+            )
+        },
+    },
+    // The same tree: the marker took the directory, so AUTH-2 has none.
+    Fixture {
+        name: "custom_marker_sibling_no_directory",
+        target: "AUTH-2",
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            custom_tree(
+                root,
+                CUSTOM_CONFIG,
+                &[("AUTH", "One", "Nothing"), ("AUTH-2", "Two", "Nothing")],
+                &[
+                    ("CCM-AUTH-2-login/.phase-id", "AUTH\n"),
+                    ("CCM-AUTH-2-login/AUTH-01-PLAN.md", PLAN_BODY),
+                ],
+                "",
+            )
+        },
+    },
+    // No marker: the longest declared prefix owns the directory.
+    Fixture {
+        name: "custom_longest_prefix",
+        target: "AUTH-2",
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            custom_tree(
+                root,
+                CUSTOM_CONFIG,
+                &[("AUTH", "One", "Nothing"), ("AUTH-2", "Two", "Nothing")],
+                &[("CCM-AUTH-2-login/AUTH-2-01-PLAN.md", PLAN_BODY)],
+                "",
+            )
+        },
+    },
+    // `SETUP-2` is code-stripped upstream (`normalizePhaseName`), but its
+    // directory and its CONTEXT are still its own.
+    Fixture {
+        name: "custom_discussed_code_stripped",
+        target: "SETUP-2",
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            custom_tree(
+                root,
+                CUSTOM_CONFIG,
+                &[("SETUP-2", "Setup", "Nothing")],
+                &[("CCM-SETUP-2-two/SETUP-2-CONTEXT.md", "# Context\n")],
+                "",
+            )
+        },
+    },
+    // An executed custom phase with a `gaps_found` report: upstream names the
+    // human's verify command, this router parks at the gate.
+    Fixture {
+        name: "custom_executed_gaps",
+        target: "AUTH",
+        upstream: Upstream::VerifyGate,
+        build: |root| {
+            custom_tree(
+                root,
+                CUSTOM_CONFIG,
+                &[("AUTH", "Login", "Nothing")],
+                &[
+                    ("CCM-AUTH-login/AUTH-01-PLAN.md", PLAN_BODY),
+                    ("CCM-AUTH-login/AUTH-01-SUMMARY.md", SUMMARY_BODY),
+                    (
+                        "CCM-AUTH-login/AUTH-VERIFICATION.md",
+                        "---\nphase: AUTH\nstatus: gaps_found\n---\n\n# Verification\n",
+                    ),
+                ],
+                "",
+            )
+        },
+    },
+    // A custom id in `Depends on` is inert upstream (no custom dependency
+    // grammar), so an unfinished PRODUCT-BOUNDARY does not hold AUTH back.
+    Fixture {
+        name: "custom_dep_inert",
+        target: "AUTH",
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            custom_tree(
+                root,
+                CUSTOM_CONFIG,
+                &[
+                    ("AUTH", "Login", "Phase PRODUCT-BOUNDARY"),
+                    ("PRODUCT-BOUNDARY", "Boundary", "Nothing"),
+                ],
+                &[("CCM-AUTH-login/AUTH-01-PLAN.md", PLAN_BODY)],
+                "",
+            )
         },
     },
 ];
@@ -959,8 +1165,7 @@ fn every_fixture_reaches_the_state_it_is_named_for() {
         let tree = build(fixture);
         let state = parse_project_state(&tree.root.join(".planning"));
         let inference = state
-            .phase_disk_statuses
-            .get(fixture.target)
+            .disk_status_for(fixture.target)
             .unwrap_or_else(|| panic!("fixture `{}` produced no inference", fixture.name));
 
         let observed = gsd_meta_manager::driver::router::status_token(inference.status);
@@ -986,6 +1191,30 @@ fn every_fixture_reaches_the_state_it_is_named_for() {
                 other => panic!(
                     "milestone_prefixed fixture shape `{other}` has no expected state mapped"
                 ),
+            })
+            .or_else(|| {
+                fixture
+                    .name
+                    .strip_prefix("custom_")
+                    .map(|shape| match shape {
+                        // A heading with no directory.
+                        "no_directory" => "no_directory",
+                        // A marked directory holding a plan.
+                        "planned_marker"
+                        | "planned_unmarked"
+                        | "marker_disambiguates"
+                        | "longest_prefix"
+                        | "dep_inert" => "planned",
+                        // The marker took the only directory off AUTH-2.
+                        "marker_sibling_no_directory" => "no_directory",
+                        // `SETUP-2-CONTEXT.md` alone.
+                        "discussed_code_stripped" => "discussed",
+                        // A plan and its summary, beside a gaps_found report.
+                        "executed_gaps" => "executed",
+                        other => {
+                            panic!("custom fixture shape `{other}` has no expected state mapped")
+                        }
+                    })
             })
             .or_else(|| (fixture.name == "uat_testing_does_not_gate").then_some("complete"))
             .or_else(|| {

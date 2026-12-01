@@ -64,7 +64,6 @@
 //! command is `"{verb} {phase}"`, so no flag is constructible.
 
 use crate::state_reader::disk_status::{DiskInference, DiskStatus};
-use crate::state_reader::phase_num::same_phase;
 use crate::state_reader::state_md;
 use crate::state_reader::ProjectState;
 
@@ -839,7 +838,7 @@ fn unsatisfied_dependency(state: &ProjectState, target_phase: &str) -> Option<St
 /// hand-written prose and two phases naming each other is a typo away. Upstream
 /// carries the identical guard (`init.cjs:1971-1985`).
 fn reaches(state: &ProjectState, from: &str, to: &str, visited: &mut Vec<String>) -> bool {
-    if visited.iter().any(|seen| same_phase(seen, from)) {
+    if visited.iter().any(|seen| state.identity.same(seen, from)) {
         return false;
     }
     visited.push(from.to_string());
@@ -850,7 +849,7 @@ fn reaches(state: &ProjectState, from: &str, to: &str, visited: &mut Vec<String>
     if phase
         .depends_on
         .iter()
-        .any(|dependency| same_phase(dependency, to))
+        .any(|dependency| state.identity.same(dependency, to))
     {
         return true;
     }
@@ -902,7 +901,7 @@ fn colliding_partial_phase(state: &ProjectState, target_phase: &str) -> Option<S
         .phases
         .iter()
         .find(|phase| {
-            !same_phase(&phase.number, target_phase)
+            !state.identity.same(&phase.number, target_phase)
                 && state
                     .phase_disk_statuses
                     .get(&phase.number)
@@ -946,14 +945,14 @@ pub fn decide(state: &ProjectState, target_phase: &str) -> Decision {
     // 1. The roadmap is the corroborating source.
     // Pad-insensitive (`07.1` on argv names the roadmap's `7.1`); the detail
     // and the command below keep the argv spelling.
-    if state.roadmap_phase(target_phase).is_none() {
+    let Some(roadmap_phase) = state.roadmap_phase(target_phase) else {
         return Decision::Park {
             reason: RouterReason::StateUnverified,
             // The phase number, which arrived on argv and was validated as a
             // single plain path component at the seam. One token, not prose.
             detail: target_phase.to_string(),
         };
-    }
+    };
 
     // 2. Indexed, never iterated — and an absent entry is the absence of an
     //    observation rather than an observation of absence.
@@ -1005,8 +1004,29 @@ pub fn decide(state: &ProjectState, target_phase: &str) -> Decision {
         }
     }
 
+    // The spelling the command carries. A numeric target keeps its argv
+    // spelling, byte for byte. A custom id is spelled through the identity
+    // context (D-12, D-13): the declared id, verbatim, when it is command-safe;
+    // an id outside `[A-Za-z0-9._-]` (or led by `-`) is never launched, and no
+    // shell quoting is invented (T-40-04).
+    let spelled = if state.identity.is_custom()
+        && crate::state_reader::phase_num::PhaseNum::parse(&roadmap_phase.number).is_none()
+    {
+        match state.identity.command_spelling(&roadmap_phase.number) {
+            Some(spelling) => spelling,
+            None => {
+                return Decision::Park {
+                    reason: RouterReason::StateUnverified,
+                    detail: format!("phase id {} is not command-safe", roadmap_phase.number),
+                };
+            }
+        }
+    } else {
+        target_phase.to_string()
+    };
+
     Decision::Run {
-        command: row.action.command_for(target_phase),
+        command: row.action.command_for(&spelled),
         rationale: row.rationale,
     }
 }
@@ -2179,6 +2199,79 @@ mod tests {
                  and it makes `grep {}` in the journals silently answer zero",
                 reason.as_str()
             );
+        }
+    }
+
+    /// A custom-naming state declaring `ids`, spelled the way a ROADMAP heading
+    /// would, with a `CCM` project code.
+    fn custom_state(ids: &[&str], statuses: &[(&str, DiskStatus)]) -> ProjectState {
+        use crate::state_reader::phase_identity::{IdentityConfig, IdentityContext, PhaseNaming};
+        let mut state = state_with(ids, statuses);
+        state.identity = IdentityContext {
+            config: IdentityConfig {
+                naming: PhaseNaming::Custom,
+                project_code: Some("CCM".to_string()),
+                ..Default::default()
+            },
+            declared: ids.iter().map(|id| (*id).to_string()).collect(),
+            ..Default::default()
+        };
+        state
+    }
+
+    #[test]
+    fn a_custom_target_runs_with_its_declared_spelling() {
+        let state = custom_state(&["AUTH", "2"], &[("AUTH", DiskStatus::NoDirectory)]);
+        for target in ["AUTH", "auth", "CCM-AUTH"] {
+            match decide(&state, target) {
+                Decision::Run { command, .. } => {
+                    assert_eq!(command, "/gsd-discuss-phase AUTH", "target {target}")
+                }
+                other => panic!("target {target}: expected a Run, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_numeric_target_in_a_custom_project_keeps_its_argv_spelling() {
+        let state = custom_state(&["AUTH", "2"], &[("2", DiskStatus::NoDirectory)]);
+        for target in ["2", "02"] {
+            match decide(&state, target) {
+                Decision::Run { command, .. } => {
+                    assert_eq!(command, format!("/gsd-discuss-phase {target}"))
+                }
+                other => panic!("expected a Run, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_custom_id_that_is_not_command_safe_is_parked_and_never_launched() {
+        for unsafe_id in ["AUTH$X", "-rf", "A B", "a;b", "$(x)", "caf\u{e9}"] {
+            let state = custom_state(&[unsafe_id], &[(unsafe_id, DiskStatus::NoDirectory)]);
+            match decide(&state, unsafe_id) {
+                Decision::Park { reason, detail } => {
+                    assert_eq!(reason, RouterReason::StateUnverified, "{unsafe_id}");
+                    assert_eq!(
+                        detail,
+                        format!("phase id {unsafe_id} is not command-safe"),
+                        "{unsafe_id}"
+                    );
+                }
+                other => panic!("{unsafe_id}: expected a Park, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_custom_id_the_roadmap_does_not_declare_is_still_unverified() {
+        let state = custom_state(&["AUTH"], &[("AUTH", DiskStatus::NoDirectory)]);
+        match decide(&state, "GHOST") {
+            Decision::Park { reason, detail } => {
+                assert_eq!(reason, RouterReason::StateUnverified);
+                assert_eq!(detail, "GHOST");
+            }
+            other => panic!("expected a Park, got {other:?}"),
         }
     }
 }
