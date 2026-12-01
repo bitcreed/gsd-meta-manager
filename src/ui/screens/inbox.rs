@@ -1925,7 +1925,8 @@ impl InboxScreen {
         let result = match stop {
             SubStop::Item(id) => match owner_block::item_source(digest, &row.src, &id) {
                 Some((group, item)) => {
-                    owner_actions::open_at(ctx, &row.alias, &group.file, Some(&group), Some(&item))
+                    let file = owner_actions::item_open_file(&group, &item);
+                    owner_actions::open_at(ctx, &row.alias, file, Some(&group), Some(&item))
                 }
                 None => owner_actions::open_target(ctx, &row.alias, &row.src.files),
             },

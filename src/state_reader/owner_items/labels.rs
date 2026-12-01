@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::{Lane, OwnerItem};
+use super::{Lane, OwnerItem, CONTINUE_HERE_RESULT};
 
 /// One heuristic label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +69,11 @@ fn any_match(re: &Regex, texts: &[Option<&str>]) -> bool {
 /// text and is never given in the Decide lane (everything there is a decision);
 /// `looks resolved` also reads the reason.
 pub fn labels_of(item: &OwnerItem, lane: Lane) -> Vec<Label> {
+    // A continue-here item's name is a path, not a check whose words can say
+    // "resolved" (quick task 261201-nhe, I-nhe-6).
+    if item.result == CONTINUE_HERE_RESULT {
+        return Vec::new();
+    }
     let name = Some(item.name.as_str());
     let expected = item.expected.as_deref();
     let reason = item.reason.as_deref();
@@ -147,6 +152,17 @@ mod tests {
 
     fn of(name: &str) -> Vec<Label> {
         labels_of(&item(name, None, None), Lane::Test)
+    }
+
+    #[test]
+    fn a_continue_here_item_carries_no_label() {
+        let name = ".planning/phases/07-resolved-x/.continue-here.latest.ok.md";
+        let mut entry = item(name, None, None);
+        entry.result = CONTINUE_HERE_RESULT.to_owned();
+        assert!(labels_of(&entry, Lane::Decide).is_empty());
+        assert!(labels_of(&entry, Lane::Test).is_empty());
+        entry.result = "human_action".to_owned();
+        assert_eq!(labels_of(&entry, Lane::Decide), vec![Label::LooksResolved]);
     }
 
     #[test]

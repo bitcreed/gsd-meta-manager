@@ -2736,7 +2736,7 @@ impl DetailScreen {
                             Some(owner_actions::open_at(
                                 ctx,
                                 &self.alias,
-                                &group.file,
+                                owner_actions::item_open_file(&group, &item),
                                 Some(&group),
                                 Some(&item),
                             ))

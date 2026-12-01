@@ -55,6 +55,10 @@ pub(crate) use rules::{
 };
 pub(crate) use scan::dir_token;
 
+/// The `result` of an item that names a role handoff's continue-here file: the item's
+/// name is that file's path, not a check (quick task 261201-nhe, I-nhe-6).
+pub const CONTINUE_HERE_RESULT: &str = "continue_here";
+
 pub use labels::{label_counts, labels_of, Label, LabelCounts};
 pub use triage::{
     is_owner_row, next_actions, outside_gate, ranked_checks, ranks_as_closing, stale_totals,

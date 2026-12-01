@@ -26,7 +26,7 @@
 use crate::session_detector::ClaudeSession;
 use crate::state_reader::owner_items::{
     dir_token, is_command_token, is_phase_argument, is_workstream_name, scope_state, Kind, Lane,
-    OwnerDigest, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
+    OwnerDigest, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope, CONTINUE_HERE_RESULT,
 };
 use crate::state_reader::phase_num::PhaseNum;
 use crate::state_reader::queue_md::GsdToolsCmd;
@@ -316,6 +316,18 @@ pub(crate) fn open_at(
     Ok(ScreenAction::Push(Box::new(
         OwnerFileViewScreen::new(alias, file, &text).at_line(at),
     )))
+}
+
+/// The file Enter on `item` opens: the item's own path for a role handoff's
+/// continue-here item, else the group's file (quick task 261201-nhe, I-nhe-7). The
+/// read still goes through [`read_owner_file`] (containment in `.planning/`,
+/// regular file, 1 MiB).
+pub(crate) fn item_open_file<'a>(group: &'a OwnerGroup, item: &'a OwnerItem) -> &'a str {
+    if group.kind == Kind::Handoff && item.result == CONTINUE_HERE_RESULT {
+        &item.name
+    } else {
+        &group.file
+    }
 }
 
 /// The longest prefix of an item name [`target_line`] searches for.
@@ -1578,7 +1590,23 @@ mod tests {
         }
     }
 
-    const UAT_TEXT: &str = "---\nstatus: testing\n---\n\nSummary mentions Gamma here.\n\n## Tests\n\n### 1. Alpha\nresult: pending\n\n### 3. Gamma\nresult: pending\n\n## Phase 24 notes\n";
+    #[test]
+    fn enter_on_a_continue_here_item_opens_that_file() {
+        let mut handoff = group(Lane::Decide, None);
+        handoff.kind = Kind::Handoff;
+        handoff.file = ".planning/HANDOFF.latest.coordinator.json".to_owned();
+        let path = ".planning/phases/04-x/.continue-here.latest.coordinator.md";
+        let mut here = probe_item(None, path);
+        here.result = CONTINUE_HERE_RESULT.to_owned();
+        let mut action = probe_item(None, "Approve");
+        action.result = "human_action".to_owned();
+        assert_eq!(item_open_file(&handoff, &here), path);
+        assert_eq!(item_open_file(&handoff, &action), handoff.file);
+        let uat = group(Lane::Test, None);
+        assert_eq!(item_open_file(&uat, &here), uat.file);
+    }
+
+    const UAT_TEXT: &str ="---\nstatus: testing\n---\n\nSummary mentions Gamma here.\n\n## Tests\n\n### 1. Alpha\nresult: pending\n\n### 3. Gamma\nresult: pending\n\n## Phase 24 notes\n";
 
     #[test]
     fn locator_finds_a_uat_check_by_its_numbered_heading() {

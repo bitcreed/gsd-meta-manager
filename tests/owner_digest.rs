@@ -795,7 +795,13 @@ fn keyed_handoffs_are_one_decision_each_with_upstreams_commands() {
     assert_eq!(latest["file_status"], "paused");
     assert!(latest["workstream"].is_null());
     assert_eq!(latest["stale"], false);
-    assert_eq!(item_ids(latest), ["HANDOFF.latest.coordinator.json#a1"]);
+    assert_eq!(
+        item_ids(latest),
+        [
+            "HANDOFF.latest.coordinator.json#c1",
+            "HANDOFF.latest.coordinator.json#a1"
+        ]
+    );
 
     let session = by_file(".planning/HANDOFF.s1.json");
     assert!(session["command"].is_null());
@@ -820,6 +826,45 @@ fn keyed_handoffs_are_one_decision_each_with_upstreams_commands() {
         text.contains("/gsd-resume-work --role coordinator"),
         "{text}"
     );
+}
+
+/// Quick task 261201-nhe: a role handoff lists its continue-here file first; no
+/// other handoff does, and no group or decision is added (I-nhe-5, I-nhe-6).
+#[test]
+fn a_role_handoff_lists_its_continue_here_file() {
+    let (_g, entry) = entry_of("handoff-keyed", "keyed");
+    let doc = build_document(std::slice::from_ref(&entry), &include_all(), FOLD_DAYS);
+    assert_eq!(doc["summary"]["decide"], 4);
+    let found = handoff_groups_of(&doc);
+    let by_file = |file: &str| {
+        *found
+            .iter()
+            .find(|g| g["file"] == file)
+            .unwrap_or_else(|| panic!("{file}"))
+    };
+    let items_of = |group: &Value| group["items"].as_array().unwrap().clone();
+    let latest = items_of(by_file(".planning/HANDOFF.latest.coordinator.json"));
+    assert_eq!(latest[0]["id"], "HANDOFF.latest.coordinator.json#c1");
+    assert_eq!(
+        latest[0]["name"],
+        ".planning/phases/04-device-check/.continue-here.latest.coordinator.md"
+    );
+    assert_eq!(latest[0]["result"], "continue_here");
+    assert_eq!(latest[0]["labels"], serde_json::json!([]));
+    assert_eq!(latest[1]["id"], "HANDOFF.latest.coordinator.json#a1");
+    for file in [
+        ".planning/HANDOFF.s1.json",
+        ".planning/HANDOFF.claimed.reviewer.s2.json",
+        ".planning/HANDOFF.json",
+    ] {
+        assert!(
+            items_of(by_file(file))
+                .iter()
+                .all(|item| item["result"] != "continue_here"),
+            "{file}"
+        );
+    }
+    assert!(groups(&doc).iter().all(|g| g["kind"] != "checkpoint"));
 }
 
 #[test]
