@@ -22,8 +22,8 @@
 
 use crate::session_detector::ClaudeSession;
 use crate::state_reader::owner_items::{
-    command_phase, is_command_token, is_workstream_name, scope_state, Kind, Lane, OwnerDigest,
-    OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
+    command_phase, command_token, is_command_token, is_phase_argument, is_workstream_name,
+    scope_state, Kind, Lane, OwnerDigest, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
 };
 use crate::state_reader::phase_num::same_phase;
 use crate::state_reader::ProjectState;
@@ -152,8 +152,10 @@ impl SettleTarget {
 /// The phase a Move goes to (D-01, D-06). Its name already went through [`clean`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoveTarget {
-    /// The phase token, as the roadmap spells it (a typed unknown phase: as typed).
-    /// Always passes `is_command_token`.
+    /// The phase token, as gsd-core accepts it on a command line: the roadmap's
+    /// spelling of a numeric phase, a custom id, a bracket token (`05` in the active
+    /// milestone, `GSD.01-05` elsewhere; a typed unknown phase: as typed). Always
+    /// passes `is_phase_argument`.
     pub number: String,
     /// The roadmap name, or the backlog slug as words.
     pub name: Option<String>,
@@ -354,12 +356,17 @@ pub fn settle_target_for(
         }
         other => other.map(str::to_owned),
     };
-    let token = command_phase(state, workstream.as_deref(), &first.phase);
-    if !is_command_token(&token) {
+    // The phase is spelled the way gsd-core accepts it (40 D-12, D-13): a numeric
+    // token as the roadmap writes it, a custom id or a bracket token through the
+    // scope's identity. A phase with no safe spelling is refused, never quoted.
+    let Some(token) = command_token(state, workstream.as_deref(), &first.phase)
+        .filter(|token| is_phase_argument(token))
+    else {
+        let token = command_phase(state, workstream.as_deref(), &first.phase);
         return Err(format!(
             "Refused: {token} is not a safe phase token; nothing started"
         ));
-    }
+    };
     // T-37-18 analog: a root-scoped command while the pointer names a workstream
     // would record into that workstream.
     if workstream.is_none() && active_workstream_set {
@@ -665,8 +672,9 @@ pub(crate) fn backlog_for(cwd: &Path, workstream: Option<&str>) -> Vec<(String, 
 /// The phases a Move can go to (D-06) and the default pick: the scope's roadmap
 /// phases that are neither completed nor the `source` phase, in roadmap order, then
 /// its backlog phases by number. The pick is the first roadmap candidate after the
-/// source phase in roadmap order, else the first. Every number passes
-/// `is_command_token`; names go through [`clean`].
+/// source phase in roadmap order, else the first. Every number is the phase's
+/// `command_token` (a phase with no safe spelling is not offered) and passes
+/// `is_phase_argument`; names go through [`clean`].
 pub(crate) fn move_candidates(
     state: &ProjectState,
     workstream: Option<&str>,
@@ -677,20 +685,24 @@ pub(crate) fn move_candidates(
     let source_at = scoped
         .phases
         .iter()
-        .position(|phase| same_phase(&phase.number, source));
+        .position(|phase| names_phase(scoped, &phase.number, source));
     let named = |name: &str| Some(clean(name, NAME_MAX_CHARS)).filter(|name| !name.is_empty());
     let mut out: Vec<MoveTarget> = Vec::new();
     let mut pick: Option<usize> = None;
     for (at, phase) in scoped.phases.iter().enumerate() {
-        if phase.completed || same_phase(&phase.number, source) || !is_command_token(&phase.number)
-        {
+        if phase.completed || names_phase(scoped, &phase.number, source) {
             continue;
         }
+        let Some(number) = command_token(state, workstream, &phase.number)
+            .filter(|number| is_phase_argument(number))
+        else {
+            continue;
+        };
         if pick.is_none() && source_at.is_some_and(|source_at| at > source_at) {
             pick = Some(out.len());
         }
         out.push(MoveTarget {
-            number: phase.number.clone(),
+            number,
             name: named(&phase.name),
             known: true,
         });
@@ -716,9 +728,26 @@ pub(crate) fn move_candidates(
     (out, pick.unwrap_or(0))
 }
 
+/// Whether the roadmap `number` is the phase the command token `token` names: the
+/// numeric rule (`same_phase`), the scope's identity equality (a custom id's case
+/// and `project_code` aliases) and the roadmap lookup of the spelled token (a bare
+/// bracket `05` is `GSD.02-05` in the active milestone).
+fn names_phase(scope: &ProjectState, number: &str, token: &str) -> bool {
+    same_phase(number, token)
+        || scope.identity.same(number, token)
+        || scope
+            .roadmap_phase(token)
+            .is_some_and(|phase| phase.number == number)
+}
+
 /// The target a typed phase number names (D-06): a candidate when one has that
 /// number (pad-insensitively), else an unknown phase the popup warns about. A
 /// token that is not a phase number and the source phase itself are refused.
+///
+/// A numeric token may name an unknown phase. A custom id or a bracket token (not a
+/// numeric one) is accepted only as one of the `candidates`, which the reader spelled
+/// through the project's identity (40 D-12): nothing else is ever invented as a
+/// custom spelling.
 pub(crate) fn move_target(
     candidates: &[MoveTarget],
     typed: &str,
@@ -726,7 +755,15 @@ pub(crate) fn move_target(
 ) -> Result<MoveTarget, String> {
     let typed = typed.trim();
     if !is_command_token(typed) {
-        return Err(format!("Not a phase number: {}", clean(typed, 16)));
+        if is_phase_argument(typed) && typed.eq_ignore_ascii_case(source) {
+            return Err("That is the source phase; pick another".to_owned());
+        }
+        let spelled = candidates.iter().find(|candidate| {
+            is_phase_argument(typed) && candidate.number.eq_ignore_ascii_case(typed)
+        });
+        return spelled
+            .cloned()
+            .ok_or_else(|| format!("Not a phase number: {}", clean(typed, 16)));
     }
     if same_phase(typed, source) {
         return Err("That is the source phase; pick another".to_owned());
@@ -1269,6 +1306,78 @@ mod tests {
             assert!(seen > 0, "{fixture} has TEST groups");
         }
         assert!(digest.groups.iter().any(|g| g.lane == Lane::Blocked));
+    }
+
+    #[test]
+    fn custom_phases_settle_and_move_with_their_declared_ids() {
+        let (_d, root) = temp_fixture("custom-ids");
+        // A declared id outside the command alphabet is never offered.
+        let roadmap = root.join(".planning/ROADMAP.md");
+        let mut text = std::fs::read_to_string(&roadmap).unwrap();
+        text.push_str("\n### Phase AUTH$X: Odd\n\n**Goal**: odd\n**Depends on**: Nothing\n");
+        std::fs::write(&roadmap, text).unwrap();
+        let ctx = fixture_ctx(&root, ALIAS);
+        let digest = ctx.owner_digest(ALIAS).unwrap();
+        let group = digest
+            .groups
+            .iter()
+            .find(|g| g.lane == Lane::Test && g.phase == "AUTH")
+            .expect("the AUTH TEST group");
+        let t = target(&ctx, &GroupKey::of(group), None, false).unwrap();
+        assert_eq!(t.command.to_string(), "/gsd-verify-work AUTH");
+        assert_eq!(Some(t.command.clone()), group.run);
+        let (list, _) = move_candidates(&ctx.project_states[ALIAS], None, t.phase(), &[]);
+        let numbers: Vec<&str> = list.iter().map(|c| c.number.as_str()).collect();
+        assert_eq!(
+            numbers,
+            ["BILLING"],
+            "AUTH is the source, AUTH$X has no spelling"
+        );
+        assert_eq!(
+            move_target(&list, "billing", "AUTH").unwrap().number,
+            "BILLING"
+        );
+        assert_eq!(
+            move_target(&list, "auth", "AUTH").unwrap_err(),
+            "That is the source phase; pick another"
+        );
+        for typed in ["ZETA", "AUTH$X", "-x", "a b", ""] {
+            assert!(move_target(&list, typed, "AUTH").is_err(), "{typed:?}");
+        }
+        assert!(
+            move_target(&list, "7", "AUTH").is_ok(),
+            "a numeric unknown phase is as before"
+        );
+    }
+
+    #[test]
+    fn bracket_phases_settle_and_move_with_the_spelling_gsd_core_accepts() {
+        let (_d, root) = temp_fixture("bracket-ids");
+        let ctx = fixture_ctx(&root, ALIAS);
+        let digest = ctx.owner_digest(ALIAS).unwrap();
+        let test_of = |phase: &str| {
+            digest
+                .groups
+                .iter()
+                .find(|g| g.lane == Lane::Test && g.phase == phase)
+                .unwrap_or_else(|| panic!("no TEST group of {phase}"))
+        };
+        let active = target(&ctx, &GroupKey::of(test_of("GSD.02-05")), None, false).unwrap();
+        assert_eq!(active.command.to_string(), "/gsd-verify-work 05");
+        let old = target(&ctx, &GroupKey::of(test_of("GSD.01-05")), None, false).unwrap();
+        assert_eq!(old.command.to_string(), "/gsd-verify-work GSD.01-05");
+        for phase in ["GSD.999-01", "GSD.2-07-bad"] {
+            let err = target(&ctx, &GroupKey::of(test_of(phase)), None, false).unwrap_err();
+            assert!(err.contains("is not a safe phase token"), "{phase}: {err}");
+        }
+        // The active milestone's other phase is offered by its bare token; the
+        // completed old one and the source are not.
+        let (list, _) = move_candidates(&ctx.project_states[ALIAS], None, active.phase(), &[]);
+        let numbers: Vec<&str> = list.iter().map(|c| c.number.as_str()).collect();
+        assert_eq!(numbers, ["03"]);
+        assert_eq!(move_target(&list, "03", "05").unwrap().number, "03");
+        assert!(move_target(&list, "GSD.01-05", "05").is_err());
+        assert!(move_target(&list, "[GSD.02] 03", "05").is_err());
     }
 
     /// A TEST UAT group of phase 24 with six checks, and a digest holding only it.

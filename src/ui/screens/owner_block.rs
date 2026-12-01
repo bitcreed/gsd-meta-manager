@@ -370,11 +370,20 @@ fn is_owner_row(group: &OwnerGroup) -> bool {
     owner_items::is_owner_row(group)
 }
 
-fn phase_text(group: &OwnerGroup) -> String {
+/// The phase as the project writes it (40 D-17): the display form for a bracket
+/// group (`[GSD.02] 05`), else the id (`AUTH`, `24`). Display only: row identity and
+/// every comparison keep `group.phase`.
+fn display_phase(digest: &OwnerDigest, group: &OwnerGroup) -> String {
+    digest
+        .display_id(group)
+        .unwrap_or_else(|| group.phase.clone())
+}
+
+fn phase_text(digest: &OwnerDigest, group: &OwnerGroup) -> String {
     match group.kind {
         Kind::Debug => "debug".to_owned(),
         Kind::Handoff => "handoff".to_owned(),
-        _ => format!("ph {}", shown(&group.phase)),
+        _ => format!("ph {}", shown(&display_phase(digest, group))),
     }
 }
 
@@ -469,7 +478,7 @@ pub(crate) fn row_cells(
     RowCells {
         lane: group.lane,
         ws_prefix,
-        phase: phase_text(group),
+        phase: phase_text(digest, group),
         name,
         checks,
         phrase,
@@ -1048,7 +1057,11 @@ fn old_debt_summary(digest: &OwnerDigest) -> String {
         if !filters.lists_group(group) {
             continue;
         }
-        let entry = format!("{} ph {}", shown(label), shown(&group.phase));
+        let entry = format!(
+            "{} ph {}",
+            shown(label),
+            shown(&display_phase(digest, group))
+        );
         if !seen.contains(&entry) {
             seen.push(entry);
         }
@@ -3557,5 +3570,103 @@ mod tests {
         assert_eq!(on_item[(0, row_y)].symbol(), " ", "no `> ` on the row");
         assert_ne!(on_item[(6, row_y)].fg, Color::Cyan);
         assert_eq!(on_row[(0, row_y)].symbol(), ">");
+    }
+
+    /// A committed owner fixture's digest, read in place (nothing is written).
+    fn fixture_digest(name: &str) -> OwnerDigest {
+        let planning = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/owner")
+            .join(name)
+            .join(".planning");
+        let state = crate::state_reader::parse_project_state(&planning);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-12T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        owner_items::read_owner_digest(&planning, &state, now, 30)
+    }
+
+    fn test_group(digest: &OwnerDigest, phase: &str) -> OwnerGroup {
+        digest
+            .groups
+            .iter()
+            .find(|g| g.lane == Lane::Test && g.phase == phase)
+            .unwrap_or_else(|| panic!("no TEST group of {phase}"))
+            .clone()
+    }
+
+    #[test]
+    fn bracket_groups_draw_the_display_id_and_keep_the_qualified_key() {
+        use crate::state_reader::phase_num::PhaseIdConvention;
+        let bracket = fixture_digest("bracket-ids");
+        assert_eq!(bracket.phase_convention, PhaseIdConvention::Bracket);
+        for (phase, display) in [("GSD.02-05", "[GSD.02] 05"), ("GSD.01-05", "[GSD.01] 05")] {
+            let group = test_group(&bracket, phase);
+            assert_eq!(bracket.display_id(&group).as_deref(), Some(display));
+            assert_eq!(
+                row_cells(&bracket, &group, None).phase,
+                format!("ph {display}")
+            );
+            // Identity, commands and JSON keys never see the display form.
+            assert_eq!(GroupKey::of(&group).phase, phase);
+        }
+        // A malformed directory has no display form: it draws as it reads.
+        let bad = test_group(&bracket, "GSD.2-07-bad");
+        assert_eq!(bracket.display_id(&bad), None);
+        assert_eq!(row_cells(&bracket, &bad, None).phase, "ph GSD.2-07-bad");
+        // The block draws the row, at a wide and at a narrow terminal.
+        for width in [140, 80] {
+            let model = block_model("b", "v2.0", &bracket, &OwnerBlockState::default(), width);
+            let rows: Vec<String> = model.body.iter().map(text).collect();
+            assert!(!rows.is_empty());
+            if width == 140 {
+                assert!(
+                    rows.iter().any(|r| r.contains("ph [GSD.02] 05")),
+                    "{rows:#?}"
+                );
+            }
+            assert!(
+                rows.iter().all(|r| r.chars().count() <= usize::from(width)),
+                "{width}: {rows:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_and_numeric_groups_draw_their_id_as_before() {
+        use crate::state_reader::phase_num::PhaseIdConvention;
+        let custom = fixture_digest("custom-ids");
+        assert_eq!(custom.phase_convention, PhaseIdConvention::Legacy);
+        let group = test_group(&custom, "AUTH");
+        assert_eq!(custom.display_id(&group), None);
+        assert_eq!(row_cells(&custom, &group, None).phase, "ph AUTH");
+        let sample = sample_owner_digest();
+        assert_eq!(sample.phase_convention, PhaseIdConvention::Legacy);
+        assert!(sample.groups.iter().all(|g| sample.display_id(g).is_none()));
+        let numeric = test_group(&sample, "24");
+        assert_eq!(row_cells(&sample, &numeric, None).phase, "ph 24");
+        assert_eq!(
+            OwnerDigest::default().phase_convention,
+            PhaseIdConvention::Legacy
+        );
+    }
+
+    #[test]
+    fn old_debt_names_a_bracket_phase_by_its_display_id() {
+        use crate::state_reader::phase_num::PhaseIdConvention;
+        let mut digest = sample_owner_digest();
+        digest.phase_convention = PhaseIdConvention::Bracket;
+        for group in digest
+            .groups
+            .iter_mut()
+            .filter(|g| matches!(&g.scope, Scope::Archived { .. }))
+        {
+            group.phase = format!("GSD.01-{}", group.phase);
+        }
+        let model = block_model("sample", "v2.2", &digest, &OwnerBlockState::default(), 140);
+        let fold = text(model.fold_line.as_ref().unwrap());
+        assert!(
+            fold.contains("v1.1 ph [GSD.01] 04, v1.2 ph [GSD.01] 08"),
+            "{fold}"
+        );
     }
 }

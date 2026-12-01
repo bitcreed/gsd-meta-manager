@@ -35,7 +35,7 @@ use serde_yml::{Mapping, Value};
 use sha2::{Digest, Sha256};
 
 use super::scan::{
-    archived_targets, contained, dir_token, open_checked, posix_relative, read_text,
+    archived_targets, contained, open_checked, phase_of_dir, posix_relative, read_text,
     subdirectories, Target,
 };
 use super::uat::js_trim;
@@ -441,14 +441,17 @@ fn scan_with(
             .filter(|name| name.contains("-CONTEXT") && name.ends_with(".md"))
             .collect();
         names.sort();
-        let phase = dir_token(&target.dir);
+        // The directory's phase through the owning scope's identity (40 D-15); an
+        // archived directory of a workstream reads through that workstream too.
+        let owner = state
+            .scopes()
+            .find(|(stream, _)| {
+                stream.map(|stream| stream.name.as_str()) == target.workstream.as_deref()
+            })
+            .map_or(state, |(_, scope)| scope);
+        let phase = phase_of_dir(owner, &target.dir);
         let in_current_milestone = match &target.scope {
-            Scope::Current => state
-                .scopes()
-                .find(|(stream, _)| {
-                    stream.map(|stream| stream.name.as_str()) == target.workstream.as_deref()
-                })
-                .is_some_and(|(_, scope)| scope.in_current_milestone(&phase)),
+            Scope::Current => owner.in_current_milestone(&phase),
             Scope::Archived { .. } => false,
         };
         for name in names {
@@ -893,5 +896,28 @@ mod tests {
         let after = crate::state_reader::owner_items::CACHE_HITS.with(std::cell::Cell::get);
         assert_eq!(first, second);
         assert_eq!(after - before, 1);
+    }
+
+    #[test]
+    fn a_context_file_attributes_to_its_directory_s_declared_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let planning = dir.path().join(".planning");
+        write(
+            &planning.join("config.json"),
+            r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+        );
+        write(
+            &planning.join("ROADMAP.md"),
+            "# Roadmap\n\n## Phases\n\n- [ ] **Phase AUTH: Login** - a\n\n### Phase AUTH: Login\n\n**Goal**: a\n",
+        );
+        write(
+            &planning.join("STATE.md"),
+            "---\nstatus: in_progress\n---\n",
+        );
+        write(&planning.join("phases/CCM-AUTH-login/AUTH-CONTEXT.md"), ONE);
+        let files = scan_of(dir.path());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].phase, "AUTH");
+        assert!(files[0].in_current_milestone);
     }
 }

@@ -38,9 +38,10 @@ use serde_json::Value;
 
 use super::rules::is_command_token;
 use super::scan::{
-    contained, current_phase_dirs, dir_token, open_checked, posix_relative, read_text,
+    contained, current_phase_dirs, open_checked, phase_of_dir, posix_relative, read_text,
 };
 use super::{frontmatter, Unreadable};
+use crate::state_reader::phase_identity::IdentityContext;
 use crate::state_reader::session_handoffs::{
     classify_keyed_handoff_name, keyed_handoff_names, read_keyed_handoff, KeyedHandoff,
 };
@@ -138,8 +139,11 @@ fn entries(value: Option<&Value>, name_key: &str, reason_key: &str) -> Vec<Entry
         .collect()
 }
 
-/// The `phase` value as a command-safe token, or `""`.
-fn phase_token(value: Option<&Value>) -> String {
+/// The `phase` value as a command-safe token, or `""`: a numeric token as written
+/// (byte-identical), else the id the scope's identity context resolves (a declared
+/// custom id, or a canonical bracket key; 40 D-15). Anything the reader cannot
+/// validate (`x;y`, the display form `[GSD.02] 05`) is `""`.
+fn phase_token(value: Option<&Value>, identity: &IdentityContext) -> String {
     let text = match value {
         Some(Value::String(text)) => text.trim().to_owned(),
         Some(Value::Number(number)) => number.to_string(),
@@ -148,7 +152,7 @@ fn phase_token(value: Option<&Value>) -> String {
     if is_command_token(&text) {
         text
     } else {
-        String::new()
+        identity.resolve(&text).unwrap_or_default()
     }
 }
 
@@ -173,11 +177,12 @@ fn parse_json(
     rel_path: String,
     workstream: Option<String>,
     modified: Option<DateTime<Utc>>,
+    identity: &IdentityContext,
 ) -> HandoffRecord {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return unreadable_handoff(rel_path, workstream);
     };
-    handoff_from_value(&value, rel_path, workstream, modified, None)
+    handoff_from_value(&value, rel_path, workstream, modified, None, identity)
 }
 
 /// The record of a parsed handoff body (a non-object value reads as no fields).
@@ -187,6 +192,7 @@ fn handoff_from_value(
     workstream: Option<String>,
     modified: Option<DateTime<Utc>>,
     keyed: Option<KeyedHandoff>,
+    identity: &IdentityContext,
 ) -> HandoffRecord {
     let text_of = |key: &str| {
         value
@@ -199,7 +205,7 @@ fn handoff_from_value(
     HandoffRecord {
         status: text_of("status").map_or_else(|| "unknown".to_owned(), |s| s.to_lowercase()),
         next_action: text_of("next_action"),
-        phase: phase_token(value.get("phase")),
+        phase: phase_token(value.get("phase"), identity),
         actions: entries(value.get("human_actions_pending"), "action", "context"),
         blockers: entries(value.get("blockers"), "description", "workaround"),
         written: text_of("timestamp").and_then(|stamp| frontmatter::moment(&stamp)),
@@ -257,7 +263,7 @@ pub(super) fn read_handoffs(planning_dir: &Path, state: &ProjectState) -> Vec<Ha
         return Vec::new();
     };
     let mut records = Vec::new();
-    for (workstream, tree, _) in trees(planning_dir, state) {
+    for (workstream, tree, scope) in trees(planning_dir, state) {
         let workstream = workstream.map(str::to_owned);
         for (name, json) in [("HANDOFF.json", true), ("HANDOFF.md", false)] {
             let path = tree.join(name);
@@ -269,7 +275,13 @@ pub(super) fn read_handoffs(planning_dir: &Path, state: &ProjectState) -> Vec<Ha
                         continue;
                     }
                     records.push(if json {
-                        parse_json(&text, rel_path, workstream.clone(), modified)
+                        parse_json(
+                            &text,
+                            rel_path,
+                            workstream.clone(),
+                            modified,
+                            &scope.identity,
+                        )
                     } else {
                         parse_markdown(&text, rel_path, workstream.clone(), modified)
                     });
@@ -283,7 +295,7 @@ pub(super) fn read_handoffs(planning_dir: &Path, state: &ProjectState) -> Vec<Ha
             }
         }
     }
-    records.extend(read_keyed_records(planning_dir, root));
+    records.extend(read_keyed_records(planning_dir, root, &state.identity));
     records
 }
 
@@ -291,7 +303,11 @@ pub(super) fn read_handoffs(planning_dir: &Path, state: &ProjectState) -> Vec<Ha
 /// I-aox-5): the first 64 grammar-valid names in byte order, one record per
 /// readable JSON object, none for a refused one. Root only: upstream writes them
 /// to the project-root `.planning/` and never to a workstream.
-fn read_keyed_records(planning_dir: &Path, root: &Path) -> Vec<HandoffRecord> {
+fn read_keyed_records(
+    planning_dir: &Path,
+    root: &Path,
+    identity: &IdentityContext,
+) -> Vec<HandoffRecord> {
     keyed_handoff_names(planning_dir)
         .into_iter()
         .filter_map(|name| {
@@ -308,6 +324,7 @@ fn read_keyed_records(planning_dir: &Path, root: &Path) -> Vec<HandoffRecord> {
                 None,
                 modified,
                 Some(kind),
+                identity,
             ))
         })
         .collect()
@@ -323,7 +340,7 @@ pub(super) fn read_checkpoints(planning_dir: &Path, state: &ProjectState) -> Vec
     for (workstream, tree, scope) in trees(planning_dir, state) {
         let phases_dir = tree.join("phases");
         for dir in current_phase_dirs(&phases_dir, scope) {
-            let phase = dir_token(&dir);
+            let phase = phase_of_dir(scope, &dir);
             if scope
                 .roadmap_phase(&phase)
                 .is_some_and(|roadmap| roadmap.completed)
@@ -690,5 +707,98 @@ mod tests {
         let found = checkpoints(dir.path());
         assert_eq!(found.len(), 1);
         assert!(found[0].unreadable);
+    }
+
+    /// A custom project declaring `AUTH`, and a bracket project (`GSD`, v2.0)
+    /// declaring `[GSD.02] 05`.
+    fn identity_project(bracket: bool) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let planning = dir.path().join(".planning");
+        if bracket {
+            write(
+                &planning.join("config.json"),
+                r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,
+            );
+            write(
+                &planning.join("ROADMAP.md"),
+                "# Roadmap\n\n## [GSD.02] v2.0 — X\n\n- [ ] **[GSD.02] 05: Real** - r\n\n### [GSD.02] 05: Real\n\n**Goal**: r\n",
+            );
+            write(
+                &planning.join("STATE.md"),
+                "---\nmilestone: v2.0\nstatus: in_progress\n---\n",
+            );
+        } else {
+            write(
+                &planning.join("config.json"),
+                r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+            );
+            write(
+                &planning.join("ROADMAP.md"),
+                "# Roadmap\n\n## Phases\n\n- [ ] **Phase AUTH: Login** - a\n\n### Phase AUTH: Login\n\n**Goal**: a\n",
+            );
+            write(
+                &planning.join("STATE.md"),
+                "---\nstatus: in_progress\n---\n",
+            );
+        }
+        dir
+    }
+
+    #[test]
+    fn a_handoff_phase_is_a_numeric_token_a_declared_id_or_nothing() {
+        let custom = identity_project(false);
+        let planning = custom.path().join(".planning");
+        for (phase, want) in [
+            ("AUTH", "AUTH"),
+            ("auth", "AUTH"),
+            ("12", "12"),
+            ("x;y", ""),
+            ("-rf", ""),
+            ("NOPE", ""),
+        ] {
+            write(
+                &planning.join("HANDOFF.json"),
+                &format!(r#"{{"status":"paused","phase":"{phase}"}}"#),
+            );
+            assert_eq!(handoffs(custom.path())[0].phase, want, "{phase}");
+        }
+        let bracket = identity_project(true);
+        let planning = bracket.path().join(".planning");
+        for (phase, want) in [
+            ("GSD.02-05", "GSD.02-05"),
+            ("05", "05"),
+            ("[GSD.02] 05", ""),
+            ("x;y", ""),
+        ] {
+            write(
+                &planning.join("HANDOFF.json"),
+                &format!(r#"{{"status":"paused","phase":"{phase}"}}"#),
+            );
+            assert_eq!(handoffs(bracket.path())[0].phase, want, "{phase}");
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_attributes_to_the_directory_s_declared_phase() {
+        let custom = identity_project(false);
+        write(
+            &custom
+                .path()
+                .join(".planning/phases/CCM-AUTH-login/.continue-here.md"),
+            "---\nstatus: paused\n---\n",
+        );
+        let found = checkpoints(custom.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].phase, "AUTH");
+        let bracket = identity_project(true);
+        write(
+            &bracket
+                .path()
+                .join(".planning/phases/GSD.02-05-real/.continue-here.md"),
+            "---\nstatus: paused\n---\n",
+        );
+        let found = checkpoints(bracket.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].phase, "GSD.02-05");
     }
 }
