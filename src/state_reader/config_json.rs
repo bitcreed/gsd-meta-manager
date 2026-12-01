@@ -1237,6 +1237,47 @@ pub fn gsd_core_merges_global_family(dotted: &str) -> bool {
             .any(|(flat, _, _)| *flat == top)
 }
 
+/// What gsd-core v1.24.0's `_deepMergeConfig` (`src/config-loader.cts:363-380`,
+/// applied as `_underGlobalDefaults`, `:703-710`) keeps of the `global` value
+/// beneath the `project` value at the same path.
+///
+/// The project's object wins member by member, recursively: a project scalar,
+/// array or `null` replaces the global member of that name, and arrays never
+/// concatenate. `Some` only when both values are JSON objects and at least one
+/// global member survives; global `null` members are left out, as no consumer
+/// reads them differently from an absent one (I-aoy-2).
+///
+/// Accepted divergences (I-aoy-3): a global array beneath a project object is
+/// not spread into index keys, and upstream's skip of the project keys
+/// `__proto__`, `constructor` and `prototype` is not ported. Recursion depth is
+/// bounded by serde_json's parse recursion limit. Quick task 261201-aoy.
+pub fn global_members_beneath(
+    global: &serde_json::Value,
+    project: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let (serde_json::Value::Object(g), serde_json::Value::Object(p)) = (global, project) else {
+        return None;
+    };
+    let mut kept = serde_json::Map::new();
+    for (key, g_member) in g {
+        if g_member.is_null() {
+            continue;
+        }
+        match p.get(key) {
+            None => {
+                kept.insert(key.clone(), g_member.clone());
+            }
+            Some(p_member) if g_member.is_object() && p_member.is_object() => {
+                if let Some(inner) = global_members_beneath(g_member, p_member) {
+                    kept.insert(key.clone(), inner);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    (!kept.is_empty()).then_some(serde_json::Value::Object(kept))
+}
+
 /// Name of the environment variable that roots GSD's own store. Production
 /// code and tests reference this one literal.
 pub const GSD_HOME_ENV: &str = "GSD_HOME";
@@ -1806,6 +1847,51 @@ mod tests {
         ] {
             assert!(!gsd_core_honors_global_default(no), "{no}");
         }
+    }
+
+    /// `global_members_beneath` ports what `_deepMergeConfig` keeps of the
+    /// global value beneath the project's (quick task 261201-aoy).
+    #[test]
+    fn global_members_beneath_follows_deep_merge_config() {
+        use serde_json::json;
+        let b = |g: serde_json::Value, p: serde_json::Value| global_members_beneath(&g, &p);
+        assert_eq!(
+            b(json!({"a":1,"b":2}), json!({"a":9})),
+            Some(json!({"b":2}))
+        );
+        assert_eq!(
+            b(
+                json!({"agent_overrides":{"x":"high","y":"low"},"routing_tier_defaults":{"light":"low"}}),
+                json!({"agent_overrides":{"x":"max"}})
+            ),
+            Some(json!({"agent_overrides":{"y":"low"},"routing_tier_defaults":{"light":"low"}}))
+        );
+        // A project null member wins.
+        assert_eq!(
+            b(json!({"a":1,"b":2}), json!({"a":null})),
+            Some(json!({"b":2}))
+        );
+        // Arrays replace, never concatenate.
+        assert_eq!(
+            b(
+                json!({"gsd-planner":["g"],"gsd-executor":["e"]}),
+                json!({"gsd-planner":["l"]})
+            ),
+            Some(json!({"gsd-executor":["e"]}))
+        );
+        // A project scalar replaces a global object member.
+        assert_eq!(b(json!({"a":{"x":1}}), json!({"a":"s"})), None);
+        // A project object over a global scalar member also wins.
+        assert_eq!(b(json!({"a":1}), json!({"a":{"x":1}})), None);
+        // A global null member is left out.
+        assert_eq!(b(json!({"a":null,"b":1}), json!({})), Some(json!({"b":1})));
+        assert_eq!(b(json!({"a":null}), json!({})), None);
+        // Non-object on either side.
+        assert_eq!(b(json!(["a", "b"]), json!({"x":1})), None);
+        assert_eq!(b(json!({"a":1}), json!(null)), None);
+        assert_eq!(b(json!({"a":1}), json!("opus")), None);
+        // Nothing survives.
+        assert_eq!(b(json!({"a":1}), json!({"a":2})), None);
     }
 
     /// The families `_globalDefaultsLayer` copies whole (quick task 261201-89j).
