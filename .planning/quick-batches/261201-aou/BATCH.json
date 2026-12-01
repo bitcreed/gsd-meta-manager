@@ -18,9 +18,9 @@
       ],
       "directory": null,
       "worktree": null,
-      "dispatched_worktree": null,
-      "dispatched_branch": null,
-      "dispatched_base": null,
+      "dispatched_worktree": "/home/blk/projects/rust/gsd-meta-manager/.claude/worktrees/agent-aef19b0b396b2b44e",
+      "dispatched_branch": "worktree-agent-aef19b0b396b2b44e",
+      "dispatched_base": "4694b990816e1da4f66e56c89f06b08f0d67b336",
       "wave": 0,
       "commit": null,
       "failure_reason": null
