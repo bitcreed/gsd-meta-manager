@@ -465,6 +465,37 @@ pub fn probe_at(path: &Path) -> LockProbe {
     }
 }
 
+/// How long [`probe_after_release`] and the tests' acquires wait out a sibling
+/// test thread's forked child (fact 3). A hang bound, not a timing expectation.
+#[cfg(test)]
+pub(crate) const FORK_WINDOW_BUDGET: Duration = Duration::from_secs(30);
+
+/// [`probe_at`], but waits out the fork-to-exec window after a release (test-only).
+///
+/// When a sibling test thread spawns a process, the forked child gets a copy of
+/// every descriptor the test process has open, a just-dropped [`RunLock`]'s
+/// included. `O_CLOEXEC` closes that copy at the child's exec and not before, and
+/// `flock` state belongs to the open file description, so a guard dropped inside
+/// that window stays held until the child execs. This polls every 25 ms while the
+/// probe reads `Held`, until [`FORK_WINDOW_BUDGET`] has elapsed since the first
+/// probe.
+///
+/// Only `Held` is retried: `Free`, `Absent` and `Unknown` return on the first
+/// probe, and a lock that never releases still comes back `Held` after the
+/// budget. It is test-only; production readers already tolerate the window
+/// (fact 3).
+#[cfg(test)]
+pub(crate) fn probe_after_release(path: &Path) -> LockProbe {
+    let started = Instant::now();
+    loop {
+        let probe = probe_at(path);
+        if probe != LockProbe::Held || started.elapsed() >= FORK_WINDOW_BUDGET {
+            return probe;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,15 +589,19 @@ mod tests {
         std::fs::write(&path, b"").expect("an unheld lock file");
         assert_eq!(probe_at(&path), LockProbe::Free, "an unheld file is Free");
 
-        let guard = acquire_at(&path, "r1", 1).expect("uncontended acquire");
+        // A sibling test's forked child can still hold the Free probe's shared
+        // lock; acquirers retry through that by contract (fact 7).
+        let guard =
+            acquire_at_with_retry(&path, "r1", 1, FORK_WINDOW_BUDGET).expect("uncontended acquire");
         assert_eq!(
             probe_at(&path),
             LockProbe::Held,
             "a live exclusive holder must show as Held"
         );
         drop(guard);
+        // A sibling test's forked child can hold the guard's descriptor until its exec.
         assert_eq!(
-            probe_at(&path),
+            probe_after_release(&path),
             LockProbe::Free,
             "dropping the guard releases the lock"
         );
