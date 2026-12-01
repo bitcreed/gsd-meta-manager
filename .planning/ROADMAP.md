@@ -326,7 +326,7 @@ Plans:
 **Requirements**: PID-01, PID-02, PID-03, PID-04, PID-05, PID-06
 **Depends on:** Nothing (independent of the Owner Inbox phases; tracks docs/GSD-CORE-SYNC.md "Next sync" item 8) [inferred]
 **Verification:** Automatic (reader unit tests against upstream-shaped fixtures, router conformance against the installed gsd-core 1.24.0 oracle on custom and bracket fixtures, unchanged numeric pins)
-**Plans:** 3/7 plans executed
+**Plans:** 5/7 plans executed
 
 Plans:
 **Wave 1**
@@ -339,8 +339,8 @@ Plans:
 - [x] 40-03-PLAN.md — Bracket grammar in full and ids in free text: M2 dependencies, M4 headings, checklists, sentinels, name-only milestones, STATE prose, handoffs, router prose gates, `dir_phase_id`, `plan_scope`, 2 bracket oracle fixtures
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 40-04-PLAN.md — Owner inbox on custom and bracket ids: audit membership, spelled run/settle/move commands, display ids, 3 owner oracle fixtures
-- [ ] 40-05-PLAN.md — driverctl gap rounds, archive, workstreams, worktrees, agents attribution and browser through the identity layer
+- [x] 40-04-PLAN.md — Owner inbox on custom and bracket ids: audit membership, spelled run/settle/move commands, display ids, 3 owner oracle fixtures
+- [x] 40-05-PLAN.md — driverctl gap rounds, archive, workstreams, worktrees, agents attribution and browser through the identity layer
 
 **Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 40-06-PLAN.md — `status --json`, `next --json`, `inbox --json` identity strings and additive `display_id`; docs/SCRIPTING.md
