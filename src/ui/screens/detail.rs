@@ -13477,6 +13477,12 @@ fn build_defaults_entries(
     push(cat, "workflow.security_enforcement", v, k, false, ConfigHelp::new(
         "Runs the threat-model-anchored audit over a phase once it is built; off skips those checks entirely.",
     ).since("v1.01.0"));
+    // gsd-core v1.24.0's security.injection_blocking, promoted from pass-through
+    // (quick task 261201-89m, I-89m-6); introduced at v1.6.0.
+    let (v, k) = opt_bool(config.security.as_ref().and_then(|s| s.injection_blocking));
+    push(cat, "security.injection_blocking", v, k, false, ConfigHelp::new(
+        "Lets the read-time injection scanner halt the agent on a HIGH-confidence detection instead of only logging it; no effect on Kimi.",
+    ).since("v1.6.0"));
     let (v, k) = opt_bool(pwf.and_then(|w| w.agent_hint_routing));
     push(cat, "workflow.agent_hint_routing", v, k, false, ConfigHelp::new(
         "Sends a plan whose frontmatter names a specialist subagent to that one instead of the generic executor.",
@@ -13923,6 +13929,12 @@ fn build_defaults_entries(
     push(cat, "hooks.workflow_guard", v, k, false, ConfigHelp::new(
         "Warns when a file is edited outside any GSD command, and hard-blocks force-adding files on an agent branch.",
     ).since("v1.01.0"));
+    // gsd-core v1.24.0's hooks.community, promoted from pass-through (quick task
+    // 261201-89m, I-89m-6); introduced at v1.5.0.
+    let (v, k) = opt_bool(phk.and_then(|h| h.community));
+    push(cat, "hooks.community", v, k, false, ConfigHelp::new(
+        "Turns on GSD's opt-in community hooks: STATE.md head at session start, Conventional Commit check on git commit, and a phase-boundary reminder.",
+    ).since("v1.5.0"));
     // gsd-core v1.21.0 (#4432, quick task 261113-fi0): a list, so read-only.
     let (v, k) = opt_json_readonly(
         "hooks.secret_read_exempt",
@@ -14164,6 +14176,29 @@ fn build_defaults_entries(
         "Named cross-AI reviewer instances that /gsd-review dispatches to; shown here, edited in the config file.",
     ));
 
+    // ── Refactor ──────────────────────────────────────────────
+    // gsd-core's refactor-trigger capability (quick task 261201-89m, I-89m-6),
+    // its own category: four keys of one opt-in subsystem. `since` is v1.11.0,
+    // MEASURED (b901d1e06), not upstream's prose "v1.10.0" (I-89m-10).
+    let cat = "Refactor";
+    let prf = config.refactor.as_ref();
+    let (v, k) = opt_bool(prf.and_then(|r| r.trigger_enabled));
+    push(cat, "refactor.trigger_enabled", v, k, true, ConfigHelp::new(
+        "After each phase, scores the complexity of touched functions and writes a scoped refactor proposal when one crosses the limits below.",
+    ).since("v1.11.0"));
+    let (v, k) = opt_number(prf.and_then(|r| r.complexity_threshold.as_ref()));
+    push(cat, "refactor.complexity_threshold", v, k, false, ConfigHelp::new(
+        "Per-function complexity score above which a refactor proposal is written (strictly greater, as in ESLint's complexity rule).",
+    ).since("v1.11.0"));
+    let (v, k) = opt_number(prf.and_then(|r| r.complexity_jump_delta.as_ref()));
+    push(cat, "refactor.complexity_jump_delta", v, k, false, ConfigHelp::new(
+        "Growth in a function's complexity since it was last accepted or declined that triggers a proposal even below the absolute limit.",
+    ).since("v1.11.0"));
+    let (v, k) = opt_bool(prf.and_then(|r| r.trigger_strict));
+    push(cat, "refactor.trigger_strict", v, k, false, ConfigHelp::new(
+        "Records an untriaged refactor proposal as an open deviation in the broken-windows ledger, so it must be resolved before ship.",
+    ).since("v1.11.0"));
+
     // ── Gates ─────────────────────────────────────────────────
     // gsd-core's `gates.*` block: three stop-and-ask points, all defaulting to
     // on, and each honoured ONLY under mode interactive — yolo auto-approves
@@ -14338,6 +14373,10 @@ fn builtin_default_for_key(key: &str) -> Option<&'static str> {
         | "workflow.deep_verify_all_phases"
         | "workflow.advisor_prefilter"
         | "review.parallel_lanes"
+        | "refactor.trigger_enabled"
+        | "refactor.trigger_strict"
+        | "security.injection_blocking"
+        | "hooks.community"
         | "graphify.auto_update"
         | "auto_advance"
         | "auto_chain_active"
@@ -14346,6 +14385,9 @@ fn builtin_default_for_key(key: &str) -> Option<&'static str> {
         | "search_gitignored"
         | "planning.search_gitignored" => "false",
         "subagent_timeout" => "300000",
+        // gsd-core v1.24.0 capabilities/refactor-trigger/capability.json:20-41.
+        "refactor.complexity_threshold" => "15",
+        "refactor.complexity_jump_delta" => "5",
         "workflow.inline_plan_threshold" | "workflow.plan_bounce_passes" | "node_repair_budget" => {
             "2"
         }
@@ -14489,6 +14531,16 @@ fn passthrough_pairs(
         // `AuditConfig::extra` and must be walked to stay visible.
         if let Some(block) = config.audit.as_ref() {
             take("audit.", &block.extra);
+        }
+        // --- quick task 261201-89m ---
+        //
+        // `refactor` and `security` became typed blocks; their unmodelled keys
+        // land in the block's `extra` and must be walked to stay visible.
+        if let Some(block) = config.refactor.as_ref() {
+            take("refactor.", &block.extra);
+        }
+        if let Some(block) = config.security.as_ref() {
+            take("security.", &block.extra);
         }
         // `parallelization` is a boolean or an object (quick task 261201-89l);
         // only the object carries members to walk.
@@ -15813,6 +15865,36 @@ fn set_config_value(
                     .parallel_lanes = Some(b);
                 return true;
             }
+            // Quick task 261201-89m: the refactor block, the injection scanner's
+            // blocking switch and the community hooks.
+            "refactor.trigger_enabled" => {
+                config
+                    .refactor
+                    .get_or_insert_with(RefactorConfig::default)
+                    .trigger_enabled = Some(b);
+                return true;
+            }
+            "refactor.trigger_strict" => {
+                config
+                    .refactor
+                    .get_or_insert_with(RefactorConfig::default)
+                    .trigger_strict = Some(b);
+                return true;
+            }
+            "security.injection_blocking" => {
+                config
+                    .security
+                    .get_or_insert_with(SecurityConfig::default)
+                    .injection_blocking = Some(b);
+                return true;
+            }
+            "hooks.community" => {
+                config
+                    .hooks
+                    .get_or_insert_with(HooksConfig::default)
+                    .community = Some(b);
+                return true;
+            }
             "workflow.ui_interaction_capture" => {
                 config
                     .workflow
@@ -16890,6 +16972,49 @@ fn clear_config_value(config: &mut crate::state_reader::config_json::GsdConfig, 
                 .parallel_lanes = None;
             true
         }
+        // Quick task 261201-89m.
+        "refactor.trigger_enabled" => {
+            config
+                .refactor
+                .get_or_insert_with(RefactorConfig::default)
+                .trigger_enabled = None;
+            true
+        }
+        "refactor.complexity_threshold" => {
+            config
+                .refactor
+                .get_or_insert_with(RefactorConfig::default)
+                .complexity_threshold = None;
+            true
+        }
+        "refactor.complexity_jump_delta" => {
+            config
+                .refactor
+                .get_or_insert_with(RefactorConfig::default)
+                .complexity_jump_delta = None;
+            true
+        }
+        "refactor.trigger_strict" => {
+            config
+                .refactor
+                .get_or_insert_with(RefactorConfig::default)
+                .trigger_strict = None;
+            true
+        }
+        "security.injection_blocking" => {
+            config
+                .security
+                .get_or_insert_with(SecurityConfig::default)
+                .injection_blocking = None;
+            true
+        }
+        "hooks.community" => {
+            config
+                .hooks
+                .get_or_insert_with(HooksConfig::default)
+                .community = None;
+            true
+        }
         "review.ollama_host" => {
             config
                 .review
@@ -17532,6 +17657,27 @@ fn mutate_config_entry(
                     r.parallel_lanes = Some(!r.parallel_lanes.unwrap_or(false));
                     true
                 }
+                // Quick task 261201-89m.
+                "refactor.trigger_enabled" => {
+                    let r = config.refactor.get_or_insert_with(RefactorConfig::default);
+                    r.trigger_enabled = Some(!r.trigger_enabled.unwrap_or(false));
+                    true
+                }
+                "refactor.trigger_strict" => {
+                    let r = config.refactor.get_or_insert_with(RefactorConfig::default);
+                    r.trigger_strict = Some(!r.trigger_strict.unwrap_or(false));
+                    true
+                }
+                "security.injection_blocking" => {
+                    let sec = config.security.get_or_insert_with(SecurityConfig::default);
+                    sec.injection_blocking = Some(!sec.injection_blocking.unwrap_or(false));
+                    true
+                }
+                "hooks.community" => {
+                    let h = config.hooks.get_or_insert_with(HooksConfig::default);
+                    h.community = Some(!h.community.unwrap_or(false));
+                    true
+                }
                 "workflow.deep_verify_all_phases" => {
                     let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
                     wf.deep_verify_all_phases = Some(!wf.deep_verify_all_phases.unwrap_or(false));
@@ -17981,6 +18127,37 @@ fn mutate_config_entry(
                     });
                     true
                 }
+                // Quick task 261201-89m, I-89m-8: 5 to 40 by 5 for the absolute
+                // limit (upstream's default is 15), 1 to 15 by 1 for the jump
+                // (default 5).
+                "refactor.complexity_threshold" => {
+                    let r = config.refactor.get_or_insert_with(RefactorConfig::default);
+                    let current = r
+                        .complexity_threshold
+                        .as_ref()
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(15);
+                    r.complexity_threshold = Some(serde_json::Number::from(if current >= 40 {
+                        5
+                    } else {
+                        current + 5
+                    }));
+                    true
+                }
+                "refactor.complexity_jump_delta" => {
+                    let r = config.refactor.get_or_insert_with(RefactorConfig::default);
+                    let current = r
+                        .complexity_jump_delta
+                        .as_ref()
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(5);
+                    r.complexity_jump_delta = Some(serde_json::Number::from(if current >= 15 {
+                        1
+                    } else {
+                        current + 1
+                    }));
+                    true
+                }
                 // 0 is upstream's documented "cap off", so the cycle wraps to it
                 // (quick task 261201-89m, I-89m-8).
                 "review.max_prompt_tokens" => {
@@ -18176,8 +18353,16 @@ mod tests {
                 "workflow_guard": false,
                 "context_warning_threshold": 35,
                 "context_critical_threshold": 25,
-                "secret_read_exempt": [".env.production"]
+                "secret_read_exempt": [".env.production"],
+                "community": false
             },
+            "refactor": {
+                "trigger_enabled": false,
+                "complexity_threshold": 15,
+                "complexity_jump_delta": 5,
+                "trigger_strict": false
+            },
+            "security": { "injection_blocking": false },
             "intel": { "enabled": true },
             "graphify": {
                 "enabled": true,
@@ -18248,9 +18433,10 @@ mod tests {
     /// 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at
     /// 261124-fox, 142 -> 144 at 261130-mh5 and 144 -> 150 at quick task
     /// 261201-89l (the six `parallelization.*` members promoted from
-    /// pass-through) and 150 -> 157 at quick task 261201-89m
-    /// (the flat `review.*` keys promoted from pass-through; 152 after its
-    /// first commit). It is
+    /// pass-through) and 150 -> 163 at quick task 261201-89m
+    /// (the flat `review.*` keys, `refactor.*`, `security.injection_blocking`
+    /// and `hooks.community` promoted from pass-through; 152 and 157 after its
+    /// first two commits). It is
     /// asserted rather than trusted so a 139th option cannot slip past the
     /// coverage assertions below by being added to a list nobody counted.
     ///
@@ -18259,7 +18445,7 @@ mod tests {
     /// carrying such a key would make this number a property of the fixture
     /// rather than of the tab. [`populated_gsd_config`] is therefore kept free
     /// of unmodelled keys, and the pass-through rows have their own fixture.
-    const DEFAULTS_OPTION_COUNT: usize = 157;
+    const DEFAULTS_OPTION_COUNT: usize = 163;
 
     #[test]
     fn every_config_entry_carries_a_non_empty_summary() {
@@ -18840,7 +19026,9 @@ mod tests {
         "plan_review",
         "planner",
         "planning",
+        "refactor",
         "review",
+        "security",
         "statusline",
         "workflow",
     ];
@@ -19753,6 +19941,12 @@ mod tests {
         ("review.ollama_host", "string"),
         ("review.lm_studio_host", "string"),
         ("review.llama_cpp_host", "string"),
+        ("refactor.trigger_enabled", "bool"),
+        ("refactor.complexity_threshold", "integer"),
+        ("refactor.complexity_jump_delta", "integer"),
+        ("refactor.trigger_strict", "bool"),
+        ("security.injection_blocking", "bool"),
+        ("hooks.community", "bool"),
     ];
 
     /// `docs/GSD-CORE-SYNC.md` is the baseline a future sync DIFFS FROM, so a
@@ -19953,8 +20147,8 @@ mod tests {
         );
         assert_eq!(
             PROMOTED_SMALL_BLOCK_KEYS.len(),
-            7,
-            "quick task 261201-89m promoted exactly 7 keys so far; re-measure \
+            13,
+            "quick task 261201-89m promoted exactly 13 keys; re-measure \
              against gsd-core and update docs/GSD-CORE-SYNC.md in the SAME commit"
         );
         assert_eq!(
@@ -29447,6 +29641,131 @@ mod tests {
             "review.default_reviewers",
             "x"
         ));
+    }
+
+    /// Quick task 261201-89m: `refactor.*` form their own category directly
+    /// after Review; `security.injection_blocking` and `hooks.community` sit
+    /// beside their block's neighbors; each carries its measured `since`, its
+    /// built-in default and working arms.
+    #[test]
+    fn refactor_security_and_community_are_typed_rows() {
+        let entries = all_config_entries();
+        let index_of = |k: &str| {
+            entries
+                .iter()
+                .position(|e| e.key.as_ref() == k)
+                .unwrap_or_else(|| panic!("no `{k}` row"))
+        };
+
+        let refactor: Vec<(&str, &str, bool)> = entries
+            .iter()
+            .filter(|e| e.category == "Refactor")
+            .map(|e| (e.key.as_ref(), kind_name(&e.kind), e.show_category))
+            .collect();
+        assert_eq!(
+            refactor,
+            [
+                ("refactor.trigger_enabled", "bool", true),
+                ("refactor.complexity_threshold", "integer", false),
+                ("refactor.complexity_jump_delta", "integer", false),
+                ("refactor.trigger_strict", "bool", false),
+            ]
+        );
+        assert_eq!(
+            index_of("refactor.trigger_enabled"),
+            index_of("review.reviewer_instances") + 1,
+            "the Refactor category directly follows the Review rows"
+        );
+        assert_eq!(
+            index_of("security.injection_blocking"),
+            index_of("workflow.security_enforcement") + 1
+        );
+        assert_eq!(
+            index_of("hooks.community"),
+            index_of("hooks.workflow_guard") + 1
+        );
+        for (key, since) in [
+            ("refactor.trigger_enabled", "v1.11.0"),
+            ("refactor.complexity_threshold", "v1.11.0"),
+            ("refactor.complexity_jump_delta", "v1.11.0"),
+            ("refactor.trigger_strict", "v1.11.0"),
+            ("security.injection_blocking", "v1.6.0"),
+            ("hooks.community", "v1.5.0"),
+        ] {
+            assert_eq!(entries[index_of(key)].help.since, since, "{key}");
+        }
+
+        // Built-in defaults on an empty config.
+        let empty = build_defaults_entries(&crate::state_reader::config_json::GsdConfig::default());
+        let default_of = |k: &str| {
+            empty
+                .iter()
+                .find(|e| e.key.as_ref() == k)
+                .unwrap()
+                .builtin_default
+        };
+        assert_eq!(default_of("refactor.trigger_enabled"), Some("false"));
+        assert_eq!(default_of("refactor.complexity_threshold"), Some("15"));
+        assert_eq!(default_of("refactor.complexity_jump_delta"), Some("5"));
+        assert_eq!(default_of("refactor.trigger_strict"), Some("false"));
+        assert_eq!(default_of("security.injection_blocking"), Some("false"));
+        assert_eq!(default_of("hooks.community"), Some("false"));
+
+        // Enter cycles the numbers from their upstream defaults (I-89m-8).
+        let mut config = crate::state_reader::config_json::GsdConfig::default();
+        let number_at = |c: &crate::state_reader::config_json::GsdConfig, p: &str| {
+            serde_json::to_value(c).unwrap().pointer(p).cloned()
+        };
+        assert!(mutate_config_entry(
+            &mut config,
+            "refactor.complexity_threshold",
+            &ConfigValueKind::Integer
+        ));
+        assert_eq!(
+            number_at(&config, "/refactor/complexity_threshold"),
+            Some(serde_json::json!(20))
+        );
+        assert!(mutate_config_entry(
+            &mut config,
+            "refactor.complexity_jump_delta",
+            &ConfigValueKind::Integer
+        ));
+        assert_eq!(
+            number_at(&config, "/refactor/complexity_jump_delta"),
+            Some(serde_json::json!(6))
+        );
+
+        // Every key toggles or cycles, sets where it is a bool, and clears.
+        for (key, kind) in [
+            ("refactor.trigger_enabled", ConfigValueKind::Bool),
+            ("refactor.trigger_strict", ConfigValueKind::Bool),
+            ("security.injection_blocking", ConfigValueKind::Bool),
+            ("hooks.community", ConfigValueKind::Bool),
+        ] {
+            assert!(mutate_config_entry(&mut config, key, &kind), "{key} toggle");
+            assert!(set_config_value(&mut config, key, "true"), "{key} set");
+        }
+        for key in [
+            "refactor.trigger_enabled",
+            "refactor.complexity_threshold",
+            "refactor.complexity_jump_delta",
+            "refactor.trigger_strict",
+            "security.injection_blocking",
+            "hooks.community",
+        ] {
+            assert!(clear_config_value(&mut config, key), "{key} clear");
+        }
+        let text = crate::state_reader::config_json::serialize_gsd_config(&config).unwrap();
+        for leaf in [
+            "trigger_enabled",
+            "complexity_threshold",
+            "complexity_jump_delta",
+            "trigger_strict",
+            "injection_blocking",
+            "community",
+        ] {
+            assert!(!text.contains(leaf), "{leaf} still serialized: {text}");
+        }
     }
 
     /// Task 2: the NAME heuristic masks keys this build does not model —

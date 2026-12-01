@@ -292,6 +292,15 @@ pub struct GsdConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_skills: Option<serde_json::Value>,
     // --- gsd-core v1.16.0 delta (quick task 261012-jqb) ---
+    // --- promoted from pass-through (quick task 261201-89m) ---
+    /// gsd-core's `refactor` block (the refactor-trigger capability). Typed
+    /// BEFORE `audit`, which stays the last typed field (I-89m-9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refactor: Option<RefactorConfig>,
+    /// gsd-core's `security` block; only `injection_blocking` is documented at
+    /// v1.24.0 (I-89m-9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<SecurityConfig>,
     /// The LAST typed field, directly before `extra` (INFERRED I-3): a file
     /// that already carried an `audit` block — until now emitted at the end
     /// through the top-level pass-through map — keeps it near the end on save.
@@ -495,6 +504,53 @@ pub struct AuditConfig {
     pub extra: ExtraKeys,
 }
 
+/// gsd-core's `refactor` block: the complexity-triggered refactor hook, an
+/// opt-in capability whose activation key is `trigger_enabled`
+/// (`capabilities/refactor-trigger/capability.json:20-41`, CONFIGURATION.md:955-958
+/// at v1.24.0; read by `src/refactor-trigger-command-router.cts:306-308`).
+///
+/// The two numeric members are [`serde_json::Number`]s because upstream's own
+/// `config-set` stores 1.5 and -3 (I-89m-2); the booleans are `Option<bool>`,
+/// the accepted divergence of [`AuditConfig`]: a non-boolean hand edit fails the
+/// whole parse (T-89m-02). Introduced at v1.11.0 (b901d1e06, #1953 / #3261),
+/// not upstream's prose "v1.10.0".
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct RefactorConfig {
+    /// Activates the capability; default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_enabled: Option<bool>,
+    /// Absolute per-function complexity above which a proposal is surfaced
+    /// (strictly greater, as in ESLint's `complexity` rule); default 15.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complexity_threshold: Option<serde_json::Number>,
+    /// Complexity growth since the function's anchor that surfaces a proposal
+    /// even below the absolute threshold; default 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complexity_jump_delta: Option<serde_json::Number>,
+    /// Records an untriaged proposal as an open deviation in the broken-windows
+    /// ledger; default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_strict: Option<bool>,
+    /// See [`ExtraKeys`].
+    #[serde(flatten)]
+    pub extra: ExtraKeys,
+}
+
+/// gsd-core's `security` block. `injection_blocking` (boolean, default false;
+/// CONFIGURATION.md:1183 at v1.24.0) lets the read-injection scanner hook halt
+/// the agent on a HIGH-confidence detection instead of only logging it; read
+/// from the project file by `hooks/gsd-read-injection-scanner.js:347`
+/// (`cfg.security?.injection_blocking === true`) and unable to block on Kimi.
+/// Introduced at v1.6.0 (a63684c22).
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct SecurityConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection_blocking: Option<bool>,
+    /// See [`ExtraKeys`].
+    #[serde(flatten)]
+    pub extra: ExtraKeys,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct ClaudeOrchestrationConfig {
     #[serde(default)]
@@ -644,7 +700,7 @@ pub fn review_lane_window_caps(review: Option<&ReviewConfig>) -> Vec<(&'static s
             .and_then(|o| o.get(*slug))
             .and_then(|v| v.as_f64())
         {
-            Some(n) if n == 0.0 => None,
+            Some(0.0) => None,
             Some(n) if n.is_finite() && n > 0.0 => Some(n),
             _ => declared.map(|w| w as f64),
         };
@@ -934,11 +990,21 @@ pub struct WorkflowConfig {
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct HooksConfig {
-    #[serde(default)]
+    /// `skip_serializing_if` since quick task 261201-89m (I-89m-14): without it
+    /// a hooks block that lacks the key wrote an invented nested `null` on a
+    /// Global-scope save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_warnings: Option<bool>,
     // --- gsd-core re-sync at 1.14.0 (quick task 260916-vqw) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_guard: Option<bool>,
+    /// `hooks.community`: enables the three opt-in community hooks (the STATE.md
+    /// head at session start, the Conventional Commit check on a commit and a
+    /// phase-boundary reminder); boolean, default false, read raw from the
+    /// project file by the hook scripts (quick task 261201-89m; introduced at
+    /// v1.5.0, f11462e58).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_warning_threshold: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2531,6 +2597,8 @@ mod tests {
         assert!(!serialized.contains("phase_id_convention"));
         assert!(!serialized.contains("claude_md_path"));
         assert!(!serialized.contains("sub_repos"));
+        assert!(!serialized.contains("refactor"));
+        assert!(!serialized.contains("security"));
     }
 
     /// Quick task 261201-89l: the documented object form of `parallelization`
@@ -2753,6 +2821,52 @@ mod tests {
         let only_cap = parse_gsd_config(r#"{"review":{"max_prompt_tokens":5}}"#).unwrap();
         let text = serialize_gsd_config(&only_cap).unwrap();
         assert!(!text.contains("reviewer_instances"), "{text}");
+    }
+
+    /// Quick task 261201-89m: `refactor.*`, `security.injection_blocking` and
+    /// `hooks.community` are typed fields; an unknown member stays in its
+    /// block's `extra`, the retired `safety.*` keys stay in the top-level
+    /// `extra`, and the whole file round-trips.
+    #[test]
+    fn the_refactor_security_and_community_keys_parse_and_round_trip() {
+        let input = serde_json::json!({
+            "refactor": {
+                "trigger_enabled": true,
+                "complexity_threshold": 20,
+                "complexity_jump_delta": 1.5,
+                "trigger_strict": false,
+                "zz": 1
+            },
+            "security": {"injection_blocking": true, "zz": 2},
+            "hooks": {"community": true},
+            "safety": {"always_confirm_destructive": true}
+        });
+        let config = parse_gsd_config(&input.to_string()).expect("the fixture parses");
+        let refactor = config.refactor.as_ref().expect("refactor block");
+        assert_eq!(refactor.trigger_enabled, Some(true));
+        assert_eq!(
+            refactor.complexity_threshold,
+            Some(serde_json::Number::from(20))
+        );
+        assert_eq!(
+            refactor.complexity_jump_delta,
+            serde_json::Number::from_f64(1.5)
+        );
+        assert_eq!(refactor.trigger_strict, Some(false));
+        assert_eq!(refactor.extra.keys().collect::<Vec<_>>(), ["zz"]);
+        let security = config.security.as_ref().expect("security block");
+        assert_eq!(security.injection_blocking, Some(true));
+        assert_eq!(security.extra.keys().collect::<Vec<_>>(), ["zz"]);
+        assert_eq!(config.hooks.as_ref().unwrap().community, Some(true));
+        assert!(config.extra.contains_key("safety"));
+        assert_eq!(serde_json::to_value(&config).unwrap(), input);
+        let again = parse_gsd_config(&serialize_gsd_config(&config).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&again).unwrap(), input);
+
+        // No invented nested null (I-89m-14).
+        let only = parse_gsd_config(r#"{"hooks":{"community":true}}"#).unwrap();
+        let text = serialize_gsd_config(&only).unwrap();
+        assert!(!text.contains("context_warnings"), "{text}");
     }
 
     /// Quick task 261201-89m: the derived prompt-cap replica and the effective

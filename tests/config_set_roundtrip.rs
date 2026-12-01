@@ -223,6 +223,36 @@ fn config_set_saves_every_edit_kind_exactly() {
         c.review.get_or_insert_with(Default::default).llama_cpp_host =
             Some("http://localhost:8081".into())
     });
+    // Quick task 261201-89m: the refactor block, the injection scanner's
+    // blocking switch and the community hooks.
+    apply(&oracle, |c| {
+        c.refactor
+            .get_or_insert_with(Default::default)
+            .trigger_enabled = Some(true)
+    });
+    apply(&oracle, |c| {
+        c.refactor
+            .get_or_insert_with(Default::default)
+            .complexity_threshold = Some(20.into())
+    });
+    apply(&oracle, |c| {
+        c.refactor
+            .get_or_insert_with(Default::default)
+            .complexity_jump_delta = Some(3.into())
+    });
+    apply(&oracle, |c| {
+        c.refactor
+            .get_or_insert_with(Default::default)
+            .trigger_strict = Some(true)
+    });
+    apply(&oracle, |c| {
+        c.security
+            .get_or_insert_with(Default::default)
+            .injection_blocking = Some(true)
+    });
+    apply(&oracle, |c| {
+        c.hooks.get_or_insert_with(Default::default).community = Some(true)
+    });
 }
 
 /// The lanes of `review-lane plan --selected`: the ten first-party prompt-fed
