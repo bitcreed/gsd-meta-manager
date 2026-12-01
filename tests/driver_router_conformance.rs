@@ -983,6 +983,28 @@ const FIXTURES: &[Fixture] = &[
             )
         },
     },
+    // A bracket phase that depends on `[GSD.02] 05`, which is planned but not
+    // complete: upstream withholds the action (deps_satisfied false, RESEARCH M2)
+    // and this router parks `dependency_unsatisfied`.
+    Fixture {
+        name: "bracket_qualified_dep",
+        target: "07",
+        upstream: Upstream::NoAction,
+        build: |root| {
+            bracket_tree(
+                root,
+                &[(
+                    "## [GSD.02] v2.0",
+                    &[
+                        ("GSD.02", "05", "Real work", "Nothing"),
+                        ("GSD.02", "07", "Next", "[GSD.02] 05"),
+                    ],
+                )],
+                &[("GSD.02-05-real-work/05-01-PLAN.md", PLAN_BODY)],
+                "",
+            )
+        },
+    },
 ];
 
 /// A built fixture tree. The `TempDir` is held for its `Drop`.
@@ -1376,6 +1398,9 @@ fn every_fixture_reaches_the_state_it_is_named_for() {
                         "executed_gaps" | "foreign_report" => "executed",
                         // `03-CONTEXT.md` alone, scoped convention-less.
                         "foreign_context" => "discussed",
+                        // `07` is declared and has no directory; its
+                        // dependency `05` is what holds it back.
+                        "qualified_dep" => "no_directory",
                         other => {
                             panic!("bracket fixture shape `{other}` has no expected state mapped")
                         }

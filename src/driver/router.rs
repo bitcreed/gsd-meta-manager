@@ -2358,6 +2358,55 @@ mod tests {
     }
 
     #[test]
+    fn a_bracket_phase_waits_for_the_qualified_phase_it_depends_on() {
+        // `GSD.02-07` declares `**Depends on**: [GSD.02] 05`, which the reader
+        // stores as `GSD.02-05`; the router finds it through the identity context.
+        let mut state = bracket_state(
+            &["GSD.02-05", "GSD.02-07"],
+            &[
+                ("GSD.02-05", DiskStatus::Planned),
+                ("GSD.02-07", DiskStatus::Planned),
+            ],
+        );
+        state.phases[1].depends_on = vec!["GSD.02-05".to_string()];
+        assert_eq!(
+            decide(&state, "07"),
+            Decision::Park {
+                reason: RouterReason::DependencyUnsatisfied,
+                detail: "GSD.02-05".to_string(),
+            }
+        );
+        // The same dependency, spelled with another case and padding, is the
+        // same phase.
+        state.phases[1].depends_on = vec!["gsd.02-5".to_string()];
+        assert_eq!(
+            park_reason(&decide(&state, "07")),
+            RouterReason::DependencyUnsatisfied
+        );
+        // Ticked complete, the dependency is satisfied and the phase routes.
+        state.phases[0].completed = true;
+        match decide(&state, "07") {
+            Decision::Run { command, .. } => assert_eq!(command, "/gsd-execute-phase 07"),
+            other => panic!("expected a Run, got {other:?}"),
+        }
+        // A dependency on another milestone's phase is that phase, not `05` here.
+        let mut other_milestone = bracket_state(
+            &["GSD.01-05", "GSD.02-05", "GSD.02-07"],
+            &[
+                ("GSD.01-05", DiskStatus::Planned),
+                ("GSD.02-05", DiskStatus::Planned),
+                ("GSD.02-07", DiskStatus::Planned),
+            ],
+        );
+        other_milestone.phases[0].completed = true;
+        other_milestone.phases[2].depends_on = vec!["GSD.01-05".to_string()];
+        assert!(matches!(
+            decide(&other_milestone, "07"),
+            Decision::Run { .. }
+        ));
+    }
+
+    #[test]
     fn a_bracket_project_never_puts_the_display_form_on_a_command_line() {
         let state = bracket_state(
             &["GSD.01-05", "GSD.02-05", "GSD.02-05.03"],

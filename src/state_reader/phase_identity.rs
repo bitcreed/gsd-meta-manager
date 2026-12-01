@@ -387,7 +387,7 @@ fn is_canonical_segment(s: &str) -> bool {
 
 /// The padded canonical spelling of a digit run: zeros stripped, then padded to
 /// two (`5` -> `05`, `105` -> `105`, `0` -> `00`).
-fn canonical_pad(digits: &str) -> String {
+pub(crate) fn canonical_pad(digits: &str) -> String {
     format!("{:0>2}", depad(digits))
 }
 
@@ -458,7 +458,7 @@ pub fn qualified_key(code: &str, milestone: &str, token: &str) -> Option<String>
 
 /// The `[CODE.MM]` display form's `(CODE.MM, PP[.SS])` of a canonical stored
 /// key, code upper-cased; `None` for anything that is not a canonical key.
-fn split_canonical(id: &str) -> Option<(String, String)> {
+pub(crate) fn split_canonical(id: &str) -> Option<(String, String)> {
     let caps = canonical_key_re().captures(id.trim())?;
     let code = caps.get(1)?.as_str().to_ascii_uppercase();
     let milestone = caps.get(2)?.as_str();

@@ -452,7 +452,12 @@ pub(crate) fn is_sentinel_phase(number: &str) -> bool {
 ///    their phases. [`parse_build_depends_on`] keeps its own grammar (D-A12).
 ///    Quick task 261130-mh5, I-mh5-4.
 ///
-/// **The grammar is the legacy token under every convention.** Upstream
+/// **Under [`PhaseIdConvention::Bracket`]** the value is read by
+/// [`parse_bracket_depends_on`] instead and the ids are canonical qualified keys
+/// (`GSD.02-05`); custom naming keeps this grammar (RESEARCH M1: custom ids are
+/// inert in a Depends-on line upstream).
+///
+/// **The grammar is the legacy token under every non-bracket convention.** Upstream
 /// 30322c042's maintainer decision is that "dependency lists keep reading
 /// `Phases 1-3` as range endpoints under every non-bracket convention", so
 /// `**Depends on**: Phase 3-01` reads as `["3", "01"]` (oracle gsd-core 1.20.1
@@ -465,7 +470,10 @@ pub(crate) fn is_sentinel_phase(number: &str) -> bool {
 /// `Phase 8, phase 08` and `phase 12a` under `### Phase 12A:` resolve as
 /// upstream resolves them. Order written is preserved and the first-written
 /// spelling is kept.
-fn parse_depends_on(text: &str, own_number: &str) -> Vec<String> {
+fn parse_depends_on(text: &str, own_number: &str, convention: PhaseIdConvention) -> Vec<String> {
+    if convention == PhaseIdConvention::Bracket {
+        return parse_bracket_depends_on(text, own_number);
+    }
     static QUALIFIER: OnceLock<Regex> = OnceLock::new();
     static REFERENCE: OnceLock<Regex> = OnceLock::new();
     static TOKEN: OnceLock<Regex> = OnceLock::new();
@@ -534,6 +542,184 @@ fn dep_ref_key(id: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(".")
+}
+
+/// The `**Depends on**` grammar of a bracket project (ADR-612): the four
+/// reference kinds gsd-core's `tokenizePhaseDependencyReferences` finds, each
+/// turned into the canonical qualified key (`GSD.02-05`) the phase list stores.
+///
+/// Port of `tokenizePhaseDependencyReferences` / `extractPhaseDependencyTokens`
+/// (`src/phase-id.cts:747-872`, v1.24.0; measured as RESEARCH M2):
+///
+/// - **legacy**: `Phase 01`, `Phases 1 and 2` (the `PHASE_DEP_REF_SOURCE` list,
+///   the token case-insensitive here, `gi` upstream);
+/// - **qualified**: `[GSD.02] 01`, `[GSD.02] Phase 01, 05` (a bracket, an optional
+///   `Phase` label and a token list; every list member takes that bracket). A
+///   legacy token sharing the span of a qualified one is dropped;
+/// - **identity**: a whitespace chunk that, after edge punctuation
+///   (`` `*_([{ `` / `` `*_])}.:,; ``) is stripped, is exactly a canonical
+///   `CODE.MM-PP[.SS]` (`GSD.02-05`; upstream's `parsePhaseId` is case-sensitive
+///   on the code and rejects a plan or slug tail);
+/// - **bare**: the whole trimmed value is one numeric token (`05`).
+///
+/// Tokens are sorted by position and de-duplicated; a value that LEADS with
+/// Nothing or None declares no dependencies (`isNegatedDependencyLead`). A legacy
+/// or bare token names a phase of the declaring phase's own milestone (`CODE.MM`
+/// of `own_number`, RESEARCH Q3: every row `init.manager` emits is in the active
+/// milestone). Where `own_number` is a legacy numeric id (the migration window)
+/// there is no milestone to qualify with and such a token is kept as written,
+/// as the non-bracket grammar keeps it.
+///
+/// **Abstains** (drops the token) rather than guess: a token whose key is not
+/// canonical (`12A`, `05.03.07`, a milestone width `[GSD.2]` the id regex never
+/// matches). A self-reference is dropped, and so is a repeat, both compared by
+/// the folded identity. Parenthetical groups are stripped first, the one
+/// divergence [`parse_depends_on`] documents, kept so a bracket project reads a
+/// qualifier as prose exactly as the other conventions do [inferred].
+fn parse_bracket_depends_on(text: &str, own_number: &str) -> Vec<String> {
+    use super::phase_identity::{bracket_key, canonical_pad, qualified_key, split_canonical};
+
+    const TOKEN: &str = r"[0-9]+[A-Za-z]?(?:\.[0-9]+)*";
+    static NEGATED_LEAD: OnceLock<Regex> = OnceLock::new();
+    static QUALIFIER: OnceLock<Regex> = OnceLock::new();
+    static LEGACY_REF: OnceLock<Regex> = OnceLock::new();
+    static DISPLAY_REF: OnceLock<Regex> = OnceLock::new();
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    static IDENTITY: OnceLock<Regex> = OnceLock::new();
+    static BARE: OnceLock<Regex> = OnceLock::new();
+
+    /// One found reference, before it is resolved.
+    enum Found {
+        /// A numeric token to qualify with the declaring phase's milestone.
+        Bare(String),
+        /// An already-qualified key, or `None` when its segments are not canonical.
+        Key(Option<String>),
+    }
+
+    let negated_lead = NEGATED_LEAD.get_or_init(|| Regex::new(r"(?i)^(?:nothing|none)\b").unwrap());
+    if negated_lead.is_match(text.trim().trim_start_matches('*').trim_start()) {
+        return Vec::new();
+    }
+    let list = format!(
+        r"{t}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*|\s+(?:to|through)\s+|\s*-\s*){t})*",
+        t = TOKEN
+    );
+    let qualifier = QUALIFIER.get_or_init(|| Regex::new(r"\([^)]*\)").unwrap());
+    let legacy_ref =
+        LEGACY_REF.get_or_init(|| Regex::new(&format!(r"(?i)\bphases?\s+({list})")).unwrap());
+    let display_ref = DISPLAY_REF.get_or_init(|| {
+        Regex::new(&format!(
+            r"(?i)\[([A-Za-z][A-Za-z0-9_]*)\.((?:[1-9][0-9]{{2,}}|[0-9]{{2}}))\][ \t]*(?:(?i-u:phase)\s+)?({list})"
+        ))
+        .unwrap()
+    });
+    let token_re = TOKEN_RE.get_or_init(|| Regex::new(TOKEN).unwrap());
+    let identity = IDENTITY.get_or_init(|| {
+        Regex::new(
+            r"^([A-Z][A-Z0-9_]*)\.([1-9][0-9]{2,}|[0-9]{2})-([1-9][0-9]{2,}|[0-9]{2})(?:\.([1-9][0-9]{2,}|[0-9]{2}))?$",
+        )
+        .unwrap()
+    });
+    let bare = BARE.get_or_init(|| Regex::new(&format!(r"^{TOKEN}$")).unwrap());
+
+    let input = qualifier.replace_all(text, " ").into_owned();
+    let mut found: Vec<(usize, Found)> = Vec::new();
+    let mut qualified_spans: Vec<(usize, usize)> = Vec::new();
+
+    for caps in display_ref.captures_iter(&input) {
+        let (code, milestone, tokens) = (&caps[1], &caps[2], caps.get(3).unwrap());
+        for tok in token_re.find_iter(tokens.as_str()) {
+            let start = tokens.start() + tok.start();
+            qualified_spans.push((start, tokens.start() + tok.end()));
+            let all_digits = tok
+                .as_str()
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+            let key = all_digits
+                .then(|| {
+                    let padded = tok
+                        .as_str()
+                        .split('.')
+                        .map(canonical_pad)
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    qualified_key(code, milestone, &padded)
+                })
+                .flatten();
+            found.push((start, Found::Key(key)));
+        }
+    }
+    for caps in legacy_ref.captures_iter(&input) {
+        let list = caps.get(1).unwrap();
+        for tok in token_re.find_iter(list.as_str()) {
+            let start = list.start() + tok.start();
+            let span = (start, list.start() + tok.end());
+            if !qualified_spans.contains(&span) {
+                found.push((start, Found::Bare(tok.as_str().to_string())));
+            }
+        }
+    }
+    for chunk in input.split_whitespace() {
+        let start = chunk.as_ptr() as usize - input.as_ptr() as usize;
+        let candidate = chunk
+            .trim_start_matches(['`', '*', '_', '(', '[', '{'])
+            .trim_end_matches(['`', '*', '_', ']', ')', '}', '.', ':', ',', ';']);
+        if let Some(caps) = identity.captures(candidate) {
+            let token = match caps.get(4) {
+                Some(sub) => format!("{}.{}", &caps[3], sub.as_str()),
+                None => caps[3].to_string(),
+            };
+            found.push((start, Found::Key(qualified_key(&caps[1], &caps[2], &token))));
+        }
+    }
+    let trimmed = input.trim();
+    if bare.is_match(trimmed) {
+        let start = input.find(trimmed).unwrap_or(0);
+        found.push((start, Found::Bare(trimmed.to_string())));
+    }
+    found.sort_by_key(|(start, _)| *start);
+
+    let own_milestone = split_canonical(own_number).map(|(milestone, _)| milestone);
+    let identity_of =
+        |key: &str| bracket_key(key).unwrap_or_else(|| format!("#{}", dep_ref_key(key)));
+    let own = identity_of(own_number);
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for (_, reference) in found {
+        let resolved = match reference {
+            Found::Key(key) => key,
+            Found::Bare(token) => {
+                let token = token.trim_end_matches(['.', ',']);
+                match &own_milestone {
+                    None => (!token.is_empty()).then(|| token.to_string()),
+                    Some(milestone) => {
+                        let numeric = token.split('.').all(|part| {
+                            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                        });
+                        let (code, milestone) = milestone.split_once('.').unwrap_or_default();
+                        numeric
+                            .then(|| {
+                                let padded = token
+                                    .split('.')
+                                    .map(canonical_pad)
+                                    .collect::<Vec<_>>()
+                                    .join(".");
+                                qualified_key(code, milestone, &padded)
+                            })
+                            .flatten()
+                    }
+                }
+            }
+        };
+        let Some(key) = resolved else { continue };
+        let folded = identity_of(&key);
+        if folded == own || seen.contains(&folded) {
+            continue;
+        }
+        seen.push(folded);
+        out.push(key);
+    }
+    out
 }
 
 /// Parse ROADMAP.md content and extract phase checklist items with per-phase plan counts.
@@ -893,7 +1079,7 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
             // empty and `merge_duplicate_phases` takes the detail copy's.
             if phase.depends_on.is_empty() {
                 if let Some(dep_caps) = depends_re.captures(l) {
-                    phase.depends_on = parse_depends_on(&dep_caps[1], &phase.number);
+                    phase.depends_on = parse_depends_on(&dep_caps[1], &phase.number, convention);
                 }
             }
         }
@@ -5414,5 +5600,89 @@ Plans:
             .unwrap()
             .contains("old body"));
         assert_eq!(phase_section(roadmap, "GSD.03-05"), None);
+    }
+
+    // ---- bracket dependencies (RESEARCH M2) ------------------------------------
+
+    /// The dependencies a bracket phase `GSD.02-NN` declares in `value`.
+    fn bracket_deps(own: &str, value: &str) -> Vec<String> {
+        let roadmap =
+            format!("## [GSD.02] v2.0\n\n### [GSD.02] {own}: P\n\n**Depends on**: {value}\n");
+        parse_roadmap_phases(&roadmap, BRACKET)
+            .into_iter()
+            .find(|p| p.number == format!("GSD.02-{own}"))
+            .map(|p| p.depends_on)
+            .unwrap_or_else(|| panic!("phase {own} not read"))
+    }
+
+    #[test]
+    fn bracket_dependencies_follow_the_measured_m2_table() {
+        for (own, value, expected) in [
+            ("05", "[GSD.02] 01", vec!["GSD.02-01"]),
+            ("06", "GSD.02-05", vec!["GSD.02-05"]),
+            ("07", "Phase 01", vec!["GSD.02-01"]),
+            ("08", "05", vec!["GSD.02-05"]),
+            ("09", "[GSD.01] 05", vec!["GSD.01-05"]),
+            (
+                "10",
+                "[GSD.02] Phase 01, 05",
+                vec!["GSD.02-01", "GSD.02-05"],
+            ),
+            (
+                "11",
+                "[GSD.02] 01, [GSD.02] 06",
+                vec!["GSD.02-01", "GSD.02-06"],
+            ),
+            ("12", "None", vec![]),
+            ("13", "Nothing (Phase 2 follows)", vec![]),
+        ] {
+            assert_eq!(bracket_deps(own, value), expected, "phase {own}: {value}");
+        }
+    }
+
+    #[test]
+    fn a_bracket_dependency_drops_self_references_repeats_and_non_canonical_keys() {
+        // A self-reference in any spelling, and a repeat of another phase.
+        assert_eq!(
+            bracket_deps("05", "[GSD.02] 05, Phase 5, GSD.02-05"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            bracket_deps("06", "[GSD.02] 01, GSD.02-01, Phase 1"),
+            ["GSD.02-01"]
+        );
+        // A letter suffix, a second sub-phase level and a malformed milestone
+        // name no bracket phase, so the reader abstains rather than guess.
+        for value in ["Phase 12A", "[GSD.02] 05.03.07", "[GSD.2] 01", "GSD.2-5"] {
+            assert_eq!(bracket_deps("06", value), Vec::<String>::new(), "{value}");
+        }
+        // An identity chunk is strict: plan or slug tails and a lowercase code
+        // are not plan-less canonical identities.
+        for value in ["GSD.02-05-01", "GSD.02-05-real-work", "gsd.02-05"] {
+            assert_eq!(bracket_deps("07", value), Vec::<String>::new(), "{value}");
+        }
+        // Edge punctuation is stripped from an identity chunk.
+        assert_eq!(bracket_deps("07", "`GSD.02-05`,"), ["GSD.02-05"]);
+        // A token qualified by another milestone keeps it.
+        assert_eq!(
+            bracket_deps("07", "[GSD.01] Phase 05 and 06"),
+            ["GSD.01-05", "GSD.01-06"]
+        );
+    }
+
+    #[test]
+    fn non_bracket_conventions_keep_their_dependency_grammar() {
+        let roadmap = "### Phase 8: P\n\n**Depends on**: Phase 3, Phase 4\n";
+        for convention in [
+            PhaseIdConvention::Legacy,
+            PhaseIdConvention::MilestonePrefixed,
+        ] {
+            let phases = parse_roadmap_phases(roadmap, convention);
+            assert_eq!(phases[0].depends_on, ["3", "4"]);
+        }
+        // Under bracket a legacy numeric phase (the migration window) keeps its
+        // legacy tokens as written: it has no milestone to qualify them with.
+        let phases = parse_roadmap_phases(roadmap, BRACKET);
+        assert_eq!(phases[0].depends_on, ["3", "4"]);
     }
 }
