@@ -408,10 +408,19 @@ impl ReleaseMapBadge {
 
 /// Count a release-map document for the badge.
 ///
-/// The document must be a JSON object whose `entries` member is an array of
-/// objects, else [`ReleaseMapBadge::Unreadable`]. `repos` is the entry count;
-/// `tagged` counts entries whose `tag` is the string `created` or
-/// `already_tagged`.
+/// The document must be a JSON object whose `entries` member is an array of at
+/// most [`MAX_RELEASE_MAP_ENTRIES`] objects, each with a non-blank string `repo`
+/// that no other entry uses, else [`ReleaseMapBadge::Unreadable`]. These mirror
+/// gsd-core's `validateReleaseMap` for the one field the counts rest on
+/// (src/milestone-release-map.cts:89-101); the top-level `version` is ignored,
+/// as `readArchivedReleaseMap` ignores it. `repos` is the entry count; `tagged`
+/// counts entries whose `tag` is the string `created` or `already_tagged`.
+///
+/// Fields the badge does not read are deliberately NOT validated: unknown
+/// fields, `status`, `release`, `reference`, `environment` and unknown `tag`
+/// values are ignored, so a future gsd-core field cannot blank the badge. That
+/// departs from upstream, which rejects unknown fields and out-of-enum values
+/// (:82-87, :119-128) (I-89k-4).
 pub fn parse_release_map(text: &str) -> ReleaseMapBadge {
     let Ok(serde_json::Value::Object(doc)) = serde_json::from_str::<serde_json::Value>(text) else {
         return ReleaseMapBadge::Unreadable;
@@ -419,11 +428,19 @@ pub fn parse_release_map(text: &str) -> ReleaseMapBadge {
     let Some(serde_json::Value::Array(entries)) = doc.get("entries") else {
         return ReleaseMapBadge::Unreadable;
     };
+    if entries.len() > MAX_RELEASE_MAP_ENTRIES {
+        return ReleaseMapBadge::Unreadable;
+    }
+    let mut seen = std::collections::HashSet::new();
     let mut tagged = 0;
     for entry in entries {
         let Some(entry) = entry.as_object() else {
             return ReleaseMapBadge::Unreadable;
         };
+        match entry.get("repo").and_then(serde_json::Value::as_str) {
+            Some(repo) if !repo.trim().is_empty() && seen.insert(repo) => {}
+            _ => return ReleaseMapBadge::Unreadable,
+        }
         if matches!(
             entry.get("tag").and_then(serde_json::Value::as_str),
             Some("created" | "already_tagged")
@@ -471,7 +488,19 @@ pub fn release_map_badges(
             Some(MilestoneSource::Root { version }) => {
                 read_release_map(&planning_dir.join("milestones"), version)
             }
-            _ => None,
+            Some(MilestoneSource::WorkstreamArchive {
+                workstream,
+                version,
+            }) => read_release_map(
+                &planning_dir
+                    .join("workstreams")
+                    .join(workstream)
+                    .join("milestones"),
+                version,
+            ),
+            // An active workstream milestone is not archived yet, and a key
+            // that does not parse names no directory.
+            Some(MilestoneSource::Workstream { .. }) | None => None,
         };
         if let Some(badge) = badge {
             badges.insert(key.clone(), badge);
