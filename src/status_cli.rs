@@ -74,23 +74,36 @@ fn milestone_json(state: &ProjectState) -> Value {
 
 /// The active phase (D7), or `None` when neither STATE.md nor the disk frontier
 /// names one, so the `completed_phases + 1` fallback is never reported as real.
+///
+/// `id` is the phase's identity string (D-18): the number for a numeric phase, the
+/// declared id for a custom project, the qualified key (`GSD.02-05`) for a bracket
+/// project. A bracket phase adds `display_id` (`[GSD.02] 05`); the key is absent
+/// for every other phase, never `null`.
 fn phase_json(state: &ProjectState) -> Option<Value> {
-    if state.state_md_phase_number.is_none() && state.current_phase_number.is_none() {
+    if state.state_md_phase_number.is_none()
+        && state.current_phase_number.is_none()
+        && state.state_md_phase_id.is_none()
+        && state.current_phase_id.is_none()
+    {
         return None;
     }
-    let id = state.active_phase_number().to_string();
+    let id = state.active_phase_id();
     let name = state
         .roadmap_phase(&id)
         .and_then(|phase| opt_text(&phase.name))
         .or_else(|| opt_text(&state.current_phase_name));
     let disk = state.disk_status_for(&id);
-    Some(json!({
+    let mut phase = json!({
         "id": text(&id),
         "name": name,
         "status": disk.map(|d| router::status_token(d.status)),
         "verification": disk.map(|d| text(d.verification_status.as_str())),
         "uat": disk.map(|d| text(d.uat_status.as_str())),
-    }))
+    });
+    if let (Some(display), Some(object)) = (state.identity.display_id(&id), phase.as_object_mut()) {
+        object.insert("display_id".to_string(), json!(text(&display)));
+    }
+    Some(phase)
 }
 
 fn progress_json(state: &ProjectState) -> Value {
@@ -112,19 +125,25 @@ fn warnings_json(state: &ProjectState) -> Vec<&'static str> {
     warnings
 }
 
-/// One attention item (D6). All four keys are always present.
+/// One attention item (D6). The four base keys are always present; `display_id`
+/// (D-18) is added only when the phase is a bracket phase.
 fn attention_item(
     kind: &str,
     phase: Option<&str>,
     workstream: Option<&str>,
     status: Option<String>,
+    display_id: Option<String>,
 ) -> Value {
-    json!({
+    let mut item = json!({
         "kind": kind,
         "phase": phase.map(text),
         "workstream": workstream.map(text),
         "status": status,
-    })
+    });
+    if let (Some(display), Some(object)) = (display_id, item.as_object_mut()) {
+        object.insert("display_id".to_string(), json!(text(&display)));
+    }
+    item
 }
 
 /// The pending human/UAT items of the root and of every workstream (D6).
@@ -141,21 +160,28 @@ fn attention_json(state: &ProjectState, digest: &OwnerDigest) -> Vec<Value> {
     for (workstream, scope) in state.scopes() {
         let ws = workstream.map(|w| w.name.as_str());
         if scope.paused {
-            items.push(attention_item("paused", None, ws, None));
+            items.push(attention_item("paused", None, ws, None, None));
         }
         if scope.external_job_waiting {
-            items.push(attention_item("external_job_waiting", None, ws, None));
+            items.push(attention_item("external_job_waiting", None, ws, None, None));
         }
         if scope.continue_here_present {
-            items.push(attention_item("continue_here", None, ws, None));
+            items.push(attention_item("continue_here", None, ws, None, None));
         }
         for phase in &scope.phases {
             let Some(disk) = scope.disk_status_for(&phase.number) else {
                 continue;
             };
             let id = Some(phase.number.as_str());
+            let display = scope.identity.display_id(&phase.number);
             if disk.verification_status == VerificationStatus::HumanNeeded {
-                items.push(attention_item("verification_human_needed", id, ws, None));
+                items.push(attention_item(
+                    "verification_human_needed",
+                    id,
+                    ws,
+                    None,
+                    display.clone(),
+                ));
             }
             if disk.uat_status.is_owner_outstanding()
                 || digest.has_open_uat_items(ws, &phase.number)
@@ -165,14 +191,27 @@ fn attention_json(state: &ProjectState, digest: &OwnerDigest) -> Vec<Value> {
                     id,
                     ws,
                     Some(text(disk.uat_status.as_str())),
+                    display.clone(),
                 ));
             }
             if disk.continue_here_blocking {
-                items.push(attention_item("continue_here_blocking", id, ws, None));
+                items.push(attention_item(
+                    "continue_here_blocking",
+                    id,
+                    ws,
+                    None,
+                    display,
+                ));
             }
         }
         for row in &scope.deferred_verification_phases {
-            items.push(attention_item("deferred_verification", Some(row), ws, None));
+            items.push(attention_item(
+                "deferred_verification",
+                Some(row),
+                ws,
+                None,
+                scope.identity.display_id(row),
+            ));
         }
     }
     items

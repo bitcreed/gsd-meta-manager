@@ -120,7 +120,12 @@ fn default_target(state: &ProjectState) -> Option<String> {
 ///
 /// One arm per `Decision` variant and no wildcard, following the router's own
 /// discipline: a new arm is a compile error here, not a silent fallthrough.
-fn hint_json(root: &Path, target: Option<&str>, decision: Option<&Decision>) -> Value {
+fn hint_json(
+    root: &Path,
+    target: Option<&str>,
+    decision: Option<&Decision>,
+    display_id: Option<String>,
+) -> Value {
     let (kind, command, reason, detail): (&str, Option<&str>, &str, Option<&str>) = match decision {
         Some(Decision::Run { command, rationale }) => {
             ("run", Some(command.as_str()), rationale, None)
@@ -134,7 +139,7 @@ fn hint_json(root: &Path, target: Option<&str>, decision: Option<&Decision>) -> 
         }
         None => ("none", None, REASON_NO_TARGET, None),
     };
-    json!({
+    let mut hint = json!({
         "advisory": true,
         "source": SOURCE,
         "project": root.display().to_string(),
@@ -143,7 +148,15 @@ fn hint_json(root: &Path, target: Option<&str>, decision: Option<&Decision>) -> 
         "command": command,
         "reason": reason,
         "detail": detail,
-    })
+    });
+    // D-18: additive, bracket phases only, never `null`.
+    if let (Some(display), Some(object)) = (display_id, hint.as_object_mut()) {
+        object.insert(
+            "display_id".to_string(),
+            json!(render_for_terminal(&display).to_string()),
+        );
+    }
+    hint
 }
 
 /// The router hint for the default target (the first unfinished current-milestone
@@ -154,7 +167,10 @@ fn hint_json(root: &Path, target: Option<&str>, decision: Option<&Decision>) -> 
 pub(crate) fn hint_for(root: &Path, state: &ProjectState) -> Value {
     let target = default_target(state);
     let decision = target.as_deref().map(|phase| router::decide(state, phase));
-    hint_json(root, target.as_deref(), decision.as_ref())
+    let display = target
+        .as_deref()
+        .and_then(|phase| state.identity.display_id(phase));
+    hint_json(root, target.as_deref(), decision.as_ref(), display)
 }
 
 /// Run `next` and return the process exit code.
@@ -184,7 +200,10 @@ pub fn run(project: &str, target_phase: Option<&str>, config: Option<PathBuf>) -
     let hint = match target_phase {
         Some(phase) => {
             let decision = router::decide(&state, phase);
-            hint_json(&root, Some(phase), Some(&decision))
+            let display = state
+                .roadmap_phase(phase)
+                .and_then(|found| state.identity.display_id(&found.number));
+            hint_json(&root, Some(phase), Some(&decision), display)
         }
         // No target left (every current-milestone phase is goal-met, or the roadmap
         // names none): an honest "nothing to route", not an error (D-20).

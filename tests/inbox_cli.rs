@@ -1598,3 +1598,44 @@ fn lane_and_include_never_change_next_actions() {
         );
     }
 }
+
+// ── Bracket display ids (40-06, D-18) ──
+
+#[test]
+fn a_bracket_group_adds_display_id_and_a_numeric_group_does_not() {
+    let scratch = tempfile::tempdir().unwrap();
+    let bracket = fixture("bracket-ids");
+    let numeric = fixture("uat-pending");
+    let reg = registry(
+        scratch.path(),
+        &[("brk", bracket.as_path()), ("num", numeric.as_path())],
+    );
+    let doc = json(&inbox_with(&reg, scratch.path(), &["--json"]));
+    let groups_of = |alias: &str| -> Vec<Value> {
+        doc["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["alias"] == alias)
+            .unwrap_or_else(|| panic!("{alias} in {doc}"))["groups"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let bracket_groups = groups_of("brk");
+    let real = bracket_groups
+        .iter()
+        .find(|g| g["phase"] == "GSD.02-05")
+        .unwrap_or_else(|| panic!("a GSD.02-05 group: {bracket_groups:?}"));
+    assert_eq!(real["display_id"], "[GSD.02] 05", "{real}");
+    // The identity stays the qualified key; the display form is never an id.
+    assert!(
+        bracket_groups
+            .iter()
+            .all(|g| g["phase"].as_str().is_some_and(|p| !p.contains('['))),
+        "{bracket_groups:?}"
+    );
+    for group in groups_of("num") {
+        assert!(group.get("display_id").is_none(), "{group}");
+    }
+}
