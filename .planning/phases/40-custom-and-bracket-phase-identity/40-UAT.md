@@ -191,6 +191,12 @@ reason: |
 - Test 9: Owner block header drew canonical bracket keys. Fixed in `aaf36624`
   (`fix(40): name bracket phases by display id in the Owner block header`), with a regression
   test, and re-verified live and by the full gate set.
+- After UAT, the regeneration code review found that the Roadmap id column's 16-cell cap cut
+  long project codes (`[WORDOCLOCK.02] 0…`) and custom ids down to a shared prefix. Fixed in
+  `52f170a1`: the cap now follows the room left after a 12-cell name, and the narrow detail
+  pane cuts wide ids at the head so the distinguishing tail survives. `626b99e8` made
+  `display_gate` destructure the gate exhaustively and fixed the `IdentityContext::cmp` doc.
+  Re-checked live in tmux at 180x40 on a `WORDOCLOCK` bracket fixture: every id shows whole.
 
 ## Summary
 
