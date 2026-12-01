@@ -192,6 +192,127 @@ fn config_set_saves_every_edit_kind_exactly() {
     apply(&oracle, |c| {
         c.serply_search = Some(ApiKeySetting::Key("sk-test-serply".into()))
     });
+    // Quick task 261201-89m: the flat review.* prompt-cap keys.
+    apply(&oracle, |c| {
+        c.review
+            .get_or_insert_with(Default::default)
+            .max_prompt_tokens = Some(serde_json::Number::from(120_000))
+    });
+    apply(&oracle, |c| {
+        c.review
+            .get_or_insert_with(Default::default)
+            .max_prompt_tokens_per_reviewer = Some(serde_json::json!({"claude": 100_000}))
+    });
+    apply(&oracle, |c| {
+        c.review
+            .get_or_insert_with(Default::default)
+            .default_reviewers = Some(serde_json::json!(["codex", "claude"]))
+    });
+    apply(&oracle, |c| {
+        c.review.get_or_insert_with(Default::default).parallel_lanes = Some(true)
+    });
+    apply(&oracle, |c| {
+        c.review.get_or_insert_with(Default::default).ollama_host =
+            Some("http://192.168.1.10:11434".into())
+    });
+    apply(&oracle, |c| {
+        c.review.get_or_insert_with(Default::default).lm_studio_host =
+            Some("http://localhost:1235".into())
+    });
+    apply(&oracle, |c| {
+        c.review.get_or_insert_with(Default::default).llama_cpp_host =
+            Some("http://localhost:8081".into())
+    });
+    // Quick task 261201-89m: the refactor block, the injection scanner's
+    // blocking switch and the community hooks.
+    apply(&oracle, |c| {
+        c.refactor
+            .get_or_insert_with(Default::default)
+            .trigger_enabled = Some(true)
+    });
+    apply(&oracle, |c| {
+        c.refactor
+            .get_or_insert_with(Default::default)
+            .complexity_threshold = Some(20.into())
+    });
+    apply(&oracle, |c| {
+        c.refactor
+            .get_or_insert_with(Default::default)
+            .complexity_jump_delta = Some(3.into())
+    });
+    apply(&oracle, |c| {
+        c.refactor
+            .get_or_insert_with(Default::default)
+            .trigger_strict = Some(true)
+    });
+    apply(&oracle, |c| {
+        c.security
+            .get_or_insert_with(Default::default)
+            .injection_blocking = Some(true)
+    });
+    apply(&oracle, |c| {
+        c.hooks.get_or_insert_with(Default::default).community = Some(true)
+    });
+}
+
+/// The lanes of `review-lane plan --selected`: the ten first-party prompt-fed
+/// ones this build replicates plus `coderabbit`, which has no prompt channel.
+const REVIEW_LANES: &str =
+    "antigravity,claude,codex,coderabbit,cursor,kimi-code,llama_cpp,lm_studio,ollama,opencode,qwen";
+
+/// Quick task 261201-89m, I-89m-5: the Rust replica of upstream's prompt-cap
+/// resolution (`review_lane_window_caps`, `review_effective_global_cap`) agrees
+/// with `gsd-tools review-lane plan` on the planner's measured fixtures. If it
+/// ever disagrees, fix the replica, never the expectation.
+#[test]
+fn review_prompt_cap_replica_agrees_with_review_lane_plan() {
+    use gsd_meta_manager::state_reader::config_json::{
+        review_effective_global_cap, review_lane_window_caps,
+    };
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    let fixtures = [
+        "{}",
+        r#"{"review":{"context_window_tokens":{"claude":1000000,"codex":0,"ollama":32768.9,"qwen":-5,"kimi-code":"big"}}}"#,
+        r#"{"review":{"max_prompt_tokens":120000}}"#,
+        r#"{"max_prompt_tokens":9000,"review":{"max_prompt_tokens":120000}}"#,
+        r#"{"review":{"max_prompt_tokens":0}}"#,
+    ];
+    for fixture in fixtures {
+        let (_dir, root) = temp_project_with(fixture);
+        let config = on_disk(&root);
+        let args: Vec<String> = ["review-lane", "plan", "--selected", REVIEW_LANES]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let (ok, stdout, stderr) = oracle.run(&root, &args);
+        assert!(ok, "{fixture}: review-lane plan failed: {stderr}");
+        let plan: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{fixture}: stdout is not JSON ({e}): {stdout}"));
+        let lanes = plan.as_array().expect("a JSON array of lanes");
+        assert_eq!(lanes.len(), 11, "{fixture}: {stdout}");
+        let global = review_effective_global_cap(&config);
+        let caps = review_lane_window_caps(config.review.as_ref());
+        for lane in lanes {
+            let slug = lane["slug"].as_str().unwrap();
+            let source = lane["promptCapSource"].as_str().unwrap();
+            let budget = lane["promptBudget"].as_f64();
+            if slug == "coderabbit" {
+                assert_eq!(source, "none", "{fixture}: coderabbit");
+                continue;
+            }
+            if let Some((g, _)) = &global {
+                assert_eq!(source, "global", "{fixture}: {slug}");
+                assert_eq!(budget, g.as_f64(), "{fixture}: {slug}");
+            } else if let Some((_, cap)) = caps.iter().find(|(s, _)| *s == slug) {
+                assert_eq!(source, "context-window", "{fixture}: {slug}");
+                assert_eq!(budget, Some(*cap as f64), "{fixture}: {slug}");
+            } else {
+                assert_eq!(source, "none", "{fixture}: {slug} has no cap here");
+            }
+        }
+    }
 }
 
 #[test]
@@ -208,6 +329,26 @@ fn a_coercing_value_is_refused_and_nothing_runs() {
             stored_as: "number"
         }
     );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".planning/config.json")).unwrap(),
+        FIXTURE
+    );
+}
+
+/// Quick task 261201-89m, T-89m-04: a host value that starts with `-` would be
+/// read by `gsd-tools` as a flag, so the plan refuses it before anything runs.
+#[test]
+fn a_flag_shaped_host_is_refused_and_nothing_runs() {
+    let (_dir, root) = temp_project();
+    let before = on_disk(&root);
+    let mut after = before.clone();
+    after
+        .review
+        .get_or_insert_with(Default::default)
+        .ollama_host = Some("--help".into());
+    let refusal = plan_config_set(&before, &after).unwrap_err();
+    assert_eq!(refusal.key, "review.ollama_host");
+    assert_eq!(refusal.reason, RefusalReason::FlagShaped);
     assert_eq!(
         std::fs::read_to_string(root.join(".planning/config.json")).unwrap(),
         FIXTURE

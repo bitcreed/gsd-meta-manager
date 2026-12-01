@@ -292,6 +292,15 @@ pub struct GsdConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_skills: Option<serde_json::Value>,
     // --- gsd-core v1.16.0 delta (quick task 261012-jqb) ---
+    // --- promoted from pass-through (quick task 261201-89m) ---
+    /// gsd-core's `refactor` block (the refactor-trigger capability). Typed
+    /// BEFORE `audit`, which stays the last typed field (I-89m-9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refactor: Option<RefactorConfig>,
+    /// gsd-core's `security` block; only `injection_blocking` is documented at
+    /// v1.24.0 (I-89m-9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<SecurityConfig>,
     /// The LAST typed field, directly before `extra` (INFERRED I-3): a file
     /// that already carried an `audit` block — until now emitted at the end
     /// through the top-level pass-through map — keeps it near the end on save.
@@ -495,6 +504,53 @@ pub struct AuditConfig {
     pub extra: ExtraKeys,
 }
 
+/// gsd-core's `refactor` block: the complexity-triggered refactor hook, an
+/// opt-in capability whose activation key is `trigger_enabled`
+/// (`capabilities/refactor-trigger/capability.json:20-41`, CONFIGURATION.md:955-958
+/// at v1.24.0; read by `src/refactor-trigger-command-router.cts:306-308`).
+///
+/// The two numeric members are [`serde_json::Number`]s because upstream's own
+/// `config-set` stores 1.5 and -3 (I-89m-2); the booleans are `Option<bool>`,
+/// the accepted divergence of [`AuditConfig`]: a non-boolean hand edit fails the
+/// whole parse (T-89m-02). Introduced at v1.11.0 (b901d1e06, #1953 / #3261),
+/// not upstream's prose "v1.10.0".
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct RefactorConfig {
+    /// Activates the capability; default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_enabled: Option<bool>,
+    /// Absolute per-function complexity above which a proposal is surfaced
+    /// (strictly greater, as in ESLint's `complexity` rule); default 15.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complexity_threshold: Option<serde_json::Number>,
+    /// Complexity growth since the function's anchor that surfaces a proposal
+    /// even below the absolute threshold; default 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complexity_jump_delta: Option<serde_json::Number>,
+    /// Records an untriaged proposal as an open deviation in the broken-windows
+    /// ledger; default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_strict: Option<bool>,
+    /// See [`ExtraKeys`].
+    #[serde(flatten)]
+    pub extra: ExtraKeys,
+}
+
+/// gsd-core's `security` block. `injection_blocking` (boolean, default false;
+/// CONFIGURATION.md:1183 at v1.24.0) lets the read-injection scanner hook halt
+/// the agent on a HIGH-confidence detection instead of only logging it; read
+/// from the project file by `hooks/gsd-read-injection-scanner.js:347`
+/// (`cfg.security?.injection_blocking === true`) and unable to block on Kimi.
+/// Introduced at v1.6.0 (a63684c22).
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct SecurityConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection_blocking: Option<bool>,
+    /// See [`ExtraKeys`].
+    #[serde(flatten)]
+    pub extra: ExtraKeys,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct ClaudeOrchestrationConfig {
     #[serde(default)]
@@ -547,13 +603,132 @@ pub struct DynamicRoutingConfig {
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct ReviewConfig {
     /// Shape varies (count or list) — mirror the `quick_branch_template` precedent.
-    #[serde(default)]
+    ///
+    /// `skip_serializing_if` since quick task 261201-89m (I-89m-14): without it
+    /// a review block that lacks the key wrote an invented nested `null` into
+    /// `$GSD_HOME/.gsd/defaults.json` on a Global-scope save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer_instances: Option<serde_json::Value>,
-    /// See [`ExtraKeys`]. This block carries gsd-core's templated
-    /// `review.models.<cli>` and `review.effort.<slug>` families, which get no
-    /// typed row by design (ID-3).
+    // --- flat review.* keys promoted (quick task 261201-89m) ---
+    /// `review.default_reviewers`: `string[] | null`, default null (all
+    /// detected reviewers); the default subset for a no-flag `/gsd-review`
+    /// (gsd-core v1.24.0 CONFIGURATION.md:1220). A list, so surfaced read-only
+    /// (I-89m-1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reviewers: Option<serde_json::Value>,
+    /// `review.max_prompt_tokens`:`number | null`, default null (gsd-core
+    /// v1.24.0 CONFIGURATION.md:1221). A lane whose prompt exceeds its cap is
+    /// refused, not trimmed; 0 turns the cap off for every lane that inherits
+    /// it. A [`serde_json::Number`], not a `u32`, because upstream's own
+    /// `config-set` stores -1 and 1.5 (I-89m-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prompt_tokens: Option<serde_json::Number>,
+    /// `review.max_prompt_tokens_per_reviewer`: an object keyed by reviewer
+    /// slug, default `{}`; -1 = unset (inherit the global cap), 0 = no cap for
+    /// that lane (CONFIGURATION.md:1222). Surfaced read-only (I-89m-1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prompt_tokens_per_reviewer: Option<serde_json::Value>,
+    /// `review.parallel_lanes`: boolean, default false (CONFIGURATION.md:1224).
+    /// Dispatches independent reviewer lanes concurrently in one `/gsd-review`
+    /// pass instead of one after another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_lanes: Option<bool>,
+    /// `review.ollama_host`: base URL of the Ollama server, default
+    /// `http://localhost:11434` (CONFIGURATION.md:1225). The review prompt is
+    /// SENT to this URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ollama_host: Option<String>,
+    /// `review.lm_studio_host`: base URL of the LM Studio server, default
+    /// `http://localhost:1234` (CONFIGURATION.md:1226). The review prompt is
+    /// SENT to this URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lm_studio_host: Option<String>,
+    /// `review.llama_cpp_host`: base URL of the `llama-server`, default
+    /// `http://localhost:8080` (CONFIGURATION.md:1227). The review prompt is
+    /// SENT to this URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llama_cpp_host: Option<String>,
+    /// See [`ExtraKeys`]. This block carries gsd-core's templated families
+    /// `review.models.<cli>`, `review.effort.<slug>`,
+    /// `review.context_window_tokens.<slug>` and `review.timeouts.<slug>`,
+    /// which get no typed row by design (ID-3; quick task 261201-89m).
     #[serde(flatten)]
     pub extra: ExtraKeys,
+}
+
+/// The fraction of a lane's context window a derived prompt cap allows
+/// (`CONTEXT_WINDOW_HEADROOM`, gsd-core v1.24.0
+/// `src/review-lane-invocation.cts:466`).
+pub const REVIEW_CONTEXT_WINDOW_HEADROOM: f64 = 0.65;
+
+/// The ten first-party prompt-fed review lanes and the context window each
+/// declares (`contextWindowTokens` in `capabilities/<dir>/capability.json` at
+/// gsd-core v1.24.0: claude :162, codex :160, kimi-code :149, qwen :142;
+/// antigravity :146, cursor :153, llama_cpp :39, lm_studio :39, ollama :39 and
+/// opencode :178 declare none), in slug order. `coderabbit` has no prompt
+/// channel and never a cap, so it is not listed. Overlay and third-party lanes
+/// are not modelled (I-89m-5); the oracle test in
+/// `tests/config_set_roundtrip.rs` pins this replica against upstream's
+/// `review-lane plan`.
+pub const REVIEW_LANE_DECLARED_WINDOWS: &[(&str, Option<u64>)] = &[
+    ("antigravity", None),
+    ("claude", Some(200_000)),
+    ("codex", Some(272_000)),
+    ("cursor", None),
+    ("kimi-code", Some(262_144)),
+    ("llama_cpp", None),
+    ("lm_studio", None),
+    ("ollama", None),
+    ("opencode", None),
+    ("qwen", Some(131_072)),
+];
+
+/// The derived prompt cap of every lane that has one, in slug order: the
+/// `context-window` rung of upstream's `resolveLaneCap`
+/// (`src/review-lane-invocation.cts:496-532`).
+///
+/// A `review.context_window_tokens.<slug>` of exactly 0 removes the lane's cap,
+/// a positive finite number replaces its declared window, and anything else
+/// (negative, string, null) falls back to the declared window. The cap is
+/// `floor(window * 0.65)`. The global and per-reviewer rungs are not applied
+/// here; see [`review_effective_global_cap`].
+pub fn review_lane_window_caps(review: Option<&ReviewConfig>) -> Vec<(&'static str, u64)> {
+    let overrides = review.and_then(|r| r.extra.get("context_window_tokens"));
+    let mut caps = Vec::new();
+    for (slug, declared) in REVIEW_LANE_DECLARED_WINDOWS {
+        let window = match overrides
+            .and_then(|o| o.get(*slug))
+            .and_then(|v| v.as_f64())
+        {
+            Some(0.0) => None,
+            Some(n) if n.is_finite() && n > 0.0 => Some(n),
+            _ => declared.map(|w| w as f64),
+        };
+        if let Some(w) = window {
+            caps.push((*slug, (w * REVIEW_CONTEXT_WINDOW_HEADROOM).floor() as u64));
+        }
+    }
+    caps
+}
+
+/// The global prompt cap every lane without its own inherits, with the key it
+/// came from: the flat top-level `max_prompt_tokens` when it is a finite
+/// number, else `review.max_prompt_tokens`, else none.
+///
+/// The flat key WINS because upstream's `CONFIG_KEY_ALIASES`
+/// (`src/config-loader.cts:252`) applies it over the nested value (I-89m-4),
+/// although `config-set` itself refuses the flat spelling.
+pub fn review_effective_global_cap(
+    config: &GsdConfig,
+) -> Option<(serde_json::Number, &'static str)> {
+    if let Some(serde_json::Value::Number(n)) = config.extra.get("max_prompt_tokens") {
+        return Some((n.clone(), "max_prompt_tokens"));
+    }
+    config
+        .review
+        .as_ref()
+        .and_then(|r| r.max_prompt_tokens.clone())
+        .map(|n| (n, "review.max_prompt_tokens"))
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
@@ -815,11 +990,21 @@ pub struct WorkflowConfig {
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct HooksConfig {
-    #[serde(default)]
+    /// `skip_serializing_if` since quick task 261201-89m (I-89m-14): without it
+    /// a hooks block that lacks the key wrote an invented nested `null` on a
+    /// Global-scope save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_warnings: Option<bool>,
     // --- gsd-core re-sync at 1.14.0 (quick task 260916-vqw) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_guard: Option<bool>,
+    /// `hooks.community`: enables the three opt-in community hooks (the STATE.md
+    /// head at session start, the Conventional Commit check on a commit and a
+    /// phase-boundary reminder); boolean, default false, read raw from the
+    /// project file by the hook scripts (quick task 261201-89m; introduced at
+    /// v1.5.0, f11462e58).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub community: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_warning_threshold: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2412,6 +2597,8 @@ mod tests {
         assert!(!serialized.contains("phase_id_convention"));
         assert!(!serialized.contains("claude_md_path"));
         assert!(!serialized.contains("sub_repos"));
+        assert!(!serialized.contains("refactor"));
+        assert!(!serialized.contains("security"));
     }
 
     /// Quick task 261201-89l: the documented object form of `parallelization`
@@ -2554,5 +2741,182 @@ mod tests {
             v.pointer("/parallelization"),
             Some(&serde_json::json!({"enabled": false, "task_level": true}))
         );
+    }
+
+    /// Quick task 261201-89m: the flat `review.*` keys are typed fields, the
+    /// templated families stay in `extra`, and the whole block round-trips.
+    #[test]
+    fn the_promoted_review_keys_parse_and_round_trip_losslessly() {
+        let input = serde_json::json!({
+            "review": {
+                "default_reviewers": ["codex", "claude"],
+                "parallel_lanes": true,
+                "ollama_host": "http://192.168.1.10:11434",
+                "lm_studio_host": "http://localhost:1235",
+                "llama_cpp_host": "http://localhost:8081",
+                "max_prompt_tokens": 120000,
+                "max_prompt_tokens_per_reviewer": {"claude": 100000, "codex": -1},
+                "models": {"claude": "opus"},
+                "effort": {"codex": "high"},
+                "context_window_tokens": {"claude": 1000000},
+                "timeouts": {"claude": 600},
+                "reviewer_instances": {"a": {"cli": "x"}}
+            }
+        });
+        let config = parse_gsd_config(&input.to_string()).expect("the fixture parses");
+        let review = config.review.as_ref().expect("review block");
+        assert_eq!(
+            review.max_prompt_tokens,
+            Some(serde_json::Number::from(120000))
+        );
+        assert_eq!(
+            review.max_prompt_tokens_per_reviewer,
+            Some(serde_json::json!({"claude": 100000, "codex": -1}))
+        );
+        assert_eq!(
+            review.default_reviewers,
+            Some(serde_json::json!(["codex", "claude"]))
+        );
+        assert_eq!(review.parallel_lanes, Some(true));
+        assert_eq!(
+            review.ollama_host.as_deref(),
+            Some("http://192.168.1.10:11434")
+        );
+        assert_eq!(
+            review.lm_studio_host.as_deref(),
+            Some("http://localhost:1235")
+        );
+        assert_eq!(
+            review.llama_cpp_host.as_deref(),
+            Some("http://localhost:8081")
+        );
+        for family in ["models", "effort", "context_window_tokens", "timeouts"] {
+            assert!(review.extra.contains_key(family), "{family} left extra");
+        }
+        for typed in [
+            "default_reviewers",
+            "max_prompt_tokens",
+            "max_prompt_tokens_per_reviewer",
+            "parallel_lanes",
+            "ollama_host",
+            "lm_studio_host",
+            "llama_cpp_host",
+        ] {
+            assert!(!review.extra.contains_key(typed), "{typed} leaked to extra");
+        }
+        let again = parse_gsd_config(&serialize_gsd_config(&config).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&again).unwrap(),
+            serde_json::to_value(&config).unwrap()
+        );
+        assert_eq!(serde_json::to_value(&config).unwrap(), input);
+
+        // Upstream's own config-set stores -1 and 1.5 (I-89m-2).
+        for n in ["-1", "1.5", "0"] {
+            let text = format!(r#"{{"review":{{"max_prompt_tokens":{n}}}}}"#);
+            assert!(parse_gsd_config(&text).is_some(), "{n} must parse");
+        }
+
+        // No invented nested null (I-89m-14).
+        let only_cap = parse_gsd_config(r#"{"review":{"max_prompt_tokens":5}}"#).unwrap();
+        let text = serialize_gsd_config(&only_cap).unwrap();
+        assert!(!text.contains("reviewer_instances"), "{text}");
+    }
+
+    /// Quick task 261201-89m: `refactor.*`, `security.injection_blocking` and
+    /// `hooks.community` are typed fields; an unknown member stays in its
+    /// block's `extra`, the retired `safety.*` keys stay in the top-level
+    /// `extra`, and the whole file round-trips.
+    #[test]
+    fn the_refactor_security_and_community_keys_parse_and_round_trip() {
+        let input = serde_json::json!({
+            "refactor": {
+                "trigger_enabled": true,
+                "complexity_threshold": 20,
+                "complexity_jump_delta": 1.5,
+                "trigger_strict": false,
+                "zz": 1
+            },
+            "security": {"injection_blocking": true, "zz": 2},
+            "hooks": {"community": true},
+            "safety": {"always_confirm_destructive": true}
+        });
+        let config = parse_gsd_config(&input.to_string()).expect("the fixture parses");
+        let refactor = config.refactor.as_ref().expect("refactor block");
+        assert_eq!(refactor.trigger_enabled, Some(true));
+        assert_eq!(
+            refactor.complexity_threshold,
+            Some(serde_json::Number::from(20))
+        );
+        assert_eq!(
+            refactor.complexity_jump_delta,
+            serde_json::Number::from_f64(1.5)
+        );
+        assert_eq!(refactor.trigger_strict, Some(false));
+        assert_eq!(refactor.extra.keys().collect::<Vec<_>>(), ["zz"]);
+        let security = config.security.as_ref().expect("security block");
+        assert_eq!(security.injection_blocking, Some(true));
+        assert_eq!(security.extra.keys().collect::<Vec<_>>(), ["zz"]);
+        assert_eq!(config.hooks.as_ref().unwrap().community, Some(true));
+        assert!(config.extra.contains_key("safety"));
+        assert_eq!(serde_json::to_value(&config).unwrap(), input);
+        let again = parse_gsd_config(&serialize_gsd_config(&config).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&again).unwrap(), input);
+
+        // No invented nested null (I-89m-14).
+        let only = parse_gsd_config(r#"{"hooks":{"community":true}}"#).unwrap();
+        let text = serialize_gsd_config(&only).unwrap();
+        assert!(!text.contains("context_warnings"), "{text}");
+    }
+
+    /// Quick task 261201-89m: the derived prompt-cap replica and the effective
+    /// global cap, on the fixtures the planner measured against upstream's
+    /// `review-lane plan` (the oracle test pins them again against the
+    /// installed gsd-core).
+    #[test]
+    fn review_lane_window_caps_follow_the_declared_windows_and_overrides() {
+        let caps = |text: &str| {
+            let c = parse_gsd_config(text).unwrap();
+            review_lane_window_caps(c.review.as_ref())
+        };
+        assert_eq!(
+            caps("{}"),
+            vec![
+                ("claude", 130000),
+                ("codex", 176800),
+                ("kimi-code", 170393),
+                ("qwen", 85196)
+            ]
+        );
+        assert_eq!(
+            caps(
+                r#"{"review":{"context_window_tokens":
+                    {"claude":1000000,"codex":0,"ollama":32768.9,"qwen":-5,"kimi-code":"big"}}}"#
+            ),
+            vec![
+                ("claude", 650000),
+                ("kimi-code", 170393),
+                ("ollama", 21299),
+                ("qwen", 85196)
+            ]
+        );
+
+        let global = |text: &str| {
+            review_effective_global_cap(&parse_gsd_config(text).unwrap())
+                .map(|(n, src)| (n.to_string(), src))
+        };
+        assert_eq!(
+            global(r#"{"review":{"max_prompt_tokens":120000}}"#),
+            Some(("120000".into(), "review.max_prompt_tokens"))
+        );
+        assert_eq!(
+            global(r#"{"max_prompt_tokens":9000,"review":{"max_prompt_tokens":120000}}"#),
+            Some(("9000".into(), "max_prompt_tokens"))
+        );
+        assert_eq!(
+            global(r#"{"review":{"max_prompt_tokens":0}}"#),
+            Some(("0".into(), "review.max_prompt_tokens"))
+        );
+        assert_eq!(global("{}"), None);
     }
 }

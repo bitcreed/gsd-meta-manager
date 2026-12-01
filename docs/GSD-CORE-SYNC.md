@@ -216,9 +216,9 @@ and `serply_search` both resolve to `v1.24.0` through step 5.
 - The Modelled count and `DEFAULTS_OPTION_COUNT` go 142 -> 144, pinned by
   `RESYNCED_KEYS_1_24_0`. Both keys save through upstream's own `config-set`
   (`tests/config_set_roundtrip.rs`, feat commit `cdcb26dd`).
-- Stay as they are (I-mh5-3): `hooks.community`, `hooks.commit_types`,
-  `ship.pr_body_sections`, `agent_tools` and `resolve_model_ids` stay
-  pass-through (see the Pass-through table; neither `/gsd-config` nor
+- Stay as they are (I-mh5-3): `hooks.community` (promoted to a typed row at 261201-89m),
+  `hooks.commit_types`, `ship.pr_body_sections`, `agent_tools` and
+  `resolve_model_ids` stay pass-through (see the Pass-through table; neither `/gsd-config` nor
   `/gsd-settings` exposes them); `commit_docs` and
   `workflow.specless_probe_fallback` already have typed rows; the four removed
   cells need no change.
@@ -1213,6 +1213,141 @@ against `upstream/release-1.15.0`:
 
 ---
 
+## Review, refactor and security key promotion (quick task 261201-89m)
+
+The flat `review.*` keys, the `refactor.*` block, `security.injection_blocking`
+and `hooks.community` were pass-through at v1.24.0; Next-sync items 3 and 4
+promote them to typed rows. `since` is step 5's recipe (earliest commit
+touching the key in `docs/CONFIGURATION.md src/ capabilities/`, then
+`tag --contains`), MEASURED against v1.24.0. Upstream types, defaults and
+readers are in `docs/CONFIGURATION.md:354,372,670,955-958,1183,1220-1227` at
+v1.24.0.
+
+| Key | Type / default upstream | Row kind here | since | Introducing commit |
+|---|---|---|---|---|
+| `review.default_reviewers` | `string[] \| null`, `null` (all detected reviewers); config-set lowercases and de-duplicates it and rejects `[]` | ReadOnly | v1.01.0 | 245d5f66a (#3464) |
+| `review.max_prompt_tokens` | `number \| null`, `null` | Integer | v1.01.0 | 6a5fa5912 (#3708) |
+| `review.max_prompt_tokens_per_reviewer` | object keyed by reviewer slug, `{}`; -1 inherits, 0 = no cap for that lane | ReadOnly | v1.01.0 | 6a5fa5912 (#3708) |
+| `review.parallel_lanes` | boolean, `false` | Bool | v1.12.0 | a2387a054 (#3034 / #3822; `describe` v1.11.0-55-ga2387a054) |
+| `review.ollama_host` | string, effective `http://localhost:11434` | String | v1.01.0 | b40110111 (#2718) |
+| `review.lm_studio_host` | string, effective `http://localhost:1234` | String | v1.01.0 | b40110111 |
+| `review.llama_cpp_host` | string, effective `http://localhost:8080` | String | v1.01.0 | b40110111 |
+| `refactor.trigger_enabled` | boolean, `false` (the capability's activation key) | Bool | v1.11.0 | b901d1e06 (#1953 / #3261; `describe` v1.10.0-87-gb901d1e06) |
+| `refactor.complexity_threshold` | number, `15` | Integer | v1.11.0 | b901d1e06 |
+| `refactor.complexity_jump_delta` | number, `5` | Integer | v1.11.0 | b901d1e06 |
+| `refactor.trigger_strict` | boolean, `false` | Bool | v1.11.0 | b901d1e06 |
+| `security.injection_blocking` | boolean, `false` | Bool | v1.6.0 | a63684c22 (#1577 / #1585) |
+| `hooks.community` | boolean, `false` | Bool | v1.5.0 | f11462e58 |
+
+**Derived default.** Upstream's `resolveLaneCap`
+(`src/review-lane-invocation.cts:496-532`, `CONTEXT_WINDOW_HEADROOM = 0.65` at
+:466) resolves a lane's prompt cap as: a spawn lane whose prompt channel is
+`none` (coderabbit) never has one; else the lane's own
+`review.max_prompt_tokens_per_reviewer.<slug>` when it is a finite number other
+than -1; else a finite `review.max_prompt_tokens`; else
+`floor(window * 0.65)`, where the window is the lane's
+`review.context_window_tokens.<slug>` (exactly 0 means no cap, a positive finite
+number replaces the declared window, anything else falls back to it) or its
+declared `contextWindowTokens`. A lane over its cap is REFUSED, not trimmed, and
+a cap of 0 or below never refuses. So the two rows show no constant default; an
+UNSET row draws ` (GSD default: …)` from the config being viewed
+(`ConfigEntry.derived_default`, I-89m-3):
+
+- `65% of window: claude 130000, codex 176800, kimi-code 170393, qwen 85196; others uncapped`
+  with no cap and no override (`; others uncapped` when any of the ten lanes has
+  no cap, `no lane capped` when none has one).
+- On the per-reviewer row, a numeric global `g`: `every lane: g (<source key>)`
+  when `g > 0`, else `no cap (<source key> g)`. On the max row, only the flat
+  alias can be the global (the row itself is unset): `n (flat max_prompt_tokens)`
+  or `no cap (flat max_prompt_tokens n)`.
+- A SET row shows only its own value.
+
+The flat top-level `max_prompt_tokens` is honored because upstream's
+`CONFIG_KEY_ALIASES` (`src/config-loader.cts:252`) lets it WIN over
+`review.max_prompt_tokens` (probed: flat 9000 with nested 120000 resolves to
+9000), although `config-set` refuses it ("Unknown config key"); it stays a
+top-level pass-through row (I-89m-4). The replica is pinned by
+`review_prompt_cap_replica_agrees_with_review_lane_plan`
+(`tests/config_set_roundtrip.rs`), which compares `review_lane_window_caps` and
+`review_effective_global_cap` with the installed `gsd-tools review-lane plan`
+on five fixtures (empty, window overrides, a global, the flat alias, a global of
+0).
+
+- **I-89m-1** (INFERRED): the list-valued `review.default_reviewers` and the
+  object-valued `review.max_prompt_tokens_per_reviewer` are typed READ-ONLY rows,
+  edited in the config file, like `git.protected_branches`,
+  `hooks.secret_read_exempt` and `review.reviewer_instances`.
+- **I-89m-2** (INFERRED): the numeric fields are `Option<serde_json::Number>`,
+  not `u32`: upstream's own `config-set` stores -1 and 1.5, and a `u32` would
+  turn a file upstream wrote into a whole-file parse failure. Booleans stay
+  `Option<bool>` (the 260926-gtk I-5 divergence, as I-mh5-1): a non-boolean such
+  as the `"yes"` upstream `config-set` accepts fails the parse (T-89m-02). The
+  TUI never sends a negative number.
+- **I-89m-3** (INFERRED): the derived default is a separate
+  `ConfigEntry.derived_default`, set only on an UNSET row, computed from the
+  config being viewed (Project or Global scope) and matched by the `/` filter.
+  It is built only from static lane slugs and parsed numbers, never from a
+  config string (T-89m-03).
+- **I-89m-4** (INFERRED): the derived text honors the flat `max_prompt_tokens`
+  alias because upstream lets it win; the flat key stays a pass-through row.
+- **I-89m-5** (INFERRED): `REVIEW_LANE_DECLARED_WINDOWS` replicates the ten
+  first-party prompt-fed lanes (claude 200000, codex 272000, kimi-code 262144,
+  qwen 131072; antigravity, cursor, llama_cpp, lm_studio, ollama and opencode
+  declare none); overlay and third-party lanes are not modelled. If the oracle
+  test disagrees with upstream, fix the replica, never the expectation.
+- **I-89m-6** (INFERRED): placement. The Review rows come in upstream's table
+  order (`default_reviewers`, the two caps, `parallel_lanes`, the three hosts)
+  and before `review.reviewer_instances`; `review.context_window_tokens` sits in
+  that table too but stays a templated pass-through family. The rest: a new
+  `Refactor` category (its own capability) directly after Review;
+  `security.injection_blocking` in Execution directly after
+  `workflow.security_enforcement`; `hooks.community` in Misc directly after
+  `hooks.workflow_guard` (upstream's hooks table order).
+- **I-89m-7** (INFERRED): the three host rows' built-in defaults come from the
+  capability manifests' `invoke.defaultHost` (`capabilities/{ollama,lm-studio,
+  llama-cpp}/capability.json:26`), not from `config-defaults.manifest.json`
+  (whose value is `""`; `src/review-lane-invocation.cts:226-231` treats blank as
+  unset and :723-727 resolves `configured ?? declaredDefault`).
+  `builtin_default_for_key`'s doc comment says so. A host is where the full
+  review prompt is sent, so its help summary says that (T-89m-01); editing it
+  needs a typed value (no cycle), and a value starting with `-` is refused by
+  `plan_config_set` (`a_flag_shaped_host_is_refused_and_nothing_runs`).
+- **I-89m-8** (INFERRED, max_prompt_tokens part): Enter on
+  `review.max_prompt_tokens` cycles from `as_u64().unwrap_or(0)` by 50000 and
+  wraps from 400000 to 0, the documented "cap off"; `x` clears to unset.
+- **I-89m-8, refactor part** (INFERRED): Enter on `refactor.complexity_threshold`
+  cycles from `unwrap_or(15)` by 5 and wraps from 40 to 5;
+  `refactor.complexity_jump_delta` from `unwrap_or(5)` by 1, wrapping from 15 to
+  1; both clear with `x`. The Bool rows toggle. Upstream's own `config-set`
+  accepts 1.5 and -3 for both numbers, so the fields are `Number`s (I-89m-2).
+- **I-89m-9** (INFERRED): `refactor` and `security` become typed `GsdConfig`
+  blocks placed before `audit`, so `audit` stays the last typed field (I-3 of
+  261012-jqb); an unknown member of either shows as a pass-through row and the
+  census `an_unmodelled_key_in_every_nested_block_becomes_a_visible_pass_through_row`
+  covers both. `safety` gets no field and stays in the top-level extra map: no
+  `safety.*` key is live at v1.24.0 (measured: no reader under `src/`,
+  `gsd-core/`, `capabilities/` or `hooks/`, and `config-set safety.always_confirm_destructive true`
+  fails "Unknown config key"); the two `safety.always_confirm_*` keys were
+  retired at v1.16.0 (ded8b6259, #4974).
+- **I-89m-10** (INFERRED): the four `refactor.*` keys carry the measured `since`
+  `v1.11.0`, not upstream's prose "Added in v1.10.0".
+- **I-89m-11** (INFERRED): one pin table, `PROMOTED_SMALL_BLOCK_KEYS`, holds
+  every key of this promotion.
+- **I-89m-13** (INFERRED): `SECRET_CONFIG_KEYS` (8) and `NON_SECRET_CONFIG_KEYS`
+  (6) are unchanged; the two promoted rows stay exempt by exact and prefix
+  match. `docs/CONFIGURATION.md`'s stale secret counts (seven keys by name, four
+  exemptions) are corrected.
+- **I-89m-12** (INFERRED, doc correction): `review.timeouts.<slug>`
+  (CONFIGURATION.md:301-316, #3274) joins the templated Pass-through row; the
+  table did not name it.
+- **I-89m-14** (INFERRED, in-scope fix): `ReviewConfig.reviewer_instances` and
+  `HooksConfig.context_warnings` gain `skip_serializing_if = "Option::is_none"`,
+  so a Global-scope save no longer invents a nested `null` into
+  `$GSD_HOME/.gsd/defaults.json` for a review or hooks block that lacks the key
+  (`serialize_gsd_config` promises no invented null).
+
+---
+
 ## Secret-bearing keys
 
 The Config tab never draws a secret value (quick task 260926-jnf). The
@@ -1262,6 +1397,10 @@ not a secret. They are exempt as the exact path or as a `<key>.` prefix:
   because it re-diffed only `src/secrets.cts`; it was exempted at 261113-fi0,
   after it had been masked as a secret in the pass-through row.
 
+`review.max_prompt_tokens` and `review.max_prompt_tokens_per_reviewer` are typed
+rows since quick task 261201-89m and stay in `NON_SECRET_CONFIG_KEYS`, so their
+numbers draw in clear.
+
 Measured with (`validKeys` in the schema manifest has five of the six, because
 `review.context_window_tokens` is capability-registered rather than listed in
 `validKeys`):
@@ -1289,24 +1428,25 @@ in another value, is displayed like any other value (T-jnf-07, accepted).
 
 ## Modelled
 
-Every key `build_defaults_entries` pushes a row for, in display order. **150
+Every key `build_defaults_entries` pushes a row for, in display order. **163
 rows**: **51** carry a `since` measured at the 1.14.0 re-sync (260916-vqw
 measured 57; six were retired at 261012-jqb), **2** carry `v1.15.0` (added by
 260926-gtk, measured against the v1.15.0 tag at 261012-jqb), **7** carry a
 `since` measured when quick task 260926-jnf promoted them, **2** carry
 `v1.16.0` (261012-jqb), **1** carries `v1.6.0`, measured at 261019-guw, **1**
 carries `v1.19.0` (261027-184), **2** carry `v1.10.0`, measured when quick task
-261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), **6** carry `v1.01.0`, measured when quick task 261201-89l promoted them, and the **72** without one predate this record
+261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), **6** carry `v1.01.0`, measured when quick task 261201-89l promoted them, **13** carry a `since` measured when quick task 261201-89m promoted them, and the **72** without one predate this record
 and were not retro-measured.
 
-`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 150
+`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 163
 (132 -> 139 at 260926-jnf, 139 -> 135 at 261012-jqb, 135 -> 136 at 261027-184,
-136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5, 144 -> 150 at 261201-89l),
+136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5, 144 -> 150 at 261201-89l, 150 -> 163 at 261201-89m),
 `RESYNCED_KEYS` / `RESYNCED_KEYS_1_15_0` / `RESYNCED_KEYS_1_16_0` /
 `RESYNCED_KEYS_1_19_0` / `PROMOTED_PLANNER_KEYS_1_20_0` /
 `PROMOTED_PARALLELIZATION_KEYS` / `RESYNCED_KEYS_1_21_0` /
 `RESYNCED_KEYS_1_22_0` / `RESYNCED_KEYS_1_23_0` /
-`RESYNCED_KEYS_1_24_0` / `PROMOTED_TOP_LEVEL_KEYS` pin the eleven key lists,
+`RESYNCED_KEYS_1_24_0` / `PROMOTED_TOP_LEVEL_KEYS` /
+`PROMOTED_SMALL_BLOCK_KEYS` pin the twelve key lists,
 `REMOVED_KEYS_1_16_0` pins the six retired ones, and three coverage assertions
 refuse a row with no `ConfigHelp`.
 
@@ -1370,6 +1510,7 @@ refuse a row with no `ConfigHelp`.
 | `workflow.security_asvs_level` | |
 | `workflow.security_block_on` | |
 | `workflow.security_enforcement` | v1.01.0 |
+| `security.injection_blocking` | v1.6.0 |
 | `workflow.agent_hint_routing` | v1.11.0 |
 | `workflow.cross_runtime_execution` | v1.22.0 |
 | `workflow.code_review_point` | v1.13.0 |
@@ -1516,6 +1657,7 @@ both be present in one file, so this build treats them as one setting.
 | `hooks.context_warning_threshold` | v1.14.0 |
 | `hooks.context_critical_threshold` | v1.14.0 |
 | `hooks.workflow_guard` | v1.01.0 |
+| `hooks.community` | v1.5.0 |
 | `hooks.secret_read_exempt` | v1.21.0 |
 | `context_window` | v1.01.0 |
 | `research_before_questions` | |
@@ -1591,7 +1733,23 @@ preserved verbatim and flagged as malformed rather than making the whole
 
 | Key | since |
 |---|---|
+| `review.default_reviewers` | v1.01.0 |
+| `review.max_prompt_tokens` | v1.01.0 |
+| `review.max_prompt_tokens_per_reviewer` | v1.01.0 |
+| `review.parallel_lanes` | v1.12.0 |
+| `review.ollama_host` | v1.01.0 |
+| `review.lm_studio_host` | v1.01.0 |
+| `review.llama_cpp_host` | v1.01.0 |
 | `review.reviewer_instances` | |
+
+### Refactor
+
+| Key | since |
+|---|---|
+| `refactor.trigger_enabled` | v1.11.0 |
+| `refactor.complexity_threshold` | v1.11.0 |
+| `refactor.complexity_jump_delta` | v1.11.0 |
+| `refactor.trigger_strict` | v1.11.0 |
 
 ### Gates
 
@@ -1642,8 +1800,7 @@ the tab follows `loadConfig` (I-89j-8).
 
 | Family | Why no typed row |
 |---|---|
-| `review.models.<cli>`, `review.effort.<slug>`, `review.context_window_tokens.<slug>`, `review.reviewer_instances.<name>.*` | Templated by CLI / reviewer-lane slug / instance name; a typed field per unknown name is not expressible. The effort family is owned by each lane's capability manifest (`effortConfigKey`). `review.context_window_tokens` (gsd-core 1.20.0, #4559) is a per-reviewer-slug object (10 capability-registered slugs at v1.20.0) that derives the default cap of `review.max_prompt_tokens*`; it round-trips losslessly through `ReviewConfig`'s flatten `extra`. |
-| `review.default_reviewers`, `review.*_host`, `review.max_prompt_tokens*`, `review.parallel_lanes` | Would be typeable; deferred because the whole `review.*` block is one editing surface and splitting it half-and-half reads worse than leaving it whole. |
+| `review.models.<cli>`, `review.effort.<slug>`, `review.context_window_tokens.<slug>`, `review.timeouts.<slug>`, `review.reviewer_instances.<name>.*` | Templated by CLI / reviewer-lane slug / instance name; a typed field per unknown name is not expressible. The effort family is owned by each lane's capability manifest (`effortConfigKey`). `review.context_window_tokens` (gsd-core 1.20.0, #4559) is a per-reviewer-slug object (10 capability-registered slugs at v1.20.0) that derives the default cap of `review.max_prompt_tokens*`; it round-trips losslessly through `ReviewConfig`'s flatten `extra`. `review.timeouts.<slug>` (CONFIGURATION.md:301-316, #3274) is a per-lane timeout map and was missing from this table until 261201-89m (I-89m-12). |
 | `model_policy.*`, `model_profile_overrides.<runtime>.<tier>`, `execute.models.<runtime>` | Keyed by runtime and tier; templated. gsd-core v1.22.0 (#6302) registered `execute.models.<runtime>` (the model id handed to a foreign executor of that runtime); `dispatch-isolation` reads it since v1.23.0 for a plan that declares `executor_runtime`, and passes it only when the target declares a model flag; the whole top-level `execute` object shows as one read-only row, unmasked, and is preserved on save. |
 | `effort.*`, `fast_mode.*` | Both carry `agent_overrides.<agent-id>` and `routing_tier_defaults.*`; templated. |
 | `dynamic_routing.tier_models.<tier>` | Templated by tier name. |
@@ -1651,12 +1808,11 @@ the tab follows `loadConfig` (I-89j-8).
 | `agent_tools.<selector>`, `agent_skills_security.trusted_global_roots` | Templated by selector; the security roots key is a list. gsd-core v1.24.0 documents the `agent_tools` container cell itself. (`agent_skills` itself is a typed read-only row since 260926-jnf; its `agent_skills.<agent-type>` members are shown inside that row's value.) |
 | `code_quality.fallow.*` | Four keys of one opt-in subsystem this TUI surfaces nowhere else. |
 | `mempalace.*` (11 keys) | An optional integration this build has no other awareness of. |
-| `refactor.*`, `security.injection_blocking` | Small coherent blocks, no typed row yet. |
-| `gates.confirm_project`, `gates.confirm_phases`, `gates.confirm_roadmap`, `gates.confirm_breakdown`, `gates.confirm_plan`, `gates.issues_review`, `safety.always_confirm_destructive`, `safety.always_confirm_external_services` | Removed upstream at v1.16.0 (ded8b6259, #4974): no longer read by anything and rejected by gsd-core's `config-set`. They never get a typed row; a pre-1.16.0 file keeps them (`GatesConfig.extra` / the top-level extra map) and shows them read-only. The six `gates.*` keys had typed rows from 260916-vqw until 261012-jqb retired them. |
+| `gates.confirm_project`, `gates.confirm_phases`, `gates.confirm_roadmap`, `gates.confirm_breakdown`, `gates.confirm_plan`, `gates.issues_review`, `safety.always_confirm_destructive`, `safety.always_confirm_external_services` | Removed upstream at v1.16.0 (ded8b6259, #4974): no longer read by anything and rejected by gsd-core's `config-set`. They never get a typed row; a pre-1.16.0 file keeps them (`GatesConfig.extra` / the top-level extra map) and shows them read-only. No `safety.*` key is live at v1.24.0 (measured at 261201-89m: no reader under src/, gsd-core/, capabilities/ or hooks/, and `config-set` rejects them). The six `gates.*` keys had typed rows from 260916-vqw until 261012-jqb retired them. |
 | `executor.stall_*`, `manager.flags.*` | Runtime tuning knobs, rarely edited by hand. `executor.stall_*` is not exposed in `/gsd-config --advanced`, so it stays a runtime knob. `planner` has been a fully typed block since 261103-f5i: it became typed at 260926-gtk with `planner.stall_detection_enabled`, and its two minute knobs became typed rows when gsd-core 1.20.0 (#3923) exposed them in `/gsd-config --advanced` (reversing 260926-gtk I-3). Before 260926-gtk, the whole `planner` object was a single top-level `planner` row. |
 | `context` | The one undotted top-level key still pass-through: upstream's docs call it a free-form string, its `config-set` an enum. See "Still pass-through at the top level". |
 | `claude_md_assembly.mode`, `learnings.max_inject`, `resolve_model_ids` | Singletons that did not fit an existing category. `resolve_model_ids` (since `v1.01.0`) got a CONFIGURATION.md cell at v1.24.0; a value only the global file supplies shows inherited in the Project view since 261201-89j, and `src/model-resolver.cts:91` ignores a global-only `"omit"` on native-alias runtimes (I-89j-8). |
-| `hooks.community`, `hooks.commit_types`, `ship.pr_body_sections` | Keys that predate v1.24.0 (`since` measured `v1.5.0` / `v1.13.0` / `v1.01.0`) and gained CONFIGURATION.md cells at v1.24.0; neither `/gsd-config` nor `/gsd-settings` exposes them. `hooks.community` is a boolean and would be typeable; the other two are lists. They round-trip through `HooksConfig.extra` and the top-level extra map (quick task 261130-mh5, I-mh5-3). |
+| `hooks.commit_types`, `ship.pr_body_sections` | Keys that predate v1.24.0 (`since` measured `v1.13.0` / `v1.01.0`) and gained CONFIGURATION.md cells at v1.24.0; neither `/gsd-config` nor `/gsd-settings` exposes them. Both are lists. They round-trip through `HooksConfig.extra` and the top-level extra map (quick task 261130-mh5, I-mh5-3). `hooks.community`, the third key of that decision, became a typed row at 261201-89m. |
 | `ponytail.*`, `musk.*` (third-party capability `configKeys`) | Owned by community or locally installed capabilities rather than by gsd-core; open-ended by capability name, so a typed row is not expressible. They reach the tab through the top-level extra map. |
 
 ### Known inconsistency — unprefixed row labels
@@ -1723,7 +1879,10 @@ Then, in priority order:
    v1.24.0 (174 before; 140 unique `push(cat, "…"` keys, 134 before).
 3. **Promote the flat `review.*` keys** (`default_reviewers`, the three `*_host`
    keys, `max_prompt_tokens`, `max_prompt_tokens_per_reviewer`,
-   `parallel_lanes`). All are scalars; only the `models.<cli>`,
+   `parallel_lanes`). **Done at quick task 261201-89m.** Seven typed rows (two
+   read-only), the derived 65% default on the two cap rows pinned by the
+   review-lane plan oracle, the templated families still pass-through. The
+   original description follows. All are scalars; only the `models.<cli>`,
    `effort.<slug>`, `context_window_tokens.<slug>` and
    `reviewer_instances.<name>.*` families have to stay pass-through.
    `review.max_prompt_tokens*` now REFUSES an oversized prompt instead of
@@ -1734,6 +1893,10 @@ Then, in priority order:
    `effort.<slug>`.
 4. **Then `refactor.*` and `safety.*`**, which are small and fully scalar, and
    `hooks.community`, a boolean (see the Pass-through table).
+   **Done at quick task 261201-89m.** Four `refactor.*` rows in a Refactor
+   category, `security.injection_blocking` and `hooks.community` typed; no
+   `safety.*` key is live at v1.24.0, so the two retired ones stay
+   pass-through. The original description follows.
 5. **Retro-measure `since` for the 72 rows that have none**, using step 5's
    command, if a reader ever needs the full history rather than the delta.
 6. **Consider the label rename** described under "Known inconsistency" — as its
