@@ -44,6 +44,8 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 
+use super::phase_identity;
+use super::phase_num::PhaseIdConvention;
 use super::ProjectState;
 
 // The launch path re-validates the tokens it builds an argv from (D-11).
@@ -631,6 +633,25 @@ pub struct OwnerDigest {
     pub superseded: usize,
     pub hidden: Hidden,
     pub closes_after: ClosesAfter,
+    /// The project's phase id convention, recorded so a renderer can show a bracket
+    /// phase the way gsd-core does (`[GSD.02] 05`, [`OwnerDigest::display_id`]).
+    /// [`PhaseIdConvention::Legacy`] by default, so every digest built by hand keeps
+    /// its meaning. One per digest: a workstream shares its project's convention
+    /// [inferred: one `config.json` per project].
+    pub phase_convention: PhaseIdConvention,
+}
+
+impl OwnerDigest {
+    /// The display form of `group`'s phase, when the project writes ids that way:
+    /// `[GSD.02] 05` for a bracket group (rendered from the reader-validated
+    /// canonical key by [`phase_identity::display_for`]), `None` for every other
+    /// group and convention.
+    ///
+    /// **Display only (40 D-17).** Never an identity, a key, a path or a command
+    /// argument: comparisons use `group.phase`, commands use the spelled `run`.
+    pub fn display_id(&self, group: &OwnerGroup) -> Option<String> {
+        phase_identity::display_for(self.phase_convention, &group.phase)
+    }
 }
 
 /// Layer A plus Layer B: the digest of one project's `.planning/` tree.

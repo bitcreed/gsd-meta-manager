@@ -1161,7 +1161,10 @@ pub(super) fn build_digest_with(
     stale_days: u32,
 ) -> OwnerDigest {
     let ctx = Context { now, stale_days };
-    let mut digest = OwnerDigest::default();
+    let mut digest = OwnerDigest {
+        phase_convention: state.identity.config.convention,
+        ..OwnerDigest::default()
+    };
     let (superseded, supersedes) = supersession(&files);
     for (at, file) in files.iter().enumerate() {
         // R4: an acknowledged file counts once in `hidden.acknowledged_files` and in no
