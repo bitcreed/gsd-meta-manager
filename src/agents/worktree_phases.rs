@@ -19,11 +19,12 @@
 //! ([`detect_in`] with `.planning/workstreams/<name>`).
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::unmerged::{item_state, names, short_ref, subdirs, UnmergedState};
 use super::{worktrees, AgentRow};
-use crate::state_reader::phase_num::{phase_key, PhaseNum};
+use crate::state_reader::phase_identity::{self, IdentityContext};
+use crate::state_reader::phase_num::PhaseNum;
 use crate::text::Untrusted;
 
 /// How far a worktree-only phase has progressed, from entry names alone.
@@ -51,7 +52,9 @@ impl WorktreeStage {
 /// One phase only a linked worktree holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreePhase {
-    /// The phase number as the directory spells it (`12`, `11.1`).
+    /// The phase id as the directory spells it (`12`, `11.1`); under a custom
+    /// project the declared id that owns the directory (`AUTH`), under a bracket
+    /// project the qualified key (`GSD.02-05`).
     pub id: String,
     /// The directory slug (`intake-throttle-output-test`), untrusted.
     pub name: Untrusted,
@@ -67,18 +70,67 @@ pub struct WorktreePhase {
 
 /// Split `12-intake-throttle` into (`12`, `intake-throttle`); `None` when the
 /// directory does not start with a numeric phase id followed by `-`.
+///
+/// The numeric-only form, kept for its tests: the detectors read directories
+/// through [`split_dir_with`].
+#[cfg(test)]
 pub(super) fn split_dir(name: &str) -> Option<(&str, &str)> {
     let (id, slug) = name.split_once('-')?;
     PhaseNum::parse(id)?;
     Some((id, slug))
 }
 
-fn main_keys(main_planning: &std::path::Path) -> BTreeSet<String> {
+/// [`split_dir`] under the project's phase identity (D-15): the id the
+/// identity layer reads from the directory name and the slug after it. `03-01-alpha`
+/// of a milestone-prefixed project is (`03-01`, `alpha`), `CCM-AUTH-login` of a
+/// custom one (`AUTH`, `login`), `GSD.02-05-real-work` of a bracket one
+/// (`GSD.02-05`, `real-work`); a numeric project answers exactly as
+/// [`split_dir`]. `None` when the name carries no phase id.
+pub(super) fn split_dir_with(name: &str, identity: &IdentityContext) -> Option<(String, String)> {
+    let id = identity.dir_phase_id(name)?;
+    // A numeric project reads only a parseable number (as `split_dir`); a
+    // custom or bracket id counts only when the layer vouches for it.
+    let readable = PhaseNum::parse(&id).is_some()
+        || phase_identity::split_canonical(&id).is_some()
+        || (identity.is_custom() && identity.dir_owner(name).as_deref() == Some(id.as_str()));
+    if !readable {
+        return None;
+    }
+    let slug = crate::archive::phase_dir_slug(name, &id, identity)?;
+    Some((id, slug))
+}
+
+/// [`split_dir_with`] for a directory whose own `.phase-id` marker is not in the
+/// context (a linked worktree's or an archived one): a custom marker is read
+/// from `dir` (lstat, size capped) and decides the owner first.
+pub(super) fn split_dir_marked(
+    name: &str,
+    dir: &Path,
+    identity: &IdentityContext,
+) -> Option<(String, String)> {
+    if identity.is_custom() {
+        let marker = phase_identity::read_marker(dir);
+        if let Some(owner) = identity.dir_owner_marked(name, marker.as_deref()) {
+            let slug = crate::archive::phase_dir_slug(name, &owner, identity)?;
+            return Some((owner, slug));
+        }
+    }
+    split_dir_with(name, identity)
+}
+
+#[cfg(test)]
+fn main_keys(main_planning: &Path) -> BTreeSet<String> {
+    main_keys_with(main_planning, &IdentityContext::default())
+}
+
+/// The phase keys main holds under `main_planning` (its `phases/` and every
+/// `milestones/*-phases/`), compared through the identity key.
+fn main_keys_with(main_planning: &Path, identity: &IdentityContext) -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
-    let mut add = |root: &std::path::Path| {
-        for (name, _) in subdirs(root) {
-            if let Some((id, _)) = split_dir(&name) {
-                keys.insert(phase_key(id));
+    let mut add = |root: &Path| {
+        for (name, dir) in subdirs(root) {
+            if let Some((id, _)) = split_dir_marked(&name, &dir, identity) {
+                keys.insert(identity.key(&id));
             }
         }
     };
@@ -151,49 +203,48 @@ pub fn detect_in(
         return Vec::new();
     }
     live.sort_by(|a, b| a.path.cmp(&b.path));
-    let main = main_keys(&main_root.join(planning_rel));
+    // One identity read per scan (T-40-11), the main project's: a worktree-only
+    // custom phase is owned through a declared id or its own marker.
+    let identity = IdentityContext::load(&main_root.join(planning_rel));
+    let main = main_keys_with(&main_root.join(planning_rel), &identity);
     let agent_ids: Vec<&str> = core
         .worktrees
         .iter()
         .filter_map(|wt| wt.agent_id.as_deref())
         .collect();
 
-    let mut found: Vec<(PhaseNum, WorktreePhase)> = Vec::new();
+    let mut found: Vec<WorktreePhase> = Vec::new();
     for wt in live {
         for (dir_name, dir) in subdirs(&wt.path.join(planning_rel).join("phases")) {
-            let Some((id, slug)) = split_dir(&dir_name) else {
+            let Some((id, slug)) = split_dir_marked(&dir_name, &dir, &identity) else {
                 continue;
             };
-            let key = phase_key(id);
-            if main.contains(&key) || found.iter().any(|(_, p)| phase_key(&p.id) == key) {
+            let key = identity.key(&id);
+            if main.contains(&key) || found.iter().any(|p| identity.key(&p.id) == key) {
                 continue;
             }
-            let Some(num) = PhaseNum::parse(id) else {
-                continue;
-            };
             let (stage, plans_done, plans_total) = stage_of(&names(&dir));
             let row = rows.iter().find(|r| r.path == wt.path);
-            found.push((
-                num,
-                WorktreePhase {
-                    id: id.to_string(),
-                    name: Untrusted::from_untrusted_source(slug.to_string()),
-                    stage,
-                    plans_done,
-                    plans_total,
-                    worktree: wt.path.clone(),
-                    short_ref: short_ref(wt.branch.as_ref(), &wt.path, &agent_ids),
-                    state: item_state(row),
-                },
-            ));
+            found.push(WorktreePhase {
+                id,
+                name: Untrusted::from_untrusted_source(slug),
+                stage,
+                plans_done,
+                plans_total,
+                worktree: wt.path.clone(),
+                short_ref: short_ref(wt.branch.as_ref(), &wt.path, &agent_ids),
+                state: item_state(row),
+            });
         }
     }
-    found.sort_by(|a, b| a.0.cmp(&b.0));
+    // Declared order for a custom project, (milestone, phase, subphase) for a
+    // bracket one, phase number otherwise (D-05).
+    found.sort_by(|a, b| identity.cmp(&a.id, &b.id));
     if !found.is_empty() {
         // Counts only: never a branch, path or directory name (D-C13).
         tracing::debug!(phases = found.len(), "worktree-only phases detected");
     }
-    found.into_iter().map(|(_, p)| p).collect()
+    found
 }
 
 #[cfg(test)]
@@ -231,6 +282,141 @@ mod tests {
         );
         assert_eq!(split_dir("notes-x"), None);
         assert_eq!(split_dir("12"), None);
+    }
+
+    /// A planning directory with `config` and `roadmap` under `root/.planning`.
+    fn project(root: &Path, config: &str, roadmap: &str) {
+        let planning = root.join(".planning");
+        std::fs::create_dir_all(planning.join("phases")).unwrap();
+        std::fs::write(planning.join("config.json"), config).unwrap();
+        std::fs::write(planning.join("ROADMAP.md"), roadmap).unwrap();
+    }
+
+    fn identity_of(config: &str, roadmap: &str) -> (tempfile::TempDir, IdentityContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        project(tmp.path(), config, roadmap);
+        let identity = IdentityContext::load(&tmp.path().join(".planning"));
+        (tmp, identity)
+    }
+
+    const CUSTOM: &str = r#"{"phase_naming":"custom","project_code":"CCM"}"#;
+    const CUSTOM_ROADMAP: &str =
+        "### Phase AUTH: Login\n\n### Phase AUTH-2: More\n\n### Phase PRODUCT-BOUNDARY: Edges\n";
+    const BRACKET: &str = r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#;
+
+    #[test]
+    fn split_dir_with_reads_the_identity_layer_spelling() {
+        // Numeric: exactly `split_dir`.
+        let (_t, legacy) = identity_of("{}", "");
+        for name in [
+            "11.1-hotfix",
+            "12-intake-throttle",
+            "notes-x",
+            "12",
+            "03-01-a",
+        ] {
+            assert_eq!(
+                split_dir_with(name, &legacy),
+                split_dir(name).map(|(i, s)| (i.to_string(), s.to_string())),
+                "{name}"
+            );
+        }
+        // The M-NN misread: id `03-01`, slug `alpha`.
+        let (_t, mnn) = identity_of(r#"{"phase_id_convention":"milestone-prefixed"}"#, "");
+        assert_eq!(
+            split_dir_with("03-01-alpha", &mnn),
+            Some(("03-01".to_string(), "alpha".to_string()))
+        );
+        let (_t, custom) = identity_of(CUSTOM, CUSTOM_ROADMAP);
+        assert_eq!(
+            split_dir_with("CCM-AUTH-login", &custom),
+            Some(("AUTH".to_string(), "login".to_string()))
+        );
+        assert_eq!(
+            split_dir_with("CCM-AUTH-2-more", &custom),
+            Some(("AUTH-2".to_string(), "more".to_string()))
+        );
+        assert_eq!(split_dir_with("CCM-ZETA-x", &custom), None);
+        let (_t, bracket) = identity_of(BRACKET, "");
+        assert_eq!(
+            split_dir_with("GSD.02-05-real-work", &bracket),
+            Some(("GSD.02-05".to_string(), "real-work".to_string()))
+        );
+        assert_eq!(split_dir_with("GSD.2-07-bad", &bracket), None);
+    }
+
+    fn core(main: &Path, others: &[&Path]) -> worktrees::CoreScan {
+        worktrees::CoreScan {
+            main_worktree: Some(main.to_path_buf()),
+            base_sha: None,
+            worktrees: others
+                .iter()
+                .map(|path| worktrees::CoreWorktree {
+                    path: path.to_path_buf(),
+                    branch: None,
+                    locked: None,
+                    prunable: false,
+                    agent_pattern: false,
+                    agent_id: None,
+                    branch_plan: None,
+                    ledger_plan: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn mkdir(root: &Path, rel: &str) {
+        std::fs::create_dir_all(root.join(rel)).unwrap();
+    }
+
+    fn ids(found: &[WorktreePhase]) -> Vec<&str> {
+        found.iter().map(|p| p.id.as_str()).collect()
+    }
+
+    #[test]
+    fn custom_worktree_phases_list_in_declared_order_and_stay_separate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        project(&main, CUSTOM, CUSTOM_ROADMAP);
+        // Main already holds AUTH, so only AUTH-2 and PRODUCT-BOUNDARY are new.
+        mkdir(&main, ".planning/phases/CCM-AUTH-login");
+        mkdir(&wt, ".planning/phases/CCM-PRODUCT-BOUNDARY-edges");
+        mkdir(&wt, ".planning/phases/CCM-AUTH-2-more");
+        mkdir(&wt, ".planning/phases/CCM-AUTH-login");
+        mkdir(&wt, ".planning/phases/misc");
+        let found = detect(&core(&main, &[&wt]), &[], &main);
+        assert_eq!(ids(&found), ["AUTH-2", "PRODUCT-BOUNDARY"]);
+    }
+
+    #[test]
+    fn bracket_worktree_phases_order_by_milestone_phase_subphase() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        project(&main, BRACKET, "");
+        mkdir(&main, ".planning/phases/GSD.02-05-real-work");
+        mkdir(&wt, ".planning/phases/GSD.02-10-late");
+        mkdir(&wt, ".planning/phases/GSD.02-06-next");
+        mkdir(&wt, ".planning/phases/GSD.02-06.03-sub");
+        mkdir(&wt, ".planning/phases/GSD.02-05-real-work");
+        mkdir(&wt, ".planning/phases/GSD.01-05-old");
+        let found = detect(&core(&main, &[&wt]), &[], &main);
+        assert_eq!(
+            ids(&found),
+            ["GSD.01-05", "GSD.02-06", "GSD.02-06.03", "GSD.02-10"]
+        );
+    }
+
+    #[test]
+    fn a_custom_project_with_no_phases_has_no_worktree_phase() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(main.join(".planning")).unwrap();
+        std::fs::write(main.join(".planning/config.json"), CUSTOM).unwrap();
+        mkdir(&wt, ".planning/phases/anything");
+        assert!(detect(&core(&main, &[&wt]), &[], &main).is_empty());
     }
 
     #[test]

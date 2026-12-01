@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::state_reader::disk_status::find_phase_dir;
+use crate::state_reader::disk_status::find_phase_dir_with;
 use crate::state_reader::ProjectState;
 use crate::text::Untrusted;
 
@@ -162,28 +162,23 @@ pub fn list_docs_dir(dir: &Path, planning_root: Option<&Path>) -> Vec<BrowserEnt
 ///
 /// - If the milestone is complete (`completed_phases >= total_phases > 0`),
 ///   return the `.planning/` root — there is no active phase to open into.
-/// - Otherwise, find the active phase (`ProjectState::active_phase_number` —
-///   the disk-inferred frontier, falling back to `completed_phases + 1`) and
-///   resolve its directory via `find_phase_dir`. If lookup fails, fall back
-///   to the planning root.
+/// - Otherwise, find the active phase (`ProjectState::active_phase_id` — the
+///   disk-inferred frontier, falling back to `completed_phases + 1` for a
+///   numeric project; a custom or bracket id as the project declares it) and
+///   resolve its directory via `find_phase_dir_with` under the snapshot's
+///   identity (custom `CCM-AUTH-login`, bracket `GSD.02-05-real-work`). If
+///   lookup fails, fall back to the planning root.
 pub fn resolve_active_phase_dir(planning_dir: &Path, state: &ProjectState) -> PathBuf {
     if state.total_phases > 0 && state.completed_phases >= state.total_phases {
         return planning_dir.to_path_buf();
     }
 
-    let active_num = state.active_phase_number();
-    let phase_number = state
-        .phases
-        .iter()
-        .find(|p| {
-            crate::state_reader::phase_num::PhaseNum::parse(&p.number).as_ref() == Some(&active_num)
-        })
-        .map(|p| p.number.clone());
+    let active_id = state.active_phase_id();
+    let phase_number = state.roadmap_phase(&active_id).map(|p| p.number.clone());
 
     match phase_number {
-        Some(num) => {
-            find_phase_dir(planning_dir, &num).unwrap_or_else(|| planning_dir.to_path_buf())
-        }
+        Some(num) => find_phase_dir_with(planning_dir, &num, &state.identity)
+            .unwrap_or_else(|| planning_dir.to_path_buf()),
         None => planning_dir.to_path_buf(),
     }
 }
@@ -331,6 +326,82 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(resolve_active_phase_dir(planning, &state), planning);
+    }
+
+    /// A parsed `.planning/` with `files` (relative path, body) written first.
+    fn parsed_planning(files: &[(&str, &str)]) -> (tempfile::TempDir, ProjectState) {
+        let dir = tempdir().unwrap();
+        let planning = dir.path().join(".planning");
+        for (rel, body) in files {
+            let path = planning.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let state = crate::state_reader::parse_project_state(&planning);
+        (dir, state)
+    }
+
+    #[test]
+    fn resolve_active_phase_dir_finds_a_custom_phase_directory() {
+        let (dir, state) = parsed_planning(&[
+            (
+                "config.json",
+                r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+            ),
+            (
+                "STATE.md",
+                "---\nstatus: executing\ncurrent_phase: AUTH\n---\n",
+            ),
+            (
+                "ROADMAP.md",
+                "# Roadmap\n\n### Phase AUTH: Login\n\n### Phase PRODUCT-BOUNDARY: Edges\n",
+            ),
+            ("phases/CCM-AUTH-login/AUTH-CONTEXT.md", "# c\n"),
+        ]);
+        let planning = dir.path().join(".planning");
+        assert_eq!(state.active_phase_id(), "AUTH");
+        assert_eq!(
+            resolve_active_phase_dir(&planning, &state),
+            planning.join("phases/CCM-AUTH-login")
+        );
+    }
+
+    #[test]
+    fn resolve_active_phase_dir_finds_a_bracket_phase_directory() {
+        let (dir, state) = parsed_planning(&[
+            (
+                "config.json",
+                r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,
+            ),
+            (
+                "STATE.md",
+                "---\nstatus: executing\nmilestone: v2.0\ncurrent_phase: 05\n---\n",
+            ),
+            (
+                "ROADMAP.md",
+                "# Roadmap\n\n## v2.0\n\n### [GSD.02] 05: Real work\n",
+            ),
+            ("phases/GSD.02-05-real-work/05-CONTEXT.md", "# c\n"),
+            ("phases/GSD.01-05-old/05-CONTEXT.md", "# c\n"),
+        ]);
+        let planning = dir.path().join(".planning");
+        assert_eq!(
+            resolve_active_phase_dir(&planning, &state),
+            planning.join("phases/GSD.02-05-real-work")
+        );
+    }
+
+    #[test]
+    fn resolve_active_phase_dir_is_the_root_for_a_custom_project_with_no_directory() {
+        let (dir, state) = parsed_planning(&[
+            (
+                "config.json",
+                r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+            ),
+            ("ROADMAP.md", "# Roadmap\n\n### Phase AUTH: Login\n"),
+        ]);
+        let planning = dir.path().join(".planning");
+        assert_eq!(resolve_active_phase_dir(&planning, &state), planning);
     }
 
     fn raw_names(entries: &[BrowserEntry]) -> Vec<String> {
