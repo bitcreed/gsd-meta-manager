@@ -70,6 +70,7 @@ See the state of every GSD project at a glance and act on any of them without le
 - ✓ Retirement — superseded Phase 19/21/22 envelope and goal-layer code removed or rewired, their threat ids closed as superseded (RETIRE-01..03) — Phase 31 / v2.0
 - ✓ Multiplexer backend seam — `src/terminal_switch.rs` replaced by `MultiplexerBackend` + static `REGISTRY` in `src/multiplexer/` (detect, focus, open with a fail-closed `ExecArgv`); tmux migrated byte-identically; herdr backend (launch via one std-only `layout.apply` socket request, focus joining session id → pid → unique cwd with ambiguity refused); innermost-multiplexer precedence from `/proc` ancestry; GUI-terminal fallback preserved; design note covers zellij/WezTerm/kitty/screen/Rex/hc, implementations deferred MUX-F01..F06 (MUX-01..07) — Phase 33 / v2.3.0
 - ✓ Agent-facing status query — `gsd-meta-manager status --json` (schema v1: path/registry/alias targets, attention, sessions) and `--skill` agent-skill output — quick 261110-qap / v2.3.0
+- ✓ Custom and bracket phase identity — gsd-core custom ids (`phase_naming: "custom"`, `.phase-id`, `CCM-<ID>-slug`) and bracket ids (`### [GSD.02] 05:`, `GSD.02-05-slug`) are read, ordered, routed, attributed and shown as gsd-core v1.24.0 reads them (oracle-checked custom and bracket fixtures); numeric, decimal and M-NN behavior unchanged; `display_id` added to the JSON outputs for bracket phases only (PID-01..06) — Phase 40
 - Superseded in v2.0 (not shipped, by re-plan or user decision): CTRL-02/CTRL-03 (dry-run, opt-in gate), CTRL-08, SAFE-02/05/07/08, DRIVE-04, TRANS-01/04/05, STEER-02; moved to future: DRIVE-07, CTNR-01..05. CTRL-05 accepted partial (lock per run dir, not per project). See `.planning/milestones/v2.0-REQUIREMENTS.md`.
 
 ### Active
@@ -286,6 +287,8 @@ LLM-goal-layer design, were superseded by spikes 001/002. See Active and Key Dec
 ## Key Decisions
 
 | Decision | Rationale | Outcome |
+| One `IdentityContext` layer (`src/state_reader/phase_identity.rs`) beside `PhaseNum`, readers storing one spelling per phase (declared id for custom, canonical qualified key for bracket) (Phase 40, D-01) | The ~120 existing `phase_key`/`same_phase` comparison sites need no change; only text entering from outside the readers goes through `resolve`/`phase_from_prose`/`dir_phase_id`/`plan_scope` | ✓ Good — numeric, decimal and M-NN output unchanged, custom and bracket fixtures agree with the 1.24.0 oracle |
+| Bracket display form `[GSD.02] 05` in the TUI only; CLI text and copy keep the qualified key, JSON adds `display_id` (Phase 40, D-17; review IN-01 skipped) | The copied text must be what `next --target-phase` accepts | — Pending UAT |
 |----------|-----------|---------|
 | V1 scope: dashboard + visualization + enqueue + create | Focus on the core management loop before advanced features | ✓ Good — shipped all 22 requirements |
 | Rust + ratatui over Python + Textual | Single binary, zero-cost abstractions, no runtime dependency | ✓ Good — 7.6K LOC, fast, portable |
@@ -346,4 +349,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-11-14 after starting milestone v2.7.0 Owner Inbox (started as v2.5.0; renumbered 2026-11-26, after v2.5.0 and v2.6.0 shipped as gsd-core syncs)*
+*Last updated: 2026-12-01 after Phase 40 (Custom and bracket phase identity)*
