@@ -547,13 +547,106 @@ pub struct DynamicRoutingConfig {
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct ReviewConfig {
     /// Shape varies (count or list) — mirror the `quick_branch_template` precedent.
-    #[serde(default)]
+    ///
+    /// `skip_serializing_if` since quick task 261201-89m (I-89m-14): without it
+    /// a review block that lacks the key wrote an invented nested `null` into
+    /// `$GSD_HOME/.gsd/defaults.json` on a Global-scope save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer_instances: Option<serde_json::Value>,
-    /// See [`ExtraKeys`]. This block carries gsd-core's templated
-    /// `review.models.<cli>` and `review.effort.<slug>` families, which get no
-    /// typed row by design (ID-3).
+    // --- flat review.* keys promoted (quick task 261201-89m) ---
+    /// `review.max_prompt_tokens`: `number | null`, default null (gsd-core
+    /// v1.24.0 CONFIGURATION.md:1221). A lane whose prompt exceeds its cap is
+    /// refused, not trimmed; 0 turns the cap off for every lane that inherits
+    /// it. A [`serde_json::Number`], not a `u32`, because upstream's own
+    /// `config-set` stores -1 and 1.5 (I-89m-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prompt_tokens: Option<serde_json::Number>,
+    /// `review.max_prompt_tokens_per_reviewer`: an object keyed by reviewer
+    /// slug, default `{}`; -1 = unset (inherit the global cap), 0 = no cap for
+    /// that lane (CONFIGURATION.md:1222). Surfaced read-only (I-89m-1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prompt_tokens_per_reviewer: Option<serde_json::Value>,
+    /// See [`ExtraKeys`]. This block carries gsd-core's templated families
+    /// `review.models.<cli>`, `review.effort.<slug>`,
+    /// `review.context_window_tokens.<slug>` and `review.timeouts.<slug>`,
+    /// which get no typed row by design (ID-3; quick task 261201-89m).
     #[serde(flatten)]
     pub extra: ExtraKeys,
+}
+
+/// The fraction of a lane's context window a derived prompt cap allows
+/// (`CONTEXT_WINDOW_HEADROOM`, gsd-core v1.24.0
+/// `src/review-lane-invocation.cts:466`).
+pub const REVIEW_CONTEXT_WINDOW_HEADROOM: f64 = 0.65;
+
+/// The ten first-party prompt-fed review lanes and the context window each
+/// declares (`contextWindowTokens` in `capabilities/<dir>/capability.json` at
+/// gsd-core v1.24.0: claude :162, codex :160, kimi-code :149, qwen :142;
+/// antigravity :146, cursor :153, llama_cpp :39, lm_studio :39, ollama :39 and
+/// opencode :178 declare none), in slug order. `coderabbit` has no prompt
+/// channel and never a cap, so it is not listed. Overlay and third-party lanes
+/// are not modelled (I-89m-5); the oracle test in
+/// `tests/config_set_roundtrip.rs` pins this replica against upstream's
+/// `review-lane plan`.
+pub const REVIEW_LANE_DECLARED_WINDOWS: &[(&str, Option<u64>)] = &[
+    ("antigravity", None),
+    ("claude", Some(200_000)),
+    ("codex", Some(272_000)),
+    ("cursor", None),
+    ("kimi-code", Some(262_144)),
+    ("llama_cpp", None),
+    ("lm_studio", None),
+    ("ollama", None),
+    ("opencode", None),
+    ("qwen", Some(131_072)),
+];
+
+/// The derived prompt cap of every lane that has one, in slug order: the
+/// `context-window` rung of upstream's `resolveLaneCap`
+/// (`src/review-lane-invocation.cts:496-532`).
+///
+/// A `review.context_window_tokens.<slug>` of exactly 0 removes the lane's cap,
+/// a positive finite number replaces its declared window, and anything else
+/// (negative, string, null) falls back to the declared window. The cap is
+/// `floor(window * 0.65)`. The global and per-reviewer rungs are not applied
+/// here; see [`review_effective_global_cap`].
+pub fn review_lane_window_caps(review: Option<&ReviewConfig>) -> Vec<(&'static str, u64)> {
+    let overrides = review.and_then(|r| r.extra.get("context_window_tokens"));
+    let mut caps = Vec::new();
+    for (slug, declared) in REVIEW_LANE_DECLARED_WINDOWS {
+        let window = match overrides
+            .and_then(|o| o.get(*slug))
+            .and_then(|v| v.as_f64())
+        {
+            Some(n) if n == 0.0 => None,
+            Some(n) if n.is_finite() && n > 0.0 => Some(n),
+            _ => declared.map(|w| w as f64),
+        };
+        if let Some(w) = window {
+            caps.push((*slug, (w * REVIEW_CONTEXT_WINDOW_HEADROOM).floor() as u64));
+        }
+    }
+    caps
+}
+
+/// The global prompt cap every lane without its own inherits, with the key it
+/// came from: the flat top-level `max_prompt_tokens` when it is a finite
+/// number, else `review.max_prompt_tokens`, else none.
+///
+/// The flat key WINS because upstream's `CONFIG_KEY_ALIASES`
+/// (`src/config-loader.cts:252`) applies it over the nested value (I-89m-4),
+/// although `config-set` itself refuses the flat spelling.
+pub fn review_effective_global_cap(
+    config: &GsdConfig,
+) -> Option<(serde_json::Number, &'static str)> {
+    if let Some(serde_json::Value::Number(n)) = config.extra.get("max_prompt_tokens") {
+        return Some((n.clone(), "max_prompt_tokens"));
+    }
+    config
+        .review
+        .as_ref()
+        .and_then(|r| r.max_prompt_tokens.clone())
+        .map(|n| (n, "review.max_prompt_tokens"))
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
@@ -2554,5 +2647,106 @@ mod tests {
             v.pointer("/parallelization"),
             Some(&serde_json::json!({"enabled": false, "task_level": true}))
         );
+    }
+
+    /// Quick task 261201-89m: the flat `review.*` keys are typed fields, the
+    /// templated families stay in `extra`, and the whole block round-trips.
+    #[test]
+    fn the_promoted_review_keys_parse_and_round_trip_losslessly() {
+        let input = serde_json::json!({
+            "review": {
+                "max_prompt_tokens": 120000,
+                "max_prompt_tokens_per_reviewer": {"claude": 100000, "codex": -1},
+                "models": {"claude": "opus"},
+                "effort": {"codex": "high"},
+                "context_window_tokens": {"claude": 1000000},
+                "timeouts": {"claude": 600},
+                "reviewer_instances": {"a": {"cli": "x"}}
+            }
+        });
+        let config = parse_gsd_config(&input.to_string()).expect("the fixture parses");
+        let review = config.review.as_ref().expect("review block");
+        assert_eq!(
+            review.max_prompt_tokens,
+            Some(serde_json::Number::from(120000))
+        );
+        assert_eq!(
+            review.max_prompt_tokens_per_reviewer,
+            Some(serde_json::json!({"claude": 100000, "codex": -1}))
+        );
+        for family in ["models", "effort", "context_window_tokens", "timeouts"] {
+            assert!(review.extra.contains_key(family), "{family} left extra");
+        }
+        for typed in ["max_prompt_tokens", "max_prompt_tokens_per_reviewer"] {
+            assert!(!review.extra.contains_key(typed), "{typed} leaked to extra");
+        }
+        let again = parse_gsd_config(&serialize_gsd_config(&config).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&again).unwrap(),
+            serde_json::to_value(&config).unwrap()
+        );
+        assert_eq!(serde_json::to_value(&config).unwrap(), input);
+
+        // Upstream's own config-set stores -1 and 1.5 (I-89m-2).
+        for n in ["-1", "1.5", "0"] {
+            let text = format!(r#"{{"review":{{"max_prompt_tokens":{n}}}}}"#);
+            assert!(parse_gsd_config(&text).is_some(), "{n} must parse");
+        }
+
+        // No invented nested null (I-89m-14).
+        let only_cap = parse_gsd_config(r#"{"review":{"max_prompt_tokens":5}}"#).unwrap();
+        let text = serialize_gsd_config(&only_cap).unwrap();
+        assert!(!text.contains("reviewer_instances"), "{text}");
+    }
+
+    /// Quick task 261201-89m: the derived prompt-cap replica and the effective
+    /// global cap, on the fixtures the planner measured against upstream's
+    /// `review-lane plan` (the oracle test pins them again against the
+    /// installed gsd-core).
+    #[test]
+    fn review_lane_window_caps_follow_the_declared_windows_and_overrides() {
+        let caps = |text: &str| {
+            let c = parse_gsd_config(text).unwrap();
+            review_lane_window_caps(c.review.as_ref())
+        };
+        assert_eq!(
+            caps("{}"),
+            vec![
+                ("claude", 130000),
+                ("codex", 176800),
+                ("kimi-code", 170393),
+                ("qwen", 85196)
+            ]
+        );
+        assert_eq!(
+            caps(
+                r#"{"review":{"context_window_tokens":
+                    {"claude":1000000,"codex":0,"ollama":32768.9,"qwen":-5,"kimi-code":"big"}}}"#
+            ),
+            vec![
+                ("claude", 650000),
+                ("kimi-code", 170393),
+                ("ollama", 21299),
+                ("qwen", 85196)
+            ]
+        );
+
+        let global = |text: &str| {
+            review_effective_global_cap(&parse_gsd_config(text).unwrap())
+                .map(|(n, src)| (n.to_string(), src))
+        };
+        assert_eq!(
+            global(r#"{"review":{"max_prompt_tokens":120000}}"#),
+            Some(("120000".into(), "review.max_prompt_tokens"))
+        );
+        assert_eq!(
+            global(r#"{"max_prompt_tokens":9000,"review":{"max_prompt_tokens":120000}}"#),
+            Some(("9000".into(), "max_prompt_tokens"))
+        );
+        assert_eq!(
+            global(r#"{"review":{"max_prompt_tokens":0}}"#),
+            Some(("0".into(), "review.max_prompt_tokens"))
+        );
+        assert_eq!(global("{}"), None);
     }
 }

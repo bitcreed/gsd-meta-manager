@@ -9819,6 +9819,14 @@ impl DetailScreen {
                         format!(" (GSD default: {d})"),
                         Style::default().fg(Color::DarkGray),
                     ));
+                } else if let Some(d) = entry.derived_default.as_deref() {
+                    // A default GSD derives from other config (the 65% prompt
+                    // cap), built from static lane slugs and parsed numbers
+                    // only; `shown` keeps it safe regardless (T-89m-03).
+                    spans.push(Span::styled(
+                        format!(" (GSD default: {})", shown(d)),
+                        Style::default().fg(Color::DarkGray),
+                    ));
                 }
                 let line = Line::from(spans);
                 let item = ListItem::new(line);
@@ -13013,6 +13021,12 @@ struct ConfigEntry {
     inherited: Option<String>,
     /// Where `inherited` comes from; decides its label and colour.
     inherited_from: InheritedFrom,
+    /// A default GSD DERIVES from other config rather than reading a constant
+    /// (quick task 261201-89m, I-89m-3): the 65% prompt cap of each review
+    /// lane's context window. Drawn as ` (GSD default: …)` after
+    /// `builtin_default`, only on an unset row, computed from the config being
+    /// viewed and matched by the `/` filter. A set row shows only its own value.
+    derived_default: Option<String>,
     /// What this option means. Required — see [`ConfigHelp`] for why it is a
     /// field rather than a side table.
     help: ConfigHelp,
@@ -13069,6 +13083,19 @@ fn opt_str(project: Option<&str>) -> (String, ConfigValueKind) {
 }
 
 fn opt_u32(project: Option<u32>) -> (String, ConfigValueKind) {
+    if let Some(n) = project {
+        (n.to_string(), ConfigValueKind::Integer)
+    } else {
+        (
+            "(unset)".to_string(),
+            ConfigValueKind::Unset(Box::new(ConfigValueKind::Integer)),
+        )
+    }
+}
+
+/// [`opt_u32`] for a key upstream types as a plain JSON number, which can hold
+/// -1 or 1.5 (quick task 261201-89m, I-89m-2). Printed as its JSON text.
+fn opt_number(project: Option<&serde_json::Number>) -> (String, ConfigValueKind) {
     if let Some(n) = project {
         (n.to_string(), ConfigValueKind::Integer)
     } else {
@@ -13161,6 +13188,7 @@ fn build_defaults_entries(
             builtin_default: None,
             inherited: None,
             inherited_from: InheritedFrom::default(),
+            derived_default: None,
             help,
         });
     };
@@ -14087,6 +14115,21 @@ fn build_defaults_entries(
 
     // ── Review ────────────────────────────────────────────────
     let cat = "Review";
+    // gsd-core v1.24.0's flat review.* keys in upstream's table order
+    // (CONFIGURATION.md:1220-1227), before `review.reviewer_instances` (quick
+    // task 261201-89m, I-89m-6).
+    let prv = config.review.as_ref();
+    let (v, k) = opt_number(prv.and_then(|r| r.max_prompt_tokens.as_ref()));
+    push(cat, "review.max_prompt_tokens", v, k, true, ConfigHelp::new(
+        "Cap, in estimated tokens, on each review prompt; a larger one is refused, not trimmed. 0 turns it off; unset derives 65% of each lane's window.",
+    ).since("v1.01.0"));
+    let (v, k) = opt_json_readonly(
+        "review.max_prompt_tokens_per_reviewer",
+        prv.and_then(|r| r.max_prompt_tokens_per_reviewer.as_ref()),
+    );
+    push(cat, "review.max_prompt_tokens_per_reviewer", v, k, false, ConfigHelp::new(
+        "Per-lane caps by reviewer slug that override the global one; -1 inherits it, 0 turns that lane's cap off. Shown here, edited in the config file.",
+    ).since("v1.01.0"));
     let (v, k) = opt_json_readonly(
         "review.reviewer_instances",
         config
@@ -14094,7 +14137,7 @@ fn build_defaults_entries(
             .as_ref()
             .and_then(|r| r.reviewer_instances.as_ref()),
     );
-    push(cat, "review.reviewer_instances", v, k, true, ConfigHelp::new(
+    push(cat, "review.reviewer_instances", v, k, false, ConfigHelp::new(
         "Named cross-AI reviewer instances that /gsd-review dispatches to; shown here, edited in the config file.",
     ));
 
@@ -14161,9 +14204,70 @@ fn build_defaults_entries(
         if matches!(e.kind, ConfigValueKind::Unset(_)) || e.value.is_empty() {
             e.builtin_default = builtin_default_for_key(e.key.as_ref());
         }
+        // The derived prompt-cap default (quick task 261201-89m, I-89m-3): only
+        // an UNSET row of the two keys, drawn after the (absent) built-in one.
+        if matches!(e.kind, ConfigValueKind::Unset(_) | ConfigValueKind::Null) {
+            e.derived_default = review_prompt_cap_default(config, e.key.as_ref());
+        }
     }
 
     entries
+}
+
+/// The text of the derived ` (GSD default: …)` on an UNSET
+/// `review.max_prompt_tokens` or `review.max_prompt_tokens_per_reviewer` row
+/// (quick task 261201-89m, I-89m-3); `None` for every other key.
+///
+/// Upstream's `resolveLaneCap` (`src/review-lane-invocation.cts:496-532`) takes
+/// a finite global cap first and otherwise 65% of each lane's context window.
+/// The numbers come from [`review_lane_window_caps`] and
+/// [`review_effective_global_cap`], so the text is built only from static lane
+/// slugs and parsed numbers, never from a config string (T-89m-03). The flat
+/// `max_prompt_tokens` alias is honored because upstream lets it win (I-89m-4).
+fn review_prompt_cap_default(
+    config: &crate::state_reader::config_json::GsdConfig,
+    key: &str,
+) -> Option<String> {
+    use crate::state_reader::config_json::{
+        review_effective_global_cap, review_lane_window_caps, REVIEW_LANE_DECLARED_WINDOWS,
+    };
+    let is_global_row = match key {
+        "review.max_prompt_tokens" => true,
+        "review.max_prompt_tokens_per_reviewer" => false,
+        _ => return None,
+    };
+    let positive = |n: &serde_json::Number| n.as_f64().is_some_and(|f| f > 0.0);
+    let global = review_effective_global_cap(config);
+    if is_global_row {
+        // The row is unset, so a global can only be the flat alias.
+        if let Some((n, "max_prompt_tokens")) = &global {
+            return Some(if positive(n) {
+                format!("{n} (flat max_prompt_tokens)")
+            } else {
+                format!("no cap (flat max_prompt_tokens {n})")
+            });
+        }
+    } else if let Some((n, source)) = &global {
+        return Some(if positive(n) {
+            format!("every lane: {n} ({source})")
+        } else {
+            format!("no cap ({source} {n})")
+        });
+    }
+    let caps = review_lane_window_caps(config.review.as_ref());
+    if caps.is_empty() {
+        return Some("no lane capped".to_string());
+    }
+    let list = caps
+        .iter()
+        .map(|(slug, cap)| format!("{slug} {cap}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let all_capped = caps.len() == REVIEW_LANE_DECLARED_WINDOWS.len();
+    Some(format!(
+        "65% of window: {list}{}",
+        if all_capped { "" } else { "; others uncapped" }
+    ))
 }
 
 /// GSD's built-in default for a row key, from gsd-core's
@@ -14417,6 +14521,7 @@ fn append_passthrough_entries(
             builtin_default: None,
             inherited: None,
             inherited_from: InheritedFrom::default(),
+            derived_default: None,
             help: PASSTHROUGH_HELP,
         });
         first = false;
@@ -14652,6 +14757,7 @@ fn apply_global_layer(
             show_category: false,
             builtin_default: None,
             inherited_from: InheritedFrom::GlobalFile,
+            derived_default: None,
             help: GLOBAL_PASSTHROUGH_HELP,
         });
         added = true;
@@ -14772,6 +14878,7 @@ fn config_value_matches(entry: &ConfigEntry, q_lower: &str) -> bool {
     searchable(&entry.value)
         || entry.builtin_default.is_some_and(searchable)
         || entry.inherited.as_deref().is_some_and(searchable)
+        || entry.derived_default.as_deref().is_some_and(searchable)
 }
 
 /// UNDERLYING indices (into `entries`) of the rows the cache's filter shows —
@@ -16953,6 +17060,14 @@ fn clear_config_value(config: &mut crate::state_reader::config_json::GsdConfig, 
             config.context_window = None;
             true
         }
+        // gsd-core v1.24.0's flat review.* keys (quick task 261201-89m).
+        "review.max_prompt_tokens" => {
+            config
+                .review
+                .get_or_insert_with(ReviewConfig::default)
+                .max_prompt_tokens = None;
+            true
+        }
         "statusline.context_position" => {
             config
                 .statusline
@@ -17770,6 +17885,22 @@ fn mutate_config_entry(
                     });
                     true
                 }
+                // 0 is upstream's documented "cap off", so the cycle wraps to it
+                // (quick task 261201-89m, I-89m-8).
+                "review.max_prompt_tokens" => {
+                    let r = config.review.get_or_insert_with(ReviewConfig::default);
+                    let current = r
+                        .max_prompt_tokens
+                        .as_ref()
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(0);
+                    r.max_prompt_tokens = Some(serde_json::Number::from(if current >= 400_000 {
+                        0
+                    } else {
+                        current + 50_000
+                    }));
+                    true
+                }
                 _ => false,
             }
         }
@@ -17977,7 +18108,11 @@ mod tests {
                 "enabled": false,
                 "escalate_on_failure": true
             },
-            "review": { "reviewer_instances": {} },
+            "review": {
+                "reviewer_instances": {},
+                "max_prompt_tokens": 120000,
+                "max_prompt_tokens_per_reviewer": { "claude": 100000 }
+            },
             "external_job": {
                 "submit_timeout_ms": 30000,
                 "poll_timeout_ms": 15000,
@@ -18012,7 +18147,9 @@ mod tests {
     /// 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at
     /// 261124-fox, 142 -> 144 at 261130-mh5 and 144 -> 150 at quick task
     /// 261201-89l (the six `parallelization.*` members promoted from
-    /// pass-through). It is
+    /// pass-through) and 150 -> 152 at quick task 261201-89m
+    /// (`review.max_prompt_tokens` and `review.max_prompt_tokens_per_reviewer`
+    /// promoted from pass-through). It is
     /// asserted rather than trusted so a 139th option cannot slip past the
     /// coverage assertions below by being added to a list nobody counted.
     ///
@@ -18021,7 +18158,7 @@ mod tests {
     /// carrying such a key would make this number a property of the fixture
     /// rather than of the tab. [`populated_gsd_config`] is therefore kept free
     /// of unmodelled keys, and the pass-through rows have their own fixture.
-    const DEFAULTS_OPTION_COUNT: usize = 150;
+    const DEFAULTS_OPTION_COUNT: usize = 152;
 
     #[test]
     fn every_config_entry_carries_a_non_empty_summary() {
@@ -19501,6 +19638,17 @@ mod tests {
         ("agent_skills", "readonly"),
     ];
 
+    /// The flat `review.*` keys, the `refactor` block, `security.injection_blocking`
+    /// and `hooks.community`, promoted from pass-through to typed rows by quick
+    /// task 261201-89m (I-89m-11) and MEASURED against gsd-core v1.24.0
+    /// (`docs/CONFIGURATION.md:354,372,670,955-958,1183,1220-1227`). Like
+    /// [`PROMOTED_PLANNER_KEYS_1_20_0`] this is NOT a release delta: every key
+    /// was documented long before v1.24.0 (`since` per key in the record).
+    const PROMOTED_SMALL_BLOCK_KEYS: &[(&str, &str)] = &[
+        ("review.max_prompt_tokens", "integer"),
+        ("review.max_prompt_tokens_per_reviewer", "readonly"),
+    ];
+
     /// `docs/GSD-CORE-SYNC.md` is the baseline a future sync DIFFS FROM, so a
     /// record that outlives its subject is worse than no record — it tells the
     /// next reader a surface is covered when it is not.
@@ -19695,6 +19843,12 @@ mod tests {
             PROMOTED_PLANNER_KEYS_1_20_0.len(),
             2,
             "quick task 261103-f5i promoted exactly 2 planner keys; re-measure \
+             against gsd-core and update docs/GSD-CORE-SYNC.md in the SAME commit"
+        );
+        assert_eq!(
+            PROMOTED_SMALL_BLOCK_KEYS.len(),
+            2,
+            "quick task 261201-89m promoted exactly 2 keys so far; re-measure \
              against gsd-core and update docs/GSD-CORE-SYNC.md in the SAME commit"
         );
         assert_eq!(
@@ -20199,6 +20353,7 @@ mod tests {
             .chain(RESYNCED_KEYS_1_23_0)
             .chain(RESYNCED_KEYS_1_24_0)
             .chain(PROMOTED_TOP_LEVEL_KEYS)
+            .chain(PROMOTED_SMALL_BLOCK_KEYS)
         {
             let matching: Vec<&ConfigEntry> = entries
                 .iter()
@@ -20257,6 +20412,7 @@ mod tests {
             .chain(RESYNCED_KEYS_1_23_0)
             .chain(RESYNCED_KEYS_1_24_0)
             .chain(PROMOTED_TOP_LEVEL_KEYS)
+            .chain(PROMOTED_SMALL_BLOCK_KEYS)
         {
             let entry = entries
                 .iter()
@@ -28961,6 +29117,126 @@ mod tests {
         assert!(matches!(row.kind, ConfigValueKind::ReadOnly));
         assert!(row.value.contains("200000"), "value: {:?}", row.value);
         assert!(!row.value.contains(MASKED_SECRET), "value: {:?}", row.value);
+    }
+
+    /// Quick task 261201-89m: `review.max_prompt_tokens` and
+    /// `review.max_prompt_tokens_per_reviewer` are typed Review rows whose unset
+    /// state shows the default GSD derives (65% of each lane's window), and
+    /// whose set state shows only their own number, in the clear.
+    #[test]
+    fn review_prompt_caps_are_typed_rows_with_a_derived_default() {
+        use crate::state_reader::config_json::parse_gsd_config;
+        use crate::state_reader::config_secrets::MASKED_SECRET;
+
+        let rows_of = |text: &str| {
+            let entries = build_defaults_entries(&parse_gsd_config(text).unwrap());
+            let pick = |key: &str| {
+                let rows: Vec<&ConfigEntry> =
+                    entries.iter().filter(|e| e.key.as_ref() == key).collect();
+                assert_eq!(rows.len(), 1, "`{key}` must have exactly one row");
+                rows[0].clone()
+            };
+            let order: Vec<String> = entries
+                .iter()
+                .filter(|e| e.category == "Review")
+                .map(|e| e.key.to_string())
+                .collect();
+            (
+                pick("review.max_prompt_tokens"),
+                pick("review.max_prompt_tokens_per_reviewer"),
+                order,
+                entries
+                    .iter()
+                    .any(|e| e.key.as_ref() == "max_prompt_tokens"),
+            )
+        };
+        let window =
+            "65% of window: claude 130000, codex 176800, kimi-code 170393, qwen 85196; others uncapped";
+
+        let (max, per, order, _) = rows_of("{}");
+        for row in [&max, &per] {
+            assert_eq!(row.category, "Review");
+            assert_ne!(row.category, PASSTHROUGH_CATEGORY);
+            assert_eq!(row.help.since, "v1.01.0");
+            assert_eq!(row.builtin_default, None);
+            assert_eq!(row.derived_default.as_deref(), Some(window), "{}", row.key);
+        }
+        assert!(matches!(
+            &max.kind,
+            ConfigValueKind::Unset(inner) if matches!(**inner, ConfigValueKind::Integer)
+        ));
+        let at = |k: &str| order.iter().position(|o| o == k).unwrap();
+        assert_eq!(
+            at("review.max_prompt_tokens") + 1,
+            at("review.max_prompt_tokens_per_reviewer")
+        );
+
+        // A window override recomputes both texts.
+        let overridden = r#"{"review":{"context_window_tokens":
+            {"claude":1000000,"codex":0,"ollama":32768.9,"qwen":-5,"kimi-code":"big"}}}"#;
+        let (max, per, _, _) = rows_of(overridden);
+        let want = "65% of window: claude 650000, kimi-code 170393, ollama 21299, qwen 85196; others uncapped";
+        assert_eq!(max.derived_default.as_deref(), Some(want));
+        assert_eq!(per.derived_default.as_deref(), Some(want));
+
+        // A numeric global replaces it on the per-reviewer row; a set row shows
+        // only its own value.
+        let (max, per, _, _) = rows_of(r#"{"review":{"max_prompt_tokens":120000}}"#);
+        assert_eq!(max.value, "120000");
+        assert!(matches!(max.kind, ConfigValueKind::Integer));
+        assert_eq!(max.derived_default, None);
+        assert_eq!(
+            per.derived_default.as_deref(),
+            Some("every lane: 120000 (review.max_prompt_tokens)")
+        );
+        let (_, per, _, _) = rows_of(r#"{"review":{"max_prompt_tokens":0}}"#);
+        assert_eq!(
+            per.derived_default.as_deref(),
+            Some("no cap (review.max_prompt_tokens 0)")
+        );
+
+        // The flat alias wins upstream and stays a pass-through row.
+        let (max, per, _, flat_row) = rows_of(r#"{"max_prompt_tokens":9000}"#);
+        assert_eq!(
+            max.derived_default.as_deref(),
+            Some("9000 (flat max_prompt_tokens)")
+        );
+        assert_eq!(
+            per.derived_default.as_deref(),
+            Some("every lane: 9000 (max_prompt_tokens)")
+        );
+        assert!(flat_row, "the flat key keeps its pass-through row");
+
+        // Every window zeroed: nothing is capped.
+        let (max, _, _, _) = rows_of(
+            r#"{"review":{"context_window_tokens":{"claude":0,"codex":0,"kimi-code":0,"qwen":0}}}"#,
+        );
+        assert_eq!(max.derived_default.as_deref(), Some("no lane capped"));
+
+        // Numbers draw in clear, neither row is a Secret.
+        let (max, per, _, _) = rows_of(
+            r#"{"review":{"max_prompt_tokens":5000,"max_prompt_tokens_per_reviewer":{"claude":100000}}}"#,
+        );
+        assert_eq!(max.value, "5000");
+        assert!(per.value.contains("100000"), "{}", per.value);
+        for row in [&max, &per] {
+            assert!(!matches!(row.kind, ConfigValueKind::Secret));
+            assert!(!row.value.contains(MASKED_SECRET));
+        }
+
+        // The derived text is drawn, and the `/` filter matches it.
+        let text = render_defaults_config_to_text(
+            parse_gsd_config("{}").unwrap(),
+            SECRET_PROBE_WIDTH,
+            SECRET_PROBE_HEIGHT,
+            0,
+        );
+        assert!(
+            text.contains("GSD default: 65% of window: claude 130000"),
+            "{text}"
+        );
+        let (max, _, _, _) = rows_of("{}");
+        assert!(config_row_matches(&max, "176800"));
     }
 
     /// Task 2: the NAME heuristic masks keys this build does not model —

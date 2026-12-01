@@ -1211,6 +1211,96 @@ against `upstream/release-1.15.0`:
 
 ---
 
+## Review, refactor and security key promotion (quick task 261201-89m)
+
+The flat `review.*` keys, the `refactor.*` block, `security.injection_blocking`
+and `hooks.community` were pass-through at v1.24.0; Next-sync items 3 and 4
+promote them to typed rows. `since` is step 5's recipe (earliest commit
+touching the key in `docs/CONFIGURATION.md src/ capabilities/`, then
+`tag --contains`), MEASURED against v1.24.0. Upstream types, defaults and
+readers are in `docs/CONFIGURATION.md:354,372,670,955-958,1183,1220-1227` at
+v1.24.0.
+
+| Key | Type / default upstream | Row kind here | since | Introducing commit |
+|---|---|---|---|---|
+| `review.max_prompt_tokens` | `number \| null`, `null` | Integer | v1.01.0 | 6a5fa5912 (#3708) |
+| `review.max_prompt_tokens_per_reviewer` | object keyed by reviewer slug, `{}`; -1 inherits, 0 = no cap for that lane | ReadOnly | v1.01.0 | 6a5fa5912 (#3708) |
+
+**Derived default.** Upstream's `resolveLaneCap`
+(`src/review-lane-invocation.cts:496-532`, `CONTEXT_WINDOW_HEADROOM = 0.65` at
+:466) resolves a lane's prompt cap as: a spawn lane whose prompt channel is
+`none` (coderabbit) never has one; else the lane's own
+`review.max_prompt_tokens_per_reviewer.<slug>` when it is a finite number other
+than -1; else a finite `review.max_prompt_tokens`; else
+`floor(window * 0.65)`, where the window is the lane's
+`review.context_window_tokens.<slug>` (exactly 0 means no cap, a positive finite
+number replaces the declared window, anything else falls back to it) or its
+declared `contextWindowTokens`. A lane over its cap is REFUSED, not trimmed, and
+a cap of 0 or below never refuses. So the two rows show no constant default; an
+UNSET row draws ` (GSD default: …)` from the config being viewed
+(`ConfigEntry.derived_default`, I-89m-3):
+
+- `65% of window: claude 130000, codex 176800, kimi-code 170393, qwen 85196; others uncapped`
+  with no cap and no override (`; others uncapped` when any of the ten lanes has
+  no cap, `no lane capped` when none has one).
+- On the per-reviewer row, a numeric global `g`: `every lane: g (<source key>)`
+  when `g > 0`, else `no cap (<source key> g)`. On the max row, only the flat
+  alias can be the global (the row itself is unset): `n (flat max_prompt_tokens)`
+  or `no cap (flat max_prompt_tokens n)`.
+- A SET row shows only its own value.
+
+The flat top-level `max_prompt_tokens` is honored because upstream's
+`CONFIG_KEY_ALIASES` (`src/config-loader.cts:252`) lets it WIN over
+`review.max_prompt_tokens` (probed: flat 9000 with nested 120000 resolves to
+9000), although `config-set` refuses it ("Unknown config key"); it stays a
+top-level pass-through row (I-89m-4). The replica is pinned by
+`review_prompt_cap_replica_agrees_with_review_lane_plan`
+(`tests/config_set_roundtrip.rs`), which compares `review_lane_window_caps` and
+`review_effective_global_cap` with the installed `gsd-tools review-lane plan`
+on five fixtures (empty, window overrides, a global, the flat alias, a global of
+0).
+
+- **I-89m-1** (INFERRED): the list-valued `review.default_reviewers` and the
+  object-valued `review.max_prompt_tokens_per_reviewer` are typed READ-ONLY rows,
+  edited in the config file, like `git.protected_branches`,
+  `hooks.secret_read_exempt` and `review.reviewer_instances`.
+- **I-89m-2** (INFERRED): the numeric fields are `Option<serde_json::Number>`,
+  not `u32`: upstream's own `config-set` stores -1 and 1.5, and a `u32` would
+  turn a file upstream wrote into a whole-file parse failure. Booleans stay
+  `Option<bool>` (the 260926-gtk I-5 divergence, as I-mh5-1): a non-boolean such
+  as the `"yes"` upstream `config-set` accepts fails the parse (T-89m-02). The
+  TUI never sends a negative number.
+- **I-89m-3** (INFERRED): the derived default is a separate
+  `ConfigEntry.derived_default`, set only on an UNSET row, computed from the
+  config being viewed (Project or Global scope) and matched by the `/` filter.
+  It is built only from static lane slugs and parsed numbers, never from a
+  config string (T-89m-03).
+- **I-89m-4** (INFERRED): the derived text honors the flat `max_prompt_tokens`
+  alias because upstream lets it win; the flat key stays a pass-through row.
+- **I-89m-5** (INFERRED): `REVIEW_LANE_DECLARED_WINDOWS` replicates the ten
+  first-party prompt-fed lanes (claude 200000, codex 272000, kimi-code 262144,
+  qwen 131072; antigravity, cursor, llama_cpp, lm_studio, ollama and opencode
+  declare none); overlay and third-party lanes are not modelled. If the oracle
+  test disagrees with upstream, fix the replica, never the expectation.
+- **I-89m-6** (INFERRED): placement. The Review rows come in upstream's table
+  order and before `review.reviewer_instances`, so the two cap rows lead the
+  category for now.
+- **I-89m-8** (INFERRED, max_prompt_tokens part): Enter on
+  `review.max_prompt_tokens` cycles from `as_u64().unwrap_or(0)` by 50000 and
+  wraps from 400000 to 0, the documented "cap off"; `x` clears to unset.
+- **I-89m-11** (INFERRED): one pin table, `PROMOTED_SMALL_BLOCK_KEYS`, holds
+  every key of this promotion.
+- **I-89m-13** (INFERRED): `SECRET_CONFIG_KEYS` (8) and `NON_SECRET_CONFIG_KEYS`
+  (6) are unchanged; the two promoted rows stay exempt by exact and prefix
+  match. `docs/CONFIGURATION.md`'s stale secret counts (seven keys by name, four
+  exemptions) are corrected.
+- **I-89m-14** (INFERRED, in-scope fix): `ReviewConfig.reviewer_instances` gains
+  `skip_serializing_if = "Option::is_none"`, so a Global-scope save no longer
+  invents a nested `null` into `$GSD_HOME/.gsd/defaults.json` for a review block
+  that lacks the key (`serialize_gsd_config` promises no invented null).
+
+---
+
 ## Secret-bearing keys
 
 The Config tab never draws a secret value (quick task 260926-jnf). The
@@ -1260,6 +1350,10 @@ not a secret. They are exempt as the exact path or as a `<key>.` prefix:
   because it re-diffed only `src/secrets.cts`; it was exempted at 261113-fi0,
   after it had been masked as a secret in the pass-through row.
 
+`review.max_prompt_tokens` and `review.max_prompt_tokens_per_reviewer` are typed
+rows since quick task 261201-89m and stay in `NON_SECRET_CONFIG_KEYS`, so their
+numbers draw in clear.
+
 Measured with (`validKeys` in the schema manifest has five of the six, because
 `review.context_window_tokens` is capability-registered rather than listed in
 `validKeys`):
@@ -1287,24 +1381,25 @@ in another value, is displayed like any other value (T-jnf-07, accepted).
 
 ## Modelled
 
-Every key `build_defaults_entries` pushes a row for, in display order. **150
+Every key `build_defaults_entries` pushes a row for, in display order. **152
 rows**: **51** carry a `since` measured at the 1.14.0 re-sync (260916-vqw
 measured 57; six were retired at 261012-jqb), **2** carry `v1.15.0` (added by
 260926-gtk, measured against the v1.15.0 tag at 261012-jqb), **7** carry a
 `since` measured when quick task 260926-jnf promoted them, **2** carry
 `v1.16.0` (261012-jqb), **1** carries `v1.6.0`, measured at 261019-guw, **1**
 carries `v1.19.0` (261027-184), **2** carry `v1.10.0`, measured when quick task
-261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), **6** carry `v1.01.0`, measured when quick task 261201-89l promoted them, and the **72** without one predate this record
+261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), **6** carry `v1.01.0`, measured when quick task 261201-89l promoted them, **2** carry a `since` measured when quick task 261201-89m promoted them, and the **72** without one predate this record
 and were not retro-measured.
 
-`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 150
+`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 152
 (132 -> 139 at 260926-jnf, 139 -> 135 at 261012-jqb, 135 -> 136 at 261027-184,
-136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5, 144 -> 150 at 261201-89l),
+136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5, 144 -> 150 at 261201-89l, 150 -> 152 at 261201-89m),
 `RESYNCED_KEYS` / `RESYNCED_KEYS_1_15_0` / `RESYNCED_KEYS_1_16_0` /
 `RESYNCED_KEYS_1_19_0` / `PROMOTED_PLANNER_KEYS_1_20_0` /
 `PROMOTED_PARALLELIZATION_KEYS` / `RESYNCED_KEYS_1_21_0` /
 `RESYNCED_KEYS_1_22_0` / `RESYNCED_KEYS_1_23_0` /
-`RESYNCED_KEYS_1_24_0` / `PROMOTED_TOP_LEVEL_KEYS` pin the eleven key lists,
+`RESYNCED_KEYS_1_24_0` / `PROMOTED_TOP_LEVEL_KEYS` /
+`PROMOTED_SMALL_BLOCK_KEYS` pin the twelve key lists,
 `REMOVED_KEYS_1_16_0` pins the six retired ones, and three coverage assertions
 refuse a row with no `ConfigHelp`.
 
@@ -1589,6 +1684,8 @@ preserved verbatim and flagged as malformed rather than making the whole
 
 | Key | since |
 |---|---|
+| `review.max_prompt_tokens` | v1.01.0 |
+| `review.max_prompt_tokens_per_reviewer` | v1.01.0 |
 | `review.reviewer_instances` | |
 
 ### Gates
@@ -1641,7 +1738,7 @@ the tab follows `loadConfig` (I-89j-8).
 | Family | Why no typed row |
 |---|---|
 | `review.models.<cli>`, `review.effort.<slug>`, `review.context_window_tokens.<slug>`, `review.reviewer_instances.<name>.*` | Templated by CLI / reviewer-lane slug / instance name; a typed field per unknown name is not expressible. The effort family is owned by each lane's capability manifest (`effortConfigKey`). `review.context_window_tokens` (gsd-core 1.20.0, #4559) is a per-reviewer-slug object (10 capability-registered slugs at v1.20.0) that derives the default cap of `review.max_prompt_tokens*`; it round-trips losslessly through `ReviewConfig`'s flatten `extra`. |
-| `review.default_reviewers`, `review.*_host`, `review.max_prompt_tokens*`, `review.parallel_lanes` | Would be typeable; deferred because the whole `review.*` block is one editing surface and splitting it half-and-half reads worse than leaving it whole. |
+| `review.default_reviewers`, `review.*_host`, `review.parallel_lanes` | Would be typeable; deferred because the whole `review.*` block is one editing surface and splitting it half-and-half reads worse than leaving it whole. |
 | `model_policy.*`, `model_profile_overrides.<runtime>.<tier>`, `execute.models.<runtime>` | Keyed by runtime and tier; templated. gsd-core v1.22.0 (#6302) registered `execute.models.<runtime>` (the model id handed to a foreign executor of that runtime); `dispatch-isolation` reads it since v1.23.0 for a plan that declares `executor_runtime`, and passes it only when the target declares a model flag; the whole top-level `execute` object shows as one read-only row, unmasked, and is preserved on save. |
 | `effort.*`, `fast_mode.*` | Both carry `agent_overrides.<agent-id>` and `routing_tier_defaults.*`; templated. |
 | `dynamic_routing.tier_models.<tier>` | Templated by tier name. |
