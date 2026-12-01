@@ -34,8 +34,9 @@ use std::fmt;
 /// what counts as an id, never identity: [`PhaseNum`] is convention-free.
 ///
 /// Read from `.planning/config.json` `phase_id_convention`; only the exact
-/// string `milestone-prefixed` opts in (upstream compares
-/// `convention === 'milestone-prefixed'`, case-sensitive and unvalidated).
+/// strings `milestone-prefixed` and `bracket` opt in (upstream compares
+/// `convention === 'milestone-prefixed'` / `=== 'bracket'`, case-sensitive and
+/// unvalidated).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PhaseIdConvention {
     /// Integer ids with decimals (`3`, `07.1`), letter-prefixed project codes.
@@ -43,14 +44,22 @@ pub enum PhaseIdConvention {
     Legacy,
     /// gsd-core's `M-NN` ids (`3-01`, directory `03-01-alpha`).
     MilestonePrefixed,
+    /// gsd-core's ADR-612 bracket ids (`### [GSD.02] 05: Real work`, directory
+    /// `GSD.02-05-real-work`). A bracket phase is not a [`PhaseNum`]: its
+    /// identity is the qualified key `GSD.02-05`, read and compared by
+    /// `phase_identity`. A legacy numeric id (`### Phase 09:`) still reads under
+    /// it (the migration window), exactly as under [`Self::Legacy`].
+    Bracket,
 }
 
 impl PhaseIdConvention {
-    /// Absent, empty, `sequential`, `bracket` (not modelled by this reader),
-    /// differently-cased and unknown values are all [`Self::Legacy`].
+    /// Absent, empty, `sequential`, differently-cased (`Bracket`, `BRACKET`) and
+    /// unknown values are all [`Self::Legacy`]; only the exact
+    /// `milestone-prefixed` and `bracket` select their variants.
     pub fn from_config_value(value: Option<&str>) -> Self {
         match value {
             Some("milestone-prefixed") => Self::MilestonePrefixed,
+            Some("bracket") => Self::Bracket,
             _ => Self::Legacy,
         }
     }
@@ -276,11 +285,16 @@ mod tests {
             PhaseIdConvention::from_config_value(Some("milestone-prefixed")),
             PhaseIdConvention::MilestonePrefixed
         );
+        assert_eq!(
+            PhaseIdConvention::from_config_value(Some("bracket")),
+            PhaseIdConvention::Bracket
+        );
         for other in [
             None,
             Some(""),
             Some("sequential"),
-            Some("bracket"),
+            Some("Bracket"),
+            Some("BRACKET"),
             Some("Milestone-Prefixed"),
         ] {
             assert_eq!(

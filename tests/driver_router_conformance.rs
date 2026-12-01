@@ -408,6 +408,66 @@ fn custom_tree(
     }
 }
 
+/// The config of every `bracket_*` fixture: ADR-612 bracket ids with project
+/// code `GSD`, so a directory is `GSD.MM-PP-<slug>`.
+const BRACKET_CONFIG: &str =
+    "{\n  \"phase_id_convention\": \"bracket\",\n  \"project_code\": \"GSD\"\n}\n";
+
+/// One bracket phase of a [`bracket_tree`] milestone: `(CODE.MM, PP, name,
+/// depends-on)`, written as `### [CODE.MM] PP: name`.
+type BracketPhase = (&'static str, &'static str, &'static str, &'static str);
+
+/// A project on gsd-core's `bracket` phase-id convention (ADR-612): the bracket
+/// config, one `(milestone heading, phases)` section per milestone, and `files`
+/// (`(path under .planning/phases/, body)` pairs). STATE.md names milestone
+/// `v2.0` (so `GSD.02` is the active milestone) and phase `05`; `state_extra` is
+/// appended to it. Written as files, like [`skeleton`].
+fn bracket_tree(
+    root: &Path,
+    milestones: &[(&str, &[BracketPhase])],
+    files: &[(&str, &str)],
+    state_extra: &str,
+) {
+    write(&root.join(".planning/config.json"), BRACKET_CONFIG);
+    let mut roadmap = String::from("# Roadmap\n\n");
+    for (heading, phases) in milestones {
+        roadmap.push_str(&format!("{heading}\n\n"));
+        for (code_mm, pp, name, _) in *phases {
+            roadmap.push_str(&format!("- [ ] **[{code_mm}] {pp}: {name}** - d\n"));
+        }
+        for (code_mm, pp, name, depends) in *phases {
+            roadmap.push_str(&format!(
+                "\n### [{code_mm}] {pp}: {name}\n\n**Goal**: g\n**Depends on**: {depends}\n"
+            ));
+        }
+        roadmap.push('\n');
+    }
+    write(&root.join(".planning/ROADMAP.md"), &roadmap);
+    write(
+        &root.join(".planning/STATE.md"),
+        &format!(
+            "---\nmilestone: v2.0\nstatus: executing\n---\n\n# Project State\n\n**Phase:** 05\n{state_extra}"
+        ),
+    );
+    std::fs::create_dir_all(root.join(".planning/phases")).expect("the phases dir is creatable");
+    for (rel, body) in files {
+        write(&root.join(".planning/phases").join(rel), body);
+    }
+}
+
+/// Two milestones, each with a phase `05`: the first shipped-looking (`v1.0`),
+/// the second the active one (`v2.0`, STATE.md's milestone).
+const BRACKET_MILESTONES: &[(&str, &[BracketPhase])] = &[
+    ("## [GSD.01] v1.0", &[("GSD.01", "05", "Old", "Nothing")]),
+    (
+        "## [GSD.02] v2.0",
+        &[
+            ("GSD.02", "01", "Setup", "Nothing"),
+            ("GSD.02", "05", "Real work", "Nothing"),
+        ],
+    ),
+];
+
 fn phase_dir(root: &Path) -> PathBuf {
     root.join(".planning/phases/01-alpha")
 }
@@ -836,6 +896,28 @@ const FIXTURES: &[Fixture] = &[
             )
         },
     },
+    // gsd-core's `phase_id_convention: "bracket"` ids (PID-01..05). The oracle's
+    // `phase` is the bare token of the active milestone (`05`), so that is each
+    // `target`; this reader stores the qualified key (`GSD.02-05`) and resolves
+    // the bare token against STATE.md's milestone.
+    //
+    // `05` exists in both milestones; only the active one's directory is read.
+    Fixture {
+        name: "bracket_planned",
+        target: "05",
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            bracket_tree(
+                root,
+                BRACKET_MILESTONES,
+                &[
+                    ("GSD.01-05-old/05-01-PLAN.md", PLAN_BODY),
+                    ("GSD.02-05-real-work/05-01-PLAN.md", PLAN_BODY),
+                ],
+                "",
+            )
+        },
+    },
 ];
 
 /// A built fixture tree. The `TempDir` is held for its `Drop`.
@@ -1213,6 +1295,19 @@ fn every_fixture_reaches_the_state_it_is_named_for() {
                         "executed_gaps" => "executed",
                         other => {
                             panic!("custom fixture shape `{other}` has no expected state mapped")
+                        }
+                    })
+            })
+            .or_else(|| {
+                fixture
+                    .name
+                    .strip_prefix("bracket_")
+                    .map(|shape| match shape {
+                        // `GSD.02-05-real-work` holds a plan (the other
+                        // milestone's `GSD.01-05-old` is not this phase's).
+                        "planned" => "planned",
+                        other => {
+                            panic!("bracket fixture shape `{other}` has no expected state mapped")
                         }
                     })
             })
