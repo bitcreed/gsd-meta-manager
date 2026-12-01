@@ -1892,6 +1892,49 @@ mod tests {
         );
     }
 
+    // --- quick-261201-89h: a per-session handoff pauses the dashboard ------
+
+    #[test]
+    fn a_per_session_handoff_shows_the_pause_badge_end_to_end() {
+        // gsd-core v1.24.0 `/gsd-pause-work` writes `HANDOFF.<session_id>.json`
+        // for a session with an id; the dashboard reads it as a pause of the
+        // project while the router's `pause_recorded` stays false.
+        let td = make_planning(&[
+            ("STATE.md", "---\nstatus: executing\n---\n"),
+            (
+                "HANDOFF.sess-abc123.json",
+                r#"{"next_action":"Resume with /gsd-execute-phase 14"}"#,
+            ),
+        ]);
+        let state = parse_project_state(&td.path().join(".planning"));
+
+        assert!(state.paused);
+        assert_eq!(
+            state.pause_context.as_deref(),
+            Some("Resume with /gsd-execute-phase 14")
+        );
+        assert!(
+            !state.pause_recorded,
+            "a keyed handoff never parks the driver (the router owns gate_paused)"
+        );
+        assert_eq!(
+            alias_badge(BadgeInputs {
+                is_paused: state.paused,
+                ..Default::default()
+            }),
+            Some(PAUSE_BADGE)
+        );
+        assert!(crate::ui::screens::needs_human(&state, false));
+        assert_eq!(
+            alias_badge(BadgeInputs {
+                needs_human: true,
+                is_paused: state.paused,
+                ..Default::default()
+            }),
+            Some(NEEDS_HUMAN_BADGE)
+        );
+    }
+
     // --- quick-260926-16t: a stale HANDOFF raises no badge and no flag ----
 
     #[test]

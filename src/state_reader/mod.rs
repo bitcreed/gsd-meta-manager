@@ -12,6 +12,7 @@ pub mod phase_num;
 pub mod plan_waves;
 pub mod queue_md;
 pub mod roadmap_md;
+pub mod session_handoffs;
 pub mod state_md;
 pub mod workstreams;
 
@@ -141,15 +142,23 @@ pub struct ProjectState {
     /// exists — [`Self::active_phase_number`] lets it lead the disk frontier,
     /// but clamps it up to that frontier rather than below it.
     pub state_md_phase_number: Option<phase_num::PhaseNum>,
-    /// Whether the project has a non-empty HANDOFF.md or HANDOFF.json in
-    /// .planning/ **that is not stale** (see [`Self::stale_handoff`]).
+    /// Whether the project has a handoff in .planning/ **that is not stale**
+    /// (see [`Self::stale_handoff`]): a non-empty HANDOFF.md or HANDOFF.json,
+    /// or a per-session handoff gsd-core v1.24.0 writes
+    /// (`HANDOFF.<session_id>.json`, `HANDOFF.latest.<role_id>.json`,
+    /// `HANDOFF.claimed.<role_id>.<session_id>.json`, read when a JSON object;
+    /// see [`session_handoffs`], quick task 261201-89h). Any one current handoff
+    /// pauses, whichever session wrote it: the dashboard is an observer.
     pub paused: bool,
-    /// Extracted context from HANDOFF file (next_action from JSON, or first
-    /// content line from MD). `None` whenever the handoff is stale.
+    /// Extracted context from the newest **current** handoff (next_action from
+    /// JSON, or first content line from MD), newest by written time with ties
+    /// to the legacy pair and then to the byte-first name. `None` whenever every
+    /// handoff is stale.
     pub pause_context: Option<String>,
-    /// A non-empty HANDOFF that the parser judged **stale** and therefore
-    /// ignored: [`Self::paused`] is `false` and [`Self::pause_context`] is
-    /// `None` whenever this is `Some`.
+    /// The newest HANDOFF that the parser judged **stale** and therefore
+    /// ignored, set only when **no** handoff is current: [`Self::paused`] is
+    /// `false` and [`Self::pause_context`] is `None` whenever this is `Some`,
+    /// so `stale_handoff.is_some()` implies `!paused`.
     ///
     /// A handoff is stale when its phase is numerically behind STATE.md's
     /// declared `current_phase` ([`StaleHandoffReason::PhaseBehind`]), or when
@@ -164,6 +173,12 @@ pub struct ProjectState {
     /// Holds no `String` — phase numbers, a timestamp and an enum — so the
     /// struct gains no free-string field.
     pub stale_handoff: Option<StaleHandoff>,
+    /// The legacy `HANDOFF.json` / `HANDOFF.md` pair's own stale verdict: true
+    /// when that pair exists and is stale, **even when** a current per-session
+    /// handoff pauses the project (which clears [`Self::stale_handoff`]). Read
+    /// by the owner inbox's legacy handoff record (quick task 261201-89h,
+    /// I-89h-7).
+    pub legacy_handoff_stale: bool,
     /// True when `.planning/async-jobs/` holds at least one `*.json` manifest —
     /// the phase is legitimately waiting on an external job (not stuck).
     pub external_job_waiting: bool,
@@ -192,7 +207,9 @@ pub struct ProjectState {
     /// where upstream refuses a symlink and caps at 256 KiB: a divergence in the
     /// park direction (fail-safe). Independent of the staleness rule that
     /// decides [`ProjectState::paused`] (the dashboard's observer view): a
-    /// handoff the dashboard reads as stale still parks the driver.
+    /// handoff the dashboard reads as stale still parks the driver. The
+    /// dashboard's `paused` reads the keyed family since quick task
+    /// 261201-89h; `pause_recorded` does not.
     pub pause_recorded: bool,
     /// G15: the phases carrying a `## Deferred Verification` row in STATE.md.
     ///
@@ -701,6 +718,56 @@ fn handoff_phase(
     roadmap_md::extract_phase_id(&text, convention).and_then(|id| phase_num::PhaseNum::parse(&id))
 }
 
+/// The fields a handoff's JSON body declares: `next_action` as the context,
+/// the `phase` (via [`handoff_phase`]) and the RFC 3339 `timestamp` as the
+/// written time. `written` stays `None` when no parseable `timestamp` is
+/// declared; the caller falls back to the file's mtime. Shared by the legacy
+/// `HANDOFF.json` and the per-session family ([`keyed_handoffs`]).
+fn handoff_from_json(
+    val: &serde_json::Value,
+    convention: phase_num::PhaseIdConvention,
+) -> HandoffFile {
+    HandoffFile {
+        context: val
+            .get("next_action")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        phase: val.get("phase").and_then(|v| handoff_phase(v, convention)),
+        written: val
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|t| t.with_timezone(&chrono::Utc)),
+    }
+}
+
+/// The per-session handoffs of a planning directory (gsd-core v1.24.0,
+/// ADR-4962; quick task 261201-89h): `HANDOFF.<session_id>.json`,
+/// `HANDOFF.latest.<role_id>.json` and
+/// `HANDOFF.claimed.<role_id>.<session_id>.json`, in listing order.
+///
+/// Only the first [`session_handoffs::KEYED_HANDOFF_ENTRY_CAP`] grammar-valid
+/// names are read, and a file that is not a regular, non-symlink JSON object of
+/// at most 256 KiB is skipped (it still used its slot). `written` is the
+/// declared `timestamp`, else the file's mtime.
+fn keyed_handoffs(
+    planning_dir: &Path,
+    convention: phase_num::PhaseIdConvention,
+) -> Vec<HandoffFile> {
+    session_handoffs::keyed_handoff_names(planning_dir)
+        .into_iter()
+        .filter_map(|name| {
+            let path = planning_dir.join(name);
+            let body = session_handoffs::read_keyed_handoff(&path)?;
+            let mut handoff = handoff_from_json(&serde_json::Value::Object(body), convention);
+            if handoff.written.is_none() {
+                handoff.written = file_mtime(&path);
+            }
+            Some(handoff)
+        })
+        .collect()
+}
+
 /// Detect HANDOFF.md or HANDOFF.json in a planning directory.
 ///
 /// `None` when neither exists non-empty (after trim) -- not considered
@@ -725,24 +792,14 @@ fn detect_handoff(
     let json_path = planning_dir.join("HANDOFF.json");
     if let Ok(content) = disk_status::read_text_file(&json_path) {
         if !content.trim().is_empty() {
-            let mut handoff = HandoffFile {
-                context: None,
-                phase: None,
-                written: None,
-            };
             // Non-empty but invalid JSON -- still paused, no context
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                handoff.context = val
-                    .get("next_action")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                handoff.phase = val.get("phase").and_then(|v| handoff_phase(v, convention));
-                handoff.written = val
-                    .get("timestamp")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
-                    .map(|t| t.with_timezone(&chrono::Utc));
-            }
+            let mut handoff = serde_json::from_str::<serde_json::Value>(&content)
+                .map(|val| handoff_from_json(&val, convention))
+                .unwrap_or(HandoffFile {
+                    context: None,
+                    phase: None,
+                    written: None,
+                });
             if handoff.written.is_none() {
                 handoff.written = file_mtime(&json_path);
             }
@@ -873,15 +930,7 @@ fn legacy_handoff_is_a_new_sessions_pause(content: &str) -> bool {
     let names_a_role = body
         .get("role_id")
         .and_then(|v| v.as_str())
-        .is_some_and(|role| {
-            role.len() <= 80
-                && role.split('-').all(|segment| {
-                    !segment.is_empty()
-                        && segment
-                            .chars()
-                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-                })
-        });
+        .is_some_and(session_handoffs::is_role_id);
     !names_a_role
 }
 
@@ -1045,7 +1094,8 @@ pub fn parse_project_state_with(
     // read above; a legacy `HANDOFF.json` that is a JSON object naming no valid
     // role also records one, whether or not the dashboard reads it as stale. The
     // keyed `HANDOFF.<session_id>.json` / `HANDOFF.latest.<role_id>.json` belong
-    // to other sessions and are not read here.
+    // to other sessions and are not read here (the dashboard's `paused` reads
+    // them since quick task 261201-89h; `pause_recorded` stays the router's).
     // Read through the hardened reader: a FIFO or oversized file must not park or
     // balloon the `inbox`/`status` parse of a project the user does not own (WR-02).
     if disk_status::read_text_file(planning_dir.join("HANDOFF.json"))
@@ -1147,28 +1197,58 @@ pub fn parse_project_state_with(
     // Detect HANDOFF files for pause state. Staleness is decided here, once,
     // so every consumer of `paused` / `pause_context` (the dashboard badge,
     // needs-human and its /h filter, the Roadmap header banner) agrees.
-    if let Some(handoff) = detect_handoff(planning_dir, convention) {
-        match handoff_staleness(
-            handoff.phase.as_ref(),
-            handoff.written,
-            state.state_md_phase_number.as_ref(),
-            state_last_updated,
-        ) {
-            Some(reason) => {
-                state.paused = false;
-                state.pause_context = None;
-                state.stale_handoff = Some(StaleHandoff {
-                    phase: handoff.phase,
-                    state_phase: state.state_md_phase_number.clone(),
-                    written: handoff.written,
-                    reason,
-                });
-            }
-            None => {
-                state.paused = true;
-                state.pause_context = handoff.context;
-            }
-        }
+    //
+    // Candidates: the legacy `HANDOFF.json` / `HANDOFF.md` pair first, then the
+    // per-session family gsd-core v1.24.0 writes (quick task 261201-89h,
+    // I-89h-1..5). The dashboard is an observer with no session identity, so a
+    // keyed handoff pauses the project whoever owns it (ownership is the
+    // router's question: `pause_recorded` does not read them). Each candidate
+    // is judged by the staleness rules; any current one pauses, and the newest
+    // current one by written time speaks (ties go to the earlier candidate).
+    // `stale_handoff` is the newest stale one only when none is current.
+    let mut candidates: Vec<HandoffFile> = Vec::new();
+    candidates.extend(detect_handoff(planning_dir, convention));
+    let legacy_present = !candidates.is_empty();
+    candidates.extend(keyed_handoffs(planning_dir, convention));
+    let judged: Vec<(HandoffFile, Option<StaleHandoffReason>)> = candidates
+        .into_iter()
+        .map(|handoff| {
+            let verdict = handoff_staleness(
+                handoff.phase.as_ref(),
+                handoff.written,
+                state.state_md_phase_number.as_ref(),
+                state_last_updated,
+            );
+            (handoff, verdict)
+        })
+        .collect();
+    state.legacy_handoff_stale = legacy_present && judged[0].1.is_some();
+    // `max_by_key` returns the LAST maximum: fold explicitly so a tie keeps
+    // the earlier candidate.
+    let newest = |want_stale: bool| {
+        judged
+            .iter()
+            .filter(|(_, verdict)| verdict.is_some() == want_stale)
+            .fold(
+                None::<&(HandoffFile, Option<StaleHandoffReason>)>,
+                |best, cand| match best {
+                    Some(b) if cand.0.written <= b.0.written => Some(b),
+                    _ => Some(cand),
+                },
+            )
+    };
+    if let Some((handoff, _)) = newest(false) {
+        state.paused = true;
+        state.pause_context = handoff.context.clone();
+    } else if let Some((handoff, Some(reason))) = newest(true) {
+        state.paused = false;
+        state.pause_context = None;
+        state.stale_handoff = Some(StaleHandoff {
+            phase: handoff.phase.clone(),
+            state_phase: state.state_md_phase_number.clone(),
+            written: handoff.written,
+            reason: *reason,
+        });
     }
 
     // Detect async external jobs (a phase waiting on an external job is
@@ -1474,10 +1554,19 @@ mod tests {
         assert!(state.paused && !state.pause_recorded);
 
         // Keyed handoffs belong to other sessions.
-        let state = recorded(&[("HANDOFF.sess-abc123.json", r#"{"next_action":"x"}"#)]);
-        assert!(!state.pause_recorded);
-        let state = recorded(&[("HANDOFF.latest.reviewer.json", r#"{"next_action":"x"}"#)]);
-        assert!(!state.pause_recorded);
+        // The dashboard reads them as a pause (quick task 261201-89h) while the
+        // router's `pause_recorded` input stays false.
+        for name in [
+            "HANDOFF.sess-abc123.json",
+            "HANDOFF.latest.reviewer.json",
+            "HANDOFF.claimed.reviewer.sess-abc123.json",
+        ] {
+            let state = recorded(&[(name, r#"{"next_action":"x"}"#)]);
+            assert!(!state.pause_recorded, "{name}");
+            assert!(state.paused, "{name}");
+            assert_eq!(state.pause_context.as_deref(), Some("x"), "{name}");
+            assert!(state.stale_handoff.is_none(), "{name}");
+        }
 
         // STATE.md `paused_at` still pauses.
         let state = recorded(&[(
@@ -1485,6 +1574,196 @@ mod tests {
             "---\nstatus: executing\npaused_at: 2026-11-20\n---\n",
         )]);
         assert!(state.pause_recorded);
+    }
+
+    // --- quick-261201-89h: per-session handoffs (gsd-core v1.24.0) ---------
+
+    fn parsed(files: &[(&str, &str)]) -> (TempDir, ProjectState) {
+        let td = make_planning(files);
+        let state = parse_project_state(&td.path().join(".planning"));
+        (td, state)
+    }
+
+    /// The invariant every fold fixture keeps: a stale hint implies not paused.
+    fn assert_stale_implies_not_paused(state: &ProjectState) {
+        assert!(
+            state.stale_handoff.is_none() || (!state.paused && state.pause_context.is_none()),
+            "stale_handoff Some must imply !paused and no context"
+        );
+    }
+
+    #[test]
+    fn a_non_object_or_non_grammar_keyed_handoff_does_not_pause() {
+        for (name, body) in [
+            ("HANDOFF.s1.json", "[1]"),
+            ("HANDOFF.s1.json", "not json"),
+            ("HANDOFF.s1.json", ""),
+            ("HANDOFF.s1.json.bak", r#"{"next_action":"x"}"#),
+            ("HANDOFF.latest.json", r#"{"next_action":"x"}"#),
+        ] {
+            let (_td, state) = parsed(&[(name, body)]);
+            assert!(!state.paused, "{name} {body:?}");
+            assert!(state.stale_handoff.is_none(), "{name} {body:?}");
+            assert!(!state.pause_recorded, "{name} {body:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_keyed_handoff_does_not_pause() {
+        let td = make_planning(&[("elsewhere.txt", r#"{"next_action":"x"}"#)]);
+        let planning = td.path().join(".planning");
+        std::os::unix::fs::symlink(
+            planning.join("elsewhere.txt"),
+            planning.join("HANDOFF.s1.json"),
+        )
+        .unwrap();
+        let state = parse_project_state(&planning);
+        assert!(!state.paused);
+        assert!(state.stale_handoff.is_none());
+    }
+
+    #[test]
+    fn the_newest_current_handoff_speaks() {
+        let at = |when: &str, action: &str| {
+            format!(r#"{{"timestamp":"{when}","next_action":"{action}"}}"#)
+        };
+        // A keyed handoff written later than the legacy one speaks.
+        let (_td, state) = parsed(&[
+            ("HANDOFF.json", &at("2026-11-30T10:00:00Z", "legacy")),
+            ("HANDOFF.s1.json", &at("2026-11-30T11:00:00Z", "keyed")),
+        ]);
+        assert_eq!(state.pause_context.as_deref(), Some("keyed"));
+        // Swapped: the legacy one speaks.
+        let (_td, state) = parsed(&[
+            ("HANDOFF.json", &at("2026-11-30T11:00:00Z", "legacy")),
+            ("HANDOFF.s1.json", &at("2026-11-30T10:00:00Z", "keyed")),
+        ]);
+        assert_eq!(state.pause_context.as_deref(), Some("legacy"));
+        // Equal timestamps: the legacy pair wins.
+        let (_td, state) = parsed(&[
+            ("HANDOFF.json", &at("2026-11-30T10:00:00Z", "legacy")),
+            ("HANDOFF.s1.json", &at("2026-11-30T10:00:00Z", "keyed")),
+        ]);
+        assert_eq!(state.pause_context.as_deref(), Some("legacy"));
+        // Two keyed files with equal timestamps: the byte-order-first name.
+        let (_td, state) = parsed(&[
+            ("HANDOFF.s2.json", &at("2026-11-30T10:00:00Z", "second")),
+            ("HANDOFF.s1.json", &at("2026-11-30T10:00:00Z", "first")),
+        ]);
+        assert_eq!(state.pause_context.as_deref(), Some("first"));
+        assert!(state.paused);
+        assert_stale_implies_not_paused(&state);
+    }
+
+    #[test]
+    fn a_keyed_handoff_is_judged_stale_on_its_own() {
+        let state_md = (
+            "STATE.md",
+            "---\nstatus: executing\ncurrent_phase: 13\n---\n",
+        );
+        // Stale alone: not paused, hint names the keyed handoff.
+        let (_td, state) = parsed(&[
+            state_md,
+            ("HANDOFF.s1.json", r#"{"phase":"12","next_action":"old"}"#),
+        ]);
+        assert!(!state.paused);
+        assert!(state.pause_context.is_none());
+        let stale = state.stale_handoff.clone().expect("stale handoff");
+        assert_eq!(stale.reason, StaleHandoffReason::PhaseBehind);
+        assert_eq!(stale.phase, Some(pn("12")));
+        assert!(!state.legacy_handoff_stale, "no legacy handoff");
+        assert_stale_implies_not_paused(&state);
+
+        // A current keyed handoff beside it pauses and clears the hint.
+        let (_td, state) = parsed(&[
+            state_md,
+            ("HANDOFF.s1.json", r#"{"phase":"12","next_action":"old"}"#),
+            ("HANDOFF.s2.json", r#"{"phase":"13","next_action":"now"}"#),
+        ]);
+        assert!(state.paused);
+        assert_eq!(state.pause_context.as_deref(), Some("now"));
+        assert!(state.stale_handoff.is_none());
+        assert_stale_implies_not_paused(&state);
+
+        // Two stale candidates: the hint carries the newer one's written time.
+        let (_td, state) = parsed(&[
+            state_md,
+            (
+                "HANDOFF.json",
+                r#"{"phase":"11","timestamp":"2026-11-01T00:00:00Z"}"#,
+            ),
+            (
+                "HANDOFF.s1.json",
+                r#"{"phase":"12","timestamp":"2026-11-02T00:00:00Z"}"#,
+            ),
+        ]);
+        assert!(!state.paused);
+        let stale = state.stale_handoff.clone().expect("stale handoff");
+        assert_eq!(stale.written, Some(ts("2026-11-02T00:00:00Z")));
+        assert!(state.legacy_handoff_stale);
+        assert_stale_implies_not_paused(&state);
+    }
+
+    #[test]
+    fn a_stale_legacy_handoff_stays_flagged_when_a_current_keyed_one_pauses() {
+        let (_td, state) = parsed(&[
+            (
+                "STATE.md",
+                "---\nstatus: executing\ncurrent_phase: 13\n---\n",
+            ),
+            ("HANDOFF.json", r#"{"phase":"12","next_action":"old"}"#),
+            (
+                "HANDOFF.latest.reviewer.json",
+                r#"{"phase":"13","next_action":"now"}"#,
+            ),
+        ]);
+        assert!(state.paused);
+        assert!(state.stale_handoff.is_none());
+        assert!(state.legacy_handoff_stale);
+        assert_stale_implies_not_paused(&state);
+
+        let (_td, state) = parsed(&[
+            ("HANDOFF.json", r#"{"next_action":"current"}"#),
+            ("HANDOFF.s1.json", r#"{"next_action":"x"}"#),
+        ]);
+        assert!(!state.legacy_handoff_stale, "a current legacy file");
+        let (_td, state) = parsed(&[("HANDOFF.s1.json", r#"{"next_action":"x"}"#)]);
+        assert!(!state.legacy_handoff_stale, "no legacy file");
+    }
+
+    #[test]
+    fn only_the_first_64_keyed_names_are_read() {
+        let mut files: Vec<(String, String)> = (0..64)
+            .map(|i| (format!("HANDOFF.a{i:02}.json"), "[]".to_string()))
+            .collect();
+        files.push((
+            "HANDOFF.b.json".to_string(),
+            r#"{"next_action":"late"}"#.to_string(),
+        ));
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_str()))
+            .collect();
+        let td = make_planning(&refs);
+        let planning = td.path().join(".planning");
+        // `b` is the 65th name: beyond the bound, never read.
+        let state = parse_project_state(&planning);
+        assert!(!state.paused, "the 65th name is not read");
+
+        // Dropping one refused name brings it into the first 64.
+        fs::remove_file(planning.join("HANDOFF.a63.json")).unwrap();
+        let state = parse_project_state(&planning);
+        assert!(state.paused);
+        assert_eq!(state.pause_context.as_deref(), Some("late"));
+
+        // The legacy pair is read outside the bound.
+        fs::write(planning.join("HANDOFF.b.json"), "[]").unwrap();
+        fs::write(planning.join("HANDOFF.a63.json"), "[]").unwrap();
+        fs::write(planning.join("HANDOFF.json"), r#"{"next_action":"legacy"}"#).unwrap();
+        let state = parse_project_state(&planning);
+        assert!(state.paused);
+        assert_eq!(state.pause_context.as_deref(), Some("legacy"));
     }
 
     /// WR-02: a `HANDOFF.json` that is a FIFO (a hostile project tree) must not park

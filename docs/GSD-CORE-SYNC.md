@@ -68,7 +68,7 @@ leading-version milestone heading rule (#6149) and the recorded-pause gate
 v1.24.0 sync (quick task 261130-mh5) modelled `workflow.advisor_prefilter` and
 the secret `serply_search`, ported the Nothing/None dependency lead (#6507) and
 per-session pause ownership (#6797) to the router, and deferred the dashboard's
-read of per-session handoffs — see
+read of per-session handoffs (done at quick task 261201-89h) — see
 [The v1.24.0 delta](#the-v1240-delta-quick-task-261130-mh5).
 
 > **Keep this file, `config_json.rs`'s three constants and README.md's
@@ -249,14 +249,55 @@ and `serply_search` both resolve to `v1.24.0` through step 5.
   to `READ_TEXT_CAP` where upstream refuses a symlink and caps at 256 KiB, a
   divergence in the park direction.
 
-**Not ported (I-mh5-6).** The dashboard's read of per-session handoffs
-(`HANDOFF.<session_id>.json`, `HANDOFF.latest.<role_id>.json`,
-`HANDOFF.claimed.<role_id>.<session_id>.json`). `detect_handoff` reads only
-`HANDOFF.json` / `HANDOFF.md`, and reading a templated file family needs
-`DISCLOSED_PROMPT_INPUTS` (`src/registry.rs`), whose entries are fixed paths with
-per-file digests, to cover it — a disclosure design decision, not a sync. Until
-then a project paused by a session with an id shows no `paused` badge, no
-needs-human count and no Roadmap banner on the dashboard. Next-sync item 11.
+**Ported at quick task 261201-89h (I-mh5-6).** The dashboard's read of
+per-session handoffs (`HANDOFF.<session_id>.json`,
+`HANDOFF.latest.<role_id>.json`, `HANDOFF.claimed.<role_id>.<session_id>.json`).
+`src/state_reader/session_handoffs.rs` follows `src/session-store.cts`'s
+`classifyHandoffName` grammar (kinds latest, session and claimed; the legacy
+name stays with `detect_handoff`). A keyed file counts only as a regular,
+non-symlink file of at most 256 KiB holding a JSON object (`readJsonObject`,
+`session-store.cts:236-258`; `{}` counts, as upstream's). At most the first 64
+grammar-valid names in byte order are read, as the statusline's
+`HANDOFF_ENTRY_CAP` (`hooks/gsd-statusline.js:90`), a refused name still using
+its slot; the legacy pair is read outside that bound. The dashboard is an
+observer with no session identity, so any keyed handoff pauses the project, the
+newest current candidate supplies `pause_context` and staleness is judged per
+candidate; `pause_recorded` / `gate_paused` are unchanged (the 41f2e9d0
+ownership rule), so a keyed handoff never parks the driver. The decisions,
+INFERRED, none made by a human:
+
+- I-89h-1: observer view. Every keyed handoff the grammar accepts pauses the
+  dashboard whoever owns it (the statusline shows `paused` or `⏸N` for any
+  readable handoff); ownership stays the router's question.
+- I-89h-2: the 64 bound applies to the keyed names; the legacy pair is read
+  first, outside it (upstream counts `HANDOFF.json` as one of its 64, so the
+  divergence is at most one read).
+- I-89h-3: upstream picks no newest handoff. The dashboard takes the newest
+  current candidate by written time (JSON `timestamp`, else mtime; ties to the
+  legacy pair, then to name byte order) for `pause_context`; `stale_handoff` is
+  the newest stale one only when none is current, so `stale_handoff` Some still
+  implies not paused.
+- I-89h-4: body. The `lstat` check runs before an open that follows symlinks (a
+  race accepted as T-89h-01); the legacy pair keeps its lenient reading.
+- I-89h-5: scope. Keyed files are read in the planning directory being parsed;
+  upstream writes them only to the root `.planning/`, so the root scope carries
+  the pause and a workstream sub-parse finds none.
+- I-89h-6: disclosure. `DISCLOSED_PROMPT_INPUTS` (`src/registry.rs`) gains ONE
+  templated entry, `.planning/HANDOFF.<key>.json` (`ModelSeam`), with one
+  aggregate digest over the reader's own bounded enumeration (name, member
+  digest or a `refused` marker, per name); no member gives `None`. A keyed
+  handoff appearing, changing or vanishing after opt-in is `OptInDrift::Changed`
+  for that entry, a 65th name the reader never reads moves nothing, and the
+  record keeps one entry per list entry. Rejected: one entry per file at opt-in,
+  because a later handoff under a new name would have no entry to compare. Older
+  records read as `Undisclosed`; nothing on the launcher path consults the record
+  (WR-01).
+- I-89h-7: the owner inbox's legacy handoff stale flag reads the new
+  `ProjectState::legacy_handoff_stale` (the legacy pair's own verdict), because a
+  current keyed handoff clears `stale_handoff` while the legacy file is still
+  stale. The inbox does not list keyed handoffs yet (Next-sync item 11).
+- I-89h-8: `session_handoffs.rs` is this build's single follower of upstream's
+  store grammar; the legacy role check reuses its `is_role_id`.
 
 **No gsdmm surface (I-mh5-8).**
 
@@ -1636,14 +1677,16 @@ Then, in priority order:
     `resolve_model_ids` that the project file lacks, and evaluate the
     gitignored-`.planning/` rung for an inherited `commit_docs` (gsd-core #4071 /
     #6030).
-11. **Per-session handoffs on the dashboard (deferred at 261130-mh5).** gsd-core
-    v1.24.0 (#6796 / #6797 / #6798, ADR-4962) writes a pause as
-    `HANDOFF.<session_id>.json` or `HANDOFF.latest.<role_id>.json`, and the
-    legacy `HANDOFF.json` only for a session with no id (Claude Code exports
-    `CLAUDE_CODE_SESSION_ID`). `detect_handoff` reads only `HANDOFF.json` /
-    `HANDOFF.md`, so a project paused by a session with an id shows no `paused`
-    badge, no needs-human count and no Roadmap banner. Read the keyed family with
-    upstream's filename grammar and a JSON-object body, bounded to 64 entries as
-    the statusline is, for `paused` / `pause_context` / staleness, after deciding
-    how `DISCLOSED_PROMPT_INPUTS` (`src/registry.rs`) discloses and digests a
-    templated file family. **Owner:** a dedicated quick task.
+11. **Per-session handoffs on the dashboard (deferred at 261130-mh5).**
+    **Done at quick task 261201-89h.** The dashboard badge, the needs-human count
+    and `/h` filter, the Roadmap banner and `status` attention read the
+    per-session handoff family with upstream's filename grammar (see the v1.24.0
+    delta, I-mh5-6 and I-89h-1..8); router parking is unchanged; the family is
+    disclosed as one `DISCLOSED_PROMPT_INPUTS` entry. Remains: the owner inbox
+    (Layer A, `owner_items/handoff.rs`) still lists only `HANDOFF.json` /
+    `HANDOFF.md` and `phases/*/.continue-here.md`. Listing a keyed handoff needs a
+    resume command that reaches it (`/gsd-resume-work --role <text>` claims a role
+    slot; a role-less new session reads only its own `HANDOFF.<session_id>.json`
+    and never another session's claimed file, `resume-project.md:79`) and a read
+    of the `.continue-here.latest.<role_id>.md` companion. **Owner:** a dedicated
+    owner-inbox quick task.

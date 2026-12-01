@@ -15,8 +15,13 @@
 //! 2. **Handoffs.** Per scope (the project and each workstream) `HANDOFF.json` wins
 //!    over `HANDOFF.md`; an empty or whitespace-only file is no handoff, as in
 //!    `detect_handoff`. Staleness is not decided here: the record keeps its written
-//!    time and Layer B compares it with the scope's `stale_handoff` and the caller's
-//!    `stale_days`.
+//!    time and Layer B compares it with the scope's `legacy_handoff_stale` (the legacy
+//!    pair's own verdict, which a current per-session handoff does not clear) and
+//!    the caller's `stale_days`. Per-session handoffs (`HANDOFF.<session_id>.json`,
+//!    `HANDOFF.latest.<role_id>.json`, `HANDOFF.claimed.*`; gsd-core v1.24.0) are not
+//!    listed here: the dashboard reads them for its pause state (quick task
+//!    261201-89h), and docs/GSD-CORE-SYNC.md Next-sync item 11 records what listing
+//!    them needs.
 //! 3. **Checkpoints.** Only phase directories of the current milestone are read. A
 //!    checkpoint of a ROADMAP-complete phase, or whose `status` is terminal, is not a
 //!    record.
