@@ -771,6 +771,13 @@ pub enum PromptProfile {
     Executor,
 }
 
+/// The templated entry standing for every per-session handoff the state reader
+/// reads. `<key>` is `<session_id>`, `latest.<role_id>` or
+/// `claimed.<role_id>.<session_id>` (gsd-core v1.24.0, ADR-4962). Its digest is
+/// [`family_digest`], taken over the reader's own bounded enumeration (quick
+/// task 261201-89h, I-89h-6).
+pub const KEYED_HANDOFF_FAMILY: &str = ".planning/HANDOFF.<key>.json";
+
 /// Every file whose bytes could reach a model prompt, and which profile reads it.
 ///
 /// **Recorded, not consulted (WR-01).** The digests of these files are recorded
@@ -786,7 +793,15 @@ pub enum PromptProfile {
 ///
 /// `HANDOFF` is here in **both** its spellings because `state_reader` reads
 /// either (`HANDOFF.json` first, then `HANDOFF.md`), and a list naming only one
-/// would be under-broad by exactly one file. `ProjectState` is parsed from
+/// would be under-broad by exactly one file. The per-session family gsd-core
+/// v1.24.0 writes (`HANDOFF.<session_id>.json`, `HANDOFF.latest.<role_id>.json`,
+/// `HANDOFF.claimed.<role_id>.<session_id>.json`) is listed too, because
+/// `state_reader` reads it into the same `pause_context` (quick task
+/// 261201-89h): as ONE templated entry, [`KEYED_HANDOFF_FAMILY`], with an
+/// aggregate digest. One entry rather than one per file, because a later
+/// handoff under a new name must still be drift (a per-file list recorded at
+/// opt-in has no entry for it to be compared against) and the record keeps one
+/// entry per list entry. `ProjectState` is parsed from
 /// `STATE.md` *and* the `HANDOFF` file; `RoadmapPhase` from `ROADMAP.md` — see
 /// the state reader's `Untrusted` fields, which are authoritative for that.
 ///
@@ -799,6 +814,7 @@ pub const DISCLOSED_PROMPT_INPUTS: &[(&str, PromptProfile)] = &[
     (".planning/ROADMAP.md", PromptProfile::ModelSeam),
     (".planning/HANDOFF.json", PromptProfile::ModelSeam),
     (".planning/HANDOFF.md", PromptProfile::ModelSeam),
+    (KEYED_HANDOFF_FAMILY, PromptProfile::ModelSeam),
 ];
 
 /// A SHA-256 digest of one file under `project_root`, or `None` if it is absent
@@ -811,6 +827,52 @@ pub const DISCLOSED_PROMPT_INPUTS: &[(&str, PromptProfile)] = &[
 fn file_digest(project_root: &Path, relative: &str) -> Option<String> {
     let bytes = std::fs::read(project_root.join(relative)).ok()?;
     Some(crate::journal::sha256_digest(&bytes))
+}
+
+/// One SHA-256 over the per-session handoff family under `project_root`, or
+/// `None` when it has no member (an absent fixed file's digest, too).
+///
+/// The manifest is built from the state reader's OWN bounded enumeration
+/// ([`crate::state_reader::session_handoffs::keyed_handoff_names`], at most 64
+/// grammar-valid names in byte order) and bounded body read
+/// ([`crate::state_reader::session_handoffs::read_keyed_handoff_text`]): per
+/// name, the name, a NUL, the member's `sha256:` digest or the marker
+/// `refused`, and a newline. One enumeration serves both the read and the
+/// disclosure, so the disclosure is never narrower than the read: a member
+/// appearing, changing or vanishing moves the digest, a member the reader
+/// refuses still counts by name, and a name past the 64-name bound the reader
+/// never reads moves nothing (quick task 261201-89h, I-89h-6).
+fn family_digest(project_root: &Path) -> Option<String> {
+    use crate::state_reader::session_handoffs::{keyed_handoff_names, read_keyed_handoff_text};
+    let planning = project_root.join(".planning");
+    let names = keyed_handoff_names(&planning);
+    if names.is_empty() {
+        return None;
+    }
+    let mut manifest: Vec<u8> = Vec::new();
+    for name in &names {
+        manifest.extend_from_slice(name.as_bytes());
+        manifest.push(0);
+        match read_keyed_handoff_text(&planning.join(name)) {
+            Some(text) => {
+                manifest
+                    .extend_from_slice(crate::journal::sha256_digest(text.as_bytes()).as_bytes());
+            }
+            None => manifest.extend_from_slice(b"refused"),
+        }
+        manifest.push(b'\n');
+    }
+    Some(crate::journal::sha256_digest(&manifest))
+}
+
+/// The digest of one disclosed entry: [`family_digest`] for the templated
+/// per-session handoff family, [`file_digest`] for every fixed path.
+fn input_digest(project_root: &Path, relative: &str) -> Option<String> {
+    if relative == KEYED_HANDOFF_FAMILY {
+        family_digest(project_root)
+    } else {
+        file_digest(project_root, relative)
+    }
 }
 
 /// The disclosed file set with each file's digest as it stands right now.
@@ -827,7 +889,7 @@ pub fn current_prompt_inputs(project_root: &Path) -> Vec<PromptInput> {
         .iter()
         .map(|(relative, _profile)| PromptInput {
             path: (*relative).to_string(),
-            digest: file_digest(project_root, relative),
+            digest: input_digest(project_root, relative),
             extra: Default::default(),
         })
         .collect()
@@ -924,7 +986,7 @@ pub fn check_prompt_input_drift(project_root: &Path, opt_in: &DriverOptIn) -> Op
             });
         };
 
-        if recorded.digest != file_digest(project_root, relative) {
+        if recorded.digest != input_digest(project_root, relative) {
             return Some(OptInDrift::Changed {
                 path: (*relative).to_string(),
             });
@@ -3218,5 +3280,109 @@ mod tests {
 
         let canonical = dir.path().canonicalize().unwrap();
         assert_eq!(added[0].1, canonical);
+    }
+
+    // --- quick-261201-89h: the per-session handoff family ------------------
+
+    fn family_entry(root: &Path) -> crate::config::PromptInput {
+        current_prompt_inputs(root)
+            .into_iter()
+            .find(|entry| entry.path == KEYED_HANDOFF_FAMILY)
+            .expect("the keyed handoff family is a disclosed entry")
+    }
+
+    fn planning_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".planning")).unwrap();
+        for (name, body) in files {
+            std::fs::write(dir.path().join(".planning").join(name), body).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn the_keyed_family_is_one_templated_entry_with_no_digest_when_absent() {
+        let dir = planning_with(&[]);
+        let inputs = current_prompt_inputs(dir.path());
+        assert_eq!(inputs.len(), DISCLOSED_PROMPT_INPUTS.len());
+        assert_eq!(DISCLOSED_PROMPT_INPUTS.len(), 6);
+        let entry = family_entry(dir.path());
+        assert_eq!(entry.path, ".planning/HANDOFF.<key>.json");
+        assert_eq!(entry.digest, None);
+    }
+
+    #[test]
+    fn the_family_digest_moves_with_exactly_the_members_the_reader_reads() {
+        let dir = planning_with(&[("HANDOFF.s1.json", r#"{"next_action":"a"}"#)]);
+        let planning = dir.path().join(".planning");
+        let digest = |dir: &tempfile::TempDir| family_entry(dir.path()).digest;
+        let first = digest(&dir).expect("a member gives a digest");
+        assert!(first.starts_with("sha256:"));
+
+        // Changing a member's bytes moves it.
+        std::fs::write(planning.join("HANDOFF.s1.json"), r#"{"next_action":"b"}"#).unwrap();
+        let changed = digest(&dir).unwrap();
+        assert_ne!(changed, first);
+
+        // Another keyed member moves it.
+        std::fs::write(planning.join("HANDOFF.latest.reviewer.json"), "{}").unwrap();
+        let two = digest(&dir).unwrap();
+        assert_ne!(two, changed);
+
+        // A non-grammar name and the legacy file (its own entry) do not.
+        std::fs::write(planning.join("HANDOFF.s1.json.bak"), "x").unwrap();
+        std::fs::write(planning.join("HANDOFF.json"), "{}").unwrap();
+        assert_eq!(digest(&dir).unwrap(), two);
+
+        // A member the reader refuses still counts by appearing.
+        std::fs::create_dir(planning.join("HANDOFF.s2.json")).unwrap();
+        let refused = digest(&dir).unwrap();
+        assert_ne!(refused, two);
+
+        // A member vanishing moves it back.
+        std::fs::remove_dir(planning.join("HANDOFF.s2.json")).unwrap();
+        assert_eq!(digest(&dir).unwrap(), two);
+    }
+
+    #[test]
+    fn the_family_digest_stops_at_the_readers_64_name_bound() {
+        let dir = planning_with(&[]);
+        let planning = dir.path().join(".planning");
+        for i in 0..64 {
+            std::fs::write(planning.join(format!("HANDOFF.m{i:02}.json")), "{}").unwrap();
+        }
+        let base = family_entry(dir.path()).digest.unwrap();
+        // A 65th name that sorts after the 64 is never read: nothing moves.
+        std::fs::write(planning.join("HANDOFF.z.json"), "{}").unwrap();
+        assert_eq!(family_entry(dir.path()).digest.unwrap(), base);
+        // One that sorts before them displaces the last: the digest moves.
+        std::fs::write(planning.join("HANDOFF.a.json"), "{}").unwrap();
+        assert_ne!(family_entry(dir.path()).digest.unwrap(), base);
+    }
+
+    #[test]
+    fn a_keyed_handoff_appearing_after_opt_in_is_drift() {
+        let dir = planning_with(&[]);
+        std::fs::write(dir.path().join("CLAUDE.md"), "# Project\n").unwrap();
+        let mut config = empty_config();
+        add_project(&mut config, &visible("opted"), dir.path()).unwrap();
+        record_opt_in(&mut config, "opted").unwrap();
+        let record = config.projects["opted"]
+            .driver_opt_in
+            .clone()
+            .expect("opted in");
+        assert_eq!(check_prompt_input_drift(dir.path(), &record), None);
+
+        std::fs::write(
+            dir.path().join(".planning/HANDOFF.s1.json"),
+            r#"{"next_action":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            check_prompt_input_drift(dir.path(), &record),
+            Some(OptInDrift::Changed {
+                path: ".planning/HANDOFF.<key>.json".to_string()
+            })
+        );
     }
 }

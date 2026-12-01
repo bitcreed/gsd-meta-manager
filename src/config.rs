@@ -379,11 +379,18 @@ pub struct DriverOptIn {
 /// record disagree with the binary about what it does. The *list* is recorded —
 /// so the disclosure the user approved is what gets rendered back — while the
 /// label describing each entry comes from the code that does the reading.
+///
+/// An entry is one project-relative file, or the one templated entry
+/// [`crate::registry::KEYED_HANDOFF_FAMILY`] whose digest covers every
+/// per-session handoff the state reader reads (quick task 261201-89h).
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct PromptInput {
     /// The file's path **relative to the project root** — `CLAUDE.md`,
-    /// `.planning/STATE.md`. Relative rather than absolute so a record survives
-    /// the project being moved or the config being synced between machines.
+    /// `.planning/STATE.md` — or the one templated entry for the per-session
+    /// handoff family (`.planning/HANDOFF.<key>.json`), whose digest covers every
+    /// member the state reader reads. Relative rather than absolute so a record
+    /// survives the project being moved or the config being synced between
+    /// machines.
     pub path: String,
     /// The `sha256:`-prefixed digest of the file's bytes at opt-in time, or
     /// `None` for a file that **did not exist** then.
