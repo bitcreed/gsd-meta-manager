@@ -13705,7 +13705,19 @@ fn build_defaults_entries(
     push(cat, "agent_skills", v, k, false, ConfigHelp::new(
         "Map of agent types to the skill entries each gets, e.g. gsd-planner to a skills list; edited in the file.",
     ).since("v1.01.0"));
-    let (v, k) = opt_bool(config.parallelization);
+    // `parallelization` is one setting in two shapes (a boolean, or an object
+    // whose `enabled` holds it); this row shows the value gsd-core v1.24.0's
+    // loader resolves for either (quick task 261201-89l, I-89l-1, I-89l-4).
+    let (v, k) = match config.parallelization.as_ref() {
+        Some(crate::state_reader::config_json::ParallelizationSetting::Malformed(raw)) => (
+            format!(
+                "{} (malformed: not a boolean or a parallelization object)",
+                crate::state_reader::config_secrets::display_config_value("parallelization", raw)
+            ),
+            ConfigValueKind::ReadOnly,
+        ),
+        _ => opt_bool(config.parallelization_enabled()),
+    };
     push(
         cat,
         "parallelization",
@@ -13713,7 +13725,7 @@ fn build_defaults_entries(
         k,
         false,
         ConfigHelp::new(
-            "Runs plans that share no files at the same time instead of one after another.",
+            "Shorthand for parallelization.enabled: runs plans that share no files at the same time. On the object form it edits only enabled and keeps the other members.",
         ),
     );
     let (v, k) = opt_bool(pwf.and_then(|w| w.auto_advance));
@@ -14282,6 +14294,13 @@ fn passthrough_pairs(
         // `AuditConfig::extra` and must be walked to stay visible.
         if let Some(block) = config.audit.as_ref() {
             take("audit.", &block.extra);
+        }
+        // `parallelization` is a boolean or an object (quick task 261201-89l);
+        // only the object carries members to walk.
+        if let Some(crate::state_reader::config_json::ParallelizationSetting::Block(block)) =
+            config.parallelization.as_ref()
+        {
+            take("parallelization.", &block.extra);
         }
     }
 
@@ -15254,10 +15273,7 @@ fn set_config_value(
                 config.commit_docs = Some(b);
                 return true;
             }
-            "parallelization" => {
-                config.parallelization = Some(b);
-                return true;
-            }
+            "parallelization" => return config.set_parallelization_enabled(Some(b)),
             "search_gitignored" => {
                 config.search_gitignored = Some(b);
                 return true;
@@ -16050,8 +16066,18 @@ fn clear_config_value(config: &mut crate::state_reader::config_json::GsdConfig, 
             config.commit_docs = None;
             true
         }
+        // A malformed value goes whole: the TUI's one repair path (I-89l-4).
+        // Otherwise only the shorthand/`enabled` setting is cleared, in the
+        // file's own shape.
         "parallelization" => {
-            config.parallelization = None;
+            if matches!(
+                config.parallelization,
+                Some(ParallelizationSetting::Malformed(_))
+            ) {
+                config.parallelization = None;
+            } else {
+                config.set_parallelization_enabled(None);
+            }
             true
         }
         "search_gitignored" => {
@@ -16947,8 +16973,8 @@ fn mutate_config_entry(
                     true
                 }
                 "parallelization" => {
-                    config.parallelization = Some(!config.parallelization.unwrap_or(false));
-                    true
+                    let now = !config.parallelization_enabled().unwrap_or(false);
+                    config.set_parallelization_enabled(Some(now))
                 }
                 "search_gitignored" => {
                     config.search_gitignored = Some(!config.search_gitignored.unwrap_or(false));
@@ -18395,6 +18421,7 @@ mod tests {
         "graphify",
         "hooks",
         "intel",
+        "parallelization",
         "plan_review",
         "planner",
         "planning",
@@ -27677,7 +27704,8 @@ mod tests {
         let started = std::time::Instant::now();
         match save_project_config_within(root, &cached, std::time::Duration::from_secs(1), |c| {
             c.commit_docs = Some(true);
-            c.parallelization = Some(false);
+            c.parallelization =
+                Some(crate::state_reader::config_json::ParallelizationSetting::Flag(false));
             true
         }) {
             ProjectSave::Failed { status, .. } => {
@@ -41166,5 +41194,92 @@ mod tests {
             }
             *screen.menu.borrow_mut() = None;
         }
+    }
+
+    /// Quick task 261201-89l, I-89l-1 and I-89l-4: the `parallelization` row
+    /// shows what gsd-core v1.24.0's loader resolves
+    /// (`src/config-loader.cts:1217-1222`) and edits one setting in the file's
+    /// own shape.
+    #[test]
+    fn parallelization_shorthand_row_follows_gsd_cores_loader() {
+        use crate::state_reader::config_json::parse_gsd_config;
+        let parse = |text: &str| parse_gsd_config(text).expect("fixture parses");
+        let row = |c: &crate::state_reader::config_json::GsdConfig| {
+            build_defaults_entries(c)
+                .into_iter()
+                .find(|e| e.key == "parallelization")
+                .expect("the parallelization row exists")
+        };
+
+        let r = row(&parse(r#"{"parallelization": false}"#));
+        assert!(r.value == "false" && matches!(r.kind, ConfigValueKind::Bool));
+        let r = row(&parse(
+            r#"{"parallelization": {"enabled": false, "task_level": true}}"#,
+        ));
+        assert!(r.value == "false" && matches!(r.kind, ConfigValueKind::Bool));
+        for text in [
+            r#"{"parallelization": {"max_concurrent_agents": 5}}"#,
+            r#"{"parallelization": {}}"#,
+            r#"{}"#,
+        ] {
+            let r = row(&parse(text));
+            assert!(
+                matches!(r.kind, ConfigValueKind::Unset(_)),
+                "{text}: {:?}",
+                r.kind
+            );
+            assert_eq!(r.builtin_default, Some("true"), "{text}");
+        }
+        let r = row(&parse(r#"{"parallelization": 5}"#));
+        assert!(matches!(r.kind, ConfigValueKind::ReadOnly));
+        assert!(r.value.starts_with("5 (malformed"), "{}", r.value);
+
+        // Edits keep the file's shape, whichever entry point the tab uses.
+        let pointer = |c: &crate::state_reader::config_json::GsdConfig, p: &str| {
+            serde_json::to_value(c).unwrap().pointer(p).cloned()
+        };
+        let block = r#"{"parallelization": {"enabled": true, "task_level": true}}"#;
+        let mut c = parse(block);
+        assert!(set_config_value(&mut c, "parallelization", "false"));
+        assert_eq!(
+            pointer(&c, "/parallelization"),
+            Some(serde_json::json!({"enabled": false, "task_level": true}))
+        );
+        let mut c = parse(block);
+        assert!(mutate_config_entry(
+            &mut c,
+            "parallelization",
+            &ConfigValueKind::Bool
+        ));
+        assert_eq!(pointer(&c, "/parallelization/enabled"), Some(false.into()));
+        assert_eq!(
+            pointer(&c, "/parallelization/task_level"),
+            Some(true.into())
+        );
+        let mut c = parse(block);
+        assert!(clear_config_value(&mut c, "parallelization"));
+        assert_eq!(
+            pointer(&c, "/parallelization"),
+            Some(serde_json::json!({"task_level": true}))
+        );
+        let mut c = parse(r#"{"parallelization": false}"#);
+        assert!(clear_config_value(&mut c, "parallelization"));
+        assert_eq!(pointer(&c, "/parallelization"), None);
+        let mut c = parse(r#"{"parallelization": 5}"#);
+        assert!(!set_config_value(&mut c, "parallelization", "true"));
+        assert!(!mutate_config_entry(
+            &mut c,
+            "parallelization",
+            &ConfigValueKind::Bool
+        ));
+        assert!(clear_config_value(&mut c, "parallelization"));
+        assert_eq!(pointer(&c, "/parallelization"), None);
+        let mut c = crate::state_reader::config_json::GsdConfig::default();
+        assert!(mutate_config_entry(
+            &mut c,
+            "parallelization",
+            &ConfigValueKind::Unset(Box::new(ConfigValueKind::Bool))
+        ));
+        assert_eq!(pointer(&c, "/parallelization"), Some(true.into()));
     }
 }

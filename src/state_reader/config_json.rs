@@ -116,6 +116,65 @@ impl std::fmt::Debug for ApiKeySetting {
     }
 }
 
+/// The documented OBJECT form of `parallelization`
+/// (`docs/CONFIGURATION.md:996-1006` at gsd-core v1.24.0): `enabled` plus five
+/// members that no gsd-core v1.24.0 code reads (`plan_level`, `task_level`,
+/// `skip_checkpoints`, `max_concurrent_agents`, `min_plans_for_parallel`; they
+/// appear only in `gsd-core/templates/config.json`). Quick task 261201-89l.
+///
+/// Never `deny_unknown_fields`: members this build does not know land in
+/// `extra` and are written back (see [`ExtraKeys`]).
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+pub struct ParallelizationConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_level: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_level: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_checkpoints: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_agents: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_plans_for_parallel: Option<u32>,
+    /// See [`ExtraKeys`].
+    #[serde(flatten)]
+    pub extra: ExtraKeys,
+}
+
+/// The value of the top-level `parallelization` key, which gsd-core v1.24.0
+/// types as "a boolean, or an object whose `enabled` field holds it"
+/// (`src/config-loader.cts:229-230`, the `CONFIG_KEY_ALIASES` entry at `:253`;
+/// resolution at `:1217-1222`: a boolean is the value, an object with an
+/// `enabled` key yields that member unvalidated, anything else yields the
+/// built-in default `true`). Quick task 261201-89l, I-89l-1, I-89l-4.
+///
+/// **The bug this fixes.** The field was `Option<bool>`, so a file carrying the
+/// object form (gsd-core's older config template still ships it) failed
+/// [`parse_gsd_config`] as a whole: no Config rows, no save.
+///
+/// - `Flag(b)`: the shorthand `config-new-project` and `config-set
+///   parallelization <bool>` write.
+/// - `Block(..)`: the object form.
+/// - `Malformed(value)`: any other non-null shape (a number, a string, an array,
+///   an object whose known member has the wrong type), kept verbatim so a save
+///   round-trips it. Upstream `config-set` stores such values (it has no
+///   `parallelization` value check), so unlike a hand-edit-only shape this one
+///   can come from gsd-core itself.
+///
+/// `Flag` is first so a JSON boolean is never captured by the catch-all. JSON
+/// `null` is `None` one level up. This build's [`NULL_BARRIER_SECTIONS`]
+/// excludes the key (`CONTEXT.md:416`: its flat spelling is a legitimate
+/// boolean, so it is outside the #5096 null barrier).
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum ParallelizationSetting {
+    Flag(bool),
+    Block(ParallelizationConfig),
+    Malformed(serde_json::Value),
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct GsdConfig {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -127,7 +186,7 @@ pub struct GsdConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_docs: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parallelization: Option<bool>,
+    pub parallelization: Option<ParallelizationSetting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_gitignored: Option<bool>,
     /// A search-provider slot — see [`ApiKeySetting`]. May hold an API key.
@@ -249,6 +308,64 @@ pub struct GsdConfig {
     /// Top-level gsd-core keys this build does not model — see [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
+}
+
+impl GsdConfig {
+    /// The `parallelization` boolean gsd-core v1.24.0's loader resolves
+    /// (`src/config-loader.cts:1217-1222`): a boolean is the value, an object
+    /// holding `enabled` yields it. `None` for an absent key, a block without
+    /// `enabled` and a malformed value (the loader would then use its built-in
+    /// default `true`; the Config row shows that as the unset default).
+    pub fn parallelization_enabled(&self) -> Option<bool> {
+        match self.parallelization.as_ref()? {
+            ParallelizationSetting::Flag(b) => Some(*b),
+            ParallelizationSetting::Block(block) => block.enabled,
+            ParallelizationSetting::Malformed(_) => None,
+        }
+    }
+
+    /// The ONE writer for the `parallelization` shorthand and
+    /// `parallelization.enabled`, which are one setting in two spellings
+    /// (I-89l-1): it keeps the file's own shape. Absent or a boolean stays a
+    /// boolean; an object changes only its `enabled`. `None` clears: a boolean
+    /// key is removed, an object loses only `enabled`. A malformed value is
+    /// never touched: returns `false`.
+    pub fn set_parallelization_enabled(&mut self, value: Option<bool>) -> bool {
+        match (&mut self.parallelization, value) {
+            (Some(ParallelizationSetting::Malformed(_)), _) => false,
+            (Some(ParallelizationSetting::Block(block)), v) => {
+                block.enabled = v;
+                true
+            }
+            (slot, Some(b)) => {
+                *slot = Some(ParallelizationSetting::Flag(b));
+                true
+            }
+            (slot, None) => {
+                *slot = None;
+                true
+            }
+        }
+    }
+
+    /// The object form for editing one member. Absent becomes an empty block, a
+    /// boolean `b` becomes a block with `enabled: b` (lossless: the shorthand
+    /// is the member it abbreviates, I-89l-2). `None` for a malformed value.
+    pub fn parallelization_block_mut(&mut self) -> Option<&mut ParallelizationConfig> {
+        let setting = self
+            .parallelization
+            .get_or_insert_with(|| ParallelizationSetting::Block(ParallelizationConfig::default()));
+        if let ParallelizationSetting::Flag(b) = *setting {
+            *setting = ParallelizationSetting::Block(ParallelizationConfig {
+                enabled: Some(b),
+                ..ParallelizationConfig::default()
+            });
+        }
+        match setting {
+            ParallelizationSetting::Block(block) => Some(block),
+            _ => None,
+        }
+    }
 }
 
 /// The top-level sections gsd-core v1.23.0 reads as an inheritance barrier
@@ -2295,5 +2412,147 @@ mod tests {
         assert!(!serialized.contains("phase_id_convention"));
         assert!(!serialized.contains("claude_md_path"));
         assert!(!serialized.contains("sub_repos"));
+    }
+
+    /// Quick task 261201-89l: the documented object form of `parallelization`
+    /// used to fail the whole file (the field was a plain boolean).
+    #[test]
+    fn parallelization_object_form_parses_and_round_trips() {
+        let input = serde_json::json!({
+            "enabled": true, "plan_level": true, "task_level": false,
+            "skip_checkpoints": true, "max_concurrent_agents": 3,
+            "min_plans_for_parallel": 2
+        });
+        let text = serde_json::json!({ "mode": "yolo", "parallelization": input }).to_string();
+        let config = parse_gsd_config(&text).expect("the object form parses");
+        let Some(ParallelizationSetting::Block(block)) = config.parallelization.as_ref() else {
+            panic!("expected the object form: {:?}", config.parallelization);
+        };
+        assert_eq!(block.enabled, Some(true));
+        assert_eq!(block.plan_level, Some(true));
+        assert_eq!(block.task_level, Some(false));
+        assert_eq!(block.skip_checkpoints, Some(true));
+        assert_eq!(block.max_concurrent_agents, Some(3));
+        assert_eq!(block.min_plans_for_parallel, Some(2));
+        assert!(block.extra.is_empty(), "{:?}", block.extra);
+        let back: serde_json::Value =
+            serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
+        assert_eq!(back.pointer("/parallelization"), Some(&input));
+        assert_eq!(back.pointer("/mode"), Some(&serde_json::json!("yolo")));
+
+        let flag = parse_gsd_config(r#"{"parallelization": false}"#).unwrap();
+        assert_eq!(
+            flag.parallelization,
+            Some(ParallelizationSetting::Flag(false))
+        );
+        let empty = parse_gsd_config(r#"{"parallelization": {}}"#).unwrap();
+        assert_eq!(
+            empty.parallelization,
+            Some(ParallelizationSetting::Block(
+                ParallelizationConfig::default()
+            ))
+        );
+        let absent = parse_gsd_config(r#"{"mode":"yolo"}"#).unwrap();
+        assert!(absent.parallelization.is_none());
+        assert!(!serialize_gsd_config(&absent)
+            .unwrap()
+            .contains("parallelization"));
+
+        let extra = parse_gsd_config(r#"{"parallelization": {"zz_member": 1}}"#).unwrap();
+        let back: serde_json::Value =
+            serde_json::from_str(&serialize_gsd_config(&extra).unwrap()).unwrap();
+        assert_eq!(
+            back.pointer("/parallelization"),
+            Some(&serde_json::json!({"zz_member": 1}))
+        );
+    }
+
+    #[test]
+    fn parallelization_malformed_values_parse_and_round_trip_verbatim() {
+        for bad in [
+            serde_json::json!(5),
+            serde_json::json!("yes"),
+            serde_json::json!([1]),
+            serde_json::json!({"enabled": "yes", "max_concurrent_agents": 7}),
+            serde_json::json!({"max_concurrent_agents": -1}),
+        ] {
+            let text = serde_json::json!({ "mode": "yolo", "parallelization": bad }).to_string();
+            let config = parse_gsd_config(&text).expect("a malformed value never fails the file");
+            assert_eq!(config.mode, "yolo");
+            assert_eq!(
+                config.parallelization,
+                Some(ParallelizationSetting::Malformed(bad.clone()))
+            );
+            let back: serde_json::Value =
+                serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
+            assert_eq!(back.pointer("/parallelization"), Some(&bad));
+        }
+    }
+
+    #[test]
+    fn parallelization_shorthand_setter_keeps_the_files_shape() {
+        let mut c = GsdConfig::default();
+        assert_eq!(c.parallelization_enabled(), None);
+        assert!(c.set_parallelization_enabled(Some(false)));
+        assert_eq!(c.parallelization, Some(ParallelizationSetting::Flag(false)));
+
+        c.parallelization = Some(ParallelizationSetting::Flag(true));
+        assert!(c.set_parallelization_enabled(Some(false)));
+        assert_eq!(c.parallelization, Some(ParallelizationSetting::Flag(false)));
+        assert_eq!(c.parallelization_enabled(), Some(false));
+        assert!(c.set_parallelization_enabled(None));
+        assert_eq!(c.parallelization, None);
+
+        c.parallelization = Some(ParallelizationSetting::Block(ParallelizationConfig {
+            enabled: Some(true),
+            max_concurrent_agents: Some(3),
+            ..ParallelizationConfig::default()
+        }));
+        assert!(c.set_parallelization_enabled(Some(false)));
+        let Some(ParallelizationSetting::Block(b)) = c.parallelization.as_ref() else {
+            panic!("a block stays a block");
+        };
+        assert_eq!((b.enabled, b.max_concurrent_agents), (Some(false), Some(3)));
+        assert!(c.set_parallelization_enabled(None));
+        let Some(ParallelizationSetting::Block(b)) = c.parallelization.as_ref() else {
+            panic!("clearing a block's enabled keeps the block");
+        };
+        assert_eq!((b.enabled, b.max_concurrent_agents), (None, Some(3)));
+        assert_eq!(c.parallelization_enabled(), None);
+
+        let bad = ParallelizationSetting::Malformed(serde_json::json!(5));
+        c.parallelization = Some(bad.clone());
+        assert!(!c.set_parallelization_enabled(Some(true)));
+        assert!(!c.set_parallelization_enabled(None));
+        assert_eq!(c.parallelization, Some(bad));
+        assert_eq!(c.parallelization_enabled(), None);
+        assert!(c.parallelization_block_mut().is_none());
+
+        // The loader's reading of each shape (config-loader.cts:1217-1222).
+        let read = |text: &str| parse_gsd_config(text).unwrap().parallelization_enabled();
+        assert_eq!(read(r#"{"parallelization": false}"#), Some(false));
+        assert_eq!(
+            read(r#"{"parallelization": {"enabled": false, "task_level": true}}"#),
+            Some(false)
+        );
+        assert_eq!(
+            read(r#"{"parallelization": {"max_concurrent_agents": 5}}"#),
+            None
+        );
+        assert_eq!(read(r#"{"parallelization": {}}"#), None);
+        assert_eq!(read(r#"{"parallelization": null}"#), None);
+        assert_eq!(read("{}"), None);
+
+        // A member edit on a boolean converts it losslessly (I-89l-2).
+        let mut c = GsdConfig {
+            parallelization: Some(ParallelizationSetting::Flag(false)),
+            ..GsdConfig::default()
+        };
+        c.parallelization_block_mut().unwrap().task_level = Some(true);
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(
+            v.pointer("/parallelization"),
+            Some(&serde_json::json!({"enabled": false, "task_level": true}))
+        );
     }
 }
