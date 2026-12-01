@@ -356,6 +356,55 @@ fn bracket_parts(text: &str) -> Option<BracketParts<'_>> {
     })
 }
 
+/// A whole qualified scope head, `CODE.MM-PP[.SS]` and nothing after it (no slug,
+/// no plan): the pieces of [`bracket_token_re`], anchored at the end.
+/// Groups: 1=code, 2=milestone, 3=the phase token.
+fn qualified_head_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^([A-Za-z][A-Za-z0-9_]*)\.([1-9][0-9]{2,}|[0-9]{2})-([0-9]+(?:\.[0-9]+)?)$")
+            .unwrap()
+    })
+}
+
+/// The leading phase token of a directory name under the legacy rule:
+/// `^(\d+[A-Z]?(?:\.\d+)*)`, case-insensitive, as written. `None` when the name
+/// does not start with a digit. The rule `owner_items::scan::dir_token` applies
+/// (which returns the whole name instead of `None`).
+fn legacy_dir_token(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    let mut end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if end == 0 {
+        return None;
+    }
+    if bytes.get(end).is_some_and(u8::is_ascii_alphabetic) {
+        end += 1;
+    }
+    while bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+    }
+    Some(name[..end].to_string())
+}
+
+/// The canonical [`PhaseNum`] spelling of a numeric scope head, `PP[.SS]` (one
+/// segment before the decimal tail). Under milestone-prefixed the head may be the
+/// whole `M-NN` (`03-01`, from `03-01-02`). `None` for anything else.
+fn numeric_scope_phase(head: &str, convention: PhaseIdConvention) -> Option<String> {
+    let milestone_prefixed =
+        convention == PhaseIdConvention::MilestonePrefixed && head.contains('-');
+    let single = !head.contains('-')
+        && head
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    if !milestone_prefixed && !single {
+        return None;
+    }
+    PhaseNum::parse(head).map(|num| num.to_string())
+}
+
 /// Leading zeros stripped as text, never through an integer parse, so a digit
 /// run of any length neither wraps nor panics. An all-zero run is `0`.
 fn depad(digits: &str) -> &str {
@@ -1133,6 +1182,149 @@ impl IdentityContext {
             return false;
         }
         super::roadmap_md::is_sentinel_phase(id.trim())
+    }
+
+    /// The phase a directory of `phases/` (or an archive root) belongs to: **the
+    /// one shared directory-to-phase helper** every consumer outside the state
+    /// reader uses instead of re-deriving an id from a directory name (D-15). It
+    /// reads only the name; `None` means the name carries no phase id and the
+    /// caller abstains.
+    ///
+    /// - **Legacy** (and a custom project's non-custom names): exactly the token
+    ///   `owner_items::scan::dir_token` returns, `^(\d+[A-Z]?(?:\.\d+)*)`, as
+    ///   written (`07.1-alpha` is `07.1`, `03-01-alpha` is `03`), and `None` for a
+    ///   name with no leading digit.
+    /// - **Milestone-prefixed**: the whole `M-NN` token upstream's
+    ///   `extractPhaseToken` reads (`03-01-alpha` is `03-01`, `03-alpha` is `03`,
+    ///   `14-2026-photos` is `14`: a continuation of three or more digits is a slug
+    ///   word, #2232), after an optional project-code prefix. This is the rule
+    ///   `phase_dir_matches` uses, and it fixes the five places that read
+    ///   `03-01-alpha` as phase `3`.
+    /// - **Custom**: the id [`Self::dir_owner`] finds (the marker, else the longest
+    ///   declared prefix: `CCM-AUTH-login` is `AUTH`); a name no id owns falls to
+    ///   the numeric rule.
+    /// - **Bracket**: the canonical qualified key of a bracket directory
+    ///   (`GSD.02-05-real-work` is `GSD.02-05`, `GSD.02-05.03-sub` is
+    ///   `GSD.02-05.03`; the phase segments are padded canonically, as
+    ///   [`bracket_key`] folds them); a malformed one (`GSD.2-07-bad`,
+    ///   `GSD.02-12A-x`) is `None`; a legacy-named directory in the migration
+    ///   window (`12-legacy`) is its numeric token.
+    ///
+    /// Consumed by 40-04 (owner items, browser) and 40-05 (agents, worktrees).
+    pub fn dir_phase_id(&self, dir_name: &str) -> Option<String> {
+        if self.is_bracket() {
+            return match bracket_token_re().captures(dir_name) {
+                Some(caps) => {
+                    let token = caps[3]
+                        .split('.')
+                        .map(canonical_pad)
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    qualified_key(&caps[1], &caps[2], &token)
+                }
+                None => legacy_dir_token(dir_name),
+            };
+        }
+        if self.is_custom() {
+            if let Some(owner) = self.dir_owner(dir_name) {
+                return Some(owner);
+            }
+        }
+        match self.config.convention {
+            PhaseIdConvention::MilestonePrefixed => {
+                let stripped = super::disk_status::strip_project_code_prefix(dir_name);
+                let token = super::disk_status::upstream_dir_token(stripped);
+                token
+                    .starts_with(|c: char| c.is_ascii_digit())
+                    .then_some(token)
+            }
+            PhaseIdConvention::Legacy | PhaseIdConvention::Bracket => legacy_dir_token(dir_name),
+        }
+    }
+
+    /// The phase and plan a commit scope or plan id names (D-16): `05-01` is
+    /// phase `5`, plan `1`. **Best effort that abstains** (`None`) rather than
+    /// guess, which is what makes it safe for attribution that is display-only:
+    ///
+    /// - **numeric** (Legacy; and MilestonePrefixed for the two-part form):
+    ///   `PP[.SS]-NN`, the phase as the canonical [`PhaseNum`] spelling
+    ///   (`05-01` is (`5`, 1), `07.1-03` is (`7.1`, 3)). Under MilestonePrefixed
+    ///   the three-part `03-01-02` is plan 2 of phase `3-01`;
+    /// - **custom**: `{id}-NN` for the declared (or marker) id that owns the head,
+    ///   exactly (so the longest id wins: `AUTH-2-01` is `AUTH-2`, never `AUTH`),
+    ///   also spelled as upstream's `normalizePhaseName` writes it (`SETUP-2`
+    ///   writes `02-01`). When two declared ids could own the text (`02-01` in a
+    ///   project that declares both `SETUP-2` and `2`) it is **ambiguous: `None`**
+    ///   (T-40-19); text no declared id owns is read numerically;
+    /// - **bracket**: a qualified `CODE.MM-PP[.SS]-NN` is that phase's key
+    ///   (`GSD.01-05-02` is (`GSD.01-05`, 2)); an unqualified `PP[.SS]-NN` is a
+    ///   phase of the active milestone (`05-01` is (`GSD.02-05`, 1)), and `None`
+    ///   when no milestone is active, because gsd-core always spells scopes and
+    ///   plan stems unqualified (a phase of another milestone cannot be told
+    ///   from the active one).
+    ///
+    /// The text must be exactly the id: a slug, a path or a trailing word makes it
+    /// `None`. The phase is a reader-validated spelling (`resolve`, `qualified_key`
+    /// or a canonical [`PhaseNum`]), never the text itself. Consumed by 40-05
+    /// (agent and fixer attribution).
+    pub fn plan_scope(&self, text: &str) -> Option<(String, u32)> {
+        let text = text.trim();
+        let (head, plan) = text.rsplit_once('-')?;
+        if plan.is_empty() || !plan.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let plan: u32 = plan.parse().ok()?;
+        if self.is_bracket() {
+            return self.bracket_scope_phase(head).map(|phase| (phase, plan));
+        }
+        if self.is_custom() {
+            let mut owners: Vec<&str> = Vec::new();
+            for id in self.ids() {
+                let writes = custom_fold(id) == custom_fold(head)
+                    || (is_legacy_shaped(id) || id.contains('-'))
+                        && super::disk_status::upstream_normalize_phase_name(id) == head;
+                if writes
+                    && !owners
+                        .iter()
+                        .any(|seen| custom_fold(seen) == custom_fold(id))
+                {
+                    owners.push(id);
+                }
+            }
+            return match owners.as_slice() {
+                [one] => Some(((*one).to_string(), plan)),
+                [] => numeric_scope_phase(head, self.config.convention).map(|p| (p, plan)),
+                _ => None,
+            };
+        }
+        numeric_scope_phase(head, self.config.convention).map(|p| (p, plan))
+    }
+
+    /// The qualified key of the bracket phase a scope head (`05`, `05.03`,
+    /// `GSD.01-05`) names: see [`Self::plan_scope`].
+    fn bracket_scope_phase(&self, head: &str) -> Option<String> {
+        if let Some(caps) = qualified_head_re().captures(head) {
+            let token = caps[3]
+                .split('.')
+                .map(canonical_pad)
+                .collect::<Vec<_>>()
+                .join(".");
+            return qualified_key(&caps[1], &caps[2], &token);
+        }
+        let active = self.active_milestone.as_deref()?;
+        let mut segments = head.split('.');
+        let phase = segments.next()?;
+        let sub = segments.next();
+        let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if segments.next().is_some() || !numeric(phase) || sub.is_some_and(|s| !numeric(s)) {
+            return None;
+        }
+        let (code, milestone) = active.split_once('.')?;
+        let token = match sub {
+            Some(sub) => format!("{}.{}", canonical_pad(phase), canonical_pad(sub)),
+            None => canonical_pad(phase),
+        };
+        qualified_key(code, milestone, &token)
     }
 
     /// The phase a prose field (STATE.md's `current_phase`, a handoff, a
@@ -2033,6 +2225,204 @@ mod tests {
         assert_eq!(ctx.cmp("GSD.02-99", &long), Less);
         // With no active milestone a numeric id keeps the numeric rule (first).
         assert_eq!(bracket_ctx("next").cmp("09", "GSD.02-05"), Less);
+    }
+
+    // ---- dir_phase_id and plan_scope (D-15, D-16) ---------------------------
+
+    fn mp_ctx() -> IdentityContext {
+        IdentityContext {
+            config: IdentityConfig {
+                convention: PhaseIdConvention::MilestonePrefixed,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_legacy_directory_reads_the_leading_token_as_written() {
+        let ctx = IdentityContext::default();
+        for (dir, expected) in [
+            ("07.1-alpha", Some("07.1")),
+            ("03-01-alpha", Some("03")),
+            ("14-2026-photos", Some("14")),
+            ("12A.1-x", Some("12A.1")),
+            ("5", Some("5")),
+            ("999.1-backlog", Some("999.1")),
+            ("alpha", None),
+            ("AB-29-x", None),
+            (".gitkeep", None),
+            ("", None),
+        ] {
+            assert_eq!(ctx.dir_phase_id(dir).as_deref(), expected, "{dir}");
+        }
+    }
+
+    #[test]
+    fn a_milestone_prefixed_directory_reads_the_whole_m_nn_token() {
+        let ctx = mp_ctx();
+        for (dir, expected) in [
+            ("03-01-alpha", Some("03-01")),
+            ("03-alpha", Some("03")),
+            ("14-2026-photos", Some("14")),
+            ("CK-03-01-alpha", Some("03-01")),
+            // A leading project code is stripped, as `phase_dir_matches` does.
+            ("M1-2-slug", Some("2")),
+            ("alpha", None),
+        ] {
+            assert_eq!(ctx.dir_phase_id(dir).as_deref(), expected, "{dir}");
+        }
+    }
+
+    #[test]
+    fn a_custom_directory_belongs_to_its_owner_id() {
+        let td = TempDir::new().unwrap();
+        let planning = td.path().join(".planning");
+        write(
+            &planning.join("phases/CCM-PRODUCT-BOUNDARY-product-boundary/.phase-id"),
+            "PRODUCT-BOUNDARY\n",
+        );
+        write(&planning.join("phases/CCM-AUTH-login/PLAN.md"), "");
+        write(&planning.join("phases/02-two/PLAN.md"), "");
+        let roadmap = "### Phase PRODUCT-BOUNDARY: Product boundary\n\n### Phase AUTH: Login\n";
+        let ctx = IdentityContext::build(custom_config(Some("CCM")), Some(roadmap), &planning, "");
+        assert_eq!(ctx.dir_phase_id("CCM-AUTH-login").as_deref(), Some("AUTH"));
+        assert_eq!(
+            ctx.dir_phase_id("CCM-PRODUCT-BOUNDARY-product-boundary")
+                .as_deref(),
+            Some("PRODUCT-BOUNDARY")
+        );
+        // A name no id owns falls to the numeric rule, or to nothing.
+        assert_eq!(ctx.dir_phase_id("02-two").as_deref(), Some("02"));
+        assert_eq!(ctx.dir_phase_id("elsewhere"), None);
+    }
+
+    #[test]
+    fn a_bracket_directory_is_its_qualified_key_and_a_malformed_one_is_none() {
+        let ctx = bracket_ctx("v2.0");
+        for (dir, expected) in [
+            ("GSD.02-05-real-work", Some("GSD.02-05")),
+            ("GSD.02-05.03-sub", Some("GSD.02-05.03")),
+            ("gsd.02-05-x", Some("GSD.02-05")),
+            ("GSD.02-5-x", Some("GSD.02-05")),
+            ("GSD.100-01-big", Some("GSD.100-01")),
+            ("GSD.999-01-ice", Some("GSD.999-01")),
+            ("GSD.2-07-bad", None),
+            ("GSD.002-01-bad", None),
+            ("GSD.02-12A-x", None),
+            ("GSD.02-05.03.07-x", None),
+            ("12-legacy", Some("12")),
+            ("alpha", None),
+        ] {
+            assert_eq!(ctx.dir_phase_id(dir).as_deref(), expected, "{dir}");
+        }
+    }
+
+    #[test]
+    fn a_numeric_scope_names_its_phase_and_plan() {
+        let ctx = IdentityContext::default();
+        for (text, expected) in [
+            ("05-01", Some(("5", 1))),
+            ("07.1-03", Some(("7.1", 3))),
+            ("13-1", Some(("13", 1))),
+            ("05", None),
+            ("feat", None),
+            ("05-01-slug", None),
+            ("05-x", None),
+            ("", None),
+            ("99999999999-1", Some(("99999999999", 1))),
+        ] {
+            // The phase is a canonical `PhaseNum` spelling; an overflowing
+            // number is no phase.
+            let got = ctx.plan_scope(text);
+            match expected {
+                Some((phase, plan)) if phase.len() < 10 => {
+                    assert_eq!(got, Some((phase.to_string(), plan)), "{text}")
+                }
+                Some(_) => assert_eq!(got, None, "{text}"),
+                None => assert_eq!(got, None, "{text}"),
+            }
+        }
+        // Milestone-prefixed: the three-part form is plan 2 of phase `3-01`.
+        assert_eq!(
+            mp_ctx().plan_scope("03-01-02"),
+            Some(("3-01".to_string(), 2))
+        );
+        assert_eq!(mp_ctx().plan_scope("05-01"), Some(("5".to_string(), 1)));
+    }
+
+    #[test]
+    fn a_custom_scope_names_the_longest_owning_id_and_abstains_when_ambiguous() {
+        let custom = |declared: &[&str]| IdentityContext {
+            config: custom_config(Some("CCM")),
+            declared: declared.iter().map(|d| (*d).to_string()).collect(),
+            ..Default::default()
+        };
+        let ctx = custom(&["PRODUCT-BOUNDARY", "AUTH", "AUTH-2"]);
+        assert_eq!(
+            ctx.plan_scope("PRODUCT-BOUNDARY-01"),
+            Some(("PRODUCT-BOUNDARY".to_string(), 1))
+        );
+        assert_eq!(
+            ctx.plan_scope("auth-03"),
+            Some(("AUTH".to_string(), 3)),
+            "an id is folded as the directory ownership folds it"
+        );
+        // `AUTH-2-01` is plan 1 of `AUTH-2`, never plan 1 of... `AUTH` (whose
+        // plan would be `AUTH-2`'s own number).
+        assert_eq!(ctx.plan_scope("AUTH-2-01"), Some(("AUTH-2".to_string(), 1)));
+        // `SETUP-2` writes `02-01`; `2` writes the same: ambiguous when both
+        // are declared, owned when only one is.
+        assert_eq!(custom(&["SETUP-2", "2"]).plan_scope("02-01"), None);
+        assert_eq!(
+            custom(&["SETUP-2"]).plan_scope("02-01"),
+            Some(("SETUP-2".to_string(), 1))
+        );
+        assert_eq!(
+            custom(&["AUTH", "2"]).plan_scope("02-01"),
+            Some(("2".to_string(), 1))
+        );
+        // No declared id owns it: the numeric reading.
+        assert_eq!(
+            custom(&["AUTH"]).plan_scope("05-01"),
+            Some(("5".to_string(), 1))
+        );
+        assert_eq!(custom(&["AUTH"]).plan_scope("GHOST-01"), None);
+    }
+
+    #[test]
+    fn a_bracket_scope_resolves_against_the_active_milestone_or_names_its_own() {
+        let ctx = bracket_ctx("v2.0");
+        assert_eq!(ctx.plan_scope("05-01"), Some(("GSD.02-05".to_string(), 1)));
+        assert_eq!(
+            ctx.plan_scope("5.3-02"),
+            Some(("GSD.02-05.03".to_string(), 2))
+        );
+        assert_eq!(
+            ctx.plan_scope("GSD.01-05-02"),
+            Some(("GSD.01-05".to_string(), 2))
+        );
+        assert_eq!(
+            ctx.plan_scope("gsd.02-5.3-01"),
+            Some(("GSD.02-05.03".to_string(), 1))
+        );
+        for none in [
+            "05",
+            "GSD.01-05-02-03",
+            "GSD.2-05-01",
+            "GSD.02-05-x-01",
+            "x-01",
+        ] {
+            assert_eq!(ctx.plan_scope(none), None, "{none}");
+        }
+        // No active milestone: an unqualified scope is attributed to nothing,
+        // a qualified one still names its phase.
+        let none = bracket_ctx("next");
+        assert_eq!(none.plan_scope("05-01"), None);
+        assert_eq!(
+            none.plan_scope("GSD.01-05-02"),
+            Some(("GSD.01-05".to_string(), 2))
+        );
     }
 
     #[test]
