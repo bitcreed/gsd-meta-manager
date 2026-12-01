@@ -326,14 +326,14 @@ Plans:
 **Requirements**: PID-01, PID-02, PID-03, PID-04, PID-05, PID-06
 **Depends on:** Nothing (independent of the Owner Inbox phases; tracks docs/GSD-CORE-SYNC.md "Next sync" item 8) [inferred]
 **Verification:** Automatic (reader unit tests against upstream-shaped fixtures, router conformance against the installed gsd-core 1.24.0 oracle on custom and bracket fixtures, unchanged numeric pins)
-**Plans:** 1/7 plans executed
+**Plans:** 2/7 plans executed
 
 Plans:
 **Wave 1**
 - [x] 40-01-PLAN.md — Tracer: the identity layer and custom ids end to end (config, headings, `.phase-id` markers, ownership, STATE, router command spelling, 9 custom oracle fixtures)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 40-02-PLAN.md — Bracket ids routed end to end: `Bracket` convention, qualified keys, reader intros, `vX.Y` milestones, STATE and directories, the bracket report branch and plan stems, 4 bracket oracle fixtures
+- [x] 40-02-PLAN.md — Bracket ids routed end to end: `Bracket` convention, qualified keys, reader intros, `vX.Y` milestones, STATE and directories, the bracket report branch and plan stems, 4 bracket oracle fixtures
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 40-03-PLAN.md — Bracket grammar in full and ids in free text: M2 dependencies, M4 headings, checklists, sentinels, name-only milestones, STATE prose, handoffs, router prose gates, `dir_phase_id`, `plan_scope`, 2 bracket oracle fixtures
