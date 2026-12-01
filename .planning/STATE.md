@@ -6,10 +6,10 @@ current_phase: 39
 current_phase_name: Check actions through GSD
 status: verifying
 stopped_at: Completed 39-03-PLAN.md
-last_updated: "2026-11-27T06:56:18.853Z"
-last_activity: 2026-11-25
+last_updated: "2026-12-01T11:52:36.442Z"
+last_activity: 2026-11-27
 last_activity_desc: Phase 39 execution started
-state_head: d803a71486919ee14d9b20a895413dde0d83f2b4
+state_head: 03ca0c0708cb1140abcd7faf6d6920671e9fb3c6
 progress:
   total_phases: 6
   completed_phases: 1
@@ -32,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-11-14)
 Phase: 39 (Check actions through GSD) — EXECUTING
 Plan: 3 of 3
 Status: Phase complete — ready for verification
-Last activity: 2026-11-27 - Completed quick task 261127-0ko: Settle prompt stops once UAT rows are recorded; settle confirm button reads Launch prompt session
+Last activity: 2026-12-01 - Completed quick task 261130-mh5: Sync against gsd-core v1.24.0
 
 
 ## Deferred Verification
@@ -604,6 +604,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261125-kfc | TUI registry writes keep external config.json edits; never auto-register gsdmm's own oneoff/driver/envelope dirs | 2026-11-25 | 4881f331 | [261125-kfc-fix-tui-registry-lost-update-on-config-j](./quick/261125-kfc-fix-tui-registry-lost-update-on-config-j/) |
 | 261125-khh | Settle: always launch a new session, let a pending settle be dropped, quote the owner's reason | 2026-11-25 | 81d1d11c | [261125-khh-settle-always-launch-a-new-session-let-a](./quick/261125-khh-settle-always-launch-a-new-session-let-a/) |
 | 261127-0ko | Settle prompt stops once UAT rows are recorded; settle confirm button reads Launch prompt session | 2026-11-27 | d803a714 | [261127-0ko-settle-prompt-stops-once-uat-rows-are-re](./quick/261127-0ko-settle-prompt-stops-once-uat-rows-are-re/) |
+| 261130-mh5 | Sync against gsd-core v1.24.0 | 2026-12-01 | 03ca0c07 | [261130-mh5-sync-against-gsd-core-v1-24-0](./quick/261130-mh5-sync-against-gsd-core-v1-24-0/) |
 
 ## Deferred Items
 
