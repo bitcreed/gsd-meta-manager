@@ -1635,10 +1635,16 @@ mod tests {
         assert!(path.exists(), "the file exists while the lock is held");
         assert!(landing_in_progress(dir.path()));
         // A second take waits its bounded time and refuses; try_ refuses at once.
-        let started = std::time::Instant::now();
+        let sleeps = || crate::driver::lock::RETRY_SLEEPS.with(std::cell::Cell::get);
+        let before = sleeps();
         assert!(try_land_lock(dir.path(), "oneoff-x").is_none());
-        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(
+            sleeps(),
+            before,
+            "try_land_lock refuses at once: no retry sleep"
+        );
         assert!(take_land_lock(dir.path(), "oneoff-x").is_err());
+        assert!(sleeps() > before, "the take waited its bounded time");
         assert!(
             path.exists(),
             "a refused take leaves the holder's file alone"

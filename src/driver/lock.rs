@@ -416,6 +416,8 @@ pub fn acquire_at_with_retry(
                     return Err(refusal);
                 }
                 // Never sleep past the budget: the caller's bound is a bound.
+                #[cfg(test)]
+                RETRY_SLEEPS.with(|sleeps| sleeps.set(sleeps.get() + 1));
                 std::thread::sleep(sleep.min(budget - elapsed));
                 sleep = (sleep * 2).min(MAX_SLEEP);
             }
@@ -502,6 +504,13 @@ pub(crate) fn probe_after_release(path: &Path) -> LockProbe {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Retry sleeps taken by this thread in [`acquire_at_with_retry`], so a test can
+    /// tell a refusal at once from a waited refusal.
+    pub(crate) static RETRY_SLEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
