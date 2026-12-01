@@ -845,20 +845,23 @@ fn plan_frontmatter_superseded(content: &str) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case("superseded"))
 }
 
-/// Read the `status` out of the phase directory's verification artifact.
+/// Read the `status` out of the phase directory's own verification artifact.
 ///
-/// `names` is every `VERIFICATION.md` / `*-VERIFICATION.md` seen in the
-/// directory; [`select_phase_report`] picks the phase's own report from them,
-/// a port of gsd-core's `resolvePhaseArtifactFile` (`src/verification.cts`):
+/// `picked` is the name [`select_phase_report`] chose among the directory's
+/// `VERIFICATION.md` / `*-VERIFICATION.md` files, a port of gsd-core's
+/// `resolvePhaseArtifactFile` (`src/verification.cts:1693-1726`, v1.24.0):
 /// the report spelled with the directory's own phase token first (#3357 /
 /// #3492, so `03-CORRECTION-VERIFICATION.md` no longer outranks
 /// `03-VERIFICATION.md`), then the code-stripped zero-padded spelling the
 /// scaffolder writes (#5931 / PR #6263, gsd-core v1.22.0: `XR-03-demo` and
 /// `5-demo` read `03-` / `05-VERIFICATION.md`), then the sorted-first dashed
-/// report, then a bare `VERIFICATION.md`. The phase-scoped fallback of #3511 is
-/// not ported (quick task 261119-ikn, I-ikn-7). The pick is stable, so a
-/// directory holding several artifacts yields the same status on every read
-/// rather than whatever the filesystem happened to hand back first.
+/// report THAT BELONGS TO THIS PHASE (#3511, `scopeToPhase`,
+/// `phase-id.cts:1656-1658`; quick task 261201-89i), then a bare
+/// `VERIFICATION.md`. Another phase's report is never this phase's:
+/// "returning another phase's artifact as this phase's own is worse than
+/// reporting none". The pick is stable, so a directory holding several
+/// artifacts yields the same status on every read rather than whatever the
+/// filesystem happened to hand back first.
 ///
 /// No artifact, an unreadable file, no leading block, an UNTERMINATED leading
 /// block, or no `status` key yields [`VerificationStatus::Missing`]. A closed
@@ -871,25 +874,28 @@ fn plan_frontmatter_superseded(content: &str) -> bool {
 /// Unterminated is upstream's `extractFrontmatter` returning `{}`, i.e.
 /// `missing`: a body `status:` line is never frontmatter (the
 /// `DEFECT.FRONTMATTER-SCALAR-BROAD-GREP` class, one step further).
-fn read_verification_status(phase_dir: &Path, names: Vec<String>) -> VerificationStatus {
-    let Some(content) = select_phase_report(phase_dir, &names, "VERIFICATION.md")
-        .and_then(|name| read_text_file(phase_dir.join(name)).ok())
-    else {
+fn read_verification_status(phase_dir: &Path, picked: Option<&str>) -> VerificationStatus {
+    let Some(content) = picked.and_then(|name| read_text_file(phase_dir.join(name)).ok()) else {
         return VerificationStatus::Missing;
     };
     verification_status_of(&content)
 }
 
 /// Which of the directory's `<bare>` reports is the phase's own: a port of
-/// gsd-core's `resolvePhaseArtifactFile` (`src/verification.cts`, v1.22.0)
-/// without its #3511 phase-scoping tier. In order:
+/// gsd-core's `resolvePhaseArtifactFile` (`src/verification.cts:1693-1726`,
+/// v1.24.0, including the #3511 phase scoping). In order:
 ///
 /// 1. the dashed candidates (`names` ending in `-<bare>`), sorted;
 /// 2. when any exist, `<token>-<bare>` for the directory's
 ///    [`upstream_dir_token`] as written (`XR-03`, `5`), then for its
 ///    [`upstream_normalize_phase_name`] (`03`, `05`) — the first one listed wins;
-/// 3. else the first sorted dashed candidate;
+/// 3. else the first sorted dashed candidate for which
+///    [`upstream_is_phase_artifact`] holds (`scopeToPhase`; no unfiltered
+///    fallback: an empty result is a real answer);
 /// 4. else the bare `<bare>` itself, when listed.
+///
+/// When the directory name is unavailable (not UTF-8), step 3 stays unscoped,
+/// as upstream with `phaseDirName` omitted (I-89i-5).
 ///
 /// Only a name that the directory listing produced is returned: the token
 /// derived from the untrusted directory name is compared with listed names and
@@ -902,8 +908,9 @@ fn select_phase_report<'a>(phase_dir: &Path, names: &'a [String], bare: &str) ->
         .filter(|n| n.ends_with(&suffix))
         .collect();
     dashed.sort_unstable();
-    if let Some(first) = dashed.first().copied() {
-        if let Some(dir_name) = phase_dir.file_name().and_then(|n| n.to_str()) {
+    if !dashed.is_empty() {
+        let dir_name = phase_dir.file_name().and_then(|n| n.to_str());
+        if let Some(dir_name) = dir_name {
             let token = upstream_dir_token(dir_name);
             let normalized = upstream_normalize_phase_name(&token);
             for spelling in [token, normalized] {
@@ -913,7 +920,13 @@ fn select_phase_report<'a>(phase_dir: &Path, names: &'a [String], bare: &str) ->
                 }
             }
         }
-        return Some(first);
+        let own = dashed
+            .iter()
+            .copied()
+            .find(|n| dir_name.is_none_or(|dir| upstream_is_phase_artifact(n, dir)));
+        if own.is_some() {
+            return own;
+        }
     }
     names.iter().map(String::as_str).find(|n| *n == bare)
 }
@@ -965,15 +978,15 @@ fn leading_block(content: &str) -> LeadingBlock {
     LeadingBlock::Unterminated
 }
 
-/// Read the `status` out of the phase directory's UAT artifact.
+/// Read the `status` out of the phase directory's own UAT artifact.
 ///
 /// Same selection ([`select_phase_report`]: the phase token's own `NN-UAT.md`
-/// first, then sorted-first, then a bare `UAT.md`; gsd-core #3492 / #5931) and
-/// the same byte-zero-anchored parse [`read_verification_status`] uses, for the
-/// same reason: one directory, one answer, on every read. Every failure mode
-/// yields [`UatStatus::Missing`].
-fn read_uat_status(phase_dir: &Path, names: Vec<String>) -> UatStatus {
-    select_phase_report(phase_dir, &names, "UAT.md")
+/// first, then the sorted-first one of THIS phase, then a bare `UAT.md`;
+/// gsd-core #3492 / #5931 / #3511) and the same byte-zero-anchored parse
+/// [`read_verification_status`] uses, for the same reason: one directory, one
+/// answer, on every read. Every failure mode yields [`UatStatus::Missing`].
+fn read_uat_status(phase_dir: &Path, picked: Option<&str>) -> UatStatus {
+    picked
         .and_then(|name| read_text_file(phase_dir.join(name)).ok())
         .and_then(|content| leading_frontmatter_value(&content, "status"))
         .map(|raw| UatStatus::from_raw(&raw))
@@ -1083,9 +1096,9 @@ fn phase_continue_here_blocking(phase_dir: &Path) -> bool {
 /// 1. If not a directory, return NoDirectory
 /// 2. Count files matching *-PLAN.md or PLAN.md
 /// 3. Count files matching *-SUMMARY.md or SUMMARY.md
-/// 4. Check for *-CONTEXT.md or CONTEXT.md
-/// 5. Check for *-RESEARCH.md or RESEARCH.md
-/// 6. Check for *-VERIFICATION.md or VERIFICATION.md
+/// 4. Check for *-CONTEXT.md or CONTEXT.md of this phase (gsd-core #3511 scoping)
+/// 5. Check for *-RESEARCH.md or RESEARCH.md of this phase (gsd-core #3511 scoping)
+/// 6. Check for *-VERIFICATION.md or VERIFICATION.md of this phase (gsd-core #3511 scoping)
 /// 7. Derive status from artifact presence
 pub fn infer_disk_status(phase_dir: &Path) -> DiskInference {
     infer_disk_status_with(phase_dir, PhaseIdConvention::Legacy)
@@ -1150,6 +1163,14 @@ pub(crate) fn infer_disk_status_with(
     let mut uat_names: Vec<String> = Vec::new();
     // Disposition ledgers: collected, and the sorted-first one read after.
     let mut disposition_names: Vec<String> = Vec::new();
+    // The directory's own name, for gsd-core #3511 phase scoping of the CONTEXT /
+    // RESEARCH flags and the VERIFICATION / UAT picks (`roadmap.cts:176-183`,
+    // `core-utils.cts:353-360`). Unavailable (not UTF-8) means unscoped
+    // (I-89i-5). Plan and summary counting stays unscoped, as upstream does: a
+    // PLAN/SUMMARY leading number is a plan sequence number, not a phase number.
+    let phase_dir_name = phase_dir.file_name().and_then(|n| n.to_str());
+    let is_own =
+        |name: &str| phase_dir_name.is_none_or(|dir| upstream_is_phase_artifact(name, dir));
     let mut has_context = false;
     let mut has_research = false;
     let mut has_patterns = false;
@@ -1331,12 +1352,12 @@ pub(crate) fn infer_disk_status_with(
         }
 
         // Match CONTEXT.md or *-CONTEXT.md
-        if name == "CONTEXT.md" || name.ends_with("-CONTEXT.md") {
+        if (name == "CONTEXT.md" || name.ends_with("-CONTEXT.md")) && is_own(&name) {
             has_context = true;
         }
 
         // Match RESEARCH.md or *-RESEARCH.md
-        if name == "RESEARCH.md" || name.ends_with("-RESEARCH.md") {
+        if (name == "RESEARCH.md" || name.ends_with("-RESEARCH.md")) && is_own(&name) {
             has_research = true;
         }
 
@@ -1348,10 +1369,14 @@ pub(crate) fn infer_disk_status_with(
         }
     }
 
-    let has_verification = !verification_names.is_empty();
-    let verification_status = read_verification_status(phase_dir, verification_names);
-    let has_uat = !uat_names.is_empty();
-    let uat_status = read_uat_status(phase_dir, uat_names);
+    // `has_verification` / `has_uat` mean "this phase's own report exists": true
+    // exactly when the scoped pick returned a name (I-89i-2).
+    let verification_pick = select_phase_report(phase_dir, &verification_names, "VERIFICATION.md");
+    let has_verification = verification_pick.is_some();
+    let verification_status = read_verification_status(phase_dir, verification_pick);
+    let uat_pick = select_phase_report(phase_dir, &uat_names, "UAT.md");
+    let has_uat = uat_pick.is_some();
+    let uat_status = read_uat_status(phase_dir, uat_pick);
     let continue_here_blocking = phase_continue_here_blocking(phase_dir);
     let review_disposition = read_review_disposition(phase_dir, disposition_names);
 
@@ -1653,10 +1678,18 @@ fn strip_project_code_prefix(name: &str) -> &str {
         .map_or(name, |m| m.as_str())
 }
 
-/// gsd-core's non-bracket `extractPhaseToken` (`phase-id.cts:1235-1273`) with
-/// `derivePhaseTokenSegments` (`:1160-1208`). Splits and char predicates only;
-/// an untrusted name is never byte-indexed.
-fn upstream_dir_token(name: &str) -> String {
+/// gsd-core's `derivePhaseTokenSegments` (`phase-id.cts:1177-1225`, v1.24.0): the
+/// project-code prefix (with its dash), the leading token segments in order, and
+/// whether the first segment was a short letter+digit one (`P0.3`). No segments
+/// means the name's leading segment carries no phase token. Splits and char
+/// predicates only; an untrusted name is never byte-indexed.
+struct TokenSegments {
+    prefix: String,
+    segments: Vec<String>,
+    first_letter_prefixed: bool,
+}
+
+fn derive_phase_token_segments(name: &str) -> TokenSegments {
     static CAPTURE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let capture =
         CAPTURE.get_or_init(|| regex::Regex::new(r"(?is)^([A-Z][A-Z0-9_]*)-([0-9].*)$").unwrap());
@@ -1665,15 +1698,15 @@ fn upstream_dir_token(name: &str) -> String {
         None => (String::new(), name.to_string()),
     };
 
-    let mut pushed: Vec<&str> = Vec::new();
+    let mut segments: Vec<String> = Vec::new();
     let mut first_letter_prefixed = false;
     for (i, seg) in rest.split('-').enumerate() {
         let mut chars = seg.chars();
         if i == 0 {
             if chars.next().is_some_and(|c| c.is_ascii_digit()) {
-                pushed.push(seg);
+                segments.push(seg.to_string());
             } else if is_short_letter_digit_start(seg) {
-                pushed.push(seg);
+                segments.push(seg.to_string());
                 first_letter_prefixed = true;
             } else {
                 break;
@@ -1681,18 +1714,33 @@ fn upstream_dir_token(name: &str) -> String {
         } else if (first_letter_prefixed && chars.next().is_some_and(|c| c.is_ascii_digit()))
             || (!first_letter_prefixed && is_continuation_segment(seg))
         {
-            pushed.push(seg);
+            segments.push(seg.to_string());
         } else {
             break;
         }
     }
-    if pushed.is_empty() {
+    TokenSegments {
+        prefix,
+        segments,
+        first_letter_prefixed,
+    }
+}
+
+/// gsd-core's non-bracket `extractPhaseToken` (`phase-id.cts:1230-1287`) over
+/// [`derive_phase_token_segments`].
+fn upstream_dir_token(name: &str) -> String {
+    let TokenSegments {
+        prefix,
+        mut segments,
+        first_letter_prefixed,
+    } = derive_phase_token_segments(name);
+    if segments.is_empty() {
         return name.to_string();
     }
     // `:1265-1271`: a lowercase digit+letter slug word admitted as a two-digit
     // continuation ("10x") is removed again.
-    if !first_letter_prefixed && pushed.len() > 1 {
-        if let Some(last) = pushed.last() {
+    if !first_letter_prefixed && segments.len() > 1 {
+        if let Some(last) = segments.last() {
             let mut c = last.chars();
             let two_digits = c.next().is_some_and(|x| x.is_ascii_digit())
                 && c.next().is_some_and(|x| x.is_ascii_digit());
@@ -1703,11 +1751,86 @@ fn upstream_dir_token(name: &str) -> String {
                     .iter()
                     .all(|x| x.is_ascii_lowercase() || x.is_ascii_digit())
             {
-                pushed.pop();
+                segments.pop();
             }
         }
     }
-    format!("{prefix}{}", pushed.join("-"))
+    format!("{prefix}{}", segments.join("-"))
+}
+
+/// Whether `file` belongs to the phase directory `dir`: a port of gsd-core
+/// v1.24.0's non-bracket `isPhaseArtifact` (`src/phase-id.cts:1432-1487`), the
+/// predicate behind `scopeToPhase` (`:1656-1658`, a plain filter with no
+/// unfiltered fallback: an empty result is a real answer). Pure string
+/// comparison, no I/O; quick task 261201-89i.
+///
+/// The bracket-convention branch (`:1432-1469`) is the Next-sync item 8
+/// surface (custom/bracket phase identity) and is not ported: a bracket
+/// directory derives no token segments and so gets the include-everything
+/// fail-safe, as upstream's convention-less callers do. Three fail-safes keep
+/// inclusion the safe direction:
+///
+/// 1. a directory with no token segments admits every file (`:1471`);
+/// 2. a token-less file name (`VERIFICATION.md`, `CORRECTION-VERIFICATION.md`)
+///    is admitted (`matchesPhaseTokenCandidates` FIX 2, `:1517-1519`);
+/// 3. a letter-prefixed directory (`P0.3-2-slug`) admits everything it cannot
+///    positively exclude (`:1483`, the bracket-ambiguity fail-safe).
+///
+/// Otherwise the upper-cased file name must start with one of the directory's
+/// token readings (the literal token, the code-stripped token, the leading digit
+/// run), each in its as-written, `normalizePhaseName` and de-padded forms,
+/// followed by `-`, `.` or `_` (`:1497-1555`).
+pub(crate) fn upstream_is_phase_artifact(file: &str, dir: &str) -> bool {
+    let dir_segments = derive_phase_token_segments(dir);
+    if dir_segments.segments.is_empty() {
+        return true;
+    }
+    let literal = upstream_dir_token(dir);
+    let stripped_dir = strip_project_code_prefix(dir);
+    let stripped_token = if stripped_dir != dir {
+        upstream_dir_token(stripped_dir)
+    } else {
+        literal.clone()
+    };
+    // LEADING_DIGIT_RUN_RE `^(\d+)(?:-|$)` (`:1728-1729`).
+    let digits = stripped_dir
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .count();
+    let leading_run: String = stripped_dir.chars().take(digits).collect();
+    let run_ends = stripped_dir.chars().nth(digits).is_none_or(|c| c == '-');
+    let leading_run = if digits > 0 && run_ends {
+        leading_run
+    } else {
+        String::new()
+    };
+
+    let upper = file.to_uppercase();
+    for raw in [literal, stripped_token, leading_run] {
+        if raw.is_empty() {
+            continue;
+        }
+        let normalized = upstream_normalize_phase_name(&raw);
+        let depadded = if raw.chars().all(|c| c.is_ascii_digit()) {
+            let keep = raw.len().saturating_sub(1);
+            let zeros = raw.bytes().take(keep).take_while(|b| *b == b'0').count();
+            raw[zeros..].to_string()
+        } else {
+            raw.clone()
+        };
+        for candidate in [raw, normalized, depadded] {
+            let candidate = candidate.to_uppercase();
+            if let Some(rest) = upper.strip_prefix(candidate.as_str()) {
+                if ["-", ".", "_"].iter().any(|sep| rest.starts_with(sep)) {
+                    return true;
+                }
+            }
+        }
+    }
+    if derive_phase_token_segments(file).segments.is_empty() {
+        return true;
+    }
+    dir_segments.first_letter_prefixed
 }
 
 /// `^[A-Za-z]{1,3}[0-9]` (`phase-id.cts:1189`).
@@ -2496,6 +2619,68 @@ mod tests {
             infer_disk_status(&lettered).verification_status,
             VerificationStatus::Passed
         );
+    }
+
+    /// Every row measured against the installed gsd-core 1.24.0 with
+    /// `require('<config>/gsd-core/bin/lib/phase-id.cjs').isPhaseArtifact(file, dir)`.
+    #[test]
+    fn phase_scope_membership_matches_gsd_core_v1_24_0() {
+        let member = [
+            ("03-VERIFICATION.md", "03-foo"),
+            ("3-VERIFICATION.md", "03-foo"),
+            ("03-CORRECTION-VERIFICATION.md", "03-foo"),
+            ("VERIFICATION.md", "03-foo"),
+            ("CORRECTION-VERIFICATION.md", "03-foo"),
+            ("03.1-VERIFICATION.md", "03-foo"),
+            ("03_VERIFICATION.md", "03-foo"),
+            ("03a-VERIFICATION.md", "03A-foo"),
+            ("03-VERIFICATION.md", "XR-03-demo"),
+            ("xr-03-VERIFICATION.md", "XR-03-demo"),
+            ("05-VERIFICATION.md", "5-demo"),
+            ("05-UAT.md", "05-80-20-cleanup"),
+            ("04-VERIFICATION.md", "foo-bar"),
+            ("04-VERIFICATION.md", "P0.3-2-slug"),
+            ("01.1-VERIFICATION.md", "01.1-foo"),
+            ("03-02-VERIFICATION.md", "03-01-alpha"),
+            ("14-VERIFICATION.md", "14-2026-photos"),
+            ("7-VERIFICATION.md", "007-demo"),
+            ("07.1-UAT.md", "7.1-foo"),
+            ("CK-01-VERIFICATION.md", "CK-01-foundation"),
+            ("01-VERIFICATION.md", "CK-01-foundation"),
+            ("01-VERIFICATION.md", "1-unpadded"),
+            ("10-24-VERIFICATION.md", "10-24-7-autonomy"),
+            ("03-VERIFICATION.md", ".tmpAbC123"),
+        ];
+        let stray = [
+            ("04-VERIFICATION.md", "03-foo"),
+            ("04-VERIFICATION.md", "XR-03-demo"),
+            ("06-VERIFICATION.md", "5-demo"),
+            ("80-UAT.md", "05-80-20-cleanup"),
+            ("01-VERIFICATION.md", "01.1-foo"),
+            ("X1-VERIFICATION.md", "03-foo"),
+            ("01-bg-VERIFICATION.md", "gsd-651-broad-grep-a1b2"),
+            ("2026-VERIFICATION.md", "14-2026-photos"),
+            ("007-VERIFICATION.md", "7-demo"),
+            ("7-UAT.md", "7.1-foo"),
+            ("07-UAT.md", "07.1-foo"),
+            ("03A-VERIFICATION.md", "03-foo"),
+            ("02-VERIFICATION.md", "CK-01-foundation"),
+            ("24-VERIFICATION.md", "10-24-7-autonomy"),
+            ("04-CONTEXT.md", "03-foo"),
+            ("04-HUMAN-UAT.md", "03-foo"),
+        ];
+        for (file, dir) in member {
+            assert!(
+                upstream_is_phase_artifact(file, dir),
+                "{file} belongs to {dir} upstream"
+            );
+        }
+        for (file, dir) in stray {
+            assert!(
+                !upstream_is_phase_artifact(file, dir),
+                "{file} does not belong to {dir} upstream"
+            );
+        }
     }
 
     #[test]

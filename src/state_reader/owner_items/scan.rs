@@ -53,46 +53,11 @@ pub(super) fn dir_token(name: &str) -> String {
     name[..end].to_owned()
 }
 
-/// Whether a name starts with a phase token: a digit, or one to three letters then
-/// a digit (upstream's `derivePhaseTokenSegments` first segment).
-fn has_token(name: &str) -> bool {
-    let first = name.split('-').next().unwrap_or("");
-    let bytes = first.as_bytes();
-    if bytes.first().is_some_and(u8::is_ascii_digit) {
-        return true;
-    }
-    let letters = bytes.iter().take_while(|b| b.is_ascii_alphabetic()).count();
-    (1..=3).contains(&letters) && bytes.get(letters).is_some_and(u8::is_ascii_digit)
-}
-
-/// The legacy `isPhaseArtifact` rule: whether `file` belongs to the phase directory
-/// `dir`. A directory without a token admits every file, a file without a token is
-/// admitted, and otherwise the file's name must start with the directory's token
-/// (padded or de-padded) followed by `-`, `.` or `_`.
-fn is_phase_artifact(file: &str, dir: &str) -> bool {
-    if !has_token(dir) {
-        return true;
-    }
-    let token = dir_token(dir);
-    let digits = token.bytes().take_while(u8::is_ascii_digit).count();
-    let lead = &token[..digits];
-    let mut candidates = vec![token.clone()];
-    if digits > 0 {
-        candidates.push(lead.to_owned());
-        candidates.push(format!("{:0>2}{}", lead, &token[digits..]));
-        if digits == token.len() {
-            let depadded = lead.trim_start_matches('0');
-            candidates.push(if depadded.is_empty() { "0" } else { depadded }.to_owned());
-        }
-    }
-    let upper = file.to_ascii_uppercase();
-    let hit = candidates.iter().any(|candidate| {
-        upper
-            .strip_prefix(&candidate.to_ascii_uppercase())
-            .is_some_and(|rest| ["-", ".", "_"].iter().any(|sep| rest.starts_with(sep)))
-    });
-    hit || !has_token(file) || dir.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-}
+// `is_phase_artifact`: whether a file belongs to a phase directory. It is the one shared
+// port of gsd-core v1.24.0's non-bracket `isPhaseArtifact` (`disk_status.rs`), which
+// `cmdAuditUat` routes its UAT/VERIFICATION selection through (`uat.cts:125-127`,
+// `scopeToPhase`). Quick task 261201-89i.
+use crate::state_reader::disk_status::upstream_is_phase_artifact as is_phase_artifact;
 
 /// Whether `file` is a UAT document name: contains `-UAT` and ends in `.md`.
 fn is_uat_name(file: &str) -> bool {
