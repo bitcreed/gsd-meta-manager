@@ -1,103 +1,1232 @@
 {
   "version": 1,
-  "generated_at": "2026-11-27T06:21:20.627Z",
+  "generated_at": "2026-12-01T18:36:12.830Z",
   "runtime": "claude-code",
-  "transcript_dir": "/home/blk/.claude/projects/-home-blk-projects-rust-gsd-meta-manager",
+  "transcript_dir": "/home/blk/.local/share/claude-profiles/player-health/projects/-home-blk-projects-rust-gsd-meta-manager",
   "worktree_transcript_dirs": 0,
   "since": null,
   "min_samples": 5,
   "basis": "harness",
-  "sessions": 2,
-  "subagents": 4,
-  "messages": 59,
+  "sessions": 4,
+  "subagents": 179,
+  "messages": 10046,
   "totals": {
-    "tokens": 359412,
-    "cache_read": 3625624,
-    "attributed_to_phase": 328112
+    "tokens": 47494676,
+    "cache_read": 1762949346,
+    "attributed_to_phase": 41142478
   },
   "prices": {
-    "per_task": null,
-    "per_plan_overhead": null,
-    "per_phase": null,
-    "per_quick_task": null,
-    "per_req": null
+    "per_task": {
+      "p25": 46221,
+      "p50": 82676,
+      "p75": 103358,
+      "n": 7,
+      "basis": "harness"
+    },
+    "per_plan_overhead": {
+      "p25": 199897,
+      "p50": 309261,
+      "p75": 371307,
+      "n": 7,
+      "basis": "harness"
+    },
+    "per_phase": {
+      "p25": 6276677,
+      "p50": 7750999,
+      "p75": 11395816,
+      "n": 11,
+      "basis": "harness"
+    },
+    "per_quick_task": {
+      "p25": 431810,
+      "p50": 576739,
+      "p75": 805266,
+      "n": 18,
+      "basis": "harness"
+    },
+    "per_req": {
+      "p25": 1357861,
+      "p50": 1449450,
+      "p75": 2722938,
+      "n": 11,
+      "basis": "harness"
+    }
   },
   "samples": {
-    "per_task": 0,
-    "per_plan_overhead": 0,
-    "per_phase": 0,
-    "per_quick_task": 0,
-    "per_req": 0
+    "per_task": 7,
+    "per_plan_overhead": 7,
+    "per_phase": 11,
+    "per_quick_task": 18,
+    "per_req": 11
   },
-  "fit": null,
+  "fit": {
+    "a": 290335,
+    "b": 76367,
+    "r2": 0.047,
+    "n": 7
+  },
   "by_agent_type": {
+    "gsd-planner": {
+      "runs": 31,
+      "tokens_total": 13309353,
+      "cache_read_total": 481903892,
+      "p50_per_run": 376424
+    },
     "general-purpose": {
-      "runs": 4,
-      "tokens_total": 157043,
-      "cache_read_total": 198643,
-      "p50_per_run": 42981
+      "runs": 77,
+      "tokens_total": 10838466,
+      "cache_read_total": 343164398,
+      "p50_per_run": 81878
     },
-    "orchestrator:/gsd-verify-work": {
-      "runs": 2,
-      "tokens_total": 97585,
-      "cache_read_total": 1578863,
-      "p50_per_run": 48793
+    "gsd-executor": {
+      "runs": 25,
+      "tokens_total": 6689312,
+      "cache_read_total": 383474103,
+      "p50_per_run": 195023
     },
-    "orchestrator:/gsd-secure-phase": {
-      "runs": 1,
-      "tokens_total": 46561,
-      "cache_read_total": 1134158,
-      "p50_per_run": 46561
+    "gsd-phase-researcher": {
+      "runs": 7,
+      "tokens_total": 2836990,
+      "cache_read_total": 129831393,
+      "p50_per_run": 366254
+    },
+    "gsd-pattern-mapper": {
+      "runs": 7,
+      "tokens_total": 1538770,
+      "cache_read_total": 33417972,
+      "p50_per_run": 218268
     },
     "main": {
+      "runs": 3,
+      "tokens_total": 1211469,
+      "cache_read_total": 13331420,
+      "p50_per_run": 59445
+    },
+    "orchestrator:/gsd-execute-phase": {
+      "runs": 6,
+      "tokens_total": 1187301,
+      "cache_read_total": 58029242,
+      "p50_per_run": 177890
+    },
+    "gsd-plan-checker": {
+      "runs": 12,
+      "tokens_total": 1111685,
+      "cache_read_total": 11356955,
+      "p50_per_run": 79672
+    },
+    "orchestrator:/gsd-plan-phase": {
+      "runs": 8,
+      "tokens_total": 1051530,
+      "cache_read_total": 47720413,
+      "p50_per_run": 121885
+    },
+    "orchestrator:/gsd-update": {
+      "runs": 2,
+      "tokens_total": 981178,
+      "cache_read_total": 29469032,
+      "p50_per_run": 490589
+    },
+    "gsd-code-reviewer": {
+      "runs": 4,
+      "tokens_total": 975094,
+      "cache_read_total": 24127809,
+      "p50_per_run": 243364
+    },
+    "gsd-code-fixer": {
+      "runs": 4,
+      "tokens_total": 962461,
+      "cache_read_total": 48117624,
+      "p50_per_run": 219994
+    },
+    "orchestrator:/gsd-discuss-phase": {
+      "runs": 7,
+      "tokens_total": 886972,
+      "cache_read_total": 26154079,
+      "p50_per_run": 122568
+    },
+    "gsd-ui-researcher": {
+      "runs": 2,
+      "tokens_total": 582880,
+      "cache_read_total": 8058603,
+      "p50_per_run": 291440
+    },
+    "orchestrator:/gsd-quick-batch": {
+      "runs": 3,
+      "tokens_total": 570403,
+      "cache_read_total": 32830321,
+      "p50_per_run": 191814
+    },
+    "gsd-verifier": {
+      "runs": 4,
+      "tokens_total": 496010,
+      "cache_read_total": 8196010,
+      "p50_per_run": 133591
+    },
+    "orchestrator:/gsd-code-review": {
+      "runs": 5,
+      "tokens_total": 458653,
+      "cache_read_total": 35621456,
+      "p50_per_run": 99038
+    },
+    "orchestrator:/gsd-quick": {
+      "runs": 4,
+      "tokens_total": 432388,
+      "cache_read_total": 10278012,
+      "p50_per_run": 75945
+    },
+    "gsd-ui-auditor": {
+      "runs": 2,
+      "tokens_total": 370027,
+      "cache_read_total": 5130904,
+      "p50_per_run": 185014
+    },
+    "gsd-security-auditor": {
       "runs": 1,
-      "tokens_total": 31300,
-      "cache_read_total": 243125,
-      "p50_per_run": 31300
+      "tokens_total": 195596,
+      "cache_read_total": 6577990,
+      "p50_per_run": 195596
+    },
+    "Explore": {
+      "runs": 1,
+      "tokens_total": 165496,
+      "cache_read_total": 4635104,
+      "p50_per_run": 165496
+    },
+    "gsd-ui-checker": {
+      "runs": 2,
+      "tokens_total": 147464,
+      "cache_read_total": 194719,
+      "p50_per_run": 73732
     },
     "orchestrator:/gsd-ui-review": {
+      "runs": 3,
+      "tokens_total": 136953,
+      "cache_read_total": 12137612,
+      "p50_per_run": 26337
+    },
+    "orchestrator:/gsd-new-milestone": {
       "runs": 1,
-      "tokens_total": 26923,
-      "cache_read_total": 470835,
-      "p50_per_run": 26923
+      "tokens_total": 97257,
+      "cache_read_total": 2279069,
+      "p50_per_run": 97257
+    },
+    "orchestrator:/gsd-secure-phase": {
+      "runs": 2,
+      "tokens_total": 95680,
+      "cache_read_total": 2034397,
+      "p50_per_run": 47840
+    },
+    "orchestrator:/gsd-ui-phase": {
+      "runs": 2,
+      "tokens_total": 87894,
+      "cache_read_total": 2666599,
+      "p50_per_run": 43947
+    },
+    "orchestrator:/gsd-phase": {
+      "runs": 2,
+      "tokens_total": 77394,
+      "cache_read_total": 2210218,
+      "p50_per_run": 38697
     }
   },
   "by_phase": {
-    "34": {
-      "tokens_total": 328112,
-      "cache_read_total": 3382499,
+    "5": {
+      "tokens_total": 321118,
+      "cache_read_total": 14863560,
       "by_agent_type": {
         "general-purpose": {
-          "runs": 4,
-          "tokens_total": 157043,
-          "cache_read_total": 198643,
-          "p50_per_run": 42981
+          "runs": 1,
+          "tokens_total": 321118,
+          "cache_read_total": 14863560,
+          "p50_per_run": 321118
+        }
+      }
+    },
+    "24": {
+      "tokens_total": 928728,
+      "cache_read_total": 20032019,
+      "by_agent_type": {},
+      "basis": "snapshot",
+      "snapshot_ts": "2026-10-30T00:31:14.859Z"
+    },
+    "25": {
+      "tokens_total": 868115,
+      "cache_read_total": 17408015,
+      "by_agent_type": {},
+      "basis": "snapshot",
+      "snapshot_ts": "2026-10-30T00:45:09.056Z"
+    },
+    "27": {
+      "tokens_total": 6553540,
+      "cache_read_total": 171098847,
+      "by_agent_type": {},
+      "basis": "snapshot",
+      "snapshot_ts": "2026-10-29T05:33:23.589Z"
+    },
+    "28": {
+      "tokens_total": 12814996,
+      "cache_read_total": 423333409,
+      "by_agent_type": {},
+      "basis": "snapshot",
+      "snapshot_ts": "2026-10-29T23:43:56.320Z"
+    },
+    "29": {
+      "tokens_total": 7750999,
+      "cache_read_total": 192990355,
+      "by_agent_type": {},
+      "basis": "snapshot",
+      "snapshot_ts": "2026-10-30T00:06:19.637Z"
+    },
+    "30": {
+      "tokens_total": 16080643,
+      "cache_read_total": 576731560,
+      "by_agent_type": {},
+      "basis": "snapshot",
+      "snapshot_ts": "2026-10-30T00:15:03.342Z"
+    },
+    "31": {
+      "tokens_total": 11208219,
+      "cache_read_total": 505970289,
+      "by_agent_type": {},
+      "basis": "snapshot",
+      "snapshot_ts": "2026-10-30T00:16:34.119Z"
+    },
+    "33": {
+      "tokens_total": 81878,
+      "cache_read_total": 1182678,
+      "by_agent_type": {
+        "general-purpose": {
+          "runs": 1,
+          "tokens_total": 81878,
+          "cache_read_total": 1182678,
+          "p50_per_run": 81878
+        }
+      }
+    },
+    "34": {
+      "tokens_total": 4688452,
+      "cache_read_total": 165347227,
+      "by_agent_type": {
+        "general-purpose": {
+          "runs": 9,
+          "tokens_total": 1827606,
+          "cache_read_total": 61793806,
+          "p50_per_run": 237973
         },
-        "orchestrator:/gsd-verify-work": {
+        "gsd-planner": {
           "runs": 2,
-          "tokens_total": 97585,
-          "cache_read_total": 1578863,
-          "p50_per_run": 48793
+          "tokens_total": 1005839,
+          "cache_read_total": 35837208,
+          "p50_per_run": 502920
+        },
+        "gsd-phase-researcher": {
+          "runs": 1,
+          "tokens_total": 490822,
+          "cache_read_total": 26361720,
+          "p50_per_run": 490822
+        },
+        "gsd-code-reviewer": {
+          "runs": 1,
+          "tokens_total": 254683,
+          "cache_read_total": 5676385,
+          "p50_per_run": 254683
+        },
+        "gsd-pattern-mapper": {
+          "runs": 1,
+          "tokens_total": 204890,
+          "cache_read_total": 3916958,
+          "p50_per_run": 204890
+        },
+        "gsd-code-fixer": {
+          "runs": 1,
+          "tokens_total": 175266,
+          "cache_read_total": 5474759,
+          "p50_per_run": 175266
+        },
+        "orchestrator:/gsd-execute-phase": {
+          "runs": 1,
+          "tokens_total": 144685,
+          "cache_read_total": 5024472,
+          "p50_per_run": 144685
+        },
+        "orchestrator:/gsd-plan-phase": {
+          "runs": 1,
+          "tokens_total": 138405,
+          "cache_read_total": 5077752,
+          "p50_per_run": 138405
+        },
+        "gsd-verifier": {
+          "runs": 1,
+          "tokens_total": 132812,
+          "cache_read_total": 2635111,
+          "p50_per_run": 132812
+        },
+        "orchestrator:/gsd-discuss-phase": {
+          "runs": 1,
+          "tokens_total": 122472,
+          "cache_read_total": 3589218,
+          "p50_per_run": 122472
+        },
+        "gsd-plan-checker": {
+          "runs": 2,
+          "tokens_total": 120272,
+          "cache_read_total": 550664,
+          "p50_per_run": 60136
+        },
+        "orchestrator:/gsd-code-review": {
+          "runs": 1,
+          "tokens_total": 70700,
+          "cache_read_total": 9409174,
+          "p50_per_run": 70700
+        }
+      }
+    },
+    "35": {
+      "tokens_total": 3412703,
+      "cache_read_total": 113671473,
+      "by_agent_type": {
+        "general-purpose": {
+          "runs": 8,
+          "tokens_total": 1140825,
+          "cache_read_total": 42925234,
+          "p50_per_run": 130259
+        },
+        "gsd-planner": {
+          "runs": 1,
+          "tokens_total": 593922,
+          "cache_read_total": 23059396,
+          "p50_per_run": 593922
+        },
+        "gsd-phase-researcher": {
+          "runs": 1,
+          "tokens_total": 422639,
+          "cache_read_total": 17803450,
+          "p50_per_run": 422639
+        },
+        "gsd-pattern-mapper": {
+          "runs": 1,
+          "tokens_total": 218268,
+          "cache_read_total": 2785348,
+          "p50_per_run": 218268
+        },
+        "gsd-code-reviewer": {
+          "runs": 1,
+          "tokens_total": 206799,
+          "cache_read_total": 3998313,
+          "p50_per_run": 206799
+        },
+        "gsd-code-fixer": {
+          "runs": 1,
+          "tokens_total": 184861,
+          "cache_read_total": 6731142,
+          "p50_per_run": 184861
+        },
+        "orchestrator:/gsd-execute-phase": {
+          "runs": 1,
+          "tokens_total": 145127,
+          "cache_read_total": 6318000,
+          "p50_per_run": 145127
+        },
+        "orchestrator:/gsd-discuss-phase": {
+          "runs": 1,
+          "tokens_total": 119624,
+          "cache_read_total": 2937452,
+          "p50_per_run": 119624
+        },
+        "orchestrator:/gsd-code-review": {
+          "runs": 1,
+          "tokens_total": 113379,
+          "cache_read_total": 2879016,
+          "p50_per_run": 113379
+        },
+        "orchestrator:/gsd-plan-phase": {
+          "runs": 1,
+          "tokens_total": 102838,
+          "cache_read_total": 3205624,
+          "p50_per_run": 102838
+        },
+        "gsd-verifier": {
+          "runs": 1,
+          "tokens_total": 84992,
+          "cache_read_total": 805337,
+          "p50_per_run": 84992
+        },
+        "gsd-plan-checker": {
+          "runs": 1,
+          "tokens_total": 79429,
+          "cache_read_total": 223161,
+          "p50_per_run": 79429
+        }
+      }
+    },
+    "36": {
+      "tokens_total": 4872809,
+      "cache_read_total": 159540950,
+      "by_agent_type": {
+        "general-purpose": {
+          "runs": 11,
+          "tokens_total": 1325513,
+          "cache_read_total": 38188689,
+          "p50_per_run": 33316
+        },
+        "gsd-planner": {
+          "runs": 2,
+          "tokens_total": 905938,
+          "cache_read_total": 26353869,
+          "p50_per_run": 452969
+        },
+        "gsd-phase-researcher": {
+          "runs": 1,
+          "tokens_total": 366254,
+          "cache_read_total": 15084842,
+          "p50_per_run": 366254
+        },
+        "gsd-code-fixer": {
+          "runs": 1,
+          "tokens_total": 347208,
+          "cache_read_total": 23946225,
+          "p50_per_run": 347208
+        },
+        "gsd-ui-researcher": {
+          "runs": 1,
+          "tokens_total": 315585,
+          "cache_read_total": 5670138,
+          "p50_per_run": 315585
+        },
+        "gsd-pattern-mapper": {
+          "runs": 1,
+          "tokens_total": 237364,
+          "cache_read_total": 6004733,
+          "p50_per_run": 237364
+        },
+        "gsd-code-reviewer": {
+          "runs": 1,
+          "tokens_total": 232045,
+          "cache_read_total": 6698485,
+          "p50_per_run": 232045
+        },
+        "gsd-ui-auditor": {
+          "runs": 1,
+          "tokens_total": 195456,
+          "cache_read_total": 3047434,
+          "p50_per_run": 195456
+        },
+        "orchestrator:/gsd-execute-phase": {
+          "runs": 1,
+          "tokens_total": 160014,
+          "cache_read_total": 6632007,
+          "p50_per_run": 160014
+        },
+        "orchestrator:/gsd-discuss-phase": {
+          "runs": 1,
+          "tokens_total": 136566,
+          "cache_read_total": 3927183,
+          "p50_per_run": 136566
+        },
+        "gsd-verifier": {
+          "runs": 1,
+          "tokens_total": 134370,
+          "cache_read_total": 2665630,
+          "p50_per_run": 134370
+        },
+        "orchestrator:/gsd-plan-phase": {
+          "runs": 1,
+          "tokens_total": 120201,
+          "cache_read_total": 4417229,
+          "p50_per_run": 120201
+        },
+        "orchestrator:/gsd-code-review": {
+          "runs": 1,
+          "tokens_total": 103241,
+          "cache_read_total": 13222022,
+          "p50_per_run": 103241
+        },
+        "gsd-plan-checker": {
+          "runs": 2,
+          "tokens_total": 101258,
+          "cache_read_total": 390321,
+          "p50_per_run": 50629
+        },
+        "gsd-ui-checker": {
+          "runs": 1,
+          "tokens_total": 72035,
+          "cache_read_total": 97560,
+          "p50_per_run": 72035
+        },
+        "orchestrator:/gsd-ui-phase": {
+          "runs": 1,
+          "tokens_total": 49158,
+          "cache_read_total": 1570454,
+          "p50_per_run": 49158
         },
         "orchestrator:/gsd-secure-phase": {
           "runs": 1,
-          "tokens_total": 46561,
-          "cache_read_total": 1134158,
-          "p50_per_run": 46561
+          "tokens_total": 44266,
+          "cache_read_total": 1102304,
+          "p50_per_run": 44266
         },
         "orchestrator:/gsd-ui-review": {
           "runs": 1,
-          "tokens_total": 26923,
-          "cache_read_total": 470835,
-          "p50_per_run": 26923
+          "tokens_total": 26337,
+          "cache_read_total": 521825,
+          "p50_per_run": 26337
         }
       }
+    },
+    "37": {
+      "tokens_total": 6843552,
+      "cache_read_total": 257151018,
+      "by_agent_type": {
+        "general-purpose": {
+          "runs": 14,
+          "tokens_total": 2551006,
+          "cache_read_total": 99738153,
+          "p50_per_run": 175487
+        },
+        "gsd-planner": {
+          "runs": 2,
+          "tokens_total": 1012043,
+          "cache_read_total": 37218331,
+          "p50_per_run": 506022
+        },
+        "gsd-phase-researcher": {
+          "runs": 1,
+          "tokens_total": 510428,
+          "cache_read_total": 30280206,
+          "p50_per_run": 510428
+        },
+        "gsd-pattern-mapper": {
+          "runs": 1,
+          "tokens_total": 311658,
+          "cache_read_total": 10020094,
+          "p50_per_run": 311658
+        },
+        "gsd-code-reviewer": {
+          "runs": 1,
+          "tokens_total": 281567,
+          "cache_read_total": 7754626,
+          "p50_per_run": 281567
+        },
+        "gsd-ui-researcher": {
+          "runs": 1,
+          "tokens_total": 267295,
+          "cache_read_total": 2388465,
+          "p50_per_run": 267295
+        },
+        "gsd-plan-checker": {
+          "runs": 2,
+          "tokens_total": 265179,
+          "cache_read_total": 4034432,
+          "p50_per_run": 132590
+        },
+        "gsd-code-fixer": {
+          "runs": 1,
+          "tokens_total": 255126,
+          "cache_read_total": 11965498,
+          "p50_per_run": 255126
+        },
+        "orchestrator:/gsd-execute-phase": {
+          "runs": 1,
+          "tokens_total": 195765,
+          "cache_read_total": 9312185,
+          "p50_per_run": 195765
+        },
+        "gsd-security-auditor": {
+          "runs": 1,
+          "tokens_total": 195596,
+          "cache_read_total": 6577990,
+          "p50_per_run": 195596
+        },
+        "gsd-ui-auditor": {
+          "runs": 1,
+          "tokens_total": 174571,
+          "cache_read_total": 2083470,
+          "p50_per_run": 174571
+        },
+        "orchestrator:/gsd-discuss-phase": {
+          "runs": 1,
+          "tokens_total": 169879,
+          "cache_read_total": 6649958,
+          "p50_per_run": 169879
+        },
+        "gsd-verifier": {
+          "runs": 1,
+          "tokens_total": 143836,
+          "cache_read_total": 2089932,
+          "p50_per_run": 143836
+        },
+        "orchestrator:/gsd-plan-phase": {
+          "runs": 1,
+          "tokens_total": 123569,
+          "cache_read_total": 3983714,
+          "p50_per_run": 123569
+        },
+        "orchestrator:/gsd-ui-review": {
+          "runs": 1,
+          "tokens_total": 84551,
+          "cache_read_total": 11161051,
+          "p50_per_run": 84551
+        },
+        "orchestrator:/gsd-quick": {
+          "runs": 1,
+          "tokens_total": 82318,
+          "cache_read_total": 3193644,
+          "p50_per_run": 82318
+        },
+        "gsd-ui-checker": {
+          "runs": 1,
+          "tokens_total": 75429,
+          "cache_read_total": 97159,
+          "p50_per_run": 75429
+        },
+        "orchestrator:/gsd-code-review": {
+          "runs": 1,
+          "tokens_total": 72295,
+          "cache_read_total": 6724869,
+          "p50_per_run": 72295
+        },
+        "orchestrator:/gsd-ui-phase": {
+          "runs": 1,
+          "tokens_total": 38736,
+          "cache_read_total": 1096145,
+          "p50_per_run": 38736
+        },
+        "orchestrator:/gsd-phase": {
+          "runs": 1,
+          "tokens_total": 32705,
+          "cache_read_total": 781096,
+          "p50_per_run": 32705
+        }
+      }
+    },
+    "38": {
+      "tokens_total": 4887357,
+      "cache_read_total": 127786611,
+      "by_agent_type": {
+        "general-purpose": {
+          "runs": 17,
+          "tokens_total": 2203973,
+          "cache_read_total": 52729792,
+          "p50_per_run": 109333
+        },
+        "gsd-planner": {
+          "runs": 2,
+          "tokens_total": 1042368,
+          "cache_read_total": 36510732,
+          "p50_per_run": 521184
+        },
+        "gsd-plan-checker": {
+          "runs": 3,
+          "tokens_total": 376403,
+          "cache_read_total": 4496746,
+          "p50_per_run": 145901
+        },
+        "gsd-phase-researcher": {
+          "runs": 1,
+          "tokens_total": 335681,
+          "cache_read_total": 9212971,
+          "p50_per_run": 335681
+        },
+        "orchestrator:/gsd-execute-phase": {
+          "runs": 1,
+          "tokens_total": 264879,
+          "cache_read_total": 7595613,
+          "p50_per_run": 264879
+        },
+        "gsd-pattern-mapper": {
+          "runs": 1,
+          "tokens_total": 211411,
+          "cache_read_total": 3869241,
+          "p50_per_run": 211411
+        },
+        "orchestrator:/gsd-plan-phase": {
+          "runs": 1,
+          "tokens_total": 152395,
+          "cache_read_total": 5375161,
+          "p50_per_run": 152395
+        },
+        "orchestrator:/gsd-discuss-phase": {
+          "runs": 1,
+          "tokens_total": 123730,
+          "cache_read_total": 3223151,
+          "p50_per_run": 123730
+        },
+        "orchestrator:/gsd-code-review": {
+          "runs": 1,
+          "tokens_total": 99038,
+          "cache_read_total": 3386375,
+          "p50_per_run": 99038
+        },
+        "orchestrator:/gsd-secure-phase": {
+          "runs": 1,
+          "tokens_total": 51414,
+          "cache_read_total": 932093,
+          "p50_per_run": 51414
+        },
+        "orchestrator:/gsd-ui-review": {
+          "runs": 1,
+          "tokens_total": 26065,
+          "cache_read_total": 454736,
+          "p50_per_run": 26065
+        }
+      }
+    },
+    "39": {
+      "tokens_total": 7337910,
+      "cache_read_total": 308285532,
+      "by_agent_type": {
+        "gsd-planner": {
+          "runs": 8,
+          "tokens_total": 3537486,
+          "cache_read_total": 147388093,
+          "p50_per_run": 427124
+        },
+        "gsd-executor": {
+          "runs": 8,
+          "tokens_total": 1725738,
+          "cache_read_total": 75869605,
+          "p50_per_run": 209882
+        },
+        "general-purpose": {
+          "runs": 6,
+          "tokens_total": 558363,
+          "cache_read_total": 17601387,
+          "p50_per_run": 44242
+        },
+        "gsd-phase-researcher": {
+          "runs": 1,
+          "tokens_total": 360707,
+          "cache_read_total": 18336237,
+          "p50_per_run": 360707
+        },
+        "orchestrator:/gsd-quick-batch": {
+          "runs": 1,
+          "tokens_total": 249189,
+          "cache_read_total": 17006889,
+          "p50_per_run": 249189
+        },
+        "gsd-pattern-mapper": {
+          "runs": 1,
+          "tokens_total": 237933,
+          "cache_read_total": 6440166,
+          "p50_per_run": 237933
+        },
+        "orchestrator:/gsd-quick": {
+          "runs": 1,
+          "tokens_total": 216243,
+          "cache_read_total": 3815320,
+          "p50_per_run": 216243
+        },
+        "orchestrator:/gsd-discuss-phase": {
+          "runs": 2,
+          "tokens_total": 214701,
+          "cache_read_total": 5827117,
+          "p50_per_run": 107351
+        },
+        "orchestrator:/gsd-plan-phase": {
+          "runs": 2,
+          "tokens_total": 192861,
+          "cache_read_total": 14571596,
+          "p50_per_run": 96431
+        },
+        "orchestrator:/gsd-phase": {
+          "runs": 1,
+          "tokens_total": 44689,
+          "cache_read_total": 1429122,
+          "p50_per_run": 44689
+        }
+      }
+    },
+    "40": {
+      "tokens_total": 8696699,
+      "cache_read_total": 444897540,
+      "by_agent_type": {
+        "gsd-executor": {
+          "runs": 11,
+          "tokens_total": 4069634,
+          "cache_read_total": 279448417,
+          "p50_per_run": 380188
+        },
+        "gsd-planner": {
+          "runs": 8,
+          "tokens_total": 3192095,
+          "cache_read_total": 105219152,
+          "p50_per_run": 295450
+        },
+        "gsd-phase-researcher": {
+          "runs": 1,
+          "tokens_total": 350459,
+          "cache_read_total": 12751967,
+          "p50_per_run": 350459
+        },
+        "orchestrator:/gsd-execute-phase": {
+          "runs": 1,
+          "tokens_total": 276831,
+          "cache_read_total": 23146965,
+          "p50_per_run": 276831
+        },
+        "orchestrator:/gsd-plan-phase": {
+          "runs": 1,
+          "tokens_total": 221261,
+          "cache_read_total": 11089337,
+          "p50_per_run": 221261
+        },
+        "orchestrator:/gsd-quick-batch": {
+          "runs": 1,
+          "tokens_total": 191814,
+          "cache_read_total": 11062095,
+          "p50_per_run": 191814
+        },
+        "gsd-plan-checker": {
+          "runs": 2,
+          "tokens_total": 169144,
+          "cache_read_total": 1661631,
+          "p50_per_run": 84572
+        },
+        "gsd-pattern-mapper": {
+          "runs": 1,
+          "tokens_total": 117246,
+          "cache_read_total": 381432,
+          "p50_per_run": 117246
+        },
+        "general-purpose": {
+          "runs": 3,
+          "tokens_total": 108215,
+          "cache_read_total": 136544,
+          "p50_per_run": 33707
+        }
+      }
+    },
+    "26.1": {
+      "tokens_total": 5999813,
+      "cache_read_total": 131862987,
+      "by_agent_type": {},
+      "basis": "snapshot",
+      "snapshot_ts": "2026-10-18T05:02:50.697Z"
+    },
+    "28.1": {
+      "tokens_total": 11583413,
+      "cache_read_total": 359882403,
+      "by_agent_type": {},
+      "basis": "snapshot",
+      "snapshot_ts": "2026-10-29T01:54:19.277Z"
+    }
+  },
+  "by_milestone": {
+    "v1.0": {
+      "ws": null,
+      "phases": [
+        "1",
+        "2",
+        "3",
+        "4"
+      ],
+      "tokens_total": 0,
+      "cache_read_total": 0
+    },
+    "v1.1": {
+      "ws": null,
+      "phases": [
+        "5",
+        "6",
+        "7",
+        "8",
+        "9"
+      ],
+      "tokens_total": 321118,
+      "cache_read_total": 14863560
+    },
+    "v1.2": {
+      "ws": null,
+      "phases": [
+        "10",
+        "11",
+        "12",
+        "13"
+      ],
+      "tokens_total": 0,
+      "cache_read_total": 0
+    },
+    "v1.6.0": {
+      "ws": null,
+      "phases": [],
+      "tokens_total": 0,
+      "cache_read_total": 0
+    },
+    "v2.0": {
+      "ws": null,
+      "phases": [
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19",
+        "20",
+        "21",
+        "22",
+        "23",
+        "24",
+        "25",
+        "26",
+        "26.1",
+        "27",
+        "28",
+        "28.1",
+        "29",
+        "30",
+        "31"
+      ],
+      "tokens_total": 73788466,
+      "cache_read_total": 2399309884
+    },
+    "v2.3.0": {
+      "ws": null,
+      "phases": [
+        "33"
+      ],
+      "tokens_total": 81878,
+      "cache_read_total": 1182678
+    },
+    "v2.7.0": {
+      "ws": null,
+      "phases": [
+        "34",
+        "35",
+        "36",
+        "37",
+        "38",
+        "39"
+      ],
+      "tokens_total": 32042783,
+      "cache_read_total": 1131782811
     }
   },
   "injections": {
     "evidence": true,
-    "discuss": [],
-    "plan": []
+    "discuss": [
+      {
+        "phase": "40",
+        "ts": "2026-12-01T13:42:45.226Z",
+        "tags": [
+          "musk",
+          "musk_lean",
+          "musk_milestone"
+        ]
+      },
+      {
+        "phase": "38",
+        "ts": "2026-11-17T00:11:09.146Z",
+        "tags": [
+          "musk",
+          "musk_lean",
+          "musk_milestone"
+        ]
+      },
+      {
+        "phase": "39",
+        "ts": "2026-11-17T19:02:33.671Z",
+        "tags": [
+          "musk",
+          "musk_lean",
+          "musk_milestone"
+        ]
+      },
+      {
+        "phase": "34",
+        "ts": "2026-11-14T15:58:57.572Z",
+        "tags": [
+          "musk",
+          "musk_lean",
+          "musk_milestone"
+        ]
+      },
+      {
+        "phase": "35",
+        "ts": "2026-11-14T20:06:36.968Z",
+        "tags": [
+          "musk",
+          "musk_lean",
+          "musk_milestone"
+        ]
+      },
+      {
+        "phase": "37",
+        "ts": "2026-11-15T02:22:47.093Z",
+        "tags": [
+          "musk",
+          "musk_lean",
+          "musk_milestone"
+        ]
+      },
+      {
+        "phase": "36",
+        "ts": "2026-11-14T23:00:03.639Z",
+        "tags": [
+          "musk",
+          "musk_lean",
+          "musk_milestone"
+        ]
+      }
+    ],
+    "plan": [
+      {
+        "phase": null,
+        "ts": "2026-11-13T16:35:59.249Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": null,
+        "ts": "2026-11-13T15:37:31.412Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": null,
+        "ts": "2026-11-13T15:37:14.583Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": null,
+        "ts": "2026-11-13T15:37:43.531Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "40",
+        "ts": "2026-12-01T13:43:30.654Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "40",
+        "ts": "2026-12-01T13:43:13.769Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "39",
+        "ts": "2026-11-30T22:11:52.282Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "40",
+        "ts": "2026-12-01T13:42:35.548Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "40",
+        "ts": "2026-12-01T13:42:52.474Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "39",
+        "ts": "2026-12-01T11:58:43.246Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "39",
+        "ts": "2026-12-01T11:58:31.832Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "40",
+        "ts": "2026-12-01T14:10:28.324Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "39",
+        "ts": "2026-12-01T11:59:07.697Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "39",
+        "ts": "2026-12-01T11:59:20.764Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "39",
+        "ts": "2026-12-01T11:58:55.907Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "40",
+        "ts": "2026-12-01T14:34:20.690Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "39",
+        "ts": "2026-12-01T11:58:19.584Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "37",
+        "ts": "2026-11-15T03:04:23.164Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "35",
+        "ts": "2026-11-14T20:29:48.905Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "39",
+        "ts": "2026-11-17T19:23:59.862Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "36",
+        "ts": "2026-11-14T23:35:02.149Z",
+        "tags": [
+          "musk"
+        ]
+      },
+      {
+        "phase": "38",
+        "ts": "2026-11-17T00:31:51.174Z",
+        "tags": [
+          "musk"
+        ]
+      }
+    ]
   },
-  "notes": []
+  "notes": [
+    "9 phase(s) without transcripts measured from their latest snapshot"
+  ]
 }
