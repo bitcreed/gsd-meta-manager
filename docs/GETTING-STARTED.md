@@ -227,6 +227,11 @@ widens it to the full width under a one-line breadcrumb.
   `plans in worktree <name> (<branch>)`, and count on the Roadmap with an `@<ref>`
   badge. Main's plans always win; among several worktrees, the newest PLAN wins
   (` +N more` names the rest).
+- **Release map.** On Docs › Milestones, an archived milestone closed with
+  per-repository tagging (`git.repo_tagging: per_repo`) shows
+  `release map: N repos, M tagged`: N repositories in its
+  `<version>-RELEASE-MAP.json`, M of them tagged (`created` or `already_tagged`).
+  `release map unreadable` means the file is there but cannot be read.
 
 ### Acting on owner work
 

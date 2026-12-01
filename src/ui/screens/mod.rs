@@ -1090,6 +1090,11 @@ pub struct ProjectViewCache {
     /// closed — which is the shape that let one of three `display_identity`
     /// call sites be dead for four rounds.
     pub archive_milestones: Vec<crate::text::Untrusted>,
+    /// The release-map badge per milestone key (`<version>-RELEASE-MAP.json`,
+    /// quick task 261201-89k), replaced wholesale by each discovery so a deleted
+    /// map drops its badge. Plain counts and authored words, so not `Untrusted`
+    /// (I-89k-2).
+    pub archive_release_maps: HashMap<String, crate::archive::ReleaseMapBadge>,
     pub archive_selected: [usize; 4],
     pub archive_scroll_offset: u16,
     pub archive_loading: bool,
@@ -1633,9 +1638,11 @@ impl AppContext {
         tokio::task::spawn_blocking(move || {
             if rediscover {
                 let milestones = crate::archive::discover_all_milestones(&planning_dir);
+                let release_maps = crate::archive::release_map_badges(&planning_dir, &milestones);
                 let _ = tx.send(Action::ArchiveMilestonesDiscovered {
                     alias: alias.clone(),
                     milestones,
+                    release_maps,
                 });
             }
             for milestone in loaded {

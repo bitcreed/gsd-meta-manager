@@ -959,8 +959,9 @@ while gsd-core's loader reads it as `single` (inferred I-4).
 **Areas that needed no change:**
 
 - **.planning formats.** `milestone complete --release-map` writes
-  `milestones/<ver>-RELEASE-MAP.json`, which this build does not read.
-  `grep -rn 'RELEASE-MAP' src` is empty.
+  `milestones/<ver>-RELEASE-MAP.json`. At that sync this build did not read
+  it, and `grep -rn 'RELEASE-MAP' src` was empty; quick task 261201-89k then
+  added the reader (Next-sync item 7).
 - **Routing.** The conformance oracle test `tests/driver_router_conformance.rs`
   is green against the installed gsd-core 1.19.0 (`~/.claude/gsd-core/VERSION`
   reads `1.19.0`); see this task's SUMMARY for the full-suite result line.
@@ -980,7 +981,8 @@ while gsd-core's loader reads it as `single` (inferred I-4).
   gsd-core/references/gsd-run-resolver.md` is empty.
 
 **Deferred.** A TUI badge surfacing a milestone's per-repository release map is
-not built in this sync. It has an owner under "Next sync".
+not built in this sync. It has an owner under "Next sync". Built at quick task
+261201-89k.
 
 ---
 
@@ -1738,8 +1740,22 @@ Then, in priority order:
    own change, never folded into a sync.
 7. **Release-map TUI badge (deferred at 261027-184).** Surface a milestone's
    per-repository release map (`milestones/<ver>-RELEASE-MAP.json`, written
-   when `git.repo_tagging` is `per_repo`) as a badge. This build reads no
-   release map today.
+   when `git.repo_tagging` is `per_repo`) as a badge.
+   **Done at quick task 261201-89k.** Docs › Milestones reads each root and
+   workstream archive's `<version>-RELEASE-MAP.json` (upstream
+   `milestone-release-map.cts:182-190`, written by `milestone.cts:1011-1012`)
+   through `read_text_file`'s 1 MiB bound inside the discovery task, and shows
+   `release map: N repos, M tagged` (`tag` `created` or `already_tagged`) or
+   `release map unreadable` after the milestone's row; an absent map shows
+   nothing. Decisions (all inferred): I-89k-1 the badge sits on the Docs ›
+   Milestones row only, not on the Roadmap's milestone bands; I-89k-2 counts
+   and authored words only, never a string from the file; I-89k-3 absent shows
+   nothing, present but unusable shows `unreadable`; I-89k-4 only `repo`
+   (non-blank, unique, at most 256 entries) is validated, unknown fields and
+   values are ignored, unlike upstream (`:82-87`, `:119-128`); I-89k-5 no
+   `DISCLOSED_PROMPT_INPUTS` entry, the badge lives in `ProjectViewCache` and
+   never reaches `ProjectState` or a prompt; I-89k-6 the 1 MiB byte cap stands
+   in for upstream's UTF-16 measure; I-89k-7 `Modifier::DIM` and ASCII.
 8. **Custom and bracket phase identity (deferred at 261103-f5i).** gsd-core
    1.20.0 names a plurality in phase identity: custom ids
    (`phase_naming: "custom"`, `.phase-id` marker files, directories such as

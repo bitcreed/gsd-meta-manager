@@ -360,6 +360,190 @@ pub fn load_milestone_by_key(planning_dir: &Path, key: &str) -> MilestoneArchive
     }
 }
 
+/// The file-name suffix of a milestone's per-repository release map:
+/// `<version>-RELEASE-MAP.json`, next to `<version>-ROADMAP.md`
+/// (gsd-core v1.24.0 `releaseMapArchivePath`, src/milestone-release-map.cts:182-185).
+pub const RELEASE_MAP_SUFFIX: &str = "-RELEASE-MAP.json";
+
+/// The most entries a release map may hold before the badge calls it unreadable
+/// (gsd-core v1.24.0 `MAX_RELEASE_MAP_ENTRIES`, src/milestone-release-map.cts:18).
+pub const MAX_RELEASE_MAP_ENTRIES: usize = 256;
+
+/// What Docs › Milestones shows for a milestone's release map (gsd-core #5706,
+/// epic #3628), as a badge after the milestone's row.
+///
+/// gsd-core's `milestone complete <version> --release-map <file> --confirm`
+/// writes `<version>-RELEASE-MAP.json` into the milestone archive directory
+/// (src/milestone.cts:1011-1012; the workstream base when `GSD_WORKSTREAM` is
+/// set, so `.planning/workstreams/<ws>/milestones/`). The workflow passes it only
+/// for `git.repo_tagging: per_repo` with sub-repos. The document is
+/// `{ "version", "entries": [{ repo, release, reference, environment, status,
+/// tag }] }` (src/milestone-release-map.cts:187-190, :35-42).
+///
+/// The badge carries counts and authored ASCII words only, never a string from
+/// the file, so it needs no `Untrusted` carrier and the render-escape guard has
+/// nothing to cover (quick task 261201-89k, I-89k-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseMapBadge {
+    /// A usable map: how many repositories it records, and how many of them
+    /// carry the tag (`tag` is `created` or `already_tagged`).
+    Recorded { repos: usize, tagged: usize },
+    /// A file is there but cannot be used (I-89k-3).
+    Unreadable,
+}
+
+impl ReleaseMapBadge {
+    /// The badge text: `release map: 3 repos, 2 tagged` (`repo` for exactly
+    /// one) or `release map unreadable`. ASCII only (I-89k-7).
+    pub fn label(&self) -> String {
+        match *self {
+            Self::Recorded { repos, tagged } => {
+                let noun = if repos == 1 { "repo" } else { "repos" };
+                format!("release map: {repos} {noun}, {tagged} tagged")
+            }
+            Self::Unreadable => "release map unreadable".to_string(),
+        }
+    }
+}
+
+/// Count a release-map document for the badge.
+///
+/// The document must be a JSON object whose `entries` member is an array of at
+/// most [`MAX_RELEASE_MAP_ENTRIES`] objects, each with a non-blank string `repo`
+/// that no other entry uses, else [`ReleaseMapBadge::Unreadable`]. These mirror
+/// gsd-core's `validateReleaseMap` for the one field the counts rest on
+/// (src/milestone-release-map.cts:89-101); the top-level `version` is ignored,
+/// as `readArchivedReleaseMap` ignores it. `repos` is the entry count; `tagged`
+/// counts entries whose `tag` is the string `created` or `already_tagged`.
+///
+/// Fields the badge does not read are deliberately NOT validated: unknown
+/// fields, `status`, `release`, `reference`, `environment` and unknown `tag`
+/// values are ignored, so a future gsd-core field cannot blank the badge. That
+/// departs from upstream, which rejects unknown fields and out-of-enum values
+/// (:82-87, :119-128) (I-89k-4).
+pub fn parse_release_map(text: &str) -> ReleaseMapBadge {
+    let Ok(serde_json::Value::Object(doc)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return ReleaseMapBadge::Unreadable;
+    };
+    let Some(serde_json::Value::Array(entries)) = doc.get("entries") else {
+        return ReleaseMapBadge::Unreadable;
+    };
+    if entries.len() > MAX_RELEASE_MAP_ENTRIES {
+        return ReleaseMapBadge::Unreadable;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut tagged = 0;
+    for entry in entries {
+        let Some(entry) = entry.as_object() else {
+            return ReleaseMapBadge::Unreadable;
+        };
+        match entry.get("repo").and_then(serde_json::Value::as_str) {
+            Some(repo) if !repo.trim().is_empty() && seen.insert(repo) => {}
+            _ => return ReleaseMapBadge::Unreadable,
+        }
+        if matches!(
+            entry.get("tag").and_then(serde_json::Value::as_str),
+            Some("created" | "already_tagged")
+        ) {
+            tagged += 1;
+        }
+    }
+    ReleaseMapBadge::Recorded {
+        repos: entries.len(),
+        tagged,
+    }
+}
+
+/// Read `<milestones_dir>/<version>-RELEASE-MAP.json` for the badge: `None` when
+/// there is no such file (upstream reads that as "no map", never an error),
+/// `Some(Unreadable)` when it is there but cannot be read or used (I-89k-3).
+///
+/// Reads through [`crate::state_reader::disk_status::read_text_file`]: an
+/// `O_NONBLOCK` open (a FIFO cannot park the discovery task), a regular-file
+/// check on the open handle, and a 1 MiB cap on metadata and on the read, which
+/// equals upstream's `MAX_RELEASE_MAP_FILE_BYTES` (I-89k-6). Never
+/// `std::fs::read_to_string`: it is unbounded and blocks on a FIFO.
+pub fn read_release_map(milestones_dir: &Path, version: &str) -> Option<ReleaseMapBadge> {
+    let path = milestones_dir.join(format!("{version}{RELEASE_MAP_SUFFIX}"));
+    match crate::state_reader::disk_status::read_text_file(&path) {
+        Ok(text) => Some(parse_release_map(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(ReleaseMapBadge::Unreadable),
+    }
+}
+
+/// The release-map badge of every milestone key that has a map on disk, keyed by
+/// the milestone key. Keys without a map are absent. Blocking I/O: call it from
+/// the discovery's `spawn_blocking`, never from the render path.
+///
+/// Each key is resolved through [`parse_milestone_key`] first, so a key can never
+/// walk out of the project (T-89k-04).
+pub fn release_map_badges(
+    planning_dir: &Path,
+    keys: &[String],
+) -> std::collections::HashMap<String, ReleaseMapBadge> {
+    let mut badges = std::collections::HashMap::new();
+    for key in keys {
+        let badge = match parse_milestone_key(key) {
+            Some(MilestoneSource::Root { version }) => {
+                read_release_map(&planning_dir.join("milestones"), version)
+            }
+            Some(MilestoneSource::WorkstreamArchive {
+                workstream,
+                version,
+            }) => read_release_map(
+                &planning_dir
+                    .join("workstreams")
+                    .join(workstream)
+                    .join("milestones"),
+                version,
+            ),
+            // An active workstream milestone is not archived yet, and a key
+            // that does not parse names no directory.
+            Some(MilestoneSource::Workstream { .. }) | None => None,
+        };
+        if let Some(badge) = badge {
+            badges.insert(key.clone(), badge);
+        }
+    }
+    badges
+}
+
+/// Output of gsd-core 1.24.0 `milestone complete v1.2 --release-map map.json
+/// --confirm`, byte for byte (2-space indent, trailing newline); shared by the
+/// unit tests here and the App-level tests.
+#[cfg(test)]
+pub(crate) const RELEASE_MAP_FIXTURE_GSD_1_24_0: &str = r#"{
+  "version": "v1.2",
+  "entries": [
+    {
+      "repo": "api",
+      "release": "2.4.0",
+      "reference": "abc1234",
+      "environment": "production",
+      "status": "released",
+      "tag": "created"
+    },
+    {
+      "repo": "web",
+      "release": null,
+      "reference": null,
+      "environment": null,
+      "status": "deployed",
+      "tag": "already_tagged"
+    },
+    {
+      "repo": "docs",
+      "release": null,
+      "reference": null,
+      "environment": null,
+      "status": "unreleased",
+      "tag": "skipped"
+    }
+  ]
+}
+"#;
+
 /// A workstream's ACTIVE milestone: the docs sitting directly in its planning
 /// directory (`*.md`, plus `HANDOFF.json` when present; `config.json`,
 /// `state.json` and `milestone.lock` are machine state, not docs) and its
@@ -907,5 +1091,163 @@ mod tests {
         let empty = td.path().join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert!(discover_all_milestones(&empty).is_empty());
+    }
+
+    // ── quick 261201-89k: release-map badge ─────────────────────────────────
+
+    fn recorded(repos: usize, tagged: usize) -> ReleaseMapBadge {
+        ReleaseMapBadge::Recorded { repos, tagged }
+    }
+
+    /// A document of `n` entries with distinct repos, each tagged `created`.
+    fn release_map_of(n: usize) -> String {
+        let entries: Vec<String> = (0..n)
+            .map(|i| format!(r#"{{"repo":"r{i}","tag":"created"}}"#))
+            .collect();
+        format!(r#"{{"version":"v1","entries":[{}]}}"#, entries.join(","))
+    }
+
+    #[test]
+    fn release_map_fixture_counts_three_repos_two_tagged() {
+        assert_eq!(
+            parse_release_map(RELEASE_MAP_FIXTURE_GSD_1_24_0),
+            recorded(3, 2)
+        );
+    }
+
+    #[test]
+    fn release_map_labels_name_counts_and_singular() {
+        assert_eq!(
+            parse_release_map(r#"{"version":"v1.5","entries":[]}"#).label(),
+            "release map: 0 repos, 0 tagged"
+        );
+        assert_eq!(
+            parse_release_map(r#"{"entries":[{"repo":"a","tag":"created"}]}"#).label(),
+            "release map: 1 repo, 1 tagged"
+        );
+        assert_eq!(
+            ReleaseMapBadge::Unreadable.label(),
+            "release map unreadable"
+        );
+        assert!(ReleaseMapBadge::Unreadable.label().is_ascii());
+    }
+
+    #[test]
+    fn release_map_without_a_version_is_still_read() {
+        assert_eq!(
+            parse_release_map(r#"{"entries":[{"repo":"a","tag":"already_tagged"}]}"#),
+            recorded(1, 1)
+        );
+    }
+
+    #[test]
+    fn release_map_ignores_unknown_fields_and_values() {
+        let text = r#"{
+          "version": "v1", "future": [1, 2],
+          "entries": [
+            {"repo": "a", "url": "x", "status": "mystery", "tag": "created", "release": 7},
+            {"repo": "b", "tag": "pending", "reference": {"k": 1}, "environment": []},
+            {"repo": "c"},
+            {"repo": "d", "tag": null}
+          ]
+        }"#;
+        assert_eq!(parse_release_map(text), recorded(4, 1));
+    }
+
+    #[test]
+    fn release_map_unusable_documents_are_unreadable() {
+        let too_many = release_map_of(MAX_RELEASE_MAP_ENTRIES + 1);
+        let cases: [(&str, &str); 12] = [
+            ("empty", ""),
+            ("not json", "not json"),
+            ("input array shape", r#"[{"repo":"a"}]"#),
+            ("no entries", r#"{"version":"v1"}"#),
+            ("entries object", r#"{"entries":{}}"#),
+            ("entry not an object", r#"{"entries":[1]}"#),
+            ("no repo", r#"{"entries":[{"tag":"created"}]}"#),
+            ("numeric repo", r#"{"entries":[{"repo":7}]}"#),
+            ("blank repo", r#"{"entries":[{"repo":"  "}]}"#),
+            (
+                "duplicate repo",
+                r#"{"entries":[{"repo":"a"},{"repo":"a"}]}"#,
+            ),
+            ("too many entries", too_many.as_str()),
+            ("top-level scalar", "3"),
+        ];
+        for (name, text) in cases {
+            assert_eq!(
+                parse_release_map(text),
+                ReleaseMapBadge::Unreadable,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_map_exactly_the_entry_cap_is_recorded() {
+        let at_cap = release_map_of(MAX_RELEASE_MAP_ENTRIES);
+        assert_eq!(
+            parse_release_map(&at_cap),
+            recorded(MAX_RELEASE_MAP_ENTRIES, MAX_RELEASE_MAP_ENTRIES)
+        );
+    }
+
+    #[test]
+    fn release_map_read_distinguishes_absent_from_unusable() {
+        let td = tempfile::tempdir().unwrap();
+        let dir = td.path();
+        assert_eq!(read_release_map(dir, "v1.5"), None);
+
+        std::fs::create_dir(dir.join("v1.5-RELEASE-MAP.json")).unwrap();
+        assert_eq!(
+            read_release_map(dir, "v1.5"),
+            Some(ReleaseMapBadge::Unreadable)
+        );
+
+        std::fs::write(dir.join("v1.6-RELEASE-MAP.json"), vec![b' '; (1 << 20) + 1]).unwrap();
+        assert_eq!(
+            read_release_map(dir, "v1.6"),
+            Some(ReleaseMapBadge::Unreadable)
+        );
+
+        std::fs::write(dir.join("v1.7-RELEASE-MAP.json"), [0xff, 0xfe, 0x7b]).unwrap();
+        assert_eq!(
+            read_release_map(dir, "v1.7"),
+            Some(ReleaseMapBadge::Unreadable)
+        );
+
+        std::fs::write(
+            dir.join("v1.8-RELEASE-MAP.json"),
+            RELEASE_MAP_FIXTURE_GSD_1_24_0,
+        )
+        .unwrap();
+        assert_eq!(read_release_map(dir, "v1.8"), Some(recorded(3, 2)));
+    }
+
+    #[test]
+    fn release_map_badges_resolve_root_and_workstream_archives_only() {
+        let td = tempfile::tempdir().unwrap();
+        let planning = td.path().join(".planning");
+        for rel in [
+            "milestones/v1.5-RELEASE-MAP.json",
+            "workstreams/ws-a/milestones/v0.2-RELEASE-MAP.json",
+            // Never reachable by a key: an active workstream milestone and a
+            // traversal key read nothing.
+            "workstreams/ws-a/-RELEASE-MAP.json",
+            "x-RELEASE-MAP.json",
+        ] {
+            let path = planning.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, RELEASE_MAP_FIXTURE_GSD_1_24_0).unwrap();
+        }
+        let keys: Vec<String> = ["v1.5", "v1.6", "ws-a/", "ws-a/v0.2", "../x"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let badges = release_map_badges(&planning, &keys);
+        let mut found: Vec<&str> = badges.keys().map(String::as_str).collect();
+        found.sort_unstable();
+        assert_eq!(found, ["v1.5", "ws-a/v0.2"]);
+        assert_eq!(badges["ws-a/v0.2"], recorded(3, 2));
     }
 }

@@ -8,6 +8,8 @@ files:
 audit_acknowledged:
   milestone: v2.0
   at: 2026-10-29
+completed: 2026-12-01
+status: completed
 ---
 
 ## Problem

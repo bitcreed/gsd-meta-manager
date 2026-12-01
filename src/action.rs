@@ -92,6 +92,9 @@ pub enum Action {
     ArchiveMilestonesDiscovered {
         alias: String,
         milestones: Vec<String>,
+        /// The release-map badge per milestone key (quick task 261201-89k);
+        /// a key with no entry has no map on disk.
+        release_maps: std::collections::HashMap<String, crate::archive::ReleaseMapBadge>,
     },
     ArchiveLoaded {
         alias: String,

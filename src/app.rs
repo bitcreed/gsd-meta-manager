@@ -3267,7 +3267,11 @@ impl App {
                     self.needs_redraw = true;
                 }
             }
-            Action::ArchiveMilestonesDiscovered { alias, milestones } => {
+            Action::ArchiveMilestonesDiscovered {
+                alias,
+                milestones,
+                release_maps,
+            } => {
                 let cache = self.ctx.view_cache.entry(alias).or_default();
                 // The producer for `archive_milestones` (D-21-20): these are
                 // directory-derived names scanned out of `.planning/archive/`,
@@ -3276,6 +3280,8 @@ impl App {
                     .into_iter()
                     .map(crate::text::Untrusted::from_untrusted_source)
                     .collect();
+                // Replaced, never merged: a deleted map must drop its badge.
+                cache.archive_release_maps = release_maps;
                 // An in-place refresh (`schedule_archive_refresh`) can shrink
                 // the list under the cursor; keep the cursor on a real row.
                 let last = cache.archive_milestones.len().saturating_sub(1);
@@ -7529,6 +7535,95 @@ mod tests {
         let after = render_top_screen(&app);
         assert!(after.contains("v1.3"), "{after}");
         assert!(!after.contains("Loading..."), "{after}");
+    }
+
+    /// The rendered Docs › Milestones row (a line) that contains `version`.
+    fn milestone_row<'a>(screen: &'a str, version: &str) -> &'a str {
+        screen
+            .lines()
+            .find(|line| line.contains(version))
+            .unwrap_or_else(|| panic!("no row for {version}:\n{screen}"))
+    }
+
+    /// Tracer (quick task 261201-89k): an archived milestone's
+    /// `<version>-RELEASE-MAP.json`, written byte for byte as gsd-core 1.24.0
+    /// writes it, shows as a badge on its Docs › Milestones row, through the
+    /// real key path, the real discovery task, `App::update` and a render. A
+    /// milestone without a map shows nothing.
+    #[tokio::test]
+    async fn the_archive_milestone_list_shows_a_release_map_badge_from_the_archived_map() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        archive_fixture(dir.path(), "01-core-flow");
+        std::fs::write(
+            dir.path()
+                .join(".planning/milestones/v1.2-RELEASE-MAP.json"),
+            crate::archive::RELEASE_MAP_FIXTURE_GSD_1_24_0,
+        )
+        .expect("release map");
+        let (mut app, mut rx) = obs_app(dir.path());
+        open_docs_milestones(&mut app, OBS_ALIAS);
+        assert!(pump_archive_until(&mut app, &mut rx, is_discovery_for(OBS_ALIAS)).await);
+
+        let screen = render_top_screen(&app);
+        let v12 = milestone_row(&screen, "v1.2");
+        assert!(v12.contains("release map: 3 repos, 2 tagged"), "{screen}");
+        let v11 = milestone_row(&screen, "v1.1");
+        assert!(!v11.contains("release map"), "{screen}");
+    }
+
+    /// A release map written, corrupted or deleted while Docs › Milestones is
+    /// open is reflected after the next `.planning` change event, without
+    /// leaving the tab: each discovery replaces the badge map wholesale.
+    #[tokio::test]
+    async fn release_map_badges_follow_planning_changes_in_place() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        archive_fixture(dir.path(), "01-core-flow");
+        let milestones = dir.path().join(".planning/milestones");
+        std::fs::write(
+            milestones.join("v1.2-RELEASE-MAP.json"),
+            crate::archive::RELEASE_MAP_FIXTURE_GSD_1_24_0,
+        )
+        .expect("release map");
+        let (mut app, mut rx) = obs_app(dir.path());
+        open_docs_milestones(&mut app, OBS_ALIAS);
+        assert!(pump_archive_until(&mut app, &mut rx, is_discovery_for(OBS_ALIAS)).await);
+
+        // A corrupt map appears for v1.1; v1.2 keeps its counts.
+        std::fs::write(milestones.join("v1.1-RELEASE-MAP.json"), "{not json").expect("corrupt map");
+        app.update(Action::FileChanged {
+            project_path: dir.path().to_path_buf(),
+            changed_path: dir.path().join(".planning/STATE.md"),
+        });
+        assert!(
+            pump_archive_until(&mut app, &mut rx, is_discovery_for(OBS_ALIAS)).await,
+            "a planning change scheduled no re-discovery"
+        );
+        let screen = render_top_screen(&app);
+        assert!(
+            milestone_row(&screen, "v1.1").contains("release map unreadable"),
+            "{screen}"
+        );
+        assert!(
+            milestone_row(&screen, "v1.2").contains("release map: 3 repos, 2 tagged"),
+            "{screen}"
+        );
+
+        // Deleting v1.2's map drops its badge.
+        std::fs::remove_file(milestones.join("v1.2-RELEASE-MAP.json")).expect("remove map");
+        app.update(Action::FileChanged {
+            project_path: dir.path().to_path_buf(),
+            changed_path: dir.path().join(".planning/STATE.md"),
+        });
+        assert!(pump_archive_until(&mut app, &mut rx, is_discovery_for(OBS_ALIAS)).await);
+        let screen = render_top_screen(&app);
+        assert!(
+            !milestone_row(&screen, "v1.2").contains("release map"),
+            "{screen}"
+        );
+        assert!(
+            milestone_row(&screen, "v1.1").contains("release map unreadable"),
+            "{screen}"
+        );
     }
 
     /// An in-place reload that SHRINKS the listing under the cursor leaves the
