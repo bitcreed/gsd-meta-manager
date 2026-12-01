@@ -326,7 +326,7 @@ Plans:
 **Requirements**: PID-01, PID-02, PID-03, PID-04, PID-05, PID-06
 **Depends on:** Nothing (independent of the Owner Inbox phases; tracks docs/GSD-CORE-SYNC.md "Next sync" item 8) [inferred]
 **Verification:** Automatic (reader unit tests against upstream-shaped fixtures, router conformance against the installed gsd-core 1.24.0 oracle on custom and bracket fixtures, unchanged numeric pins)
-**Plans:** 6/7 plans executed
+**Plans:** 7/7 plans executed
 
 Plans:
 **Wave 1**
@@ -346,7 +346,7 @@ Plans:
 - [x] 40-06-PLAN.md — `status --json`, `next --json`, `inbox --json` identity strings and additive `display_id`; docs/SCRIPTING.md
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 40-07-PLAN.md — TUI labels, roadmap graph, spelled hints and queue fallback; GSD-CORE-SYNC item 8 closed; final fmt, clippy (incl. cross targets) and full test gates
+- [x] 40-07-PLAN.md — TUI labels, roadmap graph, spelled hints and queue fallback; GSD-CORE-SYNC item 8 closed; final fmt, clippy (incl. cross targets) and full test gates
 
 ---
 
