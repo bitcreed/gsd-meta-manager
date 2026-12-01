@@ -18,6 +18,7 @@ use crate::state_reader::owner_items::{
     self, label_counts, labels_of, triage_entries, ClosesAfter, Kind, Lane, OwnerDigest,
     OwnerGroup, OwnerItem, Scope, TriageEntry,
 };
+use crate::state_reader::phase_identity;
 use crate::ui::glyphs;
 use crate::ui::screens::owner::OWNER_SEP;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -290,6 +291,33 @@ fn header_with(
         Span::styled("\u{2500}\u{2500}", dim()),
         Span::raw(format!(" {text}")),
     ])
+}
+
+/// `digest`'s gate with every phase as the project writes it (40 D-17): a bracket
+/// key becomes its display form (`[GSD.02] 05`), every other id is kept, so numeric
+/// and custom headers are unchanged. Display only: the digest keeps its keys.
+fn display_gate(digest: &OwnerDigest) -> ClosesAfter {
+    let shown = |list: &[String]| -> Vec<String> {
+        list.iter()
+            .map(|phase| {
+                phase_identity::display_for(digest.phase_convention, phase)
+                    .unwrap_or_else(|| phase.clone())
+            })
+            .collect()
+    };
+    let gate = &digest.closes_after;
+    let lanes = &gate.lane_phases;
+    ClosesAfter {
+        phases_open: shown(&gate.phases_open),
+        not_built: shown(&gate.not_built),
+        lane_phases: owner_items::LanePhases {
+            test: shown(&lanes.test),
+            decide: shown(&lanes.decide),
+            fix: shown(&lanes.fix),
+            blocked: shown(&lanes.blocked),
+        },
+        ..gate.clone()
+    }
 }
 
 /// The header at `width`: the first whole form of the five-rung ladder.
@@ -1738,12 +1766,13 @@ pub(crate) fn block_model_with(
     let stops = sk.stops;
     stop_lines.resize(stops.len(), None);
     let widest_hint = format!(" {0}-{0} of {0}", body.len());
+    let gate = display_gate(digest);
     BlockModel {
-        header: header_line(alias, milestone, &digest.closes_after, width),
+        header: header_line(alias, milestone, &gate, width),
         header_hinted: header_line(
             alias,
             milestone,
-            &digest.closes_after,
+            &gate,
             width.saturating_sub(cells(&widest_hint)),
         ),
         has_content: !body.is_empty() || fold_line.is_some(),
@@ -3629,6 +3658,41 @@ mod tests {
                 "{width}: {rows:#?}"
             );
         }
+    }
+
+    #[test]
+    fn the_header_names_bracket_phases_by_their_display_id() {
+        let bracket = fixture_digest("bracket-ids");
+        let gate = &bracket.closes_after;
+        assert_eq!(gate.not_built, ["GSD.02-03", "GSD.02-05"], "{gate:#?}");
+        let model = block_model("b", "v2.0", &bracket, &OwnerBlockState::default(), 200);
+        for header in [text(&model.header), text(&model.header_hinted)] {
+            assert!(
+                header.contains("not built ph [GSD.02] 03 [GSD.02] 05"),
+                "{header}"
+            );
+            assert!(!header.contains("GSD.02-0"), "{header}");
+        }
+        // The lane and open-phase lists are drawn the same way.
+        let mut lanes = bracket.clone();
+        lanes.closes_after.lane_phases.test = vec!["GSD.02-05".to_owned()];
+        lanes.closes_after.test = 1;
+        lanes.closes_after.phases_open = vec!["GSD.02-05".to_owned()];
+        let header =
+            text(&block_model("b", "v2.0", &lanes, &OwnerBlockState::default(), 200).header);
+        assert!(header.contains("test 1 (ph [GSD.02] 05)"), "{header}");
+        // The gate itself keeps the canonical keys (counts, JSON, comparisons).
+        assert_eq!(bracket.closes_after.not_built, ["GSD.02-03", "GSD.02-05"]);
+        // Numeric and custom headers draw their ids as before.
+        let custom = fixture_digest("custom-ids");
+        let model = block_model("c", "v1.0", &custom, &OwnerBlockState::default(), 200);
+        let header = text(&model.header);
+        assert!(!header.contains('['), "{header}");
+        let sample = sample_owner_digest();
+        assert_eq!(
+            text(&block_model("sample", "v2.2", &sample, &OwnerBlockState::default(), 200).header),
+            text(&header_line("sample", "v2.2", &sample.closes_after, 200))
+        );
     }
 
     #[test]
