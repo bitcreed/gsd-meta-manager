@@ -2357,6 +2357,147 @@ mod tests {
         );
     }
 
+    /// Write `<name>` with `status: <status>` frontmatter into `dir`.
+    fn put_report(dir: &Path, name: &str, status: &str) {
+        fs::write(dir.join(name), format!("---\nstatus: {status}\n---\n")).unwrap();
+    }
+
+    /// A phase directory named `name` under `base`. Never the tempdir root: its
+    /// `.tmpXXXX` name carries no phase token, so upstream's fail-safe would
+    /// include every file and hide the defect.
+    fn phase_subdir(base: &Path, name: &str) -> std::path::PathBuf {
+        let dir = base.join(name);
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    // ── quick 261201-89i: gsd-core #3511 phase scoping of the report fallback ──
+
+    #[test]
+    fn phase_scope_stray_report_of_another_phase_is_not_this_phases_report() {
+        let base = tempdir().unwrap();
+        let dir = phase_subdir(base.path(), "03-foo");
+        fs::write(dir.join("03-01-PLAN.md"), "# plan").unwrap();
+        fs::write(dir.join("03-01-SUMMARY.md"), "# summary").unwrap();
+        put_report(&dir, "04-VERIFICATION.md", "passed");
+        let result = infer_disk_status(&dir);
+        assert_eq!(
+            result.verification_status,
+            VerificationStatus::Missing,
+            "04-VERIFICATION.md belongs to phase 04, not 03-foo"
+        );
+        assert!(
+            !result.has_verification,
+            "04-VERIFICATION.md is not 03-foo's report"
+        );
+        assert_eq!(
+            result.status,
+            DiskStatus::Executed,
+            "a stray passed report must not promote 03-foo to Complete"
+        );
+    }
+
+    #[test]
+    fn phase_scope_stray_sorted_first_report_yields_to_this_phases_own_or_the_bare_one() {
+        let base = tempdir().unwrap();
+        let own = phase_subdir(base.path(), "03-foo");
+        put_report(&own, "02-VERIFICATION.md", "passed");
+        put_report(&own, "03-CORRECTION-VERIFICATION.md", "gaps_found");
+        assert_eq!(
+            infer_disk_status(&own).verification_status,
+            VerificationStatus::GapsFound,
+            "02-VERIFICATION.md sorts first but is phase 02's; the phase's own \
+             03-CORRECTION-VERIFICATION.md is the pick"
+        );
+
+        let bare = phase_subdir(base.path(), "03-bar");
+        put_report(&bare, "04-VERIFICATION.md", "passed");
+        put_report(&bare, "VERIFICATION.md", "gaps_found");
+        let result = infer_disk_status(&bare);
+        assert_eq!(
+            result.verification_status,
+            VerificationStatus::GapsFound,
+            "with no dashed report of its own, 03-bar reads the bare VERIFICATION.md, \
+             never phase 04's"
+        );
+        assert!(result.has_verification);
+    }
+
+    #[test]
+    fn phase_scope_stray_uat_of_another_phase_is_not_this_phases_uat() {
+        let base = tempdir().unwrap();
+        let only = phase_subdir(base.path(), "03-foo");
+        put_report(&only, "04-UAT.md", "partial");
+        let result = infer_disk_status(&only);
+        assert_eq!(
+            result.uat_status,
+            UatStatus::Missing,
+            "04-UAT.md is phase 04's"
+        );
+        assert!(!result.has_uat, "04-UAT.md is not 03-foo's UAT");
+
+        let bare = phase_subdir(base.path(), "03-bar");
+        put_report(&bare, "02-UAT.md", "partial");
+        put_report(&bare, "UAT.md", "failed");
+        assert_eq!(
+            infer_disk_status(&bare).uat_status,
+            UatStatus::Failed,
+            "02-UAT.md is phase 02's; 03-bar reads the bare UAT.md"
+        );
+    }
+
+    #[test]
+    fn phase_scope_stray_context_or_research_does_not_advance_this_phase() {
+        let base = tempdir().unwrap();
+        let ctx = phase_subdir(base.path(), "03-foo");
+        fs::write(ctx.join("04-CONTEXT.md"), "# context").unwrap();
+        let result = infer_disk_status(&ctx);
+        assert!(!result.has_context, "04-CONTEXT.md is phase 04's");
+        assert_eq!(result.status, DiskStatus::Empty);
+
+        let res = phase_subdir(base.path(), "03-bar");
+        fs::write(res.join("04-RESEARCH.md"), "# research").unwrap();
+        let result = infer_disk_status(&res);
+        assert!(!result.has_research, "04-RESEARCH.md is phase 04's");
+        assert_eq!(result.status, DiskStatus::Empty);
+    }
+
+    #[test]
+    fn phase_scope_guard_keeps_this_phases_own_noncanonical_report() {
+        let base = tempdir().unwrap();
+        let plain = phase_subdir(base.path(), "03-foo");
+        put_report(&plain, "03-CORRECTION-VERIFICATION.md", "passed");
+        assert_eq!(
+            infer_disk_status(&plain).verification_status,
+            VerificationStatus::Passed
+        );
+        let unpadded = phase_subdir(base.path(), "5-demo");
+        put_report(&unpadded, "05-CORRECTION-VERIFICATION.md", "passed");
+        assert_eq!(
+            infer_disk_status(&unpadded).verification_status,
+            VerificationStatus::Passed
+        );
+        let coded = phase_subdir(base.path(), "CK-01-foundation");
+        put_report(&coded, "01-HUMAN-UAT.md", "partial");
+        assert_eq!(infer_disk_status(&coded).uat_status, UatStatus::Partial);
+    }
+
+    #[test]
+    fn phase_scope_guard_keeps_every_report_when_the_dir_has_no_reliable_token() {
+        let base = tempdir().unwrap();
+        let none = phase_subdir(base.path(), "foo-bar");
+        put_report(&none, "04-VERIFICATION.md", "passed");
+        let result = infer_disk_status(&none);
+        assert_eq!(result.verification_status, VerificationStatus::Passed);
+        assert!(result.has_verification);
+        let lettered = phase_subdir(base.path(), "P0.3-2-slug");
+        put_report(&lettered, "04-VERIFICATION.md", "passed");
+        assert_eq!(
+            infer_disk_status(&lettered).verification_status,
+            VerificationStatus::Passed
+        );
+    }
+
     #[test]
     fn test_unreadable_verification_artifact_is_fail_safe() {
         let dir = tempdir().unwrap();

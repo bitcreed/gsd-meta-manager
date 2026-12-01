@@ -640,6 +640,20 @@ mod tests {
     }
 
     #[test]
+    fn phase_scope_stray_uat_of_a_parent_or_coded_sibling_is_not_admitted() {
+        assert!(
+            !is_phase_artifact("07-UAT.md", "07.1-alpha"),
+            "07-UAT.md is the parent phase's, not 07.1's"
+        );
+        assert!(
+            !is_phase_artifact("04-UAT.md", "XR-03-demo"),
+            "04-UAT.md is phase 04's, not XR-03's"
+        );
+        assert!(is_phase_artifact("03-UAT.md", "XR-03-demo"));
+        assert!(is_phase_artifact("07.1-UAT.md", "7.1-alpha"));
+    }
+
+    #[test]
     fn a_file_over_one_mib_is_unreadable_and_exactly_one_mib_is_read() {
         let dir = project();
         let phase = dir.path().join(".planning/phases/01-alpha");
