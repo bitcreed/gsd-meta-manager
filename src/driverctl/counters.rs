@@ -572,6 +572,8 @@ mod tests {
         assert_eq!(phase_key_with("notes", &ctx), None);
     }
 
+    // `launcher::gate` is compiled on Linux and macOS only.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_new_keys_match_the_commands_the_router_spells() {
         use crate::launcher::gate::mentions_phase;

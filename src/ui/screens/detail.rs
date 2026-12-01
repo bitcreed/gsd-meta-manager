@@ -85,6 +85,36 @@ pub(super) fn shown(value: &str) -> String {
     crate::text::render_for_terminal(value).to_string()
 }
 
+/// A phase id as the project writes it, for a label (D-17): the display form
+/// (`[GSD.02] 05`) of a bracket phase, else the id itself, through [`shown`].
+/// Only a label: a command spells its phase through `command_spelling` (D-12).
+fn shown_phase(state: &state_reader::ProjectState, id: &str) -> String {
+    shown_phase_with(&state.identity, id)
+}
+
+/// [`shown_phase`] for a caller holding the identity rather than the state.
+fn shown_phase_with(identity: &state_reader::phase_identity::IdentityContext, id: &str) -> String {
+    shown(&identity.display_id(id).unwrap_or_else(|| id.to_string()))
+}
+
+/// The token a hinted `/gsd-…` command carries for `number`, and whether the
+/// command is launchable at all (D-12, D-13): a numeric id verbatim, a custom or
+/// bracket id spelled the way gsd-core accepts it (`AUTH`, `05`, `GSD.01-05`),
+/// and for an id with no command spelling (an unsafe custom id, a sentinel) the
+/// stored id as text, not launchable. The display form never reaches a command.
+fn hint_token(state: &state_reader::ProjectState, number: &str) -> (String, bool) {
+    if crate::state_reader::owner_items::is_command_token(number) {
+        return (number.to_string(), true);
+    }
+    match state.identity.command_spelling(number) {
+        Some(token) => (token, true),
+        None => (number.to_string(), false),
+    }
+}
+
+/// What follows a hinted command whose phase has no command spelling.
+const NOT_COMMAND_SAFE: &str = " (not command-safe: run it by hand)";
+
 /// The Config tab's installed-GSD label and its colour by severity: in sync is
 /// dim, older / unknown / missing is informational, newer is a warning.
 fn gsd_install_label_and_style(
@@ -185,13 +215,33 @@ fn handoff_age(
 /// interpolated value is reader-generated (a numeric phase parse, a computed
 /// age); the phase numbers still pass through `shown` like every other header
 /// value.
+#[cfg(test)]
 fn stale_handoff_line(
     stale: &state_reader::StaleHandoff,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Line<'static> {
+    stale_handoff_line_with(
+        stale,
+        &state_reader::phase_identity::IdentityContext::default(),
+        now,
+    )
+}
+
+/// [`stale_handoff_line`] for a project with an identity (D-17): a custom or
+/// bracket handoff names its phase by the id the project writes (`AUTH`,
+/// `[GSD.02] 05`), through the project's own `IdentityContext::display_id`.
+/// The numeric path is the established one, byte for byte.
+fn stale_handoff_line_with(
+    stale: &state_reader::StaleHandoff,
+    identity: &state_reader::phase_identity::IdentityContext,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Line<'static> {
+    let id_text = |id: &str| shown(&identity.display_id(id).unwrap_or_else(|| id.to_string()));
     let mut parts: Vec<String> = Vec::new();
     if let Some(phase) = &stale.phase {
         parts.push(format!("phase {}", shown(&phase.to_string())));
+    } else if let Some(id) = &stale.phase_id {
+        parts.push(format!("phase {}", id_text(id)));
     }
     if let Some(written) = stale.written {
         parts.push(handoff_age(written, now));
@@ -200,12 +250,14 @@ fn stale_handoff_line(
     if !parts.is_empty() {
         text.push_str(&format!(" ({})", parts.join(", ")));
     }
-    match (stale.reason, &stale.state_phase) {
+    let state_phase = match (&stale.state_phase, &stale.state_phase_id) {
+        (Some(number), _) => Some(shown(&number.to_string())),
+        (None, Some(id)) => Some(id_text(id)),
+        (None, None) => None,
+    };
+    match (stale.reason, state_phase) {
         (state_reader::StaleHandoffReason::PhaseBehind, Some(state_phase)) => {
-            text.push_str(&format!(
-                " - STATE.md is at phase {}",
-                shown(&state_phase.to_string())
-            ));
+            text.push_str(&format!(" - STATE.md is at phase {state_phase}"));
         }
         (state_reader::StaleHandoffReason::PhaseBehind, None) => {}
         (state_reader::StaleHandoffReason::StateNewer, _) => {
@@ -1831,7 +1883,7 @@ impl DetailScreen {
         {
             Some(shipped) => ScreenAction::SetStatusMessage(format!(
                 "Phase {} shipped in an earlier milestone — it has no Phases entry",
-                crate::text::render_for_terminal(&shipped.number)
+                shown_phase(state, &shipped.number)
             )),
             None => ScreenAction::None,
         }
@@ -1856,17 +1908,19 @@ impl DetailScreen {
         // the project's active phase, or a workstream's focus (live claim,
         // else its most advanced real unfinished phase, else the established
         // rule — the phase the dashboard names for it).
-        let active = match entry.workstream {
-            None => crate::state_reader::phase_num::same_phase(
-                &entry.owner.active_phase_number().to_string(),
-                &phase.number,
-            ),
-            Some(ws) => ws
-                .focus_phase_number(chrono::Utc::now())
-                .is_some_and(|focus| {
-                    crate::state_reader::phase_num::same_phase(&focus.to_string(), &phase.number)
-                }),
+        // A numeric id is compared as today (`same_phase`); a custom or bracket
+        // one through the scope's identity (D-05, D-15).
+        let active_id = match entry.workstream {
+            None => Some(entry.owner.active_phase_id()),
+            Some(ws) => ws.focus_phase_id(chrono::Utc::now()),
         };
+        let active = active_id.is_some_and(|id| {
+            if crate::state_reader::phase_num::PhaseNum::parse(&id).is_some() {
+                crate::state_reader::phase_num::same_phase(&id, &phase.number)
+            } else {
+                entry.owner.identity.same(&id, &phase.number)
+            }
+        });
         let mut model = waves_model(&phase.number, inf, view, active);
         if let Some(ws) = entry.workstream {
             // The fold toggles and the cursor are keyed by `phase_key`: scoped,
@@ -2133,7 +2187,18 @@ impl DetailScreen {
                 if let Some(name) = &model.workstream {
                     planning = planning.join("workstreams").join(name);
                 }
-                crate::state_reader::disk_status::find_phase_dir(&planning, &model.phase_number)
+                // The directory is found under the scope's own identity, so a
+                // custom `CCM-AUTH-login` or a bracket `GSD.02-05-real-work`
+                // resolves (D-15).
+                let scope = crate::state_reader::owner_items::scope_state(
+                    ctx.project_states.get(&self.alias)?,
+                    model.workstream.as_deref(),
+                );
+                crate::state_reader::disk_status::find_phase_dir_with(
+                    &planning,
+                    &model.phase_number,
+                    &scope.identity,
+                )
             }),
         };
         let target = phase_dir.and_then(|dir| {
@@ -3916,7 +3981,12 @@ pub(crate) fn roadmap_model_at(
             declared_phases: 0,
             scope: Some(scope.clone()),
         });
-        let focus = ws.focus_phase_number(now);
+        // The focus is an id (D-05): a numeric one decides as before, a custom
+        // or bracket one through the workstream's own identity.
+        let focus = ws.focus_phase_id(now);
+        let focus_num = focus
+            .as_deref()
+            .and_then(crate::state_reader::phase_num::PhaseNum::parse);
         nodes.extend(owner.roadmap_entries().into_iter().map(|(p, planned)| {
             let (badge, plans, from_worktree) =
                 phase_badge_and_counts(owner, ws_view, p, show_badges);
@@ -3931,14 +4001,21 @@ pub(crate) fn roadmap_model_at(
                 name: &p.name,
                 deps: &p.depends_on,
                 band: Some(band),
-                marker: match &focus {
-                    Some(focus) => state_reader::PhaseMarker::decide(
+                marker: match (&focus_num, &focus) {
+                    (Some(focus), _) => state_reader::PhaseMarker::decide(
                         &p.number,
                         p.completed,
                         &owner.phase_disk_statuses,
                         focus,
                     ),
-                    None => state_reader::PhaseMarker::Future,
+                    (None, Some(focus_id)) => state_reader::PhaseMarker::decide_id(
+                        &p.number,
+                        p.completed,
+                        &owner.phase_disk_statuses,
+                        focus_id,
+                        &owner.identity,
+                    ),
+                    (None, None) => state_reader::PhaseMarker::Future,
                 },
                 done: state_reader::phase_is_done(
                     &p.number,
@@ -4050,6 +4127,25 @@ pub(crate) fn roadmap_model_at(
         model
             .start_now
             .retain(|&u| phases[u].status != roadmap_graph::PhaseStatus::Unmerged);
+    }
+    // Display ids (D-17): the id column and the phase panel draw `[GSD.02] 05`
+    // for a bracket phase. Only `id` changes: `key` (cursor, fold and
+    // dependency keys) and the dependency notes keep the canonical key. A
+    // canonical key contains nothing `esc` changes, so the escaped id the
+    // layout built is the raw key. A workstream's phase uses its own identity.
+    for facts in &mut model.phases {
+        let identity = match (&facts.scope, facts.key.split_once('/')) {
+            (Some(_), Some((dir, _))) => state
+                .workstreams
+                .iter()
+                .find(|ws| ws.name == dir)
+                .map(|ws| &ws.state.identity),
+            (Some(_), None) => None,
+            (None, _) => Some(&state.identity),
+        };
+        if let Some(display) = identity.and_then(|identity| identity.display_id(&facts.id)) {
+            facts.id = display;
+        }
     }
     model
 }
@@ -4265,7 +4361,7 @@ fn roadmap_summary_line(alias: &str, state: &state_reader::ProjectState) -> Line
     spans.push(sep());
     spans.push(Span::raw(format!(
         "phase {}",
-        shown(&state.active_phase_number().to_string())
+        shown_phase(state, &state.active_phase_id())
     )));
     if !state.status.trim().is_empty() {
         spans.push(Span::raw(" "));
@@ -7929,7 +8025,11 @@ impl DetailScreen {
                 };
                 header_lines.push(pause_line);
             } else if let Some(stale) = &state.stale_handoff {
-                header_lines.push(stale_handoff_line(stale, chrono::Utc::now()));
+                header_lines.push(stale_handoff_line_with(
+                    stale,
+                    &state.identity,
+                    chrono::Utc::now(),
+                ));
             }
 
             if let Some(event) = ctx.change_tracker.latest_change(alias) {
@@ -8575,7 +8675,7 @@ impl DetailScreen {
                 let crumb = format!(
                     "\u{2039} {}P{} {}",
                     workstream_prefix(entry),
-                    shown(&phase.number),
+                    shown_phase(entry.owner, &phase.number),
                     shown(&phase.name)
                 );
                 frame.render_widget(
@@ -8607,8 +8707,9 @@ impl DetailScreen {
             .map(|entry| {
                 // The `Nw` marker follows the pane: a worktree-held phase shows
                 // its worktree plans' waves (quick 261014-0jv). Memory only.
-                let label = phase_list_label(
+                let label = phase_list_label_with(
                     entry.phase,
+                    &entry.owner.identity,
                     browsed_inference(
                         entry.owner,
                         agent_view_of(entry, ctx, alias),
@@ -8715,7 +8816,11 @@ impl DetailScreen {
         // `phase.number` is the RAW key into `phase_disk_statuses`; only this
         // row is read.
         head.push(Line::from(fit_cells(
-            &format!("  Phase {}: {}", shown(&phase.number), shown(&phase.name)),
+            &format!(
+                "  Phase {}: {}",
+                shown_phase(entry.owner, &phase.number),
+                shown(&phase.name)
+            ),
             cols,
         )));
         // Which workstream the phase belongs to: its tag and milestone name,
@@ -8728,7 +8833,17 @@ impl DetailScreen {
         // The Verify line (quick 260926-gtn): present only when the report is
         // present and not passed, so the Waves pane simply starts one row
         // lower when it is drawn.
-        if let Some(spans) = verification_hint_spans(inf, &phase.number, entry.workstream_name()) {
+        let (hint_phase, launchable) = hint_token(entry.owner, &phase.number);
+        if let Some(mut spans) = verification_hint_spans(inf, &hint_phase, entry.workstream_name())
+        {
+            // A phase with no command spelling still shows the hint as text, and
+            // says why it must not be run as written (D-12).
+            if !launchable && spans.iter().any(|s| s.content.contains("/gsd-")) {
+                spans.push(Span::styled(
+                    NOT_COMMAND_SAFE,
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
             head.push(fit_spans(spans, cols));
         }
         // External-job indicator: distinguish a legitimately blocked phase
@@ -8787,15 +8902,31 @@ impl DetailScreen {
         let cells = inner.width as usize;
         let dim = Style::default().fg(Color::DarkGray);
         if model.shape == WavesShape::NoPlans {
-            // The number is third-party text: escaped (T-2l4-01).
+            // The number is third-party text: escaped (T-2l4-01). It is spelled
+            // the way gsd-core accepts it for the scope's own identity (D-12);
+            // an id with no command spelling shows as text with the reason.
+            let (token, launchable) = ctx
+                .project_states
+                .get(&self.alias)
+                .map(|state| {
+                    hint_token(
+                        crate::state_reader::owner_items::scope_state(
+                            state,
+                            model.workstream.as_deref(),
+                        ),
+                        &model.phase_number,
+                    )
+                })
+                .unwrap_or_else(|| (model.phase_number.clone(), true));
             let hint = format!(
-                "  No plans yet \u{2014} /gsd-plan-phase {}{}",
-                shown(&model.phase_number),
+                "  No plans yet \u{2014} /gsd-plan-phase {}{}{}",
+                shown(&token),
                 // A workstream's phase is planned in ITS planning directory.
                 model
                     .workstream
                     .as_deref()
-                    .map_or_else(String::new, |name| format!(" --ws {}", shown(name)))
+                    .map_or_else(String::new, |name| format!(" --ws {}", shown(name))),
+                if launchable { "" } else { NOT_COMMAND_SAFE }
             );
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(fit_cells(&hint, cells), dim))),
@@ -10324,11 +10455,31 @@ fn empty_workstream_line(ws: &state_reader::workstreams::WorkstreamState) -> Lin
 ///
 /// A free function rather than inline construction so the four cases are
 /// testable without a `Frame` or a `Buffer`.
+#[cfg(test)]
 fn phase_list_label(
     phase: &crate::state_reader::roadmap_md::RoadmapPhase,
     inf: Option<&DiskInference>,
 ) -> String {
-    let mut label = format!("P{}: {}", shown(&phase.number), shown(&phase.name));
+    phase_list_label_with(
+        phase,
+        &state_reader::phase_identity::IdentityContext::default(),
+        inf,
+    )
+}
+
+/// [`phase_list_label`] for a project with an identity (D-17): a bracket phase
+/// reads `P[GSD.02] 05: Real work`, a custom one `PAUTH: Login`. A numeric
+/// phase is the established label, byte for byte.
+fn phase_list_label_with(
+    phase: &crate::state_reader::roadmap_md::RoadmapPhase,
+    identity: &state_reader::phase_identity::IdentityContext,
+    inf: Option<&DiskInference>,
+) -> String {
+    let mut label = format!(
+        "P{}: {}",
+        shown_phase_with(identity, &phase.number),
+        shown(&phase.name)
+    );
     let numbered = inf
         .map(|inf| inf.plan_waves.iter().filter(|w| w.wave.is_some()).count())
         .unwrap_or(0);
@@ -10938,6 +11089,9 @@ fn waves_model(
         v.active_phase
             .as_ref()
             .is_some_and(|p| same_phase(&p.to_string(), phase_number))
+            // A custom or bracket active phase is no `PhaseNum`; the readers
+            // store one spelling per phase, so its id compares as text.
+            || v.active_phase_id.as_deref() == Some(phase_number)
     });
     let not_done = if phase_is_active {
         PaneState::Queued
@@ -38314,6 +38468,463 @@ mod tests {
     /// A header line's text, spans joined.
     fn header_text(line: &Line) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    /// A temp project with `.planning/` files written from `(relative path, body)`.
+    fn identity_planning(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let td = tempfile::tempdir().unwrap();
+        for (rel, body) in files {
+            let path = td.path().join(".planning").join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        td
+    }
+
+    /// A `phase_naming: "custom"` project: AUTH (current, discussed) and BILLING.
+    fn custom_identity_state(
+        status: &str,
+        extra: &[(&str, &str)],
+    ) -> (tempfile::TempDir, state_reader::ProjectState) {
+        let state_md = format!("---\nstatus: {status}\ncurrent_phase: AUTH\n---\n\n# State\n");
+        let mut files = vec![
+            (
+                "config.json",
+                r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+            ),
+            (
+                "ROADMAP.md",
+                "# Roadmap\n\n## Phases\n\n\
+                 - [ ] **Phase AUTH: Login** - sign in\n\
+                 - [ ] **Phase BILLING: Billing** - pay\n\n\
+                 ### Phase AUTH: Login\n\n**Goal**: sign in\n\n\
+                 ### Phase BILLING: Billing\n\n**Goal**: pay\n",
+            ),
+            ("STATE.md", state_md.as_str()),
+            ("phases/CCM-AUTH-login/AUTH-CONTEXT.md", "# Context\n"),
+        ];
+        files.extend_from_slice(extra);
+        let td = identity_planning(&files);
+        let state = state_reader::parse_project_state(&td.path().join(".planning"));
+        (td, state)
+    }
+
+    /// A `phase_id_convention: "bracket"` project in `v2.0` (`GSD.02`): phase 01
+    /// complete, phase 05 current; `v1.0` (`GSD.01`) also has a phase 05.
+    fn bracket_identity_state(
+        extra: &[(&str, &str)],
+    ) -> (tempfile::TempDir, state_reader::ProjectState) {
+        let mut files = vec![
+            (
+                "config.json",
+                r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,
+            ),
+            (
+                "ROADMAP.md",
+                "# Roadmap\n\n## [GSD.01] v1.0\n\n- [ ] **[GSD.01] 05: Old** - a\n\n\
+                 ### [GSD.01] 05: Old\n\n**Goal**: old\n\n\
+                 ## [GSD.02] v2.0\n\n\
+                 - [x] **[GSD.02] 01: Setup** - b\n- [ ] **[GSD.02] 05: Real work** - c\n\n\
+                 ### [GSD.02] 01: Setup\n\n**Goal**: setup\n\n\
+                 ### [GSD.02] 05: Real work\n\n**Goal**: real\n",
+            ),
+            (
+                "STATE.md",
+                "---\nmilestone: v2.0\nstatus: executing\ncurrent_phase: 05\n---\n\n# State\n",
+            ),
+            (
+                "phases/GSD.02-05-real-work/05-01-PLAN.md",
+                "---\nphase: x\n---\n",
+            ),
+        ];
+        files.extend_from_slice(extra);
+        let td = identity_planning(&files);
+        let state = state_reader::parse_project_state(&td.path().join(".planning"));
+        (td, state)
+    }
+
+    #[test]
+    fn roadmap_summary_names_a_custom_active_phase_by_its_id() {
+        let (_td, state) = custom_identity_state("Ready to plan", &[]);
+        let text = header_text(&roadmap_summary_line(TEST_ALIAS, &state));
+        assert!(text.contains("phase AUTH"), "{text:?}");
+    }
+
+    #[test]
+    fn roadmap_summary_names_a_bracket_active_phase_by_its_display_form() {
+        let (_td, state) = bracket_identity_state(&[]);
+        let text = header_text(&roadmap_summary_line(TEST_ALIAS, &state));
+        assert!(text.contains("phase [GSD.02] 05"), "{text:?}");
+    }
+
+    /// A Phases-tab context over `state` with phase row `selected` chosen.
+    fn identity_pipeline(
+        state: state_reader::ProjectState,
+        selected: usize,
+    ) -> (DetailScreen, AppContext) {
+        let mut ctx = test_ctx();
+        ctx.project_states.insert(TEST_ALIAS.to_string(), state);
+        ctx.detail_sub_view_per_project
+            .insert(TEST_ALIAS.to_string(), DetailSubView::Pipeline);
+        ctx.view_cache
+            .entry(TEST_ALIAS.to_string())
+            .or_default()
+            .pipeline_selected = selected;
+        (DetailScreen::new(TEST_ALIAS.to_string()), ctx)
+    }
+
+    const GAPS_REPORT: &str = "---\nphase: x\nstatus: gaps_found\n---\n";
+
+    #[test]
+    fn a_bracket_roadmap_model_draws_the_display_id_and_keeps_the_canonical_key() {
+        let (_td, state) = bracket_identity_state(&[]);
+        let model = roadmap_model_at(&state, None, false, None, chrono::Utc::now());
+        let real = model
+            .phases
+            .iter()
+            .find(|f| f.id == "[GSD.02] 05")
+            .expect("the GSD.02-05 row draws its display id");
+        assert_eq!(
+            real.key,
+            crate::state_reader::phase_num::phase_key("GSD.02-05"),
+            "the cursor and fold key stays canonical"
+        );
+        assert!(model.phases.iter().any(|f| f.id == "[GSD.01] 05"));
+        assert!(!model.phases.iter().any(|f| f.id.contains("GSD.02-")));
+        // A custom project's ids are drawn as written.
+        let (_td, custom) = custom_identity_state("Ready to plan", &[]);
+        let model = roadmap_model_at(&custom, None, false, None, chrono::Utc::now());
+        let ids: Vec<&str> = model.phases.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["AUTH", "BILLING"]);
+    }
+
+    #[test]
+    fn the_pipeline_list_label_draws_custom_and_bracket_ids() {
+        let (_td, custom) = custom_identity_state("Ready to plan", &[]);
+        let auth = custom.roadmap_phase("AUTH").unwrap();
+        assert_eq!(
+            phase_list_label_with(auth, &custom.identity, None),
+            "PAUTH: Login"
+        );
+        let (_td, bracket) = bracket_identity_state(&[]);
+        let real = bracket.roadmap_phase("GSD.02-05").unwrap();
+        assert_eq!(
+            phase_list_label_with(real, &bracket.identity, None),
+            "P[GSD.02] 05: Real work"
+        );
+        // The numeric label is the two-argument one, byte for byte.
+        let phase = phase_fixture("19", "gitsafe");
+        assert_eq!(
+            phase_list_label_with(
+                &phase,
+                &state_reader::phase_identity::IdentityContext::default(),
+                None
+            ),
+            phase_list_label(&phase, None)
+        );
+    }
+
+    #[test]
+    fn a_stale_handoff_names_a_custom_or_bracket_phase_by_its_display_id() {
+        let stale = |phase_id: &str, state_phase_id: &str| state_reader::StaleHandoff {
+            phase: None,
+            state_phase: None,
+            written: None,
+            reason: state_reader::StaleHandoffReason::PhaseBehind,
+            phase_id: Some(phase_id.to_string()),
+            state_phase_id: Some(state_phase_id.to_string()),
+        };
+        let now = chrono::Utc::now();
+        let (_td, custom) = custom_identity_state("Ready to plan", &[]);
+        let text = header_text(&stale_handoff_line_with(
+            &stale("AUTH", "BILLING"),
+            &custom.identity,
+            now,
+        ));
+        assert!(text.contains("(phase AUTH)"), "{text:?}");
+        assert!(text.contains("STATE.md is at phase BILLING"), "{text:?}");
+        let (_td, bracket) = bracket_identity_state(&[]);
+        let text = header_text(&stale_handoff_line_with(
+            &stale("GSD.02-01", "GSD.02-05"),
+            &bracket.identity,
+            now,
+        ));
+        assert!(text.contains("(phase [GSD.02] 01)"), "{text:?}");
+        assert!(
+            text.contains("STATE.md is at phase [GSD.02] 05"),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn the_hint_token_spells_a_phase_as_gsd_core_accepts_it() {
+        let (_td, custom) = custom_identity_state("Ready to plan", &[]);
+        assert_eq!(hint_token(&custom, "AUTH"), ("AUTH".to_string(), true));
+        assert_eq!(hint_token(&custom, "7"), ("7".to_string(), true));
+        assert_eq!(
+            hint_token(&custom, "AUTH$X"),
+            ("AUTH$X".to_string(), false),
+            "an id outside the command alphabet is text, never a command"
+        );
+        let (_td, bracket) = bracket_identity_state(&[]);
+        assert_eq!(hint_token(&bracket, "GSD.02-05"), ("05".to_string(), true));
+        assert_eq!(
+            hint_token(&bracket, "GSD.01-05"),
+            ("GSD.01-05".to_string(), true)
+        );
+        assert!(!hint_token(&bracket, "[GSD.02] 05").1, "the display form");
+        // A numeric project keeps every id verbatim.
+        let plain = state_reader::ProjectState::default();
+        assert_eq!(hint_token(&plain, "7.1"), ("7.1".to_string(), true));
+        assert_eq!(hint_token(&plain, "3-01"), ("3-01".to_string(), true));
+    }
+
+    #[test]
+    fn the_phases_tab_names_a_custom_phase_by_its_id_and_spells_the_plan_hint() {
+        let (_td, state) = custom_identity_state("Ready to plan", &[]);
+        let (screen, ctx) = identity_pipeline(state, 0);
+        let text = render_detail_to_text_at(&screen, &ctx, 200, 40);
+        assert!(text.contains("PAUTH: Login"), "{text}");
+        assert!(text.contains("Phase AUTH: Login"), "{text}");
+        assert!(
+            text.contains("No plans yet \u{2014} /gsd-plan-phase AUTH"),
+            "{text}"
+        );
+        assert!(!text.contains("not command-safe"), "{text}");
+    }
+
+    #[test]
+    fn a_custom_phase_with_no_command_spelling_shows_the_hint_as_text_with_a_reason() {
+        let td = identity_planning(&[
+            (
+                "config.json",
+                r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+            ),
+            (
+                "ROADMAP.md",
+                "# Roadmap\n\n## Phases\n\n- [ ] **Phase AUTH$X: Weird** - a\n\n\
+                 ### Phase AUTH$X: Weird\n\n**Goal**: g\n",
+            ),
+            (
+                "STATE.md",
+                "---\nstatus: Ready to plan\ncurrent_phase: AUTH$X\n---\n\n# State\n",
+            ),
+        ]);
+        let state = state_reader::parse_project_state(&td.path().join(".planning"));
+        let (screen, ctx) = identity_pipeline(state, 0);
+        let text = render_detail_to_text_at(&screen, &ctx, 200, 40);
+        assert!(
+            text.contains("No plans yet \u{2014} /gsd-plan-phase AUTH$X (not command-safe"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_verify_hint_spells_bracket_phases_by_milestone() {
+        let (_td, state) = bracket_identity_state(&[
+            ("phases/GSD.02-05-real-work/05-VERIFICATION.md", GAPS_REPORT),
+            ("phases/GSD.01-05-old/05-VERIFICATION.md", GAPS_REPORT),
+        ]);
+        // Rows: GSD.01-05, GSD.02-01, GSD.02-05.
+        let (screen, ctx) = identity_pipeline(state.clone(), 2);
+        let text = render_detail_to_text_at(&screen, &ctx, 200, 40);
+        assert!(text.contains("Phase [GSD.02] 05: Real work"), "{text}");
+        assert!(text.contains("/gsd-plan-phase 05 --gaps"), "{text}");
+        let (screen, ctx) = identity_pipeline(state, 0);
+        let text = render_detail_to_text_at(&screen, &ctx, 200, 40);
+        assert!(text.contains("Phase [GSD.01] 05: Old"), "{text}");
+        assert!(text.contains("/gsd-plan-phase GSD.01-05 --gaps"), "{text}");
+        assert!(!text.contains("/gsd-plan-phase ["), "{text}");
+        assert!(text.contains("P[GSD.02] 05: Real work"), "{text}");
+    }
+
+    #[test]
+    fn the_waves_pane_marks_a_custom_active_phase_active() {
+        let plan = "---\nphase: x\n---\n";
+        let (_td, state) = custom_identity_state(
+            "executing",
+            &[
+                ("phases/CCM-AUTH-login/AUTH-01-PLAN.md", plan),
+                ("phases/CCM-BILLING-billing/BILLING-01-PLAN.md", plan),
+            ],
+        );
+        let states = |selected: usize| {
+            let (screen, ctx) = identity_pipeline(state.clone(), selected);
+            let (model, _) = screen.selected_waves(&ctx).expect("a waves model");
+            model.plans().map(|p| p.state).collect::<Vec<_>>()
+        };
+        assert_eq!(states(0), [PaneState::Queued], "AUTH is the active phase");
+        assert_eq!(states(1), [PaneState::Planned], "BILLING is not");
+    }
+
+    #[test]
+    fn the_waves_view_filter_accepts_a_custom_active_phase_id() {
+        use crate::agents::waves::{PlanState, PlanStatus};
+        let inf = waves_inference(&[("AUTH-01-login", Some("Login"), None)], &[]);
+        let view = AgentView {
+            active_phase_id: Some("AUTH".to_string()),
+            unwaved_plans: vec![PlanStatus {
+                id: "AUTH-01".to_string(),
+                state: PlanState::Running,
+            }],
+            ..AgentView::default()
+        };
+        let model = waves_model("AUTH", &inf, Some(&view), true);
+        assert_eq!(
+            model.plans().map(|p| p.state).collect::<Vec<_>>(),
+            [PaneState::Running]
+        );
+        let model = waves_model("BILLING", &inf, Some(&view), false);
+        assert!(model.plans().all(|p| p.state != PaneState::Running));
+    }
+
+    /// `e` on the first plan row of the selected phase: the file it opens.
+    fn plan_file_opened(
+        td: &tempfile::TempDir,
+        state: state_reader::ProjectState,
+        selected: usize,
+    ) -> std::path::PathBuf {
+        let (mut screen, mut ctx) = identity_pipeline(state, selected);
+        ctx.config.projects.insert(
+            TEST_ALIAS.to_string(),
+            crate::config::RegisteredProject {
+                path: td.path().to_path_buf(),
+                added: "2026-12-01".to_string(),
+                driver_opt_in: None,
+                extra: Default::default(),
+            },
+        );
+        let (_, rows) = screen.selected_waves(&ctx).expect("a waves model");
+        let target = rows
+            .iter()
+            .find(|r| matches!(r.kind, WavesRowKind::Plan { .. }))
+            .expect("a plan row")
+            .target
+            .clone();
+        ctx.view_cache
+            .entry(TEST_ALIAS.to_string())
+            .or_default()
+            .waves_cursor = Some(target);
+        match screen.waves_edit(&mut ctx) {
+            Some(ScreenAction::SuspendAndEdit(path, _)) => path,
+            Some(ScreenAction::SetStatusMessage(message)) => {
+                panic!("the plan did not open: {message}")
+            }
+            _ => panic!("the plan did not open"),
+        }
+    }
+
+    #[test]
+    fn the_open_directory_key_finds_custom_and_bracket_directories() {
+        let plan = "---\nphase: x\n---\n";
+        let (td, state) = custom_identity_state(
+            "executing",
+            &[("phases/CCM-AUTH-login/AUTH-01-PLAN.md", plan)],
+        );
+        let path = plan_file_opened(&td, state, 0);
+        assert!(path.ends_with("CCM-AUTH-login/AUTH-01-PLAN.md"), "{path:?}");
+        let (td, state) = bracket_identity_state(&[]);
+        let path = plan_file_opened(&td, state, 2);
+        assert!(
+            path.ends_with("GSD.02-05-real-work/05-01-PLAN.md"),
+            "{path:?}"
+        );
+    }
+
+    /// A custom project with one workstream `ws` declaring `AUTH` and
+    /// `PRODUCT-BOUNDARY`, holding a live claim on `PRODUCT-BOUNDARY`.
+    fn custom_workstream_state() -> (tempfile::TempDir, state_reader::ProjectState) {
+        let lock = format!(
+            "{{\"phase\":\"PRODUCT-BOUNDARY\",\"session\":\"s\",\"pid\":1,\"updated_at\":{}}}",
+            chrono::Utc::now().timestamp_millis()
+        );
+        let td = identity_planning(&[
+            (
+                "config.json",
+                r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+            ),
+            ("STATE.md", "---\nstatus: executing\nmilestone: v1.0\n---\n"),
+            (
+                "workstreams/ws/ROADMAP.md",
+                "# Roadmap\n\n### Phase AUTH: Login\n\n**Goal:** log in\n\n\
+                 ### Phase PRODUCT-BOUNDARY: Boundary\n\n**Goal:** bound\n",
+            ),
+            (
+                "workstreams/ws/STATE.md",
+                "---\nstatus: executing\nmilestone: v1.0\n---\n",
+            ),
+            ("workstreams/ws/milestone.lock", lock.as_str()),
+        ]);
+        let state = state_reader::parse_project_state(&td.path().join(".planning"));
+        (td, state)
+    }
+
+    #[test]
+    fn a_custom_workstream_roadmap_marks_its_focus_phase_current() {
+        let (_td, state) = custom_workstream_state();
+        let model = roadmap_model_at(&state, None, false, None, chrono::Utc::now());
+        let status = |id: &str| {
+            model
+                .phases
+                .iter()
+                .find(|f| f.id == id && f.scope.is_some())
+                .unwrap_or_else(|| panic!("a workstream row {id}"))
+                .status
+        };
+        assert_eq!(
+            status("PRODUCT-BOUNDARY"),
+            roadmap_graph::PhaseStatus::Active
+        );
+        assert_ne!(status("AUTH"), roadmap_graph::PhaseStatus::Active);
+    }
+
+    #[test]
+    fn a_custom_workstream_phase_is_active_in_the_waves_pane() {
+        let plan = "---\nphase: x\n---\n";
+        let lock = format!(
+            "{{\"phase\":\"PRODUCT-BOUNDARY\",\"session\":\"s\",\"pid\":1,\"updated_at\":{}}}",
+            chrono::Utc::now().timestamp_millis()
+        );
+        let td = identity_planning(&[
+            (
+                "config.json",
+                r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+            ),
+            ("STATE.md", "---\nstatus: executing\nmilestone: v1.0\n---\n"),
+            (
+                "workstreams/ws/ROADMAP.md",
+                "# Roadmap\n\n### Phase AUTH: Login\n\n**Goal:** a\n\n\
+                 ### Phase PRODUCT-BOUNDARY: Boundary\n\n**Goal:** b\n",
+            ),
+            (
+                "workstreams/ws/STATE.md",
+                "---\nstatus: executing\nmilestone: v1.0\n---\n",
+            ),
+            ("workstreams/ws/milestone.lock", lock.as_str()),
+            ("workstreams/ws/phases/CCM-AUTH-login/AUTH-01-PLAN.md", plan),
+            (
+                "workstreams/ws/phases/CCM-PRODUCT-BOUNDARY-boundary/PRODUCT-BOUNDARY-01-PLAN.md",
+                plan,
+            ),
+        ]);
+        let state = state_reader::parse_project_state(&td.path().join(".planning"));
+        let states = |selected: usize| {
+            let (screen, ctx) = identity_pipeline(state.clone(), selected);
+            let (model, _) = screen.selected_waves(&ctx).expect("a waves model");
+            model.plans().map(|p| p.state).collect::<Vec<_>>()
+        };
+        // The project's own roadmap lists nothing, so rows are the workstream's.
+        assert_eq!(states(0), [PaneState::Planned], "AUTH");
+        assert_eq!(states(1), [PaneState::Queued], "the claimed phase");
+    }
+
+    /// A pre-existing numeric golden, spot-checked: the identity-aware label
+    /// functions give the numeric text unchanged.
+    #[test]
+    fn numeric_labels_are_unchanged_by_the_identity_layer() {
+        let state = state_reader::ProjectState::default();
+        assert_eq!(shown_phase(&state, "7.1"), "7.1");
+        assert_eq!(shown_phase(&state, "3-01"), "3-01");
     }
 
     /// The pre-workstream header rule, restated: the project line, its last

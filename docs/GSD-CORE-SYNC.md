@@ -304,7 +304,8 @@ INFERRED, none made by a human:
 
 - Seeds `status: closed` and outcome fields (#4647 / PR #6675; no seed reader
   here); `roadmap upgrade --convention bracket` relabelling STATE.md and
-  PROJECT.md (#4751 / PR #6702; bracket identity is deferred, Next-sync item 8).
+  PROJECT.md (#4751 / PR #6702; bracket identity has been read since Phase 40,
+  Next-sync item 8; the relabelling itself has no gsdmm surface).
 - `model_overrides.<agent>` runtime-keyed objects (#4669 / PR #6680) and the
   `gsd-executor:tdd-red` / `:tdd-green-refactor` keys (#4696 / PR #6682):
   `model_overrides` is a pass-through object and a global-layer family
@@ -895,7 +896,7 @@ working tree:
   the Progress-table owner (#5761), which is fence-aware, uses
   `## Progress Tracker` and has no fall-through; and the milestone slice
   (#5165). DEFERRED: custom phase ids and bracket ids (inferred I-8; see
-  "Next sync" item 8). The bracket read paths predate 1.20; the write paths are
+  "Next sync" item 8). Built at Phase 40 (Next sync item 8). The bracket read paths predate 1.20; the write paths are
   new in 1.20 (`57942161d`, #5528 / PR #5750; custom directories `3befe44bd`,
   #5186 / PR #5756; #4304 in `src/smart-entry.cts`). A project that uses custom
   ids, `.phase-id` markers or bracket ids is not recognised: the readers
@@ -928,7 +929,7 @@ working tree:
 
 **Deferred.** Custom and bracket phase identity, which is scope-changing
 (it generalises phase identity beyond the numeric `PhaseNum`). It has an owner
-under "Next sync" item 8.
+under "Next sync" item 8. Built at Phase 40 (Next sync item 8).
 
 ---
 
@@ -1939,6 +1940,70 @@ Then, in priority order:
    generalises phase identity beyond `PhaseNum` — and so is not a sync task.
    **Owner:** next-milestone planning, as a dedicated phase. A sync task must
    not attempt it.
+   **Done at Phase 40**, against gsd-core v1.24.0, as a dedicated phase.
+   What landed:
+   - Custom ids: `phase_naming: "custom"` headings, `.phase-id` markers and
+     owner resolution (marker, else the longest declared prefix), `{ID}-NN-PLAN.md`
+     plan pairing, STATE `current_phase`, the frontier and `active_phase_id()`.
+   - Bracket ids: `phase_id_convention: "bracket"` reader intros (`[CODE.MM] PP:`
+     headings and checklist rows), qualified-key identity per `vX.Y` milestone,
+     M2 dependencies, sentinels, name-only milestones, milestone scoping, the
+     migration window and the bracket branch of the report check.
+   - Command spelling through one helper (`IdentityContext::command_spelling`)
+     for the router, the Owner Inbox (run, settle, move, acknowledge), `next`,
+     driverctl gap rounds, the TUI hints and the queue keyword fallback.
+   - Consumers: archive, workstream focus (`focus_phase_id`), browser, worktree
+     progress, agent and fixer attribution, `status` / `next` / `inbox` JSON with
+     an additive `display_id`, and the TUI display forms (`PAUTH: Login`,
+     `P[GSD.02] 05: Real work`).
+   - Oracle fixtures: nine `custom_` and six `bracket_` router fixtures in
+     `tests/driver_router_conformance.rs`, and the owner trees `custom-ids`,
+     `bracket-ids` and `bracket-legacy-window`, all agreeing with the installed
+     gsd-core 1.24.0 (no `SKIP:`).
+   Decisions (all inferred, `I-40-N`):
+   I-40-1 `ScanMode` is a `Copy` struct `{ convention, custom }`, not a fourth
+   enum variant, so Legacy and M-NN regexes stay byte-identical; I-40-2 ids stay
+   `String` and compare through `IdentityContext`, `PhaseNum` untouched (D-01);
+   I-40-3 marker-only custom ids order by sorted directory name; I-40-4 a heading
+   token or marker id with a control, invisible-formatting, path-separator or
+   `..` character is no phase; I-40-5 the custom pass adds only custom-shaped ids,
+   so a numeric-only custom project equals a sequential one; I-40-6 archive
+   markers are read once per snapshot and `find_phase_dir` loads the full
+   identity; I-40-7 an unsafe custom id parks (`phase id X is not command-safe`)
+   only when it would otherwise run a command; I-40-8 a bracket phase is stored
+   by its qualified key and `IdentityContext::key` namespaces the folded key with
+   a NUL prefix, so a malformed `GSD.2-5` never equals a real key; I-40-9 the
+   bracket slot reads the Legacy id token, folds case ASCII-only, takes the
+   colon as its only separator, reads a directory token of any phase width and
+   keys an unsafe integer as text; I-40-10 the active milestone is STATE's
+   `milestone:` read whole, the frontier skips other milestones and a
+   `[CODE.MM]` lead is removed from a milestone label; I-40-11 in the migration
+   window a legacy numeric phase of the active milestone still reads and a bare
+   token is qualified at query time, never at store time; I-40-12 a bracket
+   checklist row without a heading still declares its phase (a pinned 40-02
+   test); I-40-13 parenthetical groups are stripped from a bracket
+   `**Depends on**`, the one documented divergence; I-40-14 the active name-only
+   milestone is labelled `{STATE token} {name}`; I-40-15 `dir_phase_id` pads a
+   bracket directory canonically and `plan_scope` abstains when two declared ids
+   own a scope; I-40-16 the router strips `*`, backtick, `~` and a leading `#`
+   from a custom or bracket deferred-verification cell; I-40-17 owner: bracket
+   audit membership is audit-only, `acknowledge --phase` is the directory name
+   (measured), a spelled command needs a declared roadmap entry and a typed move
+   target is accepted only as a spelled candidate; I-40-18 gap-round keys of a
+   bracket project are the bare de-padded token shared across milestones
+   (fail-closed), a custom archive numbers phases by identity order, attribution
+   abstains on ambiguity and a stem reads its longest scope prefix; I-40-19 JSON
+   `display_id` is additive and present only for a bracket phase, an argv
+   `--target-phase` is echoed as given and `display_id` comes from the resolved
+   roadmap phase; I-40-20 TUI: `stale_handoff_line` and `phase_list_label` stay
+   as `#[cfg(test)]` wrappers over `_with` identity-aware functions so no function
+   is dead under any cfg and no existing test changed; the roadmap post-pass
+   changes only `PhaseFacts.id` (cursor, fold and dependency keys and the
+   dependency diagnostics keep canonical keys); queue keyword suggestions are
+   launchable, so an id with no command spelling gets none, while a detail hint
+   (text) shows the stored id followed by `(not command-safe: run it by hand)`;
+   `AgentView::summary_forms` keeps its generic `N agents` form for a custom or
+   bracket active phase.
 9. **Phase-scoped report fallback (deferred at 261119-ikn).** Port gsd-core
    #3511's scoping of `resolvePhaseArtifactFile`'s sorted-first tier
    (`scopeToPhase`), so another phase's stray `NN-VERIFICATION.md` in a
@@ -1950,10 +2015,12 @@ Then, in priority order:
    `verification.cts:1693-1726`), and falls through to the bare report or to
    missing. The VERIFICATION/UAT presence flags and the CONTEXT/RESEARCH flags
    follow it (`core-utils.cts:353-360`, `roadmap.cts:176-183`); the Owner Inbox
-   audit scan shares the predicate (`uat.cts:125-127`). The bracket branch stays
-   with item 8. Fix commit `6d5acb01`. Decisions (all inferred):
+   audit scan shares the predicate (`uat.cts:125-127`). The bracket branch was
+   ported at Phase 40 (`upstream_is_phase_artifact_with`, item 8). Fix commit
+   `6d5acb01`. Decisions (all inferred):
    I-89i-1 port only the non-bracket body, so a bracket directory gets
-   upstream's include-everything fail-safe; I-89i-2 `has_verification` and
+   upstream's include-everything fail-safe (superseded at Phase 40 for a project
+   with `phase_id_convention: "bracket"`); I-89i-2 `has_verification` and
    `has_uat` mean "this phase's own report exists" (true exactly when the scoped
    pick returns a name); I-89i-3 `has_context` and `has_research` are scoped by
    the same predicate while plan and summary counting stays unscoped, as

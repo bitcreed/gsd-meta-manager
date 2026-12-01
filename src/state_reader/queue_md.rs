@@ -375,19 +375,35 @@ fn keyword_suggestions(state: &super::ProjectState) -> Vec<String> {
     // on disk, not the one the roadmap's completion count implies — see
     // `ProjectState::active_phase_number`. Suggesting `/gsd-plan-phase 3` for a
     // project already executing phase 4 is worse than suggesting nothing.
-    let next_phase = state.active_phase_number();
+    //
+    // The phase token is spelled the way gsd-core accepts it (D-12, D-13): a
+    // numeric id verbatim (byte-identical to the old `active_phase_number()`
+    // text), a custom or bracket id through `command_spelling`. An id with no
+    // spelling (an unsafe custom id, a sentinel) gets no phase-bearing
+    // suggestion: these are launchable, so the generic ones stay and nothing
+    // names a phase the command line cannot carry [inferred, D-12].
+    let active_id = state.active_phase_id();
+    let next_phase = if super::phase_num::PhaseNum::parse(&active_id).is_some() {
+        Some(active_id)
+    } else {
+        state.identity.command_spelling(&active_id)
+    };
 
     let mut suggestions = Vec::new();
 
     if status_lower.contains("ready to plan") || status_lower.contains("idle") {
-        suggestions.push(format!("/gsd-discuss-phase {}", next_phase));
-        suggestions.push(format!("/gsd-plan-phase {}", next_phase));
+        if let Some(next_phase) = &next_phase {
+            suggestions.push(format!("/gsd-discuss-phase {}", next_phase));
+            suggestions.push(format!("/gsd-plan-phase {}", next_phase));
+        }
     } else if status_lower.contains("executing") || status_lower.contains("active") {
-        suggestions.push(format!("/gsd-execute-phase {}", next_phase));
-        suggestions.push(format!("/gsd-verify-work {}", next_phase));
+        if let Some(next_phase) = &next_phase {
+            suggestions.push(format!("/gsd-execute-phase {}", next_phase));
+            suggestions.push(format!("/gsd-verify-work {}", next_phase));
+        }
     } else if status_lower.contains("complete") || status_lower.contains("done") {
         suggestions.push("/gsd-progress".to_string());
-    } else {
+    } else if let Some(next_phase) = &next_phase {
         // Default fallback
         suggestions.push(format!("/gsd-discuss-phase {}", next_phase));
         suggestions.push(format!("/gsd-plan-phase {}", next_phase));
@@ -532,6 +548,90 @@ mod tests {
             }
             assert_eq!(suggestions.last().unwrap(), "/gsd-quick", "{status:?}");
         }
+    }
+
+    /// A temp project with `.planning/` files written from `(relative path, body)`.
+    fn identity_project(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let td = tempfile::tempdir().unwrap();
+        for (rel, body) in files {
+            let path = td.path().join(".planning").join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        td
+    }
+
+    fn custom_suggestions(roadmap_id: &str, state_id: &str) -> Vec<String> {
+        let roadmap = format!(
+            "# Roadmap\n\n## Phases\n\n- [ ] **Phase {roadmap_id}: Login** - a\n\n\
+             ### Phase {roadmap_id}: Login\n\n**Goal**: g\n"
+        );
+        let state =
+            format!("---\nstatus: Ready to plan\ncurrent_phase: \"{state_id}\"\n---\n\n# State\n");
+        let td = identity_project(&[
+            (
+                "config.json",
+                r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+            ),
+            ("ROADMAP.md", roadmap.as_str()),
+            ("STATE.md", state.as_str()),
+        ]);
+        let state = super::super::parse_project_state(&td.path().join(".planning"));
+        keyword_suggestions(&state)
+    }
+
+    #[test]
+    fn a_custom_active_phase_is_suggested_by_its_declared_id() {
+        let suggestions = custom_suggestions("AUTH", "AUTH");
+        assert!(
+            suggestions.contains(&"/gsd-discuss-phase AUTH".to_string()),
+            "{suggestions:?}"
+        );
+        assert!(
+            suggestions.contains(&"/gsd-plan-phase AUTH".to_string()),
+            "{suggestions:?}"
+        );
+    }
+
+    #[test]
+    fn a_custom_id_outside_the_command_alphabet_gets_no_suggestion() {
+        let suggestions = custom_suggestions("AUTH$X", "AUTH$X");
+        assert_eq!(suggestions, ["/gsd-quick"], "only the generic one remains");
+    }
+
+    #[test]
+    fn a_bracket_active_phase_is_suggested_by_its_bare_token_never_the_display_form() {
+        let td = identity_project(&[
+            (
+                "config.json",
+                r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,
+            ),
+            (
+                "ROADMAP.md",
+                "# Roadmap\n\n## [GSD.02] v2.0\n\n- [ ] **[GSD.02] 05: Real work** - c\n\n\
+                 ### [GSD.02] 05: Real work\n\n**Goal**: real\n",
+            ),
+            (
+                "STATE.md",
+                "---\nmilestone: v2.0\nstatus: Ready to plan\ncurrent_phase: 05\n---\n\n# State\n",
+            ),
+            (
+                "phases/GSD.02-05-real-work/05-01-PLAN.md",
+                "---\nphase: x\n---\n",
+            ),
+        ]);
+        let state = super::super::parse_project_state(&td.path().join(".planning"));
+        let suggestions = keyword_suggestions(&state);
+        assert!(
+            suggestions.contains(&"/gsd-plan-phase 05".to_string()),
+            "{suggestions:?}"
+        );
+        assert!(
+            suggestions
+                .iter()
+                .all(|s| !s.contains('[') && !s.contains("GSD.02")),
+            "{suggestions:?}"
+        );
     }
 
     #[test]
