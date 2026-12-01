@@ -1166,9 +1166,10 @@ impl IdentityContext {
     /// `GSD.01-99 < GSD.02-05 < GSD.02-05.03 < GSD.02-10 < GSD.100-01`. A bracket
     /// key against a numeric id orders the numeric id as a phase of the active
     /// milestone (the migration window: `09` after `GSD.02-05`, before
-    /// `GSD.02-10`; [`Self::bracket_order_text`], [inferred, D-05]). Two numeric
-    /// ids keep the numeric rule below, and with no active milestone so does a
-    /// bracket key against a numeric id.
+    /// `GSD.02-10`; [inferred, D-05]). Every pair of a bracket project ranks
+    /// through one total order, [`BracketRank`]: with no active milestone the
+    /// numeric ids sort ahead of every milestone-scoped id, and an id that is
+    /// neither sorts last by its text.
     pub fn cmp(&self, a: &str, b: &str) -> Ordering {
         if self.is_bracket() {
             // Every pair ranks through one total order (WR-01 of the phase-40

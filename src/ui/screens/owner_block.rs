@@ -305,18 +305,36 @@ fn display_gate(digest: &OwnerDigest) -> ClosesAfter {
             })
             .collect()
     };
-    let gate = &digest.closes_after;
-    let lanes = &gate.lane_phases;
+    // Destructured whole, so a phase list added to the gate later is a compile
+    // error here rather than a header that silently keeps canonical keys.
+    let ClosesAfter {
+        test,
+        decide,
+        fix,
+        blocked,
+        phases_open,
+        not_built,
+        lane_phases:
+            owner_items::LanePhases {
+                test: test_phases,
+                decide: decide_phases,
+                fix: fix_phases,
+                blocked: blocked_phases,
+            },
+    } = &digest.closes_after;
     ClosesAfter {
-        phases_open: shown(&gate.phases_open),
-        not_built: shown(&gate.not_built),
+        test: *test,
+        decide: *decide,
+        fix: *fix,
+        blocked: *blocked,
+        phases_open: shown(phases_open),
+        not_built: shown(not_built),
         lane_phases: owner_items::LanePhases {
-            test: shown(&lanes.test),
-            decide: shown(&lanes.decide),
-            fix: shown(&lanes.fix),
-            blocked: shown(&lanes.blocked),
+            test: shown(test_phases),
+            decide: shown(decide_phases),
+            fix: shown(fix_phases),
+            blocked: shown(blocked_phases),
         },
-        ..gate.clone()
     }
 }
 
