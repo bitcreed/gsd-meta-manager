@@ -34,6 +34,13 @@
 //! [`RefusalReason::KeyPath`]).
 //!
 //! No refusal and no `Debug` output carries a value: a value may be an API key.
+//!
+//! # Atomic keys
+//!
+//! `parallelization` is planned as one whole value (`true`/`false`, the compact
+//! JSON of the object, or `null`), never as `parallelization.<member>` calls:
+//! upstream refuses those, and its boolean write over an object drops the
+//! members (see [`ATOMIC_KEYS`], quick task 261201-89l).
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -261,6 +268,15 @@ fn present(v: Option<&Value>) -> Option<&Value> {
     v.filter(|v| !v.is_null())
 }
 
+/// Top-level keys saved as ONE value, never member by member (quick task
+/// 261201-89l, I-89l-3). `parallelization` is a boolean or an object, and
+/// upstream's `config-set` refuses every `parallelization.<member>` path
+/// (`Unknown config key`, `assertKnownConfigKey`, `src/config.cts:184-190`), so
+/// the whole value is the only thing it can store. It also stores a boolean
+/// written over an object as that boolean, dropping the members, which is why a
+/// shorthand toggle on the object form is planned as the whole object.
+const ATOMIC_KEYS: &[&str] = &["parallelization"];
+
 fn walk(
     path: &mut Vec<String>,
     before: Option<&Value>,
@@ -273,13 +289,14 @@ fn walk(
         before.and_then(Value::as_object),
         after.and_then(Value::as_object),
     );
+    let atomic = path.len() == 1 && ATOMIC_KEYS.contains(&path[0].as_str());
     let recurse = match (before, after) {
         (None, None) => return Ok(()),
         (Some(_), Some(_)) => b_obj.is_some() && a_obj.is_some(),
         (Some(_), None) => b_obj.is_some_and(|o| !o.is_empty()),
         (None, Some(_)) => a_obj.is_some(),
     };
-    if recurse {
+    if recurse && !atomic {
         let keys: BTreeSet<&String> = b_obj
             .into_iter()
             .flat_map(|o| o.keys())
@@ -596,5 +613,75 @@ mod tests {
         ));
         assert!(json_equal(&json!({"a":[1,2]}), &json!({"a":[1.0,2]})));
         assert!(!json_equal(&json!("1"), &json!(1)));
+    }
+
+    /// Quick task 261201-89l, I-89l-3: upstream refuses `parallelization.<member>`
+    /// and drops the members on a boolean write, so every change to the key is
+    /// one whole-value call.
+    #[test]
+    fn parallelization_is_saved_as_one_whole_value() {
+        let block = |text: &str| parse_gsd_config(text).unwrap();
+        let plan = |before: &GsdConfig, after: &GsdConfig| plan_config_set(before, after).unwrap();
+        let only_whole_calls = |calls: &[ConfigSetCall]| {
+            assert!(
+                calls.iter().all(|c| c.key() == "parallelization"),
+                "{calls:?}"
+            );
+        };
+
+        // block -> block with `enabled` flipped: the whole object, members kept.
+        let before = block(
+            r#"{"mode":"yolo","parallelization":{"enabled":true,"max_concurrent_agents":3}}"#,
+        );
+        let mut after = before.clone();
+        assert!(after.set_parallelization_enabled(Some(false)));
+        let calls = plan(&before, &after);
+        only_whole_calls(&calls);
+        assert_eq!(calls.len(), 1);
+        let ConfigSetCall::Set { key, arg } = &calls[0] else {
+            panic!("expected a Set: {calls:?}");
+        };
+        assert_eq!(key, "parallelization");
+        assert_eq!(
+            cli_parse(key, arg),
+            json!({"enabled": false, "max_concurrent_agents": 3})
+        );
+
+        // absent -> block, block -> absent, flag -> flag, flag -> block.
+        let absent = block(r#"{"mode":"yolo"}"#);
+        let calls = plan(
+            &absent,
+            &block(r#"{"mode":"yolo","parallelization":{"task_level":true}}"#),
+        );
+        only_whole_calls(&calls);
+        assert_eq!(
+            args(&calls),
+            vec![sv(&[
+                "config-set",
+                "parallelization",
+                r#"{"task_level":true}"#
+            ])]
+        );
+        let calls = plan(&before, &absent);
+        assert_eq!(
+            calls,
+            vec![ConfigSetCall::Unset {
+                key: "parallelization".into()
+            }]
+        );
+        let flag = block(r#"{"mode":"yolo","parallelization":true}"#);
+        let calls = plan(&flag, &block(r#"{"mode":"yolo","parallelization":false}"#));
+        assert_eq!(
+            args(&calls),
+            vec![sv(&["config-set", "parallelization", "false"])]
+        );
+        let calls = plan(
+            &flag,
+            &block(r#"{"mode":"yolo","parallelization":{"enabled":true,"task_level":true}}"#),
+        );
+        only_whole_calls(&calls);
+        assert_eq!(calls.len(), 1);
+        // an unchanged object plans nothing
+        assert!(plan(&before, &before.clone()).is_empty());
     }
 }

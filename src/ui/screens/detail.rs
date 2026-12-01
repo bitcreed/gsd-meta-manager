@@ -13705,7 +13705,19 @@ fn build_defaults_entries(
     push(cat, "agent_skills", v, k, false, ConfigHelp::new(
         "Map of agent types to the skill entries each gets, e.g. gsd-planner to a skills list; edited in the file.",
     ).since("v1.01.0"));
-    let (v, k) = opt_bool(config.parallelization);
+    // `parallelization` is one setting in two shapes (a boolean, or an object
+    // whose `enabled` holds it); this row shows the value gsd-core v1.24.0's
+    // loader resolves for either (quick task 261201-89l, I-89l-1, I-89l-4).
+    let (v, k) = match config.parallelization.as_ref() {
+        Some(crate::state_reader::config_json::ParallelizationSetting::Malformed(raw)) => (
+            format!(
+                "{} (malformed: not a boolean or a parallelization object)",
+                crate::state_reader::config_secrets::display_config_value("parallelization", raw)
+            ),
+            ConfigValueKind::ReadOnly,
+        ),
+        _ => opt_bool(config.parallelization_enabled()),
+    };
     push(
         cat,
         "parallelization",
@@ -13713,9 +13725,66 @@ fn build_defaults_entries(
         k,
         false,
         ConfigHelp::new(
-            "Runs plans that share no files at the same time instead of one after another.",
+            "Shorthand for parallelization.enabled: runs plans that share no files at the same time. On the object form it edits only enabled and keeps the other members.",
         ),
     );
+    // Quick task 261201-89l (I-89l-2, F5): gsd-core documents these six
+    // members of the object form, but v1.24.0 reads only the resolved
+    // `enabled` boolean; the five others are saved inside the object and no
+    // code consumes them, so they get no built-in default. A member row reads
+    // its member from the object; absent and the boolean shorthand are unset.
+    let par_block = match config.parallelization.as_ref() {
+        Some(crate::state_reader::config_json::ParallelizationSetting::Block(b)) => Some(b),
+        _ => None,
+    };
+    let par_malformed = |member: &str| match config.parallelization.as_ref() {
+        Some(crate::state_reader::config_json::ParallelizationSetting::Malformed(raw)) => {
+            Some(raw.get(member))
+        }
+        _ => None,
+    };
+    let (v, k) = match par_malformed("enabled") {
+        Some(raw) => opt_json_readonly("parallelization.enabled", raw),
+        None => opt_bool(config.parallelization_enabled()),
+    };
+    push(cat, "parallelization.enabled", v, k, false, ConfigHelp::new(
+        "The value the parallelization shorthand row shows: runs a wave's independent plans at the same time. Both rows read and write this one setting.",
+    ).since("v1.01.0"));
+    let (v, k) = match par_malformed("plan_level") {
+        Some(raw) => opt_json_readonly("parallelization.plan_level", raw),
+        None => opt_bool(par_block.and_then(|b| b.plan_level)),
+    };
+    push(cat, "parallelization.plan_level", v, k, false, ConfigHelp::new(
+        "Documented as parallelizing at plan level (default true), but no gsd-core v1.24.0 code reads it; saved inside the parallelization object.",
+    ).since("v1.01.0"));
+    let (v, k) = match par_malformed("task_level") {
+        Some(raw) => opt_json_readonly("parallelization.task_level", raw),
+        None => opt_bool(par_block.and_then(|b| b.task_level)),
+    };
+    push(cat, "parallelization.task_level", v, k, false, ConfigHelp::new(
+        "Documented as running the tasks of one plan in parallel (default false), but no gsd-core v1.24.0 code reads it; saved inside the object.",
+    ).since("v1.01.0"));
+    let (v, k) = match par_malformed("skip_checkpoints") {
+        Some(raw) => opt_json_readonly("parallelization.skip_checkpoints", raw),
+        None => opt_bool(par_block.and_then(|b| b.skip_checkpoints)),
+    };
+    push(cat, "parallelization.skip_checkpoints", v, k, false, ConfigHelp::new(
+        "Documented as skipping checkpoints during parallel execution (default true), but no gsd-core v1.24.0 code reads it; saved inside the object.",
+    ).since("v1.01.0"));
+    let (v, k) = match par_malformed("max_concurrent_agents") {
+        Some(raw) => opt_json_readonly("parallelization.max_concurrent_agents", raw),
+        None => opt_u32(par_block.and_then(|b| b.max_concurrent_agents)),
+    };
+    push(cat, "parallelization.max_concurrent_agents", v, k, false, ConfigHelp::new(
+        "Documented cap on simultaneous agents (default 3), but no gsd-core v1.24.0 code reads it; Enter cycles 1 to 10, saved inside the object.",
+    ).since("v1.01.0"));
+    let (v, k) = match par_malformed("min_plans_for_parallel") {
+        Some(raw) => opt_json_readonly("parallelization.min_plans_for_parallel", raw),
+        None => opt_u32(par_block.and_then(|b| b.min_plans_for_parallel)),
+    };
+    push(cat, "parallelization.min_plans_for_parallel", v, k, false, ConfigHelp::new(
+        "Documented minimum plan count before a wave runs in parallel (default 2), but no gsd-core v1.24.0 code reads it; Enter cycles 1 to 10.",
+    ).since("v1.01.0"));
     let (v, k) = opt_bool(pwf.and_then(|w| w.auto_advance));
     push(
         cat,
@@ -14122,6 +14191,7 @@ fn builtin_default_for_key(key: &str) -> Option<&'static str> {
         | "commit_docs"
         | "planning.commit_docs"
         | "parallelization"
+        | "parallelization.enabled"
         | "git.create_tag"
         | "context_warnings"
         // gsd-core v1.16.0's config-defaults manifest gained a `gates` block
@@ -14283,6 +14353,13 @@ fn passthrough_pairs(
         if let Some(block) = config.audit.as_ref() {
             take("audit.", &block.extra);
         }
+        // `parallelization` is a boolean or an object (quick task 261201-89l);
+        // only the object carries members to walk.
+        if let Some(crate::state_reader::config_json::ParallelizationSetting::Block(block)) =
+            config.parallelization.as_ref()
+        {
+            take("parallelization.", &block.extra);
+        }
     }
 
     let mut found = Vec::new();
@@ -14359,6 +14436,23 @@ const GLOBAL_LAYER_ROWS: &[(&str, &str)] = &[
     ("commit_docs", "commit_docs"),
     ("planning.commit_docs", "planning.commit_docs"),
     ("parallelization", "parallelization"),
+    // Quick task 261201-89l, I-89l-6: the six object-form members; the five
+    // members the loader never reads are still merged beneath the project.
+    ("parallelization.enabled", "parallelization.enabled"),
+    ("parallelization.plan_level", "parallelization.plan_level"),
+    ("parallelization.task_level", "parallelization.task_level"),
+    (
+        "parallelization.skip_checkpoints",
+        "parallelization.skip_checkpoints",
+    ),
+    (
+        "parallelization.max_concurrent_agents",
+        "parallelization.max_concurrent_agents",
+    ),
+    (
+        "parallelization.min_plans_for_parallel",
+        "parallelization.min_plans_for_parallel",
+    ),
     ("research", "workflow.research"),
     ("plan_check", "workflow.plan_check"),
     ("verifier", "workflow.verifier"),
@@ -14436,6 +14530,17 @@ fn project_blocks_global(
             .as_ref()
             .is_some_and(|p| p.commit_docs.is_some()),
         "planning.commit_docs" => project.commit_docs.is_some(),
+        // `_deepMergeConfig` (`config-loader.cts:363`) lets a project boolean or
+        // any non-object value REPLACE a global object whole, so no member of
+        // the global object reaches such a project (quick task 261201-89l,
+        // I-89l-6). A project object merges member by member.
+        key if key.starts_with("parallelization") => matches!(
+            project.parallelization,
+            Some(
+                crate::state_reader::config_json::ParallelizationSetting::Flag(_)
+                    | crate::state_reader::config_json::ParallelizationSetting::Malformed(_)
+            )
+        ),
         _ => flat_alias_of(row_key)
             .is_some_and(|flat| project.extra.get(flat).is_some_and(|v| !v.is_null())),
     }
@@ -14493,6 +14598,13 @@ fn apply_global_layer(
                 .get(flat)
                 .filter(|v| !v.is_null())
                 .map(|v| crate::state_reader::config_secrets::display_config_value(flat, v))
+        } else if matches!(row_key, "parallelization" | "parallelization.enabled") {
+            // `_globalDefaultsLayer` restates a global boolean as
+            // `{enabled: g}` and takes an object whole, so both rows resolve
+            // to the global value the loader reads (I-89l-6). A malformed
+            // global value contributes nothing here (accepted divergence,
+            // I-89l-9): its row is read-only text, not a boolean.
+            global.parallelization_enabled().map(|b| b.to_string())
         } else if matches!(row_key, "commit_docs" | "planning.commit_docs") {
             // One resolved value feeds both spellings: the flat key when the
             // global file sets it, else its `planning.commit_docs`.
@@ -15254,9 +15366,26 @@ fn set_config_value(
                 config.commit_docs = Some(b);
                 return true;
             }
-            "parallelization" => {
-                config.parallelization = Some(b);
-                return true;
+            "parallelization" | "parallelization.enabled" => {
+                return config.set_parallelization_enabled(Some(b))
+            }
+            "parallelization.plan_level" => {
+                return config
+                    .parallelization_block_mut()
+                    .map(|p| p.plan_level = Some(b))
+                    .is_some();
+            }
+            "parallelization.task_level" => {
+                return config
+                    .parallelization_block_mut()
+                    .map(|p| p.task_level = Some(b))
+                    .is_some();
+            }
+            "parallelization.skip_checkpoints" => {
+                return config
+                    .parallelization_block_mut()
+                    .map(|p| p.skip_checkpoints = Some(b))
+                    .is_some();
             }
             "search_gitignored" => {
                 config.search_gitignored = Some(b);
@@ -16050,10 +16179,43 @@ fn clear_config_value(config: &mut crate::state_reader::config_json::GsdConfig, 
             config.commit_docs = None;
             true
         }
+        // A malformed value goes whole: the TUI's one repair path (I-89l-4).
+        // Otherwise only the shorthand/`enabled` setting is cleared, in the
+        // file's own shape.
         "parallelization" => {
-            config.parallelization = None;
+            if matches!(
+                config.parallelization,
+                Some(ParallelizationSetting::Malformed(_))
+            ) {
+                config.parallelization = None;
+            } else {
+                config.set_parallelization_enabled(None);
+            }
             true
         }
+        // The same setting under its object spelling, but the repair path
+        // above is the shorthand row's alone (I-89l-4).
+        "parallelization.enabled" => config.set_parallelization_enabled(None),
+        // The five members clear inside the object and never change its shape
+        // (I-89l-2): a boolean or an absent key has nothing to clear.
+        "parallelization.plan_level"
+        | "parallelization.task_level"
+        | "parallelization.skip_checkpoints"
+        | "parallelization.max_concurrent_agents"
+        | "parallelization.min_plans_for_parallel" => match config.parallelization.as_mut() {
+            Some(ParallelizationSetting::Malformed(_)) => false,
+            Some(ParallelizationSetting::Block(b)) => {
+                match key {
+                    "parallelization.plan_level" => b.plan_level = None,
+                    "parallelization.task_level" => b.task_level = None,
+                    "parallelization.skip_checkpoints" => b.skip_checkpoints = None,
+                    "parallelization.max_concurrent_agents" => b.max_concurrent_agents = None,
+                    _ => b.min_plans_for_parallel = None,
+                }
+                true
+            }
+            _ => true,
+        },
         "search_gitignored" => {
             config.search_gitignored = None;
             true
@@ -16946,10 +17108,22 @@ fn mutate_config_entry(
                     config.commit_docs = Some(!config.commit_docs.unwrap_or(false));
                     true
                 }
-                "parallelization" => {
-                    config.parallelization = Some(!config.parallelization.unwrap_or(false));
-                    true
+                "parallelization" | "parallelization.enabled" => {
+                    let now = !config.parallelization_enabled().unwrap_or(false);
+                    config.set_parallelization_enabled(Some(now))
                 }
+                "parallelization.plan_level" => config
+                    .parallelization_block_mut()
+                    .map(|p| p.plan_level = Some(!p.plan_level.unwrap_or(false)))
+                    .is_some(),
+                "parallelization.task_level" => config
+                    .parallelization_block_mut()
+                    .map(|p| p.task_level = Some(!p.task_level.unwrap_or(false)))
+                    .is_some(),
+                "parallelization.skip_checkpoints" => config
+                    .parallelization_block_mut()
+                    .map(|p| p.skip_checkpoints = Some(!p.skip_checkpoints.unwrap_or(false)))
+                    .is_some(),
                 "search_gitignored" => {
                     config.search_gitignored = Some(!config.search_gitignored.unwrap_or(false));
                     true
@@ -17519,6 +17693,24 @@ fn mutate_config_entry(
                     p.stall_threshold_minutes = Some(if current >= 30 { 1 } else { current + 1 });
                     true
                 }
+                // Quick task 261201-89l, I-89l-2: cycle 1..=10 and wrap to 1
+                // (the planner-knob precedent above); a malformed value is
+                // never touched.
+                "parallelization.max_concurrent_agents" => config
+                    .parallelization_block_mut()
+                    .map(|p| {
+                        let current = p.max_concurrent_agents.unwrap_or(0);
+                        p.max_concurrent_agents = Some(if current >= 10 { 1 } else { current + 1 });
+                    })
+                    .is_some(),
+                "parallelization.min_plans_for_parallel" => config
+                    .parallelization_block_mut()
+                    .map(|p| {
+                        let current = p.min_plans_for_parallel.unwrap_or(0);
+                        p.min_plans_for_parallel =
+                            Some(if current >= 10 { 1 } else { current + 1 });
+                    })
+                    .is_some(),
                 "planner.stall_detect_interval_minutes" => {
                     let p = config.planner.get_or_insert_with(PlannerConfig::default);
                     let current = p.stall_detect_interval_minutes.unwrap_or(0);
@@ -17620,7 +17812,14 @@ mod tests {
             "granularity": "coarse",
             "model_profile": "quality",
             "commit_docs": true,
-            "parallelization": true,
+            "parallelization": {
+                "enabled": true,
+                "plan_level": true,
+                "task_level": false,
+                "skip_checkpoints": true,
+                "max_concurrent_agents": 3,
+                "min_plans_for_parallel": 2
+            },
             "search_gitignored": false,
             "brave_search": false,
             "firecrawl": false,
@@ -17809,7 +18008,11 @@ mod tests {
     /// 135 -> 136 at quick task 261027-184 (gsd-core v1.19.0:
     /// +git.repo_tagging), and 136 -> 138 at quick task 261103-f5i (gsd-core
     /// v1.20.0: +planner.stall_threshold_minutes,
-    /// +planner.stall_detect_interval_minutes, promoted from pass-through). It is
+    /// +planner.stall_detect_interval_minutes, promoted from pass-through), then
+    /// 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at
+    /// 261124-fox, 142 -> 144 at 261130-mh5 and 144 -> 150 at quick task
+    /// 261201-89l (the six `parallelization.*` members promoted from
+    /// pass-through). It is
     /// asserted rather than trusted so a 139th option cannot slip past the
     /// coverage assertions below by being added to a list nobody counted.
     ///
@@ -17818,7 +18021,7 @@ mod tests {
     /// carrying such a key would make this number a property of the fixture
     /// rather than of the tab. [`populated_gsd_config`] is therefore kept free
     /// of unmodelled keys, and the pass-through rows have their own fixture.
-    const DEFAULTS_OPTION_COUNT: usize = 144;
+    const DEFAULTS_OPTION_COUNT: usize = 150;
 
     #[test]
     fn every_config_entry_carries_a_non_empty_summary() {
@@ -18395,6 +18598,7 @@ mod tests {
         "graphify",
         "hooks",
         "intel",
+        "parallelization",
         "plan_review",
         "planner",
         "planning",
@@ -19227,6 +19431,23 @@ mod tests {
         ("planner.stall_detect_interval_minutes", "integer"),
     ];
 
+    /// The six `parallelization.*` members quick task 261201-89l promoted from
+    /// pass-through to typed rows (I-89l-2, I-89l-8): `docs/CONFIGURATION.md:996-1006`
+    /// documents them, and an object-form `parallelization` carries them. Like
+    /// [`PROMOTED_PLANNER_KEYS_1_20_0`] this is NOT a release delta: all six
+    /// were documented key cells long before v1.24.0. Their `since` is
+    /// `v1.01.0`, MEASURED (d20fa8a9f, #1089, step 5 of the record). `enabled`
+    /// is the shorthand's own setting; the other five are read by no gsd-core
+    /// v1.24.0 code.
+    const PROMOTED_PARALLELIZATION_KEYS: &[(&str, &str)] = &[
+        ("parallelization.enabled", "bool"),
+        ("parallelization.plan_level", "bool"),
+        ("parallelization.task_level", "bool"),
+        ("parallelization.skip_checkpoints", "bool"),
+        ("parallelization.max_concurrent_agents", "integer"),
+        ("parallelization.min_plans_for_parallel", "integer"),
+    ];
+
     /// MEASURED key-cell diff v1.20.1..v1.21.0 of upstream `docs/CONFIGURATION.md`
     /// (+1 / -0): `hooks.secret_read_exempt`, first commit b39076563 (#4432 /
     /// PR #5834). An array of strings upstream, so a read-only row here; its
@@ -19462,6 +19683,12 @@ mod tests {
             RESYNCED_KEYS_1_24_0.len(),
             2,
             "the v1.24.0 delta was MEASURED at +2 new keys (of +9 / -4 cells); re-measure \
+             against gsd-core and update docs/GSD-CORE-SYNC.md in the SAME commit"
+        );
+        assert_eq!(
+            PROMOTED_PARALLELIZATION_KEYS.len(),
+            6,
+            "quick task 261201-89l promoted exactly 6 parallelization keys; re-measure \
              against gsd-core and update docs/GSD-CORE-SYNC.md in the SAME commit"
         );
         assert_eq!(
@@ -19966,6 +20193,7 @@ mod tests {
             .chain(RESYNCED_KEYS_1_16_0)
             .chain(RESYNCED_KEYS_1_19_0)
             .chain(PROMOTED_PLANNER_KEYS_1_20_0)
+            .chain(PROMOTED_PARALLELIZATION_KEYS)
             .chain(RESYNCED_KEYS_1_21_0)
             .chain(RESYNCED_KEYS_1_22_0)
             .chain(RESYNCED_KEYS_1_23_0)
@@ -20023,6 +20251,7 @@ mod tests {
             .chain(RESYNCED_KEYS_1_16_0)
             .chain(RESYNCED_KEYS_1_19_0)
             .chain(PROMOTED_PLANNER_KEYS_1_20_0)
+            .chain(PROMOTED_PARALLELIZATION_KEYS)
             .chain(RESYNCED_KEYS_1_21_0)
             .chain(RESYNCED_KEYS_1_22_0)
             .chain(RESYNCED_KEYS_1_23_0)
@@ -27677,7 +27906,8 @@ mod tests {
         let started = std::time::Instant::now();
         match save_project_config_within(root, &cached, std::time::Duration::from_secs(1), |c| {
             c.commit_docs = Some(true);
-            c.parallelization = Some(false);
+            c.parallelization =
+                Some(crate::state_reader::config_json::ParallelizationSetting::Flag(false));
             true
         }) {
             ProjectSave::Failed { status, .. } => {
@@ -35774,7 +36004,7 @@ mod tests {
             }
         }
         assert!(GLOBAL_LAYER_ROWS.iter().all(|(row, _)| *row != "runtime"));
-        assert_eq!(GLOBAL_LAYER_ROWS.len(), 20);
+        assert_eq!(GLOBAL_LAYER_ROWS.len(), 26);
     }
 
     const GLOBAL_FAMILY_PROJECT: &str = r#"{"mode":"yolo","effort":{"agent_overrides":{"gsd-executor":"low"}},"granularities":null}"#;
@@ -41166,5 +41396,433 @@ mod tests {
             }
             *screen.menu.borrow_mut() = None;
         }
+    }
+
+    /// Quick task 261201-89l, I-89l-1 and I-89l-4: the `parallelization` row
+    /// shows what gsd-core v1.24.0's loader resolves
+    /// (`src/config-loader.cts:1217-1222`) and edits one setting in the file's
+    /// own shape.
+    #[test]
+    fn parallelization_shorthand_row_follows_gsd_cores_loader() {
+        use crate::state_reader::config_json::parse_gsd_config;
+        let parse = |text: &str| parse_gsd_config(text).expect("fixture parses");
+        let row = |c: &crate::state_reader::config_json::GsdConfig| {
+            build_defaults_entries(c)
+                .into_iter()
+                .find(|e| e.key == "parallelization")
+                .expect("the parallelization row exists")
+        };
+
+        let r = row(&parse(r#"{"parallelization": false}"#));
+        assert!(r.value == "false" && matches!(r.kind, ConfigValueKind::Bool));
+        let r = row(&parse(
+            r#"{"parallelization": {"enabled": false, "task_level": true}}"#,
+        ));
+        assert!(r.value == "false" && matches!(r.kind, ConfigValueKind::Bool));
+        for text in [
+            r#"{"parallelization": {"max_concurrent_agents": 5}}"#,
+            r#"{"parallelization": {}}"#,
+            r#"{}"#,
+        ] {
+            let r = row(&parse(text));
+            assert!(
+                matches!(r.kind, ConfigValueKind::Unset(_)),
+                "{text}: {:?}",
+                r.kind
+            );
+            assert_eq!(r.builtin_default, Some("true"), "{text}");
+        }
+        let r = row(&parse(r#"{"parallelization": 5}"#));
+        assert!(matches!(r.kind, ConfigValueKind::ReadOnly));
+        assert!(r.value.starts_with("5 (malformed"), "{}", r.value);
+
+        // Edits keep the file's shape, whichever entry point the tab uses.
+        let pointer = |c: &crate::state_reader::config_json::GsdConfig, p: &str| {
+            serde_json::to_value(c).unwrap().pointer(p).cloned()
+        };
+        let block = r#"{"parallelization": {"enabled": true, "task_level": true}}"#;
+        let mut c = parse(block);
+        assert!(set_config_value(&mut c, "parallelization", "false"));
+        assert_eq!(
+            pointer(&c, "/parallelization"),
+            Some(serde_json::json!({"enabled": false, "task_level": true}))
+        );
+        let mut c = parse(block);
+        assert!(mutate_config_entry(
+            &mut c,
+            "parallelization",
+            &ConfigValueKind::Bool
+        ));
+        assert_eq!(pointer(&c, "/parallelization/enabled"), Some(false.into()));
+        assert_eq!(
+            pointer(&c, "/parallelization/task_level"),
+            Some(true.into())
+        );
+        let mut c = parse(block);
+        assert!(clear_config_value(&mut c, "parallelization"));
+        assert_eq!(
+            pointer(&c, "/parallelization"),
+            Some(serde_json::json!({"task_level": true}))
+        );
+        let mut c = parse(r#"{"parallelization": false}"#);
+        assert!(clear_config_value(&mut c, "parallelization"));
+        assert_eq!(pointer(&c, "/parallelization"), None);
+        let mut c = parse(r#"{"parallelization": 5}"#);
+        assert!(!set_config_value(&mut c, "parallelization", "true"));
+        assert!(!mutate_config_entry(
+            &mut c,
+            "parallelization",
+            &ConfigValueKind::Bool
+        ));
+        assert!(clear_config_value(&mut c, "parallelization"));
+        assert_eq!(pointer(&c, "/parallelization"), None);
+        let mut c = crate::state_reader::config_json::GsdConfig::default();
+        assert!(mutate_config_entry(
+            &mut c,
+            "parallelization",
+            &ConfigValueKind::Unset(Box::new(ConfigValueKind::Bool))
+        ));
+        assert_eq!(pointer(&c, "/parallelization"), Some(true.into()));
+    }
+
+    const PARALLELIZATION_MEMBERS: [&str; 6] = [
+        "parallelization.enabled",
+        "parallelization.plan_level",
+        "parallelization.task_level",
+        "parallelization.skip_checkpoints",
+        "parallelization.max_concurrent_agents",
+        "parallelization.min_plans_for_parallel",
+    ];
+
+    /// Quick task 261201-89l, I-89l-2 / I-89l-4 / I-89l-5: the six rows sit
+    /// directly after `parallelization` in upstream's table order and mirror the
+    /// file.
+    #[test]
+    fn parallelization_member_rows_mirror_the_file() {
+        use crate::state_reader::config_json::parse_gsd_config;
+        let entries_of = |text: &str| build_defaults_entries(&parse_gsd_config(text).unwrap());
+        let entries = entries_of(
+            r#"{"parallelization":{"enabled":false,"task_level":true,"max_concurrent_agents":5}}"#,
+        );
+        let at = entries
+            .iter()
+            .position(|e| e.key == "parallelization")
+            .expect("the shorthand row");
+        for (i, key) in PARALLELIZATION_MEMBERS.iter().enumerate() {
+            assert_eq!(
+                entries.iter().filter(|e| e.key == *key).count(),
+                1,
+                "{key} exists once"
+            );
+            assert_eq!(
+                entries[at + 1 + i].key,
+                *key,
+                "{key} is row {i} after the shorthand"
+            );
+            assert_eq!(entries[at + 1 + i].category, entries[at].category, "{key}");
+            assert_eq!(entries[at + 1 + i].help.since, "v1.01.0", "{key}");
+        }
+        let row = |entries: &[ConfigEntry], key: &str| {
+            let e = entries.iter().find(|e| e.key == key).unwrap();
+            (
+                e.value.clone(),
+                std::mem::discriminant(&e.kind),
+                e.builtin_default,
+            )
+        };
+        let bool_kind = std::mem::discriminant(&ConfigValueKind::Bool);
+        let int_kind = std::mem::discriminant(&ConfigValueKind::Integer);
+        let unset = |inner: ConfigValueKind| {
+            std::mem::discriminant(&ConfigValueKind::Unset(Box::new(inner)))
+        };
+        assert_eq!(
+            row(&entries, "parallelization.enabled"),
+            ("false".into(), bool_kind, None)
+        );
+        assert_eq!(
+            row(&entries, "parallelization.task_level"),
+            ("true".into(), bool_kind, None)
+        );
+        assert_eq!(
+            row(&entries, "parallelization.max_concurrent_agents"),
+            ("5".into(), int_kind, None)
+        );
+        for key in [
+            "parallelization.plan_level",
+            "parallelization.skip_checkpoints",
+        ] {
+            assert_eq!(
+                row(&entries, key),
+                ("(unset)".into(), unset(ConfigValueKind::Bool), None)
+            );
+        }
+        assert_eq!(
+            row(&entries, "parallelization.min_plans_for_parallel"),
+            ("(unset)".into(), unset(ConfigValueKind::Integer), None)
+        );
+
+        // The boolean shorthand: `enabled` reads it, the five others are unset
+        // and advertise no built-in default (nothing reads them).
+        let entries = entries_of(r#"{"parallelization":false}"#);
+        assert_eq!(
+            row(&entries, "parallelization.enabled"),
+            ("false".into(), bool_kind, None)
+        );
+        for key in &PARALLELIZATION_MEMBERS[1..] {
+            let (value, _, default) = row(&entries, key);
+            assert_eq!((value.as_str(), default), ("(unset)", None), "{key}");
+        }
+        // Absent or empty: `enabled` is unset with the built-in default true.
+        for text in [r#"{}"#, r#"{"parallelization":{}}"#] {
+            let entries = entries_of(text);
+            assert_eq!(
+                row(&entries, "parallelization.enabled"),
+                ("(unset)".into(), unset(ConfigValueKind::Bool), Some("true")),
+                "{text}"
+            );
+        }
+        // A malformed value: every row is read-only, a member shows itself.
+        let entries =
+            entries_of(r#"{"parallelization":{"enabled":"yes","max_concurrent_agents":7}}"#);
+        for key in ["parallelization"]
+            .iter()
+            .chain(&PARALLELIZATION_MEMBERS[..1])
+        {
+            let e = entries.iter().find(|e| e.key == *key).unwrap();
+            assert!(matches!(e.kind, ConfigValueKind::ReadOnly), "{key}");
+        }
+        let e = entries
+            .iter()
+            .find(|e| e.key == "parallelization.max_concurrent_agents")
+            .unwrap();
+        assert!(matches!(e.kind, ConfigValueKind::ReadOnly));
+        assert_eq!(e.value, "7");
+        let e = entries
+            .iter()
+            .find(|e| e.key == "parallelization.plan_level")
+            .unwrap();
+        assert!(matches!(e.kind, ConfigValueKind::Null));
+    }
+
+    /// Quick task 261201-89l, I-89l-2 / I-89l-4: an edit changes one value and
+    /// keeps the file's shape; both `enabled` rows write the same pointer.
+    #[test]
+    fn parallelization_member_rows_edit_one_value_in_the_files_shape() {
+        use crate::state_reader::config_json::{parse_gsd_config, GsdConfig};
+        let parse = |text: &str| parse_gsd_config(text).unwrap();
+        let at = |c: &GsdConfig, p: &str| serde_json::to_value(c).unwrap().pointer(p).cloned();
+        use serde_json::json;
+
+        // A bool member on a boolean converts it losslessly; on absent it makes
+        // an object holding only that member.
+        let mut c = parse(r#"{"parallelization":false}"#);
+        assert!(set_config_value(
+            &mut c,
+            "parallelization.task_level",
+            "true"
+        ));
+        assert_eq!(
+            at(&c, "/parallelization"),
+            Some(json!({"enabled": false, "task_level": true}))
+        );
+        let mut c = GsdConfig::default();
+        assert!(set_config_value(
+            &mut c,
+            "parallelization.task_level",
+            "true"
+        ));
+        assert_eq!(
+            at(&c, "/parallelization"),
+            Some(json!({"task_level": true}))
+        );
+        for key in [
+            "parallelization.plan_level",
+            "parallelization.skip_checkpoints",
+        ] {
+            let mut c = parse(r#"{"parallelization":{"enabled":true}}"#);
+            assert!(set_config_value(&mut c, key, "false"), "{key}");
+            assert!(
+                mutate_config_entry(&mut c, key, &ConfigValueKind::Bool),
+                "{key}"
+            );
+            let member = key.rsplit('.').next().unwrap();
+            assert_eq!(
+                at(&c, &format!("/parallelization/{member}")),
+                Some(json!(true))
+            );
+            assert_eq!(at(&c, "/parallelization/enabled"), Some(json!(true)));
+        }
+
+        // The Integer arms cycle 1..=10 and wrap to 1, keeping the members.
+        let mut c = parse(r#"{"parallelization":{"enabled":false,"task_level":true}}"#);
+        let int = ConfigValueKind::Integer;
+        for key in [
+            "parallelization.max_concurrent_agents",
+            "parallelization.min_plans_for_parallel",
+        ] {
+            let member = key.rsplit('.').next().unwrap();
+            let ptr = format!("/parallelization/{member}");
+            assert!(mutate_config_entry(&mut c, key, &int), "{key}");
+            assert_eq!(at(&c, &ptr), Some(json!(1)), "{key} from unset");
+            for _ in 0..9 {
+                assert!(mutate_config_entry(&mut c, key, &int));
+            }
+            assert_eq!(at(&c, &ptr), Some(json!(10)), "{key}");
+            assert!(mutate_config_entry(&mut c, key, &int));
+            assert_eq!(at(&c, &ptr), Some(json!(1)), "{key} wraps to 1");
+        }
+        assert_eq!(at(&c, "/parallelization/enabled"), Some(json!(false)));
+        assert_eq!(at(&c, "/parallelization/task_level"), Some(json!(true)));
+
+        // Clearing removes only the member; shape and siblings stay.
+        assert!(clear_config_value(
+            &mut c,
+            "parallelization.max_concurrent_agents"
+        ));
+        assert_eq!(at(&c, "/parallelization/max_concurrent_agents"), None);
+        assert_eq!(
+            at(&c, "/parallelization/min_plans_for_parallel"),
+            Some(json!(1))
+        );
+        let mut c = parse(r#"{"parallelization":false}"#);
+        assert!(clear_config_value(&mut c, "parallelization.task_level"));
+        assert_eq!(
+            at(&c, "/parallelization"),
+            Some(json!(false)),
+            "no-op on a boolean"
+        );
+
+        // Both enabled rows write the same pointer in every shape.
+        for text in [
+            r#"{}"#,
+            r#"{"parallelization":true}"#,
+            r#"{"parallelization":{"enabled":true,"task_level":true}}"#,
+        ] {
+            let (mut a, mut b) = (parse(text), parse(text));
+            assert!(mutate_config_entry(
+                &mut a,
+                "parallelization",
+                &ConfigValueKind::Bool
+            ));
+            assert!(mutate_config_entry(
+                &mut b,
+                "parallelization.enabled",
+                &ConfigValueKind::Bool
+            ));
+            assert_eq!(
+                at(&a, "/parallelization"),
+                at(&b, "/parallelization"),
+                "{text}"
+            );
+            assert!(set_config_value(&mut a, "parallelization", "false"));
+            assert!(set_config_value(&mut b, "parallelization.enabled", "false"));
+            assert_eq!(
+                at(&a, "/parallelization"),
+                at(&b, "/parallelization"),
+                "{text}"
+            );
+            assert!(clear_config_value(&mut a, "parallelization"));
+            assert!(clear_config_value(&mut b, "parallelization.enabled"));
+            assert_eq!(
+                at(&a, "/parallelization"),
+                at(&b, "/parallelization"),
+                "{text}"
+            );
+        }
+
+        // A malformed value is refused by every arm but the shorthand's clear.
+        let bad = r#"{"parallelization":{"enabled":"yes","max_concurrent_agents":7}}"#;
+        let mut c = parse(bad);
+        let before = at(&c, "/parallelization");
+        for key in PARALLELIZATION_MEMBERS {
+            assert!(!set_config_value(&mut c, key, "true"), "{key}");
+            assert!(
+                !mutate_config_entry(&mut c, key, &ConfigValueKind::Bool),
+                "{key}"
+            );
+            assert!(
+                !mutate_config_entry(&mut c, key, &ConfigValueKind::Integer),
+                "{key}"
+            );
+            assert!(!clear_config_value(&mut c, key), "{key}");
+        }
+        assert_eq!(at(&c, "/parallelization"), before);
+        assert!(clear_config_value(&mut c, "parallelization"));
+        assert_eq!(at(&c, "/parallelization"), None);
+    }
+
+    /// Quick task 261201-89l, I-89l-6: the Project view's inherited values for
+    /// the six rows follow `_globalDefaultsLayer` and `_deepMergeConfig`.
+    #[test]
+    fn parallelization_rows_inherit_the_global_file_as_gsd_core_merges_it() {
+        use crate::state_reader::config_json::parse_gsd_config;
+        let inherited = |project: &str, global: &str, key: &str| {
+            let cache = super::super::ProjectViewCache {
+                defaults_config: Some(parse_gsd_config(project).unwrap()),
+                defaults_user_config: Some(parse_gsd_config(global).unwrap()),
+                ..Default::default()
+            };
+            entries_for_cache(&cache)
+                .into_iter()
+                .find(|e| e.key == key)
+                .unwrap_or_else(|| panic!("no {key} row"))
+                .inherited
+        };
+        let some = |s: &str| Some(s.to_string());
+
+        // project absent + global boolean: both enabled rows inherit it.
+        for key in ["parallelization", "parallelization.enabled"] {
+            assert_eq!(
+                inherited("{}", r#"{"parallelization":false}"#, key),
+                some("false")
+            );
+            assert_eq!(
+                inherited("{}", r#"{"parallelization":{"enabled":false}}"#, key),
+                some("false")
+            );
+            // an object without `enabled` contributes no boolean
+            assert_eq!(
+                inherited("{}", r#"{"parallelization":{"task_level":true}}"#, key),
+                None
+            );
+        }
+        // a project object merges member by member with a global object
+        assert_eq!(
+            inherited(
+                r#"{"parallelization":{"task_level":true}}"#,
+                r#"{"parallelization":{"max_concurrent_agents":5}}"#,
+                "parallelization.max_concurrent_agents"
+            ),
+            some("5")
+        );
+        assert_eq!(
+            inherited(
+                r#"{"parallelization":{}}"#,
+                r#"{"parallelization":{"enabled":false}}"#,
+                "parallelization"
+            ),
+            some("false")
+        );
+        // a project boolean (or malformed value) replaces the global object whole
+        for project in [r#"{"parallelization":true}"#, r#"{"parallelization":5}"#] {
+            assert_eq!(
+                inherited(
+                    project,
+                    r#"{"parallelization":{"max_concurrent_agents":5}}"#,
+                    "parallelization.max_concurrent_agents"
+                ),
+                None,
+                "{project}"
+            );
+        }
+        // a global boolean restates only `enabled`, so no member inherits
+        assert_eq!(
+            inherited(
+                "{}",
+                r#"{"parallelization":false}"#,
+                "parallelization.task_level"
+            ),
+            None
+        );
     }
 }

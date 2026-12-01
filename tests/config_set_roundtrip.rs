@@ -105,10 +105,15 @@ impl Oracle {
 }
 
 fn temp_project() -> (TempDir, PathBuf) {
+    temp_project_with(FIXTURE)
+}
+
+/// A temp project whose `.planning/config.json` holds `fixture`.
+fn temp_project_with(fixture: &str) -> (TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     std::fs::create_dir_all(root.join(".planning")).unwrap();
-    std::fs::write(root.join(".planning/config.json"), FIXTURE).unwrap();
+    std::fs::write(root.join(".planning/config.json"), fixture).unwrap();
     (dir, root)
 }
 
@@ -120,7 +125,18 @@ fn on_disk(root: &Path) -> GsdConfig {
 /// Plan `before -> after`, run every call through the oracle, and assert that
 /// the product's own diff sees `after` on disk.
 fn apply(oracle: &Oracle, edit: impl FnOnce(&mut GsdConfig)) {
-    let (_dir, root) = temp_project();
+    apply_on(oracle, FIXTURE, edit);
+}
+
+/// [`apply`] on a project holding `fixture`. Returns the planned call keys and
+/// the saved file as JSON, for the assertions a diff cannot make (a member that
+/// must survive, the exact shape on disk).
+fn apply_on(
+    oracle: &Oracle,
+    fixture: &str,
+    edit: impl FnOnce(&mut GsdConfig),
+) -> (Vec<String>, Value) {
+    let (_dir, root) = temp_project_with(fixture);
     let before = on_disk(&root);
     let mut after = before.clone();
     edit(&mut after);
@@ -136,7 +152,17 @@ fn apply(oracle: &Oracle, edit: impl FnOnce(&mut GsdConfig)) {
         left.is_empty(),
         "disk differs from the intended edit: {left:?}"
     );
+    let on_disk_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(".planning/config.json")).unwrap())
+            .unwrap();
+    (
+        plan.iter().map(|c| c.key().to_owned()).collect(),
+        on_disk_json,
+    )
 }
+
+/// The documented object form of `parallelization` (CONFIGURATION.md:996-1006).
+const PARALLELIZATION_OBJECT: &str = r#"{"mode":"interactive","parallelization":{"enabled":true,"plan_level":true,"task_level":false,"skip_checkpoints":true,"max_concurrent_agents":3,"min_plans_for_parallel":2}}"#;
 
 #[test]
 fn config_set_saves_every_edit_kind_exactly() {
@@ -258,5 +284,91 @@ fn cli_parse_agrees_with_config_set_dry_run() {
         std::fs::read_to_string(root.join(".planning/config.json")).unwrap(),
         FIXTURE,
         "--dry-run writes nothing"
+    );
+}
+
+/// Quick task 261201-89l, I-89l-3: upstream's `config-set` refuses every
+/// `parallelization.<member>` path and stores a boolean written over an object
+/// as that boolean (dropping the members), so a shorthand toggle on the object
+/// form is one whole-object call. The guard is that `max_concurrent_agents`
+/// survives on disk.
+#[test]
+fn config_set_saves_parallelization_as_one_whole_value() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    let (keys, saved) = apply_on(&oracle, PARALLELIZATION_OBJECT, |c| {
+        assert!(c.set_parallelization_enabled(Some(false)));
+    });
+    assert_eq!(keys, vec!["parallelization".to_owned()]);
+    assert_eq!(
+        saved.pointer("/parallelization/max_concurrent_agents"),
+        Some(&Value::from(3)),
+        "a member was dropped: {saved}"
+    );
+    assert_eq!(
+        saved.pointer("/parallelization/enabled"),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(
+        saved.pointer("/parallelization/task_level"),
+        Some(&Value::Bool(false))
+    );
+
+    // The default fixture has no key: the shorthand stays a boolean.
+    let (keys, saved) = apply_on(&oracle, FIXTURE, |c| {
+        assert!(c.set_parallelization_enabled(Some(false)));
+    });
+    assert_eq!(keys, vec!["parallelization".to_owned()]);
+    assert_eq!(saved.pointer("/parallelization"), Some(&Value::Bool(false)));
+}
+
+/// Quick task 261201-89l, I-89l-2 / I-89l-3: member edits go through the same
+/// whole-value call; setting one on a boolean converts it losslessly.
+#[test]
+fn config_set_saves_parallelization_members_through_the_whole_value() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    // (a) a member set on the six-member object.
+    let (keys, saved) = apply_on(&oracle, PARALLELIZATION_OBJECT, |c| {
+        c.parallelization_block_mut().unwrap().max_concurrent_agents = Some(5);
+    });
+    assert_eq!(keys, vec!["parallelization".to_owned()]);
+    assert_eq!(
+        saved.pointer("/parallelization/max_concurrent_agents"),
+        Some(&Value::from(5))
+    );
+    assert_eq!(
+        saved.pointer("/parallelization/min_plans_for_parallel"),
+        Some(&Value::from(2)),
+        "a sibling member was dropped: {saved}"
+    );
+    assert_eq!(
+        saved.pointer("/parallelization/enabled"),
+        Some(&Value::Bool(true))
+    );
+
+    // (b) clearing one member removes only it.
+    let (keys, saved) = apply_on(&oracle, PARALLELIZATION_OBJECT, |c| {
+        c.parallelization_block_mut().unwrap().task_level = None;
+    });
+    assert_eq!(keys, vec!["parallelization".to_owned()]);
+    assert_eq!(saved.pointer("/parallelization/task_level"), None);
+    assert_eq!(
+        saved.pointer("/parallelization/plan_level"),
+        Some(&Value::Bool(true))
+    );
+
+    // (c) a member on a boolean converts it to `{enabled, member}`.
+    let (keys, saved) = apply_on(
+        &oracle,
+        r#"{"mode":"interactive","parallelization":false}"#,
+        |c| c.parallelization_block_mut().unwrap().task_level = Some(true),
+    );
+    assert_eq!(keys, vec!["parallelization".to_owned()]);
+    assert_eq!(
+        saved.pointer("/parallelization"),
+        Some(&serde_json::json!({"enabled": false, "task_level": true}))
     );
 }
