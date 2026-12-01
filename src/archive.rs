@@ -365,6 +365,10 @@ pub fn load_milestone_by_key(planning_dir: &Path, key: &str) -> MilestoneArchive
 /// (gsd-core v1.24.0 `releaseMapArchivePath`, src/milestone-release-map.cts:182-185).
 pub const RELEASE_MAP_SUFFIX: &str = "-RELEASE-MAP.json";
 
+/// The most entries a release map may hold before the badge calls it unreadable
+/// (gsd-core v1.24.0 `MAX_RELEASE_MAP_ENTRIES`, src/milestone-release-map.cts:18).
+pub const MAX_RELEASE_MAP_ENTRIES: usize = 256;
+
 /// What Docs › Milestones shows for a milestone's release map (gsd-core #5706,
 /// epic #3628), as a badge after the milestone's row.
 ///
@@ -1058,5 +1062,163 @@ mod tests {
         let empty = td.path().join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert!(discover_all_milestones(&empty).is_empty());
+    }
+
+    // ── quick 261201-89k: release-map badge ─────────────────────────────────
+
+    fn recorded(repos: usize, tagged: usize) -> ReleaseMapBadge {
+        ReleaseMapBadge::Recorded { repos, tagged }
+    }
+
+    /// A document of `n` entries with distinct repos, each tagged `created`.
+    fn release_map_of(n: usize) -> String {
+        let entries: Vec<String> = (0..n)
+            .map(|i| format!(r#"{{"repo":"r{i}","tag":"created"}}"#))
+            .collect();
+        format!(r#"{{"version":"v1","entries":[{}]}}"#, entries.join(","))
+    }
+
+    #[test]
+    fn release_map_fixture_counts_three_repos_two_tagged() {
+        assert_eq!(
+            parse_release_map(RELEASE_MAP_FIXTURE_GSD_1_24_0),
+            recorded(3, 2)
+        );
+    }
+
+    #[test]
+    fn release_map_labels_name_counts_and_singular() {
+        assert_eq!(
+            parse_release_map(r#"{"version":"v1.5","entries":[]}"#).label(),
+            "release map: 0 repos, 0 tagged"
+        );
+        assert_eq!(
+            parse_release_map(r#"{"entries":[{"repo":"a","tag":"created"}]}"#).label(),
+            "release map: 1 repo, 1 tagged"
+        );
+        assert_eq!(
+            ReleaseMapBadge::Unreadable.label(),
+            "release map unreadable"
+        );
+        assert!(ReleaseMapBadge::Unreadable.label().is_ascii());
+    }
+
+    #[test]
+    fn release_map_without_a_version_is_still_read() {
+        assert_eq!(
+            parse_release_map(r#"{"entries":[{"repo":"a","tag":"already_tagged"}]}"#),
+            recorded(1, 1)
+        );
+    }
+
+    #[test]
+    fn release_map_ignores_unknown_fields_and_values() {
+        let text = r#"{
+          "version": "v1", "future": [1, 2],
+          "entries": [
+            {"repo": "a", "url": "x", "status": "mystery", "tag": "created", "release": 7},
+            {"repo": "b", "tag": "pending", "reference": {"k": 1}, "environment": []},
+            {"repo": "c"},
+            {"repo": "d", "tag": null}
+          ]
+        }"#;
+        assert_eq!(parse_release_map(text), recorded(4, 1));
+    }
+
+    #[test]
+    fn release_map_unusable_documents_are_unreadable() {
+        let too_many = release_map_of(MAX_RELEASE_MAP_ENTRIES + 1);
+        let cases: [(&str, &str); 12] = [
+            ("empty", ""),
+            ("not json", "not json"),
+            ("input array shape", r#"[{"repo":"a"}]"#),
+            ("no entries", r#"{"version":"v1"}"#),
+            ("entries object", r#"{"entries":{}}"#),
+            ("entry not an object", r#"{"entries":[1]}"#),
+            ("no repo", r#"{"entries":[{"tag":"created"}]}"#),
+            ("numeric repo", r#"{"entries":[{"repo":7}]}"#),
+            ("blank repo", r#"{"entries":[{"repo":"  "}]}"#),
+            (
+                "duplicate repo",
+                r#"{"entries":[{"repo":"a"},{"repo":"a"}]}"#,
+            ),
+            ("too many entries", too_many.as_str()),
+            ("top-level scalar", "3"),
+        ];
+        for (name, text) in cases {
+            assert_eq!(
+                parse_release_map(text),
+                ReleaseMapBadge::Unreadable,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_map_exactly_the_entry_cap_is_recorded() {
+        let at_cap = release_map_of(MAX_RELEASE_MAP_ENTRIES);
+        assert_eq!(
+            parse_release_map(&at_cap),
+            recorded(MAX_RELEASE_MAP_ENTRIES, MAX_RELEASE_MAP_ENTRIES)
+        );
+    }
+
+    #[test]
+    fn release_map_read_distinguishes_absent_from_unusable() {
+        let td = tempfile::tempdir().unwrap();
+        let dir = td.path();
+        assert_eq!(read_release_map(dir, "v1.5"), None);
+
+        std::fs::create_dir(dir.join("v1.5-RELEASE-MAP.json")).unwrap();
+        assert_eq!(
+            read_release_map(dir, "v1.5"),
+            Some(ReleaseMapBadge::Unreadable)
+        );
+
+        std::fs::write(dir.join("v1.6-RELEASE-MAP.json"), vec![b' '; (1 << 20) + 1]).unwrap();
+        assert_eq!(
+            read_release_map(dir, "v1.6"),
+            Some(ReleaseMapBadge::Unreadable)
+        );
+
+        std::fs::write(dir.join("v1.7-RELEASE-MAP.json"), [0xff, 0xfe, 0x7b]).unwrap();
+        assert_eq!(
+            read_release_map(dir, "v1.7"),
+            Some(ReleaseMapBadge::Unreadable)
+        );
+
+        std::fs::write(
+            dir.join("v1.8-RELEASE-MAP.json"),
+            RELEASE_MAP_FIXTURE_GSD_1_24_0,
+        )
+        .unwrap();
+        assert_eq!(read_release_map(dir, "v1.8"), Some(recorded(3, 2)));
+    }
+
+    #[test]
+    fn release_map_badges_resolve_root_and_workstream_archives_only() {
+        let td = tempfile::tempdir().unwrap();
+        let planning = td.path().join(".planning");
+        for rel in [
+            "milestones/v1.5-RELEASE-MAP.json",
+            "workstreams/ws-a/milestones/v0.2-RELEASE-MAP.json",
+            // Never reachable by a key: an active workstream milestone and a
+            // traversal key read nothing.
+            "workstreams/ws-a/-RELEASE-MAP.json",
+            "x-RELEASE-MAP.json",
+        ] {
+            let path = planning.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, RELEASE_MAP_FIXTURE_GSD_1_24_0).unwrap();
+        }
+        let keys: Vec<String> = ["v1.5", "v1.6", "ws-a/", "ws-a/v0.2", "../x"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let badges = release_map_badges(&planning, &keys);
+        let mut found: Vec<&str> = badges.keys().map(String::as_str).collect();
+        found.sort_unstable();
+        assert_eq!(found, ["v1.5", "ws-a/v0.2"]);
+        assert_eq!(badges["ws-a/v0.2"], recorded(3, 2));
     }
 }

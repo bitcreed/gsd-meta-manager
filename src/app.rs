@@ -7571,6 +7571,61 @@ mod tests {
         assert!(!v11.contains("release map"), "{screen}");
     }
 
+    /// A release map written, corrupted or deleted while Docs › Milestones is
+    /// open is reflected after the next `.planning` change event, without
+    /// leaving the tab: each discovery replaces the badge map wholesale.
+    #[tokio::test]
+    async fn release_map_badges_follow_planning_changes_in_place() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        archive_fixture(dir.path(), "01-core-flow");
+        let milestones = dir.path().join(".planning/milestones");
+        std::fs::write(
+            milestones.join("v1.2-RELEASE-MAP.json"),
+            crate::archive::RELEASE_MAP_FIXTURE_GSD_1_24_0,
+        )
+        .expect("release map");
+        let (mut app, mut rx) = obs_app(dir.path());
+        open_docs_milestones(&mut app, OBS_ALIAS);
+        assert!(pump_archive_until(&mut app, &mut rx, is_discovery_for(OBS_ALIAS)).await);
+
+        // A corrupt map appears for v1.1; v1.2 keeps its counts.
+        std::fs::write(milestones.join("v1.1-RELEASE-MAP.json"), "{not json").expect("corrupt map");
+        app.update(Action::FileChanged {
+            project_path: dir.path().to_path_buf(),
+            changed_path: dir.path().join(".planning/STATE.md"),
+        });
+        assert!(
+            pump_archive_until(&mut app, &mut rx, is_discovery_for(OBS_ALIAS)).await,
+            "a planning change scheduled no re-discovery"
+        );
+        let screen = render_top_screen(&app);
+        assert!(
+            milestone_row(&screen, "v1.1").contains("release map unreadable"),
+            "{screen}"
+        );
+        assert!(
+            milestone_row(&screen, "v1.2").contains("release map: 3 repos, 2 tagged"),
+            "{screen}"
+        );
+
+        // Deleting v1.2's map drops its badge.
+        std::fs::remove_file(milestones.join("v1.2-RELEASE-MAP.json")).expect("remove map");
+        app.update(Action::FileChanged {
+            project_path: dir.path().to_path_buf(),
+            changed_path: dir.path().join(".planning/STATE.md"),
+        });
+        assert!(pump_archive_until(&mut app, &mut rx, is_discovery_for(OBS_ALIAS)).await);
+        let screen = render_top_screen(&app);
+        assert!(
+            !milestone_row(&screen, "v1.2").contains("release map"),
+            "{screen}"
+        );
+        assert!(
+            milestone_row(&screen, "v1.1").contains("release map unreadable"),
+            "{screen}"
+        );
+    }
+
     /// An in-place reload that SHRINKS the listing under the cursor leaves the
     /// cursor on a row that exists, so `Enter` still opens something. The
     /// neighbour of the reload test above: there the listing grew.
