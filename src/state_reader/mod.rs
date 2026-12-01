@@ -8,6 +8,7 @@ pub mod driver_frontmatter;
 pub mod git_ops;
 pub mod gsd_install;
 pub mod owner_items;
+pub mod phase_identity;
 pub mod phase_num;
 pub mod plan_waves;
 pub mod queue_md;
@@ -288,13 +289,37 @@ pub struct ProjectState {
     /// them the way the snapshot did. A `Copy` enum, not a free string, so the
     /// struct gains no third-party-text field.
     pub phase_id_convention: phase_num::PhaseIdConvention,
+    /// The phase-identity context of this snapshot (D-01): the config, the
+    /// ROADMAP's declared custom ids and the `.phase-id` markers, resolved once
+    /// per parse ([`phase_identity::IdentityContext`]). Equality, ordering,
+    /// directory ownership and command spelling of a non-numeric id consult it;
+    /// for a project that is not custom it is just the config and every method
+    /// is the numeric rule.
+    ///
+    /// Holds reader-validated ids only (each passed `phase_identity::is_clean_id`),
+    /// never raw third-party prose.
+    pub identity: phase_identity::IdentityContext,
+    /// The custom phase id STATE.md's `current_phase` names (`current_phase:
+    /// AUTH`), resolved through the identity context to the declared spelling.
+    /// `None` for a project that is not custom, and whenever the declared phase
+    /// is numeric (that stays in [`Self::state_md_phase_number`]).
+    ///
+    /// A reader-validated id, never raw STATE text, so `ProjectState` gains no
+    /// free third-party-text field.
+    pub state_md_phase_id: Option<String>,
+    /// The disk frontier's phase id when it is not numeric (a custom id); the
+    /// non-numeric twin of [`Self::current_phase_number`]. `None` for a project
+    /// that is not custom.
+    pub current_phase_id: Option<String>,
 }
 
 impl ProjectState {
     /// The roadmap entry a written phase id names, pad-insensitively: `07.1`,
     /// `7.1` and `Phase 7.1`'s id all find the one merged `7.1` row
-    /// ([`phase_num::same_phase`]). Walks `phases` in roadmap order, so the
-    /// answer never depends on map iteration order.
+    /// ([`phase_num::same_phase`]); in a custom project case and
+    /// `project_code` aliases of a declared id find it too
+    /// ([`phase_identity::IdentityContext::same`]). Walks `phases` in roadmap
+    /// order, so the answer never depends on map iteration order.
     ///
     /// Every lookup keyed by an id that did NOT come from `phases` itself — an
     /// argv target, a `**Depends on**:` reference, a STATE.md table cell —
@@ -303,7 +328,7 @@ impl ProjectState {
     pub fn roadmap_phase(&self, id: &str) -> Option<&roadmap_md::RoadmapPhase> {
         self.phases
             .iter()
-            .find(|phase| phase_num::same_phase(&phase.number, id))
+            .find(|phase| self.identity.same(&phase.number, id))
     }
 
     /// The disk inference for a written phase id, pad-insensitively.
@@ -880,35 +905,59 @@ fn handoff_staleness(
 ///
 /// Logs nothing: a config value can be a secret (T-jnf-03).
 pub(crate) fn phase_id_convention(planning_dir: &Path) -> phase_num::PhaseIdConvention {
-    fn configured(dir: &Path) -> Option<String> {
+    phase_identity_config(planning_dir).convention
+}
+
+/// The phase-identity config of `planning_dir`: `phase_id_convention`,
+/// `phase_naming` and `project_code`, read together from the project's own
+/// `.planning/config.json` (D-02) — never from global defaults.
+///
+/// One raw `serde_json::Value` read per file, so an unrelated malformed key
+/// cannot sink it, and the same workstream federation as
+/// [`phase_id_convention`], applied **per key**: a workstream's own non-empty
+/// string wins, otherwise the root `<planning_dir>/../../config.json`'s. A
+/// missing, unreadable or non-string value is the default (Sequential naming,
+/// no project code, [`phase_num::PhaseIdConvention::Legacy`]). `project_code`
+/// is kept verbatim. Mirrors upstream `resolvePhaseIdConvention`
+/// (`src/planning-workspace.cts`) and `phaseDirectoryContext`
+/// (`src/phase-id.cts:1773-1775`, v1.24.0).
+///
+/// Logs nothing: a config value can be a secret (T-jnf-03).
+pub(crate) fn phase_identity_config(planning_dir: &Path) -> phase_identity::IdentityConfig {
+    fn read(dir: &Path) -> Option<serde_json::Value> {
         let raw = std::fs::read_to_string(dir.join("config.json")).ok()?;
-        let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        value
-            .get("phase_id_convention")
-            .and_then(|v| v.as_str())
+        serde_json::from_str(&raw).ok()
+    }
+    fn string(config: &Option<serde_json::Value>, key: &str) -> Option<String> {
+        config
+            .as_ref()?
+            .get(key)?
+            .as_str()
             .filter(|v| !v.is_empty())
             .map(str::to_string)
     }
 
-    let own = configured(planning_dir);
-    let value = match own {
-        Some(v) => Some(v),
-        None => {
-            let in_workstreams = planning_dir
-                .parent()
-                .and_then(|p| p.file_name())
-                .is_some_and(|n| n == "workstreams");
-            if in_workstreams {
-                planning_dir
-                    .parent()
-                    .and_then(|p| p.parent())
-                    .and_then(configured)
-            } else {
-                None
-            }
-        }
+    let own = read(planning_dir);
+    let in_workstreams = planning_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "workstreams");
+    let root = if in_workstreams {
+        planning_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(read)
+    } else {
+        None
     };
-    phase_num::PhaseIdConvention::from_config_value(value.as_deref())
+    let pick = |key: &str| string(&own, key).or_else(|| string(&root, key));
+    phase_identity::IdentityConfig {
+        convention: phase_num::PhaseIdConvention::from_config_value(
+            pick("phase_id_convention").as_deref(),
+        ),
+        naming: phase_identity::PhaseNaming::from_config_value(pick("phase_naming").as_deref()),
+        project_code: pick("project_code"),
+    }
 }
 
 /// Whether `content` (a legacy `HANDOFF.json`) is a pause the session the
@@ -1110,15 +1159,28 @@ pub fn parse_project_state_with(
     //
     // The phase-id convention is resolved once per snapshot (upstream's
     // planning-snapshot does the same) and threaded to every id reader.
-    let convention = phase_id_convention(planning_dir);
+    //
+    // The same snapshot resolves the identity context (D-01): the config, the
+    // ROADMAP's declared custom ids and the `.phase-id` markers, read once. The
+    // ROADMAP is read once and handed to both.
+    let identity_config = phase_identity_config(planning_dir);
+    let convention = identity_config.convention;
+    let scan_mode = identity_config.scan_mode();
     state.phase_id_convention = convention;
     let roadmap_path = planning_dir.join("ROADMAP.md");
-    if let Ok(content) = std::fs::read_to_string(&roadmap_path) {
-        state.phases = roadmap_md::parse_roadmap_phases(&content, convention);
-        state.planned_phases = roadmap_md::parse_planned_build_phases(&content, convention);
-        state.shipped_phases = roadmap_md::parse_shipped_phases(&content, convention);
-        state.phase_goals = roadmap_md::parse_phase_goals(&content, convention);
-        state.milestones = roadmap_md::roadmap_milestones(&content, convention);
+    let roadmap_text = std::fs::read_to_string(&roadmap_path).ok();
+    state.identity = phase_identity::IdentityContext::build(
+        identity_config,
+        roadmap_text.as_deref(),
+        planning_dir,
+        &state.milestone,
+    );
+    if let Some(content) = roadmap_text {
+        state.phases = roadmap_md::parse_roadmap_phases(&content, scan_mode);
+        state.planned_phases = roadmap_md::parse_planned_build_phases(&content, scan_mode);
+        state.shipped_phases = roadmap_md::parse_shipped_phases(&content, scan_mode);
+        state.phase_goals = roadmap_md::parse_phase_goals(&content, scan_mode);
+        state.milestones = roadmap_md::roadmap_milestones(&content, scan_mode);
         // STATE.md is the milestone's primary source; a project whose STATE.md
         // carries no `milestone:` key still names it in ROADMAP's
         // `## Milestones` list, and an empty `Milestone:` field is worse than
@@ -1140,7 +1202,8 @@ pub fn parse_project_state_with(
     let mut current_phase_inference: Option<disk_status::DiskInference> = None;
     let mut current_phase_number: Option<phase_num::PhaseNum> = None;
     for phase in &state.phases {
-        let inference = disk_status::infer_phase_status(planning_dir, &phase.number, convention);
+        let inference =
+            disk_status::infer_phase_status_with(planning_dir, &phase.number, &state.identity);
         // Track the first phase whose IMPLEMENTATION is not finished as the
         // current phase status.
         //
@@ -2676,5 +2739,73 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         assert_eq!(phase_id_convention(&other), Legacy);
         assert_eq!(phase_id_convention(&root), MilestonePrefixed);
+    }
+
+    #[test]
+    fn the_identity_config_reads_naming_and_project_code_with_the_convention() {
+        use phase_identity::PhaseNaming::{Custom, Sequential};
+        let read = |config: &str| {
+            let td = mp_tree(Some(config));
+            phase_identity_config(&td.path().join(".planning"))
+        };
+        let custom = read("{\"phase_naming\":\"custom\",\"project_code\":\"CCM\"}");
+        assert_eq!(custom.naming, Custom);
+        assert_eq!(custom.project_code.as_deref(), Some("CCM"));
+        assert_eq!(read("{\"phase_naming\":\"Custom\"}").naming, Custom);
+        for none in [
+            "{}",
+            "not json",
+            "{\"phase_naming\":\"sequential\"}",
+            "{\"phase_naming\":7}",
+        ] {
+            assert_eq!(read(none).naming, Sequential, "{none}");
+            assert_eq!(read(none).project_code, None, "{none}");
+        }
+        assert_eq!(read("{\"project_code\":7}").project_code, None);
+        assert_eq!(read("{\"project_code\":\"\"}").project_code, None);
+        assert_eq!(
+            read("{\"project_code\":\"ccm\"}").project_code.as_deref(),
+            Some("ccm"),
+            "kept verbatim"
+        );
+        // One read answers all three keys.
+        let all = read(
+            "{\"phase_id_convention\":\"milestone-prefixed\",\"phase_naming\":\"custom\",\"project_code\":\"X\"}",
+        );
+        assert_eq!(
+            all.convention,
+            phase_num::PhaseIdConvention::MilestonePrefixed
+        );
+        assert_eq!(all.naming, Custom);
+    }
+
+    #[test]
+    fn a_workstream_inherits_the_root_naming_and_project_code_per_key() {
+        use phase_identity::PhaseNaming::{Custom, Sequential};
+        let td = TempDir::new().unwrap();
+        let root = td.path().join(".planning");
+        let ws = root.join("workstreams/ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(
+            root.join("config.json"),
+            "{\"phase_naming\":\"custom\",\"project_code\":\"ROOT\"}",
+        )
+        .unwrap();
+        let inherited = phase_identity_config(&ws);
+        assert_eq!(inherited.naming, Custom, "no own config");
+        assert_eq!(inherited.project_code.as_deref(), Some("ROOT"));
+
+        fs::write(ws.join("config.json"), "{\"project_code\":\"WS\"}").unwrap();
+        let mixed = phase_identity_config(&ws);
+        assert_eq!(mixed.naming, Custom, "the naming key is absent: the root's");
+        assert_eq!(
+            mixed.project_code.as_deref(),
+            Some("WS"),
+            "the workstream wins"
+        );
+
+        fs::write(ws.join("config.json"), "{\"phase_naming\":\"sequential\"}").unwrap();
+        assert_eq!(phase_identity_config(&ws).naming, Sequential);
+        assert_eq!(phase_identity_config(&root).naming, Custom);
     }
 }

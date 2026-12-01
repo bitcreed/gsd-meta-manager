@@ -946,14 +946,14 @@ pub fn decide(state: &ProjectState, target_phase: &str) -> Decision {
     // 1. The roadmap is the corroborating source.
     // Pad-insensitive (`07.1` on argv names the roadmap's `7.1`); the detail
     // and the command below keep the argv spelling.
-    if state.roadmap_phase(target_phase).is_none() {
+    let Some(roadmap_phase) = state.roadmap_phase(target_phase) else {
         return Decision::Park {
             reason: RouterReason::StateUnverified,
             // The phase number, which arrived on argv and was validated as a
             // single plain path component at the seam. One token, not prose.
             detail: target_phase.to_string(),
         };
-    }
+    };
 
     // 2. Indexed, never iterated — and an absent entry is the absence of an
     //    observation rather than an observation of absence.
@@ -1005,8 +1005,29 @@ pub fn decide(state: &ProjectState, target_phase: &str) -> Decision {
         }
     }
 
+    // The spelling the command carries. A numeric target keeps its argv
+    // spelling, byte for byte. A custom id is spelled through the identity
+    // context (D-12, D-13): the declared id, verbatim, when it is command-safe;
+    // an id outside `[A-Za-z0-9._-]` (or led by `-`) is never launched, and no
+    // shell quoting is invented (T-40-04).
+    let spelled = if state.identity.is_custom()
+        && crate::state_reader::phase_num::PhaseNum::parse(&roadmap_phase.number).is_none()
+    {
+        match state.identity.command_spelling(&roadmap_phase.number) {
+            Some(spelling) => spelling,
+            None => {
+                return Decision::Park {
+                    reason: RouterReason::StateUnverified,
+                    detail: format!("phase id {} is not command-safe", roadmap_phase.number),
+                };
+            }
+        }
+    } else {
+        target_phase.to_string()
+    };
+
     Decision::Run {
-        command: row.action.command_for(target_phase),
+        command: row.action.command_for(&spelled),
         rationale: row.rationale,
     }
 }

@@ -1,3 +1,4 @@
+use super::phase_identity::{custom_fold, is_custom_shaped, IdentityContext};
 use super::phase_num::{PhaseIdConvention, PhaseNum};
 use super::plan_waves;
 use std::collections::{HashMap, HashSet};
@@ -1640,7 +1641,7 @@ fn pad2(digits: &str) -> String {
 /// `12.1`) has its leading digit run padded; anything else (a custom id such as
 /// `PROJ-42`) is returned unchanged. Deliberately NOT [`PhaseNum::padded`],
 /// which renders `007` as `07` and `07.01` as `07.1`, unlike upstream.
-fn upstream_normalize_phase_name(phase: &str) -> String {
+pub(crate) fn upstream_normalize_phase_name(phase: &str) -> String {
     static PREFIX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static MILESTONE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static STANDARD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -1963,15 +1964,111 @@ fn archived_listings(planning_dir: &Path) -> Vec<(PathBuf, Vec<String>)> {
 /// 1. planning_dir/phases/ for directories starting with zero-padded phase number (e.g., "05-")
 /// 2. planning_dir/milestones/*/ for archived phases
 ///
-/// Resolves the project's phase-id convention itself
-/// ([`super::phase_id_convention`]), so every caller reads `M-NN` directories
-/// the way the snapshot does.
+/// Resolves the project's phase identity itself
+/// ([`super::phase_identity::IdentityContext::load`]), so every caller reads
+/// `M-NN` directories and custom ids the way the snapshot does. A caller that
+/// holds a snapshot passes its context to [`find_phase_dir_with`] instead.
 pub fn find_phase_dir(planning_dir: &Path, phase_number: &str) -> Option<PathBuf> {
-    find_phase_dir_in(
+    find_phase_dir_with(
         planning_dir,
         phase_number,
-        super::phase_id_convention(planning_dir),
+        &IdentityContext::load(planning_dir),
     )
+}
+
+/// [`find_phase_dir`] under an already-resolved identity context (the
+/// snapshot's, `ProjectState::identity`): no config, ROADMAP or marker is read
+/// again.
+///
+/// Outside custom naming this is exactly the convention-only search. Under
+/// custom naming (D-10, `matchPhaseDirs` at `phase-id.cts:2038-2110`, v1.24.0) a
+/// custom-shaped id, or a legacy-shaped one some marker records, is owned by the
+/// directories [`IdentityContext::dir_owner_marked`] gives it, else by a
+/// directory named exactly like it; any other (numeric) id falls back to the
+/// legacy matcher over the **unmarked** directories only. A directory carrying a
+/// marker never reaches that fallback.
+pub fn find_phase_dir_with(
+    planning_dir: &Path,
+    phase_number: &str,
+    identity: &IdentityContext,
+) -> Option<PathBuf> {
+    if !identity.is_custom() {
+        return find_phase_dir_in(planning_dir, phase_number, identity.config.convention);
+    }
+    let convention = identity.config.convention;
+    let phases_dir = planning_dir.join("phases");
+    match select_custom_dir(
+        &subdir_names(&phases_dir),
+        phase_number,
+        identity,
+        &identity.markers,
+        convention,
+    ) {
+        DirSelection::One(name) => return Some(phases_dir.join(name)),
+        DirSelection::Ambiguous => return None,
+        DirSelection::Missing => {}
+    }
+    for (dir, names) in archived_listings(planning_dir) {
+        let markers = archive_markers(identity, &dir);
+        match select_custom_dir(&names, phase_number, identity, markers, convention) {
+            DirSelection::One(name) => return Some(dir.join(name)),
+            DirSelection::Ambiguous => return None,
+            DirSelection::Missing => {}
+        }
+    }
+    None
+}
+
+/// The snapshot's markers of one archive root (`milestones/<root>/`).
+fn archive_markers<'a>(
+    identity: &'a IdentityContext,
+    root: &Path,
+) -> &'a std::collections::BTreeMap<String, String> {
+    static NONE: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    root.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| identity.archive_markers.get(n))
+        .unwrap_or(&NONE)
+}
+
+/// Resolve `phase_number` against the directory names of ONE listing under
+/// custom naming; see [`find_phase_dir_with`] for the rules.
+fn select_custom_dir(
+    names: &[String],
+    phase_number: &str,
+    identity: &IdentityContext,
+    markers: &std::collections::BTreeMap<String, String>,
+    convention: PhaseIdConvention,
+) -> DirSelection {
+    let want = custom_fold(phase_number.trim());
+    let shaped = is_custom_shaped(phase_number.trim());
+    let recorded = markers.values().any(|m| custom_fold(m) == want);
+    if shaped || recorded {
+        let owned = names.iter().find(|name| {
+            identity
+                .dir_owner_marked(name, markers.get(name.as_str()).map(String::as_str))
+                .is_some_and(|owner| custom_fold(&owner) == want)
+        });
+        if let Some(name) = owned {
+            return DirSelection::One(name.clone());
+        }
+        if shaped {
+            // A complete directory basename names that directory when no
+            // marker or declared id owns the query (`phase-id.cts:2052-2055`).
+            return names
+                .iter()
+                .find(|name| name.as_str() == phase_number.trim())
+                .map_or(DirSelection::Missing, |name| {
+                    DirSelection::One(name.clone())
+                });
+        }
+    }
+    let unmarked: Vec<String> = names
+        .iter()
+        .filter(|name| !markers.contains_key(name.as_str()))
+        .cloned()
+        .collect();
+    select_phase_dir(&unmarked, phase_number, convention)
 }
 
 fn find_phase_dir_in(
@@ -1998,6 +2095,46 @@ fn find_phase_dir_in(
     }
 
     None
+}
+
+/// [`infer_phase_status`] under the snapshot's identity context: custom ids
+/// find their directories through [`find_phase_dir_with`]'s ownership rules,
+/// every other project is the convention-only scan, byte for byte.
+pub fn infer_phase_status_with(
+    planning_dir: &Path,
+    phase_number: &str,
+    identity: &IdentityContext,
+) -> DiskInference {
+    let convention = identity.config.convention;
+    if !identity.is_custom() {
+        return infer_phase_status(planning_dir, phase_number, convention);
+    }
+    for (dir, names) in archived_listings(planning_dir) {
+        let markers = archive_markers(identity, &dir);
+        if let DirSelection::One(_) =
+            select_custom_dir(&names, phase_number, identity, markers, convention)
+        {
+            // Archived: always Complete, as in `infer_phase_status`.
+            return DiskInference {
+                status: DiskStatus::Complete,
+                ..Default::default()
+            };
+        }
+    }
+    let phases_dir = planning_dir.join("phases");
+    match select_custom_dir(
+        &subdir_names(&phases_dir),
+        phase_number,
+        identity,
+        &identity.markers,
+        convention,
+    ) {
+        DirSelection::One(name) => infer_disk_status_with(&phases_dir.join(name), convention),
+        DirSelection::Ambiguous | DirSelection::Missing => DiskInference {
+            status: DiskStatus::NoDirectory,
+            ..Default::default()
+        },
+    }
 }
 
 /// Infer a phase's status by locating its directory and scanning artifacts.

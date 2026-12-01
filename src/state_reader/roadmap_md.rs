@@ -1,3 +1,4 @@
+use super::phase_identity::{custom_fold, is_clean_id, is_custom_shaped, ScanMode};
 use super::phase_num::{phase_key, PhaseIdConvention, PhaseNum};
 use regex::Regex;
 use std::collections::HashMap;
@@ -87,6 +88,171 @@ fn per_convention(
         PhaseIdConvention::MilestonePrefixed => &slots[1],
     };
     slot.get_or_init(|| Regex::new(&build(phase_id_source(convention))).unwrap())
+}
+
+/// A custom-grammar phase heading (`phase_naming: "custom"`): `##`-`####`,
+/// at most three leading spaces, `Phase`, a token with no blank, colon or
+/// newline, an optional parenthetical tag, a colon. Groups: 1=the token,
+/// 2=the title.
+///
+/// Port of the heading scan in `customIdentityIndex` (`src/phase-id.cts:1798-1801`,
+/// v1.24.0): `^Phase[ \t]+([^ \t:\n]+)(?:[ \t]+\([^)\n]*\))?[ \t]*:` over a
+/// level 2-4 heading's text, here anchored on the whole line. The colon is
+/// required (a custom heading without one is no phase), `Phase` is
+/// case-sensitive, and a fenced line is excluded by the callers.
+fn custom_heading_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^ {0,3}#{2,4}[ \t]+Phase[ \t]+([^ \t:\n]+)(?:[ \t]+\([^)\n]*\))?[ \t]*:\s*(.*)$",
+        )
+        .unwrap()
+    })
+}
+
+/// The id a custom heading line declares, with its title: `None` for any other
+/// line, for a token [`is_clean_id`] refuses, and (as a phase) for a
+/// legacy-shaped token, which only the numeric scanners read.
+fn custom_heading(line: &str, include_legacy_shaped: bool) -> Option<(String, String)> {
+    let caps = custom_heading_re().captures(line)?;
+    let token = &caps[1];
+    if !is_clean_id(token) || (!include_legacy_shaped && !is_custom_shaped(token)) {
+        return None;
+    }
+    Some((token.to_string(), caps[2].trim().to_string()))
+}
+
+/// The ids a ROADMAP's custom-grammar headings declare, in document order,
+/// de-duplicated by [`custom_fold`]: legacy-shaped ids (`2`) included, because
+/// they take part in a custom project's declared ordering. Fenced code is
+/// ignored. Feeds `IdentityContext::build`.
+pub fn custom_heading_ids(content: &str) -> Vec<String> {
+    let lines: Vec<&str> = content.lines().collect();
+    let fenced = fenced_line_mask(&lines);
+    let mut ids: Vec<String> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if fenced[i] {
+            continue;
+        }
+        let Some((id, _)) = custom_heading(line, true) else {
+            continue;
+        };
+        let fold = custom_fold(&id);
+        if !ids.iter().any(|seen| custom_fold(seen) == fold) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// The checklist bullet grammar that carries a custom phase's status:
+/// `- [x] **Phase AUTH: Login**`. Groups: 1=checkbox, 2=strike-open, 3=token.
+///
+/// Port of `parsePhaseChecklistLine` with the custom token (v1.24.0), the
+/// upstream lookahead rewritten as a consumed class. Applied only to ids a
+/// heading declares ([`CustomScan::checklist`]): a bullet declares nothing.
+fn custom_checklist_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(&format!(
+            r"{open}(~~)?(?:{bold})?Phase\s+([^ \t:\n]+)(?:\s*\([^)\n]{{0,200}}\))?[:\s]",
+            open = phase_entry_open("[-*]", true),
+            bold = PHASE_ENTRY_BOLD_OPEN,
+        ))
+        .unwrap()
+    })
+}
+
+/// The plan-row grammar of a custom phase: `- [x] AUTH-01-PLAN.md`. Groups:
+/// 1=checkbox, 2=the stem before `-NN-PLAN.md`.
+fn custom_plan_row_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*- \[([ xX])\] (\S+?)-\d+-PLAN\.md").unwrap())
+}
+
+/// What a custom-mode ROADMAP scan adds beside the numeric scanners: the
+/// custom-shaped ids its headings declare, keyed by [`custom_fold`] to the
+/// declared spelling. Built once per scan; absent outside custom naming.
+struct CustomScan {
+    declared: HashMap<String, String>,
+}
+
+impl CustomScan {
+    fn new(lines: &[&str], fenced: &[bool]) -> Self {
+        let mut declared = HashMap::new();
+        for (i, line) in lines.iter().enumerate() {
+            if fenced[i] {
+                continue;
+            }
+            if let Some((id, _)) = custom_heading(line, false) {
+                declared.entry(custom_fold(&id)).or_insert(id);
+            }
+        }
+        CustomScan { declared }
+    }
+
+    /// A custom heading as a phase entry, or `None`.
+    fn heading(&self, line: &str) -> Option<RecognizedLine> {
+        let (number, name) = custom_heading(line, false)?;
+        let retired = line.contains("~~");
+        Some(RecognizedLine {
+            phase: (!retired).then(|| RoadmapPhase {
+                number,
+                name,
+                description: String::new(),
+                completed: false,
+                total_plans: 0,
+                completed_plans: 0,
+                depends_on: Vec::new(),
+            }),
+            tally: None,
+            shape: EntryShape::Heading,
+        })
+    }
+
+    /// The declared spelling of the custom id a heading line names: the first
+    /// heading's spelling when two headings differ only in case.
+    fn declared_id(&self, line: &str) -> Option<String> {
+        let (id, _) = custom_heading(line, false)?;
+        self.declared.get(&custom_fold(&id)).cloned()
+    }
+
+    /// A checklist bullet naming a declared custom id: its status only.
+    fn checklist(&self, line: &str) -> Option<RecognizedLine> {
+        let caps = custom_checklist_re().captures(line)?;
+        let number = self.declared.get(&custom_fold(&caps[3]))?.clone();
+        let retired = caps.get(2).is_some() || line.contains("~~");
+        Some(RecognizedLine {
+            phase: (!retired).then(|| RoadmapPhase {
+                number,
+                name: String::new(),
+                description: String::new(),
+                completed: &caps[1] != " ",
+                total_plans: 0,
+                completed_plans: 0,
+                depends_on: Vec::new(),
+            }),
+            tally: None,
+            shape: EntryShape::Checklist,
+        })
+    }
+
+    fn recognize(&self, line: &str) -> Option<RecognizedLine> {
+        self.heading(line).or_else(|| self.checklist(line))
+    }
+
+    /// Whether `line` opens a custom entry (so ends the one above it).
+    fn is_entry(&self, line: &str) -> bool {
+        self.recognize(line).is_some()
+    }
+
+    /// Whether a plan row `- [x] AUTH-01-PLAN.md` belongs to the phase
+    /// `number`: its stem must fold equal to the phase's own id. `Some(done)`
+    /// when it does.
+    fn plan_row(&self, line: &str, number: &str) -> Option<bool> {
+        let caps = custom_plan_row_re().captures(line)?;
+        (custom_fold(&caps[2]) == custom_fold(number)).then(|| &caps[1] != " ")
+    }
 }
 
 /// The phase identifier a written phase reference names, in the forms this file
@@ -319,8 +485,18 @@ fn dep_ref_key(id: &str) -> String {
 ///   shipped history and go to [`parse_shipped_phases`] instead.
 /// - lines inside fenced code are ignored: a fenced example neither opens an
 ///   entry nor ends one nor counts as a plan item (gsd-core #5880, v1.22.0).
-pub fn parse_roadmap_phases(content: &str, convention: PhaseIdConvention) -> Vec<RoadmapPhase> {
-    parse_phases_in_region(content, Region::Current, convention)
+///
+/// **Under custom naming** (`mode.custom`, `phase_naming: "custom"`) the same
+/// scan also reads gsd-core's custom grammar, beside the numeric recognizers and
+/// never instead of them: a `### Phase PRODUCT-BOUNDARY: Title` heading (with an
+/// optional `(tag)`) declares a phase named by its title, and a checklist bullet
+/// `- [x] **Phase AUTH: Login**` only carries the status of an id a heading
+/// declares (a bullet declares nothing). A heading id that is legacy-shaped
+/// (`2`) is left to the numeric recognizers, so a custom project whose ids are
+/// all numeric reads byte-identically to a sequential one. A bare convention
+/// (`PhaseIdConvention`) converts to a mode with custom reading off.
+pub fn parse_roadmap_phases(content: &str, mode: impl Into<ScanMode>) -> Vec<RoadmapPhase> {
+    parse_phases_in_region(content, Region::Current, mode.into())
 }
 
 /// Which part of a roadmap a phase parser reads: everything outside
@@ -548,12 +724,9 @@ fn recognize_phase_line(
 /// `**Depends on**:` line is read. Plan counts are the per-field max of the
 /// line's tally and the scanned items. A heading is complete only in the
 /// closed region, and only when it lists plans and every one is checked.
-fn parse_phases_in_region(
-    content: &str,
-    region: Region,
-    convention: PhaseIdConvention,
-) -> Vec<RoadmapPhase> {
+fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<RoadmapPhase> {
     static DEPENDS: OnceLock<Regex> = OnceLock::new();
+    let convention = mode.convention;
     // The phase part of a plan filename may be decimal: an inserted phase's
     // plans are `07.1-01-PLAN.md`, and `\d+-` alone never counted them. It
     // may carry a letter too (`12A-01-PLAN.md`, `23A.1.2-01-PLAN.md`), the
@@ -568,12 +741,16 @@ fn parse_phases_in_region(
     let fenced = fenced_line_mask(&lines);
     let in_region = |i: usize| closed[i] == (region == Region::Closed);
     let mut phases: Vec<RoadmapPhase> = Vec::new();
+    // Custom naming adds a pass beside the numeric recognizers (never instead).
+    let custom = mode.custom.then(|| CustomScan::new(&lines, &fenced));
 
     for (i, line) in lines.iter().enumerate() {
         if !in_region(i) || fenced[i] {
             continue;
         }
-        let Some(recognized) = recognize_phase_line(line, region, convention) else {
+        let Some(recognized) = recognize_phase_line(line, region, convention)
+            .or_else(|| custom.as_ref().and_then(|c| c.recognize(line)))
+        else {
             continue;
         };
         let Some(mut phase) = recognized.phase else {
@@ -592,12 +769,19 @@ fn parse_phases_in_region(
             if fenced[j] {
                 continue;
             }
-            if is_entry_line(l, region, convention) {
+            if is_entry_line(l, region, convention)
+                || custom.as_ref().is_some_and(|c| c.is_entry(l))
+            {
                 break;
             }
             if let Some(plan_caps) = plan_re.captures(l) {
                 scanned_total += 1;
                 if &plan_caps[1] != " " {
+                    scanned_done += 1;
+                }
+            } else if let Some(done) = custom.as_ref().and_then(|c| c.plan_row(l, &phase.number)) {
+                scanned_total += 1;
+                if done {
                     scanned_done += 1;
                 }
             }
@@ -620,7 +804,7 @@ fn parse_phases_in_region(
         phases.push(phase);
     }
 
-    merge_duplicate_phases(phases)
+    merge_duplicate_phases(phases, mode.custom)
 }
 
 /// A plan-checklist item, `- [x] 07.1-01-PLAN.md …` or a bare `- [ ] PLAN.md`.
@@ -683,12 +867,21 @@ fn plan_checklist_re(convention: PhaseIdConvention) -> &'static Regex {
 /// details heading, and keying on the raw text listed it twice — one row with
 /// the checklist's name and no directory, one with the detail's plans. The
 /// first-seen spelling is kept as the row's `number`.
-fn merge_duplicate_phases(phases: Vec<RoadmapPhase>) -> Vec<RoadmapPhase> {
+///
+/// Under custom naming (`custom`) a custom-shaped id is keyed by its
+/// [`custom_fold`] instead (`AUTH` and `auth` are one phase, and the first-seen
+/// spelling is kept); every other id keeps the [`phase_key`] key, so a numeric
+/// id merges exactly as before.
+fn merge_duplicate_phases(phases: Vec<RoadmapPhase>, custom: bool) -> Vec<RoadmapPhase> {
     let mut merged: Vec<RoadmapPhase> = Vec::with_capacity(phases.len());
     let mut index: HashMap<String, usize> = HashMap::new();
 
     for phase in phases {
-        let key = super::phase_num::phase_key(&phase.number);
+        let key = if custom && is_custom_shaped(&phase.number) {
+            custom_fold(&phase.number)
+        } else {
+            super::phase_num::phase_key(&phase.number)
+        };
         match index.get(&key) {
             Some(&at) => {
                 let existing = &mut merged[at];
@@ -942,8 +1135,8 @@ fn split_bold_tail(tail: &str) -> (Vec<String>, String, Option<PlanTally>) {
 /// the per-field max of the line's tally and the plan items listed below it.
 /// Retired (`~~`) and sentinel ids are excluded. Duplicates merge as in
 /// [`parse_roadmap_phases`].
-pub fn parse_shipped_phases(content: &str, convention: PhaseIdConvention) -> Vec<RoadmapPhase> {
-    parse_phases_in_region(content, Region::Closed, convention)
+pub fn parse_shipped_phases(content: &str, mode: impl Into<ScanMode>) -> Vec<RoadmapPhase> {
+    parse_phases_in_region(content, Region::Closed, mode.into())
 }
 
 /// The `#### Build phase N (Milestone M): Title` heading a roadmap uses for a
@@ -1095,10 +1288,9 @@ fn parse_build_depends_on(text: &str, known_ids: &[String]) -> Vec<String> {
 /// **Display-only, kept apart from [`parse_roadmap_phases`].** GSD does not
 /// count these headings, so merging them into the GSD phase list would let the
 /// driver router and the frontier target a phase GSD does not know exists.
-pub fn parse_planned_build_phases(
-    content: &str,
-    convention: PhaseIdConvention,
-) -> Vec<RoadmapPhase> {
+pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> Vec<RoadmapPhase> {
+    let mode = mode.into();
+    let convention = mode.convention;
     let plan_re = plan_checklist_re(convention);
     let depends_re = Regex::new(r"(?i)^\s*\*{0,2}Depends on\*{0,2}\s*:\s*(.*)$").unwrap();
     let heading = build_heading_re();
@@ -1147,7 +1339,7 @@ pub fn parse_planned_build_phases(
         return Vec::new();
     }
 
-    let mut known_ids: Vec<String> = parse_roadmap_phases(content, convention)
+    let mut known_ids: Vec<String> = parse_roadmap_phases(content, mode)
         .into_iter()
         .map(|p| p.number)
         .collect();
@@ -1162,7 +1354,7 @@ pub fn parse_planned_build_phases(
             phase
         })
         .collect();
-    merge_duplicate_phases(phases)
+    merge_duplicate_phases(phases, mode.custom)
 }
 
 /// Every phase's goal, keyed by [`phase_key`] (D-A03). Display-only.
@@ -1200,10 +1392,11 @@ pub fn parse_planned_build_phases(
 /// newline from the roadmap reaches a cell.
 pub fn parse_phase_goals(
     content: &str,
-    convention: PhaseIdConvention,
+    mode: impl Into<ScanMode>,
 ) -> HashMap<String, crate::text::Untrusted> {
     static GOAL: OnceLock<Regex> = OnceLock::new();
-    let phase_heading = phase_heading_re(convention);
+    let mode = mode.into();
+    let phase_heading = phase_heading_re(mode.convention);
     let goal = GOAL.get_or_init(|| {
         Regex::new(r"(?i)^[ \t]*\*\*Goal(?::\*\*|\*\*[ \t]*:?)[ \t]*(.*)$").unwrap()
     });
@@ -1229,6 +1422,7 @@ pub fn parse_phase_goals(
     let mut pending: Option<(String, Vec<String>)> = None;
     let lines: Vec<&str> = content.lines().collect();
     let fenced = fenced_line_mask(&lines);
+    let custom = mode.custom.then(|| CustomScan::new(&lines, &fenced));
     for (idx, line) in lines.iter().copied().enumerate() {
         if let Some((_, parts)) = &mut pending {
             if !ends_field_continuation(line) {
@@ -1248,7 +1442,15 @@ pub fn parse_phase_goals(
             open = phase_heading
                 .captures(line)
                 .or_else(|| build_heading.captures(line))
-                .map(|caps| phase_key(caps[1].trim_end_matches(['.', ','])));
+                .map(|caps| phase_key(caps[1].trim_end_matches(['.', ','])))
+                // Custom naming: a custom heading opens an entry too, keyed by
+                // its declared id (`phase_key` leaves a custom id as written).
+                .or_else(|| {
+                    custom
+                        .as_ref()
+                        .and_then(|c| c.declared_id(line))
+                        .map(|id| phase_key(&id))
+                });
             continue;
         }
         let Some(key) = &open else {
@@ -1339,6 +1541,8 @@ pub fn phase_section_line(content: &str, phase_id: &str) -> Option<usize> {
 /// decides the match, so every legacy lookup is unchanged.
 fn locate_phase_section(content: &str, phase_id: &str) -> Option<(usize, String)> {
     let want = phase_key(phase_id);
+    let want_custom = is_custom_shaped(&want);
+    let want_fold = custom_fold(&want);
     let mut in_fence = false;
     // (the entry's heading level, its 1-based heading line, its lines) once
     // the entry has opened.
@@ -1356,6 +1560,15 @@ fn locate_phase_section(content: &str, phase_id: &str) -> Option<(usize, String)
             {
                 if phase_key(caps[1].trim_end_matches(['.', ','])) == want {
                     section = Some((heading_level(line), idx + 1, Vec::new()));
+                }
+            } else if want_custom {
+                // A custom-shaped id is found through the custom heading
+                // grammar, folded (`auth` finds `### Phase AUTH:`). A numeric
+                // wanted id never reaches this branch.
+                if let Some((id, _)) = custom_heading(line, false) {
+                    if custom_fold(&id) == want_fold {
+                        section = Some((heading_level(line), idx + 1, Vec::new()));
+                    }
                 }
             }
         }
@@ -1943,7 +2156,9 @@ fn same_milestone(a: &str, b: &str) -> bool {
 ///   bullets: it contains no `Phases` rewrite.
 /// - Its template (`templates/roadmap.md:145-152`) shows only legacy
 ///   `Phases 1-4` bullets.
-pub fn roadmap_milestones(content: &str, convention: PhaseIdConvention) -> Vec<RoadmapMilestone> {
+pub fn roadmap_milestones(content: &str, mode: impl Into<ScanMode>) -> Vec<RoadmapMilestone> {
+    let mode = mode.into();
+    let convention = mode.convention;
     let ms_heading = Regex::new(r"(?i)^##[ \t]+Milestones\b").unwrap();
     let ms_boundary = Regex::new(r"^#{1,2}[ \t]").unwrap();
     let bold = Regex::new(r"\*\*(.+?)\*\*").unwrap();
@@ -2043,6 +2258,10 @@ pub fn roadmap_milestones(content: &str, convention: PhaseIdConvention) -> Vec<R
     let mut scoped: Vec<(usize, String)> = Vec::new();
     let lines: Vec<&str> = content.lines().collect();
     let fenced = fenced_line_mask(&lines);
+    // Custom naming: a custom heading is a phase heading here too (so its
+    // `(Milestone 2)` tag is no milestone of its own), and a custom id declared
+    // under a milestone heading joins that milestone's scope (D-08).
+    let custom = mode.custom.then(|| CustomScan::new(&lines, &fenced));
     for (idx, line) in lines.iter().copied().enumerate() {
         // A fenced example opens no milestone and scopes no phase (#5880).
         if fenced[idx] {
@@ -2061,7 +2280,10 @@ pub fn roadmap_milestones(content: &str, convention: PhaseIdConvention) -> Vec<R
                 continue;
             }
             let text = &caps[2];
-            let is_phase = phase_heading.is_match(line);
+            let is_phase = phase_heading.is_match(line)
+                || custom
+                    .as_ref()
+                    .is_some_and(|c| c.declared_id(line).is_some());
             if !is_phase
                 && (2..=4).contains(&level)
                 && (version.is_match(text) || numbered.is_match(text))
@@ -2078,7 +2300,13 @@ pub fn roadmap_milestones(content: &str, convention: PhaseIdConvention) -> Vec<R
         let phase_id = phase_heading
             .captures(line)
             .or_else(|| phase_checklist.captures(line))
-            .map(|caps| caps[1].trim_end_matches(['.', ',']).to_string());
+            .map(|caps| caps[1].trim_end_matches(['.', ',']).to_string())
+            .or_else(|| {
+                custom.as_ref().and_then(|c| {
+                    c.declared_id(line)
+                        .or_else(|| c.checklist(line).and_then(|r| r.phase).map(|p| p.number))
+                })
+            });
         if let (Some(id), Some((_, at))) = (&phase_id, scope) {
             scoped.push((at, super::phase_num::phase_key(id)));
         }
