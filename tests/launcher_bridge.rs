@@ -10,6 +10,16 @@
 // Every wait is bounded and every bridge is killed (with its whole process
 // group, so a `sleep 30` child does not outlive the test) when its guard drops,
 // so a regression fails a test instead of hanging the suite.
+//
+// Ports. The bridge takes its port as an argument, so the harness picks one with
+// `bind(:0)` and releases it before the bridge binds it. Another test, another
+// test process or any other program on the host can take it in between. The
+// harness therefore (1) restarts the bridge on a fresh port when it exits 70
+// with its "cannot bind 127.0.0.1:<port>" line, and (2) only talks to a bridge
+// once /proc shows that the bridge's own pid owns the LISTEN socket, so traffic
+// never reaches a foreign listener. Production is not exposed to this: the
+// launcher passes the fixed BRIDGE_PORT inside a private, empty network
+// namespace.
 // ============================================================================
 
 use std::io::{Read, Write};
@@ -47,7 +57,7 @@ struct Stub {
 
 impl Stub {
     fn start() -> Stub {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub");
+        let listener = bind_ephemeral("bind the stub");
         listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("addr");
         let heads = Arc::new(Mutex::new(Vec::new()));
@@ -189,13 +199,73 @@ impl Drop for Egress {
 
 // ------------------------------------------------------------- the bridge
 
-/// A free loopback port: bind `:0`, read it, drop the listener.
+/// How many times a lost port, or a refused `bind(:0)`, is retried before the
+/// test fails.
+const PORT_ATTEMPTS: usize = 10;
+
+/// Bind a loopback listener on an ephemeral port. Under heavy parallel load the
+/// kernel can answer `bind(:0)` with `EADDRINUSE`, so that is retried briefly.
+fn bind_ephemeral(what: &str) -> TcpListener {
+    let mut last = None;
+    for _ in 0..PORT_ATTEMPTS {
+        match TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => return listener,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                last = Some(e);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("{what}: {e}"),
+        }
+    }
+    panic!("{what}: {last:?} after {PORT_ATTEMPTS} attempts");
+}
+
+/// A loopback port that was free a moment ago: bind `:0`, read it, drop the
+/// listener. It can be taken by anyone before the bridge binds it, so callers
+/// use [`Bridge::listening`] or [`Bridge::run_to_exit`], which cope with that.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind :0")
-        .local_addr()
-        .expect("addr")
-        .port()
+    bind_ephemeral("bind :0").local_addr().expect("addr").port()
+}
+
+/// Whether process `pid` owns a LISTEN socket on `127.0.0.1:<port>`: the socket's
+/// inode in `/proc/net/tcp` must be one of the process's open fds. A listener
+/// held by anyone else does not count.
+fn pid_listens_on(pid: u32, port: u16) -> bool {
+    let local = format!("{:08X}:{:04X}", u32::from_ne_bytes([127, 0, 0, 1]), port);
+    let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
+        return false;
+    };
+    let inodes: Vec<String> = table
+        .lines()
+        .skip(1)
+        .filter_map(|row| {
+            let cols: Vec<&str> = row.split_whitespace().collect();
+            (cols.get(1) == Some(&local.as_str()) && cols.get(3) == Some(&"0A"))
+                .then(|| format!("socket:[{}]", cols.get(9).copied().unwrap_or("")))
+        })
+        .collect();
+    if inodes.is_empty() {
+        return false;
+    }
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    fds.flatten().any(|fd| {
+        std::fs::read_link(fd.path())
+            .map(|target| inodes.iter().any(|i| Path::new(i) == target))
+            .unwrap_or(false)
+    })
+}
+
+/// Whether a bridge that exited with `code` and `stderr` merely lost `port`
+/// to someone else (its documented bind failure), as opposed to failing.
+fn lost_the_port(code: Option<i32>, stderr: &str, port: u16) -> bool {
+    code == Some(70) && stderr.contains(&format!("cannot bind 127.0.0.1:{port}"))
+}
+
+fn exit_code(status: std::process::ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    status.code().or_else(|| status.signal().map(|s| 128 + s))
 }
 
 /// A running `gsd-meta-manager bridge`, killed with its process group on drop.
@@ -232,22 +302,60 @@ impl Bridge {
         Bridge { child, port }
     }
 
-    /// Connect to the bridge's port, retrying for up to [`BOUND`] while it binds.
-    fn connect(&self) -> TcpStream {
-        let deadline = Instant::now() + BOUND;
-        loop {
-            match TcpStream::connect(("127.0.0.1", self.port)) {
-                Ok(stream) => {
-                    stream.set_read_timeout(Some(BOUND)).expect("timeout");
-                    return stream;
+    /// Start a bridge that is confirmed to own its listening port. A port lost
+    /// to someone else (exit 70 with the bind-failure line) is retried on a fresh
+    /// one, up to [`PORT_ATTEMPTS`] times; any other early exit fails the test.
+    fn listening(sock: &Path, command: &[&str]) -> Bridge {
+        let mut lost = Vec::new();
+        for _ in 0..PORT_ATTEMPTS {
+            let port = free_port();
+            let mut bridge = Bridge::start(port, sock, command);
+            let deadline = Instant::now() + BOUND;
+            loop {
+                if let Some(status) = bridge.child.try_wait().expect("try_wait") {
+                    let code = exit_code(status);
+                    let stderr = read_all(bridge.child.stderr.take());
+                    if lost_the_port(code, &stderr, port) {
+                        lost.push(port);
+                        break;
+                    }
+                    panic!("the bridge exited with {status} before listening: {stderr}");
                 }
-                Err(e) if Instant::now() < deadline => {
-                    let _ = e;
-                    std::thread::sleep(Duration::from_millis(20));
+                if pid_listens_on(bridge.child.id(), port) {
+                    return bridge;
                 }
-                Err(e) => panic!("the bridge never listened on {}: {e}", self.port),
+                assert!(
+                    Instant::now() < deadline,
+                    "the bridge never owned port {port} within {BOUND:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
+        panic!("the bridge lost every port it was given: {lost:?}");
+    }
+
+    /// Run a bridge that is expected to exit on its own and collect the result,
+    /// restarting it on a fresh port when it lost its port to someone else.
+    fn run_to_exit(sock: &Path, command: &[&str]) -> Finished {
+        let mut lost = Vec::new();
+        for _ in 0..PORT_ATTEMPTS {
+            let port = free_port();
+            let finished = Bridge::start(port, sock, command).finish();
+            if lost_the_port(finished.code, &finished.stderr, port) {
+                lost.push(port);
+                continue;
+            }
+            return finished;
+        }
+        panic!("the bridge lost every port it was given: {lost:?}");
+    }
+
+    /// Connect to the bridge's port. Only call this once the bridge is known to
+    /// own the listener ([`Bridge::listening`]).
+    fn connect(&self) -> TcpStream {
+        let stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect to the bridge");
+        stream.set_read_timeout(Some(BOUND)).expect("timeout");
+        stream
     }
 
     /// Wait up to [`BOUND`] for the bridge to exit; `None` if it is still running.
@@ -271,10 +379,7 @@ impl Bridge {
             .wait_bounded()
             .unwrap_or_else(|| panic!("the bridge was still running after {BOUND:?}"));
         Finished {
-            code: status.code().or_else(|| {
-                use std::os::unix::process::ExitStatusExt;
-                status.signal().map(|s| 128 + s)
-            }),
+            code: exit_code(status),
             stdout: read_all(self.child.stdout.take()),
             stderr: read_all(self.child.stderr.take()),
         }
@@ -353,8 +458,7 @@ fn status_line(response: &str) -> &str {
 fn the_bridge_pumps_tcp_to_the_egress_socket() {
     let stub = Stub::start();
     let egress = Egress::start(&stub);
-    let port = free_port();
-    let bridge = Bridge::start(port, &egress.sock, &["sh", "-c", "sleep 30"]);
+    let bridge = Bridge::listening(&egress.sock, &["sh", "-c", "sleep 30"]);
 
     let response = exchange(bridge.connect(), &inference_request());
 
@@ -381,13 +485,7 @@ fn the_bridge_pumps_tcp_to_the_egress_socket() {
 #[test]
 fn the_bridge_exits_with_its_childs_code() {
     let dir = scratch();
-    let bridge = Bridge::start(
-        free_port(),
-        &dir.path().join("no-socket"),
-        &["sh", "-c", "exit 7"],
-    );
-
-    let finished = bridge.finish();
+    let finished = Bridge::run_to_exit(&dir.path().join("no-socket"), &["sh", "-c", "exit 7"]);
 
     assert_eq!(finished.code, Some(7), "stderr: {}", finished.stderr);
 }
@@ -404,13 +502,10 @@ fn assert_one_bridge_line(stderr: &str) {
 #[test]
 fn a_child_killed_by_a_signal_exits_128_plus_the_signal() {
     let dir = scratch();
-    let bridge = Bridge::start(
-        free_port(),
+    let finished = Bridge::run_to_exit(
         &dir.path().join("no-socket"),
         &["sh", "-c", "kill -TERM $$"],
     );
-
-    let finished = bridge.finish();
 
     assert_eq!(finished.code, Some(143), "stderr: {}", finished.stderr);
     assert_eq!(finished.stdout, "");
@@ -419,13 +514,10 @@ fn a_child_killed_by_a_signal_exits_128_plus_the_signal() {
 #[test]
 fn a_missing_child_program_fails_without_hanging() {
     let dir = scratch();
-    let bridge = Bridge::start(
-        free_port(),
+    let finished = Bridge::run_to_exit(
         &dir.path().join("no-socket"),
         &["/nonexistent/gsdmm-driver"],
     );
-
-    let finished = bridge.finish();
 
     assert_eq!(finished.code, Some(127), "stderr: {}", finished.stderr);
     assert_one_bridge_line(&finished.stderr);
@@ -439,13 +531,10 @@ fn an_unrunnable_child_program_exits_126() {
     std::fs::write(&not_executable, "#!/bin/sh\nexit 0\n").expect("write the file");
     std::fs::set_permissions(&not_executable, std::fs::Permissions::from_mode(0o644))
         .expect("chmod 0644");
-    let bridge = Bridge::start(
-        free_port(),
+    let finished = Bridge::run_to_exit(
         &dir.path().join("no-socket"),
         &[not_executable.to_str().expect("utf-8 path")],
     );
-
-    let finished = bridge.finish();
 
     assert_eq!(finished.code, Some(126), "stderr: {}", finished.stderr);
     assert_one_bridge_line(&finished.stderr);
@@ -455,7 +544,7 @@ fn an_unrunnable_child_program_exits_126() {
 #[test]
 fn a_busy_port_fails_before_starting_the_child() {
     let dir = scratch();
-    let held = TcpListener::bind("127.0.0.1:0").expect("hold a port");
+    let held = bind_ephemeral("hold a port");
     let port = held.local_addr().expect("addr").port();
     let marker = dir.path().join("child-ran");
     let bridge = Bridge::start(
@@ -480,7 +569,7 @@ fn a_dead_egress_socket_drops_only_that_client() {
     let stub = Stub::start();
     let dir = scratch();
     let sock = dir.path().join("egress.sock");
-    let bridge = Bridge::start(free_port(), &sock, &["sh", "-c", "sleep 30"]);
+    let bridge = Bridge::listening(&sock, &["sh", "-c", "sleep 30"]);
 
     // No server at the socket: the client is closed, not left hanging.
     let mut client = bridge.connect();
@@ -515,7 +604,7 @@ fn a_dead_egress_socket_drops_only_that_client() {
 fn the_bridge_writes_nothing_to_stdout() {
     let stub = Stub::start();
     let egress = Egress::start(&stub);
-    let bridge = Bridge::start(free_port(), &egress.sock, &["sh", "-c", "sleep 30"]);
+    let bridge = Bridge::listening(&egress.sock, &["sh", "-c", "sleep 30"]);
 
     let response = exchange(bridge.connect(), &inference_request());
     assert!(
