@@ -6,10 +6,10 @@ current_phase: 39
 current_phase_name: Check actions through GSD
 status: verifying
 stopped_at: Phase 40 context gathered
-last_updated: "2026-12-01T13:52:48.319Z"
+last_updated: "2026-12-01T15:00:15.793Z"
 last_activity: 2026-12-01
 last_activity_desc: Phase 39 execution started
-state_head: 6fa5e55e864e9d5be5ae7a824eb4b406156fd86a
+state_head: 77add6f72b819d0d9938a40aa57111290dfb854a
 progress:
   total_phases: 7
   completed_phases: 1
@@ -616,6 +616,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261201-aow | Fix flaky test the_bridge_pumps_tcp_to_the_egress_socket (free_port race; bridge tests bind-verify and retry) | 2026-12-01 | 2a207703 | .planning/quick/261201-aow-fix-flaky-test-the-bridge-pumps-tcp-to-the-egress-socket-lau |
 | 261201-aox | Owner inbox lists per-session handoffs (HANDOFF.<session>/latest.<role>/claimed) per gsd-core v1.24.0 | 2026-12-01 | 5e629e55 | .planning/quick/261201-aox-owner-inbox-lists-only-legacy-handoffs-left-undone-in-item-1 |
 | 261201-aoy | Global-layer member merge: show the per-member project+global merge gsd-core uses, honoring project null barriers | 2026-12-01 | 4b352af0 | .planning/quick/261201-aoy-global-layer-member-merge-left-undone-in-item-10-by-quick-26 |
+| 261201-bw9 | Fix flaky wall-clock test a_megabyte_of_fence_openers_between_list_items_terminates (deferred.rs; bound by fence work, not time) and the alias-bomb scan test | 2026-12-01 | 77add6f7 | [261201-bw9-fix-flaky-test-deferred-a-megabyte-of-fe](./quick/261201-bw9-fix-flaky-test-deferred-a-megabyte-of-fe/) |
 
 ## Deferred Items
 
