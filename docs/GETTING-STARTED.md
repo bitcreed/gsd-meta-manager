@@ -212,11 +212,16 @@ widens it to the full width under a one-line breadcrumb.
   `k of n phases done` count the current milestone's phases. A phase is done once
   its implementation is finished (executed on disk, or ticked in ROADMAP.md when it
   has no phase directory); verification state is shown separately.
-- **Paused.** A project is paused when it has a GSD handoff file. A handoff is
-  ignored as stale when its phase is behind STATE.md's `current_phase`, or when
-  STATE.md's `last_updated` is more than an hour newer than the handoff's
-  `timestamp` (the file's mtime when it has none); the detail view then shows a
-  dimmed "Stale HANDOFF ignored" hint instead of a pause badge.
+- **Paused.** A project is paused when it has a current GSD handoff file: the
+  legacy `HANDOFF.json` / `HANDOFF.md`, or a per-session handoff gsd-core 1.24.0
+  writes (`HANDOFF.<session_id>.json`, `HANDOFF.latest.<role_id>.json`,
+  `HANDOFF.claimed.<role_id>.<session_id>.json`; counted only when it holds a JSON
+  object, at most 64 read), whichever session wrote it. The newest current
+  handoff gives the pause text. A handoff is ignored as stale when its phase is
+  behind STATE.md's `current_phase`, or when STATE.md's `last_updated` is more
+  than an hour newer than the handoff's `timestamp` (the file's mtime when it has
+  none); when every handoff is stale the detail view shows a dimmed "Stale
+  HANDOFF ignored" hint instead of a pause badge.
 - **Worktree-only plans.** Plans that exist only in a linked git worktree (main's
   phase directory is empty or absent) still show in the Waves pane, titled
   `plans in worktree <name> (<branch>)`, and count on the Roadmap with an `@<ref>`
