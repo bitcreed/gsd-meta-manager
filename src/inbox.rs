@@ -132,12 +132,16 @@ fn entry_files_json(entry: &TriageEntry) -> Vec<String> {
     names
 }
 
-fn group_json(group: &OwnerGroup, entry: Option<&TriageEntry>) -> Value {
+fn group_json(
+    group: &OwnerGroup,
+    entry: Option<&TriageEntry>,
+    display_id: Option<String>,
+) -> Value {
     let (scope, archived_milestone) = match &group.scope {
         Scope::Current => ("current", Value::Null),
         Scope::Archived { label, .. } => ("archived", json!(terminal_capped(label))),
     };
-    json!({
+    let mut value = json!({
         "lane": group.lane.as_str(),
         "kind": group.kind.as_str(),
         "scope": scope,
@@ -166,7 +170,12 @@ fn group_json(group: &OwnerGroup, entry: Option<&TriageEntry>) -> Value {
             "unreadable": group.counts.unreadable,
         },
         "items": group.items.iter().map(|item| item_json(item, group.lane)).collect::<Vec<_>>(),
-    })
+    });
+    // D-18: additive, bracket groups only, never `null`.
+    if let (Some(display), Some(object)) = (display_id, value.as_object_mut()) {
+        object.insert("display_id".to_string(), json!(terminal_capped(&display)));
+    }
+    value
 }
 
 fn project_json(entry: &ProjectEntry, filters: &Filters, triage: &[TriageEntry]) -> Value {
@@ -200,7 +209,7 @@ fn project_json(entry: &ProjectEntry, filters: &Filters, triage: &[TriageEntry])
                 .filter(|(_, group)| filters.lists_group(group))
                 .map(|(index, group)| {
                     let owner = triage.iter().find(|t| t.indices.contains(&index));
-                    group_json(group, owner)
+                    group_json(group, owner, entry.digest.display_id(group))
                 })
                 .collect(),
             json!({

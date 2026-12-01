@@ -980,3 +980,148 @@ fn the_skill_teaches_the_four_commands_and_at_least_four_jq_recipes() {
     );
     assert!(SKILL.lines().count() <= 120, "the skill stays short");
 }
+
+// ── Custom and bracket phase identity (40-06, D-18) ──
+
+/// A `phase_naming: "custom"` project: AUTH (discussed, current) and BILLING.
+fn custom_project() -> TempDir {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = dir.path();
+    write(
+        &root.join(".planning/config.json"),
+        r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+    );
+    write(
+        &root.join(".planning/ROADMAP.md"),
+        "# Roadmap\n\n## Phases\n\n\
+         - [ ] **Phase AUTH: Login** - sign in\n\
+         - [ ] **Phase BILLING: Billing** - pay\n\n\
+         ### Phase AUTH: Login\n\n**Goal**: sign in\n**Depends on**: Nothing\n\n\
+         ### Phase BILLING: Billing\n\n**Goal**: pay\n**Depends on**: Nothing\n",
+    );
+    write(
+        &root.join(".planning/STATE.md"),
+        "---\nstatus: in_progress\ncurrent_phase: AUTH\n---\n\n# State\n",
+    );
+    write(
+        &root.join(".planning/phases/CCM-AUTH-login/AUTH-CONTEXT.md"),
+        "# Context\n",
+    );
+    dir
+}
+
+/// A `phase_id_convention: "bracket"` project in milestone v2.0 (`GSD.02`): phase
+/// 01 passed, phase 05 planned and current; milestone v1.0 (`GSD.01`) also has a
+/// phase 05.
+fn bracket_project() -> TempDir {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = dir.path();
+    write(
+        &root.join(".planning/config.json"),
+        r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,
+    );
+    write(
+        &root.join(".planning/ROADMAP.md"),
+        "# Roadmap\n\n\
+         ## [GSD.01] v1.0 — Foundation\n\n\
+         - [x] **[GSD.01] 05: Old work** - done\n\n\
+         ### [GSD.01] 05: Old work\n\n**Goal**: old\n**Depends on**: Nothing\n\n\
+         ## [GSD.02] v2.0 — Expansion\n\n\
+         - [x] **[GSD.02] 01: Setup** - set up\n\
+         - [ ] **[GSD.02] 05: Real work** - do it\n\n\
+         ### [GSD.02] 01: Setup\n\n**Goal**: set up\n**Depends on**: Nothing\n\n\
+         ### [GSD.02] 05: Real work\n\n**Goal**: do it\n**Depends on**: Nothing\n",
+    );
+    write(
+        &root.join(".planning/STATE.md"),
+        "---\nmilestone: v2.0\nstatus: in_progress\ncurrent_phase: 05\n---\n\n# State\n",
+    );
+    let setup = root.join(".planning/phases/GSD.02-01-setup");
+    write(&setup.join("01-01-PLAN.md"), "---\nphase: x\n---\n");
+    write(
+        &setup.join("01-01-SUMMARY.md"),
+        "---\nstatus: complete\n---\n",
+    );
+    write(
+        &setup.join("01-VERIFICATION.md"),
+        "---\nphase: 01\nstatus: passed\n---\n",
+    );
+    write(
+        &root.join(".planning/phases/GSD.02-05-real-work/05-01-PLAN.md"),
+        "---\nphase: x\n---\n",
+    );
+    dir
+}
+
+fn first_entry(dir: &TempDir) -> Value {
+    let out = status(&[dir.path().to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    entries(&json(&out))[0].clone()
+}
+
+#[test]
+fn a_custom_project_reports_its_phase_and_next_command_by_the_declared_id() {
+    let dir = custom_project();
+    let entry = first_entry(&dir);
+    let phase = &entry["phase"];
+    assert_eq!(phase["id"], "AUTH", "{entry}");
+    assert_eq!(phase["name"], "Login");
+    assert_eq!(phase["status"], "discussed");
+    assert!(
+        phase.get("display_id").is_none(),
+        "no display_id on a custom phase: {phase}"
+    );
+    let next = &entry["next"];
+    assert_eq!(next["target_phase"], "AUTH", "{next}");
+    assert_eq!(next["command"], "/gsd-plan-phase AUTH");
+    assert!(next.get("display_id").is_none(), "{next}");
+}
+
+#[test]
+fn a_bracket_project_reports_the_qualified_key_a_bare_command_and_the_display_id() {
+    let dir = bracket_project();
+    let entry = first_entry(&dir);
+    let phase = &entry["phase"];
+    assert_eq!(phase["id"], "GSD.02-05", "{entry}");
+    assert_eq!(phase["display_id"], "[GSD.02] 05");
+    assert_eq!(phase["name"], "Real work");
+    assert_eq!(phase["status"], "planned");
+    let next = &entry["next"];
+    assert_eq!(next["target_phase"], "GSD.02-05", "{next}");
+    assert_eq!(next["command"], "/gsd-execute-phase 05");
+    assert_eq!(next["display_id"], "[GSD.02] 05");
+}
+
+#[test]
+fn a_bracket_attention_item_carries_the_qualified_key_and_the_display_id() {
+    let dir = bracket_project();
+    write(
+        &dir.path()
+            .join(".planning/phases/GSD.02-05-real-work/05-VERIFICATION.md"),
+        "---\nphase: 05\nstatus: human_needed\n---\n",
+    );
+    let entry = first_entry(&dir);
+    let item = entry["attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "verification_human_needed")
+        .unwrap_or_else(|| panic!("a human_needed item: {entry}"));
+    assert_eq!(item["phase"], "GSD.02-05");
+    assert_eq!(item["display_id"], "[GSD.02] 05");
+}
+
+#[test]
+fn a_numeric_project_emits_no_display_id_anywhere() {
+    let dir = two_phase_project();
+    write(
+        &phase_dir(dir.path(), "2", "beta").join("2-VERIFICATION.md"),
+        "---\nphase: 2\nstatus: human_needed\n---\n",
+    );
+    let entry = first_entry(&dir);
+    assert!(!entry.to_string().contains("display_id"), "{entry}");
+    assert!(
+        !entry["attention"].as_array().unwrap().is_empty(),
+        "{entry}"
+    );
+}

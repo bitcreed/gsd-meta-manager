@@ -384,3 +384,144 @@ fn artifact_prose_never_reaches_the_output() {
         "{hint}"
     );
 }
+
+// ── Custom and bracket phase identity (40-06, D-18, D-12) ──
+
+/// A `phase_naming: "custom"` project whose roadmap declares the given ids, in
+/// order; the first is discussed (a CONTEXT file in its `CCM-<id>-x` directory).
+fn custom_project(ids: &[&str]) -> TempDir {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = dir.path();
+    write(
+        &root.join(".planning/config.json"),
+        r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+    );
+    let mut roadmap = String::from("# Roadmap\n\n## Phases\n\n");
+    for id in ids {
+        roadmap.push_str(&format!("- [ ] **Phase {id}: Name** - fixture\n"));
+    }
+    roadmap.push('\n');
+    for id in ids {
+        roadmap.push_str(&format!(
+            "### Phase {id}: Name\n\n**Goal**: g\n**Depends on**: Nothing\n\n"
+        ));
+    }
+    write(&root.join(".planning/ROADMAP.md"), &roadmap);
+    write(
+        &root.join(".planning/STATE.md"),
+        "---\nstatus: in_progress\n---\n\n# State\n",
+    );
+    write(
+        &root.join(format!(
+            ".planning/phases/CCM-{}-x/{}-CONTEXT.md",
+            ids[0], ids[0]
+        )),
+        "# Context\n",
+    );
+    dir
+}
+
+/// A bracket project in milestone v2.0 (`GSD.02`): phase 05 is planned; the
+/// previous milestone (`GSD.01`) also has a phase 05.
+fn bracket_project() -> TempDir {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = dir.path();
+    write(
+        &root.join(".planning/config.json"),
+        r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,
+    );
+    write(
+        &root.join(".planning/ROADMAP.md"),
+        "# Roadmap\n\n\
+         ## [GSD.01] v1.0 — Foundation\n\n\
+         - [x] **[GSD.01] 05: Old work** - done\n\n\
+         ### [GSD.01] 05: Old work\n\n**Goal**: old\n**Depends on**: Nothing\n\n\
+         ## [GSD.02] v2.0 — Expansion\n\n\
+         - [ ] **[GSD.02] 05: Real work** - do it\n\n\
+         ### [GSD.02] 05: Real work\n\n**Goal**: do it\n**Depends on**: Nothing\n",
+    );
+    write(
+        &root.join(".planning/STATE.md"),
+        "---\nmilestone: v2.0\nstatus: in_progress\ncurrent_phase: 05\n---\n\n# State\n",
+    );
+    write(
+        &root.join(".planning/phases/GSD.02-05-real-work/05-01-PLAN.md"),
+        "---\nphase: x\n---\n",
+    );
+    dir
+}
+
+#[test]
+fn a_custom_default_target_is_the_declared_id_and_its_command_spells_it() {
+    let dir = custom_project(&["AUTH", "BILLING"]);
+    let hint = json(&next(&[dir.path().to_str().unwrap(), "--json"]));
+    assert_eq!(hint["target_phase"], "AUTH", "{hint}");
+    assert_eq!(hint["decision"], "run");
+    assert_eq!(hint["command"], "/gsd-plan-phase AUTH");
+    assert!(hint.get("display_id").is_none(), "{hint}");
+}
+
+#[test]
+fn a_custom_id_outside_the_command_alphabet_parks_and_names_the_id() {
+    let dir = custom_project(&["AUTH$X"]);
+    let hint = json(&next(&[dir.path().to_str().unwrap(), "--json"]));
+    assert_eq!(hint["target_phase"], "AUTH$X", "{hint}");
+    assert_eq!(hint["decision"], "park", "{hint}");
+    assert!(hint["command"].is_null(), "{hint}");
+    assert!(
+        hint["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("AUTH$X")),
+        "the detail names the id: {hint}"
+    );
+}
+
+#[test]
+fn a_bracket_default_target_is_the_qualified_key_with_a_bare_command_and_display_id() {
+    let dir = bracket_project();
+    let hint = json(&next(&[dir.path().to_str().unwrap(), "--json"]));
+    assert_eq!(hint["target_phase"], "GSD.02-05", "{hint}");
+    assert_eq!(hint["decision"], "run");
+    assert_eq!(hint["command"], "/gsd-execute-phase 05");
+    assert_eq!(hint["display_id"], "[GSD.02] 05");
+}
+
+#[test]
+fn a_bare_and_a_qualified_bracket_target_print_the_same_command() {
+    let dir = bracket_project();
+    let root = dir.path().to_str().unwrap();
+    let bare = json(&next(&[root, "--target-phase", "05", "--json"]));
+    let qualified = json(&next(&[root, "--target-phase", "GSD.02-05", "--json"]));
+    assert_eq!(bare["command"], "/gsd-execute-phase 05", "{bare}");
+    assert_eq!(bare["command"], qualified["command"], "{bare} {qualified}");
+    // An argv target is echoed as given; the display id comes from the resolved phase.
+    assert_eq!(bare["target_phase"], "05");
+    assert_eq!(qualified["target_phase"], "GSD.02-05");
+    assert_eq!(bare["display_id"], "[GSD.02] 05");
+    assert_eq!(qualified["display_id"], "[GSD.02] 05");
+}
+
+#[test]
+fn another_milestones_bracket_phase_is_spelled_qualified() {
+    let dir = bracket_project();
+    let hint = json(&next(&[
+        dir.path().to_str().unwrap(),
+        "--target-phase",
+        "GSD.01-05",
+        "--json",
+    ]));
+    assert_eq!(hint["target_phase"], "GSD.01-05", "{hint}");
+    assert_eq!(hint["display_id"], "[GSD.01] 05", "{hint}");
+    assert_eq!(hint["command"], "/gsd-discuss-phase GSD.01-05", "{hint}");
+}
+
+#[test]
+fn the_bracket_display_form_is_refused_as_a_target() {
+    let dir = bracket_project();
+    refused(&next(&[
+        dir.path().to_str().unwrap(),
+        "--target-phase",
+        "[GSD.02] 05",
+        "--json",
+    ]));
+}
