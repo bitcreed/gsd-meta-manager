@@ -71,9 +71,8 @@ fn is_session_id(s: &str) -> bool {
     if s.len() > SESSION_ID_MAX
         || !first.is_ascii_alphanumeric()
         || !last.is_ascii_alphanumeric()
-        || !s
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        // `A-Za-z0-9._-` is the identity alphabet: delegate, never respell it.
+        || !s.chars().all(crate::text::is_identity_char)
     {
         return false;
     }
