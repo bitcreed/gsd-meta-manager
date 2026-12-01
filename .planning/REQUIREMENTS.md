@@ -149,14 +149,14 @@ continues OWN-xx; grouped into Phase 38]**.
 Source: docs/GSD-CORE-SYNC.md "Next sync" item 8 (deferred at 261103-f5i); grammar from gsd-core
 v1.24.0 `src/phase-id.cts`. Added with Phase 40 **[inferred]**.
 
-- [ ] **PID-01**: Phase identity is no longer numeric-only: a project's phase id is read as gsd-core
+- [x] **PID-01**: Phase identity is no longer numeric-only: a project's phase id is read as gsd-core
   reads it under its config (`phase_naming: "custom"`, `phase_id_convention: "bracket"`, the
   existing `milestone-prefixed` and legacy forms), with gsd-core's ordering and equality. Numeric,
   decimal and `M-NN` ids keep their current values, order and spelling.
-- [ ] **PID-02**: The ROADMAP reader recognizes custom (`### Phase PRODUCT-BOUNDARY:`) and bracket
+- [x] **PID-02**: The ROADMAP reader recognizes custom (`### Phase PRODUCT-BOUNDARY:`) and bracket
   (`### [GSD.02] 05:` and its accepted variants) headings and checklist rows, so such phases get
   their name, goal, status and milestone scope instead of being skipped.
-- [ ] **PID-03**: The disk reader recognizes custom (`.phase-id` marker, `CCM-PRODUCT-BOUNDARY-slug`)
+- [x] **PID-03**: The disk reader recognizes custom (`.phase-id` marker, `CCM-PRODUCT-BOUNDARY-slug`)
   and bracket (`GSD.02-05-slug`) phase directories and their plan, summary, context, research,
   verification and UAT files; the phase-scoped report check gains upstream's bracket branch.
 - [ ] **PID-04**: STATE.md `current_phase`, the active-phase frontier, workstreams, archives, the
@@ -257,9 +257,9 @@ Deferred (report section 6):
 | OWN-29 | Phase 39 | Complete |
 | OWN-30 | Phase 39 | Complete |
 | OWN-31 | Phase 39 | Complete |
-| PID-01 | Phase 40 | Pending |
-| PID-02 | Phase 40 | Pending |
-| PID-03 | Phase 40 | Pending |
+| PID-01 | Phase 40 | Complete |
+| PID-02 | Phase 40 | Complete |
+| PID-03 | Phase 40 | Complete |
 | PID-04 | Phase 40 | Pending |
 | PID-05 | Phase 40 | Pending |
 | PID-06 | Phase 40 | Pending |
