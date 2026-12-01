@@ -37517,15 +37517,25 @@ mod tests {
             members(one("dynamic_routing.tier_models")),
             serde_json::json!({"heavy":"opus"})
         );
-        for key in ["model_overrides", "effort", "dynamic_routing.tier_models"] {
+        // I-nhf-1: a global array beneath a project object is spread into its
+        // index members, as `_deepMergeConfig`'s `{ ...base }` does (probe:
+        // fast_mode {"0":"a","1":"b","x":1}).
+        assert_eq!(
+            members(one("fast_mode")),
+            serde_json::json!({"0":"a","1":"b"})
+        );
+        for key in [
+            "model_overrides",
+            "effort",
+            "dynamic_routing.tier_models",
+            "fast_mode",
+        ] {
             assert_eq!(
                 one(key).inherited_from,
                 InheritedFrom::GlobalMembers,
                 "{key}"
             );
         }
-        // I-aoy-3: a global array beneath a project object is not index-spread.
-        assert_eq!(one("fast_mode").inherited, None);
         let policy = one("model_policy")
             .inherited
             .clone()
@@ -37598,6 +37608,89 @@ mod tests {
             ..Default::default()
         });
         assert!(g_entries.iter().all(|e| e.inherited.is_none()));
+    }
+
+    /// Quick task 261201-nhf (I-nhf-1): a global array beneath a project object
+    /// shows its index members, at any depth and on the typed `agent_skills`
+    /// row, as gsd-core v1.24.0's `_deepMergeConfig` spreads an array base.
+    #[test]
+    fn a_global_array_beneath_a_project_object_shows_its_index_members() {
+        use crate::state_reader::config_secrets::{display_config_value, MASKED_SECRET};
+        let project = r#"{"fast_mode":{"x":1},
+            "dynamic_routing":{"tier_models":{"light":"x"}},
+            "agent_skills":{"gsd-planner":["l"]},
+            "model_policy":{"tier":"a"}}"#;
+        let global = r#"{"fast_mode":["a","b"],
+            "dynamic_routing":{"tier_models":["a","b"]},
+            "agent_skills":["s1"],
+            "model_policy":[{"api_key":"GLB-SECRET-N4Q8"}]}"#;
+        let entries = project_entries_of(project, global);
+        let one = |key: &str| {
+            let rows: Vec<&ConfigEntry> = entries
+                .iter()
+                .filter(|e| e.key.as_ref() == key && e.category == PASSTHROUGH_CATEGORY)
+                .collect();
+            assert_eq!(rows.len(), 1, "{key} must appear exactly once");
+            rows[0]
+        };
+        for key in ["fast_mode", "dynamic_routing.tier_models"] {
+            let e = one(key);
+            assert_ne!(e.value, "(unset)", "{key} keeps the project's own value");
+            let members: serde_json::Value =
+                serde_json::from_str(e.inherited.as_deref().expect("inherited members")).unwrap();
+            assert_eq!(members, serde_json::json!({"0":"a","1":"b"}), "{key}");
+            assert_eq!(e.inherited_from, InheritedFrom::GlobalMembers, "{key}");
+        }
+        let skills = entries
+            .iter()
+            .find(|e| e.key.as_ref() == "agent_skills" && e.category != PASSTHROUGH_CATEGORY)
+            .expect("the typed agent_skills row");
+        assert_eq!(
+            skills.inherited,
+            Some(display_config_value(
+                "agent_skills",
+                &serde_json::json!({"0":"s1"})
+            ))
+        );
+        assert_eq!(skills.inherited_from, InheritedFrom::GlobalMembers);
+        // T-nhf-01: a secret-named member of a spread element stays masked.
+        let policy = one("model_policy")
+            .inherited
+            .clone()
+            .expect("model_policy members");
+        assert!(
+            policy.contains(MASKED_SECRET) && !policy.contains("N4Q8"),
+            "{policy}"
+        );
+
+        // Rendered: the line shows both halves; the secret never reaches it.
+        let idx = entries
+            .iter()
+            .position(|e| e.key.as_ref() == "fast_mode" && e.category == PASSTHROUGH_CATEGORY)
+            .unwrap();
+        let text = render_defaults_cache_to_text(|cache| {
+            use crate::state_reader::config_json::parse_gsd_config;
+            cache.defaults_config = parse_gsd_config(project);
+            cache.defaults_user_config = parse_gsd_config(global);
+            cache.defaults_selected = idx;
+        });
+        let line = text
+            .lines()
+            .find(|l| l.contains("fast_mode"))
+            .unwrap_or_else(|| panic!("ARRIVAL: no fast_mode line:\n{text}"));
+        assert!(line.contains(r#"(+ global: {"0":"a","1":"b"})"#), "{line}");
+        assert!(
+            !text.contains("N4Q8"),
+            "the render leaked the secret:\n{text}"
+        );
+
+        // A project array replaces: nothing of the global array shows.
+        let entries = project_entries_of(r#"{"fast_mode":["z"]}"#, r#"{"fast_mode":["a"]}"#);
+        let row = entries
+            .iter()
+            .find(|e| e.key.as_ref() == "fast_mode" && e.category == PASSTHROUGH_CATEGORY)
+            .expect("the fast_mode row");
+        assert_eq!(row.inherited, None);
     }
 
     /// A family gsd-core never takes from the global file stays project-only

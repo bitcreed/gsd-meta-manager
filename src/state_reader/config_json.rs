@@ -1267,33 +1267,50 @@ pub fn gsd_core_merges_global_family(dotted: &str) -> bool {
 ///
 /// The project's object wins member by member, recursively: a project scalar,
 /// array or `null` replaces the global member of that name, and arrays never
-/// concatenate. `Some` only when both values are JSON objects and at least one
-/// global member survives; global `null` members are left out, as no consumer
-/// reads them differently from an absent one (I-aoy-2).
+/// concatenate. `Some` only when the project value is a JSON object and at
+/// least one global member survives; global `null` members are left out, as no
+/// consumer reads them differently from an absent one (I-aoy-2).
 ///
-/// Accepted divergences (I-aoy-3): a global array beneath a project object is
-/// not spread into index keys, and upstream's skip of the project keys
+/// A global array beneath a project object is read as its index members
+/// (`"0"`, `"1"`, ...), which is what `_deepMergeConfig`'s `{ ...base }` yields
+/// for an array base (`src/config-loader.cts:363-380`); the same holds at every
+/// recursion step, because the loader recurses with `base[key] ?? {}`. A global
+/// string, number or boolean is never spread (`typeof base !== 'object'`).
+/// Quick task 261201-nhf, I-nhf-1.
+///
+/// Accepted divergence (I-aoy-3, I-nhf-2): upstream's skip of the project keys
 /// `__proto__`, `constructor` and `prototype` is not ported. Recursion depth is
 /// bounded by serde_json's parse recursion limit. Quick task 261201-aoy.
 pub fn global_members_beneath(
     global: &serde_json::Value,
     project: &serde_json::Value,
 ) -> Option<serde_json::Value> {
-    let (serde_json::Value::Object(g), serde_json::Value::Object(p)) = (global, project) else {
+    let serde_json::Value::Object(p) = project else {
         return None;
     };
+    let members: Vec<(String, &serde_json::Value)> = match global {
+        serde_json::Value::Object(g) => g.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v))
+            .collect(),
+        _ => return None,
+    };
     let mut kept = serde_json::Map::new();
-    for (key, g_member) in g {
+    for (key, g_member) in members {
         if g_member.is_null() {
             continue;
         }
-        match p.get(key) {
+        match p.get(&key) {
             None => {
-                kept.insert(key.clone(), g_member.clone());
+                kept.insert(key, g_member.clone());
             }
-            Some(p_member) if g_member.is_object() && p_member.is_object() => {
+            Some(p_member)
+                if p_member.is_object() && (g_member.is_object() || g_member.is_array()) =>
+            {
                 if let Some(inner) = global_members_beneath(g_member, p_member) {
-                    kept.insert(key.clone(), inner);
+                    kept.insert(key, inner);
                 }
             }
             Some(_) => {}
@@ -1911,11 +1928,63 @@ mod tests {
         assert_eq!(b(json!({"a":null,"b":1}), json!({})), Some(json!({"b":1})));
         assert_eq!(b(json!({"a":null}), json!({})), None);
         // Non-object on either side.
-        assert_eq!(b(json!(["a", "b"]), json!({"x":1})), None);
         assert_eq!(b(json!({"a":1}), json!(null)), None);
         assert_eq!(b(json!({"a":1}), json!("opus")), None);
         // Nothing survives.
         assert_eq!(b(json!({"a":1}), json!({"a":2})), None);
+    }
+
+    /// A global array beneath a project object reads as its index members,
+    /// each case taken from gsd-core v1.24.0's installed `loadConfig` on
+    /// scratch configs (quick task 261201-nhf, I-nhf-1).
+    #[test]
+    fn global_members_beneath_spreads_a_global_array_like_deep_merge_config() {
+        use serde_json::json;
+        let b = |g: serde_json::Value, p: serde_json::Value| global_members_beneath(&g, &p);
+        // loadConfig: fast_mode {"0":"a","1":"b","x":1}
+        assert_eq!(
+            b(json!(["a", "b"]), json!({"x":1})),
+            Some(json!({"0":"a","1":"b"}))
+        );
+        // loadConfig: fast_mode {"0":"z","1":"b"} (the project's index key wins)
+        assert_eq!(
+            b(json!(["a", "b"]), json!({"0":"z"})),
+            Some(json!({"1":"b"}))
+        );
+        // loadConfig: fast_mode {"x":1} (an empty array keeps nothing)
+        assert_eq!(b(json!([]), json!({"x":1})), None);
+        // loadConfig: {"0":null,"1":"b","x":1}; the null element is left out (I-aoy-2)
+        assert_eq!(
+            b(json!([null, "b"]), json!({"x":1})),
+            Some(json!({"1":"b"}))
+        );
+        // loadConfig: fast_mode {"x":1} (typeof base !== 'object': never spread)
+        assert_eq!(b(json!("ab"), json!({"x":1})), None);
+        assert_eq!(b(json!(5), json!({"x":1})), None);
+        // loadConfig: effort {"agent_overrides":{"0":"lo","1":"hi","gsd-planner":"max"}}
+        assert_eq!(
+            b(
+                json!({"agent_overrides":["lo","hi"]}),
+                json!({"agent_overrides":{"gsd-planner":"max"}})
+            ),
+            Some(json!({"agent_overrides":{"0":"lo","1":"hi"}}))
+        );
+        // loadConfig: models {"0":{"a":1,"b":2},"1":"s"}
+        assert_eq!(
+            b(json!([{"a":1},"s"]), json!({"0":{"b":2}})),
+            Some(json!({"0":{"a":1},"1":"s"}))
+        );
+        // loadConfig: model_overrides {"gsd-planner":{"0":"g1","1":"g2","k":"v"}}
+        assert_eq!(
+            b(
+                json!({"gsd-planner":["g1","g2"]}),
+                json!({"gsd-planner":{"k":"v"}})
+            ),
+            Some(json!({"gsd-planner":{"0":"g1","1":"g2"}}))
+        );
+        // loadConfig: fast_mode ["z"] (a project array replaces)
+        assert_eq!(b(json!(["a"]), json!(["z"])), None);
+        assert_eq!(b(json!(["a"]), json!({"0":["z"]})), None);
     }
 
     /// `explicit_nulls` records the project's nulls for the display only
