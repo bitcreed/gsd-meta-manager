@@ -22,6 +22,7 @@
 //! **Read-only.** Markers and config are only ever read. Nothing here writes a
 //! GSD file, and no function runs `gsd-tools`.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -569,6 +570,115 @@ impl IdentityContext {
             && declared.chars().all(crate::text::is_identity_char);
         safe.then_some(declared)
     }
+
+    /// Whether `id` is exactly a declared or marker id (not an alias of one).
+    pub fn is_declared(&self, id: &str) -> bool {
+        self.is_custom() && self.ids().contains(&id)
+    }
+
+    /// The ids in declared order for ordering: the ROADMAP's headings, then the
+    /// archive markers, then the `phases/` markers (each in sorted directory
+    /// order, the deterministic reading of upstream's unspecified readdir order,
+    /// [inferred, D-05]).
+    fn order_ids(&self) -> impl Iterator<Item = &str> {
+        self.declared
+            .iter()
+            .chain(self.archive_marker_ids.iter())
+            .chain(self.markers.values())
+            .map(String::as_str)
+    }
+
+    /// Whether declared order applies: some declared id is custom-shaped, or any
+    /// marker exists (`customIdentityIndex.hasCustom`, `phase-id.cts:1815`). A
+    /// project with only numeric ids and no marker keeps the numeric order.
+    fn has_custom_order(&self) -> bool {
+        self.is_custom()
+            && (self.declared.iter().any(|id| is_custom_shaped(id))
+                || !self.markers.is_empty()
+                || !self.archive_marker_ids.is_empty())
+    }
+
+    /// The declared position of `id` under the [`custom_fold`], when it has one.
+    fn position(&self, id: &str) -> Option<usize> {
+        let fold = custom_fold(id);
+        self.order_ids()
+            .position(|candidate| custom_fold(candidate) == fold)
+    }
+
+    /// Order two phase ids, a total preorder fit for `sort_by`.
+    ///
+    /// Port of `comparePhaseNum` (`phase-id.cts:1093-1163`, v1.24.0). When the
+    /// project declares a custom id or has any marker, an id sorts by its
+    /// declared position (ROADMAP heading order, then archive-marker ids, then
+    /// marker-only ids in sorted directory order) and ahead of every undeclared
+    /// one; two spellings of one id compare `Equal`. Undeclared ids, and every id
+    /// of any other project, order as [`PhaseNum`] does (`7 < 7.1 < 7.10 < 8`,
+    /// `3-01` after `3.1`), a non-numeric id after every numeric one, and two
+    /// non-numeric ids by their trimmed text.
+    pub fn cmp(&self, a: &str, b: &str) -> Ordering {
+        if self.has_custom_order() {
+            let identity = |text: &str| {
+                self.resolve(text)
+                    .unwrap_or_else(|| text.trim().to_string())
+            };
+            let (first, second) = (identity(a), identity(b));
+            match (self.position(&first), self.position(&second)) {
+                (Some(left), Some(right)) => return left.cmp(&right),
+                (Some(_), None) => return Ordering::Less,
+                (None, Some(_)) => return Ordering::Greater,
+                (None, None) => {}
+            }
+        }
+        match (PhaseNum::parse(a), PhaseNum::parse(b)) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => a.trim().cmp(b.trim()),
+        }
+    }
+
+    /// Whether `id` is a backlog sentinel. A legacy-shaped id follows the
+    /// numeric rule (`0`, `999`, `999.x`, `M-0`), exactly as today; a custom id
+    /// of a custom project is never a sentinel (D-06).
+    pub fn is_sentinel(&self, id: &str) -> bool {
+        if self.is_custom() && is_custom_shaped(id.trim()) {
+            return false;
+        }
+        super::roadmap_md::is_sentinel_phase(id.trim())
+    }
+
+    /// The phase a prose field (STATE.md's `current_phase`, a handoff, a
+    /// Deferred Verification cell) names.
+    ///
+    /// Port of `parsePhaseFromProse` (`phase-id.cts:2248-2263`, v1.24.0). In a
+    /// custom project the candidate is the text without a leading `Phase `, cut
+    /// at the first space, tab or colon, with one trailing `.` removed; it is the
+    /// phase only if [`Self::resolve`] finds it (a declared or recorded id — an
+    /// ordinary word such as `complete` is not one). Anything else, and every
+    /// non-custom project, reads the numeric rule
+    /// ([`super::roadmap_md::extract_phase_id`] under the convention).
+    pub fn phase_from_prose(&self, text: &str) -> Option<String> {
+        if self.is_custom() {
+            let trimmed = text.trim();
+            let body = match trimmed.get(..5) {
+                Some(head)
+                    if head.eq_ignore_ascii_case("phase")
+                        && trimmed[5..].starts_with([' ', '\t']) =>
+                {
+                    trimmed[5..].trim_start_matches([' ', '\t'])
+                }
+                _ => trimmed,
+            };
+            let candidate = body.split([' ', '\t', ':']).next().unwrap_or("");
+            let candidate = candidate.strip_suffix('.').unwrap_or(candidate);
+            if !candidate.is_empty() && PhaseNum::parse(candidate).is_none() {
+                if let Some(id) = self.resolve(candidate) {
+                    return Some(id);
+                }
+            }
+        }
+        super::roadmap_md::extract_phase_id(text, self.config.convention)
+    }
 }
 
 #[cfg(test)]
@@ -906,5 +1016,163 @@ mod tests {
         mkfifo(&root.join("fifo").join(PHASE_ID_MARKER));
         let found = within_5s(move || read_markers(&root));
         assert!(found.is_empty());
+    }
+
+    #[test]
+    fn identity_key_equals_phase_key_for_numeric_ids() {
+        let ids = [
+            "7", "07", "07.1", "7.10", "3-01", "03-01.1", "999.2", "0", "AB-29", "M-2", "4a",
+        ];
+        let ctx = IdentityContext::default();
+        for id in ids {
+            assert_eq!(ctx.key(id), phase_key(id), "{id}");
+        }
+        assert!(ctx.same("07.1", "7.1") && !ctx.same("7.1", "7"));
+        // The same table through a custom project that declares nothing.
+        let custom = IdentityContext {
+            config: custom_config(None),
+            ..Default::default()
+        };
+        for id in ["7", "07", "07.1", "7.10", "3-01", "03-01.1", "999.2", "0"] {
+            assert_eq!(custom.key(id), phase_key(id), "custom: {id}");
+        }
+        // `cmp` is the PhaseNum order, a non-numeric id after every numeric one.
+        let mut sorted: Vec<&str> = ids.to_vec();
+        sorted.sort_by(|a, b| ctx.cmp(a, b));
+        let mut expected: Vec<&str> = ids
+            .iter()
+            .copied()
+            .filter(|id| PhaseNum::parse(id).is_some())
+            .collect();
+        expected.sort_by(|a, b| PhaseNum::parse(a).cmp(&PhaseNum::parse(b)));
+        let mut texts: Vec<&str> = ids
+            .iter()
+            .copied()
+            .filter(|id| PhaseNum::parse(id).is_none())
+            .collect();
+        texts.sort();
+        expected.extend(texts);
+        assert_eq!(sorted, expected);
+        for a in ids {
+            for b in ids {
+                if let (Some(x), Some(y)) = (PhaseNum::parse(a), PhaseNum::parse(b)) {
+                    assert_eq!(ctx.cmp(a, b), x.cmp(&y), "{a} vs {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn declared_order_sorts_custom_ids_by_position_ahead_of_undeclared_ones() {
+        let ctx = IdentityContext {
+            config: custom_config(Some("CCM")),
+            declared: vec!["AUTH".into(), "2".into(), "PRODUCT-BOUNDARY".into()],
+            markers: [("CCM-ZETA-x".to_string(), "ZETA".to_string())].into(),
+            ..Default::default()
+        };
+        let mut ids = vec!["X", "1", "ZETA", "PRODUCT-BOUNDARY", "2", "AUTH"];
+        ids.sort_by(|a, b| ctx.cmp(a, b));
+        assert_eq!(ids, ["AUTH", "2", "PRODUCT-BOUNDARY", "ZETA", "1", "X"]);
+        assert_eq!(
+            ctx.cmp("auth", "AUTH"),
+            Ordering::Equal,
+            "two spellings, one id"
+        );
+        assert_eq!(ctx.cmp("CCM-AUTH", "AUTH"), Ordering::Equal);
+        assert_eq!(ctx.cmp("02", "2"), Ordering::Equal);
+        // Every run gives the heading order.
+        for _ in 0..3 {
+            let mut again = vec!["PRODUCT-BOUNDARY", "AUTH", "2"];
+            again.sort_by(|a, b| ctx.cmp(a, b));
+            assert_eq!(again, ["AUTH", "2", "PRODUCT-BOUNDARY"]);
+        }
+    }
+
+    #[test]
+    fn a_numeric_only_custom_project_orders_numerically() {
+        let ctx = IdentityContext {
+            config: custom_config(None),
+            declared: vec!["10".into(), "9".into(), "2".into()],
+            ..Default::default()
+        };
+        let mut ids = vec!["10", "2", "9"];
+        ids.sort_by(|a, b| ctx.cmp(a, b));
+        assert_eq!(ids, ["2", "9", "10"]);
+    }
+
+    #[test]
+    fn an_archive_marker_orders_but_never_owns() {
+        let td = TempDir::new().unwrap();
+        let planning = td.path().join(".planning");
+        write(
+            &planning.join("milestones/v1.0-phases/CCM-OLD-thing/.phase-id"),
+            "OLD\n",
+        );
+        fs::create_dir_all(planning.join("phases")).unwrap();
+        let ctx = IdentityContext::build(
+            custom_config(Some("CCM")),
+            Some("### Phase NEW: New\n"),
+            &planning,
+            "",
+        );
+        assert_eq!(ctx.archive_marker_ids, ["OLD"]);
+        assert!(ctx.markers.is_empty());
+        assert_eq!(ctx.cmp("NEW", "OLD"), Ordering::Less);
+        assert_eq!(ctx.cmp("OLD", "UNKNOWN"), Ordering::Less);
+        assert_eq!(
+            ctx.dir_owner_marked("CCM-OLD-thing", Some("OLD"))
+                .as_deref(),
+            Some("OLD"),
+            "a caller that read the archive marker passes it in"
+        );
+    }
+
+    #[test]
+    fn sentinels_follow_the_numeric_rule_and_custom_ids_are_never_sentinels() {
+        let custom = IdentityContext {
+            config: custom_config(None),
+            ..Default::default()
+        };
+        for sentinel in ["999", "999.2", "0", "00"] {
+            assert!(custom.is_sentinel(sentinel), "{sentinel}");
+        }
+        for real in ["0.5", "AUTH", "999-ICE", "0-BOX", "7"] {
+            assert!(!custom.is_sentinel(real), "{real}");
+        }
+        assert!(IdentityContext::default().is_sentinel("M-999"));
+    }
+
+    #[test]
+    fn prose_names_a_declared_id_and_nothing_else_in_a_custom_project() {
+        let ctx = IdentityContext {
+            config: custom_config(Some("CCM")),
+            declared: vec!["AUTH".into(), "PRODUCT-BOUNDARY".into(), "2".into()],
+            ..Default::default()
+        };
+        for text in [
+            "AUTH",
+            "auth",
+            "Phase AUTH",
+            "Phase AUTH: Login",
+            "phase auth.",
+            "CCM-AUTH — executing",
+        ] {
+            assert_eq!(
+                ctx.phase_from_prose(text).as_deref(),
+                Some("AUTH"),
+                "{text}"
+            );
+        }
+        assert_eq!(ctx.phase_from_prose("Phase 2: Two").as_deref(), Some("2"));
+        assert_eq!(ctx.phase_from_prose("complete"), None, "an ordinary word");
+        assert_eq!(ctx.phase_from_prose("TBD"), None);
+        // Another project reads the numeric rule only.
+        assert_eq!(IdentityContext::default().phase_from_prose("AUTH"), None);
+        assert_eq!(
+            IdentityContext::default()
+                .phase_from_prose("Phase 7.1")
+                .as_deref(),
+            Some("7.1")
+        );
     }
 }

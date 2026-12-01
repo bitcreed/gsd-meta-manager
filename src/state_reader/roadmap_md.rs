@@ -316,7 +316,7 @@ pub fn extract_phase_id(text: &str, convention: PhaseIdConvention) -> Option<Str
 /// leading-int rule, `SENTINEL_RANGES` `[0, 999]`. Legacy decimals keep the
 /// local rule, so `0.3` stays a real phase. Sentinel-ness reads the same
 /// leading integer under both conventions, so it needs no convention argument.
-fn is_sentinel_phase(number: &str) -> bool {
+pub(crate) fn is_sentinel_phase(number: &str) -> bool {
     let n = match number.split_once('-') {
         Some((prefix, rest))
             if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_alphabetic()) =>
@@ -4887,5 +4887,204 @@ Plans:
         assert!(section.starts_with("### Phase 3-01: Alpha"));
         assert!(section.contains("ship the alpha"));
         assert!(!section.contains("Beta"));
+    }
+
+    // ---- custom naming (`phase_naming: "custom"`) ----------------------------
+
+    const CUSTOM: ScanMode = ScanMode {
+        convention: PhaseIdConvention::Legacy,
+        custom: true,
+    };
+
+    fn numbers(phases: &[RoadmapPhase]) -> Vec<&str> {
+        phases.iter().map(|p| p.number.as_str()).collect()
+    }
+
+    #[test]
+    fn custom_headings_declare_phases_with_name_goal_and_section() {
+        let roadmap = "# Roadmap\n\n## Phases\n\n\
+                       ### Phase PRODUCT-BOUNDARY: Product boundary\n\n**Goal**: draw the line\n\n\
+                       ### Phase AUTH (Cluster B): Login\n\n**Goal**: sign in\n";
+        let phases = parse_roadmap_phases(roadmap, CUSTOM);
+        assert_eq!(numbers(&phases), ["PRODUCT-BOUNDARY", "AUTH"]);
+        assert_eq!(phases[0].name, "Product boundary");
+        assert_eq!(phases[1].name, "Login");
+        let goals = parse_phase_goals(roadmap, CUSTOM);
+        assert_eq!(
+            goal_of(&goals, "PRODUCT-BOUNDARY").as_deref(),
+            Some("draw the line")
+        );
+        assert_eq!(goal_of(&goals, "AUTH").as_deref(), Some("sign in"));
+        let section = phase_section(roadmap, "AUTH").expect("the AUTH section");
+        assert!(section.starts_with("### Phase AUTH (Cluster B): Login"));
+        assert!(section.contains("sign in") && !section.contains("draw the line"));
+        // Folded: the alias finds the same entry.
+        assert!(phase_section(roadmap, "auth").is_some());
+        // Without custom naming the same ROADMAP yields no phase and no goal.
+        assert!(parse_roadmap_phases(roadmap, PhaseIdConvention::Legacy).is_empty());
+        assert!(parse_phase_goals(roadmap, PhaseIdConvention::Legacy).is_empty());
+    }
+
+    #[test]
+    fn a_checklist_bullet_ticks_a_declared_custom_id_and_declares_nothing() {
+        let roadmap = "## Phases\n\n\
+                       - [x] **Phase AUTH: Login**\n\
+                       - [ ] **Phase GHOST: Nobody declares me**\n\n\
+                       ### Phase AUTH: Login\n\n**Goal**: g\n";
+        let phases = parse_roadmap_phases(roadmap, CUSTOM);
+        assert_eq!(
+            numbers(&phases),
+            ["AUTH"],
+            "an undeclared bullet adds no phase"
+        );
+        assert!(
+            phases[0].completed,
+            "the bullet marks the declared id complete"
+        );
+        assert_eq!(
+            phases[0].name, "Login",
+            "the heading's name fills the bullet's"
+        );
+    }
+
+    #[test]
+    fn a_custom_heading_needs_two_to_four_hashes_a_colon_and_a_clean_token() {
+        let roadmap = "# Phase TOP: level one\n\
+                       ##### Phase DEEP: level five\n\
+                       \x20   ### Phase INDENT: four spaces\n\
+                       ### Phase NOCOLON Login\n\
+                       ### Phase BEL\u{7}: control character\n\
+                       ### Phase ZW\u{200b}X: invisible character\n\
+                       ### Phase a/b: path part\n\
+                       ```\n### Phase FENCED: inside a fence\n```\n\
+                       ## Phase TWO: level two\n\
+                       #### Phase FOUR: level four\n\
+                       \x20  ### Phase THREE: three spaces\n";
+        let phases = parse_roadmap_phases(roadmap, CUSTOM);
+        assert_eq!(numbers(&phases), ["TWO", "FOUR", "THREE"]);
+        assert_eq!(
+            custom_heading_ids(roadmap),
+            ["TWO", "FOUR", "THREE"],
+            "the declared ids read the same grammar"
+        );
+    }
+
+    #[test]
+    fn an_empty_or_custom_free_roadmap_yields_no_custom_phase() {
+        assert!(parse_roadmap_phases("", CUSTOM).is_empty());
+        assert!(custom_heading_ids("").is_empty());
+        assert!(parse_roadmap_phases("# Roadmap\n\nNothing here.\n", CUSTOM).is_empty());
+    }
+
+    #[test]
+    fn custom_ids_fold_with_unicode_lowercase() {
+        let roadmap = "### Phase \u{c9}TAPE-1: One\n\n### Phase \u{e9}tape-1: Again\n";
+        let phases = parse_roadmap_phases(roadmap, CUSTOM);
+        assert_eq!(
+            numbers(&phases),
+            ["\u{c9}TAPE-1"],
+            "one id, the first spelling"
+        );
+        assert_eq!(custom_heading_ids(roadmap), ["\u{c9}TAPE-1"]);
+    }
+
+    #[test]
+    fn a_numeric_only_custom_roadmap_reads_exactly_like_a_sequential_one() {
+        let roadmap = "## Phases\n\n- [x] **Phase 1: A** - a\n- [ ] **Phase 2.1: B** - b\n\n\
+                       ### Phase 1: A\n\n**Goal**: ga\n**Depends on**: Nothing\n\n\
+                       ### Phase 2.1: B\n\n**Goal**: gb\n**Depends on**: Phase 1\n\n\
+                       - [ ] 2.1-01-PLAN.md\n\n\
+                       ### Phase 999: Backlog\n\n### Phase 0.5: Pre\n\n\
+                       ### Phase 3:Glued\n";
+        assert_eq!(
+            parse_roadmap_phases(roadmap, CUSTOM),
+            parse_roadmap_phases(roadmap, PhaseIdConvention::Legacy)
+        );
+        assert_eq!(
+            parse_phase_goals(roadmap, CUSTOM)
+                .keys()
+                .collect::<std::collections::BTreeSet<_>>(),
+            parse_phase_goals(roadmap, PhaseIdConvention::Legacy)
+                .keys()
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+        assert_eq!(
+            roadmap_milestones(roadmap, CUSTOM),
+            roadmap_milestones(roadmap, PhaseIdConvention::Legacy)
+        );
+        // Sentinels stay excluded; a custom id is no sentinel.
+        let phases = parse_roadmap_phases(roadmap, CUSTOM);
+        assert_eq!(
+            numbers(&phases),
+            ["1", "2.1", "0.5"],
+            "999 is a sentinel, 0.5 is not"
+        );
+        let with_custom = parse_roadmap_phases("### Phase 999-ICE: Ice\n", CUSTOM);
+        assert_eq!(numbers(&with_custom), ["999-ICE"]);
+    }
+
+    #[test]
+    fn custom_phases_count_their_plan_rows_and_end_at_the_next_entry() {
+        let roadmap = "### Phase AUTH: Login\n\n\
+                       - [x] AUTH-01-PLAN.md\n- [ ] AUTH-02-PLAN.md\n- [x] OTHER-01-PLAN.md\n\n\
+                       ### Phase BILLING: Pay\n\n- [ ] BILLING-01-PLAN.md\n";
+        let phases = parse_roadmap_phases(roadmap, CUSTOM);
+        assert_eq!((phases[0].total_plans, phases[0].completed_plans), (2, 1));
+        assert_eq!((phases[1].total_plans, phases[1].completed_plans), (1, 0));
+        // A numeric phase counts no custom-stem row.
+        let plain = parse_roadmap_phases("### Phase 4: Four\n\n- [x] AUTH-01-PLAN.md\n", CUSTOM);
+        assert_eq!(plain[0].total_plans, 0);
+    }
+
+    #[test]
+    fn custom_ids_in_a_depends_on_line_are_inert_and_numeric_ones_are_kept() {
+        let roadmap = "### Phase PRODUCT-BOUNDARY: P\n\n**Depends on**: Nothing\n\n\
+                       ### Phase AUTH: A\n\n**Depends on**: Phase PRODUCT-BOUNDARY\n\n\
+                       ### Phase BILLING: B\n\n**Depends on**: Phase AUTH, Phase 2\n\n\
+                       ### Phase AUTH-2: C\n\n**Depends on**: Phase 2\n\n\
+                       ### Phase LATER: D\n\n**Depends on**: Phase AUTH-2\n";
+        let phases = parse_roadmap_phases(roadmap, CUSTOM);
+        let deps = |id: &str| {
+            phases
+                .iter()
+                .find(|p| p.number == id)
+                .unwrap()
+                .depends_on
+                .clone()
+        };
+        assert!(deps("AUTH").is_empty(), "M1: a custom id is no dependency");
+        assert_eq!(deps("BILLING"), ["2"]);
+        assert_eq!(
+            deps("LATER"),
+            ["AUTH-2"],
+            "a code-prefixed ref is kept, as today"
+        );
+    }
+
+    #[test]
+    fn custom_ids_under_a_milestone_heading_join_its_scope() {
+        let roadmap = "## v1.0 First\n\n### Phase AUTH: A\n\n### Phase 2: Two\n\n\
+                       ## v2.0 Second\n\n### Phase BILLING (Milestone 2): B\n";
+        let milestones = roadmap_milestones(roadmap, CUSTOM);
+        assert_eq!(
+            milestones.len(),
+            2,
+            "a custom heading's tag is no milestone"
+        );
+        assert!(milestones[0].scoped_phases.contains(&"AUTH".to_string()));
+        assert!(milestones[0].scoped_phases.contains(&"2".to_string()));
+        assert_eq!(milestones[1].scoped_phases, ["BILLING"]);
+        assert_eq!(milestone_index_of(&milestones, "BILLING"), Some(1));
+        // Outside custom naming a custom heading scopes nothing.
+        let plain = roadmap_milestones(roadmap, PhaseIdConvention::Legacy);
+        assert!(!plain[0].scoped_phases.contains(&"AUTH".to_string()));
+    }
+
+    #[test]
+    fn a_closed_collapse_reads_custom_phases_as_shipped_history() {
+        let roadmap = "<details>\n<summary>v1.0 MVP - SHIPPED 2026-01-01</summary>\n\n\
+                       ### Phase OLD: Old\n\n</details>\n\n### Phase NEW: New\n";
+        assert_eq!(numbers(&parse_roadmap_phases(roadmap, CUSTOM)), ["NEW"]);
+        assert_eq!(numbers(&parse_shipped_phases(roadmap, CUSTOM)), ["OLD"]);
     }
 }

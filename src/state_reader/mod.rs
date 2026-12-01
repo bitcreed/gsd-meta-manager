@@ -413,6 +413,43 @@ impl ProjectState {
         }
     }
 
+    /// The active phase as an id string: [`Self::active_phase_number`]'s
+    /// clamp, widened to the ids a custom project carries (D-09).
+    ///
+    /// When neither [`Self::state_md_phase_id`] nor [`Self::current_phase_id`] is
+    /// set this is exactly `active_phase_number().to_string()`, so every
+    /// numeric, decimal and `M-NN` project is unchanged. Otherwise the active
+    /// phase is the **larger** of STATE.md's declared phase and the disk frontier
+    /// under [`phase_identity::IdentityContext::cmp`] (a tie goes to the
+    /// frontier, as `Ord::max` does for the numeric clamp), each taken from its
+    /// id field or, when that is `None`, from its `PhaseNum` twin. The
+    /// `completed_phases + 1` arithmetic is never reached for a custom project
+    /// whose frontier is a custom id.
+    pub fn active_phase_id(&self) -> String {
+        if self.state_md_phase_id.is_none() && self.current_phase_id.is_none() {
+            return self.active_phase_number().to_string();
+        }
+        let declared = self
+            .state_md_phase_id
+            .clone()
+            .or_else(|| self.state_md_phase_number.as_ref().map(ToString::to_string));
+        let frontier = self
+            .current_phase_id
+            .clone()
+            .or_else(|| self.current_phase_number.as_ref().map(ToString::to_string));
+        match (declared, frontier) {
+            (Some(declared), Some(frontier)) => {
+                if self.identity.cmp(&declared, &frontier) == std::cmp::Ordering::Greater {
+                    declared
+                } else {
+                    frontier
+                }
+            }
+            (Some(only), None) | (None, Some(only)) => only,
+            (None, None) => self.active_phase_number().to_string(),
+        }
+    }
+
     /// The project's own state followed by each parallel workstream's, in
     /// workstream-name order: the scopes the Detail screen's Roadmap and Phases
     /// tabs list. The first item is always `(None, self)`.
@@ -510,6 +547,19 @@ impl ProjectState {
     /// two questions behind it must be answered from these two sources and no
     /// others.
     pub fn phase_marker(&self, phase: &roadmap_md::RoadmapPhase) -> PhaseMarker {
+        // A custom project's active phase may be a non-numeric id, which the
+        // `PhaseNum` comparison cannot draw (D-09); every other case, and a
+        // custom project whose active phase is numeric, keeps `decide`.
+        let active_id = self.active_phase_id();
+        if phase_num::PhaseNum::parse(&active_id).is_none() {
+            return PhaseMarker::decide_id(
+                &phase.number,
+                phase.completed,
+                &self.phase_disk_statuses,
+                &active_id,
+                &self.identity,
+            );
+        }
         PhaseMarker::decide(
             &phase.number,
             phase.completed,
@@ -604,6 +654,26 @@ impl PhaseMarker {
         // matches phase 4 / 7.1 — the same parse `active_phase_number`'s own
         // sources use.
         if phase_num::PhaseNum::parse(phase_number).as_ref() == Some(active_phase_number) {
+            return PhaseMarker::Current;
+        }
+        if phase_is_done(phase_number, roadmap_completed, disk_statuses) {
+            return PhaseMarker::Done;
+        }
+        PhaseMarker::Future
+    }
+
+    /// [`Self::decide`] for an active phase named by an id string
+    /// ([`ProjectState::active_phase_id`]) rather than a [`phase_num::PhaseNum`]:
+    /// the row is `Current` iff the identity context says it names the active
+    /// phase (so `auth` draws the `AUTH` row), then the same done / future rules.
+    pub fn decide_id(
+        phase_number: &str,
+        roadmap_completed: bool,
+        disk_statuses: &HashMap<String, disk_status::DiskInference>,
+        active_id: &str,
+        identity: &phase_identity::IdentityContext,
+    ) -> PhaseMarker {
+        if identity.same(phase_number, active_id) {
             return PhaseMarker::Current;
         }
         if phase_is_done(phase_number, roadmap_completed, disk_statuses) {
@@ -1032,6 +1102,10 @@ pub fn parse_project_state_with(
     // HANDOFF decision below and is not stored on `ProjectState` (no free
     // `String` joins the census). Unparseable values are ignored.
     let mut state_last_updated: Option<chrono::DateTime<chrono::Utc>> = None;
+    // STATE.md's `current_phase` text, kept only until the identity context
+    // exists (the ROADMAP is read after STATE): a custom id in it is resolved
+    // there and only the resolved, declared id is stored (`state_md_phase_id`).
+    let mut state_md_current_phase_text: Option<String> = None;
 
     // Parse STATE.md
     let state_md_path = planning_dir.join("STATE.md");
@@ -1078,6 +1152,7 @@ pub fn parse_project_state_with(
                 .current_phase
                 .as_deref()
                 .and_then(phase_num::PhaseNum::parse);
+            state_md_current_phase_text = fm.current_phase.clone();
             state_last_updated = chrono::DateTime::parse_from_rfc3339(fm.last_updated.trim())
                 .ok()
                 .map(|t| t.with_timezone(&chrono::Utc));
@@ -1201,6 +1276,13 @@ pub fn parse_project_state_with(
     // Run disk inference for each phase
     let mut current_phase_inference: Option<disk_status::DiskInference> = None;
     let mut current_phase_number: Option<phase_num::PhaseNum> = None;
+    let mut current_phase_id: Option<String> = None;
+    // The non-numeric twin of `current_phase_number`: only a custom project's
+    // frontier can be a non-numeric id (D-09).
+    let frontier_id = |identity: &phase_identity::IdentityContext, number: &str| {
+        (identity.is_custom() && phase_num::PhaseNum::parse(number).is_none())
+            .then(|| number.to_string())
+    };
     for phase in &state.phases {
         let inference =
             disk_status::infer_phase_status_with(planning_dir, &phase.number, &state.identity);
@@ -1234,6 +1316,7 @@ pub fn parse_project_state_with(
         {
             current_phase_inference = Some(inference.clone());
             current_phase_number = phase_num::PhaseNum::parse(&phase.number);
+            current_phase_id = frontier_id(&state.identity, &phase.number);
         }
         state
             .phase_disk_statuses
@@ -1246,10 +1329,23 @@ pub fn parse_project_state_with(
         if let Some(last) = state.phases.last() {
             current_phase_inference = state.phase_disk_statuses.get(&last.number).cloned();
             current_phase_number = phase_num::PhaseNum::parse(&last.number);
+            current_phase_id = frontier_id(&state.identity, &last.number);
         }
     }
     state.current_phase_status = current_phase_inference;
     state.current_phase_number = current_phase_number;
+    state.current_phase_id = current_phase_id;
+    // A custom `current_phase` (`AUTH`, `auth`, `Phase AUTH:`) resolves to the
+    // declared id; a numeric one stays in `state_md_phase_number`, and text that
+    // names no declared id is no phase (upstream `parsePhaseFromProse`).
+    if state.identity.is_custom() {
+        state.state_md_phase_id = state_md_current_phase_text
+            .as_deref()
+            .and_then(|text| state.identity.phase_from_prose(text))
+            .filter(|id| {
+                phase_num::PhaseNum::parse(id).is_none() && state.identity.is_declared(id)
+            });
+    }
 
     // Count backlog items
     state.backlog_count = count_backlog_items(planning_dir);
@@ -2807,5 +2903,120 @@ mod tests {
         fs::write(ws.join("config.json"), "{\"phase_naming\":\"sequential\"}").unwrap();
         assert_eq!(phase_identity_config(&ws).naming, Sequential);
         assert_eq!(phase_identity_config(&root).naming, Custom);
+    }
+
+    /// A custom project: headings `AUTH`, `BILLING` and `2` (in that order),
+    /// `files` under `.planning/phases/`, and `state_extra` frontmatter lines.
+    fn custom_project(config: &str, state_extra: &str, files: &[(&str, &str)]) -> TempDir {
+        let td = TempDir::new().unwrap();
+        let planning = td.path().join(".planning");
+        fs::create_dir_all(planning.join("phases")).unwrap();
+        fs::write(planning.join("config.json"), config).unwrap();
+        fs::write(
+            planning.join("ROADMAP.md"),
+            "# Roadmap\n\n## Phases\n\n\
+             - [ ] **Phase AUTH: Login** - a\n- [ ] **Phase BILLING: Pay** - b\n- [ ] **Phase 2: Two** - c\n\n\
+             ### Phase AUTH: Login\n\n**Goal**: g\n\n\
+             ### Phase BILLING: Pay\n\n**Goal**: g\n\n\
+             ### Phase 2: Two\n\n**Goal**: g\n",
+        )
+        .unwrap();
+        fs::write(
+            planning.join("STATE.md"),
+            format!("---\nstatus: in_progress\n{state_extra}---\n\n# State\n"),
+        )
+        .unwrap();
+        for (rel, body) in files {
+            let path = planning.join("phases").join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        td
+    }
+
+    const CUSTOM_CODE: &str = "{\"phase_naming\":\"custom\",\"project_code\":\"CCM\"}";
+
+    #[test]
+    fn a_custom_state_phase_resolves_to_the_declared_id() {
+        for text in ["AUTH", "auth", "CCM-AUTH", "Phase AUTH"] {
+            let td = custom_project(CUSTOM_CODE, &format!("current_phase: \"{text}\"\n"), &[]);
+            let state = parse_project_state(&td.path().join(".planning"));
+            assert_eq!(state.state_md_phase_id.as_deref(), Some("AUTH"), "{text}");
+            assert_eq!(state.state_md_phase_number, None, "{text}");
+        }
+        // A numeric declaration stays numeric.
+        let td = custom_project(CUSTOM_CODE, "current_phase: 2\n", &[]);
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert_eq!(state.state_md_phase_number, phase_num::PhaseNum::parse("2"));
+        assert_eq!(state.state_md_phase_id, None);
+        // Text naming no declared id is no phase.
+        let td = custom_project(CUSTOM_CODE, "current_phase: complete\n", &[]);
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert_eq!(state.state_md_phase_id, None);
+        // A project that is not custom never carries a custom id.
+        let td = custom_project("{}", "current_phase: auth\n", &[]);
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert_eq!(state.state_md_phase_id, None);
+        assert_eq!(state.current_phase_id, None);
+    }
+
+    #[test]
+    fn a_custom_frontier_is_the_active_phase_never_the_completed_count() {
+        let td = custom_project(
+            CUSTOM_CODE,
+            "",
+            &[("CCM-AUTH-login/AUTH-01-PLAN.md", "---\nphase: x\n---\n")],
+        );
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert_eq!(state.current_phase_id.as_deref(), Some("AUTH"));
+        assert_eq!(state.state_md_phase_id, None);
+        assert_eq!(state.active_phase_id(), "AUTH");
+        assert_eq!(
+            state.active_phase_number().to_string(),
+            "1",
+            "the numeric accessor still answers the arithmetic, unchanged"
+        );
+        let auth = state.roadmap_phase("auth").expect("the AUTH row");
+        assert_eq!(state.phase_marker(auth), PhaseMarker::Current);
+        let billing = state.roadmap_phase("BILLING").expect("the BILLING row");
+        assert_eq!(state.phase_marker(billing), PhaseMarker::Future);
+    }
+
+    #[test]
+    fn the_larger_of_state_and_frontier_is_active_under_the_declared_order() {
+        let planned = [("CCM-AUTH-login/AUTH-01-PLAN.md", "---\nphase: x\n---\n")];
+        let td = custom_project(CUSTOM_CODE, "current_phase: BILLING\n", &planned);
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert_eq!(state.state_md_phase_id.as_deref(), Some("BILLING"));
+        assert_eq!(state.current_phase_id.as_deref(), Some("AUTH"));
+        assert_eq!(
+            state.active_phase_id(),
+            "BILLING",
+            "STATE may lead the disk"
+        );
+        let billing = state.roadmap_phase("BILLING").unwrap();
+        assert_eq!(state.phase_marker(billing), PhaseMarker::Current);
+
+        // STATE behind the frontier never drags it back.
+        let td = custom_project(CUSTOM_CODE, "current_phase: AUTH\n", &[]);
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert_eq!(state.state_md_phase_id.as_deref(), Some("AUTH"));
+        assert_eq!(state.active_phase_id(), "AUTH");
+    }
+
+    #[test]
+    fn active_phase_id_is_the_numeric_accessor_when_no_id_is_carried() {
+        let td = mp_tree(None);
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert_eq!(
+            state.active_phase_id(),
+            state.active_phase_number().to_string()
+        );
+        let state = ProjectState {
+            completed_phases: 3,
+            ..Default::default()
+        };
+        assert_eq!(state.active_phase_id(), "4");
+        assert_eq!(state.identity, phase_identity::IdentityContext::default());
     }
 }

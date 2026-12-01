@@ -721,6 +721,26 @@ pub(crate) fn plan_index(stem: &str) -> Option<(super::phase_num::PhaseNum, u32)
     Some((phase, plan))
 }
 
+/// The plan number a plan or summary stem carries under a custom owner:
+/// `AUTH-01-login` and `AUTH-01` are plan `1` of owner `AUTH`; for a
+/// legacy-shaped owner the normalized spelling counts too (`SETUP-2` writes
+/// `02-01`, upstream `normalizePhaseName`, `phase-id.cts:546-569`). `None` for
+/// any other stem. Used only where [`plan_index`] abstains.
+pub(crate) fn plan_pair_key(stem: &str, owner: &str) -> Option<u32> {
+    let mut prefixes = vec![owner.to_string()];
+    let normalized = upstream_normalize_phase_name(owner);
+    if normalized != owner {
+        prefixes.push(normalized);
+    }
+    prefixes.iter().find_map(|prefix| {
+        let rest = stem.strip_prefix(prefix.as_str())?.strip_prefix('-')?;
+        let number = rest.split('-').next()?;
+        (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| number.parse::<u32>().ok())
+            .flatten()
+    })
+}
+
 /// Detect whether a plan file's YAML frontmatter declares `status: superseded`.
 ///
 /// GSD 1.8.0 (#2349): a plan marked `status: superseded` was deliberately
@@ -1113,6 +1133,18 @@ pub(crate) fn infer_disk_status_with(
     phase_dir: &Path,
     convention: PhaseIdConvention,
 ) -> DiskInference {
+    infer_disk_status_owned(phase_dir, convention, None)
+}
+
+/// [`infer_disk_status_with`] for a directory a custom id owns (`owner`, the
+/// declared spelling): its plans and summaries may also pair by the
+/// `<owner>-NN` stem ([`plan_pair_key`]). `None` is the numeric scan, byte for
+/// byte.
+pub(crate) fn infer_disk_status_owned(
+    phase_dir: &Path,
+    convention: PhaseIdConvention,
+    owner: Option<&str>,
+) -> DiskInference {
     if !phase_dir.is_dir() {
         return DiskInference {
             status: DiskStatus::NoDirectory,
@@ -1143,6 +1175,9 @@ pub(crate) fn infer_disk_status_with(
     // carries the second, shared key (see [`plan_index`]) alongside it.
     let mut plan_ids: HashSet<String> = HashSet::new();
     let mut plan_indices: HashMap<(super::phase_num::PhaseNum, u32), Vec<String>> = HashMap::new();
+    // A custom owner's own plan index (`AUTH-01-login-PLAN.md` is plan 1),
+    // consulted only where `plan_index` abstains: it reads no custom stem.
+    let mut owner_plan_indices: HashMap<u32, Vec<String>> = HashMap::new();
     let mut summary_names: Vec<String> = Vec::new();
     // `estimate.tokens` per surviving plan, read out of the SAME plan-file read
     // the superseded check already performs, so it costs no extra I/O. Only a
@@ -1319,6 +1354,11 @@ pub(crate) fn infer_disk_status_with(
                 .unwrap_or_default();
             if let Some(index) = plan_index(&id) {
                 plan_indices.entry(index).or_default().push(id.clone());
+            } else if let Some(index) = owner.and_then(|o| plan_pair_key(&id, o)) {
+                owner_plan_indices
+                    .entry(index)
+                    .or_default()
+                    .push(id.clone());
             }
             if let Some(estimate) = content
                 .as_deref()
@@ -1426,6 +1466,14 @@ pub(crate) fn infer_disk_status_with(
             convention != PhaseIdConvention::MilestonePrefixed || id.matches('-').count() == 1
         }) {
             match plan_indices.get(&index).map(Vec::as_slice) {
+                Some([only]) => Some(only.clone()),
+                _ => None,
+            }
+        } else if let Some(index) = owner.and_then(|o| plan_pair_key(id, o)) {
+            // A custom owner's stems (`AUTH-01`, or the normalized `02-01` an id
+            // such as `SETUP-2` writes, which `plan_index` reads above). Ambiguity
+            // abstains here too.
+            match owner_plan_indices.get(&index).map(Vec::as_slice) {
                 Some([only]) => Some(only.clone()),
                 _ => None,
             }
@@ -2129,7 +2177,10 @@ pub fn infer_phase_status_with(
         &identity.markers,
         convention,
     ) {
-        DirSelection::One(name) => infer_disk_status_with(&phases_dir.join(name), convention),
+        DirSelection::One(name) => {
+            let owner = identity.dir_owner(&name);
+            infer_disk_status_owned(&phases_dir.join(&name), convention, owner.as_deref())
+        }
         DirSelection::Ambiguous | DirSelection::Missing => DiskInference {
             status: DiskStatus::NoDirectory,
             ..Default::default()
@@ -4829,5 +4880,225 @@ actuals:
         let r = infer_disk_status_with(slugged.path(), PhaseIdConvention::Legacy);
         assert_eq!(r.summary_count, 1);
         assert_eq!(infer_disk_status(slugged.path()).summary_count, 1);
+    }
+
+    // ---- custom naming: directory ownership, pairing, fail-safe --------------
+
+    use super::super::phase_identity::{IdentityConfig, PhaseNaming};
+
+    /// A custom project's planning dir with `files` (relative to
+    /// `.planning/`) written, and the context a snapshot would build for it.
+    fn custom_tree(
+        roadmap: &str,
+        code: Option<&str>,
+        files: &[(&str, &str)],
+    ) -> (tempfile::TempDir, std::path::PathBuf, IdentityContext) {
+        let td = tempdir().unwrap();
+        let planning = td.path().join(".planning");
+        fs::create_dir_all(planning.join("phases")).unwrap();
+        for (rel, body) in files {
+            let path = planning.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let config = IdentityConfig {
+            convention: PhaseIdConvention::Legacy,
+            naming: PhaseNaming::Custom,
+            project_code: code.map(str::to_string),
+        };
+        let identity = IdentityContext::build(config, Some(roadmap), &planning, "");
+        (td, planning, identity)
+    }
+
+    fn dir_name(found: Option<std::path::PathBuf>) -> Option<String> {
+        found.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn a_marker_disambiguates_adjacent_custom_ids_and_a_sibling_stays_without_a_directory() {
+        let roadmap = "### Phase AUTH: A\n\n### Phase AUTH-2: B\n";
+        let plan = (
+            "phases/CCM-AUTH-2-login/AUTH-01-PLAN.md",
+            "---\nphase: x\n---\n",
+        );
+        // No marker: the longest declared prefix, `AUTH-2`, owns the directory.
+        let (_td, planning, identity) = custom_tree(roadmap, Some("CCM"), &[plan]);
+        assert_eq!(
+            dir_name(find_phase_dir_with(&planning, "AUTH-2", &identity)).as_deref(),
+            Some("CCM-AUTH-2-login")
+        );
+        assert_eq!(find_phase_dir_with(&planning, "AUTH", &identity), None);
+        assert_eq!(
+            infer_phase_status_with(&planning, "AUTH", &identity).status,
+            DiskStatus::NoDirectory
+        );
+        // With a marker `AUTH`: the directory is AUTH's, AUTH-2 has none.
+        let (_td, planning, identity) = custom_tree(
+            roadmap,
+            Some("CCM"),
+            &[plan, ("phases/CCM-AUTH-2-login/.phase-id", "AUTH\n")],
+        );
+        assert_eq!(
+            dir_name(find_phase_dir_with(&planning, "AUTH", &identity)).as_deref(),
+            Some("CCM-AUTH-2-login")
+        );
+        assert_eq!(find_phase_dir_with(&planning, "AUTH-2", &identity), None);
+        assert_eq!(
+            infer_phase_status_with(&planning, "AUTH", &identity).status,
+            DiskStatus::Planned
+        );
+        assert_eq!(
+            infer_phase_status_with(&planning, "AUTH-2", &identity).status,
+            DiskStatus::NoDirectory,
+            "AUTH and AUTH-2 stay two phases with two disk statuses"
+        );
+    }
+
+    #[test]
+    fn a_marker_in_an_oddly_named_directory_claims_nothing_and_blocks_the_legacy_fallback() {
+        let roadmap = "### Phase AUTH: A\n\n### Phase 2: Two\n";
+        let (_td, planning, identity) = custom_tree(
+            roadmap,
+            Some("CCM"),
+            &[
+                ("phases/weird-dir-name/.phase-id", "AUTH\n"),
+                ("phases/02-marked/.phase-id", "OTHER\n"),
+                ("phases/02-marked/02-01-PLAN.md", ""),
+            ],
+        );
+        assert_eq!(find_phase_dir_with(&planning, "AUTH", &identity), None);
+        assert_eq!(
+            find_phase_dir_with(&planning, "2", &identity),
+            None,
+            "a directory carrying a marker never reaches the numeric fallback"
+        );
+        // Unmarked, the numeric fallback finds it as before.
+        let (_td, planning, identity) = custom_tree(
+            roadmap,
+            Some("CCM"),
+            &[("phases/02-plain/02-01-PLAN.md", "")],
+        );
+        assert_eq!(
+            dir_name(find_phase_dir_with(&planning, "2", &identity)).as_deref(),
+            Some("02-plain")
+        );
+    }
+
+    #[test]
+    fn a_directory_without_a_code_prefix_belongs_to_the_heading_that_prefixes_it() {
+        let (_td, planning, identity) = custom_tree(
+            "### Phase AUTH: A\n",
+            None,
+            &[("phases/AUTH-login/AUTH-01-PLAN.md", "")],
+        );
+        assert_eq!(
+            dir_name(find_phase_dir_with(&planning, "auth", &identity)).as_deref(),
+            Some("AUTH-login")
+        );
+    }
+
+    #[test]
+    fn an_archived_custom_phase_is_complete() {
+        let (_td, planning, identity) = custom_tree(
+            "### Phase AUTH: A\n",
+            Some("CCM"),
+            &[("milestones/v1.0-phases/CCM-AUTH-login/AUTH-01-PLAN.md", "")],
+        );
+        assert_eq!(
+            infer_phase_status_with(&planning, "AUTH", &identity).status,
+            DiskStatus::Complete
+        );
+        assert!(find_phase_dir_with(&planning, "AUTH", &identity).is_some());
+    }
+
+    #[test]
+    fn custom_plans_and_summaries_pair_by_the_owners_stem_and_the_normalized_one() {
+        let plan = "---\nphase: x\n---\n";
+        let summary = "---\nphase: x\nstatus: complete\n---\n";
+        // `AUTH-01-login-PLAN.md` beside `AUTH-01-SUMMARY.md`.
+        let (_td, planning, identity) = custom_tree(
+            "### Phase AUTH: A\n",
+            Some("CCM"),
+            &[
+                ("phases/CCM-AUTH-login/AUTH-01-login-PLAN.md", plan),
+                ("phases/CCM-AUTH-login/AUTH-01-SUMMARY.md", summary),
+            ],
+        );
+        let r = infer_phase_status_with(&planning, "AUTH", &identity);
+        assert_eq!((r.plan_count, r.summary_count), (1, 1));
+        assert_eq!(r.status, DiskStatus::Executed);
+        // `SETUP-2` pairs under both stems it writes.
+        let (_td, planning, identity) = custom_tree(
+            "### Phase SETUP-2: S\n",
+            Some("CCM"),
+            &[
+                ("phases/CCM-SETUP-2-two/SETUP-2-01-PLAN.md", plan),
+                ("phases/CCM-SETUP-2-two/SETUP-2-01-SUMMARY.md", summary),
+                ("phases/CCM-SETUP-2-two/02-01-PLAN.md", plan),
+                ("phases/CCM-SETUP-2-two/02-01-SUMMARY.md", summary),
+            ],
+        );
+        let r = infer_phase_status_with(&planning, "SETUP-2", &identity);
+        assert_eq!((r.plan_count, r.summary_count), (2, 2));
+        assert_eq!(r.status, DiskStatus::Executed);
+        // A slugged custom plan and an unrelated summary stay unpaired.
+        let (_td, planning, identity) = custom_tree(
+            "### Phase AUTH: A\n",
+            Some("CCM"),
+            &[
+                ("phases/CCM-AUTH-login/AUTH-01-login-PLAN.md", plan),
+                ("phases/CCM-AUTH-login/AUTH-02-SUMMARY.md", summary),
+            ],
+        );
+        let r = infer_phase_status_with(&planning, "AUTH", &identity);
+        assert_eq!((r.plan_count, r.summary_count), (1, 0));
+        assert_eq!(r.status, DiskStatus::Planned);
+    }
+
+    #[test]
+    fn plan_pair_key_reads_the_owners_stems_only() {
+        assert_eq!(plan_pair_key("AUTH-01-login", "AUTH"), Some(1));
+        assert_eq!(plan_pair_key("AUTH-12", "AUTH"), Some(12));
+        assert_eq!(plan_pair_key("02-03-x", "SETUP-2"), Some(3));
+        assert_eq!(plan_pair_key("SETUP-2-04", "SETUP-2"), Some(4));
+        assert_eq!(plan_pair_key("AUTH-login", "AUTH"), None);
+        assert_eq!(plan_pair_key("AUTHX-01", "AUTH"), None);
+        assert_eq!(plan_pair_key("OTHER-01", "AUTH"), None);
+        assert_eq!(plan_pair_key("AUTH", "AUTH"), None);
+    }
+
+    #[test]
+    fn a_custom_directory_keeps_upstreams_include_everything_fail_safe() {
+        // `upstream_is_phase_artifact` has no custom branch: a custom directory's
+        // CONTEXT is its own, whatever its name carries (D-11).
+        let (_td, planning, identity) = custom_tree(
+            "### Phase SETUP-2: S\n",
+            Some("CCM"),
+            &[("phases/CCM-SETUP-2-two/SETUP-2-CONTEXT.md", "# Context\n")],
+        );
+        assert_eq!(
+            infer_phase_status_with(&planning, "SETUP-2", &identity).status,
+            DiskStatus::Discussed
+        );
+        assert!(upstream_is_phase_artifact(
+            "SETUP-2-CONTEXT.md",
+            "CCM-SETUP-2-two"
+        ));
+    }
+
+    #[test]
+    fn outside_custom_naming_the_context_is_the_convention_only_scan() {
+        let td = tempdir().unwrap();
+        let planning = td.path().join(".planning");
+        fs::create_dir_all(planning.join("phases/05-x")).unwrap();
+        let identity = IdentityContext::default();
+        assert_eq!(
+            dir_name(find_phase_dir_with(&planning, "5", &identity)).as_deref(),
+            Some("05-x")
+        );
+        assert_eq!(
+            infer_phase_status_with(&planning, "5", &identity),
+            infer_phase_status(&planning, "5", PhaseIdConvention::Legacy)
+        );
     }
 }
