@@ -27,7 +27,12 @@
 //!    of scope. Rust opens files `O_CLOEXEC`, so the descriptor is **not**
 //!    inherited by the spawned agent; if it were, the lock would outlive a
 //!    `SIGKILL`ed driver for as long as its grandchildren lived, and fact 1
-//!    would quietly stop being true.
+//!    would quietly stop being true. `O_CLOEXEC` closes the copy at the child's
+//!    exec, though, not before: between a fork and that exec (any thread's
+//!    spawn) the forked child holds a copy of every descriptor, the [`RunLock`]'s
+//!    included, so the lock outlives a drop until that child execs. Readers that
+//!    must see a release wait for it: `stop` polls, `recycle` treats anything but
+//!    `Free` as busy, acquirers retry (fact 7), and tests use `probe_after_release`.
 //! 4. **The loser opens read-only and never truncates (D-20.3).** An `O_TRUNC`
 //!    on the losing path destroys the very information it came to read. A
 //!    partial or empty read is reported as held by an *unknown* run and never as
@@ -109,7 +114,8 @@ pub struct LockHolder {
     pub started_at: String,
 }
 
-/// An acquired lock, alive for exactly as long as this value is.
+/// An acquired lock, alive while this value is, and after a drop until any child
+/// forked in the meantime has exec'd (fact 3).
 ///
 /// **This type exists because of D-20.2 and for no other reason.** `flock` is
 /// per open file description: the lock lasts until the last descriptor for that
@@ -125,8 +131,8 @@ pub struct LockHolder {
 /// twice or not at all. Please do not add one.
 pub struct RunLock {
     /// The held descriptor. **Its job is to stay open**: the lock is alive for
-    /// exactly as long as this file is open, so this field is the mechanism
-    /// rather than bookkeeping. The only thing read from it is its identity
+    /// as long as this file is open (and any forked child's copy, fact 3), so
+    /// this field is the mechanism rather than bookkeeping. The only thing read from it is its identity
     /// ([`RunLock::is_at`]). It is not renamed to `_file`, because an underscore
     /// reads as "leftover" and would invite the next reader to delete it.
     file: File,
@@ -443,7 +449,9 @@ pub enum LockProbe {
 /// name is `Unknown(EINVAL)`: never `Free`, and never `Held` on the strength of a
 /// foreign inode and without blocking (27-REVIEW WR-04, 30-REVIEW WR-11, 31-REVIEW
 /// WR-01, quick 261028-t3d). A `LOCK_SH | LOCK_NB` that succeeds means `Free` (the
-/// shared lock is released when the `File` drops at the end of this function);
+/// shared lock is released when the `File` drops at the end of this function, but a
+/// child forked during the probe holds that shared lock until its exec, which is one
+/// source of the probe-induced refusals that fact 7 retries through);
 /// `EWOULDBLOCK` means `Held`; any other errno means `Unknown`.
 pub fn probe_at(path: &Path) -> LockProbe {
     let file = match open_lock_file(path, OpenOptions::new().read(true)) {
