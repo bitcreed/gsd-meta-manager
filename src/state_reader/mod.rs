@@ -783,6 +783,15 @@ pub struct StaleHandoff {
     /// When the handoff was written: its JSON `timestamp`, else its mtime.
     pub written: Option<chrono::DateTime<chrono::Utc>>,
     pub reason: StaleHandoffReason,
+    /// The phase id the handoff names, for a custom or bracket project: an id
+    /// [`phase_identity::IdentityContext::phase_from_prose`] resolved to a
+    /// non-numeric id (a declared custom id, a qualified bracket key), never the
+    /// handoff's own text. `None` for every other project and for a value that
+    /// names no phase.
+    pub phase_id: Option<String>,
+    /// STATE.md's declared `current_phase` as the same kind of reader-validated
+    /// id ([`ProjectState::state_md_phase_id`]).
+    pub state_phase_id: Option<String>,
 }
 
 /// How much later than a handoff STATE.md may be written before the handoff
@@ -800,6 +809,9 @@ struct HandoffFile {
     context: Option<String>,
     /// The JSON `phase` (string or number), normalised; never set for MD.
     phase: Option<phase_num::PhaseNum>,
+    /// The JSON `phase` as a reader-validated non-numeric id (a declared custom
+    /// id or a qualified bracket key), see [`handoff_phase_id`]; never set for MD.
+    phase_id: Option<String>,
     /// The JSON `timestamp` (RFC 3339) when parseable, else the file mtime.
     written: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -829,6 +841,28 @@ fn handoff_phase(
     roadmap_md::extract_phase_id(&text, convention).and_then(|id| phase_num::PhaseNum::parse(&id))
 }
 
+/// The non-numeric phase id a HANDOFF.json `phase` value names, or `None`.
+///
+/// The value (a string or a number, as [`handoff_phase`] reads it) is resolved
+/// through [`phase_identity::IdentityContext::phase_from_prose`], so only an id
+/// the identity layer validates is ever stored: a declared custom id (`AUTH`), a
+/// qualified bracket key (`05` with active `GSD.02` is `GSD.02-05`). A value that
+/// names no phase (`x;y`) and a numeric id (which [`handoff_phase`] already
+/// carries) give `None` (T-40-17: free text is never stored as an id).
+fn handoff_phase_id(
+    value: &serde_json::Value,
+    identity: &phase_identity::IdentityContext,
+) -> Option<String> {
+    let text = match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    identity
+        .phase_from_prose(&text)
+        .filter(|id| phase_num::PhaseNum::parse(id).is_none())
+}
+
 /// The fields a handoff's JSON body declares: `next_action` as the context,
 /// the `phase` (via [`handoff_phase`]) and the RFC 3339 `timestamp` as the
 /// written time. `written` stays `None` when no parseable `timestamp` is
@@ -836,14 +870,16 @@ fn handoff_phase(
 /// `HANDOFF.json` and the per-session family ([`keyed_handoffs`]).
 fn handoff_from_json(
     val: &serde_json::Value,
-    convention: phase_num::PhaseIdConvention,
+    identity: &phase_identity::IdentityContext,
 ) -> HandoffFile {
+    let convention = identity.config.convention;
     HandoffFile {
         context: val
             .get("next_action")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
         phase: val.get("phase").and_then(|v| handoff_phase(v, convention)),
+        phase_id: val.get("phase").and_then(|v| handoff_phase_id(v, identity)),
         written: val
             .get("timestamp")
             .and_then(|v| v.as_str())
@@ -863,14 +899,14 @@ fn handoff_from_json(
 /// declared `timestamp`, else the file's mtime.
 fn keyed_handoffs(
     planning_dir: &Path,
-    convention: phase_num::PhaseIdConvention,
+    identity: &phase_identity::IdentityContext,
 ) -> Vec<HandoffFile> {
     session_handoffs::keyed_handoff_names(planning_dir)
         .into_iter()
         .filter_map(|name| {
             let path = planning_dir.join(name);
             let body = session_handoffs::read_keyed_handoff(&path)?;
-            let mut handoff = handoff_from_json(&serde_json::Value::Object(body), convention);
+            let mut handoff = handoff_from_json(&serde_json::Value::Object(body), identity);
             if handoff.written.is_none() {
                 handoff.written = file_mtime(&path);
             }
@@ -897,7 +933,7 @@ fn keyed_handoffs(
 /// older than it — and it asks to plan a phase that is complete on disk.
 fn detect_handoff(
     planning_dir: &Path,
-    convention: phase_num::PhaseIdConvention,
+    identity: &phase_identity::IdentityContext,
 ) -> Option<HandoffFile> {
     // Try HANDOFF.json first
     let json_path = planning_dir.join("HANDOFF.json");
@@ -905,10 +941,11 @@ fn detect_handoff(
         if !content.trim().is_empty() {
             // Non-empty but invalid JSON -- still paused, no context
             let mut handoff = serde_json::from_str::<serde_json::Value>(&content)
-                .map(|val| handoff_from_json(&val, convention))
+                .map(|val| handoff_from_json(&val, identity))
                 .unwrap_or(HandoffFile {
                     context: None,
                     phase: None,
+                    phase_id: None,
                     written: None,
                 });
             if handoff.written.is_none() {
@@ -932,6 +969,7 @@ fn detect_handoff(
             return Some(HandoffFile {
                 context,
                 phase: None,
+                phase_id: None,
                 written: file_mtime(&md_path),
             });
         }
@@ -973,6 +1011,38 @@ fn handoff_staleness(
         }
     }
     None
+}
+
+/// [`handoff_staleness`] for a project whose phases may carry ids beyond the
+/// numeric (custom ids, bracket keys).
+///
+/// When either side carries a reader-validated id ([`StaleHandoff::phase_id`],
+/// [`StaleHandoff::state_phase_id`]), R1 compares the two phases through
+/// [`phase_identity::IdentityContext::cmp`] (declared order for custom ids, the
+/// (milestone, phase, sub-phase) order for bracket keys), each side taken from
+/// its id or, when it has none, from its numeric twin. With no id on either side
+/// this is exactly [`handoff_staleness`]. R2 is unchanged.
+fn handoff_staleness_in(
+    handoff: (Option<&phase_num::PhaseNum>, Option<&str>),
+    handoff_written: Option<chrono::DateTime<chrono::Utc>>,
+    state: (Option<&phase_num::PhaseNum>, Option<&str>),
+    state_last_updated: Option<chrono::DateTime<chrono::Utc>>,
+    identity: &phase_identity::IdentityContext,
+) -> Option<StaleHandoffReason> {
+    if handoff.1.is_none() && state.1.is_none() {
+        return handoff_staleness(handoff.0, handoff_written, state.0, state_last_updated);
+    }
+    let side = |id: Option<&str>, num: Option<&phase_num::PhaseNum>| {
+        id.map(str::to_string)
+            .or_else(|| num.map(ToString::to_string))
+    };
+    if let (Some(h), Some(s)) = (side(handoff.1, handoff.0), side(state.1, state.0)) {
+        if identity.cmp(&h, &s) == std::cmp::Ordering::Less {
+            return Some(StaleHandoffReason::PhaseBehind);
+        }
+    }
+    // R2 only: the phases are already judged.
+    handoff_staleness(None, handoff_written, None, state_last_updated)
 }
 
 /// The phase-id convention `.planning/config.json` selects
@@ -1271,7 +1341,7 @@ pub fn parse_project_state_with(
         state.planned_phases = roadmap_md::parse_planned_build_phases(&content, scan_mode);
         state.shipped_phases = roadmap_md::parse_shipped_phases(&content, scan_mode);
         state.phase_goals = roadmap_md::parse_phase_goals(&content, scan_mode);
-        state.milestones = roadmap_md::roadmap_milestones(&content, scan_mode);
+        state.milestones = roadmap_md::roadmap_milestones_in(&content, scan_mode, &state.milestone);
         // STATE.md is the milestone's primary source; a project whose STATE.md
         // carries no `milestone:` key still names it in ROADMAP's
         // `## Milestones` list, and an empty `Milestone:` field is worse than
@@ -1281,7 +1351,8 @@ pub fn parse_project_state_with(
                 state.milestone = name;
             }
         }
-        if let Some(prog) = roadmap_md::roadmap_progress(&content, &state.milestone) {
+        if let Some(prog) = roadmap_md::roadmap_progress_in(&content, &state.milestone, convention)
+        {
             state.total_phases = prog.total_phases;
             state.completed_phases = prog.completed_phases;
             state.total_plans = prog.total_plans;
@@ -1421,17 +1492,21 @@ pub fn parse_project_state_with(
     // current one by written time speaks (ties go to the earlier candidate).
     // `stale_handoff` is the newest stale one only when none is current.
     let mut candidates: Vec<HandoffFile> = Vec::new();
-    candidates.extend(detect_handoff(planning_dir, convention));
+    candidates.extend(detect_handoff(planning_dir, &state.identity));
     let legacy_present = !candidates.is_empty();
-    candidates.extend(keyed_handoffs(planning_dir, convention));
+    candidates.extend(keyed_handoffs(planning_dir, &state.identity));
     let judged: Vec<(HandoffFile, Option<StaleHandoffReason>)> = candidates
         .into_iter()
         .map(|handoff| {
-            let verdict = handoff_staleness(
-                handoff.phase.as_ref(),
+            let verdict = handoff_staleness_in(
+                (handoff.phase.as_ref(), handoff.phase_id.as_deref()),
                 handoff.written,
-                state.state_md_phase_number.as_ref(),
+                (
+                    state.state_md_phase_number.as_ref(),
+                    state.state_md_phase_id.as_deref(),
+                ),
                 state_last_updated,
+                &state.identity,
             );
             (handoff, verdict)
         })
@@ -1462,6 +1537,8 @@ pub fn parse_project_state_with(
             state_phase: state.state_md_phase_number.clone(),
             written: handoff.written,
             reason: *reason,
+            phase_id: handoff.phase_id.clone(),
+            state_phase_id: state.state_md_phase_id.clone(),
         });
     }
 
@@ -3080,6 +3157,96 @@ mod tests {
         };
         assert_eq!(state.active_phase_id(), "4");
         assert_eq!(state.identity, phase_identity::IdentityContext::default());
+    }
+
+    // ---- handoffs of custom and bracket projects ------------------------------
+
+    /// Write `HANDOFF.json` (a paused session) into `td`'s planning directory.
+    fn write_handoff(td: &TempDir, json: &str) {
+        fs::write(td.path().join(".planning/HANDOFF.json"), json).unwrap();
+    }
+
+    #[test]
+    fn a_bracket_handoff_for_an_earlier_phase_is_judged_stale_through_the_identity_order() {
+        let td = bracket_project(BRACKET_CODE, "current_phase: 06\n", &[]);
+        write_handoff(&td, "{\"phase\":\"05\",\"next_action\":\"x\"}");
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert!(!state.paused);
+        let stale = state.stale_handoff.expect("a stale handoff");
+        assert_eq!(stale.reason, StaleHandoffReason::PhaseBehind);
+        assert_eq!(stale.phase_id.as_deref(), Some("GSD.02-05"));
+        assert_eq!(stale.state_phase_id.as_deref(), Some("GSD.02-06"));
+        // A handoff for the current phase is current.
+        let td = bracket_project(BRACKET_CODE, "current_phase: 05\n", &[]);
+        write_handoff(&td, "{\"phase\":\"05\",\"next_action\":\"x\"}");
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert!(state.paused);
+        assert!(state.stale_handoff.is_none());
+    }
+
+    #[test]
+    fn a_custom_handoff_behind_the_state_phase_is_judged_by_declared_order() {
+        // `AUTH` is declared before `BILLING`, so a handoff for AUTH is behind.
+        let td = custom_project(CUSTOM_CODE, "current_phase: BILLING\n", &[]);
+        write_handoff(&td, "{\"phase\":\"AUTH\",\"next_action\":\"x\"}");
+        let state = parse_project_state(&td.path().join(".planning"));
+        let stale = state.stale_handoff.expect("a stale handoff");
+        assert_eq!(stale.reason, StaleHandoffReason::PhaseBehind);
+        assert_eq!(stale.phase_id.as_deref(), Some("AUTH"));
+        assert_eq!(stale.state_phase_id.as_deref(), Some("BILLING"));
+        // The reverse is not stale.
+        let td = custom_project(CUSTOM_CODE, "current_phase: AUTH\n", &[]);
+        write_handoff(&td, "{\"phase\":\"BILLING\",\"next_action\":\"x\"}");
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert!(state.paused);
+        assert!(state.stale_handoff.is_none());
+    }
+
+    #[test]
+    fn a_name_only_bracket_milestone_is_the_current_milestone_for_its_own_phases_only() {
+        let td = bracket_project(BRACKET_CODE, "", &[]);
+        fs::write(
+            td.path().join(".planning/ROADMAP.md"),
+            "# Roadmap\n\n## [GSD.01] Setup\n\n### [GSD.01] 05: Old\n\n\
+             ## [GSD.02] Foundation\n\n### [GSD.02] 01: Real\n\n### Phase 12: Window\n\n\
+             ## [GSD.02] Foundation (Phase Details)\n\n### [GSD.02] 05: More\n\n\
+             ## [GSD.03] Next\n\n### [GSD.03] 01: Later\n",
+        )
+        .unwrap();
+        let state = parse_project_state(&td.path().join(".planning"));
+        for current in ["GSD.02-01", "GSD.02-05", "12"] {
+            assert!(state.in_current_milestone(current), "{current}");
+        }
+        for other in ["GSD.01-05", "GSD.03-01"] {
+            assert!(!state.in_current_milestone(other), "{other}");
+        }
+        // The phase list reads every milestone, scoped per milestone.
+        let numbers: Vec<&str> = state.phases.iter().map(|p| p.number.as_str()).collect();
+        assert_eq!(
+            numbers,
+            ["GSD.01-05", "GSD.02-01", "12", "GSD.02-05", "GSD.03-01"]
+        );
+    }
+
+    #[test]
+    fn a_handoff_phase_that_names_no_declared_id_is_never_stored() {
+        // T-40-17: only an id the identity layer validated is carried.
+        let td = custom_project(CUSTOM_CODE, "current_phase: BILLING\n", &[]);
+        for text in ["x;y", "GHOST", "$(rm -rf)", "complete"] {
+            write_handoff(
+                &td,
+                &format!("{{\"phase\":\"{text}\",\"next_action\":\"x\"}}"),
+            );
+            let state = parse_project_state(&td.path().join(".planning"));
+            assert!(
+                state.stale_handoff.is_none(),
+                "{text}: no phase, so no PhaseBehind"
+            );
+        }
+        let identity = phase_identity::IdentityContext::default();
+        assert_eq!(handoff_phase_id(&serde_json::json!("x;y"), &identity), None);
+        // A numeric id is the numeric field's business, never an id.
+        assert_eq!(handoff_phase_id(&serde_json::json!(12), &identity), None);
     }
 
     // ---- bracket ids (ADR-612) ------------------------------------------------

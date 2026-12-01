@@ -2462,6 +2462,8 @@ mod tests {
             state_phase: None,
             written: None,
             reason: crate::state_reader::StaleHandoffReason::StateNewer,
+            phase_id: None,
+            state_phase_id: None,
         });
         stale.legacy_handoff_stale = true;
         let pause = || PauseScan {

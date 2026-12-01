@@ -368,12 +368,53 @@ pub fn extract_phase_id(text: &str, convention: PhaseIdConvention) -> Option<Str
         _ => trimmed,
     };
 
+    // Under bracket the `[CODE.MM] PP` form names a qualified phase (D-09). A
+    // bracket lead that is not canonical (`[GSD.2] 5`, a letter suffix) names no
+    // phase: the reader abstains rather than guess (D-03).
+    if convention == PhaseIdConvention::Bracket && body.starts_with('[') {
+        return bracket_prose_id(body);
+    }
+
     id_at_start
         .captures(body)
         // The same trailing-punctuation trim `parse_depends_on` applies, so
         // `Phase 19.` and `Phase 19,` yield what they name.
         .map(|caps| caps[1].trim_end_matches(['.', ',']).to_string())
         .filter(|id| !id.is_empty())
+}
+
+/// The qualified key a prose field leading with a bracket names: `[GSD.01] 01:
+/// Alpha review` is `GSD.01-01`, `[GSD.02] Phase 05` is `GSD.02-05`. The lead is
+/// the bracket reader intro ([`BRACKET_INTRO`]'s `[CODE.MM]` and optional `Phase`
+/// label) followed by the id token; `None` unless every segment is canonical
+/// ([`super::phase_identity::qualified_key`]).
+///
+/// gsd-core's `parsePhaseFromProse` (`src/phase-id.cts:2248-2263`, v1.24.0) reads
+/// a bare token only; a project's prose labels are rewritten by the bracket
+/// migration (`Stopped at: [GSD.01] 01: ...`), so this is the one place gsdmm
+/// reads the display form out of free text (D-09).
+fn bracket_prose_id(body: &str) -> Option<String> {
+    static LEAD: OnceLock<Regex> = OnceLock::new();
+    let lead = LEAD.get_or_init(|| {
+        Regex::new(
+            r"^\[([A-Za-z][A-Za-z0-9_]*)\.([1-9][0-9]{2,}|[0-9]{2})\][ \t]*(?:(?i-u:phase)\s+)?([0-9][0-9.]*[A-Za-z]?(?:\.[0-9]+)*)",
+        )
+        .unwrap()
+    });
+    let caps = lead.captures(body)?;
+    super::phase_identity::qualified_key(&caps[1], &caps[2], caps[3].trim_end_matches(['.', ',']))
+}
+
+/// Whether `number` is a backlog sentinel under `convention`: the bracket rule
+/// ([`super::phase_identity::is_bracket_sentinel`]) for a bracket project,
+/// [`is_sentinel_phase`] for every other.
+fn is_sentinel_under(convention: PhaseIdConvention, number: &str) -> bool {
+    match convention {
+        PhaseIdConvention::Bracket => super::phase_identity::is_bracket_sentinel(number),
+        PhaseIdConvention::Legacy | PhaseIdConvention::MilestonePrefixed => {
+            is_sentinel_phase(number)
+        }
+    }
 }
 
 /// Returns true when a phase number is a backlog sentinel that must be excluded
@@ -893,7 +934,7 @@ fn recognize_phase_line(
                  tally: Option<PlanTally>,
                  shape: EntryShape| {
         let number = number.to_string();
-        let phase = (!retired && !is_sentinel_phase(&number)).then(|| RoadmapPhase {
+        let phase = (!retired && !is_sentinel_under(convention, &number)).then(|| RoadmapPhase {
             number,
             name,
             description,
@@ -1834,7 +1875,20 @@ fn ends_field_continuation(line: &str) -> bool {
 /// matching entry wins. The heading suffix is not inspected — a delivered item
 /// reads `(PROMOTED AND DELIVERED)`, not `(BACKLOG)`, and is still its entry.
 pub fn phase_section(content: &str, phase_id: &str) -> Option<String> {
-    locate_phase_section(content, phase_id).map(|(_, text)| text)
+    locate_phase_section(content, phase_id, None).map(|(_, text)| text)
+}
+
+/// [`phase_section`] for a bracket project: a bare token (`05`, `05.03`) also
+/// finds the section of that phase in `active_milestone` (`GSD.02`, upper case,
+/// [`super::phase_identity::IdentityContext::active_milestone`]); a qualified id
+/// (`GSD.02-05`, `gsd.2-5`) finds its own as [`phase_section`] does. With `None`
+/// this is exactly [`phase_section`].
+pub fn phase_section_in(
+    content: &str,
+    phase_id: &str,
+    active_milestone: Option<&str>,
+) -> Option<String> {
+    locate_phase_section(content, phase_id, active_milestone).map(|(_, text)| text)
 }
 
 /// The 1-based line of the heading [`phase_section`] would open on — the line
@@ -1842,7 +1896,7 @@ pub fn phase_section(content: &str, phase_id: &str) -> Option<String> {
 /// (quick-260924-drx). The SAME locator as [`phase_section`], so the line and
 /// the displayed section cannot disagree about which entry is meant.
 pub fn phase_section_line(content: &str, phase_id: &str) -> Option<usize> {
-    locate_phase_section(content, phase_id).map(|(line, _)| line)
+    locate_phase_section(content, phase_id, None).map(|(line, _)| line)
 }
 
 /// `(1-based heading line, section text)` for [`phase_section`] and
@@ -1852,13 +1906,27 @@ pub fn phase_section_line(content: &str, phase_id: &str) -> Option<usize> {
 /// convention: upstream looks an already-known id up the same way
 /// (`phaseMarkdownRegexSource` reads `M-NN` unconditionally). The wanted key
 /// decides the match, so every legacy lookup is unchanged.
-fn locate_phase_section(content: &str, phase_id: &str) -> Option<(usize, String)> {
+fn locate_phase_section(
+    content: &str,
+    phase_id: &str,
+    active_milestone: Option<&str>,
+) -> Option<(usize, String)> {
     let want = phase_key(phase_id);
     let want_custom = is_custom_shaped(&want);
     let want_fold = custom_fold(&want);
     // A qualified bracket id (`GSD.02-05`) is found through the bracket heading
     // grammar, folded (`gsd.02-5` finds `### [GSD.02] 05:`).
-    let want_bracket = super::phase_identity::bracket_key(phase_id.trim());
+    // A bare token names a phase of the active milestone when one is given.
+    let want_bracket = super::phase_identity::bracket_key(phase_id.trim()).or_else(|| {
+        let active = active_milestone?;
+        let id = phase_id.trim();
+        let mut segments = id.split('.');
+        let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let (phase, sub) = (segments.next()?, segments.next());
+        (segments.next().is_none() && numeric(phase) && sub.is_none_or(numeric))
+            .then(|| super::phase_identity::bracket_key(&format!("{active}-{id}")))
+            .flatten()
+    });
     let mut in_fence = false;
     // (the entry's heading level, its 1-based heading line, its lines) once
     // the entry has opened.
@@ -1917,13 +1985,40 @@ fn locate_phase_section(content: &str, phase_id: &str) -> Option<(usize, String)
 /// (`Phase 0` / `Phase 999` / `999.x`) that must not be counted. The cell may
 /// carry a trailing label (e.g. `999. Backlog`), so only the leading token is
 /// inspected.
-fn is_progress_sentinel(phase_cell: &str) -> bool {
+fn is_progress_sentinel(phase_cell: &str, convention: PhaseIdConvention) -> bool {
+    // Under bracket a cell may lead with its `[CODE.MM]` tag (`[GSD.999] 01. Ice`,
+    // the display form): the tag's milestone decides, as it does for a heading.
+    if convention == PhaseIdConvention::Bracket {
+        if let Some(rest) = phase_cell.trim_start().strip_prefix('[') {
+            if let Some((tag, after)) = rest.split_once(']') {
+                let number = after
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('.');
+                if let Some((code, milestone)) = tag.split_once('.') {
+                    let key = super::phase_identity::qualified_key(
+                        code,
+                        milestone,
+                        &super::phase_identity::canonical_pad(number),
+                    );
+                    if let Some(key) = key {
+                        return super::phase_identity::is_bracket_sentinel(&key);
+                    }
+                    // A tag whose own phase is unreadable still names a milestone.
+                    return super::phase_identity::is_bracket_sentinel(&format!(
+                        "{code}.{milestone}-01"
+                    ));
+                }
+            }
+        }
+    }
     let token = phase_cell
         .split_whitespace()
         .next()
         .unwrap_or("")
         .trim_end_matches('.');
-    is_sentinel_phase(token)
+    is_sentinel_under(convention, token)
 }
 
 /// Split a markdown table row into trimmed cells, dropping the outer pipes.
@@ -2075,6 +2170,19 @@ fn normalize_milestone_token(value: &str) -> String {
 ///
 /// mod.rs prefers this over STATE.md frontmatter when present.
 pub fn roadmap_progress(content: &str, state_milestone: &str) -> Option<RoadmapProgress> {
+    roadmap_progress_in(content, state_milestone, PhaseIdConvention::Legacy)
+}
+
+/// [`roadmap_progress`] under `convention`: the sentinel rows the table leaves
+/// out are the convention's own ([`is_sentinel_under`]), so under
+/// [`PhaseIdConvention::Bracket`] a `[GSD.999]`-tagged or `999` row is not
+/// counted and a bare `0` row is (D-06). Every other convention reads exactly
+/// what [`roadmap_progress`] reads.
+pub fn roadmap_progress_in(
+    content: &str,
+    state_milestone: &str,
+    convention: PhaseIdConvention,
+) -> Option<RoadmapProgress> {
     let lines: Vec<&str> = content.lines().collect();
 
     // #5761: the section is the first level-2 heading outside fenced code whose
@@ -2165,7 +2273,7 @@ pub fn roadmap_progress(content: &str, state_milestone: &str) -> Option<RoadmapP
             .map(String::as_str)
             .unwrap_or("")
             .trim();
-        if phase_cell.is_empty() || is_progress_sentinel(phase_cell) {
+        if phase_cell.is_empty() || is_progress_sentinel(phase_cell, convention) {
             continue;
         }
         progress.total_phases += 1;
@@ -2484,6 +2592,34 @@ fn same_milestone(a: &str, b: &str) -> bool {
 /// - Its template (`templates/roadmap.md:145-152`) shows only legacy
 ///   `Phases 1-4` bullets.
 pub fn roadmap_milestones(content: &str, mode: impl Into<ScanMode>) -> Vec<RoadmapMilestone> {
+    roadmap_milestones_in(content, mode, "")
+}
+
+/// [`roadmap_milestones`] with STATE.md's `milestone:` (`state_milestone`).
+///
+/// Only a bracket project reads it (D-08). Under [`PhaseIdConvention::Bracket`] a
+/// heading of level 2-3 that is a bracket followed by a **name**
+/// (`## [GSD.02] Foundation`, never a phase heading such as `### [GSD.02] 05:`)
+/// opens a milestone of its own, and its section runs to the next bracket
+/// milestone heading of another id ([`isBracketMilestoneBoundary`],
+/// `src/roadmap-parser.cts:502-514`, v1.24.0): a heading of the **same** id
+/// (`## [GSD.02] Foundation (Phase Details)`) continues it, and a bracket phase
+/// heading never ends it, at any level. Its scope is the qualified keys (and
+/// migration-window numeric ids) of the phases nested in it, so
+/// [`milestone_index_of`] tells `GSD.01-05` from `GSD.02-05`.
+///
+/// When no milestone is labelled by `state_milestone` (no `vX.Y` heading names
+/// it), the first name-only bracket milestone whose `MM` is STATE's major, padded
+/// to two digits, is the active one: port of `bracketFallbackHeadingMatches`
+/// (`src/roadmap-parser.cts:1450-1477`, v1.24.0). It is labelled
+/// `{STATE's first token} {its name}` (`v2.0 Foundation`) so STATE.md's
+/// `milestone: v2.0` finds it through [`active_milestone_index`] [inferred]: the
+/// label is the one handle that function matches on.
+pub fn roadmap_milestones_in(
+    content: &str,
+    mode: impl Into<ScanMode>,
+    state_milestone: &str,
+) -> Vec<RoadmapMilestone> {
     let mode = mode.into();
     let convention = mode.convention;
     let ms_heading = Regex::new(r"(?i)^##[ \t]+Milestones\b").unwrap();
@@ -2600,6 +2736,19 @@ pub fn roadmap_milestones(content: &str, mode: impl Into<ScanMode>) -> Vec<Roadm
     let mut in_ms_section = false;
     // The open heading scope: (heading level, index into `raw`).
     let mut scope: Option<(usize, usize)> = None;
+    // Under bracket: the id (`GSD.02`) of the open name-only milestone scope, and
+    // every such milestone as (index into `raw`, its `MM` as written).
+    let mut scope_bracket: Option<String> = None;
+    let mut bracket_milestones: Vec<(usize, String)> = Vec::new();
+    let bracket_intro =
+        Regex::new(r"(?i)^\[([A-Z][A-Z0-9_]*)\.([1-9][0-9]{2,}|[0-9]{2})\]").unwrap();
+    // `BRACKET_PHASE_TAIL_RE` (`src/roadmap-parser.cts:470-473`): a bracket phase
+    // heading is a bracket followed by a number-then-colon (`[GSD.02] 05:`,
+    // `[GSD.02] 05.03:`) or by a `Phase` label.
+    let bracket_phase_tail = Regex::new(
+        r"(?i)^\[[A-Z][A-Z0-9_]*\.(?:[1-9][0-9]{2,}|[0-9]{2})\][ \t]*(?:(?i-u:phase)\s+[\w][\w.-]*|[0-9][\w.-]*)(?:\s*\([^)\n]{0,200}\))?\s*:",
+    )
+    .unwrap();
     let mut scoped: Vec<(usize, String)> = Vec::new();
     let lines: Vec<&str> = content.lines().collect();
     let fenced = fenced_line_mask(&lines);
@@ -2614,8 +2763,31 @@ pub fn roadmap_milestones(content: &str, mode: impl Into<ScanMode>) -> Vec<Roadm
         }
         if let Some(caps) = any_heading.captures(line) {
             let level = caps[1].len();
-            if scope.is_some_and(|(open, _)| level <= open) {
+            // A bracket milestone heading: a bracket followed by a name, at level
+            // 3 or above (`isBracketMilestoneBoundary`'s depth ceiling).
+            let bracket_heading = (convention == PhaseIdConvention::Bracket && level <= 3)
+                .then(|| bracket_intro.captures(&caps[2]))
+                .flatten()
+                .filter(|_| !bracket_phase_tail.is_match(&caps[2]))
+                .map(|b| {
+                    (
+                        format!("{}.{}", b[1].to_ascii_uppercase(), &b[2]),
+                        b[2].to_string(),
+                    )
+                });
+            // A heading naming the open bracket milestone's own id continues it.
+            if let (Some((id, _)), Some(open_id), Some(_)) =
+                (&bracket_heading, &scope_bracket, scope)
+            {
+                if id == open_id {
+                    continue;
+                }
+            }
+            // A bracket phase heading never ends a bracket milestone's section.
+            let keeps_scope = scope_bracket.is_some() && phase_heading.is_match(line);
+            if !keeps_scope && scope.is_some_and(|(open, _)| level <= open) {
                 scope = None;
+                scope_bracket = None;
             }
             if in_ms_section && ms_boundary.is_match(line) {
                 in_ms_section = false;
@@ -2639,6 +2811,18 @@ pub fn roadmap_milestones(content: &str, mode: impl Into<ScanMode>) -> Vec<Roadm
                     scope = Some((level, at));
                 }
                 continue;
+            }
+            if !is_phase && (2..=3).contains(&level) {
+                if let Some((id, milestone)) = bracket_heading {
+                    let label = cut_label(text);
+                    if !label.is_empty() {
+                        let at = push(label, line, false);
+                        bracket_milestones.push((at, milestone));
+                        scope = Some((level, at));
+                        scope_bracket = Some(id);
+                    }
+                    continue;
+                }
             }
         }
 
@@ -2682,6 +2866,33 @@ pub fn roadmap_milestones(content: &str, mode: impl Into<ScanMode>) -> Vec<Roadm
         if let Some((_, m)) = raw.get_mut(at) {
             if !m.scoped_phases.contains(&key) {
                 m.scoped_phases.push(key);
+            }
+        }
+    }
+
+    // Under bracket, when no milestone is labelled by STATE's `milestone:`, the
+    // first name-only bracket milestone whose `MM` is STATE's major is the
+    // active one (`bracketFallbackHeadingMatches`).
+    if convention == PhaseIdConvention::Bracket {
+        let wanted = state_milestone.trim();
+        let named = raw.iter().any(|(label, _)| {
+            label.trim().eq_ignore_ascii_case(wanted)
+                || label
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|tok| tok.eq_ignore_ascii_case(wanted))
+        });
+        let after_v = wanted.strip_prefix(['v', 'V']).unwrap_or(wanted);
+        let major: String = after_v.chars().take_while(char::is_ascii_digit).collect();
+        if !wanted.is_empty() && !named && !major.is_empty() {
+            let want = super::phase_identity::canonical_pad(&major);
+            let first = bracket_milestones
+                .iter()
+                .find(|(_, milestone)| *milestone == want);
+            if let (Some((at, _)), Some(token)) = (first, wanted.split_whitespace().next()) {
+                let label = format!("{token} {}", raw[*at].0);
+                raw[*at].1.label = crate::text::Untrusted::from_untrusted_source(label.clone());
+                raw[*at].0 = label;
             }
         }
     }
@@ -5668,6 +5879,210 @@ Plans:
             bracket_deps("07", "[GSD.01] Phase 05 and 06"),
             ["GSD.01-05", "GSD.01-06"]
         );
+    }
+
+    // ---- bracket readers in full (RESEARCH M4) ---------------------------------
+
+    #[test]
+    fn the_measured_m4_heading_table_reads_as_the_oracle_does() {
+        let roadmap = "## v2.0 Foundation\n\n\
+            ### [GSD.02] Phase 01: Word form\n\n\
+            ### Phase [GSD.02] 02: Word first\n\n\
+            ### [gsd.02] 03: Lower\n\n\
+            ### [GSD.2] 04: Unpadded\n\n\
+            ### Phase 09: Legacy in window\n\n\
+            ### [GSD.02] 06 - Dash form\n\n\
+            ### [GSD.02] 05: Real work\n\n\
+            ### [GSD.02] 05.03: Sub\n";
+        let phases = parse_roadmap_phases(roadmap, BRACKET);
+        assert_eq!(
+            numbers(&phases),
+            ["GSD.02-01", "GSD.02-03", "09", "GSD.02-05", "GSD.02-05.03"]
+        );
+    }
+
+    #[test]
+    fn bracket_width_boundaries_follow_the_canonical_segment_rule() {
+        // Two digits, or three or more with no leading zero, in each segment.
+        let read = |heading: &str| -> Vec<String> {
+            parse_roadmap_phases(&format!("## v2.0 X\n\n### {heading}\n"), BRACKET)
+                .into_iter()
+                .map(|p| p.number)
+                .collect()
+        };
+        for (heading, expected) in [
+            ("[GSD.99] 01: A", vec!["GSD.99-01"]),
+            ("[GSD.100] 01: A", vec!["GSD.100-01"]),
+            ("[GSD.02] 100: A", vec!["GSD.02-100"]),
+            ("[GSD.02] 99: A", vec!["GSD.02-99"]),
+            // A canonical bracket id, but the backlog sentinel: not listed.
+            ("[GSD.00] 02: A", vec![]),
+        ] {
+            assert_eq!(read(heading), expected, "{heading}");
+        }
+        for malformed in [
+            "[GSD.099] 01: A",
+            "[GSD.002] 01: A",
+            "[GSD.002] 05: A",
+            "[GSD.02] 005: A",
+            "[GSD.02] 05.3: A",
+            "[GSD.02] 5: A",
+            "[GSD.02] 05.003: A",
+        ] {
+            assert_eq!(read(malformed), Vec::<String>::new(), "{malformed}");
+        }
+        // A 30-digit phase segment is canonical text: read, never parsed.
+        let long = format!("[GSD.02] {}: A", "9".repeat(30));
+        assert_eq!(read(&long), [format!("GSD.02-{}", "9".repeat(30))]);
+    }
+
+    #[test]
+    fn bracket_checklist_rows_set_status_in_every_form_gsd_core_writes() {
+        let roadmap = "## v2.0 X\n\n\
+            - [x] **[GSD.02] 01: Setup**\n\
+            - [ ] [GSD.02] Phase 05: X\n\
+            - [x] **[GSD.02] Phase 06: Wordy**\n\n\
+            ### [GSD.02] 01: Setup\n\n### [GSD.02] 05: X\n\n### [GSD.02] 06: Wordy\n";
+        let phases = parse_roadmap_phases(roadmap, BRACKET);
+        let done = |id: &str| phases.iter().find(|p| p.number == id).unwrap().completed;
+        assert!(done("GSD.02-01"));
+        assert!(!done("GSD.02-05"));
+        assert!(done("GSD.02-06"));
+        assert_eq!(phases.len(), 3, "a heading and its row are one phase");
+    }
+
+    #[test]
+    fn bracket_sentinels_are_left_out_of_phases_and_progress() {
+        let roadmap = "## v2.0 X\n\n\
+            ### [GSD.00] 02: Pre\n\n\
+            ### [GSD.999] 01: Ice\n\n\
+            ### [gsd.999] 07: Ice\n\n\
+            ### [GSD.02] 999: Late\n\n\
+            ### Phase 999.1: Legacy icebox\n\n\
+            ### Phase 0: Legacy zero\n\n\
+            ### [GSD.02] 01: Real\n";
+        let phases = parse_roadmap_phases(roadmap, BRACKET);
+        // `[GSD.02] 999` is tagged milestone 02, so a real phase; a bare `0` is
+        // a real phase under bracket; a leading `999` is a sentinel.
+        assert_eq!(numbers(&phases), ["GSD.02-999", "0", "GSD.02-01"]);
+        // The same ROADMAP under Legacy reads no bracket phase, and `0` is a
+        // sentinel there (unchanged).
+        assert_eq!(
+            numbers(&parse_roadmap_phases(roadmap, PhaseIdConvention::Legacy)),
+            Vec::<&str>::new()
+        );
+
+        let progress = "## Progress\n\n\
+            | Phase | Plans Complete | Status | Completed |\n\
+            |-------|----------------|--------|-----------|\n\
+            | [GSD.02] 01. Real | 1/1 | Complete | x |\n\
+            | [GSD.999] 01. Ice | 0/1 | Not started | |\n\
+            | [GSD.00] 02. Pre | 0/1 | Not started | |\n\
+            | 999.1 Legacy icebox | 0/1 | Not started | |\n\
+            | 0. Zero | 0/1 | Not started | |\n";
+        let bracket = roadmap_progress_in(progress, "", BRACKET).unwrap();
+        assert_eq!(bracket.total_phases, 2, "the real phase and the bare zero");
+        assert_eq!(bracket.completed_phases, 1);
+        // Every other convention reads the table exactly as before.
+        let legacy = roadmap_progress(progress, "").unwrap();
+        assert_eq!(legacy.total_phases, 3);
+    }
+
+    #[test]
+    fn bracket_prose_reads_the_display_form_and_abstains_on_a_malformed_one() {
+        for (text, expected) in [
+            ("[GSD.01] 01: Alpha review", Some("GSD.01-01")),
+            ("[GSD.02] Phase 05", Some("GSD.02-05")),
+            ("Phase 09", Some("09")),
+            ("[GSD.02] 05.03: Sub", Some("GSD.02-05.03")),
+            ("[GSD.2] 05: Unpadded", None),
+            ("[GSD.02] 5: Unpadded", None),
+            ("[GSD.02] Foundation", None),
+        ] {
+            assert_eq!(
+                extract_phase_id(text, BRACKET).as_deref(),
+                expected,
+                "{text}"
+            );
+        }
+        // Legacy and `M-NN` do not read the display form at all.
+        assert_eq!(
+            extract_phase_id("[GSD.01] 01: Alpha", PhaseIdConvention::Legacy),
+            None
+        );
+    }
+
+    const NAME_ONLY: &str = "# Roadmap\n\n\
+        ## [GSD.01] Setup\n\n\
+        ### [GSD.01] 05: Old\n\n**Goal**: old goal\n\n\
+        ## [GSD.02] Foundation\n\n\
+        ### [GSD.02] 01: Real\n\n**Goal**: real goal\n\n\
+        ### Phase 12: Window\n\n\
+        ## [GSD.02] Foundation (Phase Details)\n\n\
+        ### [GSD.02] 05: More\n\n**Goal**: more goal\n\n\
+        ## [GSD.03] Next\n\n\
+        ### [GSD.03] 01: Later\n";
+
+    #[test]
+    fn a_name_only_bracket_milestone_is_found_by_states_major_and_scopes_its_phases() {
+        let milestones = roadmap_milestones_in(NAME_ONLY, BRACKET, "v2.0");
+        let labels: Vec<&str> = milestones
+            .iter()
+            .map(|m| m.label.as_raw_for_logic_only())
+            .collect();
+        assert_eq!(labels, ["Setup", "v2.0 Foundation", "Next"]);
+        assert_eq!(milestones[0].scoped_phases, ["GSD.01-05"]);
+        // The `(Phase Details)` heading continues the section, and a legacy
+        // heading in the window scopes by its key.
+        assert_eq!(
+            milestones[1].scoped_phases,
+            ["GSD.02-01", "12", "GSD.02-05"]
+        );
+        assert_eq!(milestones[2].scoped_phases, ["GSD.03-01"]);
+        assert_eq!(active_milestone_index(&milestones, "v2.0"), Some(1));
+        assert_eq!(milestone_index_of(&milestones, "GSD.02-05"), Some(1));
+        assert_eq!(milestone_index_of(&milestones, "GSD.01-05"), Some(0));
+        // Without STATE's milestone no name-only milestone is the active one.
+        let unnamed = roadmap_milestones_in(NAME_ONLY, BRACKET, "");
+        assert_eq!(unnamed[1].label.as_raw_for_logic_only(), "Foundation");
+        // A milestone STATE names by `vX.Y` heading keeps that heading.
+        let versioned =
+            "## [GSD.02] v2.0\n\n### [GSD.02] 01: A\n\n## [GSD.03] Next\n\n### [GSD.03] 01: B\n";
+        let ms = roadmap_milestones_in(versioned, BRACKET, "v2.0");
+        assert_eq!(ms[0].label.as_raw_for_logic_only(), "v2.0");
+        assert_eq!(ms[1].label.as_raw_for_logic_only(), "Next");
+    }
+
+    #[test]
+    fn a_bracket_phase_heading_at_the_milestones_own_level_does_not_end_it() {
+        let roadmap = "### [GSD.02] Foundation\n\n### [GSD.02] 01: A\n\n### [GSD.02] 05.03: B\n\n\
+                       ### [GSD.03] Later\n\n### [GSD.03] 01: C\n";
+        let ms = roadmap_milestones_in(roadmap, BRACKET, "v2.0");
+        assert_eq!(ms[0].scoped_phases, ["GSD.02-01", "GSD.02-05.03"]);
+        assert_eq!(ms[1].scoped_phases, ["GSD.03-01"]);
+    }
+
+    #[test]
+    fn a_bracket_section_is_found_by_a_bare_token_in_the_active_milestone() {
+        let goals = parse_phase_goals(NAME_ONLY, BRACKET);
+        assert_eq!(
+            goals.get("GSD.02-05").map(|g| g.as_raw_for_logic_only()),
+            Some("more goal")
+        );
+        assert_eq!(
+            goals.get("GSD.01-05").map(|g| g.as_raw_for_logic_only()),
+            Some("old goal")
+        );
+        let qualified = phase_section_in(NAME_ONLY, "GSD.02-05", Some("GSD.02")).unwrap();
+        let bare = phase_section_in(NAME_ONLY, "05", Some("GSD.02")).unwrap();
+        assert!(qualified.starts_with("### [GSD.02] 05: More"));
+        assert_eq!(bare, qualified);
+        // Without an active milestone a bare token finds nothing; a qualified
+        // id of another milestone finds its own.
+        assert_eq!(phase_section_in(NAME_ONLY, "05", None), None);
+        assert!(phase_section_in(NAME_ONLY, "GSD.01-05", Some("GSD.02"))
+            .unwrap()
+            .contains("old goal"));
     }
 
     #[test]

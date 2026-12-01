@@ -534,6 +534,43 @@ fn cmp_bracket(a: &BracketParts<'_>, b: &BracketParts<'_>) -> Ordering {
         })
 }
 
+/// Whether `id` is a backlog sentinel under the bracket convention. Port of
+/// `isSentinelPhaseId(x, 'bracket')` (`src/phase-id.cts:968-1010`, v1.24.0):
+///
+/// - a **tagged** id (`GSD.00-02`, `GSD.999-01`, `gsd.999-07`) is a sentinel iff
+///   its milestone integer is `0` (backlog) or `999` (icebox), the code folded
+///   to upper case first (`foldBracketId`). The milestone is compared as de-padded
+///   text, never through a fixed-width integer parse (T-40-07);
+/// - an **untagged** id (`999.1`, `0999`, a bare `0`) is a sentinel only when its
+///   leading integer is `999`: under the bracket convention milestone `0` is
+///   expressed only through a tag, so a bare `0` is a real phase.
+///
+/// A stored key whose tag is non-canonical (`GSD.002-01`) is not tagged here and
+/// reads as the untagged text it is (its leading digits are not a leading
+/// integer, so it is no sentinel).
+pub fn is_bracket_sentinel(id: &str) -> bool {
+    let id = id.trim();
+    if let Some(parts) = bracket_parts(id) {
+        let milestone = depad(parts.milestone);
+        return milestone == "0" || milestone == "999";
+    }
+    // `stripProjectCodePrefix`: `^[A-Z][A-Z0-9_]*-(?=\d)`, case-insensitive.
+    let rest = match id.split_once('-') {
+        Some((prefix, rest))
+            if prefix.starts_with(|c: char| c.is_ascii_alphabetic())
+                && prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && rest.starts_with(|c: char| c.is_ascii_digit()) =>
+        {
+            rest
+        }
+        _ => id,
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    !digits.is_empty() && depad(&digits) == "999"
+}
+
 impl IdentityContext {
     /// Resolve the context for one snapshot. `roadmap` is ROADMAP.md's text
     /// (`None` when unreadable); `planning_dir` is the directory holding
@@ -1016,12 +1053,21 @@ impl IdentityContext {
     /// **Bracket keys** order by (milestone, phase, sub-phase) numerically
     /// ([`cmp_digits`]: by length, then text, so no integer parse can wrap):
     /// `GSD.01-99 < GSD.02-05 < GSD.02-05.03 < GSD.02-10 < GSD.100-01`. A bracket
-    /// key against any other id falls to the numeric rule below (the full
-    /// ordering table and the migration-window rule are 40-03's).
+    /// key against a numeric id orders the numeric id as a phase of the active
+    /// milestone (the migration window: `09` after `GSD.02-05`, before
+    /// `GSD.02-10`; [`Self::bracket_order_text`], [inferred, D-05]). Two numeric
+    /// ids keep the numeric rule below, and with no active milestone so does a
+    /// bracket key against a numeric id.
     pub fn cmp(&self, a: &str, b: &str) -> Ordering {
-        if self.is_bracket() {
-            if let (Some(x), Some(y)) = (bracket_parts(a.trim()), bracket_parts(b.trim())) {
-                return cmp_bracket(&x, &y);
+        if self.is_bracket()
+            && (bracket_parts(a.trim()).is_some() || bracket_parts(b.trim()).is_some())
+        {
+            // Any pair with a bracket key orders as bracket keys (D-05); two
+            // numeric ids keep the numeric rule below.
+            if let (Some(x), Some(y)) = (self.bracket_order_text(a), self.bracket_order_text(b)) {
+                if let (Some(x), Some(y)) = (bracket_parts(&x), bracket_parts(&y)) {
+                    return cmp_bracket(&x, &y);
+                }
             }
         }
         if self.has_custom_order() {
@@ -1045,10 +1091,44 @@ impl IdentityContext {
         }
     }
 
+    /// The bracket text `id` orders by: a qualified key as written, and a numeric
+    /// id (`09`, `9.1`: the migration window) as a phase of the active milestone
+    /// [inferred, D-05]. `None` for anything else, and for a numeric id when no
+    /// milestone is active, so such an id falls to the numeric rule.
+    ///
+    /// Upstream sorts a mixed list with `localeCompare`, which is not a
+    /// meaningful order; reading a legacy-numbered phase as a phase of the
+    /// milestone the project is in is the one reading the migration window
+    /// supports (`roadmap upgrade` relabels the active milestone's phases).
+    fn bracket_order_text(&self, id: &str) -> Option<String> {
+        let id = id.trim();
+        if bracket_parts(id).is_some() {
+            return Some(id.to_string());
+        }
+        let active = self.active_milestone.as_deref()?;
+        let mut segments = id.split('.');
+        let phase = segments.next()?;
+        let sub = segments.next();
+        let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if segments.next().is_some() || !numeric(phase) || sub.is_some_and(|s| !numeric(s)) {
+            return None;
+        }
+        Some(match sub {
+            Some(sub) => format!("{active}-{phase}.{sub}"),
+            None => format!("{active}-{phase}"),
+        })
+    }
+
     /// Whether `id` is a backlog sentinel. A legacy-shaped id follows the
     /// numeric rule (`0`, `999`, `999.x`, `M-0`), exactly as today; a custom id
-    /// of a custom project is never a sentinel (D-06).
+    /// of a custom project is never a sentinel (D-06). **Under the bracket
+    /// convention** the rule is [`is_bracket_sentinel`] (milestone `00` and `999`
+    /// of a tagged id, a leading `999` of an untagged one), so a sentinel key
+    /// gets no command spelling and is left out of phases, progress and counts.
     pub fn is_sentinel(&self, id: &str) -> bool {
+        if self.is_bracket() {
+            return is_bracket_sentinel(id);
+        }
         if self.is_custom() && is_custom_shaped(id.trim()) {
             return false;
         }
@@ -1893,5 +1973,84 @@ mod tests {
             IdentityContext::build(custom, None, &planning, "v2.0").active_milestone,
             None
         );
+    }
+
+    #[test]
+    fn bracket_sentinels_follow_is_sentinel_phase_id_for_bracket() {
+        let ctx = bracket_ctx("v2.0");
+        for sentinel in [
+            "GSD.00-02",
+            "GSD.999-01",
+            "gsd.999-07",
+            "999",
+            "999.1",
+            "0999.1",
+            "M-999",
+        ] {
+            assert!(ctx.is_sentinel(sentinel), "{sentinel}");
+        }
+        for real in [
+            "GSD.02-999",
+            "GSD.02-05",
+            "GSD.100-01",
+            "GSD.002-01",
+            "GSD.0-02-x",
+            "0",
+            "00",
+            "0.5",
+            "09",
+            "12",
+        ] {
+            assert!(!ctx.is_sentinel(real), "{real}");
+        }
+        // A sentinel key gets no command spelling, a real one does.
+        assert_eq!(ctx.command_spelling("GSD.999-01"), None);
+        assert_eq!(ctx.command_spelling("GSD.00-02"), None);
+        assert_eq!(ctx.command_spelling("GSD.02-05").as_deref(), Some("05"));
+        // A non-bracket project keeps the numeric rule: a bare `0` is a sentinel.
+        let legacy = IdentityContext::default();
+        assert!(legacy.is_sentinel("0"));
+        assert!(legacy.is_sentinel("999.2"));
+    }
+
+    #[test]
+    fn a_numeric_id_in_the_migration_window_orders_as_a_phase_of_the_active_milestone() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let ctx = bracket_ctx("v2.0");
+        assert_eq!(ctx.cmp("GSD.02-05", "09"), Less);
+        assert_eq!(ctx.cmp("09", "GSD.02-10"), Less);
+        assert_eq!(ctx.cmp("09", "GSD.02-09"), Equal);
+        assert_eq!(ctx.cmp("9.1", "GSD.02-09"), Greater);
+        // Another milestone's keys order by milestone first.
+        assert_eq!(ctx.cmp("GSD.01-99", "09"), Less);
+        assert_eq!(ctx.cmp("09", "GSD.03-01"), Less);
+        // Two numeric ids keep the numeric rule.
+        assert_eq!(ctx.cmp("9", "10"), Less);
+        assert_eq!(ctx.cmp("7.10", "7.1"), Greater);
+        // A 30-digit phase orders after `GSD.02-99` and does not panic.
+        let long = format!("GSD.02-{}", "9".repeat(30));
+        assert_eq!(ctx.cmp(&long, "GSD.02-99"), Greater);
+        assert_eq!(ctx.cmp("GSD.02-99", &long), Less);
+        // With no active milestone a numeric id keeps the numeric rule (first).
+        assert_eq!(bracket_ctx("next").cmp("09", "GSD.02-05"), Less);
+    }
+
+    #[test]
+    fn bracket_prose_reads_the_display_form_and_abstains_when_it_cannot_qualify() {
+        let ctx = bracket_ctx("v2.0");
+        assert_eq!(
+            ctx.phase_from_prose("[GSD.01] 01: Alpha review").as_deref(),
+            Some("GSD.01-01")
+        );
+        assert_eq!(
+            ctx.phase_from_prose("Phase [GSD.02] 05").as_deref(),
+            Some("GSD.02-05")
+        );
+        assert_eq!(
+            ctx.phase_from_prose("Phase 05").as_deref(),
+            Some("GSD.02-05")
+        );
+        assert_eq!(ctx.phase_from_prose("[GSD.2] 05: x"), None);
+        assert_eq!(ctx.phase_from_prose("[GSD.02] Foundation"), None);
     }
 }
