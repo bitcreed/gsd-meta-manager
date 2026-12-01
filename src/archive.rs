@@ -360,6 +360,157 @@ pub fn load_milestone_by_key(planning_dir: &Path, key: &str) -> MilestoneArchive
     }
 }
 
+/// The file-name suffix of a milestone's per-repository release map:
+/// `<version>-RELEASE-MAP.json`, next to `<version>-ROADMAP.md`
+/// (gsd-core v1.24.0 `releaseMapArchivePath`, src/milestone-release-map.cts:182-185).
+pub const RELEASE_MAP_SUFFIX: &str = "-RELEASE-MAP.json";
+
+/// What Docs › Milestones shows for a milestone's release map (gsd-core #5706,
+/// epic #3628), as a badge after the milestone's row.
+///
+/// gsd-core's `milestone complete <version> --release-map <file> --confirm`
+/// writes `<version>-RELEASE-MAP.json` into the milestone archive directory
+/// (src/milestone.cts:1011-1012; the workstream base when `GSD_WORKSTREAM` is
+/// set, so `.planning/workstreams/<ws>/milestones/`). The workflow passes it only
+/// for `git.repo_tagging: per_repo` with sub-repos. The document is
+/// `{ "version", "entries": [{ repo, release, reference, environment, status,
+/// tag }] }` (src/milestone-release-map.cts:187-190, :35-42).
+///
+/// The badge carries counts and authored ASCII words only, never a string from
+/// the file, so it needs no `Untrusted` carrier and the render-escape guard has
+/// nothing to cover (quick task 261201-89k, I-89k-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseMapBadge {
+    /// A usable map: how many repositories it records, and how many of them
+    /// carry the tag (`tag` is `created` or `already_tagged`).
+    Recorded { repos: usize, tagged: usize },
+    /// A file is there but cannot be used (I-89k-3).
+    Unreadable,
+}
+
+impl ReleaseMapBadge {
+    /// The badge text: `release map: 3 repos, 2 tagged` (`repo` for exactly
+    /// one) or `release map unreadable`. ASCII only (I-89k-7).
+    pub fn label(&self) -> String {
+        match *self {
+            Self::Recorded { repos, tagged } => {
+                let noun = if repos == 1 { "repo" } else { "repos" };
+                format!("release map: {repos} {noun}, {tagged} tagged")
+            }
+            Self::Unreadable => "release map unreadable".to_string(),
+        }
+    }
+}
+
+/// Count a release-map document for the badge.
+///
+/// The document must be a JSON object whose `entries` member is an array of
+/// objects, else [`ReleaseMapBadge::Unreadable`]. `repos` is the entry count;
+/// `tagged` counts entries whose `tag` is the string `created` or
+/// `already_tagged`.
+pub fn parse_release_map(text: &str) -> ReleaseMapBadge {
+    let Ok(serde_json::Value::Object(doc)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return ReleaseMapBadge::Unreadable;
+    };
+    let Some(serde_json::Value::Array(entries)) = doc.get("entries") else {
+        return ReleaseMapBadge::Unreadable;
+    };
+    let mut tagged = 0;
+    for entry in entries {
+        let Some(entry) = entry.as_object() else {
+            return ReleaseMapBadge::Unreadable;
+        };
+        if matches!(
+            entry.get("tag").and_then(serde_json::Value::as_str),
+            Some("created" | "already_tagged")
+        ) {
+            tagged += 1;
+        }
+    }
+    ReleaseMapBadge::Recorded {
+        repos: entries.len(),
+        tagged,
+    }
+}
+
+/// Read `<milestones_dir>/<version>-RELEASE-MAP.json` for the badge: `None` when
+/// there is no such file (upstream reads that as "no map", never an error),
+/// `Some(Unreadable)` when it is there but cannot be read or used (I-89k-3).
+///
+/// Reads through [`crate::state_reader::disk_status::read_text_file`]: an
+/// `O_NONBLOCK` open (a FIFO cannot park the discovery task), a regular-file
+/// check on the open handle, and a 1 MiB cap on metadata and on the read, which
+/// equals upstream's `MAX_RELEASE_MAP_FILE_BYTES` (I-89k-6). Never
+/// `std::fs::read_to_string`: it is unbounded and blocks on a FIFO.
+pub fn read_release_map(milestones_dir: &Path, version: &str) -> Option<ReleaseMapBadge> {
+    let path = milestones_dir.join(format!("{version}{RELEASE_MAP_SUFFIX}"));
+    match crate::state_reader::disk_status::read_text_file(&path) {
+        Ok(text) => Some(parse_release_map(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(ReleaseMapBadge::Unreadable),
+    }
+}
+
+/// The release-map badge of every milestone key that has a map on disk, keyed by
+/// the milestone key. Keys without a map are absent. Blocking I/O: call it from
+/// the discovery's `spawn_blocking`, never from the render path.
+///
+/// Each key is resolved through [`parse_milestone_key`] first, so a key can never
+/// walk out of the project (T-89k-04).
+pub fn release_map_badges(
+    planning_dir: &Path,
+    keys: &[String],
+) -> std::collections::HashMap<String, ReleaseMapBadge> {
+    let mut badges = std::collections::HashMap::new();
+    for key in keys {
+        let badge = match parse_milestone_key(key) {
+            Some(MilestoneSource::Root { version }) => {
+                read_release_map(&planning_dir.join("milestones"), version)
+            }
+            _ => None,
+        };
+        if let Some(badge) = badge {
+            badges.insert(key.clone(), badge);
+        }
+    }
+    badges
+}
+
+/// Output of gsd-core 1.24.0 `milestone complete v1.2 --release-map map.json
+/// --confirm`, byte for byte (2-space indent, trailing newline); shared by the
+/// unit tests here and the App-level tests.
+#[cfg(test)]
+pub(crate) const RELEASE_MAP_FIXTURE_GSD_1_24_0: &str = r#"{
+  "version": "v1.2",
+  "entries": [
+    {
+      "repo": "api",
+      "release": "2.4.0",
+      "reference": "abc1234",
+      "environment": "production",
+      "status": "released",
+      "tag": "created"
+    },
+    {
+      "repo": "web",
+      "release": null,
+      "reference": null,
+      "environment": null,
+      "status": "deployed",
+      "tag": "already_tagged"
+    },
+    {
+      "repo": "docs",
+      "release": null,
+      "reference": null,
+      "environment": null,
+      "status": "unreleased",
+      "tag": "skipped"
+    }
+  ]
+}
+"#;
+
 /// A workstream's ACTIVE milestone: the docs sitting directly in its planning
 /// directory (`*.md`, plus `HANDOFF.json` when present; `config.json`,
 /// `state.json` and `milestone.lock` are machine state, not docs) and its

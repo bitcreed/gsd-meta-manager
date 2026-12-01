@@ -4597,9 +4597,12 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
                 let alias_owned = alias.to_string();
                 tokio::task::spawn_blocking(move || {
                     let milestones = crate::archive::discover_all_milestones(&planning_dir);
+                    let release_maps =
+                        crate::archive::release_map_badges(&planning_dir, &milestones);
                     let _ = tx.send(Action::ArchiveMilestonesDiscovered {
                         alias: alias_owned,
                         milestones,
+                        release_maps,
                     });
                 });
             }
@@ -9184,11 +9187,18 @@ impl DetailScreen {
                         // whole class). A milestone key scanned out of
                         // `.planning/` directory and file names: a version, or
                         // a workstream's directory name, labelled by
-                        // `archive_milestone_span` (which escapes it).
-                        ListItem::new(Line::from(archive_milestone_span(
-                            v.as_raw_for_logic_only(),
-                            project_state,
-                        )))
+                        // `archive_milestone_span` (which escapes it). The
+                        // release-map badge after it carries counts and
+                        // authored words only, no third-party string.
+                        let key = v.as_raw_for_logic_only();
+                        let mut spans = vec![archive_milestone_span(key, project_state)];
+                        if let Some(badge) = cache.archive_release_maps.get(key) {
+                            spans.push(Span::styled(
+                                format!("  {}", badge.label()),
+                                Style::default().add_modifier(Modifier::DIM),
+                            ));
+                        }
+                        ListItem::new(Line::from(spans))
                     })
                     .collect();
                 let list = List::new(items)
@@ -38064,12 +38074,17 @@ mod tests {
     /// Apply an archive action the way `App::update` does.
     fn apply_archive_action(ctx: &mut AppContext, action: Action) {
         match action {
-            Action::ArchiveMilestonesDiscovered { alias, milestones } => {
+            Action::ArchiveMilestonesDiscovered {
+                alias,
+                milestones,
+                release_maps,
+            } => {
                 let cache = ctx.view_cache.entry(alias).or_default();
                 cache.archive_milestones = milestones
                     .into_iter()
                     .map(Untrusted::from_untrusted_source)
                     .collect();
+                cache.archive_release_maps = release_maps;
                 cache.archive_loading = false;
             }
             Action::ArchiveLoaded {
