@@ -2168,8 +2168,60 @@ Then, in priority order:
       (`Refused: <role> is not a safe role id; nothing started`), as it re-checks
       phase tokens and workstream names.
 
-    **What remains.** (a) A session or claimed handoff has no `v` command: no slash
-    command started from another session reaches it, so a future sync re-checks
-    whether `/gsd-resume-work` gains a way to adopt one. (b) The role companion
-    `.continue-here.latest.<role_id>.md` is not shown; its pause is listed once,
-    through its handoff. **Owner:** the next sync, as a re-check only.
+    **Done at quick task 261201-nhe**, against gsd-core v1.24.0: (a) re-checked, no
+    resume path reaches a session or claimed handoff from a session this app
+    starts. `/gsd-resume-work` takes `--ws` and `--role` only
+    (`commands/gsd/resume-work.md:19`, `resume-project.md:79,87`); a session file
+    is read only by the session that wrote it and another session's
+    `HANDOFF.claimed.*` is never read (`resume-project.md:79`); adopting a claim
+    is refused with `claimed by another session` (`session-store.cts:466-471`);
+    the one cross-session verb, `state session-resume --handoff`, removes the file
+    without reading it (`session-store.cts:453-476`). So each row and `v` now say
+    why: `only the pausing session resumes it` (session) and `claimed by another
+    session` (claimed). (b) Done: the role's `.continue-here.latest.<role_id>.md`
+    is listed first under its role handoff as item `#c<k>`, looked up where
+    pause-work writes it, and Enter opens it read-only. Decisions, all [INFERRED]
+    from the upstream v1.24.0 facts:
+    - I-nhe-1: a session handoff gets no command. v1.24.0 resumes
+      `HANDOFF.<session_id>.json` only in its own session
+      (`resume-project.md:79`; `isOwnHandoff`, `session-store.cts:209`). Rejected:
+      launching under `GSD_SESSION_KEY=<session_id>` impersonates the paused
+      session, which ADR-4962 Decision 4 exists to prevent, and shares its
+      workstream pointer and locks; instructing `/gsd-resume-work` in plain
+      language to read the file would override the workflow's own ownership rule,
+      not supply a semantic gsd-core lacks.
+    - I-nhe-2: a claimed handoff gets no command: never read by another session,
+      adoption refused, only its owning session clears it, and it may be a resume
+      in progress (ADR-4962 Decision 3).
+    - I-nhe-3: the reason is the first clause of the row phrase, so the end-cut of
+      a long row never drops it, and `No command: <reason>` from `v`. `command`
+      stays null and the JSON gains no key; the row-action menu still omits `v`
+      for these rows, as for every row without a command.
+    - I-nhe-4: the companion is looked up exactly where pause-work writes it
+      (`pause-work.md:38-43,161`): `.planning/`, `.planning/sketches/`,
+      `.planning/deliberations/`, each directory under `.planning/spikes/`, and
+      each directory under `<tree>/phases/` for the root and every workstream.
+      Not the resume glob's wider reach and not `state sessions`' root-only check
+      (`session-store.cts:398`), which misses the phase directory. No milestone
+      filter: the pause is the open handoff, wherever its companion sits.
+    - I-nhe-5: only a `latest` record gets companions (`companionOf`,
+      `session-store.cts:441-445`). A claimed file's role may still have a
+      companion on disk, but the role's next pause overwrites it, so it is not
+      attributed to the claim. The legacy `.continue-here.md` keeps its own
+      checkpoint group (I-aox-2).
+    - I-nhe-6: items of the role handoff group, before its action and blocker
+      items so `MAX_ITEMS` never hides them: id `<handoff name>#c<k>` (paths in
+      byte order), name the POSIX path relative to the project root, result
+      `continue_here`, no label. No group and no decision is added (I-aox-2
+      stands); `counts.checks` counts them as listed items.
+    - I-nhe-7: Enter on a continue-here item opens that file in the read-only
+      viewer through `read_owner_file`; Enter on any other item still opens its
+      group's file.
+    - I-nhe-8: existence only: a companion is listed when `symlink_metadata` says
+      regular file, and directories are entered only when they are real
+      directories, never through a symlink. Nothing is read at scan time, so
+      `DISCLOSED_PROMPT_INPUTS` is unchanged (I-aox-7).
+
+    **What remains.** A future sync re-checks whether `/gsd-resume-work` gains an
+    argument that resumes another session's session or claimed handoff; until then
+    the rows keep the reason. **Owner:** the next sync, as a re-check only.

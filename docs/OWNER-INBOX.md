@@ -73,9 +73,13 @@ the oldest; Decide and Fix list the oldest first. The header totals match
 (`/gsd-verify-work N`, `/gsd-plan-phase N --gaps`, `/gsd-debug`, `/gsd-resume-work`,
 `--ws NAME` for workstream groups, `--role ROLE` for a per-session role handoff) and
 runs it in the project through your multiplexer, or switches to the project's live
-session and shows the command to type. A session or claimed handoff has no command: no
-slash command started from another session reaches it. A phase token, workstream name
-or role that is not plain is refused.
+session and shows the command to type. A session or claimed handoff has no command, and
+its row and `v` say why: `only the pausing session resumes it` (gsd-core 1.24.0 reads
+`HANDOFF.<session_id>.json` only in the session that wrote it) or `claimed by another
+session` (it never reads another session's claim). A role handoff
+(`HANDOFF.latest.<role_id>.json`) lists the role's `.continue-here.latest.<role_id>.md`
+file or files first when expanded, and Enter on one opens it. A phase token, workstream
+name or role that is not plain is refused.
 
 **`A` or `x`?** `A` hides a file for now: nothing is recorded, its phase stays open,
 and its items come back when the file changes. `x` records checks you cannot or will
