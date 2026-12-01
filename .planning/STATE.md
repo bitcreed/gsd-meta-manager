@@ -32,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-11-14)
 Phase: 39 (Check actions through GSD) — EXECUTING
 Plan: 3 of 3
 Status: Phase complete — ready for verification
-Last activity: 2026-12-01 - Completed quick task 261130-mh5: Sync against gsd-core v1.24.0
+Last activity: 2026-12-01 - Completed quick batch 261201-89g (6 items: 261201-89h, -89i, -89j, -89k, -89l, -89m): GSD-CORE-SYNC Next-sync items 2, 3, 4, 7, 9, 10, 11
 
 
 ## Deferred Verification
@@ -605,6 +605,12 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261125-khh | Settle: always launch a new session, let a pending settle be dropped, quote the owner's reason | 2026-11-25 | 81d1d11c | [261125-khh-settle-always-launch-a-new-session-let-a](./quick/261125-khh-settle-always-launch-a-new-session-let-a/) |
 | 261127-0ko | Settle prompt stops once UAT rows are recorded; settle confirm button reads Launch prompt session | 2026-11-27 | d803a714 | [261127-0ko-settle-prompt-stops-once-uat-rows-are-re](./quick/261127-0ko-settle-prompt-stops-once-uat-rows-are-re/) |
 | 261130-mh5 | Sync against gsd-core v1.24.0 | 2026-12-01 | 03ca0c07 | [261130-mh5-sync-against-gsd-core-v1-24-0](./quick/261130-mh5-sync-against-gsd-core-v1-24-0/) |
+| 261201-89h | Per-session handoffs on the dashboard (GSD-CORE-SYNC Next-sync item 11) | 2026-12-01 | 6cf4a0b0 | [261201-89h-per-session-handoffs-on-the-dashboard-docs-gsd-core-sync-md](./quick/261201-89h-per-session-handoffs-on-the-dashboard-docs-gsd-core-sync-md/) |
+| 261201-89j | Global layer for pass-through families in the Project view, commit_docs gitignored rung (GSD-CORE-SYNC Next-sync item 10) | 2026-12-01 | 01f829ac | [261201-89j-global-layer-for-pass-through-families-docs-gsd-core-sync-md](./quick/261201-89j-global-layer-for-pass-through-families-docs-gsd-core-sync-md/) |
+| 261201-89i | Phase-scoped report fallback: another phase's stray report no longer counts (GSD-CORE-SYNC Next-sync item 9) | 2026-12-01 | da96f65a | [261201-89i-phase-scoped-report-fallback-docs-gsd-core-sync-md-next-sync](./quick/261201-89i-phase-scoped-report-fallback-docs-gsd-core-sync-md-next-sync/) |
+| 261201-89l | Promote parallelization.* to typed rows; read its object form (GSD-CORE-SYNC Next-sync item 2) | 2026-12-01 | ca85f30a | [261201-89l-promote-parallelization-to-typed-rows-docs-gsd-core-sync-md](./quick/261201-89l-promote-parallelization-to-typed-rows-docs-gsd-core-sync-md/) |
+| 261201-89k | Release-map badge on archived milestones (GSD-CORE-SYNC Next-sync item 7) | 2026-12-01 | b9659e7e | [261201-89k-release-map-milestone-badge-docs-gsd-core-sync-md-next-sync](./quick/261201-89k-release-map-milestone-badge-docs-gsd-core-sync-md-next-sync/) |
+| 261201-89m | Promote flat review.*, refactor.*, security.injection_blocking and hooks.community to typed rows (GSD-CORE-SYNC Next-sync items 3, 4) | 2026-12-01 | 905f0170 | [261201-89m-promote-the-flat-review-keys-then-refactor-and-safety-docs-g](./quick/261201-89m-promote-the-flat-review-keys-then-refactor-and-safety-docs-g/) |
 
 ## Deferred Items
 

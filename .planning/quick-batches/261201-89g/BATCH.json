@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "batch_id": "261201-89g",
+  "created_at": "2026-12-01T11:56:57.232Z",
+  "options": {},
+  "base_revision": "10568726c07465b3078197378e22123b0108384d",
+  "head_revision": "905f01703ee6fad43d30b0f42a627f8b94f4a86c",
+  "items": [
+    {
+      "quick_id": "261201-89h",
+      "client_id": null,
+      "description": "Per-session handoffs on the dashboard (docs/GSD-CORE-SYNC.md Next-sync item 11): gsd-core v1.24.0 (#6796/#6797/#6798, ADR-4962) writes a pause as .planning/HANDOFF.<session_id>.json or HANDOFF.latest.<role_id>.json (plus HANDOFF.claimed.<role_id>.<session_id>.json) and the legacy HANDOFF.json only for a session with no id; detect_handoff (src/state_reader/mod.rs) reads only HANDOFF.json/HANDOFF.md, so such a project shows no paused badge, needs-human count or Roadmap banner. Read the keyed family with upstream's exact filename grammar and a JSON-object body, bounded to 64 entries like upstream's statusline, for paused / pause_context / staleness. Decide how DISCLOSED_PROMPT_INPUTS (src/registry.rs, fixed paths with per-file digests) discloses and digests a templated file family, keeping its security intent, and record it as an inferred decision. Stay consistent with the router's gate_paused ownership rule ported in 261130-mh5 (commit 41f2e9d0): the dashboard badge is informational, router parking stays unchanged. Verify against ~/projects/node/gsd-core tag v1.24.0 (read only, git show v1.24.0:<path>). Update Next-sync item 11 and the v1.24.0 delta's I-mh5-6 paragraph in docs/GSD-CORE-SYNC.md.",
+      "status": "complete",
+      "depends_on": [],
+      "planned_files": [
+        "src/state_reader/session_handoffs.rs",
+        "src/state_reader/mod.rs",
+        "src/state_reader/owner_items/rules.rs",
+        "src/state_reader/owner_items/handoff.rs",
+        "src/ui/screens/normal.rs",
+        "src/registry.rs",
+        "src/config.rs",
+        "docs/GSD-CORE-SYNC.md",
+        "docs/GETTING-STARTED.md"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 0,
+      "commit": "6cf4a0b0",
+      "failure_reason": null
+    },
+    {
+      "quick_id": "261201-89i",
+      "client_id": null,
+      "description": "Phase-scoped report fallback (docs/GSD-CORE-SYNC.md Next-sync item 9), a bug: another phase's stray NN-VERIFICATION.md (or UAT) in a phase directory can be shown as this phase's report. Port gsd-core #3511's scopeToPhase behavior of resolvePhaseArtifactFile's sorted-first tier so the fallback only accepts files scoped to this phase. Reproduce with a failing test first, then fix. Verify the exact upstream rule against ~/projects/node/gsd-core tag v1.24.0 (read only, git show v1.24.0:<path>). Mark Next-sync item 9 done in docs/GSD-CORE-SYNC.md with the quick id.",
+      "status": "complete",
+      "depends_on": [
+        "261201-89h"
+      ],
+      "planned_files": [
+        "src/state_reader/disk_status.rs",
+        "src/state_reader/owner_items/scan.rs",
+        "docs/GSD-CORE-SYNC.md"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 2,
+      "commit": "da96f65a",
+      "failure_reason": null
+    },
+    {
+      "quick_id": "261201-89j",
+      "client_id": null,
+      "description": "Global layer for pass-through families (docs/GSD-CORE-SYNC.md Next-sync item 10): in the Project view of the config tab, show a row for a global-only effort, model_overrides, models, model_profile_overrides, model_policy, granularities, fast_mode, resolve_model_ids (and any other per-key-merged family upstream merges from defaults.json) when the project file lacks it, marked as inherited from the global layer, the way 261124-fox showed per-key merged global values (#4071). Also evaluate and, if upstream applies it, implement the gitignored-.planning/ rung for an inherited commit_docs (gsd-core #4071/#6030). Verify the merge list and rung against ~/projects/node/gsd-core tag v1.24.0 src/config-loader.cts and src/config-value-resolver.cts (read only, git show v1.24.0:<path>). Update Next-sync item 10 in docs/GSD-CORE-SYNC.md and keep its counts consistent.",
+      "status": "complete",
+      "depends_on": [],
+      "planned_files": [
+        "src/state_reader/config_json.rs",
+        "src/ui/screens/detail.rs",
+        "src/state_reader/git_ops.rs",
+        "src/ui/screens/mod.rs",
+        "src/action.rs",
+        "src/app.rs",
+        "docs/GSD-CORE-SYNC.md"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 1,
+      "commit": "01f829ac",
+      "failure_reason": null
+    },
+    {
+      "quick_id": "261201-89k",
+      "client_id": null,
+      "description": "Release-map milestone badge (docs/GSD-CORE-SYNC.md Next-sync item 7): read .planning/milestones/<ver>-RELEASE-MAP.json (written by gsd-core when git.repo_tagging is per_repo) and surface it as a badge on the milestone in the TUI (e.g. how many repos were tagged), tolerant of absent or malformed files and bounded in size like the other .planning readers. Verify the file's path, writer and JSON shape against ~/projects/node/gsd-core tag v1.24.0 (read only, git show v1.24.0:<path>). If DISCLOSED_PROMPT_INPUTS or another read-allowlist governs .planning reads, cover the new file consistently. Mark Next-sync item 7 done in docs/GSD-CORE-SYNC.md with the quick id.",
+      "status": "complete",
+      "depends_on": [
+        "261201-89i"
+      ],
+      "planned_files": [
+        "src/archive.rs",
+        "src/action.rs",
+        "src/app.rs",
+        "src/ui/screens/mod.rs",
+        "src/ui/screens/detail.rs",
+        "docs/GSD-CORE-SYNC.md",
+        "docs/GETTING-STARTED.md",
+        ".planning/todos/completed/2026-10-27-tui-badge-for-per-repo-release-maps.md"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 4,
+      "commit": "b9659e7e",
+      "failure_reason": null
+    },
+    {
+      "quick_id": "261201-89l",
+      "client_id": null,
+      "description": "Promote parallelization.* to typed rows (docs/GSD-CORE-SYNC.md Next-sync item 2): give the 6 namespaced parallelization keys typed config-tab rows and resolve the conflict with the existing top-level parallelization boolean row the way gsd-core v1.24.0 resolves it (read the loader/consumers in ~/projects/node/gsd-core tag v1.24.0, read only, to see which path wins and how a boolean vs object value is normalized); measure each key's since with the doc's step 5 recipe. Update DEFAULTS_OPTION_COUNT, the RESYNCED/PROMOTED key-list pins, help texts, and docs/GSD-CORE-SYNC.md (Modelled section and counts, Pass-through table, Next-sync item 2) consistently; saves must round-trip through upstream config-set.",
+      "status": "complete",
+      "depends_on": [
+        "261201-89j"
+      ],
+      "planned_files": [
+        "src/state_reader/config_json.rs",
+        "src/state_reader/config_set.rs",
+        "src/ui/screens/detail.rs",
+        "tests/config_set_roundtrip.rs",
+        "docs/GSD-CORE-SYNC.md"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 3,
+      "commit": "ca85f30a",
+      "failure_reason": null
+    },
+    {
+      "quick_id": "261201-89m",
+      "client_id": null,
+      "description": "Promote the flat review.* keys, then refactor.* and safety.* (docs/GSD-CORE-SYNC.md Next-sync items 3 and 4): typed config-tab rows for review.default_reviewers, the review.*_host keys, review.max_prompt_tokens, review.max_prompt_tokens_per_reviewer, review.parallel_lanes, and the refactor.* and current safety.* / security.injection_blocking keys that gsd-core v1.24.0 still reads (the safety.always_confirm_* keys retired at v1.16.0 stay pass-through), plus hooks.community (a boolean, item 4). The templated families review.models.<cli>, review.effort.<slug>, review.context_window_tokens.<slug>, review.reviewer_instances.<name>.* stay pass-through. For review.max_prompt_tokens* show the derived default (65% of review.context_window_tokens.<slug> or the lane's declared window) as the doc describes. Verify every key, type and default against ~/projects/node/gsd-core tag v1.24.0 (read only), keep the secret-name exemptions (review.max_prompt_tokens*) and SECRET_CONFIG_KEYS consistent, update DEFAULTS_OPTION_COUNT, key-list pins, help texts, and docs/GSD-CORE-SYNC.md (Modelled, Pass-through, counts, Next-sync items 3 and 4); saves must round-trip through upstream config-set.",
+      "status": "complete",
+      "depends_on": [
+        "261201-89l"
+      ],
+      "planned_files": [
+        "src/state_reader/config_json.rs",
+        "src/ui/screens/detail.rs",
+        "tests/config_set_roundtrip.rs",
+        "docs/GSD-CORE-SYNC.md",
+        "docs/CONFIGURATION.md"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 5,
+      "commit": "905f0170",
+      "failure_reason": null
+    }
+  ]
+}
