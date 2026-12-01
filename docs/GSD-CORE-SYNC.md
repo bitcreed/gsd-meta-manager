@@ -437,14 +437,18 @@ against v1.23.0 (the two new keys are rows here). `workflow.deep_verify` and
   ignore the global file. Corrected at quick task 261201-89j: the `agent_skills`
   row, counted among the 20, never inherited until then (its unset form was not
   read as unset), and the flat-spelling limit stated in the I-fox-6 bullet was
-  fixed there.
+  fixed there. Since quick task 261201-aoy an explicit project `null` at the
+  row's path, its section or its flat spelling also blocks the global value; the
+  fox port read a flat `null` as unset, while gsd-core's `_getConfigValue` returns
+  it.
 - **Not ported (I-fox-6).** A Project-view row for a global-only pass-through
   family (`effort`, `model_overrides`, `models`, `model_profile_overrides`,
   `model_policy`, `granularities`, `fast_mode`, `resolve_model_ids`) and the
   gitignored-`.planning/` rung; see "Next sync" item 10. A global file that
   spells a short `workflow.*` key flat (`plan_checker`) does not feed the
   inherited display. Ported at quick task 261201-89j except the member-level
-  merge; see Next sync item 10.
+  merge; see Next sync item 10. The member-level merge followed at quick task
+  261201-aoy.
 
 **Reader and router ports.**
 
@@ -1640,7 +1644,8 @@ both be present in one file, so this build treats them as one setting.
   `_deepMergeConfig` (`:363`): both enabled rows inherit the global resolved
   value; the five other members inherit from a global object only, and never
   under a project boolean or malformed value, which replaces the global object
-  whole. The six rows join `GLOBAL_LAYER_ROWS` (20 -> 26). A malformed global value
+  whole (a project `null` does the same since quick task 261201-aoy: the loader
+  then uses the built-in `true`). The six rows join `GLOBAL_LAYER_ROWS` (20 -> 26). A malformed global value
   contributes nothing (I-89l-9, accepted: the loader would pass a mistyped
   `enabled` through unvalidated). `NULL_BARRIER_SECTIONS` is unchanged
   (`CONTEXT.md:416`: the flat spelling is a legitimate boolean, I-89l-6).
@@ -1795,9 +1800,12 @@ A family gsd-core merges in from `$GSD_HOME/.gsd/defaults.json` (`effort`,
 `granularities`, `fast_mode`, `resolve_model_ids` and `dynamic_routing.<member>`)
 also gets a read-only Project-view row when only the global file carries it:
 value `(unset)` with `(global: <value>)` beside it, and the row is never written
-by a save (quick task 261201-89j). `gsd-tools config-get` does not resolve a
-global flat spelling of a nested key (`plan_checker`) while `loadConfig` does;
-the tab follows `loadConfig` (I-89j-8).
+by a save (quick task 261201-89j). When both files carry such an object
+family, the project's row shows the global members gsd-core merges beneath it as
+` (+ global: …)`, and a project `null` at the family shows none (quick task
+261201-aoy). `gsd-tools config-get` does not resolve a global flat spelling of
+a nested key (`plan_checker`) while `loadConfig` does; the tab follows
+`loadConfig` (I-89j-8).
 
 | Family | Why no typed row |
 |---|---|
@@ -1994,15 +2002,52 @@ Then, in priority order:
       key), I-89j-9 (no count changed: `DEFAULTS_OPTION_COUNT`, the Modelled
       count, `GLOBAL_LAYER_ROWS` (20) and both secret lists stand).
 
-    **What remains.** (a) The member-level merge of an object family both files
-    carry (`model_overrides`, `effort`, `agent_skills`,
-    `dynamic_routing.tier_models`, ...): gsd-core deep-merges them member by
-    member, the Project view keeps showing the project's value only (I-89j-2,
-    musk M-0063). (b) A project `null` at the typed `dynamic_routing` /
-    `agent_skills` sections parses as absent, so the view may show a global value
-    gsd-core does not use; display only, a save keeps the null (I-89j-7, musk
-    M-0064). The `parallelization` object form joined item 2 and is done there
-    (261201-89l).
+    **What remains.** (a) and (b) are **done at quick task 261201-aoy**,
+    against gsd-core v1.24.0 (`src/config-loader.cts:116-127` `_getConfigValue`,
+    `:363-380` `_deepMergeConfig`, `:583-605` `_globalDefaultsLayer`, `:703-710`
+    `_underGlobalDefaults`, `:1229-1230` `projectExplicit`, `:1268-1290` the
+    projections), re-read at the tag and probed against the installed 1.24.0
+    loader (`GSD_HOME` pointed at a scratch home). What landed:
+    - (I-aoy-1, I-aoy-2) A family both files carry shows the project's value
+      with ` (+ global: <members>)` beside it, in magenta. The members are exactly
+      what `_deepMergeConfig` keeps of the global value beneath the project's
+      (`src/config-loader.cts:363-380`, via `_underGlobalDefaults` `:703-710`):
+      recursive, a project member wins (a project `null` or array included),
+      arrays replace and never concatenate, global `null` members are left out,
+      secret-named members are masked. It covers the merged families
+      (`model_overrides`, `effort`, `models`, `model_profile_overrides`,
+      `model_policy`, `granularities`, `fast_mode`, `dynamic_routing.<member>`)
+      and the typed `agent_skills` row. `agent_tools`, `execute`, `review.models`
+      and `mempalace` stay project-only: gsd-core never takes them from the
+      global file. The helper is `config_json::global_members_beneath`; the label
+      is `InheritedFrom::GlobalMembers`. No row is added and no count changes.
+    - (I-aoy-4) A project `null` at a row's path, at its section, at its flat
+      spelling (`_getConfigValue` `:116-127`) or at either `commit_docs` spelling
+      (`:1229`) hides the global value; a project `dynamic_routing: null` adds no
+      global member rows. `GsdConfig::explicit_nulls` records the nulls (two
+      levels deep, display only, never saved; the save keeps
+      `null_barrier_sections`). This replaces fox's rule that a flat project
+      `null` does not block: the loader returns it, and the `?? default` that
+      follows skips the global value (probe: project `{"research": null}`
+      resolves `true` under a global `workflow.research: false`).
+    - (I-aoy-5) A `commit_docs` null at either spelling also stops the
+      gitignored-`.planning/` rung (`projectExplicit` is `null`, not
+      `undefined`).
+    - (I-aoy-6) A global flat `commit_docs: null` contributes nothing
+      (`_globalDefaultsLayer` reads the alias through `_getConfigValue`,
+      `:589-597`): both rows inherit nothing even when the global
+      `planning.commit_docs` is set. This closes the second half of I-89j-7.
+    - musk M-0063 and M-0064 are reinstated and closed by this item.
+
+    **Remaining (accepted).** (I-aoy-3) A global array beneath a project object
+    is not spread into index keys the way upstream's merge does (probe:
+    `fast_mode` merges to `{"0":"a","1":"b","x":1}`), and upstream's skip of the
+    project keys `__proto__`, `constructor` and `prototype` is not ported; both
+    are hand-edit-only shapes. (I-aoy-7) A project `commit_docs: null` row still
+    reads the built-in default where the loader resolves `null`; the other
+    barred rows (`research`, `plan_check`, `context_window`, `parallelization`,
+    `agent_skills`) match it. The `parallelization` object form joined item 2
+    and is done there (261201-89l).
 11. **Per-session handoffs on the dashboard (deferred at 261130-mh5).**
     **Done at quick task 261201-89h.** The dashboard badge, the needs-human count
     and `/h` filter, the Roadmap banner and `status` attention read the
