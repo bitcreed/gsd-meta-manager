@@ -207,6 +207,7 @@ None. Phase 19's deferred human verification was closed by supersession on 2026-
 Decisions are logged in PROJECT.md Key Decisions table.
 Recent decisions affecting current work:
 
+- [2026-12-01] Phase 40: phase identity goes through one `IdentityContext` (`src/state_reader/phase_identity.rs`) beside `PhaseNum`; readers store one spelling per phase (custom: declared id; bracket: canonical qualified key), so existing comparison sites stay; bracket display `[GSD.02] 05` is TUI-only and JSON gains `display_id` for bracket phases only. Known test gap: no git-backed end-to-end `scan_project_with` test for a custom or bracket project.
 - [2026-10-17] Phase 27 blocker resolved by re-running a revised spike 003 as Phase 26.1 before Phase 27 (not re-planning 27-31). VALID-01/02 reopened and mapped to 26.1. Spend cap $52.19 for 26.1 so spike 003 stays within the original $60 rubric `[inferred — audit]`.
 
 - [v1.2]: Tech debt first to prevent archive browser from needing deleted ScreenAction variants
@@ -674,8 +675,8 @@ non-unique bullets in these narrative logs). Disclosed per file instead [inferre
 ## Session Continuity
 
 Last session: 2026-12-01T13:52:47.635Z
-Stopped at: Phase 40 complete, ready to verify Phase 34
-Resume file: .planning/phases/40-custom-and-bracket-phase-identity/40-CONTEXT.md
+Stopped at: Phase 40 complete (executed, verified passed)
+Resume file: None
 
 Next: verify Phase 39 (`/gsd-verify-work 39`). The Owner Inbox milestone was renumbered v2.5.0 → v2.7.0 on 2026-11-26 (v2.5.0 and v2.6.0 shipped as gsd-core syncs meanwhile).
 Earlier (2026-11-24): v2.6.0 released and published to crates.io — gsd-core 1.23.0 Sync.
