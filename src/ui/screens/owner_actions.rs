@@ -25,8 +25,9 @@
 
 use crate::session_detector::ClaudeSession;
 use crate::state_reader::owner_items::{
-    dir_token, is_command_token, is_phase_argument, is_workstream_name, scope_state, Kind, Lane,
-    OwnerDigest, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope, CONTINUE_HERE_RESULT,
+    dir_token, handoff_no_command_reason, is_command_token, is_phase_argument, is_workstream_name,
+    scope_state, Kind, Lane, OwnerDigest, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
+    CONTINUE_HERE_RESULT,
 };
 use crate::state_reader::phase_num::PhaseNum;
 use crate::state_reader::queue_md::GsdToolsCmd;
@@ -70,7 +71,13 @@ pub(crate) fn run_plan(
         return Err("No command: the source file is unreadable".to_owned());
     }
     let no_command = || "No command for this row".to_owned();
-    let command = group.run.clone().ok_or_else(no_command)?;
+    let command = match group.run.clone() {
+        Some(command) => command,
+        None => {
+            return Err(handoff_no_command_reason(group)
+                .map_or_else(no_command, |reason| format!("No command: {reason}")))
+        }
+    };
     if takes_phase(command.verb) {
         let token = command.phase.as_deref().ok_or_else(no_command)?;
         // CWE-88: any phase argv element (a numeric token, a custom id, a bracket
@@ -1273,7 +1280,25 @@ mod tests {
                 role: None,
             }),
         );
+        let handoff_of = |file: &str| {
+            let mut g = group(Lane::Decide, None);
+            g.kind = Kind::Handoff;
+            g.file = file.to_owned();
+            g
+        };
         let cases: Vec<(OwnerGroup, &str)> = vec![
+            (
+                handoff_of(".planning/HANDOFF.s1.json"),
+                "No command: only the pausing session resumes it",
+            ),
+            (
+                handoff_of(".planning/HANDOFF.claimed.reviewer.s2.json"),
+                "No command: claimed by another session",
+            ),
+            (
+                handoff_of(".planning/HANDOFF.json"),
+                "No command for this row",
+            ),
             (
                 group(Lane::Blocked, Some(verify(Some("24"), None))),
                 "No command for BLOCKED work: unblock it first",

@@ -59,6 +59,17 @@ pub(crate) use scan::dir_token;
 /// name is that file's path, not a check (quick task 261201-nhe, I-nhe-6).
 pub const CONTINUE_HERE_RESULT: &str = "continue_here";
 
+/// Why a session or claimed handoff group has no run command, `None` for every other
+/// group (a role slot and the legacy pair have one). Read from the group file's
+/// basename, so it needs no new field on the group (quick task 261201-nhe, I-nhe-3).
+pub(crate) fn handoff_no_command_reason(group: &OwnerGroup) -> Option<&'static str> {
+    if group.kind != Kind::Handoff {
+        return None;
+    }
+    let name = group.file.rsplit('/').next().unwrap_or(&group.file);
+    super::session_handoffs::classify_keyed_handoff_name(name)?.no_command_reason()
+}
+
 pub use labels::{label_counts, labels_of, Label, LabelCounts};
 pub use triage::{
     is_owner_row, next_actions, outside_gate, ranked_checks, ranks_as_closing, stale_totals,
@@ -690,6 +701,47 @@ pub fn read_owner_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_no_command_reason_reads_the_file_name() {
+        let group = |kind: Kind, file: &str| OwnerGroup {
+            lane: Lane::Decide,
+            kind,
+            scope: Scope::Current,
+            workstream: None,
+            phase: String::new(),
+            phase_name: String::new(),
+            file: file.to_owned(),
+            file_status: "paused".to_owned(),
+            closes_phase: false,
+            bookkeeping_only: false,
+            acknowledged: false,
+            age_days: None,
+            stale: false,
+            run: None,
+            command: None,
+            supersedes: Vec::new(),
+            counts: GroupCounts::default(),
+            items: Vec::new(),
+        };
+        let reason = |kind, file| handoff_no_command_reason(&group(kind, file));
+        assert_eq!(
+            reason(Kind::Handoff, ".planning/HANDOFF.s1.json"),
+            Some("only the pausing session resumes it")
+        );
+        assert_eq!(
+            reason(Kind::Handoff, ".planning/HANDOFF.claimed.reviewer.s2.json"),
+            Some("claimed by another session")
+        );
+        for file in [
+            ".planning/HANDOFF.latest.coordinator.json",
+            ".planning/HANDOFF.json",
+            ".planning/workstreams/a/HANDOFF.json",
+        ] {
+            assert_eq!(reason(Kind::Handoff, file), None, "{file}");
+        }
+        assert_eq!(reason(Kind::Checkpoint, ".planning/HANDOFF.s1.json"), None);
+    }
 
     #[test]
     fn run_command_display_spells_every_shape() {

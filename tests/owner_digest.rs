@@ -867,6 +867,47 @@ fn a_role_handoff_lists_its_continue_here_file() {
     assert!(groups(&doc).iter().all(|g| g["kind"] != "checkpoint"));
 }
 
+/// Quick task 261201-nhe: a session or claimed handoff row says why it has no
+/// command; the role slot keeps its command (I-nhe-1..3).
+#[test]
+fn session_and_claimed_handoff_rows_say_why_they_have_no_command() {
+    let (_g, entry) = entry_of("handoff-keyed", "keyed");
+    let text = render_text(std::slice::from_ref(&entry), &Filters::default());
+    let line_of = |needle: &str| {
+        text.lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle}: {text}"))
+    };
+    let session = line_of("Finish the import");
+    assert!(
+        session.contains("only the pausing session resumes it"),
+        "{session}"
+    );
+    let claimed = line_of("Review the diff");
+    assert!(claimed.contains("claimed by another session"), "{claimed}");
+    let role = line_of("Coordinate the release");
+    assert!(
+        !role.contains("only the pausing session resumes it")
+            && !role.contains("claimed by another session"),
+        "{role}"
+    );
+    assert!(
+        role.contains("/gsd-resume-work --role coordinator"),
+        "{role}"
+    );
+    let doc = build_document(std::slice::from_ref(&entry), &include_all(), FOLD_DAYS);
+    for file in [
+        ".planning/HANDOFF.s1.json",
+        ".planning/HANDOFF.claimed.reviewer.s2.json",
+    ] {
+        let group = *handoff_groups_of(&doc)
+            .iter()
+            .find(|g| g["file"] == file)
+            .unwrap_or_else(|| panic!("{file}"));
+        assert!(group["command"].is_null(), "{file}");
+    }
+}
+
 #[test]
 fn checkpoint_phase_lists_only_the_open_checkpoint() {
     let (_g, entry) = entry_of("checkpoint-phase", "cp");
