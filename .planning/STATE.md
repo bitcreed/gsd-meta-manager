@@ -615,6 +615,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261201-aov | Fix flaky test driver::lock::tests::probe_at_reports_absent_free_and_held (forked child holds the lock until exec; tests wait for release) | 2026-12-01 | c95247cb | .planning/quick/261201-aov-fix-flaky-test-driver-lock-tests-probe-at-reports-absent-fre |
 | 261201-aow | Fix flaky test the_bridge_pumps_tcp_to_the_egress_socket (free_port race; bridge tests bind-verify and retry) | 2026-12-01 | 2a207703 | .planning/quick/261201-aow-fix-flaky-test-the-bridge-pumps-tcp-to-the-egress-socket-lau |
 | 261201-aox | Owner inbox lists per-session handoffs (HANDOFF.<session>/latest.<role>/claimed) per gsd-core v1.24.0 | 2026-12-01 | 5e629e55 | .planning/quick/261201-aox-owner-inbox-lists-only-legacy-handoffs-left-undone-in-item-1 |
+| 261201-aoy | Global-layer member merge: show the per-member project+global merge gsd-core uses, honoring project null barriers | 2026-12-01 | 4b352af0 | .planning/quick/261201-aoy-global-layer-member-merge-left-undone-in-item-10-by-quick-26 |
 
 ## Deferred Items
 
