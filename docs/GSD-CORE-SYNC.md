@@ -2002,8 +2002,10 @@ Then, in priority order:
    dependency diagnostics keep canonical keys); queue keyword suggestions are
    launchable, so an id with no command spelling gets none, while a detail hint
    (text) shows the stored id followed by `(not command-safe: run it by hand)`;
-   `AgentView::summary_forms` keeps its generic `N agents` form for a custom or
-   bracket active phase.
+   `AgentView::summary_forms` keys its executor ladder on `active_phase_id` when
+   the active phase has no `PhaseNum` and heads it with the id as displayed
+   (`AUTH`, `[GSD.02] 05`; numbers keep `P13`) (fix commits `d299da82`,
+   `0327ec8f`).
 9. **Phase-scoped report fallback (deferred at 261119-ikn).** Port gsd-core
    #3511's scoping of `resolvePhaseArtifactFile`'s sorted-first tier
    (`scopeToPhase`), so another phase's stray `NN-VERIFICATION.md` in a
