@@ -85,6 +85,18 @@ pub(super) fn shown(value: &str) -> String {
     crate::text::render_for_terminal(value).to_string()
 }
 
+/// A phase id as the project writes it, for a label (D-17): the display form
+/// (`[GSD.02] 05`) of a bracket phase, else the id itself, through [`shown`].
+/// Only a label: a command spells its phase through `command_spelling` (D-12).
+fn shown_phase(state: &state_reader::ProjectState, id: &str) -> String {
+    shown(
+        &state
+            .identity
+            .display_id(id)
+            .unwrap_or_else(|| id.to_string()),
+    )
+}
+
 /// The Config tab's installed-GSD label and its colour by severity: in sync is
 /// dim, older / unknown / missing is informational, newer is a warning.
 fn gsd_install_label_and_style(
@@ -4265,7 +4277,7 @@ fn roadmap_summary_line(alias: &str, state: &state_reader::ProjectState) -> Line
     spans.push(sep());
     spans.push(Span::raw(format!(
         "phase {}",
-        shown(&state.active_phase_number().to_string())
+        shown_phase(state, &state.active_phase_id())
     )));
     if !state.status.trim().is_empty() {
         spans.push(Span::raw(" "));
@@ -38314,6 +38326,93 @@ mod tests {
     /// A header line's text, spans joined.
     fn header_text(line: &Line) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    /// A temp project with `.planning/` files written from `(relative path, body)`.
+    fn identity_planning(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let td = tempfile::tempdir().unwrap();
+        for (rel, body) in files {
+            let path = td.path().join(".planning").join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        td
+    }
+
+    /// A `phase_naming: "custom"` project: AUTH (current, discussed) and BILLING.
+    fn custom_identity_state(
+        status: &str,
+        extra: &[(&str, &str)],
+    ) -> (tempfile::TempDir, state_reader::ProjectState) {
+        let state_md = format!("---\nstatus: {status}\ncurrent_phase: AUTH\n---\n\n# State\n");
+        let mut files = vec![
+            (
+                "config.json",
+                r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+            ),
+            (
+                "ROADMAP.md",
+                "# Roadmap\n\n## Phases\n\n\
+                 - [ ] **Phase AUTH: Login** - sign in\n\
+                 - [ ] **Phase BILLING: Billing** - pay\n\n\
+                 ### Phase AUTH: Login\n\n**Goal**: sign in\n\n\
+                 ### Phase BILLING: Billing\n\n**Goal**: pay\n",
+            ),
+            ("STATE.md", state_md.as_str()),
+            ("phases/CCM-AUTH-login/AUTH-CONTEXT.md", "# Context\n"),
+        ];
+        files.extend_from_slice(extra);
+        let td = identity_planning(&files);
+        let state = state_reader::parse_project_state(&td.path().join(".planning"));
+        (td, state)
+    }
+
+    /// A `phase_id_convention: "bracket"` project in `v2.0` (`GSD.02`): phase 01
+    /// complete, phase 05 current; `v1.0` (`GSD.01`) also has a phase 05.
+    fn bracket_identity_state(
+        extra: &[(&str, &str)],
+    ) -> (tempfile::TempDir, state_reader::ProjectState) {
+        let mut files = vec![
+            (
+                "config.json",
+                r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,
+            ),
+            (
+                "ROADMAP.md",
+                "# Roadmap\n\n## [GSD.01] v1.0\n\n- [ ] **[GSD.01] 05: Old** - a\n\n\
+                 ### [GSD.01] 05: Old\n\n**Goal**: old\n\n\
+                 ## [GSD.02] v2.0\n\n\
+                 - [x] **[GSD.02] 01: Setup** - b\n- [ ] **[GSD.02] 05: Real work** - c\n\n\
+                 ### [GSD.02] 01: Setup\n\n**Goal**: setup\n\n\
+                 ### [GSD.02] 05: Real work\n\n**Goal**: real\n",
+            ),
+            (
+                "STATE.md",
+                "---\nmilestone: v2.0\nstatus: executing\ncurrent_phase: 05\n---\n\n# State\n",
+            ),
+            (
+                "phases/GSD.02-05-real-work/05-01-PLAN.md",
+                "---\nphase: x\n---\n",
+            ),
+        ];
+        files.extend_from_slice(extra);
+        let td = identity_planning(&files);
+        let state = state_reader::parse_project_state(&td.path().join(".planning"));
+        (td, state)
+    }
+
+    #[test]
+    fn roadmap_summary_names_a_custom_active_phase_by_its_id() {
+        let (_td, state) = custom_identity_state("Ready to plan", &[]);
+        let text = header_text(&roadmap_summary_line(TEST_ALIAS, &state));
+        assert!(text.contains("phase AUTH"), "{text:?}");
+    }
+
+    #[test]
+    fn roadmap_summary_names_a_bracket_active_phase_by_its_display_form() {
+        let (_td, state) = bracket_identity_state(&[]);
+        let text = header_text(&roadmap_summary_line(TEST_ALIAS, &state));
+        assert!(text.contains("phase [GSD.02] 05"), "{text:?}");
     }
 
     /// The pre-workstream header rule, restated: the project line, its last

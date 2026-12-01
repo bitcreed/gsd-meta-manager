@@ -359,6 +359,19 @@ fn phase_display_label(state: &ProjectState) -> String {
         }
         return "Complete".to_string();
     }
+    // A custom or bracket project's active phase is no `PhaseNum` (D-17): draw
+    // the id the project writes (`PAUTH: Login`, `P[GSD.02] 05: Real work`),
+    // named by the roadmap row the identity layer finds for it. A numeric id
+    // takes the established path below, so its label is byte-identical.
+    let active_id = state.active_phase_id();
+    if crate::state_reader::phase_num::PhaseNum::parse(&active_id).is_none() {
+        let phase_name = state
+            .roadmap_phase(&active_id)
+            .map(|p| p.name.as_str())
+            .unwrap_or("Unknown");
+        let shown = state.identity.display_id(&active_id).unwrap_or(active_id);
+        return format!("P{shown}: {phase_name}");
+    }
     let phase_num = state.active_phase_number();
     let phase_name = state
         .phases
@@ -4732,6 +4745,70 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_phase_display(&state), "P2: Dashboard");
+    }
+
+    /// A temp project with `.planning/` files written from `(relative path, body)`.
+    fn identity_project(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (rel, body) in files {
+            let path = dir.path().join(".planning").join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        dir
+    }
+
+    const CUSTOM_ROADMAP: &str = "# Roadmap\n\n## Phases\n\n\
+         - [ ] **Phase AUTH: Login** - sign in\n\
+         - [ ] **Phase BILLING: Billing** - pay\n\n\
+         ### Phase AUTH: Login\n\n**Goal**: sign in\n\n\
+         ### Phase BILLING: Billing\n\n**Goal**: pay\n";
+
+    const BRACKET_ROADMAP: &str = "# Roadmap\n\n\
+         ## [GSD.01] v1.0\n\n- [ ] **[GSD.01] 05: Old** - a\n\n\
+         ### [GSD.01] 05: Old\n\n**Goal**: old\n\n\
+         ## [GSD.02] v2.0\n\n\
+         - [x] **[GSD.02] 01: Setup** - b\n- [ ] **[GSD.02] 05: Real work** - c\n\n\
+         ### [GSD.02] 01: Setup\n\n**Goal**: setup\n\n\
+         ### [GSD.02] 05: Real work\n\n**Goal**: real\n";
+
+    #[test]
+    fn a_custom_project_s_dashboard_label_names_its_active_phase_by_its_id() {
+        let dir = identity_project(&[
+            (
+                "config.json",
+                r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+            ),
+            ("ROADMAP.md", CUSTOM_ROADMAP),
+            (
+                "STATE.md",
+                "---\nstatus: Ready to plan\ncurrent_phase: AUTH\n---\n\n# State\n",
+            ),
+            ("phases/CCM-AUTH-login/AUTH-CONTEXT.md", "# Context\n"),
+        ]);
+        let state = state_reader::parse_project_state(&dir.path().join(".planning"));
+        assert_eq!(format_phase_display(&state), "PAUTH: Login");
+    }
+
+    #[test]
+    fn a_bracket_project_s_dashboard_label_draws_the_display_form() {
+        let dir = identity_project(&[
+            (
+                "config.json",
+                r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,
+            ),
+            ("ROADMAP.md", BRACKET_ROADMAP),
+            (
+                "STATE.md",
+                "---\nmilestone: v2.0\nstatus: executing\ncurrent_phase: 05\n---\n\n# State\n",
+            ),
+            (
+                "phases/GSD.02-05-real-work/05-01-PLAN.md",
+                "---\nphase: x\n---\n",
+            ),
+        ]);
+        let state = state_reader::parse_project_state(&dir.path().join(".planning"));
+        assert_eq!(format_phase_display(&state), "P[GSD.02] 05: Real work");
     }
 
     #[test]
