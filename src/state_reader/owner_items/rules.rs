@@ -2951,4 +2951,84 @@ mod tests {
         assert_eq!(command_token(&custom, None, "AUTH$X"), None);
         assert_eq!(command_token(&custom, None, "CCM-NOPE"), None, "undeclared");
     }
+
+    #[test]
+    fn bracket_groups_are_two_phases_spelled_by_the_identity() {
+        let digest = fixture_digest("bracket-ids");
+        let test_group = |suffix: &str| {
+            digest
+                .groups
+                .iter()
+                .find(|g| g.lane == Lane::Test && g.file.ends_with(suffix))
+                .unwrap_or_else(|| panic!("no TEST group for {suffix}"))
+        };
+        let active = test_group("GSD.02-05-real-work/05-UAT.md");
+        assert_eq!(active.phase, "GSD.02-05");
+        assert_eq!(active.command.as_deref(), Some("/gsd-verify-work 05"));
+        let old = test_group("GSD.01-05-old/05-UAT.md");
+        assert_eq!(old.phase, "GSD.01-05");
+        assert_eq!(old.command.as_deref(), Some("/gsd-verify-work GSD.01-05"));
+        assert_ne!(
+            active.phase, old.phase,
+            "adjacent milestones' phase 05 stay two phases"
+        );
+        for suffix in ["GSD.999-01-ice/01-UAT.md", "GSD.2-07-bad/07-UAT.md"] {
+            let group = test_group(suffix);
+            assert_eq!(
+                group.run, None,
+                "{suffix}: a sentinel or malformed directory"
+            );
+            assert_eq!(group.command, None, "{suffix}");
+        }
+        assert_eq!(test_group("GSD.2-07-bad/07-UAT.md").phase, "GSD.2-07-bad");
+        // Nothing but the identity alphabet ever reaches a command.
+        for group in &digest.groups {
+            if let Some(run) = &group.run {
+                assert!(is_phase_argument(run.phase.as_deref().unwrap_or("")));
+            }
+        }
+    }
+
+    #[test]
+    fn the_legacy_window_lists_only_its_legacy_directory() {
+        let digest = fixture_digest("bracket-legacy-window");
+        let files: Vec<&str> = digest.groups.iter().map(|g| g.file.as_str()).collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].ends_with("12-legacy/12-UAT.md"), "{files:?}");
+        assert_eq!(
+            digest.groups[0].command.as_deref(),
+            Some("/gsd-verify-work 12")
+        );
+    }
+
+    #[test]
+    fn a_milestone_prefixed_phase_reads_and_runs_with_its_whole_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let planning = dir.path().join(".planning");
+        std::fs::create_dir_all(planning.join("phases/03-01-alpha")).unwrap();
+        std::fs::write(
+            planning.join("config.json"),
+            r#"{"phase_id_convention":"milestone-prefixed"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            planning.join("ROADMAP.md"),
+            "# Roadmap\n\n## Phases\n\n- [ ] **Phase 3-01: Alpha** - a\n\n### Phase 3-01: Alpha\n\n**Goal**: a\n**Depends on**: Nothing\n",
+        )
+        .unwrap();
+        std::fs::write(planning.join("STATE.md"), "---\nstatus: in_progress\n---\n").unwrap();
+        std::fs::write(
+            planning.join("phases/03-01-alpha/HUMAN-UAT.md"),
+            "---\nstatus: testing\n---\n\n### 1. One\nresult: pending\n",
+        )
+        .unwrap();
+        let state = crate::state_reader::parse_project_state(&planning);
+        let digest =
+            crate::state_reader::owner_items::read_owner_digest(&planning, &state, now(), 30);
+        assert_eq!(digest.groups.len(), 1, "{digest:?}");
+        let group = &digest.groups[0];
+        assert_eq!(group.phase, "03-01", "it used to read as phase 03");
+        assert_eq!(group.phase_name, "Alpha");
+        assert_eq!(group.command.as_deref(), Some("/gsd-verify-work 3-01"));
+    }
 }

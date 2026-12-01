@@ -25,9 +25,10 @@
 
 use crate::session_detector::ClaudeSession;
 use crate::state_reader::owner_items::{
-    is_command_token, is_phase_argument, is_workstream_name, Kind, Lane, OwnerDigest, OwnerGroup,
-    OwnerItem, RunCommand, RunVerb, Scope,
+    dir_token, is_command_token, is_phase_argument, is_workstream_name, scope_state, Kind, Lane,
+    OwnerDigest, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
 };
+use crate::state_reader::phase_num::PhaseNum;
 use crate::state_reader::queue_md::GsdToolsCmd;
 use crate::state_reader::ProjectState;
 use crate::ui::screens::{AppContext, ScreenAction};
@@ -597,10 +598,8 @@ pub fn ack_target_for(
         }
         (None, None, Some(stem.to_owned()))
     } else {
-        if !is_command_token(&group.phase) {
-            return Err(refused("phase token", &group.phase));
-        }
-        (Some(group.phase.clone()), Some(name.to_owned()), None)
+        let token = ack_phase_token(state, group).map_err(|bad| refused("phase token", &bad))?;
+        (Some(token), Some(name.to_owned()), None)
     };
     if group.workstream.is_none() && active_workstream_set {
         return Err(format!(
@@ -624,6 +623,33 @@ pub fn ack_target_for(
         rel_file: group.file.clone(),
         items,
     })
+}
+
+/// The `--phase` value gsd-core's acknowledge matches a group's directory by
+/// (40 D-12, measured against the installed 1.24.0: the directory's leading numeric
+/// token, else the **whole directory name**, never the identity). So a numeric group
+/// keeps its token, a milestone-prefixed `03-01-alpha` is `03`, a custom
+/// `CCM-AUTH-login` and a bracket `GSD.02-05-real-work` are their directory names;
+/// `AUTH` and `GSD.02-05` find no directory. Re-validated with
+/// [`is_phase_argument`]; `Err` carries the value to name in the refusal.
+fn ack_phase_token(state: &ProjectState, group: &OwnerGroup) -> Result<String, String> {
+    if !is_phase_argument(&group.phase) {
+        return Err(group.phase.clone());
+    }
+    if is_command_token(&group.phase) {
+        return Ok(group.phase.clone());
+    }
+    let identity = &scope_state(state, group.workstream.as_deref()).identity;
+    let recognized =
+        identity.is_custom() || identity.is_bracket() || PhaseNum::parse(&group.phase).is_some();
+    // `<root>/<tree>/<dir>/<file>`: the directory is the file's parent.
+    let dir = group.file.rsplit('/').nth(1).unwrap_or_default();
+    let token = dir_token(dir);
+    if recognized && is_phase_argument(&token) {
+        Ok(token)
+    } else {
+        Err(group.phase.clone())
+    }
 }
 
 /// The acknowledge arguments (after the launcher's own prefix): the verb pair,
@@ -1704,6 +1730,101 @@ mod tests {
         let target = ack_target_for("alder-api", state, &digest, group, false)
             .unwrap_or_else(|err| panic!("{err}"));
         ack_args(&target)
+    }
+
+    #[test]
+    fn ack_spells_the_phase_the_way_gsd_core_matches_a_directory() {
+        use crate::state_reader::phase_identity::{IdentityConfig, IdentityContext, PhaseNaming};
+        use crate::state_reader::phase_num::PhaseIdConvention;
+        // Measured against the installed gsd-core 1.24.0: acknowledge matches the
+        // directory's leading numeric token, else the whole directory name, so a
+        // custom or bracket group is acknowledged by its directory, never by its id.
+        let with = |convention, naming| ProjectState {
+            milestone: "v2.0".to_owned(),
+            identity: IdentityContext {
+                config: IdentityConfig {
+                    convention,
+                    naming,
+                    project_code: Some("CCM".to_owned()),
+                },
+                ..Default::default()
+            },
+            ..ProjectState::default()
+        };
+        let phase_arg = |state: &ProjectState, group: &OwnerGroup| {
+            let args = args_for(state, group);
+            let at = args.iter().position(|a| a == "--phase").expect("--phase");
+            args[at + 1].clone()
+        };
+        let custom = with(PhaseIdConvention::Legacy, PhaseNaming::Custom);
+        let auth = ack_group(
+            Kind::Uat,
+            "AUTH",
+            ".planning/phases/CCM-AUTH-login/AUTH-UAT.md",
+        );
+        assert_eq!(phase_arg(&custom, &auth), "CCM-AUTH-login");
+        let bracket = with(PhaseIdConvention::Bracket, PhaseNaming::Sequential);
+        let b = ack_group(
+            Kind::Uat,
+            "GSD.02-05",
+            ".planning/phases/GSD.02-05-real-work/05-UAT.md",
+        );
+        assert_eq!(phase_arg(&bracket, &b), "GSD.02-05-real-work");
+        let window = ack_group(Kind::Uat, "12", ".planning/phases/12-legacy/12-UAT.md");
+        assert_eq!(
+            phase_arg(&bracket, &window),
+            "12",
+            "a numeric group is as before"
+        );
+        let prefixed = with(
+            PhaseIdConvention::MilestonePrefixed,
+            PhaseNaming::Sequential,
+        );
+        let m = ack_group(
+            Kind::Uat,
+            "03-01",
+            ".planning/phases/03-01-alpha/HUMAN-UAT.md",
+        );
+        assert_eq!(phase_arg(&prefixed, &m), "03");
+        // Nothing unsafe becomes a flag value, in the phase or in the directory name.
+        let digest = OwnerDigest::default();
+        for (state, group) in [
+            (
+                &custom,
+                ack_group(
+                    Kind::Uat,
+                    "AUTH$X",
+                    ".planning/phases/CCM-AUTH-login/AUTH-UAT.md",
+                ),
+            ),
+            (
+                &custom,
+                ack_group(
+                    Kind::Uat,
+                    "AUTH",
+                    ".planning/phases/CCM AUTH login/AUTH-UAT.md",
+                ),
+            ),
+            (
+                &bracket,
+                ack_group(
+                    Kind::Uat,
+                    "[GSD.02] 05",
+                    ".planning/phases/GSD.02-05-x/05-UAT.md",
+                ),
+            ),
+            (
+                &ack_state("v2.0"),
+                ack_group(Kind::Uat, "notoken", ".planning/phases/notoken/UAT.md"),
+            ),
+        ] {
+            let got = ack_target_for("alder-api", state, &digest, &group, false);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.contains("is not a safe phase token")),
+                "{group:?}: {got:?}"
+            );
+        }
     }
 
     #[test]

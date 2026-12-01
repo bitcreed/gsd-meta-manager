@@ -48,8 +48,10 @@ use super::ProjectState;
 
 // The launch path re-validates the tokens it builds an argv from (D-11).
 pub(crate) use rules::{
-    command_phase, is_command_token, is_phase_argument, is_workstream_name, scope_state,
+    command_phase, command_token, is_command_token, is_phase_argument, is_workstream_name,
+    scope_state,
 };
+pub(crate) use scan::dir_token;
 
 pub use labels::{label_counts, labels_of, Label, LabelCounts};
 pub use triage::{

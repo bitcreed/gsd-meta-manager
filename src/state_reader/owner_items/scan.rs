@@ -28,6 +28,7 @@ use super::{
     deferred, frontmatter, uat, verification, AuditFile, AuditKind, CacheKey, ParseCache, Parsed,
     ParsedFile, Scope, Unreadable,
 };
+use crate::state_reader::phase_num::{same_phase, PhaseNum};
 use crate::state_reader::ProjectState;
 
 /// The largest audit file read: 1 MiB.
@@ -35,7 +36,7 @@ const READ_CAP: u64 = 1 << 20;
 
 /// The leading phase token of a directory name, `^(\d+[A-Z]?(?:\.\d+)*)` ignoring
 /// case, else the whole name.
-pub(super) fn dir_token(name: &str) -> String {
+pub(crate) fn dir_token(name: &str) -> String {
     let bytes = name.as_bytes();
     let mut end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
     if end == 0 {
@@ -160,6 +161,7 @@ pub(super) fn posix_relative(root: &Path, path: &Path) -> String {
 /// milestone. A custom directory enters through its declared owner id, so an
 /// undeclared custom directory stays out, as in gsd-core's `audit-uat` (custom
 /// membership is the directory owner's declaration, `roadmap-parser.cts:3034-3041`).
+/// A bracket directory enters through its qualified key.
 pub(super) fn current_phase_dirs(phases_dir: &Path, state: &ProjectState) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(phases_dir) else {
         return Vec::new();
@@ -177,6 +179,44 @@ pub(super) fn current_phase_dirs(phases_dir: &Path, state: &ProjectState) -> Vec
         .collect();
     names.sort();
     names
+}
+
+/// The phase directories the audit scan reads: [`current_phase_dirs`] for every
+/// project that is not bracket, and under the bracket convention gsd-core's
+/// convention-less membership [inferred, 40 amendment C3, D-11/D-14].
+///
+/// `cmdAuditUat` lists directories through `listMilestonePhaseDirs` with no
+/// convention, so `getMilestonePhaseFilter` scans the current milestone's section
+/// for legacy `Phase N:` headings only (`phase-locator.cts:757-795`,
+/// `roadmap-parser.cts:2874-2960`): bracket headings are invisible to it. A
+/// section with no such heading admits **every real directory** (another
+/// milestone's `GSD.01-05-old`, the malformed `GSD.2-07-bad`, the icebox
+/// `GSD.999-01-ice`); a section with legacy headings admits only the directories
+/// whose leading token names one of them. The window ids are the numeric phases of
+/// the current milestone (the migration window), and a symlinked directory is
+/// never admitted (T-40-10). File scoping inside a directory stays
+/// convention-less (D-11).
+pub(super) fn audit_phase_dirs(phases_dir: &Path, state: &ProjectState) -> Vec<String> {
+    if !state.identity.is_bracket() {
+        return current_phase_dirs(phases_dir, state);
+    }
+    let window: Vec<&str> = state
+        .phases
+        .iter()
+        .filter(|phase| {
+            PhaseNum::parse(&phase.number).is_some() && state.in_current_milestone(&phase.number)
+        })
+        .map(|phase| phase.number.as_str())
+        .collect();
+    subdirectories(phases_dir)
+        .into_iter()
+        .filter(|name| {
+            window.is_empty() || {
+                let token = dir_token(name);
+                window.iter().any(|id| same_phase(id, &token))
+            }
+        })
+        .collect()
 }
 
 /// Whether `file` is a VERIFICATION document name: contains `-VERIFICATION` and ends
@@ -470,7 +510,7 @@ fn targets(planning_dir: &Path, state: &ProjectState) -> Vec<Target> {
             Some(stream) => planning_dir.join("workstreams").join(&stream.name),
         };
         let phases_dir = tree.join("phases");
-        for dir in current_phase_dirs(&phases_dir, scope_state) {
+        for dir in audit_phase_dirs(&phases_dir, scope_state) {
             out.push(Target {
                 path: phases_dir.join(&dir),
                 dir,
@@ -1452,5 +1492,133 @@ mod tests {
             ["CCM-AUTH-login"],
             "CCM-ZETA-x declares no roadmap phase"
         );
+    }
+
+    /// A bracket project (`GSD`, milestone v2.0) with `05` declared in v2.0 and an
+    /// optional legacy `Phase 12` heading in the same section.
+    fn bracket_project(legacy_window: bool) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let planning = dir.path().join(".planning");
+        write(
+            &planning.join("config.json"),
+            r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,
+        );
+        let legacy = if legacy_window {
+            "- [ ] **Phase 12: Legacy** - l\n"
+        } else {
+            ""
+        };
+        let legacy_heading = if legacy_window {
+            "### Phase 12: Legacy\n\n**Goal**: l\n\n"
+        } else {
+            ""
+        };
+        write(
+            &planning.join("ROADMAP.md"),
+            &format!(
+                "# Roadmap\n\n## [GSD.02] v2.0 — Expansion\n\n{legacy}- [ ] **[GSD.02] 05: Real** - r\n\n{legacy_heading}### [GSD.02] 05: Real\n\n**Goal**: r\n**Depends on**: Nothing\n"
+            ),
+        );
+        write(
+            &planning.join("STATE.md"),
+            "---\nmilestone: v2.0\nstatus: in_progress\n---\n",
+        );
+        dir
+    }
+
+    #[test]
+    fn bracket_audit_membership_mirrors_the_convention_less_oracle_scan() {
+        let owner = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/owner");
+        let ids = fixture_state("bracket-ids");
+        let phases = owner.join("bracket-ids/.planning/phases");
+        // No legacy heading in the current section: every real directory.
+        assert_eq!(
+            audit_phase_dirs(&phases, &ids),
+            [
+                "GSD.01-05-old",
+                "GSD.02-05-real-work",
+                "GSD.2-07-bad",
+                "GSD.999-01-ice"
+            ]
+        );
+        // The declared membership (checkpoints) stays the current milestone's phases.
+        assert_eq!(current_phase_dirs(&phases, &ids), ["GSD.02-05-real-work"]);
+        // A legacy heading in the section: only the directories it names.
+        let window = fixture_state("bracket-legacy-window");
+        let phases = owner.join("bracket-legacy-window/.planning/phases");
+        assert_eq!(audit_phase_dirs(&phases, &window), ["12-legacy"]);
+    }
+
+    #[test]
+    fn a_non_bracket_project_keeps_its_declared_membership() {
+        let dir = project();
+        write(&dir.path().join(".planning/phases/01-alpha/01-UAT.md"), ROW);
+        write(&dir.path().join(".planning/phases/09-gone/09-UAT.md"), ROW);
+        let planning = dir.path().join(".planning");
+        let state = parse_project_state(&planning);
+        assert_eq!(
+            audit_phase_dirs(&planning.join("phases"), &state),
+            ["01-alpha"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_directory_is_never_admitted_by_the_bracket_pass_all() {
+        let dir = bracket_project(false);
+        let outside = tempfile::tempdir().unwrap();
+        write(&outside.path().join("05-UAT.md"), ROW);
+        write(
+            &dir.path().join(".planning/phases/GSD.02-05-real/05-UAT.md"),
+            ROW,
+        );
+        std::os::unix::fs::symlink(
+            outside.path(),
+            dir.path().join(".planning/phases/GSD.02-06-link"),
+        )
+        .unwrap();
+        let planning = dir.path().join(".planning");
+        let state = parse_project_state(&planning);
+        assert_eq!(
+            audit_phase_dirs(&planning.join("phases"), &state),
+            ["GSD.02-05-real"]
+        );
+        let files = scan_of(dir.path());
+        assert_eq!(files.len(), 1, "{files:?}");
+    }
+
+    #[test]
+    fn a_bracket_directory_with_no_report_adds_nothing_and_sentinels_have_no_phase() {
+        let dir = bracket_project(false);
+        std::fs::create_dir_all(dir.path().join(".planning/phases/GSD.02-05-real")).unwrap();
+        assert!(scan_of(dir.path()).is_empty());
+        write(
+            &dir.path().join(".planning/phases/GSD.999-01-ice/01-UAT.md"),
+            ROW,
+        );
+        let files = scan_of(dir.path());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].phase, "GSD.999-01");
+        assert_eq!(
+            files[0].phase_dir, "GSD.999-01-ice",
+            "the directory name stays the source of the acknowledge target"
+        );
+    }
+
+    #[test]
+    fn a_custom_project_with_no_declared_heading_reports_no_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let planning = dir.path().join(".planning");
+        write(
+            &planning.join("config.json"),
+            r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+        );
+        write(&planning.join("ROADMAP.md"), "# Roadmap\n\n## Phases\n");
+        write(
+            &planning.join("STATE.md"),
+            "---\nstatus: in_progress\n---\n",
+        );
+        write(&planning.join("phases/CCM-ZETA-x/ZETA-UAT.md"), ROW);
+        assert!(scan_of(dir.path()).is_empty());
     }
 }
