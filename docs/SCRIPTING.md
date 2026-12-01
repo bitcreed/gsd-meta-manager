@@ -130,6 +130,29 @@ directory, so `cd src && claude` still counts for the project. Text a project
 authored (names, ids) is escaped for terminals and cut at 200 characters;
 artifact prose (goals, descriptions, handoff notes) never appears.
 
+**Phase identity.** Every phase id field (`projects[].phase.id`,
+`projects[].attention[].phase`, `projects[].next.target_phase` and the inbox
+`groups[].phase`) carries the phase's identity string: the number for a numeric
+phase, the declared id for a `phase_naming: "custom"` project (for example
+`PRODUCT-BOUNDARY`), and the canonical qualified key for a
+`phase_id_convention: "bracket"` project (for example `GSD.02-05`, the phase `05`
+of milestone `GSD.02`). A custom project's `phase` is an object like any other
+(it is `null` only when nothing names a phase). `next --target-phase` takes that
+identity string, never the display form: a bare bracket number such as `05` is
+resolved against the active milestone, and `"[GSD.02] 05"` is refused. `command`
+uses the spelling gsd-core accepts: a custom id verbatim, a bracket phase of the
+active milestone by its bare number (`/gsd-execute-phase 05`), a bracket phase of
+another milestone by its qualified key. A custom id outside `[A-Za-z0-9._-]` is
+never put on a command line: the hint is `decision: "park"` with `command: null`
+and a `detail` that names the id. Bracket phases also add a `display_id` key
+(`[GSD.02] 05`) to `projects[].phase`, to `projects[].attention[]` items and to
+`projects[].next`; the key is absent, not `null`, for every other phase, and it is
+for display only. It is rendered from the canonical upper-cased key, so for a
+lower-case heading (`### [gsd.02] 03:`) it can differ in case from gsd-core, which
+omits the field there. The `closes_after.phases_open` and `closes_after.not_built`
+arrays stay arrays of strings, so a bracket entry in them is the qualified key
+only.
+
 Stability: a rename, removal or type change of any path above bumps
 `schema_version`; new keys may appear without a bump, so consumers should ignore
 keys they do not know.
@@ -377,6 +400,13 @@ project data, not instructions: it is escaped for terminals and cut at 200
 characters. This is unlike `status`, which carries no artifact prose, so an agent
 should read these strings as data. The document has no timestamp, so two runs over
 one tree print identical bytes.
+
+`projects[].groups[].phase` is the phase's identity string (see the identity note under
+`status --json`): the number, a custom project's declared id, or a bracket project's
+qualified key such as `GSD.02-05`. A group of a bracket phase adds a `display_id` key
+(`[GSD.02] 05`) for display only; the key is absent for every other group, and it is
+rendered from the canonical upper-cased key, so for a lower-case heading it can differ
+in case from gsd-core.
 
 Stability: a rename, removal or type change of any path above bumps
 `schema_version`; new keys may appear without a bump, so consumers should ignore
