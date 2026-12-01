@@ -467,12 +467,15 @@ pub fn format_workstream_display(
     } else {
         ""
     };
-    match ws.focus_phase_number(now) {
-        Some(number) => {
+    // The focus is an id (D-17): a numeric one draws as it always did; a custom
+    // or bracket one as the project writes it (`PAUTH: Login`).
+    match ws.focus_phase_id(now) {
+        Some(id) => {
             let name = ws
                 .focus_phase(now)
                 .map(|phase| phase.name.as_str())
                 .unwrap_or("Unknown");
+            let number = ws.state.identity.display_id(&id).unwrap_or(id);
             format!("{marker} {recovered}{label} P{number}: {name}")
         }
         None => format!("{marker} {recovered}{label}"),
@@ -4788,6 +4791,35 @@ mod tests {
         ]);
         let state = state_reader::parse_project_state(&dir.path().join(".planning"));
         assert_eq!(format_phase_display(&state), "PAUTH: Login");
+    }
+
+    #[test]
+    fn a_custom_workstream_line_names_its_focus_phase_by_its_id() {
+        let lock = format!(
+            "{{\"phase\":\"PRODUCT-BOUNDARY\",\"session\":\"s\",\"pid\":1,\"updated_at\":{}}}",
+            chrono::Utc::now().timestamp_millis()
+        );
+        let dir = identity_project(&[
+            (
+                "config.json",
+                r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+            ),
+            ("STATE.md", "---\nstatus: executing\nmilestone: v1.0\n---\n"),
+            (
+                "workstreams/ws/ROADMAP.md",
+                "# Roadmap\n\n### Phase AUTH: Login\n\n**Goal:** a\n\n\
+                 ### Phase PRODUCT-BOUNDARY: Boundary\n\n**Goal:** b\n",
+            ),
+            (
+                "workstreams/ws/STATE.md",
+                "---\nstatus: executing\nmilestone: v1.0\n---\n",
+            ),
+            ("workstreams/ws/milestone.lock", lock.as_str()),
+        ]);
+        let state = state_reader::parse_project_state(&dir.path().join(".planning"));
+        let ws = &state.workstreams[0];
+        let line = format_workstream_display(ws, chrono::Utc::now());
+        assert!(line.ends_with("PPRODUCT-BOUNDARY: Boundary"), "{line:?}");
     }
 
     #[test]
