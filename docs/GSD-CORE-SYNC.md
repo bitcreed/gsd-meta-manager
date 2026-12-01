@@ -295,7 +295,8 @@ INFERRED, none made by a human:
 - I-89h-7: the owner inbox's legacy handoff stale flag reads the new
   `ProjectState::legacy_handoff_stale` (the legacy pair's own verdict), because a
   current keyed handoff clears `stale_handoff` while the legacy file is still
-  stale. The inbox does not list keyed handoffs yet (Next-sync item 11).
+  stale. The inbox lists the keyed handoffs since quick task 261201-aox
+  (Next-sync item 11).
 - I-89h-8: `session_handoffs.rs` is this build's single follower of upstream's
   store grammar; the legacy role check reuses its `is_role_id`.
 
@@ -2007,11 +2008,54 @@ Then, in priority order:
     and `/h` filter, the Roadmap banner and `status` attention read the
     per-session handoff family with upstream's filename grammar (see the v1.24.0
     delta, I-mh5-6 and I-89h-1..8); router parking is unchanged; the family is
-    disclosed as one `DISCLOSED_PROMPT_INPUTS` entry. Remains: the owner inbox
-    (Layer A, `owner_items/handoff.rs`) still lists only `HANDOFF.json` /
-    `HANDOFF.md` and `phases/*/.continue-here.md`. Listing a keyed handoff needs a
-    resume command that reaches it (`/gsd-resume-work --role <text>` claims a role
-    slot; a role-less new session reads only its own `HANDOFF.<session_id>.json`
-    and never another session's claimed file, `resume-project.md:79`) and a read
-    of the `.continue-here.latest.<role_id>.md` companion. **Owner:** a dedicated
-    owner-inbox quick task.
+    disclosed as one `DISCLOSED_PROMPT_INPUTS` entry.
+    **Done at quick task 261201-aox** for the owner inbox: Layer A
+    (`owner_items/handoff.rs`) lists each readable per-session handoff of the root
+    `.planning/` through `session_handoffs::keyed_handoff_names` /
+    `read_keyed_handoff`, the enumeration the `KEYED_HANDOFF_FAMILY` digest
+    covers, as one Decide group counting 1 each. `HANDOFF.latest.<role_id>.json`
+    runs `/gsd-resume-work --role <role_id>`; session and claimed handoffs carry
+    no command. Decisions, all [INFERRED] from the upstream v1.24.0 facts:
+    - I-aox-1: every readable keyed handoff (latest, session, claimed) is one open
+      pause and one decision, as the statusline counts each readable entry once
+      (`hooks/gsd-statusline.js:201-225`); a claimed file is a pause its owner
+      claimed and has not consumed (`resume-project.md:330-371`,
+      `session-store.cts:387-420`).
+    - I-aox-2: no dedupe. Upstream writes one file per pause
+      (`session-store.cts:380-384`) and a claim renames the latest file
+      (`resume-project.md:94-115`); a claimed file and a newer latest of one role
+      are two decisions. The role companion `.continue-here.latest.<role_id>.md`
+      (`session-store.cts:441-445`) is the same pause as its handoff and adds no
+      group; the `.continue-here.md` checkpoint group is unchanged.
+    - I-aox-3: root only, workstream null: upstream writes keyed handoffs to the
+      project-root `.planning/` (ADR-4962 Context, `smart-entry.cts:450-459`); a
+      keyed-looking file under `workstreams/<ws>/` is not listed.
+    - I-aox-4: latest gives `/gsd-resume-work --role <role_id>` (role last, since
+      upstream's regex takes everything after `--role`, `resume-project.md:79,87`;
+      a valid role id is a fixed point of `sanitizeRoleId`,
+      `session-store.cts:122-126`); session and claimed give none, because no
+      slash command started from another session reaches them
+      (`resume-project.md:79`) and upstream's cleanup is the
+      `state session-resume --handoff` CLI verb for the owning session id
+      (`session-store.cts:466-472`).
+    - I-aox-5: a refused entry (non-object, symlink, directory, FIFO, over 256 KiB)
+      lists nothing, unlike the legacy pair's unreadable record, because upstream
+      skips it (`session-store.cts:269-279`); it still uses one of the first 64
+      slots (I-89h-2).
+    - I-aox-6: stale by the inbox age rule only (JSON `timestamp`, else mtime). The
+      dashboard's per-candidate verdict (I-89h-3) is not applied: upstream has no
+      staleness for a keyed handoff (ADR-4962 Context item 3) and another
+      session's STATE.md write would flag a live role pause. The legacy group still
+      ORs `legacy_handoff_stale`.
+    - I-aox-7: no `DISCLOSED_PROMPT_INPUTS` change; the inbox reads through the
+      enumeration the entry already digests, and the owner digest reaches no model
+      prompt.
+    - I-aox-8: `run_plan` re-checks the role with `is_role_id` before any launch
+      (`Refused: <role> is not a safe role id; nothing started`), as it re-checks
+      phase tokens and workstream names.
+
+    **What remains.** (a) A session or claimed handoff has no `v` command: no slash
+    command started from another session reaches it, so a future sync re-checks
+    whether `/gsd-resume-work` gains a way to adopt one. (b) The role companion
+    `.continue-here.latest.<role_id>.md` is not shown; its pause is listed once,
+    through its handoff. **Owner:** the next sync, as a re-check only.

@@ -85,6 +85,13 @@ pub(crate) fn run_plan(
             ));
         }
     }
+    if let Some(role) = command.role.as_deref() {
+        if !crate::state_reader::session_handoffs::is_role_id(role) {
+            return Err(format!(
+                "Refused: {role} is not a safe role id; nothing started"
+            ));
+        }
+    }
     let project = ctx.config.projects.get(alias).ok_or_else(no_command)?;
     // Exact path equality (T-37-06): a sibling directory that merely shares the
     // project path as a string prefix is a different project.
@@ -1194,6 +1201,16 @@ mod tests {
             verb: RunVerb::VerifyWork,
             phase: phase.map(str::to_owned),
             workstream: ws.map(str::to_owned),
+            role: None,
+        }
+    }
+
+    fn resume_role(role: &str) -> RunCommand {
+        RunCommand {
+            verb: RunVerb::ResumeWork,
+            phase: None,
+            workstream: None,
+            role: Some(role.to_owned()),
         }
     }
 
@@ -1213,6 +1230,7 @@ mod tests {
                 verb: RunVerb::PlanPhaseGaps,
                 phase: None,
                 workstream: None,
+                role: None,
             }),
         );
         let cases: Vec<(OwnerGroup, &str)> = vec![
@@ -1251,6 +1269,10 @@ mod tests {
                 group(Lane::Test, Some(verify(Some("24"), Some(".")))),
                 "Refused: . is not a safe workstream name; nothing started",
             ),
+            (
+                group(Lane::Decide, Some(resume_role("Bad Role"))),
+                "Refused: Bad Role is not a safe role id; nothing started",
+            ),
         ];
         for (group, want) in cases {
             let mut launched = 0;
@@ -1265,6 +1287,12 @@ mod tests {
         let ok = group(Lane::Test, Some(verify(Some("24"), Some("v14"))));
         let got = run_group(&ctx, "alder-api", &ok, &mut |plan| plan.command.to_string());
         assert_eq!(got, "/gsd-verify-work 24 --ws v14");
+        // A role slot reaches the closure with the role spelled last.
+        let role = group(Lane::Decide, Some(resume_role("coordinator")));
+        let got = run_group(&ctx, "alder-api", &role, &mut |plan| {
+            plan.command.to_string()
+        });
+        assert_eq!(got, "/gsd-resume-work --role coordinator");
         // A debug command takes no phase and runs without one.
         let debug = group(
             Lane::Fix,
@@ -1272,6 +1300,7 @@ mod tests {
                 verb: RunVerb::Debug,
                 phase: None,
                 workstream: None,
+                role: None,
             }),
         );
         assert!(run_plan(&ctx, "alder-api", &debug).is_ok());

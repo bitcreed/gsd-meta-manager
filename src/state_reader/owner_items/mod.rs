@@ -510,6 +510,9 @@ pub struct RunCommand {
     pub verb: RunVerb,
     pub phase: Option<String>,
     pub workstream: Option<String>,
+    /// The role slot `/gsd-resume-work` claims (`--role <role_id>`), already
+    /// checked by `is_role_id`; the launch path re-checks it.
+    pub role: Option<String>,
 }
 
 impl std::fmt::Display for RunCommand {
@@ -523,6 +526,10 @@ impl std::fmt::Display for RunCommand {
         }
         if let Some(ws) = &self.workstream {
             write!(f, " --ws {ws}")?;
+        }
+        // Last: upstream's `--role` takes everything after it.
+        if let Some(role) = &self.role {
+            write!(f, " --role {role}")?;
         }
         Ok(())
     }
@@ -662,6 +669,7 @@ mod tests {
                 verb,
                 phase: phase.map(str::to_owned),
                 workstream: ws.map(str::to_owned),
+                role: None,
             }
             .to_string()
         };
@@ -686,6 +694,16 @@ mod tests {
         assert_eq!(
             run(RunVerb::ResumeWork, None, Some("ws1")),
             "/gsd-resume-work --ws ws1"
+        );
+        assert_eq!(
+            RunCommand {
+                verb: RunVerb::ResumeWork,
+                phase: None,
+                workstream: None,
+                role: Some("coordinator".to_owned()),
+            }
+            .to_string(),
+            "/gsd-resume-work --role coordinator"
         );
     }
 

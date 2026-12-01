@@ -371,6 +371,7 @@ pub fn settle_target_for(
         verb: RunVerb::VerifyWork,
         phase: Some(token),
         workstream,
+        role: None,
     };
     let mut checks = Vec::new();
     let mut scope = SettleScope::Phase;

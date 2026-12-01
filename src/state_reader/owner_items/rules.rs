@@ -32,6 +32,7 @@ use super::{
 };
 use crate::state_reader::disk_status::{DiskStatus, VerificationStatus};
 use crate::state_reader::phase_num::{phase_key, same_phase, PhaseNum};
+use crate::state_reader::session_handoffs::KeyedHandoff;
 use crate::state_reader::ProjectState;
 
 /// Where an item is listed, or that it is only counted.
@@ -156,6 +157,7 @@ fn run_for(
         verb,
         phase: Some(phase_number.to_owned()),
         workstream,
+        role: None,
     })
 }
 
@@ -638,6 +640,7 @@ fn debug_run() -> RunCommand {
         verb: RunVerb::Debug,
         phase: None,
         workstream: None,
+        role: None,
     }
 }
 
@@ -918,12 +921,20 @@ fn resume_run(workstream: Option<&str>) -> Option<RunCommand> {
             verb: RunVerb::ResumeWork,
             phase: None,
             workstream: workstream.map(str::to_owned),
+            role: None,
         }),
     }
 }
 
 /// D-05, D-11, R10: one Decide group per non-empty handoff, stale or not (a stale one
 /// is flagged, never dropped, [INFERRED] F1). It counts 1 however many items it lists.
+///
+/// The record's kind picks the command and the stale rule (quick task 261201-aox):
+/// the legacy pair resumes with `/gsd-resume-work [--ws <name>]` and is stale by the
+/// scope's legacy verdict or its age; a `latest` role slot resumes with
+/// `/gsd-resume-work --role <role_id>`; a session or claimed handoff has no command
+/// (I-aox-4). A keyed handoff is stale by the inbox age rule only, because upstream
+/// has no staleness for it (I-aox-6).
 fn handoff_groups(
     digest: &mut OwnerDigest,
     handoffs: &[HandoffRecord],
@@ -963,7 +974,23 @@ fn handoff_groups(
             .written
             .or(handoff.modified)
             .map(|moment| days_since(moment, ctx.now));
-        let resume = resume_run(handoff.workstream.as_deref());
+        let aged = age_days.is_some_and(|days| days > i64::from(ctx.stale_days));
+        let (resume, stale) = match &handoff.keyed {
+            None => (
+                resume_run(handoff.workstream.as_deref()),
+                scope.legacy_handoff_stale || aged,
+            ),
+            Some(KeyedHandoff::Latest { role_id }) => (
+                Some(RunCommand {
+                    verb: RunVerb::ResumeWork,
+                    phase: None,
+                    workstream: None,
+                    role: Some(role_id.clone()),
+                }),
+                aged,
+            ),
+            Some(KeyedHandoff::Session | KeyedHandoff::Claimed) => (None, aged),
+        };
         digest.groups.push(OwnerGroup {
             lane: Lane::Decide,
             kind: Kind::Handoff,
@@ -977,8 +1004,7 @@ fn handoff_groups(
             bookkeeping_only: false,
             acknowledged: false,
             age_days,
-            stale: scope.legacy_handoff_stale
-                || age_days.is_some_and(|days| days > i64::from(ctx.stale_days)),
+            stale,
             command: resume.as_ref().map(ToString::to_string),
             run: resume,
             supersedes: Vec::new(),
@@ -1515,6 +1541,7 @@ mod tests {
             verb,
             phase: phase.map(str::to_owned),
             workstream: ws.map(str::to_owned),
+            role: None,
         })
     }
 
@@ -2389,6 +2416,7 @@ mod tests {
             written: Some(now() - chrono::Duration::days(2)),
             modified: None,
             unreadable: false,
+            keyed: None,
         }
     }
 
@@ -2490,6 +2518,149 @@ mod tests {
         assert!(commands.contains(&(Some("bad name"), None)));
         assert_run_agrees(&d);
         assert_eq!(d.decide, 3);
+    }
+
+    /// A per-session handoff record of `kind` named `file`.
+    fn keyed_handoff(
+        file: &str,
+        kind: KeyedHandoff,
+        actions: usize,
+        blockers: usize,
+    ) -> HandoffRecord {
+        let mut record = handoff(None, actions, blockers);
+        record.rel_path = format!(".planning/{file}");
+        record.keyed = Some(kind);
+        record
+    }
+
+    fn latest(role: &str) -> KeyedHandoff {
+        KeyedHandoff::Latest {
+            role_id: role.to_owned(),
+        }
+    }
+
+    fn pause_of(handoffs: Vec<HandoffRecord>) -> PauseScan {
+        PauseScan {
+            handoffs,
+            checkpoints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn each_keyed_handoff_is_one_decision_whatever_it_lists() {
+        let d = digest_of_pause(
+            &state(),
+            pause_of(vec![
+                handoff(None, 2, 0),
+                keyed_handoff(
+                    "HANDOFF.latest.coordinator.json",
+                    latest("coordinator"),
+                    3,
+                    2,
+                ),
+                keyed_handoff("HANDOFF.s1.json", KeyedHandoff::Session, 0, 0),
+                keyed_handoff(
+                    "HANDOFF.claimed.reviewer.s2.json",
+                    KeyedHandoff::Claimed,
+                    0,
+                    1,
+                ),
+                keyed_handoff("HANDOFF.latest.reviewer.json", latest("reviewer"), 0, 0),
+            ]),
+        );
+        // A claimed file and a later latest of the same role are two decisions.
+        assert_eq!(d.groups.len(), 5);
+        assert!(d.groups.iter().all(|g| g.kind == Kind::Handoff));
+        assert_eq!(d.decide, 5);
+        let mut items: Vec<(&str, usize)> = d
+            .groups
+            .iter()
+            .map(|g| (g.file.as_str(), g.items.len()))
+            .collect();
+        items.sort_unstable();
+        assert_eq!(
+            items,
+            [
+                (".planning/HANDOFF.claimed.reviewer.s2.json", 1),
+                (".planning/HANDOFF.json", 2),
+                (".planning/HANDOFF.latest.coordinator.json", 5),
+                (".planning/HANDOFF.latest.reviewer.json", 0),
+                (".planning/HANDOFF.s1.json", 0),
+            ]
+        );
+        let group = |file: &str| d.groups.iter().find(|g| g.file == file).unwrap();
+        assert_eq!(
+            group(".planning/HANDOFF.latest.coordinator.json").items[0].id,
+            "HANDOFF.latest.coordinator.json#a1"
+        );
+        assert_eq!(
+            group(".planning/HANDOFF.claimed.reviewer.s2.json").items[0].id,
+            "HANDOFF.claimed.reviewer.s2.json#b1"
+        );
+    }
+
+    #[test]
+    fn a_keyed_handoff_command_follows_its_kind() {
+        let d = digest_of_pause(
+            &state(),
+            pause_of(vec![
+                handoff(None, 0, 0),
+                keyed_handoff(
+                    "HANDOFF.latest.coordinator.json",
+                    latest("coordinator"),
+                    0,
+                    0,
+                ),
+                keyed_handoff("HANDOFF.s1.json", KeyedHandoff::Session, 0, 0),
+                keyed_handoff(
+                    "HANDOFF.claimed.reviewer.s2.json",
+                    KeyedHandoff::Claimed,
+                    0,
+                    0,
+                ),
+            ]),
+        );
+        let group = |file: &str| d.groups.iter().find(|g| g.file == file).unwrap();
+        let command = |file: &str| group(file).command.as_deref();
+        assert_eq!(command(".planning/HANDOFF.json"), Some("/gsd-resume-work"));
+        assert_eq!(
+            command(".planning/HANDOFF.latest.coordinator.json"),
+            Some("/gsd-resume-work --role coordinator")
+        );
+        assert_eq!(command(".planning/HANDOFF.s1.json"), None);
+        assert_eq!(command(".planning/HANDOFF.claimed.reviewer.s2.json"), None);
+        assert_eq!(
+            group(".planning/HANDOFF.latest.coordinator.json").run,
+            Some(RunCommand {
+                verb: RunVerb::ResumeWork,
+                phase: None,
+                workstream: None,
+                role: Some("coordinator".to_owned()),
+            })
+        );
+        assert!(group(".planning/HANDOFF.s1.json").run.is_none());
+        assert!(group(".planning/HANDOFF.claimed.reviewer.s2.json")
+            .run
+            .is_none());
+        assert_run_agrees(&d);
+    }
+
+    #[test]
+    fn a_keyed_handoff_is_stale_by_age_only() {
+        let mut st = state();
+        st.legacy_handoff_stale = true;
+        let mut old = keyed_handoff("HANDOFF.s9.json", KeyedHandoff::Session, 0, 0);
+        old.written = Some(now() - chrono::Duration::days(31));
+        let d = digest_of_pause(
+            &st,
+            pause_of(vec![
+                handoff(None, 0, 0),
+                keyed_handoff("HANDOFF.s1.json", KeyedHandoff::Session, 0, 0),
+                old,
+            ]),
+        );
+        let stale: Vec<bool> = d.groups.iter().map(|g| g.stale).collect();
+        assert_eq!(stale, [true, false, true]);
     }
 
     #[test]

@@ -24,7 +24,9 @@ Owner work falls into lanes, always shown in this order:
 - **test**: checks to run. A phase whose only open work is checks *closes* once you
   run them.
 - **decide**: rulings that wait on you: debug sessions awaiting your confirmation,
-  handoffs, checkpoints, open CONTEXT questions.
+  handoffs (the legacy `HANDOFF.json` / `HANDOFF.md` of each scope and each
+  per-session handoff gsd-core 1.24.0 writes in the root `.planning/`, one ruling per
+  file), checkpoints, open CONTEXT questions.
 - **fix**: phases that need code (failed checks, unreadable files) and open debug
   investigations.
 - **blocked**: checks waiting on a device, server, build or third party. Not yours to
@@ -69,9 +71,11 @@ the oldest; Decide and Fix list the oldest first. The header totals match
 
 **`v` run.** Builds the command from the group's kind, phase and workstream
 (`/gsd-verify-work N`, `/gsd-plan-phase N --gaps`, `/gsd-debug`, `/gsd-resume-work`,
-`--ws NAME` for workstream groups) and runs it in the project through your multiplexer,
-or switches to the project's live session and shows the command to type. A phase token
-or workstream name that is not plain is refused.
+`--ws NAME` for workstream groups, `--role ROLE` for a per-session role handoff) and
+runs it in the project through your multiplexer, or switches to the project's live
+session and shows the command to type. A session or claimed handoff has no command: no
+slash command started from another session reaches it. A phase token, workstream name
+or role that is not plain is refused.
 
 **`A` or `x`?** `A` hides a file for now: nothing is recorded, its phase stays open,
 and its items come back when the file changes. `x` records checks you cannot or will

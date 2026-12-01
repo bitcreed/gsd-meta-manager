@@ -338,7 +338,7 @@ Schema version 1:
 | `projects[].groups[].stale` | bool | older than the staleness threshold |
 | `projects[].groups[].folded_stale` | bool | the group's entry is older than `preferences.owner.fold_days`, so the digest folds it; decided per entry, never per file, and it changes no count |
 | `projects[].groups[].entry_files` | array of strings | the file names of the entry the group belongs to, sorted: both names for a UAT and VERIFICATION pair of one phase (the two groups stay listed), only its own otherwise |
-| `projects[].groups[].command` | string or null | the advisory `/gsd-*` command (`/gsd-verify-work`, `/gsd-plan-phase`, `/gsd-debug`, `/gsd-resume-work [--ws <name>]`); null for blocked, deferred, archived and `context_questions` groups |
+| `projects[].groups[].command` | string or null | the advisory `/gsd-*` command (`/gsd-verify-work`, `/gsd-plan-phase`, `/gsd-debug`, `/gsd-resume-work [--ws <name>]`, `/gsd-resume-work --role <role_id>` for a per-session role handoff); null for blocked, deferred, archived and `context_questions` groups and for per-session session and claimed handoff groups |
 | `projects[].groups[].supersedes` | array of strings | names of the VERIFICATION files whose open checks this UAT replaces |
 | `projects[].groups[].counts` | object | sizes of the group |
 | `projects[].groups[].counts.checks` | integer | listed items |

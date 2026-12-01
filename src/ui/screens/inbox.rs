@@ -2540,21 +2540,25 @@ mod tests {
                 verb: RunVerb::VerifyWork,
                 phase: Some(g.phase.to_owned()),
                 workstream: None,
+                role: None,
             }),
             (Lane::Fix, Kind::Verification) => Some(RunCommand {
                 verb: RunVerb::PlanPhaseGaps,
                 phase: Some(g.phase.to_owned()),
                 workstream: None,
+                role: None,
             }),
             (_, Kind::Debug) => Some(RunCommand {
                 verb: RunVerb::Debug,
                 phase: None,
                 workstream: None,
+                role: None,
             }),
             (_, Kind::Handoff) => Some(RunCommand {
                 verb: RunVerb::ResumeWork,
                 phase: None,
                 workstream: None,
+                role: None,
             }),
             _ => None,
         };
@@ -5277,6 +5281,7 @@ mod tests {
             verb: RunVerb::VerifyWork,
             phase: Some("43".to_owned()),
             workstream: Some("market".to_owned()),
+            role: None,
         };
         g.command = Some(run.to_string());
         g.run = Some(run);

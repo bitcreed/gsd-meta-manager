@@ -1151,6 +1151,7 @@ fn hostile_settle_draft(identity: &str) -> super::owner_settle::SettleDraft {
                 verb: RunVerb::VerifyWork,
                 phase: Some(identity.to_string()),
                 workstream: Some(identity.to_string()),
+                role: None,
             },
             scope: SettleScope::Phase,
             checks: vec![CheckRef {
