@@ -565,22 +565,84 @@ fn active_bracket_milestone(project_code: Option<&str>, state_milestone: &str) -
     ))
 }
 
-/// Order two bracket tokens by (milestone, phase, sub-phase), numerically and
-/// without an integer parse ([`cmp_digits`]); no sub-phase sorts before any.
-fn cmp_bracket(a: &BracketParts<'_>, b: &BracketParts<'_>) -> Ordering {
-    cmp_digits(a.milestone, b.milestone)
-        .then_with(|| cmp_digits(a.phase, b.phase))
-        .then_with(|| match (a.sub, b.sub) {
-            (None, None) => Ordering::Equal,
-            (None, Some(_)) => Ordering::Less,
-            (Some(_), None) => Ordering::Greater,
-            (Some(x), Some(y)) => cmp_digits(x, y),
-        })
-        .then_with(|| {
-            a.code
-                .to_ascii_uppercase()
-                .cmp(&b.code.to_ascii_uppercase())
-        })
+/// The sort rank of an id under the bracket convention
+/// ([`IdentityContext::cmp`]). Variants order as declared: numeric ids of a
+/// project with no active milestone, then every milestone-scoped id, then text.
+/// One total order for every pair, so `sort_by` over a mixed list is sound.
+#[derive(Debug)]
+enum BracketRank<'a> {
+    /// A numeric id while no milestone is active: the [`PhaseNum`] order.
+    Numeric(PhaseNum),
+    /// A qualified key, or a numeric id read as a phase of the active
+    /// milestone: by milestone ([`cmp_digits`]), then token ([`cmp_token`]),
+    /// then the upper-cased code.
+    Milestone {
+        milestone: &'a str,
+        token: String,
+        code: String,
+    },
+    /// Anything else, by its trimmed text.
+    Text(&'a str),
+}
+
+impl BracketRank<'_> {
+    fn class(&self) -> u8 {
+        match self {
+            BracketRank::Numeric(_) => 0,
+            BracketRank::Milestone { .. } => 1,
+            BracketRank::Text(_) => 2,
+        }
+    }
+
+    fn order(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (BracketRank::Numeric(x), BracketRank::Numeric(y)) => x.cmp(y),
+            (
+                BracketRank::Milestone {
+                    milestone: m1,
+                    token: t1,
+                    code: c1,
+                },
+                BracketRank::Milestone {
+                    milestone: m2,
+                    token: t2,
+                    code: c2,
+                },
+            ) => cmp_digits(m1, m2)
+                .then_with(|| cmp_token(t1, t2))
+                .then_with(|| c1.cmp(c2)),
+            (BracketRank::Text(x), BracketRank::Text(y)) => x.cmp(y),
+            _ => self.class().cmp(&other.class()),
+        }
+    }
+}
+
+/// Order two phase tokens of one milestone: the [`PhaseNum`] order when both
+/// parse (so the numeric rule is unchanged), a parsable token ahead of one that
+/// does not, and two unparsable ones (a digit run too long for [`PhaseNum`],
+/// only ever a bracket key's `PP[.SS]`) by their digit runs without an integer
+/// parse (T-40-07).
+fn cmp_token(a: &str, b: &str) -> Ordering {
+    match (PhaseNum::parse(a), PhaseNum::parse(b)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => {
+            let split = |t: &'_ str| -> (String, Option<String>) {
+                match t.split_once('.') {
+                    Some((phase, sub)) => (phase.to_string(), Some(sub.to_string())),
+                    None => (t.to_string(), None),
+                }
+            };
+            let ((pa, sa), (pb, sb)) = (split(a), split(b));
+            cmp_digits(&pa, &pb).then_with(|| match (sa, sb) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some(x), Some(y)) => cmp_digits(&x, &y),
+            })
+        }
+    }
 }
 
 /// Whether `id` is a backlog sentinel under the bracket convention. Port of
@@ -1108,16 +1170,12 @@ impl IdentityContext {
     /// ids keep the numeric rule below, and with no active milestone so does a
     /// bracket key against a numeric id.
     pub fn cmp(&self, a: &str, b: &str) -> Ordering {
-        if self.is_bracket()
-            && (bracket_parts(a.trim()).is_some() || bracket_parts(b.trim()).is_some())
-        {
-            // Any pair with a bracket key orders as bracket keys (D-05); two
-            // numeric ids keep the numeric rule below.
-            if let (Some(x), Some(y)) = (self.bracket_order_text(a), self.bracket_order_text(b)) {
-                if let (Some(x), Some(y)) = (bracket_parts(&x), bracket_parts(&y)) {
-                    return cmp_bracket(&x, &y);
-                }
-            }
+        if self.is_bracket() {
+            // Every pair ranks through one total order (WR-01 of the phase-40
+            // review): mixing the bracket rule for some pairs with the numeric
+            // rule for others made `GSD.01-05 < 09 < 12A < GSD.01-05` a cycle.
+            // Two numeric ids and two other ids keep the order they had.
+            return self.bracket_rank(a).order(&self.bracket_rank(b));
         }
         if self.has_custom_order() {
             let identity = |text: &str| {
@@ -1140,32 +1198,44 @@ impl IdentityContext {
         }
     }
 
-    /// The bracket text `id` orders by: a qualified key as written, and a numeric
-    /// id (`09`, `9.1`: the migration window) as a phase of the active milestone
-    /// [inferred, D-05]. `None` for anything else, and for a numeric id when no
-    /// milestone is active, so such an id falls to the numeric rule.
+    /// Where `id` sorts under the bracket convention: a qualified key by its
+    /// (milestone, phase, sub-phase); a numeric id (`09`, `9.1`, `9.1.2`: the
+    /// migration window) as a phase of the active milestone [inferred, D-05], or,
+    /// with no active milestone, by the numeric rule ahead of every key; anything
+    /// else last, by its text. See [`BracketRank`].
     ///
     /// Upstream sorts a mixed list with `localeCompare`, which is not a
     /// meaningful order; reading a legacy-numbered phase as a phase of the
     /// milestone the project is in is the one reading the migration window
     /// supports (`roadmap upgrade` relabels the active milestone's phases).
-    fn bracket_order_text(&self, id: &str) -> Option<String> {
+    fn bracket_rank<'a>(&'a self, id: &'a str) -> BracketRank<'a> {
         let id = id.trim();
-        if bracket_parts(id).is_some() {
-            return Some(id.to_string());
+        if let Some(parts) = bracket_parts(id) {
+            let token = match parts.sub {
+                Some(sub) => format!("{}.{sub}", parts.phase),
+                None => parts.phase.to_string(),
+            };
+            return BracketRank::Milestone {
+                milestone: parts.milestone,
+                token,
+                code: parts.code.to_ascii_uppercase(),
+            };
         }
-        let active = self.active_milestone.as_deref()?;
-        let mut segments = id.split('.');
-        let phase = segments.next()?;
-        let sub = segments.next();
-        let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        if segments.next().is_some() || !numeric(phase) || sub.is_some_and(|s| !numeric(s)) {
-            return None;
+        let Some(num) = PhaseNum::parse(id) else {
+            return BracketRank::Text(id);
+        };
+        match self
+            .active_milestone
+            .as_deref()
+            .and_then(|active| active.split_once('.'))
+        {
+            Some((code, milestone)) => BracketRank::Milestone {
+                milestone,
+                token: id.to_string(),
+                code: code.to_string(),
+            },
+            None => BracketRank::Numeric(num),
         }
-        Some(match sub {
-            Some(sub) => format!("{active}-{phase}.{sub}"),
-            None => format!("{active}-{phase}"),
-        })
     }
 
     /// Whether `id` is a backlog sentinel. A legacy-shaped id follows the
@@ -2225,6 +2295,59 @@ mod tests {
         assert_eq!(ctx.cmp("GSD.02-99", &long), Less);
         // With no active milestone a numeric id keeps the numeric rule (first).
         assert_eq!(bracket_ctx("next").cmp("09", "GSD.02-05"), Less);
+    }
+
+    /// WR-01 (phase-40 review): `cmp` is one total order over a mixed list, so
+    /// `sort_by` is sound. It used to be `GSD.01-05 < 09 < 12A < GSD.01-05`.
+    #[test]
+    fn the_bracket_order_is_transitive_over_a_mixed_list() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let long = format!("GSD.02-{}", "9".repeat(30));
+        let ids = [
+            "GSD.01-05",
+            "GSD.02-05",
+            "gsd.02-5",
+            "GSD.02-05.03",
+            "GSD.02-10",
+            "GSD.03-01",
+            "GSD.100-01",
+            long.as_str(),
+            "09",
+            "9.1",
+            "9.1.2",
+            "3-01",
+            "12A",
+            "AAA",
+            "zeta",
+        ];
+        for milestone in ["v2.0", "next"] {
+            let ctx = bracket_ctx(milestone);
+            for a in ids {
+                assert_eq!(ctx.cmp(a, a), Equal, "{milestone}: {a}");
+                for b in ids {
+                    let ab = ctx.cmp(a, b);
+                    assert_eq!(ab, ctx.cmp(b, a).reverse(), "{milestone}: {a} vs {b}");
+                    for c in ids {
+                        let (bc, ac) = (ctx.cmp(b, c), ctx.cmp(a, c));
+                        if ab != Greater && bc != Greater {
+                            assert_ne!(ac, Greater, "{milestone}: {a} <= {b} <= {c}");
+                        }
+                    }
+                }
+            }
+            let mut sorted: Vec<&str> = ids.repeat(3);
+            sorted.sort_by(|a, b| ctx.cmp(a, b));
+            assert!(
+                sorted.windows(2).all(|w| ctx.cmp(w[0], w[1]) != Greater),
+                "{milestone}: {sorted:?}"
+            );
+        }
+        // Text sorts after every phase; a two-level decimal joins the active milestone.
+        let ctx = bracket_ctx("v2.0");
+        assert_eq!(ctx.cmp("12A", "GSD.01-05"), Greater);
+        assert_eq!(ctx.cmp("GSD.01-05", "9.1.2"), Less);
+        assert_eq!(ctx.cmp("9.1.2", "GSD.02-10"), Less);
+        assert_eq!(ctx.cmp("12A", "AAA"), Less);
     }
 
     // ---- dir_phase_id and plan_scope (D-15, D-16) ---------------------------
