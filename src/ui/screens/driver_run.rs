@@ -5352,7 +5352,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_held_lock_with_an_old_heartbeat_reads_stale_and_a_free_lock_reads_crashed() {
-        use crate::driver::lock::{acquire_at, run_lock_path};
+        use crate::driver::lock::{acquire_at, probe_after_release, run_lock_path, LockProbe};
         use crate::state_reader::driver_frontmatter::read_driver_run;
 
         let dir = tempfile::tempdir().expect("temp dir");
@@ -5391,6 +5391,13 @@ mod tests {
         assert!(!rows.iter().any(|r| r.contains("crashed")), "{rows:#?}");
 
         drop(lock);
+        // A sibling test's forked child holds the guard's descriptor until its exec, and
+        // the reader below would otherwise still see the lock held and draw `stale`.
+        assert_eq!(
+            probe_after_release(&run_lock_path(&run_dir)),
+            LockProbe::Free,
+            "the dropped guard's run lock reads free before the crashed read"
+        );
         let free = ("20261020-lock".to_owned(), read_driver_run(&run_dir));
         let rows = render(cache_of(vec![free]), 140, 30).0;
         assert!(

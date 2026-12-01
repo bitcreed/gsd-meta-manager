@@ -27,7 +27,12 @@
 //!    of scope. Rust opens files `O_CLOEXEC`, so the descriptor is **not**
 //!    inherited by the spawned agent; if it were, the lock would outlive a
 //!    `SIGKILL`ed driver for as long as its grandchildren lived, and fact 1
-//!    would quietly stop being true.
+//!    would quietly stop being true. `O_CLOEXEC` closes the copy at the child's
+//!    exec, though, not before: between a fork and that exec (any thread's
+//!    spawn) the forked child holds a copy of every descriptor, the [`RunLock`]'s
+//!    included, so the lock outlives a drop until that child execs. Readers that
+//!    must see a release wait for it: `stop` polls, `recycle` treats anything but
+//!    `Free` as busy, acquirers retry (fact 7), and tests use `probe_after_release`.
 //! 4. **The loser opens read-only and never truncates (D-20.3).** An `O_TRUNC`
 //!    on the losing path destroys the very information it came to read. A
 //!    partial or empty read is reported as held by an *unknown* run and never as
@@ -109,7 +114,8 @@ pub struct LockHolder {
     pub started_at: String,
 }
 
-/// An acquired lock, alive for exactly as long as this value is.
+/// An acquired lock, alive while this value is, and after a drop until any child
+/// forked in the meantime has exec'd (fact 3).
 ///
 /// **This type exists because of D-20.2 and for no other reason.** `flock` is
 /// per open file description: the lock lasts until the last descriptor for that
@@ -125,8 +131,8 @@ pub struct LockHolder {
 /// twice or not at all. Please do not add one.
 pub struct RunLock {
     /// The held descriptor. **Its job is to stay open**: the lock is alive for
-    /// exactly as long as this file is open, so this field is the mechanism
-    /// rather than bookkeeping. The only thing read from it is its identity
+    /// as long as this file is open (and any forked child's copy, fact 3), so
+    /// this field is the mechanism rather than bookkeeping. The only thing read from it is its identity
     /// ([`RunLock::is_at`]). It is not renamed to `_file`, because an underscore
     /// reads as "leftover" and would invite the next reader to delete it.
     file: File,
@@ -443,7 +449,9 @@ pub enum LockProbe {
 /// name is `Unknown(EINVAL)`: never `Free`, and never `Held` on the strength of a
 /// foreign inode and without blocking (27-REVIEW WR-04, 30-REVIEW WR-11, 31-REVIEW
 /// WR-01, quick 261028-t3d). A `LOCK_SH | LOCK_NB` that succeeds means `Free` (the
-/// shared lock is released when the `File` drops at the end of this function);
+/// shared lock is released when the `File` drops at the end of this function, but a
+/// child forked during the probe holds that shared lock until its exec, which is one
+/// source of the probe-induced refusals that fact 7 retries through);
 /// `EWOULDBLOCK` means `Held`; any other errno means `Unknown`.
 pub fn probe_at(path: &Path) -> LockProbe {
     let file = match open_lock_file(path, OpenOptions::new().read(true)) {
@@ -462,6 +470,37 @@ pub fn probe_at(path: &Path) -> LockProbe {
         Ok(()) => LockProbe::Free,
         Err(errno) if errno == rustix::io::Errno::WOULDBLOCK => LockProbe::Held,
         Err(errno) => LockProbe::Unknown(errno),
+    }
+}
+
+/// How long [`probe_after_release`] and the tests' acquires wait out a sibling
+/// test thread's forked child (fact 3). A hang bound, not a timing expectation.
+#[cfg(test)]
+pub(crate) const FORK_WINDOW_BUDGET: Duration = Duration::from_secs(30);
+
+/// [`probe_at`], but waits out the fork-to-exec window after a release (test-only).
+///
+/// When a sibling test thread spawns a process, the forked child gets a copy of
+/// every descriptor the test process has open, a just-dropped [`RunLock`]'s
+/// included. `O_CLOEXEC` closes that copy at the child's exec and not before, and
+/// `flock` state belongs to the open file description, so a guard dropped inside
+/// that window stays held until the child execs. This polls every 25 ms while the
+/// probe reads `Held`, until [`FORK_WINDOW_BUDGET`] has elapsed since the first
+/// probe.
+///
+/// Only `Held` is retried: `Free`, `Absent` and `Unknown` return on the first
+/// probe, and a lock that never releases still comes back `Held` after the
+/// budget. It is test-only; production readers already tolerate the window
+/// (fact 3).
+#[cfg(test)]
+pub(crate) fn probe_after_release(path: &Path) -> LockProbe {
+    let started = Instant::now();
+    loop {
+        let probe = probe_at(path);
+        if probe != LockProbe::Held || started.elapsed() >= FORK_WINDOW_BUDGET {
+            return probe;
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -558,15 +597,19 @@ mod tests {
         std::fs::write(&path, b"").expect("an unheld lock file");
         assert_eq!(probe_at(&path), LockProbe::Free, "an unheld file is Free");
 
-        let guard = acquire_at(&path, "r1", 1).expect("uncontended acquire");
+        // A sibling test's forked child can still hold the Free probe's shared
+        // lock; acquirers retry through that by contract (fact 7).
+        let guard =
+            acquire_at_with_retry(&path, "r1", 1, FORK_WINDOW_BUDGET).expect("uncontended acquire");
         assert_eq!(
             probe_at(&path),
             LockProbe::Held,
             "a live exclusive holder must show as Held"
         );
         drop(guard);
+        // A sibling test's forked child can hold the guard's descriptor until its exec.
         assert_eq!(
-            probe_at(&path),
+            probe_after_release(&path),
             LockProbe::Free,
             "dropping the guard releases the lock"
         );
