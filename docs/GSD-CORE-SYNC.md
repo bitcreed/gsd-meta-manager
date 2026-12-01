@@ -392,13 +392,17 @@ against v1.23.0 (the two new keys are rows here). `workflow.deep_verify` and
   the project sets under either spelling or whose section the project nulls.
   Editing, the prompt prefill and the saved file are unchanged. The scope strip,
   the Global status text and the preferences doc no longer say existing projects
-  ignore the global file.
+  ignore the global file. Corrected at quick task 261201-89j: the `agent_skills`
+  row, counted among the 20, never inherited until then (its unset form was not
+  read as unset), and the flat-spelling limit stated in the I-fox-6 bullet was
+  fixed there.
 - **Not ported (I-fox-6).** A Project-view row for a global-only pass-through
   family (`effort`, `model_overrides`, `models`, `model_profile_overrides`,
   `model_policy`, `granularities`, `fast_mode`, `resolve_model_ids`) and the
   gitignored-`.planning/` rung; see "Next sync" item 10. A global file that
   spells a short `workflow.*` key flat (`plan_checker`) does not feed the
-  inherited display.
+  inherited display. Ported at quick task 261201-89j except the member-level
+  merge; see Next sync item 10.
 
 **Reader and router ports.**
 
@@ -1520,6 +1524,15 @@ block's `#[serde(flatten)] extra` map, so the list below is a description of
 what is *currently* in there — not a filter. A key gsd-core adds tomorrow, under
 a name nobody here has seen, is handled by the same mechanism without an edit.
 
+A family gsd-core merges in from `$GSD_HOME/.gsd/defaults.json` (`effort`,
+`model_overrides`, `models`, `model_profile_overrides`, `model_policy`,
+`granularities`, `fast_mode`, `resolve_model_ids` and `dynamic_routing.<member>`)
+also gets a read-only Project-view row when only the global file carries it:
+value `(unset)` with `(global: <value>)` beside it, and the row is never written
+by a save (quick task 261201-89j). `gsd-tools config-get` does not resolve a
+global flat spelling of a nested key (`plan_checker`) while `loadConfig` does;
+the tab follows `loadConfig` (I-89j-8).
+
 | Family | Why no typed row |
 |---|---|
 | `review.models.<cli>`, `review.effort.<slug>`, `review.context_window_tokens.<slug>`, `review.reviewer_instances.<name>.*` | Templated by CLI / reviewer-lane slug / instance name; a typed field per unknown name is not expressible. The effort family is owned by each lane's capability manifest (`effortConfigKey`). `review.context_window_tokens` (gsd-core 1.20.0, #4559) is a per-reviewer-slug object (10 capability-registered slugs at v1.20.0) that derives the default cap of `review.max_prompt_tokens*`; it round-trips losslessly through `ReviewConfig`'s flatten `extra`. |
@@ -1536,7 +1549,7 @@ a name nobody here has seen, is handled by the same mechanism without an edit.
 | `gates.confirm_project`, `gates.confirm_phases`, `gates.confirm_roadmap`, `gates.confirm_breakdown`, `gates.confirm_plan`, `gates.issues_review`, `safety.always_confirm_destructive`, `safety.always_confirm_external_services` | Removed upstream at v1.16.0 (ded8b6259, #4974): no longer read by anything and rejected by gsd-core's `config-set`. They never get a typed row; a pre-1.16.0 file keeps them (`GatesConfig.extra` / the top-level extra map) and shows them read-only. The six `gates.*` keys had typed rows from 260916-vqw until 261012-jqb retired them. |
 | `executor.stall_*`, `manager.flags.*` | Runtime tuning knobs, rarely edited by hand. `executor.stall_*` is not exposed in `/gsd-config --advanced`, so it stays a runtime knob. `planner` has been a fully typed block since 261103-f5i: it became typed at 260926-gtk with `planner.stall_detection_enabled`, and its two minute knobs became typed rows when gsd-core 1.20.0 (#3923) exposed them in `/gsd-config --advanced` (reversing 260926-gtk I-3). Before 260926-gtk, the whole `planner` object was a single top-level `planner` row. |
 | `context` | The one undotted top-level key still pass-through: upstream's docs call it a free-form string, its `config-set` an enum. See "Still pass-through at the top level". |
-| `claude_md_assembly.mode`, `learnings.max_inject`, `resolve_model_ids` | Singletons that did not fit an existing category. `resolve_model_ids` (since `v1.01.0`) got a CONFIGURATION.md cell at v1.24.0 and is a global-only family (Next-sync item 10). |
+| `claude_md_assembly.mode`, `learnings.max_inject`, `resolve_model_ids` | Singletons that did not fit an existing category. `resolve_model_ids` (since `v1.01.0`) got a CONFIGURATION.md cell at v1.24.0; a value only the global file supplies shows inherited in the Project view since 261201-89j, and `src/model-resolver.cts:91` ignores a global-only `"omit"` on native-alias runtimes (I-89j-8). |
 | `hooks.community`, `hooks.commit_types`, `ship.pr_body_sections` | Keys that predate v1.24.0 (`since` measured `v1.5.0` / `v1.13.0` / `v1.01.0`) and gained CONFIGURATION.md cells at v1.24.0; neither `/gsd-config` nor `/gsd-settings` exposes them. `hooks.community` is a boolean and would be typeable; the other two are lists. They round-trip through `HooksConfig.extra` and the top-level extra map (quick task 261130-mh5, I-mh5-3). |
 | `ponytail.*`, `musk.*` (third-party capability `configKeys`) | Owned by community or locally installed capabilities rather than by gsd-core; open-ended by capability name, so a typed row is not expressible. They reach the tab through the top-level extra map. |
 
@@ -1630,12 +1643,54 @@ Then, in priority order:
    #3511's scoping of `resolvePhaseArtifactFile`'s sorted-first tier
    (`scopeToPhase`), so another phase's stray `NN-VERIFICATION.md` in a
    directory can no longer become this phase's report.
-10. **Global layer for pass-through families (deferred at 261124-fox).** Give the
-    Project view a row for a global-only `effort`, `model_overrides`, `models`,
-    `model_profile_overrides`, `model_policy`, `granularities`, `fast_mode` or
-    `resolve_model_ids` that the project file lacks, and evaluate the
-    gitignored-`.planning/` rung for an inherited `commit_docs` (gsd-core #4071 /
-    #6030).
+10. **Global layer for pass-through families (deferred at 261124-fox).**
+    **Done at quick task 261201-89j**, against gsd-core v1.24.0
+    (`src/config-loader.cts:583-605` `_globalDefaultsLayer`, `:703-710`
+    `_underGlobalDefaults`, `:1226-1233` the `commit_docs` rung, `:403-415`
+    `isGitIgnored`), re-read at the tag and probed against the installed loader.
+    What landed:
+    - The Project view shows ONE read-only `Not modelled` row for a global-only
+      `effort`, `model_overrides`, `models`, `model_profile_overrides`,
+      `model_policy`, `granularities`, `fast_mode` or `resolve_model_ids`, and
+      for each `dynamic_routing.<member>` this build does not model, when the
+      global file carries a non-null value and the project lacks the key (even a
+      project `null` blocks): value `(unset)` with `(global: <value>)` beside
+      it, secret-named members masked, never written by a save. The predicate is
+      `gsd_core_merges_global_family`: the unaliased families of
+      `GLOBAL_DEFAULTS_RESOLUTION_KEYS`, never `runtime`, `planning`, a flat
+      alias spelling, `agent_tools` or `execute` (I-89j-1).
+    - An unset typed row resolves its global value as `_globalDefaultsLayer`
+      does: a flat global spelling (`plan_checker`, `research`, `verifier`,
+      `nyquist_validation`, `post_planning_gaps`, `text_mode`,
+      `subagent_timeout`, `research_before_questions`) outranks the nested one
+      and a flat `null` contributes nothing; the `commit_docs` and
+      `planning.commit_docs` rows show one resolved value (I-89j-3).
+    - An unset `agent_skills` row inherits the global map; its unset form
+      (`ConfigValueKind::Null`) was not read as unset before (I-89j-4).
+    - The rung: when the project sets neither `commit_docs` spelling, its
+      `planning` section is not a null barrier and `git check-ignore -q
+      --no-index -- .planning` exits 0 in the project root, both rows show
+      `(.planning/ gitignored: false)` in place of the global or built-in value,
+      with or without a global file. The probe runs on `spawn_blocking` under a
+      5 s budget at Config arrival and on `r`; until it answers, and when git
+      is missing, the directory is not a repository or it times out, no rung is
+      shown (I-89j-5, I-89j-6).
+    - Inferred and recorded: I-89j-8 (the display follows `loadConfig`;
+      `src/model-resolver.cts:91` `projectExplicitlySetsOmit` ignores a
+      global-only `resolve_model_ids: "omit"` on native-alias runtimes, and
+      `gsd-tools config-get` does not resolve a global flat spelling of a nested
+      key), I-89j-9 (no count changed: `DEFAULTS_OPTION_COUNT`, the Modelled
+      count, `GLOBAL_LAYER_ROWS` (20) and both secret lists stand).
+
+    **What remains.** (a) The member-level merge of an object family both files
+    carry (`model_overrides`, `effort`, `agent_skills`,
+    `dynamic_routing.tier_models`, ...): gsd-core deep-merges them member by
+    member, the Project view keeps showing the project's value only (I-89j-2,
+    musk M-0063). (b) A project `null` at the typed `dynamic_routing` /
+    `agent_skills` sections parses as absent, so the view may show a global value
+    gsd-core does not use; display only, a save keeps the null (I-89j-7, musk
+    M-0064). The `parallelization` object form is a global-layer family too and
+    joins with item 2.
 11. **Per-session handoffs on the dashboard (deferred at 261130-mh5).** gsd-core
     v1.24.0 (#6796 / #6797 / #6798, ADR-4962) writes a pause as
     `HANDOFF.<session_id>.json` or `HANDOFF.latest.<role_id>.json`, and the
