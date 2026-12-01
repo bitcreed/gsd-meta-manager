@@ -2520,6 +2520,149 @@ mod tests {
         assert_eq!(d.decide, 3);
     }
 
+    /// A per-session handoff record of `kind` named `file`.
+    fn keyed_handoff(
+        file: &str,
+        kind: KeyedHandoff,
+        actions: usize,
+        blockers: usize,
+    ) -> HandoffRecord {
+        let mut record = handoff(None, actions, blockers);
+        record.rel_path = format!(".planning/{file}");
+        record.keyed = Some(kind);
+        record
+    }
+
+    fn latest(role: &str) -> KeyedHandoff {
+        KeyedHandoff::Latest {
+            role_id: role.to_owned(),
+        }
+    }
+
+    fn pause_of(handoffs: Vec<HandoffRecord>) -> PauseScan {
+        PauseScan {
+            handoffs,
+            checkpoints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn each_keyed_handoff_is_one_decision_whatever_it_lists() {
+        let d = digest_of_pause(
+            &state(),
+            pause_of(vec![
+                handoff(None, 2, 0),
+                keyed_handoff(
+                    "HANDOFF.latest.coordinator.json",
+                    latest("coordinator"),
+                    3,
+                    2,
+                ),
+                keyed_handoff("HANDOFF.s1.json", KeyedHandoff::Session, 0, 0),
+                keyed_handoff(
+                    "HANDOFF.claimed.reviewer.s2.json",
+                    KeyedHandoff::Claimed,
+                    0,
+                    1,
+                ),
+                keyed_handoff("HANDOFF.latest.reviewer.json", latest("reviewer"), 0, 0),
+            ]),
+        );
+        // A claimed file and a later latest of the same role are two decisions.
+        assert_eq!(d.groups.len(), 5);
+        assert!(d.groups.iter().all(|g| g.kind == Kind::Handoff));
+        assert_eq!(d.decide, 5);
+        let mut items: Vec<(&str, usize)> = d
+            .groups
+            .iter()
+            .map(|g| (g.file.as_str(), g.items.len()))
+            .collect();
+        items.sort_unstable();
+        assert_eq!(
+            items,
+            [
+                (".planning/HANDOFF.claimed.reviewer.s2.json", 1),
+                (".planning/HANDOFF.json", 2),
+                (".planning/HANDOFF.latest.coordinator.json", 5),
+                (".planning/HANDOFF.latest.reviewer.json", 0),
+                (".planning/HANDOFF.s1.json", 0),
+            ]
+        );
+        let group = |file: &str| d.groups.iter().find(|g| g.file == file).unwrap();
+        assert_eq!(
+            group(".planning/HANDOFF.latest.coordinator.json").items[0].id,
+            "HANDOFF.latest.coordinator.json#a1"
+        );
+        assert_eq!(
+            group(".planning/HANDOFF.claimed.reviewer.s2.json").items[0].id,
+            "HANDOFF.claimed.reviewer.s2.json#b1"
+        );
+    }
+
+    #[test]
+    fn a_keyed_handoff_command_follows_its_kind() {
+        let d = digest_of_pause(
+            &state(),
+            pause_of(vec![
+                handoff(None, 0, 0),
+                keyed_handoff(
+                    "HANDOFF.latest.coordinator.json",
+                    latest("coordinator"),
+                    0,
+                    0,
+                ),
+                keyed_handoff("HANDOFF.s1.json", KeyedHandoff::Session, 0, 0),
+                keyed_handoff(
+                    "HANDOFF.claimed.reviewer.s2.json",
+                    KeyedHandoff::Claimed,
+                    0,
+                    0,
+                ),
+            ]),
+        );
+        let group = |file: &str| d.groups.iter().find(|g| g.file == file).unwrap();
+        let command = |file: &str| group(file).command.as_deref();
+        assert_eq!(command(".planning/HANDOFF.json"), Some("/gsd-resume-work"));
+        assert_eq!(
+            command(".planning/HANDOFF.latest.coordinator.json"),
+            Some("/gsd-resume-work --role coordinator")
+        );
+        assert_eq!(command(".planning/HANDOFF.s1.json"), None);
+        assert_eq!(command(".planning/HANDOFF.claimed.reviewer.s2.json"), None);
+        assert_eq!(
+            group(".planning/HANDOFF.latest.coordinator.json").run,
+            Some(RunCommand {
+                verb: RunVerb::ResumeWork,
+                phase: None,
+                workstream: None,
+                role: Some("coordinator".to_owned()),
+            })
+        );
+        assert!(group(".planning/HANDOFF.s1.json").run.is_none());
+        assert!(group(".planning/HANDOFF.claimed.reviewer.s2.json")
+            .run
+            .is_none());
+        assert_run_agrees(&d);
+    }
+
+    #[test]
+    fn a_keyed_handoff_is_stale_by_age_only() {
+        let mut st = state();
+        st.legacy_handoff_stale = true;
+        let mut old = keyed_handoff("HANDOFF.s9.json", KeyedHandoff::Session, 0, 0);
+        old.written = Some(now() - chrono::Duration::days(31));
+        let d = digest_of_pause(
+            &st,
+            pause_of(vec![
+                handoff(None, 0, 0),
+                keyed_handoff("HANDOFF.s1.json", KeyedHandoff::Session, 0, 0),
+                old,
+            ]),
+        );
+        let stale: Vec<bool> = d.groups.iter().map(|g| g.stale).collect();
+        assert_eq!(stale, [true, false, true]);
+    }
+
     #[test]
     fn a_checkpoint_is_one_decide_item_and_never_phase_work() {
         let mut broken = checkpoint("unknown");

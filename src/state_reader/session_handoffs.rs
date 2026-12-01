@@ -239,6 +239,36 @@ mod tests {
     }
 
     #[test]
+    fn keyed_names_classify_as_upstreams_kinds() {
+        let latest = |role: &str| {
+            Some(KeyedHandoff::Latest {
+                role_id: role.to_owned(),
+            })
+        };
+        let rows = [
+            ("HANDOFF.latest.coordinator.json", latest("coordinator")),
+            ("HANDOFF.latest.json.json", latest("json")),
+            ("HANDOFF.latest.a-b.json", latest("a-b")),
+            ("HANDOFF.s1.json", Some(KeyedHandoff::Session)),
+            ("HANDOFF.a.b.c.json", Some(KeyedHandoff::Session)),
+            ("HANDOFF.Latest.json", Some(KeyedHandoff::Session)),
+            (
+                "HANDOFF.claimed.coordinator.s1.json",
+                Some(KeyedHandoff::Claimed),
+            ),
+            (
+                "HANDOFF.claimed.coordinator.a.b.json",
+                Some(KeyedHandoff::Claimed),
+            ),
+            ("HANDOFF.json", None),
+            ("HANDOFF.latest.json", None),
+        ];
+        for (name, kind) in rows {
+            assert_eq!(classify_keyed_handoff_name(name), kind, "{name}");
+        }
+    }
+
+    #[test]
     fn role_ids_are_lowercase_slugs_of_at_most_80() {
         for ok in ["coordinator", "a-b", &run('a', 80)] {
             assert!(is_role_id(ok), "{ok}");

@@ -527,6 +527,122 @@ mod tests {
         );
     }
 
+    fn keyed_records(root: &Path) -> Vec<HandoffRecord> {
+        handoffs(root)
+            .into_iter()
+            .filter(|record| record.keyed.is_some())
+            .collect()
+    }
+
+    #[test]
+    fn a_keyed_record_carries_its_kind_and_fields() {
+        let dir = project();
+        let planning = dir.path().join(".planning");
+        write(
+            &planning.join("HANDOFF.latest.coordinator.json"),
+            r#"{"status":"Paused","phase":"02","next_action":"Ship it",
+                "human_actions_pending":[{"action":"Approve","context":"owner"}],
+                "blockers":[{"description":"CI red","workaround":"rerun"}],
+                "timestamp":"2026-11-10T00:00:00.000Z"}"#,
+        );
+        write(&planning.join("HANDOFF.s1.json"), "{}");
+        let found = keyed_records(dir.path());
+        assert_eq!(found.len(), 2);
+        let latest = &found[0];
+        assert_eq!(latest.rel_path, ".planning/HANDOFF.latest.coordinator.json");
+        assert_eq!(latest.workstream, None);
+        assert_eq!(latest.status, "paused");
+        assert_eq!(latest.phase, "02");
+        assert_eq!(latest.next_action.as_deref(), Some("Ship it"));
+        assert_eq!(
+            latest.actions,
+            vec![("Approve".to_owned(), Some("owner".to_owned()))]
+        );
+        assert_eq!(
+            latest.blockers,
+            vec![("CI red".to_owned(), Some("rerun".to_owned()))]
+        );
+        assert!(latest.written.is_some() && latest.modified.is_some());
+        assert!(!latest.unreadable);
+        assert_eq!(
+            latest.keyed,
+            Some(KeyedHandoff::Latest {
+                role_id: "coordinator".to_owned()
+            })
+        );
+        let session = &found[1];
+        assert_eq!(session.rel_path, ".planning/HANDOFF.s1.json");
+        assert_eq!(session.status, "unknown");
+        assert!(session.actions.is_empty() && session.blockers.is_empty());
+        assert_eq!(session.keyed, Some(KeyedHandoff::Session));
+    }
+
+    #[test]
+    fn refused_keyed_handoffs_list_nothing() {
+        let dir = project();
+        let planning = dir.path().join(".planning");
+        write(&planning.join("HANDOFF.s1.json"), "[1]");
+        write(&planning.join("HANDOFF.s2.json"), "not json");
+        write(&planning.join("HANDOFF.s3.json"), "");
+        fs::create_dir_all(planning.join("HANDOFF.s4.json")).unwrap();
+        let mut big = String::from(r#"{"pad":""#);
+        big.push_str(&"x".repeat(256 * 1024));
+        big.push_str(r#""}"#);
+        write(&planning.join("HANDOFF.s5.json"), &big);
+        write(&planning.join("HANDOFF.latest.json"), "{}");
+        write(&planning.join("HANDOFF.s6.json.bak"), "{}");
+        #[cfg(unix)]
+        {
+            write(&planning.join("target.json"), r#"{"next_action":"x"}"#);
+            std::os::unix::fs::symlink(
+                planning.join("target.json"),
+                planning.join("HANDOFF.s7.json"),
+            )
+            .unwrap();
+        }
+        assert!(keyed_records(dir.path()).is_empty());
+        // The legacy pair is unaffected: none of these is `HANDOFF.json`.
+        assert!(handoffs(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn keyed_handoffs_are_read_in_the_root_only() {
+        let dir = project();
+        let planning = dir.path().join(".planning");
+        write(
+            &planning.join("workstreams/a/STATE.md"),
+            "---\nstatus: in_progress\n---\n",
+        );
+        write(
+            &planning.join("workstreams/a/ROADMAP.md"),
+            "# Roadmap\n\n## Phases\n\n- [ ] **Phase 01: Open** - y\n\n### Phase 01: Open\n\n**Goal**: g\n",
+        );
+        write(&planning.join("HANDOFF.s1.json"), "{}");
+        write(&planning.join("workstreams/a/HANDOFF.s9.json"), "{}");
+        let found = keyed_records(dir.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].rel_path, ".planning/HANDOFF.s1.json");
+        assert_eq!(found[0].workstream, None);
+    }
+
+    #[test]
+    fn the_first_64_keyed_names_are_read_and_a_refused_one_uses_its_slot() {
+        let dir = project();
+        let planning = dir.path().join(".planning");
+        for i in 0..=64 {
+            let path = planning.join(format!("HANDOFF.k{i:02}.json"));
+            if i == 0 {
+                fs::create_dir_all(&path).unwrap();
+            } else {
+                write(&path, "{}");
+            }
+        }
+        let found = keyed_records(dir.path());
+        assert_eq!(found.len(), 63);
+        assert_eq!(found[0].rel_path, ".planning/HANDOFF.k01.json");
+        assert_eq!(found[62].rel_path, ".planning/HANDOFF.k63.json");
+    }
+
     #[test]
     fn checkpoint_statuses_and_milestone_filter() {
         let dir = project();
