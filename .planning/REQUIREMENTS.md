@@ -144,6 +144,29 @@ continues OWN-xx; grouped into Phase 38]**.
   GSD file itself (CLAUDE.md "GSD files are read-only"). *Test: source scan plus a round trip on a
   throwaway project.*
 
+### Custom and bracket phase identity (PID-01..06)
+
+Source: docs/GSD-CORE-SYNC.md "Next sync" item 8 (deferred at 261103-f5i); grammar from gsd-core
+v1.24.0 `src/phase-id.cts`. Added with Phase 40 **[inferred]**.
+
+- [ ] **PID-01**: Phase identity is no longer numeric-only: a project's phase id is read as gsd-core
+  reads it under its config (`phase_naming: "custom"`, `phase_id_convention: "bracket"`, the
+  existing `milestone-prefixed` and legacy forms), with gsd-core's ordering and equality. Numeric,
+  decimal and `M-NN` ids keep their current values, order and spelling.
+- [ ] **PID-02**: The ROADMAP reader recognizes custom (`### Phase PRODUCT-BOUNDARY:`) and bracket
+  (`### [GSD.02] 05:` and its accepted variants) headings and checklist rows, so such phases get
+  their name, goal, status and milestone scope instead of being skipped.
+- [ ] **PID-03**: The disk reader recognizes custom (`.phase-id` marker, `CCM-PRODUCT-BOUNDARY-slug`)
+  and bracket (`GSD.02-05-slug`) phase directories and their plan, summary, context, research,
+  verification and UAT files; the phase-scoped report check gains upstream's bracket branch.
+- [ ] **PID-04**: STATE.md `current_phase`, the active-phase frontier, workstreams, archives, the
+  owner-items/inbox readers and the agent/wave views resolve custom and bracket ids.
+- [ ] **PID-05**: The router/driver and every launched GSD command (`/gsd-plan-phase <id>`,
+  `/gsd-verify-work <id>`, ...) carry the id in the spelling gsd-core accepts; the router
+  conformance test agrees with the installed gsd-core oracle on custom and bracket fixtures.
+- [ ] **PID-06**: The TUI and the `--json` outputs show these ids as the project writes them; JSON
+  changes are additive only and existing schema pins stay unchanged.
+
 ## Decisions adopted from the report (section 7)
 
 All defaults taken as written **[inferred — milestone start 2026-11-14]**:
@@ -234,10 +257,16 @@ Deferred (report section 6):
 | OWN-29 | Phase 39 | Complete |
 | OWN-30 | Phase 39 | Complete |
 | OWN-31 | Phase 39 | Complete |
+| PID-01 | Phase 40 | Pending |
+| PID-02 | Phase 40 | Pending |
+| PID-03 | Phase 40 | Pending |
+| PID-04 | Phase 40 | Pending |
+| PID-05 | Phase 40 | Pending |
+| PID-06 | Phase 40 | Pending |
 
 **Coverage:**
-- v2.7.0 requirements: 31 total
-- Mapped to phases: 31
+- v2.7.0 requirements: 37 total (OWN-01..31, PID-01..06)
+- Mapped to phases: 37
 - Unmapped: 0 ✓
 
 ---

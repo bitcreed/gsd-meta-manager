@@ -117,12 +117,17 @@
       "number": "39",
       "name": "Check actions through GSD",
       "status": "in_progress"
+    },
+    {
+      "number": "40",
+      "name": "Custom and bracket phase identity",
+      "status": "pending"
     }
   ],
   "next": {
     "command": "/gsd-progress --next",
     "label": "Advance to the next step (verify)",
-    "reason": "Phase 6 of 6 · 17% · ready to verify"
+    "reason": "Phase 6 of 7 · 17% · ready to verify"
   },
-  "updated_at": "2026-11-17T21:33:08.787Z"
+  "updated_at": "2026-12-01T13:41:07.666Z"
 }
