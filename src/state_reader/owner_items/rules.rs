@@ -977,7 +977,7 @@ fn handoff_groups(
             bookkeeping_only: false,
             acknowledged: false,
             age_days,
-            stale: scope.stale_handoff.is_some()
+            stale: scope.legacy_handoff_stale
                 || age_days.is_some_and(|days| days > i64::from(ctx.stale_days)),
             command: resume.as_ref().map(ToString::to_string),
             run: resume,
@@ -2435,6 +2435,7 @@ mod tests {
             written: None,
             reason: crate::state_reader::StaleHandoffReason::StateNewer,
         });
+        stale.legacy_handoff_stale = true;
         let pause = || PauseScan {
             handoffs: vec![handoff(None, 1, 0)],
             checkpoints: Vec::new(),
