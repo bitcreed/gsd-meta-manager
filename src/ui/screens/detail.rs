@@ -4535,6 +4535,12 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
         // A returning operator lands on the whole list, not in typing mode.
         cache.defaults_filter.clear();
         cache.defaults_filter_typing = false;
+        // The gitignored-`.planning/` rung is answered off the UI thread
+        // (quick task 261201-89j, I-89j-5); no rung until it does.
+        cache.defaults_planning_gitignored = None;
+        if let Some(project) = ctx.config.projects.get(alias) {
+            ctx.schedule_planning_gitignore_probe(alias, &project.path);
+        }
     }
 
     // Lazy-init the docs browser on first visit: resolve the active phase
@@ -6259,6 +6265,11 @@ impl Screen for DetailScreen {
                     .and_then(crate::state_reader::config_json::load_user_defaults_from);
                 // The pass-through row set may have changed under the filter.
                 snap_defaults_selection(cache);
+                // Re-ask the gitignore probe (I-89j-5).
+                cache.defaults_planning_gitignored = None;
+                if let Some(project) = ctx.config.projects.get(&self.alias) {
+                    ctx.schedule_planning_gitignore_probe(&self.alias, &project.path);
+                }
                 ctx.status_message =
                     Some(("Config reloaded".to_string(), std::time::Instant::now()));
                 ctx.needs_redraw = true;
@@ -9788,12 +9799,21 @@ impl DetailScreen {
                     u16::try_from(spans.iter().map(Span::width).sum::<usize>()).unwrap_or(u16::MAX);
                 spans.push(val_span);
                 if let Some(g) = entry.inherited.as_deref() {
-                    // The Global scope's colour: the value comes from the
-                    // global file (gsd-core v1.23.0 merges it per key).
-                    spans.push(Span::styled(
-                        format!(" (global: {})", shown(g)),
-                        Style::default().fg(Color::Magenta),
-                    ));
+                    match entry.inherited_from {
+                        // The Global scope's colour: the value comes from the
+                        // global file (gsd-core v1.23.0 merges it per key).
+                        InheritedFrom::GlobalFile => spans.push(Span::styled(
+                            format!(" (global: {})", shown(g)),
+                            Style::default().fg(Color::Magenta),
+                        )),
+                        // A value GSD computes rather than a file the user
+                        // edits, so it takes the colour of `(GSD default: ..)`
+                        // (I-89j-6).
+                        InheritedFrom::GitignoredPlanning => spans.push(Span::styled(
+                            format!(" (.planning/ gitignored: {})", shown(g)),
+                            Style::default().fg(Color::DarkGray),
+                        )),
+                    }
                 } else if let Some(d) = entry.builtin_default {
                     spans.push(Span::styled(
                         format!(" (GSD default: {d})"),
@@ -12948,6 +12968,17 @@ fn build_config_help_pane(help: &ConfigHelp) -> Paragraph<'static> {
         .wrap(Wrap { trim: true })
 }
 
+/// Where a [`ConfigEntry::inherited`] value comes from (quick task 261201-89j).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum InheritedFrom {
+    /// `$GSD_HOME/.gsd/defaults.json`, merged per key by gsd-core's loader.
+    #[default]
+    GlobalFile,
+    /// gsd-core's gitignored-`.planning/` rung for an unset `commit_docs`
+    /// (`config-loader.cts:1226-1233`): `false`, outranking the global file.
+    GitignoredPlanning,
+}
+
 #[derive(Clone)]
 struct ConfigEntry {
     category: &'static str,
@@ -12975,8 +13006,13 @@ struct ConfigEntry {
     /// The global file's displayed value for an unset row that gsd-core v1.23.0
     /// fills in from `$GSD_HOME/.gsd/defaults.json` (#4071 / #6030, quick task
     /// 261124-fox). Project view only; the row's own value, the edit prompt's
-    /// prefill and the saved file never see it.
+    /// prefill and the saved file never see it. It can also sit on a row the
+    /// project file lacks entirely: a pass-through family only the global file
+    /// carries (quick task 261201-89j, I-89j-1). A family both files carry shows
+    /// the project's value only (I-89j-2).
     inherited: Option<String>,
+    /// Where `inherited` comes from; decides its label and colour.
+    inherited_from: InheritedFrom,
     /// What this option means. Required — see [`ConfigHelp`] for why it is a
     /// field rather than a side table.
     help: ConfigHelp,
@@ -13124,6 +13160,7 @@ fn build_defaults_entries(
             show_category: first,
             builtin_default: None,
             inherited: None,
+            inherited_from: InheritedFrom::default(),
             help,
         });
     };
@@ -14153,27 +14190,18 @@ const PASSTHROUGH_HELP: ConfigHelp = ConfigHelp::new(
     "Present in this project's config.json but not modelled by this build — shown read-only, and preserved when you save.",
 );
 
-/// Rows for every key the project's (or the global defaults') config carries
-/// that this build has no typed field for.
+/// Every `(dotted path, value)` pair a config carries that this build has no
+/// typed field for, one per unmodelled key of the top level and of each nested
+/// block.
 ///
-/// **This is what makes "not silently missing" true for the keys ID-3 does not
-/// promote to typed rows** — gsd-core's nested and templated families
-/// (`review.models.<cli>`, `model_policy.*`, `effort.*`, `agent_tools.<selector>`,
-/// …), plus anything a release adds after [`GSD_CORE_SYNCED_COMMIT`]. A key
-/// here is visible, is preserved by the writer, and cannot be edited from the
-/// TUI; `docs/GSD-CORE-SYNC.md` records which families are deliberately in this
-/// state rather than merely unnoticed.
-///
-/// Rows are emitted in SORTED key order (a `BTreeMap`), so the list does not
-/// reshuffle between frames as a `serde_json::Map`'s iteration order would
-/// allow under the `preserve_order` feature.
-///
-fn append_passthrough_entries(
-    entries: &mut Vec<ConfigEntry>,
+/// The ONE walk shared by the rows [`append_passthrough_entries`] emits for the
+/// config being viewed and the global-only family rows [`apply_global_layer`]
+/// adds from the global file, so a block added to `GsdConfig` is covered in
+/// both views by a single `take` (quick task 261201-89j).
+fn passthrough_pairs(
     config: &crate::state_reader::config_json::GsdConfig,
-) {
+) -> Vec<(String, serde_json::Value)> {
     use crate::state_reader::config_json::{ExtraKeys, GsdConfig};
-    use std::collections::BTreeMap;
 
     /// Every `(dotted path, value)` pair one config contributes.
     fn collect(config: &GsdConfig, out: &mut Vec<(String, serde_json::Value)>) {
@@ -14257,10 +14285,43 @@ fn append_passthrough_entries(
         }
     }
 
-    let mut rows: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     let mut found = Vec::new();
     collect(config, &mut found);
-    for (key, value) in found {
+    found
+}
+
+/// The help summary of a row that exists only because `$GSD_HOME/.gsd/defaults.json`
+/// carries a family gsd-core merges in beneath every project (gsd-core #4071,
+/// fixed by #6030; quick task 261201-89j).
+///
+/// A static literal for the same reason as [`PASSTHROUGH_HELP`] (T-VQW-01).
+const GLOBAL_PASSTHROUGH_HELP: ConfigHelp = ConfigHelp::new(
+    "Not in this project's config.json; gsd-core merges it in from $GSD_HOME/.gsd/defaults.json. Not modelled by this build, shown read-only.",
+);
+
+/// Rows for every key the project's (or the global defaults') config carries
+/// that this build has no typed field for.
+///
+/// **This is what makes "not silently missing" true for the keys ID-3 does not
+/// promote to typed rows** — gsd-core's nested and templated families
+/// (`review.models.<cli>`, `model_policy.*`, `effort.*`, `agent_tools.<selector>`,
+/// …), plus anything a release adds after [`GSD_CORE_SYNCED_COMMIT`]. A key
+/// here is visible, is preserved by the writer, and cannot be edited from the
+/// TUI; `docs/GSD-CORE-SYNC.md` records which families are deliberately in this
+/// state rather than merely unnoticed.
+///
+/// Rows are emitted in SORTED key order (a `BTreeMap`), so the list does not
+/// reshuffle between frames as a `serde_json::Map`'s iteration order would
+/// allow under the `preserve_order` feature.
+///
+fn append_passthrough_entries(
+    entries: &mut Vec<ConfigEntry>,
+    config: &crate::state_reader::config_json::GsdConfig,
+) {
+    use std::collections::BTreeMap;
+
+    let mut rows: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for (key, value) in passthrough_pairs(config) {
         rows.insert(key, value);
     }
 
@@ -14278,6 +14339,7 @@ fn append_passthrough_entries(
             show_category: first,
             builtin_default: None,
             inherited: None,
+            inherited_from: InheritedFrom::default(),
             help: PASSTHROUGH_HELP,
         });
         first = false;
@@ -14341,6 +14403,18 @@ fn flat_alias_of(row_key: &str) -> Option<&'static str> {
     })
 }
 
+/// The flat top-level spelling gsd-core reads for `row_key` from the GLOBAL file
+/// only: the aliased short `workflow.*` rows plus `research_before_questions`,
+/// upstream's `_NESTED_ONLY_GLOBAL_KEYS` (`config-loader.cts:573-575`). The
+/// project side keeps [`flat_alias_of`], which has no such entry because the
+/// project branch reads `research_before_questions` nested only (I-89j-3).
+fn global_flat_spelling_of(row_key: &str) -> Option<&'static str> {
+    match row_key {
+        "research_before_questions" => Some("research_before_questions"),
+        _ => flat_alias_of(row_key),
+    }
+}
+
 /// Does the project's own file block the global value for `row_key`, whose
 /// config path is `path`? gsd-core merges a project key over the global one per
 /// key, so a project that sets the key under ANY spelling it reads, or carries
@@ -14368,15 +14442,25 @@ fn project_blocks_global(
 }
 
 /// Fill [`ConfigEntry::inherited`] on the project's unset rows from the global
-/// file, per gsd-core v1.23.0's per-key merge (I-fox-4).
+/// file, per gsd-core v1.23.0's per-key merge (I-fox-4), and add a read-only
+/// row for every pass-through family only the global file carries
+/// (`model_overrides`, `effort`, `dynamic_routing.<member>`, ... see
+/// [`crate::state_reader::config_json::gsd_core_merges_global_family`]; I-89j-1).
 fn apply_global_layer(
-    entries: &mut [ConfigEntry],
+    entries: &mut Vec<ConfigEntry>,
     project: &crate::state_reader::config_json::GsdConfig,
     global: &crate::state_reader::config_json::GsdConfig,
 ) {
-    use crate::state_reader::config_json::gsd_core_honors_global_default;
-    let is_unset =
-        |e: &ConfigEntry| matches!(e.kind, ConfigValueKind::Unset(_)) || e.value.is_empty();
+    use crate::state_reader::config_json::{
+        gsd_core_honors_global_default, gsd_core_merges_global_family,
+    };
+    // `Null` is the unset form of `opt_json_readonly` / `opt_registry_allowlist`
+    // rows such as `agent_skills`, which `Unset(_)` and the empty value never
+    // covered: before quick task 261201-89j an unset `agent_skills` row never
+    // inherited (I-89j-4). Applied to the project and the global side alike.
+    let is_unset = |e: &ConfigEntry| {
+        matches!(e.kind, ConfigValueKind::Unset(_) | ConfigValueKind::Null) || e.value.is_empty()
+    };
     let global_entries = build_defaults_entries(global);
     for entry in entries.iter_mut() {
         if !is_unset(entry) || entry.category == PASSTHROUGH_CATEGORY {
@@ -14393,10 +14477,85 @@ fn apply_global_layer(
         {
             continue;
         }
-        entry.inherited = global_entries
+        let row_key = entry.key.as_ref();
+        // Resolve the global value as `_globalDefaultsLayer` does
+        // (`config-loader.cts:583-605`, I-89j-3; this closes the limit
+        // 261124-fox recorded under I-fox-4):
+        entry.inherited = if let Some(flat) =
+            global_flat_spelling_of(row_key).filter(|flat| global.extra.contains_key(*flat))
+        {
+            // an aliased key is read through `_getConfigValue`, where the flat
+            // spelling decides whenever it is present: a flat `null`
+            // contributes nothing and the nested spelling is never consulted,
+            // and a non-null flat value outranks the nested one.
+            global
+                .extra
+                .get(flat)
+                .filter(|v| !v.is_null())
+                .map(|v| crate::state_reader::config_secrets::display_config_value(flat, v))
+        } else if matches!(row_key, "commit_docs" | "planning.commit_docs") {
+            // One resolved value feeds both spellings: the flat key when the
+            // global file sets it, else its `planning.commit_docs`.
+            global
+                .commit_docs
+                .or_else(|| global.planning.as_ref().and_then(|p| p.commit_docs))
+                .map(|b| b.to_string())
+        } else {
+            global_entries
+                .iter()
+                .find(|g| g.key == entry.key && g.category != PASSTHROUGH_CATEGORY && !is_unset(g))
+                .map(|g| g.value.clone())
+        };
+        entry.inherited_from = InheritedFrom::GlobalFile;
+    }
+
+    // A family the global file carries and the project file lacks entirely has
+    // no typed row to hang the inherited value on: it gets a row of its own
+    // (I-89j-1). A key the project carries under the same path (even as null,
+    // which blocks the global family) keeps its own pass-through row and
+    // nothing is added, so a family both files carry shows the project's value
+    // only (I-89j-2).
+    let project_paths: std::collections::HashSet<String> = entries
+        .iter()
+        .filter(|e| e.category == PASSTHROUGH_CATEGORY)
+        .map(|e| e.key.to_string())
+        .collect();
+    let mut added = false;
+    for (path, value) in passthrough_pairs(global) {
+        if value.is_null() || !gsd_core_merges_global_family(&path) || project_paths.contains(&path)
+        {
+            continue;
+        }
+        entries.push(ConfigEntry {
+            category: PASSTHROUGH_CATEGORY,
+            // The secret-masking route every pass-through value takes
+            // (T-89j-01); the path is untrusted text drawn through `shown`
+            // (T-89j-02).
+            inherited: Some(crate::state_reader::config_secrets::display_config_value(
+                &path, &value,
+            )),
+            key: std::borrow::Cow::Owned(path),
+            value: crate::state_reader::config_secrets::UNSET_LABEL.to_string(),
+            kind: ConfigValueKind::ReadOnly,
+            show_category: false,
+            builtin_default: None,
+            inherited_from: InheritedFrom::GlobalFile,
+            help: GLOBAL_PASSTHROUGH_HELP,
+        });
+        added = true;
+    }
+    if added {
+        // The pass-through rows are the contiguous tail; keep it sorted by key
+        // like the rows `append_passthrough_entries` emits, with the category
+        // label on its first row only.
+        let first = entries
             .iter()
-            .find(|g| g.key == entry.key && g.category != PASSTHROUGH_CATEGORY && !is_unset(g))
-            .map(|g| g.value.clone());
+            .position(|e| e.category == PASSTHROUGH_CATEGORY)
+            .unwrap_or(entries.len());
+        entries[first..].sort_by(|a, b| a.key.cmp(&b.key));
+        for (i, e) in entries[first..].iter_mut().enumerate() {
+            e.show_category = i == 0;
+        }
     }
 }
 
@@ -14405,7 +14564,12 @@ fn apply_global_layer(
 /// When target=Project: the project config; an unset row whose path gsd-core
 /// v1.23.0 merges per key from `$GSD_HOME/.gsd/defaults.json` (#4071 / #6030)
 /// carries the global file's value in `inherited`, every other unset row shows
-/// GSD's built-in default. When target=Global: defaults_user_config is primary
+/// GSD's built-in default. A merged family only the global file carries gets its
+/// own read-only `Not modelled` row (I-89j-1); one both files carry shows the
+/// project's value only (I-89j-2). Last, the gitignored-`.planning/` rung
+/// ([`apply_planning_gitignore_rung`]) outranks the global file and the built-in
+/// default for an unset `commit_docs`, once its probe has answered `true`,
+/// with or without a global file (I-89j-5). When target=Global: defaults_user_config is primary
 /// with no fallback.
 fn entries_for_cache(cache: &super::ProjectViewCache) -> Vec<ConfigEntry> {
     use super::DefaultsEditTarget;
@@ -14421,8 +14585,53 @@ fn entries_for_cache(cache: &super::ProjectViewCache) -> Vec<ConfigEntry> {
         ) {
             apply_global_layer(&mut entries, project, global);
         }
+        if let (Some(project), Some(true)) = (
+            cache.defaults_config.as_ref(),
+            cache.defaults_planning_gitignored,
+        ) {
+            apply_planning_gitignore_rung(&mut entries, project);
+        }
     }
     entries
+}
+
+/// gsd-core's rung for an unset `commit_docs` (`config-loader.cts:1226-1233`):
+/// when the project sets neither spelling and `.planning/` is gitignored, the
+/// loader resolves `false`, outranking the global file and the built-in default.
+/// Both `commit_docs` rows show it as [`InheritedFrom::GitignoredPlanning`].
+///
+/// `:1320` (`_removeBlockedSectionDefaults`) drops the projection when the
+/// project's `planning` is a non-object barrier, so a null `planning` section
+/// shows no rung (I-89j-5). Project view only; the saved file never sees it.
+fn apply_planning_gitignore_rung(
+    entries: &mut [ConfigEntry],
+    project: &crate::state_reader::config_json::GsdConfig,
+) {
+    let sets_either = project.commit_docs.is_some()
+        || project
+            .planning
+            .as_ref()
+            .is_some_and(|p| p.commit_docs.is_some());
+    if sets_either
+        || project
+            .null_barrier_sections
+            .iter()
+            .any(|s| s == "planning")
+    {
+        return;
+    }
+    for entry in entries.iter_mut() {
+        let is_row = matches!(entry.key.as_ref(), "commit_docs" | "planning.commit_docs")
+            && entry.category != PASSTHROUGH_CATEGORY;
+        let unset = matches!(
+            entry.kind,
+            ConfigValueKind::Unset(_) | ConfigValueKind::Null
+        ) || entry.value.is_empty();
+        if is_row && unset {
+            entry.inherited = Some("false".to_string());
+            entry.inherited_from = InheritedFrom::GitignoredPlanning;
+        }
+    }
 }
 
 /// Does `entry` match the Config tab's `/` filter? `q_lower` is the filter,
@@ -35566,6 +35775,456 @@ mod tests {
         }
         assert!(GLOBAL_LAYER_ROWS.iter().all(|(row, _)| *row != "runtime"));
         assert_eq!(GLOBAL_LAYER_ROWS.len(), 20);
+    }
+
+    const GLOBAL_FAMILY_PROJECT: &str = r#"{"mode":"yolo","effort":{"agent_overrides":{"gsd-executor":"low"}},"granularities":null}"#;
+    const GLOBAL_FAMILY_GLOBAL: &str = r#"{"model_overrides":{"gsd-planner":"opus"},
+        "models":{"research":"sonnet"},
+        "model_profile_overrides":{"codex":{"heavy":"gpt-5"}},
+        "model_policy":{"provider":{"api_key":"GLB-SECRET-Q8Z2"}},
+        "resolve_model_ids":"omit",
+        "effort":{"agent_overrides":{"gsd-planner":"high"}},
+        "granularities":{"execute":"fine"},
+        "fast_mode":null,
+        "dynamic_routing":{"tier_models":{"light":"haiku"}},
+        "plan_checker":false,
+        "agent_tools":{"gsd-x":["Read"]},
+        "execute":{"models":{"codex":"gpt"}}}"#;
+
+    /// Quick task 261201-89j (I-89j-1): a family only `$GSD_HOME/.gsd/defaults.json`
+    /// carries, and gsd-core's loader merges in beneath every project, gets a
+    /// read-only row in the Project view.
+    #[test]
+    fn project_view_shows_a_global_only_pass_through_family() {
+        use crate::state_reader::config_json::parse_gsd_config;
+        use crate::state_reader::config_secrets::MASKED_SECRET;
+        let project = parse_gsd_config(GLOBAL_FAMILY_PROJECT).unwrap();
+        let global = parse_gsd_config(GLOBAL_FAMILY_GLOBAL).unwrap();
+        let cache = super::super::ProjectViewCache {
+            defaults_config: Some(project.clone()),
+            defaults_user_config: Some(global.clone()),
+            ..Default::default()
+        };
+        let entries = entries_for_cache(&cache);
+        let count = |key: &str| entries.iter().filter(|e| e.key.as_ref() == key).count();
+        let row = |key: &str| {
+            entries
+                .iter()
+                .find(|e| e.key.as_ref() == key)
+                .unwrap_or_else(|| panic!("no {key} row"))
+        };
+        for key in [
+            "model_overrides",
+            "models",
+            "model_profile_overrides",
+            "model_policy",
+            "resolve_model_ids",
+            "dynamic_routing.tier_models",
+        ] {
+            assert_eq!(count(key), 1, "{key}");
+            let r = row(key);
+            assert_eq!(r.category, PASSTHROUGH_CATEGORY, "{key}");
+            assert!(matches!(r.kind, ConfigValueKind::ReadOnly), "{key}");
+            assert_eq!(r.value, "(unset)", "{key}");
+            assert_eq!(r.help.summary, GLOBAL_PASSTHROUGH_HELP.summary, "{key}");
+            assert_ne!(r.help.summary, PASSTHROUGH_HELP.summary, "{key}");
+        }
+        assert_eq!(
+            row("model_overrides").inherited.as_deref(),
+            Some(r#"{"gsd-planner":"opus"}"#)
+        );
+        assert_eq!(row("resolve_model_ids").inherited.as_deref(), Some("omit"));
+        assert_eq!(
+            row("dynamic_routing.tier_models").inherited.as_deref(),
+            Some(r#"{"light":"haiku"}"#)
+        );
+        let policy = row("model_policy").inherited.clone().unwrap();
+        assert!(
+            policy.contains(MASKED_SECRET) && !policy.contains("Q8Z2"),
+            "{policy}"
+        );
+        // The project's own family wins; a project null blocks the global one.
+        assert_eq!(count("effort"), 1);
+        assert_eq!(row("effort").inherited, None);
+        assert!(row("effort").value.contains("gsd-executor"));
+        assert_eq!(count("granularities"), 1);
+        assert_eq!(row("granularities").value, "null");
+        assert_eq!(row("granularities").inherited, None);
+        for key in ["fast_mode", "plan_checker", "agent_tools", "execute"] {
+            assert_eq!(count(key), 0, "{key} must get no row");
+        }
+        // Contiguous sorted tail, the category label on its first row only.
+        let first = entries
+            .iter()
+            .position(|e| e.category == PASSTHROUGH_CATEGORY)
+            .unwrap();
+        let tail = &entries[first..];
+        assert!(tail.iter().all(|e| e.category == PASSTHROUGH_CATEGORY));
+        assert!(tail.windows(2).all(|w| w[0].key <= w[1].key));
+        assert_eq!(
+            tail.iter().filter(|e| e.show_category).count(),
+            1,
+            "exactly one category label"
+        );
+        assert!(tail[0].show_category);
+        // The Global target shows the global file's own rows, nothing inherited.
+        let g_cache = super::super::ProjectViewCache {
+            defaults_config: Some(project.clone()),
+            defaults_user_config: Some(global.clone()),
+            defaults_edit_target: super::super::DefaultsEditTarget::Global,
+            ..Default::default()
+        };
+        let g_entries = entries_for_cache(&g_cache);
+        let plain = build_defaults_entries(&global);
+        assert_eq!(g_entries.len(), plain.len());
+        assert!(g_entries.iter().all(|e| e.inherited.is_none()));
+        assert!(g_entries
+            .iter()
+            .zip(&plain)
+            .all(|(a, b)| a.key == b.key && a.value == b.value));
+        // Rendered: the row scrolls into the viewport and shows both halves.
+        let idx = entries
+            .iter()
+            .position(|e| e.key.as_ref() == "model_overrides")
+            .unwrap();
+        let text = render_defaults_cache_to_text(move |cache| {
+            cache.defaults_config = Some(project);
+            cache.defaults_user_config = Some(global);
+            cache.defaults_selected = idx;
+        });
+        let line = text
+            .lines()
+            .find(|l| l.contains("model_overrides"))
+            .unwrap_or_else(|| panic!("ARRIVAL: no model_overrides line:\n{text}"));
+        assert!(
+            line.contains("(unset)") && line.contains(r#"(global: {"gsd-planner":"opus"})"#),
+            "{line}"
+        );
+        assert!(
+            !text.contains("Q8Z2"),
+            "the render leaked the secret:\n{text}"
+        );
+    }
+
+    /// T-89j-03: the inherited family row is display-only. Every mutation arm
+    /// refuses its key and nothing reaches the project's saved config.
+    #[test]
+    fn a_global_only_family_row_is_read_only_and_never_saved() {
+        use crate::state_reader::config_json::{parse_gsd_config, serialize_gsd_config};
+        let mut project = parse_gsd_config(GLOBAL_FAMILY_PROJECT).unwrap();
+        let global = parse_gsd_config(GLOBAL_FAMILY_GLOBAL).unwrap();
+        for key in ["model_overrides", "dynamic_routing.tier_models"] {
+            assert!(!set_config_value(&mut project, key, "true"), "{key}");
+            assert!(!set_string_value(&mut project, key, "x"), "{key}");
+            assert!(!clear_config_value(&mut project, key), "{key}");
+            assert!(
+                !mutate_config_entry(&mut project, key, &ConfigValueKind::ReadOnly),
+                "{key}"
+            );
+        }
+        let before = serialize_gsd_config(&project).unwrap();
+
+        let cache_probe = super::super::ProjectViewCache {
+            defaults_config: Some(project.clone()),
+            defaults_user_config: Some(global.clone()),
+            ..Default::default()
+        };
+        let idx = entries_for_cache(&cache_probe)
+            .iter()
+            .position(|e| e.key.as_ref() == "model_overrides")
+            .expect("the inherited row exists");
+        let mut ctx = test_ctx();
+        ctx.detail_sub_view_per_project
+            .insert(TEST_ALIAS.to_string(), DetailSubView::Defaults);
+        {
+            let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+            cache.defaults_config = Some(project);
+            cache.defaults_user_config = Some(global);
+            cache.defaults_selected = idx;
+        }
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        press(&mut screen, &mut ctx, KeyCode::Char('x'));
+        let after = serialize_gsd_config(
+            ctx.view_cache[TEST_ALIAS]
+                .defaults_config
+                .as_ref()
+                .expect("the project config is still loaded"),
+        )
+        .unwrap();
+        assert_eq!(before, after);
+        assert!(!after.contains("model_overrides"), "{after}");
+    }
+
+    /// T-89j-02: a hostile member name in the GLOBAL file's `dynamic_routing`
+    /// block reaches the terminal only through `shown`.
+    #[test]
+    fn a_hostile_global_family_member_cannot_reach_a_cell_unescaped() {
+        use crate::test_support::LOOK_ALIKE_PAIRS;
+        let hostile_key = format!("brand_{}_member", LOOK_ALIKE_PAIRS[4].1);
+        let mut routing = serde_json::Map::new();
+        routing.insert(hostile_key.clone(), serde_json::Value::from("v"));
+        let mut root = serde_json::Map::new();
+        root.insert(
+            "dynamic_routing".to_string(),
+            serde_json::Value::Object(routing),
+        );
+        let raw = serde_json::to_string(&serde_json::Value::Object(root)).unwrap();
+        let global = crate::state_reader::config_json::parse_gsd_config(&raw).unwrap();
+        let project = crate::state_reader::config_json::parse_gsd_config("{}").unwrap();
+
+        let cache = super::super::ProjectViewCache {
+            defaults_config: Some(project.clone()),
+            defaults_user_config: Some(global.clone()),
+            ..Default::default()
+        };
+        let idx = entries_for_cache(&cache)
+            .iter()
+            .position(|e| e.key.starts_with("dynamic_routing.brand_"))
+            .expect("the hostile member produced an inherited row");
+
+        let mut ctx = test_ctx();
+        {
+            let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+            cache.defaults_config = Some(project);
+            cache.defaults_user_config = Some(global);
+            cache.defaults_selected = idx;
+        }
+        let screen = DetailScreen::new(TEST_ALIAS.to_string());
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let (width, height) = (200u16, 40u16);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| screen.render_defaults_tab(frame, frame.area(), &ctx))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let drawn: String = (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .filter_map(|(x, y)| buffer.cell((x, y)).map(|cell| cell.symbol().to_string()))
+            .collect();
+        assert!(
+            drawn.contains("dynamic_routing.brand_"),
+            "the hostile inherited row never reached the viewport"
+        );
+        assert!(
+            !drawn.chars().any(crate::text::is_invisible_formatting_char),
+            "the inherited row put invisible characters into the buffer"
+        );
+        assert!(
+            drawn.contains(&crate::text::render_for_terminal(&hostile_key).to_string()),
+            "the escaped spelling of the member is absent"
+        );
+    }
+
+    /// Entries the Project view shows for a project/global pair of raw JSON.
+    fn project_entries_of(project: &str, global: &str) -> Vec<ConfigEntry> {
+        use crate::state_reader::config_json::parse_gsd_config;
+        entries_for_cache(&super::super::ProjectViewCache {
+            defaults_config: Some(parse_gsd_config(project).unwrap()),
+            defaults_user_config: Some(parse_gsd_config(global).unwrap()),
+            ..Default::default()
+        })
+    }
+
+    fn inherited_of(entries: &[ConfigEntry], key: &str) -> Option<String> {
+        entries
+            .iter()
+            .find(|e| e.key.as_ref() == key && e.category != PASSTHROUGH_CATEGORY)
+            .unwrap_or_else(|| panic!("no typed {key} row"))
+            .inherited
+            .clone()
+    }
+
+    /// Quick task 261201-89j (I-89j-3): an unset typed row resolves the global
+    /// value as gsd-core v1.24.0's `_globalDefaultsLayer` does.
+    #[test]
+    fn a_flat_global_spelling_feeds_its_typed_row() {
+        let entries = project_entries_of(
+            "{}",
+            r#"{"plan_checker":false,"workflow":{"plan_check":true,"verifier":false},
+                "research_before_questions":true,"subagent_timeout":5000}"#,
+        );
+        // The flat spelling outranks the nested one (config-loader.cts:116-127).
+        assert_eq!(
+            inherited_of(&entries, "plan_check").as_deref(),
+            Some("false")
+        );
+        assert_eq!(inherited_of(&entries, "verifier").as_deref(), Some("false"));
+        assert_eq!(
+            inherited_of(&entries, "research_before_questions").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            inherited_of(&entries, "subagent_timeout").as_deref(),
+            Some("5000")
+        );
+        for key in [
+            "plan_checker",
+            "research_before_questions",
+            "subagent_timeout",
+        ] {
+            assert!(
+                !entries
+                    .iter()
+                    .any(|e| e.category == PASSTHROUGH_CATEGORY && e.key.as_ref() == key),
+                "{key} must not become a pass-through row"
+            );
+        }
+        assert!(entries
+            .iter()
+            .all(|e| e.inherited.is_none() || e.inherited_from == InheritedFrom::GlobalFile));
+
+        // A flat null decides: it contributes nothing, the nested value is unused.
+        let entries = project_entries_of(
+            "{}",
+            r#"{"plan_checker":null,"workflow":{"plan_check":true}}"#,
+        );
+        assert_eq!(inherited_of(&entries, "plan_check"), None);
+
+        // The commit_docs pair shows one resolved value on both rows.
+        let entries = project_entries_of("{}", r#"{"planning":{"commit_docs":false}}"#);
+        assert_eq!(
+            inherited_of(&entries, "commit_docs").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            inherited_of(&entries, "planning.commit_docs").as_deref(),
+            Some("false")
+        );
+        let entries = project_entries_of(
+            "{}",
+            r#"{"commit_docs":true,"planning":{"commit_docs":false}}"#,
+        );
+        assert_eq!(
+            inherited_of(&entries, "commit_docs").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            inherited_of(&entries, "planning.commit_docs").as_deref(),
+            Some("true")
+        );
+
+        // Fox's project-side block is unchanged.
+        let entries = project_entries_of(
+            r#"{"plan_checker":true}"#,
+            r#"{"workflow":{"plan_check":false}}"#,
+        );
+        assert_eq!(inherited_of(&entries, "plan_check"), None);
+    }
+
+    /// I-89j-4: `agent_skills`' unset form is `ConfigValueKind::Null`, which the
+    /// global layer used not to read as unset.
+    #[test]
+    fn an_unset_agent_skills_row_inherits_the_global_map() {
+        use crate::state_reader::config_secrets::display_config_value;
+        let map = serde_json::json!({"gsd-planner": ["skills/x"]});
+        let entries = project_entries_of("{}", r#"{"agent_skills":{"gsd-planner":["skills/x"]}}"#);
+        assert_eq!(
+            inherited_of(&entries, "agent_skills"),
+            Some(display_config_value("agent_skills", &map))
+        );
+        let entries = project_entries_of(
+            r#"{"agent_skills":{"gsd-executor":[]}}"#,
+            r#"{"agent_skills":{"gsd-planner":["skills/x"]}}"#,
+        );
+        assert_eq!(inherited_of(&entries, "agent_skills"), None);
+    }
+
+    fn rung_entries(
+        project: &str,
+        global: Option<&str>,
+        probe: Option<bool>,
+        target: super::super::DefaultsEditTarget,
+    ) -> Vec<ConfigEntry> {
+        use crate::state_reader::config_json::parse_gsd_config;
+        entries_for_cache(&super::super::ProjectViewCache {
+            defaults_config: Some(parse_gsd_config(project).unwrap()),
+            defaults_user_config: global.map(|g| parse_gsd_config(g).unwrap()),
+            defaults_planning_gitignored: probe,
+            defaults_edit_target: target,
+            ..Default::default()
+        })
+    }
+
+    /// Quick task 261201-89j (I-89j-5, I-89j-6): gsd-core resolves an unset
+    /// `commit_docs` to `false` for a gitignored `.planning/`, outranking the
+    /// global file and the built-in default.
+    #[test]
+    fn the_gitignored_planning_rung_outranks_the_global_commit_docs() {
+        use super::super::DefaultsEditTarget::{Global, Project};
+        let both = |entries: &[ConfigEntry]| {
+            ["commit_docs", "planning.commit_docs"].map(|k| {
+                let e = entries
+                    .iter()
+                    .find(|e| e.key.as_ref() == k && e.category != PASSTHROUGH_CATEGORY)
+                    .unwrap_or_else(|| panic!("no {k} row"));
+                (e.inherited.clone(), e.inherited_from)
+            })
+        };
+        let rung = (Some("false".to_string()), InheritedFrom::GitignoredPlanning);
+
+        // The rung outranks the global value, and its line says so.
+        let global = r#"{"commit_docs":true}"#;
+        let entries = rung_entries("{}", Some(global), Some(true), Project);
+        assert_eq!(both(&entries), [rung.clone(), rung.clone()]);
+        let text = render_defaults_cache_to_text(|cache| {
+            use crate::state_reader::config_json::parse_gsd_config;
+            cache.defaults_config = Some(parse_gsd_config("{}").unwrap());
+            cache.defaults_user_config = Some(parse_gsd_config(global).unwrap());
+            cache.defaults_planning_gitignored = Some(true);
+            cache.defaults_selected = entries
+                .iter()
+                .position(|e| e.key.as_ref() == "commit_docs")
+                .unwrap();
+        });
+        let line = text
+            .lines()
+            .find(|l| l.contains("commit_docs") && !l.contains("planning.commit_docs"))
+            .unwrap_or_else(|| panic!("ARRIVAL: no commit_docs line:\n{text}"));
+        assert!(line.contains("(.planning/ gitignored: false)"), "{line}");
+        assert!(
+            !line.contains("(global:") && !line.contains("(GSD default:"),
+            "{line}"
+        );
+
+        // A probe that answered "not ignored": the global value, as before.
+        let entries = rung_entries("{}", Some(global), Some(false), Project);
+        let from_global = (Some("true".to_string()), InheritedFrom::GlobalFile);
+        assert_eq!(both(&entries), [from_global.clone(), from_global]);
+
+        // No global file: the rung still shows on both rows.
+        let entries = rung_entries("{}", None, Some(true), Project);
+        assert_eq!(both(&entries), [rung.clone(), rung.clone()]);
+
+        // The project sets a spelling: the rung is out of play.
+        let entries = rung_entries(
+            r#"{"planning":{"commit_docs":true}}"#,
+            None,
+            Some(true),
+            Project,
+        );
+        let [flat, nested] = both(&entries);
+        assert_eq!(flat.0, None);
+        assert_eq!(
+            nested.0, None,
+            "a set row shows its own value, annotated by nothing"
+        );
+        let entries = rung_entries(r#"{"commit_docs":true}"#, None, Some(true), Project);
+        assert_eq!(both(&entries)[0].0, None);
+
+        // A null `planning` section is a barrier: no rung on either row.
+        let entries = rung_entries(r#"{"planning":null}"#, None, Some(true), Project);
+        assert_eq!(both(&entries).map(|(v, _)| v), [None, None]);
+
+        // Probe pending: the global value, as before.
+        let entries = rung_entries("{}", Some(global), None, Project);
+        assert_eq!(both(&entries)[0].1, InheritedFrom::GlobalFile);
+        assert_eq!(both(&entries)[0].0.as_deref(), Some("true"));
+
+        // The Global view never shows the rung.
+        let entries = rung_entries("{}", Some(global), Some(true), Global);
+        assert!(entries.iter().all(|e| e.inherited.is_none()));
     }
 
     fn filter_entries(config_json: &str, q: &str) -> Vec<String> {

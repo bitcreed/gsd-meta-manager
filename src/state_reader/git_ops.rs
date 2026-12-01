@@ -255,6 +255,31 @@ pub(crate) fn git_read_raw_within(
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// How long [`planning_dir_gitignored`] may take before it is killed and read
+/// as "not ignored" (quick task 261201-89j) [inferred budget]. `git check-ignore`
+/// reads no index and answers from the ignore files alone, so a healthy run
+/// takes milliseconds; five seconds only bounds a wedged mount.
+pub(crate) const PLANNING_GITIGNORE_BUDGET: Duration = Duration::from_secs(5);
+
+/// Is `.planning` ignored by git in the project rooted at `project_root`?
+///
+/// A port of upstream's `isGitIgnored(cwd, '.planning/')` (gsd-core v1.24.0
+/// `src/config-loader.cts:403-415`), which the `commit_docs` rung at
+/// `:1226-1233` consults: the path is passed without its trailing slash
+/// (#2206), and exit code 0 means ignored while every other outcome (1 not
+/// ignored, 128 not a repository, git missing, budget exceeded) means not
+/// ignored, as upstream tests `exitCode === 0`. `--no-index` reads no index, and
+/// [`git_read_command`] adds `--no-optional-locks`. Synchronous, like the rest
+/// of this section: a caller on the runtime uses `spawn_blocking`.
+pub(crate) fn planning_dir_gitignored(project_root: &Path) -> bool {
+    git_read_raw_within(
+        project_root,
+        &["check-ignore", "-q", "--no-index", "--", ".planning"],
+        PLANNING_GITIGNORE_BUDGET,
+    )
+    .is_some()
+}
+
 /// `(git_dir, common_dir)` for the repository `root` is in, via
 /// `git rev-parse --git-dir --git-common-dir`.
 ///
@@ -1238,6 +1263,40 @@ mod tests {
             return false;
         }
         git(&["commit", "-m", "initial commit"])
+    }
+
+    /// Quick task 261201-89j: the probe is `git check-ignore -q --no-index --
+    /// .planning`, true only for exit 0.
+    #[test]
+    fn planning_dir_gitignored_follows_git_check_ignore() {
+        let init = |dir: &Path| {
+            Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .arg("init")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        let ignored = tempfile::tempdir().unwrap();
+        if !init(ignored.path()) {
+            // Sandbox forbids git init: skip gracefully.
+            return;
+        }
+        std::fs::create_dir(ignored.path().join(".planning")).unwrap();
+        std::fs::write(ignored.path().join(".gitignore"), ".planning/\n").unwrap();
+        assert!(planning_dir_gitignored(ignored.path()));
+
+        // A repo-level negation outranks any user-level excludes file, so the
+        // result does not depend on the developer's machine.
+        let tracked = tempfile::tempdir().unwrap();
+        assert!(init(tracked.path()));
+        std::fs::create_dir(tracked.path().join(".planning")).unwrap();
+        std::fs::write(tracked.path().join(".gitignore"), "!.planning/\n").unwrap();
+        assert!(!planning_dir_gitignored(tracked.path()));
+
+        let not_a_repo = tempfile::tempdir().unwrap();
+        assert!(!planning_dir_gitignored(not_a_repo.path()));
     }
 
     #[test]

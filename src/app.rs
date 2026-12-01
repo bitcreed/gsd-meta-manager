@@ -3140,6 +3140,14 @@ impl App {
                 cache.loading_git = false;
                 self.needs_redraw = true;
             }
+            Action::PlanningGitignoreProbed { alias, ignored } => {
+                // Only a project whose Config tab already built a cache cares:
+                // an answer for an unknown alias must not create an entry.
+                if let Some(cache) = self.ctx.view_cache.get_mut(&alias) {
+                    cache.defaults_planning_gitignored = Some(ignored);
+                    self.needs_redraw = true;
+                }
+            }
             Action::GitCommitDetailLoaded {
                 alias,
                 hash,
@@ -6519,6 +6527,33 @@ mod tests {
         assert!(app.ctx.owner_digests[OBS_ALIAS].test > 0);
         assert!(app.ctx.status_message.is_none());
         assert_eq!(app.ctx.reparse_dispatches, before);
+    }
+
+    /// Quick task 261201-89j: the Config tab's gitignore probe answer lands in
+    /// its alias' cache, and never creates a cache for an alias without one.
+    #[tokio::test]
+    async fn a_planning_gitignore_answer_lands_in_its_alias_cache() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = obs_app(dir.path());
+        app.ctx
+            .view_cache
+            .insert(OBS_ALIAS.to_string(), Default::default());
+        app.needs_redraw = false;
+        app.update(Action::PlanningGitignoreProbed {
+            alias: OBS_ALIAS.to_string(),
+            ignored: true,
+        });
+        assert_eq!(
+            app.ctx.view_cache[OBS_ALIAS].defaults_planning_gitignored,
+            Some(true)
+        );
+        assert!(app.needs_redraw);
+
+        app.update(Action::PlanningGitignoreProbed {
+            alias: "no-such-alias".to_string(),
+            ignored: true,
+        });
+        assert!(!app.ctx.view_cache.contains_key("no-such-alias"));
     }
 
     /// RESEARCH Pitfall 2: a reparse digest is always newer than a first-fill one.

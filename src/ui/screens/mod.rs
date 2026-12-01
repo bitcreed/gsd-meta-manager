@@ -1120,6 +1120,11 @@ pub struct ProjectViewCache {
     /// written; `None` means global edits are not persisted (quick
     /// 260927-t3s, I-7). Tests point it at a TempDir.
     pub defaults_user_path: Option<std::path::PathBuf>,
+    /// The answer of `git check-ignore -q --no-index -- .planning` in the
+    /// project root: `None` until the probe answers (and while it runs); only
+    /// the Project view's `commit_docs` rows read it, to show gsd-core's
+    /// gitignored-`.planning/` rung (quick task 261201-89j).
+    pub defaults_planning_gitignored: Option<bool>,
     /// Which file the Defaults tab is currently editing.
     pub defaults_edit_target: DefaultsEditTarget,
     pub defaults_selected: usize,
@@ -1641,6 +1646,26 @@ impl AppContext {
                     data,
                 });
             }
+        });
+    }
+
+    /// Ask git, off the UI thread, whether `.planning` is ignored in
+    /// `project_root`, and deliver the answer as
+    /// [`Action::PlanningGitignoreProbed`] (quick task 261201-89j).
+    ///
+    /// The probe is [`crate::state_reader::git_ops::planning_dir_gitignored`]
+    /// under its budget; a missing channel (tests) returns silently, so the
+    /// cache keeps `None` and the Project view shows no rung.
+    pub fn schedule_planning_gitignore_probe(&self, alias: &str, project_root: &std::path::Path) {
+        let Some(tx) = &self.event_tx else {
+            return;
+        };
+        let tx = tx.clone();
+        let alias = alias.to_string();
+        let root = project_root.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let ignored = crate::state_reader::git_ops::planning_dir_gitignored(&root);
+            let _ = tx.send(Action::PlanningGitignoreProbed { alias, ignored });
         });
     }
 

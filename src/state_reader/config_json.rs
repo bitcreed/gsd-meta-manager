@@ -810,7 +810,8 @@ pub fn serialize_gsd_config(config: &GsdConfig) -> Result<String, serde_json::Er
 }
 
 /// The 26 top-level names gsd-core v1.23.0's `GLOBAL_DEFAULTS_RESOLUTION_KEYS`
-/// merges per key from `$GSD_HOME/.gsd/defaults.json` beneath a project config.
+/// merges per key from `$GSD_HOME/.gsd/defaults.json` beneath a project config
+/// (unchanged at v1.24.0, `src/config-loader.cts:563`).
 const GLOBAL_DEFAULTS_RESOLUTION_KEYS: &[&str] = &[
     "model_profile",
     "commit_docs",
@@ -905,6 +906,33 @@ pub fn gsd_core_honors_global_default(dotted: &str) -> bool {
                 && dotted[section.len()..].starts_with('.')
                 && dotted.ends_with(field)
         })
+}
+
+/// Is this dotted pass-through path one of the families gsd-core v1.24.0's
+/// loader merges whole from `$GSD_HOME/.gsd/defaults.json` beneath a project?
+///
+/// `_globalDefaultsLayer` (`src/config-loader.cts:583-605`) copies every
+/// UNALIASED key of `GLOBAL_DEFAULTS_RESOLUTION_KEYS` (`effort`,
+/// `model_overrides`, `models`, `granularities`, `fast_mode`, `dynamic_routing`,
+/// `model_profile_overrides`, `model_policy`, ...) as a whole family, and
+/// `_underGlobalDefaults` deep-merges it beneath the project (`:703-710`). So
+/// the first segment must be a top-level table name other than `planning`
+/// (a section, not a family) and `runtime`, and must not be the flat spelling
+/// of an aliased key (`plan_checker`, `research`, `parallelization`, ...) or a
+/// nested-only one (`research_before_questions`): the loader restates those
+/// under their nested section, which is the typed row's business. A path that
+/// only [`gsd_core_honors_global_default`] accepts through its nested spelling
+/// (`planning.commit_docs`, `workflow.plan_check`) is therefore refused too.
+/// Quick task 261201-89j.
+pub fn gsd_core_merges_global_family(dotted: &str) -> bool {
+    let top = dotted.split('.').next().unwrap_or(dotted);
+    gsd_core_honors_global_default(dotted)
+        && top != "planning"
+        && GLOBAL_DEFAULTS_RESOLUTION_KEYS.contains(&top)
+        && !CONFIG_KEY_ALIASES.iter().any(|(flat, _, _)| *flat == top)
+        && !NESTED_ONLY_GLOBAL_KEYS
+            .iter()
+            .any(|(flat, _, _)| *flat == top)
 }
 
 /// Name of the environment variable that roots GSD's own store. Production
@@ -1475,6 +1503,45 @@ mod tests {
             "hooks.context_warnings",
         ] {
             assert!(!gsd_core_honors_global_default(no), "{no}");
+        }
+    }
+
+    /// The families `_globalDefaultsLayer` copies whole (quick task 261201-89j).
+    #[test]
+    fn gsd_core_merges_global_family_matches_the_v1_24_0_loader() {
+        for yes in [
+            "effort",
+            "model_overrides",
+            "models",
+            "model_profile_overrides",
+            "model_policy",
+            "granularities",
+            "fast_mode",
+            "resolve_model_ids",
+            "dynamic_routing.tier_models",
+            "model_policy.provider",
+        ] {
+            assert!(gsd_core_merges_global_family(yes), "{yes}");
+        }
+        for no in [
+            "research",
+            "plan_checker",
+            "verifier",
+            "subagent_timeout",
+            "research_before_questions",
+            "commit_docs",
+            "parallelization",
+            "runtime",
+            "agent_tools",
+            "execute",
+            "mempalace",
+            "git.base_branch",
+            "planning.sub_repos",
+            "planning.commit_docs",
+            "workflow.foo",
+            "review.models",
+        ] {
+            assert!(!gsd_core_merges_global_family(no), "{no}");
         }
     }
 
