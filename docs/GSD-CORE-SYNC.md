@@ -1449,6 +1449,61 @@ gsd-core v1.24.0 registers `workflow.advisor_prefilter` through the advisor-pref
 | `git.allow_default_branch_commits` | v1.13.0 |
 | `git.protected_branches` | v1.12.0 |
 
+**`parallelization` (quick task 261201-89l).** One JSON path in two shapes: a
+boolean, or an object whose `enabled` holds it (`src/config-loader.cts:229-230`,
+the `CONFIG_KEY_ALIASES` entry at `:253`). The loader resolves it at `:1217-1222`:
+a boolean is the value, an object holding `enabled` yields that member
+unvalidated, and anything else (absent, `null`, an object without `enabled`, a
+string, a number) yields the built-in default `true`. The two spellings can never
+both be present in one file, so this build treats them as one setting.
+
+- `parallelization` and `parallelization.enabled` both show that resolved value
+  and both write it in the file's own shape: on the object form only `enabled`
+  changes and every other member survives; on a boolean or an absent key the value
+  stays a boolean (I-89l-1, `GsdConfig::set_parallelization_enabled`).
+- The five other members (`plan_level`, `task_level`, `skip_checkpoints`,
+  `max_concurrent_agents`, `min_plans_for_parallel`) are documented
+  (CONFIGURATION.md:996-1006) but read by no gsd-core v1.24.0 code: a `git grep`
+  over the tag, excluding `docs/`, tests, the changelog and `CONTEXT.md`, finds
+  them only in `gsd-core/templates/config.json:36-43`. Their help says so, they
+  carry no built-in default, and they are saved inside the object. Setting one on
+  a boolean `b` makes `{"enabled": b, "<member>": v}`; clearing one removes only
+  that member. The two integer rows cycle 1 to 10 and wrap to 1 (I-89l-2).
+- Every save that changes the key is one `config-set parallelization <true |
+  false | the whole object as compact JSON | null>` (I-89l-3,
+  `config_set::ATOMIC_KEYS`). `config-set` refuses every `parallelization.<member>`
+  path with `Unknown config key` (`assertKnownConfigKey`, `src/config.cts:184-190`),
+  and, contrary to CONFIGURATION.md:998 ("without changing other sub-keys"), a
+  boolean written over an object replaces it: measured at 261201-89l,
+  `config-set parallelization false` on `{"enabled":true,"max_concurrent_agents":5,
+  "plan_level":false}` leaves `"parallelization": false`. It has no value check
+  either, so a number, a string or `{"enabled":"yes"}` is stored as given.
+  `tests/config_set_roundtrip.rs` pins both facts against the installed oracle.
+- A value that is neither a boolean nor an object this build can read is
+  `Malformed` (I-89l-4): a number, a string, an array, or an object whose known
+  member has the wrong type. All seven rows are read-only, the `parallelization`
+  row carries a static malformed flag, `x` on it removes the whole value (the
+  one repair path), and a save writes the value back verbatim.
+- Until this item the field was a plain `Option<bool>`, so a file carrying the
+  object form made the whole `config.json` (project or `$GSD_HOME/.gsd/defaults.json`)
+  fail to parse: the tab drew no rows and could not save. The sync record's
+  earlier Pass-through row and Next-sync item 2 described this as rows that
+  disagree with the file; that was wrong.
+- The Project view's inheritance follows `_globalDefaultsLayer` (`:583-605`, which
+  restates a global boolean `g` as `{enabled: g}` and takes an object as is) and
+  `_deepMergeConfig` (`:363`): both enabled rows inherit the global resolved
+  value; the five other members inherit from a global object only, and never
+  under a project boolean or malformed value, which replaces the global object
+  whole. The six rows join `GLOBAL_LAYER_ROWS` (20 -> 26). A malformed global value
+  contributes nothing (I-89l-9, accepted: the loader would pass a mistyped
+  `enabled` through unvalidated). `NULL_BARRIER_SECTIONS` is unchanged
+  (`CONTEXT.md:416`: the flat spelling is a legitimate boolean, I-89l-6).
+- `since` is `v1.01.0` for all six, measured by step 5 (all six first appear in
+  d20fa8a9f, #1089; I-89l-7). `PROMOTED_PARALLELIZATION_KEYS` pins them as a
+  promotion, not a release delta (I-89l-8). Step 2's regex counts one-line
+  pushes, and the shorthand's push spans several lines, so step 3 keeps listing
+  `parallelization` as a gap that is not one; the six member rows are one-line.
+
 ### Misc
 
 | Key | since |
@@ -1592,7 +1647,6 @@ the tab follows `loadConfig` (I-89j-8).
 | `agent_tools.<selector>`, `agent_skills_security.trusted_global_roots` | Templated by selector; the security roots key is a list. gsd-core v1.24.0 documents the `agent_tools` container cell itself. (`agent_skills` itself is a typed read-only row since 260926-jnf; its `agent_skills.<agent-type>` members are shown inside that row's value.) |
 | `code_quality.fallow.*` | Four keys of one opt-in subsystem this TUI surfaces nowhere else. |
 | `mempalace.*` (11 keys) | An optional integration this build has no other awareness of. |
-| `parallelization.*` (6 keys) | gsd-core's namespaced expansion of the top-level `parallelization` boolean this tab already edits; promoting them needs a decision about which wins. |
 | `refactor.*`, `security.injection_blocking` | Small coherent blocks, no typed row yet. |
 | `gates.confirm_project`, `gates.confirm_phases`, `gates.confirm_roadmap`, `gates.confirm_breakdown`, `gates.confirm_plan`, `gates.issues_review`, `safety.always_confirm_destructive`, `safety.always_confirm_external_services` | Removed upstream at v1.16.0 (ded8b6259, #4974): no longer read by anything and rejected by gsd-core's `config-set`. They never get a typed row; a pre-1.16.0 file keeps them (`GatesConfig.extra` / the top-level extra map) and shows them read-only. The six `gates.*` keys had typed rows from 260916-vqw until 261012-jqb retired them. |
 | `executor.stall_*`, `manager.flags.*` | Runtime tuning knobs, rarely edited by hand. `executor.stall_*` is not exposed in `/gsd-config --advanced`, so it stays a runtime knob. `planner` has been a fully typed block since 261103-f5i: it became typed at 260926-gtk with `planner.stall_detection_enabled`, and its two minute knobs became typed rows when gsd-core 1.20.0 (#3923) exposed them in `/gsd-config --advanced` (reversing 260926-gtk I-3). Before 260926-gtk, the whole `planner` object was a single top-level `planner` row. |
@@ -1651,10 +1705,18 @@ Then, in priority order:
    `src/state_reader/config_set.rs`. Check whether gsd-core now has a writer
    for `defaults.json`; if so, route the Global scope through it and retire
    `config_write.rs`.
-2. **Promote `parallelization.*` (6 keys).** The highest-value pass-through
-   family: this tab already edits a top-level `parallelization` boolean, so a
-   project carrying the namespaced block sees a row that disagrees with the file.
-   Decide which path wins before adding rows.
+2. **Promote `parallelization.*` (6 keys).** **Done at quick task 261201-89l.**
+   Six typed rows after `parallelization` (four Bool, two Integer), `since`
+   `v1.01.0`; the shorthand row and `parallelization.enabled` mirror the loader
+   and edit one setting in the file's own shape; every save is one whole-value
+   `config-set parallelization` call, proven against the installed oracle. The
+   resolution, the measured `config-set` facts and the inferred decisions
+   (I-89l-1..9) are under `### Model & Pipeline`. This item's earlier
+   description was wrong: it said a project carrying the namespaced block showed
+   a disagreeing row, but until 261201-89l the object form made the whole
+   `config.json` (project or global) fail to parse, so the tab drew no rows and
+   could not save. Step 3 (`comm -23`) at the tree after this item: 168 against
+   v1.24.0 (174 before; 140 unique `push(cat, "…"` keys, 134 before).
 3. **Promote the flat `review.*` keys** (`default_reviewers`, the three `*_host`
    keys, `max_prompt_tokens`, `max_prompt_tokens_per_reviewer`,
    `parallel_lanes`). All are scalars; only the `models.<cli>`,
@@ -1737,8 +1799,8 @@ Then, in priority order:
     musk M-0063). (b) A project `null` at the typed `dynamic_routing` /
     `agent_skills` sections parses as absent, so the view may show a global value
     gsd-core does not use; display only, a save keeps the null (I-89j-7, musk
-    M-0064). The `parallelization` object form is a global-layer family too and
-    joins with item 2.
+    M-0064). The `parallelization` object form joined item 2 and is done there
+    (261201-89l).
 11. **Per-session handoffs on the dashboard (deferred at 261130-mh5).**
     **Done at quick task 261201-89h.** The dashboard badge, the needs-human count
     and `/h` filter, the Roadmap banner and `status` attention read the
