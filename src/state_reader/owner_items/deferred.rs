@@ -254,6 +254,28 @@ impl Work {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The fence-grammar line visits this thread may still make. Unlimited unless a
+    /// test lowers it; a visit past it panics, so a quadratic rescan fails at the
+    /// first visit past a linear allowance instead of running for minutes, and the
+    /// bound reads no clock.
+    static FENCE_VISITS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Every fence scan call in this file draws here first, so the count covers all fence
+/// work whether or not the `Work` budget charged it.
+#[cfg(test)]
+fn count_fence_visits(lines: usize) {
+    FENCE_VISITS_LEFT.with(|left| {
+        let rest = left
+            .get()
+            .checked_sub(lines)
+            .expect("fence work beyond the linear allowance");
+        left.set(rest);
+    });
+}
+
 /// The de-indented lines of one body, scanned for fences on demand.
 struct Fences<'a> {
     deindented: Vec<&'a str>,
@@ -279,6 +301,8 @@ impl<'a> Fences<'a> {
         };
         let tail = self.deindented.get(from..).unwrap_or(&[]);
         self.work.spend(tail.len())?;
+        #[cfg(test)]
+        count_fence_visits(tail.len());
         for block in scan_fenced_blocks(tail) {
             let open = block.open_line + from;
             scan.openers.insert(open);
@@ -306,6 +330,8 @@ impl<'a> Fences<'a> {
 /// `fencedLineSet`: the fenced lines of one entry, delimiters included.
 fn fenced_line_set(lines: &[&str]) -> HashSet<usize> {
     let mut fenced = HashSet::new();
+    #[cfg(test)]
+    count_fence_visits(lines.len());
     for block in scan_fenced_blocks(&deindented(lines)) {
         let last = block.close_line.unwrap_or(lines.len().saturating_sub(1));
         fenced.extend(block.open_line..=last);
@@ -775,36 +801,42 @@ mod tests {
         assert_eq!(parse(&text).len(), 200);
     }
 
-    /// Time the parse of a hostile file and require that it ends well inside a
-    /// generous bound (a hang detector, not a benchmark: the quadratic rescan took
-    /// minutes at this size).
-    fn finishes_quickly(text: &str) -> Option<Vec<AuditItem>> {
+    /// Parse a hostile file under a fence-work allowance and return the result. The
+    /// allowance is the `Work` budget's own formula, `WORK_PER_LINE` visits per line
+    /// plus the fixed floor, plus one visit per line for the per-entry
+    /// `fenced_line_set` passes (entries partition the body). Anything beyond that is
+    /// the quadratic rescan of CR-01 and panics at its first visit. It counts visits,
+    /// not time, so a loaded machine cannot fail it (quick 261201-bw9).
+    fn parse_within_linear_fence_work(text: &str) -> Option<Vec<AuditItem>> {
         let lines: Vec<&str> = text.split('\n').collect();
-        let started = std::time::Instant::now();
+        let allowance = (WORK_PER_LINE + 1) * lines.len() + WORK_PER_LINE * 1024;
+        FENCE_VISITS_LEFT.with(|left| left.set(allowance));
         let parsed = parse_deferred_items(&lines);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(15),
-            "parsing {} bytes took {:?}",
-            text.len(),
-            started.elapsed()
-        );
+        FENCE_VISITS_LEFT.with(|left| left.set(usize::MAX));
         parsed
     }
 
     #[test]
     fn a_megabyte_of_headings_does_not_rescan_the_tail_per_heading() {
         let text = "# a\n".repeat((1 << 20) / 4);
-        assert!(finishes_quickly(&text).is_some());
+        assert!(parse_within_linear_fence_work(&text).is_some());
     }
 
     #[test]
     fn a_megabyte_of_fence_openers_between_list_items_terminates() {
         // An unterminated opener followed by top-level items forces a fresh scan per
-        // item; the work budget turns the pathological case into "unreadable".
+        // item; the work budget turns the pathological case into "unreadable". The
+        // helper's allowance proves the work stays linear while the budget ends it.
         let text = "```x\n- a\n".repeat((1 << 20) / 9);
-        let _ = finishes_quickly(&text);
+        assert!(
+            parse_within_linear_fence_work(&text).is_none(),
+            "the work budget marks the hostile file unreadable"
+        );
         let text = "# a\n\t```\n".repeat((1 << 20) / 9);
-        let _ = finishes_quickly(&text);
+        assert!(
+            parse_within_linear_fence_work(&text).is_none(),
+            "the work budget marks the hostile file unreadable"
+        );
     }
 
     #[test]
