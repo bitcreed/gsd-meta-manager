@@ -206,6 +206,35 @@ scope creep) **[inferred]**.
 
 </decisions>
 
+<post_research_amendments>
+## Post-research amendments **[inferred]** (plan-phase orchestrator, 2026-12-01)
+
+40-RESEARCH.md measured four places where the decisions above diverge from what the installed
+gsd-core 1.24.0 oracle reads. The phase goal ("exactly as gsd-core v1.24.0 reads them") wins, so
+plans follow these readings of the cited decisions. None changes scope.
+
+- **D-07 (RESEARCH C1):** only the *reader* intros are phase headings: `[ID] PP:`, `[ID]PP:`,
+  `[ID] Phase PP:`, legacy `Phase PP:`, plus the `parsePhaseChecklistLine` bullet grammar for
+  status. `Phase [ID] PP:` and the `[ID] PP - Name` dash form are declaration-only scans upstream
+  (number allocation, which gsdmm never does) and are NOT recognized. Unpadded `[GSD.2] 04:` is no
+  phase (D-03).
+- **D-07 dependencies (RESEARCH Q1/M1, Q3/M2):** custom mode keeps the current legacy dependency
+  grammar (`Depends on: Phase PRODUCT-BOUNDARY` is no dependency, as upstream); bracket mode accepts
+  the measured M2 spellings, bare/legacy tokens resolved against the declaring phase's `CODE.MM`.
+- **D-11 (RESEARCH C2):** the convention is threaded into the VERIFICATION/UAT pick only;
+  CONTEXT/RESEARCH flags stay convention-less, as `init.manager` (the router oracle) does. A
+  `bracket_foreign_context` conformance fixture pins it.
+- **D-11/D-14 audit membership (RESEARCH C3):** for the Owner Inbox audit target set only, port
+  upstream's convention-less membership (bracket: legacy `Phase N` heading scan, empty → all real
+  dirs; custom: dir owner declared in the current milestone window). File scoping stays
+  convention-less as D-11 says.
+- **D-02 (RESEARCH C4/P1):** two convention tests pin `"bracket"` → Legacy and both flip
+  (`state_reader/mod.rs` and `state_reader/phase_num.rs`).
+- **D-17/D-18 (RESEARCH Q2):** `display_id` always renders from the canonical (upper-cased) key;
+  docs/SCRIPTING.md notes it may differ in case from upstream's omitted field.
+
+</post_research_amendments>
+
 <canonical_refs>
 ## Canonical References
 
