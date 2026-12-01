@@ -196,9 +196,22 @@ fn is_sentinel_phase(number: &str) -> bool {
 ///    in prose is indistinguishable from an identifier — dates, shas and
 ///    version strings stay prose. The id token is [`PHASE_ID`], so beyond
 ///    upstream's `\d+[A-Z]?(?:\.\d+)*` it also reads project-code-prefixed
-///    ids (`Phase M-2`), which upstream skips. Negation prose (`blocks on
-///    nothing in Phases 9-11`) is read, as upstream reads it: dropping a real
-///    dependency is the dangerous direction.
+///    ids (`Phase M-2`), which upstream skips. A value that LEADS with
+///    Nothing or None is the writer's decision and declares no dependencies
+///    (rule 3 below); negation prose AFTER a dependency (`Phase 3, and blocks
+///    on nothing in Phases 9-11`) is still read, as upstream reads it:
+///    dropping a real dependency is the dangerous direction.
+///
+/// 3. **A Nothing/None lead declares no dependencies** (gsd-core #6507,
+///    c14e2fc57 / PR #6703, v1.24.0, `isNegatedDependencyLead` in
+///    `src/phase-id.cts`, which gates `init manager`'s extraction): after
+///    trimming whitespace and any leading `*`, a value whose first word is
+///    `nothing` or `none`, case-insensitive with a word boundary, returns an
+///    empty list before any phase is mined. The `*` strip is this build's: its
+///    capture keeps the `**` of the `**Depends on:**` spelling. `Phase 9
+///    (Nothing else)` and `Nonesuch Phase 3` do not lead with the word and keep
+///    their phases. [`parse_build_depends_on`] keeps its own grammar (D-A12).
+///    Quick task 261130-mh5, I-mh5-4.
 ///
 /// **The grammar is the legacy token under every convention.** Upstream
 /// 30322c042's maintainer decision is that "dependency lists keep reading
@@ -217,6 +230,12 @@ fn parse_depends_on(text: &str, own_number: &str) -> Vec<String> {
     static QUALIFIER: OnceLock<Regex> = OnceLock::new();
     static REFERENCE: OnceLock<Regex> = OnceLock::new();
     static TOKEN: OnceLock<Regex> = OnceLock::new();
+    static NEGATED_LEAD: OnceLock<Regex> = OnceLock::new();
+    let negated_lead = NEGATED_LEAD.get_or_init(|| Regex::new(r"(?i)^(?:nothing|none)\b").unwrap());
+    // gsd-core #6507 (v1.24.0): a Nothing/None lead declares no dependencies.
+    if negated_lead.is_match(text.trim().trim_start_matches('*').trim_start()) {
+        return Vec::new();
+    }
     let qualifier = QUALIFIER.get_or_init(|| Regex::new(r"\([^)]*\)").unwrap());
     let reference = REFERENCE.get_or_init(|| {
         Regex::new(&format!(
@@ -2452,17 +2471,53 @@ mod tests {
         );
     }
 
+    /// gsd-core v1.24.0 #6507: negation prose is read EXCEPT as a lead. Every
+    /// value here was MEASURED against the installed 1.24.0 `init.manager`
+    /// (`Phase 3, and blocks on nothing in Phases 9-11` keeps 3, 9 and 11).
     #[test]
-    fn depends_on_reads_negation_prose_like_gsd_1_15() {
+    fn depends_on_still_reads_negation_prose_after_a_dependency() {
         assert_eq!(
-            depends_of_row(
-                "12",
-                "Nothing in this milestone — opportunistic, and blocks on nothing in Phases 9-11"
-            ),
-            vec!["9", "11"],
-            "upstream: \"Negation prose ... is NOT detected: the issue's own minimum \
-             keeps such tokens\" — silently dropping a real dependency is the \
-             dangerous direction, so the tokens are kept as 1.15.0 keeps them"
+            depends_of_row("12", "Phase 3, and blocks on nothing in Phases 9-11"),
+            vec!["3", "9", "11"],
+            "upstream still reads non-leading negation prose: silently dropping a \
+             real dependency is the dangerous direction"
+        );
+    }
+
+    /// Quick task 261130-mh5 (gsd-core #6507, v1.24.0, I-mh5-4): a value that
+    /// LEADS with Nothing or None declares no dependencies; the boundary is the
+    /// word, not the prefix, and only the lead counts.
+    #[test]
+    fn a_leading_nothing_or_none_declares_no_dependencies() {
+        for text in [
+            "Nothing in this milestone — opportunistic, and blocks on nothing in Phases 9-11",
+            "None, but after Phase 9",
+            "nothing except Phase 1",
+            "NONE — see Phase 4",
+        ] {
+            assert!(
+                depends_of_row("12", text).is_empty(),
+                "`{text}` leads with a negation and declares no dependencies"
+            );
+        }
+        // The `**Depends on:**` spelling leaves the closing `**` in the capture.
+        let content = "### Phase 12: X\n\n**Depends on:** None, but after Phase 9\n";
+        let phases = parse_roadmap_phases(content, PhaseIdConvention::Legacy);
+        assert_eq!(phases.len(), 1);
+        assert!(
+            phases[0].depends_on.is_empty(),
+            "{:?}",
+            phases[0].depends_on
+        );
+        assert_eq!(
+            depends_of_row("12", "Phase 9 (Nothing else)"),
+            vec!["9"],
+            "a parenthetical Nothing is not a lead"
+        );
+        assert_eq!(
+            depends_of_row("12", "Nonesuch Phase 3"),
+            vec!["3"],
+            "no word boundary after `None`: not a negation"
         );
     }
 

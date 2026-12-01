@@ -30109,12 +30109,13 @@ mod tests {
     }
 
     #[test]
-    fn sentriq_phase_12_needs_what_gsd_1_15_reads_from_its_prose() {
-        // quick 260926-gtl: sentriq's phase 12 declares `Nothing in this
-        // milestone — opportunistic, and blocks on nothing in Phases 9-11`.
-        // gsd-core 1.15.0's PHASE_DEP_REF (#4764) reads that as 9 and 11 —
-        // negation prose is kept by design upstream — so its router gates the
-        // phase on them, and the Needs row shows what the router gates on.
+    fn sentriq_phase_12_declares_no_dependencies_since_gsd_1_24() {
+        // quick 260926-gtl pinned sentriq's phase 12 line `Nothing in this
+        // milestone — opportunistic, and blocks on nothing in Phases 9-11` to 9
+        // and 11, as gsd-core 1.15.0's PHASE_DEP_REF (#4764) read it. Since
+        // gsd-core v1.24.0 (#6507, quick 261130-mh5) a value LEADING with
+        // Nothing declares no dependencies, so the router gates the phase on
+        // nothing and the Needs row says so.
         let (screen, mut ctx) = roadmap_fixture("sentriq");
         set_roadmap_cursor(&mut ctx, phase_target("12"));
         for (w, h) in [(80, 24), (120, 30)] {
@@ -30124,8 +30125,7 @@ mod tests {
                 .lines()
                 .find(|l| l.contains("Needs"))
                 .unwrap_or_else(|| panic!("{w}x{h}: a Needs row:\n{text}"));
-            assert!(needs.contains("11"), "{w}x{h}: {needs}");
-            assert!(!needs.contains("nothing declared"), "{w}x{h}: {needs}");
+            assert!(needs.contains("nothing declared"), "{w}x{h}: {needs}");
             assert!(
                 !text.contains("Nothing in this milestone"),
                 "{w}x{h}:\n{text}"
