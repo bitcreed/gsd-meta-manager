@@ -157,6 +157,15 @@ fn config_set_saves_every_edit_kind_exactly() {
     apply(&oracle, |c| {
         c.tavily_search = Some(ApiKeySetting::Key("sk-test-tavily".into()))
     });
+    // gsd-core v1.24.0 (quick task 261130-mh5): the two keys that release added.
+    apply(&oracle, |c| {
+        c.workflow
+            .get_or_insert_with(Default::default)
+            .advisor_prefilter = Some(true)
+    });
+    apply(&oracle, |c| {
+        c.serply_search = Some(ApiKeySetting::Key("sk-test-serply".into()))
+    });
 }
 
 #[test]

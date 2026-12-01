@@ -1007,15 +1007,19 @@ classification and masking live in `src/state_reader/config_secrets.rs`; every
 `ConfigEntry.value` for a secret-classified path is built from its helpers, so
 no render, prompt prefill, status message or log line can reach the raw value.
 
-**The explicit list — 7 keys, and upstream disagrees with itself.**
+**The explicit list — 8 keys, and upstream disagrees with itself.**
 
 | Source at `ec81d0d` | Keys |
 |---|---|
 | Code: `src/secrets.cts` `SECRET_CONFIG_KEYS` | `brave_search`, `firecrawl`, `exa_search` (3) |
 | Docs: CONFIGURATION.md "Search API keys" table, each "Masked in display" | the 3 above plus `tavily_search`, `ref_search`, `perplexity`, `jina` (7) |
+| Docs at v1.24.0: the same table holds eight rows, seven "Masked in display" | the 7 above plus `serply_search`, whose row carries no masking claim |
 
 This build honours the documented promise: all seven are secret here
-(INFERRED I-3). Each is typed `string | boolean | null`: a string is the API
+(INFERRED I-3), and `serply_search` (gsd-core v1.24.0, #4942) is the eighth
+(INFERRED I-mh5-2, quick task 261130-mh5): an API-key slot of that table with no
+masking claim upstream and no heuristic marker in its name, so leaving it
+pass-through would draw a stored key in clear. Each is typed `string | boolean | null`: a string is the API
 key; `true`/`false` override auto-detection from `<X>_API_KEY` or
 `~/.gsd/<x>_api_key`. Before 260926-jnf, `brave_search`/`firecrawl`/`exa_search`
 were typed `Option<bool>`, so a project that stored its key the documented way
@@ -1072,23 +1076,23 @@ in another value, is displayed like any other value (T-jnf-07, accepted).
 
 ## Modelled
 
-Every key `build_defaults_entries` pushes a row for, in display order. **142
+Every key `build_defaults_entries` pushes a row for, in display order. **144
 rows**: **51** carry a `since` measured at the 1.14.0 re-sync (260916-vqw
 measured 57; six were retired at 261012-jqb), **2** carry `v1.15.0` (added by
 260926-gtk, measured against the v1.15.0 tag at 261012-jqb), **7** carry a
 `since` measured when quick task 260926-jnf promoted them, **2** carry
 `v1.16.0` (261012-jqb), **1** carries `v1.6.0`, measured at 261019-guw, **1**
 carries `v1.19.0` (261027-184), **2** carry `v1.10.0`, measured when quick task
-261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), and the **72** without one predate this record
+261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), and the **72** without one predate this record
 and were not retro-measured.
 
-`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 142
+`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 144
 (132 -> 139 at 260926-jnf, 139 -> 135 at 261012-jqb, 135 -> 136 at 261027-184,
-136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox),
+136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5),
 `RESYNCED_KEYS` / `RESYNCED_KEYS_1_15_0` / `RESYNCED_KEYS_1_16_0` /
 `RESYNCED_KEYS_1_19_0` / `PROMOTED_PLANNER_KEYS_1_20_0` /
 `RESYNCED_KEYS_1_21_0` / `RESYNCED_KEYS_1_22_0` / `RESYNCED_KEYS_1_23_0` /
-`PROMOTED_TOP_LEVEL_KEYS` pin the nine key lists,
+`RESYNCED_KEYS_1_24_0` / `PROMOTED_TOP_LEVEL_KEYS` pin the ten key lists,
 `REMOVED_KEYS_1_16_0` pins the six retired ones, and three coverage assertions
 refuse a row with no `ConfigHelp`.
 
@@ -1140,6 +1144,7 @@ refuse a row with no `ConfigHelp`.
 | `tdd_mode` | |
 | `code_review` | |
 | `code_review_depth` | |
+| `workflow.advisor_prefilter` | v1.24.0 |
 | `ui_review` | |
 | `node_repair` | |
 | `node_repair_budget` | |
@@ -1171,6 +1176,8 @@ gsd-core v1.22.0 registered `workflow.cross_runtime_execution` (#6302) as an opt
 
 gsd-core v1.23.0 registers `workflow.deep_verify` and `workflow.deep_verify_all_phases` through the deep-verify capability (`capabilities/deep-verify/capability.json`, #3858), both default `false`; the second has no effect without the first (261124-fox).
 
+gsd-core v1.24.0 registers `workflow.advisor_prefilter` through the advisor-prefilter capability (`capabilities/advisor-prefilter/capability.json`, #4795), default `false`, consulted at `verify:post` and `ship:pre`; each consult sends the session transcript to the advisor model (261130-mh5).
+
 ### Docs & Output
 
 | Key | since |
@@ -1201,6 +1208,7 @@ gsd-core v1.23.0 registers `workflow.deep_verify` and `workflow.deep_verify_all_
 | `ref_search` | v1.4.0 |
 | `perplexity` | v1.4.0 |
 | `jina` | v1.4.0 |
+| `serply_search` | v1.24.0 |
 
 ### Model & Pipeline
 

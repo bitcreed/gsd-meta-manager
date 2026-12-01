@@ -76,8 +76,9 @@ pub type ExtraKeys = serde_json::Map<String, serde_json::Value>;
 
 /// The value of one gsd-core search-provider slot (`brave_search`,
 /// `firecrawl`, `exa_search`, `tavily_search`, `ref_search`, `perplexity`,
-/// `jina`) — upstream types each `string | boolean | null` (quick task
-/// 260926-jnf).
+/// `jina`, `serply_search`) — upstream types each `string | boolean | null`
+/// (quick task 260926-jnf; `serply_search` since gsd-core v1.24.0, quick task
+/// 261130-mh5).
 ///
 /// - `Key(s)` — the provider's API KEY itself. SECRET.
 /// - `Flag(b)` — the legacy sentinel overriding auto-detection from the
@@ -207,6 +208,12 @@ pub struct GsdConfig {
     /// gsd-core treats an unset `jina` as available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jina: Option<ApiKeySetting>,
+    // --- gsd-core v1.24.0 (#4942, quick task 261130-mh5) ---
+    /// A search-provider slot — see [`ApiKeySetting`]. May hold an API key.
+    /// gsd-core auto-detects it from `SERPLY_API_KEY` or
+    /// `$GSD_HOME/.gsd/serply_api_key` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serply_search: Option<ApiKeySetting>,
     /// gsd-core's OWN runtime selector (`claude`, `codex`, or any string).
     ///
     /// **This manager does not read it (ID-2).** The manager's own legacy
@@ -678,6 +685,12 @@ pub struct WorkflowConfig {
     /// without `deep_verify`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deep_verify_all_phases: Option<bool>,
+    // --- gsd-core v1.24.0 (#4795, quick task 261130-mh5) ---
+    /// Opt-in advisor-prefilter capability: before the verify and ship review
+    /// gates, consult the session advisor once. Sends the transcript to the
+    /// advisor model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_prefilter: Option<bool>,
     /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
@@ -1781,6 +1794,7 @@ mod tests {
                 "context_drift_precheck": false,
                 "deep_verify": true,
                 "deep_verify_all_phases": false,
+                "advisor_prefilter": true,
                 "cross_ai_command": "codex exec -",
                 "cross_ai_execution": true,
                 "cross_ai_timeout": 600,
@@ -1823,6 +1837,7 @@ mod tests {
         assert_eq!(wf.context_drift_precheck, Some(false));
         assert_eq!(wf.deep_verify, Some(true));
         assert_eq!(wf.deep_verify_all_phases, Some(false));
+        assert_eq!(wf.advisor_prefilter, Some(true));
         assert_eq!(wf.cross_ai_command.as_deref(), Some("codex exec -"));
         assert_eq!(wf.cross_ai_execution, Some(true));
         assert_eq!(wf.cross_ai_timeout, Some(600));
@@ -1855,6 +1870,7 @@ mod tests {
         assert_eq!(rwf.cross_runtime_execution, Some(true));
         assert_eq!(rwf.deep_verify, Some(true));
         assert_eq!(rwf.deep_verify_all_phases, Some(false));
+        assert_eq!(rwf.advisor_prefilter, Some(true));
         assert_eq!(rwf.smart_zone_tokens, Some(125000));
         assert_eq!(rwf.human_verify_mode.as_deref(), Some("mid-flight"));
         assert_eq!(
@@ -1880,6 +1896,7 @@ mod tests {
         assert!(wf.cross_runtime_execution.is_none());
         assert!(wf.deep_verify.is_none());
         assert!(wf.deep_verify_all_phases.is_none());
+        assert!(wf.advisor_prefilter.is_none());
         assert!(wf.build_command.is_none());
         assert!(wf.code_review_point.is_none());
         assert!(wf.compact_content.is_none());
@@ -1889,6 +1906,7 @@ mod tests {
         assert!(!serialized.contains("agent_hint_routing"));
         assert!(!serialized.contains("cross_runtime_execution"));
         assert!(!serialized.contains("deep_verify"));
+        assert!(!serialized.contains("advisor_prefilter"));
         assert!(!serialized.contains("smart_zone_tokens"));
     }
 
@@ -2145,6 +2163,38 @@ mod tests {
                 "an unset `{key}` was invented on save"
             );
         }
+    }
+
+    /// Quick task 261130-mh5 (gsd-core v1.24.0, #4942): `serply_search` is a
+    /// search-provider slot that may hold an API key, typed like its
+    /// neighbours, never pass-through, and never printed.
+    #[test]
+    fn serply_search_is_an_api_key_slot_not_extra() {
+        let config = parse_gsd_config(r#"{"serply_search":"S-SECRET-N2N2"}"#)
+            .expect("a key in the serply_search slot parses");
+        assert_eq!(
+            config.serply_search,
+            Some(ApiKeySetting::Key("S-SECRET-N2N2".to_string()))
+        );
+        assert!(
+            config.extra.is_empty(),
+            "serply_search fell through to the pass-through map: {:?}",
+            config.extra.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !format!("{config:?}").contains("S-SECRET"),
+            "the Debug output of a config carries a serply_search key"
+        );
+
+        let flag = parse_gsd_config(r#"{"serply_search":false}"#).unwrap();
+        assert_eq!(flag.serply_search, Some(ApiKeySetting::Flag(false)));
+        assert!(flag.extra.is_empty());
+
+        let empty = serialize_gsd_config(&parse_gsd_config("{}").unwrap()).unwrap();
+        assert!(
+            !empty.contains("serply_search"),
+            "an unset `serply_search` was invented on save"
+        );
     }
 
     /// T-jnf-03: serde's Display quotes the offending value, so logging it

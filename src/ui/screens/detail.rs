@@ -13352,6 +13352,13 @@ fn build_defaults_entries(
             ],
         ),
     );
+    // gsd-core v1.24.0 (#4795, 1940a37eb, quick task 261130-mh5, I-mh5-1): the
+    // advisor-prefilter capability's opt-in, placed directly after
+    // code_review_depth and before ui_review as upstream's table orders it.
+    let (v, k) = opt_bool(pwf.and_then(|w| w.advisor_prefilter));
+    push(cat, "workflow.advisor_prefilter", v, k, false, ConfigHelp::new(
+        "Before a review gate, asks the session's advisor model once whether the phase output is final; sends the whole transcript, billed at the advisor's rate.",
+    ).since("v1.24.0"));
     let (v, k) = opt_bool(pwf.and_then(|w| w.ui_review));
     push(cat, "ui_review", v, k, false, ConfigHelp::new(
         "Runs the six-pillar visual audit of /gsd-ui-review over a phase's frontend code in autonomous mode.",
@@ -13593,6 +13600,12 @@ fn build_defaults_entries(
     push(cat, "jina", v, k, false, ConfigHelp::new(
         "Jina docs/scrape-fallback API key (hidden), or true/false to override detecting JINA_API_KEY / $GSD_HOME/.gsd/jina_api_key; unset counts as available; x clears.",
     ).since("v1.4.0"));
+    // gsd-core v1.24.0 (#4942, 39976d60b, quick task 261130-mh5, I-mh5-2): a
+    // secret slot like its neighbours, though upstream's docs row claims no masking.
+    let (v, k) = opt_secret(config.serply_search.as_ref());
+    push(cat, "serply_search", v, k, false, ConfigHelp::new(
+        "Serply web-search API key for research (hidden), or true/false to override detecting SERPLY_API_KEY / $GSD_HOME/.gsd/serply_api_key; x clears.",
+    ).since("v1.24.0"));
 
     // ── Model & Pipeline ──────────────────────────────────────
     let cat = "Model & Pipeline";
@@ -14087,6 +14100,7 @@ fn builtin_default_for_key(key: &str) -> Option<&'static str> {
         | "workflow.cross_runtime_execution"
         | "workflow.deep_verify"
         | "workflow.deep_verify_all_phases"
+        | "workflow.advisor_prefilter"
         | "graphify.auto_update"
         | "auto_advance"
         | "auto_chain_active"
@@ -15307,6 +15321,13 @@ fn set_config_value(
                     .deep_verify_all_phases = Some(b);
                 return true;
             }
+            "workflow.advisor_prefilter" => {
+                config
+                    .workflow
+                    .get_or_insert_with(WorkflowConfig::default)
+                    .advisor_prefilter = Some(b);
+                return true;
+            }
             "workflow.ui_interaction_capture" => {
                 config
                     .workflow
@@ -15794,6 +15815,7 @@ fn set_secret_value(
         "ref_search" => &mut config.ref_search,
         "perplexity" => &mut config.perplexity,
         "jina" => &mut config.jina,
+        "serply_search" => &mut config.serply_search,
         _ => return false,
     };
     *slot = Some(match trimmed {
@@ -15853,6 +15875,10 @@ fn clear_config_value(config: &mut crate::state_reader::config_json::GsdConfig, 
         }
         "jina" => {
             config.jina = None;
+            true
+        }
+        "serply_search" => {
+            config.serply_search = None;
             true
         }
         "runtime" => {
@@ -16307,6 +16333,13 @@ fn clear_config_value(config: &mut crate::state_reader::config_json::GsdConfig, 
                 .workflow
                 .get_or_insert_with(WorkflowConfig::default)
                 .deep_verify = None;
+            true
+        }
+        "workflow.advisor_prefilter" => {
+            config
+                .workflow
+                .get_or_insert_with(WorkflowConfig::default)
+                .advisor_prefilter = None;
             true
         }
         "workflow.deep_verify_all_phases" => {
@@ -16900,6 +16933,11 @@ fn mutate_config_entry(
                     wf.deep_verify = Some(!wf.deep_verify.unwrap_or(false));
                     true
                 }
+                "workflow.advisor_prefilter" => {
+                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+                    wf.advisor_prefilter = Some(!wf.advisor_prefilter.unwrap_or(false));
+                    true
+                }
                 "workflow.deep_verify_all_phases" => {
                     let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
                     wf.deep_verify_all_phases = Some(!wf.deep_verify_all_phases.unwrap_or(false));
@@ -17382,6 +17420,7 @@ mod tests {
             "ref_search": true,
             "perplexity": false,
             "jina": true,
+            "serply_search": false,
             "runtime": "claude",
             "context_profile": "dev",
             "agent_skills": {},
@@ -17484,6 +17523,7 @@ mod tests {
                 "live_dom_uat": false,
                 "deep_verify": true,
                 "deep_verify_all_phases": false,
+                "advisor_prefilter": true,
                 "max_discuss_passes": 3,
                 "plan_bounce": false,
                 "plan_bounce_passes": 2,
@@ -17569,7 +17609,7 @@ mod tests {
     /// carrying such a key would make this number a property of the fixture
     /// rather than of the tab. [`populated_gsd_config`] is therefore kept free
     /// of unmodelled keys, and the pass-through rows have their own fixture.
-    const DEFAULTS_OPTION_COUNT: usize = 142;
+    const DEFAULTS_OPTION_COUNT: usize = 144;
 
     #[test]
     fn every_config_entry_carries_a_non_empty_summary() {
@@ -19001,6 +19041,17 @@ mod tests {
         ("workflow.deep_verify_all_phases", "bool"),
     ];
 
+    /// MEASURED key-cell diff v1.23.0..v1.24.0 of upstream `docs/CONFIGURATION.md`
+    /// (+9 / -4 cells, of which 2 are new keys): 1940a37eb (#4795 / PR #6722),
+    /// `workflow.advisor_prefilter`, a boolean registered in
+    /// `capabilities/advisor-prefilter/capability.json`; and 39976d60b (#4942 /
+    /// PR #6672), `serply_search`, a search-provider slot (a `validKeys` entry in
+    /// `config-schema.manifest.json`) that holds an API key, so a secret row here.
+    const RESYNCED_KEYS_1_24_0: &[(&str, &str)] = &[
+        ("workflow.advisor_prefilter", "bool"),
+        ("serply_search", "secret"),
+    ];
+
     /// The real top-level gsd-core keys that were still pass-through after the
     /// release-1.15.0 re-sync, promoted to typed rows by quick task
     /// 260926-jnf — MEASURED against `upstream/release-1.15.0` (the 260926-gtk
@@ -19197,6 +19248,12 @@ mod tests {
             2,
             "the v1.23.0 delta was MEASURED at +2 / -0 keys; re-measure against \
              gsd-core and update docs/GSD-CORE-SYNC.md in the SAME commit"
+        );
+        assert_eq!(
+            RESYNCED_KEYS_1_24_0.len(),
+            2,
+            "the v1.24.0 delta was MEASURED at +2 new keys (of +9 / -4 cells); re-measure \
+             against gsd-core and update docs/GSD-CORE-SYNC.md in the SAME commit"
         );
         assert_eq!(
             PROMOTED_PLANNER_KEYS_1_20_0.len(),
@@ -19505,6 +19562,94 @@ mod tests {
         }
     }
 
+    /// `workflow.advisor_prefilter` (gsd-core v1.24.0, #4795) and `serply_search`
+    /// (#4942): a typed editable Bool row in Execution between
+    /// `code_review_depth` and `ui_review`, and a typed Secret row in Features
+    /// directly after `jina`, whose key is never drawn (quick task 261130-mh5).
+    #[test]
+    fn advisor_prefilter_and_serply_search_are_typed_rows_v1_24_0() {
+        use crate::state_reader::config_json::{parse_gsd_config, serialize_gsd_config};
+        use crate::state_reader::config_secrets::MASKED_SECRET;
+        let mut config = parse_gsd_config(
+            r#"{"workflow":{"advisor_prefilter":true},"serply_search":"SRP-SECRET-K4L5"}"#,
+        )
+        .unwrap();
+        let entries = build_defaults_entries(&config);
+        let pos = |key: &str| {
+            let idx: Vec<usize> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.key.as_ref() == key)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(idx.len(), 1, "exactly one {key} row");
+            idx[0]
+        };
+        let advisor = &entries[pos("workflow.advisor_prefilter")];
+        assert!(
+            matches!(advisor.kind, ConfigValueKind::Bool),
+            "{:?}",
+            advisor.kind
+        );
+        assert_eq!(advisor.category, "Execution");
+        assert_ne!(advisor.category, PASSTHROUGH_CATEGORY);
+        assert_eq!(advisor.value, "true");
+        assert_eq!(advisor.help.since, "v1.24.0");
+        assert_eq!(
+            pos("workflow.advisor_prefilter"),
+            pos("code_review_depth") + 1
+        );
+        assert_eq!(pos("ui_review"), pos("workflow.advisor_prefilter") + 1);
+
+        let serply = &entries[pos("serply_search")];
+        assert!(
+            matches!(serply.kind, ConfigValueKind::Secret),
+            "{:?}",
+            serply.kind
+        );
+        assert_eq!(serply.category, "Features");
+        assert_ne!(serply.category, PASSTHROUGH_CATEGORY);
+        assert_eq!(serply.help.since, "v1.24.0");
+        assert_eq!(pos("serply_search"), pos("jina") + 1);
+        assert_eq!(serply.value, MASKED_SECRET);
+        assert!(!serply.value.contains("SRP-SECRET"), "{}", serply.value);
+
+        assert!(mutate_config_entry(
+            &mut config,
+            "workflow.advisor_prefilter",
+            &ConfigValueKind::Bool
+        ));
+        assert!(clear_config_value(&mut config, "serply_search"));
+        let serialized = serialize_gsd_config(&config).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(
+            saved.pointer("/workflow/advisor_prefilter"),
+            Some(&serde_json::Value::Bool(false))
+        );
+        assert!(
+            !serialized.contains("serply_search"),
+            "a cleared serply_search key was kept: {serialized}"
+        );
+
+        let empty = parse_gsd_config("{}").unwrap();
+        let entries = build_defaults_entries(&empty);
+        for key in ["workflow.advisor_prefilter", "serply_search"] {
+            let row = entries
+                .iter()
+                .find(|e| e.key.as_ref() == key)
+                .expect("the unset row");
+            assert_ne!(row.category, PASSTHROUGH_CATEGORY);
+        }
+        assert_eq!(
+            builtin_default_for_key("workflow.advisor_prefilter"),
+            Some("false")
+        );
+        assert_eq!(
+            builtin_default_for_key("serply_search"),
+            builtin_default_for_key("perplexity")
+        );
+    }
+
     /// gsd-core v1.23.0 made `dispatch-isolation` read the cross-runtime keys
     /// (#6303) and deep verification drives Playwright whatever `live_dom_uat`
     /// says, so neither help text may keep its v1.22.0 claim.
@@ -19615,6 +19760,7 @@ mod tests {
             .chain(RESYNCED_KEYS_1_21_0)
             .chain(RESYNCED_KEYS_1_22_0)
             .chain(RESYNCED_KEYS_1_23_0)
+            .chain(RESYNCED_KEYS_1_24_0)
             .chain(PROMOTED_TOP_LEVEL_KEYS)
         {
             let matching: Vec<&ConfigEntry> = entries
@@ -19671,6 +19817,7 @@ mod tests {
             .chain(RESYNCED_KEYS_1_21_0)
             .chain(RESYNCED_KEYS_1_22_0)
             .chain(RESYNCED_KEYS_1_23_0)
+            .chain(RESYNCED_KEYS_1_24_0)
             .chain(PROMOTED_TOP_LEVEL_KEYS)
         {
             let entry = entries
@@ -28215,8 +28362,16 @@ mod tests {
         config.ref_search = Some(ApiKeySetting::Key("REF-SECRET-C3D4".to_string()));
         config.perplexity = Some(ApiKeySetting::Key("PPX-SECRET-E5F6".to_string()));
         config.jina = Some(ApiKeySetting::Key("JNA-SECRET-G7H8".to_string()));
+        // gsd-core v1.24.0 (quick task 261130-mh5): the serply_search slot.
+        config.serply_search = Some(ApiKeySetting::Key("SRP-SECRET-I9J0".to_string()));
         let entries = build_defaults_entries(&config);
-        for key in ["tavily_search", "ref_search", "perplexity", "jina"] {
+        for key in [
+            "tavily_search",
+            "ref_search",
+            "perplexity",
+            "jina",
+            "serply_search",
+        ] {
             let row = entries
                 .iter()
                 .find(|e| e.key.as_ref() == key)
@@ -28242,7 +28397,7 @@ mod tests {
             text.contains("perplexity"),
             "ARRIVAL: a promoted row was not drawn:\n{text}"
         );
-        for leak in ["SECRET-", "Q7Z9", "A1B2", "C3D4", "E5F6", "G7H8"] {
+        for leak in ["SECRET-", "Q7Z9", "A1B2", "C3D4", "E5F6", "G7H8", "I9J0"] {
             assert!(!text.contains(leak), "the render leaked {leak:?}:\n{text}");
         }
     }
