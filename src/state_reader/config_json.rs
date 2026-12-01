@@ -314,6 +314,16 @@ pub struct GsdConfig {
     /// by [`serialize_gsd_config`] while the section is still unset.
     #[serde(skip)]
     pub null_barrier_sections: Vec<String>,
+    /// The dotted paths the parsed text carried as an explicit JSON `null`:
+    /// every top-level key, and `<key>.<field>` inside a top-level object.
+    /// gsd-core v1.24.0's `_deepMergeConfig` (`src/config-loader.cts:363-380`)
+    /// lets a project `null` replace the global value at that path and below,
+    /// and `_getConfigValue` (`:116-127`) returns a present `null`. So the
+    /// Project view shows no global value there. Display only:
+    /// [`serialize_gsd_config`] never reads it; the save keeps
+    /// [`GsdConfig::null_barrier_sections`]. Quick task 261201-aoy.
+    #[serde(skip)]
+    pub explicit_nulls: Vec<String>,
     /// Top-level gsd-core keys this build does not model — see [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
@@ -1060,6 +1070,20 @@ pub fn parse_gsd_config(content: &str) -> Option<GsdConfig> {
                     .filter(|name| map.get(**name).is_some_and(serde_json::Value::is_null))
                     .map(|name| (*name).to_string())
                     .collect();
+                // Display-only record of every explicit null, two levels deep
+                // (the depth of every typed global-layer row; I-aoy-4).
+                for (key, value) in &map {
+                    match value {
+                        serde_json::Value::Null => config.explicit_nulls.push(key.clone()),
+                        serde_json::Value::Object(inner) => config.explicit_nulls.extend(
+                            inner
+                                .iter()
+                                .filter(|(_, v)| v.is_null())
+                                .map(|(field, _)| format!("{key}.{field}")),
+                        ),
+                        _ => {}
+                    }
+                }
             }
             Some(config)
         }
@@ -1892,6 +1916,40 @@ mod tests {
         assert_eq!(b(json!({"a":1}), json!("opus")), None);
         // Nothing survives.
         assert_eq!(b(json!({"a":1}), json!({"a":2})), None);
+    }
+
+    /// `explicit_nulls` records the project's nulls for the display only
+    /// (quick task 261201-aoy, I-aoy-4, T-aoy-03).
+    #[test]
+    fn parse_gsd_config_records_explicit_nulls_for_the_display() {
+        let config = parse_gsd_config(
+            r#"{"agent_skills":null,"commit_docs":null,"research":null,"planning":null,
+                "dynamic_routing":{"enabled":null,"max_escalations":3},
+                "workflow":{"research":null},
+                "model_overrides":{"a":{"b":null}}}"#,
+        )
+        .unwrap();
+        let mut nulls = config.explicit_nulls.clone();
+        nulls.sort();
+        assert_eq!(
+            nulls,
+            [
+                "agent_skills",
+                "commit_docs",
+                "dynamic_routing.enabled",
+                "planning",
+                "research",
+                "workflow.research"
+            ]
+        );
+        assert_eq!(config.null_barrier_sections, ["planning"]);
+        let mut cleared = config.clone();
+        cleared.explicit_nulls.clear();
+        assert_eq!(
+            serialize_gsd_config(&config).unwrap(),
+            serialize_gsd_config(&cleared).unwrap()
+        );
+        assert!(parse_gsd_config("{}").unwrap().explicit_nulls.is_empty());
     }
 
     /// The families `_globalDefaultsLayer` copies whole (quick task 261201-89j).

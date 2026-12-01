@@ -14729,14 +14729,34 @@ fn global_flat_spelling_of(row_key: &str) -> Option<&'static str> {
 /// key, so a project that sets the key under ANY spelling it reads, or carries
 /// an explicit null for the key's section (a non-object section is a barrier),
 /// keeps the global value out.
+///
+/// An explicit project `null` (recorded in
+/// [`GsdConfig::explicit_nulls`](crate::state_reader::config_json::GsdConfig::explicit_nulls))
+/// blocks too, at the row's own path, at its first segment (`dynamic_routing:
+/// null`, `agent_skills: null`, `parallelization: null`), at its flat spelling
+/// and, for the `commit_docs` pair, at either spelling. `_deepMergeConfig`
+/// (`config-loader.cts:363-380`) lets the project's `null` replace the global
+/// value, and `_getConfigValue` (`:116-127`) returns a present flat `null`, after
+/// which the `?? default` skips the global file: probed against 1.24.0, a project
+/// `{"research": null}` resolves `true` under a global `workflow.research:
+/// false` (quick task 261201-aoy, I-aoy-4).
 fn project_blocks_global(
     project: &crate::state_reader::config_json::GsdConfig,
     row_key: &str,
     path: &str,
 ) -> bool {
     let barred = |section: &str| project.null_barrier_sections.iter().any(|s| s == section);
+    let nulled = |p: &str| project.explicit_nulls.iter().any(|n| n == p);
     let first = path.split('.').next().unwrap_or(path);
     if barred(first) || (row_key == "commit_docs" && barred("planning")) {
+        return true;
+    }
+    if nulled(path) || nulled(first) {
+        return true;
+    }
+    if matches!(row_key, "commit_docs" | "planning.commit_docs")
+        && (nulled("commit_docs") || nulled("planning.commit_docs"))
+    {
         return true;
     }
     match row_key {
@@ -14756,8 +14776,8 @@ fn project_blocks_global(
                     | crate::state_reader::config_json::ParallelizationSetting::Malformed(_)
             )
         ),
-        _ => flat_alias_of(row_key)
-            .is_some_and(|flat| project.extra.get(flat).is_some_and(|v| !v.is_null())),
+        // A flat spelling the project carries decides, `null` included.
+        _ => flat_alias_of(row_key).is_some_and(|flat| project.extra.contains_key(flat)),
     }
 }
 
@@ -14826,11 +14846,18 @@ fn apply_global_layer(
             global.parallelization_enabled().map(|b| b.to_string())
         } else if matches!(row_key, "commit_docs" | "planning.commit_docs") {
             // One resolved value feeds both spellings: the flat key when the
-            // global file sets it, else its `planning.commit_docs`.
-            global
-                .commit_docs
-                .or_else(|| global.planning.as_ref().and_then(|p| p.commit_docs))
-                .map(|b| b.to_string())
+            // global file sets it, else its `planning.commit_docs`. A global
+            // flat `null` decides and contributes nothing: the nested spelling
+            // is never consulted (`_globalDefaultsLayer` reads the alias
+            // through `_getConfigValue`, `config-loader.cts:589-597`; I-aoy-6).
+            if global.explicit_nulls.iter().any(|n| n == "commit_docs") {
+                None
+            } else {
+                global
+                    .commit_docs
+                    .or_else(|| global.planning.as_ref().and_then(|p| p.commit_docs))
+                    .map(|b| b.to_string())
+            }
         } else {
             global_entries
                 .iter()
@@ -14871,6 +14898,12 @@ fn apply_global_layer(
     let mut added = false;
     for (path, value) in passthrough_pairs(global) {
         if value.is_null() || !gsd_core_merges_global_family(&path) {
+            continue;
+        }
+        // A project `null` at the family's section (`dynamic_routing: null`)
+        // leaves gsd-core nothing to merge beneath (`:1274`, I-aoy-4).
+        let first = path.split('.').next().unwrap_or(&path);
+        if project.explicit_nulls.iter().any(|n| n == first) {
             continue;
         }
         if let Some(project_value) = project_values.get(&path) {
@@ -14966,7 +14999,10 @@ fn entries_for_cache(cache: &super::ProjectViewCache) -> Vec<ConfigEntry> {
 ///
 /// `:1320` (`_removeBlockedSectionDefaults`) drops the projection when the
 /// project's `planning` is a non-object barrier, so a null `planning` section
-/// shows no rung (I-89j-5). Project view only; the saved file never sees it.
+/// shows no rung (I-89j-5). A project `null` at either `commit_docs` spelling
+/// shows none either: `projectExplicit` is then `null`, not `undefined`
+/// (`:1229-1230`), so the rung does not apply (quick task 261201-aoy, I-aoy-5).
+/// Project view only; the saved file never sees it.
 fn apply_planning_gitignore_rung(
     entries: &mut [ConfigEntry],
     project: &crate::state_reader::config_json::GsdConfig,
@@ -14975,7 +15011,11 @@ fn apply_planning_gitignore_rung(
         || project
             .planning
             .as_ref()
-            .is_some_and(|p| p.commit_docs.is_some());
+            .is_some_and(|p| p.commit_docs.is_some())
+        || project
+            .explicit_nulls
+            .iter()
+            .any(|n| matches!(n.as_str(), "commit_docs" | "planning.commit_docs"));
     if sets_either
         || project
             .null_barrier_sections
@@ -37420,6 +37460,170 @@ mod tests {
             .iter()
             .filter(|e| e.category == PASSTHROUGH_CATEGORY)
             .all(|e| e.inherited.is_none()));
+    }
+
+    /// Quick task 261201-aoy (I-aoy-4): an explicit project `null` hides every
+    /// global value gsd-core would not use beneath it.
+    #[test]
+    fn a_project_null_blocks_every_global_value_beneath_it() {
+        use crate::state_reader::config_secrets::display_config_value;
+        let g = r#"{"dynamic_routing":{"enabled":true,"max_escalations":3,"tier_models":{"light":"haiku"}},
+            "agent_skills":{"gsd-planner":["skills/x"]},"context_window":500000,"response_language":"de",
+            "workflow":{"research":false,"plan_check":false},
+            "parallelization":{"enabled":false,"plan_level":false}}"#;
+
+        // Control: with an empty project every row inherits.
+        let entries = project_entries_of("{}", g);
+        let want = |k: &str, v: &str| want_in(&entries, k, v);
+        want("dynamic_routing.enabled", "true");
+        want("dynamic_routing.max_escalations", "3");
+        want("context_window", "500000");
+        want("response_language", "de");
+        want("research", "false");
+        want("plan_check", "false");
+        want("parallelization", "false");
+        want("parallelization.plan_level", "false");
+        assert_eq!(
+            inherited_of(&entries, "agent_skills"),
+            Some(display_config_value(
+                "agent_skills",
+                &serde_json::json!({"gsd-planner":["skills/x"]})
+            ))
+        );
+        let tier = entries
+            .iter()
+            .find(|e| e.key.as_ref() == "dynamic_routing.tier_models")
+            .expect("the global-only tier_models row");
+        assert_eq!(tier.inherited.as_deref(), Some(r#"{"light":"haiku"}"#));
+
+        let none_of = |entries: &[ConfigEntry], keys: &[&str]| {
+            for k in keys {
+                assert_eq!(inherited_of(entries, k), None, "{k} must inherit nothing");
+            }
+        };
+
+        // A null section blocks every typed row under it and every family row.
+        let entries = project_entries_of(r#"{"dynamic_routing":null,"agent_skills":null}"#, g);
+        none_of(
+            &entries,
+            &[
+                "dynamic_routing.enabled",
+                "dynamic_routing.escalate_on_failure",
+                "dynamic_routing.max_escalations",
+                "dynamic_routing.provider_escalation",
+                "agent_skills",
+            ],
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.key.as_ref() == "dynamic_routing.tier_models"),
+            "no global-only member row under a project dynamic_routing: null"
+        );
+
+        // A null member blocks its own row only; its siblings still inherit.
+        let entries = project_entries_of(
+            r#"{"dynamic_routing":{"enabled":null,"tier_models":null}}"#,
+            g,
+        );
+        none_of(&entries, &["dynamic_routing.enabled"]);
+        want_in(&entries, "dynamic_routing.max_escalations", "3");
+        let tiers: Vec<&ConfigEntry> = entries
+            .iter()
+            .filter(|e| e.key.as_ref() == "dynamic_routing.tier_models")
+            .collect();
+        assert_eq!(tiers.len(), 1);
+        assert_eq!(tiers[0].value, "null");
+        assert_eq!(tiers[0].inherited, None);
+
+        let entries = project_entries_of(r#"{"agent_skills":{"gsd-planner":null}}"#, g);
+        none_of(&entries, &["agent_skills"]);
+
+        let entries = project_entries_of(
+            r#"{"context_window":null,"response_language":null,"parallelization":null}"#,
+            g,
+        );
+        none_of(
+            &entries,
+            &[
+                "context_window",
+                "response_language",
+                "parallelization",
+                "parallelization.plan_level",
+            ],
+        );
+
+        // Nested and flat spellings both block (`_getConfigValue` :116-127).
+        let entries =
+            project_entries_of(r#"{"workflow":{"research":null},"plan_checker":null}"#, g);
+        none_of(&entries, &["research", "plan_check"]);
+
+        // Rendered: a nulled agent_skills row shows no global annotation.
+        let idx = entries_for_cache(&super::super::ProjectViewCache {
+            defaults_config: crate::state_reader::config_json::parse_gsd_config(
+                r#"{"agent_skills":null}"#,
+            ),
+            defaults_user_config: crate::state_reader::config_json::parse_gsd_config(g),
+            ..Default::default()
+        })
+        .iter()
+        .position(|e| e.key.as_ref() == "agent_skills")
+        .unwrap();
+        let text = render_defaults_cache_to_text(|cache| {
+            use crate::state_reader::config_json::parse_gsd_config;
+            cache.defaults_config = parse_gsd_config(r#"{"agent_skills":null}"#);
+            cache.defaults_user_config = parse_gsd_config(g);
+            cache.defaults_selected = idx;
+        });
+        let line = text
+            .lines()
+            .find(|l| l.contains("agent_skills"))
+            .unwrap_or_else(|| panic!("ARRIVAL: no agent_skills line:\n{text}"));
+        assert!(!line.contains("(global:"), "{line}");
+    }
+
+    fn want_in(entries: &[ConfigEntry], key: &str, value: &str) {
+        assert_eq!(inherited_of(entries, key).as_deref(), Some(value), "{key}");
+    }
+
+    /// Quick task 261201-aoy (I-aoy-5, I-aoy-6): a project `commit_docs` null
+    /// stops the global value and the gitignored rung; a global flat `null`
+    /// contributes nothing.
+    #[test]
+    fn a_null_commit_docs_stops_the_global_value_and_the_rung() {
+        use super::super::DefaultsEditTarget::Project;
+        let inherits = |entries: &[ConfigEntry]| {
+            ["commit_docs", "planning.commit_docs"].map(|k| inherited_of(entries, k))
+        };
+        for project in [
+            r#"{"commit_docs":null}"#,
+            r#"{"planning":{"commit_docs":null}}"#,
+        ] {
+            for probe in [Some(true), None] {
+                let entries =
+                    rung_entries(project, Some(r#"{"commit_docs":true}"#), probe, Project);
+                assert_eq!(inherits(&entries), [None, None], "{project} {probe:?}");
+            }
+        }
+        // A global flat null decides: the nested global value is never consulted.
+        let entries = rung_entries(
+            "{}",
+            Some(r#"{"commit_docs":null,"planning":{"commit_docs":false}}"#),
+            None,
+            Project,
+        );
+        assert_eq!(inherits(&entries), [None, None]);
+        // Without the flat null the nested global value still feeds both rows.
+        let entries = rung_entries(
+            "{}",
+            Some(r#"{"planning":{"commit_docs":false}}"#),
+            None,
+            Project,
+        );
+        assert_eq!(
+            inherits(&entries),
+            [Some("false".to_string()), Some("false".to_string())]
+        );
     }
 
     fn rung_entries(
