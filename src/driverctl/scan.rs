@@ -13,7 +13,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::counters::{digest16, fm_status, phase_key};
+use super::counters::{digest16, fm_status, phase_key_with};
+use crate::state_reader::phase_identity::IdentityContext;
 
 /// The longest project-relative path that may be written into a LOG header.
 const MAX_PATH_CHARS: usize = 200;
@@ -108,7 +109,10 @@ fn visible_children(dir: &Path) -> Vec<(String, std::path::PathBuf)> {
 /// numeric key, or when its path could not be written as one LOG header value
 /// (contains `|`, CR or LF, or exceeds 200 characters).
 pub fn scan_verifications(project: &Path) -> Vec<VerificationWrite> {
-    let phases = project.join(".planning").join("phases");
+    let planning = project.join(".planning");
+    // One identity read per scan, never per file (T-40-11).
+    let identity = IdentityContext::load(&planning);
+    let phases = planning.join("phases");
     let mut candidates: Vec<(String, std::path::PathBuf, String)> = Vec::new();
     for (dir_name, dir) in visible_children(&phases) {
         // `symlink_metadata`: a symlinked phase directory is not followed.
@@ -140,7 +144,7 @@ pub fn scan_verifications(project: &Path) -> Vec<VerificationWrite> {
         if fm_status(&raw).as_deref() != Some("gaps_found") {
             continue;
         }
-        let Some(phase) = phase_key(&dir_name) else {
+        let Some(phase) = phase_key_with(&dir_name, &identity) else {
             continue;
         };
         if rel.contains(['|', '\r', '\n']) || rel.chars().count() > MAX_PATH_CHARS {
@@ -294,6 +298,57 @@ mod tests {
         let ws = scan_verifications(p);
         assert_eq!(ws.len(), 1, "{ws:?}");
         assert_eq!(ws[0].phase, "26.1");
+    }
+
+    /// A project whose `.planning/` carries `config` and `roadmap`, with one
+    /// `gaps_found` report in `dir`.
+    fn identity_project(config: &str, roadmap: &str, dir: &str, file: &str) -> TempDir {
+        let td = TempDir::new().unwrap();
+        let planning = td.path().join(".planning");
+        fs::create_dir_all(&planning).unwrap();
+        fs::write(planning.join("config.json"), config).unwrap();
+        fs::write(planning.join("ROADMAP.md"), roadmap).unwrap();
+        put(td.path(), dir, file, GAPS, T);
+        td
+    }
+
+    #[test]
+    fn a_custom_gaps_report_is_keyed_by_its_declared_id() {
+        let td = identity_project(
+            r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+            "### Phase AUTH: Login\n",
+            "CCM-AUTH-login",
+            "AUTH-VERIFICATION.md",
+        );
+        let ws = scan_verifications(td.path());
+        assert_eq!(ws.len(), 1, "{ws:?}");
+        assert_eq!(ws[0].phase, "AUTH");
+        // `notes` stays unkeyed and skipped.
+        put(td.path(), "notes", "x-VERIFICATION.md", GAPS, T);
+        assert_eq!(scan_verifications(td.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_bracket_gaps_report_is_keyed_by_the_bare_token() {
+        let td = identity_project(
+            r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,
+            "",
+            "GSD.02-05-real-work",
+            "05-VERIFICATION.md",
+        );
+        put(td.path(), "GSD.01-05-old", "05-VERIFICATION.md", GAPS, T);
+        let ws = scan_verifications(td.path());
+        assert_eq!(ws.len(), 2, "{ws:?}");
+        assert!(ws.iter().all(|w| w.phase == "5"), "{ws:?}");
+    }
+
+    #[test]
+    fn a_custom_project_with_no_phases_dir_scans_empty() {
+        let td = TempDir::new().unwrap();
+        let planning = td.path().join(".planning");
+        fs::create_dir_all(&planning).unwrap();
+        fs::write(planning.join("config.json"), r#"{"phase_naming":"custom"}"#).unwrap();
+        assert!(scan_verifications(td.path()).is_empty());
     }
 
     #[test]

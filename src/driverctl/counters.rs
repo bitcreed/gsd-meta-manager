@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::log::LogEvent;
+use crate::state_reader::phase_identity::{split_canonical, IdentityContext};
+use crate::state_reader::phase_num::{PhaseIdConvention, PhaseNum};
 
 /// Two `gaps_found` writes of one phase less than this many seconds apart are
 /// one gap round. Strict `<`, float seconds, no rounding or truncation.
@@ -158,8 +160,55 @@ pub fn fm_status(raw: &[u8]) -> Option<String> {
 
 /// The phase key of a phase directory name: leading zeros dropped, a decimal
 /// part kept (`01-slugify` -> `1`, `26.1-x` -> `26.1`, `notes` -> `None`).
+///
+/// Numeric only: a project that reads another identity convention (milestone
+/// prefixed, bracket or custom) keys its directories with [`phase_key_with`].
 pub fn phase_key(dir_name: &str) -> Option<String> {
     PHASE_KEY_RE.captures(dir_name).map(|c| c[1].to_owned())
+}
+
+/// The gap-round key of a phase directory under the project's identity (D-15,
+/// PID-04). The key is the string a `/gsd-plan-phase <key> --gaps` dispatch
+/// spells, because `launcher::gate::mentions_phase` matches it against the
+/// dispatch prompt:
+///
+/// - **Legacy** (and every directory the identity layer does not read): exactly
+///   [`phase_key`];
+/// - **milestone-prefixed**: the whole `M-NN` token as [`PhaseNum`] spells it
+///   (`03-01-x` is `3-01`, no longer the major `3`);
+/// - **custom**: the owning id verbatim (`CCM-AUTH-login` is `AUTH`); a numeric
+///   id keys as its [`PhaseNum`] (`3`, `26.1`); a directory no id owns is read
+///   numerically;
+/// - **bracket**: the bare de-padded phase token (`GSD.02-05-real-work` is `5`,
+///   `GSD.02-05.03-sub` is `5.03`), because gsd-core spells the command bare.
+///   [inferred] Two milestones' `05` share one key, which only makes the cap
+///   stricter (fail-closed). A malformed bracket name (`GSD.2-07-bad`) is `None`.
+pub fn phase_key_with(dir_name: &str, identity: &IdentityContext) -> Option<String> {
+    if identity.is_bracket() {
+        let id = identity.dir_phase_id(dir_name)?;
+        return match split_canonical(&id) {
+            Some((_, token)) => PHASE_KEY_RE.captures(&token).map(|c| c[1].to_owned()),
+            // A legacy-named directory of the migration window.
+            None => phase_key(dir_name),
+        };
+    }
+    if identity.is_custom() {
+        if let Some(owner) = identity.dir_owner(dir_name) {
+            return Some(match PhaseNum::parse(&owner) {
+                Some(num) => num.to_string(),
+                None => owner,
+            });
+        }
+    }
+    if identity.config.convention == PhaseIdConvention::MilestonePrefixed {
+        if let Some(num) = identity
+            .dir_phase_id(dir_name)
+            .and_then(|id| PhaseNum::parse(&id))
+        {
+            return Some(num.to_string());
+        }
+    }
+    phase_key(dir_name)
 }
 
 /// `sha256(raw)` as hex, first 16 characters.
@@ -442,6 +491,93 @@ mod tests {
         assert_eq!(phase_key("010-x").as_deref(), Some("10"));
         assert_eq!(phase_key("notes"), None);
         assert_eq!(phase_key(""), None);
+    }
+
+    /// An identity context read from a TempDir project's `.planning/`.
+    fn identity_of(config: &str, roadmap: &str) -> (tempfile::TempDir, IdentityContext) {
+        let td = tempfile::TempDir::new().unwrap();
+        let planning = td.path().join(".planning");
+        std::fs::create_dir_all(planning.join("phases")).unwrap();
+        std::fs::write(planning.join("config.json"), config).unwrap();
+        std::fs::write(planning.join("ROADMAP.md"), roadmap).unwrap();
+        let ctx = IdentityContext::load(&planning);
+        (td, ctx)
+    }
+
+    #[test]
+    fn phase_key_with_legacy_answers_exactly_phase_key() {
+        let (_td, ctx) = identity_of("{}", "");
+        for name in [
+            "01-slugify",
+            "26.1-driver",
+            "27-driverctl",
+            "00-x",
+            "010-x",
+            "7.1.2-x",
+            "03-01-x",
+            "notes",
+            "",
+        ] {
+            assert_eq!(phase_key_with(name, &ctx), phase_key(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn phase_key_with_milestone_prefixed_keeps_the_whole_token() {
+        let (_td, ctx) = identity_of(r#"{"phase_id_convention":"milestone-prefixed"}"#, "");
+        assert_eq!(phase_key_with("03-01-x", &ctx).as_deref(), Some("3-01"));
+        assert_eq!(phase_key_with("03-alpha", &ctx).as_deref(), Some("3"));
+        assert_eq!(
+            phase_key_with("14-2026-photos", &ctx).as_deref(),
+            Some("14")
+        );
+        assert_eq!(phase_key_with("notes", &ctx), None);
+    }
+
+    #[test]
+    fn phase_key_with_custom_keys_the_owning_id() {
+        let roadmap = "### Phase AUTH: Login\n\n### Phase AUTH-2: Sessions\n\n### Phase 4: Four\n";
+        let (_td, ctx) = identity_of(r#"{"phase_naming":"custom","project_code":"CCM"}"#, roadmap);
+        assert_eq!(
+            phase_key_with("CCM-AUTH-login", &ctx).as_deref(),
+            Some("AUTH")
+        );
+        assert_eq!(
+            phase_key_with("CCM-AUTH-2-x", &ctx).as_deref(),
+            Some("AUTH-2")
+        );
+        assert_eq!(phase_key_with("CCM-ZETA-x", &ctx), None);
+        // A numeric directory keeps its numeric key.
+        assert_eq!(phase_key_with("04-four", &ctx).as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn phase_key_with_bracket_is_the_bare_token() {
+        let (_td, ctx) = identity_of(
+            r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,
+            "",
+        );
+        assert_eq!(
+            phase_key_with("GSD.02-05-real-work", &ctx).as_deref(),
+            Some("5")
+        );
+        assert_eq!(phase_key_with("GSD.01-05-old", &ctx).as_deref(), Some("5"));
+        assert_eq!(
+            phase_key_with("GSD.02-05.03-sub", &ctx).as_deref(),
+            Some("5.03")
+        );
+        assert_eq!(phase_key_with("GSD.2-07-bad", &ctx), None);
+        // A legacy-named directory of the migration window.
+        assert_eq!(phase_key_with("12-legacy", &ctx).as_deref(), Some("12"));
+        assert_eq!(phase_key_with("notes", &ctx), None);
+    }
+
+    #[test]
+    fn the_new_keys_match_the_commands_the_router_spells() {
+        use crate::launcher::gate::mentions_phase;
+        assert!(mentions_phase("/gsd-plan-phase AUTH --gaps", "AUTH"));
+        assert!(mentions_phase("/gsd-plan-phase 05 --gaps", "5"));
+        assert!(mentions_phase("/gsd-plan-phase 03-01 --gaps", "3-01"));
     }
 
     #[test]
