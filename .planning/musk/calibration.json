@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-01T18:36:12.830Z",
+  "generated_at": "2026-12-01T19:25:40.415Z",
   "runtime": "claude-code",
   "transcript_dir": "/home/blk/.local/share/claude-profiles/player-health/projects/-home-blk-projects-rust-gsd-meta-manager",
   "worktree_transcript_dirs": 0,
@@ -8,12 +8,12 @@
   "min_samples": 5,
   "basis": "harness",
   "sessions": 4,
-  "subagents": 179,
-  "messages": 10046,
+  "subagents": 182,
+  "messages": 10348,
   "totals": {
-    "tokens": 47494676,
-    "cache_read": 1762949346,
-    "attributed_to_phase": 41142478
+    "tokens": 48413842,
+    "cache_read": 1823102536,
+    "attributed_to_phase": 42061644
   },
   "prices": {
     "per_task": {
@@ -46,8 +46,8 @@
     },
     "per_req": {
       "p25": 1357861,
-      "p50": 1449450,
-      "p75": 2722938,
+      "p50": 1599286,
+      "p75": 2726297,
       "n": 11,
       "basis": "harness"
     }
@@ -73,10 +73,10 @@
       "p50_per_run": 376424
     },
     "general-purpose": {
-      "runs": 77,
-      "tokens_total": 10838466,
-      "cache_read_total": 343164398,
-      "p50_per_run": 81878
+      "runs": 79,
+      "tokens_total": 10936130,
+      "cache_read_total": 343308584,
+      "p50_per_run": 75055
     },
     "gsd-executor": {
       "runs": 25,
@@ -96,17 +96,17 @@
       "cache_read_total": 33417972,
       "p50_per_run": 218268
     },
+    "orchestrator:/gsd-execute-phase": {
+      "runs": 6,
+      "tokens_total": 1231795,
+      "cache_read_total": 65726417,
+      "p50_per_run": 177890
+    },
     "main": {
       "runs": 3,
       "tokens_total": 1211469,
       "cache_read_total": 13331420,
       "p50_per_run": 59445
-    },
-    "orchestrator:/gsd-execute-phase": {
-      "runs": 6,
-      "tokens_total": 1187301,
-      "cache_read_total": 58029242,
-      "p50_per_run": 177890
     },
     "gsd-plan-checker": {
       "runs": 12,
@@ -116,8 +116,8 @@
     },
     "orchestrator:/gsd-plan-phase": {
       "runs": 8,
-      "tokens_total": 1051530,
-      "cache_read_total": 47720413,
+      "tokens_total": 1071681,
+      "cache_read_total": 51301531,
       "p50_per_run": 121885
     },
     "orchestrator:/gsd-update": {
@@ -144,6 +144,18 @@
       "cache_read_total": 26154079,
       "p50_per_run": 122568
     },
+    "orchestrator:/gsd-code-review": {
+      "runs": 6,
+      "tokens_total": 653111,
+      "cache_read_total": 54795442,
+      "p50_per_run": 101140
+    },
+    "gsd-verifier": {
+      "runs": 5,
+      "tokens_total": 632140,
+      "cache_read_total": 11355939,
+      "p50_per_run": 134370
+    },
     "gsd-ui-researcher": {
       "runs": 2,
       "tokens_total": 582880,
@@ -156,18 +168,6 @@
       "cache_read_total": 32830321,
       "p50_per_run": 191814
     },
-    "gsd-verifier": {
-      "runs": 4,
-      "tokens_total": 496010,
-      "cache_read_total": 8196010,
-      "p50_per_run": 133591
-    },
-    "orchestrator:/gsd-code-review": {
-      "runs": 5,
-      "tokens_total": 458653,
-      "cache_read_total": 35621456,
-      "p50_per_run": 99038
-    },
     "orchestrator:/gsd-quick": {
       "runs": 4,
       "tokens_total": 432388,
@@ -179,6 +179,18 @@
       "tokens_total": 370027,
       "cache_read_total": 5130904,
       "p50_per_run": 185014
+    },
+    "orchestrator:/gsd-verify-work": {
+      "runs": 1,
+      "tokens_total": 280175,
+      "cache_read_total": 20703164,
+      "p50_per_run": 280175
+    },
+    "orchestrator:/gsd-ui-review": {
+      "runs": 4,
+      "tokens_total": 237052,
+      "cache_read_total": 16656296,
+      "p50_per_run": 55444
     },
     "gsd-security-auditor": {
       "runs": 1,
@@ -198,23 +210,17 @@
       "cache_read_total": 194719,
       "p50_per_run": 73732
     },
-    "orchestrator:/gsd-ui-review": {
+    "orchestrator:/gsd-secure-phase": {
       "runs": 3,
-      "tokens_total": 136953,
-      "cache_read_total": 12137612,
-      "p50_per_run": 26337
+      "tokens_total": 141675,
+      "cache_read_total": 3209345,
+      "p50_per_run": 45995
     },
     "orchestrator:/gsd-new-milestone": {
       "runs": 1,
       "tokens_total": 97257,
       "cache_read_total": 2279069,
       "p50_per_run": 97257
-    },
-    "orchestrator:/gsd-secure-phase": {
-      "runs": 2,
-      "tokens_total": 95680,
-      "cache_read_total": 2034397,
-      "p50_per_run": 47840
     },
     "orchestrator:/gsd-ui-phase": {
       "runs": 2,
@@ -772,8 +778,8 @@
       }
     },
     "39": {
-      "tokens_total": 7337910,
-      "cache_read_total": 308285532,
+      "tokens_total": 7358061,
+      "cache_read_total": 311866650,
       "by_agent_type": {
         "gsd-planner": {
           "runs": 8,
@@ -825,9 +831,9 @@
         },
         "orchestrator:/gsd-plan-phase": {
           "runs": 2,
-          "tokens_total": 192861,
-          "cache_read_total": 14571596,
-          "p50_per_run": 96431
+          "tokens_total": 213012,
+          "cache_read_total": 18152714,
+          "p50_per_run": 106506
         },
         "orchestrator:/gsd-phase": {
           "runs": 1,
@@ -838,8 +844,8 @@
       }
     },
     "40": {
-      "tokens_total": 8696699,
-      "cache_read_total": 444897540,
+      "tokens_total": 9595714,
+      "cache_read_total": 501469612,
       "by_agent_type": {
         "gsd-executor": {
           "runs": 11,
@@ -861,15 +867,33 @@
         },
         "orchestrator:/gsd-execute-phase": {
           "runs": 1,
-          "tokens_total": 276831,
-          "cache_read_total": 23146965,
-          "p50_per_run": 276831
+          "tokens_total": 321325,
+          "cache_read_total": 30844140,
+          "p50_per_run": 321325
+        },
+        "orchestrator:/gsd-verify-work": {
+          "runs": 1,
+          "tokens_total": 280175,
+          "cache_read_total": 20703164,
+          "p50_per_run": 280175
         },
         "orchestrator:/gsd-plan-phase": {
           "runs": 1,
           "tokens_total": 221261,
           "cache_read_total": 11089337,
           "p50_per_run": 221261
+        },
+        "general-purpose": {
+          "runs": 5,
+          "tokens_total": 205879,
+          "cache_read_total": 280730,
+          "p50_per_run": 33707
+        },
+        "orchestrator:/gsd-code-review": {
+          "runs": 1,
+          "tokens_total": 194458,
+          "cache_read_total": 19173986,
+          "p50_per_run": 194458
         },
         "orchestrator:/gsd-quick-batch": {
           "runs": 1,
@@ -883,17 +907,29 @@
           "cache_read_total": 1661631,
           "p50_per_run": 84572
         },
+        "gsd-verifier": {
+          "runs": 1,
+          "tokens_total": 136130,
+          "cache_read_total": 3159929,
+          "p50_per_run": 136130
+        },
         "gsd-pattern-mapper": {
           "runs": 1,
           "tokens_total": 117246,
           "cache_read_total": 381432,
           "p50_per_run": 117246
         },
-        "general-purpose": {
-          "runs": 3,
-          "tokens_total": 108215,
-          "cache_read_total": 136544,
-          "p50_per_run": 33707
+        "orchestrator:/gsd-ui-review": {
+          "runs": 1,
+          "tokens_total": 100099,
+          "cache_read_total": 4518684,
+          "p50_per_run": 100099
+        },
+        "orchestrator:/gsd-secure-phase": {
+          "runs": 1,
+          "tokens_total": 45995,
+          "cache_read_total": 1174948,
+          "p50_per_run": 45995
         }
       }
     },
@@ -998,8 +1034,8 @@
         "38",
         "39"
       ],
-      "tokens_total": 32042783,
-      "cache_read_total": 1131782811
+      "tokens_total": 32062934,
+      "cache_read_total": 1135363929
     }
   },
   "injections": {
