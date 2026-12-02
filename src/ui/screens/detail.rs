@@ -13196,6 +13196,9 @@ struct ConfigEntry {
     /// gsd-core `config-defaults.manifest.json`). For a key gsd-core v1.23.0
     /// merges from `~/.gsd/defaults.json` (see [`GLOBAL_LAYER_ROWS`]) the global
     /// value outranks it: it is shown through [`ConfigEntry::inherited`] instead.
+    /// The Project view also clears it on the unset `commit_docs` rows when the
+    /// project's own `commit_docs` resolves `null` (quick task 261201-nhf,
+    /// I-nhf-4): gsd-core returns that `null`, not the default.
     builtin_default: Option<&'static str>,
     /// The global file's displayed value for an unset row that gsd-core v1.23.0
     /// fills in from `$GSD_HOME/.gsd/defaults.json` (#4071 / #6030, quick task
@@ -15129,7 +15132,9 @@ fn apply_global_layer(
 /// (I-aoy-1). Last, the gitignored-`.planning/` rung
 /// ([`apply_planning_gitignore_rung`]) outranks the global file and the built-in
 /// default for an unset `commit_docs`, once its probe has answered `true`,
-/// with or without a global file (I-89j-5). When target=Global: defaults_user_config is primary
+/// with or without a global file (I-89j-5). Finally a project `commit_docs`
+/// that resolves `null` clears the built-in default of both unset rows
+/// ([`apply_project_commit_docs_null`]). When target=Global: defaults_user_config is primary
 /// with no fallback.
 fn entries_for_cache(cache: &super::ProjectViewCache) -> Vec<ConfigEntry> {
     use super::DefaultsEditTarget;
@@ -15151,8 +15156,50 @@ fn entries_for_cache(cache: &super::ProjectViewCache) -> Vec<ConfigEntry> {
         ) {
             apply_planning_gitignore_rung(&mut entries, project);
         }
+        if let Some(project) = cache.defaults_config.as_ref() {
+            apply_project_commit_docs_null(&mut entries, project);
+        }
     }
     entries
+}
+
+/// A project `commit_docs` that resolves `null` shows no built-in default.
+///
+/// gsd-core v1.24.0 returns the project's own `commit_docs` before the
+/// gitignore rung, the global file and the built-in default (`projectExplicit`,
+/// `src/config-loader.cts:1229-1230`, read through `_getConfigValue`,
+/// `:116-127`): a present flat `null`, or no flat key and a `null`
+/// `planning.commit_docs`. A present `null` therefore resolves `null`:
+/// `config-get commit_docs` prints `null`, and `commit` skips `.planning/`
+/// (`src/commands.cts:1678`). Neither unset row may claim `(GSD default: true)`;
+/// `(unset)` alone is the tab's form for a row gsd-core resolves to no value.
+///
+/// A flat bool resolves to itself, so it keeps a `null` nested row's default.
+/// Project view only, display only: the saved file never sees `builtin_default`.
+/// Quick task 261201-nhf, I-nhf-3 and I-nhf-4 (closing I-aoy-7).
+fn apply_project_commit_docs_null(
+    entries: &mut [ConfigEntry],
+    project: &crate::state_reader::config_json::GsdConfig,
+) {
+    let resolves_null = project.commit_docs.is_none()
+        && project
+            .explicit_nulls
+            .iter()
+            .any(|n| matches!(n.as_str(), "commit_docs" | "planning.commit_docs"));
+    if !resolves_null {
+        return;
+    }
+    for entry in entries.iter_mut() {
+        let is_row = matches!(entry.key.as_ref(), "commit_docs" | "planning.commit_docs")
+            && entry.category != PASSTHROUGH_CATEGORY;
+        let unset = matches!(
+            entry.kind,
+            ConfigValueKind::Unset(_) | ConfigValueKind::Null
+        ) || entry.value.is_empty();
+        if is_row && unset {
+            entry.builtin_default = None;
+        }
+    }
 }
 
 /// gsd-core's rung for an unset `commit_docs` (`config-loader.cts:1226-1233`):
@@ -15164,7 +15211,9 @@ fn entries_for_cache(cache: &super::ProjectViewCache) -> Vec<ConfigEntry> {
 /// project's `planning` is a non-object barrier, so a null `planning` section
 /// shows no rung (I-89j-5). A project `null` at either `commit_docs` spelling
 /// shows none either: `projectExplicit` is then `null`, not `undefined`
-/// (`:1229-1230`), so the rung does not apply (quick task 261201-aoy, I-aoy-5).
+/// (`:1229-1230`), so the rung does not apply (quick task 261201-aoy, I-aoy-5);
+/// [`apply_project_commit_docs_null`] then clears the built-in default too
+/// (quick task 261201-nhf, I-nhf-4).
 /// Project view only; the saved file never sees it.
 fn apply_planning_gitignore_rung(
     entries: &mut [ConfigEntry],
@@ -37520,15 +37569,25 @@ mod tests {
             members(one("dynamic_routing.tier_models")),
             serde_json::json!({"heavy":"opus"})
         );
-        for key in ["model_overrides", "effort", "dynamic_routing.tier_models"] {
+        // I-nhf-1: a global array beneath a project object is spread into its
+        // index members, as `_deepMergeConfig`'s `{ ...base }` does (probe:
+        // fast_mode {"0":"a","1":"b","x":1}).
+        assert_eq!(
+            members(one("fast_mode")),
+            serde_json::json!({"0":"a","1":"b"})
+        );
+        for key in [
+            "model_overrides",
+            "effort",
+            "dynamic_routing.tier_models",
+            "fast_mode",
+        ] {
             assert_eq!(
                 one(key).inherited_from,
                 InheritedFrom::GlobalMembers,
                 "{key}"
             );
         }
-        // I-aoy-3: a global array beneath a project object is not index-spread.
-        assert_eq!(one("fast_mode").inherited, None);
         let policy = one("model_policy")
             .inherited
             .clone()
@@ -37601,6 +37660,89 @@ mod tests {
             ..Default::default()
         });
         assert!(g_entries.iter().all(|e| e.inherited.is_none()));
+    }
+
+    /// Quick task 261201-nhf (I-nhf-1): a global array beneath a project object
+    /// shows its index members, at any depth and on the typed `agent_skills`
+    /// row, as gsd-core v1.24.0's `_deepMergeConfig` spreads an array base.
+    #[test]
+    fn a_global_array_beneath_a_project_object_shows_its_index_members() {
+        use crate::state_reader::config_secrets::{display_config_value, MASKED_SECRET};
+        let project = r#"{"fast_mode":{"x":1},
+            "dynamic_routing":{"tier_models":{"light":"x"}},
+            "agent_skills":{"gsd-planner":["l"]},
+            "model_policy":{"tier":"a"}}"#;
+        let global = r#"{"fast_mode":["a","b"],
+            "dynamic_routing":{"tier_models":["a","b"]},
+            "agent_skills":["s1"],
+            "model_policy":[{"api_key":"GLB-SECRET-N4Q8"}]}"#;
+        let entries = project_entries_of(project, global);
+        let one = |key: &str| {
+            let rows: Vec<&ConfigEntry> = entries
+                .iter()
+                .filter(|e| e.key.as_ref() == key && e.category == PASSTHROUGH_CATEGORY)
+                .collect();
+            assert_eq!(rows.len(), 1, "{key} must appear exactly once");
+            rows[0]
+        };
+        for key in ["fast_mode", "dynamic_routing.tier_models"] {
+            let e = one(key);
+            assert_ne!(e.value, "(unset)", "{key} keeps the project's own value");
+            let members: serde_json::Value =
+                serde_json::from_str(e.inherited.as_deref().expect("inherited members")).unwrap();
+            assert_eq!(members, serde_json::json!({"0":"a","1":"b"}), "{key}");
+            assert_eq!(e.inherited_from, InheritedFrom::GlobalMembers, "{key}");
+        }
+        let skills = entries
+            .iter()
+            .find(|e| e.key.as_ref() == "agent_skills" && e.category != PASSTHROUGH_CATEGORY)
+            .expect("the typed agent_skills row");
+        assert_eq!(
+            skills.inherited,
+            Some(display_config_value(
+                "agent_skills",
+                &serde_json::json!({"0":"s1"})
+            ))
+        );
+        assert_eq!(skills.inherited_from, InheritedFrom::GlobalMembers);
+        // T-nhf-01: a secret-named member of a spread element stays masked.
+        let policy = one("model_policy")
+            .inherited
+            .clone()
+            .expect("model_policy members");
+        assert!(
+            policy.contains(MASKED_SECRET) && !policy.contains("N4Q8"),
+            "{policy}"
+        );
+
+        // Rendered: the line shows both halves; the secret never reaches it.
+        let idx = entries
+            .iter()
+            .position(|e| e.key.as_ref() == "fast_mode" && e.category == PASSTHROUGH_CATEGORY)
+            .unwrap();
+        let text = render_defaults_cache_to_text(|cache| {
+            use crate::state_reader::config_json::parse_gsd_config;
+            cache.defaults_config = parse_gsd_config(project);
+            cache.defaults_user_config = parse_gsd_config(global);
+            cache.defaults_selected = idx;
+        });
+        let line = text
+            .lines()
+            .find(|l| l.contains("fast_mode"))
+            .unwrap_or_else(|| panic!("ARRIVAL: no fast_mode line:\n{text}"));
+        assert!(line.contains(r#"(+ global: {"0":"a","1":"b"})"#), "{line}");
+        assert!(
+            !text.contains("N4Q8"),
+            "the render leaked the secret:\n{text}"
+        );
+
+        // A project array replaces: nothing of the global array shows.
+        let entries = project_entries_of(r#"{"fast_mode":["z"]}"#, r#"{"fast_mode":["a"]}"#);
+        let row = entries
+            .iter()
+            .find(|e| e.key.as_ref() == "fast_mode" && e.category == PASSTHROUGH_CATEGORY)
+            .expect("the fast_mode row");
+        assert_eq!(row.inherited, None);
     }
 
     /// A family gsd-core never takes from the global file stays project-only
@@ -37807,6 +37949,104 @@ mod tests {
             defaults_edit_target: target,
             ..Default::default()
         })
+    }
+
+    /// Quick task 261201-nhf (I-nhf-3, I-nhf-4): a project `commit_docs` that
+    /// resolves `null` in gsd-core v1.24.0 (`projectExplicit`, `:1229-1230`)
+    /// shows no built-in default; the loader returns `null`, not `true`.
+    #[test]
+    fn a_project_commit_docs_null_shows_no_builtin_default() {
+        use super::super::DefaultsEditTarget::{Global, Project};
+        let row = |entries: &[ConfigEntry], key: &str| -> ConfigEntry {
+            entries
+                .iter()
+                .find(|e| e.key.as_ref() == key && e.category != PASSTHROUGH_CATEGORY)
+                .unwrap_or_else(|| panic!("no {key} row"))
+                .clone()
+        };
+        // Probe rows 1-3 and 8: the loader resolves null.
+        for project in [
+            r#"{"commit_docs":null}"#,
+            r#"{"planning":{"commit_docs":null}}"#,
+        ] {
+            for global in [None, Some(r#"{"commit_docs":false}"#)] {
+                for probe in [Some(true), None] {
+                    let entries = rung_entries(project, global, probe, Project);
+                    for key in ["commit_docs", "planning.commit_docs"] {
+                        let e = row(&entries, key);
+                        let ctx = format!("{project} {global:?} {probe:?} {key}");
+                        assert_eq!(e.builtin_default, None, "{ctx}");
+                        assert_eq!(e.inherited, None, "{ctx}");
+                        assert_eq!(e.derived_default, None, "{ctx}");
+                    }
+                }
+            }
+        }
+        // Probe row 4: a flat null decides; the set nested row keeps its value.
+        let entries = rung_entries(
+            r#"{"commit_docs":null,"planning":{"commit_docs":false}}"#,
+            None,
+            None,
+            Project,
+        );
+        assert_eq!(row(&entries, "commit_docs").builtin_default, None);
+        let nested = row(&entries, "planning.commit_docs");
+        assert_eq!(nested.value, "false");
+        assert!(matches!(nested.kind, ConfigValueKind::Bool));
+
+        // Controls: the predicate must not fire.
+        let entries = rung_entries("{}", None, None, Project);
+        for key in ["commit_docs", "planning.commit_docs"] {
+            assert_eq!(row(&entries, key).builtin_default, Some("true"), "{key}");
+        }
+        // Probe row 5: the flat bool resolves, so the unset nested row keeps it.
+        let entries = rung_entries(
+            r#"{"commit_docs":true,"planning":{"commit_docs":null}}"#,
+            None,
+            None,
+            Project,
+        );
+        assert_eq!(
+            row(&entries, "planning.commit_docs").builtin_default,
+            Some("true")
+        );
+
+        // The Global view is unchanged: a global null contributes nothing.
+        let entries = rung_entries(
+            r#"{"commit_docs":null}"#,
+            Some(r#"{"commit_docs":null}"#),
+            None,
+            Global,
+        );
+        for key in ["commit_docs", "planning.commit_docs"] {
+            assert_eq!(row(&entries, key).builtin_default, Some("true"), "{key}");
+        }
+
+        // Rendered: no `(GSD default:` beside the null; `{}` still shows it.
+        let render = |project: &'static str| {
+            let entries = rung_entries(project, None, None, Project);
+            render_defaults_cache_to_text(|cache| {
+                use crate::state_reader::config_json::parse_gsd_config;
+                cache.defaults_config = parse_gsd_config(project);
+                cache.defaults_selected = entries
+                    .iter()
+                    .position(|e| e.key.as_ref() == "commit_docs")
+                    .unwrap();
+            })
+        };
+        let text = render(r#"{"commit_docs":null}"#);
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("commit_docs")).collect();
+        assert!(!lines.is_empty(), "ARRIVAL: no commit_docs line:\n{text}");
+        for line in lines {
+            assert!(line.contains("(unset)"), "{line}");
+            assert!(!line.contains("(GSD default:"), "{line}");
+        }
+        let text = render("{}");
+        let line = text
+            .lines()
+            .find(|l| l.contains("commit_docs") && !l.contains("planning.commit_docs"))
+            .unwrap_or_else(|| panic!("ARRIVAL: no commit_docs line:\n{text}"));
+        assert!(line.contains("(GSD default: true)"), "{line}");
     }
 
     /// Quick task 261201-89j (I-89j-5, I-89j-6): gsd-core resolves an unset

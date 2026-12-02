@@ -2110,15 +2110,35 @@ Then, in priority order:
       `planning.commit_docs` is set. This closes the second half of I-89j-7.
     - musk M-0063 and M-0064 are reinstated and closed by this item.
 
-    **Remaining (accepted).** (I-aoy-3) A global array beneath a project object
-    is not spread into index keys the way upstream's merge does (probe:
-    `fast_mode` merges to `{"0":"a","1":"b","x":1}`), and upstream's skip of the
-    project keys `__proto__`, `constructor` and `prototype` is not ported; both
-    are hand-edit-only shapes. (I-aoy-7) A project `commit_docs: null` row still
-    reads the built-in default where the loader resolves `null`; the other
-    barred rows (`research`, `plan_check`, `context_window`, `parallelization`,
-    `agent_skills`) match it. The `parallelization` object form joined item 2
-    and is done there (261201-89l).
+    **Leftovers done at quick task 261201-nhf.** The array half of I-aoy-3 and
+    I-aoy-7 are done against gsd-core v1.24.0, re-read at the tag and probed
+    against the installed 1.24.0 loader with `GSD_HOME` and `HOME` at a scratch
+    home. The refs are `src/config-loader.cts:363-380` (`_deepMergeConfig`),
+    `:1229-1230` (`projectExplicit`) and `src/commands.cts:1678`
+    (`resolveCommitDocsPolicy`).
+
+    - (I-nhf-1) A global array beneath a project object shows its index members
+      in ` (+ global: …)`, as `_deepMergeConfig`'s `{ ...base }` spreads an array
+      base. Probe: `fast_mode` `["a","b"]` beneath `{"x":1}` merges to
+      `{"0":"a","1":"b","x":1}` and shows `(+ global: {"0":"a","1":"b"})`. This
+      holds at any depth and for the typed `agent_skills` row. An index key the
+      project carries wins, `null` elements are left out, a global string or
+      number is never spread, and a project array still replaces.
+    - (I-nhf-3, I-nhf-4) When the project's own `commit_docs` resolves `null`
+      (a flat `null`, or no flat key and `planning.commit_docs: null`), both
+      unset rows show `(unset)` with no `(GSD default: true)`. The loader
+      resolves `null`, `config-get commit_docs` prints `null`, and `commit`
+      skips `.planning/`. The Global view is unchanged. The helper is
+      `apply_project_commit_docs_null`.
+
+    **Remaining (accepted).** (I-aoy-3, I-nhf-2) Upstream's skip of the project
+    keys `__proto__`, `constructor` and `prototype` is not ported; it is a
+    hand-edit-only shape. (I-nhf-5) A project `planning: null` keeps
+    `(GSD default: true)` on both rows and nothing is ported, because upstream
+    gives no single value: the loader drops `commit_docs`
+    (`_removeBlockedSectionDefaults`, `:1320`), `config-get commit_docs` exits 1
+    with `Key not found`, and `commit` skips `.planning/`. The `parallelization`
+    object form joined item 2 and is done there (261201-89l).
 11. **Per-session handoffs on the dashboard (deferred at 261130-mh5).**
     **Done at quick task 261201-89h.** The dashboard badge, the needs-human count
     and `/h` filter, the Roadmap banner and `status` attention read the
