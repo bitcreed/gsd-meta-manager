@@ -290,9 +290,14 @@ fn the_link_non_following_stat_variant_is_absent_from_ledger_rs_production_half(
     // `#[cfg(test)]` sentinel and asserted absent above it.
     //
     // **GREEN today and after.**
-    let sentinel = LEDGER_SOURCE.find("#[cfg(test)]").expect(
-        "`ledger.rs` must carry a `#[cfg(test)]` sentinel; without one there is no \
-                 production half to slice",
+    //
+    // The sentinel is the test module's own opening, not any `#[cfg(test)]`: the
+    // production half also carries `cfg(test)` counters (quick 261201-nhg), and the
+    // first of them would otherwise cut the slice short of the code below it.
+    const SENTINEL: &str = "#[cfg(test)]\nmod tests {";
+    let sentinel = LEDGER_SOURCE.find(SENTINEL).expect(
+        "`ledger.rs` must carry a `#[cfg(test)] mod tests` sentinel; without one there is \
+                 no production half to slice",
     );
     let production = &LEDGER_SOURCE[..sentinel];
 
@@ -314,10 +319,11 @@ fn the_link_non_following_stat_variant_is_absent_from_ledger_rs_production_half(
         );
     }
     assert_eq!(
-        LEDGER_SOURCE.matches("#[cfg(test)]").count(),
+        LEDGER_SOURCE.matches(SENTINEL).count(),
         1,
-        "**EXACTLY ONE `#[cfg(test)]` SENTINEL**, so the slice boundary is unambiguous. A \
-         second sentinel would make `find` pick the first and silently shrink the region."
+        "**EXACTLY ONE `#[cfg(test)] mod tests` SENTINEL**, so the slice boundary is \
+         unambiguous. A second sentinel would make `find` pick the first and silently shrink \
+         the region."
     );
 
     // -- **THE FORBIDDEN API, NAMED IN THE ASSERTION.** This literal sits in the
