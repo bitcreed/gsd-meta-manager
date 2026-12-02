@@ -667,6 +667,52 @@ impl OwnerDigest {
     pub fn display_id(&self, group: &OwnerGroup) -> Option<String> {
         phase_identity::display_for(self.phase_convention, &group.phase)
     }
+
+    /// The gate with every phase as the project writes it (40 D-17): a bracket key
+    /// becomes its display form (`[GSD.02] 05`), every other id is kept, so numeric
+    /// and custom headers are unchanged. Display only: the digest keeps its keys.
+    /// Shared by the TUI Owner header and the `inbox` text (`closes after`).
+    pub fn display_gate(&self) -> ClosesAfter {
+        let shown = |list: &[String]| -> Vec<String> {
+            list.iter()
+                .map(|phase| {
+                    phase_identity::display_for(self.phase_convention, phase)
+                        .unwrap_or_else(|| phase.clone())
+                })
+                .collect()
+        };
+        // Destructured whole, so a phase list added to the gate later is a compile
+        // error here rather than a header that silently keeps canonical keys.
+        let ClosesAfter {
+            test,
+            decide,
+            fix,
+            blocked,
+            phases_open,
+            not_built,
+            lane_phases:
+                LanePhases {
+                    test: test_phases,
+                    decide: decide_phases,
+                    fix: fix_phases,
+                    blocked: blocked_phases,
+                },
+        } = &self.closes_after;
+        ClosesAfter {
+            test: *test,
+            decide: *decide,
+            fix: *fix,
+            blocked: *blocked,
+            phases_open: shown(phases_open),
+            not_built: shown(not_built),
+            lane_phases: LanePhases {
+                test: shown(test_phases),
+                decide: shown(decide_phases),
+                fix: shown(fix_phases),
+                blocked: shown(blocked_phases),
+            },
+        }
+    }
 }
 
 /// Layer A plus Layer B: the digest of one project's `.planning/` tree.

@@ -715,11 +715,11 @@ fn push_closes_after(out: &mut Vec<String>, read: &[&ProjectEntry]) {
     let lines: Vec<String> = read
         .iter()
         .filter_map(|entry| {
-            let gate = &entry.digest.closes_after;
+            let gate = entry.digest.display_gate();
             if gate.phases_open.is_empty() && gate.not_built.is_empty() {
                 return None;
             }
-            let clauses = closes_after_clauses(gate, ClauseForm::Full);
+            let clauses = closes_after_clauses(&gate, ClauseForm::Full);
             let mut parts = clauses.lanes;
             parts.extend(clauses.not_built);
             let version = entry
@@ -1055,7 +1055,14 @@ pub fn render_lanes(entries: &[ProjectEntry], filters: &Filters, fold_days: u32)
             let closes_shown = !heading.ends_with("closes a phase");
             let cells: Vec<Collapsed> = rows
                 .iter()
-                .map(|row| collapsed_of_in(&row.alias, &row.entry, closes_shown))
+                .map(|row| {
+                    collapsed_of_in(
+                        &row.alias,
+                        row.project.digest.phase_convention,
+                        &row.entry,
+                        closes_shown,
+                    )
+                })
                 .collect();
             sections.push((heading, cells));
         };
@@ -1352,17 +1359,14 @@ pub(crate) struct Collapsed {
 }
 
 /// The phase cell of a group as [`group_line`] writes it.
-fn phase_cell(group: &OwnerGroup) -> String {
+fn phase_cell(convention: PhaseIdConvention, group: &OwnerGroup) -> String {
+    let phase = shown_phase(convention, &group.phase);
     let mut cell = match (group.kind, &group.workstream) {
         (Kind::Debug, _) => "debug".to_owned(),
         (Kind::Handoff, None) => "handoff".to_owned(),
         (Kind::Handoff, Some(ws)) => format!("handoff {}", terminal_capped(ws)),
-        (_, Some(ws)) => format!(
-            "ph {}/{}",
-            terminal_capped(ws),
-            terminal_capped(&group.phase)
-        ),
-        (_, None) => format!("ph {}", terminal_capped(&group.phase)),
+        (_, Some(ws)) => format!("ph {}/{}", terminal_capped(ws), terminal_capped(&phase)),
+        (_, None) => format!("ph {}", terminal_capped(&phase)),
     };
     if !matches!(group.kind, Kind::Debug | Kind::Handoff) {
         if let Scope::Archived { label, .. } = &group.scope {
@@ -1373,13 +1377,22 @@ fn phase_cell(group: &OwnerGroup) -> String {
 }
 
 /// The collapsed cells of one entry: one line per phase (D-06).
-pub(crate) fn collapsed_of(alias: &str, entry: &TriageEntry) -> Collapsed {
-    collapsed_of_in(alias, entry, true)
+pub(crate) fn collapsed_of(
+    alias: &str,
+    convention: PhaseIdConvention,
+    entry: &TriageEntry,
+) -> Collapsed {
+    collapsed_of_in(alias, convention, entry, true)
 }
 
 /// [`collapsed_of`], leaving `→ closes phase` out of the phrase unless `closes_shown`
 /// (the lane view's `TEST — closes a phase` heading already says it).
-fn collapsed_of_in(alias: &str, entry: &TriageEntry, closes_shown: bool) -> Collapsed {
+fn collapsed_of_in(
+    alias: &str,
+    convention: PhaseIdConvention,
+    entry: &TriageEntry,
+    closes_shown: bool,
+) -> Collapsed {
     let group = &entry.group;
     let counted = matches!(group.kind, Kind::Uat | Kind::Verification)
         && matches!(group.lane, Lane::Test | Lane::Fix)
@@ -1406,7 +1419,7 @@ fn collapsed_of_in(alias: &str, entry: &TriageEntry, closes_shown: bool) -> Coll
     Collapsed {
         alias: terminal_capped(alias),
         lane: String::new(),
-        phase: phase_cell(group),
+        phase: phase_cell(convention, group),
         name: terminal_capped(&group.phase_name),
         count,
         phrase: phrase.join(" \u{b7} "),
@@ -1623,7 +1636,7 @@ fn project_line(entry: &ProjectEntry) -> Option<String> {
     if !entry.digest.groups.iter().any(is_owner_row) {
         return None;
     }
-    let gate = &entry.digest.closes_after;
+    let gate = entry.digest.display_gate();
     let elsewhere = lane_count_text(&outside_gate(&entry.digest));
     let version = entry
         .milestone_version
@@ -1633,7 +1646,7 @@ fn project_line(entry: &ProjectEntry) -> Option<String> {
         .unwrap_or_default();
     let head = format!("  {}{version}", terminal_capped(&alias_of(entry)));
     let line_of = |form: ClauseForm| {
-        let clauses = closes_after_clauses(gate, form);
+        let clauses = closes_after_clauses(&gate, form);
         let mut parts = clauses.lanes;
         parts.extend(clauses.not_built);
         let mut line = if parts.is_empty() {
@@ -1678,6 +1691,11 @@ pub fn render_digest(entries: &[ProjectEntry], fold_days: u32) -> String {
         .iter()
         .map(|entry| (alias_of(entry), triage_entries(&entry.digest, fold_days)))
         .collect();
+    // Each project's convention, by position in `triaged`.
+    let conventions: Vec<PhaseIdConvention> = read
+        .iter()
+        .map(|entry| entry.digest.phase_convention)
+        .collect();
 
     // The sections after the project block, each without its leading blank line.
     let mut sections: Vec<Vec<String>> = Vec::new();
@@ -1691,9 +1709,18 @@ pub fn render_digest(entries: &[ProjectEntry], fold_days: u32) -> String {
     } else {
         let rows: Vec<Collapsed> = next
             .iter()
-            .map(|action| Collapsed {
-                lane: action.entry.group.lane.as_str().to_owned(),
-                ..collapsed_of(action.alias, action.entry)
+            .map(|action| {
+                // The action's alias is the `&str` of its project's `triaged` slot
+                // (`next_actions` hands it back unchanged), so pointer identity names
+                // the project even when two projects share alias text.
+                let convention = triaged
+                    .iter()
+                    .position(|(alias, _)| std::ptr::eq(alias.as_str(), action.alias))
+                    .map_or_else(PhaseIdConvention::default, |at| conventions[at]);
+                Collapsed {
+                    lane: action.entry.group.lane.as_str().to_owned(),
+                    ..collapsed_of(action.alias, convention, action.entry)
+                }
             })
             .collect();
         let mut block = vec!["NEXT".to_owned()];
@@ -2329,7 +2356,7 @@ mod tests {
                 "{line:?}"
             );
         }
-        let collapsed = collapsed_of("a", &entries[0]);
+        let collapsed = collapsed_of("a", PhaseIdConvention::Legacy, &entries[0]);
         assert!(collapsed.phrase.contains("2 files"), "{collapsed:?}");
         assert!(
             collapsed
@@ -2344,8 +2371,52 @@ mod tests {
             },
             90,
         );
-        assert_eq!(collapsed_of("a", &plain[0]).phrase, "");
+        assert_eq!(
+            collapsed_of("a", PhaseIdConvention::Legacy, &plain[0]).phrase,
+            ""
+        );
     }
+    #[test]
+    fn collapsed_cells_name_a_bracket_phase_by_its_display_form() {
+        let entry_of = |workstream: Option<&str>, scope: Scope| {
+            let mut g = group(Lane::Test);
+            g.phase = "GSD.02-05".into();
+            g.workstream = workstream.map(str::to_owned);
+            g.scope = scope;
+            triage_entries(
+                &OwnerDigest {
+                    groups: vec![g],
+                    phase_convention: PhaseIdConvention::Bracket,
+                    ..Default::default()
+                },
+                90,
+            )
+            .remove(0)
+        };
+        let plain = entry_of(None, Scope::Current);
+        let bracket = collapsed_of("a", PhaseIdConvention::Bracket, &plain);
+        assert_eq!(bracket.phase, "ph [GSD.02] 05");
+        let legacy = collapsed_of("a", PhaseIdConvention::Legacy, &plain);
+        assert_eq!(legacy.phase, "ph GSD.02-05");
+        assert_eq!(bracket.command, legacy.command);
+        let ws = entry_of(Some("market"), Scope::Current);
+        assert_eq!(
+            collapsed_of("a", PhaseIdConvention::Bracket, &ws).phase,
+            "ph market/[GSD.02] 05"
+        );
+        let archived = entry_of(
+            None,
+            Scope::Archived {
+                label: "v1.0".into(),
+                rank: 0,
+            },
+        );
+        assert_eq!(
+            collapsed_of("a", PhaseIdConvention::Bracket, &archived).phase,
+            "ph [GSD.02] 05 (v1.0)"
+        );
+    }
+
     #[test]
     fn entry_checklist_equals_group_checklist_on_the_golden_fixtures() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/owner");

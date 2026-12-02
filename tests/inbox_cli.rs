@@ -1659,20 +1659,27 @@ fn inbox_text_names_a_bracket_phase_by_its_display_form() {
     let project = fresh_copy("bracket-ids");
     let scratch = tempfile::tempdir().unwrap();
     let reg = registry(scratch.path(), &[("brk", project.path())]);
-    let views: [(&str, &[&str]); 2] = [("--all", &["--all"]), ("brk", &["brk"])];
+    let views: [(&str, &[&str]); 4] = [
+        ("digest", &[]),
+        ("--lane test", &["--lane", "test"]),
+        ("--all", &["--all"]),
+        ("brk", &["brk"]),
+    ];
     for (name, args) in views {
         let out = inbox_with(&reg, scratch.path(), args);
         assert_eq!(out.status.code(), Some(0), "{name}: {out:?}");
         let text = String::from_utf8(out.stdout).unwrap();
-        let lines = alias_lines(&text, "brk");
+        // Collapsed views pad their columns, so compare with single spaces.
+        let lines: Vec<String> = alias_lines(&text, "brk")
+            .iter()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
         assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("ph [GSD.02] 05  Real work")),
+            lines.iter().any(|l| l.contains("ph [GSD.02] 05 Real work")),
             "{name}: {text}"
         );
         assert!(
-            lines.iter().any(|l| l.contains("ph [GSD.01] 05  Old work")),
+            lines.iter().any(|l| l.contains("ph [GSD.01] 05 Old work")),
             "{name}: {text}"
         );
         assert!(
@@ -1681,6 +1688,7 @@ fn inbox_text_names_a_bracket_phase_by_its_display_form() {
                 .all(|l| !l.contains("ph GSD.01-") && !l.contains("ph GSD.02-")),
             "{name}: {text}"
         );
+        assert!(!text.contains("GSD.02-03"), "{name}: {text}");
         assert!(text.contains("/gsd-verify-work 05"), "{name}: {text}");
         assert!(
             text.contains("/gsd-verify-work GSD.01-05"),
@@ -1692,8 +1700,20 @@ fn inbox_text_names_a_bracket_phase_by_its_display_form() {
                 .all(|t| !t.contains('[')),
             "{name}: {text}"
         );
-        // A malformed id is drawn as it reads.
-        assert!(text.contains("ph GSD.2-07-bad"), "{name}: {text}");
+        // A malformed id is drawn as it reads (the digest lists only rows with a
+        // command, so it never names this one).
+        if name != "digest" {
+            assert!(text.contains("ph GSD.2-07-bad"), "{name}: {text}");
+        }
+        match name {
+            "brk" | "--all" => assert!(
+                text.contains("closes after: not built ph [GSD.02] 03 [GSD.02] 05"),
+                "{name}: {text}"
+            ),
+            // 83 cells with display forms: the counts rung.
+            "digest" => assert!(text.contains("closes after: not built 2"), "{name}: {text}"),
+            _ => {}
+        }
     }
     // JSON keeps the canonical keys.
     let doc = json(&inbox_with(&reg, scratch.path(), &["--json"]));
