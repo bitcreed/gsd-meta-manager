@@ -55,7 +55,7 @@ const WINDOW_SECS: i64 = 24 * 60 * 60;
 ///
 /// [`record_and_check_in`] reads this file WHOLE and [`tally`] walks every line,
 /// on the push step's critical path; this bound was sized against a five-second
-/// counting budget (`COUNT_BUDGET_SECS` in the tests).
+/// counting budget.
 /// **The file is append-only and can be inflated.** Under Phase 28.1 the ledger is
 /// outside the sandbox's `$HOME` allowlist (`T-19-112` closure), so a sandboxed
 /// agent command cannot reach it; any host process with the user's rights still can.
@@ -446,6 +446,8 @@ pub fn record_and_check_in(
 
     append_entry(&path, entry)?;
 
+    #[cfg(test)]
+    LEDGER_READS.with(|reads| reads.set(reads.get() + 1));
     let bytes = std::fs::read(&path)
         .with_context(|| format!("failed to read the ledger at {}", path.display()))?;
     let tally = tally(&bytes, now, &entry.run_id);
@@ -608,6 +610,13 @@ fn parse_stamp(stamp: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(stamp)
         .ok()
         .map(|parsed| parsed.timestamp())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whole-file ledger reads made by this thread in [`record_and_check_in`], so a
+    /// test can tell a refusal from the `stat` alone from one made after a read.
+    static LEDGER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -984,12 +993,6 @@ mod tests {
     // guard that no longer exists; the bounds live here, so the pins do too.
     // -----------------------------------------------------------------------
 
-    /// The seconds of counting time `MAX_LEDGER_BYTES` was sized against (`T-19-117`):
-    /// the measurements in its doc are read against this figure. It is a sizing input
-    /// only; nothing enforces it at runtime and no refusal message names it, so it
-    /// lives with the test that checks the refusal is fast against it.
-    const COUNT_BUDGET_SECS: u64 = 5;
-
     /// One ledger line dated outside the 24 h window, so the cap is unaffected and a
     /// measurement is about size and kind alone.
     const OLD_LEDGER_LINE: &str = "{\"at\":\"2020-01-01T00:00:00Z\",\"run_id\":\"old-run\",\
@@ -1096,9 +1099,8 @@ mod tests {
             .set_len(202_000_000)
             .unwrap();
 
-        let started = std::time::Instant::now();
+        let reads_before = LEDGER_READS.with(std::cell::Cell::get);
         let refusal = attempt(root.path()).expect_err("a ledger past the bound is refused");
-        let millis = started.elapsed().as_millis();
 
         let text = refusal.to_string();
         assert!(text.contains("bytes, past the"), "{text}");
@@ -1111,15 +1113,28 @@ mod tests {
                 "the refusal must not name a time limit ({word:?}): {text}"
             );
         }
-        assert!(
-            millis * 4 < u128::from(COUNT_BUDGET_SECS) * 1000,
-            "the refusal must be fast, which is the point of a stat before the read: \
-             {millis} ms against a {COUNT_BUDGET_SECS} s budget"
+        assert_eq!(
+            LEDGER_READS.with(std::cell::Cell::get),
+            reads_before,
+            "refused from the stat alone: the ledger was never read"
         );
         assert_eq!(
             std::fs::metadata(&path).unwrap().len(),
             202_000_000,
             "a refused oversized ledger is neither read nor appended to"
+        );
+        // The counter is live: the same file, emptied, is read exactly once.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        attempt(root.path()).expect("an empty ledger counts");
+        assert_eq!(
+            LEDGER_READS.with(std::cell::Cell::get),
+            reads_before + 1,
+            "a ledger under the bound is read once"
         );
     }
 

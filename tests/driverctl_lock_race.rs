@@ -155,12 +155,17 @@ fn real_holder_is_still_refused_within_budget() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("launcher.lock");
 
+    // The holder keeps the lock until the main thread signals, so a refusal can come
+    // only from the retry budget. The guard is reached only if the acquire never
+    // returns; a budget-ignoring acquire then succeeds and fails the test below.
+    const HOLDER_GUARD: Duration = Duration::from_secs(30);
     let (tx, rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
     let holder_path = path.clone();
     let holder = thread::spawn(move || {
         let lock = acquire_at(&holder_path, "holder-run", 4242).expect("the holder wins");
         tx.send(()).expect("signal that the holder is in");
-        thread::sleep(Duration::from_millis(800));
+        let _ = release_rx.recv_timeout(HOLDER_GUARD);
         drop(lock);
     });
     rx.recv().expect("the holder acquired and wrote its record");
@@ -169,6 +174,7 @@ fn real_holder_is_still_refused_within_budget() {
     let result = acquire_at_with_retry(&path, "second", 1, ACQUIRE_RETRY_BUDGET);
     let elapsed = started.elapsed();
 
+    release_tx.send(()).ok();
     holder.join().expect("holder thread");
     match result {
         Err(LockError::HeldBy { run_id, pgid, .. }) => {
@@ -178,13 +184,10 @@ fn real_holder_is_still_refused_within_budget() {
         Err(other) => panic!("a real exclusive holder must be refused with HeldBy, got {other:?}"),
         Ok(_) => panic!("a real exclusive holder must be refused, but the acquire succeeded"),
     }
-    // WR-09: only "it did not hang". A tight upper bound over the retry budget fails
-    // on any scheduler pause after the last retry sleep; the lower bound below is
-    // the deterministic half of the property.
-    assert!(
-        elapsed < ACQUIRE_RETRY_BUDGET + Duration::from_secs(10),
-        "the refusal must arrive after the budget, not hang; it took {elapsed:?}"
-    );
+    // WR-09: the holder held until the acquire returned, so the refusal came from the
+    // budget alone, and a budget-ignoring acquire would have succeeded once the guard
+    // released the lock. There is no upper bound, because a scheduler pause after the
+    // last retry sleep would fail it; the lower bound is the timing half of the property.
     assert!(
         elapsed >= ACQUIRE_RETRY_BUDGET,
         "a real holder is refused only after the budget has been spent; it took {elapsed:?}"

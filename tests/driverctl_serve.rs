@@ -20,6 +20,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use gsd_meta_manager::driver::lock::{probe_at, run_lock_path, LockProbe};
+use gsd_meta_manager::driverctl::serve::TICK;
 use gsd_meta_manager::state_reader::driver_frontmatter::{
     parse_driver_frontmatter, read_driver_run, DerivedStatus, RunStatus,
 };
@@ -478,8 +479,8 @@ fn gap_scan_tick_observes_verification_writes() {
             break;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "no gap-observed line within 5 s\nLOG.md: {}",
+            started.elapsed() < TICK * 10,
+            "no gap-observed line within ten ticks\nLOG.md: {}",
             fx.log()
         );
         std::thread::sleep(Duration::from_millis(100));
