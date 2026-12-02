@@ -18,7 +18,6 @@ use crate::state_reader::owner_items::{
     self, label_counts, labels_of, triage_entries, ClosesAfter, Kind, Lane, OwnerDigest,
     OwnerGroup, OwnerItem, Scope, TriageEntry,
 };
-use crate::state_reader::phase_identity;
 use crate::ui::glyphs;
 use crate::ui::screens::owner::OWNER_SEP;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -291,51 +290,6 @@ fn header_with(
         Span::styled("\u{2500}\u{2500}", dim()),
         Span::raw(format!(" {text}")),
     ])
-}
-
-/// `digest`'s gate with every phase as the project writes it (40 D-17): a bracket
-/// key becomes its display form (`[GSD.02] 05`), every other id is kept, so numeric
-/// and custom headers are unchanged. Display only: the digest keeps its keys.
-fn display_gate(digest: &OwnerDigest) -> ClosesAfter {
-    let shown = |list: &[String]| -> Vec<String> {
-        list.iter()
-            .map(|phase| {
-                phase_identity::display_for(digest.phase_convention, phase)
-                    .unwrap_or_else(|| phase.clone())
-            })
-            .collect()
-    };
-    // Destructured whole, so a phase list added to the gate later is a compile
-    // error here rather than a header that silently keeps canonical keys.
-    let ClosesAfter {
-        test,
-        decide,
-        fix,
-        blocked,
-        phases_open,
-        not_built,
-        lane_phases:
-            owner_items::LanePhases {
-                test: test_phases,
-                decide: decide_phases,
-                fix: fix_phases,
-                blocked: blocked_phases,
-            },
-    } = &digest.closes_after;
-    ClosesAfter {
-        test: *test,
-        decide: *decide,
-        fix: *fix,
-        blocked: *blocked,
-        phases_open: shown(phases_open),
-        not_built: shown(not_built),
-        lane_phases: owner_items::LanePhases {
-            test: shown(test_phases),
-            decide: shown(decide_phases),
-            fix: shown(fix_phases),
-            blocked: shown(blocked_phases),
-        },
-    }
 }
 
 /// The header at `width`: the first whole form of the five-rung ladder.
@@ -1784,7 +1738,7 @@ pub(crate) fn block_model_with(
     let stops = sk.stops;
     stop_lines.resize(stops.len(), None);
     let widest_hint = format!(" {0}-{0} of {0}", body.len());
-    let gate = display_gate(digest);
+    let gate = digest.display_gate();
     BlockModel {
         header: header_line(alias, milestone, &gate, width),
         header_hinted: header_line(
@@ -3656,6 +3610,20 @@ mod tests {
             // Identity, commands and JSON keys never see the display form.
             assert_eq!(GroupKey::of(&group).phase, phase);
         }
+        // The CLI's collapsed cell and the TUI cell are one form.
+        let mut compared = 0;
+        for entry in triage_entries(&bracket, 90) {
+            if matches!(entry.group.phase.as_str(), "GSD.02-05" | "GSD.01-05")
+                && entry.group.lane == Lane::Test
+            {
+                assert_eq!(
+                    inbox::collapsed_of("brk", bracket.phase_convention, &entry).phase,
+                    row_cells(&bracket, &entry.group, None).phase
+                );
+                compared += 1;
+            }
+        }
+        assert!(compared >= 2, "{compared} entries compared");
         // A malformed directory has no display form: it draws as it reads.
         let bad = test_group(&bracket, "GSD.2-07-bad");
         assert_eq!(bracket.display_id(&bad), None);

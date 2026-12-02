@@ -2122,7 +2122,11 @@ impl InboxScreen {
         if groups.is_empty() {
             groups.push(row.src.group.clone());
         }
-        owner_actions::copy_text(&row.alias, &groups)
+        let convention = ctx
+            .owner_digest(&row.alias)
+            .map(|digest| digest.phase_convention)
+            .unwrap_or_default();
+        owner_actions::copy_text(&row.alias, convention, &groups)
             .map(|(text, lines)| owner_actions::copy(ctx, text, lines))
     }
 
@@ -2140,13 +2144,18 @@ impl InboxScreen {
                 // The entry is looked up by identity as the key is pressed and
                 // copies the lines `inbox ALIAS` prints for it (38, D-08).
                 let fold_days = ctx.config.preferences.owner_fold_days();
-                let entry = ctx
-                    .owner_digest(&row.alias)
-                    .and_then(|digest| owner_block::entry_for(digest, &row.src.key, fold_days));
-                match entry {
-                    Some(entry) => owner_actions::copy_entry_text(&row.alias, &entry)
-                        .map(|(text, lines)| owner_actions::copy(ctx, text, lines)),
-                    None => Self::copy_groups(ctx, &row),
+                let found = ctx.owner_digest(&row.alias).map(|digest| {
+                    (
+                        digest.phase_convention,
+                        owner_block::entry_for(digest, &row.src.key, fold_days),
+                    )
+                });
+                match found {
+                    Some((convention, Some(entry))) => {
+                        owner_actions::copy_entry_text(&row.alias, convention, &entry)
+                            .map(|(text, lines)| owner_actions::copy(ctx, text, lines))
+                    }
+                    _ => Self::copy_groups(ctx, &row),
                 }
             }
             Ok(Some(row)) => Self::copy_groups(ctx, &row),
@@ -3536,7 +3545,7 @@ mod tests {
     fn dune_checklist() -> (String, usize) {
         let ctx = inbox_fleet_ctx();
         let digest = ctx.owner_digest("dune-app").expect("digest");
-        owner_actions::copy_text("dune-app", &digest.groups).expect("text")
+        owner_actions::copy_text("dune-app", digest.phase_convention, &digest.groups).expect("text")
     }
 
     #[test]
@@ -3599,7 +3608,11 @@ mod tests {
         // Old debt first: the OLD DEBT lines the CLI prints.
         key(&mut screen, &mut ctx, KeyCode::Char('y'));
         let mut want = String::from("OLD DEBT\n");
-        for line in crate::inbox::group_checklist("holly-pics", &old) {
+        for line in crate::inbox::group_checklist(
+            "holly-pics",
+            crate::state_reader::phase_num::PhaseIdConvention::Legacy,
+            &old,
+        ) {
             want.push_str(&line);
             want.push('\n');
         }
@@ -5461,7 +5474,12 @@ mod tests {
             90,
         )
         .expect("the entry");
-        let mut want = crate::inbox::entry_checklist("market-app", &entry).join("\n");
+        let mut want = crate::inbox::entry_checklist(
+            "market-app",
+            crate::state_reader::phase_num::PhaseIdConvention::Legacy,
+            &entry,
+        )
+        .join("\n");
         want.push('\n');
         let ran = owner_actions::seam_ran();
         assert_eq!(ran.last().expect("a copy").1, want);

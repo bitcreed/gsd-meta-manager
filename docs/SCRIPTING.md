@@ -197,6 +197,10 @@ fold lines, within 22 lines (one 80x24 screen). `inbox ALIAS` prints that projec
 line with `51 checks`). `--all` is the stable plain format: the full checklist exactly as
 it was before the digest, so scripts use it (or `--json`) rather than the digest, whose
 layout may change.
+Every text view names a bracket phase (`phase_id_convention: "bracket"`) by its display form,
+as the TUI does (`ph [GSD.02] 05`, `closes after: not built ph [GSD.02] 03`), while its command
+keeps the spelling gsd-core accepts (`/gsd-verify-work 05`); a script that needs the qualified
+key (`GSD.02-05`) reads `groups[].phase` of `--json`.
 
 A UAT and a VERIFICATION file of one phase are one entry (`2 files`): nothing is dropped, the
 checklist names each file. Work whose file is older than `preferences.owner.fold_days`
