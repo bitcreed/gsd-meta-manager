@@ -1,7 +1,7 @@
 ---
 phase: 40-custom-and-bracket-phase-identity
-verified: 2026-12-01T20:05:00Z
-status: human_needed
+verified: 2026-12-01T21:00:00Z
+status: passed
 score: 8/8 must-haves verified
 covered_files:
   - ".planning/phases/40-custom-and-bracket-phase-identity/40-01-PLAN.md"
@@ -27,6 +27,7 @@ covered_files:
   - "src/inbox.rs"
   - "src/next_cli.rs"
   - "src/state_reader/disk_status.rs"
+  - "src/state_reader/owner_items/mod.rs"
   - "src/state_reader/phase_identity.rs"
   - "src/state_reader/roadmap_md.rs"
   - "src/status_cli.rs"
@@ -35,39 +36,39 @@ covered_files:
   - "src/ui/screens/detail.rs"
   - "src/ui/screens/owner_block.rs"
   - "tests/driver_router_conformance.rs"
-covered_digest: "v4:sha256:f5bc2073723798e427f29b2677497f22356d1e5fbc42e77fba5e5195ce4fff98"
+  - "tests/inbox_cli.rs"
+covered_digest: "v4:sha256:4ab0ab2538e4ea0f217b23acf9d0d79b3143868a8671186bb72168f1885a76f9"
 behavior_unverified: 0
 overrides_applied: 0
 re_verification:
-  previous_status: passed
+  previous_status: human_needed
   previous_score: 8/8
-  gaps_closed: []
+  gaps_closed:
+    - "UAT test 14 (legibility of the P-prefixed custom and bracket labels): the user rejected the D-17 form; fixed by quick 261201-nhc and recorded passed in 40-UAT.md (14/14)"
   gaps_remaining: []
   regressions: []
-human_verification:
-  - test: "Read the dashboard and the Phases list of a custom and a bracket project (UAT test 14)"
-    expected: "`PPRODUCT-PRICING: Pricing`, `P[GSD.02] 05: Real work` and the owner cell `ph PRODUCT-BOUNDA…` are clear enough to tell which phase is meant"
-    why_human: "Subjective legibility of the D-17 `P{id}: name` layout (the glued `P` before a bracket id reads crowded per 40-UI-REVIEW.md); no test can judge it. Already recorded as pending in 40-UAT.md"
 ---
 
 # Phase 40: Custom and bracket phase identity Verification Report
 
 **Phase Goal:** A project that names its phases with gsd-core's custom ids (`phase_naming: "custom"`, `.phase-id` markers, directories such as `CCM-PRODUCT-BOUNDARY-slug`, headings such as `### Phase PRODUCT-BOUNDARY:`) or bracket ids (`### [GSD.02] 05:` headings, `GSD.02-05-slug` directories) shows and routes its phases exactly as gsd-core v1.24.0 reads them, instead of having them skipped; numeric, decimal and milestone-prefixed phases behave exactly as before. Completes the bracket branch of the phase-scoped report check left open by quick task 261201-89i.
 **Verified:** 2026-12-01
-**Status:** human_needed (all 8 truths verified; one subjective legibility check, UAT test 14, is still open)
-**Re-verification:** Yes. The earlier report (passed, 8/8) went stale when `docs/GSD-CORE-SYNC.md` changed, and three source commits landed during `/gsd-verify-work 40`: `aaf36624`, `52f170a1` and `626b99e8`.
+**Status:** passed
+**Re-verification:** Yes. The earlier report (human_needed, 8/8) went stale because quick batch 261201-nhb (HEAD `722bf24a`) changed covered files.
 
-ROADMAP.md lists no numbered Success Criteria for this phase, only the goal and "Verification: Automatic". The truths are derived from the goal and PID-01..06, as in the first report. This run re-checked every truth against the current tree: the changed files were read in the diffs, the tests were re-run, the oracle conformance was re-run against the installed gsd-core 1.24.0, and a throwaway bracket project was driven through the built binary.
+ROADMAP.md lists no numbered Success Criteria for this phase. The truths are derived from the goal and PID-01..06, as in the earlier reports.
 
-## What changed since the first verification
+## What changed since the last verification
 
-| Commit | Files | Effect on the truths |
-|--------|-------|----------------------|
-| `aaf36624` | `src/ui/screens/owner_block.rs` | The Owner block "closes after" header now draws bracket display ids. Display only; the digest keeps canonical keys. Touches truth 6. |
-| `52f170a1` | `src/ui/roadmap_graph.rs`, `src/ui/roadmap_view.rs`, `src/ui/screens/detail.rs` | `id_cap(room)` replaces the fixed 16-cell cap; custom and bracket ids that still do not fit are cut from the front (`truncate_head`). Numeric ids keep the 8-cell cap and the tail cut. Fixes the incremental review's WR-01. Touches truths 6 and 7. |
-| `626b99e8` | `src/ui/screens/owner_block.rs`, `src/state_reader/phase_identity.rs` | `display_gate` destructures `ClosesAfter` whole (a new phase list is now a compile error); the `IdentityContext::cmp` rustdoc is corrected. No behavior change. |
+| Quick | Commits | Effect on the phase truths |
+|-------|---------|----------------------------|
+| 261201-nhc | `3772a4d1`, `cb5a1a02` | Custom and bracket labels drop the `P` prefix (`AUTH: Login`, `[GSD.02] 05: Real work`); numeric, decimal and legacy-shaped ids keep `P`. The user's UAT test 14 decision governs; it intentionally supersedes the locked D-17 `P{id}: name` form for custom and bracket ids only. Closes the one open human item. Touches truths 6 and 7. |
+| 261201-nhd | `6a89d93d`, `de66985c` | `inbox` text names bracket phases by display form (`ph [GSD.02] 05`); `OwnerDigest::display_gate` is now shared by the TUI header and the CLI. Reverses the skipped IN-01 of 40-REVIEW-FIX.md at the user's request. Touches truth 6. |
+| 261201-nhe | `308804b9`, `95a3bf29`, `af358ec8` | Owner-inbox handoff reasons and continue-here items (`owner_items/handoff.rs`, `labels.rs`, `owner_actions.rs`). No phase-identity code. |
+| 261201-nhf | `fb65607e`, `a7cb6810`, `03940821` | Config tab global-layer leftovers (`config_json.rs`, `detail.rs` config rendering). No phase-identity code. |
+| 261201-nhg | `2cea8e45`, `404bdacd`, `2fcba134`, `e95e53c6` | Test determinism (lock, ledger, envelope tests). No behavior change in phase code. |
 
-I read all three diffs. `display_gate` maps every phase-bearing field (`phases_open`, `not_built`, the four lane lists) through `phase_identity::display_for(digest.phase_convention, ..)` and copies the four counts. The numeric and custom branch falls back to the id unchanged. `fit_id` cuts from the front only when `model.wide_ids` (custom or bracket scope) is set, so numeric rendering is untouched.
+I read the nhc diff of `phase_identity.rs`, `app.rs` and `roadmap_graph.rs` in full. `IdentityContext::is_numbered` returns true for every id in a numeric project (so numeric labels are unchanged), false only for a bracket id with a display form or a non-legacy-shaped custom id. `phase_label` is `P{id}` when numbered, else the display id bare. It is display only: keys, paths and command spellings still use the canonical id. A legacy-shaped id declared in a custom project still reads `P2`.
 
 ## Goal Achievement
 
@@ -75,14 +76,14 @@ I read all three diffs. `display_gate` maps every phase-bearing field (`phases_o
 
 | # | Truth | Status | Evidence |
 |---|-------|--------|----------|
-| 1 | PID-01: phase identity is read as gsd-core reads it under the project's config, with gsd-core's ordering and equality; numeric, decimal and `M-NN` ids keep value, order and spelling | VERIFIED | `src/state_reader/phase_identity.rs` (`IdentityContext`, `BracketRank` total order). `the_bracket_order_is_transitive_over_a_mixed_list` passes in my run. The `626b99e8` change to this file is rustdoc only. |
-| 2 | PID-02: the ROADMAP reader recognizes custom and bracket headings and checklist rows, so those phases get name, goal, status and milestone scope instead of being skipped | VERIFIED | Re-run live on a fresh bracket tree (`[GSD.02] 01` and `05` headings, bracket config): `status --json` gave `progress 1/2`, phase name `Real work`; gsd-core `roadmap.analyze` on the same tree gave the same two phases, names, goals, `depends_on "[GSD.02] 01"` and `disk_status` executed. Custom coverage is by the 15 router fixtures and the readers' tests, all green. |
-| 3 | PID-03: the disk reader recognizes custom and bracket directories and their plan, summary and report files; the phase-scoped report check gains upstream's bracket branch | VERIFIED | Same live tree: `GSD.02-01-setup` (1 plan, 1 summary) read as done, `GSD.02-05-real-work` as planned, matching the oracle's `plan_count`/`summary_count`. Conformance fixtures `bracket_foreign_report`, `bracket_foreign_context`, `custom_marker_disambiguates`, `custom_longest_prefix` pass (8 of 8). |
-| 4 | PID-04: STATE `current_phase`, frontier, workstreams, archives, owner items and inbox, and the agent and wave views resolve custom and bracket ids | VERIFIED | Live: STATE `current_phase: 05` under milestone `v2.0` resolved to `GSD.02-05` with `display_id "[GSD.02] 05"`; the owner block listed `phases_open: ["GSD.02-05"]`. `owner_audit_conformance` 3 of 3: "37 compared, 2 declared divergences, over 39 fixtures". Agents, archives and workstreams were read in the first verification and their files are unchanged apart from the earlier `waves.rs` fix; tests are green. |
-| 5 | PID-05: the router, driver and every launched command carry the id in the spelling gsd-core accepts, and conformance agrees with the installed oracle on custom and bracket fixtures | VERIFIED | `cargo test --test driver_router_conformance --test owner_audit_conformance` against the installed 1.24.0: "23 command comparisons, 7 declared divergences, 4 upstream-silent states, over 34 fixtures", 8 passed, no `SKIP:`. The 7 declared divergences are the pre-existing `VerifyGate` declaration. Live `next --json` on the bracket tree: park on dependency `GSD.02-01` with `display_id "[GSD.02] 01"`. |
-| 6 | PID-06: TUI and `--json` show ids as the project writes them; JSON changes are additive only and schema pins are unchanged | VERIFIED | Live `status --json`: `schema_version` 1, `display_id` present only on the bracket phase and on the park detail. TUI: `the_header_names_bracket_phases_by_their_display_id` (new, asserts `not built ph [GSD.02] 03 [GSD.02] 05`, no `GSD.02-0` anywhere, canonical keys kept in the digest, numeric and custom headers unchanged), `the_roadmap_tab_draws_long_project_codes_and_custom_ids_whole` (new, a 10-letter code with a sub-phase, and `PRODUCT-PRICING-TIERS` against `-TRIALS`, each drawn whole, and front-cut so no two rows share a prefix in the narrow pane) and `the_roadmap_tab_draws_bracket_and_long_custom_ids_whole` all pass. No assertion was removed anywhere in `src` or `tests` since `a88f518d`. |
-| 7 | Numeric, decimal and milestone-prefixed phases behave exactly as before | VERIFIED | `id_cap` returns 8 and `fit_id` uses the old tail cut when `wide_ids` is false, so the numeric Roadmap path is unchanged by `52f170a1`. The `display_gate` numeric branch is asserted equal to the old header (`header_line` on the raw gate) in the new test. UAT test 12 byte-compared the pre-phase-40 build (`a88f518d`) with HEAD over 114 runs and the 19 registered projects, 0 differences (the commits since only touch TUI drawing, covered by the tests above). Full suite, run by me: 5042 passed, 0 failed, 19 ignored, no `SKIP:` lines (`rtk bypass cargo test --locked --no-fail-fast`). |
-| 8 | The bracket branch of the phase-scoped report check (quick 261201-89i, Next-sync item 9) is complete | VERIFIED | Fixtures `bracket_foreign_report`, `bracket_foreign_context` and `bracket_subphase` agree with the oracle in the conformance run above. `docs/GSD-CORE-SYNC.md` marks item 8 done at Phase 40; the commit that last changed it (`f3d4bca0`) only recorded the agents-cell fix, and the two `the_sync_record_names_*` tests pass in the full suite. |
+| 1 | PID-01: phase identity is read as gsd-core reads it, with its ordering and equality; numeric, decimal and `M-NN` ids keep value, order and spelling | VERIFIED | `phase_identity.rs` only gained `is_numbered`/`phase_label` (display) since the last run; identity, ordering and `BracketRank` code is untouched. Lib tests (160 matching `phase_label`, `bracket`, `custom`, `narrow_waves`, `unnumbered`) pass. |
+| 2 | PID-02: the ROADMAP reader recognizes custom and bracket headings and checklist rows | VERIFIED | `roadmap_md.rs` unchanged since the last run; its tests and the conformance fixtures pass (below). |
+| 3 | PID-03: the disk reader recognizes custom and bracket directories and the bracket report branch | VERIFIED | `disk_status.rs` unchanged; `driver_router_conformance` 8 of 8 passes against the installed gsd-core, including `bracket_foreign_report`. |
+| 4 | PID-04: STATE, frontier, workstreams, archives, owner items, inbox and agents resolve custom and bracket ids | VERIFIED | `owner_audit_conformance` 3 of 3, `owner_digest` 38 of 38. The nhe handoff change adds `#c<k>` items to role handoff groups only and leaves group, decision and phase keys unchanged (nhe summary; `owner_digest` goldens pass). |
+| 5 | PID-05: the router, driver and launched commands carry the id in the spelling gsd-core accepts; conformance agrees with the oracle | VERIFIED | `driver_router_conformance` 8 passed, `owner_audit_conformance` 3 passed, no `SKIP:` lines. `src/driver/router.rs` is untouched by the batch. nhd keeps command columns, sort keys and JSON canonical: the `inbox.rs` JSON region is untouched (my diff of `f0b4e33b..HEAD` shows no JSON-producing change) and `tests/fixtures` has no diff. |
+| 6 | PID-06: TUI and `--json` show ids as the project writes them; JSON changes additive, schema pins unchanged | VERIFIED | Dashboard, workstream line, Phases list, narrow Waves breadcrumb and Roadmap Start-now entry draw the project's form bare (`format_phase_display` asserts `AUTH: Login`, `[GSD.02] 05: Real work`; `roadmap_model_marks_custom_and_bracket_phases_unnumbered`, `a_narrow_waves_breadcrumb_draws_custom_and_bracket_ids_bare`, `a_workstream_start_now_entry_draws_a_custom_id_bare`). `inbox` text uses `display_gate` (`the_header_names_bracket_phases_by_their_display_id`, `inbox_cli` 8 of 8 including the end-to-end bracket text test). JSON keys unchanged. The user accepted the new form in UAT test 14. |
+| 7 | Numeric, decimal and milestone-prefixed phases behave exactly as before | VERIFIED | `is_numbered` is true for all ids in a non-custom, non-bracket project; the nhc test pins `P5`, `P07.1`, `P3-01` and keeps `‹ P5 Narrow` and `P5: Narrow` unchanged. Custom test also pins `2` and `07.1` as `P2`, `P07.1`. The previous full-suite byte comparison against `a88f518d` (UAT test 12) covered numeric behavior; the batch's display-only changes do not touch numeric paths. |
+| 8 | The bracket branch of the phase-scoped report check (quick 261201-89i, Next-sync item 9) is complete | VERIFIED | `bracket_foreign_report`, `bracket_foreign_context`, `bracket_subphase` fixtures agree with the oracle in the conformance run. `docs/GSD-CORE-SYNC.md` item 8 now records the label decision (nhc) and still marks the item done at Phase 40; the sync-record tests are part of the coordinator's full suite. |
 
 **Score:** 8/8 truths verified (0 present, behavior-unverified)
 
@@ -90,45 +91,35 @@ I read all three diffs. `display_gate` maps every phase-bearing field (`phases_o
 
 | Artifact | Expected | Status | Details |
 |----------|----------|--------|---------|
-| `src/state_reader/phase_identity.rs` | identity layer | VERIFIED | Wired into `ProjectState.identity`; `display_for` is now also used by `owner_block.rs` |
-| `src/state_reader/roadmap_md.rs`, `disk_status.rs`, `state_md.rs`, `workstreams.rs` | readers | VERIFIED | Compared live with the oracle |
-| `src/driver/router.rs` | identity-aware routing | VERIFIED | Conformance 8 of 8 |
-| `src/inbox.rs`, `src/state_reader/owner_items/*` | owner membership and spelled commands | VERIFIED | Owner conformance 3 of 3 |
-| `src/agents/*`, `src/archive.rs` | attribution and archives | VERIFIED | Unit tests green; see Anti-Patterns for the one test gap |
-| `src/status_cli.rs`, `src/next_cli.rs`, `docs/SCRIPTING.md` | additive `display_id` | VERIFIED | Live JSON |
-| `src/ui/screens/owner_block.rs` | Owner header display ids | VERIFIED | `display_gate`, called from `block_model_with` for both `header` and `header_hinted` (read in the diff) |
-| `src/ui/roadmap_graph.rs`, `roadmap_view.rs`, `screens/detail.rs` | Roadmap id column | VERIFIED | `id_cap(room)` called at both id-width sites (`:682` area and `entry_rows`); `fit_id` used at both draw sites |
-| `tests/driver_router_conformance.rs` | oracle fixtures | VERIFIED | 34 fixtures, 8 passed |
+| `src/state_reader/phase_identity.rs` | identity layer plus label rule | VERIFIED | `is_numbered`/`phase_label` used by `app.rs` (2 sites) and `detail.rs`; test present |
+| `src/ui/roadmap_graph.rs`, `roadmap_view.rs`, `screens/detail.rs` | Roadmap/Phases list labels | VERIFIED | `PhaseFacts.numbered` default true, cleared by the identity post-pass; `start_now_line` honors it |
+| `src/state_reader/owner_items/mod.rs`, `src/inbox.rs`, `ui/screens/owner_block.rs` | shared `OwnerDigest::display_gate` | VERIFIED | Called at `owner_block.rs:1741`, `inbox.rs:718`, `inbox.rs:1639` |
+| `src/driver/router.rs`, `src/status_cli.rs`, `src/next_cli.rs`, readers | routing and JSON | VERIFIED | Not modified by the batch; conformance green |
+| `tests/driver_router_conformance.rs`, `tests/inbox_cli.rs` | oracle and CLI text fixtures | VERIFIED | Run, passing |
 
 ### Key Link Verification
 
 | From | To | Via | Status | Details |
 |------|----|-----|--------|---------|
-| `parse_project_state` | `ProjectState.identity` | `IdentityContext::load` | WIRED | Live status run |
-| `ProjectState.identity` | router and launched commands | `command_spelling` | WIRED | Live `next --json`; conformance |
-| `OwnerDigest.phase_convention` | Owner header | `display_gate` -> `phase_identity::display_for` | WIRED | `block_model_with` builds `gate` once and passes it to both header forms |
-| `RoadmapModel.wide_ids` | id column width and draw cut | `id_cap(room)`, `fit_id` | WIRED | Both width computations and both draw sites changed together |
-| `scan_project_with_probe` | agent attribution | `ScopeIdentities::load`, `attribute_with` | WIRED | Unchanged since the first verification |
+| `IdentityContext::phase_label` | dashboard label, workstream line, Phases list, Waves breadcrumb | direct calls | WIRED | `app.rs` `phase_display_label`, `format_workstream_display`; `detail.rs` `phase_list_label_with` |
+| `PhaseFacts.numbered` | Roadmap Start-now line | identity post-pass in `roadmap_model_at` | WIRED | `roadmap_model_marks_custom_and_bracket_phases_unnumbered` |
+| `OwnerDigest::display_gate` | TUI Owner header, CLI inbox text, TUI `y` copy | one shared mapping | WIRED | three call sites; `inbox_cli` end-to-end |
+| `IdentityContext` | router and launched commands | `command_spelling` | WIRED | Unchanged; conformance green |
 
 ### Data-Flow Trace (Level 4)
 
 | Artifact | Data Variable | Source | Produces Real Data | Status |
 |----------|---------------|--------|--------------------|--------|
-| Owner header phase lists | `digest.closes_after.*` | owner scan of the UAT, verification and plan files | Yes: the fixture digest `bracket-ids` carries `GSD.02-03`, `GSD.02-05` and the header draws them as `[GSD.02] 03 [GSD.02] 05` | FLOWING |
-| Roadmap id column | `PhaseFacts.id` (display post-pass) | parsed ROADMAP and disk | Yes (render tests over parsed temp projects) | FLOWING |
-| `status --json` `phase`, `display_id` | STATE, ROADMAP, disk | live throwaway tree | Yes | FLOWING |
+| Dashboard label | `state.active_phase_id()` and `roadmap_phase(..).name` | parsed STATE and ROADMAP | Yes (render tests over parsed temp projects) | FLOWING |
+| `inbox` text phase column | `entry.digest` phase keys through `display_gate` | owner scan | Yes (`inbox_cli` end-to-end over the `bracket-ids` fixture) | FLOWING |
 
 ### Behavioral Spot-Checks
 
 | Behavior | Command | Result | Status |
 |----------|---------|--------|--------|
-| Bracket project status | `gsd-meta-manager status --json <bracket tree>` | `phase.id GSD.02-05`, `display_id [GSD.02] 05`, `progress 1/2`, `schema_version 1` | PASS |
-| Bracket routing | `gsd-meta-manager next --json <bracket tree>` | park on `GSD.02-01`, `display_id [GSD.02] 01`, `gate_verification_missing` | PASS |
-| Oracle agreement | `gsd-tools query roadmap.analyze --cwd <bracket tree>` | same 2 phases, names, goals, `depends_on`, `executed` for 01 | PASS |
-| Router and owner conformance | `cargo test --test driver_router_conformance --test owner_audit_conformance` | 8 and 3 passed (23 + 37 comparisons) | PASS |
-| New and changed tests | `cargo test --lib <name>` for the four tests | 4 of 4 ok | PASS |
-| Full suite | `rtk bypass cargo test --locked --no-fail-fast` | 5042 passed, 0 failed, 19 ignored | PASS |
-| Lint and format | `cargo clippy --all-targets --locked -- -D warnings`; `cargo fmt --check` | clean | PASS |
+| Label and display tests | `rtk bypass cargo test --locked --lib -- phase_label bracket custom narrow_waves unnumbered` | 160 passed, 0 failed | PASS |
+| Inbox text, owner digest, conformance | `rtk bypass cargo test --locked --test inbox_cli --test owner_digest --test driver_router_conformance --test owner_audit_conformance` | 8, 38, 8 and 3 passed (the 3 and 8 are the oracle runs); no `SKIP:` lines | PASS |
+| Full suite, fmt, clippy | run by the coordinator in parallel | Not run by me, per instruction | Deferred to coordinator |
 
 ### Probe Execution
 
@@ -151,30 +142,23 @@ All six IDs appear in at least one PLAN's `requirements:`; REQUIREMENTS.md maps 
 
 | File | Line | Pattern | Severity | Impact |
 |------|------|---------|----------|--------|
-| (phase diff since `a88f518d`) | n/a | no added `TBD`, `FIXME`, `XXX`, `TODO` or `HACK`; hits in the changed files are the literal string `TBD` used as test input or a ROADMAP value, and a `.tmpXXXX` name in a comment | Info | Not debt markers |
-| `src/inbox.rs` | 497-505, 1323-1334 | `inbox` CLI text spells a bracket phase by its canonical key (`ph GSD.02-05`) | Info | Review IN-01, skipped per D-17; `--json` carries `display_id` and the TUI draws the display form |
-| `src/agents/mod.rs` | 403 | no git-backed end-to-end test drives `scan_project_with` for a custom or bracket project | Info | A test gap, not a behavior gap; the layers below are unit-tested with custom and bracket fixtures |
-| `src/ui/roadmap_view.rs` | 785 | Start-now line formats `P{id}`, so a workstream bracket phase draws `P[GSD.02] 05` | Info | Review IN-02, skipped: D-17 locks the `P{id}` layout; legibility is the open human item below |
+| `src/` diff `f0b4e33b..HEAD` | n/a | no added `TBD`, `FIXME`, `XXX`, `TODO` or `HACK` | none | No debt markers |
+
+The earlier Info items are resolved: `inbox` text now draws bracket display ids (was IN-01), and the Start-now line no longer glues `P` to a bracket id (was IN-02). The agents test gap (`scan_project_with` has no git-backed custom or bracket end-to-end test) remains an Info-level test gap, not a behavior gap.
 
 No blocker anti-patterns.
 
-### Review Dispositions
+### Decision note
 
-`40-REVIEW-DISPOSITION.md`: 5 findings, 0 open. WR-01 (id cap) and IN-01 (cmp doc) and IN-03 (`display_gate` clone) are fixed by `52f170a1` and `626b99e8`; WR-02 is fixed; IN-02 is skipped with a reason. The fixes are present in the tree and their tests pass in my run. `40-SECURITY.md`: `threats_open: 0`.
+The locked D-17 label form `P{id}: name` for custom and bracket ids is intentionally replaced by the bare form on the user's decision (40-UAT.md test 14, 261201-nhc). The REQUIREMENTS.md wording of PID-06 ("show these ids as the project writes them") is satisfied more directly by the bare form. Phase plans and 40-UI-REVIEW.md that describe the `P`-prefixed layout are historical.
 
 ### Human Verification Required
 
-#### 1. Legibility of the `P`-prefixed custom and bracket labels (UAT test 14)
-
-**Test:** Open the dashboard and the Phases list of a bracket project and a custom project in the TUI.
-**Expected:** `PPRODUCT-PRICING: Pricing`, `P[GSD.02] 05: Real work` and the owner cell `ph PRODUCT-BOUNDA…` are clear enough to tell which phase is meant.
-**Why human:** Subjective legibility of the locked D-17 `P{id}: name` layout; `40-UI-REVIEW.md` calls `P[GSD.02] 05: Real work` crowded and the `P` glued to a bracket minor. No test can judge it. The item is already recorded as pending in `40-UAT.md` (status partial, 13 passed, 1 pending), so it needs no new sink.
-
-None of the eight goal truths depends on the answer: the ids are shown as the project writes them in every surface. A "crowded" verdict would be a layout follow-up, not a gap against the goal.
+None. The only open item of the prior report (UAT test 14) was decided by the user and 40-UAT.md is complete (14 passed, 0 issues, 0 pending).
 
 ### Gaps Summary
 
-No gaps. Custom and bracket projects are read, ordered, routed and displayed as gsd-core 1.24.0 reads them, re-checked against the current tree: the installed oracle agrees on 34 router fixtures and 39 owner fixtures, a fresh bracket project reads the same through gsdmm and gsd-core, the three post-verification commits only change TUI drawing (verified by diff and by tests that fail on the old behavior), and numeric output keeps its old path. The status is `human_needed` solely because the decision tree routes any open human item there; the one item is the cosmetic legibility check that UAT already tracks.
+No gaps. Remaining step for the coordinator: the full `cargo fmt --check`, clippy and `cargo test --locked` gate on master, which I did not run.
 
 ---
 
