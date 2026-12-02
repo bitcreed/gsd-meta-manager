@@ -1,9 +1,9 @@
 ---
-status: partial
+status: complete
 phase: 40-custom-and-bracket-phase-identity
 source: [40-01-SUMMARY.md, 40-02-SUMMARY.md, 40-03-SUMMARY.md, 40-04-SUMMARY.md, 40-05-SUMMARY.md, 40-06-SUMMARY.md, 40-07-SUMMARY.md]
 started: 2026-12-01T19:02:00Z
-updated: 2026-12-01T19:25:22.300Z
+updated: 2026-12-02T00:13:03.756Z
 ---
 
 ## Current Test
@@ -178,13 +178,24 @@ evidence: |
 
 ### 14. The P-prefixed custom and bracket labels read clearly
 expected: A person reading the dashboard and the Phases list finds `PPRODUCT-PRICING: Pricing`, `P[GSD.02] 05: Real work` and the owner cell `ph PRODUCT-BOUNDA…` clear enough to tell which phase is meant.
-result: [pending]
-reason: |
-  Subjective legibility, needs a human. The layout is the locked D-17 form `P{id}: name`
-  (40-UI-REVIEW.md notes `P[GSD.02] 05: Real work` "reads crowded" and the `P` glued to a
-  bracket as minor). Captures: dashboard rows above (test 8); the TUI inbox owner cell cuts a
-  long custom id under the existing width rule (`ph PRODUCT-BOUNDA…`, command column
-  `/gsd-verify-work PRODUCT-BOUNDARY` whole).
+result: pass
+initially: issue
+reported: "The user judged that custom and bracket labels read badly because of the numeric `P` prefix (`PPRODUCT-PRICING: Pricing`, `P[GSD.02] 05: Real work`). Decision: keep `P34` for numeric and decimal phases, show custom and bracket ids bare (`PRODUCT-PRICING: Pricing`, `[GSD.02] 05: Real work`); the truncated owner cell `ph PRODUCT-BOUNDA…` is fine as it is."
+severity: cosmetic
+fixed_by: 3772a4d1, cb5a1a02 (quick 261201-nhc, merged in 41531c96)
+evidence: |
+  The user's decision replaces the D-17 form `P{id}: name` for custom and bracket ids only.
+  One rule, `IdentityContext::phase_label` / `is_numbered` (`phase_identity.rs`): an id with
+  gsd-core's legacy numeric shape (`5`, `07.1`, `3-01`) or any id in a project that is neither
+  custom nor bracket keeps `P`; custom and bracket ids are drawn bare. Applied to the
+  dashboard label and workstream line (`app.rs`), the Phases list and narrow Waves breadcrumb
+  (`detail.rs`), and the Roadmap Start-now entry (`PhaseFacts.numbered`). The owner cell
+  `ph …` is unchanged, per the decision. Regression tests
+  `a_phase_label_prefixes_numbers_and_shows_custom_and_bracket_ids_bare`,
+  `a_narrow_waves_breadcrumb_draws_custom_and_bracket_ids_bare`,
+  `roadmap_model_marks_custom_and_bracket_phases_unnumbered`,
+  `a_workstream_start_now_entry_draws_a_custom_id_bare`; numeric pins (`P5: Narrow`,
+  `‹ P5 Narrow`) unchanged. Gates on the merged master: see quick batch 261201-nhb.
 
 ## Fixed During UAT
 
@@ -197,13 +208,17 @@ reason: |
   pane cuts wide ids at the head so the distinguishing tail survives. `626b99e8` made
   `display_gate` destructure the gate exhaustively and fixed the `IdentityContext::cmp` doc.
   Re-checked live in tmux at 180x40 on a `WORDOCLOCK` bracket fixture: every id shows whole.
+- Test 14: the user rejected the `P`-prefixed custom and bracket labels. Fixed in quick
+  261201-nhc (`3772a4d1`, `cb5a1a02`): custom and bracket ids are drawn bare, numeric and
+  decimal phases keep `P`. Quick 261201-nhd brings the `inbox` text output to the same
+  display form.
 
 ## Summary
 
 total: 14
-passed: 13
+passed: 14
 issues: 0
-pending: 1
+pending: 0
 skipped: 0
 blocked: 0
 
