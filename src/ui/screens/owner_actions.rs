@@ -25,8 +25,9 @@
 
 use crate::session_detector::ClaudeSession;
 use crate::state_reader::owner_items::{
-    dir_token, is_command_token, is_phase_argument, is_workstream_name, scope_state, Kind, Lane,
-    OwnerDigest, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
+    dir_token, handoff_no_command_reason, is_command_token, is_phase_argument, is_workstream_name,
+    scope_state, Kind, Lane, OwnerDigest, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
+    CONTINUE_HERE_RESULT,
 };
 use crate::state_reader::phase_num::PhaseNum;
 use crate::state_reader::queue_md::GsdToolsCmd;
@@ -70,7 +71,13 @@ pub(crate) fn run_plan(
         return Err("No command: the source file is unreadable".to_owned());
     }
     let no_command = || "No command for this row".to_owned();
-    let command = group.run.clone().ok_or_else(no_command)?;
+    let command = match group.run.clone() {
+        Some(command) => command,
+        None => {
+            return Err(handoff_no_command_reason(group)
+                .map_or_else(no_command, |reason| format!("No command: {reason}")))
+        }
+    };
     if takes_phase(command.verb) {
         let token = command.phase.as_deref().ok_or_else(no_command)?;
         // CWE-88: any phase argv element (a numeric token, a custom id, a bracket
@@ -316,6 +323,18 @@ pub(crate) fn open_at(
     Ok(ScreenAction::Push(Box::new(
         OwnerFileViewScreen::new(alias, file, &text).at_line(at),
     )))
+}
+
+/// The file Enter on `item` opens: the item's own path for a role handoff's
+/// continue-here item, else the group's file (quick task 261201-nhe, I-nhe-7). The
+/// read still goes through [`read_owner_file`] (containment in `.planning/`,
+/// regular file, 1 MiB).
+pub(crate) fn item_open_file<'a>(group: &'a OwnerGroup, item: &'a OwnerItem) -> &'a str {
+    if group.kind == Kind::Handoff && item.result == CONTINUE_HERE_RESULT {
+        &item.name
+    } else {
+        &group.file
+    }
 }
 
 /// The longest prefix of an item name [`target_line`] searches for.
@@ -1261,7 +1280,25 @@ mod tests {
                 role: None,
             }),
         );
+        let handoff_of = |file: &str| {
+            let mut g = group(Lane::Decide, None);
+            g.kind = Kind::Handoff;
+            g.file = file.to_owned();
+            g
+        };
         let cases: Vec<(OwnerGroup, &str)> = vec![
+            (
+                handoff_of(".planning/HANDOFF.s1.json"),
+                "No command: only the pausing session resumes it",
+            ),
+            (
+                handoff_of(".planning/HANDOFF.claimed.reviewer.s2.json"),
+                "No command: claimed by another session",
+            ),
+            (
+                handoff_of(".planning/HANDOFF.json"),
+                "No command for this row",
+            ),
             (
                 group(Lane::Blocked, Some(verify(Some("24"), None))),
                 "No command for BLOCKED work: unblock it first",
@@ -1578,7 +1615,23 @@ mod tests {
         }
     }
 
-    const UAT_TEXT: &str = "---\nstatus: testing\n---\n\nSummary mentions Gamma here.\n\n## Tests\n\n### 1. Alpha\nresult: pending\n\n### 3. Gamma\nresult: pending\n\n## Phase 24 notes\n";
+    #[test]
+    fn enter_on_a_continue_here_item_opens_that_file() {
+        let mut handoff = group(Lane::Decide, None);
+        handoff.kind = Kind::Handoff;
+        handoff.file = ".planning/HANDOFF.latest.coordinator.json".to_owned();
+        let path = ".planning/phases/04-x/.continue-here.latest.coordinator.md";
+        let mut here = probe_item(None, path);
+        here.result = CONTINUE_HERE_RESULT.to_owned();
+        let mut action = probe_item(None, "Approve");
+        action.result = "human_action".to_owned();
+        assert_eq!(item_open_file(&handoff, &here), path);
+        assert_eq!(item_open_file(&handoff, &action), handoff.file);
+        let uat = group(Lane::Test, None);
+        assert_eq!(item_open_file(&uat, &here), uat.file);
+    }
+
+    const UAT_TEXT: &str ="---\nstatus: testing\n---\n\nSummary mentions Gamma here.\n\n## Tests\n\n### 1. Alpha\nresult: pending\n\n### 3. Gamma\nresult: pending\n\n## Phase 24 notes\n";
 
     #[test]
     fn locator_finds_a_uat_check_by_its_numbered_heading() {

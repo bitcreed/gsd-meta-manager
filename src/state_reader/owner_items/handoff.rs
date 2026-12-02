@@ -24,14 +24,16 @@
 //!    the enumeration and bounded read the dashboard and the prompt-input
 //!    disclosure share (quick tasks 261201-89h, 261201-aox): one record per
 //!    readable file, none for a refused one (upstream skips it). Layer B picks the
-//!    command and the stale rule by the record's kind.
+//!    command and the stale rule by the record's kind. A `latest` record also lists
+//!    its role's `.continue-here.latest.<role_id>.md` files, found by existence only
+//!    where `pause-work` writes them (quick task 261201-nhe).
 //! 3. **Checkpoints.** Only phase directories of the current milestone are read. A
 //!    checkpoint of a ROADMAP-complete phase, or whose `status` is terminal, is not a
 //!    record.
 //! 4. **Untrusted text.** Every string is project text; Layer B passes it on and the
 //!    renderers escape it. The phase is reduced to a command-safe token or `""`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -78,6 +80,10 @@ pub(super) struct HandoffRecord {
     /// The per-session kind of a root `HANDOFF.<...>.json`, `None` for the
     /// legacy `HANDOFF.json` / `HANDOFF.md` pair.
     pub keyed: Option<KeyedHandoff>,
+    /// POSIX paths relative to the project root of the role's
+    /// `.continue-here.latest.<role_id>.md` files, in byte order. Filled only for a
+    /// `latest` record (quick task 261201-nhe, I-nhe-4, I-nhe-5).
+    pub continue_here: Vec<String>,
 }
 
 /// One `.continue-here.md` of an open phase.
@@ -169,6 +175,7 @@ fn unreadable_handoff(rel_path: String, workstream: Option<String>) -> HandoffRe
         modified: None,
         unreadable: true,
         keyed: None,
+        continue_here: Vec::new(),
     }
 }
 
@@ -214,6 +221,7 @@ fn handoff_from_value(
         modified,
         unreadable: false,
         keyed,
+        continue_here: Vec::new(),
     }
 }
 
@@ -239,6 +247,7 @@ fn parse_markdown(
         modified,
         unreadable: false,
         keyed: None,
+        continue_here: Vec::new(),
     }
 }
 
@@ -295,19 +304,22 @@ pub(super) fn read_handoffs(planning_dir: &Path, state: &ProjectState) -> Vec<Ha
             }
         }
     }
-    records.extend(read_keyed_records(planning_dir, root, &state.identity));
+    records.extend(read_keyed_records(planning_dir, root, state));
     records
 }
 
 /// The root's per-session handoffs (quick task 261201-aox, I-aox-1, I-aox-3,
 /// I-aox-5): the first 64 grammar-valid names in byte order, one record per
 /// readable JSON object, none for a refused one. Root only: upstream writes them
-/// to the project-root `.planning/` and never to a workstream.
+/// to the project-root `.planning/` and never to a workstream. A `latest` record
+/// also lists its role's continue-here files (quick task 261201-nhe, I-nhe-5:
+/// upstream's `companionOf` ties that companion to the `latest` kind only).
 fn read_keyed_records(
     planning_dir: &Path,
     root: &Path,
-    identity: &IdentityContext,
+    state: &ProjectState,
 ) -> Vec<HandoffRecord> {
+    let mut dirs: Option<Vec<PathBuf>> = None;
     keyed_handoff_names(planning_dir)
         .into_iter()
         .filter_map(|name| {
@@ -318,16 +330,88 @@ fn read_keyed_records(
                 .and_then(|meta| meta.modified())
                 .ok()
                 .map(DateTime::<Utc>::from);
-            Some(handoff_from_value(
+            let continue_here = match &kind {
+                KeyedHandoff::Latest { role_id } => {
+                    let dirs = dirs.get_or_insert_with(|| continue_here_dirs(planning_dir, state));
+                    role_continue_here_files(dirs, root, role_id)
+                }
+                _ => Vec::new(),
+            };
+            let mut record = handoff_from_value(
                 &Value::Object(map),
                 posix_relative(root, &path),
                 None,
                 modified,
                 Some(kind),
-                identity,
-            ))
+                &state.identity,
+            );
+            record.continue_here = continue_here;
+            Some(record)
         })
         .collect()
+}
+
+/// The candidate directories of a role's `.continue-here.latest.<role_id>.md`: where
+/// gsd-core's `pause-work` writes it (workflows/pause-work.md:38-43 and :161):
+/// `.planning/`, `.planning/sketches/`, `.planning/deliberations/`, each directory
+/// under `.planning/spikes/` and each directory under `<tree>/phases/` for the
+/// project's tree and every workstream's. The resume glob's wider reach and
+/// `state sessions`' root-only check are not followed: the first lists places the
+/// pause never writes, the second misses the phase directory where the pause
+/// usually writes it (quick task 261201-nhe, I-nhe-4). Only real directories are
+/// entered, never a symlink (I-nhe-8).
+fn continue_here_dirs(planning_dir: &Path, state: &ProjectState) -> Vec<PathBuf> {
+    let mut dirs = vec![planning_dir.to_path_buf()];
+    for name in ["sketches", "deliberations"] {
+        let dir = planning_dir.join(name);
+        if is_real_dir(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs.extend(child_dirs(&planning_dir.join("spikes")));
+    for (_, tree, _) in trees(planning_dir, state) {
+        if is_real_dir(&tree) {
+            dirs.extend(child_dirs(&tree.join("phases")));
+        }
+    }
+    dirs
+}
+
+/// Whether `path` is a directory itself (not a symlink to one).
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+}
+
+/// The real (non-symlink) directories directly under `dir`; empty when `dir` is not
+/// a real directory or cannot be read.
+fn child_dirs(dir: &Path) -> Vec<PathBuf> {
+    if !is_real_dir(dir) {
+        return Vec::new();
+    }
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    read.filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// The role's continue-here files among `dirs`: regular files only (a symlink or a
+/// directory is not listed), POSIX paths relative to `root`, sorted. Nothing is
+/// opened or read. `role_id` already passed the role-id grammar, so the name is one
+/// plain path component.
+fn role_continue_here_files(dirs: &[PathBuf], root: &Path, role_id: &str) -> Vec<String> {
+    let name = format!(".continue-here.latest.{role_id}.md");
+    let mut found: Vec<String> = dirs
+        .iter()
+        .map(|dir| dir.join(&name))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()))
+        .map(|path| posix_relative(root, &path))
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 /// D-06: the open `.continue-here.md` checkpoints of the current milestone's phases.
@@ -640,6 +724,76 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].rel_path, ".planning/HANDOFF.s1.json");
         assert_eq!(found[0].workstream, None);
+    }
+
+    #[test]
+    fn a_role_slot_lists_its_continue_here_files_where_pause_work_writes_them() {
+        const NAME: &str = ".continue-here.latest.coordinator.md";
+        let dir = project();
+        let planning = dir.path().join(".planning");
+        write(
+            &planning.join("workstreams/a/STATE.md"),
+            "---\nstatus: in_progress\n---\n",
+        );
+        write(
+            &planning.join("workstreams/a/ROADMAP.md"),
+            "# Roadmap\n\n## Phases\n\n- [ ] **Phase 01: Open** - y\n\n### Phase 01: Open\n\n**Goal**: g\n",
+        );
+        write(&planning.join("HANDOFF.latest.coordinator.json"), "{}");
+        write(&planning.join("HANDOFF.s1.json"), "{}");
+        write(&planning.join("HANDOFF.claimed.coordinator.s2.json"), "{}");
+        for place in [
+            "",
+            "sketches/",
+            "deliberations/",
+            "spikes/SPIKE-001/",
+            "phases/02-open/",
+            "workstreams/a/phases/01-open/",
+        ] {
+            write(&planning.join(format!("{place}{NAME}")), "x");
+        }
+        // Not pause-work locations, other roles, the legacy name, a directory.
+        write(&planning.join(format!("quick/x/{NAME}")), "x");
+        write(
+            &planning.join("phases/02-open/.continue-here.latest.other.md"),
+            "x",
+        );
+        write(&planning.join("phases/02-open/.continue-here.md"), "x");
+        fs::create_dir_all(planning.join(format!("phases/03-x/{NAME}"))).unwrap();
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            write(&outside.path().join("real.md"), "x");
+            write(&outside.path().join(NAME), "x");
+            fs::create_dir_all(planning.join("phases/04-y")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("real.md"),
+                planning.join(format!("phases/04-y/{NAME}")),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(outside.path(), planning.join("phases/05-link")).unwrap();
+        }
+        let found = keyed_records(dir.path());
+        let latest = found
+            .iter()
+            .find(|record| matches!(record.keyed, Some(KeyedHandoff::Latest { .. })))
+            .unwrap();
+        let want: Vec<String> = [
+            ".planning/",
+            ".planning/deliberations/",
+            ".planning/phases/02-open/",
+            ".planning/sketches/",
+            ".planning/spikes/SPIKE-001/",
+            ".planning/workstreams/a/phases/01-open/",
+        ]
+        .iter()
+        .map(|place| format!("{place}{NAME}"))
+        .collect();
+        assert_eq!(latest.continue_here, want);
+        assert_eq!(found.len(), 3);
+        for record in found.iter().filter(|r| r.keyed != latest.keyed) {
+            assert!(record.continue_here.is_empty(), "{}", record.rel_path);
+        }
     }
 
     #[test]

@@ -93,6 +93,22 @@ pub(crate) enum KeyedHandoff {
     Claimed,
 }
 
+impl KeyedHandoff {
+    /// Why no command resumes this kind, `None` for a role slot (it has one).
+    ///
+    /// gsd-core v1.24.0 resumes a session file only in the session that wrote it
+    /// and never reads another session's claim (resume-project.md:79;
+    /// session-store.cts:466-471), so no command started by this app reaches either
+    /// (quick task 261201-nhe, I-nhe-1..3).
+    pub(crate) fn no_command_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Latest { .. } => None,
+            Self::Session => Some("only the pausing session resumes it"),
+            Self::Claimed => Some("claimed by another session"),
+        }
+    }
+}
+
 /// The kind of `name` when it is a per-session handoff file name: upstream's
 /// `latest`, `session` or `claimed` kind. The legacy `HANDOFF.json` is not
 /// keyed and gives `None`.
@@ -187,6 +203,22 @@ mod tests {
 
     fn run(c: char, n: usize) -> String {
         c.to_string().repeat(n)
+    }
+
+    #[test]
+    fn no_command_reason_follows_the_kind() {
+        let latest = KeyedHandoff::Latest {
+            role_id: "coordinator".to_owned(),
+        };
+        assert_eq!(latest.no_command_reason(), None);
+        assert_eq!(
+            KeyedHandoff::Session.no_command_reason(),
+            Some("only the pausing session resumes it")
+        );
+        assert_eq!(
+            KeyedHandoff::Claimed.no_command_reason(),
+            Some("claimed by another session")
+        );
     }
 
     #[test]

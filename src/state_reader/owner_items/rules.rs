@@ -29,6 +29,7 @@ use super::handoff::{CheckpointRecord, HandoffRecord};
 use super::{
     AuditFile, AuditItem, AuditKind, Category, ContextFile, DebugSession, GroupCounts, Kind, Lane,
     OpenScan, Origin, OwnerDigest, OwnerGap, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
+    CONTINUE_HERE_RESULT,
 };
 use crate::state_reader::disk_status::{DiskStatus, VerificationStatus};
 use crate::state_reader::phase_num::{phase_key, same_phase, PhaseNum};
@@ -992,7 +993,9 @@ fn resume_run(workstream: Option<&str>) -> Option<RunCommand> {
 /// scope's legacy verdict or its age; a `latest` role slot resumes with
 /// `/gsd-resume-work --role <role_id>`; a session or claimed handoff has no command
 /// (I-aox-4). A keyed handoff is stale by the inbox age rule only, because upstream
-/// has no staleness for it (I-aox-6).
+/// has no staleness for it (I-aox-6). A role handoff lists its continue-here files
+/// first as `#c<k>` items, so `MAX_ITEMS` never hides them; they add no group and no
+/// decision (quick task 261201-nhe, I-nhe-6).
 fn handoff_groups(
     digest: &mut OwnerDigest,
     handoffs: &[HandoffRecord],
@@ -1003,6 +1006,14 @@ fn handoff_groups(
         let scope = scope_state(state, handoff.workstream.as_deref());
         let base = basename(&handoff.rel_path);
         let mut items: Vec<OwnerItem> = Vec::new();
+        for (at, path) in handoff.continue_here.iter().enumerate() {
+            items.push(signal_item(
+                format!("{base}#c{}", at + 1),
+                path.clone(),
+                CONTINUE_HERE_RESULT.to_owned(),
+                None,
+            ));
+        }
         for (at, (name, reason)) in handoff.actions.iter().enumerate() {
             items.push(signal_item(
                 format!("{base}#a{}", at + 1),
@@ -2479,6 +2490,7 @@ mod tests {
             modified: None,
             unreadable: false,
             keyed: None,
+            continue_here: Vec::new(),
         }
     }
 

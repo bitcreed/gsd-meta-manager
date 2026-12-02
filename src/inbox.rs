@@ -16,9 +16,10 @@ use serde_json::{json, Value};
 
 use crate::oneoff::todos::PendingTodo;
 use crate::state_reader::owner_items::{
-    is_owner_row, label_counts, labels_of, next_actions, outside_gate, ranked_checks,
-    ranks_as_closing, stale_totals, triage_entries, Category, ClosesAfter, Kind, Lane, LaneCounts,
-    OwnerDigest, OwnerGroup, OwnerItem, Scope, StaleTotals, TriageEntry, NEXT_LIMIT,
+    handoff_no_command_reason, is_owner_row, label_counts, labels_of, next_actions, outside_gate,
+    ranked_checks, ranks_as_closing, stale_totals, triage_entries, Category, ClosesAfter, Kind,
+    Lane, LaneCounts, OwnerDigest, OwnerGroup, OwnerItem, Scope, StaleTotals, TriageEntry,
+    NEXT_LIMIT,
 };
 use crate::text::terminal_capped;
 
@@ -394,6 +395,11 @@ pub(crate) fn detail(group: &OwnerGroup) -> String {
         }
         let count = |result: &str| group.items.iter().filter(|i| i.result == result).count();
         let mut parts = Vec::new();
+        // First, so the end-cut of a long row never drops it (quick task
+        // 261201-nhe, I-nhe-3).
+        if let Some(reason) = handoff_no_command_reason(group) {
+            parts.push(reason.to_owned());
+        }
         if group.file_status != "unknown" {
             parts.push(terminal_capped(&group.file_status));
         }
@@ -1774,6 +1780,47 @@ mod tests {
                 why_human: None,
             }],
         }
+    }
+
+    #[test]
+    fn a_session_or_claimed_handoff_row_says_why_it_has_no_command() {
+        let handoff = |file: &str, results: &[&str]| {
+            let mut g = group(Lane::Decide);
+            g.kind = Kind::Handoff;
+            g.file = file.to_owned();
+            g.file_status = "paused".into();
+            g.run = None;
+            g.command = None;
+            let template = g.items[0].clone();
+            g.items = results
+                .iter()
+                .enumerate()
+                .map(|(at, result)| OwnerItem {
+                    id: format!("h#{at}"),
+                    result: (*result).to_owned(),
+                    ..template.clone()
+                })
+                .collect();
+            g
+        };
+        assert_eq!(
+            detail(&handoff(".planning/HANDOFF.s1.json", &[])),
+            "only the pausing session resumes it · paused"
+        );
+        assert_eq!(
+            detail(&handoff(
+                ".planning/HANDOFF.claimed.reviewer.s2.json",
+                &["blocker"]
+            )),
+            "claimed by another session · paused · 1 blocker"
+        );
+        assert_eq!(
+            detail(&handoff(
+                ".planning/HANDOFF.latest.coordinator.json",
+                &["continue_here", "human_action"]
+            )),
+            "paused · 1 human action pending"
+        );
     }
 
     fn entry(groups: Vec<OwnerGroup>) -> ProjectEntry {
