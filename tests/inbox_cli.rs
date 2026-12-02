@@ -1647,3 +1647,79 @@ fn a_bracket_group_adds_display_id_and_a_numeric_group_does_not() {
         assert!(group.get("display_id").is_none(), "{group}");
     }
 }
+
+/// The group or row lines of `text`: two spaces, the alias, two spaces.
+fn alias_lines<'a>(text: &'a str, alias: &str) -> Vec<&'a str> {
+    let prefix = format!("  {alias}  ");
+    text.lines().filter(|l| l.starts_with(&prefix)).collect()
+}
+
+#[test]
+fn inbox_text_names_a_bracket_phase_by_its_display_form() {
+    let project = fresh_copy("bracket-ids");
+    let scratch = tempfile::tempdir().unwrap();
+    let reg = registry(scratch.path(), &[("brk", project.path())]);
+    let views: [(&str, &[&str]); 2] = [("--all", &["--all"]), ("brk", &["brk"])];
+    for (name, args) in views {
+        let out = inbox_with(&reg, scratch.path(), args);
+        assert_eq!(out.status.code(), Some(0), "{name}: {out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let lines = alias_lines(&text, "brk");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("ph [GSD.02] 05  Real work")),
+            "{name}: {text}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("ph [GSD.01] 05  Old work")),
+            "{name}: {text}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|l| !l.contains("ph GSD.01-") && !l.contains("ph GSD.02-")),
+            "{name}: {text}"
+        );
+        assert!(text.contains("/gsd-verify-work 05"), "{name}: {text}");
+        assert!(
+            text.contains("/gsd-verify-work GSD.01-05"),
+            "{name}: {text}"
+        );
+        assert!(
+            text.split_whitespace()
+                .filter(|t| t.starts_with("/gsd-"))
+                .all(|t| !t.contains('[')),
+            "{name}: {text}"
+        );
+        // A malformed id is drawn as it reads.
+        assert!(text.contains("ph GSD.2-07-bad"), "{name}: {text}");
+    }
+    // JSON keeps the canonical keys.
+    let doc = json(&inbox_with(&reg, scratch.path(), &["--json"]));
+    let project_doc = doc["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["alias"] == "brk")
+        .unwrap();
+    let group = project_doc["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["phase"] == "GSD.02-05")
+        .unwrap();
+    assert_eq!(group["display_id"], "[GSD.02] 05", "{group}");
+    assert_eq!(
+        project_doc["milestone"]["closes_after"]["not_built"],
+        serde_json::json!(["GSD.02-03", "GSD.02-05"]),
+        "{project_doc}"
+    );
+    for action in doc["summary"]["next_actions"].as_array().unwrap() {
+        assert!(
+            action["phase"].as_str().is_some_and(|p| !p.contains('[')),
+            "{action}"
+        );
+        assert!(action.get("display_id").is_none(), "{action}");
+    }
+}

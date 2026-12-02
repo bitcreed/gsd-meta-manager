@@ -29,7 +29,7 @@ use crate::state_reader::owner_items::{
     scope_state, Kind, Lane, OwnerDigest, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
     CONTINUE_HERE_RESULT,
 };
-use crate::state_reader::phase_num::PhaseNum;
+use crate::state_reader::phase_num::{PhaseIdConvention, PhaseNum};
 use crate::state_reader::queue_md::GsdToolsCmd;
 use crate::state_reader::ProjectState;
 use crate::ui::screens::{AppContext, ScreenAction};
@@ -757,10 +757,14 @@ pub(crate) fn line_count(lines: usize) -> String {
 /// The text `y` copies for `groups` of `alias`: exactly the lines
 /// `gsd-meta-manager inbox` prints for them (`inbox::group_checklist`, one line
 /// per entry, a final newline) and their count, or the refusal over 64 KiB.
-pub(crate) fn copy_text(alias: &str, groups: &[OwnerGroup]) -> Result<(String, usize), String> {
+pub(crate) fn copy_text(
+    alias: &str,
+    convention: PhaseIdConvention,
+    groups: &[OwnerGroup],
+) -> Result<(String, usize), String> {
     let lines: Vec<String> = groups
         .iter()
-        .flat_map(|group| crate::inbox::group_checklist(alias, group))
+        .flat_map(|group| crate::inbox::group_checklist(alias, convention, group))
         .collect();
     finish_copy_text(lines)
 }
@@ -770,9 +774,10 @@ pub(crate) fn copy_text(alias: &str, groups: &[OwnerGroup]) -> Result<(String, u
 /// items under its `file` lines.
 pub(crate) fn copy_entry_text(
     alias: &str,
+    convention: PhaseIdConvention,
     entry: &crate::state_reader::owner_items::TriageEntry,
 ) -> Result<(String, usize), String> {
-    finish_copy_text(crate::inbox::entry_checklist(alias, entry))
+    finish_copy_text(crate::inbox::entry_checklist(alias, convention, entry))
 }
 
 /// The Old debt checklist: the `OLD DEBT` heading and every archived group of
@@ -787,10 +792,15 @@ pub(crate) fn old_debt_text(
         None => ctx.config.projects.keys().cloned().collect(),
     };
     aliases.sort();
-    let mut groups: Vec<(String, &OwnerGroup)> = Vec::new();
+    let mut groups: Vec<(String, PhaseIdConvention, &OwnerGroup)> = Vec::new();
     for alias in aliases {
         if let Some(digest) = ctx.owner_digest(&alias) {
-            groups.extend(digest.groups.iter().map(|g| (alias.clone(), g)));
+            groups.extend(
+                digest
+                    .groups
+                    .iter()
+                    .map(|g| (alias.clone(), digest.phase_convention, g)),
+            );
         }
     }
     let lines = crate::inbox::old_debt_checklist(&groups);
@@ -2294,7 +2304,12 @@ mod tests {
     fn copy_text_equals_the_cli_checklist() {
         let mut g = group(Lane::Test, Some(verify(Some("24"), None)));
         g.items = vec![item("first check"), item("second \u{1b}[2Jcheck")];
-        let (text, lines) = copy_text("dune-app", std::slice::from_ref(&g)).expect("text");
+        let (text, lines) = copy_text(
+            "dune-app",
+            PhaseIdConvention::Legacy,
+            std::slice::from_ref(&g),
+        )
+        .expect("text");
         assert_eq!(lines, 3);
         assert!(text.ends_with('\n'));
         assert!(!text.contains('\u{1b}'), "the CLI's terminal_capped text");
@@ -2323,13 +2338,53 @@ mod tests {
         );
     }
 
+    /// A bracket project's `y` copy names the phase as the printed inbox does
+    /// (`ph [GSD.02] 05`), and the convention decides, not the id's shape.
+    #[test]
+    fn a_bracket_copy_names_the_display_form_and_matches_the_printed_inbox() {
+        let mut g = group(Lane::Test, Some(verify(Some("05"), None)));
+        g.phase = "GSD.02-05".to_owned();
+        g.items = vec![item("first check")];
+        let (text, _) =
+            copy_text("brk", PhaseIdConvention::Bracket, std::slice::from_ref(&g)).expect("text");
+        assert!(text.contains("ph [GSD.02] 05"), "{text}");
+        assert!(!text.contains("ph GSD.02-05"), "{text}");
+        let entry = crate::inbox::ProjectEntry {
+            target: None,
+            alias: Some("brk".to_owned()),
+            path: None,
+            error: None,
+            milestone_version: None,
+            phases_done: 0,
+            phases_total: 0,
+            digest: crate::state_reader::owner_items::OwnerDigest {
+                groups: vec![g.clone()],
+                phase_convention: PhaseIdConvention::Bracket,
+                ..Default::default()
+            },
+            todos: Vec::new(),
+        };
+        let printed = crate::inbox::render_text(&[entry], &crate::inbox::Filters::default());
+        let printed: Vec<&str> = printed.lines().collect();
+        let copied: Vec<&str> = text.lines().collect();
+        assert!(
+            printed
+                .windows(copied.len())
+                .any(|w| w == copied.as_slice()),
+            "{printed:?} does not hold {copied:?}"
+        );
+        let (legacy, _) =
+            copy_text("brk", PhaseIdConvention::Legacy, std::slice::from_ref(&g)).expect("text");
+        assert!(legacy.contains("ph GSD.02-05"), "{legacy}");
+    }
+
     #[test]
     fn too_large_to_copy() {
         let mut g = group(Lane::Test, None);
         g.items = (0..2000)
             .map(|i| item(&format!("check number {i:04} {}", "x".repeat(60))))
             .collect();
-        let message = copy_text("p", &[g]).expect_err("over 64 KiB");
+        let message = copy_text("p", PhaseIdConvention::Legacy, &[g]).expect_err("over 64 KiB");
         assert!(
             message.starts_with("Too large to copy (")
                 && message.ends_with(" KiB): narrow the lane with 1-4"),
@@ -2344,7 +2399,7 @@ mod tests {
         force_clipboard(None);
         assert!(seam_ran().is_empty(), "nothing was sent");
         assert_eq!(
-            copy_text("p", &[]),
+            copy_text("p", PhaseIdConvention::Legacy, &[]),
             Err("Nothing to copy: the group is no longer listed".to_owned())
         );
     }

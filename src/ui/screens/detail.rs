@@ -2604,7 +2604,7 @@ impl DetailScreen {
                     Pick::Text(if groups.is_empty() {
                         Err("Group is no longer listed; nothing copied".to_owned())
                     } else {
-                        owner_actions::copy_text(&self.alias, &groups)
+                        owner_actions::copy_text(&self.alias, digest.phase_convention, &groups)
                     })
                 }
             }
@@ -41942,8 +41942,12 @@ mod tests {
             .find(|g| GroupKey::of(g) == key_24())
             .expect("the 24 group")
             .clone();
-        let (want, lines) =
-            owner_actions::copy_text(TEST_ALIAS, std::slice::from_ref(&group_24)).expect("text");
+        let (want, lines) = owner_actions::copy_text(
+            TEST_ALIAS,
+            crate::state_reader::phase_num::PhaseIdConvention::Legacy,
+            std::slice::from_ref(&group_24),
+        )
+        .expect("text");
         // A native tool: the runner gets exactly that group's checklist.
         force_clipboard(Some(crate::clipboard::ClipboardProbes {
             os: "linux",
@@ -42016,7 +42020,12 @@ mod tests {
             .cloned()
             .collect();
         assert!(parts.len() > 1, "the sample has a two-file BLOCKED phase");
-        let (all, _) = owner_actions::copy_text(TEST_ALIAS, &parts).expect("text");
+        let (all, _) = owner_actions::copy_text(
+            TEST_ALIAS,
+            crate::state_reader::phase_num::PhaseIdConvention::Legacy,
+            &parts,
+        )
+        .expect("text");
         at(&mut ctx, Stop::Row(GroupKey::aggregate(blocked)));
         let ScreenAction::WriteOsc52(sequence) = key(&mut screen, &mut ctx, KeyCode::Char('y'))
         else {
