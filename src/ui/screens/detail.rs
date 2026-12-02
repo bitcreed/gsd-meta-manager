@@ -89,12 +89,12 @@ pub(super) fn shown(value: &str) -> String {
 /// (`[GSD.02] 05`) of a bracket phase, else the id itself, through [`shown`].
 /// Only a label: a command spells its phase through `command_spelling` (D-12).
 fn shown_phase(state: &state_reader::ProjectState, id: &str) -> String {
-    shown_phase_with(&state.identity, id)
-}
-
-/// [`shown_phase`] for a caller holding the identity rather than the state.
-fn shown_phase_with(identity: &state_reader::phase_identity::IdentityContext, id: &str) -> String {
-    shown(&identity.display_id(id).unwrap_or_else(|| id.to_string()))
+    shown(
+        &state
+            .identity
+            .display_id(id)
+            .unwrap_or_else(|| id.to_string()),
+    )
 }
 
 /// The token a hinted `/gsd-…` command carries for `number`, and whether the
@@ -4133,6 +4133,7 @@ pub(crate) fn roadmap_model_at(
     // dependency keys) and the dependency notes keep the canonical key. A
     // canonical key contains nothing `esc` changes, so the escaped id the
     // layout built is the raw key. A workstream's phase uses its own identity.
+    // `numbered` says whether prose may draw the id behind `P` (quick 261201-nhc).
     for facts in &mut model.phases {
         let identity = match (&facts.scope, facts.key.split_once('/')) {
             (Some(_), Some((dir, _))) => state
@@ -4143,6 +4144,7 @@ pub(crate) fn roadmap_model_at(
             (Some(_), None) => None,
             (None, _) => Some(&state.identity),
         };
+        facts.numbered = identity.is_none_or(|identity| identity.is_numbered(&facts.id));
         if let Some(display) = identity.and_then(|identity| identity.display_id(&facts.id)) {
             facts.id = display;
         }
@@ -8679,9 +8681,9 @@ impl DetailScreen {
                 let parts =
                     Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
                 let crumb = format!(
-                    "\u{2039} {}P{} {}",
+                    "\u{2039} {}{} {}",
                     workstream_prefix(entry),
-                    shown_phase(entry.owner, &phase.number),
+                    shown(&entry.owner.identity.phase_label(&phase.number)),
                     shown(&phase.name)
                 );
                 frame.render_widget(
@@ -10474,16 +10476,17 @@ fn phase_list_label(
 }
 
 /// [`phase_list_label`] for a project with an identity (D-17): a bracket phase
-/// reads `P[GSD.02] 05: Real work`, a custom one `PAUTH: Login`. A numeric
-/// phase is the established label, byte for byte.
+/// reads `[GSD.02] 05: Real work`, a custom one `AUTH: Login`, both without the
+/// `P` that marks a phase number (quick 261201-nhc). A numeric phase is the
+/// established label (`P19: gitsafe`), byte for byte.
 fn phase_list_label_with(
     phase: &crate::state_reader::roadmap_md::RoadmapPhase,
     identity: &state_reader::phase_identity::IdentityContext,
     inf: Option<&DiskInference>,
 ) -> String {
     let mut label = format!(
-        "P{}: {}",
-        shown_phase_with(identity, &phase.number),
+        "{}: {}",
+        shown(&identity.phase_label(&phase.number)),
         shown(&phase.name)
     );
     let numbered = inf
@@ -38710,13 +38713,13 @@ mod tests {
         let auth = custom.roadmap_phase("AUTH").unwrap();
         assert_eq!(
             phase_list_label_with(auth, &custom.identity, None),
-            "PAUTH: Login"
+            "AUTH: Login"
         );
         let (_td, bracket) = bracket_identity_state(&[]);
         let real = bracket.roadmap_phase("GSD.02-05").unwrap();
         assert_eq!(
             phase_list_label_with(real, &bracket.identity, None),
-            "P[GSD.02] 05: Real work"
+            "[GSD.02] 05: Real work"
         );
         // The numeric label is the two-argument one, byte for byte.
         let phase = phase_fixture("19", "gitsafe");
@@ -38790,7 +38793,8 @@ mod tests {
         let (_td, state) = custom_identity_state("Ready to plan", &[]);
         let (screen, ctx) = identity_pipeline(state, 0);
         let text = render_detail_to_text_at(&screen, &ctx, 200, 40);
-        assert!(text.contains("PAUTH: Login"), "{text}");
+        assert!(text.contains("AUTH: Login"), "{text}");
+        assert!(!text.contains("PAUTH"), "{text}");
         assert!(text.contains("Phase AUTH: Login"), "{text}");
         assert!(
             text.contains("No plans yet \u{2014} /gsd-plan-phase AUTH"),
@@ -38841,7 +38845,51 @@ mod tests {
         assert!(text.contains("Phase [GSD.01] 05: Old"), "{text}");
         assert!(text.contains("/gsd-plan-phase GSD.01-05 --gaps"), "{text}");
         assert!(!text.contains("/gsd-plan-phase ["), "{text}");
-        assert!(text.contains("P[GSD.02] 05: Real work"), "{text}");
+        assert!(text.contains("[GSD.02] 05: Real work"), "{text}");
+        assert!(!text.contains("P[GSD"), "{text}");
+    }
+
+    /// quick 261201-nhc: the narrow Waves breadcrumb draws a custom or bracket
+    /// id bare, as the Phases list does.
+    #[test]
+    fn a_narrow_waves_breadcrumb_draws_custom_and_bracket_ids_bare() {
+        let plan = "---\nphase: x\n---\n";
+        let (_td, custom) = custom_identity_state(
+            "executing",
+            &[("phases/CCM-AUTH-login/AUTH-01-PLAN.md", plan)],
+        );
+        let (mut screen, mut ctx) = identity_pipeline(custom, 0);
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        let text = render_detail_to_text_at(&screen, &ctx, 80, 24);
+        assert!(text.contains("\u{2039} AUTH Login"), "{text}");
+        assert!(!text.contains("PAUTH"), "{text}");
+
+        let (_td, bracket) = bracket_identity_state(&[]);
+        let (mut screen, mut ctx) = identity_pipeline(bracket, 2);
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        let text = render_detail_to_text_at(&screen, &ctx, 80, 24);
+        assert!(text.contains("\u{2039} [GSD.02] 05 Real work"), "{text}");
+        assert!(!text.contains("P[GSD"), "{text}");
+    }
+
+    /// quick 261201-nhc: the Roadmap's identity post-pass marks a custom or
+    /// bracket phase unnumbered and leaves a numeric project's phases numbered.
+    #[test]
+    fn roadmap_model_marks_custom_and_bracket_phases_unnumbered() {
+        let (_td, custom) = custom_identity_state("Ready to plan", &[]);
+        let (_td2, bracket) = bracket_identity_state(&[]);
+        for state in [&custom, &bracket] {
+            let model = roadmap_model_for(state, None, false, None);
+            assert!(!model.phases.is_empty());
+            assert!(
+                model.phases.iter().all(|f| !f.numbered),
+                "{:?}",
+                model.phases
+            );
+        }
+        let model = roadmap_model_for(&fixture_state("daily-vow"), None, false, None);
+        assert!(!model.phases.is_empty());
+        assert!(model.phases.iter().all(|f| f.numbered));
     }
 
     #[test]

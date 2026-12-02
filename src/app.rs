@@ -360,17 +360,18 @@ fn phase_display_label(state: &ProjectState) -> String {
         return "Complete".to_string();
     }
     // A custom or bracket project's active phase is no `PhaseNum` (D-17): draw
-    // the id the project writes (`PAUTH: Login`, `P[GSD.02] 05: Real work`),
+    // the id the project writes, bare (`AUTH: Login`, `[GSD.02] 05: Real work`),
     // named by the roadmap row the identity layer finds for it. A numeric id
-    // takes the established path below, so its label is byte-identical.
+    // takes the established path below and keeps its `P`, so its label is
+    // byte-identical.
     let active_id = state.active_phase_id();
     if crate::state_reader::phase_num::PhaseNum::parse(&active_id).is_none() {
         let phase_name = state
             .roadmap_phase(&active_id)
             .map(|p| p.name.as_str())
             .unwrap_or("Unknown");
-        let shown = state.identity.display_id(&active_id).unwrap_or(active_id);
-        return format!("P{shown}: {phase_name}");
+        let shown = state.identity.phase_label(&active_id);
+        return format!("{shown}: {phase_name}");
     }
     let phase_num = state.active_phase_number();
     let phase_name = state
@@ -467,16 +468,16 @@ pub fn format_workstream_display(
     } else {
         ""
     };
-    // The focus is an id (D-17): a numeric one draws as it always did; a custom
-    // or bracket one as the project writes it (`PAUTH: Login`).
+    // The focus is an id (D-17): a numeric one draws as it always did (`P5`); a
+    // custom or bracket one as the project writes it, bare (`AUTH: Login`).
     match ws.focus_phase_id(now) {
         Some(id) => {
             let name = ws
                 .focus_phase(now)
                 .map(|phase| phase.name.as_str())
                 .unwrap_or("Unknown");
-            let number = ws.state.identity.display_id(&id).unwrap_or(id);
-            format!("{marker} {recovered}{label} P{number}: {name}")
+            let shown = ws.state.identity.phase_label(&id);
+            format!("{marker} {recovered}{label} {shown}: {name}")
         }
         None => format!("{marker} {recovered}{label}"),
     }
@@ -4790,7 +4791,7 @@ mod tests {
             ("phases/CCM-AUTH-login/AUTH-CONTEXT.md", "# Context\n"),
         ]);
         let state = state_reader::parse_project_state(&dir.path().join(".planning"));
-        assert_eq!(format_phase_display(&state), "PAUTH: Login");
+        assert_eq!(format_phase_display(&state), "AUTH: Login");
     }
 
     #[test]
@@ -4819,7 +4820,7 @@ mod tests {
         let state = state_reader::parse_project_state(&dir.path().join(".planning"));
         let ws = &state.workstreams[0];
         let line = format_workstream_display(ws, chrono::Utc::now());
-        assert!(line.ends_with("PPRODUCT-BOUNDARY: Boundary"), "{line:?}");
+        assert!(line.ends_with(" PRODUCT-BOUNDARY: Boundary"), "{line:?}");
     }
 
     #[test]
@@ -4840,7 +4841,7 @@ mod tests {
             ),
         ]);
         let state = state_reader::parse_project_state(&dir.path().join(".planning"));
-        assert_eq!(format_phase_display(&state), "P[GSD.02] 05: Real work");
+        assert_eq!(format_phase_display(&state), "[GSD.02] 05: Real work");
     }
 
     #[test]

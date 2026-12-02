@@ -788,6 +788,36 @@ impl IdentityContext {
         display_for(self.config.convention, id)
     }
 
+    /// Whether a label draws `id` as a phase number behind `P` (`P5`, `P07.1`).
+    /// False for a bracket project's id that has a display form and for a custom
+    /// project's id that is not legacy-shaped (`AUTH`, `PRODUCT-PRICING`); true
+    /// for every other id, so a numeric project's labels never change and a
+    /// legacy-shaped id declared in a custom project still reads `P2` (quick
+    /// 261201-nhc, phase-40 UAT test 14). Display only, never an identity, key,
+    /// path or command argument.
+    pub fn is_numbered(&self, id: &str) -> bool {
+        if self.is_bracket() {
+            return self.display_id(id).is_none();
+        }
+        if self.is_custom() {
+            return is_legacy_shaped(id);
+        }
+        true
+    }
+
+    /// The label form of a phase id: `P` followed by the id when it is a phase
+    /// number ([`Self::is_numbered`]), else the project's own form bare
+    /// (`AUTH`, `[GSD.02] 05`). Unescaped, like [`Self::display_id`], so callers
+    /// keep escaping it. Display only, never an identity, key, path or command
+    /// argument (quick 261201-nhc, T-40-06).
+    pub fn phase_label(&self, id: &str) -> String {
+        if self.is_numbered(id) {
+            format!("P{id}")
+        } else {
+            self.display_id(id).unwrap_or_else(|| id.to_string())
+        }
+    }
+
     /// The comparison key of the bracket phase `query` names, folded and de-padded
     /// ([`bracket_key`]): a qualified query (`GSD.02-05`, `gsd.02-5`) as itself, a
     /// bare token (`5`, `05`, `05.03`) qualified with the active milestone. `None` outside a bracket project, for a display-form or
@@ -1948,6 +1978,40 @@ mod tests {
             project_code: Some("GSD".to_string()),
         };
         IdentityContext::build(config, None, Path::new("/nonexistent"), milestone)
+    }
+
+    #[test]
+    fn a_phase_label_prefixes_numbers_and_shows_custom_and_bracket_ids_bare() {
+        let plain = IdentityContext::default();
+        for (id, label) in [
+            ("5", "P5"),
+            ("07.1", "P07.1"),
+            ("3-01", "P3-01"),
+            ("AUTH", "PAUTH"),
+        ] {
+            assert_eq!(plain.phase_label(id), label);
+            assert!(plain.is_numbered(id));
+        }
+
+        let custom = IdentityContext {
+            config: custom_config(Some("CCM")),
+            ..Default::default()
+        };
+        for (id, label, numbered) in [
+            ("AUTH", "AUTH", false),
+            ("PRODUCT-PRICING", "PRODUCT-PRICING", false),
+            ("2", "P2", true),
+            ("07.1", "P07.1", true),
+        ] {
+            assert_eq!(custom.phase_label(id), label);
+            assert_eq!(custom.is_numbered(id), numbered);
+        }
+
+        let bracket = bracket_ctx("v2.0");
+        for (id, label) in [("GSD.02-05", "[GSD.02] 05"), ("GSD.01-05", "[GSD.01] 05")] {
+            assert_eq!(bracket.phase_label(id), label);
+            assert!(!bracket.is_numbered(id));
+        }
     }
 
     #[test]

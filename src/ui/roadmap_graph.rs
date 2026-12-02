@@ -485,6 +485,10 @@ pub struct PhaseFacts {
     /// `phase_key` of the raw id (logic only).
     pub key: String,
     pub id: String,
+    /// Whether `id` is a phase number that prose draws behind `P` (`P26`).
+    /// False for a custom or bracket id, set by the Roadmap's identity
+    /// post-pass; true from [`layout_list`] (quick 261201-nhc).
+    pub numbered: bool,
     pub name: String,
     pub goal: Option<String>,
     pub band: Option<usize>,
@@ -1058,6 +1062,7 @@ pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> Ro
             PhaseFacts {
                 key: scoped_key(node.scope, node.id),
                 id: labels[u].clone(),
+                numbered: true,
                 name: esc(node.name),
                 goal: node.goal.map(|g| String::from(g.shown())),
                 band: band_of[u],
