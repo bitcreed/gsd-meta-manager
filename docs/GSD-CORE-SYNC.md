@@ -1954,8 +1954,10 @@ Then, in priority order:
      driverctl gap rounds, the TUI hints and the queue keyword fallback.
    - Consumers: archive, workstream focus (`focus_phase_id`), browser, worktree
      progress, agent and fixer attribution, `status` / `next` / `inbox` JSON with
-     an additive `display_id`, and the TUI display forms (`PAUTH: Login`,
-     `P[GSD.02] 05: Real work`).
+     an additive `display_id`, and the TUI display forms (`AUTH: Login`,
+     `[GSD.02] 05: Real work`; numeric phases keep `P5`, and the `P` before
+     custom and bracket ids was dropped at quick task 261201-nhc after phase-40
+     UAT test 14).
    - Oracle fixtures: nine `custom_` and six `bracket_` router fixtures in
      `tests/driver_router_conformance.rs`, and the owner trees `custom-ids`,
      `bracket-ids` and `bracket-legacy-window`, all agreeing with the installed

@@ -801,11 +801,14 @@ impl RoadmapView<'_> {
                 spans.push(Span::styled(format!(" {PARALLEL_SEP} "), dim()));
             }
             spans.push(Span::styled(p.status.glyph(), glyph_style(p.status)));
-            // A workstream's phase names its workstream (`ws v0.14 P26 …`): a
-            // bare `26` could be any roadmap's, and two roadmaps can both be
-            // working a Phase 16.
+            // A workstream's phase names its workstream (`ws v0.14 P26 …`, a
+            // custom id `ws v1.0 AUTH …`): a bare `26` could be any roadmap's,
+            // and two roadmaps can both be working a Phase 16.
             let mut text = match &p.scope {
-                Some(scope) => format!(" {} P{} {}", scope.tag, p.id, p.name),
+                Some(scope) => {
+                    let prefix = if p.numbered { "P" } else { "" };
+                    format!(" {} {prefix}{} {}", scope.tag, p.id, p.name)
+                }
                 None => format!("{} {}", p.id, p.name),
             };
             if p.status == PhaseStatus::Active {
@@ -3169,6 +3172,57 @@ mod tests {
             ],
         };
         layout_list(&input, &HashSet::new())
+    }
+
+    /// quick 261201-nhc: a workstream's Start-now entry draws a phase number
+    /// behind `P` (`P26`) and a custom id bare (`AUTH`).
+    #[test]
+    fn a_workstream_start_now_entry_draws_a_custom_id_bare() {
+        let scope = roadmap_graph::Scope {
+            id: "ws-a".to_string(),
+            marker: "ws".to_string(),
+            tag: "ws v1.0".to_string(),
+            status: "executing".to_string(),
+        };
+        let deps: Vec<String> = Vec::new();
+        let node = |id, name| ListNode {
+            id,
+            name,
+            deps: &deps,
+            band: None,
+            marker: PhaseMarker::Future,
+            done: false,
+            plans: None,
+            goal: None,
+            planned: false,
+            badge: None,
+            scope: Some(&scope),
+        };
+        let input = ListInput {
+            nodes: vec![node("AUTH", "Login"), node("26", "Billing")],
+            bands: Vec::new(),
+        };
+        let mut model = layout_list(&input, &HashSet::new());
+        let auth = model
+            .phases
+            .iter_mut()
+            .find(|p| p.id == "AUTH")
+            .expect("the AUTH phase");
+        auth.numbered = false;
+        assert!(model.phases.iter().any(|p| p.id == "26" && p.numbered));
+        assert_eq!(model.start_now.len(), 2, "both phases are ready");
+
+        let mut state = RoadmapViewState::default();
+        let buf = render(&model, None, 140, 30, &mut state);
+        let (list, _) = panes(Rect::new(0, 0, 140, 30));
+        let text = rect_text(&buf, list);
+        let start = text
+            .iter()
+            .find(|l| l.contains("Start now:"))
+            .unwrap_or_else(|| panic!("no Start now line:\n{}", text.join("\n")));
+        assert!(start.contains("ws v1.0 AUTH Login"), "{start}");
+        assert!(start.contains("ws v1.0 P26 Billing"), "{start}");
+        assert!(!start.contains("PAUTH"), "{start}");
     }
 
     #[test]
