@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "batch_id": "261201-nhb",
+  "created_at": "2026-12-01T22:54:23.787Z",
+  "options": {},
+  "base_revision": "f0b4e33b7ddc3c76b08e6d9906484cf283384dfc",
+  "head_revision": "722bf24ab7f901fe4e1e701b446248028c604f89",
+  "items": [
+    {
+      "quick_id": "261201-nhc",
+      "client_id": null,
+      "description": "Phase-label fix from UAT (phase 40, UAT test 14): custom and bracket phase labels drop the numeric `P` prefix. Keep `P34` for numeric/decimal phases; show custom and bracket ids bare (`PRODUCT-PRICING: Pricing`, `[GSD.02] 05: Real work`). `ph PRODUCT-BOUNDA…` truncated is fine. Apply everywhere the prefix is built (see phase 40 summaries and src/state_reader/phase_identity.rs). Afterwards record UAT test 14 in .planning/phases/40-custom-and-bracket-phase-identity/40-UAT.md as passed (user decision + fix commit) via the gsd-tools verb the verify workflow uses, then run the gsd-tools verb that completes phase 40 UAT (`phase uat-passed 40` or equivalent). Do not move STATE.md's current phase away from 39 `verifying`.",
+      "status": "complete",
+      "depends_on": [],
+      "planned_files": [
+        "src/state_reader/phase_identity.rs",
+        "src/app.rs",
+        "src/ui/screens/detail.rs",
+        "src/ui/roadmap_graph.rs",
+        "src/ui/roadmap_view.rs",
+        "docs/GSD-CORE-SYNC.md",
+        ".planning/phases/40-custom-and-bracket-phase-identity/40-UAT.md",
+        ".planning/STATE.md"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 0,
+      "commit": "cb5a1a02",
+      "failure_reason": null
+    },
+    {
+      "quick_id": "261201-nhd",
+      "client_id": null,
+      "description": "Inbox text output for bracket phases: `inbox` text output still shows bracket phases as `GSD.02-05`; use the display form consistent with task 1. `--json` keeps existing keys (`display_id` already exists).",
+      "status": "complete",
+      "depends_on": [
+        "261201-nhc"
+      ],
+      "planned_files": [
+        "src/inbox.rs",
+        "src/state_reader/owner_items/mod.rs",
+        "src/ui/screens/owner_block.rs",
+        "src/ui/screens/owner_actions.rs",
+        "src/ui/screens/inbox.rs",
+        "src/ui/screens/detail.rs",
+        "tests/inbox_cli.rs",
+        "docs/SCRIPTING.md"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 3,
+      "commit": "de66985c",
+      "failure_reason": null
+    },
+    {
+      "quick_id": "261201-nhe",
+      "client_id": null,
+      "description": "Owner inbox gaps (docs/GSD-CORE-SYNC.md `## Next sync` item 11 note, from 261201-aox): session and claimed handoffs get no run command, and the role's `.continue-here` file isn't shown. Do what gsd-core v1.24.0 supports (~/projects/node/gsd-core tag v1.24.0, read only): offer an upstream resume path if one exists, otherwise show the reason in the row. Update the item 11 note in docs/GSD-CORE-SYNC.md `## Next sync`.",
+      "status": "complete",
+      "depends_on": [],
+      "planned_files": [
+        "src/state_reader/session_handoffs.rs",
+        "src/state_reader/owner_items/handoff.rs",
+        "src/state_reader/owner_items/rules.rs",
+        "src/state_reader/owner_items/mod.rs",
+        "src/state_reader/owner_items/labels.rs",
+        "src/ui/screens/owner_actions.rs",
+        "src/ui/screens/inbox.rs",
+        "src/ui/screens/detail.rs",
+        "src/inbox.rs",
+        "tests/owner_digest.rs",
+        "docs/GSD-CORE-SYNC.md",
+        "docs/OWNER-INBOX.md",
+        "docs/SCRIPTING.md"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 1,
+      "commit": "af358ec8",
+      "failure_reason": null
+    },
+    {
+      "quick_id": "261201-nhf",
+      "client_id": null,
+      "description": "Global-layer leftovers (item 10 note, from 261201-aoy): spread a global array under a project object the way gsd-core's loader does, and stop a project `commit_docs: null` row from showing the built-in default. Verify both against the installed loader on scratch configs. Update the item 10 note in docs/GSD-CORE-SYNC.md `## Next sync`.",
+      "status": "complete",
+      "depends_on": [],
+      "planned_files": [
+        "src/state_reader/config_json.rs",
+        "src/ui/screens/detail.rs",
+        "docs/GSD-CORE-SYNC.md"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 2,
+      "commit": "03940821",
+      "failure_reason": null
+    },
+    {
+      "quick_id": "261201-nhg",
+      "client_id": null,
+      "description": "Wall-clock test audit: find remaining tests asserting on wall-clock time (elapsed < N, timeouts as pass conditions) and convert each one that can flake under load to a deterministic check (work budgets, counters, channels), as 261201-bw9 did. Leave robust real-timeout tests alone and list them in the summary.",
+      "status": "complete",
+      "depends_on": [],
+      "planned_files": [
+        "tests/inbox_cli.rs",
+        "src/driver/steer.rs",
+        "src/input.rs",
+        "tests/driverctl_lock_race.rs",
+        "tests/driverctl_serve.rs",
+        "src/driver/lock.rs",
+        "src/oneoff/land.rs",
+        "src/envelope/ledger.rs"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 0,
+      "commit": "e95e53c6",
+      "failure_reason": null
+    }
+  ]
+}
