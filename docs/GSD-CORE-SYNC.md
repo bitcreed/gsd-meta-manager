@@ -108,7 +108,7 @@ plain `cat "$CORE/docs/CONFIGURATION.md"` or `node -p require(package.json)`
 measures the wrong tree.
 
 ```bash
-CORE=~/projects/node/gsd-core
+CORE=~/projects/oss/gsd-core
 REF=v1.25.0                          # the sync target: the next release tag
 PREV=v1.24.0                         # the previous GSD_CORE_SYNCED_COMMIT
 
@@ -146,7 +146,7 @@ git -C "$CORE" describe --tags "$C"
 throwaway bare clone that borrows its objects, and set `CORE` to the clone:
 
 ```bash
-S=$(mktemp -d) && git clone --bare --reference ~/projects/node/gsd-core \
+S=$(mktemp -d) && git clone --bare --reference ~/projects/oss/gsd-core \
   https://github.com/open-gsd/gsd-core.git "$S/core.git"
 CORE="$S/core.git"        # then run steps 1-5; remove "$S" afterwards
 ```

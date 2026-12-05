@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 /// the local checkout's working-tree HEAD is not necessarily the sync target:
 ///
 /// ```text
-/// CORE=~/projects/node/gsd-core REF=v1.24.0
+/// CORE=~/projects/oss/gsd-core REF=v1.24.0
 /// git -C "$CORE" describe --tags --always "$REF"   # -> GSD_CORE_SYNCED_COMMIT
 /// git -C "$CORE" show "$REF:package.json"          # -> GSD_CORE_SYNCED_TREE_VERSION
 /// npm view @opengsd/gsd-core version               # -> GSD_CORE_SYNCED_VERSION

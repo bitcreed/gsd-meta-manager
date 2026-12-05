@@ -12972,9 +12972,9 @@ struct ConfigHelp {
     /// reproduces it rather than guessing:
     ///
     /// ```text
-    /// C=$(git -C ~/projects/node/gsd-core log --reverse --format=%H \
+    /// C=$(git -C ~/projects/oss/gsd-core log --reverse --format=%H \
     ///       -S"<dotted.key>" -- docs/CONFIGURATION.md src/ | head -1)
-    /// git -C ~/projects/node/gsd-core tag --contains "$C" --sort=v:refname | head -1
+    /// git -C ~/projects/oss/gsd-core tag --contains "$C" --sort=v:refname | head -1
     /// ```
     ///
     /// It is a `&'static str` this build authored, exactly like `summary` and
