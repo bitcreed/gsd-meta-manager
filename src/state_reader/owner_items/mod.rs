@@ -460,6 +460,9 @@ pub enum Kind {
     Handoff,
     Checkpoint,
     ContextQuestions,
+    /// A workstream whose milestone shipped: it awaits a next milestone or its
+    /// own close (`/gsd-workstreams complete`).
+    WorkstreamIdle,
 }
 
 impl Kind {
@@ -472,6 +475,7 @@ impl Kind {
             Kind::Handoff => "handoff",
             Kind::Checkpoint => "checkpoint",
             Kind::ContextQuestions => "context_questions",
+            Kind::WorkstreamIdle => "workstream_idle",
         }
     }
 }
@@ -520,6 +524,11 @@ pub enum RunVerb {
     PlanPhaseGaps,
     Debug,
     ResumeWork,
+    /// `/gsd-new-milestone --ws <name>`: the next milestone of an idle workstream.
+    NewMilestone,
+    /// `/gsd-workstreams complete <name>`: close an idle workstream. The name is
+    /// the command's positional argument, held in `workstream`.
+    CompleteWorkstream,
 }
 
 /// The typed command of a group: the verb, the phase token as the reader carries
@@ -544,6 +553,15 @@ impl std::fmt::Display for RunCommand {
             RunVerb::PlanPhaseGaps => write!(f, "/gsd-plan-phase {phase} --gaps")?,
             RunVerb::Debug => write!(f, "/gsd-debug")?,
             RunVerb::ResumeWork => write!(f, "/gsd-resume-work")?,
+            RunVerb::NewMilestone => write!(f, "/gsd-new-milestone")?,
+            RunVerb::CompleteWorkstream => {
+                // The name is positional here, never `--ws`.
+                write!(f, "/gsd-workstreams complete")?;
+                if let Some(ws) = &self.workstream {
+                    write!(f, " {ws}")?;
+                }
+                return Ok(());
+            }
         }
         if let Some(ws) = &self.workstream {
             write!(f, " --ws {ws}")?;
@@ -816,6 +834,14 @@ mod tests {
             run(RunVerb::PlanPhaseGaps, Some("16"), Some("ws1")),
             "/gsd-plan-phase 16 --gaps --ws ws1"
         );
+        assert_eq!(
+            run(RunVerb::NewMilestone, None, Some("ws1")),
+            "/gsd-new-milestone --ws ws1"
+        );
+        assert_eq!(
+            run(RunVerb::CompleteWorkstream, None, Some("ws1")),
+            "/gsd-workstreams complete ws1"
+        );
         assert_eq!(run(RunVerb::Debug, None, None), "/gsd-debug");
         assert_eq!(run(RunVerb::ResumeWork, None, None), "/gsd-resume-work");
         assert_eq!(
@@ -864,6 +890,7 @@ mod tests {
             (Kind::Handoff, "handoff"),
             (Kind::Checkpoint, "checkpoint"),
             (Kind::ContextQuestions, "context_questions"),
+            (Kind::WorkstreamIdle, "workstream_idle"),
         ];
         for (kind, token) in all {
             assert_eq!(kind.as_str(), token);

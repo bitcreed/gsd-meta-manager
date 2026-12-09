@@ -1144,6 +1144,88 @@ fn checkpoint_groups(
     }
 }
 
+/// One Decide group per workstream whose milestone is terminal (`Awaiting next
+/// milestone`, `milestone complete`): GSD's `complete-milestone --ws` closes the
+/// milestone, never the workstream, so the directory idles until the owner starts
+/// the next milestone or closes it.
+///
+/// Read from the workstream's own STATE.md `status` only: its `progress:` block is
+/// stale once the milestone is archived and never decides anything here. The
+/// workstream's whole milestone is done, so the group names no phase. Two commands
+/// are offered in the item text; the group's `run` is the non-destructive one
+/// (`/gsd-new-milestone --ws <name>`) [inferred: closing moves the directory, so it
+/// is typed by hand]. A closed workstream is no longer under `workstreams/`, so it
+/// has no group. Same-workstream open items (deferred included) are named, since
+/// closing moves their paths [inferred: todos live outside the workstream and are
+/// not counted].
+fn workstream_idle_groups(digest: &mut OwnerDigest, state: &ProjectState) {
+    for ws in &state.workstreams {
+        if !is_workstream_name(&ws.name)
+            || !crate::state_reader::state_md::is_milestone_terminal(&ws.state.status)
+        {
+            continue;
+        }
+        let name = &ws.name;
+        let pointing: usize = digest
+            .groups
+            .iter()
+            .filter(|g| {
+                g.workstream.as_deref() == Some(name.as_str())
+                    && matches!(g.scope, Scope::Current)
+                    && !g.acknowledged
+            })
+            .map(|g| g.items.len())
+            .sum();
+        let mut reason = format!(
+            "Start the next milestone with /gsd-new-milestone --ws {name}, or close the \
+             workstream with /gsd-workstreams complete {name}"
+        );
+        if pointing > 0 {
+            reason.push_str(&format!(
+                "; {pointing} open item(s) point into it and closing moves their paths to \
+                 .planning/milestones/ws-{name}-<date>/"
+            ));
+        }
+        let item = signal_item(
+            "STATE.md#idle".to_owned(),
+            format!("Workstream {name} is idle: its milestone is done"),
+            ws.state.status.clone(),
+            Some(reason),
+        );
+        let run = RunCommand {
+            verb: RunVerb::NewMilestone,
+            phase: None,
+            workstream: Some(name.clone()),
+            role: None,
+        };
+        digest.groups.push(OwnerGroup {
+            lane: Lane::Decide,
+            kind: Kind::WorkstreamIdle,
+            scope: Scope::Current,
+            workstream: Some(name.clone()),
+            phase: String::new(),
+            phase_name: String::new(),
+            file: format!(".planning/workstreams/{name}/STATE.md"),
+            file_status: ws.state.status.clone(),
+            closes_phase: false,
+            bookkeeping_only: false,
+            acknowledged: false,
+            age_days: None,
+            stale: false,
+            command: Some(run.to_string()),
+            run: Some(run),
+            supersedes: Vec::new(),
+            counts: GroupCounts {
+                checks: 1,
+                failed: 0,
+                gaps: 0,
+                unreadable: 0,
+            },
+            items: vec![item],
+        });
+    }
+}
+
 /// The caller-supplied inputs the group builders share.
 struct Context {
     now: DateTime<Utc>,
@@ -1227,6 +1309,7 @@ pub(super) fn build_digest_with(
     context_groups(&mut digest, &open.context_files, state, &ctx);
     handoff_groups(&mut digest, &pause.handoffs, state, &ctx);
     checkpoint_groups(&mut digest, &pause.checkpoints, state, &ctx);
+    workstream_idle_groups(&mut digest, state);
     digest.groups.sort_by_key(sort_key);
     digest.closes_after = super::gate::closes_after(&digest.groups, state);
 
@@ -3045,5 +3128,107 @@ mod tests {
         assert_eq!(group.phase, "03-01", "it used to read as phase 03");
         assert_eq!(group.phase_name, "Alpha");
         assert_eq!(group.command.as_deref(), Some("/gsd-verify-work 3-01"));
+    }
+
+    // ---- idle workstreams: a terminal milestone, no close yet ----
+
+    fn put(path: &std::path::Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    /// A project whose `imaging` workstream carries `status` and the stale
+    /// `progress:` block GSD leaves behind (11 phases, 4 done).
+    fn project_with_workstream(status: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let planning = dir.path().join(".planning");
+        put(
+            &planning.join("STATE.md"),
+            "---\nstatus: executing\nmilestone: v2.0\n---\n",
+        );
+        put(
+            &planning.join("workstreams/imaging/STATE.md"),
+            &format!(
+                "---\nstatus: {status}\nmilestone: v1.5\nprogress:\n  total_phases: 11\n  \
+                 completed_phases: 4\n---\n"
+            ),
+        );
+        dir
+    }
+
+    fn idle_digest(dir: &std::path::Path) -> OwnerDigest {
+        let planning = dir.join(".planning");
+        let state = crate::state_reader::parse_project_state(&planning);
+        crate::state_reader::owner_items::read_owner_digest(&planning, &state, now(), 30)
+    }
+
+    fn idle_groups(d: &OwnerDigest) -> Vec<&OwnerGroup> {
+        d.groups
+            .iter()
+            .filter(|g| g.kind == Kind::WorkstreamIdle)
+            .collect()
+    }
+
+    #[test]
+    fn a_terminal_workstream_gets_a_hint_offering_both_commands() {
+        for status in ["Awaiting next milestone", "v1.5 milestone complete"] {
+            let dir = project_with_workstream(status);
+            let d = idle_digest(dir.path());
+            let groups = idle_groups(&d);
+            assert_eq!(groups.len(), 1, "{status}");
+            let g = groups[0];
+            assert_eq!(g.lane, Lane::Decide);
+            assert_eq!(g.workstream.as_deref(), Some("imaging"));
+            assert_eq!(g.file, ".planning/workstreams/imaging/STATE.md");
+            assert_eq!(
+                g.command.as_deref(),
+                Some("/gsd-new-milestone --ws imaging")
+            );
+            let text = g.items[0].reason.as_deref().unwrap();
+            assert!(text.contains("/gsd-new-milestone --ws imaging"), "{text}");
+            assert!(text.contains("/gsd-workstreams complete imaging"), "{text}");
+            // The stale progress block (4 of 11) never reaches the hint.
+            assert!(!text.contains("11") && !text.contains("4 of"), "{text}");
+            assert_eq!(d.decide, 1);
+        }
+    }
+
+    #[test]
+    fn an_active_workstream_gets_no_hint() {
+        let dir = project_with_workstream("executing");
+        assert!(idle_groups(&idle_digest(dir.path())).is_empty());
+    }
+
+    #[test]
+    fn a_closed_workstream_has_no_hint() {
+        let dir = project_with_workstream("Awaiting next milestone");
+        assert_eq!(idle_groups(&idle_digest(dir.path())).len(), 1);
+        // `/gsd-workstreams complete` moves it under milestones/ws-<name>-<date>/.
+        let planning = dir.path().join(".planning");
+        let archive = planning.join("milestones/ws-imaging-2026-12-09");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::rename(planning.join("workstreams/imaging"), &archive).unwrap();
+        assert!(idle_groups(&idle_digest(dir.path())).is_empty());
+    }
+
+    #[test]
+    fn the_hint_notes_open_items_that_closing_would_move() {
+        let mut st = state();
+        st.workstreams
+            .push(crate::state_reader::workstreams::WorkstreamState {
+                name: "imaging".to_owned(),
+                state: ProjectState {
+                    status: "Awaiting next milestone".to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        let mut f = file(vec![row("1", "pending", Category::Pending)]);
+        f.workstream = Some("imaging".to_owned());
+        let d = build_digest(vec![f], OpenScan::default(), &st, now(), 30);
+        let g = idle_groups(&d)[0];
+        let text = g.items[0].reason.as_deref().unwrap();
+        assert!(text.contains("1 open item(s)"), "{text}");
+        assert!(text.contains("ws-imaging-<date>"), "{text}");
     }
 }

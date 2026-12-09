@@ -577,6 +577,12 @@ pub fn ack_target_for(
                 "Cannot acknowledge deferred items: gsd-core has no category for it".to_owned(),
             )
         }
+        Kind::WorkstreamIdle => {
+            return Err(
+                "Cannot acknowledge an idle workstream: start its next milestone or close it"
+                    .to_owned(),
+            )
+        }
     };
     let refused =
         |what: &str, value: &str| format!("Refused: {value} is not a safe {what}; nothing started");
