@@ -6,9 +6,11 @@
 //! `prompt` and `DEFERRED_PREFIX`, through the real `gsd-tools` and `bash`:
 //!
 //! 1. `query init.verify-work` finds the phase for the argument every outcome builds;
-//! 2. verify-work's own argument parse (the two pipelines pinned below, asserted
-//!    verbatim against the installed `verify-work.md`) gives no `xargs` warning and
-//!    resolves the workstream to the group's own, even for hostile check text;
+//! 2. verify-work's own argument parse (the four lines pinned below, asserted
+//!    verbatim against the installed `verify-work.md`; gsd-core 1.25.0, #6684, takes
+//!    only the first token as the phase argument and prints a notice for the rest)
+//!    gives the command's own phase token, no stderr output and the group's own
+//!    workstream, even for hostile check text, and prints that notice;
 //! 3. a UAT row recorded in the encoding the instruction asks for (`result: skipped`,
 //!    `reason:` the product's own `recorded_reason`, `Deferred follow-up: will not
 //!    do. Owner’s note: “““...”””` with the owner's quoted note between typographic
@@ -48,12 +50,23 @@ use tempfile::TempDir;
 const ALLOW_MISSING_ORACLE: &str = "GSD_META_MANAGER_ALLOW_MISSING_ORACLE";
 
 /// verify-work's workstream parse, verbatim from `workflows/verify-work.md`
-/// (gsd-core 1.23.0, step `initialize`). A sync that rewords it fails
+/// (gsd-core 1.25.0, step `initialize`). A sync that rewords it fails
 /// [`the_installed_verify_work_still_parses_arguments_this_way`] loudly.
 const WS_PIPELINE: &str = r#"GSD_WS=$(echo " $GSD_ARGS" | sed -nE 's/.* --ws +["'\'']?([A-Za-z0-9][A-Za-z0-9._-]*).*/--ws \1/p' | head -1)"#;
 
-/// verify-work's phase-argument parse, verbatim from the same step.
-const PHASE_ARG_PIPELINE: &str = r#"PHASE_ARG=$(echo "$GSD_ARGS" | sed -E 's/--ws[[:space:]]+("[^"]*"|'\''[^'\'']*'\''|[A-Za-z0-9._-]+)//g' | xargs)"#;
+/// verify-work's text left after the `--ws` words are removed, verbatim from the same
+/// step (gsd-core 1.25.0, #6684).
+const TXT_PIPELINE: &str = r#"_GSD_TXT=$(echo "$GSD_ARGS" | tr -d '\r' | sed -E 's/--ws[[:space:]]+("[^"]*"|'\''[^'\'']*'\''|[A-Za-z0-9._-]+)/ /g')"#;
+
+/// verify-work's phase argument: the first token of that text (#6684; gsd-core 1.24.0
+/// and older ran `sed | xargs` over the whole text instead).
+const PHASE_ARG_PIPELINE: &str = r#"PHASE_ARG=$(echo "$_GSD_TXT" | awk 'NF{print $1; exit}')"#;
+
+/// The notice verify-work prints when anything follows the phase argument (#6684).
+const NOTICE_PIPELINE: &str = r#"if [ "$(echo "$_GSD_TXT" | wc -w)" -gt 1 ]; then echo "Extra text after the phase argument was ignored."; fi"#;
+
+/// What [`NOTICE_PIPELINE`] prints.
+const NOTICE_TEXT: &str = "Extra text after the phase argument was ignored.";
 
 fn now() -> DateTime<Utc> {
     "2026-11-14T00:00:00Z".parse().unwrap()
@@ -252,12 +265,24 @@ fn cases(root: &Path, workstream: Option<&str>, phase: &str) -> Vec<Case> {
     out
 }
 
+/// What verify-work's argument parse yields for one launch.
+struct Parsed {
+    /// The workstream word (`GSD_WS` without `--ws `), or empty.
+    workstream: String,
+    /// The phase argument: the first token (#6684).
+    phase_arg: String,
+    /// Whether the extra-text notice was printed.
+    notice: bool,
+    stderr: String,
+}
+
 /// verify-work's own argument parse, run through `bash` exactly as the workflow
-/// spells it: `(workstream word, phase argument, stderr)`.
-fn parse_like_verify_work(args: &str) -> (String, String, String) {
+/// spells it (the four pinned lines, verbatim and in the workflow's order). The
+/// notice is kept apart from the two values.
+fn parse_like_verify_work(args: &str) -> Parsed {
     let script = format!(
-        "GSD_WS=\"\"\n{WS_PIPELINE}\n{PHASE_ARG_PIPELINE}\n\
-         printf '%s\\n' \"${{GSD_WS##* }}\"\nprintf '%s' \"$PHASE_ARG\""
+        "GSD_WS=\"\"\n{WS_PIPELINE}\n{TXT_PIPELINE}\n{PHASE_ARG_PIPELINE}\n{NOTICE_PIPELINE}\n\
+         printf 'WS=%s\\n' \"${{GSD_WS##* }}\"\nprintf 'PHASE=%s\\n' \"$PHASE_ARG\""
     );
     let output = Command::new("bash")
         .arg("-c")
@@ -266,12 +291,22 @@ fn parse_like_verify_work(args: &str) -> (String, String, String) {
         .output()
         .expect("bash runs");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let (ws, phase_arg) = stdout.split_once('\n').unwrap_or((&stdout, ""));
-    (
-        ws.to_owned(),
-        phase_arg.to_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    let mut parsed = Parsed {
+        workstream: String::new(),
+        phase_arg: String::new(),
+        notice: false,
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    };
+    for line in stdout.lines() {
+        if let Some(ws) = line.strip_prefix("WS=") {
+            parsed.workstream = ws.to_owned();
+        } else if let Some(phase) = line.strip_prefix("PHASE=") {
+            parsed.phase_arg = phase.to_owned();
+        } else if line == NOTICE_TEXT {
+            parsed.notice = true;
+        }
+    }
+    parsed
 }
 
 #[test]
@@ -289,7 +324,8 @@ fn init_verify_work_finds_the_phase_for_every_outcome() {
         assert_eq!(cases.len(), 6, "three outcomes for a phase and a check");
         for case in cases {
             // The argument verify-work passes on, resolved the way it resolves it.
-            let (ws, phase_arg, _) = parse_like_verify_work(&case.args);
+            let parsed = parse_like_verify_work(&case.args);
+            let (ws, phase_arg) = (parsed.workstream, parsed.phase_arg);
             assert_eq!(
                 Some(ws.as_str()).filter(|word| !word.is_empty()),
                 case.workstream.as_deref(),
@@ -337,7 +373,12 @@ fn the_installed_verify_work_still_parses_arguments_this_way() {
     // A gsd-core install carries its workflows; a missing one is a broken oracle.
     let text = std::fs::read_to_string(workflow)
         .unwrap_or_else(|err| panic!("cannot read {}: {err}", workflow.display()));
-    for pinned in [WS_PIPELINE, PHASE_ARG_PIPELINE] {
+    for pinned in [
+        WS_PIPELINE,
+        TXT_PIPELINE,
+        PHASE_ARG_PIPELINE,
+        NOTICE_PIPELINE,
+    ] {
         assert!(
             text.contains(pinned),
             "the installed {} no longer holds the pinned argument parse; re-check the \
@@ -358,21 +399,30 @@ fn the_argument_parse_takes_the_prompt_without_warnings_or_a_foreign_workstream(
     ] {
         let (_guard, root) = temp_project(fixture);
         for case in cases(&root, workstream, phase) {
-            let (ws, phase_arg, stderr) = parse_like_verify_work(&case.args);
+            let parsed = parse_like_verify_work(&case.args);
             assert!(
-                stderr.is_empty(),
-                "{}: the parse warned: {stderr}",
-                case.label
+                parsed.stderr.is_empty(),
+                "{}: the parse warned: {}",
+                case.label,
+                parsed.stderr
             );
             assert_eq!(
-                ws,
+                parsed.workstream,
                 workstream.unwrap_or_default(),
                 "{}: the workstream is the group's own",
                 case.label
             );
+            assert_eq!(
+                parsed.phase_arg, case.phase,
+                "{}: the first token is the command's own phase token",
+                case.label
+            );
+            // Every settle launch carries an instruction after the phase, so
+            // verify-work prints its notice (#6684); the instruction says it
+            // does not cancel it.
             assert!(
-                phase_arg.starts_with(&case.phase),
-                "{}: the phase leads the argument: {phase_arg}",
+                parsed.notice,
+                "{}: the extra-text notice was not printed",
                 case.label
             );
         }
@@ -410,10 +460,18 @@ fn the_argument_parse_takes_the_prompt_without_warnings_or_a_foreign_workstream(
             choice.reason = clean(hostile, REASON_MAX_CHARS);
             let full = prompt(&target, &choice);
             let args = full.strip_prefix("/gsd-verify-work ").unwrap();
-            let (ws, phase_arg, stderr) = parse_like_verify_work(args);
-            assert!(stderr.is_empty(), "{full}: the parse warned: {stderr}");
-            assert_eq!(ws, "", "{full}: free text must not name a workstream");
-            assert!(phase_arg.starts_with("01 "), "{full}: {phase_arg}");
+            let parsed = parse_like_verify_work(args);
+            assert!(
+                parsed.stderr.is_empty(),
+                "{full}: the parse warned: {}",
+                parsed.stderr
+            );
+            assert_eq!(
+                parsed.workstream, "",
+                "{full}: free text must not name a workstream"
+            );
+            assert_eq!(parsed.phase_arg, "01", "{full}");
+            assert!(parsed.notice, "{full}: no notice");
         }
     }
 }

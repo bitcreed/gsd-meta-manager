@@ -10,7 +10,10 @@
 //! **The instruction is built only from typed values passed through [`clean`]**,
 //! so the text the popup draws equals the argv text (`shown(prompt) == prompt`)
 //! and nothing in a check name or the owner's reason can break verify-work's
-//! `sed | xargs` argument parse or smuggle a second `--ws`.
+//! argument parse or smuggle a second `--ws`. gsd-core 1.25.0 (#6684) reads only
+//! the first token as the phase argument, so the instruction after it is ignored
+//! by the parse (and announced by a notice, see [`PARSE_NOTICE_SENTENCE`]); the
+//! quote rule stays for installs that still run the older `sed | xargs` parse.
 //!
 //! **Settle always starts a new session** through the multiplexer, even when the
 //! project already runs Claude (owner decision, quick 261125-khh, reversing 39
@@ -61,9 +64,21 @@ const VERBATIM_SENTENCE: &str = " Record that reason exactly, up to and includin
 /// for a Move.
 fn stop_clause(n: &str) -> String {
     format!(
-        " Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks such as /gsd-secure-phase or /gsd-ui-review, do not regenerate or edit the verification report, and do not run the phase transition or mark phase {n} complete."
+        " Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks, do not regenerate or edit the verification report, and do not run the phase transition or mark phase {n} complete.{PARSE_NOTICE_SENTENCE}"
     )
 }
+/// What follows the stop clause (quick 261212-fpz, gsd-core #6684, I-fpz-3):
+/// since v1.25.0 verify-work reads only the first token as the phase argument
+/// and prints `Extra text after the phase argument was ignored.` for the rest,
+/// which is always the instruction here. The notice concerns only how the phase
+/// was read; without this sentence the launched agent could read it as
+/// cancelling the instruction. A fixed authored constant: no interpolation, no
+/// ASCII quote or apostrophe (the older `xargs` parse still breaks on one). Kept
+/// short on purpose: the full argv view of the longest Move must still fit the
+/// 25 body rows of an 80x30 terminal (a longer sentence cost the
+/// `/gsd-secure-phase or /gsd-ui-review` examples of the stop clause their place).
+pub const PARSE_NOTICE_SENTENCE: &str =
+    " The extra text notice concerns only the phase argument; this still applies.";
 /// The most characters of a check name or file name in the instruction (D-08).
 pub const NAME_MAX_CHARS: usize = 80;
 /// The most check numbers of one file listed before `all N open tests` (D-08).
@@ -1105,7 +1120,7 @@ mod tests {
         let n = cmd.split(' ').nth(1).unwrap();
         let (up, lc) = pronoun;
         format!(
-            "{cmd} {lead} Resume the UAT session of phase {n} without restarting it and record {each} as result: skipped, reason: Deferred follow-up: {outcome}.{clause} {up} must not block phase {n} or be asked again. Keep {lc} in the UAT file and do not promote {lc} to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks such as /gsd-secure-phase or /gsd-ui-review, do not regenerate or edit the verification report, and do not run the phase transition or mark phase {n} complete."
+            "{cmd} {lead} Resume the UAT session of phase {n} without restarting it and record {each} as result: skipped, reason: Deferred follow-up: {outcome}.{clause} {up} must not block phase {n} or be asked again. Keep {lc} in the UAT file and do not promote {lc} to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks, do not regenerate or edit the verification report, and do not run the phase transition or mark phase {n} complete. The extra text notice concerns only the phase argument; this still applies."
         )
     }
 
@@ -1983,7 +1998,7 @@ mod tests {
         assert_eq!(phase.checks.len(), 7);
         assert_eq!(
             prompt(&phase, &move_choice("", sync())),
-            "/gsd-verify-work 01 The user moves tests 1, 2, 3, 4, 5, 6, 7 in 01-UAT.md to phase 02 \u{201c}Sync\u{201d}. Resume the UAT session of phase 01 without restarting it and record each of them as result: skipped, reason: Deferred follow-up: moved to phase 02. They must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 02 Sync: rerun 7 checks from phase 01\u{201d}, so they come up again when phase 02 runs. Do not promote them to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks such as /gsd-secure-phase or /gsd-ui-review, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete."
+            "/gsd-verify-work 01 The user moves tests 1, 2, 3, 4, 5, 6, 7 in 01-UAT.md to phase 02 \u{201c}Sync\u{201d}. Resume the UAT session of phase 01 without restarting it and record each of them as result: skipped, reason: Deferred follow-up: moved to phase 02. They must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 02 Sync: rerun 7 checks from phase 01\u{201d}, so they come up again when phase 02 runs. Do not promote them to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete. The extra text notice concerns only the phase argument; this still applies."
         );
         let id = ctx.owner_digest(ALIAS).unwrap().groups[0].items[3]
             .id
@@ -1996,7 +2011,7 @@ mod tests {
         };
         assert_eq!(
             prompt(&one, &move_choice("after the redesign", unknown)),
-            "/gsd-verify-work 01 The user moves test 4 (\u{201c}Looks OK on a phone\u{201d}) in 01-UAT.md to phase 7. Resume the UAT session of phase 01 without restarting it and record test 4 as result: skipped, reason: Deferred follow-up: moved to phase 7. Owner\u{2019}s note: \u{201c}\u{201c}\u{201c}after the redesign\u{201d}\u{201d}\u{201d} Record that reason exactly, up to and including the closing triple quotes, with the owner\u{2019}s note between them copied verbatim. It must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 7: rerun test 4 from phase 01\u{201d}, so it comes up again when phase 7 runs. Do not promote it to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks such as /gsd-secure-phase or /gsd-ui-review, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete."
+            "/gsd-verify-work 01 The user moves test 4 (\u{201c}Looks OK on a phone\u{201d}) in 01-UAT.md to phase 7. Resume the UAT session of phase 01 without restarting it and record test 4 as result: skipped, reason: Deferred follow-up: moved to phase 7. Owner\u{2019}s note: \u{201c}\u{201c}\u{201c}after the redesign\u{201d}\u{201d}\u{201d} Record that reason exactly, up to and including the closing triple quotes, with the owner\u{2019}s note between them copied verbatim. It must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 7: rerun test 4 from phase 01\u{201d}, so it comes up again when phase 7 runs. Do not promote it to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete. The extra text notice concerns only the phase argument; this still applies."
         );
         // A backlog phase is named by its slug words, and never promoted.
         let parked = MoveTarget {
@@ -2019,12 +2034,26 @@ mod tests {
         assert!(!text.contains("gsd-tools"), "{text}");
     }
 
+    /// The #6684 sentence is fixed text that no parse can break (T-fpz-01).
+    #[test]
+    fn the_parse_notice_sentence_is_fixed_and_quote_free() {
+        assert!(PARSE_NOTICE_SENTENCE.starts_with(' '));
+        assert!(PARSE_NOTICE_SENTENCE.contains("phase argument"));
+        assert!(PARSE_NOTICE_SENTENCE.contains("still applies"));
+        for banned in ['"', '\'', '\\', '`', '$'] {
+            assert!(!PARSE_NOTICE_SENTENCE.contains(banned), "{banned:?}");
+        }
+        assert!(!PARSE_NOTICE_SENTENCE.contains("--ws"));
+        // Every outcome's instruction ends with the stop clause plus that sentence.
+        assert!(stop_clause("01").ends_with(PARSE_NOTICE_SENTENCE));
+    }
+
     /// Every settle prompt ends with the stop sentence, naming the settled phase
     /// and never the Move's target (quick 261127-0ko). Spelled out here so the
     /// wording is pinned independently of `stop_clause`.
     #[test]
     fn every_settle_prompt_stops_once_the_rows_are_recorded() {
-        const STOP: &str = " Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks such as /gsd-secure-phase or /gsd-ui-review, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete.";
+        const STOP: &str = " Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete. The extra text notice concerns only the phase argument; this still applies.";
         let check = |text: &str| {
             assert!(text.ends_with(STOP), "{text}");
             assert_eq!(text.matches("uat.complete-session").count(), 1, "{text}");

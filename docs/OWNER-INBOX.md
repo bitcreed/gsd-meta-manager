@@ -114,9 +114,11 @@ workstream) in a **new** session through your multiplexer; it never types into a
 session or touches the clipboard. The instruction asks GSD to resume the UAT session,
 record each check as `result: skipped` with a `Deferred follow-up:` reason (which
 gsd-core counts as non-blocking), and not to promote it to the 999.x backlog. It then
-asks GSD to stop once the UAT file and any todo are committed: no `verify:post` hooks
-such as `/gsd-secure-phase` or `/gsd-ui-review`, no regenerated verification report, and
-the phase is not marked complete. Closing the phase stays a separate step you take. Your
+asks GSD to stop once the UAT file and any todo are committed: no `verify:post` hooks,
+no regenerated verification report, and the phase is not marked complete. Closing the
+phase stays a separate step you take. A last sentence tells the agent that verify-work's
+notice about extra text after the phase argument (gsd-core 1.25.0 prints it for every
+settle launch) concerns only the phase number and does not cancel the instruction. Your
 reason is quoted verbatim as `Owner’s note: “““…”””`, with double quotes turned into
 typographic ones so they cannot end the note early. Move also asks for one todo naming
 phase M, so the check comes up again when phase M runs.
