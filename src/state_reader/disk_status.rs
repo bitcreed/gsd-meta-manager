@@ -297,6 +297,17 @@ pub struct PlanMeta {
     pub wave: Option<u32>,
 }
 
+/// A plan that waits on one or more halted plans (gsd-core #2830 `blockedBy`).
+///
+/// `id` and every entry of `blocked_by` are surviving-plan ids as
+/// [`DiskInference::plans`] carries them, so a renderer joins them without a
+/// second spelling.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanBlockedBy {
+    pub id: String,
+    pub blocked_by: Vec<String>,
+}
+
 /// The longest title [`plan_title`] keeps, in characters (T-2l4-03).
 const MAX_PLAN_TITLE_CHARS: usize = 160;
 
@@ -607,6 +618,20 @@ pub struct DiskInference {
     /// struct's `PartialEq` drives the dashboard's unchanged-state suppression.
     /// Sorted by numeric plan index, ids without one last.
     pub summarized_plans: Vec<String>,
+    /// The summarized plans whose paired SUMMARY declares `status: halted`: a
+    /// designed stop, gsd-core #5823 / #2830 (`planning inspect` `halted`).
+    ///
+    /// A subset of [`DiskInference::summarized_plans`]: a halted plan still has
+    /// a completion record, so `summary_count`, `has_summaries` and
+    /// [`DiskStatus`] keep counting it exactly as upstream's `summary_count` /
+    /// `completed_plans` do. Sorted like every per-plan vector, for the same
+    /// reason as [`DiskInference::plan_tokens`].
+    pub halted_plans: Vec<String>,
+    /// Plans downstream of a halted plan through `depends_on`, gsd-core #2830's
+    /// `blocked_by` (`planning inspect` `blocked_by`): non-empty entries only,
+    /// each naming surviving plan ids (never raw `depends_on` text), entries and
+    /// each list sorted by numeric plan index.
+    pub blocked_by: Vec<PlanBlockedBy>,
     /// Every SURVIVING plan with its title, objective line and wave, read out
     /// of the same single plan-file read the superseded check performs.
     ///
@@ -884,6 +909,208 @@ fn frontmatter_token_count(content: &str, parent: &str) -> Option<u64> {
 fn plan_frontmatter_superseded(content: &str) -> bool {
     leading_frontmatter_value(content, "status")
         .is_some_and(|value| value.eq_ignore_ascii_case("superseded"))
+}
+
+/// Cut an unquoted trailing YAML comment (a run of whitespace, then `#` and the
+/// rest of the line). A `#` with no whitespace before it is not a comment start
+/// in YAML, so `halted#nospace` keeps its `#` (upstream `isHaltedStatus`,
+/// `plan-dependency-graph.cts`, #2830 review defect 2).
+fn strip_trailing_yaml_comment(raw: &str) -> &str {
+    let mut prev_was_space = false;
+    for (index, ch) in raw.char_indices() {
+        if ch == '#' && prev_was_space {
+            return raw[..index].trim_end();
+        }
+        prev_was_space = ch.is_whitespace();
+    }
+    raw
+}
+
+/// A SUMMARY's frontmatter `status`, normalized the way gsd-core reads a halt or
+/// a block: leading-block, column-zero key; an unquoted trailing comment cut;
+/// trimmed; one quote pair removed; lowercased.
+fn summary_status(content: &str) -> Option<String> {
+    let raw = leading_frontmatter_value(content, "status")?;
+    let value = strip_trailing_yaml_comment(&raw).trim();
+    Some(strip_one_quote_pair(value).trim().to_ascii_lowercase())
+}
+
+/// `status: halted` (upstream `isHaltedStatus`, #2830): a designed stop. The
+/// plan still has a completion record, so it stays summarized.
+fn summary_is_halted(content: &str) -> bool {
+    summary_status(content).as_deref() == Some("halted")
+}
+
+/// `status: blocked` (upstream `isBlockedStatus`, #3345): a failure record, not
+/// a completion record, so it counts toward nothing.
+fn summary_is_blocked(content: &str) -> bool {
+    summary_status(content).as_deref() == Some("blocked")
+}
+
+/// The most `depends_on` tokens read from one plan (T-fpy-01).
+const MAX_DEPENDS_ON_TOKENS: usize = 256;
+
+/// A plan's `depends_on` tokens, read from its leading frontmatter block
+/// (upstream `depends_on:` as `computeDependencyLevels` reads it).
+///
+/// A line scan, no YAML parser: the column-zero `depends_on:` key inside the
+/// leading `---` block; an inline flow list `[a, b]`; an empty value followed by
+/// indented `- item` lines; or a bare scalar (one token). Each token loses a
+/// trailing comment and one quote pair; empties are dropped; at most
+/// [`MAX_DEPENDS_ON_TOKENS`] are kept. A flow list that spans lines is not read
+/// (the first line's items only). A `depends_on` that is indented, sits below
+/// the closing `---`, or has no leading block reads as no dependencies.
+fn plan_depends_on(content: &str) -> Vec<String> {
+    let mut lines = content.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return Vec::new();
+    }
+    let clean = |raw: &str| -> Option<String> {
+        let token = strip_one_quote_pair(strip_trailing_yaml_comment(raw.trim()).trim()).trim();
+        (!token.is_empty()).then(|| token.to_string())
+    };
+    let mut tokens: Vec<String> = Vec::new();
+    while let Some(line) = lines.next() {
+        if line.trim() == "---" {
+            break;
+        }
+        if line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key != "depends_on" {
+            continue;
+        }
+        let value = strip_trailing_yaml_comment(value.trim()).trim();
+        if let Some(inner) = value.strip_prefix('[') {
+            let inner = inner.rsplit_once(']').map_or(inner, |(head, _)| head);
+            tokens.extend(inner.split(',').filter_map(clean));
+        } else if value.is_empty() {
+            for item in lines.by_ref() {
+                if item.trim() == "---" || !item.starts_with(char::is_whitespace) {
+                    if item.trim().is_empty() {
+                        continue;
+                    }
+                    break;
+                }
+                let item = item.trim_start();
+                if item == "-" {
+                    continue;
+                }
+                if let Some(rest) = item.strip_prefix("- ") {
+                    tokens.extend(clean(rest));
+                    if tokens.len() >= MAX_DEPENDS_ON_TOKENS {
+                        break;
+                    }
+                }
+            }
+        } else {
+            tokens.extend(clean(value));
+        }
+        break;
+    }
+    tokens.truncate(MAX_DEPENDS_ON_TOKENS);
+    tokens
+}
+
+/// A surviving plan and what the halt propagation needs of it.
+struct HaltNode {
+    id: String,
+    depends_on: Vec<String>,
+    halted: bool,
+}
+
+/// Port of upstream `computeHaltPropagation` (`plan-dependency-graph.cts`,
+/// #2830, no precomputed order): `id -> the halted plans it is blocked by`,
+/// non-empty entries only. `nodes` are in `plan_id_order`; every `depends_on` id
+/// is already resolved to a node id.
+///
+/// Kahn's algorithm over the nodes (initial queue in node order), then one
+/// forward pass in that order where a node's causes are its halted direct
+/// dependencies plus those dependencies' own causes. A node in or behind a
+/// cycle never reaches indegree 0; when it is not itself halted it fails closed:
+/// its sorted direct dependencies, or itself when it has none.
+fn halt_propagation(nodes: &[HaltNode]) -> HashMap<String, Vec<String>> {
+    let by_id: HashMap<&str, &HaltNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut in_degree: HashMap<&str, usize> = HashMap::new();
+    let mut adjacent: HashMap<&str, Vec<&str>> = HashMap::new();
+    for node in nodes {
+        in_degree.entry(node.id.as_str()).or_insert(0);
+        adjacent.entry(node.id.as_str()).or_default();
+        for dep in &node.depends_on {
+            if !by_id.contains_key(dep.as_str()) {
+                continue;
+            }
+            adjacent
+                .entry(dep.as_str())
+                .or_default()
+                .push(node.id.as_str());
+            *in_degree.entry(node.id.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut order: Vec<&str> = nodes
+        .iter()
+        .filter(|n| in_degree.get(n.id.as_str()).copied().unwrap_or(0) == 0)
+        .map(|n| n.id.as_str())
+        .collect();
+    let mut head = 0;
+    while head < order.len() {
+        let current = order[head];
+        head += 1;
+        for dependent in adjacent.get(current).cloned().unwrap_or_default() {
+            if let Some(degree) = in_degree.get_mut(dependent) {
+                *degree -= 1;
+                if *degree == 0 {
+                    order.push(dependent);
+                }
+            }
+        }
+    }
+
+    let mut blocked_by: HashMap<String, Vec<String>> = HashMap::new();
+    for id in &order {
+        let Some(node) = by_id.get(id) else { continue };
+        let mut causes: Vec<String> = Vec::new();
+        for dep in &node.depends_on {
+            let Some(dep_node) = by_id.get(dep.as_str()) else {
+                continue;
+            };
+            if dep_node.halted && !causes.contains(dep) {
+                causes.push(dep.clone());
+            }
+            for cause in blocked_by.get(dep).into_iter().flatten() {
+                if !causes.contains(cause) {
+                    causes.push(cause.clone());
+                }
+            }
+        }
+        if !causes.is_empty() {
+            blocked_by.insert((*id).to_string(), causes);
+        }
+    }
+    if order.len() < nodes.len() {
+        let in_order: HashSet<&str> = order.iter().copied().collect();
+        for node in nodes {
+            if in_order.contains(node.id.as_str()) || node.halted {
+                continue;
+            }
+            let mut causes: Vec<String> = node
+                .depends_on
+                .iter()
+                .filter(|dep| by_id.contains_key(dep.as_str()))
+                .cloned()
+                .collect();
+            causes.sort();
+            causes.dedup();
+            if causes.is_empty() {
+                causes.push(node.id.clone());
+            }
+            blocked_by.insert(node.id.clone(), causes);
+        }
+    }
+    blocked_by
 }
 
 /// Read the `status` out of the phase directory's own verification artifact.
@@ -1228,6 +1455,8 @@ pub(crate) fn infer_disk_status_owned(
     let mut plan_wave_entries: Vec<(String, Option<u32>)> = Vec::new();
     // Title/objective/wave per surviving plan, from that same in-hand content.
     let mut plans: Vec<PlanMeta> = Vec::new();
+    // `depends_on` tokens per surviving plan, from the same in-hand content.
+    let mut plan_deps: HashMap<String, Vec<String>> = HashMap::new();
     // Read only when the walk actually meets the file, so no extra syscall is
     // spent on the (common) directory without one.
     let mut waves_manifest: Option<plan_waves::WavesManifest> = None;
@@ -1415,6 +1644,13 @@ pub(crate) fn infer_disk_status_owned(
             {
                 plan_estimates.insert(id.clone(), estimate);
             }
+            if let Some(deps) = content
+                .as_deref()
+                .map(plan_depends_on)
+                .filter(|deps| !deps.is_empty())
+            {
+                plan_deps.insert(id.clone(), deps);
+            }
             let wave = content.as_deref().and_then(plan_waves::plan_wave_number);
             plan_wave_entries.push((id.clone(), wave));
             plans.push(PlanMeta {
@@ -1516,6 +1752,10 @@ pub(crate) fn infer_disk_status_owned(
     // not count toward completion does not contribute a number either, so an
     // ambiguous index shows no actual rather than a neighbour's.
     let mut plan_actuals: HashMap<String, u64> = HashMap::new();
+    // Whether the last counted summary of a plan declares a halt (#2830).
+    let mut halted_verdict: HashMap<String, bool> = HashMap::new();
+    // Byte order, so "the last paired summary wins" is the same on every read.
+    summary_names.sort();
     for name in &summary_names {
         let id = name.strip_suffix("-SUMMARY.md").unwrap_or("");
         let matched = if let Some(exact) = plan_ids.get(id) {
@@ -1542,9 +1782,21 @@ pub(crate) fn infer_disk_status_owned(
         // A genuine new read, bounded by the phase's plan count, inside the
         // once-per-refresh scan that already reads every `*-PLAN.md`. An
         // unreadable summary records nothing and disturbs no count.
-        if let Ok(content) = read_text_file(phase_dir.join(name)) {
-            if let Some(actual) = frontmatter_token_count(&content, "actuals") {
-                plan_actuals.insert(plan_id.clone(), actual);
+        // A `status: blocked` summary is a failure record, not a completion
+        // record (#3345): it pairs with nothing. An unreadable one still counts
+        // and is not halted (fail-open, as upstream's `isSummaryFileBlocked`).
+        match read_text_file(phase_dir.join(name)) {
+            Ok(content) => {
+                if summary_is_blocked(&content) {
+                    continue;
+                }
+                if let Some(actual) = frontmatter_token_count(&content, "actuals") {
+                    plan_actuals.insert(plan_id.clone(), actual);
+                }
+                halted_verdict.insert(plan_id.clone(), summary_is_halted(&content));
+            }
+            Err(_) => {
+                halted_verdict.insert(plan_id.clone(), false);
             }
         }
         matched_plans.insert(plan_id);
@@ -1575,6 +1827,80 @@ pub(crate) fn infer_disk_status_owned(
     // doc comment. Collected from the pairing above, never re-derived.
     let mut summarized_plans: Vec<String> = matched_plans.into_iter().collect();
     summarized_plans.sort_by(|a, b| plan_id_order(a, b));
+    let halted_plans: Vec<String> = summarized_plans
+        .iter()
+        .filter(|id| halted_verdict.get(*id).copied().unwrap_or(false))
+        .cloned()
+        .collect();
+
+    // Halt propagation (#2830): resolve each plan's `depends_on` tokens against
+    // the surviving plans only, in upstream's three tiers, then walk the graph.
+    let mut ordered_ids: Vec<String> = plan_ids.iter().cloned().collect();
+    ordered_ids.sort_by(|a, b| plan_id_order(a, b));
+    let by_lower: HashMap<String, &String> = ordered_ids
+        .iter()
+        .rev()
+        .map(|id| (id.to_lowercase(), id))
+        .collect();
+    // Tier 3 (#3897 rung 4): a bare plan number (`03`) names the first plan
+    // whose stem's second dash segment is that text.
+    let mut short_form: HashMap<&str, &String> = HashMap::new();
+    for id in &ordered_ids {
+        if let Some(segment) = id.split('-').nth(1) {
+            if !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit()) {
+                short_form.entry(segment).or_insert(id);
+            }
+        }
+    }
+    let resolve_dependency = |token: &str| -> Option<String> {
+        if let Some(id) = by_lower.get(&token.to_lowercase()) {
+            return Some((*id).clone());
+        }
+        let paired = if let Some(index) = index_of(token) {
+            plan_indices.get(&index)
+        } else {
+            owner
+                .and_then(|o| plan_pair_key(token, o))
+                .and_then(|index| owner_plan_indices.get(&index))
+        };
+        if let Some([only]) = paired.map(Vec::as_slice) {
+            return Some(only.clone());
+        }
+        if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
+            return short_form.get(token).map(|id| (*id).clone());
+        }
+        None
+    };
+    let halt_nodes: Vec<HaltNode> = ordered_ids
+        .iter()
+        .map(|id| {
+            let mut depends_on: Vec<String> = Vec::new();
+            for token in plan_deps.get(id).into_iter().flatten() {
+                if let Some(resolved) = resolve_dependency(token) {
+                    if !depends_on.contains(&resolved) {
+                        depends_on.push(resolved);
+                    }
+                }
+            }
+            HaltNode {
+                id: id.clone(),
+                depends_on,
+                halted: halted_plans.contains(id),
+            }
+        })
+        .collect();
+    let mut propagated = halt_propagation(&halt_nodes);
+    let blocked_by: Vec<PlanBlockedBy> = ordered_ids
+        .iter()
+        .filter_map(|id| {
+            let mut causes = propagated.remove(id)?;
+            causes.sort_by(|a, b| plan_id_order(a, b));
+            Some(PlanBlockedBy {
+                id: id.clone(),
+                blocked_by: causes,
+            })
+        })
+        .collect();
 
     // Waves, from the `wave:` key each surviving plan's own frontmatter carries.
     // Sorted inside `group_into_waves` — see the field's doc comment.
@@ -1640,6 +1966,8 @@ pub(crate) fn infer_disk_status_owned(
         plan_tokens,
         plan_waves,
         summarized_plans,
+        halted_plans,
+        blocked_by,
         plans,
         waves_manifest,
     }
@@ -5599,5 +5927,289 @@ actuals:
             dir_name(find_phase_dir_with(&planning, "GSD.01-05", &identity)).as_deref(),
             Some("GSD.01-05-old")
         );
+    }
+
+    // ---- halted and blocked plans (gsd-core #5823 / #2830 / #3345) ----
+
+    #[test]
+    fn plan_depends_on_reads_every_frontmatter_spelling() {
+        let flow = |v: &str| plan_depends_on(&format!("---\ndepends_on: {v}\n---\nbody"));
+        assert_eq!(flow("[]"), Vec::<String>::new());
+        assert_eq!(flow("[\"16-01\", \"16-02\"]"), ["16-01", "16-02"]);
+        assert_eq!(flow("[16-01, 03]"), ["16-01", "03"]);
+        assert_eq!(flow("16-01"), ["16-01"]);
+        assert_eq!(flow("'16-01' # note"), ["16-01"]);
+        assert_eq!(flow(""), Vec::<String>::new());
+        let block = "---\nphase: 16\ndepends_on:\n  - 16-03\n  - \"16-04\" # c\n\n  # note\n  -   03\nwave: 2\n---\n";
+        assert_eq!(plan_depends_on(block), ["16-03", "16-04", "03"]);
+        // The block stops at the next column-zero key.
+        let stops = "---\ndepends_on:\n  - 16-03\nfiles_modified:\n  - src/a.rs\n---\n";
+        assert_eq!(plan_depends_on(stops), ["16-03"]);
+    }
+
+    #[test]
+    fn plan_depends_on_ignores_an_indented_late_or_unfenced_key() {
+        assert!(plan_depends_on("---\nnested:\n  depends_on: [16-01]\n---\n").is_empty());
+        assert!(plan_depends_on("---\nphase: 1\n---\ndepends_on: [16-01]\n").is_empty());
+        assert!(plan_depends_on("depends_on: [16-01]\n").is_empty());
+    }
+
+    #[test]
+    fn plan_depends_on_caps_the_token_count() {
+        let many = (0..1000).map(|n| format!("p{n}")).collect::<Vec<_>>();
+        let flow = format!("---\ndepends_on: [{}]\n---\n", many.join(", "));
+        assert_eq!(plan_depends_on(&flow).len(), MAX_DEPENDS_ON_TOKENS);
+        let block = format!(
+            "---\ndepends_on:\n{}---\n",
+            many.iter()
+                .map(|m| format!("  - {m}\n"))
+                .collect::<String>()
+        );
+        assert_eq!(plan_depends_on(&block).len(), MAX_DEPENDS_ON_TOKENS);
+    }
+
+    #[test]
+    fn halted_status_reads_every_spelling_gsd_core_reads() {
+        let with = |v: &str| format!("---\nstatus: {v}\n---\nbody");
+        for halted in [
+            "halted",
+            "Halted",
+            "\"halted\"",
+            "'HALTED'",
+            "halted # designed stop",
+            "  halted   ",
+        ] {
+            assert!(summary_is_halted(&with(halted)), "{halted:?}");
+            assert!(!summary_is_blocked(&with(halted)), "{halted:?}");
+        }
+        for not in ["halted#nospace", "halt", "complete", "", "haltedx"] {
+            assert!(!summary_is_halted(&with(not)), "{not:?}");
+        }
+        assert!(summary_is_blocked(&with("Blocked # why")));
+        assert!(!summary_is_blocked(&with("blocked#x")));
+        // A nested or late key is somebody else's.
+        assert!(!summary_is_halted("---\nx:\n  status: halted\n---\n"));
+        assert!(!summary_is_halted("---\n---\nstatus: halted\n"));
+    }
+
+    #[test]
+    fn halted_reads_the_status_at_the_end_of_a_long_frontmatter() {
+        // The orderly-rescue shape: comment lines and nested lists first.
+        let mut summary = String::from("---\nphase: 16\nplan: 02\n# a comment\nrequires:\n");
+        for n in 0..100 {
+            summary.push_str(&format!("  - item {n}\n"));
+        }
+        summary.push_str("key-files:\n  created:\n    - a.rs\nstatus: halted\n---\n# Body\n");
+        assert!(summary_is_halted(&summary));
+    }
+
+    fn write_plan(dir: &Path, stem: &str, depends_on: &str) {
+        fs::write(
+            dir.join(format!("{stem}-PLAN.md")),
+            format!("---\nphase: 16\ndepends_on: {depends_on}\n---\n<objective>x</objective>\n"),
+        )
+        .unwrap();
+    }
+
+    fn write_summary(dir: &Path, stem: &str, status: &str) {
+        fs::write(
+            dir.join(format!("{stem}-SUMMARY.md")),
+            format!("---\nphase: 16\nstatus: {status}\n---\nbody\n"),
+        )
+        .unwrap();
+    }
+
+    fn blocked_of<'a>(inf: &'a DiskInference, id: &str) -> Option<&'a [String]> {
+        inf.blocked_by
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.blocked_by.as_slice())
+    }
+
+    #[test]
+    fn halted_plan_stays_summarized_and_propagates_to_dependents() {
+        let dir = tempdir().unwrap();
+        write_plan(dir.path(), "16-01", "[]");
+        write_plan(dir.path(), "16-02-halting", "[\"16-01\"]");
+        write_plan(dir.path(), "16-03", "[\"16-02\"]");
+        write_plan(dir.path(), "16-04", "[\"03\"]");
+        write_summary(dir.path(), "16-01", "complete");
+        write_summary(dir.path(), "16-02", "halted");
+
+        let inf = infer_disk_status(dir.path());
+
+        assert_eq!(inf.summary_count, 2, "a halted plan stays summarized");
+        assert_eq!(inf.status, DiskStatus::Partial);
+        assert_eq!(inf.halted_plans, ["16-02-halting"]);
+        assert_eq!(
+            inf.summarized_plans,
+            ["16-01", "16-02-halting"],
+            "halted is a subset of summarized"
+        );
+        assert_eq!(
+            blocked_of(&inf, "16-03"),
+            Some(&["16-02-halting".to_string()][..])
+        );
+        assert_eq!(
+            blocked_of(&inf, "16-04"),
+            Some(&["16-02-halting".to_string()][..])
+        );
+        assert_eq!(blocked_of(&inf, "16-01"), None);
+        assert_eq!(blocked_of(&inf, "16-02-halting"), None);
+    }
+
+    #[test]
+    fn blocked_by_lists_every_halted_ancestor_and_a_halted_upstream() {
+        let dir = tempdir().unwrap();
+        write_plan(dir.path(), "16-01", "[]");
+        write_plan(dir.path(), "16-02", "[]");
+        write_plan(dir.path(), "16-03", "[16-01, 16-02]");
+        write_plan(dir.path(), "16-04", "[16-03]");
+        write_plan(dir.path(), "16-05", "[16-01]");
+        write_summary(dir.path(), "16-01", "halted");
+        write_summary(dir.path(), "16-02", "halted");
+        write_summary(dir.path(), "16-05", "halted");
+
+        let inf = infer_disk_status(dir.path());
+
+        assert_eq!(inf.halted_plans, ["16-01", "16-02", "16-05"]);
+        assert_eq!(
+            blocked_of(&inf, "16-03"),
+            Some(&["16-01".to_string(), "16-02".to_string()][..])
+        );
+        assert_eq!(
+            blocked_of(&inf, "16-04"),
+            Some(&["16-01".to_string(), "16-02".to_string()][..]),
+            "transitive: the halted ancestors, not the intermediate plan"
+        );
+        assert_eq!(
+            blocked_of(&inf, "16-05"),
+            Some(&["16-01".to_string()][..]),
+            "a halted plan downstream of another halted plan lists it"
+        );
+    }
+
+    #[test]
+    fn blocked_by_fails_closed_on_a_cycle_and_a_self_dependency() {
+        let dir = tempdir().unwrap();
+        write_plan(dir.path(), "16-01", "[16-02]");
+        write_plan(dir.path(), "16-02", "[16-01]");
+        write_plan(dir.path(), "16-03", "[16-03]");
+        write_plan(dir.path(), "16-04", "[]");
+        let inf = infer_disk_status(dir.path());
+        assert_eq!(blocked_of(&inf, "16-01"), Some(&["16-02".to_string()][..]));
+        assert_eq!(blocked_of(&inf, "16-02"), Some(&["16-01".to_string()][..]));
+        assert_eq!(blocked_of(&inf, "16-03"), Some(&["16-03".to_string()][..]));
+        assert_eq!(blocked_of(&inf, "16-04"), None);
+        assert!(inf.halted_plans.is_empty());
+    }
+
+    #[test]
+    fn blocked_by_resolves_tokens_in_three_tiers_and_ignores_the_rest() {
+        let dir = tempdir().unwrap();
+        write_plan(dir.path(), "16-01-Setup", "[]");
+        write_plan(dir.path(), "16-02", "[16-01-setup]"); // tier 1, case-folded stem
+        write_plan(dir.path(), "16-03", "[16-1]"); // tier 2, numeric index
+        write_plan(dir.path(), "16-04", "[\"01\"]"); // tier 3, short form
+        write_plan(dir.path(), "16-05", "[\"1\"]"); // `1` is no short form
+        write_plan(dir.path(), "16-06", "[15-01, typo]"); // cross-phase, typo
+        write_summary(dir.path(), "16-01", "halted");
+
+        let inf = infer_disk_status(dir.path());
+
+        let want = Some(&["16-01-Setup".to_string()][..]);
+        assert_eq!(blocked_of(&inf, "16-02"), want);
+        assert_eq!(blocked_of(&inf, "16-03"), want);
+        assert_eq!(blocked_of(&inf, "16-04"), want);
+        assert_eq!(blocked_of(&inf, "16-05"), None);
+        assert_eq!(blocked_of(&inf, "16-06"), None);
+    }
+
+    #[test]
+    fn a_blocked_summary_is_no_completion_record() {
+        let dir = tempdir().unwrap();
+        let actuals = |status: &str, tokens: u64| {
+            format!("---\nstatus: {status}\nactuals:\n  tokens: {tokens}\n---\n")
+        };
+        write_plan(dir.path(), "16-01", "[]");
+        write_plan(dir.path(), "16-02", "[]");
+        fs::write(dir.path().join("16-01-SUMMARY.md"), actuals("complete", 10)).unwrap();
+        fs::write(dir.path().join("16-02-SUMMARY.md"), actuals("blocked", 99)).unwrap();
+
+        let inf = infer_disk_status(dir.path());
+
+        assert_eq!(inf.summary_count, 1);
+        assert_eq!(inf.summarized_plans, ["16-01"]);
+        assert!(
+            inf.halted_plans.is_empty(),
+            "a blocked summary is not halted"
+        );
+        let tokens: Vec<_> = inf
+            .plan_tokens
+            .iter()
+            .map(|t| (&t.id[..], t.actual))
+            .collect();
+        assert_eq!(
+            tokens,
+            [("16-01", Some(10))],
+            "no actual for the blocked plan"
+        );
+    }
+
+    #[test]
+    fn halted_the_last_paired_summary_in_byte_order_wins() {
+        let dir = tempdir().unwrap();
+        write_plan(dir.path(), "16-01", "[]");
+        // `16-01-SUMMARY.md` sorts before `16-01-zz-SUMMARY.md` (`S` < `z`).
+        write_summary(dir.path(), "16-01", "halted");
+        write_summary(dir.path(), "16-01-zz", "complete");
+        let inf = infer_disk_status(dir.path());
+        // Both pair with 16-01 through the index; the later name wins.
+        assert!(inf.halted_plans.is_empty());
+        assert_eq!(inf.summary_count, 1);
+    }
+
+    #[test]
+    fn halted_an_unreadable_summary_still_counts_and_is_not_halted() {
+        let dir = tempdir().unwrap();
+        write_plan(dir.path(), "16-01", "[]");
+        fs::write(
+            dir.path().join("16-01-SUMMARY.md"),
+            "x".repeat(READ_TEXT_CAP as usize + 1),
+        )
+        .unwrap();
+        let inf = infer_disk_status(dir.path());
+        assert_eq!(inf.summary_count, 1);
+        assert!(inf.halted_plans.is_empty());
+    }
+
+    #[test]
+    fn halted_is_stable_across_two_scans() {
+        let dir = tempdir().unwrap();
+        write_plan(dir.path(), "16-01", "[]");
+        write_plan(dir.path(), "16-02", "[16-01]");
+        write_plan(dir.path(), "16-03", "[16-01]");
+        write_summary(dir.path(), "16-01", "halted");
+        assert_eq!(infer_disk_status(dir.path()), infer_disk_status(dir.path()));
+    }
+
+    #[test]
+    fn halt_propagation_port_matches_upstream_on_a_chain() {
+        let node = |id: &str, deps: &[&str], halted: bool| HaltNode {
+            id: id.to_string(),
+            depends_on: deps.iter().map(|d| d.to_string()).collect(),
+            halted,
+        };
+        let nodes = [
+            node("01", &[], false),
+            node("02", &["01"], true),
+            node("03", &["02"], false),
+            node("04", &["03"], false),
+        ];
+        let blocked = halt_propagation(&nodes);
+        assert_eq!(blocked.get("03"), Some(&vec!["02".to_string()]));
+        assert_eq!(blocked.get("04"), Some(&vec!["02".to_string()]));
+        assert_eq!(blocked.get("01"), None);
+        assert_eq!(blocked.get("02"), None);
     }
 }

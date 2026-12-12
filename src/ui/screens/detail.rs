@@ -3649,10 +3649,23 @@ fn status_color(category: &StatusCategory) -> Color {
 /// Owned (key, label, badge, counts) tuple for a worktree-only ghost node.
 type GhostNode = (String, String, String, Option<(u32, u32)>);
 
+/// ` ǁ2` after an Execute fraction when the phase has halted plans, else empty
+/// (gsd-core #5823). The fraction itself keeps counting a halted plan as
+/// summarized, as upstream's `summary_count` does, so this marker is what keeps
+/// `2/3` from reading as three ordinary finished plans. Authored glyph and an
+/// integer only: nothing third-party reaches the terminal.
+fn halted_marker(inf: &DiskInference) -> String {
+    match inf.halted_plans.len() {
+        0 => String::new(),
+        n => format!(" {WAVES_GLYPH_HALTED}{n}"),
+    }
+}
+
 /// The bracket-less stage label [`disk_suffix_spans`] prints for an inference:
 /// `Executing 1/2`, `Planned (2 plans)`, `Executed`, `Complete`, ... Shared with
 /// the worktree-held `[<stage> @<ref>]` badge (quick 261014-0jv).
 fn disk_stage_label(inf: &DiskInference) -> String {
+    // The halted marker rides every Execute fraction drawn from the disk scan.
     let word = match inf.status {
         DiskStatus::NoDirectory => "Not started",
         DiskStatus::Empty => "Empty",
@@ -3668,7 +3681,12 @@ fn disk_stage_label(inf: &DiskInference) -> String {
     };
     match inf.status {
         DiskStatus::Partial if inf.plan_count > 0 => {
-            format!("Executing {}/{}", inf.summary_count, inf.plan_count)
+            format!(
+                "Executing {}/{}{}",
+                inf.summary_count,
+                inf.plan_count,
+                halted_marker(inf)
+            )
         }
         DiskStatus::Planned if inf.plan_count > 0 => {
             format!("Planned ({} plans)", inf.plan_count)
@@ -10376,7 +10394,12 @@ pub(super) fn build_pipeline_line(
             "[--]".to_string()
         } else if i == 3 && inf.plan_count > 0 {
             // Execute stage with plan fraction
-            format!("[E {}/{}]", inf.summary_count, inf.plan_count)
+            format!(
+                "[E {}/{}{}]",
+                inf.summary_count,
+                inf.plan_count,
+                halted_marker(inf)
+            )
         } else {
             format!("[{}]", STAGE_LABELS[i])
         };
@@ -10646,7 +10669,12 @@ fn stage_block_lines(
     for (i, &status) in statuses.iter().enumerate() {
         let mark = match (i, status) {
             (3, StageStatus::Complete | StageStatus::Current) if inf.plan_count > 0 => {
-                format!("{}/{}", inf.summary_count, inf.plan_count)
+                format!(
+                    "{}/{}{}",
+                    inf.summary_count,
+                    inf.plan_count,
+                    halted_marker(inf)
+                )
             }
             (2, StageStatus::Complete) if inf.plan_count > 0 => inf.plan_count.to_string(),
             (_, StageStatus::Complete) => crate::ui::glyphs::CHECK.to_string(),
@@ -10786,6 +10814,11 @@ fn verification_hint_spans(
 
 /// The Waves pane's `done` glyph; the help legend interpolates it (T-18-63).
 pub(super) const WAVES_GLYPH_DONE: &str = crate::ui::glyphs::CHECK;
+/// The Waves pane's `halted` glyph: a designed stop, `status: halted` in the
+/// plan's SUMMARY (gsd-core #2830 / #5823). Also the Execute-fraction marker.
+pub(super) const WAVES_GLYPH_HALTED: &str = crate::ui::glyphs::DOUBLE_BAR;
+/// The Waves pane's `blocked` glyph: waits on a halted plan upstream.
+pub(super) const WAVES_GLYPH_BLOCKED: &str = crate::ui::glyphs::CIRCLE_DOTTED;
 /// The Waves pane's `running` glyph, also the `► active` marker's (I-13).
 pub(super) const WAVES_GLYPH_RUNNING: &str = crate::ui::glyphs::POINTER_RIGHT;
 /// The Waves pane's `stalled` glyph.
@@ -10793,28 +10826,37 @@ pub(super) const WAVES_GLYPH_STALLED: &str = "!";
 
 /// The Waves pane's per-plan state vocabulary ([inferred I-1]): the five
 /// [`PlanState`](crate::agents::waves::PlanState)s one-to-one, plus `Planned`
-/// for a not-done plan of a phase that is not the active one. Each state has a
+/// for a not-done plan of a phase that is not the active one, plus `Halted` and
+/// `Blocked` (gsd-core #2830 / #5823, read from the disk scan: a halted plan is
+/// summarized yet never an ordinary finished one, and an unsummarized plan
+/// downstream of it cannot run). Each state has a
 /// distinct one-cell glyph AND an ASCII word, so a state never depends on
 /// colour alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PaneState {
     Done,
+    /// Summarized, but the SUMMARY says `status: halted`: a designed stop.
+    Halted,
     Running,
     /// Finished on a worktree, not yet in main (quick 260929-szq; formerly
     /// `Leftover`): a `PlanState::Finished` plan of the active phase, or any
     /// plan the view's unmerged list names, on any phase (I-8).
     Unmerged,
     Stalled,
+    /// Not summarized and downstream of a halted plan through `depends_on`.
+    Blocked,
     Queued,
     Planned,
 }
 
 /// Every [`PaneState`], in the order a wave header counts them.
-const PANE_STATES: [PaneState; 6] = [
+const PANE_STATES: [PaneState; 8] = [
     PaneState::Done,
+    PaneState::Halted,
     PaneState::Running,
     PaneState::Unmerged,
     PaneState::Stalled,
+    PaneState::Blocked,
     PaneState::Queued,
     PaneState::Planned,
 ];
@@ -10834,6 +10876,8 @@ impl PaneState {
     fn glyph(self) -> &'static str {
         match self {
             PaneState::Done => WAVES_GLYPH_DONE,
+            PaneState::Halted => WAVES_GLYPH_HALTED,
+            PaneState::Blocked => WAVES_GLYPH_BLOCKED,
             PaneState::Running => WAVES_GLYPH_RUNNING,
             PaneState::Unmerged => crate::agents::unmerged::GLYPH_UNMERGED,
             PaneState::Stalled => WAVES_GLYPH_STALLED,
@@ -10845,6 +10889,8 @@ impl PaneState {
     fn word(self) -> &'static str {
         match self {
             PaneState::Done => "done",
+            PaneState::Halted => "halted",
+            PaneState::Blocked => "blocked",
             PaneState::Running => "running",
             PaneState::Unmerged => crate::agents::unmerged::LABEL_UNMERGED,
             PaneState::Stalled => "stalled",
@@ -10856,6 +10902,8 @@ impl PaneState {
     fn style(self) -> Style {
         let fg = match self {
             PaneState::Done => Color::Green,
+            PaneState::Halted => Color::Magenta,
+            PaneState::Blocked => Color::LightRed,
             PaneState::Running => Color::Yellow,
             PaneState::Unmerged => Color::Cyan,
             PaneState::Stalled => Color::Red,
@@ -10964,6 +11012,15 @@ impl PaneWave {
 
     fn all_done(&self) -> bool {
         self.plans.iter().all(|p| p.state == PaneState::Done)
+    }
+
+    /// Every plan Done or Halted: nothing left to run. Fold and merge decisions
+    /// keep the strict [`PaneWave::all_done`], so a wave holding a halted plan
+    /// is never folded into the merged done row.
+    fn all_settled(&self) -> bool {
+        self.plans
+            .iter()
+            .all(|p| matches!(p.state, PaneState::Done | PaneState::Halted))
     }
 }
 
@@ -11119,13 +11176,29 @@ fn waves_model(
         PaneState::Planned
     };
     let state_of = |id: &str| -> PaneState {
+        let halted = inf.halted_plans.iter().any(|h| h == id);
+        let summarized = inf.summarized_plans.iter().any(|s| s == id);
+        let blocked = !summarized
+            && inf
+                .blocked_by
+                .iter()
+                .any(|b| b.id == id && !b.blocked_by.is_empty());
         if let Some(state) = view.and_then(|v| v.plan_state(id)) {
-            return PaneState::from_plan_state(state);
+            use crate::agents::waves::PlanState;
+            return match state {
+                PlanState::Done if halted => PaneState::Halted,
+                PlanState::Queued if blocked => PaneState::Blocked,
+                other => PaneState::from_plan_state(other),
+            };
         }
-        if inf.summarized_plans.iter().any(|s| s == id) {
+        if halted {
+            PaneState::Halted
+        } else if summarized {
             PaneState::Done
         } else if unfiltered.and_then(|v| v.unmerged_plan(id)).is_some() {
             PaneState::Unmerged
+        } else if blocked {
+            PaneState::Blocked
         } else {
             not_done
         }
@@ -11242,7 +11315,12 @@ fn waves_model(
         .iter()
         .flat_map(|w| w.plans.iter().map(|p| p.state))
         .collect();
-    let done = all.iter().filter(|s| **s == PaneState::Done).count();
+    // Settled is Done or Halted: a halted plan has nothing left to run, but it
+    // never counts as `done` for the title or the fold.
+    let settled = all
+        .iter()
+        .filter(|s| matches!(s, PaneState::Done | PaneState::Halted))
+        .count();
     let moving = all.iter().any(|s| {
         matches!(
             s,
@@ -11253,18 +11331,18 @@ fn waves_model(
         WavesShape::NoPlans
     } else if flat {
         WavesShape::NoWaveMetadata
-    } else if done == all.len() {
+    } else if settled == all.len() {
         WavesShape::Complete
-    } else if done == 0 && !moving {
+    } else if settled == 0 && !moving {
         WavesShape::NotStarted
     } else {
         WavesShape::Executing
     };
     let current_wave = waves
         .iter()
-        .filter(|w| w.wave.is_some() && !w.all_done())
+        .filter(|w| w.wave.is_some() && !w.all_settled())
         .find_map(|w| w.wave);
-    let no_live_agents = phase_is_active && view.is_none() && done > 0 && done < all.len();
+    let no_live_agents = phase_is_active && view.is_none() && settled > 0 && settled < all.len();
 
     WavesModel {
         phase_key: phase_key(phase_number),
@@ -11424,7 +11502,7 @@ fn waves_default_cursor(model: &WavesModel, rows: &[WavesRow]) -> usize {
                 let w = &model.waves[wave];
                 w.wave == model.current_wave
                     && model.current_wave.is_some()
-                    && w.plans[plan].state != PaneState::Done
+                    && !matches!(w.plans[plan].state, PaneState::Done | PaneState::Halted)
             }
             _ => false,
         })
@@ -11695,6 +11773,17 @@ fn waves_pane_title(model: &WavesModel, cells: usize) -> String {
     let plans: Vec<&PanePlan> = model.plans().collect();
     let total = plans.len();
     let done = plans.iter().filter(|p| p.state == PaneState::Done).count();
+    // gsd-core #5823: a halted plan is counted apart from the done ones, never
+    // inside them. Dropped from the narrowest forms (I-fpy-4).
+    let halted_count = plans
+        .iter()
+        .filter(|p| p.state == PaneState::Halted)
+        .count();
+    let halted = if halted_count > 0 {
+        format!(" \u{b7} {halted_count} halted")
+    } else {
+        String::new()
+    };
     let waves = model.waves.iter().filter(|w| w.wave.is_some()).count();
     let suffix = if model.no_live_agents {
         " \u{b7} no live agents"
@@ -11740,8 +11829,8 @@ fn waves_pane_title(model: &WavesModel, cells: usize) -> String {
     let forms: Vec<String> = match model.shape {
         WavesShape::NoPlans => vec![" Waves \u{b7} no plans ".to_string(), " Waves ".to_string()],
         WavesShape::NoWaveMetadata => vec![
-            format!(" Plans (no wave metadata) \u{b7} {done}/{total} done{suffix} "),
-            format!(" Plans (no wave metadata) \u{b7} {done}/{total} done "),
+            format!(" Plans (no wave metadata) \u{b7} {done}/{total} done{halted}{suffix} "),
+            format!(" Plans (no wave metadata) \u{b7} {done}/{total} done{halted} "),
             format!(" Plans \u{b7} {done}/{total} done "),
         ],
         WavesShape::NotStarted => vec![
@@ -11752,13 +11841,13 @@ fn waves_pane_title(model: &WavesModel, cells: usize) -> String {
             let mut forms = Vec::new();
             if has_tokens {
                 forms.push(format!(
-                    " Waves {waves} \u{b7} plans {done}/{total} done \u{b7} est {} act {}{suffix} ",
+                    " Waves {waves} \u{b7} plans {done}/{total} done{halted} \u{b7} est {} act {}{suffix} ",
                     fmt_tokens(est),
                     fmt_tokens(act)
                 ));
             }
             forms.push(format!(
-                " Waves {waves} \u{b7} plans {done}/{total} done{suffix} "
+                " Waves {waves} \u{b7} plans {done}/{total} done{halted}{suffix} "
             ));
             forms.push(format!(" Waves {waves} \u{b7} {done}/{total} done "));
             forms
@@ -34424,6 +34513,262 @@ mod tests {
         }
         let words: std::collections::HashSet<&str> = PANE_STATES.iter().map(|s| s.word()).collect();
         assert_eq!(words.len(), PANE_STATES.len());
+    }
+
+    // ── gsd-core #5823 / #2830 / #3345: halted and blocked plans ──────────
+
+    /// Five plans in two waves: 01 done, 02 halted (summarized), 03 and 04
+    /// unsummarized and downstream of 02, 05 free. Wave 1 holds 01 and 02.
+    fn halted_inference() -> DiskInference {
+        let mut inf = waves_inference(
+            &[
+                ("16-01", Some("one"), Some(1)),
+                ("16-02", Some("two"), Some(1)),
+                ("16-03", Some("three"), Some(2)),
+                ("16-04", Some("four"), Some(2)),
+                ("16-05", Some("five"), Some(2)),
+            ],
+            &["16-01", "16-02"],
+        );
+        inf.halted_plans = vec!["16-02".to_string()];
+        inf.blocked_by = ["16-03", "16-04"]
+            .iter()
+            .map(|id| crate::state_reader::disk_status::PlanBlockedBy {
+                id: id.to_string(),
+                blocked_by: vec!["16-02".to_string()],
+            })
+            .collect();
+        inf
+    }
+
+    fn pane_states(model: &WavesModel) -> Vec<(String, PaneState)> {
+        model
+            .plans()
+            .map(|p| (p.id.clone(), p.state))
+            .collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn waves_pane_halted_and_blocked_states_come_from_the_disk_scan() {
+        let inf = halted_inference();
+        let model = waves_model("16", &inf, None, true);
+        assert_eq!(
+            pane_states(&model),
+            [
+                ("16-01".to_string(), PaneState::Done),
+                ("16-02".to_string(), PaneState::Halted),
+                ("16-03".to_string(), PaneState::Blocked),
+                ("16-04".to_string(), PaneState::Blocked),
+                ("16-05".to_string(), PaneState::Queued),
+            ]
+        );
+        assert_eq!(model.shape, WavesShape::Executing);
+        // A phase that is not the active one: the free plan is `planned`.
+        let other = waves_model("16", &inf, None, false);
+        assert_eq!(other.waves[1].plans[2].state, PaneState::Planned);
+        assert_eq!(wave_state_words(&model.waves[0]), "1 done \u{b7} 1 halted");
+        assert_eq!(
+            wave_state_words(&model.waves[1]),
+            "2 blocked \u{b7} 1 queued"
+        );
+        assert_eq!(model.current_wave, Some(2), "wave 1 is settled");
+    }
+
+    #[test]
+    fn waves_pane_halted_rows_say_halted_never_done() {
+        let inf = halted_inference();
+        let model = waves_model("16", &inf, None, true);
+        // Wave 1 holds the halted plan and is collapsed by default (it is
+        // settled); open it the way the operator does.
+        let open: std::collections::HashSet<_> =
+            [(model.phase_key.clone(), Some(1))].into_iter().collect();
+        let rows = waves_rows(&model, &open);
+        let text: Vec<String> = rows
+            .iter()
+            .map(|r| line_text(&waves_row_line(&model, r, false, 80)))
+            .collect();
+        let halted = text.iter().find(|l| l.contains("16-02")).expect("a row");
+        assert!(
+            halted.contains(&format!("{WAVES_GLYPH_HALTED} halted")),
+            "{halted}"
+        );
+        assert!(!halted.contains("done"), "{halted}");
+        let blocked = text.iter().find(|l| l.contains("16-03")).expect("a row");
+        assert!(
+            blocked.contains(&format!("{WAVES_GLYPH_BLOCKED} blocked")),
+            "{blocked}"
+        );
+    }
+
+    #[test]
+    fn waves_pane_halted_titles_count_halted_apart_from_done() {
+        let inf = halted_inference();
+        let model = waves_model("16", &inf, None, true);
+        let title = waves_pane_title(&model, 120);
+        assert!(title.contains("plans 1/5 done \u{b7} 1 halted"), "{title}");
+        let narrow = waves_pane_title(&model, 20);
+        assert!(!narrow.contains("halted"), "{narrow}");
+        // Flat list (no wave metadata) carries it too.
+        let flat = waves_inference(
+            &[("16-01", None, None), ("16-02", None, None)],
+            &["16-01", "16-02"],
+        );
+        let mut flat = flat;
+        flat.halted_plans = vec!["16-02".to_string()];
+        let title = waves_pane_title(&waves_model("16", &flat, None, true), 120);
+        assert!(title.contains("1/2 done \u{b7} 1 halted"), "{title}");
+    }
+
+    #[test]
+    fn waves_pane_halted_only_leftover_is_complete_and_never_folds_into_done() {
+        let mut inf = waves_inference(
+            &[
+                ("16-01", None, Some(1)),
+                ("16-02", None, Some(2)),
+                ("16-03", None, Some(3)),
+            ],
+            &["16-01", "16-02", "16-03"],
+        );
+        inf.halted_plans = vec!["16-02".to_string()];
+        let model = waves_model("16", &inf, None, false);
+        assert_eq!(model.shape, WavesShape::Complete);
+        assert_eq!(model.current_wave, None);
+        let title = waves_pane_title(&model, 120);
+        assert!(title.contains("2/3 done \u{b7} 1 halted"), "{title}");
+        let rows = waves_rows(&model, &std::collections::HashSet::new());
+        let merged: Vec<_> = rows
+            .iter()
+            .filter_map(|r| match r.kind {
+                WavesRowKind::Merged { first, last } => Some((first, last)),
+                _ => None,
+            })
+            .collect();
+        // w1 and w3 fold on their own; the wave holding the halted plan never
+        // joins a merged run.
+        assert_eq!(merged, [(0, 0), (2, 2)], "{rows:?}");
+        assert!(rows
+            .iter()
+            .any(|r| matches!(r.kind, WavesRowKind::Header { wave: 1, .. })));
+    }
+
+    #[test]
+    fn waves_pane_halted_view_states_are_corrected_and_live_ones_win() {
+        use crate::agents::waves::{PlanState as AgentPlanState, PlanStatus, WaveRow};
+        let inf = halted_inference();
+        let view = AgentView {
+            active_phase: crate::state_reader::phase_num::PhaseNum::parse("16"),
+            waves: vec![WaveRow {
+                wave: Some(1),
+                plans: vec![
+                    PlanStatus {
+                        id: "16-01".to_string(),
+                        state: AgentPlanState::Done,
+                    },
+                    PlanStatus {
+                        id: "16-02".to_string(),
+                        state: AgentPlanState::Done,
+                    },
+                    PlanStatus {
+                        id: "16-03".to_string(),
+                        state: AgentPlanState::Queued,
+                    },
+                    PlanStatus {
+                        id: "16-04".to_string(),
+                        state: AgentPlanState::Running,
+                    },
+                    PlanStatus {
+                        id: "16-05".to_string(),
+                        state: AgentPlanState::Queued,
+                    },
+                ],
+                ..WaveRow::default()
+            }],
+            ..AgentView::default()
+        };
+        let model = waves_model("16", &inf, Some(&view), true);
+        assert_eq!(
+            pane_states(&model)
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect::<Vec<_>>(),
+            [
+                PaneState::Done,
+                PaneState::Halted,
+                PaneState::Blocked,
+                PaneState::Running,
+                PaneState::Queued,
+            ]
+        );
+    }
+
+    #[test]
+    fn waves_pane_halted_end_to_end_from_summary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| std::fs::write(dir.path().join(name), body).unwrap();
+        let plan = |deps: &str, wave: u32| {
+            format!(
+                "---\nphase: 16\nwave: {wave}\ndepends_on: {deps}\n---\n<objective>x</objective>\n"
+            )
+        };
+        write("16-01-PLAN.md", &plan("[]", 1));
+        write("16-02-PLAN.md", &plan("[\"16-01\"]", 2));
+        write("16-03-PLAN.md", &plan("[\"16-02\"]", 3));
+        write("16-04-PLAN.md", &plan("[\"03\"]", 4));
+        write("16-05-PLAN.md", &plan("[]", 4));
+        write("16-01-SUMMARY.md", "---\nstatus: complete\n---\n");
+        write(
+            "16-02-SUMMARY.md",
+            "---\nstatus: Halted # designed stop\n---\n",
+        );
+        write("16-05-SUMMARY.md", "---\nstatus: blocked\n---\n");
+
+        let inf = crate::state_reader::disk_status::infer_disk_status(dir.path());
+        assert_eq!(inf.summary_count, 2);
+        assert_eq!(inf.status, DiskStatus::Partial);
+        let model = waves_model("16", &inf, None, true);
+        assert_eq!(
+            pane_states(&model)
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect::<Vec<_>>(),
+            [
+                PaneState::Done,
+                PaneState::Halted,
+                PaneState::Blocked,
+                PaneState::Blocked,
+                PaneState::Queued,
+            ]
+        );
+        assert!(waves_pane_title(&model, 120).contains("1 halted"));
+        assert_eq!(
+            disk_stage_label(&inf),
+            format!("Executing 2/5 {WAVES_GLYPH_HALTED}1")
+        );
+    }
+
+    #[test]
+    fn waves_pane_halted_marker_rides_every_execute_fraction() {
+        let mut inf = halted_inference();
+        inf.status = DiskStatus::Partial;
+        let marked = format!("{WAVES_GLYPH_HALTED}1");
+        assert_eq!(disk_stage_label(&inf), format!("Executing 2/5 {marked}"));
+        let statuses = [
+            StageStatus::Complete,
+            StageStatus::Complete,
+            StageStatus::Complete,
+            StageStatus::Current,
+            StageStatus::NotStarted,
+        ];
+        let ladder = line_text(&build_pipeline_line(&inf, &statuses));
+        assert!(ladder.contains(&format!("[E 2/5 {marked}]")), "{ladder}");
+        let block = stage_block_lines(&inf, &statuses, 80);
+        assert!(line_text(&block[0]).contains(&format!("2/5 {marked}")));
+        // No halted plan, no marker: today's text is unchanged.
+        let mut plain = halted_inference();
+        plain.halted_plans.clear();
+        plain.status = DiskStatus::Partial;
+        assert_eq!(disk_stage_label(&plain), "Executing 2/5");
+        assert!(line_text(&build_pipeline_line(&plain, &statuses)).contains("[E 2/5]"));
     }
 
     // ── quick 260929-szq: unmerged worktree work in Waves and Agents ──────

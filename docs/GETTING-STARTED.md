@@ -189,11 +189,17 @@ its state and what to run next: `/gsd-execute-phase N` for a stale report
 VERIFICATION.md, fixing the YAML frontmatter in the report itself. Below the
 summary is the **Waves pane**: one row per plan, grouped by
 the `wave:` each PLAN.md declares. Every row shows a glyph and a state word —
-`✓ done`, `► running`, `∆ leftover` (finished in a worktree, not merged yet),
-`! stalled`, `∙ queued`, `◦ planned` (a phase that is not the active one) —
+`✓ done`, `ǁ halted` (the plan's SUMMARY says `status: halted`, a designed
+stop that is not an ordinary finish), `► running`, `∆ unmerged` (finished in a
+worktree, not merged yet), `! stalled`, `◌ blocked` (waits on a halted plan
+upstream through `depends_on`), `∙ queued`, `◦ planned` (a phase that is not
+the active one) —
 then the plan id, its PLAN.md title and `act/est` tokens. The state comes
 from the running-agents scan for the active phase, and from the phase's own
 SUMMARY files otherwise; nothing is read from disk while the screen draws.
+The title counts halted plans apart from done ones (`plans 3/5 done · 1 halted`),
+and a phase's `Executing 2/3` fraction carries `ǁ1` when one of those plans
+halted, because a halted plan still counts as summarized.
 
 Finished waves fold into one row, and consecutive ones merge
 (`w1–w10 ✓ 28/28 done`). The current wave is marked `▸`, drawn bold and

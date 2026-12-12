@@ -68,8 +68,8 @@
 //! goes through [`clamp_scroll`] via `reveal_offset`.
 
 use super::detail::{
-    clamp_scroll, ViewportMetrics, PAGE_SCROLL_LINES, WAVES_GLYPH_DONE, WAVES_GLYPH_RUNNING,
-    WAVES_GLYPH_STALLED,
+    clamp_scroll, ViewportMetrics, PAGE_SCROLL_LINES, WAVES_GLYPH_BLOCKED, WAVES_GLYPH_DONE,
+    WAVES_GLYPH_HALTED, WAVES_GLYPH_RUNNING, WAVES_GLYPH_STALLED,
 };
 use super::normal::{
     BADGE_CRASHED, BADGE_DRIVEN, BADGE_EXTERNAL_JOB, BADGE_NEEDS_HUMAN, BADGE_PAUSED,
@@ -269,6 +269,14 @@ fn work_state_legend() -> Vec<(String, String)> {
         (
             format!("{WAVES_GLYPH_STALLED} stalled"),
             "locked/dirty worktree, no recent activity".to_string(),
+        ),
+        (
+            format!("{WAVES_GLYPH_HALTED} halted"),
+            "the plan stopped at a designed halt: its SUMMARY says status: halted".to_string(),
+        ),
+        (
+            format!("{WAVES_GLYPH_BLOCKED} blocked"),
+            "waits on a halted plan upstream through depends_on".to_string(),
         ),
         (
             "@a0973c1".to_string(),
@@ -1735,6 +1743,15 @@ mod tests {
                 (
                     format!("{WAVES_GLYPH_STALLED} stalled"),
                     "locked/dirty worktree, no recent activity".to_string(),
+                ),
+                (
+                    format!("{WAVES_GLYPH_HALTED} halted"),
+                    "the plan stopped at a designed halt: its SUMMARY says status: halted"
+                        .to_string(),
+                ),
+                (
+                    format!("{WAVES_GLYPH_BLOCKED} blocked"),
+                    "waits on a halted plan upstream through depends_on".to_string(),
                 ),
                 (
                     "@a0973c1".to_string(),
