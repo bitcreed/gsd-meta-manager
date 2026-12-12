@@ -6,10 +6,10 @@ current_phase: 39
 current_phase_name: Check actions through GSD
 status: verifying
 stopped_at: Phase 40 closed (UAT 14/14, verification passed after quick batch 261201-nhb); Phase 39 ready to verify
-last_updated: "2026-12-02T00:43:06.505Z"
+last_updated: "2026-12-12T18:40:34.817Z"
 last_activity: 2026-12-01
 last_activity_desc: Quick batch 261201-nhb (nhc..nhg) landed; Phase 40 UAT test 14 passed on the user's decision (custom and bracket ids drawn bare, fix 3772a4d1/cb5a1a02), UAT 14/14, re-verified 8/8 passed; position stays Phase 39 (verifying)
-state_head: 865d1a5839088bff3045add71b0bca058c5d3094
+state_head: cbedf3df02a512e21a79361efe26c3fe42fc2f9d
 progress:
   total_phases: 7
   completed_phases: 1
@@ -627,6 +627,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261212-fpx | Sync gsdmm config surface and baseline to gsd-core v1.25.0 | 2026-12-12 | e7970c24 | .planning/quick/261212-fpx-sync-gsdmm-config-surface-and-baseline-to-gsd-core-v1-25-0-u |
 | 261212-fpy | Re-port .planning readers and session conventions to gsd-core v1.25.0 | 2026-12-12 | dfe70f01 | .planning/quick/261212-fpy-re-port-gsdmm-planning-readers-and-agent-session-conventions |
 | 261212-fpz | Audit routing and gsd-tools usage against gsd-core v1.25.0, write sync record | 2026-12-12 | ecf87e0d | .planning/quick/261212-fpz-audit-gsdmm-routing-and-gsd-tools-usage-against-gsd-core-v1 |
+| 53 | Make the help screen tests write config into a temp dir instead of /tmp/x | 2026-12-12 | cbedf3df | — |
 
 ## Deferred Items
 
