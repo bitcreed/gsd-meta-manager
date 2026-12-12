@@ -59,12 +59,29 @@ pub(crate) use scan::dir_token;
 /// name is that file's path, not a check (quick task 261201-nhe, I-nhe-6).
 pub const CONTINUE_HERE_RESULT: &str = "continue_here";
 
+/// The `result` of an item that names a role handoff's fresh
+/// `.planning/autopause/pending.<pid>.json`: the item's name is that record's
+/// path, not a check. While it is fresh the autopause resume hook is about to
+/// take the handoff, so the group offers no resume command (gsd-core ADR-7025,
+/// quick task 261212-fpy, I-fpy-7).
+pub const AUTOPAUSE_PENDING_RESULT: &str = "autopause_pending";
+
+/// Why a role handoff has no command while an autopause resume is in flight.
+pub(crate) const AUTOPAUSE_IN_FLIGHT_REASON: &str = "autopause resume in flight";
+
 /// Why a session or claimed handoff group has no run command, `None` for every other
 /// group (a role slot and the legacy pair have one). Read from the group file's
 /// basename, so it needs no new field on the group (quick task 261201-nhe, I-nhe-3).
 pub(crate) fn handoff_no_command_reason(group: &OwnerGroup) -> Option<&'static str> {
     if group.kind != Kind::Handoff {
         return None;
+    }
+    if group
+        .items
+        .iter()
+        .any(|item| item.result == AUTOPAUSE_PENDING_RESULT)
+    {
+        return Some(AUTOPAUSE_IN_FLIGHT_REASON);
     }
     let name = group.file.rsplit('/').next().unwrap_or(&group.file);
     super::session_handoffs::classify_keyed_handoff_name(name)?.no_command_reason()

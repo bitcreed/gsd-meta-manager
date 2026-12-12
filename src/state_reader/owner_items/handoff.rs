@@ -45,7 +45,8 @@ use super::scan::{
 use super::{frontmatter, Unreadable};
 use crate::state_reader::phase_identity::IdentityContext;
 use crate::state_reader::session_handoffs::{
-    classify_keyed_handoff_name, keyed_handoff_names, read_keyed_handoff, KeyedHandoff,
+    autopause_pending_records, classify_keyed_handoff_name, keyed_handoff_names,
+    read_keyed_handoff, AutopausePending, KeyedHandoff,
 };
 use crate::state_reader::ProjectState;
 
@@ -84,6 +85,14 @@ pub(super) struct HandoffRecord {
     /// `.continue-here.latest.<role_id>.md` files, in byte order. Filled only for a
     /// `latest` record (quick task 261201-nhe, I-nhe-4, I-nhe-5).
     pub continue_here: Vec<String>,
+    /// `(POSIX path relative to the project root, created_at)` of every
+    /// `.planning/autopause/pending.<pid>.json` naming this record's role, in
+    /// byte order (gsd-core ADR-7025, quick task 261212-fpy). Filled only for a
+    /// `latest` record. Freshness is not decided here: Layer B compares
+    /// `created_at` with its own clock, as it does staleness. Nothing else of the
+    /// autopause record is read, and none of it reaches `ProjectState`, so the
+    /// prompt-input disclosure list needs no entry.
+    pub autopause_pending: Vec<(String, DateTime<Utc>)>,
 }
 
 /// One `.continue-here.md` of an open phase.
@@ -176,6 +185,7 @@ fn unreadable_handoff(rel_path: String, workstream: Option<String>) -> HandoffRe
         unreadable: true,
         keyed: None,
         continue_here: Vec::new(),
+        autopause_pending: Vec::new(),
     }
 }
 
@@ -222,6 +232,7 @@ fn handoff_from_value(
         unreadable: false,
         keyed,
         continue_here: Vec::new(),
+        autopause_pending: Vec::new(),
     }
 }
 
@@ -248,6 +259,7 @@ fn parse_markdown(
         unreadable: false,
         keyed: None,
         continue_here: Vec::new(),
+        autopause_pending: Vec::new(),
     }
 }
 
@@ -320,6 +332,8 @@ fn read_keyed_records(
     state: &ProjectState,
 ) -> Vec<HandoffRecord> {
     let mut dirs: Option<Vec<PathBuf>> = None;
+    // Read once per parse, and only when a `latest` record asks.
+    let mut pending: Option<Vec<AutopausePending>> = None;
     keyed_handoff_names(planning_dir)
         .into_iter()
         .filter_map(|name| {
@@ -330,12 +344,29 @@ fn read_keyed_records(
                 .and_then(|meta| meta.modified())
                 .ok()
                 .map(DateTime::<Utc>::from);
-            let continue_here = match &kind {
+            let (continue_here, autopause_pending) = match &kind {
                 KeyedHandoff::Latest { role_id } => {
                     let dirs = dirs.get_or_insert_with(|| continue_here_dirs(planning_dir, state));
-                    role_continue_here_files(dirs, root, role_id)
+                    let pending =
+                        pending.get_or_insert_with(|| autopause_pending_records(planning_dir));
+                    (
+                        role_continue_here_files(dirs, root, role_id),
+                        pending
+                            .iter()
+                            .filter(|record| &record.role_id == role_id)
+                            .map(|record| {
+                                (
+                                    posix_relative(
+                                        root,
+                                        &planning_dir.join("autopause").join(&record.name),
+                                    ),
+                                    record.created_at,
+                                )
+                            })
+                            .collect(),
+                    )
                 }
-                _ => Vec::new(),
+                _ => (Vec::new(), Vec::new()),
             };
             let mut record = handoff_from_value(
                 &Value::Object(map),
@@ -346,6 +377,7 @@ fn read_keyed_records(
                 &state.identity,
             );
             record.continue_here = continue_here;
+            record.autopause_pending = autopause_pending;
             Some(record)
         })
         .collect()
@@ -724,6 +756,63 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].rel_path, ".planning/HANDOFF.s1.json");
         assert_eq!(found[0].workstream, None);
+    }
+
+    #[test]
+    fn a_role_slot_lists_only_its_own_roles_pending_autopause_records() {
+        let body = |role: &str, created: &str| {
+            format!(r#"{{"role_id":"{role}","created_at":"{created}","handoff":"x"}}"#)
+        };
+        let dir = project();
+        let planning = dir.path().join(".planning");
+        write(&planning.join("HANDOFF.latest.coordinator.json"), "{}");
+        write(&planning.join("HANDOFF.latest.reviewer.json"), "{}");
+        write(&planning.join("HANDOFF.s1.json"), "{}");
+        write(
+            &planning.join("autopause/pending.4242.json"),
+            &body("coordinator", "2026-12-12T10:00:00.000Z"),
+        );
+        write(
+            &planning.join("autopause/pending.7.json"),
+            &body("reviewer", "2026-12-12T10:01:00Z"),
+        );
+        write(
+            &planning.join("autopause/pending.4242.claimed.json"),
+            &body("coordinator", "2026-12-12T10:00:00Z"),
+        );
+        write(&planning.join("autopause/resumed.4242.json"), "{}");
+        let found = keyed_records(dir.path());
+        let of = |file: &str| {
+            found
+                .iter()
+                .find(|record| record.rel_path == file)
+                .unwrap()
+                .autopause_pending
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of(".planning/HANDOFF.latest.coordinator.json"),
+            [".planning/autopause/pending.4242.json"]
+        );
+        assert_eq!(
+            of(".planning/HANDOFF.latest.reviewer.json"),
+            [".planning/autopause/pending.7.json"]
+        );
+        assert!(of(".planning/HANDOFF.s1.json").is_empty());
+        let created = found
+            .iter()
+            .find(|r| r.rel_path == ".planning/HANDOFF.latest.coordinator.json")
+            .unwrap()
+            .autopause_pending[0]
+            .1;
+        assert_eq!(
+            created,
+            DateTime::parse_from_rfc3339("2026-12-12T10:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
     }
 
     #[test]

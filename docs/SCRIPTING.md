@@ -365,7 +365,7 @@ Schema version 1:
 | `projects[].groups[].stale` | bool | older than the staleness threshold |
 | `projects[].groups[].folded_stale` | bool | the group's entry is older than `preferences.owner.fold_days`, so the digest folds it; decided per entry, never per file, and it changes no count |
 | `projects[].groups[].entry_files` | array of strings | the file names of the entry the group belongs to, sorted: both names for a UAT and VERIFICATION pair of one phase (the two groups stay listed), only its own otherwise |
-| `projects[].groups[].command` | string or null | the advisory `/gsd-*` command (`/gsd-verify-work`, `/gsd-plan-phase`, `/gsd-debug`, `/gsd-resume-work [--ws <name>]`, `/gsd-resume-work --role <role_id>` for a per-session role handoff); null for blocked, deferred, archived and `context_questions` groups and for per-session session and claimed handoff groups (the text output says why: `only the pausing session resumes it`, `claimed by another session`) |
+| `projects[].groups[].command` | string or null | the advisory `/gsd-*` command (`/gsd-verify-work`, `/gsd-plan-phase`, `/gsd-debug`, `/gsd-resume-work [--ws <name>]`, `/gsd-resume-work --role <role_id>` for a per-session role handoff); null for blocked, deferred, archived and `context_questions` groups and for per-session session and claimed handoff groups (the text output says why: `only the pausing session resumes it`, `claimed by another session`); also null for a role handoff whose role has a fresh autopause pending record (`autopause resume in flight`) |
 | `projects[].groups[].supersedes` | array of strings | names of the VERIFICATION files whose open checks this UAT replaces |
 | `projects[].groups[].counts` | object | sizes of the group |
 | `projects[].groups[].counts.checks` | integer | listed items |
@@ -378,7 +378,7 @@ Schema version 1:
 | `projects[].groups[].items[].name` | string | what to check; for a VERIFICATION `human_verification` entry the entry's `test` text (else `truth`, `name`, `description`), never the flattened mapping; for a continue-here item (`#c<k>`) the file's path relative to the project root |
 | `projects[].groups[].items[].expected` | string or null | the expected behavior |
 | `projects[].groups[].items[].why_human` | string or null | why the check needs a human, from a VERIFICATION `human_verification` entry; null for every other item |
-| `projects[].groups[].items[].result` | string | the recorded result (`pending`, `issue`, `blocked`, ...; `continue_here` for a role handoff's continue-here file) |
+| `projects[].groups[].items[].result` | string | the recorded result (`pending`, `issue`, `blocked`, ...; `continue_here` for a role handoff's continue-here file; `autopause_pending` for the fresh `.planning/autopause/pending.<pid>.json` that holds a role handoff's command) |
 | `projects[].groups[].items[].category` | string | `pending`, `issue`, `device_needed`, `server_blocked`, `build_needed`, `third_party`, `blocked`, `deferred`, `skipped_unresolved`, `human_uat`, `unknown` |
 | `projects[].groups[].items[].reason` | string or null | why it failed or is blocked |
 | `projects[].groups[].items[].blocked_by` | string or null | what it waits for |

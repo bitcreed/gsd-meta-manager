@@ -29,11 +29,11 @@ use super::handoff::{CheckpointRecord, HandoffRecord};
 use super::{
     AuditFile, AuditItem, AuditKind, Category, ContextFile, DebugSession, GroupCounts, Kind, Lane,
     OpenScan, Origin, OwnerDigest, OwnerGap, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
-    CONTINUE_HERE_RESULT,
+    AUTOPAUSE_PENDING_RESULT, CONTINUE_HERE_RESULT,
 };
 use crate::state_reader::disk_status::{DiskStatus, VerificationStatus};
 use crate::state_reader::phase_num::{phase_key, same_phase, PhaseNum};
-use crate::state_reader::session_handoffs::KeyedHandoff;
+use crate::state_reader::session_handoffs::{KeyedHandoff, AUTOPAUSE_PENDING_TTL_MINUTES};
 use crate::state_reader::ProjectState;
 
 /// Where an item is listed, or that it is only counted.
@@ -995,7 +995,9 @@ fn resume_run(workstream: Option<&str>) -> Option<RunCommand> {
 /// (I-aox-4). A keyed handoff is stale by the inbox age rule only, because upstream
 /// has no staleness for it (I-aox-6). A role handoff lists its continue-here files
 /// first as `#c<k>` items, so `MAX_ITEMS` never hides them; they add no group and no
-/// decision (quick task 261201-nhe, I-nhe-6).
+/// decision (quick task 261201-nhe, I-nhe-6). A role handoff whose role has a fresh
+/// autopause pending record has no command and lists that record first as a `#p<k>`
+/// item (gsd-core ADR-7025, quick task 261212-fpy).
 fn handoff_groups(
     digest: &mut OwnerDigest,
     handoffs: &[HandoffRecord],
@@ -1006,6 +1008,31 @@ fn handoff_groups(
         let scope = scope_state(state, handoff.workstream.as_deref());
         let base = basename(&handoff.rel_path);
         let mut items: Vec<OwnerItem> = Vec::new();
+        // A fresh autopause pending record: the resume hook is about to take this
+        // role's handoff, so the resume command is held back. Listed first of
+        // all, so `MAX_ITEMS` never hides it (gsd-core ADR-7025; the record's
+        // `now - created > ttl` test, so a future time counts as fresh).
+        let in_flight = handoff
+            .autopause_pending
+            .iter()
+            .filter(|_| matches!(handoff.keyed, Some(KeyedHandoff::Latest { .. })))
+            .filter(|(_, created)| {
+                ctx.now.signed_duration_since(*created)
+                    <= chrono::Duration::minutes(AUTOPAUSE_PENDING_TTL_MINUTES)
+            })
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+        for (at, path) in in_flight.iter().enumerate() {
+            items.push(signal_item(
+                format!("{base}#p{}", at + 1),
+                (*path).clone(),
+                AUTOPAUSE_PENDING_RESULT.to_owned(),
+                Some(
+                    "a /clear is in flight; the autopause resume hook takes this handoff"
+                        .to_owned(),
+                ),
+            ));
+        }
         for (at, path) in handoff.continue_here.iter().enumerate() {
             items.push(signal_item(
                 format!("{base}#c{}", at + 1),
@@ -1050,7 +1077,8 @@ fn handoff_groups(
                 scope.legacy_handoff_stale || aged,
             ),
             Some(KeyedHandoff::Latest { role_id }) => (
-                Some(RunCommand {
+                // Held back while an autopause resume is in flight.
+                in_flight.is_empty().then(|| RunCommand {
                     verb: RunVerb::ResumeWork,
                     phase: None,
                     workstream: None,
@@ -2574,6 +2602,7 @@ mod tests {
             unreadable: false,
             keyed: None,
             continue_here: Vec::new(),
+            autopause_pending: Vec::new(),
         }
     }
 
@@ -3230,5 +3259,208 @@ mod tests {
         let text = g.items[0].reason.as_deref().unwrap();
         assert!(text.contains("1 open item(s)"), "{text}");
         assert!(text.contains("ws-imaging-<date>"), "{text}");
+    }
+
+    // ---- autopause pending records (gsd-core ADR-7025, quick 261212-fpy) ----
+
+    /// A `latest` role handoff with one pending autopause record created
+    /// `minutes_ago` minutes before `now()`.
+    fn autopause_handoff(role: &str, minutes_ago: i64) -> HandoffRecord {
+        let mut record = keyed_handoff(&format!("HANDOFF.latest.{role}.json"), latest(role), 0, 0);
+        record.autopause_pending = vec![(
+            ".planning/autopause/pending.4242.json".to_owned(),
+            now() - chrono::Duration::minutes(minutes_ago),
+        )];
+        record
+    }
+
+    #[test]
+    fn a_fresh_autopause_record_holds_the_role_resume_command() {
+        let mut record = autopause_handoff("coordinator", 5);
+        record.continue_here = vec![".planning/.continue-here.latest.coordinator.md".to_owned()];
+        let d = digest_of_pause(&state(), pause_of(vec![record]));
+        assert_eq!(d.groups.len(), 1);
+        assert_eq!(d.decide, 1);
+        let group = &d.groups[0];
+        assert_eq!(group.lane, Lane::Decide);
+        assert_eq!(group.run, None);
+        assert_eq!(group.command, None);
+        assert_eq!(
+            super::super::handoff_no_command_reason(group),
+            Some("autopause resume in flight")
+        );
+        let first = &group.items[0];
+        assert_eq!(first.result, AUTOPAUSE_PENDING_RESULT);
+        assert_eq!(first.id, "HANDOFF.latest.coordinator.json#p1");
+        assert_eq!(first.name, ".planning/autopause/pending.4242.json");
+        assert!(super::super::labels_of(first, Lane::Decide).is_empty());
+        // The continue-here item still follows, after the record.
+        assert_eq!(group.items[1].result, CONTINUE_HERE_RESULT);
+        assert_eq!(group.items.len(), 2);
+        assert_run_agrees(&d);
+    }
+
+    #[test]
+    fn a_stale_autopause_record_changes_nothing() {
+        let d = digest_of_pause(
+            &state(),
+            pause_of(vec![autopause_handoff("coordinator", 31)]),
+        );
+        let group = &d.groups[0];
+        assert_eq!(
+            group.command.as_deref(),
+            Some("/gsd-resume-work --role coordinator")
+        );
+        assert!(group
+            .items
+            .iter()
+            .all(|item| item.result != AUTOPAUSE_PENDING_RESULT));
+        assert_eq!(super::super::handoff_no_command_reason(group), None);
+        // The 30-minute edge is inclusive: exactly the TTL is still fresh.
+        let d = digest_of_pause(
+            &state(),
+            pause_of(vec![autopause_handoff("coordinator", 30)]),
+        );
+        assert_eq!(d.groups[0].run, None);
+    }
+
+    #[test]
+    fn a_future_created_at_counts_as_fresh() {
+        let d = digest_of_pause(
+            &state(),
+            pause_of(vec![autopause_handoff("coordinator", -10)]),
+        );
+        assert_eq!(d.groups[0].run, None);
+        assert_eq!(d.groups[0].items[0].result, AUTOPAUSE_PENDING_RESULT);
+    }
+
+    #[test]
+    fn session_claimed_and_legacy_groups_ignore_a_pending_record() {
+        let mut session = keyed_handoff("HANDOFF.s1.json", KeyedHandoff::Session, 0, 0);
+        session.autopause_pending = autopause_handoff("coordinator", 1).autopause_pending;
+        let mut claimed = keyed_handoff(
+            "HANDOFF.claimed.coordinator.s2.json",
+            KeyedHandoff::Claimed,
+            0,
+            0,
+        );
+        claimed.autopause_pending = autopause_handoff("coordinator", 1).autopause_pending;
+        let mut legacy = handoff(None, 0, 0);
+        legacy.autopause_pending = autopause_handoff("coordinator", 1).autopause_pending;
+        let d = digest_of_pause(&state(), pause_of(vec![legacy, session, claimed]));
+        for group in &d.groups {
+            assert!(group.items.is_empty(), "{}", group.file);
+        }
+        let reason_of = |file: &str| {
+            let group = d.groups.iter().find(|g| g.file == file).unwrap();
+            super::super::handoff_no_command_reason(group)
+        };
+        assert_eq!(reason_of(".planning/HANDOFF.json"), None);
+        assert_eq!(
+            reason_of(".planning/HANDOFF.s1.json"),
+            Some("only the pausing session resumes it")
+        );
+        assert_eq!(
+            reason_of(".planning/HANDOFF.claimed.coordinator.s2.json"),
+            Some("claimed by another session")
+        );
+    }
+
+    /// The reader plus Layer B over real files.
+    fn autopause_digest(files: &[(&str, &str)]) -> OwnerDigest {
+        let dir = tempfile::tempdir().unwrap();
+        let planning = dir.path().join(".planning");
+        put(&planning.join("STATE.md"), "---\nstatus: executing\n---\n");
+        for (name, body) in files {
+            put(&planning.join(name), body);
+        }
+        let state = crate::state_reader::parse_project_state(&planning);
+        crate::state_reader::owner_items::read_owner_digest(&planning, &state, now(), 30)
+    }
+
+    fn pending(role: &str, created: &str) -> String {
+        format!(
+            r#"{{"host_pid":4242,"role_id":"{role}","handoff":"HANDOFF.latest.{role}.json","created_at":"{created}"}}"#
+        )
+    }
+
+    #[test]
+    fn autopause_end_to_end_in_flight_other_role_and_other_record_shapes() {
+        let fresh = "2026-01-31T23:55:00.000Z";
+        let handoff_file = ("HANDOFF.latest.coordinator.json", "{}");
+        let d = autopause_digest(&[
+            handoff_file,
+            (
+                "autopause/pending.4242.json",
+                &pending("coordinator", fresh),
+            ),
+        ]);
+        assert_eq!(d.groups.len(), 1);
+        assert_eq!(d.groups[0].run, None);
+        assert_eq!(
+            d.groups[0].items[0].name,
+            ".planning/autopause/pending.4242.json"
+        );
+
+        // Other role, claimed, resumed, stale: nothing changes.
+        for files in [
+            vec![("autopause/pending.4242.json", pending("reviewer", fresh))],
+            vec![(
+                "autopause/pending.4242.claimed.json",
+                pending("coordinator", fresh),
+            )],
+            vec![("autopause/resumed.4242.json", pending("coordinator", fresh))],
+            vec![(
+                "autopause/pending.4242.json",
+                pending("coordinator", "2026-01-31T23:00:00Z"),
+            )],
+            vec![("autopause/pending.4242.json", "{not json".to_owned())],
+        ] {
+            let mut all: Vec<(&str, &str)> = vec![handoff_file];
+            all.extend(files.iter().map(|(n, b)| (*n, b.as_str())));
+            let d = autopause_digest(&all);
+            assert_eq!(
+                d.groups[0].command.as_deref(),
+                Some("/gsd-resume-work --role coordinator"),
+                "{files:?}"
+            );
+            assert!(d.groups[0].items.is_empty(), "{files:?}");
+        }
+    }
+
+    #[test]
+    fn a_completed_autopause_resume_leaves_no_handoff_and_a_failed_one_shows_the_claim() {
+        let fresh = "2026-01-31T23:55:00.000Z";
+        // Completed: slot renamed and removed by `state session-resume`,
+        // continue-here removed, only claimed and resumed records remain.
+        let d = autopause_digest(&[
+            (
+                "autopause/pending.4242.claimed.json",
+                &pending("coordinator", fresh),
+            ),
+            (
+                "autopause/resumed.4242.json",
+                &pending("coordinator", fresh),
+            ),
+        ]);
+        assert!(
+            d.groups.iter().all(|g| g.kind != Kind::Handoff),
+            "{:?}",
+            d.groups.iter().map(|g| &g.file).collect::<Vec<_>>()
+        );
+        // Failed: the claimed slot is left behind.
+        let d = autopause_digest(&[
+            ("HANDOFF.claimed.coordinator.s1.json", "{}"),
+            (
+                "autopause/pending.4242.claimed.json",
+                &pending("coordinator", fresh),
+            ),
+        ]);
+        let group = d.groups.iter().find(|g| g.kind == Kind::Handoff).unwrap();
+        assert_eq!(group.run, None);
+        assert_eq!(
+            super::super::handoff_no_command_reason(group),
+            Some("claimed by another session")
+        );
     }
 }

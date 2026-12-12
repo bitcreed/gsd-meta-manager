@@ -28,8 +28,23 @@
 //! - Bound (`hooks/gsd-statusline.js:89-90`, `:201-225`): the names are sorted,
 //!   the first 64 (`HANDOFF_ENTRY_CAP`) are kept, and only then are the bodies
 //!   read, so a refused entry still uses its slot.
+//! - Autopause records (gsd-core v1.25.0, ADR-7025; quick task 261212-fpy): the
+//!   resume hook (`hooks/gsd-resume-hook.js`) renames a `latest` slot to
+//!   `HANDOFF.claimed.<role>.<session>.json`, runs `state session-resume` (which
+//!   removes that claimed file), removes `.continue-here.latest.<role>.md`, and on
+//!   failure leaves the claimed file behind, so a completed resume leaves no
+//!   handoff here and a failed one shows `claimed by another session`. While a
+//!   `/clear` is in flight, `.planning/autopause/pending.<pid>.json` (at most
+//!   4096 bytes, fields `role_id` and `created_at`, fresh for
+//!   `autopause.pending_ttl_minutes`, default 30) names the role whose handoff the
+//!   hook is about to take: [`autopause_pending_records`] reads those two fields
+//!   and no other. `pending.<pid>.claimed.json`, `resumed.<pid>.json`,
+//!   `request.<pid>.json` and `requested.<session>.json` are not read. No record
+//!   holds a command string.
 
 use std::path::Path;
+
+use chrono::{DateTime, Utc};
 
 /// The most keyed handoff names read per parse (`HANDOFF_ENTRY_CAP`,
 /// `hooks/gsd-statusline.js:90`).
@@ -38,6 +53,17 @@ pub(crate) const KEYED_HANDOFF_ENTRY_CAP: usize = 64;
 /// The largest keyed handoff body read (`HANDOFF_MAX_BYTES`,
 /// `session-store.cts:28`).
 pub(crate) const KEYED_HANDOFF_MAX_BYTES: u64 = 256 * 1024;
+
+/// The largest autopause record read (ADR-7025's record cap).
+pub(crate) const AUTOPAUSE_RECORD_MAX_BYTES: u64 = 4096;
+
+/// The most `pending.<pid>.json` names read per parse. Inferred (I-fpy-8): it
+/// mirrors [`KEYED_HANDOFF_ENTRY_CAP`], so a hostile directory costs the same.
+pub(crate) const AUTOPAUSE_PENDING_ENTRY_CAP: usize = 64;
+
+/// How long a pending record is fresh, in minutes: upstream's default
+/// `autopause.pending_ttl_minutes`. The configured value is not read (I-fpy-7).
+pub(crate) const AUTOPAUSE_PENDING_TTL_MINUTES: i64 = 30;
 
 /// `SESSION_ID_MAX` (`session-store.cts:29`).
 const SESSION_ID_MAX: usize = 160;
@@ -195,6 +221,100 @@ pub(crate) fn read_keyed_handoff(
         Ok(serde_json::Value::Object(map)) => Some(map),
         _ => None,
     }
+}
+
+/// One `.planning/autopause/pending.<pid>.json`: the only two fields gsdmm
+/// reads out of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AutopausePending {
+    /// The record's file name (`pending.<pid>.json`), built from a validated
+    /// grammar, safe to join under `.planning/autopause/`.
+    pub name: String,
+    /// The role whose handoff the resume hook is about to take.
+    pub role_id: String,
+    /// When the record was created (RFC 3339 `created_at`).
+    pub created_at: DateTime<Utc>,
+}
+
+/// Whether `name` is `pending.<pid>.json` with a positive decimal pid and no
+/// leading zero. `pending.<pid>.claimed.json` is a different record and is not.
+fn is_autopause_pending_name(name: &str) -> bool {
+    let Some(pid) = name
+        .strip_prefix("pending.")
+        .and_then(|rest| rest.strip_suffix(".json"))
+    else {
+        return false;
+    };
+    !pid.starts_with('0') && pid.bytes().all(|b| b.is_ascii_digit()) && pid.parse::<u64>().is_ok()
+}
+
+/// Whether `path` is a directory itself, not a symlink to one (upstream
+/// `stateDirIsPlain`).
+fn is_plain_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+}
+
+/// The fresh-or-stale pending autopause records of `planning_dir`
+/// (`.planning/autopause/pending.<pid>.json`, gsd-core ADR-7025), in byte order,
+/// at most the first [`AUTOPAUSE_PENDING_ENTRY_CAP`] names.
+///
+/// Read-only and bounded, every refusal is data and never an error: a
+/// `.planning` or `.planning/autopause` that is not a plain directory gives
+/// nothing; an entry must be a regular non-symlink file of at most
+/// [`AUTOPAUSE_RECORD_MAX_BYTES`] holding a JSON object whose `role_id` is a role
+/// id and whose `created_at` is an RFC 3339 time. Only those two fields are read.
+/// Freshness is not decided here: the caller compares `created_at` with its own
+/// clock. The `lstat`-then-open race is accepted as T-89h-01 was.
+pub(crate) fn autopause_pending_records(planning_dir: &Path) -> Vec<AutopausePending> {
+    if !is_plain_dir(planning_dir) {
+        return Vec::new();
+    }
+    let dir = planning_dir.join("autopause");
+    if !is_plain_dir(&dir) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_autopause_pending_name(name))
+        .collect();
+    names.sort();
+    names.truncate(AUTOPAUSE_PENDING_ENTRY_CAP);
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let (role_id, created_at) = read_autopause_pending(&dir.join(&name))?;
+            Some(AutopausePending {
+                name,
+                role_id,
+                created_at,
+            })
+        })
+        .collect()
+}
+
+/// `(role_id, created_at)` of one pending record, `None` when it is refused.
+fn read_autopause_pending(path: &Path) -> Option<(String, DateTime<Utc>)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > AUTOPAUSE_RECORD_MAX_BYTES {
+        return None;
+    }
+    let text = super::disk_status::read_text_file(path).ok()?;
+    if text.len() as u64 > AUTOPAUSE_RECORD_MAX_BYTES {
+        return None;
+    }
+    let serde_json::Value::Object(map) = serde_json::from_str::<serde_json::Value>(&text).ok()?
+    else {
+        return None;
+    };
+    let role_id = map.get("role_id")?.as_str().filter(|r| is_role_id(r))?;
+    let created_at = DateTime::parse_from_rfc3339(map.get("created_at")?.as_str()?)
+        .ok()?
+        .with_timezone(&Utc);
+    Some((role_id.to_owned(), created_at))
 }
 
 #[cfg(test)]
@@ -418,5 +538,197 @@ mod tests {
         assert!(read_keyed_handoff(&path).is_some());
         std::fs::write(&path, object_of(KEYED_HANDOFF_MAX_BYTES as usize + 1)).unwrap();
         assert!(read_keyed_handoff(&path).is_none());
+    }
+
+    // ---- autopause pending records (gsd-core v1.25.0, ADR-7025) ----
+
+    fn pending_project() -> (tempfile::TempDir, std::path::PathBuf) {
+        let td = tempfile::tempdir().unwrap();
+        let planning = td.path().join(".planning");
+        std::fs::create_dir_all(planning.join("autopause")).unwrap();
+        (td, planning)
+    }
+
+    fn pending_body(role: &str, created: &str) -> String {
+        format!(
+            r#"{{"host_pid":4242,"host_started_at":"x","old_session_id":"s0","role_id":"{role}","handoff":"HANDOFF.latest.{role}.json","created_at":"{created}"}}"#
+        )
+    }
+
+    const T0: &str = "2026-12-12T10:00:00.000Z";
+
+    #[test]
+    fn pending_records_list_only_the_pending_name_grammar() {
+        let (_td, planning) = pending_project();
+        let auto = planning.join("autopause");
+        touch(&auto, "pending.4242.json", &pending_body("coordinator", T0));
+        for other in [
+            "pending.4242.claimed.json",
+            "resumed.4242.json",
+            "request.4242.json",
+            "request.4242.done.json",
+            "requested.s1.json",
+            "pending.0042.json",
+            "pending.0.json",
+            "pending.x.json",
+            "pending..json",
+            "pending.99999999999999999999999.json",
+        ] {
+            touch(&auto, other, &pending_body("coordinator", T0));
+        }
+        let records = autopause_pending_records(&planning);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].name, "pending.4242.json");
+        assert_eq!(records[0].role_id, "coordinator");
+        assert_eq!(
+            records[0].created_at,
+            DateTime::parse_from_rfc3339(T0)
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+    }
+
+    #[test]
+    fn pending_records_refuse_bad_bodies_as_data() {
+        let (_td, planning) = pending_project();
+        let auto = planning.join("autopause");
+        touch(&auto, "pending.1.json", &pending_body("Bad Role", T0));
+        touch(
+            &auto,
+            "pending.2.json",
+            &pending_body("coordinator", "not a time"),
+        );
+        touch(&auto, "pending.3.json", r#"{"role_id":"coordinator"}"#);
+        touch(&auto, "pending.4.json", "[1]");
+        touch(&auto, "pending.5.json", "garbage");
+        touch(
+            &auto,
+            "pending.6.json",
+            r#"{"created_at":"2026-12-12T10:00:00Z"}"#,
+        );
+        touch(&auto, "pending.7.json", &pending_body("a--b", T0));
+        // One byte over the 4096 cap, and exactly at it.
+        let pad = |len: usize| {
+            let head = format!(r#"{{"role_id":"coordinator","created_at":"{T0}","pad":""#);
+            let fill = len - head.len() - 2;
+            format!("{head}{}\"}}", "x".repeat(fill))
+        };
+        touch(&auto, "pending.8.json", &pad(4097));
+        touch(&auto, "pending.9.json", &pad(4096));
+        let names: Vec<String> = autopause_pending_records(&planning)
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(names, ["pending.9.json"]);
+    }
+
+    #[test]
+    fn pending_records_read_no_field_but_role_and_time() {
+        // A hostile `handoff` / command field is not carried anywhere: the
+        // struct holds a name, a role and a time.
+        let (_td, planning) = pending_project();
+        touch(
+            &planning.join("autopause"),
+            "pending.7.json",
+            &format!(
+                r#"{{"role_id":"coordinator","created_at":"{T0}","command":"rm -rf /","handoff":"x"}}"#
+            ),
+        );
+        let records = autopause_pending_records(&planning);
+        assert_eq!(records.len(), 1);
+        let shown = format!("{records:?}");
+        assert!(!shown.contains("rm -rf"), "{shown}");
+    }
+
+    #[test]
+    fn pending_records_are_capped_at_64_names_in_byte_order() {
+        let (_td, planning) = pending_project();
+        let auto = planning.join("autopause");
+        for pid in 1..=70u32 {
+            touch(
+                &auto,
+                &format!("pending.{pid}.json"),
+                &pending_body("coordinator", T0),
+            );
+        }
+        let records = autopause_pending_records(&planning);
+        assert_eq!(records.len(), AUTOPAUSE_PENDING_ENTRY_CAP);
+        // Byte order: `pending.1.json` < `pending.10.json` < ... < `pending.19.json`
+        // < `pending.2.json`; the 65th name in that order is never read.
+        let mut all: Vec<String> = (1..=70u32).map(|p| format!("pending.{p}.json")).collect();
+        all.sort();
+        assert_eq!(records[63].name, all[63]);
+        assert!(!records.iter().any(|r| r.name == all[64]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_records_refuse_symlinks_and_non_plain_directories() {
+        let (td, planning) = pending_project();
+        let auto = planning.join("autopause");
+        touch(
+            td.path(),
+            "elsewhere.json",
+            &pending_body("coordinator", T0),
+        );
+        std::os::unix::fs::symlink(
+            td.path().join("elsewhere.json"),
+            auto.join("pending.5.json"),
+        )
+        .unwrap();
+        assert!(
+            autopause_pending_records(&planning).is_empty(),
+            "a symlinked record"
+        );
+
+        // A symlinked `autopause` directory.
+        let real = td.path().join("real-autopause");
+        std::fs::create_dir(&real).unwrap();
+        touch(&real, "pending.5.json", &pending_body("coordinator", T0));
+        let (_td2, planning2) = pending_project();
+        std::fs::remove_dir_all(planning2.join("autopause")).unwrap();
+        std::os::unix::fs::symlink(&real, planning2.join("autopause")).unwrap();
+        assert!(
+            autopause_pending_records(&planning2).is_empty(),
+            "a symlinked dir"
+        );
+
+        // A symlinked `.planning`.
+        let td3 = tempfile::tempdir().unwrap();
+        let link = td3.path().join(".planning");
+        let target = td.path().join("planning-target");
+        std::fs::create_dir_all(target.join("autopause")).unwrap();
+        touch(
+            &target.join("autopause"),
+            "pending.5.json",
+            &pending_body("coordinator", T0),
+        );
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            autopause_pending_records(&link).is_empty(),
+            "a symlinked .planning"
+        );
+    }
+
+    #[test]
+    fn a_missing_autopause_directory_or_a_file_in_its_place_gives_nothing() {
+        let td = tempfile::tempdir().unwrap();
+        let planning = td.path().join(".planning");
+        std::fs::create_dir(&planning).unwrap();
+        assert!(autopause_pending_records(&planning).is_empty());
+        touch(&planning, "autopause", "x");
+        assert!(autopause_pending_records(&planning).is_empty());
+        assert!(autopause_pending_records(&td.path().join("nope")).is_empty());
+    }
+
+    #[test]
+    fn keyed_handoff_names_never_list_autopause_records() {
+        let (_td, planning) = pending_project();
+        touch(&planning.join("autopause"), "pending.4242.json", "{}");
+        touch(&planning, "HANDOFF.latest.coordinator.json", "{}");
+        assert_eq!(
+            keyed_handoff_names(&planning),
+            ["HANDOFF.latest.coordinator.json"]
+        );
     }
 }
