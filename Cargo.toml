@@ -53,7 +53,6 @@ tempfile = "3"
 chrono = { version = "0.4", features = ["serde"] }
 notify = "8"
 notify-debouncer-full = "0.7"
-tui-textarea = { version = "0.7", features = ["ratatui"] }
 # One crate covers BOTH jobs the supervisor needs — process-group signalling
 # (`kill_process_group`, plan 17-06) and the single-execution advisory lock
 # (`flock`, plan 17-02) — which is why `fs4` was declined (D-08).

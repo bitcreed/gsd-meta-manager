@@ -52,7 +52,7 @@ cargo build
 ```
 
 The first build pulls and compiles the dependency tree (ratatui, crossterm, tokio,
-notify, serde, clap, color-eyre, tracing, tui-textarea, rustix, and on Linux rustls
+notify, serde, clap, color-eyre, tracing, rustix, and on Linux rustls
 for the egress server, ...). Subsequent incremental builds are fast.
 
 There is no `.env` file and no project-local `.cargo/config.toml` -- the build
