@@ -1,6 +1,6 @@
 //! The inference upstream and its test seam (28.1-01, RESEARCH Pattern 2).
 //!
-//! Production dials `api.anthropic.com:443` and speaks TLS (rustls with the ring
+//! Production dials `api.anthropic.com:443` and speaks TLS (rustls with the aws-lc-rs
 //! provider and the compiled-in Mozilla roots). A test hands the server
 //! [`Upstream::Plain`], a loopback `SocketAddr` of an in-process stub, so the whole
 //! request path runs in CI with no network. The seam is a Rust value: it is never
@@ -62,25 +62,15 @@ pub struct Connector {
 
 impl Connector {
     /// Prepare to dial `upstream`. Builds the rustls configuration for a TLS
-    /// upstream: ring provider, the webpki root set, and ALPN pinned to
-    /// `http/1.1` (RESEARCH Pitfall 5: the proxy writes HTTP/1.1, so an `h2`
-    /// negotiation would be a protocol error).
+    /// upstream: the aws-lc-rs provider (post-quantum X25519MLKEM768 offered
+    /// first), the webpki root set, and ALPN pinned to `http/1.1` (RESEARCH
+    /// Pitfall 5: the proxy writes HTTP/1.1, so an `h2` negotiation would be a
+    /// protocol error).
     #[cfg(target_os = "linux")]
     pub fn new(upstream: Upstream) -> io::Result<Self> {
         let tls = match &upstream {
             Upstream::Plain(_) => None,
-            Upstream::Tls { .. } => {
-                let mut roots = rustls::RootCertStore::empty();
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                let provider = Arc::new(rustls::crypto::ring::default_provider());
-                let mut config = rustls::ClientConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()
-                    .map_err(io::Error::other)?
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
-                config.alpn_protocols = vec![b"http/1.1".to_vec()];
-                Some(TlsConnector::from(Arc::new(config)))
-            }
+            Upstream::Tls { .. } => Some(TlsConnector::from(Arc::new(tls_client_config()?))),
         };
         Ok(Connector { upstream, tls })
     }
@@ -131,6 +121,24 @@ impl Connector {
     }
 }
 
+/// The egress TLS client configuration, built once per [`Connector`].
+///
+/// The provider is passed explicitly through `builder_with_provider`; no
+/// process-global default provider is installed or relied on.
+#[cfg(target_os = "linux")]
+fn tls_client_config() -> io::Result<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
 #[cfg(not(target_os = "linux"))]
 fn tls_unsupported() -> io::Error {
     io::Error::new(
@@ -156,7 +164,40 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_tls_connector_builds_with_the_ring_provider() {
+    fn a_tls_connector_builds_with_the_aws_lc_rs_provider() {
         Connector::new(Upstream::anthropic()).expect("a rustls config");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tls_client_prefers_post_quantum_key_exchange() {
+        let config = tls_client_config().expect("a rustls config");
+        let first = config
+            .crypto_provider()
+            .kx_groups
+            .first()
+            .expect("a key-exchange group");
+        assert_eq!(first.name(), rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tls_client_keeps_tls12_and_tls13_suites() {
+        let config = tls_client_config().expect("a rustls config");
+        let versions: Vec<_> = config
+            .crypto_provider()
+            .cipher_suites
+            .iter()
+            .map(|suite| suite.version().version)
+            .collect();
+        assert!(versions.contains(&rustls::ProtocolVersion::TLSv1_2));
+        assert!(versions.contains(&rustls::ProtocolVersion::TLSv1_3));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tls_client_pins_alpn_to_http_1_1() {
+        let config = tls_client_config().expect("a rustls config");
+        assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 }
