@@ -4,13 +4,13 @@
   "created_at": "2026-12-12T17:19:05.372Z",
   "options": {},
   "base_revision": "b51c1b523eb9f47a3bbe70472eb84569dc81c48a",
-  "head_revision": null,
+  "head_revision": "dfe70f016841ec198195bd35d819df010e162f41",
   "items": [
     {
       "quick_id": "261212-fpx",
       "client_id": null,
       "description": "Sync gsdmm config surface and baseline to gsd-core v1.25.0 (upstream checkout ~/projects/oss/gsd-core, tags v1.24.0 and v1.25.0; installed GSD 1.25.0 at ~/.claude/gsd-core; follow docs/GSD-CORE-SYNC.md \"How to re-measure\"; precedents quick tasks 261124-fox and 261130-mh5). (a) Set GSD_CORE_SYNCED_VERSION/COMMIT/TREE_VERSION in src/state_reader/config_json.rs to 1.25.0 / v1.25.0 / 1.25.0 and update the README.md \"GSD compatibility\" note in the same commit. (b) Diff v1.24.0..v1.25.0 of docs/CONFIGURATION.md, gsd-core/bin/shared/config-schema.manifest.json, config-defaults.manifest.json, capabilities/*/capability.json (esp. capabilities/autopause), src/config-loader.cts, src/secrets.cts. Known adds: git.commit_timeout_ms (integer ms 1..3600000, default 30000); webrouter_search top-level boolean research-provider flag (no API key, NOT secret: check SECRET_CONFIG_KEYS/NON_SECRET_CONFIG_KEYS and the heuristic); eight autopause.* keys (enabled bool false; threshold_used_pct 75, request_interval_minutes 30, pending_ttl_minutes 30 numbers; guard_command/clear_command/claim_command/context_command strings). The four *_command keys are honored ONLY from ~/.gsd/defaults.json and GSD_AUTOPAUSE_* env vars, never .planning/config.json: model them Global-scope-only (project scope read-only/ignored with help saying so; follow how the existing global-only family rows work; show command strings in full, they are not secret). hostBehaviors.skipCompactAgents deprecated (runtime descriptor; no-surface unless modelled). review.models.* documented defaults changed null to \"\" (check help/default text). Re-diff secret-bearing keys; re-run cargo test --test config_set_roundtrip against the installed 1.25.0 oracle (check parseConfigArgValue/GLOBAL_FLAGS/project_code replica in src/state_reader/config_set.rs). Add typed rows with since v1.25.0 (measure per step 5), ConfigHelp, and ALL mutation paths (set/clear/cycle/builtin default/serialize/secret tables as the serply_search and advisor_prefilter precedent in src/ui/screens/detail.rs); bump the DEFAULTS_OPTION_COUNT pin and RESYNCED_KEYS-style pin; keep unmodelled keys lossless; update the key-inventory/modelled-count parts of docs/GSD-CORE-SYNC.md in the same commit so the_sync_record_names_every_modelled_key_and_the_measured_baseline and the README-note test pass. Do not bump Cargo.toml. Targeted tests after the change.",
-      "status": "pending",
+      "status": "complete",
       "depends_on": [],
       "planned_files": [],
       "directory": null,
@@ -19,7 +19,7 @@
       "dispatched_branch": null,
       "dispatched_base": null,
       "wave": 0,
-      "commit": null,
+      "commit": "e7970c24",
       "failure_reason": null,
       "planned": true,
       "merged": false,
@@ -30,7 +30,7 @@
       "quick_id": "261212-fpy",
       "client_id": null,
       "description": "Re-port gsdmm .planning readers and agent/session conventions to gsd-core v1.25.0 on-disk rules, with tests (upstream ~/projects/oss/gsd-core, diff v1.24.0..v1.25.0 by area). (a) SUMMARY frontmatter status: halted plus blocked_by (upstream #5823, src/planning-inspect.cts / phase-plan-index): a halted plan must not read as an ordinary finished plan in the app's phase/plan progress (readers in src/state_reader/disk_status.rs, plan_waves.rs); surface halted plans in the TUI where per-phase plan status is drawn (small marker) if it shows plan counts. (b) STATE.md current_phase null/~/empty YAML null spellings mean no phase (#7010; src/state_reader/state_md.rs opt_string_field and consumers). (c) quick-batch BATCH.json schema 2 (#6531): grep whether gsdmm reads BATCH.json; port if so, else record no surface. (d) autopause on-disk records .planning/autopause/pending.<host_pid>.json, resumed.<host_pid>.json, role-keyed HANDOFF.latest.<role>.json and .continue-here.latest.<role>.md (ADR-7025; docs/CONFIGURATION.md Autopause section; hooks/gsd-pause-hook.js, gsd-resume-hook.js): check src/state_reader/session_handoffs.rs and Owner Inbox readers still treat the handoffs correctly (a resumed handoff is consumed; pending = a clear is in flight) and surface a pending autopause record where the Owner Inbox/dashboard shows paused sessions only if cheap and safe (read-only, bounded reads, never print command strings). (e) ROADMAP/STATE format changes: #6170 Progress Status cell prose kept, #6506 phase add/insert writes the Progress row and order line, #5583 decimal after-phase and --sibling insert (check roadmap_md.rs and phase_identity.rs handle 15.2.1 and 15.3), #6509 state planned-phase writes an \"Also planned:\" STATE line, #6176 \"Awaiting next milestone\" in the status vocabulary. (f) Agents/worktrees/sessions: compact agent variants (*.compact.md) no longer written to Claude's agents dir (#6887, #7008): confirm the agents scan never relied on them; check worktree/branch naming unchanged (git diff v1.24.0 v1.25.0 -- agents/ gsd-core/workflows/). (g) Codex compatibility: diff capabilities/codex, tests/fixtures/install-tree/codex.json, install layout, #5991, #5329; this build reads only <config home>/gsd-core/VERSION so likely no surface: verify and record. Report per area ported or no-surface with the upstream # and your decisions marked inferred. Do not edit docs/GSD-CORE-SYNC.md prose except what pinned tests force (item 3 owns it); put your findings in the task SUMMARY. Do not bump Cargo.toml. Targeted tests per change.",
-      "status": "pending",
+      "status": "complete",
       "depends_on": [
         "261212-fpx"
       ],
@@ -41,7 +41,7 @@
       "dispatched_branch": null,
       "dispatched_base": null,
       "wave": 1,
-      "commit": null,
+      "commit": "dfe70f01",
       "failure_reason": null,
       "planned": true,
       "merged": false,
@@ -52,7 +52,7 @@
       "quick_id": "261212-fpz",
       "client_id": null,
       "description": "Audit gsdmm routing and gsd-tools usage against gsd-core v1.25.0 and write the sync record (depends on items 1 and 2). (a) Router: new command /gsd-autopause (commands/gsd/autopause.md), /gsd-pause-work --request-now and --keep-session, /gsd-next after milestone complete suggesting /gsd-new-milestone (#6176), /gsd-phase --insert --sibling, first-token phase args (#6684): diff src/smart-entry.cts, init.manager sources and gsd-core/workflows/{next,progress,manager}.md v1.24.0..v1.25.0; port needed router changes in src/ (router::decide, src/state_reader/queue_md.rs consumer) and keep the oracle test green: run cargo test --test driver_router_conformance against the installed 1.25.0 with no SKIP lines (use rtk bypass), adding fixtures for any changed routing. (b) gsd-tools CLI audit: diff docs/CLI-SURFACE-MANIFEST.json v1.24.0..v1.25.0 (verbs, global flags incl --pick compact JSON #6712, review-lane plan without --json #6713, state prune --keep-recent, frontmatter set dotted refusal #6289, commit --files-removed); run every invocation this project makes (see the table in docs/GSD-CORE-SYNC.md \"The gsd-tools invocation audit\": smart-entry --json, query init.manager, runtime-identity --raw, any config-set / --pick use) against installed 1.25.0 and record exit/shape; planning inspect new fields matter only if gsdmm calls it. (c) Rewrite docs/GSD-CORE-SYNC.md: header to v1.25.0 (sha from git rev-parse of the tag), a \"The v1.25.0 delta (quick task <id>)\" section in the style of the v1.24.0 delta covering sync areas 1-8 (baseline, config keys, .planning formats, workflow/routing, CLI verbs, agents/worktrees/sessions, Codex, TUI/docs) with each either ported (cite upstream # and gsdmm task) or a \"No gsdmm surface (I-<id>-N)\" block (ADR-4908 ProjectContext refactors, secret-read guard fixes, Windows/WSL/Kimi/Windsurf installer fixes, CI-timeout and test-seam changes, WebRouter MCP wiring, review-lane/antigravity, TDD gate fixes etc.), fold in items 1 and 2 results (read their SUMMARY.md files), update the history paragraph, set REF/PREV in \"How to re-measure\" for the next release, and close every \"Next sync\" item that 1.25.0 resolves (read all items; mark Done with task id; re-check the context type decision, the defaults.json writer check and the secret-key re-diff). Record inferred decisions as I-<taskid>-N. Verify the doc-pinning tests pass. Do not bump Cargo.toml, release, tag or push.",
-      "status": "pending",
+      "status": "complete",
       "depends_on": [
         "261212-fpx",
         "261212-fpy"
@@ -64,7 +64,7 @@
       "dispatched_branch": null,
       "dispatched_base": null,
       "wave": 2,
-      "commit": null,
+      "commit": "ecf87e0d",
       "failure_reason": null,
       "planned": true,
       "merged": false,
