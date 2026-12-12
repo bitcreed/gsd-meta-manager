@@ -1381,6 +1381,8 @@ failed to parse as a whole (and the serde error quoted the key into the log).
 All seven now share one untagged `ApiKeySetting { Flag(bool), Key(String) }`
 with a hand-written `Debug` that prints `Key(<redacted>)`.
 
+Re-diffed at v1.25.0 (261212-fpx): `src/secrets.cts` and the "Search API keys" table are unchanged, the heuristic matches the same 6 upstream cells (all exempt), and none of the ten new keys holds a secret; `webrouter_search` is a keyless provider toggle and the `autopause.*_command` strings are commands, shown in full (I-fpx-2, I-fpx-4).
+
 **The name heuristic** covers keys this build does not model — pass-through
 rows and members nested inside read-only JSON values. A full dotted path is
 secret when it contains, case-insensitively, one of `api_key`, `apikey`,
@@ -1434,25 +1436,25 @@ in another value, is displayed like any other value (T-jnf-07, accepted).
 
 ## Modelled
 
-Every key `build_defaults_entries` pushes a row for, in display order. **163
+Every key `build_defaults_entries` pushes a row for, in display order. **173
 rows**: **51** carry a `since` measured at the 1.14.0 re-sync (260916-vqw
 measured 57; six were retired at 261012-jqb), **2** carry `v1.15.0` (added by
 260926-gtk, measured against the v1.15.0 tag at 261012-jqb), **7** carry a
 `since` measured when quick task 260926-jnf promoted them, **2** carry
 `v1.16.0` (261012-jqb), **1** carries `v1.6.0`, measured at 261019-guw, **1**
 carries `v1.19.0` (261027-184), **2** carry `v1.10.0`, measured when quick task
-261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), **6** carry `v1.01.0`, measured when quick task 261201-89l promoted them, **13** carry a `since` measured when quick task 261201-89m promoted them, and the **72** without one predate this record
+261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), **10** carry `v1.25.0` (261212-fpx), **6** carry `v1.01.0`, measured when quick task 261201-89l promoted them, **13** carry a `since` measured when quick task 261201-89m promoted them, and the **72** without one predate this record
 and were not retro-measured.
 
-`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 163
+`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 173
 (132 -> 139 at 260926-jnf, 139 -> 135 at 261012-jqb, 135 -> 136 at 261027-184,
-136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5, 144 -> 150 at 261201-89l, 150 -> 163 at 261201-89m),
+136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5, 144 -> 150 at 261201-89l, 150 -> 163 at 261201-89m, 163 -> 173 at 261212-fpx),
 `RESYNCED_KEYS` / `RESYNCED_KEYS_1_15_0` / `RESYNCED_KEYS_1_16_0` /
 `RESYNCED_KEYS_1_19_0` / `PROMOTED_PLANNER_KEYS_1_20_0` /
 `PROMOTED_PARALLELIZATION_KEYS` / `RESYNCED_KEYS_1_21_0` /
 `RESYNCED_KEYS_1_22_0` / `RESYNCED_KEYS_1_23_0` /
-`RESYNCED_KEYS_1_24_0` / `PROMOTED_TOP_LEVEL_KEYS` /
-`PROMOTED_SMALL_BLOCK_KEYS` pin the twelve key lists,
+`RESYNCED_KEYS_1_24_0` / `RESYNCED_KEYS_1_25_0` / `PROMOTED_TOP_LEVEL_KEYS` /
+`PROMOTED_SMALL_BLOCK_KEYS` pin the thirteen key lists,
 `REMOVED_KEYS_1_16_0` pins the six retired ones, and three coverage assertions
 refuse a row with no `ConfigHelp`.
 
@@ -1570,6 +1572,7 @@ gsd-core v1.24.0 registers `workflow.advisor_prefilter` through the advisor-pref
 | `perplexity` | v1.4.0 |
 | `jina` | v1.4.0 |
 | `serply_search` | v1.24.0 |
+| `webrouter_search` | v1.25.0 |
 
 ### Model & Pipeline
 
@@ -1596,6 +1599,7 @@ gsd-core v1.24.0 registers `workflow.advisor_prefilter` through the advisor-pref
 | `milestone_branch_template` | |
 | `quick_branch_template` | |
 | `git.create_tag` | v1.01.0 |
+| `git.commit_timeout_ms` | v1.25.0 |
 | `git.repo_tagging` | v1.19.0 |
 | `git.allow_default_branch_commits` | v1.13.0 |
 | `git.protected_branches` | v1.12.0 |
@@ -1757,6 +1761,19 @@ preserved verbatim and flagged as malformed rather than making the whole
 | `refactor.complexity_threshold` | v1.11.0 |
 | `refactor.complexity_jump_delta` | v1.11.0 |
 | `refactor.trigger_strict` | v1.11.0 |
+
+### Autopause
+
+| Key | since |
+|---|---|
+| `autopause.enabled` | v1.25.0 |
+| `autopause.threshold_used_pct` | v1.25.0 |
+| `autopause.request_interval_minutes` | v1.25.0 |
+| `autopause.pending_ttl_minutes` | v1.25.0 |
+| `autopause.guard_command` | v1.25.0 |
+| `autopause.clear_command` | v1.25.0 |
+| `autopause.claim_command` | v1.25.0 |
+| `autopause.context_command` | v1.25.0 |
 
 ### Gates
 

@@ -13868,6 +13868,12 @@ fn build_defaults_entries(
     push(cat, "serply_search", v, k, false, ConfigHelp::new(
         "Serply web-search API key for research (hidden), or true/false to override detecting SERPLY_API_KEY / $GSD_HOME/.gsd/serply_api_key; x clears.",
     ).since("v1.24.0"));
+    // gsd-core v1.25.0 (#7005, 455f1a639, quick task 261212-fpx, I-fpx-2): a
+    // keyless provider toggle, NOT a secret slot (WebRouter needs no API key).
+    let (v, k) = opt_bool(config.webrouter_search);
+    push(cat, "webrouter_search", v, k, false, ConfigHelp::new(
+        "Turns on WebRouter, a keyless web-search provider for research; off until true, then query text goes to the webrouter MCP server and its backends.",
+    ).since("v1.25.0"));
 
     // ── Model & Pipeline ──────────────────────────────────────
     let cat = "Model & Pipeline";
@@ -14072,6 +14078,12 @@ fn build_defaults_entries(
     push(cat, "git.create_tag", v, k, false, ConfigHelp::new(
         "Tags the repository when a milestone closes; turn it off for a project with its own release flow.",
     ).since("v1.01.0"));
+    // gsd-core v1.25.0 (#5231, PR #6969, cad82f9e0, quick task 261212-fpx,
+    // I-fpx-1): the hook-running commit timeout; config-set accepts 1..3600000.
+    let (v, k) = opt_number(pgit.and_then(|g| g.commit_timeout_ms.as_ref()));
+    push(cat, "git.commit_timeout_ms", v, k, false, ConfigHelp::new(
+        "Milliseconds each hook-running GSD git commit may take before it is killed; 1 to 3600000, default 30000. Raise it for a slow pre-commit hook.",
+    ).since("v1.25.0"));
     // gsd-core v1.19.0 re-sync (quick task 261027-184, #5706).
     let (v, k) = opt_enum(
         pgit.and_then(|g| g.repo_tagging.as_deref()),
@@ -14390,6 +14402,47 @@ fn build_defaults_entries(
         "Records an untriaged refactor proposal as an open deviation in the broken-windows ledger, so it must be resolved before ship.",
     ).since("v1.11.0"));
 
+    // ── Autopause ─────────────────────────────────────────────
+    // gsd-core's autopause capability (capabilities/autopause/capability.json,
+    // #7026 / PR #7035, 57966263c, quick task 261212-fpx, I-fpx-3): eight keys
+    // of one opt-in subsystem, its own category (the Refactor precedent). The
+    // Project view re-scopes the rows through `apply_autopause_layers`: the four
+    // `*_command` keys are global-only there (I-fpx-4).
+    let cat = "Autopause";
+    let pap = config.autopause.as_ref();
+    let (v, k) = opt_bool(pap.and_then(|a| a.enabled));
+    push(cat, "autopause.enabled", v, k, true, ConfigHelp::new(
+        "Master switch for autopause: when on, GSD's Stop hook asks a session near its context limit to pause and hand off, and the resume hook picks it up.",
+    ).since("v1.25.0"));
+    let (v, k) = opt_number(pap.and_then(|a| a.threshold_used_pct.as_ref()));
+    push(cat, "autopause.threshold_used_pct", v, k, false, ConfigHelp::new(
+        "Percent of the context window used (1 to 100) at which the Stop hook asks the session to pause; unset means 100 minus hooks.context_critical_threshold.",
+    ).since("v1.25.0"));
+    let (v, k) = opt_number(pap.and_then(|a| a.request_interval_minutes.as_ref()));
+    push(cat, "autopause.request_interval_minutes", v, k, false, ConfigHelp::new(
+        "Minutes (1 to 1440) the Stop hook waits before asking the same session to pause again after an earlier request.",
+    ).since("v1.25.0"));
+    let (v, k) = opt_number(pap.and_then(|a| a.pending_ttl_minutes.as_ref()));
+    push(cat, "autopause.pending_ttl_minutes", v, k, false, ConfigHelp::new(
+        "Minutes (1 to 1440) a pending resume record stays claimable; an older record is ignored and removed.",
+    ).since("v1.25.0"));
+    let (v, k) = opt_str(pap.and_then(|a| a.guard_command.as_deref()));
+    push(cat, "autopause.guard_command", v, k, false, ConfigHelp::new(
+        "Global only: shell command that can veto a pause (non-zero exit skips it). Read from $GSD_HOME/.gsd/defaults.json; GSD_AUTOPAUSE_GUARD_COMMAND wins.",
+    ).since("v1.25.0"));
+    let (v, k) = opt_str(pap.and_then(|a| a.clear_command.as_deref()));
+    push(cat, "autopause.clear_command", v, k, false, ConfigHelp::new(
+        "Global only: command that types /clear into the session (tmux send-keys, an IDE macro); run detached once per pause. GSD_AUTOPAUSE_CLEAR_COMMAND wins.",
+    ).since("v1.25.0"));
+    let (v, k) = opt_str(pap.and_then(|a| a.claim_command.as_deref()));
+    push(cat, "autopause.claim_command", v, k, false, ConfigHelp::new(
+        "Global only: command run after the resume hook claims a handoff (registration, notifications). GSD_AUTOPAUSE_CLAIM_COMMAND overrides the file value.",
+    ).since("v1.25.0"));
+    let (v, k) = opt_str(pap.and_then(|a| a.context_command.as_deref()));
+    push(cat, "autopause.context_command", v, k, false, ConfigHelp::new(
+        "Global only: command whose output (at most 4 KB) is appended to the context the resume hook injects. GSD_AUTOPAUSE_CONTEXT_COMMAND wins.",
+    ).since("v1.25.0"));
+
     // ── Gates ─────────────────────────────────────────────────
     // gsd-core's `gates.*` block: three stop-and-ask points, all defaulting to
     // on, and each honoured ONLY under mode interactive — yolo auto-approves
@@ -14567,6 +14620,9 @@ fn builtin_default_for_key(key: &str) -> Option<&'static str> {
         | "refactor.trigger_enabled"
         | "refactor.trigger_strict"
         | "security.injection_blocking"
+        // gsd-core v1.25.0 (quick task 261212-fpx): both default to off.
+        | "webrouter_search"
+        | "autopause.enabled"
         | "hooks.community"
         | "graphify.auto_update"
         | "auto_advance"
@@ -14576,6 +14632,11 @@ fn builtin_default_for_key(key: &str) -> Option<&'static str> {
         | "search_gitignored"
         | "planning.search_gitignored" => "false",
         "subagent_timeout" => "300000",
+        // gsd-core v1.25.0 (quick task 261212-fpx): config-defaults manifest
+        // `git.commit_timeout_ms`, and capabilities/autopause/capability.json.
+        "git.commit_timeout_ms" => "30000",
+        "autopause.threshold_used_pct" => "75",
+        "autopause.request_interval_minutes" | "autopause.pending_ttl_minutes" => "30",
         // gsd-core v1.24.0 capabilities/refactor-trigger/capability.json:20-41.
         "refactor.complexity_threshold" => "15",
         "refactor.complexity_jump_delta" => "5",
@@ -14732,6 +14793,13 @@ fn passthrough_pairs(
         }
         if let Some(block) = config.security.as_ref() {
             take("security.", &block.extra);
+        }
+        // --- quick task 261212-fpx (gsd-core v1.25.0) ---
+        //
+        // `autopause` became a typed block; its unmodelled members land in the
+        // block's `extra` and must be walked to stay visible.
+        if let Some(block) = config.autopause.as_ref() {
+            take("autopause.", &block.extra);
         }
         // `parallelization` is a boolean or an object (quick task 261201-89l);
         // only the object carries members to walk.
@@ -16340,6 +16408,18 @@ fn set_config_value(
                 config.git.get_or_insert_with(GitConfig::default).create_tag = Some(b);
                 return true;
             }
+            // gsd-core v1.25.0 (quick task 261212-fpx).
+            "webrouter_search" => {
+                config.webrouter_search = Some(b);
+                return true;
+            }
+            "autopause.enabled" => {
+                config
+                    .autopause
+                    .get_or_insert_with(AutopauseConfig::default)
+                    .enabled = Some(b);
+                return true;
+            }
             "git.allow_default_branch_commits" => {
                 config
                     .git
@@ -16685,6 +16765,29 @@ fn set_string_value(
                 .workflow
                 .get_or_insert_with(WorkflowConfig::default)
                 .plan_bounce_script = Some(value.to_string());
+            true
+        }
+        // gsd-core v1.25.0 (quick task 261212-fpx, I-fpx-9): the four autopause
+        // commands. Refuse what upstream's `checkCommand` reports invalid (blank,
+        // longer than 4096 characters, or containing a NUL) so the TUI never
+        // stores a value the reader flags.
+        "autopause.guard_command"
+        | "autopause.clear_command"
+        | "autopause.claim_command"
+        | "autopause.context_command" => {
+            if value.trim().is_empty() || value.chars().count() > 4096 || value.contains('\0') {
+                return false;
+            }
+            let ap = config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default);
+            let slot = match key {
+                "autopause.guard_command" => &mut ap.guard_command,
+                "autopause.clear_command" => &mut ap.clear_command,
+                "autopause.claim_command" => &mut ap.claim_command,
+                _ => &mut ap.context_command,
+            };
+            *slot = Some(value.to_string());
             true
         }
         _ => false,
@@ -17544,6 +17647,74 @@ fn clear_config_value(config: &mut crate::state_reader::config_json::GsdConfig, 
             config.git.get_or_insert_with(GitConfig::default).create_tag = None;
             true
         }
+        // gsd-core v1.25.0 (quick task 261212-fpx).
+        "git.commit_timeout_ms" => {
+            config
+                .git
+                .get_or_insert_with(GitConfig::default)
+                .commit_timeout_ms = None;
+            true
+        }
+        "webrouter_search" => {
+            config.webrouter_search = None;
+            true
+        }
+        "autopause.enabled" => {
+            config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default)
+                .enabled = None;
+            true
+        }
+        "autopause.threshold_used_pct" => {
+            config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default)
+                .threshold_used_pct = None;
+            true
+        }
+        "autopause.request_interval_minutes" => {
+            config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default)
+                .request_interval_minutes = None;
+            true
+        }
+        "autopause.pending_ttl_minutes" => {
+            config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default)
+                .pending_ttl_minutes = None;
+            true
+        }
+        "autopause.guard_command" => {
+            config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default)
+                .guard_command = None;
+            true
+        }
+        "autopause.clear_command" => {
+            config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default)
+                .clear_command = None;
+            true
+        }
+        "autopause.claim_command" => {
+            config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default)
+                .claim_command = None;
+            true
+        }
+        "autopause.context_command" => {
+            config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default)
+                .context_command = None;
+            true
+        }
         "git.repo_tagging" => {
             config
                 .git
@@ -18099,6 +18270,16 @@ fn mutate_config_entry(
                     g.create_tag = Some(!g.create_tag.unwrap_or(false));
                     true
                 }
+                // gsd-core v1.25.0 (quick task 261212-fpx).
+                "webrouter_search" => {
+                    config.webrouter_search = Some(!config.webrouter_search.unwrap_or(false));
+                    true
+                }
+                "autopause.enabled" => {
+                    let a = config.autopause.get_or_insert_with(AutopauseConfig::default);
+                    a.enabled = Some(!a.enabled.unwrap_or(false));
+                    true
+                }
                 "git.allow_default_branch_commits" => {
                     let g = config.git.get_or_insert_with(GitConfig::default);
                     g.allow_default_branch_commits =
@@ -18458,6 +18639,67 @@ fn mutate_config_entry(
                     }));
                     true
                 }
+                // gsd-core v1.25.0 (quick task 261212-fpx, I-fpx-8): every cycle
+                // stays inside upstream's valid range. An unset or non-integer
+                // value reads as the documented default, so the first press
+                // steps off it.
+                "git.commit_timeout_ms" => {
+                    let g = config.git.get_or_insert_with(GitConfig::default);
+                    let current = g
+                        .commit_timeout_ms
+                        .as_ref()
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(30_000);
+                    g.commit_timeout_ms = Some(serde_json::Number::from(if current >= 300_000 {
+                        30_000
+                    } else {
+                        current + 30_000
+                    }));
+                    true
+                }
+                "autopause.threshold_used_pct" => {
+                    let a = config.autopause.get_or_insert_with(AutopauseConfig::default);
+                    let current = a
+                        .threshold_used_pct
+                        .as_ref()
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(75);
+                    a.threshold_used_pct = Some(serde_json::Number::from(if current >= 95 {
+                        50
+                    } else {
+                        current + 5
+                    }));
+                    true
+                }
+                "autopause.request_interval_minutes" => {
+                    let a = config.autopause.get_or_insert_with(AutopauseConfig::default);
+                    let current = a
+                        .request_interval_minutes
+                        .as_ref()
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(30);
+                    a.request_interval_minutes =
+                        Some(serde_json::Number::from(if current >= 120 {
+                            15
+                        } else {
+                            current + 15
+                        }));
+                    true
+                }
+                "autopause.pending_ttl_minutes" => {
+                    let a = config.autopause.get_or_insert_with(AutopauseConfig::default);
+                    let current = a
+                        .pending_ttl_minutes
+                        .as_ref()
+                        .and_then(|n| n.as_u64())
+                        .unwrap_or(30);
+                    a.pending_ttl_minutes = Some(serde_json::Number::from(if current >= 120 {
+                        15
+                    } else {
+                        current + 15
+                    }));
+                    true
+                }
                 "refactor.complexity_jump_delta" => {
                     let r = config.refactor.get_or_insert_with(RefactorConfig::default);
                     let current = r
@@ -18547,6 +18789,7 @@ mod tests {
             "perplexity": false,
             "jina": true,
             "serply_search": false,
+            "webrouter_search": false,
             "runtime": "claude",
             "context_profile": "dev",
             "agent_skills": {},
@@ -18590,6 +18833,7 @@ mod tests {
                 "milestone_branch_template": "gsd/{milestone}-{slug}",
                 "quick_branch_template": "gsd/quick-{slug}",
                 "create_tag": true,
+                "commit_timeout_ms": 30000,
                 "repo_tagging": "per_repo",
                 "allow_default_branch_commits": false,
                 "protected_branches": ["release"]
@@ -18677,6 +18921,16 @@ mod tests {
                 "trigger_strict": false
             },
             "security": { "injection_blocking": false },
+            "autopause": {
+                "enabled": true,
+                "threshold_used_pct": 70,
+                "request_interval_minutes": 30,
+                "pending_ttl_minutes": 45,
+                "guard_command": "guard-cmd",
+                "clear_command": "clear-cmd",
+                "claim_command": "claim-cmd",
+                "context_command": "context-cmd"
+            },
             "intel": { "enabled": true },
             "graphify": {
                 "enabled": true,
@@ -18750,7 +19004,8 @@ mod tests {
     /// pass-through) and 150 -> 163 at quick task 261201-89m
     /// (the flat `review.*` keys, `refactor.*`, `security.injection_blocking`
     /// and `hooks.community` promoted from pass-through; 152 and 157 after its
-    /// first two commits). It is
+    /// first two commits), and 163 -> 173 at quick task 261212-fpx (gsd-core
+    /// v1.25.0: +git.commit_timeout_ms, +webrouter_search, +8 autopause.*). It is
     /// asserted rather than trusted so a 139th option cannot slip past the
     /// coverage assertions below by being added to a list nobody counted.
     ///
@@ -18759,7 +19014,7 @@ mod tests {
     /// carrying such a key would make this number a property of the fixture
     /// rather than of the tab. [`populated_gsd_config`] is therefore kept free
     /// of unmodelled keys, and the pass-through rows have their own fixture.
-    const DEFAULTS_OPTION_COUNT: usize = 163;
+    const DEFAULTS_OPTION_COUNT: usize = 173;
 
     #[test]
     fn every_config_entry_carries_a_non_empty_summary() {
@@ -19326,6 +19581,7 @@ mod tests {
     /// than becoming invisible in the same way.
     const NESTED_CONFIG_BLOCKS: &[&str] = &[
         "audit",
+        "autopause",
         "capabilities",
         "claude_orchestration",
         "dynamic_routing",
@@ -20222,6 +20478,26 @@ mod tests {
         ("serply_search", "secret"),
     ];
 
+    /// MEASURED key-cell diff v1.24.0..v1.25.0 of upstream `docs/CONFIGURATION.md`
+    /// (+10 / -0 cells, all ten new keys): cad82f9e0 (#5231 / PR #6969),
+    /// `git.commit_timeout_ms`, a `validKeys` entry plus a defaults-manifest
+    /// 30000; 455f1a639 (#7005 / PR #7054), `webrouter_search`, a `validKeys`
+    /// entry, keyless so not secret; and 57966263c (#7026 / PR #7035), the eight
+    /// `autopause.*` keys, capability-registered in
+    /// `capabilities/autopause/capability.json`.
+    const RESYNCED_KEYS_1_25_0: &[(&str, &str)] = &[
+        ("git.commit_timeout_ms", "integer"),
+        ("webrouter_search", "bool"),
+        ("autopause.enabled", "bool"),
+        ("autopause.threshold_used_pct", "integer"),
+        ("autopause.request_interval_minutes", "integer"),
+        ("autopause.pending_ttl_minutes", "integer"),
+        ("autopause.guard_command", "string"),
+        ("autopause.clear_command", "string"),
+        ("autopause.claim_command", "string"),
+        ("autopause.context_command", "string"),
+    ];
+
     /// The real top-level gsd-core keys that were still pass-through after the
     /// release-1.15.0 re-sync, promoted to typed rows by quick task
     /// 260926-jnf — MEASURED against `upstream/release-1.15.0` (the 260926-gtk
@@ -20446,6 +20722,12 @@ mod tests {
             2,
             "the v1.24.0 delta was MEASURED at +2 new keys (of +9 / -4 cells); re-measure \
              against gsd-core and update docs/GSD-CORE-SYNC.md in the SAME commit"
+        );
+        assert_eq!(
+            RESYNCED_KEYS_1_25_0.len(),
+            10,
+            "the v1.25.0 delta was MEASURED at +10 / -0 keys; re-measure against \
+             gsd-core and update docs/GSD-CORE-SYNC.md in the SAME commit"
         );
         assert_eq!(
             PROMOTED_PARALLELIZATION_KEYS.len(),
@@ -20854,6 +21136,184 @@ mod tests {
         );
     }
 
+    /// gsd-core v1.25.0 (quick task 261212-fpx): `git.commit_timeout_ms`,
+    /// `webrouter_search` and the eight `autopause.*` keys are typed rows with
+    /// every set / clear / toggle / cycle arm, none of them secret.
+    #[test]
+    fn commit_timeout_webrouter_and_autopause_are_typed_rows_v1_25_0() {
+        use crate::state_reader::config_json::{parse_gsd_config, serialize_gsd_config};
+        const AUTOPAUSE_KEYS: [&str; 8] = [
+            "autopause.enabled",
+            "autopause.threshold_used_pct",
+            "autopause.request_interval_minutes",
+            "autopause.pending_ttl_minutes",
+            "autopause.guard_command",
+            "autopause.clear_command",
+            "autopause.claim_command",
+            "autopause.context_command",
+        ];
+        let raw = r#"{
+            "webrouter_search": true,
+            "git": {"create_tag": true, "commit_timeout_ms": 60000},
+            "autopause": {
+                "enabled": true, "threshold_used_pct": 70,
+                "request_interval_minutes": 30, "pending_ttl_minutes": 45,
+                "guard_command": "guard-cmd", "clear_command": "clear-cmd",
+                "claim_command": "claim-cmd", "context_command": "context-cmd"
+            }
+        }"#;
+        let mut config = parse_gsd_config(raw).unwrap();
+        let entries = build_defaults_entries(&config);
+        let pos = |key: &str| {
+            let idx: Vec<usize> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.key.as_ref() == key)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(idx.len(), 1, "exactly one {key} row");
+            idx[0]
+        };
+        let all_keys = std::iter::once("git.commit_timeout_ms")
+            .chain(std::iter::once("webrouter_search"))
+            .chain(AUTOPAUSE_KEYS);
+        for key in all_keys {
+            let row = &entries[pos(key)];
+            assert_ne!(row.category, PASSTHROUGH_CATEGORY, "{key}");
+            assert_eq!(row.help.since, "v1.25.0", "{key}");
+            assert!(!crate::state_reader::config_secrets::is_secret_key(key), "{key}");
+        }
+
+        let timeout = &entries[pos("git.commit_timeout_ms")];
+        assert!(matches!(timeout.kind, ConfigValueKind::Integer));
+        assert_eq!(timeout.category, "Model & Pipeline");
+        assert_eq!(timeout.value, "60000");
+        assert_eq!(pos("git.commit_timeout_ms"), pos("git.create_tag") + 1);
+
+        let web = &entries[pos("webrouter_search")];
+        assert!(matches!(web.kind, ConfigValueKind::Bool));
+        assert_eq!(web.category, "Features");
+        assert_eq!(pos("webrouter_search"), pos("serply_search") + 1);
+
+        let first = pos("autopause.enabled");
+        assert_eq!(first, pos("refactor.trigger_strict") + 1);
+        assert!(entries[first].show_category);
+        for (i, key) in AUTOPAUSE_KEYS.iter().enumerate() {
+            assert_eq!(pos(key), first + i, "{key} out of order");
+            assert_eq!(entries[pos(key)].category, "Autopause");
+        }
+        assert_eq!(
+            pos("autopause.context_command") + 1,
+            pos("gates.execute_next_plan")
+        );
+        let kinds = [
+            "bool", "integer", "integer", "integer", "string", "string", "string", "string",
+        ];
+        for (key, want) in AUTOPAUSE_KEYS.iter().zip(kinds) {
+            assert_eq!(kind_name(&entries[pos(key)].kind), want, "{key}");
+        }
+        assert_eq!(entries[pos("autopause.guard_command")].value, "guard-cmd");
+        assert_eq!(entries[pos("autopause.context_command")].value, "context-cmd");
+
+        // Built-in defaults, measured from an empty config.
+        let empty = parse_gsd_config("{}").unwrap();
+        let empty_entries = build_defaults_entries(&empty);
+        let default_of = |key: &str| {
+            empty_entries
+                .iter()
+                .find(|e| e.key.as_ref() == key)
+                .unwrap_or_else(|| panic!("no {key} row"))
+                .builtin_default
+        };
+        assert_eq!(default_of("git.commit_timeout_ms"), Some("30000"));
+        assert_eq!(default_of("webrouter_search"), Some("false"));
+        assert_eq!(default_of("autopause.enabled"), Some("false"));
+        assert_eq!(default_of("autopause.threshold_used_pct"), Some("75"));
+        assert_eq!(default_of("autopause.request_interval_minutes"), Some("30"));
+        assert_eq!(default_of("autopause.pending_ttl_minutes"), Some("30"));
+        for key in &AUTOPAUSE_KEYS[4..] {
+            assert_eq!(default_of(key), None, "{key}");
+        }
+
+        // Toggles and cycles on a fresh config.
+        let mut fresh = parse_gsd_config("{}").unwrap();
+        for key in ["webrouter_search", "autopause.enabled"] {
+            assert!(mutate_config_entry(&mut fresh, key, &ConfigValueKind::Bool), "{key}");
+        }
+        assert_eq!(fresh.webrouter_search, Some(true));
+        assert_eq!(fresh.autopause.as_ref().unwrap().enabled, Some(true));
+        let mut cycle = |key: &str, cfg: &mut crate::state_reader::config_json::GsdConfig| {
+            assert!(mutate_config_entry(cfg, key, &ConfigValueKind::Integer), "{key}");
+        };
+        let num = |n: Option<&serde_json::Number>| n.and_then(|n| n.as_u64());
+        cycle("git.commit_timeout_ms", &mut fresh);
+        assert_eq!(num(fresh.git.as_ref().unwrap().commit_timeout_ms.as_ref()), Some(60000));
+        fresh.git.as_mut().unwrap().commit_timeout_ms = Some(serde_json::Number::from(300_000));
+        cycle("git.commit_timeout_ms", &mut fresh);
+        assert_eq!(num(fresh.git.as_ref().unwrap().commit_timeout_ms.as_ref()), Some(30000));
+        fresh.git.as_mut().unwrap().commit_timeout_ms =
+            Some(serde_json::Number::from_f64(1.5).unwrap());
+        cycle("git.commit_timeout_ms", &mut fresh);
+        assert_eq!(num(fresh.git.as_ref().unwrap().commit_timeout_ms.as_ref()), Some(60000));
+        cycle("autopause.threshold_used_pct", &mut fresh);
+        assert_eq!(num(fresh.autopause.as_ref().unwrap().threshold_used_pct.as_ref()), Some(80));
+        fresh.autopause.as_mut().unwrap().threshold_used_pct = Some(serde_json::Number::from(95));
+        cycle("autopause.threshold_used_pct", &mut fresh);
+        assert_eq!(num(fresh.autopause.as_ref().unwrap().threshold_used_pct.as_ref()), Some(50));
+        for key in ["autopause.request_interval_minutes", "autopause.pending_ttl_minutes"] {
+            cycle(key, &mut fresh);
+        }
+        let ap = fresh.autopause.as_ref().unwrap();
+        assert_eq!(num(ap.request_interval_minutes.as_ref()), Some(45));
+        assert_eq!(num(ap.pending_ttl_minutes.as_ref()), Some(45));
+        fresh.autopause.as_mut().unwrap().request_interval_minutes =
+            Some(serde_json::Number::from(120));
+        fresh.autopause.as_mut().unwrap().pending_ttl_minutes =
+            Some(serde_json::Number::from(120));
+        for key in ["autopause.request_interval_minutes", "autopause.pending_ttl_minutes"] {
+            cycle(key, &mut fresh);
+        }
+        let ap = fresh.autopause.as_ref().unwrap();
+        assert_eq!(num(ap.request_interval_minutes.as_ref()), Some(15));
+        assert_eq!(num(ap.pending_ttl_minutes.as_ref()), Some(15));
+
+        // set_config_value stores the two Bool keys.
+        let mut set = parse_gsd_config("{}").unwrap();
+        assert!(set_config_value(&mut set, "webrouter_search", "true"));
+        assert!(set_config_value(&mut set, "autopause.enabled", "true"));
+        assert_eq!(set.webrouter_search, Some(true));
+        assert_eq!(set.autopause.as_ref().unwrap().enabled, Some(true));
+
+        // set_string_value stores a command and refuses what upstream flags (I-fpx-9).
+        let mut cmd = parse_gsd_config("{}").unwrap();
+        assert!(set_string_value(&mut cmd, "autopause.guard_command", "tmux-guard"));
+        assert_eq!(
+            cmd.autopause.as_ref().unwrap().guard_command.as_deref(),
+            Some("tmux-guard")
+        );
+        let before = serde_json::to_value(&cmd).unwrap();
+        for bad in ["   ".to_string(), "x".repeat(4097), "a\0b".to_string()] {
+            assert!(!set_string_value(&mut cmd, "autopause.guard_command", &bad));
+            assert!(!set_string_value(&mut cmd, "autopause.clear_command", &bad));
+        }
+        assert_eq!(before, serde_json::to_value(&cmd).unwrap(), "a refused value changed the config");
+        for key in &AUTOPAUSE_KEYS[4..] {
+            assert!(set_string_value(&mut cmd, key, "ok"), "{key}");
+        }
+
+        // x clears every row and the serialized text no longer carries it.
+        for key in std::iter::once("git.commit_timeout_ms")
+            .chain(std::iter::once("webrouter_search"))
+            .chain(AUTOPAUSE_KEYS)
+        {
+            assert!(clear_config_value(&mut config, key), "{key}");
+        }
+        let serialized = serialize_gsd_config(&config).unwrap();
+        for key in ["commit_timeout_ms", "webrouter_search", "threshold_used_pct", "guard_command", "context_command"] {
+            assert!(!serialized.contains(key), "a cleared {key} was kept: {serialized}");
+        }
+    }
+
     /// gsd-core v1.23.0 made `dispatch-isolation` read the cross-runtime keys
     /// (#6303) and deep verification drives Playwright whatever `live_dom_uat`
     /// says, so neither help text may keep its v1.22.0 claim.
@@ -20966,6 +21426,7 @@ mod tests {
             .chain(RESYNCED_KEYS_1_22_0)
             .chain(RESYNCED_KEYS_1_23_0)
             .chain(RESYNCED_KEYS_1_24_0)
+            .chain(RESYNCED_KEYS_1_25_0)
             .chain(PROMOTED_TOP_LEVEL_KEYS)
             .chain(PROMOTED_SMALL_BLOCK_KEYS)
         {
@@ -21025,6 +21486,7 @@ mod tests {
             .chain(RESYNCED_KEYS_1_22_0)
             .chain(RESYNCED_KEYS_1_23_0)
             .chain(RESYNCED_KEYS_1_24_0)
+            .chain(RESYNCED_KEYS_1_25_0)
             .chain(PROMOTED_TOP_LEVEL_KEYS)
             .chain(PROMOTED_SMALL_BLOCK_KEYS)
         {

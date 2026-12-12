@@ -192,6 +192,49 @@ fn config_set_saves_every_edit_kind_exactly() {
     apply(&oracle, |c| {
         c.serply_search = Some(ApiKeySetting::Key("sk-test-serply".into()))
     });
+    // gsd-core v1.25.0 (quick task 261212-fpx): the ten keys that release added.
+    apply(&oracle, |c| {
+        c.git.get_or_insert_with(Default::default).commit_timeout_ms =
+            Some(serde_json::Number::from(60_000))
+    });
+    apply(&oracle, |c| c.webrouter_search = Some(true));
+    apply(&oracle, |c| {
+        c.autopause.get_or_insert_with(Default::default).enabled = Some(true)
+    });
+    apply(&oracle, |c| {
+        c.autopause
+            .get_or_insert_with(Default::default)
+            .threshold_used_pct = Some(serde_json::Number::from(80))
+    });
+    apply(&oracle, |c| {
+        c.autopause
+            .get_or_insert_with(Default::default)
+            .request_interval_minutes = Some(serde_json::Number::from(45))
+    });
+    apply(&oracle, |c| {
+        c.autopause
+            .get_or_insert_with(Default::default)
+            .pending_ttl_minutes = Some(serde_json::Number::from(45))
+    });
+    // The cleanup save of an ignored project `*_command` (I-fpx-6): config-set
+    // deletes the key and leaves an empty `autopause` section, which the
+    // product's diff reads as equal to the edit.
+    let (keys, saved) = apply_on(
+        &oracle,
+        r#"{"mode":"interactive","autopause":{"guard_command":"echo stale"}}"#,
+        |c| {
+            c.autopause
+                .get_or_insert_with(Default::default)
+                .guard_command = None
+        },
+    );
+    assert_eq!(keys, vec!["autopause.guard_command".to_string()]);
+    assert!(
+        saved
+            .pointer("/autopause/guard_command")
+            .is_none(),
+        "the cleared command is still on disk: {saved}"
+    );
     // Quick task 261201-89m: the flat review.* prompt-cap keys.
     apply(&oracle, |c| {
         c.review

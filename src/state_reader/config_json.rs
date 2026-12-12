@@ -273,6 +273,11 @@ pub struct GsdConfig {
     /// `$GSD_HOME/.gsd/serply_api_key` when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serply_search: Option<ApiKeySetting>,
+    // --- gsd-core v1.25.0 (#7005, quick task 261212-fpx) ---
+    /// The keyless WebRouter research provider toggle; off until true. It holds
+    /// no API key, so it is NOT an [`ApiKeySetting`] and not secret (I-fpx-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webrouter_search: Option<bool>,
     /// gsd-core's OWN runtime selector (`claude`, `codex`, or any string).
     ///
     /// **This manager does not read it (ID-2).** The manager's own legacy
@@ -301,6 +306,12 @@ pub struct GsdConfig {
     /// v1.24.0 (I-89m-9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security: Option<SecurityConfig>,
+    // --- gsd-core v1.25.0 (#7026, quick task 261212-fpx) ---
+    /// gsd-core's `autopause` block (the autopause capability), typed BEFORE
+    /// `audit`. NOT in [`NULL_BARRIER_SECTIONS`]: upstream's loader has no
+    /// barrier for it (I-fpx-3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autopause: Option<AutopauseConfig>,
     /// The LAST typed field, directly before `extra` (INFERRED I-3): a file
     /// that already carried an `audit` block — until now emitted at the end
     /// through the top-level pass-through map — keeps it near the end on save.
@@ -556,6 +567,49 @@ pub struct RefactorConfig {
 pub struct SecurityConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub injection_blocking: Option<bool>,
+    /// See [`ExtraKeys`].
+    #[serde(flatten)]
+    pub extra: ExtraKeys,
+}
+
+/// gsd-core's `autopause` block: asks a session near its context limit to pause
+/// and hand off. Capability-registered by `capabilities/autopause/capability.json`
+/// (#7026, PR #7035; claude-only, activation key `autopause.enabled`) and read by
+/// `hooks/lib/autopause-shared.js` `autopauseConfig`.
+///
+/// The three numbers are [`serde_json::Number`]s because upstream's own
+/// `config-set` stores 1.5 and 500 (the capability type is `number`, no range
+/// check; I-fpx-3). **The four `*_command` keys are honored only from the user
+/// defaults file (`$GSD_HOME/.gsd/defaults.json`) and `GSD_AUTOPAUSE_<KEY>`**;
+/// the reader ignores a project's value.
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct AutopauseConfig {
+    /// Master switch; default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Percent of the context window used (1..100) at which the Stop hook asks
+    /// for a pause; unset means 100 minus `hooks.context_critical_threshold`,
+    /// else 75.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_used_pct: Option<serde_json::Number>,
+    /// Minutes (1..1440) before the same session is asked again; default 30.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_interval_minutes: Option<serde_json::Number>,
+    /// Minutes (1..1440) a pending resume record stays claimable; default 30.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_ttl_minutes: Option<serde_json::Number>,
+    /// Shell command that can veto a pause. Global only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_command: Option<String>,
+    /// Command that types `/clear` into the session. Global only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_command: Option<String>,
+    /// Command run after the resume hook claims a handoff. Global only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_command: Option<String>,
+    /// Command whose output is appended to the resume context. Global only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_command: Option<String>,
     /// See [`ExtraKeys`].
     #[serde(flatten)]
     pub extra: ExtraKeys,
@@ -822,6 +876,14 @@ pub struct GitConfig {
     // --- gsd-core re-sync at 1.14.0 (quick task 260916-vqw) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_tag: Option<bool>,
+    // --- gsd-core v1.25.0 (#5231, quick task 261212-fpx) ---
+    /// Milliseconds each SDK git commit that runs hooks may take before it is
+    /// killed. Upstream's `config-set` accepts integers 1..3600000; a
+    /// hand-edited out-of-range or fractional value is kept as written (upstream
+    /// falls back to 30000 with a warning), hence a [`serde_json::Number`]
+    /// (I-fpx-1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_timeout_ms: Option<serde_json::Number>,
     /// gsd-core v1.19.0 (#5706, quick task 261027-184): `single` (default) or
     /// `per_repo`. Stored verbatim; gsd-core reads any other value as `single`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1137,7 +1199,8 @@ pub fn serialize_gsd_config(config: &GsdConfig) -> Result<String, serde_json::Er
 
 /// The 26 top-level names gsd-core v1.23.0's `GLOBAL_DEFAULTS_RESOLUTION_KEYS`
 /// merges per key from `$GSD_HOME/.gsd/defaults.json` beneath a project config
-/// (unchanged at v1.24.0, `src/config-loader.cts:563`).
+/// (unchanged at v1.24.0, `src/config-loader.cts:563`; unchanged at v1.25.0
+/// too, now `src/config-loader.cts:586`).
 const GLOBAL_DEFAULTS_RESOLUTION_KEYS: &[&str] = &[
     "model_profile",
     "commit_docs",
@@ -2777,6 +2840,90 @@ mod tests {
             !empty.contains("serply_search"),
             "an unset `serply_search` was invented on save"
         );
+    }
+
+    /// gsd-core v1.25.0 (quick task 261212-fpx): `git.commit_timeout_ms`,
+    /// `webrouter_search` and the `autopause` block are typed fields, never
+    /// pass-through, and unmodelled members survive.
+    #[test]
+    fn commit_timeout_webrouter_and_autopause_are_typed_not_extra() {
+        let text = r#"{
+            "webrouter_search": true,
+            "git": {"create_tag": true, "commit_timeout_ms": 60000},
+            "autopause": {
+                "enabled": true,
+                "threshold_used_pct": 70,
+                "request_interval_minutes": 30,
+                "pending_ttl_minutes": 45,
+                "guard_command": "guard-cmd",
+                "clear_command": "clear-cmd",
+                "claim_command": "claim-cmd",
+                "context_command": "context-cmd"
+            }
+        }"#;
+        let config = parse_gsd_config(text).expect("the v1.25.0 keys parse");
+        assert_eq!(config.webrouter_search, Some(true));
+        let git = config.git.as_ref().expect("git block");
+        assert_eq!(
+            git.commit_timeout_ms.as_ref().and_then(|n| n.as_u64()),
+            Some(60000)
+        );
+        assert!(git.extra.is_empty(), "git fell through: {:?}", git.extra);
+        let ap = config.autopause.as_ref().expect("autopause block");
+        assert_eq!(ap.enabled, Some(true));
+        assert_eq!(ap.guard_command.as_deref(), Some("guard-cmd"));
+        assert_eq!(ap.context_command.as_deref(), Some("context-cmd"));
+        assert!(ap.extra.is_empty(), "autopause fell through: {:?}", ap.extra);
+        assert!(
+            config.extra.is_empty(),
+            "a v1.25.0 key fell through to the top-level pass-through map: {:?}",
+            config.extra.keys().collect::<Vec<_>>()
+        );
+        let again = parse_gsd_config(&serialize_gsd_config(&config).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&config).unwrap(),
+            serde_json::to_value(&again).unwrap(),
+            "the v1.25.0 keys do not round-trip"
+        );
+
+        // I-fpx-1: hand-edited out-of-range or fractional values are kept.
+        for raw in ["1.5", "0", "-1", "3600001"] {
+            let c = parse_gsd_config(&format!(r#"{{"git":{{"commit_timeout_ms":{raw}}}}}"#))
+                .unwrap_or_else(|| panic!("commit_timeout_ms {raw} did not parse"));
+            assert!(c.git.unwrap().commit_timeout_ms.is_some());
+        }
+        let c = parse_gsd_config(r#"{"autopause":{"threshold_used_pct":500}}"#).unwrap();
+        assert!(c.autopause.unwrap().threshold_used_pct.is_some());
+
+        // The accepted I-5 divergence: a wrongly typed value fails the whole parse.
+        assert!(parse_gsd_config(r#"{"git":{"commit_timeout_ms":"60000"}}"#).is_none());
+        assert!(parse_gsd_config(r#"{"autopause":{"enabled":"yes"}}"#).is_none());
+
+        // Unmodelled members and the flat spelling survive.
+        let kept = parse_gsd_config(
+            r#"{"autopause":{"enabled":true,"future_key":1},"autopause.enabled":false}"#,
+        )
+        .unwrap();
+        assert!(kept
+            .autopause
+            .as_ref()
+            .unwrap()
+            .extra
+            .contains_key("future_key"));
+        assert!(kept.extra.contains_key("autopause.enabled"));
+        let kept2 = parse_gsd_config(&serialize_gsd_config(&kept).unwrap()).unwrap();
+        assert!(kept2
+            .autopause
+            .as_ref()
+            .unwrap()
+            .extra
+            .contains_key("future_key"));
+        assert!(kept2.extra.contains_key("autopause.enabled"));
+
+        let empty = serialize_gsd_config(&parse_gsd_config("{}").unwrap()).unwrap();
+        for key in ["autopause", "webrouter_search", "commit_timeout_ms"] {
+            assert!(!empty.contains(key), "an unset `{key}` was invented on save");
+        }
     }
 
     /// T-jnf-03: serde's Display quotes the offending value, so logging it
