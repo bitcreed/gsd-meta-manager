@@ -1028,7 +1028,105 @@ const FIXTURES: &[Fixture] = &[
             )
         },
     },
+    // gsd-core v1.25.0 (quick task 261212-fpz). Each fixture pins one upstream
+    // change next to the router, so a later sync that moves it fails by name.
+    //
+    // #6176: `Awaiting next milestone` is a completed status, so smart-entry
+    // recommends `/gsd-new-milestone`. That is a milestone-level action;
+    // `init.manager` (the phase router this table transcribes) still offers
+    // nothing for a finished phase, so the router has no action to invent.
+    Fixture {
+        name: "v1_25_awaiting_next_milestone",
+        target: TARGET,
+        upstream: Upstream::NoAction,
+        build: |root| {
+            skeleton(root);
+            plan(root, "01");
+            summary(root, "01");
+            verification(root, "passed");
+            write(
+                &root.join(".planning/STATE.md"),
+                "---\nstatus: completed\n---\n\n# State\n\n## Current Position\n\n\
+                 Status: Awaiting next milestone\n",
+            );
+        },
+    },
+    // #5823 / #2830: a SUMMARY with `status: halted` is a designed stop. The
+    // plan still counts as summarized, so `init.manager` reads the phase as
+    // `executed` and offers `verify` (measured on 1.25.0: `Implementation
+    // complete; verification missing`), exactly as for an ordinary SUMMARY. It
+    // does not offer to execute the halted plan again, and the router must
+    // not select that human gate either.
+    Fixture {
+        name: "v1_25_halted_summary",
+        target: TARGET,
+        upstream: Upstream::VerifyGate,
+        build: |root| {
+            skeleton(root);
+            plan(root, "01");
+            write(
+                &phase_dir(root).join("01-01-SUMMARY.md"),
+                "---\nphase: 01\nstatus: halted\n---\n\n# Summary\n\nHalted by design.\n",
+            );
+        },
+    },
+    // #5583: decimal and nested-decimal phase ids (`01.1`, `01.1.1`).
+    Fixture {
+        name: "v1_25_decimal",
+        target: "01.1",
+        upstream: Upstream::SameCommand,
+        build: v1_25_decimal_tree,
+    },
+    Fixture {
+        name: "v1_25_nested_decimal",
+        target: "01.1.1",
+        upstream: Upstream::SameCommand,
+        build: v1_25_decimal_tree,
+    },
+    // #7010: a YAML-null `current_phase` in STATE.md frontmatter means no
+    // phase, not the phase named `null`; routing by the disk is unchanged.
+    Fixture {
+        name: "v1_25_current_phase_null",
+        target: TARGET,
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            skeleton(root);
+            plan(root, "01");
+            write(
+                &root.join(".planning/STATE.md"),
+                "---\nstatus: in_progress\ncurrent_phase: ~\n---\n\n# State\n",
+            );
+        },
+    },
 ];
+
+/// The shared tree of `v1_25_decimal` and `v1_25_nested_decimal` (#5583): a
+/// roadmap declaring phases `01`, `01.1` and `01.1.1`, and one plan under each
+/// decimal phase, named the way upstream pairs plans for a decimal phase.
+fn v1_25_decimal_tree(root: &Path) {
+    write(
+        &root.join(".planning/ROADMAP.md"),
+        "# Roadmap\n\n## Phases\n\n\
+         - [ ] **Phase 01: Alpha** - base\n\
+         - [ ] **Phase 01.1: Beta** - inserted\n\
+         - [ ] **Phase 01.1.1: Gamma** - inserted again\n\n\
+         ### Phase 01: Alpha\n\n**Goal**: base\n**Depends on**: Nothing\n\n\
+         ### Phase 01.1: Beta\n\n**Goal**: inserted\n**Depends on**: Nothing\n\n\
+         ### Phase 01.1.1: Gamma\n\n**Goal**: inserted again\n**Depends on**: Nothing\n",
+    );
+    write(
+        &root.join(".planning/STATE.md"),
+        "---\nstatus: in_progress\n---\n\n# State\n",
+    );
+    write(
+        &root.join(".planning/phases/01.1-beta/01.1-01-PLAN.md"),
+        "---\nphase: 01.1\n---\n\n# Plan\n",
+    );
+    write(
+        &root.join(".planning/phases/01.1.1-gamma/01.1.1-01-PLAN.md"),
+        "---\nphase: 01.1.1\n---\n\n# Plan\n",
+    );
+}
 
 /// A built fixture tree. The `TempDir` is held for its `Drop`.
 struct Tree {
@@ -1428,6 +1526,29 @@ fn every_fixture_reaches_the_state_it_is_named_for() {
                         "qualified_dep" => "no_directory",
                         other => {
                             panic!("bracket fixture shape `{other}` has no expected state mapped")
+                        }
+                    })
+            })
+            .or_else(|| {
+                fixture
+                    .name
+                    .strip_prefix("v1_25_")
+                    .map(|shape| match shape {
+                        // `Awaiting next milestone` over a plan, a summary and a
+                        // passed verification: the phase is complete (#6176).
+                        "awaiting_next_milestone" => "complete",
+                        // A halted SUMMARY is a completion record upstream
+                        // (`summary_count` counts it), so the reader sees an
+                        // executed phase; fpy's decision I-fpy-1 / #5823 keeps
+                        // the halted plan summarized.
+                        "halted_summary" => "executed",
+                        // `01.1-beta` and `01.1.1-gamma` each hold one plan (#5583).
+                        "decimal" | "nested_decimal" => "planned",
+                        // A quoted or `~` null `current_phase` is no phase; the
+                        // plan on disk decides (#7010).
+                        "current_phase_null" => "planned",
+                        other => {
+                            panic!("v1_25 fixture shape `{other}` has no expected state mapped")
                         }
                     })
             })

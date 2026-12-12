@@ -365,11 +365,55 @@ pub fn suggest_next_commands(state: &super::ProjectState) -> Vec<String> {
     keyword_suggestions(state)
 }
 
+/// gsd-core's status vocabulary key (`statusKey` in `state-document.cts`):
+/// trimmed, lowercased, whitespace runs collapsed to one space.
+fn status_key(status: &str) -> String {
+    status
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// True for the milestone-level terminal statuses gsd-core v1.25.0 reads as
+/// `completed` (#6176): `awaiting next milestone`, `milestone complete`,
+/// `all phases complete` and `<one token> milestone complete`. Anchored on the
+/// whole key, as upstream's `STATUS_EXACT_TOKENS` / `STATUS_ANCHORED_PATTERNS`
+/// are; phase-level completion and bare `done` are not milestone-terminal
+/// (upstream excludes bare `done` as `BARE_DONE_KEY`).
+fn is_milestone_terminal_key(key: &str) -> bool {
+    if matches!(
+        key,
+        "awaiting next milestone" | "milestone complete" | "all phases complete"
+    ) {
+        return true;
+    }
+    key.strip_suffix(" milestone complete")
+        .is_some_and(|version| !version.is_empty() && !version.contains(' '))
+}
+
+/// smart-entry's `complete` situation actions (`actionsFor`, v1.25.0), in its
+/// order. Fixed literals: the status text only selects this branch.
+const MILESTONE_TERMINAL_SUGGESTIONS: [&str; 4] = [
+    "/gsd-new-milestone",
+    "/gsd-extract-learnings",
+    "/gsd-quick",
+    "/gsd-progress",
+];
+
 /// Keyword-heuristic suggestions derived from the project's status string.
 ///
-/// The original `suggest_next_commands` body, preserved verbatim as the
-/// fallback path when smart-entry is unavailable.
+/// The original `suggest_next_commands` body, kept as the fallback path when
+/// smart-entry is unavailable, plus the #6176 milestone-terminal branch (gsd-core
+/// v1.25.0 reads `Awaiting next milestone` as completed, so smart-entry
+/// recommends `/gsd-new-milestone`; this fallback follows it).
 fn keyword_suggestions(state: &super::ProjectState) -> Vec<String> {
+    if is_milestone_terminal_key(&status_key(&state.status)) {
+        return MILESTONE_TERMINAL_SUGGESTIONS
+            .iter()
+            .map(|c| (*c).to_string())
+            .collect();
+    }
     let status_lower = state.status.to_lowercase();
     // The phase these commands should target is the one that is actually next
     // on disk, not the one the roadmap's completion count implies — see
@@ -671,6 +715,69 @@ mod tests {
         };
         let suggestions = suggest_next_commands(&state);
         assert_eq!(suggestions[0], "/gsd-progress");
+    }
+
+    /// #6176 (gsd-core v1.25.0): the keyword fallback answers a milestone-level
+    /// terminal status with smart-entry's `complete` actions, in its order, and
+    /// names no phase.
+    #[test]
+    fn keyword_milestone_terminal_status_gets_the_complete_actions() {
+        let want = [
+            "/gsd-new-milestone",
+            "/gsd-extract-learnings",
+            "/gsd-quick",
+            "/gsd-progress",
+        ];
+        for status in [
+            "Awaiting next milestone",
+            "Awaiting  Next Milestone",
+            "  awaiting next milestone  ",
+            "milestone complete",
+            "All phases complete",
+            "v1.0 milestone complete",
+            "v2.7.0 milestone complete",
+            "V2.7.0  MILESTONE   COMPLETE",
+        ] {
+            let state = super::super::ProjectState {
+                status: status.to_string(),
+                completed_phases: 3,
+                total_phases: 3,
+                ..Default::default()
+            };
+            assert_eq!(keyword_suggestions(&state), want, "status {status:?}");
+            // No resolvable launcher (empty project_root) falls through to it.
+            assert_eq!(suggest_next_commands(&state), want, "status {status:?}");
+        }
+    }
+
+    /// The milestone-terminal branch is anchored like upstream's vocabulary:
+    /// prose around the key, phase-level completion and bare `done` stay on
+    /// the existing `/gsd-progress` branch.
+    #[test]
+    fn keyword_milestone_terminal_branch_does_not_widen() {
+        for status in [
+            "Phase complete — ready for verification",
+            "done",
+            "complete",
+            "Phase 3 complete",
+            "Awaiting next milestone approval",
+            "v1.0 beta milestone complete",
+        ] {
+            let state = super::super::ProjectState {
+                status: status.to_string(),
+                ..Default::default()
+            };
+            let suggestions = keyword_suggestions(&state);
+            assert!(
+                !suggestions.contains(&"/gsd-new-milestone".to_string()),
+                "status {status:?} -> {suggestions:?}"
+            );
+        }
+        let state = super::super::ProjectState {
+            status: "done".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(keyword_suggestions(&state), ["/gsd-progress", "/gsd-quick"]);
     }
 
     #[test]
