@@ -1,6 +1,6 @@
-# Musk milestone pass: v2.7.0 Owner Inbox
+# Musk milestone pass: v2.8.0 Owner Inbox
 
-_Renumbered from v2.5.0 on 2026-11-26 (marker was `MILESTONE-v2.5.0.md`); v2.5.0 and v2.6.0 shipped as gsd-core syncs meanwhile._
+_Renumbered from v2.5.0 to v2.7.0 on 2026-11-26 and to v2.8.0 on 2026-12-12 (marker was `MILESTONE-v2.5.0.md`, then `MILESTONE-v2.7.0.md`); v2.5.0, v2.6.0 and v2.7.0 shipped as gsd-core syncs meanwhile._
 
 Run unattended from the Phase 34 discuss:pre hook (2026-11-14), `scope_cuts: defer`. No phase had
 started. Owner of every item: the owner's recurring request ("find the missing UATs") and the

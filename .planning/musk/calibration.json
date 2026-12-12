@@ -1024,7 +1024,7 @@
       "tokens_total": 81878,
       "cache_read_total": 1182678
     },
-    "v2.7.0": {
+    "v2.8.0": {
       "ws": null,
       "phases": [
         "34",
