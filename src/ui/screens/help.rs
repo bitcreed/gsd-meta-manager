@@ -1575,7 +1575,8 @@ mod tests {
     #[test]
     fn help_opened_from_the_inbox_shows_the_inbox_section_at_100x30() {
         use ratatui::{backend::TestBackend, Terminal};
-        let (ctx, _rx) = ctx_with_project(std::path::Path::new("/tmp/x"));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (ctx, _rx) = ctx_with_project(dir.path());
         let screen = HelpScreen::at_section("Owner Inbox", ctx.experimental);
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("backend");
         terminal
@@ -2660,7 +2661,8 @@ mod tests {
     #[test]
     fn pressing_s_marks_its_rows_and_counts_them_in_the_title_at_100x30() {
         use ratatui::{backend::TestBackend, Terminal};
-        let (mut ctx, _rx) = ctx_with_project(std::path::Path::new("/tmp/x"));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
         assert!(ctx.experimental, "the fixture default");
         let mut screen = HelpScreen::new();
         Screen::handle_key(
@@ -2838,7 +2840,8 @@ mod tests {
 
     #[test]
     fn repeating_a_key_cycles_through_its_matches_and_wraps() {
-        let (mut ctx, _rx) = ctx_with_project(std::path::Path::new("/tmp/x"));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
         let mut screen = HelpScreen::new();
         let owner_block = row(
             "v o A y x",
@@ -2863,7 +2866,8 @@ mod tests {
 
     #[test]
     fn case_matters_and_ranges_expand() {
-        let (mut ctx, _rx) = ctx_with_project(std::path::Path::new("/tmp/x"));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
         for (c, expected) in [
             ('m', "m: 1/1"),
             ('M', "M: 1/1"),
@@ -2886,7 +2890,8 @@ mod tests {
 
     #[test]
     fn keys_no_row_lists_give_the_no_entry_notice_and_mark_nothing() {
-        let (mut ctx, _rx) = ctx_with_project(std::path::Path::new("/tmp/x"));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
         let plain = KeyModifiers::NONE;
         let cases: Vec<(KeyCode, &str)> = vec![
             (KeyCode::Char('9'), "no help entry for 9"),
@@ -2916,7 +2921,8 @@ mod tests {
 
     #[test]
     fn named_keys_find_their_rows() {
-        let (mut ctx, _rx) = ctx_with_project(std::path::Path::new("/tmp/x"));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
         for (code, expected) in [
             (KeyCode::Tab, "Tab: 1/1"),
             (KeyCode::Char(' '), "Space: 1/4"),
@@ -2930,7 +2936,8 @@ mod tests {
 
     #[test]
     fn shift_and_control_are_part_of_the_key() {
-        let (mut ctx, _rx) = ctx_with_project(std::path::Path::new("/tmp/x"));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
         for c in ['D', 'd'] {
             let mut screen = HelpScreen::new();
             let title = find_with(&mut screen, &mut ctx, KeyCode::Char(c), KeyModifiers::SHIFT);
@@ -2961,7 +2968,8 @@ mod tests {
 
     #[test]
     fn a_fresh_key_starts_at_the_first_match_at_or_below_the_top_row() {
-        let (mut ctx, _rx) = ctx_with_project(std::path::Path::new("/tmp/x"));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
         let total = help_lines(true).len() as u16;
         let mut screen = HelpScreen::at_section("Owner Inbox", true);
         screen.viewport.set(ViewportMetrics {
@@ -3001,7 +3009,8 @@ mod tests {
 
     #[test]
     fn finding_a_key_scrolls_the_current_match_into_view() {
-        let (mut ctx, _rx) = ctx_with_project(std::path::Path::new("/tmp/x"));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
         let total = help_lines(true).len() as u16;
         let mut screen = screen_with_viewport(total, 20);
         for _ in 0..6 {
