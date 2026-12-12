@@ -5,10 +5,10 @@ milestone_name: Owner Inbox
 current_phase: 39
 current_phase_name: Check actions through GSD
 status: verifying
-stopped_at: Phase 40 closed (UAT 14/14, verification passed after quick batch 261201-nhb); Phase 39 ready to verify
+stopped_at: v2.7.0 released (release commit + annotated tag v2.7.0, pushed; tag push publishes to crates.io) — gsd-core 1.25.0 Sync, interim release inside the Owner Inbox milestone (now v2.8.0); Phase 39 ready to verify
 last_updated: "2026-12-12T18:40:34.817Z"
-last_activity: 2026-12-01
-last_activity_desc: Quick batch 261201-nhb (nhc..nhg) landed; Phase 40 UAT test 14 passed on the user's decision (custom and bracket ids drawn bare, fix 3772a4d1/cb5a1a02), UAT 14/14, re-verified 8/8 passed; position stays Phase 39 (verifying)
+last_activity: 2026-12-12
+last_activity_desc: v2.7.0 released — gsd-core 1.24.0 + 1.25.0 sync (quick batch 261212-fpw), Owner Inbox milestone renumbered v2.7.0 → v2.8.0; position stays Phase 39 (verifying)
 state_head: cbedf3df02a512e21a79361efe26c3fe42fc2f9d
 progress:
   total_phases: 7
@@ -32,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-11-14)
 Phase: 39 (Check actions through GSD) — EXECUTING
 Plan: 3 of 3
 Status: Phase complete — ready for verification
-Last activity: 2026-12-01 — Quick batch 261201-nhb (nhc..nhg) landed; Phase 40 UAT test 14 passed on the user's decision (custom and bracket ids drawn bare, fix 3772a4d1/cb5a1a02), UAT 14/14, re-verified 8/8 passed; position stays Phase 39 (verifying)
+Last activity: 2026-12-12 — v2.7.0 released (gsd-core 1.25.0 Sync); Owner Inbox milestone renumbered v2.7.0 → v2.8.0. Before that, 2026-12-01 — Quick batch 261201-nhb (nhc..nhg) landed; Phase 40 UAT test 14 passed on the user's decision (custom and bracket ids drawn bare, fix 3772a4d1/cb5a1a02), UAT 14/14, re-verified 8/8 passed; position stays Phase 39 (verifying)
 
 
 ## Deferred Verification
@@ -684,10 +684,11 @@ non-unique bullets in these narrative logs). Disclosed per file instead [inferre
 ## Session Continuity
 
 Last session: 2026-12-01T13:52:47.635Z
-Stopped at: Phase 40 closed (UAT 14/14, verification passed after quick batch 261201-nhb); Phase 39 ready to verify
+Stopped at: v2.7.0 released (gsd-core 1.25.0 Sync); Phase 39 ready to verify
 Resume file: None
 
 Next: verify Phase 39 (`/gsd-verify-work 39`). The Owner Inbox milestone was renumbered v2.5.0 → v2.7.0 on 2026-11-26 and v2.7.0 → v2.8.0 on 2026-12-12 (v2.5.0, v2.6.0 and v2.7.0 shipped as gsd-core syncs meanwhile).
+Earlier (2026-12-12): v2.7.0 released and published to crates.io — gsd-core 1.25.0 Sync (interim, inside the Owner Inbox milestone; it ships the Owner Inbox work merged so far).
 Earlier (2026-11-24): v2.6.0 released and published to crates.io — gsd-core 1.23.0 Sync.
 Earlier (2026-11-19): v2.5.0 released and published to crates.io — gsd-core 1.22.0 Sync.
 Earlier (2026-11-11): v2.4.0 released and published to crates.io — Session Locations.
