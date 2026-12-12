@@ -58,7 +58,7 @@ last_mapped_at: 2026-11-03
 - `icu_properties` 2.2.0 - Unicode invisible-character classification in `src/text.rs`.
 
 **Linux-only (target table in `Cargo.toml`):**
-- `rustls` 0.23 (features `ring`, `std`, `tls12`, `logging`, default features off), `tokio-rustls` 0.26 (`ring`, `tls12`, `logging`), `webpki-roots` 1 - TLS client for the launcher's egress proxy to `api.anthropic.com` (`src/launcher/egress/upstream.rs`).
+- `rustls` 0.23 (features `aws_lc_rs`, `prefer-post-quantum`, `std`, `tls12`, `logging`, default features off), `tokio-rustls` 0.26 (`aws_lc_rs`, `tls12`, `logging`), `webpki-roots` 1 - TLS client for the launcher's egress proxy to `api.anthropic.com` (`src/launcher/egress/upstream.rs`).
 - `httparse` 1 (cross-platform) - HTTP/1 head parsing in the egress server (`src/launcher/egress/http1.rs`).
 
 **Infrastructure / supporting:**
@@ -66,7 +66,7 @@ last_mapped_at: 2026-11-03
 - `tempfile` 3 (runtime use as well as tests).
 
 **Native build requirement:**
-- `ring` compiles C/asm via `cc`, so a C compiler is required to build on Linux. macOS and Windows builds do not pull the TLS crates (see `Cargo.toml` comments).
+- `aws-lc-sys` (via `aws-lc-rs`) builds AWS-LC C/asm with `cc` (no CMake needed), so a C compiler is required to build on Linux. macOS and Windows builds do not pull the TLS crates (see `Cargo.toml` comments).
 
 ## Configuration
 
@@ -104,7 +104,7 @@ These are spawned as child processes (`Command::new` call sites):
 ## Platform Requirements
 
 **Development:**
-- Rust 1.89+ with a C compiler (for `ring` on Linux).
+- Rust 1.89+ with a C compiler (for `aws-lc-rs` on Linux).
 - Optional for full test coverage: `gitleaks`, `bwrap`, `systemd-run`, Node.js 24 (CI conformance oracle).
 
 **Production / Distribution:**

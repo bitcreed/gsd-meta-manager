@@ -15,8 +15,9 @@ renderer), code organization, commit conventions, and the milestone release flow
   with no manifest edit, which is why the `msrv` job in
   `.github/workflows/release.yml` re-verifies it before any publish. Install via
   [rustup](https://rustup.rs) and confirm with `rustc --version`.
-- **A C compiler on Linux** -- the Linux-only TLS egress dependencies pull in `ring`,
-  which compiles a C/asm component. macOS and Windows builds need no C compiler.
+- **A C compiler on Linux** -- the Linux-only TLS egress dependencies pull in `aws-lc-rs`,
+  whose `aws-lc-sys` builds AWS-LC's C/asm sources (no CMake needed). macOS and
+  Windows builds need no C compiler.
 - **Git** -- for branch and tag operations; the test suite shells out to a real `git`.
 - A POSIX-ish terminal that supports the crossterm event stream (Linux, macOS, or
   Windows Terminal). The TUI uses `crossterm`'s alternate screen + raw mode, so

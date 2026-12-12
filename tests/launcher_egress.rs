@@ -961,8 +961,8 @@ fn a_client_that_disconnects_mid_body_ends_only_its_own_request() {
 
 /// The one test that leaves the machine: it dials `api.anthropic.com:443` over
 /// TLS through the real `Upstream::anthropic()` connector, with a bogus token, and
-/// expects the API's own 401. It proves the rustls configuration (ring provider,
-/// webpki roots, ALPN `http/1.1`) against the real host, which the plain-TCP stub
+/// expects the API's own 401. It proves the rustls configuration (aws-lc-rs provider with
+/// post-quantum key exchange, webpki roots, ALPN `http/1.1`) against the real host, which the plain-TCP stub
 /// cannot. No credential of the user's is involved.
 ///
 ///   cargo test --test launcher_egress -- --ignored --nocapture
