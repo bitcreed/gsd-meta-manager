@@ -6,10 +6,10 @@ current_phase: 39
 current_phase_name: Check actions through GSD
 status: verifying
 stopped_at: v2.7.0 released (release commit + annotated tag v2.7.0, pushed; tag push publishes to crates.io) — gsd-core 1.25.0 Sync, interim release inside the Owner Inbox milestone (now v2.8.0); Phase 39 ready to verify
-last_updated: "2026-12-12T19:33:30.443Z"
+last_updated: "2026-12-12T21:20:05.101Z"
 last_activity: 2026-12-12
 last_activity_desc: v2.7.0 released — gsd-core 1.24.0 + 1.25.0 sync (quick batch 261212-fpw), Owner Inbox milestone renumbered v2.7.0 → v2.8.0; position stays Phase 39 (verifying)
-state_head: a51d98b9c96244c1313bc6a47b75080ccf5cc35d
+state_head: 425e629d4cb10c75d64b626a66b9d489f74a076a
 progress:
   total_phases: 7
   completed_phases: 1
@@ -32,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-11-14)
 Phase: 39 (Check actions through GSD) — EXECUTING
 Plan: 3 of 3
 Status: Phase complete — ready for verification
-Last activity: 2026-12-12 — v2.7.0 released (gsd-core 1.25.0 Sync); Owner Inbox milestone renumbered v2.7.0 → v2.8.0. Before that, 2026-12-01 — Quick batch 261201-nhb (nhc..nhg) landed; Phase 40 UAT test 14 passed on the user's decision (custom and bracket ids drawn bare, fix 3772a4d1/cb5a1a02), UAT 14/14, re-verified 8/8 passed; position stays Phase 39 (verifying)
+Last activity: 2026-12-12 — quick task 261212-kny (rustls ring -> aws-lc-rs, rustls 0.23.49). Before that, 2026-12-12 — v2.7.0 released (gsd-core 1.25.0 Sync); Owner Inbox milestone renumbered v2.7.0 → v2.8.0. Before that, 2026-12-01 — Quick batch 261201-nhb (nhc..nhg) landed; Phase 40 UAT test 14 passed on the user's decision (custom and bracket ids drawn bare, fix 3772a4d1/cb5a1a02), UAT 14/14, re-verified 8/8 passed; position stays Phase 39 (verifying)
 
 
 ## Deferred Verification
@@ -629,6 +629,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261212-fpz | Audit routing and gsd-tools usage against gsd-core v1.25.0, write sync record | 2026-12-12 | ecf87e0d | .planning/quick/261212-fpz-audit-gsdmm-routing-and-gsd-tools-usage-against-gsd-core-v1 |
 | 53 | Make the help screen tests write config into a temp dir instead of /tmp/x | 2026-12-12 | cbedf3df | — |
 | 53 | Remove the unused tui-textarea dependency | 2026-12-12 | a51d98b9 | — |
+| 261212-kny | Switch rustls crypto provider from ring to aws-lc-rs and lift rustls to 0.23.49 | 2026-12-12 | 425e629d | [261212-kny-switch-rustls-crypto-provider-from-ring-](./quick/261212-kny-switch-rustls-crypto-provider-from-ring-/) |
 
 ## Deferred Items
 
