@@ -1756,6 +1756,33 @@ mod tests {
         assert_eq!(handoff_phase(&json!(null), LEGACY), None);
     }
 
+    /// gsd-core #7010: a quoted YAML null `current_phase` is no phase, so no
+    /// `Phase null` label is drawn and no phase number is carried.
+    #[test]
+    fn a_quoted_null_current_phase_draws_no_phase_null_label() {
+        for value in ["\"null\"", "'~'", "\"NULL\"", "\"\"", "\"  \""] {
+            let td = make_planning(&[(
+                "STATE.md",
+                &format!("---\nstatus: executing\ncurrent_phase: {value}\n---\n"),
+            )]);
+            let state = parse_project_state(&td.path().join(".planning"));
+            assert!(
+                !state.current_phase.to_lowercase().contains("null"),
+                "current_phase: {value} gave {:?}",
+                state.current_phase
+            );
+            assert_eq!(state.state_md_phase_number, None, "{value}");
+        }
+        // The padded spelling reads its number.
+        let td = make_planning(&[(
+            "STATE.md",
+            "---\nstatus: executing\ncurrent_phase: \" 12 \"\n---\n",
+        )]);
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert_eq!(state.current_phase, "Phase 12");
+        assert_eq!(state.state_md_phase_number, Some(pn("12")));
+    }
+
     #[test]
     fn stale_handoff_json_phase_behind_state_is_not_paused() {
         let td = make_planning(&[

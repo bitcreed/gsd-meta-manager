@@ -2173,6 +2173,40 @@ pub fn roadmap_progress(content: &str, state_milestone: &str) -> Option<RoadmapP
     roadmap_progress_in(content, state_milestone, PhaseIdConvention::Legacy)
 }
 
+/// Whether a Progress-table Status cell counts the phase as complete.
+///
+/// gsd-core #6170 (`phase-status.cts`, `CELL_TOKEN_RE`): the cell's LEADING
+/// token is `Complete` or `Completed` (ASCII case-insensitive) followed by the
+/// end of the cell or a non-word character (the regex's `(?!\w)`; the `regex`
+/// crate has no lookahead, so this is a prefix check). Prose after the token is
+/// ignored (#4925), because `phase complete` now writes `Complete - <prose>` and
+/// leaves `Completed` cells as they are. `Completeness review`, `Complete_x`,
+/// `Not started`, `In Progress` and a glyph-led `✅ Complete` do not count. An
+/// exact `Done` also counts: gsdmm's own long-standing extra, kept.
+fn is_complete_status_cell(cell: &str) -> bool {
+    let cell = cell.trim();
+    if cell.eq_ignore_ascii_case("done") {
+        return true;
+    }
+    let bytes = cell.as_bytes();
+    if bytes.len() < "complete".len()
+        || !bytes[.."complete".len()].eq_ignore_ascii_case(b"complete")
+    {
+        return false;
+    }
+    let mut rest = &cell["complete".len()..];
+    if rest
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.eq_ignore_ascii_case(&b'd'))
+    {
+        rest = &rest[1..];
+    }
+    rest.chars()
+        .next()
+        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+}
+
 /// [`roadmap_progress`] under `convention`: the sentinel rows the table leaves
 /// out are the convention's own ([`is_sentinel_under`]), so under
 /// [`PhaseIdConvention::Bracket`] a `[GSD.999]`-tagged or `999` row is not
@@ -2281,7 +2315,7 @@ pub fn roadmap_progress_in(
         if let Some(sc) = status_col {
             if let Some(status) = cells.get(sc) {
                 let status = status.trim();
-                if status.eq_ignore_ascii_case("complete") || status.eq_ignore_ascii_case("done") {
+                if is_complete_status_cell(status) {
                     progress.completed_phases += 1;
                 }
             }
@@ -3704,6 +3738,108 @@ Plans:
         assert_eq!(p.completed_phases, 1);
         assert_eq!(p.total_plans, 4);
         assert_eq!(p.completed_plans, 3);
+    }
+
+    #[test]
+    fn test_roadmap_progress_status_cell_leading_token_rule() {
+        // gsd-core #6170: `Complete` / `Completed` as the leading token, then
+        // the end of the cell or a non-word character; prose after it is
+        // ignored. `Done` keeps counting (gsdmm's own long-standing extra).
+        let table = |status: &str| {
+            format!(
+                "## Progress\n\n| Phase | Plans Complete | Status |\n| --- | --- | --- |\n| 1. A | 1/1 | {status} |\n"
+            )
+        };
+        for yes in [
+            "Complete",
+            "complete",
+            "COMPLETE",
+            "Completed",
+            "Complete - shipped early",
+            "Complete \u{2014} kept prose",
+            "Completed (2026-12-01)",
+            "Complete.",
+            "Done",
+            "done",
+        ] {
+            let p = roadmap_progress(&table(yes), "").unwrap();
+            assert_eq!(p.completed_phases, 1, "{yes:?} should count");
+        }
+        for no in [
+            "Completeness review",
+            "Completely",
+            "Complete_x",
+            "Not started",
+            "In Progress",
+            "Planned",
+            "Deferred",
+            "\u{2705} Complete",
+            "Done \u{2705}",
+            "Done - shipped",
+            "",
+        ] {
+            let p = roadmap_progress(&table(no), "").unwrap();
+            assert_eq!(p.completed_phases, 0, "{no:?} should not count");
+            assert_eq!(p.total_phases, 1);
+        }
+    }
+
+    #[test]
+    fn test_roadmap_progress_inserted_phase_rows_and_the_order_line() {
+        // gsd-core #6506 / #5583: `phase insert` writes a `0/0 | Not started`
+        // row and edits a `Phases execute in numeric order:` line inside the
+        // Progress section.
+        let content = r#"# Roadmap
+
+## Progress
+
+Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
+
+| Phase | Plans Complete | Status |
+| --- | --- | --- |
+| 15.2.1. Hotfix | 0/0 | Not started |
+| 15.3. Sibling | 0/0 | Not started |
+"#;
+        let p = roadmap_progress(content, "").expect("table parses");
+        assert_eq!(p.total_phases, 2);
+        assert_eq!(p.completed_phases, 0);
+        assert_eq!(p.total_plans, 0);
+        assert_eq!(p.completed_plans, 0);
+    }
+
+    #[test]
+    fn test_parse_roadmap_phases_reads_inserted_three_segment_phases() {
+        // gsd-core #5583: inserting after `15.2` nests to `15.2.1`;
+        // `--sibling` gives `15.3`.
+        let content = r#"# Roadmap
+
+- [x] **Phase 15: Base** - done
+- [x] **Phase 15.2: Mid** - done
+- [ ] **Phase 15.2.1: Hotfix (INSERTED)** - urgent
+- [ ] **Phase 15.3: Sibling** - next
+- [ ] **Phase 16: After** - later
+
+### Phase 15: Base
+**Goal**: g
+
+### Phase 15.2: Mid
+**Goal**: g
+
+### Phase 15.2.1: Hotfix (INSERTED)
+**Goal**: g
+
+### Phase 15.3: Sibling
+**Goal**: g
+
+### Phase 16: After
+**Goal**: g
+"#;
+        let phases = parse_roadmap_phases(content, PhaseIdConvention::Legacy);
+        let numbers: Vec<&str> = phases.iter().map(|p| p.number.as_str()).collect();
+        assert_eq!(numbers, ["15", "15.2", "15.2.1", "15.3", "16"]);
+        assert_eq!(phases[2].name, "Hotfix (INSERTED)");
+        assert!(!phases[2].completed);
+        assert!(phases[1].completed);
     }
 
     #[test]

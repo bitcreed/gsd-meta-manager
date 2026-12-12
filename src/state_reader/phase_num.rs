@@ -212,6 +212,20 @@ mod tests {
     }
 
     #[test]
+    fn inserted_three_segment_phases_order_between_their_neighbours() {
+        // gsd-core #5583: insert after 15.2 nests to 15.2.1, --sibling gives 15.3.
+        let p = |s| PhaseNum::parse(s).unwrap();
+        assert!(p("15") < p("15.2"));
+        assert!(p("15.2") < p("15.2.1"));
+        assert!(p("15.2.1") < p("15.3"));
+        assert!(p("15.3") < p("16"));
+        assert_eq!(PhaseNum::parse("15.2.1"), PhaseNum::parse("15.02.01"));
+        assert!(same_phase("15.2.1", "15.02.1"));
+        assert!(!same_phase("15.2.1", "15.2"));
+        assert_eq!(phase_key("15.02.01"), "15.2.1");
+    }
+
+    #[test]
     fn non_numeric_ids_abstain() {
         for bad in [
             "",

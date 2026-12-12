@@ -6194,6 +6194,29 @@ actuals:
     }
 
     #[test]
+    fn an_inserted_phase_plan_pairs_with_its_three_segment_summary() {
+        // gsd-core #5583: `15.2.1-01-SUMMARY.md` pairs with
+        // `15.2.1-01-hotfix-PLAN.md` in a `15.2.1-hotfix` directory.
+        let root = tempdir().unwrap();
+        let dir = root.path().join("15.2.1-hotfix");
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("15.2.1-01-hotfix-PLAN.md"),
+            "---\nphase: 15.2.1\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("15.2.1-01-SUMMARY.md"),
+            "---\nstatus: complete\n---\n",
+        )
+        .unwrap();
+        let inf = infer_disk_status(&dir);
+        assert_eq!(inf.plan_count, 1);
+        assert_eq!(inf.summary_count, 1);
+        assert_eq!(inf.summarized_plans, ["15.2.1-01-hotfix"]);
+    }
+
+    #[test]
     fn halt_propagation_port_matches_upstream_on_a_chain() {
         let node = |id: &str, deps: &[&str], halted: bool| HaltNode {
             id: id.to_string(),

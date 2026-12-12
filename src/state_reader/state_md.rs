@@ -212,6 +212,26 @@ fn opt_string_field(map: &Mapping, key: &str) -> Option<String> {
     field(map, key).and_then(scalar_string)
 }
 
+/// A YAML null spelling: `null`, `Null`, `NULL` or `~`, after trimming
+/// (upstream `isYamlNullScalar`, `frontmatter.cts`, gsd-core #7010).
+fn is_yaml_null_scalar(value: &str) -> bool {
+    matches!(value.trim(), "null" | "Null" | "NULL" | "~")
+}
+
+/// `current_phase`, read the way gsd-core's `stateFieldValue` reads it (#7010):
+/// trimmed, and a YAML null spelling or an empty value means no current phase.
+///
+/// serde_yml already decodes a BARE `null` / `~` / empty value to `Null`, which
+/// [`field`] drops; a QUOTED `"null"` / `'~'` and `""` arrive here as strings
+/// and used to become a `Phase null` label and an empty phase. Only
+/// `current_phase` is scoped by the rule, as upstream scopes it
+/// (`current_phase_name` and the other fields keep their text).
+fn current_phase_field(map: &Mapping) -> Option<String> {
+    let raw = opt_string_field(map, "current_phase")?;
+    let value = raw.trim();
+    (!value.is_empty() && !is_yaml_null_scalar(value)).then(|| value.to_string())
+}
+
 /// ADR-2207: true when `status` denotes milestone termination — the milestone
 /// is fully done (`<version> milestone complete`) or the project is between
 /// milestones (`Awaiting next milestone`). Case-insensitive.
@@ -689,7 +709,7 @@ fn frontmatter_from_mapping(map: &Mapping) -> StateFrontmatter {
         last_updated: string_field(map, "last_updated"),
         last_activity: opt_string_field(map, "last_activity"),
         paused_at: opt_string_field(map, "paused_at"),
-        current_phase: opt_string_field(map, "current_phase"),
+        current_phase: current_phase_field(map),
         current_phase_name: opt_string_field(map, "current_phase_name"),
         current_plan: opt_string_field(map, "current_plan"),
         progress,
@@ -1059,6 +1079,52 @@ mod tests {
         assert_eq!(fm.current_phase, None);
         assert_eq!(fm.current_phase_name, None);
         assert_eq!(fm.current_plan, None);
+    }
+
+    #[test]
+    fn test_frontmatter_current_phase_yaml_null_spellings_are_no_phase() {
+        // gsd-core #7010: a quoted YAML null spelling and an empty or blank
+        // string are "no current phase", as `stateFieldValue` reads them.
+        for value in [
+            "\"null\"", "'~'", "\"NULL\"", "\"Null\"", "null", "~", "Null", "NULL", "\"\"",
+            "\"   \"", "",
+        ] {
+            let content = format!("---\nstatus: active\ncurrent_phase: {value}\n---\n");
+            let fm = parse_state_md(&content).unwrap();
+            assert_eq!(fm.current_phase, None, "current_phase: {value}");
+        }
+    }
+
+    #[test]
+    fn test_frontmatter_current_phase_near_null_spellings_stay_phases() {
+        for (value, want) in [
+            ("nullx", "nullx"),
+            ("\"none\"", "none"),
+            ("\" 12 \"", "12"),
+            ("12", "12"),
+            ("\"nuLL\"", "nuLL"),
+        ] {
+            let content = format!("---\nstatus: active\ncurrent_phase: {value}\n---\n");
+            let fm = parse_state_md(&content).unwrap();
+            assert_eq!(fm.current_phase.as_deref(), Some(want), "{value}");
+        }
+    }
+
+    #[test]
+    fn test_frontmatter_null_rule_is_scoped_to_current_phase() {
+        let content = "---\nstatus: active\ncurrent_phase_name: \"null\"\n---\n";
+        let fm = parse_state_md(content).unwrap();
+        assert_eq!(fm.current_phase_name.as_deref(), Some("null"));
+    }
+
+    #[test]
+    fn test_is_yaml_null_scalar() {
+        for yes in ["null", "Null", "NULL", "~", "  null  ", " ~ "] {
+            assert!(is_yaml_null_scalar(yes), "{yes:?}");
+        }
+        for no in ["nUll", "nullx", "none", "0", "", "~~"] {
+            assert!(!is_yaml_null_scalar(no), "{no:?}");
+        }
     }
 
     #[test]
