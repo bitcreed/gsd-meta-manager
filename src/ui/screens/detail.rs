@@ -14729,7 +14729,7 @@ fn autopause_key_present(
 ) -> bool {
     let path = format!("autopause.{suffix}");
     autopause_member_text(config, suffix).is_some()
-        || config.explicit_nulls.iter().any(|n| *n == path)
+        || config.explicit_nulls.contains(&path)
         || config.extra.contains_key(&path)
 }
 
@@ -14745,7 +14745,7 @@ fn autopause_lookup_text(
         return Some(text);
     }
     let path = format!("autopause.{suffix}");
-    if config.explicit_nulls.iter().any(|n| *n == path) {
+    if config.explicit_nulls.contains(&path) {
         return None;
     }
     config.extra.get(&path).map(|v| match v {
