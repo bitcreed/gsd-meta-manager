@@ -6,10 +6,10 @@ current_phase: 39
 current_phase_name: Check actions through GSD
 status: verifying
 stopped_at: v2.7.0 released (release commit + annotated tag v2.7.0, pushed; tag push publishes to crates.io) — gsd-core 1.25.0 Sync, interim release inside the Owner Inbox milestone (now v2.8.0); Phase 39 ready to verify
-last_updated: "2026-12-12T18:40:34.817Z"
+last_updated: "2026-12-12T19:33:30.443Z"
 last_activity: 2026-12-12
 last_activity_desc: v2.7.0 released — gsd-core 1.24.0 + 1.25.0 sync (quick batch 261212-fpw), Owner Inbox milestone renumbered v2.7.0 → v2.8.0; position stays Phase 39 (verifying)
-state_head: cbedf3df02a512e21a79361efe26c3fe42fc2f9d
+state_head: a51d98b9c96244c1313bc6a47b75080ccf5cc35d
 progress:
   total_phases: 7
   completed_phases: 1
@@ -628,6 +628,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261212-fpy | Re-port .planning readers and session conventions to gsd-core v1.25.0 | 2026-12-12 | dfe70f01 | .planning/quick/261212-fpy-re-port-gsdmm-planning-readers-and-agent-session-conventions |
 | 261212-fpz | Audit routing and gsd-tools usage against gsd-core v1.25.0, write sync record | 2026-12-12 | ecf87e0d | .planning/quick/261212-fpz-audit-gsdmm-routing-and-gsd-tools-usage-against-gsd-core-v1 |
 | 53 | Make the help screen tests write config into a temp dir instead of /tmp/x | 2026-12-12 | cbedf3df | — |
+| 53 | Remove the unused tui-textarea dependency | 2026-12-12 | a51d98b9 | — |
 
 ## Deferred Items
 
