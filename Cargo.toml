@@ -120,8 +120,11 @@ icu_properties = "2.2.0"
 # thread terminates the driver's inference requests on a unix socket and
 # re-originates them to api.anthropic.com with the real token injected. Four
 # crates, each for one job:
-#   rustls        TLS to api.anthropic.com. `default-features = false` drops
-#                 the aws-lc-rs provider; `ring` is named instead.
+#   rustls        TLS to api.anthropic.com through the aws-lc-rs provider, named
+#                 explicitly together with `prefer-post-quantum`: with
+#                 `default-features = false` rustls would otherwise list
+#                 X25519MLKEM768 last, and the egress client wants it first (a
+#                 unit test in `src/launcher/egress/upstream.rs` pins that).
 #   tokio-rustls  the async TLS stream on the tokio this crate already runs.
 #   webpki-roots  the Mozilla root set compiled in, so the trust anchor does
 #                 not depend on the host's certificate store.
@@ -130,30 +133,44 @@ icu_properties = "2.2.0"
 # here, because every request is buffered whole for inspection and re-sent with
 # `Connection: close`; about 8-10 more crates for no policy benefit);
 # rustls-native-certs (only worth it together with upstream-proxy chaining,
-# which is out of scope); aws-lc-rs (rustls' default, a heavier C build).
-# Graph cost, measured by RESEARCH in a scratch copy: +12 locked packages
-# (354 -> 366), the highest declared MSRV among them 1.85 (`zeroize`), under the
-# 1.89 floor above.
+# which is out of scope); rustls' `ring` backend (rustls deprecated it in
+# 0.23.48, PR rustls/rustls#3487, and it offers no X25519MLKEM768: the ring
+# provider has no post-quantum key-exchange group, only aws-lc-rs does).
+# Graph cost of the original ring-backed add, measured by RESEARCH in a scratch
+# copy: +12 locked packages (354 -> 366), the highest declared MSRV among them
+# 1.85 (`zeroize`), under the 1.89 floor above. The switch to aws-lc-rs, measured
+# on the lock at the time: 342 -> 348 locked packages (aws-lc-rs 1.20.0,
+# aws-lc-sys 0.48.0, cmake, dunce, jobserver, pkg-config), the highest declared
+# MSRV among them 1.85 (`jobserver`). The lock still carries an inert `ring`
+# entry: a scratch crate depending on nothing but rustls with `aws_lc_rs` locks
+# it too (rustls-webpki lists it as an optional dependency), and `cargo tree
+# --target all -i ring` prints nothing, so no ring unit is compiled on any
+# target.
 #
 # The three TLS crates (rustls, tokio-rustls, webpki-roots) live in the
 # Linux-only target table below, not here, because only the Linux bwrap posture
 # ever starts the egress server (`run.rs` builds `Upstream::Tls` for
-# `Posture::BwrapScope` only, which is unreachable off Linux). `ring` compiles a
-# C/asm component with `cc`, so a C compiler is a build requirement on Linux
-# only. That also keeps the release workflow's `cross-target-check` green: it
-# builds the macOS and Windows targets from an ubuntu runner, where `ring`
-# cannot target either platform. Measured: for apple, gcc rejects `-arch` and
-# clang stops at `TargetConditionals.h` not found (no macOS SDK); for
-# windows-gnu there is no mingw. `cargo install` users on macOS and Windows
-# need no C compiler either.
+# `Posture::BwrapScope` only, which is unreachable off Linux). `aws-lc-sys`
+# builds AWS-LC's C/asm sources with `cc` (a C compiler, no CMake: the build
+# succeeds with `CMAKE=/bin/false`), so a C compiler is a build requirement on
+# Linux only. The Linux-only table keeps AWS-LC out of the macOS and Windows
+# graphs, which keeps the release workflow's `cross-target-check` green: it
+# builds those targets from an ubuntu runner, where a C-building backend cannot
+# target either platform. Measured (for the earlier ring backend, the same C
+# toolchain constraint): for apple, gcc rejects `-arch` and clang stops at
+# `TargetConditionals.h` not found (no macOS SDK); for windows-gnu there is no
+# mingw. `cargo tree --target <T>` shows no `aws-lc-*` package for
+# aarch64-apple-darwin, x86_64-apple-darwin or x86_64-pc-windows-gnu. `cargo
+# install` users on macOS and Windows need no C compiler either.
 httparse = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # TLS upstream for the egress server (see the egress block above). The feature
-# lists are the ones plan 28.1-01 chose; `default-features = false` drops the
-# aws-lc-rs provider and `ring` is named instead.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# lists are the ones plan 28.1-01 chose, with the provider switched from `ring`
+# to `aws_lc_rs` (quick-261212-kny); `default-features = false` keeps every
+# feature, `prefer-post-quantum` included, an explicit decision of this manifest.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 webpki-roots = "1"
 
 [dev-dependencies]
