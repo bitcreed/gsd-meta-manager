@@ -1775,6 +1775,8 @@ preserved verbatim and flagged as malformed rather than making the whole
 | `autopause.claim_command` | v1.25.0 |
 | `autopause.context_command` | v1.25.0 |
 
+The keys are capability-registered by `capabilities/autopause/capability.json` (claude-only, activation key `autopause.enabled`). gsd-core's hook reader (`hooks/lib/autopause-shared.js` `autopauseConfig`) layers project, then `$GSD_HOME/.gsd/defaults.json`, then the default for the four settings (the nested member before the flat `autopause.<key>` spelling, the first layer where the key is present decides), and reads the four `*_command` keys only from `GSD_AUTOPAUSE_<KEY>` or the user defaults file. So the Project view shows the command rows read-only, a project value as `(ignored) ..` and the global value as `(global: ..)`; the Global view edits them in full; the other four rows inherit the global value; and an unset threshold shows 100 minus `hooks.context_critical_threshold`. gsdmm does not display the environment override: it cannot see the environment the hook runs in (I-fpx-4 to I-fpx-7).
+
 ### Gates
 
 | Key | since |

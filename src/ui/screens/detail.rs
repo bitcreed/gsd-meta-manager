@@ -6322,7 +6322,18 @@ impl Screen for DetailScreen {
                         // which is exactly the arm an unescaped key would leak
                         // through.
                         let key_shown = shown(key.as_ref());
-                        if active_config_mut(cache).is_some() {
+                        // A `Not modelled` row is never cleared (quick task
+                        // 261212-fpx, I-fpx-10): its dotted key can collide
+                        // with a TYPED row's key (a top-level flat
+                        // `"autopause.enabled"` beside the nested block), and
+                        // `clear_config_value` would clear the typed member
+                        // while the flat key stayed.
+                        if entry.category == PASSTHROUGH_CATEGORY {
+                            ctx.status_message = Some((
+                                format!("{} cannot be cleared", key_shown),
+                                std::time::Instant::now(),
+                            ));
+                        } else if active_config_mut(cache).is_some() {
                             let outcome = persist_active_config(
                                 project_path.as_deref(),
                                 cache,
@@ -14511,9 +14522,209 @@ fn build_defaults_entries(
         if matches!(e.kind, ConfigValueKind::Unset(_) | ConfigValueKind::Null) {
             e.derived_default = review_prompt_cap_default(config, e.key.as_ref());
         }
+        // The autopause threshold default follows the critical context
+        // threshold (quick task 261212-fpx, I-fpx-7). Only the config being
+        // viewed is asked here; the Project view re-asks with the global file
+        // beneath it in `apply_autopause_layers`.
+        if e.key.as_ref() == AUTOPAUSE_THRESHOLD_KEY && matches!(e.kind, ConfigValueKind::Unset(_))
+        {
+            set_autopause_threshold_default(e, &[config]);
+        }
     }
 
     entries
+}
+
+/// The four `autopause.*_command` row keys (upstream `COMMAND_KEYS` in
+/// `hooks/lib/autopause-shared.js`): honored only from
+/// `$GSD_HOME/.gsd/defaults.json` and `GSD_AUTOPAUSE_<KEY>`, never from a
+/// project's config.json (quick task 261212-fpx, I-fpx-4).
+const AUTOPAUSE_COMMAND_KEYS: [&str; 4] = [
+    "autopause.guard_command",
+    "autopause.clear_command",
+    "autopause.claim_command",
+    "autopause.context_command",
+];
+
+/// The row whose unset default is derived from another key (I-fpx-7).
+const AUTOPAUSE_THRESHOLD_KEY: &str = "autopause.threshold_used_pct";
+
+/// Static prefix of a project value the autopause reader ignores (I-fpx-4).
+const AUTOPAUSE_IGNORED_PREFIX: &str = "(ignored) ";
+
+/// The help of an `autopause.*_command` row in the Project view (I-fpx-4):
+/// static text, so nothing out of a config file reaches a [`ConfigHelp`].
+const AUTOPAUSE_PROJECT_COMMAND_HELP: ConfigHelp = ConfigHelp::new(
+    "Ignored in a project's config.json: GSD reads this command only from $GSD_HOME/.gsd/defaults.json or GSD_AUTOPAUSE_<KEY>. Edit it in Global (g).",
+)
+.since("v1.25.0");
+
+/// `100 - hooks.context_critical_threshold`, a port of upstream's
+/// `derivedThreshold` (`hooks/lib/autopause-shared.js` 174-183 at v1.25.0).
+///
+/// The first layer where the key is PRESENT decides (typed member, an explicit
+/// `null`, or the flat top-level spelling `"hooks.context_critical_threshold"`):
+/// an integer 0..=99 gives `Some(100 - c)`, anything else `None` (the reader
+/// then uses 75). `None` as well when no layer carries the key.
+fn autopause_derived_threshold(
+    layers: &[&crate::state_reader::config_json::GsdConfig],
+) -> Option<u32> {
+    const PATH: &str = "hooks.context_critical_threshold";
+    for layer in layers {
+        let typed = layer
+            .hooks
+            .as_ref()
+            .and_then(|h| h.context_critical_threshold);
+        let nulled = layer.explicit_nulls.iter().any(|n| n == PATH);
+        let flat = layer.extra.get(PATH);
+        if typed.is_none() && !nulled && flat.is_none() {
+            continue;
+        }
+        let critical: Option<f64> = match typed {
+            Some(c) => Some(f64::from(c)),
+            None => flat.and_then(|v| v.as_f64()),
+        };
+        return critical
+            .filter(|c| c.fract() == 0.0 && (0.0..=99.0).contains(c))
+            .map(|c| 100 - c as u32);
+    }
+    None
+}
+
+/// Set the unset threshold row's default text from `layers` (I-fpx-7): the
+/// derived `N (100 - hooks.context_critical_threshold)` when a layer sets a
+/// valid critical threshold, else the plain built-in 75. Built from a parsed
+/// number and a static string only.
+fn set_autopause_threshold_default(
+    entry: &mut ConfigEntry,
+    layers: &[&crate::state_reader::config_json::GsdConfig],
+) {
+    match autopause_derived_threshold(layers) {
+        Some(n) => {
+            entry.builtin_default = None;
+            entry.derived_default = Some(format!("{n} (100 - hooks.context_critical_threshold)"));
+        }
+        None => {
+            entry.builtin_default = builtin_default_for_key(entry.key.as_ref());
+            entry.derived_default = None;
+        }
+    }
+}
+
+/// The displayed text of one typed `autopause` member of `config`, by row-key
+/// suffix; `None` when the typed member is absent (or an explicit null).
+fn autopause_member_text(
+    config: &crate::state_reader::config_json::GsdConfig,
+    suffix: &str,
+) -> Option<String> {
+    let a = config.autopause.as_ref()?;
+    match suffix {
+        "enabled" => a.enabled.map(|b| b.to_string()),
+        "threshold_used_pct" => a.threshold_used_pct.as_ref().map(|n| n.to_string()),
+        "request_interval_minutes" => a.request_interval_minutes.as_ref().map(|n| n.to_string()),
+        "pending_ttl_minutes" => a.pending_ttl_minutes.as_ref().map(|n| n.to_string()),
+        "guard_command" => a.guard_command.clone(),
+        "clear_command" => a.clear_command.clone(),
+        "claim_command" => a.claim_command.clone(),
+        "context_command" => a.context_command.clone(),
+        _ => None,
+    }
+}
+
+/// Does `config` carry `autopause.<suffix>` under ANY spelling upstream's
+/// `lookup` reads: the nested member (an explicit `null` included) or the flat
+/// top-level `"autopause.<suffix>"`?
+fn autopause_key_present(
+    config: &crate::state_reader::config_json::GsdConfig,
+    suffix: &str,
+) -> bool {
+    let path = format!("autopause.{suffix}");
+    autopause_member_text(config, suffix).is_some()
+        || config.explicit_nulls.iter().any(|n| *n == path)
+        || config.extra.contains_key(&path)
+}
+
+/// The value of `autopause.<suffix>` in `config` the way upstream's `lookup`
+/// resolves it: the nested member first, an explicit null deciding (no value),
+/// else the flat top-level spelling, rendered as its JSON text (a string as
+/// itself).
+fn autopause_lookup_text(
+    config: &crate::state_reader::config_json::GsdConfig,
+    suffix: &str,
+) -> Option<String> {
+    if let Some(text) = autopause_member_text(config, suffix) {
+        return Some(text);
+    }
+    let path = format!("autopause.{suffix}");
+    if config.explicit_nulls.iter().any(|n| *n == path) {
+        return None;
+    }
+    config.extra.get(&path).map(|v| match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    })
+}
+
+/// Re-scope the Autopause rows of the Project view like gsd-core's autopause
+/// reader (`hooks/lib/autopause-shared.js` `autopauseConfig`, 186-237 at
+/// v1.25.0; ADR-7025 Decision 4; quick task 261212-fpx, I-fpx-4 / I-fpx-5):
+///
+/// - the four `*_command` rows are read-only: a project value is IGNORED
+///   (shown behind [`AUTOPAUSE_IGNORED_PREFIX`]) and the global file's value is
+///   the one GSD reads (`inherited`);
+/// - the four other rows take the global file's value when the project leaves
+///   the key unset under every spelling the reader reads;
+/// - an unset threshold derives its default from the first layer's
+///   `hooks.context_critical_threshold`.
+///
+/// This is NOT part of [`GLOBAL_LAYER_ROWS`], which ports the loader's
+/// `honorsGlobalDefaults`. It never reads the environment: the
+/// `GSD_AUTOPAUSE_<KEY>` override is only named in the help.
+fn apply_autopause_layers(
+    entries: &mut [ConfigEntry],
+    project: &crate::state_reader::config_json::GsdConfig,
+    global: Option<&crate::state_reader::config_json::GsdConfig>,
+) {
+    for entry in entries.iter_mut() {
+        if entry.category != "Autopause" {
+            continue;
+        }
+        let key = entry.key.as_ref().to_string();
+        let Some(suffix) = key.strip_prefix("autopause.") else {
+            continue;
+        };
+        if AUTOPAUSE_COMMAND_KEYS.contains(&key.as_str()) {
+            entry.kind = ConfigValueKind::ReadOnly;
+            entry.builtin_default = None;
+            entry.derived_default = None;
+            entry.help = AUTOPAUSE_PROJECT_COMMAND_HELP;
+            entry.value = match autopause_member_text(project, suffix) {
+                Some(v) => format!("{AUTOPAUSE_IGNORED_PREFIX}{v}"),
+                None => crate::state_reader::config_secrets::UNSET_LABEL.to_string(),
+            };
+            // A blank or invalid command reads as unset upstream
+            // (`checkCommand`), so it is not offered as the effective value.
+            entry.inherited = global
+                .and_then(|g| autopause_lookup_text(g, suffix))
+                .filter(|v| !v.trim().is_empty() && v.chars().count() <= 4096 && !v.contains('\0'));
+            entry.inherited_from = InheritedFrom::GlobalFile;
+            continue;
+        }
+        if !matches!(entry.kind, ConfigValueKind::Unset(_)) {
+            continue;
+        }
+        if !autopause_key_present(project, suffix) {
+            if let Some(v) = global.and_then(|g| autopause_lookup_text(g, suffix)) {
+                entry.inherited = Some(v);
+                entry.inherited_from = InheritedFrom::GlobalFile;
+            }
+        }
+        if key == AUTOPAUSE_THRESHOLD_KEY && entry.inherited.is_none() {
+            let mut layers = vec![project];
+            layers.extend(global);
+            set_autopause_threshold_default(entry, &layers);
+        }
+    }
 }
 
 /// The text of the derived ` (GSD default: …)` on an UNSET
@@ -15226,6 +15437,9 @@ fn entries_for_cache(cache: &super::ProjectViewCache) -> Vec<ConfigEntry> {
         }
         if let Some(project) = cache.defaults_config.as_ref() {
             apply_project_commit_docs_null(&mut entries, project);
+            // The global file may be absent: the threshold default and the
+            // command rows' scope still follow the project alone (I-fpx-4/5).
+            apply_autopause_layers(&mut entries, project, cache.defaults_user_config.as_ref());
         }
     }
     entries
@@ -18276,7 +18490,9 @@ fn mutate_config_entry(
                     true
                 }
                 "autopause.enabled" => {
-                    let a = config.autopause.get_or_insert_with(AutopauseConfig::default);
+                    let a = config
+                        .autopause
+                        .get_or_insert_with(AutopauseConfig::default);
                     a.enabled = Some(!a.enabled.unwrap_or(false));
                     true
                 }
@@ -18658,7 +18874,9 @@ fn mutate_config_entry(
                     true
                 }
                 "autopause.threshold_used_pct" => {
-                    let a = config.autopause.get_or_insert_with(AutopauseConfig::default);
+                    let a = config
+                        .autopause
+                        .get_or_insert_with(AutopauseConfig::default);
                     let current = a
                         .threshold_used_pct
                         .as_ref()
@@ -18672,7 +18890,9 @@ fn mutate_config_entry(
                     true
                 }
                 "autopause.request_interval_minutes" => {
-                    let a = config.autopause.get_or_insert_with(AutopauseConfig::default);
+                    let a = config
+                        .autopause
+                        .get_or_insert_with(AutopauseConfig::default);
                     let current = a
                         .request_interval_minutes
                         .as_ref()
@@ -18687,7 +18907,9 @@ fn mutate_config_entry(
                     true
                 }
                 "autopause.pending_ttl_minutes" => {
-                    let a = config.autopause.get_or_insert_with(AutopauseConfig::default);
+                    let a = config
+                        .autopause
+                        .get_or_insert_with(AutopauseConfig::default);
                     let current = a
                         .pending_ttl_minutes
                         .as_ref()
@@ -21181,7 +21403,10 @@ mod tests {
             let row = &entries[pos(key)];
             assert_ne!(row.category, PASSTHROUGH_CATEGORY, "{key}");
             assert_eq!(row.help.since, "v1.25.0", "{key}");
-            assert!(!crate::state_reader::config_secrets::is_secret_key(key), "{key}");
+            assert!(
+                !crate::state_reader::config_secrets::is_secret_key(key),
+                "{key}"
+            );
         }
 
         let timeout = &entries[pos("git.commit_timeout_ms")];
@@ -21213,7 +21438,10 @@ mod tests {
             assert_eq!(kind_name(&entries[pos(key)].kind), want, "{key}");
         }
         assert_eq!(entries[pos("autopause.guard_command")].value, "guard-cmd");
-        assert_eq!(entries[pos("autopause.context_command")].value, "context-cmd");
+        assert_eq!(
+            entries[pos("autopause.context_command")].value,
+            "context-cmd"
+        );
 
         // Built-in defaults, measured from an empty config.
         let empty = parse_gsd_config("{}").unwrap();
@@ -21238,29 +21466,63 @@ mod tests {
         // Toggles and cycles on a fresh config.
         let mut fresh = parse_gsd_config("{}").unwrap();
         for key in ["webrouter_search", "autopause.enabled"] {
-            assert!(mutate_config_entry(&mut fresh, key, &ConfigValueKind::Bool), "{key}");
+            assert!(
+                mutate_config_entry(&mut fresh, key, &ConfigValueKind::Bool),
+                "{key}"
+            );
         }
         assert_eq!(fresh.webrouter_search, Some(true));
         assert_eq!(fresh.autopause.as_ref().unwrap().enabled, Some(true));
-        let mut cycle = |key: &str, cfg: &mut crate::state_reader::config_json::GsdConfig| {
-            assert!(mutate_config_entry(cfg, key, &ConfigValueKind::Integer), "{key}");
+        let cycle = |key: &str, cfg: &mut crate::state_reader::config_json::GsdConfig| {
+            assert!(
+                mutate_config_entry(cfg, key, &ConfigValueKind::Integer),
+                "{key}"
+            );
         };
         let num = |n: Option<&serde_json::Number>| n.and_then(|n| n.as_u64());
         cycle("git.commit_timeout_ms", &mut fresh);
-        assert_eq!(num(fresh.git.as_ref().unwrap().commit_timeout_ms.as_ref()), Some(60000));
+        assert_eq!(
+            num(fresh.git.as_ref().unwrap().commit_timeout_ms.as_ref()),
+            Some(60000)
+        );
         fresh.git.as_mut().unwrap().commit_timeout_ms = Some(serde_json::Number::from(300_000));
         cycle("git.commit_timeout_ms", &mut fresh);
-        assert_eq!(num(fresh.git.as_ref().unwrap().commit_timeout_ms.as_ref()), Some(30000));
+        assert_eq!(
+            num(fresh.git.as_ref().unwrap().commit_timeout_ms.as_ref()),
+            Some(30000)
+        );
         fresh.git.as_mut().unwrap().commit_timeout_ms =
             Some(serde_json::Number::from_f64(1.5).unwrap());
         cycle("git.commit_timeout_ms", &mut fresh);
-        assert_eq!(num(fresh.git.as_ref().unwrap().commit_timeout_ms.as_ref()), Some(60000));
+        assert_eq!(
+            num(fresh.git.as_ref().unwrap().commit_timeout_ms.as_ref()),
+            Some(60000)
+        );
         cycle("autopause.threshold_used_pct", &mut fresh);
-        assert_eq!(num(fresh.autopause.as_ref().unwrap().threshold_used_pct.as_ref()), Some(80));
+        assert_eq!(
+            num(fresh
+                .autopause
+                .as_ref()
+                .unwrap()
+                .threshold_used_pct
+                .as_ref()),
+            Some(80)
+        );
         fresh.autopause.as_mut().unwrap().threshold_used_pct = Some(serde_json::Number::from(95));
         cycle("autopause.threshold_used_pct", &mut fresh);
-        assert_eq!(num(fresh.autopause.as_ref().unwrap().threshold_used_pct.as_ref()), Some(50));
-        for key in ["autopause.request_interval_minutes", "autopause.pending_ttl_minutes"] {
+        assert_eq!(
+            num(fresh
+                .autopause
+                .as_ref()
+                .unwrap()
+                .threshold_used_pct
+                .as_ref()),
+            Some(50)
+        );
+        for key in [
+            "autopause.request_interval_minutes",
+            "autopause.pending_ttl_minutes",
+        ] {
             cycle(key, &mut fresh);
         }
         let ap = fresh.autopause.as_ref().unwrap();
@@ -21268,9 +21530,11 @@ mod tests {
         assert_eq!(num(ap.pending_ttl_minutes.as_ref()), Some(45));
         fresh.autopause.as_mut().unwrap().request_interval_minutes =
             Some(serde_json::Number::from(120));
-        fresh.autopause.as_mut().unwrap().pending_ttl_minutes =
-            Some(serde_json::Number::from(120));
-        for key in ["autopause.request_interval_minutes", "autopause.pending_ttl_minutes"] {
+        fresh.autopause.as_mut().unwrap().pending_ttl_minutes = Some(serde_json::Number::from(120));
+        for key in [
+            "autopause.request_interval_minutes",
+            "autopause.pending_ttl_minutes",
+        ] {
             cycle(key, &mut fresh);
         }
         let ap = fresh.autopause.as_ref().unwrap();
@@ -21286,7 +21550,11 @@ mod tests {
 
         // set_string_value stores a command and refuses what upstream flags (I-fpx-9).
         let mut cmd = parse_gsd_config("{}").unwrap();
-        assert!(set_string_value(&mut cmd, "autopause.guard_command", "tmux-guard"));
+        assert!(set_string_value(
+            &mut cmd,
+            "autopause.guard_command",
+            "tmux-guard"
+        ));
         assert_eq!(
             cmd.autopause.as_ref().unwrap().guard_command.as_deref(),
             Some("tmux-guard")
@@ -21296,7 +21564,11 @@ mod tests {
             assert!(!set_string_value(&mut cmd, "autopause.guard_command", &bad));
             assert!(!set_string_value(&mut cmd, "autopause.clear_command", &bad));
         }
-        assert_eq!(before, serde_json::to_value(&cmd).unwrap(), "a refused value changed the config");
+        assert_eq!(
+            before,
+            serde_json::to_value(&cmd).unwrap(),
+            "a refused value changed the config"
+        );
         for key in &AUTOPAUSE_KEYS[4..] {
             assert!(set_string_value(&mut cmd, key, "ok"), "{key}");
         }
@@ -21309,8 +21581,17 @@ mod tests {
             assert!(clear_config_value(&mut config, key), "{key}");
         }
         let serialized = serialize_gsd_config(&config).unwrap();
-        for key in ["commit_timeout_ms", "webrouter_search", "threshold_used_pct", "guard_command", "context_command"] {
-            assert!(!serialized.contains(key), "a cleared {key} was kept: {serialized}");
+        for key in [
+            "commit_timeout_ms",
+            "webrouter_search",
+            "threshold_used_pct",
+            "guard_command",
+            "context_command",
+        ] {
+            assert!(
+                !serialized.contains(key),
+                "a cleared {key} was kept: {serialized}"
+            );
         }
     }
 
@@ -37782,6 +38063,266 @@ mod tests {
         .unwrap();
         assert_eq!(before, after);
         assert!(!after.contains("model_overrides"), "{after}");
+    }
+
+    fn project_cache(project: &str, global: Option<&str>) -> super::super::ProjectViewCache {
+        use crate::state_reader::config_json::parse_gsd_config;
+        super::super::ProjectViewCache {
+            defaults_config: Some(parse_gsd_config(project).unwrap()),
+            defaults_user_config: global.map(|g| parse_gsd_config(g).unwrap()),
+            ..Default::default()
+        }
+    }
+
+    fn entry_of<'a>(entries: &'a [ConfigEntry], key: &str) -> &'a ConfigEntry {
+        entries
+            .iter()
+            .find(|e| e.key.as_ref() == key && e.category != PASSTHROUGH_CATEGORY)
+            .unwrap_or_else(|| panic!("no typed {key} row"))
+    }
+
+    /// Quick task 261212-fpx (I-fpx-4, I-fpx-6): gsd-core's autopause reader
+    /// honors the four `*_command` keys only from the user defaults file, so the
+    /// Project view shows them read-only and the Global view edits them.
+    #[test]
+    fn project_view_autopause_command_rows_are_global_only() {
+        use crate::state_reader::config_json::serialize_gsd_config;
+        let project = r#"{"mode":"interactive","autopause":{"guard_command":"echo stale"}}"#;
+        let global =
+            r#"{"autopause":{"guard_command":"tmux-guard","claim_command":"notify-claim"}}"#;
+        for global_file in [Some(global), None] {
+            let cache = project_cache(project, global_file);
+            let entries = entries_for_cache(&cache);
+            for key in AUTOPAUSE_COMMAND_KEYS {
+                let row = entry_of(&entries, key);
+                assert!(matches!(row.kind, ConfigValueKind::ReadOnly), "{key}");
+                assert_eq!(row.builtin_default, None, "{key}");
+                assert!(row.help.summary.contains("defaults.json"), "{key}");
+                assert!(row.help.summary.contains("GSD_AUTOPAUSE_"), "{key}");
+                assert!(row.help.summary.chars().count() <= 160, "{key}");
+                assert_eq!(row.help.since, "v1.25.0", "{key}");
+            }
+        }
+        let cache = project_cache(project, Some(global));
+        let entries = entries_for_cache(&cache);
+        let guard = entry_of(&entries, "autopause.guard_command");
+        assert_eq!(guard.value, "(ignored) echo stale");
+        assert_eq!(guard.inherited.as_deref(), Some("tmux-guard"));
+        assert_eq!(guard.inherited_from, InheritedFrom::GlobalFile);
+        let claim = entry_of(&entries, "autopause.claim_command");
+        assert_eq!(claim.value, "(unset)");
+        assert_eq!(claim.inherited.as_deref(), Some("notify-claim"));
+        let clear = entry_of(&entries, "autopause.clear_command");
+        assert_eq!(clear.value, "(unset)");
+        assert_eq!(clear.inherited, None);
+
+        // The Global view edits the same rows as plain strings, in full.
+        let mut g_cache = project_cache(project, Some(global));
+        g_cache.defaults_edit_target = super::super::DefaultsEditTarget::Global;
+        let g_entries = entries_for_cache(&g_cache);
+        for (key, value) in [
+            ("autopause.guard_command", "tmux-guard"),
+            ("autopause.claim_command", "notify-claim"),
+        ] {
+            let row = entry_of(&g_entries, key);
+            assert!(matches!(row.kind, ConfigValueKind::String), "{key}");
+            assert_eq!(row.value, value);
+            assert_eq!(row.inherited, None);
+        }
+
+        // Rendered: both halves show.
+        let idx = entries
+            .iter()
+            .position(|e| e.key.as_ref() == "autopause.guard_command")
+            .unwrap();
+        let text = render_defaults_cache_to_text(|c| {
+            *c = project_cache(project, Some(global));
+            c.defaults_selected = idx;
+        });
+        let line = text
+            .lines()
+            .find(|l| l.contains("autopause.guard_command"))
+            .unwrap_or_else(|| panic!("no guard_command line:\n{text}"));
+        assert!(line.contains("(ignored) echo stale"), "{line}");
+        assert!(line.contains("(global: tmux-guard)"), "{line}");
+
+        // Enter on the read-only Project row opens nothing and changes nothing.
+        let mut ctx = test_ctx();
+        ctx.detail_sub_view_per_project
+            .insert(TEST_ALIAS.to_string(), DetailSubView::Defaults);
+        {
+            let c = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+            *c = project_cache(project, Some(global));
+            c.defaults_selected = idx;
+        }
+        let before =
+            serialize_gsd_config(ctx.view_cache[TEST_ALIAS].defaults_config.as_ref().unwrap())
+                .unwrap();
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        let c = &ctx.view_cache[TEST_ALIAS];
+        assert!(c.defaults_editing.is_none());
+        assert_eq!(
+            before,
+            serialize_gsd_config(c.defaults_config.as_ref().unwrap()).unwrap()
+        );
+    }
+
+    /// Quick task 261212-fpx (I-fpx-5): the four non-command autopause rows
+    /// take the global file's value the way `autopauseConfig` layers them.
+    #[test]
+    fn project_view_autopause_settings_inherit_the_global_file() {
+        let global = r#"{"autopause":{"enabled":true,"threshold_used_pct":60,"request_interval_minutes":20}}"#;
+        let entries = project_entries_of(r#"{"mode":"interactive"}"#, global);
+        for (key, want) in [
+            ("autopause.enabled", Some("true")),
+            ("autopause.threshold_used_pct", Some("60")),
+            ("autopause.request_interval_minutes", Some("20")),
+            ("autopause.pending_ttl_minutes", None),
+        ] {
+            let row = entry_of(&entries, key);
+            assert_eq!(row.inherited.as_deref(), want, "{key}");
+            if want.is_some() {
+                assert_eq!(row.inherited_from, InheritedFrom::GlobalFile, "{key}");
+            }
+        }
+        assert_eq!(
+            entry_of(&entries, "autopause.pending_ttl_minutes").builtin_default,
+            Some("30")
+        );
+
+        // A project value, an explicit null or the flat spelling all block it.
+        for (project, expect_value) in [
+            (
+                r#"{"mode":"interactive","autopause":{"enabled":false}}"#,
+                "false",
+            ),
+            (
+                r#"{"mode":"interactive","autopause":{"enabled":null}}"#,
+                "(unset)",
+            ),
+            (
+                r#"{"mode":"interactive","autopause.enabled":false}"#,
+                "(unset)",
+            ),
+        ] {
+            let entries = project_entries_of(project, global);
+            let row = entry_of(&entries, "autopause.enabled");
+            assert_eq!(row.value, expect_value, "{project}");
+            assert_eq!(row.inherited, None, "{project}");
+        }
+        // With no global file nothing is inherited.
+        let entries = entries_for_cache(&project_cache(r#"{"mode":"interactive"}"#, None));
+        assert_eq!(entry_of(&entries, "autopause.enabled").inherited, None);
+    }
+
+    /// Quick task 261212-fpx (I-fpx-7): an unset threshold defaults to 100 minus
+    /// the first layer's `hooks.context_critical_threshold`, else 75.
+    #[test]
+    fn autopause_threshold_default_follows_context_critical_threshold() {
+        use crate::state_reader::config_json::parse_gsd_config;
+        let key = "autopause.threshold_used_pct";
+        let global = r#"{"hooks":{"context_critical_threshold":40}}"#;
+        // Global view: the global file alone.
+        let mut g_cache = project_cache(r#"{"mode":"interactive"}"#, Some(global));
+        g_cache.defaults_edit_target = super::super::DefaultsEditTarget::Global;
+        let g_entries = entries_for_cache(&g_cache);
+        let row = entry_of(&g_entries, key);
+        assert_eq!(row.builtin_default, None);
+        assert_eq!(
+            row.derived_default.as_deref(),
+            Some("60 (100 - hooks.context_critical_threshold)")
+        );
+        // Project view: the first layer wins.
+        for (project, want) in [
+            (
+                r#"{"mode":"interactive","hooks":{"context_critical_threshold":30}}"#,
+                Some("70"),
+            ),
+            (r#"{"mode":"interactive"}"#, Some("60")),
+            (
+                r#"{"mode":"interactive","hooks":{"context_critical_threshold":150}}"#,
+                None,
+            ),
+        ] {
+            let entries = project_entries_of(project, global);
+            let row = entry_of(&entries, key);
+            match want {
+                Some(n) => {
+                    assert_eq!(row.builtin_default, None, "{project}");
+                    assert_eq!(
+                        row.derived_default.as_deref(),
+                        Some(format!("{n} (100 - hooks.context_critical_threshold)").as_str()),
+                        "{project}"
+                    );
+                }
+                None => {
+                    assert_eq!(row.builtin_default, Some("75"), "{project}");
+                    assert_eq!(row.derived_default, None, "{project}");
+                }
+            }
+        }
+        // Neither layer sets it.
+        let entries = project_entries_of(r#"{"mode":"interactive"}"#, "{}");
+        let row = entry_of(&entries, key);
+        assert_eq!(row.builtin_default, Some("75"));
+        assert_eq!(row.derived_default, None);
+        // The flat spelling counts, a present null decides (default 75).
+        let flat = parse_gsd_config(r#"{"hooks.context_critical_threshold":20}"#).unwrap();
+        assert_eq!(autopause_derived_threshold(&[&flat]), Some(80));
+        let nulled = parse_gsd_config(r#"{"hooks":{"context_critical_threshold":null}}"#).unwrap();
+        let later = parse_gsd_config(global).unwrap();
+        assert_eq!(autopause_derived_threshold(&[&nulled, &later]), None);
+        // A threshold the global file sets is inherited; no derived text.
+        let entries = project_entries_of(
+            r#"{"mode":"interactive"}"#,
+            r#"{"autopause":{"threshold_used_pct":60},"hooks":{"context_critical_threshold":40}}"#,
+        );
+        let row = entry_of(&entries, key);
+        assert_eq!(row.inherited.as_deref(), Some("60"));
+        assert_eq!(row.derived_default, None);
+    }
+
+    /// Quick task 261212-fpx (I-fpx-10): `x` on a `Not modelled` row never
+    /// clears anything, even when its dotted key is also a typed row's key.
+    #[test]
+    fn x_never_clears_a_pass_through_row_even_when_its_key_is_typed() {
+        use crate::state_reader::config_json::serialize_gsd_config;
+        let project =
+            r#"{"mode":"interactive","autopause":{"enabled":true},"autopause.enabled":false}"#;
+        let cache = project_cache(project, None);
+        let entries = entries_for_cache(&cache);
+        let idx = entries
+            .iter()
+            .position(|e| {
+                e.category == PASSTHROUGH_CATEGORY && e.key.as_ref() == "autopause.enabled"
+            })
+            .expect("the flat spelling is a Not modelled row");
+        let mut ctx = test_ctx();
+        ctx.detail_sub_view_per_project
+            .insert(TEST_ALIAS.to_string(), DetailSubView::Defaults);
+        {
+            let c = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+            *c = project_cache(project, None);
+            c.defaults_selected = idx;
+        }
+        let before =
+            serialize_gsd_config(ctx.view_cache[TEST_ALIAS].defaults_config.as_ref().unwrap())
+                .unwrap();
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Char('x'));
+        let status = ctx.status_message.as_ref().map(|(m, _)| m.clone());
+        assert!(
+            status
+                .as_deref()
+                .is_some_and(|m| m.contains("cannot be cleared")),
+            "{status:?}"
+        );
+        let config = ctx.view_cache[TEST_ALIAS].defaults_config.as_ref().unwrap();
+        let after = serialize_gsd_config(config).unwrap();
+        assert_eq!(before, after);
+        assert_eq!(config.autopause.as_ref().unwrap().enabled, Some(true));
+        assert!(config.extra.contains_key("autopause.enabled"));
     }
 
     /// T-89j-02: a hostile member name in the GLOBAL file's `dynamic_routing`

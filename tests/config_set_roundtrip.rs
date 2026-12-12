@@ -230,9 +230,7 @@ fn config_set_saves_every_edit_kind_exactly() {
     );
     assert_eq!(keys, vec!["autopause.guard_command".to_string()]);
     assert!(
-        saved
-            .pointer("/autopause/guard_command")
-            .is_none(),
+        saved.pointer("/autopause/guard_command").is_none(),
         "the cleared command is still on disk: {saved}"
     );
     // Quick task 261201-89m: the flat review.* prompt-cap keys.

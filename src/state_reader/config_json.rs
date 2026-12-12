@@ -2873,7 +2873,11 @@ mod tests {
         assert_eq!(ap.enabled, Some(true));
         assert_eq!(ap.guard_command.as_deref(), Some("guard-cmd"));
         assert_eq!(ap.context_command.as_deref(), Some("context-cmd"));
-        assert!(ap.extra.is_empty(), "autopause fell through: {:?}", ap.extra);
+        assert!(
+            ap.extra.is_empty(),
+            "autopause fell through: {:?}",
+            ap.extra
+        );
         assert!(
             config.extra.is_empty(),
             "a v1.25.0 key fell through to the top-level pass-through map: {:?}",
@@ -2922,7 +2926,10 @@ mod tests {
 
         let empty = serialize_gsd_config(&parse_gsd_config("{}").unwrap()).unwrap();
         for key in ["autopause", "webrouter_search", "commit_timeout_ms"] {
-            assert!(!empty.contains(key), "an unset `{key}` was invented on save");
+            assert!(
+                !empty.contains(key),
+                "an unset `{key}` was invented on save"
+            );
         }
     }
 
