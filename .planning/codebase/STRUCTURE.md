@@ -13,11 +13,12 @@ last_mapped_at: 2026-11-03
 [project-root]/                         # gsd-meta-manager (Rust crate, single binary)
 ├── Cargo.toml / Cargo.lock             # Crate manifest (edition 2021, rust-version 1.89)
 ├── README.md, CLAUDE.md, CONTRIBUTING.md, LICENSE
-├── src/                                # All production code (28 top-level .rs files + 11 subtree directories; `ui/screens/` holds 19 files)
+├── src/                                # All production code (35 top-level .rs files + 11 subtree directories; `ui/screens/` holds 19 files)
 │   ├── main.rs                         # Binary entry: subcommand dispatch, tokio runtime, TUI loop
 │   ├── lib.rs                          # Re-exports every non-binary module as `pub mod`
 │   ├── action.rs, app.rs, event.rs     # Message enum, reducer, event bus
 │   ├── cli.rs, tui.rs, main_loop.rs    # clap definitions, terminal init, loop helpers
+│   ├── startup.rs, loader.rs           # First frame and housekeeping, background project loading
 │   ├── config.rs, registry.rs          # Config/preferences I/O, project registry
 │   ├── watcher.rs, session_detector.rs # Filesystem watch, /proc session scan
 │   ├── terminal_switch.rs              # tmux pane switching
@@ -72,7 +73,8 @@ last_mapped_at: 2026-11-03
 
 **`src/state_reader/`:**
 - Purpose: Read-only parsers for `.planning/` artifacts and git.
-- Contains: One module per artifact (STATE.md, ROADMAP.md, QUEUE.md, backlog, config.json,
+- Contains: `summary.rs` (the shared first step), one module per artifact (STATE.md, ROADMAP.md,
+  QUEUE.md, backlog, config.json,
   secrets presence, driver frontmatter, plan waves, workstreams, install detection, git ops).
 - Key files: `src/state_reader/mod.rs` (`ProjectState`, `parse_project_state`),
   `src/state_reader/roadmap_md.rs`, `src/state_reader/disk_status.rs`.

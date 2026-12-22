@@ -29,6 +29,8 @@ graph TD
     watcher[watcher.rs<br/>FileWatcher / notify]
     sessions[session_detector.rs<br/>/proc scan]
     app[app.rs<br/>App + update]
+    startup[startup.rs<br/>first frame, housekeeping]
+    loader[loader.rs<br/>queue + 2-4 threads]
     ctx[ui::screens::AppContext<br/>shared state]
     screens[ui/screens/*<br/>Screen trait stack]
     ui[ui::render]
@@ -44,7 +46,10 @@ graph TD
     main --> app
     main --> eventbus
     main --> mloop
-    main --> watcher
+    main --> startup
+    startup -->|detached thread| watcher
+    startup -->|detached thread| sessions
+    startup --> loader
     eventbus -->|Action| mloop
     mloop --> app
     watcher -->|FileChanged| eventbus
@@ -52,9 +57,10 @@ graph TD
     app --> ctx
     app --> screens
     screens --> ui
-    app -->|spawn_blocking| state
+    app -->|re-parse, promote| loader
+    loader --> state
     app -->|spawn_blocking| agents
-    state -->|ProjectStateLoaded| eventbus
+    loader -->|summary, state, digest| eventbus
     agents -->|AgentsScanned| eventbus
     app --> registry
     registry --> config
@@ -65,6 +71,30 @@ graph TD
     app -->|spawn_blocking| oneoff
     app -->|spawn_blocking| launcher
 ```
+
+## Startup
+
+`main.rs` draws the first frame before any project file is read, so its time does not depend on
+how many projects are registered (`src/startup.rs`):
+
+1. `App::new` reads `config.json`; `App::resolve_launch` finds the command line's project.
+2. `App::prepare_first_frame` marks every project as loading and opens the launch target's view.
+   The terminal is entered and the first frame drawn.
+3. `App::start_loader` queues all projects in the loader (`src/loader.rs`), a queue with one entry
+   per project, served by 2 to 4 threads. The order is: the launch target in full, then the
+   summary of every project (STATE.md and ROADMAP.md only), then the full parses, then the owner
+   digests. Selecting or opening a project that is still queued moves it to the front.
+4. `App::start_housekeeping` starts the rest on detached threads: the probe for stale git-worktree
+   entries, the global gsd-core install, running sessions, and the file watcher. When the watcher
+   is ready, every watched project is re-parsed once to pick up what changed in between.
+
+A project without a state is *loading*, *failed* (its parse panicked) or settled
+(`AppContext::load_phase`); the screens say which, and never show an unknown, empty or missing value
+for one that is only not loaded yet. Attention sorting keeps the alphabetical order until the last
+project of the batch is ranked, so rows do not move under the cursor.
+
+The loader and the detached threads only read. They are std threads because the tokio runtime waits
+on exit for blocking tasks that have started, and `q` has to be instant.
 
 ## Data Flow
 
@@ -84,9 +114,10 @@ A typical update cycle proceeds as follows:
    (`REDRAW_INTERVAL`) so the loop can progress when no message arrives.
 3. **State is mutated.** `App::update` matches the action variant and either mutates `AppContext`
    directly (e.g. setting `status_message`) or schedules background work. For `FileChanged`, it
-   debounces per-alias (500ms minimum between refreshes) and dispatches a `tokio::task::spawn_blocking`
-   that calls `state_reader::parse_project_state` and sends back an `Action::ProjectStateLoaded`.
-4. **Background completion re-enters the loop.** When the blocking task finishes, its result is
+   debounces per-alias (500ms minimum between refreshes) and asks the loader for a re-parse. A loader
+   thread calls `state_reader::parse_project_state` and sends back an `Action::ProjectStateLoaded`.
+   One project is never parsed twice at once: requests during a parse become one more parse after it.
+4. **Background completion re-enters the loop.** When the parse finishes, its result is
    sent through the same channel as a new `Action`, which `App::update` then applies to
    `AppContext.project_states` and invokes `change_tracker::detect_changes` to surface
    user-facing change notifications. The running-agents observer rides the same shape on the
@@ -107,8 +138,10 @@ A typical update cycle proceeds as follows:
 
 - **`Action` enum (`src/action.rs`)** — Tagged union of every event the app can react to. Groups:
   input and timing (`Tick`, `RawKey`, `Mouse`, `Resize`); project state (`FileChanged`,
-  `ProjectStateLoaded`, `CreateProjectResult`, `GitLogLoaded`, `GitCommitDetailLoaded`,
+  `ProjectSummaryLoaded`, `InitialStateLoaded`, `ProjectStateLoaded`, `ProjectLoadFailed`,
+  `CreateProjectResult`, `GitLogLoaded`, `GitCommitDetailLoaded`,
   `SessionsDetected`, `ArchiveMilestonesDiscovered`, `ArchiveLoaded`, `AgentsScanned`);
+  startup housekeeping (`WorktreesPruned`, `InstallDetected`, `WatcherReady`);
   launcher and driver (`LauncherRunsRefreshed`, `LauncherRunRefreshed`, `LauncherMarker*`,
   `LauncherStopRequested` / `LauncherStopped`, `DriverSteer*`, `DriverEdit*`,
   `DriverLaunch*`, `DriverNewRun*`, `DriverLaunched`); and one-offs (`OneoffTodos*`,
@@ -139,6 +172,8 @@ A typical update cycle proceeds as follows:
   queued actions, per-phase disk inferences, pause state, etc. `ProjectState::phase_progress()`
   is the single phase-count definition (dashboard cell and Roadmap header), and
   `paused` / `stale_handoff` are decided once in the parser, so no consumer re-judges a HANDOFF.
+- **`ProjectSummary` (`src/state_reader/summary.rs`)** — What STATE.md and ROADMAP.md decide alone:
+  the first step of the full parse, shown in a dashboard row until the full state replaces it.
 - **`FileWatcher` (`src/watcher.rs`)** — Wraps a `notify_debouncer_full::Debouncer` with a
   200ms debounce. The callback extracts the project root (parent of `.planning/`) from each
   changed path and emits one `Action::FileChanged` per unique root.
@@ -161,14 +196,14 @@ State is **not** wrapped in `Arc<RwLock<...>>`. The app is single-threaded at th
 `App` and `AppContext` live on the main task and are mutated exclusively by `App::update`. All
 concurrency happens at the I/O boundary:
 
-- **Producers** (crossterm reader, tick task, watcher callback, `spawn_blocking` workers) own
-  cloned `mpsc::UnboundedSender<Action>` handles and never touch `AppContext`.
+- **Producers** (crossterm reader, tick task, watcher callback, loader threads, `spawn_blocking`
+  workers) own cloned `mpsc::UnboundedSender<Action>` handles and never touch `AppContext`.
 - **Consumer** is the single `run_tui_loop` task that owns the receiver and calls `update`.
 
 This is the classic Elm/Redux-style funnel: the channel itself provides the synchronization,
-so no locks are needed inside the state. Blocking file I/O (`state_reader::parse_project_state`,
-git log queries, archive scans, one-off launches and landings) runs under
-`tokio::task::spawn_blocking` and sends results back as `Action` variants — never mutating
+so no locks are needed inside the state. Project parsing runs on the loader's threads; other
+blocking I/O (git log queries, archive scans, one-off launches and landings) runs under
+`tokio::task::spawn_blocking`. Both send results back as `Action` variants — never mutating
 shared state from worker threads. `tests/async_blocking_guard.rs` mechanically checks that the
 synchronous launcher, `driverctl` and one-off code is not called from an `async fn`.
 
@@ -238,6 +273,8 @@ src/
 │                            command bodies behind the non-TUI subcommands (binary-side)
 ├── event.rs                 EventBus: crossterm reader + tick task + mpsc channel
 ├── main_loop.rs             pump(): the biased select! body of the TUI loop
+├── startup.rs               first frame, initial load, background housekeeping
+├── loader.rs                priority queue and threads that read project states
 ├── tui.rs                   thin wrapper around ratatui::init / ratatui::restore
 ├── action.rs                Action enum (all message variants)
 ├── app.rs                   App struct, App::update dispatcher, DetailSubView, filter logic
@@ -263,6 +300,7 @@ src/
 ├── agents/                  read-only agent-worktree scan, runtime adapters, wave model
 ├── state_reader/            All `.planning/` file parsers
 │   ├── mod.rs               ProjectState struct + parse_project_state aggregator
+│   ├── summary.rs           STATE.md + ROADMAP.md step: early row values, start of the full parse
 │   ├── state_md.rs          Parse STATE.md YAML frontmatter
 │   ├── roadmap_md.rs        Parse ROADMAP.md phase list
 │   ├── queue_md.rs          Parse QUEUE.md queued actions
@@ -272,7 +310,7 @@ src/
 │   ├── config_json.rs       Parse `.planning/config.json` (GSD project config)
 │   ├── config_set.rs        Plan the gsd-tools `config-set` calls for a Config-tab save
 │   ├── config_write.rs, config_secrets.rs, gsd_install.rs
-│   └── git_ops.rs           Shell out to `git log` / `git diff --stat`
+│   └── git_ops.rs           Shell out to git for history, diffs and worktree facts
 ├── launcher/                sandboxed driver launcher: run, sandbox, egress/, auth, push, stop, ...
 ├── driverctl/               run store, socket server, LOG grammar, counters, stop guard
 ├── driver/                  DIRECTION/steer, router, rate_limit, liveness, kill, lock
@@ -315,7 +353,10 @@ guard tests (`async_blocking_guard`, `spawn_seam_guard`, `oneoff_runtime_seam_gu
 
 - **One async task per producer.** `tokio::spawn` is used for: the crossterm event stream
   reader, the 250ms tick interval, and ad-hoc `spawn_blocking` workers for filesystem
-  reads, git commands, session detection, and one-off launches, landings and diff reads.
+  reads, git commands, periodic session detection, and one-off launches, landings and diff reads.
+- **Loader threads for projects.** 2 to 4 std threads take jobs from one priority queue behind a
+  `Mutex` and `Condvar`, at most one job per project at a time. A panicking parse marks its project
+  as failed and the thread goes on.
 - **One async task for the loop.** `run_tui_loop` runs to completion on the main `#[tokio::main]`
   task. Each iteration calls `pump`, which handles at most one action (or a redraw tick), then
   performs at most one render.

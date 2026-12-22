@@ -87,6 +87,14 @@ but never touch TUI state.
 - Depends on: `src/action.rs`.
 - Used by: `src/main.rs` / `App::update`.
 
+**Startup and loading:**
+- Purpose: First frame from the registry alone; every project read afterwards in the background.
+- Location: `src/startup.rs` (`resolve_launch`, `prepare_first_frame`, `start_loader`,
+  `start_housekeeping` and the handlers of their results), `src/loader.rs` (`Queue`, `LoaderPool`,
+  `Loads`, `LoadPhase`).
+- Depends on: `state_reader`, `registry`, `watcher`, `session_detector`.
+- Used by: `src/main.rs`, `App::update`, `AppContext`.
+
 **Application core (state + reducer):**
 - Purpose: Single mutation point for all TUI state; debouncing; dispatch of background loads.
 - Location: `src/app.rs` (`App`, `App::update`, `DetailSubView`, filter logic).
@@ -106,7 +114,7 @@ but never touch TUI state.
 **Domain readers (read-only `.planning/` parsing):**
 - Purpose: Parse GSD artifacts into typed snapshots without running GSD.
 - Location: `src/state_reader/` (`mod.rs` defines `ProjectState` and `parse_project_state`;
-  `state_md.rs`, `roadmap_md.rs`, `queue_md.rs`, `backlog.rs`, `disk_status.rs`,
+  `summary.rs`, `state_md.rs`, `roadmap_md.rs`, `queue_md.rs`, `backlog.rs`, `disk_status.rs`,
   `config_json.rs`, `config_secrets.rs`, `config_write.rs`, `driver_frontmatter.rs`,
   `plan_waves.rs`, `phase_num.rs`, `workstreams.rs`, `gsd_install.rs`, `git_ops.rs`).
 - Depends on: `serde`, `serde_yml`, `regex`, git CLI via `bounded_output`.
@@ -155,7 +163,8 @@ but never touch TUI state.
 - Location: `src/agents/` (`worktrees.rs`, `worktree_plans.rs`, `worktree_phases.rs`,
   `waves.rs`, `fixers.rs`, `unmerged.rs`, `processes.rs`, `workstream_scope.rs`,
   `adapters/claude.rs`).
-- Used by: `App` via tick-driven `spawn_blocking(agents::scan_projects_guarded)`.
+- Used by: the loader (`src/loader.rs`) for project states, `App` via tick-driven
+  `spawn_blocking(agents::scan_projects_guarded)`.
 
 **Supporting modules:**
 - `src/executor/` (`stream_json.rs`): Claude stream-json parsing.
@@ -169,14 +178,25 @@ but never touch TUI state.
 
 ## Data Flow
 
+### Startup (registry → first frame → project states)
+
+1. `App::new` reads `config.json`; `App::resolve_launch` resolves the positional target.
+2. `App::prepare_first_frame` marks every project as loading; `src/main.rs` draws the first frame.
+3. `App::start_loader` queues the projects: launch target in full, all summaries
+   (`ProjectSummaryLoaded`), full parses (`InitialStateLoaded` or `ProjectLoadFailed`), owner
+   digests (`OwnerDigestLoaded`). Selecting a queued project promotes it.
+4. `App::start_housekeeping` runs the worktree probe (`WorktreesPruned`), install and session
+   detection (`InstallDetected`, `SessionsDetected`) and watch registration (`WatcherReady`) on
+   detached threads.
+
 ### Primary TUI Request Path (file change → screen)
 
 1. A file under a registered `.planning/` changes; `FileWatcher` (`src/watcher.rs`) debounces
    for 200ms and emits `Action::FileChanged { project_path }` once per project root.
 2. The receiver loop in `run_tui_loop` (`src/main.rs`) calls `app.update(action)`.
-3. `App::update` applies a per-project 500ms guard via `AppContext.last_refresh`, then
-   `spawn_blocking(state_reader::parse_project_state)`.
-4. The blocking task sends `Action::ProjectStateLoaded`; `App::update` stores it in
+3. `App::update` applies a per-project 500ms guard via `AppContext.last_refresh`, then asks the
+   loader for a re-parse (one parse per project at a time, requests coalesced).
+4. The loader thread sends `Action::ProjectStateLoaded`; `App::update` stores it in
    `AppContext.project_states` and calls `change_tracker::detect_changes`.
 5. If `needs_redraw` is set, `terminal.draw(|f| ui::render(f, app))` delegates to the top
    of `app.screen_stack`.
@@ -236,7 +256,8 @@ but never touch TUI state.
 
 **`Action` (`src/action.rs`):**
 - Purpose: Every event the TUI reacts to. Variants include `Tick`, `RawKey`, `Mouse`, `Resize`,
-  `FileChanged`, `ProjectStateLoaded`, `GitLogLoaded`, `GitCommitDetailLoaded`,
+  `FileChanged`, `ProjectSummaryLoaded`, `InitialStateLoaded`, `ProjectStateLoaded`,
+  `GitLogLoaded`, `GitCommitDetailLoaded`,
   `CreateProjectResult`, `ArchiveMilestonesDiscovered`, `ArchiveLoaded`, `SessionsDetected`,
   `AgentsScanned`.
 - Pattern: Tagged enum; producers hold cloned `UnboundedSender<Action>`.
@@ -255,7 +276,8 @@ but never touch TUI state.
 **`AppContext` (`src/ui/screens/mod.rs`):**
 - Purpose: Shared mutable TUI state passed as `&mut` to screens: `config`, `project_states`,
   selection, filter text, `view_cache`, `change_tracker`, `event_tx`, `watcher`,
-  `active_sessions`, `agent_views`, `last_refresh`, `needs_redraw`.
+  `active_sessions`, `agent_views`, `last_refresh`, `needs_redraw`, `loads` (loader, marks and early
+  summaries of projects without a state).
 
 **`Screen` trait (`src/ui/screens/mod.rs`):**
 - Methods: `handle_key`, `render`, `name`, plus a mouse hook with a default no-op.
