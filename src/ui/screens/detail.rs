@@ -5,6 +5,7 @@ use super::owner_actions;
 use super::owner_block;
 use super::owner_row_actions;
 use super::queue_delete_confirm::QueueDeleteConfirmScreen;
+use super::queue_edit::{self, QueueEdit};
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::agents::adapters::ChildAgent;
@@ -12,10 +13,10 @@ use crate::agents::waves::{AgentView, WaveRow};
 use crate::agents::worktree_plans::WorktreePlans;
 use crate::agents::AgentLiveness;
 use crate::app::{classify_status, DetailSubView, StatusCategory};
+use crate::background::Job;
 use crate::change_tracker::ChangeTracker;
 use crate::state_reader::disk_status::{DiskInference, DiskStatus, VerificationStatus};
 use crate::state_reader::git_ops;
-use crate::state_reader::queue_md;
 use crate::state_reader::{self, backlog};
 use crate::text::Untrusted;
 use crate::ui::mouse::MouseInput;
@@ -4736,27 +4737,6 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
     ScreenAction::None
 }
 
-/// Load queue, apply a mutation, save back to disk, and reload project state.
-/// Returns Ok(()) on success or an error message string.
-fn queue_mutate_and_save(
-    alias: &str,
-    ctx: &mut AppContext,
-    mutate: impl FnOnce(&mut Vec<queue_md::QueuedAction>),
-) -> Result<(), String> {
-    let project = ctx
-        .config
-        .projects
-        .get(alias)
-        .ok_or_else(|| "Project not found".to_string())?;
-    let planning_dir = project.path.join(".planning");
-    let mut actions = queue_md::load_queue(&planning_dir);
-    mutate(&mut actions);
-    queue_md::save_queue(&planning_dir, &actions).map_err(|e| format!("Queue error: {}", e))?;
-    let new_state = state_reader::parse_project_state(&planning_dir);
-    ctx.project_states.insert(alias.to_string(), new_state);
-    Ok(())
-}
-
 crate::ui::screens::adjudicate_screen!(
     DetailScreen,
     crate::ui::screens::RENDERS_ATTACKER_INFLUENCED_IDENTITY,
@@ -5830,44 +5810,12 @@ impl Screen for DetailScreen {
                     // (quick 260926-2l4, D-01).
                     DetailSubView::Pipeline => self.focus_waves_pane(ctx),
                     DetailSubView::Queue => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        let selected = cache.queue_selected;
-                        // Get the command text before mutation
-                        let command_text = ctx
-                            .project_states
-                            .get(&self.alias)
-                            .and_then(|s| s.queued_actions.get(selected))
-                            .map(|a| a.command.clone());
-                        if let Some(cmd) = command_text {
-                            match queue_mutate_and_save(&self.alias, ctx, |actions| {
-                                if selected < actions.len() {
-                                    actions.remove(selected);
-                                }
-                            }) {
-                                Ok(()) => {
-                                    // Clamp selection
-                                    let cache =
-                                        ctx.view_cache.entry(self.alias.clone()).or_default();
-                                    let new_len = ctx
-                                        .project_states
-                                        .get(&self.alias)
-                                        .map(|s| s.queued_actions.len())
-                                        .unwrap_or(0);
-                                    if new_len == 0 {
-                                        cache.queue_selected = 0;
-                                    } else if cache.queue_selected >= new_len {
-                                        cache.queue_selected = new_len - 1;
-                                    }
-                                    ctx.status_message =
-                                        Some((format!("Done: {}", cmd), std::time::Instant::now()));
-                                }
-                                Err(e) => {
-                                    ctx.status_message = Some((e, std::time::Instant::now()));
-                                }
-                            }
-                            ctx.needs_redraw = true;
-                        }
-                        ScreenAction::None
+                        let Some((index, command)) = queue_edit::selected(ctx, &self.alias) else {
+                            return ScreenAction::None;
+                        };
+                        let done = Some(format!("Done: {command}"));
+                        let edit = QueueEdit::Remove { index, command };
+                        queue_edit::edit_queue(ctx, &self.alias, edit, done)
                     }
                     DetailSubView::Backlog => {
                         // Space does nothing on backlog; Enter toggles expand
@@ -6123,30 +6071,27 @@ impl Screen for DetailScreen {
                         ScreenAction::None
                     }
                     DetailSubView::Defaults => {
-                        let project_path =
-                            ctx.config.projects.get(&self.alias).map(|p| p.path.clone());
+                        let mut save = ScreenAction::None;
                         let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                         if let Some(editing_idx) = cache.defaults_editing {
                             // Dropdown is open — Enter applies the selected option.
                             let entries = entries_for_cache(cache);
+                            let dropdown_selected = cache.defaults_dropdown_selected;
+                            cache.defaults_editing = None;
+                            cache.defaults_dropdown_selected = 0;
                             if let Some(entry) = entries.get(editing_idx).cloned() {
                                 let options = dropdown_options(&entry.kind);
-                                let dropdown_idx = cache
-                                    .defaults_dropdown_selected
-                                    .min(options.len().saturating_sub(1));
+                                let dropdown_idx =
+                                    dropdown_selected.min(options.len().saturating_sub(1));
                                 if let Some(value) = options.get(dropdown_idx).cloned() {
-                                    persist_active_config(
-                                        project_path.as_deref(),
-                                        cache,
-                                        &mut ctx.status_message,
-                                        |c| set_config_value(c, entry.key.as_ref(), &value),
+                                    save = persist_active_config(
+                                        ctx,
+                                        &self.alias,
+                                        move |c| set_config_value(c, entry.key.as_ref(), &value),
+                                        |_| None,
                                     );
                                 }
                             }
-                            cache.defaults_editing = None;
-                            cache.defaults_dropdown_selected = 0;
-                            // The saved value may no longer match the filter.
-                            snap_defaults_selection(cache);
                         } else if !defaults_selection_visible(cache) {
                             // A filter that hides the cursor's row (T-HDI-04):
                             // there is nothing on screen to edit.
@@ -6184,17 +6129,19 @@ impl Screen for DetailScreen {
                                     cache.defaults_text_buffer = super::EditBuffer::default();
                                 } else if matches!(entry.kind.editable(), ConfigValueKind::Integer)
                                 {
-                                    persist_active_config(
-                                        project_path.as_deref(),
-                                        cache,
-                                        &mut ctx.status_message,
-                                        |c| mutate_config_entry(c, entry.key.as_ref(), &entry.kind),
+                                    save = persist_active_config(
+                                        ctx,
+                                        &self.alias,
+                                        move |c| {
+                                            mutate_config_entry(c, entry.key.as_ref(), &entry.kind)
+                                        },
+                                        |_| None,
                                     );
                                 }
                             }
                         }
                         ctx.needs_redraw = true;
-                        ScreenAction::None
+                        save
                     }
                     DetailSubView::Browse => {
                         // Space does nothing; only Enter descends/opens
@@ -6328,7 +6275,6 @@ impl Screen for DetailScreen {
             }
             // 'x' key: clear (unset) the value of the selected config row
             KeyCode::Char('x') if current_view == DetailSubView::Defaults => {
-                let project_path = ctx.config.projects.get(&self.alias).map(|p| p.path.clone());
                 let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                 // Never clear a row the filter hides (T-HDI-04).
                 if cache.defaults_editing.is_none() && defaults_selection_visible(cache) {
@@ -6356,29 +6302,19 @@ impl Screen for DetailScreen {
                                 std::time::Instant::now(),
                             ));
                         } else if active_config_mut(cache).is_some() {
-                            let outcome = persist_active_config(
-                                project_path.as_deref(),
-                                cache,
-                                &mut ctx.status_message,
-                                |c| clear_config_value(c, key.as_ref()),
+                            return persist_active_config(
+                                ctx,
+                                &self.alias,
+                                move |c| clear_config_value(c, key.as_ref()),
+                                move |outcome| match outcome {
+                                    PersistOutcome::Applied => Some(format!("Cleared {key_shown}")),
+                                    PersistOutcome::NotApplied => {
+                                        Some(format!("{key_shown} cannot be cleared"))
+                                    }
+                                    // The error status stands.
+                                    PersistOutcome::Failed => None,
+                                },
                             );
-                            match outcome {
-                                PersistOutcome::Applied => {
-                                    ctx.status_message = Some((
-                                        format!("Cleared {}", key_shown),
-                                        std::time::Instant::now(),
-                                    ));
-                                }
-                                PersistOutcome::NotApplied => {
-                                    ctx.status_message = Some((
-                                        format!("{} cannot be cleared", key_shown),
-                                        std::time::Instant::now(),
-                                    ));
-                                }
-                                // The error status persist_active_config set
-                                // must not be overwritten.
-                                PersistOutcome::Failed => {}
-                            }
                         }
                     }
                 }
@@ -6546,72 +6482,23 @@ impl Screen for DetailScreen {
             }
             // 'd' or 'x' key: delete queue item with confirmation (Queue tab only)
             KeyCode::Char('d') | KeyCode::Char('x') if current_view == DetailSubView::Queue => {
-                let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                let selected = cache.queue_selected;
-                let command_text = ctx
-                    .project_states
-                    .get(&self.alias)
-                    .and_then(|s| s.queued_actions.get(selected))
-                    .map(|a| a.command.clone());
-                if let Some(cmd) = command_text {
-                    ctx.needs_redraw = true;
-                    ScreenAction::Push(Box::new(QueueDeleteConfirmScreen::new(
-                        self.alias.clone(),
-                        selected,
-                        cmd,
-                    )))
-                } else {
-                    ScreenAction::None
-                }
+                let Some((index, command)) = queue_edit::selected(ctx, &self.alias) else {
+                    return ScreenAction::None;
+                };
+                ctx.needs_redraw = true;
+                ScreenAction::Push(Box::new(QueueDeleteConfirmScreen::new(
+                    self.alias.clone(),
+                    index,
+                    command,
+                )))
             }
             // Shift+J: move queue item down
             KeyCode::Char('J') if current_view == DetailSubView::Queue => {
-                let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                let selected = cache.queue_selected;
-                let len = ctx
-                    .project_states
-                    .get(&self.alias)
-                    .map(|s| s.queued_actions.len())
-                    .unwrap_or(0);
-                if len > 1 && selected < len - 1 {
-                    match queue_mutate_and_save(&self.alias, ctx, |actions| {
-                        if selected < actions.len() - 1 {
-                            actions.swap(selected, selected + 1);
-                        }
-                    }) {
-                        Ok(()) => {
-                            let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                            cache.queue_selected = selected + 1;
-                        }
-                        Err(e) => {
-                            ctx.status_message = Some((e, std::time::Instant::now()));
-                        }
-                    }
-                    ctx.needs_redraw = true;
-                }
-                ScreenAction::None
+                self.move_queue_item(ctx, 1)
             }
             // Shift+K: move queue item up
             KeyCode::Char('K') if current_view == DetailSubView::Queue => {
-                let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                let selected = cache.queue_selected;
-                if selected > 0 {
-                    match queue_mutate_and_save(&self.alias, ctx, |actions| {
-                        if selected > 0 && selected < actions.len() {
-                            actions.swap(selected, selected - 1);
-                        }
-                    }) {
-                        Ok(()) => {
-                            let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                            cache.queue_selected = selected - 1;
-                        }
-                        Err(e) => {
-                            ctx.status_message = Some((e, std::time::Instant::now()));
-                        }
-                    }
-                    ctx.needs_redraw = true;
-                }
-                ScreenAction::None
+                self.move_queue_item(ctx, -1)
             }
             // `f`: toggle the output pane's follow bit (Driver tab only).
             //
@@ -7143,49 +7030,16 @@ impl Screen for DetailScreen {
                     )
                 } else if current_view == DetailSubView::Queue {
                     // Queue tab: edit selected item (pre-fill + remove old)
-                    let cache = ctx.view_cache.entry(alias.clone()).or_default();
-                    let selected = cache.queue_selected;
-                    let command_text = ctx
-                        .project_states
-                        .get(&alias)
-                        .and_then(|s| s.queued_actions.get(selected))
-                        .map(|a| a.command.clone());
-                    if let Some(cmd) = command_text {
-                        ctx.input_buffer = cmd.clone();
-                        ctx.suggestion_index = 0;
-                        // Remove the item first; EnqueueScreen will re-add on Enter
-                        match queue_mutate_and_save(&alias, ctx, |actions| {
-                            if selected < actions.len() {
-                                actions.remove(selected);
-                            }
-                        }) {
-                            Ok(()) => {
-                                // Clamp selection after removal
-                                let cache = ctx.view_cache.entry(alias.clone()).or_default();
-                                let new_len = ctx
-                                    .project_states
-                                    .get(&alias)
-                                    .map(|s| s.queued_actions.len())
-                                    .unwrap_or(0);
-                                if new_len == 0 {
-                                    cache.queue_selected = 0;
-                                } else if cache.queue_selected >= new_len {
-                                    cache.queue_selected = new_len - 1;
-                                }
-                                ctx.status_message = Some((
-                                    format!("Editing: {} (Esc cancels and removes)", cmd),
-                                    std::time::Instant::now(),
-                                ));
-                            }
-                            Err(e) => {
-                                ctx.status_message = Some((e, std::time::Instant::now()));
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                        ScreenAction::Push(Box::new(EnqueueScreen::new(alias)))
-                    } else {
-                        ScreenAction::None
-                    }
+                    let Some((index, command)) = queue_edit::selected(ctx, &alias) else {
+                        return ScreenAction::None;
+                    };
+                    ctx.input_buffer = command.clone();
+                    ctx.suggestion_index = 0;
+                    // Remove the item first; EnqueueScreen will re-add on Enter
+                    let done = Some(format!("Editing: {command} (Esc cancels and removes)"));
+                    let edit = QueueEdit::Remove { index, command };
+                    let _ = queue_edit::edit_queue(ctx, &alias, edit, done);
+                    ScreenAction::Push(Box::new(EnqueueScreen::new(alias)))
                 } else if current_view == DetailSubView::Backlog {
                     // Backlog tab: with the pane open, edit the file the item
                     // lives in — its ROADMAP.md section at the heading line,
@@ -7875,6 +7729,26 @@ impl DetailScreen {
         ScreenAction::None
     }
 
+    /// `J` / `K` on the Queue tab: the entry under the cursor changes places with the one
+    /// `by` rows down, and the cursor goes with it.
+    fn move_queue_item(&self, ctx: &mut AppContext, by: isize) -> ScreenAction {
+        let Some((index, command)) = queue_edit::selected(ctx, &self.alias) else {
+            return ScreenAction::None;
+        };
+        let len = ctx.project_states[&self.alias].queued_actions.len();
+        let Some(with) = index.checked_add_signed(by).filter(|with| *with < len) else {
+            return ScreenAction::None;
+        };
+        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
+        cache.queue_selected = with;
+        let edit = QueueEdit::Swap {
+            index,
+            command,
+            with,
+        };
+        queue_edit::edit_queue(ctx, &self.alias, edit, None)
+    }
+
     fn handle_text_input_key(
         &self,
         code: KeyCode,
@@ -7902,7 +7776,6 @@ impl DetailScreen {
                 ctx.needs_redraw = true;
             }
             KeyCode::Enter => {
-                let project_path = ctx.config.projects.get(&self.alias).map(|p| p.path.clone());
                 let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                 // PERSISTENCE — the one question the raw take answers. These
                 // are the bytes the operator typed, going back to their
@@ -7928,30 +7801,28 @@ impl DetailScreen {
                                 std::time::Instant::now(),
                             ));
                         } else {
-                            persist_active_config(
-                                project_path.as_deref(),
-                                cache,
-                                &mut ctx.status_message,
-                                |c| set_secret_value(c, key.as_ref(), &buffer),
+                            return persist_active_config(
+                                ctx,
+                                &self.alias,
+                                move |c| set_secret_value(c, key.as_ref(), &buffer),
+                                |_| None,
                             );
                         }
                     } else {
-                        persist_active_config(
-                            project_path.as_deref(),
-                            cache,
-                            &mut ctx.status_message,
-                            |c| {
+                        return persist_active_config(
+                            ctx,
+                            &self.alias,
+                            move |c| {
                                 if buffer.is_empty() {
                                     clear_config_value(c, key.as_ref())
                                 } else {
                                     set_string_value(c, key.as_ref(), &buffer)
                                 }
                             },
+                            |_| None,
                         );
                     }
                 }
-                // The saved value may no longer match the filter.
-                snap_defaults_selection(cache);
                 ctx.needs_redraw = true;
             }
             _ => {}
@@ -15912,89 +15783,148 @@ fn config_write_path(
     }
 }
 
-/// What [`persist_active_config`] did.
+/// What saving one edit did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PersistOutcome {
     /// The edit was applied (and written, when the scope has a file).
     Applied,
     /// The key was not recognised or the edit changed nothing; nothing written.
     NotApplied,
-    /// The save was refused or failed; the cache still equals disk and the
-    /// error status is already set.
+    /// The save was refused or failed, and the status line says why.
     Failed,
 }
 
-/// Apply one edit to the active config, persist it, and surface a status
-/// message (quick 261019-guw, 261116-kft).
+const SAVE_CONFIG: Job = Job::write("save settings");
+
+/// What the status line says while a save is under way.
+const SAVING: &str = "Saving";
+
+/// Apply one edit to the config in scope of `alias`'s Config tab and save it, off the UI
+/// thread (quick 261019-guw, 261116-kft). Several edits are saved in the order they were
+/// made, each on top of the file as the one before left it. The tab shows the new value
+/// once it is on disk; a failed save leaves it equal to disk.
 ///
-/// Project scope: the edit is saved by the user's own gsd-tools
-/// (`config-set`), never written here ([`save_project_config`]); the cache is
-/// then refreshed from disk. Global scope: gsd-core has no writer for
-/// `defaults.json`, so the edit is applied to a FRESH read inside the
-/// installer lock and written atomically
-/// ([`crate::state_reader::config_write`], 261116-kft D-02). Either way a failed
-/// save leaves the display equal to disk.
+/// `report` may replace the status line of the outcome.
 ///
 /// The destination comes from [`config_write_path`]; the global path is the
 /// one resolved into the cache, never re-read from `$HOME` here (I-7). With no
 /// resolvable path the edit is applied in memory only.
 fn persist_active_config(
-    project_path: Option<&std::path::Path>,
-    cache: &mut super::ProjectViewCache,
-    status_message: &mut Option<(String, std::time::Instant)>,
-    mutate: impl FnOnce(&mut crate::state_reader::config_json::GsdConfig) -> bool,
-) -> PersistOutcome {
-    use super::DefaultsEditTarget;
-    use crate::state_reader::config_write::{update_global_defaults, LockPolicy};
+    ctx: &mut AppContext,
+    alias: &str,
+    mutate: impl FnOnce(&mut crate::state_reader::config_json::GsdConfig) -> bool + Send + 'static,
+    report: impl FnOnce(PersistOutcome) -> Option<String> + Send + 'static,
+) -> ScreenAction {
+    let project_path = ctx.config.projects.get(alias).map(|p| p.path.clone());
+    let cache = ctx.view_cache.entry(alias.to_string()).or_default();
     let target = cache.defaults_edit_target;
     let user_path = cache.defaults_user_path.clone();
-    let Some(active) = active_config_mut(cache) else {
-        return PersistOutcome::NotApplied;
+    let Some(mut active) = active_config_mut(cache).cloned() else {
+        return ScreenAction::None;
     };
-    let Some(path) = config_write_path(target, project_path, user_path.as_deref()) else {
-        return if mutate(active) {
-            PersistOutcome::Applied
-        } else {
-            PersistOutcome::NotApplied
-        };
-    };
-    let now = std::time::Instant::now;
-    if let (DefaultsEditTarget::Project, Some(root)) = (target, project_path) {
-        return match save_project_config(root, active, mutate) {
-            ProjectSave::Saved { fresh, changed } => {
-                if let Some(fresh) = fresh {
-                    *active = fresh;
-                }
-                let label = if changed {
-                    "Config saved"
-                } else {
-                    "Config unchanged"
-                };
-                *status_message = Some((label.to_string(), now()));
-                PersistOutcome::Applied
+    ctx.status_message = Some((SAVING.to_string(), std::time::Instant::now()));
+    ctx.needs_redraw = true;
+    let alias = alias.to_string();
+    ctx.run_in_background(SAVE_CONFIG, move || {
+        let path = config_write_path(target, project_path.as_deref(), user_path.as_deref());
+        let (outcome, fresh, status) = match (path, project_path) {
+            (Some(_), Some(root)) if target == super::DefaultsEditTarget::Project => {
+                save_to_project(&root, &active, mutate)
             }
-            ProjectSave::NotApplied => PersistOutcome::NotApplied,
-            ProjectSave::Failed { status, fresh } => {
-                if let Some(fresh) = fresh {
-                    *active = fresh;
-                }
-                *status_message = Some((status, now()));
-                PersistOutcome::Failed
-            }
+            (Some(path), _) => save_to_defaults(&path, &active, mutate),
+            (None, _) if mutate(&mut active) => (PersistOutcome::Applied, Some(active), None),
+            (None, _) => (PersistOutcome::NotApplied, None, None),
         };
-    }
-    match update_global_defaults(&path, LockPolicy::tui(), active, mutate) {
-        Ok(Some(fresh)) => {
-            *active = fresh;
-            *status_message = Some(("Defaults saved".to_string(), now()));
-            PersistOutcome::Applied
+        Box::new(move |ctx| {
+            if let Some(fresh) = fresh {
+                let cache = ctx.view_cache.entry(alias).or_default();
+                adopt_saved_config(cache, target, fresh);
+            }
+            ctx.status_message = match report(outcome).or(status) {
+                Some(text) => Some((text, std::time::Instant::now())),
+                None => ctx.status_message.take().filter(|(text, _)| text != SAVING),
+            };
+            ctx.needs_redraw = true;
+            ScreenAction::None
+        })
+    })
+}
+
+/// The outcome of a save, the config now on disk when it could be read, and the status.
+type Saved = (
+    PersistOutcome,
+    Option<crate::state_reader::config_json::GsdConfig>,
+    Option<String>,
+);
+
+/// The project's config is changed by the user's own gsd-tools (`config-set`), never
+/// written here.
+fn save_to_project(
+    root: &std::path::Path,
+    active: &crate::state_reader::config_json::GsdConfig,
+    mutate: impl FnOnce(&mut crate::state_reader::config_json::GsdConfig) -> bool,
+) -> Saved {
+    match save_project_config(root, active, mutate) {
+        ProjectSave::Saved { fresh, changed } => {
+            let label = if changed {
+                "Config saved"
+            } else {
+                "Config unchanged"
+            };
+            (PersistOutcome::Applied, fresh, Some(label.to_string()))
         }
-        Ok(None) => PersistOutcome::NotApplied,
-        Err(err) => {
-            *status_message = Some((err.status_text(), now()));
-            PersistOutcome::Failed
-        }
+        ProjectSave::NotApplied => (PersistOutcome::NotApplied, None, None),
+        ProjectSave::Failed { status, fresh } => (PersistOutcome::Failed, fresh, Some(status)),
     }
+}
+
+/// gsd-core has no writer for `defaults.json`, so the edit is applied to a FRESH read
+/// inside the installer lock and written atomically
+/// ([`crate::state_reader::config_write`], 261116-kft D-02).
+fn save_to_defaults(
+    path: &std::path::Path,
+    active: &crate::state_reader::config_json::GsdConfig,
+    mutate: impl FnOnce(&mut crate::state_reader::config_json::GsdConfig) -> bool,
+) -> Saved {
+    use crate::state_reader::config_write::{update_global_defaults, LockPolicy};
+    match update_global_defaults(path, LockPolicy::tui(), active, mutate) {
+        Ok(Some(fresh)) => (
+            PersistOutcome::Applied,
+            Some(fresh),
+            Some("Defaults saved".to_string()),
+        ),
+        Ok(None) => (PersistOutcome::NotApplied, None, None),
+        Err(err) => (PersistOutcome::Failed, None, Some(err.status_text())),
+    }
+}
+
+/// Take `fresh` over as the config of scope `target`. Rows can come and go with it, so
+/// the cursor and an editor that was opened meanwhile stay on their key; an editor whose
+/// key is gone closes.
+fn adopt_saved_config(
+    cache: &mut super::ProjectViewCache,
+    target: super::DefaultsEditTarget,
+    fresh: crate::state_reader::config_json::GsdConfig,
+) {
+    let name = |entry: &ConfigEntry| (entry.category, entry.key.to_string());
+    let before = entries_for_cache(cache);
+    let selected = before.get(cache.defaults_selected).map(name);
+    let edited = cache.defaults_editing.map(|at| before.get(at).map(name));
+    match target {
+        super::DefaultsEditTarget::Project => cache.defaults_config = Some(fresh),
+        super::DefaultsEditTarget::Global => cache.defaults_user_config = Some(fresh),
+    }
+    let after: Vec<_> = entries_for_cache(cache).iter().map(name).collect();
+    let find =
+        |wanted: Option<(&str, String)>| after.iter().position(|row| Some(row) == wanted.as_ref());
+    if let Some(at) = find(selected) {
+        cache.defaults_selected = at;
+    }
+    if let Some(edited) = edited {
+        cache.defaults_editing = find(edited);
+    }
+    // The saved value may no longer match the filter.
+    snap_defaults_selection(cache);
 }
 
 /// The whole-edit budget for a project save's gsd-tools children (D-07,
@@ -16020,8 +15950,7 @@ enum ProjectSave {
     },
 }
 
-/// Save one project-scope Config-tab edit through gsd-tools (quick 261116-kft).
-/// Synchronous on purpose: it runs in the key handler, bounded by
+/// Save one project-scope Config-tab edit through gsd-tools (quick 261116-kft), within
 /// [`CONFIG_SET_BUDGET`].
 fn save_project_config(
     root: &std::path::Path,
@@ -29269,6 +29198,56 @@ mod tests {
             .unwrap_or_default()
     }
 
+    fn commit_docs_in(file: &std::path::Path) -> Option<bool> {
+        let text = std::fs::read_to_string(file).unwrap();
+        let config = crate::state_reader::config_json::parse_gsd_config(&text);
+        config.unwrap().commit_docs
+    }
+
+    /// [`config_save_fixture`] with a global file that says `commit_docs: true`.
+    fn global_save_fixture() -> (AppContext, DetailScreen, tempfile::TempDir) {
+        let (ctx, screen, _proj_td, home_td) = config_save_fixture();
+        let file = home_td.path().join(".gsd/defaults.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, r#"{"commit_docs":true}"#).unwrap();
+        (ctx, screen, home_td)
+    }
+
+    /// The keys return at once with "Saving". The answer changes the project it was for and
+    /// leaves the one on screen, its cursor included, alone.
+    #[tokio::test]
+    async fn a_setting_is_saved_in_the_background_for_the_project_it_was_changed_in() {
+        use crate::state_reader::config_json::parse_gsd_config;
+        use crate::ui::screens::DefaultsEditTarget;
+        let (mut ctx, mut screen, home_td) = global_save_fixture();
+        let global = parse_gsd_config(r#"{"commit_docs":true}"#);
+        let other = "other".to_string();
+        for alias in [TEST_ALIAS.to_string(), other.clone()] {
+            let cache = ctx.view_cache.entry(alias).or_default();
+            cache.defaults_edit_target = DefaultsEditTarget::Global;
+            cache.defaults_user_config = global.clone();
+        }
+        let mut rx = crate::background::testing::connect(&mut ctx);
+        let saved = |ctx: &AppContext, alias: &str| {
+            let cache = &ctx.view_cache[alias];
+            cache.defaults_user_config.as_ref().unwrap().commit_docs
+        };
+
+        flip_commit_docs(&mut screen, &mut ctx);
+        assert_eq!(status_text(&ctx), "Saving");
+        assert_eq!(saved(&ctx, TEST_ALIAS), Some(true), "not on disk yet");
+        ctx.view_cache.get_mut(&other).unwrap().defaults_selected = 3;
+
+        let done = crate::background::testing::next_done(&mut rx).await;
+        assert!(matches!(done.apply(&mut ctx), ScreenAction::None));
+        assert_eq!(status_text(&ctx), "Defaults saved");
+        assert_eq!(saved(&ctx, TEST_ALIAS), Some(false));
+        assert_eq!(saved(&ctx, &other), Some(true));
+        assert_eq!(ctx.view_cache[&other].defaults_selected, 3);
+        let file = home_td.path().join(".gsd/defaults.json");
+        assert_eq!(commit_docs_in(&file), Some(false));
+    }
+
     /// A fake gsd-tools: `sh -c <script> gsd-tools <args>`, forced as this
     /// thread's launcher. No test runs this machine's gsd-core (I-kft-11).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -29397,7 +29376,7 @@ mod tests {
     #[test]
     fn config_save_of_a_secret_never_shows_the_value() {
         use crate::state_reader::config_json::ApiKeySetting;
-        let (_ctx, _screen, proj_td, _home_td) = config_save_fixture();
+        let (mut ctx, _screen, proj_td, _home_td) = config_save_fixture();
         let root = proj_td.path();
         let cached = disk_config(root);
         let secret = "sk-very-secret-value";
@@ -29406,12 +29385,11 @@ mod tests {
             true
         };
         force_fake_gsd_tools(r#"echo "$*" >> argv.log; echo "{\"value\":\"$3\"}""#);
-        let mut status_message = None;
-        let mut cache = ctx_cache_for(root);
-        let outcome = persist_active_config(Some(root), &mut cache, &mut status_message, set);
-        assert_eq!(outcome, PersistOutcome::Applied);
-        let status = status_message.unwrap().0;
-        assert_eq!(status, "Config saved");
+        persist_active_config(&mut ctx, TEST_ALIAS, set, |outcome| {
+            assert_eq!(outcome, PersistOutcome::Applied);
+            None
+        });
+        assert_eq!(status_text(&ctx), "Config saved");
 
         // A failing child that echoes the value: the status is redacted.
         force_fake_gsd_tools(r#"echo "Error: bad key $3 for $2" >&2; exit 1"#);
@@ -29421,15 +29399,6 @@ mod tests {
                 assert!(!status.contains(secret), "{status}");
             }
             _ => panic!("expected a failure"),
-        }
-    }
-
-    /// A Project-scope view cache over `root`'s config.json.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn ctx_cache_for(root: &std::path::Path) -> super::super::ProjectViewCache {
-        super::super::ProjectViewCache {
-            defaults_config: Some(disk_config(root)),
-            ..Default::default()
         }
     }
 

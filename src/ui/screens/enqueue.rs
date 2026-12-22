@@ -1,6 +1,7 @@
+use super::queue_edit::{self, QueueEdit};
 use super::{AppContext, Screen, ScreenAction};
 use crate::background::Job;
-use crate::state_reader::{self, queue_md};
+use crate::state_reader::queue_md;
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -85,25 +86,10 @@ impl Screen for EnqueueScreen {
         match code {
             KeyCode::Enter => {
                 if !ctx.input_buffer.is_empty() {
-                    if let Some(project) = ctx.config.projects.get(&self.alias) {
-                        let planning_dir = project.path.join(".planning");
-                        let mut actions = queue_md::load_queue(&planning_dir);
-                        actions.push(queue_md::QueuedAction {
-                            command: ctx.input_buffer.clone(),
-                        });
-                        if let Err(e) = queue_md::save_queue(&planning_dir, &actions) {
-                            ctx.status_message =
-                                Some((format!("Queue error: {}", e), std::time::Instant::now()));
-                        } else {
-                            ctx.status_message = Some((
-                                format!("Queued: {}", ctx.input_buffer),
-                                std::time::Instant::now(),
-                            ));
-                            // Reload project state so queued_actions is updated
-                            let new_state = state_reader::parse_project_state(&planning_dir);
-                            ctx.project_states.insert(self.alias.clone(), new_state);
-                        }
-                    }
+                    let command = ctx.input_buffer.clone();
+                    let done = Some(format!("Queued: {command}"));
+                    let _ =
+                        queue_edit::edit_queue(ctx, &self.alias, QueueEdit::Append(command), done);
                     ctx.input_buffer.clear();
                     ctx.needs_redraw = true;
                     ScreenAction::Pop
