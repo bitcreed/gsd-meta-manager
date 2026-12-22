@@ -1,4 +1,5 @@
 use crate::action::Action;
+use crate::background::Job;
 use crate::change_tracker::ChangeTracker;
 use crate::config::{self, Config};
 use crate::registry;
@@ -879,11 +880,24 @@ impl App {
     /// Called when `$EDITOR` returns: re-read any cached browser or archive file that
     /// was just edited so the viewer does not show pre-edit text.
     pub fn refresh_after_editor(&mut self, edited: &std::path::Path) {
-        for cache in self.ctx.view_cache.values_mut() {
-            cache.reload_browser_file_if(edited);
-            cache.reload_archive_file_if(edited);
-        }
+        const REREAD: Job = Job::read("reread edited file");
         self.needs_redraw = true;
+        let caches = &self.ctx.view_cache;
+        if !caches.values().any(|cache| cache.shows_file(edited)) {
+            return;
+        }
+        let edited = edited.to_path_buf();
+        let action = self.ctx.run_in_background(REREAD, move || {
+            let browser = crate::browser::read_md_file(&edited);
+            let archive = crate::archive::read_archive_file(&edited);
+            Box::new(move |ctx| {
+                for cache in ctx.view_cache.values_mut() {
+                    cache.replace_file_text(&edited, &browser, &archive);
+                }
+                ScreenAction::None
+            })
+        });
+        self.process_screen_action(action);
     }
 
     /// Called by the main loop when the editor returns (30-04, D-17): the shipped
@@ -1031,6 +1045,7 @@ impl App {
             // startup, resolved into the one field every gate point reads
             // (260917-fko D1, threat T-fko-02).
             experimental: crate::experimental::experimental_features_enabled(),
+            background: Default::default(),
         };
         ctx.filtered_aliases = ctx.sorted_aliases();
         let stamp = config_stamp(&ctx.config_path);
@@ -1525,7 +1540,7 @@ impl App {
                 .with_attempt(attempt),
         );
         let cancel = Arc::new(AtomicBool::new(false));
-        self.screen_stack.push(Box::new(OneoffViewerScreen::new(
+        self.open_screen(Box::new(OneoffViewerScreen::new(
             alias.to_owned(),
             epoch,
             Arc::clone(&cancel),
@@ -2185,13 +2200,13 @@ impl App {
             }
             Err(NewRunFailure::Other(error)) => {
                 if slug_on_top {
-                    self.screen_stack.pop();
+                    self.close_screen();
                 }
                 self.ctx.error_message = Some(create_failed_copy(&error));
             }
             Ok(run_id) => {
                 if slug_on_top {
-                    self.screen_stack.pop();
+                    self.close_screen();
                 }
                 self.new_run_flow
                     .insert((alias.to_string(), run_id.clone()));
@@ -2258,7 +2273,7 @@ impl App {
             LaunchForm, LaunchFormScreen, LaunchKind, LintPopupScreen,
         };
         if !problems.is_empty() {
-            self.screen_stack.push(Box::new(LintPopupScreen::new(
+            self.open_screen(Box::new(LintPopupScreen::new(
                 alias.to_string(),
                 run_id.to_string(),
                 problems,
@@ -2274,7 +2289,7 @@ impl App {
             .entry(alias.to_string())
             .or_default()
             .launch_preflight = None;
-        self.screen_stack.push(Box::new(LaunchFormScreen::new(
+        self.open_screen(Box::new(LaunchFormScreen::new(
             alias.to_string(),
             run_id.to_string(),
             LaunchKind::Launch,
@@ -2520,7 +2535,7 @@ impl App {
                 } else {
                     ChooserReason::Insane
                 };
-                self.screen_stack.push(Box::new(EditChooserScreen::new(
+                self.open_screen(Box::new(EditChooserScreen::new(
                     alias.to_string(),
                     run_id.to_string(),
                     temp,
@@ -2528,7 +2543,7 @@ impl App {
                 )));
             }
             EditOutcome::LintProblems(findings) => {
-                self.screen_stack.push(Box::new(EditLintConfirmScreen::new(
+                self.open_screen(Box::new(EditLintConfirmScreen::new(
                     alias.to_string(),
                     run_id.to_string(),
                     temp,
@@ -2973,6 +2988,11 @@ impl App {
             }
             Action::RawKey(key_event) => {
                 self.handle_key(key_event.code, key_event.modifiers);
+            }
+            Action::BackgroundDone(done) => {
+                let action = done.apply(&mut self.ctx);
+                self.process_screen_action(action);
+                self.needs_redraw = true;
             }
             Action::Mouse(mouse_event) => {
                 self.handle_mouse(mouse_event, std::time::Instant::now());
@@ -3520,7 +3540,7 @@ impl App {
                 run_id,
                 temp,
             } => {
-                self.screen_stack.push(Box::new(
+                self.open_screen(Box::new(
                     crate::ui::screens::driver_steer::EditChooserScreen::new(
                         alias,
                         run_id,
@@ -4048,6 +4068,19 @@ impl App {
             .is_some_and(|screen| screen.captures_text(&self.ctx))
     }
 
+    /// Put `screen` on top. The one place a screen is opened after startup, so that an
+    /// answer from the background can tell that the user has moved on.
+    fn open_screen(&mut self, screen: Box<dyn Screen>) {
+        self.screen_stack.push(screen);
+        self.ctx.background.screens_changed();
+    }
+
+    /// Remove the top screen; the counterpart of [`Self::open_screen`].
+    fn close_screen(&mut self) {
+        self.screen_stack.pop();
+        self.ctx.background.screens_changed();
+    }
+
     /// The fixed name of the top screen, for the log.
     pub fn top_screen_name(&self) -> &str {
         self.screen_stack.last().map_or("nothing", |top| top.name())
@@ -4078,7 +4111,7 @@ impl App {
         match action {
             ScreenAction::None => {}
             ScreenAction::Push(screen) => {
-                self.screen_stack.push(screen);
+                self.open_screen(screen);
                 self.needs_redraw = true;
             }
             // Pop-then-push, and the guard is the same one `Pop` carries: the
@@ -4086,14 +4119,14 @@ impl App {
             // plain `Push` rather than emptying the stack.
             ScreenAction::Replace(screen) => {
                 if self.screen_stack.len() > 1 {
-                    self.screen_stack.pop();
+                    self.close_screen();
                 }
-                self.screen_stack.push(screen);
+                self.open_screen(screen);
                 self.needs_redraw = true;
             }
             ScreenAction::Pop => {
                 if self.screen_stack.len() > 1 {
-                    self.screen_stack.pop();
+                    self.close_screen();
                     self.needs_redraw = true;
                 }
             }
@@ -7310,6 +7343,8 @@ mod tests {
             // alias-keyed, never mutated after `from_config`, and therefore
             // nothing for the prune to reach.
             experimental: _,
+            // Keyed by job name, a fixed set.
+            background: _,
             config: _,
             config_path: _,
             table_state: _,

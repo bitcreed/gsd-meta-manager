@@ -1281,29 +1281,27 @@ pub struct ProjectViewCache {
 }
 
 impl ProjectViewCache {
-    /// Re-read the viewed browser file if it is `edited`. Returns whether the
-    /// cached body was refreshed. Called when `$EDITOR` exits so the viewer
-    /// never shows pre-edit text.
-    pub fn reload_browser_file_if(&mut self, edited: &std::path::Path) -> bool {
-        if self.browser_file_content.is_some() && self.browser_file_path.as_deref() == Some(edited)
-        {
-            self.browser_file_content = Some(crate::browser::read_md_file(edited));
-            true
-        } else {
-            false
-        }
+    /// Whether the browser or the archive viewer shows the file at `path`.
+    pub fn shows_file(&self, path: &std::path::Path) -> bool {
+        self.browser_shows(path) || self.archive_shows(path)
     }
 
-    /// Re-read the viewed archive file if it is `edited`. Returns whether the
-    /// cached body was refreshed. The archive twin of
-    /// [`Self::reload_browser_file_if`].
-    pub fn reload_archive_file_if(&mut self, edited: &std::path::Path) -> bool {
-        if self.archive_file_content.is_some() && self.archive_file_path.as_deref() == Some(edited)
-        {
-            self.archive_file_content = Some(crate::archive::read_archive_file(edited));
-            true
-        } else {
-            false
+    fn browser_shows(&self, path: &std::path::Path) -> bool {
+        self.browser_file_content.is_some() && self.browser_file_path.as_deref() == Some(path)
+    }
+
+    fn archive_shows(&self, path: &std::path::Path) -> bool {
+        self.archive_file_content.is_some() && self.archive_file_path.as_deref() == Some(path)
+    }
+
+    /// Show the new text of the file at `path` in each viewer that has it open, as that
+    /// viewer reads it. For a return from `$EDITOR`.
+    pub fn replace_file_text(&mut self, path: &std::path::Path, browser: &str, archive: &str) {
+        if self.browser_shows(path) {
+            self.browser_file_content = Some(browser.to_string());
+        }
+        if self.archive_shows(path) {
+            self.archive_file_content = Some(archive.to_string());
         }
     }
 
@@ -1506,6 +1504,8 @@ pub struct AppContext {
     /// **discovery** gate, not an authorisation boundary — `driver_opt_in` is
     /// untouched by it (D4) and gates no launch; it only shapes the push policy.
     pub experimental: bool,
+    /// The work handed off the UI thread ([`crate::background`]).
+    pub background: crate::background::Background,
 }
 
 /// How the dashboard orders its rows (D-25, OBS-07).
@@ -2936,6 +2936,7 @@ mod tests {
             // written before 260917-fko keeps asserting what it always did;
             // the flag-off tests call `with_experimental(false)`.
             experimental: true,
+            background: Default::default(),
         };
         ctx.recompute_filtered_aliases();
         ctx

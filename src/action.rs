@@ -503,6 +503,10 @@ pub enum Action {
         alias: String,
         runs: Vec<crate::oneoff::store::OneoffView>,
     },
+    /// Work handed off with [`AppContext::run_in_background`] is done.
+    ///
+    /// [`AppContext::run_in_background`]: crate::ui::screens::AppContext::run_in_background
+    BackgroundDone(crate::background::Done),
 }
 
 impl Action {
@@ -510,6 +514,7 @@ impl Action {
     /// a typed key included, can reach the log through it.
     pub fn name(&self) -> &'static str {
         match self {
+            Self::BackgroundDone(done) => done.name(),
             Self::Tick => "Tick",
             Self::RawKey(..) => "RawKey",
             Self::Mouse(..) => "Mouse",

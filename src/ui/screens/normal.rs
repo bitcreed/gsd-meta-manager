@@ -1777,6 +1777,7 @@ mod tests {
             // written before 260917-fko keeps asserting what it always did;
             // the flag-off tests call `with_experimental(false)`.
             experimental: true,
+            background: Default::default(),
         };
         ctx.recompute_filtered_aliases();
         ctx

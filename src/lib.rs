@@ -2,6 +2,8 @@ pub mod action;
 pub mod agents;
 pub mod app;
 pub mod archive;
+/// Hands file, lock and child-process work off the UI thread.
+pub mod background;
 /// A read-only external command's stdout within a wall-clock budget (Phase 25 WR-02).
 pub mod bounded_output;
 pub mod browser;

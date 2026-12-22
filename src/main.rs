@@ -676,20 +676,26 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // Dropping it would only show the cursor, which `restore` did, and print
             // when that fails.
             std::mem::forget(terminal);
-            match lost {
-                Some(reason) => {
-                    tui::limit_exit();
-                    tracing::warn!("the terminal went away, ending: {reason}");
-                }
-                None => {
-                    result?;
-                }
+            if let Some(reason) = &lost {
+                tui::limit_exit();
+                tracing::warn!("the terminal went away, ending: {reason}");
+            }
+            // What the user asked to be written still gets written.
+            if !app.ctx.background.finish_writes(PENDING_WRITES_LIMIT) {
+                tracing::warn!("quit before the last change was written");
+            }
+            if lost.is_none() {
+                result?;
             }
         }
     }
 
     Ok(())
 }
+
+/// How long quitting waits for registry, queue and settings writes. A settings write
+/// takes up to three seconds.
+const PENDING_WRITES_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Why the event loop ended.
 enum LoopEnd {

@@ -413,6 +413,7 @@ pub(crate) mod tests {
             // written before 260917-fko keeps asserting what it always did;
             // the flag-off tests call `with_experimental(false)`.
             experimental: true,
+            background: Default::default(),
         };
         // Memory mirrors disk, as in production: a toggle re-reads `config.json`.
         crate::config::save_config(&ctx.config, &ctx.config_path).expect("seed config.json");

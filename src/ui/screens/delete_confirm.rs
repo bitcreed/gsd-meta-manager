@@ -261,6 +261,7 @@ mod tests {
             // written before 260917-fko keeps asserting what it always did;
             // the flag-off tests call `with_experimental(false)`.
             experimental: true,
+            background: Default::default(),
         };
         crate::config::save_config(&ctx.config, &ctx.config_path).expect("seed config.json");
         (ctx, rx)
