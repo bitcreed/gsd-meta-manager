@@ -3521,6 +3521,78 @@ fn survives_a_rendered_buffer(sink: ProbeSink, value: &str) -> bool {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Every fixture state, as (screen, state, takes text).
+fn text_entry_states() -> Vec<(&'static str, String, bool)> {
+    let mut found = Vec::new();
+    for (name, _) in SCREEN_IDENTITY_DISPOSITIONS {
+        let Some(fixture) = fixture_for(name) else {
+            continue;
+        };
+        for state in fixture("probe") {
+            let takes_text = state.screen.captures_text(&state.ctx);
+            found.push((*name, state.label, takes_text));
+        }
+    }
+    found
+}
+
+/// The screens whose every state takes text, and the single states of the others.
+const TEXT_ENTRY_SCREENS: &[&str] = &[
+    "AddProjectScreen",
+    "AnswerScreen",
+    "CreateProjectScreen",
+    "EnqueueScreen",
+    "SettleReasonScreen",
+    "SlugInputScreen",
+];
+const TEXT_ENTRY_STATES: &[(&str, &str)] = &[
+    ("DetailScreen", "Defaults tab, string edit"),
+    ("LaunchFormScreen", "model being typed"),
+    ("NormalScreen", "dashboard with filter footer"),
+    ("OneoffScreen", "task input"),
+    ("OneoffViewerScreen", "composer"),
+    ("SettlePhaseScreen", "refused entry with its error row"),
+];
+
+fn expects_text(name: &str, label: &str) -> bool {
+    TEXT_ENTRY_SCREENS.contains(&name) || TEXT_ENTRY_STATES.contains(&(name, label))
+}
+
+/// Text typed during a stall is kept only where the screen says it takes text
+/// ([`Screen::captures_text`]).
+#[test]
+fn every_text_entry_screen_says_so() {
+    let states = text_entry_states();
+    let missing: Vec<_> = states
+        .iter()
+        .filter(|(name, label, takes)| expects_text(name, label) && !takes)
+        .collect();
+    assert!(missing.is_empty(), "text entry not declared: {missing:?}");
+    for name in TEXT_ENTRY_SCREENS {
+        assert!(
+            states.iter().any(|(n, _, _)| n == name),
+            "no state of {name}"
+        );
+    }
+    for (name, label) in TEXT_ENTRY_STATES {
+        assert!(
+            states.iter().any(|(n, l, _)| n == name && l == label),
+            "no state {label:?} of {name}"
+        );
+    }
+}
+
+/// A list or a confirmation that claimed to take text would act on keys typed before
+/// it was on screen.
+#[test]
+fn text_entry_is_not_claimed_by_other_screens() {
+    let wrong: Vec<_> = text_entry_states()
+        .into_iter()
+        .filter(|(name, label, takes)| *takes && !expects_text(name, label))
+        .collect();
+    assert!(wrong.is_empty(), "text entry claimed by: {wrong:?}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4969,76 +5041,4 @@ mod tests {
             );
         }
     }
-}
-
-/// Every fixture state, as (screen, state, takes text).
-fn text_entry_states() -> Vec<(&'static str, String, bool)> {
-    let mut found = Vec::new();
-    for (name, _) in SCREEN_IDENTITY_DISPOSITIONS {
-        let Some(fixture) = fixture_for(name) else {
-            continue;
-        };
-        for state in fixture("probe") {
-            let takes_text = state.screen.captures_text(&state.ctx);
-            found.push((*name, state.label, takes_text));
-        }
-    }
-    found
-}
-
-/// The screens whose every state takes text, and the single states of the others.
-const TEXT_ENTRY_SCREENS: &[&str] = &[
-    "AddProjectScreen",
-    "AnswerScreen",
-    "CreateProjectScreen",
-    "EnqueueScreen",
-    "SettleReasonScreen",
-    "SlugInputScreen",
-];
-const TEXT_ENTRY_STATES: &[(&str, &str)] = &[
-    ("DetailScreen", "Defaults tab, string edit"),
-    ("LaunchFormScreen", "model being typed"),
-    ("NormalScreen", "dashboard with filter footer"),
-    ("OneoffScreen", "task input"),
-    ("OneoffViewerScreen", "composer"),
-    ("SettlePhaseScreen", "refused entry with its error row"),
-];
-
-fn expects_text(name: &str, label: &str) -> bool {
-    TEXT_ENTRY_SCREENS.contains(&name) || TEXT_ENTRY_STATES.contains(&(name, label))
-}
-
-/// Text typed during a stall is kept only where the screen says it takes text
-/// ([`Screen::captures_text`]).
-#[test]
-fn every_text_entry_screen_says_so() {
-    let states = text_entry_states();
-    let missing: Vec<_> = states
-        .iter()
-        .filter(|(name, label, takes)| expects_text(name, label) && !takes)
-        .collect();
-    assert!(missing.is_empty(), "text entry not declared: {missing:?}");
-    for name in TEXT_ENTRY_SCREENS {
-        assert!(
-            states.iter().any(|(n, _, _)| n == name),
-            "no state of {name}"
-        );
-    }
-    for (name, label) in TEXT_ENTRY_STATES {
-        assert!(
-            states.iter().any(|(n, l, _)| n == name && l == label),
-            "no state {label:?} of {name}"
-        );
-    }
-}
-
-/// A list or a confirmation that claimed to take text would act on keys typed before
-/// it was on screen.
-#[test]
-fn text_entry_is_not_claimed_by_other_screens() {
-    let wrong: Vec<_> = text_entry_states()
-        .into_iter()
-        .filter(|(name, label, takes)| *takes && !expects_text(name, label))
-        .collect();
-    assert!(wrong.is_empty(), "text entry claimed by: {wrong:?}");
 }
