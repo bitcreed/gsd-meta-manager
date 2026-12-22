@@ -6,17 +6,65 @@
 
 use crate::action::Action;
 use crate::journal::{classify_change, ChangeKind};
+use notify::event::{AccessKind, AccessMode, EventKind};
 use notify::RecursiveMode;
-use notify_debouncer_full::{new_debouncer, DebounceEventResult, Debouncer, RecommendedCache};
-use std::collections::HashSet;
+use notify_debouncer_full::{
+    new_debouncer, DebounceEventResult, DebouncedEvent, Debouncer, RecommendedCache,
+};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
+
+/// The watched `.planning/` directories, shared with the debouncer's callback.
+type Roots = Arc<Mutex<BTreeSet<PathBuf>>>;
 
 /// Watches `.planning/` directories for filesystem changes and sends
 /// `Action::FileChanged` events through the EventBus channel.
 pub struct FileWatcher {
     debouncer: Debouncer<notify::RecommendedWatcher, RecommendedCache>,
+    roots: Roots,
+}
+
+/// Whether an event of this kind can have changed anything.
+///
+/// notify's inotify mask is fixed and contains `IN_OPEN`, so every read of a
+/// watched file arrives here too, the app's own reads included. Counting those made
+/// one re-parse trigger the next one for as long as the app ran. Every access event is
+/// therefore ignored except the close after writing; permission and time changes,
+/// and kinds a backend cannot name, count.
+fn changes_something(kind: &EventKind) -> bool {
+    match kind {
+        EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
+        EventKind::Access(_) => false,
+        _ => true,
+    }
+}
+
+/// The actions one debounce batch stands for.
+///
+/// When the kernel's event queue overflowed, events are missing and nobody knows
+/// which, so every watched directory is reported as changed instead. Without that a
+/// missed write would never be repaired: nothing re-parses an unchanged project.
+fn actions_for(events: &[DebouncedEvent], roots: &BTreeSet<PathBuf>) -> Vec<Action> {
+    if events.iter().any(|event| event.need_rescan()) {
+        return roots.iter().filter_map(|dir| root_changed(dir)).collect();
+    }
+    let paths = events
+        .iter()
+        .filter(|event| changes_something(&event.kind))
+        .flat_map(|event| event.paths.iter());
+    batch_actions(paths.map(PathBuf::as_path))
+}
+
+/// The change event for a whole `.planning/` directory. It classifies as a planning
+/// change, which is a full re-parse.
+fn root_changed(planning_dir: &Path) -> Option<Action> {
+    Some(Action::FileChanged {
+        project_path: planning_dir.parent()?.to_path_buf(),
+        changed_path: planning_dir.to_path_buf(),
+    })
 }
 
 /// Walk up from a changed file path to find the parent of `.planning/`.
@@ -96,13 +144,18 @@ impl FileWatcher {
     /// paths. That is the entire reason "free watching" was free in the first
     /// place — and why the only cost of the driver is on the consumer side.
     pub fn new(tx: UnboundedSender<Action>) -> anyhow::Result<Self> {
+        let roots = Roots::default();
+        let watched = Arc::clone(&roots);
         let debouncer = new_debouncer(
             Duration::from_millis(200),
             None,
             move |result: DebounceEventResult| match result {
                 Ok(events) => {
-                    let paths = events.iter().flat_map(|event| event.paths.iter());
-                    for action in batch_actions(paths.map(PathBuf::as_path)) {
+                    let actions = {
+                        let watched = watched.lock().unwrap_or_else(PoisonError::into_inner);
+                        actions_for(&events, &watched)
+                    };
+                    for action in actions {
                         let _ = tx.send(action);
                     }
                 }
@@ -114,7 +167,11 @@ impl FileWatcher {
             },
         )?;
 
-        Ok(Self { debouncer })
+        Ok(Self { debouncer, roots })
+    }
+
+    fn roots(&self) -> std::sync::MutexGuard<'_, BTreeSet<PathBuf>> {
+        self.roots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Start watching a `.planning/` directory recursively.
@@ -124,11 +181,14 @@ impl FileWatcher {
             .map_err(|e| {
                 tracing::warn!("Failed to watch {}: {}", planning_dir.display(), e);
                 anyhow::anyhow!("Failed to watch {}: {}", planning_dir.display(), e)
-            })
+            })?;
+        self.roots().insert(planning_dir.to_path_buf());
+        Ok(())
     }
 
     /// Stop watching a `.planning/` directory.
     pub fn unwatch(&mut self, planning_dir: &Path) -> anyhow::Result<()> {
+        self.roots().remove(planning_dir);
         self.debouncer.unwatch(planning_dir).map_err(|e| {
             tracing::warn!("Failed to unwatch {}: {}", planning_dir.display(), e);
             anyhow::anyhow!("Failed to unwatch {}: {}", planning_dir.display(), e)
@@ -324,5 +384,189 @@ mod tests {
             PathBuf::from("/etc/passwd"),
         ]);
         assert!(actions.is_empty(), "got {:?}", changed_paths(&actions));
+    }
+
+    #[test]
+    fn only_open_read_and_close_without_write_are_ignored() {
+        use notify::event::{
+            CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode,
+        };
+        let cases = [
+            (EventKind::Access(AccessKind::Open(AccessMode::Any)), false),
+            (
+                EventKind::Access(AccessKind::Open(AccessMode::Write)),
+                false,
+            ),
+            (EventKind::Access(AccessKind::Read), false),
+            (EventKind::Access(AccessKind::Any), false),
+            (
+                EventKind::Access(AccessKind::Close(AccessMode::Read)),
+                false,
+            ),
+            (
+                EventKind::Access(AccessKind::Close(AccessMode::Write)),
+                true,
+            ),
+            (EventKind::Create(CreateKind::File), true),
+            (EventKind::Create(CreateKind::Folder), true),
+            (EventKind::Modify(ModifyKind::Data(DataChange::Any)), true),
+            (
+                EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+                true,
+            ),
+            (EventKind::Modify(ModifyKind::Name(RenameMode::Both)), true),
+            (EventKind::Remove(RemoveKind::File), true),
+            (EventKind::Any, true),
+            (EventKind::Other, true),
+        ];
+        for (kind, counts) in cases {
+            assert_eq!(changes_something(&kind), counts, "{kind:?}");
+        }
+    }
+
+    fn event(kind: EventKind, path: &str) -> DebouncedEvent {
+        DebouncedEvent::new(
+            notify::Event::new(kind).add_path(PathBuf::from(path)),
+            std::time::Instant::now(),
+        )
+    }
+
+    /// The queue overflow arrives without a path, so the paths beside it cannot say
+    /// what else was lost: every root is reported once.
+    #[test]
+    fn an_overflow_reports_every_watched_root() {
+        let roots: BTreeSet<PathBuf> = ["/a/.planning", "/b/.planning"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let overflow = DebouncedEvent::new(
+            notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan),
+            std::time::Instant::now(),
+        );
+        let write = event(
+            EventKind::Create(notify::event::CreateKind::File),
+            "/a/.planning/STATE.md",
+        );
+
+        let actions = actions_for(&[overflow, write.clone()], &roots);
+        assert_eq!(
+            changed_paths(&actions),
+            vec![Path::new("/a/.planning"), Path::new("/b/.planning")]
+        );
+        assert_eq!(
+            classify_change(Path::new("/a"), Path::new("/a/.planning")),
+            ChangeKind::Planning,
+            "a whole-directory report must be a re-parse"
+        );
+
+        let actions = actions_for(&[write], &roots);
+        assert_eq!(
+            changed_paths(&actions),
+            vec![Path::new("/a/.planning/STATE.md")]
+        );
+    }
+
+    /// Tests with a real inotify watcher.
+    #[cfg(target_os = "linux")]
+    mod live {
+        use super::*;
+        use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+
+        pub(super) const LONG: Duration = Duration::from_secs(20);
+
+        pub(super) fn next(rx: &mut UnboundedReceiver<Action>, limit: Duration) -> Option<PathBuf> {
+            let end = std::time::Instant::now() + limit;
+            loop {
+                match rx.try_recv() {
+                    Ok(Action::FileChanged { changed_path, .. }) => return Some(changed_path),
+                    Ok(other) => panic!("the watcher must only send FileChanged, got {other:?}"),
+                    Err(_) if std::time::Instant::now() >= end => return None,
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }
+
+        /// Swallow the rest of a burst: until nothing arrives for a second.
+        pub(super) fn drain(rx: &mut UnboundedReceiver<Action>) {
+            while next(rx, Duration::from_secs(1)).is_some() {}
+        }
+
+        fn tree() -> (tempfile::TempDir, PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let planning = dir.path().join(".planning");
+            for sub in ["phases/01-a", "phases/02-b", "quick/x"] {
+                std::fs::create_dir_all(planning.join(sub)).unwrap();
+                std::fs::write(planning.join(sub).join("PLAN.md"), "plan").unwrap();
+            }
+            std::fs::write(planning.join("STATE.md"), "state").unwrap();
+            (dir, planning)
+        }
+
+        fn read_everything(dir: &Path) -> usize {
+            let mut read = 0;
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    read += read_everything(&path);
+                } else {
+                    std::fs::read(&path).unwrap();
+                    read += 1;
+                }
+            }
+            read
+        }
+
+        /// Write until the watcher answers, so a test starts from a live watch.
+        pub(super) fn wait_until_watched(planning: &Path, rx: &mut UnboundedReceiver<Action>) {
+            let end = std::time::Instant::now() + LONG;
+            loop {
+                std::fs::write(planning.join("probe"), "x").unwrap();
+                if next(rx, Duration::from_millis(500)).is_some() {
+                    drain(rx);
+                    return;
+                }
+                assert!(std::time::Instant::now() < end, "the watch never started");
+            }
+        }
+
+        /// The app's own reads must not come back as changes: that loop re-parsed an
+        /// untouched project 47 times in 30 s.
+        #[test]
+        fn reading_a_watched_tree_sends_nothing() {
+            let (_dir, planning) = tree();
+            let (tx, mut rx) = unbounded_channel();
+            let mut watcher = FileWatcher::new(tx).unwrap();
+            watcher.watch(&planning).unwrap();
+            wait_until_watched(&planning, &mut rx);
+
+            assert_eq!(read_everything(&planning), 5);
+            assert_eq!(next(&mut rx, Duration::from_secs(1)), None);
+
+            // The positive control: the same watcher does report a write.
+            std::fs::write(planning.join("phases/01-a/PLAN.md"), "changed").unwrap();
+            assert_eq!(
+                next(&mut rx, LONG),
+                Some(planning.join("phases/01-a/PLAN.md"))
+            );
+        }
+
+        #[test]
+        fn creating_renaming_and_removing_a_file_each_send_a_change() {
+            let (_dir, planning) = tree();
+            let (tx, mut rx) = unbounded_channel();
+            let mut watcher = FileWatcher::new(tx).unwrap();
+            watcher.watch(&planning).unwrap();
+            wait_until_watched(&planning, &mut rx);
+
+            let (a, b) = (planning.join("quick/a.md"), planning.join("quick/b.md"));
+            std::fs::write(&a, "").unwrap();
+            assert_eq!(next(&mut rx, LONG), Some(a.clone()), "create");
+            drain(&mut rx);
+            std::fs::rename(&a, &b).unwrap();
+            assert!(next(&mut rx, LONG).is_some(), "rename");
+            drain(&mut rx);
+            std::fs::remove_file(&b).unwrap();
+            assert_eq!(next(&mut rx, LONG), Some(b), "remove");
+        }
     }
 }
