@@ -4669,24 +4669,9 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
     // directory (or `.planning/` root if milestone complete) and populate
     // the entry list. Re-running this on subsequent visits would wipe any
     // navigation state, so we only run it when `browser_current_dir` is None.
+    // Without a state yet, `open_docs_when_loaded` does it when one arrives.
     if new_view == DetailSubView::Browse {
-        let project_path = ctx.config.projects.get(alias).map(|p| p.path.clone());
-        let project_state = ctx.project_states.get(alias).cloned();
-        let cache = ctx.view_cache.entry(alias.to_string()).or_default();
-        if cache.browser_current_dir.is_none() {
-            if let (Some(path), Some(state)) = (project_path, project_state) {
-                let planning_dir = path.join(".planning");
-                let entry_dir = crate::browser::resolve_active_phase_dir(&planning_dir, &state);
-                cache.browser_entries =
-                    crate::browser::list_docs_dir(&entry_dir, Some(&planning_dir));
-                cache.browser_root = Some(planning_dir);
-                cache.browser_entry_dir = Some(entry_dir.clone());
-                cache.browser_current_dir = Some(entry_dir);
-                cache.browser_selected = 0;
-                cache.browser_scroll_offset = 0;
-                cache.browser_depth = crate::browser::BrowserDepth::List;
-            }
-        }
+        init_docs_browser(alias, ctx);
     }
 
     // Load this project's launcher runs for the Driver tab, off the render thread.
@@ -4732,6 +4717,52 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
     }
 
     ScreenAction::None
+}
+
+/// Open the Docs browser on the active phase's directory, once per project. Does
+/// nothing without a project state, which names that phase.
+fn init_docs_browser(alias: &str, ctx: &mut AppContext) {
+    let (Some(project), Some(state)) = (
+        ctx.config.projects.get(alias),
+        ctx.project_states.get(alias),
+    ) else {
+        return;
+    };
+    let cache = ctx.view_cache.entry(alias.to_string()).or_default();
+    if cache.browser_current_dir.is_some() {
+        return;
+    }
+    let planning_dir = project.path.join(".planning");
+    let entry_dir = crate::browser::resolve_active_phase_dir(&planning_dir, state);
+    cache.browser_entries = crate::browser::list_docs_dir(&entry_dir, Some(&planning_dir));
+    cache.browser_root = Some(planning_dir);
+    cache.browser_entry_dir = Some(entry_dir.clone());
+    cache.browser_current_dir = Some(entry_dir);
+    cache.browser_selected = 0;
+    cache.browser_scroll_offset = 0;
+    cache.browser_depth = crate::browser::BrowserDepth::List;
+}
+
+/// The Docs tab was opened before the project's state arrived (quick 261222-ih3):
+/// fill it now that there is one. A no-op on every other tab and every later state.
+pub(crate) fn open_docs_when_loaded(alias: &str, ctx: &mut AppContext) {
+    if ctx.detail_sub_view_per_project.get(alias) == Some(&DetailSubView::Browse) {
+        init_docs_browser(alias, ctx);
+    }
+}
+
+/// What a tab says instead of its content when the project has no state: that it is
+/// loading, that loading failed, or, when no load is outstanding, `settled`.
+fn missing_state_text(ctx: &AppContext, alias: &str, settled: &'static str) -> Paragraph<'static> {
+    use crate::loader::LoadPhase;
+    match ctx.load_phase(alias) {
+        LoadPhase::Loading => {
+            Paragraph::new("  Loading...").style(Style::default().fg(Color::DarkGray))
+        }
+        LoadPhase::Failed => Paragraph::new("  load failed: the project's files could not be read")
+            .style(Style::default().fg(Color::Red)),
+        LoadPhase::Settled => Paragraph::new(settled),
+    }
 }
 
 /// Load queue, apply a mutation, save back to disk, and reload project state.
@@ -8116,7 +8147,8 @@ impl DetailScreen {
         } else {
             let block = Block::default().borders(Borders::ALL);
             let paragraph =
-                Paragraph::new("  No state data available for this project.").block(block);
+                missing_state_text(ctx, alias, "  No state data available for this project.")
+                    .block(block);
             frame.render_widget(paragraph, area);
         }
     }
@@ -8668,7 +8700,7 @@ impl DetailScreen {
             Some(s) => s,
             None => {
                 let block = Block::default().borders(Borders::ALL).title(" Phases ");
-                let msg = Paragraph::new("  No state data available.").block(block);
+                let msg = missing_state_text(ctx, alias, "  No state data available.").block(block);
                 frame.render_widget(msg, area);
                 return;
             }
@@ -9044,6 +9076,11 @@ impl DetailScreen {
             return;
         }
 
+        if state.is_none() {
+            let msg = missing_state_text(ctx, alias, "  No state data available.");
+            frame.render_widget(msg, inner);
+            return;
+        }
         let queued_actions = state.map(|s| &s.queued_actions).filter(|q| !q.is_empty());
 
         match queued_actions {
@@ -9529,6 +9566,16 @@ impl DetailScreen {
                 return;
             }
         };
+
+        // Which directory it opens on is the project state's to say.
+        if cache.browser_current_dir.is_none()
+            && cache.browser_file_content.is_none()
+            && !ctx.project_states.contains_key(&self.alias)
+        {
+            let msg = missing_state_text(ctx, &self.alias, "  No state data available.");
+            frame.render_widget(msg, area);
+            return;
+        }
 
         // Header: Docs > <relative path from .planning/ root>
         let root = cache.browser_root.as_deref();

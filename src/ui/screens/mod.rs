@@ -1693,7 +1693,10 @@ impl AppContext {
     pub fn sorted_aliases(&self) -> Vec<String> {
         let mut aliases: Vec<String> = self.config.projects.keys().cloned().collect();
         aliases.sort_by_key(|a| a.to_lowercase());
-        if self.sort_mode == SortMode::AttentionFirst {
+        // While the startup batch loads, ranking on what happens to have arrived would
+        // move rows under the cursor with every result (quick 261222-ih3, D-04): it
+        // is done once, when the last rank is known.
+        if self.sort_mode == SortMode::AttentionFirst && self.loads.unranked.is_empty() {
             aliases.sort_by_key(|a| self.attention_rank_for(a));
         }
         aliases
@@ -2201,15 +2204,18 @@ impl AppContext {
     }
 
     /// The visible rows the `You:` summary sums (D-11), each with its digest or
-    /// `None` while one is loading. A row whose folder or `.planning/` is gone has
-    /// no owner state and is left out rather than counted as loading forever or as
-    /// a clean project (WR-01).
+    /// `None` while one is loading. A row whose folder or `.planning/` is gone, or
+    /// whose first load failed, has no owner state and is left out rather than
+    /// counted as loading forever or as a clean project (WR-01).
     pub(crate) fn summary_owner_rows(
         &self,
     ) -> impl Iterator<Item = Option<&crate::state_reader::owner_items::OwnerDigest>> {
         self.filtered_aliases
             .iter()
-            .filter(|alias| !self.owner_state_unavailable(alias))
+            .filter(|alias| {
+                !self.owner_state_unavailable(alias)
+                    && self.load_phase(alias) != crate::loader::LoadPhase::Failed
+            })
             .map(|alias| self.owner_digests.get(alias))
     }
 
@@ -2275,10 +2281,7 @@ impl AppContext {
             }
         }
 
-        let stale_days = self.config.preferences.owner_stale_days();
-        if let Some(loader) = self.loader() {
-            loader.submit(|queue| queue.request_initial(alias, path, stale_days));
-        } else {
+        if !self.request_first_load(alias, path) {
             let state = crate::state_reader::parse_project_state(&planning_dir);
             self.project_states.insert(alias.to_string(), state);
         }
@@ -2370,8 +2373,31 @@ impl AppContext {
         self.needs_redraw = true;
     }
 
+    /// The status and phase texts of `alias`'s dashboard row: from the full state,
+    /// else from the early summary, else what the row says while it has neither.
+    /// Raw third-party text: the row escapes it, the filter matches it.
+    pub(crate) fn row_texts(&self, alias: &str) -> RowTexts {
+        use crate::loader::LoadPhase;
+        if let Some(state) = self.project_states.get(alias) {
+            return RowTexts {
+                status: state.status.clone(),
+                phase: Some(crate::app::format_phase_display(state)),
+            };
+        }
+        let summary = self.summary(alias);
+        let status = match (self.load_phase(alias), summary) {
+            (LoadPhase::Failed, _) => "load failed".to_string(),
+            (_, Some(summary)) => summary.status.clone(),
+            (_, None) => "loading".to_string(),
+        };
+        RowTexts {
+            status,
+            phase: summary.and_then(crate::app::summary_phase_display),
+        }
+    }
+
     pub fn recompute_filtered_aliases(&mut self) {
-        use crate::app::{format_phase_display, parse_filter, FilterColumn};
+        use crate::app::{parse_filter, FilterColumn};
 
         let previously_selected = self.selected_alias();
         let all = self.sorted_aliases();
@@ -2390,28 +2416,31 @@ impl AppContext {
             .into_iter()
             .filter(|alias| {
                 let state = self.project_states.get(alias);
+                // What the row draws, whichever source it draws from, so a project
+                // that is still loading matches what is on screen.
+                let shown = self.row_texts(alias);
+                let status_matches = || shown.status.to_lowercase().contains(&term_lower);
+                let phase_matches = || {
+                    shown
+                        .phase
+                        .as_ref()
+                        .is_some_and(|label| label.to_lowercase().contains(&term_lower))
+                        || state.is_some_and(|s| workstream_text_matches(s, &term_lower, now))
+                };
                 // Every column at once: alias, root status, root phase label and
                 // workstream text. Shared by the All and NeedsHuman arms so the
                 // two cannot drift apart.
                 let matches_any_column = || {
                     alias.to_lowercase().contains(&term_lower)
-                        || state.is_some_and(|s| {
-                            s.status.to_lowercase().contains(&term_lower)
-                                || format_phase_display(s).to_lowercase().contains(&term_lower)
-                                || workstream_text_matches(s, &term_lower, now)
-                        })
+                        || status_matches()
+                        || phase_matches()
                 };
                 match column {
                     FilterColumn::Name => alias.to_lowercase().contains(&term_lower),
                     // Workstream lines are drawn inside the Phase cell, so `/p`
                     // sees their text too.
-                    FilterColumn::Phase => state.is_some_and(|s| {
-                        format_phase_display(s).to_lowercase().contains(&term_lower)
-                            || workstream_text_matches(s, &term_lower, now)
-                    }),
-                    FilterColumn::Status => {
-                        state.is_some_and(|s| s.status.to_lowercase().contains(&term_lower))
-                    }
+                    FilterColumn::Phase => phase_matches(),
+                    FilterColumn::Status => status_matches(),
                     FilterColumn::All => matches_any_column(),
                     // `term` still applies across every column, so `/term/h` is
                     // "matches term AND needs a human". The all-rows form needs
@@ -2431,6 +2460,13 @@ impl AppContext {
             .collect();
         self.pin_selection_to_alias(previously_selected);
     }
+}
+
+/// See [`AppContext::row_texts`].
+pub(crate) struct RowTexts {
+    pub(crate) status: String,
+    /// `None` while the label is not decided yet.
+    pub(crate) phase: Option<String>,
 }
 
 /// Does any parallel workstream of `state` match the already-lowercased filter

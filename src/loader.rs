@@ -23,6 +23,7 @@
 
 use crate::action::Action;
 use crate::state_reader::gsd_install::GsdInstallStatus;
+use crate::state_reader::summary::ProjectSummary;
 use crate::state_reader::ProjectState;
 use crate::ui::screens::AppContext;
 use crate::watcher::FileWatcher;
@@ -384,7 +385,10 @@ pub(crate) fn read(job: &Job) -> Option<Action> {
     };
     let alias = job.alias.clone();
     Some(match &job.kind {
-        JobKind::Summary => return None,
+        JobKind::Summary => Action::ProjectSummaryLoaded {
+            alias,
+            summary: Box::new(ProjectSummary::read(&planning_dir)),
+        },
         JobKind::Full { initial: true } => Action::InitialStateLoaded {
             alias,
             state: Box::new(crate::state_reader::parse_project_state(&planning_dir)),
@@ -428,6 +432,12 @@ pub struct Loads {
     /// Projects whose parse panicked before any state arrived. A later parse that
     /// succeeds clears the mark.
     pub(crate) failed: HashSet<String>,
+    /// The projects of the startup batch whose attention rank is not known yet: the
+    /// owner digest counts, and it arrives after the state. The dashboard keeps its
+    /// alphabetical order until this is empty, then ranks once.
+    pub(crate) unranked: HashSet<String>,
+    /// The early values of projects that have no full state yet.
+    pub(crate) summaries: HashMap<String, ProjectSummary>,
     /// Where the startup thread leaves the finished file watcher; an `Action` is
     /// `Clone` and cannot carry it.
     pub(crate) watcher_slot: Arc<Mutex<Option<FileWatcher>>>,
@@ -440,6 +450,8 @@ impl Loads {
     pub(crate) fn forget(&mut self, alias: &str) {
         self.pending.remove(alias);
         self.failed.remove(alias);
+        self.unranked.remove(alias);
+        self.summaries.remove(alias);
         if let Some(pool) = &self.pool {
             pool.submit(|queue| queue.forget(alias));
         }
@@ -449,6 +461,8 @@ impl Loads {
     pub(crate) fn retain(&mut self, registered: impl Fn(&str) -> bool) {
         self.pending.retain(|alias| registered(alias));
         self.failed.retain(|alias| registered(alias));
+        self.unranked.retain(|alias| registered(alias));
+        self.summaries.retain(|alias, _| registered(alias));
     }
 }
 
@@ -462,6 +476,42 @@ impl AppContext {
                 LoaderPool::spawn(worker_count(), Arc::new(read), tx.clone())
             }),
         )
+    }
+
+    /// Queue a project's first load: the summary, then the full parse. Returns
+    /// whether there is a loader to do it.
+    pub(crate) fn request_first_load(&mut self, alias: &str, root: &Path) -> bool {
+        let stale_days = self.config.preferences.owner_stale_days();
+        let Some(loader) = self.loader() else {
+            return false;
+        };
+        loader.submit(|queue| {
+            queue.request_summary(alias, root, stale_days);
+            queue.request_initial(alias, root, stale_days);
+        });
+        true
+    }
+
+    /// Move the selected (or open) project to the front of the queue while its
+    /// state is missing. Runs after every key and click; it never adds work.
+    pub(crate) fn load_selected_first(&mut self) {
+        let Some(alias) = self.selected_alias() else {
+            return;
+        };
+        if self.load_phase(&alias) == LoadPhase::Settled {
+            return;
+        }
+        if let Some(pool) = &self.loads.pool {
+            pool.submit(|queue| queue.promote(&alias));
+        }
+    }
+
+    /// The early values of `alias`, while it has no full state.
+    pub(crate) fn summary(&self, alias: &str) -> Option<&ProjectSummary> {
+        if self.project_states.contains_key(alias) {
+            return None;
+        }
+        self.loads.summaries.get(alias)
     }
 
     /// Where the first load of `alias` stands.

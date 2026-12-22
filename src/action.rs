@@ -61,6 +61,13 @@ pub enum Action {
         alias: String,
         state: Box<ProjectState>,
     },
+    /// What a project's STATE.md and ROADMAP.md say on their own (quick
+    /// 261222-ih3): the dashboard row's first values. Dropped when the project has
+    /// a full state.
+    ProjectSummaryLoaded {
+        alias: String,
+        summary: Box<crate::state_reader::summary::ProjectSummary>,
+    },
     /// The full parse of the project at `root` panicked (quick 261222-ih3). An
     /// earlier state stays; without one the project reads `load failed` instead of
     /// loading forever.

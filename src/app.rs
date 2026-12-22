@@ -3,6 +3,7 @@ use crate::change_tracker::ChangeTracker;
 use crate::config::{self, Config};
 use crate::registry;
 use crate::session_detector::ClaudeSession;
+use crate::state_reader::summary::ProjectSummary;
 use crate::state_reader::{self, ProjectPresence, ProjectState};
 use crate::ui::screens::normal::NormalScreen;
 use crate::ui::screens::{AppContext, Screen, ScreenAction};
@@ -325,40 +326,89 @@ pub fn unreadable_state_label(
 }
 
 pub fn format_phase_display(state: &ProjectState) -> String {
+    let facts = PhaseFacts {
+        presence: state.presence,
+        unreadable: state.state_md_unreadable,
+        fault_position: state.state_md_fault_position,
+        recovered: state.state_md_recovered,
+        phase_name: &state.current_phase_name,
+        completed: state.completed_phases,
+        total: state.total_phases,
+        milestone: &state.milestone,
+    };
+    document_phase_display(&facts, || Some(numbered_phase_label(state))).unwrap_or_default()
+}
+
+/// [`format_phase_display`] from the documents alone, or `None` when the label
+/// needs the project's phases, which a summary does not read (quick 261222-ih3).
+pub fn summary_phase_display(summary: &ProjectSummary) -> Option<String> {
+    let facts = PhaseFacts {
+        presence: summary.presence,
+        unreadable: summary.state_md_unreadable,
+        fault_position: summary.state_md_fault_position,
+        recovered: summary.state_md_recovered,
+        phase_name: &summary.current_phase_name,
+        completed: summary.completed_phases,
+        total: summary.total_phases,
+        milestone: &summary.milestone,
+    };
+    document_phase_display(&facts, || None)
+}
+
+/// What the phase label takes from STATE.md and ROADMAP.md, whichever reader
+/// brought it.
+struct PhaseFacts<'a> {
+    presence: ProjectPresence,
+    unreadable: bool,
+    fault_position: Option<crate::state_reader::state_md::FrontmatterFaultPosition>,
+    recovered: bool,
+    phase_name: &'a str,
+    completed: u32,
+    total: u32,
+    milestone: &'a str,
+}
+
+/// The phase label; `numbered` is asked only when the documents name no phase and
+/// no finished milestone.
+fn document_phase_display(
+    facts: &PhaseFacts,
+    numbered: impl FnOnce() -> Option<String>,
+) -> Option<String> {
     // A project that is no longer on disk (or no longer has `.planning/`) has
     // no phase to show; every value behind a label would be a default.
     // Outranks the unreadable and recovered branches, which both describe a
     // file that is not there.
-    match state.presence {
-        ProjectPresence::FolderMissing => return MISSING_FOLDER_LABEL.to_string(),
-        ProjectPresence::NoPlanning => return NO_PLANNING_LABEL.to_string(),
+    match facts.presence {
+        ProjectPresence::FolderMissing => return Some(MISSING_FOLDER_LABEL.to_string()),
+        ProjectPresence::NoPlanning => return Some(NO_PLANNING_LABEL.to_string()),
         ProjectPresence::Present => {}
     }
     // A phase label derived from counts while the file that names the phase is
     // unreadable is a guess wearing a fact's clothes. Say so instead.
-    if state.state_md_unreadable {
-        return unreadable_state_label(state.state_md_fault_position);
+    if facts.unreadable {
+        return Some(unreadable_state_label(facts.fault_position));
     }
-    let label = phase_display_label(state);
-    if state.state_md_recovered {
-        return format!("{RECOVERED_STATE_MARKER}{label}");
-    }
-    label
-}
-
-/// The phase label itself, before the recovered-state marker is considered.
-fn phase_display_label(state: &ProjectState) -> String {
     // ADR-2207: an explicit `current_phase_name` from STATE.md frontmatter is
     // the most accurate label; prefer it over the count-derived fallback.
-    if !state.current_phase_name.is_empty() {
-        return state.current_phase_name.clone();
-    }
-    if state.completed_phases >= state.total_phases && state.total_phases > 0 {
-        if !state.milestone.is_empty() {
-            return format!("{} Complete", state.milestone);
+    let label = if !facts.phase_name.is_empty() {
+        facts.phase_name.to_string()
+    } else if facts.completed >= facts.total && facts.total > 0 {
+        if facts.milestone.is_empty() {
+            "Complete".to_string()
+        } else {
+            format!("{} Complete", facts.milestone)
         }
-        return "Complete".to_string();
+    } else {
+        numbered()?
+    };
+    if facts.recovered {
+        return Some(format!("{RECOVERED_STATE_MARKER}{label}"));
     }
+    Some(label)
+}
+
+/// The label of the active phase, for a project whose documents do not name it.
+fn numbered_phase_label(state: &ProjectState) -> String {
     // A custom or bracket project's active phase is no `PhaseNum` (D-17): draw
     // the id the project writes, bare (`AUTH: Login`, `[GSD.02] 05: Real work`),
     // named by the roadmap row the identity layer finds for it. A numeric id
@@ -3057,7 +3107,6 @@ impl App {
                 if !self.ctx.is_registered_at(&alias, &state.project_root) {
                     return;
                 }
-                self.settle_first_load(&alias);
                 // Detect changes before replacing the old state.
                 // `changed` is true if there was no prior state (first load) or
                 // the freshly-parsed snapshot differs from the cached one.
@@ -3074,6 +3123,8 @@ impl App {
                     None => true,
                 };
                 self.ctx.project_states.insert(alias.clone(), *state);
+                self.settle_first_load(&alias);
+                self.ctx.loads.unranked.remove(&alias);
                 // A digest-only change (a UAT row flipped, a ruling made) must
                 // redraw and re-sort but never post `Updated:` (36 Pitfall 1).
                 // A late result for an unregistered alias must not outlive the
@@ -3119,6 +3170,7 @@ impl App {
             }
             // Startup answers (quick 261222-ih3): `src/startup.rs`.
             Action::InitialStateLoaded { alias, state } => self.on_initial_state(&alias, *state),
+            Action::ProjectSummaryLoaded { alias, summary } => self.on_summary(&alias, *summary),
             Action::ProjectLoadFailed { alias, root } => self.on_load_failed(&alias, &root),
             Action::WorktreesPruned { entries } => self.on_worktrees_pruned(&entries),
             Action::InstallDetected { global } => self.on_install_detected(global),
@@ -3870,6 +3922,7 @@ impl App {
                     && !self.ctx.owner_digests.contains_key(&alias)
                 {
                     self.ctx.owner_digest_failed.remove(&alias);
+                    self.ctx.loads.unranked.remove(&alias);
                     self.ctx.owner_digests.insert(alias, *digest);
                     self.ctx.recompute_filtered_aliases();
                     crate::ui::screens::inbox::reanchor(&mut self.ctx);
@@ -3880,6 +3933,9 @@ impl App {
             // arrive, so the inbox says `unreadable` instead of `loading`. Only
             // a storable alias without a digest enters the set (T-37-12).
             Action::OwnerDigestFailed { alias } => {
+                if self.ctx.loads.unranked.remove(&alias) {
+                    self.ctx.recompute_filtered_aliases();
+                }
                 if self.ctx.owner_digest_storable(&alias)
                     && !self.ctx.owner_digests.contains_key(&alias)
                     && self.ctx.owner_digest_failed.insert(alias)
@@ -4001,6 +4057,7 @@ impl App {
             let action = screen.handle_mouse(input, &mut self.ctx);
             self.process_screen_action(action);
         }
+        self.ctx.load_selected_first();
         self.needs_redraw = true;
     }
 
@@ -4043,6 +4100,7 @@ impl App {
             let action = screen.handle_key(code, modifiers, &mut self.ctx);
             self.process_screen_action(action);
         }
+        self.ctx.load_selected_first();
     }
 
     fn process_screen_action(&mut self, action: ScreenAction) {
@@ -7233,6 +7291,11 @@ mod tests {
             app.ctx.owner_digest_failed.insert(alias.to_string());
             app.ctx.loads.pending.insert(alias.to_string());
             app.ctx.loads.failed.insert(alias.to_string());
+            app.ctx.loads.unranked.insert(alias.to_string());
+            app.ctx.loads.summaries.insert(
+                alias.to_string(),
+                ProjectSummary::read(std::path::Path::new("/nonexistent/.planning")),
+            );
             app.ctx
                 .settle_pending
                 .insert(crate::ui::screens::settle_pending::PendingSettle::for_alias_test(alias));
@@ -7315,7 +7378,7 @@ mod tests {
             owner_copy_busy: _,
             // Alias-keyed (quick 261118-v6l): pruned with the registry, asserted below.
             settle_pending,
-            // Holds two alias sets (quick 261222-ih3): pruned, asserted below.
+            // Holds alias-keyed marks (quick 261222-ih3): pruned, asserted below.
             loads,
         } = &app.ctx;
 
@@ -7324,10 +7387,12 @@ mod tests {
         assert!(!archive_cache.has_alias(GONE), "archive_cache leaked");
         assert!(!owner_digests.contains_key(GONE), "owner_digests leaked");
         assert!(!owner_digest_failed.contains(GONE), "failed set leaked");
-        for marks in [&loads.pending, &loads.failed] {
+        for marks in [&loads.pending, &loads.failed, &loads.unranked] {
             assert!(!marks.contains(GONE), "a loader mark leaked");
             assert!(marks.contains(OBS_ALIAS));
         }
+        assert!(!loads.summaries.contains_key(GONE), "a summary leaked");
+        assert!(loads.summaries.contains_key(OBS_ALIAS));
         assert_eq!(
             settle_pending.len(),
             1,

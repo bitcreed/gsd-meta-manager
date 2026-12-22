@@ -6,11 +6,12 @@ use super::driver_run::MarkerClass;
 use super::help::HelpScreen;
 use super::{AppContext, Screen, ScreenAction, SortMode};
 use crate::app::{
-    classify_status, format_phase_display, format_workstream_display, project_status_category,
-    DetailSubView, StatusCategory,
+    classify_status, format_workstream_display, project_status_category, DetailSubView,
+    StatusCategory,
 };
 use crate::loader::LoadPhase;
 use crate::state_reader::disk_status::DiskStatus;
+use crate::state_reader::summary::ProjectSummary;
 use crate::state_reader::{ProjectPresence, ProjectState};
 use crate::ui::mouse::{ListRegion, MouseInput};
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -1104,8 +1105,11 @@ impl NormalScreen {
                     // No state is not an unknown state (quick 261222-ih3, D-04): the
                     // cells it would fill say the project is still loading, and a
                     // project that failed to load leaves them blank beside its
-                    // `load failed`.
+                    // `load failed`. The early summary fills Phase and Status with
+                    // what the full state will say too.
                     let load = ctx.load_phase(alias);
+                    let summary = ctx.summary(alias);
+                    let texts = ctx.row_texts(alias);
                     let missing = match load {
                         LoadPhase::Loading => {
                             Span::styled(PENDING_GLYPH, Style::default().fg(Color::DarkGray))
@@ -1113,11 +1117,10 @@ impl NormalScreen {
                         LoadPhase::Failed | LoadPhase::Settled => Span::raw(""),
                     };
 
-                    let status_str = match state {
-                        Some(s) if !s.status.is_empty() => s.status.clone(),
-                        Some(_) => "unknown".to_string(),
-                        None if load == LoadPhase::Failed => "load failed".to_string(),
-                        None => "loading".to_string(),
+                    let status_str = if texts.status.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        texts.status
                     };
 
                     // Every cell below carries values parsed out of the
@@ -1138,10 +1141,8 @@ impl NormalScreen {
                     // way `detail.rs`, `main.rs`'s CLI echoes and
                     // `LegacyRegistryKey`'s display already do. The census in
                     // `crate::ui::tests` is what keeps that true of the tree.
-                    let phase_cell: Span = match state {
-                        Some(s) => {
-                            Span::raw(crate::text::render_for_terminal(&format_phase_display(s)))
-                        }
+                    let phase_cell: Span = match &texts.phase {
+                        Some(label) => Span::raw(crate::text::render_for_terminal(label)),
                         None => missing.clone(),
                     };
 
@@ -1184,13 +1185,17 @@ impl NormalScreen {
                     // across the root and every workstream (most-attention /
                     // most-active wins), so a project whose root says
                     // `phase_complete` while a workstream is `executing` is not
-                    // painted as finished. No state at all is a failed load (red) or
-                    // one still running (dim).
+                    // painted as finished. Without a state a failed load is red, a
+                    // summary has its own status's color, and nothing yet is dim.
                     let row_color = match state {
                         Some(s) if s.presence != ProjectPresence::Present => Color::Red,
                         Some(s) => category_color(&project_status_category(s)),
                         None if load == LoadPhase::Failed => Color::Red,
-                        None => Color::DarkGray,
+                        None => match summary {
+                            Some(s) if s.presence != ProjectPresence::Present => Color::Red,
+                            Some(s) => status_color(&s.status),
+                            None => Color::DarkGray,
+                        },
                     };
 
                     // Build status cell: milestone complete, pipeline, or expanded
@@ -1198,8 +1203,15 @@ impl NormalScreen {
                     // "Milestone Complete" is GSD's own closing statement, not a count.
                     let is_milestone_complete = match state {
                         Some(s) => s.completed_phases >= s.total_phases && s.total_phases > 0,
-                        None => false,
+                        None => {
+                            load != LoadPhase::Failed
+                                && summary.is_some_and(ProjectSummary::milestone_complete)
+                        }
                     };
+                    let milestone = state
+                        .map(|s| &s.milestone)
+                        .or(summary.map(|s| &s.milestone))
+                        .filter(|milestone| !milestone.is_empty());
 
                     // While a project has agents to report, the running-agents
                     // summary wins the Status cell (D-C14) — no new column, no
@@ -1213,14 +1225,11 @@ impl NormalScreen {
                         summary
                     } else if is_milestone_complete {
                         // D-03: Show milestone name for completed milestones
-                        let milestone_text = match state {
-                            Some(s) if !s.milestone.is_empty() => {
-                                format!(
-                                    "{} Complete",
-                                    crate::text::render_for_terminal(&s.milestone)
-                                )
+                        let milestone_text = match milestone {
+                            Some(milestone) => {
+                                format!("{} Complete", crate::text::render_for_terminal(milestone))
                             }
-                            _ => "Complete".to_string(),
+                            None => "Complete".to_string(),
                         };
                         Line::from(Span::styled(
                             milestone_text,
@@ -1453,16 +1462,27 @@ fn summary_spans(ctx: &AppContext) -> Vec<Span<'static>> {
     let mut idle = 0u32;
     let mut complete = 0u32;
 
-    // A project without a state is in no category yet (quick 261222-ih3).
-    let loading = ctx
+    // A project without a full state counts as loading, and in the category of its
+    // summary's status once that is there (quick 261222-ih3).
+    let loading: Vec<&String> = ctx
         .config
         .projects
         .keys()
         .filter(|alias| ctx.load_phase(alias) == LoadPhase::Loading)
-        .count();
+        .collect();
+    let early = loading
+        .iter()
+        .filter_map(|alias| ctx.summary(alias))
+        .map(|summary| classify_status(&summary.status));
+    let loading = loading.len();
 
-    for state in ctx.project_states.values() {
-        match project_status_category(state) {
+    for category in ctx
+        .project_states
+        .values()
+        .map(project_status_category)
+        .chain(early)
+    {
+        match category {
             StatusCategory::Active => active += 1,
             StatusCategory::Blocked => blocked += 1,
             StatusCategory::Idle => idle += 1,

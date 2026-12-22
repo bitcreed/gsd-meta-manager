@@ -25,6 +25,7 @@ use crate::launch_target::{self, LaunchTargetError};
 use crate::loader::BACKGROUND_THREAD_PREFIX;
 use crate::registry;
 use crate::state_reader::gsd_install::{detect_gsd_install, GsdInstallStatus, InstallRoots};
+use crate::state_reader::summary::ProjectSummary;
 use crate::state_reader::ProjectState;
 use crate::ui::screens::AppContext;
 use crate::watcher::FileWatcher;
@@ -92,6 +93,7 @@ impl App {
     /// the user had drilled in (quick 260930-vvk, D-05).
     pub fn prepare_first_frame(&mut self, launch: Option<&str>) {
         self.ctx.loads.pending = self.ctx.config.projects.keys().cloned().collect();
+        self.ctx.loads.unranked = self.ctx.loads.pending.clone();
         self.ctx.recompute_filtered_aliases();
         let Some(alias) = launch else {
             return;
@@ -115,6 +117,7 @@ impl App {
         };
         loader.submit(|queue| {
             for (alias, root) in &projects {
+                queue.request_summary(alias, root, stale_days);
                 queue.request_initial(alias, root, stale_days);
             }
             if let Some(alias) = launch {
@@ -160,21 +163,29 @@ impl App {
 
     /// `InitialStateLoaded`: store a project's first state, silently, and ask for
     /// its owner digest.
+    ///
+    /// A state that is already there is newer and stays: a re-parse brought it, or
+    /// an edit of the queue, which brings no digest.
     pub(crate) fn on_initial_state(&mut self, alias: &str, state: ProjectState) {
-        if !self.ctx.is_registered_at(alias, &state.project_root)
-            || self.ctx.project_states.contains_key(alias)
-        {
+        if !self.ctx.is_registered_at(alias, &state.project_root) {
             return;
         }
         let root = state.project_root.clone();
-        self.ctx.project_states.insert(alias.to_string(), state);
+        if !self.ctx.project_states.contains_key(alias) {
+            // Without a state there was no digest of this project: one that is here
+            // belongs to an earlier registration of the alias, and would refuse the
+            // new one.
+            self.ctx.owner_digests.remove(alias);
+            self.ctx.owner_digest_failed.remove(alias);
+            self.ctx.project_states.insert(alias.to_string(), state);
+        }
         self.settle_first_load(alias);
-        // Without a state there was no digest of this project: one that is here
-        // belongs to an earlier registration of the alias, and would refuse the
-        // new one.
-        self.ctx.owner_digests.remove(alias);
-        self.ctx.owner_digest_failed.remove(alias);
-        self.ctx.schedule_owner_digest(alias, &root);
+        if self.ctx.owner_state_unavailable(alias) {
+            // No digest will come for a folder that is gone (WR-01).
+            self.ctx.loads.unranked.remove(alias);
+        } else if !self.ctx.owner_digests.contains_key(alias) {
+            self.ctx.schedule_owner_digest(alias, &root);
+        }
         self.ctx.recompute_filtered_aliases();
         crate::ui::screens::inbox::reanchor(&mut self.ctx);
         self.needs_redraw = true;
@@ -185,6 +196,21 @@ impl App {
     pub(crate) fn settle_first_load(&mut self, alias: &str) {
         self.ctx.loads.pending.remove(alias);
         self.ctx.loads.failed.remove(alias);
+        self.ctx.loads.summaries.remove(alias);
+        crate::ui::screens::detail::open_docs_when_loaded(alias, &mut self.ctx);
+    }
+
+    /// `ProjectSummaryLoaded`: early values for a row that has none. One that comes
+    /// after the full state is stale and is dropped.
+    pub(crate) fn on_summary(&mut self, alias: &str, summary: ProjectSummary) {
+        if !self.ctx.is_registered_at(alias, &summary.project_root)
+            || self.ctx.project_states.contains_key(alias)
+        {
+            return;
+        }
+        self.ctx.loads.summaries.insert(alias.to_string(), summary);
+        self.ctx.recompute_filtered_aliases();
+        self.needs_redraw = true;
     }
 
     /// `ProjectLoadFailed`: the parse panicked. An earlier state stays on screen;
@@ -194,6 +220,7 @@ impl App {
             return;
         }
         self.ctx.loads.pending.remove(alias);
+        self.ctx.loads.unranked.remove(alias);
         self.ctx.loads.failed.insert(alias.to_string());
         // No digest is on its way either: the inbox says `unreadable`.
         self.ctx.owner_digest_failed.insert(alias.to_string());
@@ -475,6 +502,35 @@ mod tests {
         }
     }
 
+    /// D-04 for the project view: a tab whose content comes from the project's state
+    /// says that it is loading, and no tab says that something is missing.
+    fn assert_no_tab_claims_anything(app: &mut App) {
+        for (digit, from_state) in [
+            ('1', true),
+            ('2', true),
+            ('4', false),
+            ('5', true),
+            ('6', false),
+            ('7', false),
+            ('8', true),
+        ] {
+            press(app, KeyCode::Char(digit));
+            let screen = draw(app);
+            for wrong in [
+                "No state data",
+                "No phases",
+                "Queue empty",
+                "(empty directory)",
+            ] {
+                assert!(!screen.contains(wrong), "tab {digit}: {wrong}\n{screen}");
+            }
+            assert!(
+                !from_state || screen.contains("Loading..."),
+                "tab {digit}\n{screen}"
+            );
+        }
+    }
+
     /// Everything the workers sent, until nothing comes for a while.
     fn settle(app: &mut App, rx: &mut UnboundedReceiver<Action>, until: impl Fn(&App) -> bool) {
         let deadline = Instant::now() + std::time::Duration::from_secs(60);
@@ -545,6 +601,11 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.screen_stack.last().unwrap().name(), "detail");
         assert!(draw(&mut app).contains("alder"));
+        // The History tab starts its git job on the runtime.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let entered = runtime.enter();
+        assert_no_tab_claims_anything(&mut app);
+        drop(entered);
         leave_detail(&mut app);
         press(&mut app, KeyCode::Char('q'));
         assert!(app.should_quit);
@@ -566,6 +627,151 @@ mod tests {
         let loaded = draw(&mut app);
         assert!(!loaded.contains("loading"), "{loaded}");
         assert!(row(&loaded, "zebra").contains("Core"), "{loaded}");
+    }
+
+    /// The aliases a worker takes, in order, as `S`ummary, `F`ull and `D`igest jobs.
+    /// Every job waits for one message (or for the end) of the returned sender.
+    fn stepped_reader() -> (Reader, mpsc::Receiver<String>, mpsc::Sender<()>) {
+        let (jobs_tx, jobs) = mpsc::channel();
+        let (step, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let reader: Reader = Arc::new(move |job: &Job| {
+            let kind = match job.kind {
+                JobKind::Summary => 'S',
+                JobKind::Full { .. } => 'F',
+                JobKind::Digest(_) => 'D',
+            };
+            jobs_tx.send(format!("{kind} {}", job.alias)).unwrap();
+            let _ = gate.lock().unwrap().recv();
+            crate::loader::read(job)
+        });
+        (reader, jobs, step)
+    }
+
+    /// D-02: without a launch target every row gets its summary before any project
+    /// is parsed, and the project the cursor is on is loaded next.
+    #[test]
+    fn summaries_come_first_and_the_selected_project_jumps_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(dir.path(), &["proj-a", "proj-b", "proj-c", "proj-d"]);
+        app.prepare_first_frame(None);
+        let (reader, jobs, step) = stepped_reader();
+        let mut rx = connect(&mut app, reader);
+        app.start_loader(None);
+        let next = || {
+            jobs.recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap()
+        };
+        assert_eq!(next(), "S proj-a");
+        for expected in ["S proj-b", "S proj-c", "S proj-d", "F proj-a"] {
+            step.send(()).unwrap();
+            assert_eq!(next(), expected);
+        }
+
+        // The four summaries are in: Phase and Status are filled, the rest waits.
+        settle(&mut app, &mut rx, |app| app.ctx.loads.summaries.len() == 4);
+        assert!(app.ctx.project_states.is_empty());
+        let screen = draw(&mut app);
+        for alias in ["proj-a", "proj-b", "proj-c", "proj-d"] {
+            let row = row(&screen, alias);
+            assert!(row.contains("Core") && row.contains("executing"), "{row}");
+            assert!(row.contains(crate::ui::glyphs::MIDLINE_ELLIPSIS), "{row}");
+        }
+        assert!(screen.contains("4 loading"), "{screen}");
+        assert!(screen.contains("4 active"), "{screen}");
+
+        // The cursor moves to `d` while `a` is being read: `d` is next, not `b`.
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        assert_eq!(app.ctx.selected_alias().as_deref(), Some("proj-d"));
+        step.send(()).unwrap();
+        assert_eq!(next(), "F proj-d");
+
+        drop(step);
+        settle(&mut app, &mut rx, |app| {
+            app.ctx.owner_digests.len() == 4 && app.ctx.loads.pending.is_empty()
+        });
+        assert!(app.ctx.loads.summaries.is_empty(), "replaced by the states");
+        assert!(app.ctx.loads.unranked.is_empty());
+        let screen = draw(&mut app);
+        assert!(row(&screen, "proj-a").contains("Core"), "{screen}");
+        assert!(!screen.contains("loading"), "{screen}");
+    }
+
+    /// D-04: results that arrive one after the other never reorder the rows; the
+    /// attention order is applied once, and the selection follows its project.
+    #[test]
+    fn attention_order_is_applied_once_when_the_batch_is_ranked() {
+        let dir = tempfile::tempdir().unwrap();
+        let aliases = ["a", "b", "c", "gone"];
+        let mut app = app_with(dir.path(), &aliases);
+        std::fs::remove_dir_all(dir.path().join("gone")).unwrap();
+        app.ctx.sort_mode = crate::ui::screens::SortMode::AttentionFirst;
+        app.prepare_first_frame(None);
+        assert_eq!(app.ctx.selected_alias().as_deref(), Some("a"));
+
+        // `c` needs a human: with its state alone it would jump to the top.
+        let state = |alias: &str| {
+            let mut state =
+                crate::state_reader::parse_project_state(&dir.path().join(alias).join(".planning"));
+            state.paused = alias == "c";
+            Box::new(state)
+        };
+        for alias in ["c", "gone", "b", "a"] {
+            app.update(Action::InitialStateLoaded {
+                alias: alias.to_string(),
+                state: state(alias),
+            });
+            assert_eq!(
+                app.ctx.filtered_aliases, aliases,
+                "after the state of {alias}"
+            );
+        }
+        assert_eq!(
+            app.ctx.loads.unranked.len(),
+            3,
+            "a missing folder has no digest"
+        );
+        for alias in ["c", "b"] {
+            app.update(Action::OwnerDigestLoaded {
+                alias: alias.to_string(),
+                digest: Default::default(),
+            });
+            assert_eq!(
+                app.ctx.filtered_aliases, aliases,
+                "after the digest of {alias}"
+            );
+        }
+        app.update(Action::OwnerDigestFailed {
+            alias: "a".to_string(),
+        });
+        assert_eq!(app.ctx.filtered_aliases[0], "c", "ranked at last");
+        assert_eq!(app.ctx.selected_alias().as_deref(), Some("a"));
+    }
+
+    /// The Docs tab opens on the active phase's directory, which only the state
+    /// knows: opened early, it fills in when the state lands.
+    #[test]
+    fn a_docs_tab_opened_early_fills_in_when_the_state_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(dir.path(), &["a"]);
+        let plan = dir.path().join("a/.planning/phases/01-core/01-01-PLAN.md");
+        std::fs::write(plan, "# Plan\n").unwrap();
+        app.prepare_first_frame(Some("a"));
+        app.ctx
+            .detail_sub_view_per_project
+            .insert("a".to_string(), crate::app::DetailSubView::Browse);
+        let early = draw(&mut app);
+        assert!(early.contains("Loading..."), "{early}");
+        let planning = dir.path().join("a/.planning");
+        app.update(Action::InitialStateLoaded {
+            alias: "a".to_string(),
+            state: Box::new(crate::state_reader::parse_project_state(&planning)),
+        });
+        let loaded = draw(&mut app);
+        assert!(loaded.contains("01-01-PLAN.md"), "{loaded}");
+        assert!(!loaded.contains("Loading..."), "{loaded}");
     }
 
     /// T-ih3-02: a parse that panics is `load failed`, not loading forever, the
@@ -632,6 +838,14 @@ mod tests {
             alias: "gone".to_string(),
             state: state("gone", "wrong"),
         });
+        let summary = |root: &str| Action::ProjectSummaryLoaded {
+            alias: "a".to_string(),
+            summary: Box::new(ProjectSummary::read(
+                &dir.path().join(root).join(".planning"),
+            )),
+        };
+        app.update(summary("elsewhere"));
+        assert!(app.ctx.loads.summaries.is_empty());
         assert!(app.ctx.project_states.is_empty());
         assert_eq!(app.ctx.load_phase("a"), LoadPhase::Loading);
 
@@ -645,6 +859,8 @@ mod tests {
             alias: "a".to_string(),
             state: state("a", "older"),
         });
+        app.update(summary("a"));
+        assert!(app.ctx.loads.summaries.is_empty(), "a stale summary");
         assert_eq!(app.ctx.project_states["a"].status, "newer");
         app.update(Action::ProjectLoadFailed {
             alias: "a".to_string(),
