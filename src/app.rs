@@ -2745,7 +2745,7 @@ impl App {
             let fresh = changed_config(&path, &last_stamp).map(|config| {
                 (
                     serde_json::to_value(&config),
-                    FreshConfig::read(config, &known),
+                    FreshConfig::read_with_states(config, &known),
                 )
             });
             Box::new(move |ctx| {
@@ -2815,7 +2815,7 @@ impl App {
                     (probe, probed)
                 }
             };
-            let fresh = FreshConfig::read(fresh, &known);
+            let fresh = FreshConfig::read_with_states(fresh, &known);
             Box::new(move |ctx| {
                 ctx.adopt_config(fresh);
                 for (alias, path) in &added {
@@ -3147,13 +3147,11 @@ impl App {
                 }
                 // The reparse is what a settle waits on (quick 261118-v6l, I-1): step
                 // this alias's pending badges from the file change and the digest.
-                if crate::ui::screens::settle_pending::on_refresh(
+                crate::ui::screens::settle_pending::on_refresh(
                     &mut self.ctx,
                     &alias,
                     std::time::Instant::now(),
-                ) {
-                    self.needs_redraw = true;
-                }
+                );
                 if changed || digest_changed {
                     self.ctx.recompute_filtered_aliases();
                     crate::ui::screens::inbox::reanchor(&mut self.ctx);
@@ -6102,6 +6100,8 @@ mod tests {
         app.needs_redraw = false;
         app.update(planning_change(root));
         deliver_reparse(&mut app, &mut rx).await;
+        let done = crate::background::testing::next_done(&mut rx).await;
+        app.update(Action::BackgroundDone(done));
         assert!(matches!(
             app.ctx.settle_pending.entries()[0].stage,
             Stage::Done { .. }

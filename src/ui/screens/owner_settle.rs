@@ -35,7 +35,7 @@ use crate::ui::screens::{AppContext, ScreenAction};
 use std::path::{Path, PathBuf};
 
 use super::ack_confirm::AckHost;
-use super::owner_actions::active_workstream_is_set;
+use super::owner_actions::{active_workstream_is_set, KeyJob};
 use super::owner_block::{self, GroupKey};
 use super::settle_pending;
 use super::settle_popup::SettleChooserScreen;
@@ -828,19 +828,28 @@ pub(crate) fn move_target(
 }
 
 /// `x` on the row `key` (and one check `item`, if any) of `alias`: the chooser over
-/// `host`, or the status line that says why not. **Called from key arms only**: it
-/// reads one pointer file and starts nothing.
+/// `host`, or the status line that says why not. **Called from key arms only**; it
+/// starts nothing.
 pub(crate) fn settle_open(
     ctx: &AppContext,
     alias: &str,
     key: &GroupKey,
     item: Option<&str>,
     host: AckHost,
-) -> Result<ScreenAction, String> {
-    let draft = resolve_draft(ctx, alias, key, item)()?;
-    Ok(ScreenAction::Push(Box::new(SettleChooserScreen::new(
-        host, draft,
-    ))))
+) -> Result<KeyJob, String> {
+    const PREPARE: Job = Job::read("prepare settle").one_at_a_time("Still preparing the last one");
+    // What no file can change is said at once.
+    draft_with_pointer(ctx, alias, key, item, false)?;
+    let draft = resolve_draft(ctx, alias, key, item);
+    Ok(Box::new(move |ctx| {
+        ctx.run_in_background(PREPARE, move || {
+            let draft = draft();
+            Box::new(move |_| match draft {
+                Ok(draft) => ScreenAction::Push(Box::new(SettleChooserScreen::new(host, draft))),
+                Err(message) => ScreenAction::SetStatusMessage(message),
+            })
+        })
+    }))
 }
 
 /// Yes re-checks what the popup showed (T-39-04): the row, found again by its

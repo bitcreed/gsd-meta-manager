@@ -10,6 +10,7 @@ pub mod driver_launch;
 pub mod driver_run;
 pub mod driver_steer;
 pub mod enqueue;
+mod file_views;
 pub mod help;
 pub mod inbox;
 pub mod normal;
@@ -1296,7 +1297,10 @@ impl FreshConfig {
     /// Parse every project of `config` that `known` ([`AppContext::known_projects`])
     /// does not have at the same path. Takes up to a second per project: not for the UI
     /// thread.
-    pub fn read(config: crate::config::Config, known: &HashMap<String, PathBuf>) -> FreshConfig {
+    pub fn read_with_states(
+        config: crate::config::Config,
+        known: &HashMap<String, PathBuf>,
+    ) -> FreshConfig {
         let read_at = std::time::SystemTime::now();
         let states = config
             .projects
@@ -1993,12 +1997,9 @@ impl AppContext {
 
     /// Run gsd-core's acknowledge writer for `req` on a blocking task (37 D-15,
     /// D-16) and answer with [`crate::action::Action::OwnerAcknowledged`].
-    pub(crate) fn start_owner_acknowledge(&mut self, req: owner_actions::AckRequest) {
-        self.start_owner_acknowledge_with(req, owner_actions::run_ack);
-    }
-
-    /// [`Self::start_owner_acknowledge`] with the runner injected, so a test never
-    /// starts a real child.
+    ///
+    /// `run` is [`owner_actions::run_ack`], or a stand-in, so a test never starts a real
+    /// child.
     ///
     /// Refuses visibly without an event channel (the result could not be reported),
     /// refuses a second run for the same `(alias, project-relative file)`, then marks the file busy,
@@ -2450,7 +2451,7 @@ impl AppContext {
         self.needs_redraw = true;
     }
 
-    /// The registered projects by alias, for [`FreshConfig::read`].
+    /// The registered projects by alias, for [`FreshConfig::read_with_states`].
     pub fn known_projects(&self) -> HashMap<String, PathBuf> {
         self.config
             .projects
@@ -2477,7 +2478,7 @@ impl AppContext {
         self.needs_redraw = true;
         self.run_in_background(job, move || {
             let updated = crate::config::update_config(&path, change)
-                .map(|(config, outcome)| (FreshConfig::read(config, &known), outcome));
+                .map(|(config, outcome)| (FreshConfig::read_with_states(config, &known), outcome));
             Box::new(move |ctx| {
                 ctx.needs_redraw = true;
                 match updated {
@@ -2984,6 +2985,18 @@ mod tests {
     /// here on purpose: the sort and filter behaviour under test is this
     /// module's, so its fixture belongs beside it rather than being borrowed
     /// from a screen's test module.
+    /// What the app does with a message that `action` carries: it goes to the status
+    /// line.
+    pub(super) fn said(ctx: &mut AppContext, action: ScreenAction) -> ScreenAction {
+        match action {
+            ScreenAction::SetStatusMessage(message) => {
+                ctx.status_message = Some((message, std::time::Instant::now()));
+                ScreenAction::None
+            }
+            action => action,
+        }
+    }
+
     /// `pub(super)` so the render-escape guard's probe fixtures reuse THIS
     /// fixture rather than growing a sixth full-field `AppContext` literal
     /// beside it.
@@ -4097,7 +4110,7 @@ mod tests {
                 extra: Default::default(),
             },
         );
-        let fresh = FreshConfig::read(fresh, &ctx.known_projects());
+        let fresh = FreshConfig::read_with_states(fresh, &ctx.known_projects());
         ctx.adopt_config(fresh);
 
         assert!(ctx.project_states.contains_key("new"));
@@ -4130,7 +4143,7 @@ mod tests {
             },
         );
         let known = HashMap::from([("new".to_string(), dir.path().to_path_buf())]);
-        ctx.adopt_config(FreshConfig::read(config, &known));
+        ctx.adopt_config(FreshConfig::read_with_states(config, &known));
 
         assert!(ctx.config.projects.contains_key("new"));
         assert!(!ctx.project_states.contains_key("new"));
@@ -4152,7 +4165,7 @@ mod tests {
         ctx.table_state.select(Some(0));
         let mut fresh = ctx.config.clone();
         fresh.projects.clear();
-        let fresh = FreshConfig::read(fresh, &ctx.known_projects());
+        let fresh = FreshConfig::read_with_states(fresh, &ctx.known_projects());
         ctx.adopt_config(fresh);
         assert!(ctx.filtered_aliases.is_empty());
         assert_eq!(ctx.table_state.selected(), None);

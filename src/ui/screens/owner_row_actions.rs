@@ -1757,7 +1757,7 @@ mod tests {
             "the key prints the model's text"
         );
         assert_eq!(
-            owner_actions::ack_request(&ctx, ALIAS, &row.group).err(),
+            owner_actions::ack_request_now(&ctx, ALIAS, &row.group).err(),
             Some(refusal.to_owned())
         );
         let footer = text(&footer_spans(
@@ -1792,7 +1792,7 @@ mod tests {
             Some(refusal.to_owned())
         );
         assert_eq!(
-            owner_actions::ack_request(&ctx, ALIAS, &row.group).err(),
+            owner_actions::ack_request_now(&ctx, ALIAS, &row.group).err(),
             Some(refusal.to_owned())
         );
 
@@ -1813,7 +1813,7 @@ mod tests {
             "record whole phase as skipped, asks first",
         );
         assert_eq!(
-            owner_actions::ack_request(&ctx, ALIAS, &row.group).err(),
+            owner_actions::ack_request_now(&ctx, ALIAS, &row.group).err(),
             Some(refusal.to_owned())
         );
 

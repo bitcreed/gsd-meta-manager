@@ -1,5 +1,6 @@
 use super::driver_confirm::{DriverAction, DriverConfirmScreen};
 use super::enqueue::EnqueueScreen;
+use super::file_views;
 use super::help::HelpScreen;
 use super::owner_actions;
 use super::owner_block;
@@ -2152,8 +2153,8 @@ impl DetailScreen {
     /// `e` in the Waves pane: open the plan under the cursor in `$EDITOR` at
     /// its `<objective>` line (D-01).
     ///
-    /// Key-time I/O, like the Backlog `e`; render-time I/O stays forbidden.
-    /// The path is the scanned stem joined to the phase directory
+    /// The path is looked up in the background, and the answer opens the editor. It
+    /// is the scanned stem joined to the phase directory
     /// `find_phase_dir` resolves, and must be an existing FILE whose parent IS
     /// that directory (T-2l4-02) — a stem carrying a separator or `..` fails
     /// that and gets the status message instead. `None` (with no plans at all)
@@ -2175,46 +2176,59 @@ impl DetailScreen {
                 "Move to a plan row to edit its PLAN.md".to_string(),
             ));
         };
+        let no_plan =
+            || ScreenAction::SetStatusMessage("No PLAN.md found for this plan".to_string());
         let p = &model.waves[wave].plans[plan];
         // A worktree-sourced pane opens the HOLDER's file, never a path in main
         // (quick 261014-0jv, T-0jv-02); the parent-equality guard below is the
         // same one that protects the main-sourced path.
-        let phase_dir = match &model.worktree {
-            Some(wt) => Some(wt.phase_dir.clone()),
-            None => ctx.config.projects.get(&self.alias).and_then(|project| {
-                // A workstream's phases live under ITS planning directory; the
-                // project's `phases/` may hold a same-numbered phase of its own.
-                let mut planning = project.path.join(".planning");
-                if let Some(name) = &model.workstream {
-                    planning = planning.join("workstreams").join(name);
+        let phase_dir: Box<dyn FnOnce() -> Option<std::path::PathBuf> + Send> =
+            match &model.worktree {
+                Some(wt) => {
+                    let dir = wt.phase_dir.clone();
+                    Box::new(move || Some(dir))
                 }
-                // The directory is found under the scope's own identity, so a
-                // custom `CCM-AUTH-login` or a bracket `GSD.02-05-real-work`
-                // resolves (D-15).
-                let scope = crate::state_reader::owner_items::scope_state(
-                    ctx.project_states.get(&self.alias)?,
-                    model.workstream.as_deref(),
-                );
-                crate::state_reader::disk_status::find_phase_dir_with(
-                    &planning,
-                    &model.phase_number,
-                    &scope.identity,
-                )
-            }),
-        };
-        let target = phase_dir.and_then(|dir| {
-            let name = if p.id.is_empty() {
-                "PLAN.md".to_string()
-            } else {
-                format!("{}-PLAN.md", p.id)
+                None => {
+                    let project = ctx.config.projects.get(&self.alias);
+                    let state = ctx.project_states.get(&self.alias);
+                    let (Some(project), Some(state)) = (project, state) else {
+                        return Some(no_plan());
+                    };
+                    // A workstream's phases live under ITS planning directory; the
+                    // project's `phases/` may hold a same-numbered phase of its own.
+                    let mut planning = project.path.join(".planning");
+                    if let Some(name) = &model.workstream {
+                        planning = planning.join("workstreams").join(name);
+                    }
+                    // The directory is found under the scope's own identity, so a
+                    // custom `CCM-AUTH-login` or a bracket `GSD.02-05-real-work`
+                    // resolves (D-15).
+                    let workstream = model.workstream.as_deref();
+                    let scope = crate::state_reader::owner_items::scope_state(state, workstream);
+                    let identity = scope.identity.clone();
+                    let number = model.phase_number.clone();
+                    Box::new(move || {
+                        use crate::state_reader::disk_status::find_phase_dir_with;
+                        find_phase_dir_with(&planning, &number, &identity)
+                    })
+                }
             };
-            let path = dir.join(name);
-            (path.is_file() && path.parent() == Some(dir.as_path())).then_some(path)
-        });
-        Some(match target {
-            Some(path) => ScreenAction::SuspendAndEdit(path, p.objective_line),
-            None => ScreenAction::SetStatusMessage("No PLAN.md found for this plan".to_string()),
-        })
+        let name = if p.id.is_empty() {
+            "PLAN.md".to_string()
+        } else {
+            format!("{}-PLAN.md", p.id)
+        };
+        let line = p.objective_line;
+        Some(ctx.run_in_background(FIND_FILE, move || {
+            let path = phase_dir().and_then(|dir| {
+                let path = dir.join(name);
+                (path.is_file() && path.parent() == Some(dir.as_path())).then_some(path)
+            });
+            Box::new(move |_| match path {
+                Some(path) => ScreenAction::SuspendAndEdit(path, line),
+                None => no_plan(),
+            })
+        }))
     }
 
     /// A key while the Waves pane has the keyboard ([inferred I-5]).
@@ -2518,7 +2532,7 @@ impl DetailScreen {
     /// the inbox's `x` calls, drawn over this detail view. The fold line says what
     /// to select; every other refusal comes from the target builder.
     fn owner_settle(&mut self, ctx: &mut AppContext) -> ScreenAction {
-        let outcome = {
+        let outcome: Result<owner_actions::KeyJob, String> = {
             let Some(digest) = ctx.owner_digest(&self.alias) else {
                 return ScreenAction::None;
             };
@@ -2546,14 +2560,17 @@ impl DetailScreen {
                         Some((src, words))
                     });
                     match pending {
-                        Some((src, words)) => Ok(ScreenAction::Push(Box::new(
-                            super::settle_popup::SettleStopScreen::new(
-                                super::ack_confirm::AckHost::Detail(self.alias.clone()),
-                                self.alias.clone(),
-                                src,
-                                words,
-                            ),
-                        ))),
+                        Some((src, words)) => {
+                            let alias = self.alias.clone();
+                            Ok(Box::new(move |_| {
+                                let host = super::ack_confirm::AckHost::Detail(alias.clone());
+                                ScreenAction::Push(Box::new(
+                                    super::settle_popup::SettleStopScreen::new(
+                                        host, alias, src, words,
+                                    ),
+                                ))
+                            }))
+                        }
                         None => super::owner_settle::settle_open(
                             ctx,
                             &self.alias,
@@ -2567,7 +2584,7 @@ impl DetailScreen {
         };
         ctx.needs_redraw = true;
         match outcome {
-            Ok(action) => action,
+            Ok(job) => job(ctx),
             Err(message) => {
                 ctx.status_message = Some((message, std::time::Instant::now()));
                 ScreenAction::None
@@ -2667,7 +2684,7 @@ impl DetailScreen {
         };
         ctx.needs_redraw = true;
         match outcome {
-            Ok(action) => action,
+            Ok(job) => job(ctx),
             Err(message) => {
                 ctx.status_message = Some((message, std::time::Instant::now()));
                 ScreenAction::None
@@ -2704,7 +2721,7 @@ impl DetailScreen {
         };
         ctx.needs_redraw = true;
         match outcome {
-            Ok(action) => action,
+            Ok(job) => job(ctx),
             Err(message) => {
                 ctx.status_message = Some((message, std::time::Instant::now()));
                 ScreenAction::None
@@ -2764,7 +2781,7 @@ impl DetailScreen {
         };
         ctx.needs_redraw = true;
         match outcome {
-            Ok(action) => action,
+            Ok(job) => job(ctx),
             Err(message) => {
                 ctx.status_message = Some((message, std::time::Instant::now()));
                 ScreenAction::None
@@ -4590,16 +4607,8 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
             .insert(tab_index(&new_view), new_view.clone());
     }
 
-    // Load data for backlog tab synchronously (fast filesystem reads)
     if new_view == DetailSubView::Backlog {
-        let cache = ctx.view_cache.entry(alias.to_string()).or_default();
-        if cache.backlog_items.is_empty() && !cache.loading_backlog {
-            if let Some(project) = ctx.config.projects.get(alias) {
-                let planning_dir = project.path.join(".planning");
-                let items = backlog::parse_backlog_items(&planning_dir);
-                cache.backlog_items = items;
-            }
-        }
+        file_views::load_backlog(ctx, alias);
     }
 
     // Load data for git tab asynchronously
@@ -4636,23 +4645,8 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
 
     // Load config.json + ~/.gsd/defaults.json for defaults tab
     if new_view == DetailSubView::Defaults {
+        file_views::open_settings(ctx, alias, None);
         let cache = ctx.view_cache.entry(alias.to_string()).or_default();
-        if let Some(project) = ctx.config.projects.get(alias) {
-            let config_path = project.path.join(".planning/config.json");
-            if let Ok(content) = std::fs::read_to_string(&config_path) {
-                cache.defaults_config =
-                    crate::state_reader::config_json::parse_gsd_config(&content);
-            } else {
-                cache.defaults_config = None;
-            }
-        }
-        // The global file is resolved once here and stored, so the file the
-        // tab loads is the file it writes (quick 260927-t3s, I-7).
-        cache.defaults_user_path = crate::state_reader::config_json::user_defaults_path();
-        cache.defaults_user_config = cache
-            .defaults_user_path
-            .as_deref()
-            .and_then(crate::state_reader::config_json::load_user_defaults_from);
         cache.defaults_selected = 0;
         cache.defaults_editing = None;
         cache.defaults_dropdown_selected = 0;
@@ -4673,23 +4667,7 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
     // the entry list. Re-running this on subsequent visits would wipe any
     // navigation state, so we only run it when `browser_current_dir` is None.
     if new_view == DetailSubView::Browse {
-        let project_path = ctx.config.projects.get(alias).map(|p| p.path.clone());
-        let project_state = ctx.project_states.get(alias).cloned();
-        let cache = ctx.view_cache.entry(alias.to_string()).or_default();
-        if cache.browser_current_dir.is_none() {
-            if let (Some(path), Some(state)) = (project_path, project_state) {
-                let planning_dir = path.join(".planning");
-                let entry_dir = crate::browser::resolve_active_phase_dir(&planning_dir, &state);
-                cache.browser_entries =
-                    crate::browser::list_docs_dir(&entry_dir, Some(&planning_dir));
-                cache.browser_root = Some(planning_dir);
-                cache.browser_entry_dir = Some(entry_dir.clone());
-                cache.browser_current_dir = Some(entry_dir);
-                cache.browser_selected = 0;
-                cache.browser_scroll_offset = 0;
-                cache.browser_depth = crate::browser::BrowserDepth::List;
-            }
-        }
+        file_views::open_docs(ctx, alias);
     }
 
     // Load this project's launcher runs for the Driver tab, off the render thread.
@@ -5066,12 +5044,7 @@ impl Screen for DetailScreen {
                                 if current != root {
                                     if let Some(parent) = current.parent() {
                                         let parent = parent.to_path_buf();
-                                        cache.browser_entries =
-                                            crate::browser::list_docs_dir(&parent, Some(&root));
-                                        cache.browser_current_dir = Some(parent);
-                                        cache.browser_selected = 0;
-                                        cache.browser_scroll_offset = 0;
-                                        ctx.needs_redraw = true;
+                                        file_views::open_docs_dir(ctx, &self.alias, parent);
                                         return ScreenAction::None;
                                     }
                                 }
@@ -5831,31 +5804,7 @@ impl Screen for DetailScreen {
                             cache.backlog_scroll = 0;
                             // Load content if expanding and not yet loaded
                             if cache.backlog_expanded {
-                                let selected = cache.backlog_selected;
-                                if let Some(item) = cache.backlog_items.get(selected) {
-                                    if item.content.is_none() {
-                                        if let Some(project) = ctx.config.projects.get(&self.alias)
-                                        {
-                                            let planning_dir = project.path.join(".planning");
-                                            // A PATH SEGMENT — the directory to
-                                            // read from — so the raw bytes are
-                                            // what the filesystem needs.
-                                            let content = backlog::load_backlog_content(
-                                                &planning_dir,
-                                                item.dir_name.as_raw_for_logic_only(),
-                                            );
-                                            if let Some(content) = content {
-                                                // A file BODY read off disk;
-                                                // the carrier travels with it.
-                                                cache.backlog_items[selected].content = Some(
-                                                    crate::text::Untrusted::from_untrusted_source(
-                                                        content,
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
+                                file_views::load_backlog_item(ctx, &self.alias);
                             }
                             ctx.needs_redraw = true;
                         }
@@ -6025,9 +5974,7 @@ impl Screen for DetailScreen {
                                             file_idx: selected,
                                         };
                                         cache.archive_scroll_offset = 0;
-                                        cache.archive_file_content =
-                                            Some(crate::archive::read_archive_file(&path));
-                                        cache.archive_file_path = Some(path.clone());
+                                        file_views::load_archive_file(ctx, &self.alias, path);
                                     } else {
                                         // Selected a phase
                                         let phase_idx = selected - top_count;
@@ -6056,9 +6003,7 @@ impl Screen for DetailScreen {
                                                 file_idx: selected,
                                             };
                                             cache.archive_scroll_offset = 0;
-                                            cache.archive_file_content =
-                                                Some(crate::archive::read_archive_file(&path));
-                                            cache.archive_file_path = Some(path.clone());
+                                            file_views::load_archive_file(ctx, &self.alias, path);
                                             ctx.needs_redraw = true;
                                         }
                                     }
@@ -6155,20 +6100,9 @@ impl Screen for DetailScreen {
                         let entry = cache.browser_entries.get(cache.browser_selected).cloned();
                         if let Some(entry) = entry {
                             if entry.is_dir {
-                                cache.browser_entries = crate::browser::list_docs_dir(
-                                    &entry.path,
-                                    cache.browser_root.as_deref(),
-                                );
-                                cache.browser_current_dir = Some(entry.path);
-                                cache.browser_selected = 0;
-                                cache.browser_scroll_offset = 0;
+                                file_views::open_docs_dir(ctx, &self.alias, entry.path);
                             } else {
-                                cache.browser_file_content =
-                                    Some(crate::browser::read_md_file(&entry.path));
-                                cache.browser_file_path = Some(entry.path.clone());
-                                cache.browser_file_name = Some(entry.name.clone());
-                                cache.browser_depth = crate::browser::BrowserDepth::View;
-                                cache.browser_scroll_offset = 0;
+                                file_views::open_docs_file(ctx, &self.alias, entry);
                             }
                             ctx.needs_redraw = true;
                         }
@@ -6182,14 +6116,7 @@ impl Screen for DetailScreen {
             KeyCode::Char('g') if current_view == DetailSubView::Browse => {
                 let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                 if let Some(root) = cache.browser_root.clone() {
-                    cache.browser_entries = crate::browser::list_docs_dir(&root, Some(&root));
-                    cache.browser_current_dir = Some(root);
-                    cache.browser_selected = 0;
-                    cache.browser_scroll_offset = 0;
-                    cache.browser_depth = crate::browser::BrowserDepth::List;
-                    cache.browser_file_content = None;
-                    cache.browser_file_name = None;
-                    ctx.needs_redraw = true;
+                    file_views::open_docs_dir(ctx, &self.alias, root);
                 }
                 ScreenAction::None
             }
@@ -6197,15 +6124,7 @@ impl Screen for DetailScreen {
             KeyCode::Char('p') if current_view == DetailSubView::Browse => {
                 let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                 if let Some(entry_dir) = cache.browser_entry_dir.clone() {
-                    cache.browser_entries =
-                        crate::browser::list_docs_dir(&entry_dir, cache.browser_root.as_deref());
-                    cache.browser_current_dir = Some(entry_dir);
-                    cache.browser_selected = 0;
-                    cache.browser_scroll_offset = 0;
-                    cache.browser_depth = crate::browser::BrowserDepth::List;
-                    cache.browser_file_content = None;
-                    cache.browser_file_name = None;
-                    ctx.needs_redraw = true;
+                    file_views::open_docs_dir(ctx, &self.alias, entry_dir);
                 }
                 ScreenAction::None
             }
@@ -6323,31 +6242,13 @@ impl Screen for DetailScreen {
             }
             // 'r' key: reload config (Defaults tab only)
             KeyCode::Char('r') if current_view == DetailSubView::Defaults => {
-                let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                if let Some(project) = ctx.config.projects.get(&self.alias) {
-                    let config_path = project.path.join(".planning/config.json");
-                    if let Ok(content) = std::fs::read_to_string(&config_path) {
-                        cache.defaults_config =
-                            crate::state_reader::config_json::parse_gsd_config(&content);
-                    } else {
-                        cache.defaults_config = None;
-                    }
-                }
-                // Same two statements as arrival (quick 260927-t3s, I-7).
-                cache.defaults_user_path = crate::state_reader::config_json::user_defaults_path();
-                cache.defaults_user_config = cache
-                    .defaults_user_path
-                    .as_deref()
-                    .and_then(crate::state_reader::config_json::load_user_defaults_from);
-                // The pass-through row set may have changed under the filter.
-                snap_defaults_selection(cache);
+                file_views::open_settings(ctx, &self.alias, Some("Config reloaded"));
                 // Re-ask the gitignore probe (I-89j-5).
+                let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                 cache.defaults_planning_gitignored = None;
                 if let Some(project) = ctx.config.projects.get(&self.alias) {
                     ctx.schedule_planning_gitignore_probe(&self.alias, &project.path);
                 }
-                ctx.status_message =
-                    Some(("Config reloaded".to_string(), std::time::Instant::now()));
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
@@ -6462,13 +6363,7 @@ impl Screen for DetailScreen {
             // 'a' key: add new queue item (Queue tab only)
             KeyCode::Char('a') if current_view == DetailSubView::Queue => {
                 let alias = self.alias.clone();
-                let has_planning = ctx
-                    .config
-                    .projects
-                    .get(&alias)
-                    .map(|p| p.path.join(".planning").is_dir())
-                    .unwrap_or(false);
-                if !has_planning {
+                if !file_views::has_planning(ctx, &alias) {
                     ctx.needs_redraw = true;
                     ScreenAction::SetStatusMessage(
                         "Run GSD in this project first to enable queue".to_string(),
@@ -6904,33 +6799,10 @@ impl Screen for DetailScreen {
                 let (Some(project_path), Some(number)) = (project_path, number) else {
                     return refuse(ctx, "No backlog item selected".to_string());
                 };
-                match crate::oneoff::backlog::backlog_spec(&project_path, &number) {
-                    // Messages carry repository text (a number or a refusal), so they are
-                    // escaped on the way to the status line (T-ubn-02).
-                    Err(message) => {
-                        refuse(ctx, crate::text::render_for_terminal(&message).to_string())
-                    }
-                    Ok(task) => {
-                        ctx.status_message = Some((
-                            format!(
-                                "Starting one-off /gsd-quick for backlog {}...",
-                                crate::text::render_for_terminal(&number)
-                            ),
-                            std::time::Instant::now(),
-                        ));
-                        super::driver_confirm::dispatch(
-                            ctx,
-                            Action::OneoffRunRequested {
-                                alias: alias.clone(),
-                                mode: crate::oneoff::Mode::Quick,
-                                task,
-                                model: super::oneoff::default_model(),
-                            },
-                            &alias,
-                        );
-                        ScreenAction::None
-                    }
-                }
+                ctx.run_in_background(BACKLOG_SPEC, move || {
+                    let spec = crate::oneoff::backlog::backlog_spec(&project_path, &number);
+                    Box::new(move |ctx| start_backlog_run(ctx, &alias, &number, spec))
+                })
             }
             // `e` on the Driver tab: edit the SELECTED launcher run's DIRECTION.md body in
             // `$VISUAL`/`$EDITOR` (30-04, D-17). Tab-scoped, so `e` keeps its Docs,
@@ -7017,13 +6889,7 @@ impl Screen for DetailScreen {
                 }
 
                 let alias = self.alias.clone();
-                let has_planning = ctx
-                    .config
-                    .projects
-                    .get(&alias)
-                    .map(|p| p.path.join(".planning").is_dir())
-                    .unwrap_or(false);
-                if !has_planning {
+                if !file_views::has_planning(ctx, &alias) {
                     ctx.needs_redraw = true;
                     ScreenAction::SetStatusMessage(
                         "Run GSD in this project first to enable queue".to_string(),
@@ -7052,25 +6918,23 @@ impl Screen for DetailScreen {
                         .map(|p| p.path.join(".planning"));
                     let cache = ctx.view_cache.entry(alias.clone()).or_default();
                     if cache.backlog_expanded {
-                        let target = cache
-                            .backlog_items
-                            .get(cache.backlog_selected)
-                            .zip(planning_dir.as_deref())
-                            .and_then(|(item, planning_dir)| {
+                        let item = cache.backlog_items.get(cache.backlog_selected).cloned();
+                        return ctx.run_in_background(FIND_FILE, move || {
+                            let target = item.zip(planning_dir).and_then(|(item, planning_dir)| {
                                 // A PATH SEGMENT, like the content load above.
                                 backlog::backlog_edit_target(
-                                    planning_dir,
+                                    &planning_dir,
                                     item.dir_name.as_raw_for_logic_only(),
                                     item.path.as_deref(),
                                 )
                             });
-                        ctx.needs_redraw = true;
-                        return match target {
-                            Some((path, line)) => ScreenAction::SuspendAndEdit(path, line),
-                            None => ScreenAction::SetStatusMessage(
-                                "No file found for this backlog item".to_string(),
-                            ),
-                        };
+                            Box::new(move |_| match target {
+                                Some((path, line)) => ScreenAction::SuspendAndEdit(path, line),
+                                None => ScreenAction::SetStatusMessage(
+                                    "No file found for this backlog item".to_string(),
+                                ),
+                            })
+                        });
                     }
                     // Not expanded: enqueue as before
                     if let Some(item) = cache.backlog_items.get(cache.backlog_selected) {
@@ -8115,9 +7979,11 @@ impl DetailScreen {
                     content.as_raw_for_logic_only(),
                 ))
                 .wrap(Wrap { trim: false }),
-                None => Paragraph::new(
-                    "  Empty — no ROADMAP.md entry and no .md files for this backlog item",
-                )
+                None => Paragraph::new(if ctx.background.is_running(file_views::BACKLOG_ITEM) {
+                    "  Loading..."
+                } else {
+                    "  Empty — no ROADMAP.md entry and no .md files for this backlog item"
+                })
                 .style(Style::default().fg(Color::DarkGray)),
             };
 
@@ -9466,8 +9332,11 @@ impl DetailScreen {
         match cache.browser_depth {
             BrowserDepth::List => {
                 if cache.browser_entries.is_empty() {
-                    let msg = Paragraph::new("(empty directory)")
-                        .style(Style::default().fg(Color::DarkGray));
+                    let text = match cache.browser_current_dir {
+                        Some(_) => "(empty directory)",
+                        None => "Loading...",
+                    };
+                    let msg = Paragraph::new(text).style(Style::default().fg(Color::DarkGray));
                     frame.render_widget(msg, content_area);
                     return;
                 }
@@ -9734,6 +9603,7 @@ impl DetailScreen {
 
         if entries.is_empty() {
             let msg_text = match edit_target {
+                _ if ctx.background.is_running(file_views::CONFIG) => "  Loading...",
                 DefaultsEditTarget::Project => {
                     "  No config loaded (project may not have .planning/config.json)"
                 }
@@ -15794,6 +15664,47 @@ enum PersistOutcome {
     Failed,
 }
 
+const FIND_FILE: Job = Job::read("find file to edit").one_at_a_time("Still looking for the file");
+const BACKLOG_SPEC: Job =
+    Job::read("read backlog task").one_at_a_time("Still starting the last one-off run");
+
+/// `t` on the Backlog tab, once the task of item `number` was read: start the run, or say
+/// why there is nothing to run.
+fn start_backlog_run(
+    ctx: &mut AppContext,
+    alias: &str,
+    number: &str,
+    spec: Result<crate::oneoff::TaskSpec, String>,
+) -> ScreenAction {
+    let task = match spec {
+        Ok(task) => task,
+        // Messages carry repository text (a number or a refusal), so they are escaped on
+        // the way to the status line (T-ubn-02).
+        Err(message) => {
+            let message = crate::text::render_for_terminal(&message).to_string();
+            return ScreenAction::SetStatusMessage(message);
+        }
+    };
+    ctx.status_message = Some((
+        format!(
+            "Starting one-off /gsd-quick for backlog {}...",
+            crate::text::render_for_terminal(number)
+        ),
+        std::time::Instant::now(),
+    ));
+    super::driver_confirm::dispatch(
+        ctx,
+        Action::OneoffRunRequested {
+            alias: alias.to_string(),
+            mode: crate::oneoff::Mode::Quick,
+            task,
+            model: super::oneoff::default_model(),
+        },
+        alias,
+    );
+    ScreenAction::None
+}
+
 const SAVE_CONFIG: Job = Job::write("save settings");
 
 /// What the status line says while a save is under way.
@@ -15836,9 +15747,11 @@ fn persist_active_config(
             (None, _) => (PersistOutcome::NotApplied, None, None),
         };
         Box::new(move |ctx| {
-            if let Some(fresh) = fresh {
-                let cache = ctx.view_cache.entry(alias).or_default();
-                adopt_saved_config(cache, target, fresh);
+            if let (Some(fresh), Some(cache)) = (fresh, ctx.view_cache.get_mut(&alias)) {
+                adopt_config(cache, |cache| match target {
+                    super::DefaultsEditTarget::Project => cache.defaults_config = Some(fresh),
+                    super::DefaultsEditTarget::Global => cache.defaults_user_config = Some(fresh),
+                });
             }
             ctx.status_message = match report(outcome).or(status) {
                 Some(text) => Some((text, std::time::Instant::now())),
@@ -15898,22 +15811,18 @@ fn save_to_defaults(
     }
 }
 
-/// Take `fresh` over as the config of scope `target`. Rows can come and go with it, so
+/// Let `set` change the configs behind the Config tab. Rows can come and go with them, so
 /// the cursor and an editor that was opened meanwhile stay on their key; an editor whose
 /// key is gone closes.
-fn adopt_saved_config(
+pub(super) fn adopt_config(
     cache: &mut super::ProjectViewCache,
-    target: super::DefaultsEditTarget,
-    fresh: crate::state_reader::config_json::GsdConfig,
+    set: impl FnOnce(&mut super::ProjectViewCache),
 ) {
     let name = |entry: &ConfigEntry| (entry.category, entry.key.to_string());
     let before = entries_for_cache(cache);
     let selected = before.get(cache.defaults_selected).map(name);
     let edited = cache.defaults_editing.map(|at| before.get(at).map(name));
-    match target {
-        super::DefaultsEditTarget::Project => cache.defaults_config = Some(fresh),
-        super::DefaultsEditTarget::Global => cache.defaults_user_config = Some(fresh),
-    }
+    set(cache);
     let after: Vec<_> = entries_for_cache(cache).iter().map(name).collect();
     let find =
         |wanted: Option<(&str, String)>| after.iter().position(|row| Some(row) == wanted.as_ref());
@@ -24862,6 +24771,7 @@ mod tests {
         let (mut screen, mut ctx, td, mut rx) = backlog_one_off_fixture();
         std::fs::remove_file(td.path().join(".planning/ROADMAP.md")).unwrap();
         let action = screen.handle_key(KeyCode::Char('t'), KeyModifiers::NONE, &mut ctx);
+        let action = crate::ui::screens::tests::said(&mut ctx, action);
         assert!(matches!(action, ScreenAction::None));
         assert!(
             status_text(&ctx).contains("has no ROADMAP.md entry to dispatch"),
@@ -41997,6 +41907,9 @@ mod tests {
             ctx.view_cache[TEST_ALIAS].archive_file_path.as_deref(),
             Some(want_path.as_path())
         );
+        crate::background::testing::next_done(&mut rx)
+            .await
+            .apply(&mut ctx);
         let text = render_detail_to_text_at(&screen, &ctx, 120, 40);
         assert!(
             text.contains("Project State \u{2014} v0.14 Voice Mechanic"),
@@ -43490,6 +43403,7 @@ mod tests {
         std::fs::remove_file(phase.join("24-UAT.md")).unwrap();
         at(&mut ctx, Stop::Row(wanted));
         let action = key(&mut screen, &mut ctx, KeyCode::Char('o'));
+        let action = crate::ui::screens::tests::said(&mut ctx, action);
         assert!(matches!(action, ScreenAction::None));
         assert_eq!(
             ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
@@ -43648,6 +43562,7 @@ mod tests {
         std::fs::remove_file(phase.join("24-UAT.md")).unwrap();
         set(&mut ctx, Some(SubStop::Item("check 3".to_owned())));
         let action = key(&mut screen, &mut ctx, KeyCode::Enter);
+        let action = crate::ui::screens::tests::said(&mut ctx, action);
         assert!(matches!(action, ScreenAction::None));
         assert_eq!(
             ctx.status_message.as_ref().map(|(m, _)| m.as_str()),

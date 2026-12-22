@@ -24,7 +24,8 @@
 use super::detail::{fit_cells, fit_spans, shown};
 use super::owner::OWNER_SEP;
 use super::owner_block::{blanks, cells, scope_label, GroupKey, RowSrc};
-use super::AppContext;
+use super::{AppContext, ScreenAction};
+use crate::background::Job;
 use crate::state_reader::owner_items::OwnerDigest;
 use crate::ui::glyphs;
 use ratatui::style::{Color, Modifier, Style};
@@ -219,19 +220,21 @@ impl PendingSettles {
     /// checks are no longer listed, a `Recorded` settle becomes `Done` and one that
     /// never saw a file change is dropped without claiming anything. Returns whether
     /// anything changed.
-    pub(crate) fn refresh(&mut self, alias: &str, digest: &OwnerDigest, now: Instant) -> bool {
+    ///
+    /// `seen` holds what the source files of the `Launched` settles looked like at `now`.
+    /// A settle that is newer than that is left for the next reparse.
+    fn refresh(&mut self, alias: &str, digest: &OwnerDigest, now: Instant, seen: &Seen) -> bool {
         let mut changed = false;
         self.entries.retain_mut(|entry| {
-            if entry.alias != alias || entry.is_done() {
+            if entry.alias != alias || entry.is_done() || entry.started > now {
                 return true;
             }
             if entry.stage == Stage::Launched {
-                let seen: Vec<Fingerprint> = entry
-                    .files
-                    .iter()
-                    .map(|file| fingerprint(&entry.root, file))
-                    .collect();
-                if seen != entry.fingerprints {
+                let differs = |(file, before): (&String, &Fingerprint)| {
+                    seen.get(&(entry.root.clone(), file.clone()))
+                        .is_some_and(|now| now != before)
+                };
+                if entry.files.iter().zip(&entry.fingerprints).any(differs) {
                     entry.stage = Stage::Recorded;
                     changed = true;
                 }
@@ -248,6 +251,18 @@ impl PendingSettles {
             }
         });
         changed
+    }
+
+    /// The source files of the `Launched` settles of `alias`.
+    fn watched_files(&self, alias: &str) -> Vec<(PathBuf, String)> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.alias == alias && entry.stage == Stage::Launched)
+            .flat_map(|entry| {
+                let of_root = |file: &String| (entry.root.clone(), file.clone());
+                entry.files.iter().map(of_root)
+            })
+            .collect()
     }
 
     /// Drop the done settles whose [`LINGER`] is over. Returns whether any went.
@@ -301,6 +316,13 @@ impl PendingSettles {
         out
     }
 
+    /// Whether a reparse of `alias` can change anything here.
+    fn waits_for(&self, alias: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.alias == alias && !entry.is_done())
+    }
+
     /// Whether any settle of `alias` is done: the cheap gate before a lingering
     /// row's live keys are computed.
     pub(crate) fn has_done(&self, alias: &str) -> bool {
@@ -326,16 +348,35 @@ pub(crate) const LINGER: Duration = Duration::from_secs(2);
 
 /// A reparse of `alias` landed: step its settles (see [`PendingSettles::refresh`]).
 /// Only evaluated while the alias holds a digest, so an unreadable one keeps every
-/// entry. Returns whether anything changed (the caller redraws).
-pub(crate) fn on_refresh(ctx: &mut AppContext, alias: &str, now: Instant) -> bool {
-    if ctx.owner_state_unavailable(alias) {
-        return false;
-    }
-    match ctx.owner_digests.get(alias) {
-        Some(digest) => ctx.settle_pending.refresh(alias, digest, now),
-        None => false,
-    }
+/// entry. The files are looked at in the background, and the answer asks for a redraw
+/// when something changed.
+pub(crate) fn on_refresh(ctx: &mut AppContext, alias: &str, now: Instant) {
+    const LOOK: Job = Job::read("look at settled files");
+    let digest = ctx.owner_digest(alias);
+    let watched = ctx.settle_pending.watched_files(alias);
+    let Some(digest) = digest.filter(|_| ctx.settle_pending.waits_for(alias)) else {
+        return;
+    };
+    // The digest of this reparse, so that a later one is not matched with older files.
+    let digest = digest.clone();
+    let alias = alias.to_owned();
+    let _ = ctx.run_in_background(LOOK, move || {
+        let look = |(root, file): (PathBuf, String)| {
+            let now = fingerprint(&root, &file);
+            ((root, file), now)
+        };
+        let seen: Seen = watched.into_iter().map(look).collect();
+        Box::new(move |ctx| {
+            if ctx.settle_pending.refresh(&alias, &digest, now, &seen) {
+                ctx.needs_redraw = true;
+            }
+            ScreenAction::None
+        })
+    });
 }
+
+/// What source files looked like, by project root and relative path.
+type Seen = HashMap<(PathBuf, String), Fingerprint>;
 
 /// The modified time and length of the source file `rel` of the project at
 /// `project_root`, or `None` when it cannot be seen. `rel` comes from a project
@@ -666,10 +707,42 @@ mod tests {
         ctx.settle_pending.entries()[0].started + Duration::from_secs(secs)
     }
 
-    /// [`on_refresh`] `secs` after Yes.
+    /// [`on_refresh`] `secs` after Yes; whether it asks for a redraw.
     fn refresh_at(ctx: &mut AppContext, alias: &str, secs: u64) -> bool {
         let now = at(ctx, secs);
-        on_refresh(ctx, alias, now)
+        ctx.needs_redraw = false;
+        on_refresh(ctx, alias, now);
+        ctx.needs_redraw
+    }
+
+    /// The files are looked at off the UI thread. A settle that was started meanwhile was
+    /// not looked at, so the answer leaves it alone.
+    #[tokio::test]
+    async fn the_answer_of_a_refresh_leaves_a_newer_settle_alone() {
+        use crate::background::testing::{connect, next_done};
+        let (_dir, root) = temp_fixture("uat-pending");
+        let (mut ctx, _stack) = settled_in_inbox(&root);
+        let mut rx = connect(&mut ctx);
+        record(&root, &["2", "3"]);
+        reread(&mut ctx, &root);
+        refresh_at(&mut ctx, ALIAS, 9);
+        assert_eq!(stage(&ctx), Stage::Launched, "nothing is known yet");
+        let mut newer = ctx.settle_pending.entries()[0].clone();
+        newer.started = at(&ctx, 10);
+        newer.checks = vec![("7".to_owned(), "another check".to_owned())];
+        ctx.settle_pending.insert(newer);
+
+        next_done(&mut rx).await.apply(&mut ctx);
+        assert!(ctx.needs_redraw);
+        assert!(matches!(stage(&ctx), Stage::Done { .. }));
+        assert_eq!(ctx.settle_pending.entries()[1].stage, Stage::Launched);
+
+        // Nothing waits: nothing is looked at.
+        ctx.settle_pending.entries_mut()[1].stage = stage(&ctx);
+        assert!(!refresh_at(&mut ctx, ALIAS, 11));
+        assert!(!ctx
+            .background
+            .is_running(Job::read("look at settled files")));
     }
 
     fn stage(ctx: &AppContext) -> Stage {

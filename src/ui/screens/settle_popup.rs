@@ -23,6 +23,7 @@ use super::owner_settle::{
     REASON_MAX_CHARS,
 };
 use super::{AppContext, Screen, ScreenAction};
+use crate::background::Job;
 use crate::ui::mouse::MouseInput;
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -97,12 +98,7 @@ impl Screen for SettleChooserScreen {
             KeyCode::Char('w') => self.choose(Outcome::WontDo, ctx),
             KeyCode::Char('p') => self.choose(Outcome::DeferPermanently, ctx),
             KeyCode::Char('m') => {
-                ctx.needs_redraw = true;
-                ScreenAction::Replace(Box::new(SettlePhaseScreen::open(
-                    ctx,
-                    self.host.clone(),
-                    self.draft.clone(),
-                )))
+                SettlePhaseScreen::open(ctx, self.host.clone(), self.draft.clone())
             }
             KeyCode::Esc => {
                 ctx.needs_redraw = true;
@@ -159,18 +155,25 @@ pub struct SettlePhaseScreen {
 }
 
 impl SettlePhaseScreen {
-    /// The step for `draft`. **Reads one directory** (the scope's backlog) and is
-    /// called from the chooser's key arm only.
-    pub(crate) fn open(ctx: &AppContext, host: AckHost, draft: SettleDraft) -> Self {
-        let workstream = draft.target.command.workstream.as_deref();
-        let (candidates, pick) = match ctx.project_states.get(&draft.target.alias) {
-            Some(state) => {
-                let backlog = owner_settle::backlog_for(&draft.cwd, workstream);
-                owner_settle::move_candidates(state, workstream, draft.target.phase(), &backlog)
-            }
-            None => (Vec::new(), 0),
-        };
-        Self::with_candidates(host, draft, candidates, pick)
+    /// Replace the chooser with the step for `draft`, once the scope's backlog directory
+    /// was listed.
+    fn open(ctx: &mut AppContext, host: AckHost, draft: SettleDraft) -> ScreenAction {
+        const LIST: Job = Job::read("list phases to move to").one_at_a_time("Still listing phases");
+        ctx.run_in_background(LIST, move || {
+            let workstream = draft.target.command.workstream.as_deref();
+            let backlog = owner_settle::backlog_for(&draft.cwd, workstream);
+            Box::new(move |ctx| {
+                let workstream = draft.target.command.workstream.as_deref();
+                let phase = draft.target.phase();
+                let state = ctx.project_states.get(&draft.target.alias);
+                let (candidates, pick) = state
+                    .map(|state| owner_settle::move_candidates(state, workstream, phase, &backlog))
+                    .unwrap_or_default();
+                ctx.needs_redraw = true;
+                let screen = Self::with_candidates(host, draft, candidates, pick);
+                ScreenAction::Replace(Box::new(screen))
+            })
+        })
     }
 
     pub(crate) fn with_candidates(
