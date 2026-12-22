@@ -34,7 +34,7 @@ pub enum InputMsg {
     Event {
         /// When it was read from the terminal.
         read_at: Instant,
-        action: Action,
+        action: Box<Action>,
     },
     /// The terminal is gone and no event will follow. Carries the reason, for the log.
     TerminalLost(String),
@@ -139,9 +139,8 @@ pub struct CrosstermSource {
     sees_hang_up: bool,
 }
 
-impl CrosstermSource {
-    #[cfg_attr(not(unix), allow(clippy::new_without_default))]
-    pub fn new() -> Self {
+impl Default for CrosstermSource {
+    fn default() -> Self {
         Self {
             #[cfg(unix)]
             sees_hang_up: std::io::IsTerminal::is_terminal(&std::io::stdin()),
@@ -327,7 +326,7 @@ impl InputReader {
                         Ok(None) => {}
                         Ok(Some(event)) => {
                             let read_at = Instant::now();
-                            if let Some(action) = map_event_to_action(event) {
+                            if let Some(action) = map_event_to_action(event).map(Box::new) {
                                 if tx.send(InputMsg::Event { read_at, action }).is_err() {
                                     return;
                                 }
@@ -513,7 +512,7 @@ mod tests {
                     return false;
                 };
                 assert!(read_at <= Instant::now());
-                return matches!(action, Action::RawKey(_));
+                return matches!(*action, Action::RawKey(_));
             }
             std::thread::sleep(Duration::from_millis(2));
         }

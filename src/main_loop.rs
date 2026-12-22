@@ -90,13 +90,6 @@ pub enum PumpOutcome {
     Idle,
 }
 
-/// What woke the loop.
-enum Woken {
-    Input(InputMsg),
-    Action(Action),
-    Tick,
-}
-
 /// Run exactly one iteration of the TUI event loop's message handling.
 ///
 /// Draws nothing and owns no terminal — the caller draws before calling this.
@@ -118,13 +111,14 @@ pub async fn pump(
     sources: &mut Sources,
     clock: &impl Fn() -> Instant,
 ) -> PumpOutcome {
-    let woken = tokio::select! {
+    // What woke the loop: one of the three.
+    let (mut input, mut action, tick) = tokio::select! {
         // Arm order IS priority order.
         biased;
 
-        Some(message) = sources.input.recv() => Woken::Input(message),
-        Some(action) = sources.actions.recv() => Woken::Action(action),
-        Some(()) = sources.ticks.recv() => Woken::Tick,
+        Some(message) = sources.input.recv() => (Some(message), None, false),
+        Some(action) = sources.actions.recv() => (None, Some(action), false),
+        Some(()) = sources.ticks.recv() => (None, None, true),
 
         // The loop's own redraw timer. A fresh `sleep` per iteration is
         // deliberately used instead of a long-lived `tokio::time::Interval`:
@@ -140,19 +134,12 @@ pub async fn pump(
         else => return PumpOutcome::Idle,
     };
 
-    let (mut input, mut action, mut tick) = (None, None, false);
-    match woken {
-        Woken::Input(message) => input = Some(message),
-        Woken::Action(first) => action = Some(first),
-        Woken::Tick => tick = true,
-    }
-
     // 1. Input, until the queue is empty or the time box is used up.
     let started = clock();
     let mut now = started;
     while let Some(message) = input.take().or_else(|| sources.input.try_recv().ok()) {
         let (read_at, action) = match message {
-            InputMsg::Event { read_at, action } => (read_at, action),
+            InputMsg::Event { read_at, action } => (read_at, *action),
             InputMsg::TerminalLost(reason) => return PumpOutcome::TerminalLost(reason),
         };
         let age = now.saturating_duration_since(read_at);
@@ -261,7 +248,7 @@ mod tests {
     fn key(code: KeyCode) -> InputMsg {
         InputMsg::Event {
             read_at: Instant::now(),
-            action: Action::RawKey(KeyEvent::new(code, KeyModifiers::NONE)),
+            action: Box::new(Action::RawKey(KeyEvent::new(code, KeyModifiers::NONE))),
         }
     }
 
@@ -389,7 +376,7 @@ mod tests {
     fn aged_key(code: KeyCode, age: Duration) -> InputMsg {
         InputMsg::Event {
             read_at: Instant::now() - age,
-            action: Action::RawKey(KeyEvent::new(code, KeyModifiers::NONE)),
+            action: Box::new(Action::RawKey(KeyEvent::new(code, KeyModifiers::NONE))),
         }
     }
 
@@ -416,7 +403,10 @@ mod tests {
         tx.input
             .send(InputMsg::Event {
                 read_at: Instant::now() - stall,
-                action: Action::RawKey(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                action: Box::new(Action::RawKey(KeyEvent::new(
+                    KeyCode::Char('c'),
+                    KeyModifiers::CONTROL,
+                ))),
             })
             .unwrap();
         pump(&mut app, &mut rx, &Instant::now).await;
