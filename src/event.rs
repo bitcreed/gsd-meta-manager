@@ -35,7 +35,29 @@ impl EventBus {
     /// Start the app-owned tty reader (see `gsd_meta_manager::input`). The
     /// returned handle suspends it around interactive shell-outs.
     pub fn spawn_input_reader(&self) -> std::io::Result<InputReader> {
-        InputReader::spawn(CrosstermSource, self.input_tx.clone())
+        InputReader::spawn(CrosstermSource::new(), self.input_tx.clone())
+    }
+
+    /// Report a SIGHUP, which is how the system says that the terminal is gone, as a
+    /// lost terminal. It replaces the signal's default action, so it also starts the
+    /// time limit on the way out.
+    #[cfg(unix)]
+    pub fn spawn_hang_up_listener(&self) {
+        use tokio::signal::unix::{signal, SignalKind};
+        let tx = self.input_tx.clone();
+        let mut hang_up = match signal(SignalKind::hangup()) {
+            Ok(stream) => stream,
+            Err(e) => {
+                tracing::warn!("cannot listen for SIGHUP: {e}");
+                return;
+            }
+        };
+        tokio::spawn(async move {
+            if hang_up.recv().await.is_some() {
+                crate::tui::limit_exit();
+                let _ = tx.send(InputMsg::TerminalLost("SIGHUP".to_string()));
+            }
+        });
     }
 
     /// Tick every `interval_ms`. A tick the loop has not taken yet is not followed by

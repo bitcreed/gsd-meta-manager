@@ -23,12 +23,21 @@ use tokio::sync::mpsc::UnboundedSender;
 /// can wait for the thread to come back to its park point.
 const POLL_TIMEOUT: Duration = Duration::from_millis(50);
 
-/// One terminal event on its way to the app, on a channel of its own.
+/// The longest [`InputReader::suspend`] waits for the reader. The reader normally
+/// answers within one [`POLL_TIMEOUT`]; one that hangs in the terminal library must
+/// not hang the app with it.
+const SUSPEND_LIMIT: Duration = Duration::from_secs(2);
+
+/// What the terminal side tells the app, on a channel of its own.
 #[derive(Debug, Clone)]
-pub struct InputMsg {
-    /// When it was read from the terminal.
-    pub read_at: Instant,
-    pub action: Action,
+pub enum InputMsg {
+    Event {
+        /// When it was read from the terminal.
+        read_at: Instant,
+        action: Action,
+    },
+    /// The terminal is gone and no event will follow. Carries the reason, for the log.
+    TerminalLost(String),
 }
 
 /// The longest a terminal event may wait for the app before it counts as stale.
@@ -120,10 +129,84 @@ pub trait InputSource: Send + 'static {
 }
 
 /// The real tty, through crossterm's global reader.
-pub struct CrosstermSource;
+///
+/// On Unix stdin is asked for a hang-up before every call into crossterm: on a
+/// terminal that is gone crossterm 0.29 loops inside `poll` and never returns.
+pub struct CrosstermSource {
+    /// Stdin is a terminal whose hang-up can be seen. Otherwise crossterm reads
+    /// `/dev/tty` and is asked directly.
+    #[cfg(unix)]
+    sees_hang_up: bool,
+}
+
+impl CrosstermSource {
+    #[cfg_attr(not(unix), allow(clippy::new_without_default))]
+    pub fn new() -> Self {
+        Self {
+            #[cfg(unix)]
+            sees_hang_up: std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        }
+    }
+}
+
+/// What a look at a terminal without reading from it says.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum Look {
+    Alive,
+    /// This system cannot poll a terminal (macOS answers so for some devices).
+    CannotTell,
+}
+
+/// Wait up to `wait` for input on `fd`. A hang-up is an error. A signal ends the wait
+/// early, which is how a resize arrives.
+#[cfg(unix)]
+fn look(fd: std::os::fd::BorrowedFd<'_>, wait: Duration) -> std::io::Result<Look> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    let wait = Timespec::try_from(wait).map_err(std::io::Error::other)?;
+    let mut fds = [PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+    match poll(&mut fds, Some(&wait)) {
+        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let seen = fds[0].revents();
+    if seen.contains(PollFlags::NVAL) {
+        return Ok(Look::CannotTell);
+    }
+    if seen.intersects(PollFlags::HUP | PollFlags::ERR) {
+        return Err(std::io::Error::other("the terminal hung up"));
+    }
+    Ok(Look::Alive)
+}
+
+/// Whether the terminal on stdin is known to be gone.
+pub fn terminal_is_gone() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        look(std::io::stdin().as_fd(), Duration::ZERO).is_err()
+    }
+    #[cfg(not(unix))]
+    false
+}
 
 impl InputSource for CrosstermSource {
     fn poll(&mut self, timeout: Duration) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        if self.sees_hang_up {
+            use std::os::fd::AsFd;
+            // Events crossterm already holds first, then the wait.
+            for wait in [Duration::ZERO, timeout] {
+                if look(std::io::stdin().as_fd(), wait)? == Look::CannotTell {
+                    self.sees_hang_up = false;
+                    return crossterm::event::poll(timeout);
+                }
+                if crossterm::event::poll(Duration::ZERO)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         crossterm::event::poll(timeout)
     }
 
@@ -173,13 +256,27 @@ fn lock(m: &Mutex<Control>) -> MutexGuard<'_, Control> {
 }
 
 /// Sets `exited` when the reader thread ends, however it ends, so `suspend`
-/// never waits on a dead thread.
-struct ExitGuard(Shared);
+/// never waits on a dead thread. A reader that panicked reports the terminal as lost:
+/// an app nobody can type into must not stay open.
+struct ExitGuard(Shared, UnboundedSender<InputMsg>);
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            let reason = "the input reader panicked".to_string();
+            let _ = self.1.send(InputMsg::TerminalLost(reason));
+        }
         lock(&self.0 .0).exited = true;
         self.0 .1.notify_all();
+    }
+}
+
+/// Read one event if one comes within [`POLL_TIMEOUT`].
+fn next_event(source: &mut impl InputSource) -> std::io::Result<Option<Event>> {
+    if source.poll(POLL_TIMEOUT)? {
+        source.read().map(Some)
+    } else {
+        Ok(None)
     }
 }
 
@@ -206,7 +303,7 @@ impl InputReader {
         std::thread::Builder::new()
             .name("gsdmm-input".to_string())
             .spawn(move || {
-                let _guard = ExitGuard(Arc::clone(&thread_shared));
+                let _guard = ExitGuard(Arc::clone(&thread_shared), tx.clone());
                 let (mutex, cvar) = &*thread_shared;
                 loop {
                     {
@@ -226,24 +323,18 @@ impl InputReader {
                             }
                         }
                     }
-                    match source.poll(POLL_TIMEOUT) {
-                        Ok(false) => {}
-                        Ok(true) => match source.read() {
-                            Ok(event) => {
-                                let read_at = Instant::now();
-                                if let Some(action) = map_event_to_action(event) {
-                                    if tx.send(InputMsg { read_at, action }).is_err() {
-                                        return;
-                                    }
+                    match next_event(&mut source) {
+                        Ok(None) => {}
+                        Ok(Some(event)) => {
+                            let read_at = Instant::now();
+                            if let Some(action) = map_event_to_action(event) {
+                                if tx.send(InputMsg::Event { read_at, action }).is_err() {
+                                    return;
                                 }
                             }
-                            Err(e) => {
-                                tracing::warn!("input reader: read failed, stopping: {e}");
-                                return;
-                            }
-                        },
+                        }
                         Err(e) => {
-                            tracing::warn!("input reader: poll failed, stopping: {e}");
+                            let _ = tx.send(InputMsg::TerminalLost(e.to_string()));
                             return;
                         }
                     }
@@ -254,14 +345,18 @@ impl InputReader {
 
     /// Park the reader and wait until it is outside any poll/read (or has
     /// exited). After this returns nothing in the process reads the tty until
-    /// [`InputReader::resume`].
+    /// [`InputReader::resume`], unless the reader hangs: then this gives up after
+    /// two seconds and says so in the log.
     pub fn suspend(&self) {
         let (mutex, cvar) = &*self.shared;
         let mut ctl = lock(mutex);
         ctl.mode = Mode::Suspend;
         cvar.notify_all();
-        while !(ctl.parked || ctl.exited) {
-            ctl = cvar.wait(ctl).unwrap_or_else(PoisonError::into_inner);
+        let (_ctl, waited) = cvar
+            .wait_timeout_while(ctl, SUSPEND_LIMIT, |ctl| !(ctl.parked || ctl.exited))
+            .unwrap_or_else(PoisonError::into_inner);
+        if waited.timed_out() {
+            tracing::warn!("the input reader did not stop, going on without it");
         }
     }
 
@@ -414,8 +509,11 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             if let Ok(message) = rx.try_recv() {
-                assert!(message.read_at <= Instant::now());
-                return matches!(message.action, Action::RawKey(_));
+                let InputMsg::Event { read_at, action } = message else {
+                    return false;
+                };
+                assert!(read_at <= Instant::now());
+                return matches!(action, Action::RawKey(_));
             }
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -424,6 +522,71 @@ mod tests {
 
     fn key_a() -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+    }
+
+    /// The next message, or a failure after 2 s.
+    fn recv(rx: &mut UnboundedReceiver<InputMsg>) -> InputMsg {
+        let mut got = None;
+        wait_until("a message from the reader", || {
+            got = rx.try_recv().ok();
+            got.is_some()
+        });
+        got.unwrap()
+    }
+
+    #[test]
+    fn a_read_error_reports_the_lost_terminal() {
+        let fake = Fake::new();
+        let (reader, mut rx) = start(&fake);
+        fake.fail.store(true, Ordering::SeqCst);
+        match recv(&mut rx) {
+            InputMsg::TerminalLost(reason) => assert_eq!(reason, "fake tty gone"),
+            other => panic!("{other:?}"),
+        }
+        reader.suspend();
+    }
+
+    #[test]
+    fn a_panicking_reader_reports_the_lost_terminal() {
+        struct Panics;
+        impl InputSource for Panics {
+            fn poll(&mut self, _timeout: Duration) -> std::io::Result<bool> {
+                panic!("a panic this test wants");
+            }
+            fn read(&mut self) -> std::io::Result<Event> {
+                unreachable!()
+            }
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let reader = InputReader::spawn(Panics, tx).unwrap();
+        assert!(matches!(recv(&mut rx), InputMsg::TerminalLost(_)));
+        reader.suspend();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hang_up_is_seen_as_a_lost_terminal() {
+        use std::os::fd::AsFd;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(look(ours.as_fd(), Duration::ZERO).unwrap(), Look::Alive);
+        drop(theirs);
+        let e = look(ours.as_fd(), Duration::from_secs(5)).unwrap_err();
+        assert_eq!(e.to_string(), "the terminal hung up");
+    }
+
+    #[test]
+    fn suspend_gives_up_on_a_reader_that_hangs() {
+        let fake = Fake::new();
+        fake.poll_delay_ms.store(4_000, Ordering::SeqCst);
+        let (reader, _rx) = start(&fake);
+        wait_until("the reader to be in its poll", || {
+            fake.in_poll.load(Ordering::SeqCst)
+        });
+        let started = Instant::now();
+        reader.suspend();
+        let took = started.elapsed();
+        assert!(took >= SUSPEND_LIMIT, "{took:?}");
+        assert!(took < Duration::from_millis(3_900), "{took:?}");
     }
 
     const STALE: Duration = Duration::from_millis(751);

@@ -81,6 +81,9 @@ pub enum PumpOutcome {
     Action,
     /// The redraw interval elapsed with every channel idle.
     RedrawTick,
+    /// The terminal is gone, for the reason given. The app ends without another write
+    /// to it.
+    TerminalLost(String),
     /// Every arm was disabled: the channels are closed. Unreachable in
     /// practice because the timer arm's pattern is irrefutable, but see
     /// [`pump`]'s Pitfall C note for why the branch exists anyway.
@@ -148,16 +151,18 @@ pub async fn pump(
     let started = clock();
     let mut now = started;
     while let Some(message) = input.take().or_else(|| sources.input.try_recv().ok()) {
-        let age = now.saturating_duration_since(message.read_at);
-        let applies = sources
-            .gate
-            .admits(age, &message.action, app.captures_text());
+        let (read_at, action) = match message {
+            InputMsg::Event { read_at, action } => (read_at, action),
+            InputMsg::TerminalLost(reason) => return PumpOutcome::TerminalLost(reason),
+        };
+        let age = now.saturating_duration_since(read_at);
+        let applies = sources.gate.admits(age, &action, app.captures_text());
         // Before the key is applied, so that its own status line wins.
         if let Some(count) = sources.gate.take_ignored(!sources.input.is_empty()) {
             app.show_status(ignored_input_message(count));
         }
         if applies {
-            now = update(app, message.action, now, clock);
+            now = update(app, action, now, clock);
         }
         if leaves_the_loop(app) {
             return PumpOutcome::Action;
@@ -254,7 +259,7 @@ mod tests {
     }
 
     fn key(code: KeyCode) -> InputMsg {
-        InputMsg {
+        InputMsg::Event {
             read_at: Instant::now(),
             action: Action::RawKey(KeyEvent::new(code, KeyModifiers::NONE)),
         }
@@ -382,9 +387,9 @@ mod tests {
     }
 
     fn aged_key(code: KeyCode, age: Duration) -> InputMsg {
-        InputMsg {
+        InputMsg::Event {
             read_at: Instant::now() - age,
-            ..key(code)
+            action: Action::RawKey(KeyEvent::new(code, KeyModifiers::NONE)),
         }
     }
 
@@ -409,13 +414,30 @@ mod tests {
         );
 
         tx.input
-            .send(InputMsg {
+            .send(InputMsg::Event {
                 read_at: Instant::now() - stall,
                 action: Action::RawKey(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             })
             .unwrap();
         pump(&mut app, &mut rx, &Instant::now).await;
         assert!(app.should_quit);
+    }
+
+    /// Nothing queued behind the loss is applied: the app is on its way out.
+    #[tokio::test]
+    async fn a_lost_terminal_ends_the_loop() {
+        let (tx, mut rx) = channels();
+        tx.actions.send(note("late")).unwrap();
+        let lost = InputMsg::TerminalLost("gone".to_string());
+        tx.input.send(lost).unwrap();
+        tx.input.send(key(KeyCode::Char('q'))).unwrap();
+        let mut app = App::new_for_test();
+        assert_eq!(
+            pump(&mut app, &mut rx, &Instant::now).await,
+            PumpOutcome::TerminalLost("gone".to_string())
+        );
+        assert!(!app.should_quit);
+        assert_eq!(status(&app), None);
     }
 
     /// Everything logged while `run` runs on this thread.

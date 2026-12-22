@@ -170,7 +170,8 @@ httparse = "1"
 # no-`nix`/no-`libc` posture the process-group code in `src/driver/kill.rs` keeps.
 # `system` is for `uname()` in `driverctl::store::host_name` (28 WR-05); like the
 # original add it adds no crate, because rustix 1.1.5 is already locked.
-rustix = { version = "1.1", features = ["process", "fs", "system"] }
+# `event` is for `poll()` in `input::look`, which sees a terminal hang up.
+rustix = { version = "1.1", features = ["process", "fs", "system", "event"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # TLS upstream for the egress server (see the egress block above). The feature
@@ -225,4 +226,5 @@ opt-level = 3
 # nor a particular `net.core.somaxconn`. Dev-only on purpose (resolver 2 does not
 # unify a dev-dependency's features into the release build), and it adds no crate:
 # `rustix` and everything `net` pulls in are already locked.
-rustix = { version = "1.1", features = ["net"] }
+# `pty` and `termios` are for `tests/terminal_loss.rs`.
+rustix = { version = "1.1", features = ["net", "pty", "termios"] }
