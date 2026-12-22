@@ -184,8 +184,6 @@ pub struct ProjectState {
     /// True when `.planning/async-jobs/` holds at least one `*.json` manifest —
     /// the phase is legitimately waiting on an external job (not stuck).
     pub external_job_waiting: bool,
-    /// Most recent activity timestamp (last commit, mtime fallback) for the project.
-    pub last_activity: Option<chrono::DateTime<chrono::Utc>>,
     /// Filesystem root of the project (the directory containing `.planning/`).
     pub project_root: PathBuf,
     /// G10: a **non-empty** `.planning/.continue-here.md` at the project root.
@@ -1170,8 +1168,6 @@ pub fn parse_project_state_with(
     // only, on every load and refresh (inferred I-12).
     state.gsd_install = gsd_install::detect_gsd_install(Some(&state.project_root), roots);
 
-    state.last_activity = git_ops::project_last_activity(&state.project_root);
-
     // G10: a non-empty project-root continue-here marker. Content check, not
     // existence check, on `detect_handoff`'s precedent.
     state.continue_here_present = std::fs::read_to_string(planning_dir.join(".continue-here.md"))
@@ -1249,9 +1245,10 @@ pub fn parse_project_state_with(
             || phase_identity::bracket_key(number).is_none()
             || identity.bracket_bare_token(number).is_some()
     };
+    let listings = disk_status::PhaseListings::new(planning_dir);
     for phase in &state.phases {
         let inference =
-            disk_status::infer_phase_status_with(planning_dir, &phase.number, &state.identity);
+            disk_status::infer_phase_status_in(&listings, &phase.number, &state.identity);
         // Track the first phase whose IMPLEMENTATION is not finished as the
         // current phase status.
         //
@@ -2679,9 +2676,7 @@ mod tests {
         assert_eq!(state.current_phase_name, "");
         assert_eq!(state.current_plan, "");
         assert!(!state.external_job_waiting);
-        // project_root and last_activity are populated for any project.
         assert_eq!(state.project_root, td.path());
-        assert!(state.last_activity.is_some());
     }
 
     #[test]

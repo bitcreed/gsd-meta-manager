@@ -1120,9 +1120,8 @@ impl App {
     /// through here rather than duplicating the body.
     ///
     /// `parse_project_state` reads STATE.md, ROADMAP.md, QUEUE.md, HANDOFF,
-    /// every phase directory's disk inference and every workstream, and shells
-    /// out to git for last-activity. It is the bill "free watching" was quietly
-    /// running up.
+    /// every phase directory's disk inference and every workstream. It is the bill
+    /// "free watching" was quietly running up.
     ///
     /// The parse runs on the loader pool ([`crate::loader`]), which answers with
     /// `ProjectStateLoaded`, the owner digest included (36 D-01). It never runs two

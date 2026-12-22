@@ -2,7 +2,7 @@ use super::phase_identity::{custom_fold, is_clean_id, is_custom_shaped, ScanMode
 use super::phase_num::{phase_key, PhaseIdConvention, PhaseNum};
 use regex::Regex;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoadmapPhase {
@@ -1595,7 +1595,8 @@ fn parse_build_depends_on(text: &str, known_ids: &[String]) -> Vec<String> {
     });
     let single = SINGLE.get_or_init(|| Regex::new(&format!(r"^({id})$", id = PHASE_ID)).unwrap());
 
-    let without_qualifiers = Regex::new(r"\([^)]*\)").unwrap().replace_all(text, " ");
+    static QUALIFIER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^)]*\)").unwrap());
+    let without_qualifiers = QUALIFIER.replace_all(text, " ");
     let mut out: Vec<String> = Vec::new();
     fn push(id: String, out: &mut Vec<String>) {
         if !id.is_empty() && !out.iter().any(|seen| phase_key(seen) == phase_key(&id)) {
@@ -1642,7 +1643,8 @@ pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> V
     let mode = mode.into();
     let convention = mode.convention;
     let plan_re = plan_checklist_re(convention);
-    let depends_re = Regex::new(r"(?i)^\s*\*{0,2}Depends on\*{0,2}\s*:\s*(.*)$").unwrap();
+    static DEPENDS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^\s*\*{0,2}Depends on\*{0,2}\s*:\s*(.*)$").unwrap());
     let heading = build_heading_re();
     let any_heading = any_heading_re();
 
@@ -1678,7 +1680,7 @@ pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> V
                 }
             }
             if depends.is_none() {
-                if let Some(dep_caps) = depends_re.captures(l) {
+                if let Some(dep_caps) = DEPENDS.captures(l) {
                     depends = Some(dep_caps[1].to_string());
                 }
             }
@@ -2335,6 +2337,14 @@ pub fn roadmap_progress_in(
     Some(progress)
 }
 
+// Compiled once, like every pattern of this file: compiling the milestone patterns
+// per call was two thirds of the whole project parse (quick 261222-ih3).
+static MILESTONES_HEADING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^##[ \t]+Milestones\b").unwrap());
+static MILESTONES_BOUNDARY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^#{1,2}[ \t]").unwrap());
+static BOLD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*\*(.+?)\*\*").unwrap());
+
 /// The in-progress milestone named in ROADMAP.md's `## Milestones` list.
 ///
 /// GSD writes that list as `- 🚧 **<name>** - Phases 1-7 (in progress)`, with
@@ -2345,20 +2355,16 @@ pub fn roadmap_progress_in(
 /// The fallback for a STATE.md without a `milestone:` key — a project whose
 /// roadmap names its milestone should not render an empty `Milestone:` field.
 pub fn active_milestone(content: &str) -> Option<String> {
-    let heading = Regex::new(r"(?i)^##[ \t]+Milestones\b").unwrap();
-    let boundary = Regex::new(r"^#{1,2}[ \t]").unwrap();
-    let bold = Regex::new(r"\*\*(.+?)\*\*").unwrap();
-
     let mut in_section = false;
     for line in content.lines() {
-        if heading.is_match(line) {
+        if MILESTONES_HEADING.is_match(line) {
             in_section = true;
             continue;
         }
         if !in_section {
             continue;
         }
-        if boundary.is_match(line) {
+        if MILESTONES_BOUNDARY.is_match(line) {
             break;
         }
         let t = line.trim_start();
@@ -2366,7 +2372,7 @@ pub fn active_milestone(content: &str) -> Option<String> {
             continue;
         }
         if line.contains('\u{1F6A7}') || line.to_ascii_lowercase().contains("(in progress)") {
-            if let Some(caps) = bold.captures(line) {
+            if let Some(caps) = BOLD.captures(line) {
                 let name = caps[1].trim();
                 if !name.is_empty() {
                     return Some(name.to_string());
@@ -2656,17 +2662,18 @@ pub fn roadmap_milestones_in(
 ) -> Vec<RoadmapMilestone> {
     let mode = mode.into();
     let convention = mode.convention;
-    let ms_heading = Regex::new(r"(?i)^##[ \t]+Milestones\b").unwrap();
-    let ms_boundary = Regex::new(r"^#{1,2}[ \t]").unwrap();
-    let bold = Regex::new(r"\*\*(.+?)\*\*").unwrap();
     // The optional `(` reads sentriq's `## v0.11 Phases (4-7) — archived`.
-    let range = Regex::new(&format!(
-        r"(?i)\bphases?\s+\(?({id})\s*[-\x{{2013}}\x{{2014}}]\s*({id})",
-        id = PHASE_ID
-    ))
-    .unwrap();
-    let single = Regex::new(&format!(r"(?i)\bphase\s+({id})", id = PHASE_ID)).unwrap();
-    let any_heading = Regex::new(r"^ {0,3}(#{1,6})[ \t]+(.*?)\s*$").unwrap();
+    static RANGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)\bphases?\s+\(?({id})\s*[-\x{{2013}}\x{{2014}}]\s*({id})",
+            id = PHASE_ID
+        ))
+        .unwrap()
+    });
+    static SINGLE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"(?i)\bphase\s+({id})", id = PHASE_ID)).unwrap());
+    static ANY_HEADING: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^ {0,3}(#{1,6})[ \t]+(.*?)\s*$").unwrap());
     // A build-phase heading (`#### Build phase 14 (Milestone 3): …`) counts as
     // a phase heading here: otherwise its `(Milestone 3)` reads as a milestone
     // of its own, and its id never joins the enclosing milestone's scope.
@@ -2678,23 +2685,27 @@ pub fn roadmap_milestones_in(
         PhaseIdConvention::Bracket => BRACKET_INTRO,
         PhaseIdConvention::Legacy | PhaseIdConvention::MilestonePrefixed => "[Pp]hase ",
     };
-    let phase_heading = Regex::new(&format!(
-        r"^ {{0,3}}#{{2,4}}[ \t]+(?:(?i:build)\s+)?{intro}({id})(?:\s*\([^)]*\))?(?::|\s+(?:--|[-\x{{2013}}\x{{2014}}])\s)",
-        intro = local_intro,
-        id = phase_id_source(convention)
-    ))
-    .unwrap();
+    static PHASE_HEADING: [OnceLock<Regex>; 3] = [const { OnceLock::new() }; 3];
+    let phase_heading = per_convention(&PHASE_HEADING, convention, |id| {
+        format!(
+            r"^ {{0,3}}#{{2,4}}[ \t]+(?:(?i:build)\s+)?{intro}({id})(?:\s*\([^)]*\))?(?::|\s+(?:--|[-\x{{2013}}\x{{2014}}])\s)",
+            intro = local_intro,
+            id = id
+        )
+    });
     // The same entry opening as the phase parsers (#5763). Bold stays required
     // here (I-10): widening the milestone scope to plain bullets is not part of
     // this port.
-    let phase_checklist = Regex::new(&format!(
-        r"{open}(?:~~)?{bold}{intro}({id})",
-        open = phase_entry_open("[-*]", false),
-        bold = PHASE_ENTRY_BOLD_OPEN,
-        intro = phase_intro(convention),
-        id = phase_id_source(convention)
-    ))
-    .unwrap();
+    static PHASE_CHECKLIST: [OnceLock<Regex>; 3] = [const { OnceLock::new() }; 3];
+    let phase_checklist = per_convention(&PHASE_CHECKLIST, convention, |id| {
+        format!(
+            r"{open}(?:~~)?{bold}{intro}({id})",
+            open = phase_entry_open("[-*]", false),
+            bold = PHASE_ENTRY_BOLD_OPEN,
+            intro = phase_intro(convention),
+            id = id
+        )
+    });
     // A heading opens a milestone only when its version token LEADS its text
     // (gsd-core #6149, de0eefe18 / PR #6416, v1.23.0: `MILESTONE_LEADING_PREFIX`
     // in `src/roadmap-parser.cts`; quick task 261124-fox, I-fox-7). Before the
@@ -2703,13 +2714,16 @@ pub fn roadmap_milestones_in(
     // `## Requirement Coverage (v1.5)` mentions a version without being that
     // milestone. This build keeps its local acceptance of a bare-major `v2`
     // (`### 🚧 v2 Core engine`), which upstream's `v\d+\.\d+` does not read.
-    let filler = r"(?:[\s\x{2705}\x{1F4CB}\x{1F6A7}*]|Roadmap\b|\[[^\]\n]{0,64}\])*";
-    let version = Regex::new(&format!(
-        r"(?i)^{filler}(?:[\w :'-]{{0,60}}?Milestone\b(?:\s+\d+)?:?{filler})?\bv\d+(\.\d+)*\b"
-    ))
-    .unwrap();
-    let numbered = Regex::new(r"(?i)\bMilestone\s+\d").unwrap();
-    let tags = Regex::new(r"<[^>]*>").unwrap();
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+        let filler = r"(?:[\s\x{2705}\x{1F4CB}\x{1F6A7}*]|Roadmap\b|\[[^\]\n]{0,64}\])*";
+        Regex::new(&format!(
+            r"(?i)^{filler}(?:[\w :'-]{{0,60}}?Milestone\b(?:\s+\d+)?:?{filler})?\bv\d+(\.\d+)*\b"
+        ))
+        .unwrap()
+    });
+    static NUMBERED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bMilestone\s+\d").unwrap());
+    static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
 
     let endpoint = |text: &str| {
         extract_phase_id(text, PhaseIdConvention::Legacy).and_then(|id| PhaseNum::parse(&id))
@@ -2717,11 +2731,12 @@ pub fn roadmap_milestones_in(
     // Under bracket a milestone heading may lead with its `[CODE.MM]` id
     // (`## [GSD.02] v2.0`): the id is the section's identity, not its label, so
     // the label is `v2.0` and STATE.md's `milestone: v2.0` finds it.
-    let bracket_id =
-        Regex::new(r"\[[A-Za-z][A-Za-z0-9_]*\.(?:[1-9][0-9]{2,}|[0-9]{2})\][ \t]*").unwrap();
+    static BRACKET_ID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\[[A-Za-z][A-Za-z0-9_]*\.(?:[1-9][0-9]{2,}|[0-9]{2})\][ \t]*").unwrap()
+    });
     let cut_label = |text: &str| -> String {
         let text = if convention == PhaseIdConvention::Bracket {
-            bracket_id.replacen(text, 1, "")
+            BRACKET_ID.replacen(text, 1, "")
         } else {
             std::borrow::Cow::Borrowed(text)
         };
@@ -2740,12 +2755,12 @@ pub fn roadmap_milestones_in(
 
     let mut raw: Vec<(String, RoadmapMilestone)> = Vec::new();
     let mut push = |label: String, line: &str, singular: bool| -> usize {
-        let (mut first, mut last) = match range.captures(line) {
+        let (mut first, mut last) = match RANGE.captures(line) {
             Some(caps) => (endpoint(&caps[1]), endpoint(&caps[2])),
             None => (None, None),
         };
         if first.is_none() && singular {
-            if let Some(caps) = single.captures(line) {
+            if let Some(caps) = SINGLE.captures(line) {
                 first = endpoint(&caps[1]);
                 last = first.clone();
             }
@@ -2774,15 +2789,18 @@ pub fn roadmap_milestones_in(
     // every such milestone as (index into `raw`, its `MM` as written).
     let mut scope_bracket: Option<String> = None;
     let mut bracket_milestones: Vec<(usize, String)> = Vec::new();
-    let bracket_intro =
-        Regex::new(r"(?i)^\[([A-Z][A-Z0-9_]*)\.([1-9][0-9]{2,}|[0-9]{2})\]").unwrap();
+    static BRACKET_LEAD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\[([A-Z][A-Z0-9_]*)\.([1-9][0-9]{2,}|[0-9]{2})\]").unwrap()
+    });
     // `BRACKET_PHASE_TAIL_RE` (`src/roadmap-parser.cts:470-473`): a bracket phase
     // heading is a bracket followed by a number-then-colon (`[GSD.02] 05:`,
     // `[GSD.02] 05.03:`) or by a `Phase` label.
-    let bracket_phase_tail = Regex::new(
-        r"(?i)^\[[A-Z][A-Z0-9_]*\.(?:[1-9][0-9]{2,}|[0-9]{2})\][ \t]*(?:(?i-u:phase)\s+[\w][\w.-]*|[0-9][\w.-]*)(?:\s*\([^)\n]{0,200}\))?\s*:",
-    )
-    .unwrap();
+    static BRACKET_PHASE_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^\[[A-Z][A-Z0-9_]*\.(?:[1-9][0-9]{2,}|[0-9]{2})\][ \t]*(?:(?i-u:phase)\s+[\w][\w.-]*|[0-9][\w.-]*)(?:\s*\([^)\n]{0,200}\))?\s*:",
+        )
+        .unwrap()
+    });
     let mut scoped: Vec<(usize, String)> = Vec::new();
     let lines: Vec<&str> = content.lines().collect();
     let fenced = fenced_line_mask(&lines);
@@ -2795,14 +2813,14 @@ pub fn roadmap_milestones_in(
         if fenced[idx] {
             continue;
         }
-        if let Some(caps) = any_heading.captures(line) {
+        if let Some(caps) = ANY_HEADING.captures(line) {
             let level = caps[1].len();
             // A bracket milestone heading: a bracket followed by a name, at level
             // 3 or above (`isBracketMilestoneBoundary`'s depth ceiling).
             let bracket_heading = (convention == PhaseIdConvention::Bracket && level <= 3)
-                .then(|| bracket_intro.captures(&caps[2]))
+                .then(|| BRACKET_LEAD.captures(&caps[2]))
                 .flatten()
-                .filter(|_| !bracket_phase_tail.is_match(&caps[2]))
+                .filter(|_| !BRACKET_PHASE_TAIL.is_match(&caps[2]))
                 .map(|b| {
                     (
                         format!("{}.{}", b[1].to_ascii_uppercase(), &b[2]),
@@ -2823,10 +2841,10 @@ pub fn roadmap_milestones_in(
                 scope = None;
                 scope_bracket = None;
             }
-            if in_ms_section && ms_boundary.is_match(line) {
+            if in_ms_section && MILESTONES_BOUNDARY.is_match(line) {
                 in_ms_section = false;
             }
-            if ms_heading.is_match(line) {
+            if MILESTONES_HEADING.is_match(line) {
                 in_ms_section = true;
                 continue;
             }
@@ -2837,7 +2855,7 @@ pub fn roadmap_milestones_in(
                     .is_some_and(|c| c.declared_id(line).is_some());
             if !is_phase
                 && (2..=4).contains(&level)
-                && (version.is_match(text) || numbered.is_match(text))
+                && (VERSION.is_match(text) || NUMBERED.is_match(text))
             {
                 let label = cut_label(text);
                 if !label.is_empty() {
@@ -2880,7 +2898,7 @@ pub fn roadmap_milestones_in(
         if in_ms_section {
             let t = line.trim_start();
             if t.starts_with("- ") || t.starts_with("* ") {
-                if let Some(caps) = bold.captures(line) {
+                if let Some(caps) = BOLD.captures(line) {
                     let label = caps[1].trim().to_string();
                     if !label.is_empty() {
                         push(label, line, true);
@@ -2890,7 +2908,7 @@ pub fn roadmap_milestones_in(
             continue;
         }
         if line.contains("<summary>") {
-            let label = cut_label(&tags.replace_all(line, " "));
+            let label = cut_label(&TAGS.replace_all(line, " "));
             if !label.is_empty() {
                 push(label, line, false);
             }
