@@ -2404,7 +2404,9 @@ impl DetailScreen {
             self.open_owner_menu(ctx, &key);
         }
         if run {
-            return Some(self.owner_run(ctx, &mut owner_actions::launch_real));
+            return Some(owner_actions::run_in_background(ctx, |ctx, launch| {
+                self.owner_run(ctx, launch)
+            }));
         }
         if open {
             return Some(self.owner_open(ctx));
@@ -5982,27 +5984,29 @@ impl Screen for DetailScreen {
                             // so a Codex row reaches neither tmux nor a
                             // terminal spawn (260923-lr9, T-lr9-01).
                             let sid = match resumable_session_id(session) {
-                                Ok(sid) => sid,
+                                Ok(sid) => sid.clone(),
                                 Err(msg) => return ScreenAction::SetStatusMessage(msg.to_string()),
                             };
                             // READ BY A HUMAN (it lands in a status message
                             // below), and shortened by CHARACTERS — see
                             // `shorten_session_id`'s doc for why the byte
                             // slice this replaced was a panic.
-                            let short_id = shorten_session_id(sid);
-                            let plan = resolve_launch_plan();
+                            let success = format!("Resumed session {}", shorten_session_id(&sid));
+                            let cwd = session.working_dir.clone();
                             // D-01 / D-10 / CWE-88: the multiplexer-then-GUI
                             // order, the argv-element reasoning and the
                             // reported fall-through are documented on
                             // `multiplexer::launch_with` and
                             // `multiplexer::gui::spawn_terminal`.
-                            return ScreenAction::SetStatusMessage(crate::multiplexer::launch(
-                                &plan,
-                                &session.working_dir,
-                                mux_resume_argv(sid),
-                                &|term| resume_terminal_argv(term, sid),
-                                &format!("Resumed session {}", short_id),
-                            ));
+                            return super::session_open::open_session(ctx, move || {
+                                crate::multiplexer::launch(
+                                    &resolve_launch_plan(),
+                                    &cwd,
+                                    mux_resume_argv(&sid),
+                                    &|term| resume_terminal_argv(term, &sid),
+                                    &success,
+                                )
+                            });
                         }
                         ScreenAction::None
                     }
@@ -6437,13 +6441,7 @@ impl Screen for DetailScreen {
                             .cloned()
                     })
                 };
-                let msg = match session {
-                    Some(s) => crate::multiplexer::focus_message(&s, &self.alias),
-                    None => super::normal::no_active_session_status(&self.alias),
-                };
-                ctx.status_message = Some((msg, std::time::Instant::now()));
-                ctx.needs_redraw = true;
-                ScreenAction::None
+                super::session_open::focus_session(ctx, session, &self.alias)
             }
             // `g`: switch the Config tab between editing the project's
             // `.planning/config.json` and the global ~/.gsd/defaults.json
@@ -6470,18 +6468,20 @@ impl Screen for DetailScreen {
             // 'n' key: launch new Claude session (Sessions tab only)
             KeyCode::Char('n') if current_view == DetailSubView::Sessions => {
                 if let Some(project) = ctx.config.projects.get(&self.alias) {
-                    let plan = resolve_launch_plan();
+                    let cwd = project.path.clone();
                     // Same seam call as the resume site above: a new session
                     // belongs where the user is (D-01), the project path
                     // travels as a cwd and never as a `cd` string, and a
                     // fall-through to the GUI is reported with its reason.
-                    ScreenAction::SetStatusMessage(crate::multiplexer::launch(
-                        &plan,
-                        &project.path,
-                        mux_launch_argv(),
-                        &launch_terminal_argv,
-                        "Launched new Claude session",
-                    ))
+                    super::session_open::open_session(ctx, move || {
+                        crate::multiplexer::launch(
+                            &resolve_launch_plan(),
+                            &cwd,
+                            mux_launch_argv(),
+                            &launch_terminal_argv,
+                            "Launched new Claude session",
+                        )
+                    })
                 } else {
                     ScreenAction::None
                 }
@@ -7237,19 +7237,12 @@ impl Screen for DetailScreen {
                     ctx.needs_redraw = true;
                     ScreenAction::Push(Box::new(EnqueueScreen::new(alias)))
                 } else {
-                    // Generic: use suggest_next_commands
-                    if let Some(state) = ctx.project_states.get(&alias) {
-                        let suggestions = queue_md::suggest_next_commands(state);
-                        if !suggestions.is_empty() {
-                            ctx.input_buffer = suggestions[0].clone();
-                        } else {
-                            ctx.input_buffer.clear();
-                        }
-                    } else {
-                        ctx.input_buffer.clear();
-                    }
+                    ctx.input_buffer.clear();
                     ctx.suggestion_index = 0;
                     ctx.needs_redraw = true;
+                    // The screen opens at once; the first suggestion fills the field
+                    // when it arrives.
+                    super::enqueue::suggest_first(ctx, &alias);
                     ScreenAction::Push(Box::new(EnqueueScreen::new(alias)))
                 }
             }

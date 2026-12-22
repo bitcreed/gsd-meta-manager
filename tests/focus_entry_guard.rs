@@ -5,8 +5,9 @@
 // whatever the TUI's location; the TUI's location only decides where a NEW
 // session launches. Three UI paths focus a session:
 //
-//   * the Sessions panel / main-overview Tab in `src/ui/screens/normal.rs`;
-//   * the project tab-switch in `src/ui/screens/detail.rs`;
+//   * the Sessions panel / main-overview Tab in `src/ui/screens/normal.rs` and
+//   * the project tab-switch in `src/ui/screens/detail.rs`, both through
+//     `src/ui/screens/session_open.rs`, which does it off the UI thread;
 //   * the Owner inbox's `v` on a project with a live session, in
 //     `src/ui/screens/owner_actions.rs`.
 //
@@ -31,9 +32,8 @@ const SRC_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 /// The only files allowed to call the focus entry. Adding a third focus path is
 /// a deliberate edit of this list, made in the same commit.
 const FOCUS_CALLERS: &[&str] = &[
-    "src/ui/screens/detail.rs",
-    "src/ui/screens/normal.rs",
     "src/ui/screens/owner_actions.rs",
+    "src/ui/screens/session_open.rs",
 ];
 
 /// Seam internals no code outside `src/multiplexer/` may call: reaching a

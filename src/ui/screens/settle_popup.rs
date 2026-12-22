@@ -4,7 +4,7 @@
 //! `x` opens the default-No stop-waiting popup instead (quick 261125-khh).
 //!
 //! **No screen here writes a file or starts a process.** Yes hands the plan to
-//! `owner_settle::launch_settle` after `settle_recheck` found the row unchanged;
+//! `owner_settle::launch_and_track` after `settle_recheck` found the row unchanged;
 //! No, Esc and a clipped popup launch nothing.
 //!
 //! The chooser is replaced by the phase step (Move only) or the reason field, and
@@ -566,15 +566,10 @@ impl SettleConfirmScreen {
     /// starts a new session, even beside a live one (quick 261125-khh): it never
     /// focuses a session and never touches the clipboard.
     fn confirm(&self, ctx: &mut AppContext) -> ScreenAction {
-        let fresh = match owner_settle::settle_recheck(ctx, &self.plan) {
-            Ok(fresh) => fresh,
-            Err(message) => {
-                ctx.status_message = Some((message, std::time::Instant::now()));
-                return ScreenAction::Pop;
-            }
-        };
-        let status = owner_settle::launch_and_track(ctx, &fresh);
-        ctx.status_message = Some((status, std::time::Instant::now()));
+        let refused = owner_settle::launch_and_track(ctx, &self.plan);
+        if let ScreenAction::SetStatusMessage(message) = refused {
+            ctx.status_message = Some((message, std::time::Instant::now()));
+        }
         ScreenAction::Pop
     }
 }
@@ -1263,7 +1258,7 @@ mod tests {
     /// The tracer plan of `uat-pending` as the popup holds it.
     fn tracer_plan(ctx: &AppContext, outcome: Outcome, reason: &str) -> SettlePlan {
         let row = stop_rows(ctx).remove(0);
-        let draft = owner_settle::resolve_draft(ctx, ALIAS, &row.src.key, None).unwrap();
+        let draft = owner_settle::resolve_draft(ctx, ALIAS, &row.src.key, None)().unwrap();
         SettlePlan {
             draft,
             choice: SettleChoice {
@@ -1792,7 +1787,7 @@ mod tests {
         let (dir, root) = temp_fixture(fixture);
         let ctx = fixture_ctx(&root, alias);
         let row = stop_rows(&ctx).remove(0);
-        let draft = owner_settle::resolve_draft(&ctx, alias, &row.src.key, item).unwrap();
+        let draft = owner_settle::resolve_draft(&ctx, alias, &row.src.key, item)().unwrap();
         let target = owner_settle::MoveTarget {
             number: "02".to_owned(),
             name: Some("Sync".to_owned()),
@@ -2862,7 +2857,7 @@ mod tests {
                     assert_eq!(stack.depth(), 1, "{label}: the popup closed");
 
                     let draft =
-                        owner_settle::resolve_draft(&ctx, PRICING, &row.src.key, item.as_deref())
+                        owner_settle::resolve_draft(&ctx, PRICING, &row.src.key, item.as_deref())()
                             .unwrap_or_else(|why| panic!("{label}: {why}"));
                     let choice = SettleChoice {
                         outcome,

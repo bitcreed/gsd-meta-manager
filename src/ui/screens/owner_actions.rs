@@ -130,9 +130,9 @@ pub(crate) fn focus_status(focus_message: String, command: &RunCommand) -> Strin
 }
 
 /// The real action behind `v` (D-12): focus the live session or launch a new one.
-/// **Called only from key arms**; tests drive [`run_group`] with a recording
+/// **Called only from [`run_in_background`]**; tests drive [`run_group`] with a recording
 /// closure instead, so none of them touches a multiplexer or a terminal.
-pub(crate) fn launch_real(plan: &RunPlan) -> String {
+fn launch_real(plan: &RunPlan) -> String {
     // Under test the plan is recorded and nothing starts (quick 261119-f5b, I-19):
     // the row menu and the footer tests press `v` through the real key arm.
     #[cfg(test)]
@@ -149,6 +149,23 @@ pub(crate) fn launch_real(plan: &RunPlan) -> String {
     #[cfg(not(test))]
     {
         launch_run_real(plan)
+    }
+}
+
+/// `v` in a key arm. `press` finds the plan and hands it to its second argument, or says
+/// why there is none; the plan is then launched off the UI thread.
+pub(crate) fn run_in_background(
+    ctx: &mut AppContext,
+    press: impl FnOnce(&mut AppContext, &mut dyn FnMut(&RunPlan) -> String) -> ScreenAction,
+) -> ScreenAction {
+    let mut chosen = None;
+    let action = press(ctx, &mut |plan| {
+        chosen = Some(plan.clone());
+        format!("Starting {} in {}", plan.command, plan.alias)
+    });
+    match chosen {
+        Some(plan) => super::session_open::open_session(ctx, move || launch_real(&plan)),
+        None => action,
     }
 }
 

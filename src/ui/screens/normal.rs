@@ -885,13 +885,7 @@ impl Screen for NormalScreen {
                         .find(|s| s.working_dir == path)
                         .cloned()
                 });
-                let msg = match session {
-                    Some(s) => crate::multiplexer::focus_message(&s, &alias),
-                    None => no_active_session_status(&alias),
-                };
-                ctx.status_message = Some((msg, std::time::Instant::now()));
-                ctx.needs_redraw = true;
-                ScreenAction::None
+                super::session_open::focus_session(ctx, session, &alias)
             }
             _ => ScreenAction::None,
         }

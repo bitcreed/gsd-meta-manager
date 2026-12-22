@@ -23,6 +23,7 @@ pub mod owner_row_actions;
 pub mod owner_settle;
 pub mod preferences;
 pub mod queue_delete_confirm;
+pub mod session_open;
 pub mod settle_pending;
 pub mod settle_popup;
 

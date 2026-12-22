@@ -87,6 +87,15 @@ pub(crate) struct PendingSettle {
 }
 
 impl PendingSettle {
+    /// Remember what the source files look like now, right before the launch.
+    pub(crate) fn take_fingerprints(&mut self) {
+        self.fingerprints = self
+            .files
+            .iter()
+            .map(|file| fingerprint(&self.root, file))
+            .collect();
+    }
+
     /// Whether this settle speaks for `row` of `alias`: the same facts (alias, lane,
     /// scope, workstream, phase) and at least one source file in common, never an
     /// index or a whole [`GroupKey`].
@@ -952,7 +961,7 @@ mod tests {
         let (_dir, root) = temp_fixture("uat-pending");
         let mut ctx = fixture_ctx(&root, ALIAS);
         let row = crate::ui::screens::inbox::stop_rows(&ctx).remove(0);
-        let draft = owner_settle::resolve_draft(&ctx, ALIAS, &row.src.key, None).unwrap();
+        let draft = owner_settle::resolve_draft(&ctx, ALIAS, &row.src.key, None)().unwrap();
         let plan = owner_settle::SettlePlan {
             draft,
             choice: owner_settle::SettleChoice {
@@ -1010,7 +1019,7 @@ mod tests {
         let plan = {
             let row = crate::ui::screens::inbox::stop_rows(&ctx).remove(0);
             owner_settle::SettlePlan {
-                draft: owner_settle::resolve_draft(&ctx, ALIAS, &row.src.key, None).unwrap(),
+                draft: owner_settle::resolve_draft(&ctx, ALIAS, &row.src.key, None)().unwrap(),
                 choice: owner_settle::SettleChoice {
                     outcome: owner_settle::Outcome::WontDo,
                     reason: String::new(),

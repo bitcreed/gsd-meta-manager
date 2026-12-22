@@ -135,6 +135,12 @@ impl Background {
         self.screen_changes += 1;
     }
 
+    /// How many times a screen was opened or closed so far. An effect that writes to a
+    /// field of one screen compares it with the count at the request.
+    pub fn screen_changes(&self) -> u64 {
+        self.screen_changes
+    }
+
     /// Wait until every write is done, at most `limit`. `false` when some were not.
     /// Their effects are not applied. For the way out of the app.
     pub fn finish_writes(&mut self, limit: Duration) -> bool {

@@ -25,8 +25,9 @@
 
 use super::{
     Detection, EnvSnapshot, ExecArgv, FocusOutcome, MatchedBy, MultiplexerBackend, MuxError,
-    PaneLocation,
+    PaneLocation, CLI_LIMIT,
 };
+use crate::bounded_output::output_within;
 use crate::session_detector::ClaudeSession;
 use crate::text::Untrusted;
 use std::path::Path;
@@ -128,15 +129,14 @@ impl TmuxBackend {
 
     /// `tmux list-panes -a` as `#{pane_tty} <session:window.pane>` lines.
     fn list_panes(&self, env: &EnvSnapshot) -> Result<String, MuxError> {
-        let output = self
-            .focus_command(env)
-            .args([
-                "list-panes",
-                "-a",
-                "-F",
-                "#{pane_tty} #{session_name}:#{window_index}.#{pane_index}",
-            ])
-            .output()
+        let mut command = self.focus_command(env);
+        command.args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_tty} #{session_name}:#{window_index}.#{pane_index}",
+        ]);
+        let output = output_within(&mut command, CLI_LIMIT)
             .map_err(|e| MuxError::Failed(format!("tmux list-panes failed: {e}")))?;
 
         if !output.status.success() {
@@ -152,14 +152,10 @@ impl TmuxBackend {
     /// Select the window, then the pane, of `target`. Best-effort: even if
     /// select-pane errors, select-window is the primary effect the user notices.
     fn select(&self, env: &EnvSnapshot, target: &str) {
-        let _ = self
-            .focus_command(env)
-            .args(["select-window", "-t", target])
-            .output();
-        let _ = self
-            .focus_command(env)
-            .args(["select-pane", "-t", target])
-            .output();
+        for verb in ["select-window", "select-pane"] {
+            let mut command = self.focus_command(env);
+            let _ = output_within(command.args([verb, "-t", target]), CLI_LIMIT);
+        }
     }
 }
 
@@ -262,12 +258,13 @@ impl MultiplexerBackend for TmuxBackend {
         // No `--` before the program vector: the first element is a non-option
         // word, which is where tmux's parser already stops. No `-d` either — the
         // user is inside tmux and wants to land in the new window.
-        let output = Command::new("tmux")
+        let mut command = Command::new("tmux");
+        command
             .arg("new-window")
             .arg("-c")
             .arg(cwd)
-            .args(argv.as_slice())
-            .output()
+            .args(argv.as_slice());
+        let output = output_within(&mut command, CLI_LIMIT)
             .map_err(|e| MuxError::Failed(format!("tmux new-window failed: {e}")))?;
 
         if !output.status.success() {

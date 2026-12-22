@@ -6068,7 +6068,7 @@ mod tests {
         deliver_reparse(&mut app, &mut rx).await;
 
         let row = crate::ui::screens::inbox::stop_rows(&app.ctx).remove(0);
-        let draft = resolve_draft(&app.ctx, OBS_ALIAS, &row.src.key, None).expect("a draft");
+        let draft = resolve_draft(&app.ctx, OBS_ALIAS, &row.src.key, None)().expect("a draft");
         let plan = SettlePlan {
             draft,
             choice: SettleChoice {
@@ -6078,6 +6078,8 @@ mod tests {
             },
         };
         launch_and_track(&mut app.ctx, &plan);
+        let done = crate::background::testing::next_done(&mut rx).await;
+        app.update(Action::BackgroundDone(done));
         assert_eq!(app.ctx.settle_pending.len(), 1);
         assert_eq!(app.ctx.settle_pending.entries()[0].stage, Stage::Launched);
 

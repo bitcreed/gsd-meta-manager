@@ -2287,7 +2287,9 @@ impl Screen for InboxScreen {
                     ctx.experimental,
                 )))
             }
-            KeyCode::Char('v') if plain => self.run_key(ctx, &mut owner_actions::launch_real),
+            KeyCode::Char('v') if plain => {
+                owner_actions::run_in_background(ctx, |ctx, launch| self.run_key(ctx, launch))
+            }
             KeyCode::Char('o') if plain => self.open_key(ctx),
             KeyCode::Char('A') if plain => self.ack_key(ctx),
             KeyCode::Char('y') if plain => self.copy_key(ctx),

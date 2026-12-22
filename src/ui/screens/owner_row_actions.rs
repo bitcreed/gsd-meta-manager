@@ -1752,7 +1752,7 @@ mod tests {
         blocked(&a, ActionId::Settle, refusal);
         blocked(&a, ActionId::Acknowledge, refusal);
         assert_eq!(
-            owner_settle::resolve_draft(&ctx, ALIAS, &row.key, None).err(),
+            owner_settle::resolve_draft(&ctx, ALIAS, &row.key, None)().err(),
             Some(refusal.to_owned()),
             "the key prints the model's text"
         );
@@ -1788,7 +1788,7 @@ mod tests {
         blocked(&a, ActionId::Settle, refusal);
         blocked(&a, ActionId::Acknowledge, refusal);
         assert_eq!(
-            owner_settle::resolve_draft(&ctx, ALIAS, &row.key, None).err(),
+            owner_settle::resolve_draft(&ctx, ALIAS, &row.key, None)().err(),
             Some(refusal.to_owned())
         );
         assert_eq!(
@@ -1829,7 +1829,7 @@ mod tests {
             "Check is no longer listed; nothing started",
         );
         assert_eq!(
-            owner_settle::resolve_draft(&ctx, ALIAS, &row.key, Some("check 99")).err(),
+            owner_settle::resolve_draft(&ctx, ALIAS, &row.key, Some("check 99"))().err(),
             Some("Check is no longer listed; nothing started".to_owned())
         );
     }
