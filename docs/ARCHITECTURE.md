@@ -93,8 +93,9 @@ A project without a state is *loading*, *failed* (its parse panicked) or settled
 for one that is only not loaded yet. Attention sorting keeps the alphabetical order until the last
 project of the batch is ranked, so rows do not move under the cursor.
 
-The loader and the detached threads only read. They are std threads because the tokio runtime waits
-on exit for blocking tasks that have started, and `q` has to be instant.
+The loader and the detached threads only read, and so do the periodic session poll, session location
+and agents scan, which run on detached threads too. They are std threads because the tokio runtime
+waits on exit for blocking tasks that have started, and `q` must not wait for a scan.
 
 ## Data Flow
 
@@ -121,7 +122,7 @@ A typical update cycle proceeds as follows:
    sent through the same channel as a new `Action`, which `App::update` then applies to
    `AppContext.project_states` and invokes `change_tracker::detect_changes` to surface
    user-facing change notifications. The running-agents observer rides the same shape on the
-   tick: `Action::Tick` every 20 ticks → `spawn_blocking(agents::scan_projects_guarded)` →
+   tick: `Action::Tick` every 20 ticks → `agents::scan_projects_guarded` on a detached thread →
    `Action::AgentsScanned` → `waves::derive` → `AppContext.agent_views`, which the dashboard
    Status cell and the detail view's Sessions › Agents sub-view read without computing anything.
    The Driver tab's launcher-run refresh and the one-off popups follow the same

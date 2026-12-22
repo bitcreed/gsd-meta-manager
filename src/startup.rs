@@ -360,9 +360,9 @@ impl AppContext {
     }
 }
 
-/// Run `task` on a detached thread. It only reads, so ending the process in the
-/// middle of it loses nothing.
-fn spawn_detached(name: &str, task: impl FnOnce() + Send + 'static) {
+/// Run `task` on a detached thread. Only for work that reads: quitting ends the
+/// process in the middle of it.
+pub(crate) fn spawn_detached(name: &str, task: impl FnOnce() + Send + 'static) {
     let spawned = std::thread::Builder::new()
         .name(format!("{BACKGROUND_THREAD_PREFIX}{name}"))
         .spawn(task);

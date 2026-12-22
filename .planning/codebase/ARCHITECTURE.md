@@ -163,8 +163,8 @@ but never touch TUI state.
 - Location: `src/agents/` (`worktrees.rs`, `worktree_plans.rs`, `worktree_phases.rs`,
   `waves.rs`, `fixers.rs`, `unmerged.rs`, `processes.rs`, `workstream_scope.rs`,
   `adapters/claude.rs`).
-- Used by: the loader (`src/loader.rs`) for project states, `App` via tick-driven
-  `spawn_blocking(agents::scan_projects_guarded)`.
+- Used by: the loader (`src/loader.rs`) for project states, `App` via the
+  tick-driven `agents::scan_projects_guarded`.
 
 **Supporting modules:**
 - `src/executor/` (`stream_json.rs`): Claude stream-json parsing.
@@ -212,7 +212,7 @@ but never touch TUI state.
 
 ### Background Agent Observation
 
-1. `Action::Tick` every 20 ticks (about 5s) → `spawn_blocking(agents::scan_projects_guarded)`.
+1. `Action::Tick` every 20 ticks (about 5s) → `agents::scan_projects_guarded` on a detached thread.
 2. Result → `Action::AgentsScanned` → `agents::waves::derive` → `AppContext.agent_views`.
 3. Dashboard and Sessions › Agents read `agent_views` without computing anything.
 

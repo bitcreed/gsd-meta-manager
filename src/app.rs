@@ -2705,7 +2705,7 @@ impl App {
         };
         let sessions = self.ctx.active_sessions.clone();
         self.ctx.session_locations.in_flight = true;
-        tokio::task::spawn_blocking(move || {
+        crate::startup::spawn_detached("locate", move || {
             let locations = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::multiplexer::locate_sessions(&sessions)
             }))
@@ -2866,7 +2866,10 @@ impl App {
                     self.session_poll_counter = 0;
                     if let Some(ref tx) = self.ctx.event_tx {
                         let tx: UnboundedSender<Action> = tx.clone();
-                        tokio::task::spawn_blocking(move || {
+                        // A detached thread, not `spawn_blocking`: the runtime waits on
+                        // exit for a blocking task that has started, and a poll that
+                        // only reads must not hold up `q`.
+                        crate::startup::spawn_detached("sessions", move || {
                             let sessions = crate::session_detector::detect_sessions();
                             let _ = tx.send(Action::SessionsDetected { sessions });
                         });
@@ -2880,9 +2883,9 @@ impl App {
                     // question with two answers. Do not tidy this into its own
                     // interval.
                     //
-                    // `spawn_blocking` for the same reason as the line above:
-                    // lock probes and `DIRECTION.md` reads are synchronous fs work
-                    // and this file's idiom for that is unambiguous.
+                    // `spawn_blocking`, because lock probes and `DIRECTION.md` reads
+                    // are synchronous fs work. They are short, so the runtime's wait
+                    // for them on exit does not show.
                     if let Some(ref tx) = self.ctx.event_tx {
                         let tx: UnboundedSender<Action> = tx.clone();
                         let projects = self.ctx.config.projects.clone();
@@ -2925,9 +2928,12 @@ impl App {
                     // thirteen-agent wave into thirteen more inotify trees for
                     // no extra freshness (D-B04).
                     //
-                    // `spawn_blocking`, because the scan runs `git worktree
-                    // list`, `git status` and small reads per project. The
-                    // in-flight flag is set BEFORE the spawn and cleared by the
+                    // Off the UI thread, because the scan runs `git worktree
+                    // list`, `git status` and small reads per project, and on a
+                    // detached thread, because on a busy box it takes long enough
+                    // that the runtime's wait for a blocking task would keep `q`
+                    // from ending the process for many seconds (quick 261222-ih3).
+                    // The in-flight flag is set BEFORE the spawn and cleared by the
                     // `AgentsScanned` handler, so a slow scan can never stack
                     // up behind itself; the closure ALWAYS sends, an empty
                     // result after a panic, so the flag cannot stick
@@ -2949,7 +2955,7 @@ impl App {
                                 .map(|(alias, project)| (alias.clone(), project.path.clone()))
                                 .collect();
                             self.ctx.agents_scan_in_flight = true;
-                            tokio::task::spawn_blocking(move || {
+                            crate::startup::spawn_detached("agents", move || {
                                 let now = std::time::SystemTime::now();
                                 let per_project =
                                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
