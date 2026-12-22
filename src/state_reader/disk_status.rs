@@ -3,6 +3,7 @@ use super::phase_identity::{
 };
 use super::phase_num::{PhaseIdConvention, PhaseNum};
 use super::plan_waves;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -475,11 +476,14 @@ pub(crate) fn read_text_file(path: impl AsRef<Path>) -> std::io::Result<String> 
     }
     let too_large =
         || std::io::Error::new(std::io::ErrorKind::InvalidInput, "larger than the read cap");
-    if file.metadata()?.len() > READ_TEXT_CAP {
+    let len = file.metadata()?.len();
+    if len > READ_TEXT_CAP {
         return Err(too_large());
     }
-    // The length can grow after the check: bound the read itself too.
-    let mut text = String::new();
+    // The length can grow after the check: bound the read itself too. Sized up
+    // front, because `Take` gives `read_to_string` no hint and growing the buffer
+    // cost more than reading the file (quick 261222-ih3).
+    let mut text = String::with_capacity(len as usize + 1);
     file.take(READ_TEXT_CAP + 1).read_to_string(&mut text)?;
     if text.len() as u64 > READ_TEXT_CAP {
         return Err(too_large());
@@ -2415,21 +2419,132 @@ fn subdir_names(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The archived milestone phase listings (`milestones/*/`), in `read_dir` order,
-/// as `(directory, subdirectory names)`.
-fn archived_listings(planning_dir: &Path) -> Vec<(PathBuf, Vec<String>)> {
-    let Ok(entries) = std::fs::read_dir(planning_dir.join("milestones")) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .map(|e| {
-            let path = e.path();
-            let names = subdir_names(&path);
-            (path, names)
+/// The phase directories of one planning directory: `phases/` and every archived
+/// milestone, each listed at most once and only when a lookup needs it.
+///
+/// One parse looks up every roadmap phase in them. Listing them again per phase was
+/// a tenth of the whole parse (quick 261222-ih3), so
+/// [`super::parse_project_state_with`] makes one of these and passes it to each
+/// lookup. It is a snapshot: never keep one across parses.
+pub struct PhaseListings<'a> {
+    planning_dir: &'a Path,
+    live: OnceCell<Vec<String>>,
+    archived: OnceCell<Vec<(PathBuf, Vec<String>)>>,
+}
+
+impl<'a> PhaseListings<'a> {
+    pub fn new(planning_dir: &'a Path) -> Self {
+        Self {
+            planning_dir,
+            live: OnceCell::new(),
+            archived: OnceCell::new(),
+        }
+    }
+
+    /// The subdirectory names of `phases/`, in `read_dir` order.
+    fn live(&self) -> &[String] {
+        self.live
+            .get_or_init(|| subdir_names(&self.planning_dir.join("phases")))
+    }
+
+    /// The archived milestones (`milestones/*/`), in `read_dir` order, as
+    /// `(directory, subdirectory names)`.
+    fn archived(&self) -> &[(PathBuf, Vec<String>)] {
+        self.archived.get_or_init(|| {
+            let Ok(entries) = std::fs::read_dir(self.planning_dir.join("milestones")) else {
+                return Vec::new();
+            };
+            entries
+                .flatten()
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .map(|e| {
+                    let path = e.path();
+                    let names = subdir_names(&path);
+                    (path, names)
+                })
+                .collect()
         })
-        .collect()
+    }
+
+    /// Where the phase lives: `phases/` first, then each archived milestone. An
+    /// ambiguous listing ends the search, as findPhaseInternal's does
+    /// (`phase-locator.cts:703`). `select` picks from one listing; it gets the
+    /// milestone directory of an archived one, `None` for `phases/`.
+    fn find(&self, select: impl Fn(&[String], Option<&Path>) -> DirSelection) -> Option<PathBuf> {
+        match select(self.live(), None) {
+            DirSelection::One(name) => {
+                return Some(self.planning_dir.join("phases").join(name));
+            }
+            DirSelection::Ambiguous => return None,
+            DirSelection::Missing => {}
+        }
+        for (dir, names) in self.archived() {
+            match select(names, Some(dir)) {
+                DirSelection::One(name) => return Some(dir.join(name)),
+                DirSelection::Ambiguous => return None,
+                DirSelection::Missing => {}
+            }
+        }
+        None
+    }
+
+    /// The phase's status, `select` as for [`Self::find`].
+    ///
+    /// **Archived is always Complete** (Pitfall 4), and it is asked first.
+    /// Deliberately NOT re-derived through the verification conjunct: a phase
+    /// archived into a milestone shipped, and the milestone archive is the
+    /// corroboration. Its `verification_status` stays `Missing` because nothing was
+    /// read, which is the honest value, not a claim it passed.
+    fn infer(
+        &self,
+        select: impl Fn(&[String], Option<&Path>) -> DirSelection,
+        convention: PhaseIdConvention,
+        owner: impl FnOnce(&str) -> Option<String>,
+    ) -> DiskInference {
+        let archived = self
+            .archived()
+            .iter()
+            .any(|(dir, names)| matches!(select(names, Some(dir)), DirSelection::One(_)));
+        if archived {
+            return DiskInference {
+                status: DiskStatus::Complete,
+                ..Default::default()
+            };
+        }
+        match select(self.live(), None) {
+            DirSelection::One(name) => {
+                let dir = self.planning_dir.join("phases").join(&name);
+                infer_disk_status_owned(&dir, convention, owner(&name).as_deref())
+            }
+            DirSelection::Ambiguous | DirSelection::Missing => DiskInference {
+                status: DiskStatus::NoDirectory,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// Resolve `phase_number` against the directory names of ONE listing under the
+/// snapshot's identity. `archive` is the milestone directory of an archived
+/// listing, `None` for `phases/`.
+fn select_dir(
+    names: &[String],
+    archive: Option<&Path>,
+    phase_number: &str,
+    identity: &IdentityContext,
+) -> DirSelection {
+    if identity.is_bracket() {
+        return select_bracket_dir(names, phase_number, identity);
+    }
+    let convention = identity.config.convention;
+    if !identity.is_custom() {
+        return select_phase_dir(names, phase_number, convention);
+    }
+    let markers = match archive {
+        Some(root) => archive_markers(identity, root),
+        None => &identity.markers,
+    };
+    select_custom_dir(names, phase_number, identity, markers, convention)
 }
 
 /// Find a phase directory by its number, checking both active phases/ and archived milestones/.
@@ -2466,34 +2581,8 @@ pub fn find_phase_dir_with(
     phase_number: &str,
     identity: &IdentityContext,
 ) -> Option<PathBuf> {
-    if identity.is_bracket() {
-        return find_phase_dir_bracket(planning_dir, phase_number, identity);
-    }
-    if !identity.is_custom() {
-        return find_phase_dir_in(planning_dir, phase_number, identity.config.convention);
-    }
-    let convention = identity.config.convention;
-    let phases_dir = planning_dir.join("phases");
-    match select_custom_dir(
-        &subdir_names(&phases_dir),
-        phase_number,
-        identity,
-        &identity.markers,
-        convention,
-    ) {
-        DirSelection::One(name) => return Some(phases_dir.join(name)),
-        DirSelection::Ambiguous => return None,
-        DirSelection::Missing => {}
-    }
-    for (dir, names) in archived_listings(planning_dir) {
-        let markers = archive_markers(identity, &dir);
-        match select_custom_dir(&names, phase_number, identity, markers, convention) {
-            DirSelection::One(name) => return Some(dir.join(name)),
-            DirSelection::Ambiguous => return None,
-            DirSelection::Missing => {}
-        }
-    }
-    None
+    PhaseListings::new(planning_dir)
+        .find(|names, archive| select_dir(names, archive, phase_number, identity))
 }
 
 /// Resolve `phase_number` against the directory names of ONE listing under the
@@ -2545,29 +2634,6 @@ fn select_bracket_dir(
         .cloned()
         .collect();
     select_phase_dir(&legacy, &token, PhaseIdConvention::Bracket)
-}
-
-/// [`find_phase_dir_with`] for a bracket project: `phases/` first, then each
-/// archived milestone's listing, an ambiguous live result stopping the search.
-fn find_phase_dir_bracket(
-    planning_dir: &Path,
-    phase_number: &str,
-    identity: &IdentityContext,
-) -> Option<PathBuf> {
-    let phases_dir = planning_dir.join("phases");
-    match select_bracket_dir(&subdir_names(&phases_dir), phase_number, identity) {
-        DirSelection::One(name) => return Some(phases_dir.join(name)),
-        DirSelection::Ambiguous => return None,
-        DirSelection::Missing => {}
-    }
-    for (dir, names) in archived_listings(planning_dir) {
-        match select_bracket_dir(&names, phase_number, identity) {
-            DirSelection::One(name) => return Some(dir.join(name)),
-            DirSelection::Ambiguous => return None,
-            DirSelection::Missing => {}
-        }
-    }
-    None
 }
 
 /// The snapshot's markers of one archive root (`milestones/<root>/`).
@@ -2622,32 +2688,6 @@ fn select_custom_dir(
     select_phase_dir(&unmarked, phase_number, convention)
 }
 
-fn find_phase_dir_in(
-    planning_dir: &Path,
-    phase_number: &str,
-    convention: PhaseIdConvention,
-) -> Option<PathBuf> {
-    // phases/ first. An ambiguous live result stops the search before the
-    // archives, as findPhaseInternal's does (`phase-locator.cts:703`).
-    let phases_dir = planning_dir.join("phases");
-    match select_phase_dir(&subdir_names(&phases_dir), phase_number, convention) {
-        DirSelection::One(name) => return Some(phases_dir.join(name)),
-        DirSelection::Ambiguous => return None,
-        DirSelection::Missing => {}
-    }
-
-    // milestones/*/ for archived phases.
-    for (dir, names) in archived_listings(planning_dir) {
-        match select_phase_dir(&names, phase_number, convention) {
-            DirSelection::One(name) => return Some(dir.join(name)),
-            DirSelection::Ambiguous => return None,
-            DirSelection::Missing => {}
-        }
-    }
-
-    None
-}
-
 /// [`infer_phase_status`] under the snapshot's identity context: custom ids
 /// find their directories through [`find_phase_dir_with`]'s ownership rules,
 /// every other project is the convention-only scan, byte for byte.
@@ -2656,58 +2696,25 @@ pub fn infer_phase_status_with(
     phase_number: &str,
     identity: &IdentityContext,
 ) -> DiskInference {
-    let convention = identity.config.convention;
-    if identity.is_bracket() {
-        for (_, names) in archived_listings(planning_dir) {
-            if let DirSelection::One(_) = select_bracket_dir(&names, phase_number, identity) {
-                // Archived: always Complete, as in `infer_phase_status`.
-                return DiskInference {
-                    status: DiskStatus::Complete,
-                    ..Default::default()
-                };
-            }
-        }
-        let phases_dir = planning_dir.join("phases");
-        return match select_bracket_dir(&subdir_names(&phases_dir), phase_number, identity) {
-            DirSelection::One(name) => infer_disk_status_with(&phases_dir.join(name), convention),
-            DirSelection::Ambiguous | DirSelection::Missing => DiskInference {
-                status: DiskStatus::NoDirectory,
-                ..Default::default()
-            },
-        };
-    }
-    if !identity.is_custom() {
-        return infer_phase_status(planning_dir, phase_number, convention);
-    }
-    for (dir, names) in archived_listings(planning_dir) {
-        let markers = archive_markers(identity, &dir);
-        if let DirSelection::One(_) =
-            select_custom_dir(&names, phase_number, identity, markers, convention)
-        {
-            // Archived: always Complete, as in `infer_phase_status`.
-            return DiskInference {
-                status: DiskStatus::Complete,
-                ..Default::default()
-            };
-        }
-    }
-    let phases_dir = planning_dir.join("phases");
-    match select_custom_dir(
-        &subdir_names(&phases_dir),
-        phase_number,
-        identity,
-        &identity.markers,
-        convention,
-    ) {
-        DirSelection::One(name) => {
-            let owner = identity.dir_owner(&name);
-            infer_disk_status_owned(&phases_dir.join(&name), convention, owner.as_deref())
-        }
-        DirSelection::Ambiguous | DirSelection::Missing => DiskInference {
-            status: DiskStatus::NoDirectory,
-            ..Default::default()
+    infer_phase_status_in(&PhaseListings::new(planning_dir), phase_number, identity)
+}
+
+/// [`infer_phase_status_with`] over listings that several lookups share.
+pub fn infer_phase_status_in(
+    listings: &PhaseListings,
+    phase_number: &str,
+    identity: &IdentityContext,
+) -> DiskInference {
+    listings.infer(
+        |names, archive| select_dir(names, archive, phase_number, identity),
+        identity.config.convention,
+        |name| {
+            identity
+                .is_custom()
+                .then(|| identity.dir_owner(name))
+                .flatten()
         },
-    }
+    )
 }
 
 /// Infer a phase's status by locating its directory and scanning artifacts.
@@ -2717,31 +2724,11 @@ pub fn infer_phase_status(
     phase_number: &str,
     convention: PhaseIdConvention,
 ) -> DiskInference {
-    // Check if phase is in milestones/ (archived = Complete)
-    for (_, names) in archived_listings(planning_dir) {
-        if let DirSelection::One(_) = select_phase_dir(&names, phase_number, convention) {
-            // Archived phase -- always Complete.
-            //
-            // Deliberately NOT re-derived through the verification conjunct: a
-            // phase archived into a milestone shipped, and the milestone archive
-            // is the corroboration. Its `verification_status` stays `Missing`
-            // because nothing was read, which is the honest value — not a claim
-            // it passed.
-            return DiskInference {
-                status: DiskStatus::Complete,
-                ..Default::default()
-            };
-        }
-    }
-
-    // Check phases/ directory
-    match find_phase_dir_in(planning_dir, phase_number, convention) {
-        Some(dir) => infer_disk_status_with(&dir, convention),
-        None => DiskInference {
-            status: DiskStatus::NoDirectory,
-            ..Default::default()
-        },
-    }
+    PhaseListings::new(planning_dir).infer(
+        |names, _| select_phase_dir(names, phase_number, convention),
+        convention,
+        |_| None,
+    )
 }
 
 #[cfg(test)]
@@ -3821,6 +3808,33 @@ mod tests {
 
         let result = infer_phase_status(dir.path(), "05", PhaseIdConvention::Legacy);
         assert_eq!(result.status, DiskStatus::Complete);
+    }
+
+    /// One parse lists each phase root once and shares it between its lookups
+    /// (quick 261222-ih3).
+    #[test]
+    fn shared_listings_read_each_phase_root_once() {
+        let dir = tempdir().unwrap();
+        let live = dir.path().join("phases/02-live");
+        let shipped = dir.path().join("milestones/v1.0-phases/01-shipped");
+        fs::create_dir_all(&live).unwrap();
+        fs::create_dir_all(&shipped).unwrap();
+        let identity = IdentityContext::default();
+        let listings = PhaseListings::new(dir.path());
+        let status = |id: &str| infer_phase_status_in(&listings, id, &identity).status;
+        assert_eq!(status("1"), DiskStatus::Complete);
+        assert_eq!(status("2"), DiskStatus::Empty);
+
+        // Gone from disk, still in the listing: neither root is listed again.
+        fs::remove_dir(&shipped).unwrap();
+        fs::create_dir(dir.path().join("phases/03-late")).unwrap();
+        assert_eq!(status("1"), DiskStatus::Complete);
+        assert_eq!(status("3"), DiskStatus::NoDirectory);
+        assert_eq!(
+            infer_phase_status_with(dir.path(), "3", &identity).status,
+            DiskStatus::Empty,
+            "a lookup of its own lists again"
+        );
     }
 
     #[test]

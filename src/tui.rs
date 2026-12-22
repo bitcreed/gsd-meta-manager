@@ -7,35 +7,42 @@
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use gsd_meta_manager::input::TerminalHandoff;
+use gsd_meta_manager::loader::BACKGROUND_THREAD_PREFIX;
 use ratatui::DefaultTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
 
 /// Whether mouse capture is currently ON in the terminal (the APPLIED state;
 /// `App::mouse_capture` is the desired one).
 static MOUSE_CAPTURED: AtomicBool = AtomicBool::new(false);
 
-static PANIC_HOOK: Once = Once::new();
-
-/// Enter the alternate screen and raw mode, and install the capture-off panic
-/// hook once.
+/// Enter the alternate screen and raw mode, and install this module's panic
+/// hook in front of ratatui's.
 ///
 /// `ratatui::init` installs its own restore panic hook on EVERY call (the
-/// editor handoff calls this again); the `Once` keeps this hook single. It is
-/// installed after ratatui's, so it runs FIRST — capture goes off before
-/// ratatui restores the terminal — and then chains to the previous hook
-/// (ratatui's restore, then color_eyre's report).
+/// editor handoff calls this again), so this one goes on top every time too: it
+/// must run FIRST. Mouse capture goes off before ratatui restores the terminal,
+/// and then the previous hook runs (ratatui's restore, then color_eyre's
+/// report).
+///
+/// A panic on one of the TUI's detached background threads goes to the log
+/// only: it is caught there or ends that thread alone, while the TUI keeps
+/// running and needs its terminal (quick 261222-ih3, T-ih3-02).
 pub fn init() -> DefaultTerminal {
     let terminal = ratatui::init();
-    PANIC_HOOK.call_once(|| {
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            if MOUSE_CAPTURED.swap(false, Ordering::SeqCst) {
-                let _ = execute!(std::io::stdout(), DisableMouseCapture);
-            }
-            previous(info);
-        }));
-    });
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let on_background_thread = std::thread::current()
+            .name()
+            .is_some_and(|name| name.starts_with(BACKGROUND_THREAD_PREFIX));
+        if on_background_thread {
+            tracing::error!("a background thread panicked: {info}");
+            return;
+        }
+        if MOUSE_CAPTURED.swap(false, Ordering::SeqCst) {
+            let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        }
+        previous(info);
+    }));
     terminal
 }
 

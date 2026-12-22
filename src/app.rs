@@ -3,6 +3,7 @@ use crate::change_tracker::ChangeTracker;
 use crate::config::{self, Config};
 use crate::registry;
 use crate::session_detector::ClaudeSession;
+use crate::state_reader::summary::ProjectSummary;
 use crate::state_reader::{self, ProjectPresence, ProjectState};
 use crate::ui::screens::normal::NormalScreen;
 use crate::ui::screens::{AppContext, Screen, ScreenAction};
@@ -325,40 +326,89 @@ pub fn unreadable_state_label(
 }
 
 pub fn format_phase_display(state: &ProjectState) -> String {
+    let facts = PhaseFacts {
+        presence: state.presence,
+        unreadable: state.state_md_unreadable,
+        fault_position: state.state_md_fault_position,
+        recovered: state.state_md_recovered,
+        phase_name: &state.current_phase_name,
+        completed: state.completed_phases,
+        total: state.total_phases,
+        milestone: &state.milestone,
+    };
+    document_phase_display(&facts, || Some(numbered_phase_label(state))).unwrap_or_default()
+}
+
+/// [`format_phase_display`] from the documents alone, or `None` when the label
+/// needs the project's phases, which a summary does not read (quick 261222-ih3).
+pub fn summary_phase_display(summary: &ProjectSummary) -> Option<String> {
+    let facts = PhaseFacts {
+        presence: summary.presence,
+        unreadable: summary.state_md_unreadable,
+        fault_position: summary.state_md_fault_position,
+        recovered: summary.state_md_recovered,
+        phase_name: &summary.current_phase_name,
+        completed: summary.completed_phases,
+        total: summary.total_phases,
+        milestone: &summary.milestone,
+    };
+    document_phase_display(&facts, || None)
+}
+
+/// What the phase label takes from STATE.md and ROADMAP.md, whichever reader
+/// brought it.
+struct PhaseFacts<'a> {
+    presence: ProjectPresence,
+    unreadable: bool,
+    fault_position: Option<crate::state_reader::state_md::FrontmatterFaultPosition>,
+    recovered: bool,
+    phase_name: &'a str,
+    completed: u32,
+    total: u32,
+    milestone: &'a str,
+}
+
+/// The phase label; `numbered` is asked only when the documents name no phase and
+/// no finished milestone.
+fn document_phase_display(
+    facts: &PhaseFacts,
+    numbered: impl FnOnce() -> Option<String>,
+) -> Option<String> {
     // A project that is no longer on disk (or no longer has `.planning/`) has
     // no phase to show; every value behind a label would be a default.
     // Outranks the unreadable and recovered branches, which both describe a
     // file that is not there.
-    match state.presence {
-        ProjectPresence::FolderMissing => return MISSING_FOLDER_LABEL.to_string(),
-        ProjectPresence::NoPlanning => return NO_PLANNING_LABEL.to_string(),
+    match facts.presence {
+        ProjectPresence::FolderMissing => return Some(MISSING_FOLDER_LABEL.to_string()),
+        ProjectPresence::NoPlanning => return Some(NO_PLANNING_LABEL.to_string()),
         ProjectPresence::Present => {}
     }
     // A phase label derived from counts while the file that names the phase is
     // unreadable is a guess wearing a fact's clothes. Say so instead.
-    if state.state_md_unreadable {
-        return unreadable_state_label(state.state_md_fault_position);
+    if facts.unreadable {
+        return Some(unreadable_state_label(facts.fault_position));
     }
-    let label = phase_display_label(state);
-    if state.state_md_recovered {
-        return format!("{RECOVERED_STATE_MARKER}{label}");
-    }
-    label
-}
-
-/// The phase label itself, before the recovered-state marker is considered.
-fn phase_display_label(state: &ProjectState) -> String {
     // ADR-2207: an explicit `current_phase_name` from STATE.md frontmatter is
     // the most accurate label; prefer it over the count-derived fallback.
-    if !state.current_phase_name.is_empty() {
-        return state.current_phase_name.clone();
-    }
-    if state.completed_phases >= state.total_phases && state.total_phases > 0 {
-        if !state.milestone.is_empty() {
-            return format!("{} Complete", state.milestone);
+    let label = if !facts.phase_name.is_empty() {
+        facts.phase_name.to_string()
+    } else if facts.completed >= facts.total && facts.total > 0 {
+        if facts.milestone.is_empty() {
+            "Complete".to_string()
+        } else {
+            format!("{} Complete", facts.milestone)
         }
-        return "Complete".to_string();
+    } else {
+        numbered()?
+    };
+    if facts.recovered {
+        return Some(format!("{RECOVERED_STATE_MARKER}{label}"));
     }
+    Some(label)
+}
+
+/// The label of the active phase, for a project whose documents do not name it.
+fn numbered_phase_label(state: &ProjectState) -> String {
     // A custom or bracket project's active phase is no `PhaseNum` (D-17): draw
     // the id the project writes, bare (`AUTH: Login`, `[GSD.02] 05: Real work`),
     // named by the roadmap row the identity layer finds for it. A numeric id
@@ -955,11 +1005,12 @@ impl App {
     }
 
     pub fn new(config_path: PathBuf) -> anyhow::Result<Self> {
-        // The pruning loader, not plain `load_config`: TUI launch is where stale
-        // git-worktree entries (e.g. a finished agent's `.claude/worktrees/agent-*`)
-        // are removed from `config.json` (quick 260925-x0v). Log-only — no banner
-        // [inferred].
-        let (config, _pruned) = registry::load_config_pruning_worktrees(&config_path)?;
+        // Plain `load_config`: the first frame waits for this, so no project is
+        // touched here. TUI launch is still where stale git-worktree entries (e.g. a
+        // finished agent's `.claude/worktrees/agent-*`) are removed from
+        // `config.json` (quick 260925-x0v), but in the background after the first
+        // frame (`App::start_housekeeping`). Log-only — no banner [inferred].
+        let config = config::load_config(&config_path)?;
         Ok(Self::from_config(config, config_path))
     }
 
@@ -1020,6 +1071,7 @@ impl App {
             sort_mode: crate::ui::screens::SortMode::default(),
             watcher: None,
             last_refresh: HashMap::new(),
+            loads: Default::default(),
             detail_scroll_offset: 0,
             suggestion_index: 0,
             input_buffer: String::new(),
@@ -1068,41 +1120,21 @@ impl App {
     /// through here rather than duplicating the body.
     ///
     /// `parse_project_state` reads STATE.md, ROADMAP.md, QUEUE.md, HANDOFF,
-    /// every phase directory's disk inference and every workstream, and shells
-    /// out to git for last-activity. It is the bill "free watching" was quietly
-    /// running up.
+    /// every phase directory's disk inference and every workstream. It is the bill
+    /// "free watching" was quietly running up.
     ///
-    /// The counter is incremented **before** the `spawn_blocking` so the count
-    /// is synchronous and cannot race the blocking task (RESEARCH §7.3).
+    /// The parse runs on the loader pool ([`crate::loader`]), which answers with
+    /// `ProjectStateLoaded`, the owner digest included (36 D-01). It never runs two
+    /// parses of one alias at once: requests made during one are one more parse
+    /// after it. The counter counts requests, and is incremented here so the count
+    /// is synchronous and cannot race a worker (RESEARCH §7.3).
     fn schedule_reparse(&mut self, alias: &str, project_path: &Path) {
-        let Some(tx) = &self.ctx.event_tx else {
+        let stale_days = self.ctx.config.preferences.owner_stale_days();
+        let Some(loader) = self.ctx.loader() else {
             return;
         };
-        let tx = tx.clone();
-        let alias_for_task = alias.to_string();
-        let planning_dir = project_path.join(".planning");
-        let stale_days = self.ctx.config.preferences.owner_stale_days();
-
+        loader.submit(|queue| queue.request_reparse(alias, project_path, stale_days));
         self.ctx.reparse_dispatches += 1;
-        tokio::task::spawn_blocking(move || {
-            let state = state_reader::parse_project_state(&planning_dir);
-            // The owner digest rides the same blocking task (36 D-01): it reads
-            // the reader's own parsed-file caches, never the render path. A
-            // reader panic is caught so the state above is still sent (WR-04).
-            let digest = AppContext::guarded_owner_digest(&alias_for_task, || {
-                state_reader::owner_items::read_owner_digest(
-                    &planning_dir,
-                    &state,
-                    chrono::Utc::now(),
-                    stale_days,
-                )
-            });
-            let _ = tx.send(Action::ProjectStateLoaded {
-                alias: alias_for_task,
-                state: Box::new(state),
-                digest: digest.map(Box::new),
-            });
-        });
         self.ctx
             .last_refresh
             .insert(alias.to_string(), std::time::Instant::now());
@@ -2624,46 +2656,25 @@ impl App {
     // the compiler. `App`'s own callers, such as the tick rescan, go through
     // `self.ctx` for the same reason.
 
-    /// Load project states for all registered projects.
-    /// Uses spawn_blocking for async-safe file I/O when event_tx is available,
-    /// falls back to synchronous loading for initial startup.
-    pub fn load_project_states(&mut self) {
-        for (alias, project) in &self.ctx.config.projects {
-            let planning_dir = project.path.join(".planning");
-            let state = state_reader::parse_project_state(&planning_dir);
-            self.ctx.project_states.insert(alias.clone(), state);
-        }
-        self.ctx.recompute_filtered_aliases();
-    }
-
-    /// Record initial snapshots for all loaded project states (for change detection).
-    pub fn init_change_tracker(&mut self) {
-        for (alias, state) in &self.ctx.project_states {
-            self.ctx.change_tracker.record_initial(alias, state);
-        }
-    }
-
     /// Set the one startup status line naming the effective global gsd-core
-    /// install against the synced version (quick 260926-j0a). Called once,
-    /// synchronously, right after the initial [`Self::load_project_states`].
-    pub fn announce_gsd_install(&mut self) {
-        self.announce_gsd_install_with(&state_reader::gsd_install::InstallRoots::from_env());
-    }
-
-    /// [`Self::announce_gsd_install`] with the install roots injected.
+    /// install against the synced version (quick 260926-j0a). The caller
+    /// ([`Self::announce_install_when_due`]) decides when: once, after the first
+    /// load of every project.
     ///
     /// Sets exactly one status message. The winning `gsd-core` path goes to
     /// the log file only, never the TUI (T-j0a-05). A rarer "Auto-registered"
     /// message set later in startup may supersede it (inferred I-9); the
     /// Config tab and dashboard border keep carrying the information.
-    pub fn announce_gsd_install_with(&mut self, roots: &state_reader::gsd_install::InstallRoots) {
-        use state_reader::gsd_install::{detect_gsd_install, startup_summary, GsdInstallStatus};
-        let global = detect_gsd_install(None, roots);
+    pub fn announce_gsd_install_with(
+        &mut self,
+        global: &state_reader::gsd_install::GsdInstallStatus,
+    ) {
+        use state_reader::gsd_install::{startup_summary, GsdInstallStatus};
         let text = startup_summary(
-            &global,
+            global,
             self.ctx.project_states.values().map(|s| &s.gsd_install),
         );
-        match &global {
+        match global {
             GsdInstallStatus::Found(install) => tracing::info!(
                 gsd_core_dir = %install.gsd_core_dir.display(),
                 summary = %text,
@@ -2694,7 +2705,7 @@ impl App {
         };
         let sessions = self.ctx.active_sessions.clone();
         self.ctx.session_locations.in_flight = true;
-        tokio::task::spawn_blocking(move || {
+        crate::startup::spawn_detached("locate", move || {
             let locations = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::multiplexer::locate_sessions(&sessions)
             }))
@@ -2846,13 +2857,19 @@ impl App {
                 // the dedup dropped is re-parsed on the first tick after its window.
                 self.flush_pending_reparses(std::time::Instant::now());
 
+                // A startup line that waited for another message to expire.
+                self.announce_install_when_due();
+
                 // Poll for Claude and Codex sessions every 20 ticks (~5s at 250ms interval)
                 self.session_poll_counter += 1;
                 if self.session_poll_counter >= 20 {
                     self.session_poll_counter = 0;
                     if let Some(ref tx) = self.ctx.event_tx {
                         let tx: UnboundedSender<Action> = tx.clone();
-                        tokio::task::spawn_blocking(move || {
+                        // A detached thread, not `spawn_blocking`: the runtime waits on
+                        // exit for a blocking task that has started, and a poll that
+                        // only reads must not hold up `q`.
+                        crate::startup::spawn_detached("sessions", move || {
                             let sessions = crate::session_detector::detect_sessions();
                             let _ = tx.send(Action::SessionsDetected { sessions });
                         });
@@ -2866,9 +2883,9 @@ impl App {
                     // question with two answers. Do not tidy this into its own
                     // interval.
                     //
-                    // `spawn_blocking` for the same reason as the line above:
-                    // lock probes and `DIRECTION.md` reads are synchronous fs work
-                    // and this file's idiom for that is unambiguous.
+                    // `spawn_blocking`, because lock probes and `DIRECTION.md` reads
+                    // are synchronous fs work. They are short, so the runtime's wait
+                    // for them on exit does not show.
                     if let Some(ref tx) = self.ctx.event_tx {
                         let tx: UnboundedSender<Action> = tx.clone();
                         let projects = self.ctx.config.projects.clone();
@@ -2911,9 +2928,12 @@ impl App {
                     // thirteen-agent wave into thirteen more inotify trees for
                     // no extra freshness (D-B04).
                     //
-                    // `spawn_blocking`, because the scan runs `git worktree
-                    // list`, `git status` and small reads per project. The
-                    // in-flight flag is set BEFORE the spawn and cleared by the
+                    // Off the UI thread, because the scan runs `git worktree
+                    // list`, `git status` and small reads per project, and on a
+                    // detached thread, because on a busy box it takes long enough
+                    // that the runtime's wait for a blocking task would keep `q`
+                    // from ending the process for many seconds (quick 261222-ih3).
+                    // The in-flight flag is set BEFORE the spawn and cleared by the
                     // `AgentsScanned` handler, so a slow scan can never stack
                     // up behind itself; the closure ALWAYS sends, an empty
                     // result after a panic, so the flag cannot stick
@@ -2935,7 +2955,7 @@ impl App {
                                 .map(|(alias, project)| (alias.clone(), project.path.clone()))
                                 .collect();
                             self.ctx.agents_scan_in_flight = true;
-                            tokio::task::spawn_blocking(move || {
+                            crate::startup::spawn_detached("agents", move || {
                                 let now = std::time::SystemTime::now();
                                 let per_project =
                                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3088,11 +3108,16 @@ impl App {
                 state,
                 digest,
             } => {
+                // A result read from a path the alias does not have (any more).
+                if !self.ctx.is_registered_at(&alias, &state.project_root) {
+                    return;
+                }
                 // Detect changes before replacing the old state.
                 // `changed` is true if there was no prior state (first load) or
                 // the freshly-parsed snapshot differs from the cached one.
                 // Watcher events that don't actually move state (e.g. unrelated
                 // .planning/ writes) skip the user-facing notification.
+                let first = !self.ctx.project_states.contains_key(&alias);
                 let changed = match self.ctx.project_states.get(&alias) {
                     Some(old_state) => {
                         self.ctx
@@ -3103,6 +3128,8 @@ impl App {
                     None => true,
                 };
                 self.ctx.project_states.insert(alias.clone(), *state);
+                self.settle_first_load(&alias);
+                self.ctx.loads.unranked.remove(&alias);
                 // A digest-only change (a UAT row flipped, a ruling made) must
                 // redraw and re-sort but never post `Updated:` (36 Pitfall 1).
                 // A late result for an unregistered alias must not outlive the
@@ -3141,11 +3168,18 @@ impl App {
                     crate::ui::screens::inbox::reanchor(&mut self.ctx);
                     self.needs_redraw = true;
                 }
-                if changed {
+                if changed && !first {
                     self.ctx.status_message =
                         Some((format!("Updated: {}", alias), std::time::Instant::now()));
                 }
             }
+            // Startup answers (quick 261222-ih3): `src/startup.rs`.
+            Action::InitialStateLoaded { alias, state } => self.on_initial_state(&alias, *state),
+            Action::ProjectSummaryLoaded { alias, summary } => self.on_summary(&alias, *summary),
+            Action::ProjectLoadFailed { alias, root } => self.on_load_failed(&alias, &root),
+            Action::WorktreesPruned { entries } => self.on_worktrees_pruned(&entries),
+            Action::InstallDetected { global } => self.on_install_detected(global),
+            Action::WatcherReady { result } => self.on_watcher_ready(result),
             Action::GitLogLoaded {
                 alias,
                 entries,
@@ -3893,6 +3927,7 @@ impl App {
                     && !self.ctx.owner_digests.contains_key(&alias)
                 {
                     self.ctx.owner_digest_failed.remove(&alias);
+                    self.ctx.loads.unranked.remove(&alias);
                     self.ctx.owner_digests.insert(alias, *digest);
                     self.ctx.recompute_filtered_aliases();
                     crate::ui::screens::inbox::reanchor(&mut self.ctx);
@@ -3903,6 +3938,9 @@ impl App {
             // arrive, so the inbox says `unreadable` instead of `loading`. Only
             // a storable alias without a digest enters the set (T-37-12).
             Action::OwnerDigestFailed { alias } => {
+                if self.ctx.loads.unranked.remove(&alias) {
+                    self.ctx.recompute_filtered_aliases();
+                }
                 if self.ctx.owner_digest_storable(&alias)
                     && !self.ctx.owner_digests.contains_key(&alias)
                     && self.ctx.owner_digest_failed.insert(alias)
@@ -3982,6 +4020,10 @@ impl App {
         // (quick 261118-v6l); the entries are memory-only and small, but a removed
         // project's `settling…` must not outlive the project.
         self.ctx.settle_pending.retain_registered(registered);
+        // The loader's marks: the backstop for `forget_project` (quick 261222-ih3).
+        self.ctx
+            .loads
+            .retain(|alias| registered.contains_key(alias));
         // The unreadable marks follow their digests: an unregistered alias has
         // nothing to be unreadable about (37-04).
         self.ctx
@@ -4020,6 +4062,7 @@ impl App {
             let action = screen.handle_mouse(input, &mut self.ctx);
             self.process_screen_action(action);
         }
+        self.ctx.load_selected_first();
         self.needs_redraw = true;
     }
 
@@ -4062,6 +4105,7 @@ impl App {
             let action = screen.handle_key(code, modifiers, &mut self.ctx);
             self.process_screen_action(action);
         }
+        self.ctx.load_selected_first();
     }
 
     fn process_screen_action(&mut self, action: ScreenAction) {
@@ -4220,7 +4264,7 @@ mod tests {
         app.ctx.status_message = None;
         app.needs_redraw = false;
 
-        app.announce_gsd_install_with(&roots);
+        app.announce_gsd_install_with(&detect_gsd_install(None, &roots));
 
         let expected = startup_summary(
             &detect_gsd_install(None, &roots),
@@ -7250,6 +7294,13 @@ mod tests {
                 crate::state_reader::owner_items::OwnerDigest::default(),
             );
             app.ctx.owner_digest_failed.insert(alias.to_string());
+            app.ctx.loads.pending.insert(alias.to_string());
+            app.ctx.loads.failed.insert(alias.to_string());
+            app.ctx.loads.unranked.insert(alias.to_string());
+            app.ctx.loads.summaries.insert(
+                alias.to_string(),
+                ProjectSummary::read(std::path::Path::new("/nonexistent/.planning")),
+            );
             app.ctx
                 .settle_pending
                 .insert(crate::ui::screens::settle_pending::PendingSettle::for_alias_test(alias));
@@ -7281,8 +7332,8 @@ mod tests {
             owner_digest_failed,
 
             // Alias-keyed but deliberately NOT pruned, with the reason on the
-            // field: `project_states` is the registry's own mirror and is
-            // rebuilt wholesale by `load_project_states`;
+            // field: `project_states` is the registry's own mirror and loses its
+            // entry in `forget_project`;
             // `detail_sub_view_per_project` holds one enum per alias and is
             // rewritten on every tab switch.
             project_states: _,
@@ -7332,6 +7383,8 @@ mod tests {
             owner_copy_busy: _,
             // Alias-keyed (quick 261118-v6l): pruned with the registry, asserted below.
             settle_pending,
+            // Holds alias-keyed marks (quick 261222-ih3): pruned, asserted below.
+            loads,
         } = &app.ctx;
 
         assert!(!view_cache.contains_key(GONE), "view_cache leaked");
@@ -7339,6 +7392,12 @@ mod tests {
         assert!(!archive_cache.has_alias(GONE), "archive_cache leaked");
         assert!(!owner_digests.contains_key(GONE), "owner_digests leaked");
         assert!(!owner_digest_failed.contains(GONE), "failed set leaked");
+        for marks in [&loads.pending, &loads.failed, &loads.unranked] {
+            assert!(!marks.contains(GONE), "a loader mark leaked");
+            assert!(marks.contains(OBS_ALIAS));
+        }
+        assert!(!loads.summaries.contains_key(GONE), "a summary leaked");
+        assert!(loads.summaries.contains_key(OBS_ALIAS));
         assert_eq!(
             settle_pending.len(),
             1,

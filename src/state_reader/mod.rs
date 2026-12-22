@@ -15,6 +15,7 @@ pub mod queue_md;
 pub mod roadmap_md;
 pub mod session_handoffs;
 pub mod state_md;
+pub mod summary;
 pub mod workstreams;
 
 use std::collections::HashMap;
@@ -183,8 +184,6 @@ pub struct ProjectState {
     /// True when `.planning/async-jobs/` holds at least one `*.json` manifest —
     /// the phase is legitimately waiting on an external job (not stuck).
     pub external_job_waiting: bool,
-    /// Most recent activity timestamp (last commit, mtime fallback) for the project.
-    pub last_activity: Option<chrono::DateTime<chrono::Utc>>,
     /// Filesystem root of the project (the directory containing `.planning/`).
     pub project_root: PathBuf,
     /// G10: a **non-empty** `.planning/.continue-here.md` at the project root.
@@ -1154,144 +1153,20 @@ pub fn parse_project_state_with(
     planning_dir: &Path,
     roots: &gsd_install::InstallRoots,
 ) -> ProjectState {
-    let mut state = ProjectState {
-        status: "unknown".to_string(),
-        ..Default::default()
-    };
-
-    // Resolve the project root (parent of .planning/) and its last-activity
-    // timestamp (last commit time, mtime fallback).
-    state.project_root = planning_dir
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| planning_dir.to_path_buf());
+    // STATE.md, ROADMAP.md and the presence check: the step the dashboard's early
+    // summary shares, so the two cannot disagree.
+    let summary::Documents {
+        mut state,
+        roadmap_text,
+        identity_config,
+        declared_milestone,
+        state_last_updated,
+        state_md_current_phase_text,
+    } = summary::read_documents(planning_dir);
 
     // The effective gsd-core install (quick 260926-j0a): VERSION file reads
-    // only, on every load and refresh — this function runs in spawn_blocking
-    // off the render path, synchronously only at startup (inferred I-12).
+    // only, on every load and refresh (inferred I-12).
     state.gsd_install = gsd_install::detect_gsd_install(Some(&state.project_root), roots);
-
-    // Presence, decided here and nowhere else. No early return: every read
-    // below already fails silently on a missing path, and a single code path
-    // means a field added later cannot be skipped for missing projects.
-    state.presence = if !state.project_root.is_dir() {
-        ProjectPresence::FolderMissing
-    } else if !planning_dir.is_dir() {
-        ProjectPresence::NoPlanning
-    } else {
-        ProjectPresence::Present
-    };
-
-    state.last_activity = git_ops::project_last_activity(&state.project_root);
-
-    // STATE.md's `last_updated`, kept only as a local: it feeds the stale
-    // HANDOFF decision below and is not stored on `ProjectState` (no free
-    // `String` joins the census). Unparseable values are ignored.
-    let mut state_last_updated: Option<chrono::DateTime<chrono::Utc>> = None;
-    // STATE.md's `current_phase` text, kept only until the identity context
-    // exists (the ROADMAP is read after STATE): a custom id in it is resolved
-    // there and only the resolved, declared id is stored (`state_md_phase_id`).
-    let mut state_md_current_phase_text: Option<String> = None;
-
-    // Parse STATE.md
-    let state_md_path = planning_dir.join("STATE.md");
-    if let Ok(content) = std::fs::read_to_string(&state_md_path) {
-        // ONE exhaustive match with no wildcard arm, deliberately. The two
-        // sequential `if let`s this replaced classified `Parsed` and
-        // `Unreadable` and would have skipped a third outcome in silence —
-        // which is the whole failure mode `FrontmatterOutcome` exists to
-        // prevent. A fourth variant is now a compile error here.
-        let frontmatter = match state_md::read_frontmatter(&content) {
-            state_md::FrontmatterOutcome::Parsed(fm) => Some(*fm),
-            // The values arrived, but only after an in-memory repair. Both
-            // facts are recorded: the fields populate exactly as a clean read
-            // populates them (one site below, so the two cannot drift), and the
-            // render path says the document was repaired.
-            state_md::FrontmatterOutcome::Recovered { frontmatter, .. } => {
-                state.state_md_recovered = true;
-                Some(*frontmatter)
-            }
-            state_md::FrontmatterOutcome::Absent => None,
-            state_md::FrontmatterOutcome::Unreadable { fault, position } => {
-                // Recorded rather than swallowed: the render path shows it.
-                state.state_md_unreadable = true;
-                state.state_md_fault = Some(fault);
-                state.state_md_fault_position = position;
-                None
-            }
-        };
-        if let Some(fm) = frontmatter {
-            state.status = if fm.status.is_empty() {
-                "unknown".to_string()
-            } else {
-                fm.status
-            };
-            state.total_phases = fm.progress.total_phases;
-            state.completed_phases = fm.progress.completed_phases;
-            state.total_plans = fm.progress.total_plans;
-            state.completed_plans = fm.progress.completed_plans;
-
-            // ADR-2207 frontmatter keys (empty when absent).
-            // The NUMBER is kept before `current_phase` is resolved to a label,
-            // because that resolution discards it whenever a name is present.
-            state.state_md_phase_number = fm
-                .current_phase
-                .as_deref()
-                .and_then(phase_num::PhaseNum::parse);
-            state_md_current_phase_text = fm.current_phase.clone();
-            state_last_updated = chrono::DateTime::parse_from_rfc3339(fm.last_updated.trim())
-                .ok()
-                .map(|t| t.with_timezone(&chrono::Utc));
-            state.current_phase_name = fm.current_phase_name.clone().unwrap_or_default();
-            state.current_plan = fm.current_plan.clone().unwrap_or_default();
-
-            // Derive current_phase. Preference order:
-            //   1. explicit `current_phase_name` frontmatter,
-            //   2. explicit `current_phase` frontmatter (as `Phase {n}`),
-            //   3. ADR-2207 status: milestone-terminal renders `<milestone> Complete`,
-            //      but the intermediate `All phases complete` must NOT (the milestone
-            //      is not done — it awaits `/gsd:complete-milestone`),
-            //   4. the legacy stopped_at / count-based completion heuristic.
-            if let Some(name) = fm.current_phase_name.as_deref().filter(|s| !s.is_empty()) {
-                state.current_phase = name.to_string();
-            } else if let Some(ph) = fm.current_phase.as_deref().filter(|s| !s.is_empty()) {
-                state.current_phase = format!("Phase {}", ph);
-            } else if state_md::is_milestone_terminal(&state.status) {
-                state.current_phase = if !fm.milestone.is_empty() {
-                    format!("{} Complete", fm.milestone)
-                } else {
-                    "Complete".to_string()
-                };
-            } else if state_md::is_all_phases_complete(&state.status) {
-                state.current_phase = "All phases complete".to_string();
-            } else if !fm.stopped_at.is_empty() {
-                state.current_phase = fm.stopped_at.clone();
-            } else if fm.progress.completed_phases >= fm.progress.total_phases
-                && fm.progress.total_phases > 0
-            {
-                state.current_phase = if !fm.milestone.is_empty() {
-                    format!("{} Complete", fm.milestone)
-                } else {
-                    "Complete".to_string()
-                };
-            } else {
-                state.current_phase = format!("Phase {}", fm.progress.completed_phases + 1);
-            }
-
-            state.pause_recorded = fm
-                .paused_at
-                .as_deref()
-                .is_some_and(|at| !at.trim().is_empty());
-
-            state.milestone = fm.milestone;
-            let milestone_name = fm.milestone_name.trim();
-            state.milestone_name = (!milestone_name.is_empty())
-                .then(|| crate::text::Untrusted::from_untrusted_source(milestone_name.to_string()));
-        }
-        // G15 reads the document body, not the frontmatter, so it is parsed
-        // from the same content regardless of whether the frontmatter parsed.
-        state.deferred_verification_phases = state_md::deferred_verification_phases(&content);
-    }
 
     // G10: a non-empty project-root continue-here marker. Content check, not
     // existence check, on `detect_handoff`'s precedent.
@@ -1314,50 +1189,28 @@ pub fn parse_project_state_with(
         state.pause_recorded = true;
     }
 
-    // Parse ROADMAP.md. The `## Progress` table (GSD 1.8.0) is authoritative
-    // for progress counts when present, read for the current milestone (#5165);
-    // otherwise STATE.md frontmatter stands.
-    //
     // The phase-id convention is resolved once per snapshot (upstream's
     // planning-snapshot does the same) and threaded to every id reader.
     //
     // The same snapshot resolves the identity context (D-01): the config, the
     // ROADMAP's declared custom ids and the `.phase-id` markers, read once. The
     // ROADMAP is read once and handed to both.
-    let identity_config = phase_identity_config(planning_dir);
     let convention = identity_config.convention;
     let scan_mode = identity_config.scan_mode();
     state.phase_id_convention = convention;
-    let roadmap_path = planning_dir.join("ROADMAP.md");
-    let roadmap_text = std::fs::read_to_string(&roadmap_path).ok();
     state.identity = phase_identity::IdentityContext::build(
         identity_config,
         roadmap_text.as_deref(),
         planning_dir,
-        &state.milestone,
+        &declared_milestone,
     );
     if let Some(content) = roadmap_text {
         state.phases = roadmap_md::parse_roadmap_phases(&content, scan_mode);
         state.planned_phases = roadmap_md::parse_planned_build_phases(&content, scan_mode);
         state.shipped_phases = roadmap_md::parse_shipped_phases(&content, scan_mode);
         state.phase_goals = roadmap_md::parse_phase_goals(&content, scan_mode);
-        state.milestones = roadmap_md::roadmap_milestones_in(&content, scan_mode, &state.milestone);
-        // STATE.md is the milestone's primary source; a project whose STATE.md
-        // carries no `milestone:` key still names it in ROADMAP's
-        // `## Milestones` list, and an empty `Milestone:` field is worse than
-        // the roadmap's own words.
-        if state.milestone.is_empty() {
-            if let Some(name) = roadmap_md::active_milestone(&content) {
-                state.milestone = name;
-            }
-        }
-        if let Some(prog) = roadmap_md::roadmap_progress_in(&content, &state.milestone, convention)
-        {
-            state.total_phases = prog.total_phases;
-            state.completed_phases = prog.completed_phases;
-            state.total_plans = prog.total_plans;
-            state.completed_plans = prog.completed_plans;
-        }
+        state.milestones =
+            roadmap_md::roadmap_milestones_in(&content, scan_mode, &declared_milestone);
     }
 
     // Run disk inference for each phase
@@ -1392,9 +1245,10 @@ pub fn parse_project_state_with(
             || phase_identity::bracket_key(number).is_none()
             || identity.bracket_bare_token(number).is_some()
     };
+    let listings = disk_status::PhaseListings::new(planning_dir);
     for phase in &state.phases {
         let inference =
-            disk_status::infer_phase_status_with(planning_dir, &phase.number, &state.identity);
+            disk_status::infer_phase_status_in(&listings, &phase.number, &state.identity);
         // Track the first phase whose IMPLEMENTATION is not finished as the
         // current phase status.
         //
@@ -2822,9 +2676,7 @@ mod tests {
         assert_eq!(state.current_phase_name, "");
         assert_eq!(state.current_plan, "");
         assert!(!state.external_job_waiting);
-        // project_root and last_activity are populated for any project.
         assert_eq!(state.project_root, td.path());
-        assert!(state.last_activity.is_some());
     }
 
     #[test]

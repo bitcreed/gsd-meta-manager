@@ -1516,28 +1516,10 @@ pub struct PrunedEntry {
 /// — a temporarily unmounted project must survive — and an existing directory
 /// under `.claude/worktrees/` that is not a linked worktree is kept too.
 pub fn prune_worktree_entries(config: &mut Config) -> Vec<PrunedEntry> {
-    // (alias, raw path, canonical path) of every entry, before any removal.
-    let originals: Vec<(String, PathBuf, PathBuf)> = config
-        .projects
-        .iter()
-        .map(|(alias, p)| (alias.clone(), p.path.clone(), canon_or_raw(&p.path)))
-        .collect();
-
+    let originals = entries_with_canonical_paths(config);
     let mut pruned: Vec<PrunedEntry> = Vec::new();
     for (alias, path, _) in &originals {
-        let reason = if path.exists() {
-            linked_worktree_main(path)
-                .map(|main_worktree| PruneReason::LinkedWorktree { main_worktree })
-        } else {
-            let under_other = originals.iter().any(|(other, raw, canonical)| {
-                other != alias
-                    && (crate::agents::worktrees::path_under_claude_worktrees(raw, path)
-                        || crate::agents::worktrees::path_under_claude_worktrees(canonical, path))
-            });
-            (under_other || crate::agents::worktrees::has_claude_agent_worktree_segment(path))
-                .then_some(PruneReason::MissingAgentWorktree)
-        };
-        if let Some(reason) = reason {
+        if let Some(reason) = prune_reason(alias, path, || originals.clone()) {
             pruned.push(PrunedEntry {
                 alias: alias.clone(),
                 path: path.clone(),
@@ -1553,6 +1535,45 @@ pub fn prune_worktree_entries(config: &mut Config) -> Vec<PrunedEntry> {
     pruned
 }
 
+/// Whether [`prune_worktree_entries`] would remove `alias`, touching no other
+/// project's folder as long as this one exists (quick 261222-ih3: the launch
+/// target is probed before the first frame, the others after it).
+pub fn is_prunable_worktree_entry(config: &Config, alias: &str) -> bool {
+    config.projects.get(alias).is_some_and(|project| {
+        prune_reason(alias, &project.path, || {
+            entries_with_canonical_paths(config)
+        })
+        .is_some()
+    })
+}
+
+/// `(alias, raw path, canonical path)` of every entry.
+type EntryPaths = Vec<(String, PathBuf, PathBuf)>;
+
+fn entries_with_canonical_paths(config: &Config) -> EntryPaths {
+    config
+        .projects
+        .iter()
+        .map(|(alias, p)| (alias.clone(), p.path.clone(), canon_or_raw(&p.path)))
+        .collect()
+}
+
+/// Why the entry `alias` at `path` is to be pruned, or `None` to keep it. `all`
+/// is asked for only when `path` is missing.
+fn prune_reason(alias: &str, path: &Path, all: impl FnOnce() -> EntryPaths) -> Option<PruneReason> {
+    if path.exists() {
+        return linked_worktree_main(path)
+            .map(|main_worktree| PruneReason::LinkedWorktree { main_worktree });
+    }
+    let under_other = all().iter().any(|(other, raw, canonical)| {
+        other != alias
+            && (crate::agents::worktrees::path_under_claude_worktrees(raw, path)
+                || crate::agents::worktrees::path_under_claude_worktrees(canonical, path))
+    });
+    (under_other || crate::agents::worktrees::has_claude_agent_worktree_segment(path))
+        .then_some(PruneReason::MissingAgentWorktree)
+}
+
 /// [`crate::config::load_config`], then [`prune_worktree_entries`], saving the
 /// config exactly once when anything was pruned (quick 260925-x0v).
 ///
@@ -1561,7 +1582,9 @@ pub fn prune_worktree_entries(config: &mut Config) -> Vec<PrunedEntry> {
 /// (`src/envelope/hooks.rs`) and from `src/envelope/cred.rs`, which must never
 /// write the config — a guard-path process must not rewrite `config.json` under
 /// a running TUI — and the `src/config.rs` fixtures rely on its purity. Only the
-/// TUI launch and the CLI `add`/`list` arms call this.
+/// CLI `add`/`list` arms call this, and the TUI launch when a stale entry could
+/// change which project it opens (`App::resolve_launch`); otherwise the TUI prunes
+/// after its first frame (`App::start_housekeeping`).
 ///
 /// Each pruned entry is logged with `tracing::warn!`. A save failure is logged
 /// too, and the pruned in-memory config is still returned [inferred: a

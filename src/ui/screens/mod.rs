@@ -1384,7 +1384,7 @@ pub struct AppContext {
     ///   the `Updated: {alias}` message and is compared by the driver loop, `next`
     ///   and the router; a digest field there would make every UAT row flipped to
     ///   `pass` look like a project change.
-    /// * Filled by the reparse task (`ProjectStateLoaded.digest`) and, once per
+    /// * Filled by a re-parse (`ProjectStateLoaded.digest`) and, once per
     ///   alias, by the digest-only first fill (`OwnerDigestLoaded`); never on the
     ///   render path. An alias without an entry renders a blank `You` cell, never
     ///   `·` (absent data must not read as clean, D-09). A project whose folder or
@@ -1469,6 +1469,10 @@ pub struct AppContext {
     pub sort_mode: SortMode,
     pub watcher: Option<FileWatcher>,
     pub last_refresh: HashMap<String, std::time::Instant>,
+    /// The project loader and what is still loading (quick 261222-ih3). Read
+    /// through [`AppContext::load_phase`]; the per-alias entries go with the
+    /// project in [`AppContext::forget_project`] and `App::prune_driver_maps`.
+    pub loads: crate::loader::Loads,
     pub detail_scroll_offset: u16,
     pub suggestion_index: usize,
     pub input_buffer: String,
@@ -1689,7 +1693,10 @@ impl AppContext {
     pub fn sorted_aliases(&self) -> Vec<String> {
         let mut aliases: Vec<String> = self.config.projects.keys().cloned().collect();
         aliases.sort_by_key(|a| a.to_lowercase());
-        if self.sort_mode == SortMode::AttentionFirst {
+        // While the startup batch loads, ranking on what happens to have arrived would
+        // move rows under the cursor with every result (quick 261222-ih3, D-04): it
+        // is done once, when the last rank is known.
+        if self.sort_mode == SortMode::AttentionFirst && self.loads.unranked.is_empty() {
             aliases.sort_by_key(|a| self.attention_rank_for(a));
         }
         aliases
@@ -2085,18 +2092,17 @@ impl AppContext {
         self.schedule_selected_run_refresh(alias, &path, &run_id);
     }
 
-    /// Compute one project's owner digest on a blocking task and send it back as
+    /// Have the loader compute one project's owner digest and send it back as
     /// [`Action::OwnerDigestLoaded`] (36 D-03, the first fill).
     ///
     /// Digest-only: it clones the state already parsed for `alias` and never calls
     /// `parse_project_state`, so `reparse_dispatches` and the OBS-06 guarantee keep
-    /// their meaning. It is the only second dispatch site next to
-    /// `App::schedule_reparse`. Silent without an event channel or a stored state.
-    /// `pub` because `src/main.rs` is the binary crate.
-    pub fn schedule_owner_digest(&self, alias: &str, project_path: &std::path::Path) {
-        let Some(tx) = &self.event_tx else {
-            return;
-        };
+    /// their meaning. Like `App::schedule_reparse` it runs on the loader pool
+    /// ([`crate::loader`]). Silent without an event channel or a stored state. A
+    /// reader panic is answered with [`Action::OwnerDigestFailed`]: the row keeps no
+    /// digest, which reads as unreadable, never as clean and never as loading
+    /// forever (D-09, WR-04, 37-04).
+    pub(crate) fn schedule_owner_digest(&mut self, alias: &str, project_path: &std::path::Path) {
         let Some(state) = self.project_states.get(alias).cloned() else {
             return;
         };
@@ -2105,37 +2111,17 @@ impl AppContext {
         if state.presence != crate::state_reader::ProjectPresence::Present {
             return;
         }
-        let tx = tx.clone();
-        let alias = alias.to_string();
-        let planning_dir = project_path.join(".planning");
         let stale_days = self.config.preferences.owner_stale_days();
-        tokio::task::spawn_blocking(move || {
-            // A reader panic logs and reports the failure: the row keeps no
-            // digest, which reads as unreadable, never as clean and never as
-            // loading forever (D-09, WR-04, 37-04).
-            let Some(digest) = Self::guarded_owner_digest(&alias, || {
-                crate::state_reader::owner_items::read_owner_digest(
-                    &planning_dir,
-                    &state,
-                    chrono::Utc::now(),
-                    stale_days,
-                )
-            }) else {
-                let _ = tx.send(crate::action::Action::OwnerDigestFailed { alias });
-                return;
-            };
-            let _ = tx.send(crate::action::Action::OwnerDigestLoaded {
-                alias,
-                digest: Box::new(digest),
-            });
-        });
+        if let Some(loader) = self.loader() {
+            loader.submit(|queue| queue.request_digest(alias, project_path, stale_days, state));
+        }
     }
 
     /// Run the owner reader `read` for `alias` behind `catch_unwind` (WR-04).
     ///
     /// The reader parses project-authored files, the same class of input the
-    /// agents scan and the session-location task already guard this way. Inside
-    /// the reparse task a panic would otherwise kill the task before its send and
+    /// agents scan and the session-location task already guard this way. Inside a
+    /// re-parse a panic would otherwise end the job before its send and
     /// lose the freshly parsed `ProjectState` with it. `None` means the reader
     /// panicked; the panic is logged.
     pub(crate) fn guarded_owner_digest(
@@ -2218,15 +2204,18 @@ impl AppContext {
     }
 
     /// The visible rows the `You:` summary sums (D-11), each with its digest or
-    /// `None` while one is loading. A row whose folder or `.planning/` is gone has
-    /// no owner state and is left out rather than counted as loading forever or as
-    /// a clean project (WR-01).
+    /// `None` while one is loading. A row whose folder or `.planning/` is gone, or
+    /// whose first load failed, has no owner state and is left out rather than
+    /// counted as loading forever or as a clean project (WR-01).
     pub(crate) fn summary_owner_rows(
         &self,
     ) -> impl Iterator<Item = Option<&crate::state_reader::owner_items::OwnerDigest>> {
         self.filtered_aliases
             .iter()
-            .filter(|alias| !self.owner_state_unavailable(alias))
+            .filter(|alias| {
+                !self.owner_state_unavailable(alias)
+                    && self.load_phase(alias) != crate::loader::LoadPhase::Failed
+            })
             .map(|alias| self.owner_digests.get(alias))
     }
 
@@ -2272,11 +2261,11 @@ impl AppContext {
     }
 
     /// Start tracking a project that just entered the registry: watch its
-    /// `.planning/` directory (when it is one), parse and record its state, and
-    /// schedule its owner digest.
+    /// `.planning/` directory (when it is one) and have the loader read its state,
+    /// whose arrival schedules the owner digest.
     ///
-    /// The order matters: `schedule_owner_digest` reads the `project_states`
-    /// entry, so the state goes in first.
+    /// Without an event channel (tests) there is no loader and the state is parsed
+    /// here.
     pub(crate) fn track_project(&mut self, alias: &str, path: &std::path::Path) {
         let planning_dir = path.join(".planning");
         if planning_dir.is_dir() {
@@ -2292,10 +2281,10 @@ impl AppContext {
             }
         }
 
-        let state = crate::state_reader::parse_project_state(&planning_dir);
-        self.change_tracker.record_initial(alias, &state);
-        self.project_states.insert(alias.to_string(), state);
-        self.schedule_owner_digest(alias, path);
+        if !self.request_first_load(alias, path) {
+            let state = crate::state_reader::parse_project_state(&planning_dir);
+            self.project_states.insert(alias.to_string(), state);
+        }
     }
 
     /// Stop tracking a project that left the registry: unwatch its `.planning/`
@@ -2307,6 +2296,7 @@ impl AppContext {
             let _ = watcher.unwatch(&planning_dir);
         }
 
+        self.loads.forget(alias);
         self.project_states.remove(alias);
         self.detail_sub_view_per_project.remove(alias);
         self.last_refresh.remove(alias);
@@ -2315,6 +2305,7 @@ impl AppContext {
         // keep the removed project's numbers, and the handler refuses a first
         // fill for an alias that already holds a digest.
         self.owner_digests.remove(alias);
+        self.owner_digest_failed.remove(alias);
         if let Some(cache) = self.view_cache.get_mut(alias) {
             cache.owner_block = Default::default();
         }
@@ -2382,8 +2373,31 @@ impl AppContext {
         self.needs_redraw = true;
     }
 
+    /// The status and phase texts of `alias`'s dashboard row: from the full state,
+    /// else from the early summary, else what the row says while it has neither.
+    /// Raw third-party text: the row escapes it, the filter matches it.
+    pub(crate) fn row_texts(&self, alias: &str) -> RowTexts {
+        use crate::loader::LoadPhase;
+        if let Some(state) = self.project_states.get(alias) {
+            return RowTexts {
+                status: state.status.clone(),
+                phase: Some(crate::app::format_phase_display(state)),
+            };
+        }
+        let summary = self.summary(alias);
+        let status = match (self.load_phase(alias), summary) {
+            (LoadPhase::Failed, _) => "load failed".to_string(),
+            (_, Some(summary)) => summary.status.clone(),
+            (_, None) => "loading".to_string(),
+        };
+        RowTexts {
+            status,
+            phase: summary.and_then(crate::app::summary_phase_display),
+        }
+    }
+
     pub fn recompute_filtered_aliases(&mut self) {
-        use crate::app::{format_phase_display, parse_filter, FilterColumn};
+        use crate::app::{parse_filter, FilterColumn};
 
         let previously_selected = self.selected_alias();
         let all = self.sorted_aliases();
@@ -2402,28 +2416,31 @@ impl AppContext {
             .into_iter()
             .filter(|alias| {
                 let state = self.project_states.get(alias);
+                // What the row draws, whichever source it draws from, so a project
+                // that is still loading matches what is on screen.
+                let shown = self.row_texts(alias);
+                let status_matches = || shown.status.to_lowercase().contains(&term_lower);
+                let phase_matches = || {
+                    shown
+                        .phase
+                        .as_ref()
+                        .is_some_and(|label| label.to_lowercase().contains(&term_lower))
+                        || state.is_some_and(|s| workstream_text_matches(s, &term_lower, now))
+                };
                 // Every column at once: alias, root status, root phase label and
                 // workstream text. Shared by the All and NeedsHuman arms so the
                 // two cannot drift apart.
                 let matches_any_column = || {
                     alias.to_lowercase().contains(&term_lower)
-                        || state.is_some_and(|s| {
-                            s.status.to_lowercase().contains(&term_lower)
-                                || format_phase_display(s).to_lowercase().contains(&term_lower)
-                                || workstream_text_matches(s, &term_lower, now)
-                        })
+                        || status_matches()
+                        || phase_matches()
                 };
                 match column {
                     FilterColumn::Name => alias.to_lowercase().contains(&term_lower),
                     // Workstream lines are drawn inside the Phase cell, so `/p`
                     // sees their text too.
-                    FilterColumn::Phase => state.is_some_and(|s| {
-                        format_phase_display(s).to_lowercase().contains(&term_lower)
-                            || workstream_text_matches(s, &term_lower, now)
-                    }),
-                    FilterColumn::Status => {
-                        state.is_some_and(|s| s.status.to_lowercase().contains(&term_lower))
-                    }
+                    FilterColumn::Phase => phase_matches(),
+                    FilterColumn::Status => status_matches(),
                     FilterColumn::All => matches_any_column(),
                     // `term` still applies across every column, so `/term/h` is
                     // "matches term AND needs a human". The all-rows form needs
@@ -2443,6 +2460,13 @@ impl AppContext {
             .collect();
         self.pin_selection_to_alias(previously_selected);
     }
+}
+
+/// See [`AppContext::row_texts`].
+pub(crate) struct RowTexts {
+    pub(crate) status: String,
+    /// `None` while the label is not decided yet.
+    pub(crate) phase: Option<String>,
 }
 
 /// Does any parallel workstream of `state` match the already-lowercased filter
@@ -2919,6 +2943,7 @@ mod tests {
             sort_mode: SortMode::default(),
             watcher: None,
             last_refresh: HashMap::new(),
+            loads: Default::default(),
             detail_scroll_offset: 0,
             suggestion_index: 0,
             input_buffer: String::new(),

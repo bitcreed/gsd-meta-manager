@@ -99,7 +99,7 @@ pub const ARROW_DOWN_DASHED: &str = "\u{21E3}";
 pub const BULLET_OPERATOR: &str = "\u{2219}";
 /// Done (Waves, stage ladder, checks). `U+2713` CHECK MARK.
 pub const CHECK: &str = "\u{2713}";
-/// Stage in progress. `U+22EF` MIDLINE HORIZONTAL ELLIPSIS. Was `U+2026` as a stage mark.
+/// Stage in progress, value still loading. `U+22EF` MIDLINE HORIZONTAL ELLIPSIS. Was `U+2026` as a stage mark.
 pub const MIDLINE_ELLIPSIS: &str = "\u{22EF}";
 /// Tab overflow to the left. `U+2039` SINGLE LEFT-POINTING ANGLE QUOTATION MARK.
 pub const ANGLE_LEFT: &str = "\u{2039}";
