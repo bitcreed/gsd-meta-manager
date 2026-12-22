@@ -139,8 +139,8 @@ pub struct CrosstermSource {
     sees_hang_up: bool,
 }
 
-impl Default for CrosstermSource {
-    fn default() -> Self {
+impl CrosstermSource {
+    pub fn from_stdin() -> Self {
         Self {
             #[cfg(unix)]
             sees_hang_up: std::io::IsTerminal::is_terminal(&std::io::stdin()),

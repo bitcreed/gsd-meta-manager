@@ -35,7 +35,7 @@ impl EventBus {
     /// Start the app-owned tty reader (see `gsd_meta_manager::input`). The
     /// returned handle suspends it around interactive shell-outs.
     pub fn spawn_input_reader(&self) -> std::io::Result<InputReader> {
-        InputReader::spawn(CrosstermSource::default(), self.input_tx.clone())
+        InputReader::spawn(CrosstermSource::from_stdin(), self.input_tx.clone())
     }
 
     /// Report a SIGHUP, which is how the system says that the terminal is gone, as a
