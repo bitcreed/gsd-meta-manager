@@ -47,6 +47,18 @@ pub const REDRAW_INTERVAL: Duration = Duration::from_millis(16);
 /// returns for a frame. A single slow message can still take longer.
 pub const BATCH_TIME: Duration = Duration::from_millis(8);
 
+/// How long one update or one draw may take before the log says so. The UI answers
+/// no key meanwhile, and 100 ms is where a user starts to notice.
+pub const SLOW: Duration = Duration::from_millis(100);
+
+/// Log one warning when `what` kept the UI thread longer than [`SLOW`]. `what` is
+/// [`Action::name`] or another fixed name, never a key, a text or a path.
+pub fn warn_if_slow(what: &str, took: Duration) {
+    if took > SLOW {
+        tracing::warn!("slow UI step: {what} took {} ms", took.as_millis());
+    }
+}
+
 /// The receiving ends the loop serves.
 pub struct Sources {
     /// Terminal events ([`crate::input::InputReader`]).
@@ -134,8 +146,9 @@ pub async fn pump(
 
     // 1. Input, until the queue is empty or the time box is used up.
     let started = clock();
+    let mut now = started;
     while let Some(message) = input.take().or_else(|| sources.input.try_recv().ok()) {
-        let age = clock().saturating_duration_since(message.read_at);
+        let age = now.saturating_duration_since(message.read_at);
         let applies = sources
             .gate
             .admits(age, &message.action, app.captures_text());
@@ -144,34 +157,43 @@ pub async fn pump(
             app.show_status(ignored_input_message(count));
         }
         if applies {
-            app.update(message.action);
+            now = update(app, message.action, now, clock);
         }
         if leaves_the_loop(app) {
             return PumpOutcome::Action;
         }
-        if clock().saturating_duration_since(started) >= BATCH_TIME {
+        if now.saturating_duration_since(started) >= BATCH_TIME {
             break;
         }
     }
 
     // 2. Background actions: at least one, then until input waits or the time box
     //    is used up.
-    let started = clock();
+    let started = now;
     while let Some(next) = action.take().or_else(|| sources.actions.try_recv().ok()) {
-        app.update(next);
+        now = update(app, next, now, clock);
         if leaves_the_loop(app) {
             return PumpOutcome::Action;
         }
-        if !sources.input.is_empty() || clock().saturating_duration_since(started) >= BATCH_TIME {
+        if !sources.input.is_empty() || now.saturating_duration_since(started) >= BATCH_TIME {
             break;
         }
     }
 
     // 3. The tick, so that neither side can hold it back.
     if tick || sources.ticks.try_recv().is_ok() {
-        app.update(Action::Tick);
+        update(app, Action::Tick, now, clock);
     }
     PumpOutcome::Action
+}
+
+/// Apply one action that starts at `now` and return the time after it.
+fn update(app: &mut App, action: Action, now: Instant, clock: &impl Fn() -> Instant) -> Instant {
+    let name = action.name();
+    app.update(action);
+    let after = clock();
+    warn_if_slow(name, after.saturating_duration_since(now));
+    after
 }
 
 /// Whether the caller has to act (quit, open the editor) before another message is
@@ -394,6 +416,59 @@ mod tests {
             .unwrap();
         pump(&mut app, &mut rx, &Instant::now).await;
         assert!(app.should_quit);
+    }
+
+    /// Everything logged while `run` runs on this thread.
+    async fn logged(run: impl std::future::Future<Output = ()>) -> String {
+        #[derive(Clone, Default)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        run.await;
+        drop(guard);
+        let bytes = sink.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_slow_update_is_reported_with_its_action_name() {
+        let slow = Clock::new(SLOW + Duration::from_millis(1));
+        let (tx, mut rx) = channels();
+        let mut app = App::new_for_test();
+        tx.input.send(key(KeyCode::Char('z'))).unwrap();
+        let log = logged(async {
+            pump(&mut app, &mut rx, &|| slow.read()).await;
+        })
+        .await;
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(lines[0].contains("WARN"), "{log}");
+        assert!(
+            lines[0].ends_with("slow UI step: RawKey took 101 ms"),
+            "{log}"
+        );
+
+        let quick = Clock::new(SLOW);
+        tx.actions.send(note("private text")).unwrap();
+        let log = logged(async {
+            pump(&mut app, &mut rx, &|| quick.read()).await;
+        })
+        .await;
+        assert_eq!(log, "", "100 ms is not slow");
     }
 
     /// `/` opens the dashboard search. What was typed into it during a stall is kept,

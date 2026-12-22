@@ -4048,6 +4048,11 @@ impl App {
             .is_some_and(|screen| screen.captures_text(&self.ctx))
     }
 
+    /// The fixed name of the top screen, for the log.
+    pub fn top_screen_name(&self) -> &str {
+        self.screen_stack.last().map_or("nothing", |top| top.name())
+    }
+
     /// Put one line on the status row.
     pub fn show_status(&mut self, text: String) {
         self.ctx.status_message = Some((text, std::time::Instant::now()));

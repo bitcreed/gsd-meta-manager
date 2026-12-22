@@ -18,9 +18,22 @@ use gsd_meta_manager::app::App;
 use gsd_meta_manager::cli::{Cli, Commands, EnvelopeAction};
 use gsd_meta_manager::config::{load_config, save_config, update_config, Config};
 use gsd_meta_manager::input::run_with_terminal_suspended;
-use gsd_meta_manager::main_loop::{pump, PumpOutcome, Sources};
+use gsd_meta_manager::main_loop::{pump, warn_if_slow, PumpOutcome, Sources};
 use gsd_meta_manager::registry::{add_project, list_projects, remove_project};
 use gsd_meta_manager::watcher::FileWatcher;
+
+/// What is logged when `RUST_LOG` does not say: this app's warnings and every error.
+///
+/// It used to be errors only, so the log stayed empty through every freeze, watcher
+/// failure and slow update the app warned about.
+const DEFAULT_LOG_FILTER: &str = "error,gsd_meta_manager=warn";
+
+/// `RUST_LOG` when it is set to something, else [`DEFAULT_LOG_FILTER`].
+fn log_filter(rust_log: Option<String>) -> String {
+    rust_log
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_LOG_FILTER.to_string())
+}
 
 /// Install the file-logging subscriber, or install nothing.
 ///
@@ -48,7 +61,9 @@ fn init_tracing() {
     tracing_subscriber::fmt()
         .with_writer(file_appender)
         .with_ansi(false)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(tracing_subscriber::EnvFilter::new(log_filter(
+            std::env::var("RUST_LOG").ok(),
+        )))
         .init();
 }
 
@@ -677,7 +692,12 @@ async fn run_tui_loop(
         }
 
         if app.needs_redraw {
+            let started = std::time::Instant::now();
             terminal.draw(|frame| gsd_meta_manager::ui::render(frame, app))?;
+            warn_if_slow(
+                &format!("draw of {}", app.top_screen_name()),
+                started.elapsed(),
+            );
             app.needs_redraw = false;
         }
 
@@ -767,4 +787,16 @@ async fn run_tui_loop(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{log_filter, DEFAULT_LOG_FILTER};
+
+    #[test]
+    fn rust_log_wins_over_the_default_filter() {
+        assert_eq!(log_filter(None), DEFAULT_LOG_FILTER);
+        assert_eq!(log_filter(Some(" ".into())), DEFAULT_LOG_FILTER);
+        assert_eq!(log_filter(Some("off".into())), "off");
+    }
 }
