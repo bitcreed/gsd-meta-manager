@@ -37,6 +37,7 @@ mod render_escape_guard;
 
 use crate::action::Action;
 use crate::app::DetailSubView;
+use crate::background::Job;
 use crate::change_tracker::ChangeTracker;
 use crate::config::Config;
 use crate::state_reader::backlog::BacklogItem;
@@ -1280,6 +1281,39 @@ pub struct ProjectViewCache {
     pub oneoff_stream: Option<oneoff_viewer::OneoffStream>,
 }
 
+/// A registry as it is on disk, with the state of every project in it that is new to
+/// the TUI: all that [`AppContext::adopt_config`] needs, so that it reads nothing.
+pub struct FreshConfig {
+    config: crate::config::Config,
+    states: HashMap<String, ProjectState>,
+    /// When the states were read. A later change must still be reported.
+    read_at: std::time::SystemTime,
+}
+
+impl FreshConfig {
+    /// Parse every project of `config` that `known` ([`AppContext::known_projects`])
+    /// does not have at the same path. Takes up to a second per project: not for the UI
+    /// thread.
+    pub fn read(config: crate::config::Config, known: &HashMap<String, PathBuf>) -> FreshConfig {
+        let read_at = std::time::SystemTime::now();
+        let states = config
+            .projects
+            .iter()
+            .filter(|(alias, project)| known.get(*alias) != Some(&project.path))
+            .map(|(alias, project)| {
+                let planning_dir = project.path.join(".planning");
+                let state = crate::state_reader::parse_project_state(&planning_dir);
+                (alias.clone(), state)
+            })
+            .collect();
+        FreshConfig {
+            config,
+            states,
+            read_at,
+        }
+    }
+}
+
 impl ProjectViewCache {
     /// Whether the browser or the archive viewer shows the file at `path`.
     pub fn shows_file(&self, path: &std::path::Path) -> bool {
@@ -2280,15 +2314,21 @@ impl AppContext {
     }
 
     /// Start tracking a project that just entered the registry: watch its
-    /// `.planning/` directory (once it exists), parse and record its state, and
-    /// schedule its owner digest.
+    /// `.planning/` directory (once it exists), record its state, and schedule its owner
+    /// digest. No I/O: `state` was parsed at `read_at`, off the UI thread.
     ///
     /// The order matters: `schedule_owner_digest` reads the `project_states`
     /// entry, so the state goes in first.
-    pub(crate) fn track_project(&mut self, alias: &str, path: &std::path::Path) {
+    fn track_project(
+        &mut self,
+        alias: &str,
+        path: &std::path::Path,
+        state: Option<ProjectState>,
+        read_at: std::time::SystemTime,
+    ) {
         let planning_dir = path.join(".planning");
         if let Some(ref mut watcher) = self.watcher {
-            if let Err(e) = watcher.watch(&planning_dir) {
+            if let Err(e) = watcher.watch_from(&planning_dir, read_at) {
                 tracing::warn!(
                     alias = %alias,
                     path = %planning_dir.display(),
@@ -2298,10 +2338,23 @@ impl AppContext {
             }
         }
 
-        let state = crate::state_reader::parse_project_state(&planning_dir);
-        self.change_tracker.record_initial(alias, &state);
-        self.project_states.insert(alias.to_string(), state);
-        self.schedule_owner_digest(alias, path);
+        match state {
+            Some(state) => {
+                self.change_tracker.record_initial(alias, &state);
+                self.project_states.insert(alias.to_string(), state);
+                self.schedule_owner_digest(alias, path);
+            }
+            // The registry changed again while this one was read. The normal way for a
+            // changed project parses it.
+            None => {
+                if let Some(tx) = &self.event_tx {
+                    let _ = tx.send(Action::FileChanged {
+                        project_path: path.to_path_buf(),
+                        changed_path: planning_dir,
+                    });
+                }
+            }
+        }
     }
 
     /// Stop tracking a project that left the registry: unwatch its `.planning/`
@@ -2339,8 +2392,15 @@ impl AppContext {
     /// new to the TUI gets project state, a `.planning/` watch and an owner
     /// digest; an alias that vanished (or now points elsewhere) loses them. Entries
     /// whose other fields changed (a driver opt-in) are simply replaced.
-    pub fn adopt_config(&mut self, fresh: crate::config::Config) {
-        let old = std::mem::replace(&mut self.config, fresh);
+    ///
+    /// No I/O: whoever read the config also read the new projects ([`FreshConfig`]).
+    pub fn adopt_config(&mut self, fresh: FreshConfig) {
+        let FreshConfig {
+            config,
+            mut states,
+            read_at,
+        } = fresh;
+        let old = std::mem::replace(&mut self.config, config);
 
         let vanished: Vec<(String, std::path::PathBuf)> = old
             .projects
@@ -2369,7 +2429,7 @@ impl AppContext {
             self.forget_project(alias, path);
         }
         for (alias, path) in &added {
-            self.track_project(alias, path);
+            self.track_project(alias, path, states.remove(alias), read_at);
         }
 
         if !vanished.is_empty() || !added.is_empty() {
@@ -2386,6 +2446,51 @@ impl AppContext {
             }
         }
         self.needs_redraw = true;
+    }
+
+    /// The registered projects by alias, for [`FreshConfig::read`].
+    pub fn known_projects(&self) -> HashMap<String, PathBuf> {
+        self.config
+            .projects
+            .iter()
+            .map(|(alias, project)| (alias.clone(), project.path.clone()))
+            .collect()
+    }
+
+    /// Apply `change` to `config.json` as it is on disk, off the UI thread and after
+    /// every write asked for earlier. The TUI then adopts the result, also when `change`
+    /// refused, and `done` runs with what it returned. A failure or a refusal becomes the
+    /// error line instead.
+    ///
+    /// The returned action is for the caller to hand on
+    /// ([`AppContext::run_in_background`]).
+    pub(crate) fn update_registry<T: Send + 'static>(
+        &mut self,
+        job: Job,
+        change: impl FnOnce(&mut crate::config::Config) -> anyhow::Result<T> + Send + 'static,
+        done: impl FnOnce(&mut AppContext, T) + Send + 'static,
+    ) -> ScreenAction {
+        let path = self.config_path.clone();
+        let known = self.known_projects();
+        self.needs_redraw = true;
+        self.run_in_background(job, move || {
+            let updated = crate::config::update_config(&path, change)
+                .map(|(config, outcome)| (FreshConfig::read(config, &known), outcome));
+            Box::new(move |ctx| {
+                ctx.needs_redraw = true;
+                match updated {
+                    Err(e) => ctx.error_message = Some(format!("Failed to save config: {e}")),
+                    Ok((fresh, outcome)) => {
+                        ctx.adopt_config(fresh);
+                        match outcome {
+                            Err(e) => ctx.error_message = Some(e.to_string()),
+                            Ok(value) => done(ctx, value),
+                        }
+                    }
+                }
+                ScreenAction::None
+            })
+        })
     }
 
     pub fn recompute_filtered_aliases(&mut self) {
@@ -3990,6 +4095,7 @@ mod tests {
                 extra: Default::default(),
             },
         );
+        let fresh = FreshConfig::read(fresh, &ctx.known_projects());
         ctx.adopt_config(fresh);
 
         assert!(ctx.project_states.contains_key("new"));
@@ -4003,12 +4109,48 @@ mod tests {
         assert!(ctx.needs_redraw);
     }
 
+    /// Whoever reads a registry parses its new projects. Adopting it parses nothing: a
+    /// project without a state stays without one here and is asked for as a change.
+    #[test]
+    fn adopting_a_registry_parses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".planning")).unwrap();
+        let mut ctx = ctx_with_aliases(&[]);
+        let mut rx = crate::background::testing::connect(&mut ctx);
+        let mut config = ctx.config.clone();
+        config.projects.insert(
+            "new".to_string(),
+            crate::config::RegisteredProject {
+                path: dir.path().to_path_buf(),
+                added: "2026-08-01".to_string(),
+                driver_opt_in: None,
+                extra: Default::default(),
+            },
+        );
+        let known = HashMap::from([("new".to_string(), dir.path().to_path_buf())]);
+        ctx.adopt_config(FreshConfig::read(config, &known));
+
+        assert!(ctx.config.projects.contains_key("new"));
+        assert!(!ctx.project_states.contains_key("new"));
+        match rx.try_recv() {
+            Ok(Action::FileChanged {
+                project_path,
+                changed_path,
+            }) => {
+                assert_eq!(project_path, dir.path());
+                assert_eq!(changed_path, dir.path().join(".planning"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn adopting_an_empty_registry_clears_the_selection() {
         let mut ctx = ctx_with_aliases(&["only"]);
         ctx.table_state.select(Some(0));
         let mut fresh = ctx.config.clone();
         fresh.projects.clear();
+        let fresh = FreshConfig::read(fresh, &ctx.known_projects());
         ctx.adopt_config(fresh);
         assert!(ctx.filtered_aliases.is_empty());
         assert_eq!(ctx.table_state.selected(), None);

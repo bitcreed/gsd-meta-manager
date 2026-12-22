@@ -25,7 +25,7 @@
 use super::confirm_popup::{ConfirmOutcome, ConfirmPopup};
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
-use crate::config;
+use crate::background::Job;
 use crate::registry;
 use crate::ui::mouse::MouseInput;
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -168,7 +168,10 @@ impl Screen for DriverConfirmScreen {
             ConfirmOutcome::Confirm => {
                 match self.action {
                     DriverAction::StopLauncher => do_stop_launcher(ctx, &self.alias, &self.run_id),
-                    DriverAction::ToggleOptIn => do_toggle_opt_in(ctx, &self.alias),
+                    // The answer is a line on the screen this returns to.
+                    DriverAction::ToggleOptIn => {
+                        let _ = do_toggle_opt_in(ctx, &self.alias);
+                    }
                 }
                 ScreenAction::Pop
             }
@@ -294,7 +297,8 @@ pub(super) fn dispatch(ctx: &mut AppContext, action: Action, alias: &str) {
 /// update). A grant is refused when the on-disk entry's path differs from the path
 /// the user confirmed: the consent covers the files that were disclosed, and a
 /// project another process repointed is a different set of files (D-14).
-fn do_toggle_opt_in(ctx: &mut AppContext, alias: &str) {
+fn do_toggle_opt_in(ctx: &mut AppContext, alias: &str) -> ScreenAction {
+    const TOGGLE: Job = Job::write("driver opt-in");
     let was_opted_in = registry::is_opted_in(&ctx.config, alias);
     // What the user confirmed: the path whose files the popup disclosed.
     let confirmed_path = ctx
@@ -303,42 +307,34 @@ fn do_toggle_opt_in(ctx: &mut AppContext, alias: &str) {
         .get(alias)
         .map(|entry| entry.path.clone());
 
-    let updated = config::update_config(&ctx.config_path, |config| {
-        if was_opted_in {
-            return registry::clear_opt_in(config, alias);
-        }
-        if let (Some(entry), Some(confirmed)) = (config.projects.get(alias), &confirmed_path) {
-            if entry.path != *confirmed {
-                return Err(anyhow::anyhow!(
-                    "\"{}\" changed on disk since you confirmed; nothing was recorded",
-                    crate::text::render_for_terminal(alias)
-                ));
+    let alias = alias.to_string();
+    let shown = alias.clone();
+    ctx.update_registry(
+        TOGGLE,
+        move |config| {
+            if was_opted_in {
+                return registry::clear_opt_in(config, &alias);
             }
-        }
-        registry::record_opt_in(config, alias)
-    });
-
-    match updated {
-        Err(e) => {
-            ctx.error_message = Some(format!("Failed to save config: {e}"));
-            ctx.needs_redraw = true;
-        }
-        Ok((fresh, Err(e))) => {
-            ctx.adopt_config(fresh);
-            ctx.error_message = Some(e.to_string());
-            ctx.needs_redraw = true;
-        }
-        Ok((fresh, Ok(()))) => {
-            ctx.adopt_config(fresh);
-            let message = if was_opted_in {
-                format!("\"{alias}\": driver opt-in withdrawn")
+            if let (Some(entry), Some(confirmed)) = (config.projects.get(&alias), &confirmed_path) {
+                if entry.path != *confirmed {
+                    return Err(anyhow::anyhow!(
+                        "\"{}\" changed on disk since you confirmed; nothing was recorded",
+                        crate::text::render_for_terminal(&alias)
+                    ));
+                }
+            }
+            registry::record_opt_in(config, &alias)
+        },
+        move |ctx, ()| {
+            let what = if was_opted_in {
+                "withdrawn"
             } else {
-                format!("\"{alias}\": driver opt-in recorded")
+                "recorded"
             };
+            let message = format!("\"{shown}\": driver opt-in {what}");
             ctx.status_message = Some((message, std::time::Instant::now()));
-            ctx.needs_redraw = true;
-        }
-    }
+        },
+    )
 }
 
 #[cfg(test)]

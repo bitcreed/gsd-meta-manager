@@ -6,7 +6,7 @@ use crate::registry;
 use crate::session_detector::ClaudeSession;
 use crate::state_reader::{self, ProjectPresence, ProjectState};
 use crate::ui::screens::normal::NormalScreen;
-use crate::ui::screens::{AppContext, Screen, ScreenAction};
+use crate::ui::screens::{AppContext, FreshConfig, Screen, ScreenAction};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::collections::HashMap;
@@ -617,7 +617,11 @@ pub struct App {
     /// `(modified, length)` of `config.json` as last seen by [`App::new`] or
     /// [`App::reload_config_if_changed`]; `None` while the file is missing or
     /// unreadable. The session poll adopts the file only when this moves.
-    config_stamp: Option<(std::time::SystemTime, u64)>,
+    ///
+    /// Shared with the job that looks at the file; only one of those runs at a time.
+    config_stamp: std::sync::Arc<std::sync::Mutex<Option<(std::time::SystemTime, u64)>>>,
+    /// A session poll has not answered yet, so no second one is started.
+    session_poll_in_flight: bool,
     /// The host check and the launch call the launch form reaches (30-05).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub launch_seams: LaunchSeams,
@@ -1064,7 +1068,8 @@ impl App {
             new_run_flow: std::collections::HashSet::new(),
             reparse_pending: std::collections::HashSet::new(),
             owner_age_hour: None,
-            config_stamp: stamp,
+            config_stamp: std::sync::Arc::new(std::sync::Mutex::new(stamp)),
+            session_poll_in_flight: false,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             launch_seams: LaunchSeams::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2725,40 +2730,39 @@ impl App {
     /// is not adopted: the in-memory registry stays as it is, and nothing is
     /// written. After the TUI's own write the next call finds an identical
     /// registry and changes nothing.
+    ///
+    /// Runs in the write lane although it only reads: there it sees every write asked
+    /// for earlier, and its answer cannot overtake that of a later one.
     fn reload_config_if_changed(&mut self) {
-        let stamp = config_stamp(&self.ctx.config_path);
-        if stamp == self.config_stamp {
+        const RELOAD: Job = Job::write("reload registry");
+        if self.ctx.background.is_running(RELOAD) {
             return;
         }
-        self.config_stamp = stamp;
-        if stamp.is_none() {
-            return;
-        }
-        match config::load_config(&self.ctx.config_path) {
-            Ok(fresh) => {
-                let unchanged = matches!(
-                    (
-                        serde_json::to_value(&fresh),
-                        serde_json::to_value(&self.ctx.config)
-                    ),
+        let path = self.ctx.config_path.clone();
+        let known = self.ctx.known_projects();
+        let last_stamp = self.config_stamp.clone();
+        let action = self.ctx.run_in_background(RELOAD, move || {
+            let fresh = changed_config(&path, &last_stamp).map(|config| {
+                (
+                    serde_json::to_value(&config),
+                    FreshConfig::read(config, &known),
+                )
+            });
+            Box::new(move |ctx| {
+                let Some((fresh_json, fresh)) = fresh else {
+                    return ScreenAction::None;
+                };
+                let same = matches!(
+                    (fresh_json, serde_json::to_value(&ctx.config)),
                     (Ok(a), Ok(b)) if a == b
                 );
-                if unchanged {
-                    return;
+                if !same {
+                    ctx.adopt_config(fresh);
                 }
-                self.ctx.adopt_config(fresh);
-                if self.ctx.needs_redraw {
-                    self.needs_redraw = true;
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "registry: config.json changed on disk but could not be loaded; \
-                     keeping the in-memory registry",
-                );
-            }
-        }
+                ScreenAction::None
+            })
+        });
+        self.process_screen_action(action);
     }
 
     /// Auto-register any active agent sessions (Claude or Codex) whose working_dir is an
@@ -2781,50 +2785,54 @@ impl App {
     /// injected, so a test can register a root the production guards (temp dir,
     /// data dir) refuse by design.
     fn auto_register_new_sessions_using(&mut self, register: RegisterFromSessions) {
-        // Probe a copy first: only when it finds something new does this touch
-        // the disk, so an idle session poll stays free of config I/O.
-        let mut probe = self.ctx.config.clone();
-        let probed = register(&mut probe, &self.active_sessions);
-        if probed.is_empty() {
+        const REGISTER: Job = Job::write("register sessions");
+        // The next session poll comes in five seconds.
+        if self.active_sessions.is_empty() || self.ctx.background.is_running(REGISTER) {
             return;
         }
-
         let sessions = self.active_sessions.clone();
-        let updated = config::update_config(&self.ctx.config_path, |config| {
-            Ok::<_, std::convert::Infallible>(register(config, &sessions))
-        });
-        let added = match updated {
-            Ok((fresh, Ok(added))) => {
-                self.ctx.adopt_config(fresh);
-                added
+        let path = self.ctx.config_path.clone();
+        let known = self.ctx.known_projects();
+        // Probe a copy first: only when it finds something new does this touch
+        // the config file, so an idle session poll stays free of config I/O.
+        let mut probe = self.ctx.config.clone();
+        let action = self.ctx.run_in_background(REGISTER, move || {
+            let probed = register(&mut probe, &sessions);
+            if probed.is_empty() {
+                return Box::new(|_| ScreenAction::None);
             }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "auto-register: config update failed; registering in memory only",
-                );
-                // Continue; the in-memory registration still helps this session.
-                self.ctx.config = probe;
-                for (alias, path) in &probed {
-                    self.ctx.track_project(alias, path);
+            let updated = config::update_config(&path, |config| {
+                Ok::<_, std::convert::Infallible>(register(config, &sessions))
+            });
+            let (fresh, added) = match updated {
+                Ok((fresh, Ok(added))) => (fresh, added),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "auto-register: config update failed; registering in memory only",
+                    );
+                    // The in-memory registration still helps this session.
+                    (probe, probed)
                 }
-                self.ctx.recompute_filtered_aliases();
-                probed
-            }
-        };
-
-        for (alias, path) in &added {
-            tracing::info!(
-                alias = %alias,
-                path = %path.display(),
-                "Auto-registered GSD project from active agent session",
-            );
-            self.ctx.status_message = Some((
-                format!("Auto-registered: {}", alias),
-                std::time::Instant::now(),
-            ));
-        }
-        self.needs_redraw = true;
+            };
+            let fresh = FreshConfig::read(fresh, &known);
+            Box::new(move |ctx| {
+                ctx.adopt_config(fresh);
+                for (alias, path) in &added {
+                    tracing::info!(
+                        alias = %alias,
+                        path = %path.display(),
+                        "Auto-registered GSD project from active agent session",
+                    );
+                    ctx.status_message = Some((
+                        format!("Auto-registered: {alias}"),
+                        std::time::Instant::now(),
+                    ));
+                }
+                ScreenAction::None
+            })
+        });
+        self.process_screen_action(action);
     }
 
     pub fn update(&mut self, action: Action) {
@@ -2865,10 +2873,15 @@ impl App {
                 self.session_poll_counter += 1;
                 if self.session_poll_counter >= 20 {
                     self.session_poll_counter = 0;
-                    if let Some(ref tx) = self.ctx.event_tx {
+                    let idle = !self.session_poll_in_flight;
+                    if let Some(tx) = self.ctx.event_tx.as_ref().filter(|_| idle) {
                         let tx: UnboundedSender<Action> = tx.clone();
+                        self.session_poll_in_flight = true;
                         tokio::task::spawn_blocking(move || {
-                            let sessions = crate::session_detector::detect_sessions();
+                            // Always answers, so the flag cannot stick.
+                            let sessions =
+                                std::panic::catch_unwind(crate::session_detector::detect_sessions)
+                                    .unwrap_or_default();
                             let _ = tx.send(Action::SessionsDetected { sessions });
                         });
                     }
@@ -2969,10 +2982,7 @@ impl App {
 
                     // Adopt a `config.json` another process changed (`add`,
                     // `remove`, a second TUI, an editor). It rides this same counter
-                    // like everything in the block, never a timer of its own, and
-                    // runs inline: one `stat` plus, only when the file changed, the
-                    // small read every registry write already does on this thread.
-                    // Before the prune, so the prune sees the reloaded registry.
+                    // like everything in the block, never a timer of its own.
                     self.reload_config_if_changed();
 
                     // The prune rides the SAME counter, for the same reason the
@@ -3004,10 +3014,6 @@ impl App {
                 project_path,
                 changed_path,
             } => {
-                // Drop the owner reader's parsed files for this project (D-16): a map
-                // removal, no read and no parse, so it costs nothing on a render
-                // path and stays right when a later phase fills the digest in.
-                crate::state_reader::owner_items::evict_project(&project_path);
                 // Find the alias matching this project path
                 let alias = self
                     .ctx
@@ -3191,6 +3197,7 @@ impl App {
                 self.needs_redraw = true;
             }
             Action::SessionsDetected { sessions } => {
+                self.session_poll_in_flight = false;
                 self.active_sessions = sessions.clone();
                 self.ctx.active_sessions = sessions;
                 self.auto_register_new_sessions();
@@ -3224,70 +3231,33 @@ impl App {
                             return;
                         }
                     };
-                    // Applied to `config.json` as it is on disk now, then adopted
-                    // (quick 261125-kfc): an `add` or `remove` another process made
-                    // meanwhile is kept, and `adopt_config` watches `.planning/`
-                    // (when it exists), loads the state and schedules the digest.
-                    match config::update_config(&self.ctx.config_path, |config| {
-                        registry::add_project_unchecked(config, &judged, &path)
-                    }) {
-                        Err(e) => {
-                            self.ctx.error_message = Some(format!("Failed to save config: {}", e));
-                            self.needs_redraw = true;
-                            return;
-                        }
-                        Ok((fresh, outcome)) => {
-                            self.ctx.adopt_config(fresh);
-                            if let Err(e) = outcome {
-                                self.ctx.error_message = Some(format!("Failed to register: {}", e));
-                                self.needs_redraw = true;
-                                return;
-                            }
-                        }
-                    }
-
-                    // `.planning/` does not exist yet: nothing could be watched.
-                    // Poll for it, then ask for the re-parse that registers it.
-                    let planning_dir = path.join(".planning");
-                    if !planning_dir.is_dir() {
-                        if let Some(ref tx) = self.ctx.event_tx {
-                            let tx = tx.clone();
-                            let planning_poll = planning_dir.clone();
-                            tokio::spawn(async move {
-                                for _ in 0..30 {
-                                    if planning_poll.is_dir() {
-                                        let _ = tx.send(Action::FileChanged {
-                                            project_path: planning_poll
-                                                .parent()
-                                                .unwrap()
-                                                .to_path_buf(),
-                                            // The `.planning` directory itself
-                                            // is what was just observed. It
-                                            // classifies as `Planning`, which
-                                            // is the re-parse this poll exists
-                                            // to trigger.
-                                            changed_path: planning_poll.clone(),
-                                        });
-                                        break;
-                                    }
-                                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                                }
-                            });
-                        }
-                    }
-
-                    self.ctx.status_message = Some((
-                        format!("Created project \"{}\"", alias),
-                        std::time::Instant::now(),
-                    ));
-                    // Pop back to normal screen if we're on the create screen
-                    // The CreateProjectScreen already popped itself via ScreenAction::Pop
+                    // The create screen has closed itself long ago.
                     self.ctx.input_buffer.clear();
                     self.ctx.error_message = None;
-                    self.ctx.recompute_filtered_aliases();
-                    if let Some(pos) = self.ctx.filtered_aliases.iter().position(|a| a == &alias) {
-                        self.ctx.table_state.select(Some(pos));
-                    }
+                    // Applied to `config.json` as it is on disk now, then adopted
+                    // (quick 261125-kfc): an `add` or `remove` another process made
+                    // meanwhile is kept. `.planning/` may not exist yet; the watcher
+                    // reports it when it appears.
+                    const REGISTER: Job = Job::write("register created project");
+                    let action = self.ctx.update_registry(
+                        REGISTER,
+                        move |config| {
+                            registry::add_project_unchecked(config, &judged, &path)
+                                .map_err(|e| anyhow::anyhow!("Failed to register: {e}"))
+                        },
+                        move |ctx, ()| {
+                            ctx.status_message = Some((
+                                format!("Created project \"{alias}\""),
+                                std::time::Instant::now(),
+                            ));
+                            ctx.recompute_filtered_aliases();
+                            if let Some(pos) = ctx.filtered_aliases.iter().position(|a| *a == alias)
+                            {
+                                ctx.table_state.select(Some(pos));
+                            }
+                        },
+                    );
+                    self.process_screen_action(action);
                     self.needs_redraw = true;
                 } else {
                     self.ctx.error_message =
@@ -4167,6 +4137,34 @@ impl App {
 /// [`App::auto_register_new_sessions_using`] runs on a probe copy and again on the
 /// config read from disk.
 type RegisterFromSessions = fn(&mut Config, &[ClaudeSession]) -> Vec<(String, PathBuf)>;
+
+/// The config at `path` when its stamp differs from `last_stamp`, which is updated.
+/// `None` when it did not change, is missing or cannot be read.
+fn changed_config(
+    path: &Path,
+    last_stamp: &std::sync::Mutex<Option<(std::time::SystemTime, u64)>>,
+) -> Option<Config> {
+    let stamp = config_stamp(path);
+    let mut last_stamp = last_stamp
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if stamp == *last_stamp {
+        return None;
+    }
+    *last_stamp = stamp;
+    stamp?;
+    match config::load_config(path) {
+        Ok(fresh) => Some(fresh),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "registry: config.json changed on disk but could not be loaded; \
+                 keeping the in-memory registry",
+            );
+            None
+        }
+    }
+}
 
 /// `(modified, length)` of the file at `path`, or `None` when either is
 /// unavailable. The change detector behind [`App::reload_config_if_changed`].
@@ -7227,7 +7225,7 @@ mod tests {
         use crossterm::event::{KeyCode, KeyModifiers};
 
         let dir = tempfile::tempdir().expect("temp dir");
-        let (mut app, _rx) = obs_app(dir.path());
+        let (mut app, mut rx) = obs_app(dir.path());
         // The removal re-reads `config.json`, so the registry must be on disk, and
         // somewhere real, or the removal reports a save failure and returns before
         // it reaches the cleanup block.
@@ -7240,6 +7238,9 @@ mod tests {
 
         let mut screen = DeleteConfirmScreen::new(OBS_ALIAS.to_string());
         screen.handle_key(KeyCode::Char('y'), KeyModifiers::NONE, &mut app.ctx);
+        assert!(app.ctx.config.projects.contains_key(OBS_ALIAS));
+        let done = crate::background::testing::next_done(&mut rx).await;
+        app.update(Action::BackgroundDone(done));
 
         assert!(
             !app.ctx.config.projects.contains_key(OBS_ALIAS),
@@ -11110,6 +11111,37 @@ mod tests {
             app.ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
             Some("Auto-registered: fresh-proj")
         );
+    }
+
+    /// The project is registered in the background and the user removes it before that
+    /// has answered. Its state arrives afterwards and must not bring it back.
+    #[tokio::test]
+    async fn a_project_removed_while_it_is_being_read_does_not_come_back() {
+        use crate::background::testing::{connect, next_done};
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_registry(dir.path(), &[("a", "2026-01-01")]);
+        let mut app = App::new(path.clone()).unwrap();
+        let mut rx = connect(&mut app.ctx);
+
+        app.active_sessions = vec![marked_session(dir.path(), "fresh-proj")];
+        app.auto_register_new_sessions_using(register_without_the_temp_guard);
+        assert_eq!(sorted_keys(&app.ctx.config), ["a"], "returns at once");
+        let remove = Job::write("test remove");
+        let action = app.ctx.update_registry(
+            remove,
+            |config| Ok(config.projects.remove("fresh-proj").is_some()),
+            |_, was_there| assert!(was_there, "the registration was written first"),
+        );
+        assert!(matches!(action, ScreenAction::None));
+
+        for _ in 0..2 {
+            let done = next_done(&mut rx).await;
+            app.update(Action::BackgroundDone(done));
+        }
+        let on_disk = crate::config::load_config(&path).unwrap();
+        assert_eq!(sorted_keys(&on_disk), ["a"]);
+        assert_eq!(sorted_keys(&app.ctx.config), ["a"]);
+        assert!(!app.ctx.project_states.contains_key("fresh-proj"));
     }
 
     #[test]

@@ -157,12 +157,25 @@ impl<B: Backend> Worker<B> {
     /// which is a full re-parse.
     fn report(&self, dir: &Path) {
         if let Some(root) = dir.parent() {
-            let _ = self.tx.send(Action::FileChanged {
-                project_path: root.to_path_buf(),
-                changed_path: dir.to_path_buf(),
-            });
+            send_change(
+                &self.tx,
+                Action::FileChanged {
+                    project_path: root.to_path_buf(),
+                    changed_path: dir.to_path_buf(),
+                },
+            );
         }
     }
+}
+
+/// Send a `FileChanged`, first dropping the owner reader's parsed files of that project
+/// (D-16). That resolves the project's path on the disk, so it is done here and not by
+/// the app when it takes the action.
+fn send_change(tx: &UnboundedSender<Action>, action: Action) {
+    if let Action::FileChanged { project_path, .. } = &action {
+        crate::state_reader::owner_items::evict_project(project_path);
+    }
+    let _ = tx.send(action);
 }
 
 /// Whether anything below `dir` was written after `since`.
@@ -325,7 +338,7 @@ impl FileWatcher {
                 Ok(events) => {
                     let (actions, wanted) = sort_batch(&events);
                     for action in actions {
-                        let _ = to_app.send(action);
+                        send_change(&to_app, action);
                     }
                     for request in wanted {
                         let _ = to_worker.send(request);
@@ -375,10 +388,17 @@ impl FileWatcher {
     /// appears; the same goes for a watched one that is deleted or renamed away. A
     /// failure to watch is logged by the worker.
     pub fn watch(&mut self, planning_dir: &Path) -> anyhow::Result<()> {
+        self.watch_from(planning_dir, SystemTime::now())
+    }
+
+    /// [`Self::watch`], with every change made after `read_at` reported. For a directory
+    /// that was read before it could be watched.
+    pub fn watch_from(&mut self, planning_dir: &Path, read_at: SystemTime) -> anyhow::Result<()> {
         // File times come from the kernel's coarse clock, which lags a few
         // milliseconds behind this one.
-        let now = SystemTime::now();
-        let since = now.checked_sub(Duration::from_millis(20)).unwrap_or(now);
+        let since = read_at
+            .checked_sub(Duration::from_millis(20))
+            .unwrap_or(read_at);
         self.request(Request::Watch(planning_dir.to_path_buf(), since))
     }
 
