@@ -3071,14 +3071,6 @@ impl App {
 
                             self.reparse_pending.remove(&alias);
                             self.schedule_reparse(&alias, &project_path);
-
-                            // Auto-start watcher if not yet watching
-                            let planning_dir_check = project_path.join(".planning");
-                            if planning_dir_check.is_dir() {
-                                if let Some(ref mut watcher) = self.ctx.watcher {
-                                    let _ = watcher.watch(&planning_dir_check);
-                                }
-                            }
                         }
                     }
                 }

@@ -2272,23 +2272,21 @@ impl AppContext {
     }
 
     /// Start tracking a project that just entered the registry: watch its
-    /// `.planning/` directory (when it is one), parse and record its state, and
+    /// `.planning/` directory (once it exists), parse and record its state, and
     /// schedule its owner digest.
     ///
     /// The order matters: `schedule_owner_digest` reads the `project_states`
     /// entry, so the state goes in first.
     pub(crate) fn track_project(&mut self, alias: &str, path: &std::path::Path) {
         let planning_dir = path.join(".planning");
-        if planning_dir.is_dir() {
-            if let Some(ref mut watcher) = self.watcher {
-                if let Err(e) = watcher.watch(&planning_dir) {
-                    tracing::warn!(
-                        alias = %alias,
-                        path = %planning_dir.display(),
-                        error = %e,
-                        "registry: watcher.watch failed",
-                    );
-                }
+        if let Some(ref mut watcher) = self.watcher {
+            if let Err(e) = watcher.watch(&planning_dir) {
+                tracing::warn!(
+                    alias = %alias,
+                    path = %planning_dir.display(),
+                    error = %e,
+                    "registry: watcher.watch failed",
+                );
             }
         }
 
