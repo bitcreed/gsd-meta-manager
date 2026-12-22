@@ -6,10 +6,10 @@ current_phase: 39
 current_phase_name: Check actions through GSD
 status: verifying
 stopped_at: v2.7.0 released (release commit + annotated tag v2.7.0, pushed; tag push publishes to crates.io) — gsd-core 1.25.0 Sync, interim release inside the Owner Inbox milestone (now v2.8.0); Phase 39 ready to verify
-last_updated: "2026-12-13T06:47:04.529Z"
+last_updated: "2026-12-22T22:08:40.347Z"
 last_activity: 2026-12-12
 last_activity_desc: v2.7.0 released — gsd-core 1.24.0 + 1.25.0 sync (quick batch 261212-fpw), Owner Inbox milestone renumbered v2.7.0 → v2.8.0; position stays Phase 39 (verifying)
-state_head: 45de6447e408c5353e96fdded0303bcbc77cab07
+state_head: 53890be23e5a1959fdf0deb6dd7d0ee613755ee7
 progress:
   total_phases: 7
   completed_phases: 1
@@ -32,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-11-14)
 Phase: 39 (Check actions through GSD) — EXECUTING
 Plan: 3 of 3
 Status: Phase complete — ready for verification
-Last activity: 2026-12-12 — quick task 261212-kny (rustls ring -> aws-lc-rs, rustls 0.23.49). Before that, 2026-12-12 — v2.7.0 released (gsd-core 1.25.0 Sync); Owner Inbox milestone renumbered v2.7.0 → v2.8.0. Before that, 2026-12-01 — Quick batch 261201-nhb (nhc..nhg) landed; Phase 40 UAT test 14 passed on the user's decision (custom and bracket ids drawn bare, fix 3772a4d1/cb5a1a02), UAT 14/14, re-verified 8/8 passed; position stays Phase 39 (verifying)
+Last activity: 2026-12-22 - Completed quick task 261222-ih3: staged startup loading. Before that, 2026-12-12 — quick task 261212-kny (rustls ring -> aws-lc-rs, rustls 0.23.49). Before that, 2026-12-12 — v2.7.0 released (gsd-core 1.25.0 Sync); Owner Inbox milestone renumbered v2.7.0 → v2.8.0. Before that, 2026-12-01 — Quick batch 261201-nhb (nhc..nhg) landed; Phase 40 UAT test 14 passed on the user's decision (custom and bracket ids drawn bare, fix 3772a4d1/cb5a1a02), UAT 14/14, re-verified 8/8 passed; position stays Phase 39 (verifying)
 
 
 ## Deferred Verification
@@ -631,6 +631,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 53 | Remove the unused tui-textarea dependency | 2026-12-12 | a51d98b9 | — |
 | 261212-kny | Switch rustls crypto provider from ring to aws-lc-rs and lift rustls to 0.23.49 | 2026-12-12 | 425e629d | [261212-kny-switch-rustls-crypto-provider-from-ring-](./quick/261212-kny-switch-rustls-crypto-provider-from-ring-/) |
 | 53 | Scope httparse and rustix to the targets that use them (no unused deps on Windows) | 2026-12-13 | 45de6447 | — |
+| 261222-ih3 | Staged startup: first frame before any project is read, prioritized background loader, faster state parse | 2026-12-22 | 53890be2 | [261222-ih3-staged-startup-loading-first-frame-after](./quick/261222-ih3-staged-startup-loading-first-frame-after/) |
 
 ## Deferred Items
 
