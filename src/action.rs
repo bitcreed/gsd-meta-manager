@@ -47,11 +47,42 @@ pub enum Action {
         alias: String,
         // Boxed: ProjectState dwarfs every other variant (clippy::large_enum_variant)
         state: Box<ProjectState>,
-        /// The owner digest computed in the same blocking task, right after the
+        /// The owner digest computed in the same loader job, right after the
         /// parse (36 D-01). Boxed for the same reason as `state`. `None` when the
         /// owner reader panicked: the state still arrives, the project holds no
         /// digest (WR-04).
         digest: Option<Box<OwnerDigest>>,
+    },
+    /// A project's first full parse (quick 261222-ih3): the startup batch, or a
+    /// project registered while the TUI runs. Silent, and dropped when the alias
+    /// has a state already: that one is never older. The owner digest follows on
+    /// its own as [`Action::OwnerDigestLoaded`].
+    InitialStateLoaded {
+        alias: String,
+        state: Box<ProjectState>,
+    },
+    /// The full parse of the project at `root` panicked (quick 261222-ih3). An
+    /// earlier state stays; without one the project reads `load failed` instead of
+    /// loading forever.
+    ProjectLoadFailed {
+        alias: String,
+        root: std::path::PathBuf,
+    },
+    /// The startup probe for stale git-worktree entries ended (quick 261222-ih3).
+    /// Nothing was written: the handler removes these `(alias, path)` entries from
+    /// the registry on disk, each only while it still has that path.
+    WorktreesPruned {
+        entries: Vec<(String, std::path::PathBuf)>,
+    },
+    /// The global gsd-core install was detected at startup (quick 261222-ih3).
+    InstallDetected {
+        global: crate::state_reader::gsd_install::GsdInstallStatus,
+    },
+    /// The startup thread built the file watcher (quick 261222-ih3): the
+    /// `(alias, project root)` pairs it watches, or why there is none. The watcher
+    /// itself waits in `Loads::watcher_slot`, because an `Action` is `Clone`.
+    WatcherReady {
+        result: Result<Vec<(String, std::path::PathBuf)>, String>,
     },
     GitLogLoaded {
         alias: String,

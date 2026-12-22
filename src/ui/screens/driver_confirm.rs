@@ -402,6 +402,7 @@ pub(crate) mod tests {
             sort_mode: crate::ui::screens::SortMode::default(),
             watcher: None,
             last_refresh: HashMap::new(),
+            loads: Default::default(),
             detail_scroll_offset: 0,
             suggestion_index: 0,
             input_buffer: String::new(),

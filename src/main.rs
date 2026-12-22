@@ -16,11 +16,10 @@ const AGENT_SKILL: &str = include_str!("agent_skill.md");
 use event::EventBus;
 use gsd_meta_manager::app::App;
 use gsd_meta_manager::cli::{Cli, Commands, EnvelopeAction};
-use gsd_meta_manager::config::{load_config, save_config, update_config, Config};
+use gsd_meta_manager::config::{load_config, save_config, Config};
 use gsd_meta_manager::input::run_with_terminal_suspended;
 use gsd_meta_manager::main_loop::{pump, PumpOutcome};
 use gsd_meta_manager::registry::{add_project, list_projects, remove_project};
-use gsd_meta_manager::watcher::FileWatcher;
 
 /// Install the file-logging subscriber, or install nothing.
 ///
@@ -469,6 +468,11 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         None => {
             // TUI mode
             //
+            // The order below is the point (quick 261222-ih3): the first frame is
+            // drawn from `config.json` alone, and everything that reads a project,
+            // walks a directory tree or runs a program starts after it, off this
+            // thread. The steps are in `gsd_meta_manager::startup`.
+            //
             // `App::new` runs BEFORE `tui::init()` (quick 260930-vvk): the
             // launch target is resolved against the loaded registry and a
             // refusal must exit before any terminal setup (D-03). As a side
@@ -485,48 +489,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                             std::process::exit(1);
                         }
                     };
-                    match gsd_meta_manager::launch_target::resolve_launch_target(
-                        &app.ctx.config,
-                        target,
-                        &cwd,
-                    ) {
+                    match app.resolve_launch(target, &cwd)? {
                         Ok(alias) => Some(alias),
-                        Err(gsd_meta_manager::launch_target::LaunchTargetError::Unregistered {
-                            path,
-                            target,
-                        }) => {
-                            // A GSD project folder that is not registered yet
-                            // is added under its folder name, then opened.
-                            //
-                            // Applied to `config.json` as it is on disk now (quick
-                            // 261125-kfc), not written from the copy `App::new`
-                            // loaded. The result goes straight into `app.ctx.config`,
-                            // not through `adopt_config`: no state, watcher or
-                            // digest exists yet, and `load_project_states` and the
-                            // watcher setup below build them.
-                            let (fresh, registered) =
-                                update_config(&app.ctx.config_path, |config| {
-                                    Ok::<_, std::convert::Infallible>(
-                                        gsd_meta_manager::launch_target::auto_register(
-                                            config, &path,
-                                        ),
-                                    )
-                                })?;
-                            app.ctx.config = fresh;
-                            let Ok(registered) = registered;
-                            match registered {
-                                Some(alias) => Some(alias),
-                                None => {
-                                    let err = gsd_meta_manager::launch_target::LaunchTargetError::Unregistered {
-                                        path,
-                                        target,
-                                    };
-                                    eprintln!("Error: {err}");
-                                    eprintln!("{}", err.suggestion());
-                                    std::process::exit(1);
-                                }
-                            }
-                        }
                         Err(err) => {
                             // `Display` escapes the target and path (D-21-3).
                             eprintln!("Error: {err}");
@@ -536,84 +500,19 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     }
                 }
             };
-            let mut terminal = tui::init();
-            app.load_project_states();
+            let launch_alias = launch_alias.as_deref();
+            app.prepare_first_frame(launch_alias);
 
-            app.init_change_tracker();
-            // One startup status line: the installed gsd-core against the
-            // version this build is synced to. All fs reads live in the App
-            // method, so this async body stays free of inline fs calls.
-            app.announce_gsd_install();
+            let mut terminal = tui::init();
+            if let Err(e) = terminal.draw(|frame| gsd_meta_manager::ui::render(frame, &mut app)) {
+                tui::restore();
+                return Err(e.into());
+            }
 
             let event_bus = EventBus::new();
 
             // Store event_tx on App context so creation flow can send actions back
             app.ctx.event_tx = Some(event_bus.tx.clone());
-
-            // First fill of the owner digests (36 D-03): one blocking task per
-            // registered project, so the first frame paints its rows at once and
-            // the `You` cells fill as the results arrive. Nothing here blocks.
-            let registered: Vec<(String, std::path::PathBuf)> = app
-                .ctx
-                .config
-                .projects
-                .iter()
-                .map(|(alias, project)| (alias.clone(), project.path.clone()))
-                .collect();
-            for (alias, path) in &registered {
-                app.ctx.schedule_owner_digest(alias, path);
-            }
-
-            // Initialize file watcher for all registered projects
-            let mut watcher = FileWatcher::new(event_bus.tx.clone())?;
-            for project in app.ctx.config.projects.values() {
-                let planning_dir = project.path.join(".planning");
-                if planning_dir.is_dir() {
-                    if let Err(e) = watcher.watch(&planning_dir) {
-                        tracing::warn!("Could not watch {}: {}", planning_dir.display(), e);
-                    }
-                }
-            }
-
-            // Store watcher on App context so new projects can be watched dynamically
-            app.ctx.watcher = Some(watcher);
-
-            // One-off cleanup (quick 261103-o2r, D-B): recover dead runs, slim landed
-            // ones, drop orphans. Off the render thread; one status line comes back.
-            app.start_oneoff_recycle();
-
-            // Startup scan: auto-register any active Claude sessions whose
-            // working_dir is an unregistered GSD project. The session poll
-            // tick handles the same logic ongoing (every ~5s), but this
-            // closes the gap between launch and the first poll.
-            let initial_sessions = gsd_meta_manager::session_detector::detect_sessions();
-            app.active_sessions = initial_sessions.clone();
-            app.ctx.active_sessions = initial_sessions;
-            app.auto_register_new_sessions();
-            // Where those sessions live in a multiplexer: same reason, the first
-            // resolution would otherwise wait for the first ~5s poll. Off the
-            // render thread (spawn_blocking); the rows show a pending glyph until
-            // it lands.
-            app.dispatch_session_locations();
-
-            // The launch target opens through the overview's own Enter path,
-            // after every piece of startup state is in place, so the first
-            // frame is the project view and Esc behaves as if drilled in (D-05).
-            if let Some(alias) = launch_alias {
-                if !app.open_project_view(&alias) {
-                    tracing::warn!(
-                        "launch target {} resolved but its project view could not be opened",
-                        gsd_meta_manager::text::render_for_terminal(&alias)
-                    );
-                    app.ctx.status_message = Some((
-                        format!(
-                            "Could not open project '{}'",
-                            gsd_meta_manager::text::render_for_terminal(&alias)
-                        ),
-                        std::time::Instant::now(),
-                    ));
-                }
-            }
 
             let input = match event_bus.spawn_input_reader() {
                 Ok(r) => r,
@@ -627,6 +526,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // separate concern and purely additive. Removing this would
             // silently break session detection.
             event_bus.spawn_tick(250);
+
+            app.start_loader(launch_alias);
+            app.start_housekeeping(launch_alias);
 
             let mut rx = event_bus.rx;
 

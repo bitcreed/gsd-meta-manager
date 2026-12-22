@@ -29,14 +29,6 @@ impl ChangeTracker {
         }
     }
 
-    /// Record the initial state of a project at app startup.
-    /// Currently a no-op; retained for API compatibility (change detection
-    /// uses old/new comparison in `detect_changes` instead).
-    pub fn record_initial(&mut self, _alias: &str, _state: &ProjectState) {
-        // Intentionally empty -- initial snapshots were removed as dead code.
-        // Change detection compares old vs new state directly.
-    }
-
     /// Compare old and new states, generating change events for status transitions
     /// and phase completions (per D-08).
     pub fn detect_changes(&mut self, alias: &str, old: &ProjectState, new: &ProjectState) {
