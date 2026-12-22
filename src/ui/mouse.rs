@@ -32,7 +32,7 @@ pub enum Routed {
 ///
 /// `EnableMouseCapture` also turns on any-motion tracking, so an idle pointer
 /// crossing the window is a continuous event producer. Only a left press and
-/// vertical wheel steps may enter the biased-first Action FIFO; motion, drag,
+/// vertical wheel steps may enter the input channel, which is served first; motion, drag,
 /// release, the other buttons and horizontal scroll give `None` and are dropped
 /// in the reader. Key modifiers are ignored.
 pub fn routed(event: &MouseEvent) -> Option<Routed> {

@@ -14,23 +14,27 @@
 //! editor shell-out, the quit check. Everything interesting is in [`pump`], and
 //! [`pump`] needs no terminal.
 //!
-//! # The two arms, in priority order
+//! # Three channels, in priority order
 //!
 //! `tokio::select!` is `biased;`, so **arm order is priority order**:
 //!
-//! 1. **Input and existing actions.** A control key can never queue behind
-//!    other traffic.
-//! 2. **The loop's own redraw timer.** Before this, the loop could only make
-//!    progress when a message arrived, and was rescued only incidentally by the
-//!    250ms `spawn_tick`.
+//! 1. **Input.** Terminal events have a channel of their own, so a key never
+//!    queues behind watcher events, loaded states or ticks.
+//! 2. **Background actions.** Everything else that sends an [`Action`].
+//! 3. **The tick**, a channel with one slot: a stall leaves one tick behind, not
+//!    one per 250 ms of it.
+//! 4. **The loop's own redraw timer**, so the loop makes progress with no message
+//!    at all.
 //!
-//! Until Phase 31 a third, bounded arm drained the in-process executor's event
-//! channel between the two. Nothing has sent on that channel since the legacy
-//! `drive` path went, so the arm and the channel are gone.
+//! One [`pump`] call then applies what is queued, each kind inside a time box, and
+//! the caller draws once afterwards. Neither side can starve the other: input is
+//! served first and ends the background batch, and every call applies at least one
+//! background action.
 
 use crate::action::Action;
 use crate::app::App;
-use std::time::Duration;
+use crate::input::InputMsg;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// How long [`pump`] waits with nothing to do before returning on its own.
@@ -39,90 +43,210 @@ use tokio::sync::mpsc;
 /// all. Also an untuned starting value (A6).
 pub const REDRAW_INTERVAL: Duration = Duration::from_millis(16);
 
+/// How long one [`pump`] call keeps applying queued messages of one kind before it
+/// returns for a frame. A single slow message can still take longer.
+pub const BATCH_TIME: Duration = Duration::from_millis(8);
+
+/// The receiving ends the loop serves.
+pub struct Sources {
+    /// Terminal events ([`crate::input::InputReader`]).
+    pub input: mpsc::UnboundedReceiver<InputMsg>,
+    /// Everything background work sends.
+    pub actions: mpsc::UnboundedReceiver<Action>,
+    /// The tick, one slot.
+    pub ticks: mpsc::Receiver<()>,
+}
+
 /// What one [`pump`] iteration did.
 ///
 /// Returned rather than swallowed so the loop (and the tests) can distinguish
 /// "an action was handled" from "nothing happened for a whole redraw interval".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PumpOutcome {
-    /// One [`Action`] was applied.
+    /// At least one message was taken.
     Action,
-    /// The redraw interval elapsed with the message arm idle.
+    /// The redraw interval elapsed with every channel idle.
     RedrawTick,
-    /// Every arm was disabled: the action channel is closed. Unreachable in
+    /// Every arm was disabled: the channels are closed. Unreachable in
     /// practice because the timer arm's pattern is irrefutable, but see
     /// [`pump`]'s Pitfall C note for why the branch exists anyway.
     Idle,
 }
 
+/// What woke the loop.
+enum Woken {
+    Input(InputMsg),
+    Action(Action),
+    Tick,
+}
+
 /// Run exactly one iteration of the TUI event loop's message handling.
 ///
 /// Draws nothing and owns no terminal — the caller draws before calling this.
+/// `clock` is `Instant::now` except in tests.
 ///
 /// # Pitfall C: the arm that disables itself
 ///
 /// `tokio::select!` **permanently disables** an arm whose pattern fails to
 /// match, and a closed `mpsc` receiver yields `None`, which fails the
-/// `Some(..)` pattern on arm 1. If every arm disables, `select!` panics. The
-/// `else` branch below makes the panic impossible even if the action sender is
+/// `Some(..)` pattern. If every arm disables, `select!` panics. The
+/// `else` branch below makes the panic impossible even if every sender is
 /// ever dropped.
 ///
 /// Note that `select!` disables an arm only for the lifetime of *one* `select!`
 /// expression. Because `pump` builds a fresh one per call, a disabled arm also
 /// recovers on the next iteration.
-pub async fn pump(app: &mut App, action_rx: &mut mpsc::UnboundedReceiver<Action>) -> PumpOutcome {
-    tokio::select! {
+pub async fn pump(
+    app: &mut App,
+    sources: &mut Sources,
+    clock: &impl Fn() -> Instant,
+) -> PumpOutcome {
+    let woken = tokio::select! {
         // Arm order IS priority order.
         biased;
 
-        // 1. Input and existing actions win every iteration, so a control key
-        //    can never queue behind other traffic (TRANS-03, D-17).
-        //
-        //    Because this arm is biased FIRST, routing anything high-volume
-        //    through the `Action` FIFO would starve the redraw timer. Today's
-        //    producers (keys, the 250ms tick, debounced watcher events) are
-        //    nowhere near continuous, and that is a precondition of this
-        //    design, not an accident of it.
-        Some(action) = action_rx.recv() => {
-            app.update(action);
-            PumpOutcome::Action
-        }
+        Some(message) = sources.input.recv() => Woken::Input(message),
+        Some(action) = sources.actions.recv() => Woken::Action(action),
+        Some(()) = sources.ticks.recv() => Woken::Tick,
 
-        // 2. The loop's own redraw timer. A fresh `sleep` per iteration is
-        //    deliberately used instead of a long-lived `tokio::time::Interval`:
-        //    `pump` is a free function, so it cannot own an `Interval` across
-        //    calls, and an `Interval` reconstructed per call fires its first
-        //    tick immediately, which would spin the loop. A per-iteration
-        //    `sleep` is exactly `MissedTickBehavior::Delay` — the delay starts
-        //    when the previous tick was consumed — so the two are behaviourally
-        //    identical here, and this form is the one that survives extraction.
-        _ = tokio::time::sleep(REDRAW_INTERVAL) => PumpOutcome::RedrawTick,
+        // The loop's own redraw timer. A fresh `sleep` per iteration is
+        // deliberately used instead of a long-lived `tokio::time::Interval`:
+        // `pump` is a free function, so it cannot own an `Interval` across
+        // calls, and an `Interval` reconstructed per call fires its first
+        // tick immediately, which would spin the loop. A per-iteration
+        // `sleep` is exactly `MissedTickBehavior::Delay` — the delay starts
+        // when the previous tick was consumed — so the two are behaviourally
+        // identical here, and this form is the one that survives extraction.
+        _ = tokio::time::sleep(REDRAW_INTERVAL) => return PumpOutcome::RedrawTick,
 
         // Pitfall C backstop. See the doc comment above.
-        else => PumpOutcome::Idle,
+        else => return PumpOutcome::Idle,
+    };
+
+    let (mut input, mut action, mut tick) = (None, None, false);
+    match woken {
+        Woken::Input(message) => input = Some(message),
+        Woken::Action(first) => action = Some(first),
+        Woken::Tick => tick = true,
     }
+
+    // 1. Input, until the queue is empty or the time box is used up.
+    let started = clock();
+    while let Some(message) = input.take().or_else(|| sources.input.try_recv().ok()) {
+        app.update(message.action);
+        if leaves_the_loop(app) {
+            return PumpOutcome::Action;
+        }
+        if clock().saturating_duration_since(started) >= BATCH_TIME {
+            break;
+        }
+    }
+
+    // 2. Background actions: at least one, then until input waits or the time box
+    //    is used up.
+    let started = clock();
+    while let Some(next) = action.take().or_else(|| sources.actions.try_recv().ok()) {
+        app.update(next);
+        if leaves_the_loop(app) {
+            return PumpOutcome::Action;
+        }
+        if !sources.input.is_empty() || clock().saturating_duration_since(started) >= BATCH_TIME {
+            break;
+        }
+    }
+
+    // 3. The tick, so that neither side can hold it back.
+    if tick || sources.ticks.try_recv().is_ok() {
+        app.update(Action::Tick);
+    }
+    PumpOutcome::Action
+}
+
+/// Whether the caller has to act (quit, open the editor) before another message is
+/// applied: a key typed after `e` belongs to the editor's return, not in front of it.
+fn leaves_the_loop(app: &App) -> bool {
+    app.should_quit || app.pending_editor.is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::cell::Cell;
 
-    fn key(code: KeyCode) -> Action {
-        Action::RawKey(KeyEvent::new(code, KeyModifiers::NONE))
+    /// The sending ends of a test's [`Sources`].
+    struct Senders {
+        input: mpsc::UnboundedSender<InputMsg>,
+        actions: mpsc::UnboundedSender<Action>,
+        ticks: mpsc::Sender<()>,
+    }
+
+    fn channels() -> (Senders, Sources) {
+        let (input_tx, input) = mpsc::unbounded_channel();
+        let (actions_tx, actions) = mpsc::unbounded_channel();
+        let (ticks_tx, ticks) = mpsc::channel(1);
+        (
+            Senders {
+                input: input_tx,
+                actions: actions_tx,
+                ticks: ticks_tx,
+            },
+            Sources {
+                input,
+                actions,
+                ticks,
+            },
+        )
+    }
+
+    /// A clock that moves by `step` every time it is read.
+    struct Clock {
+        now: Cell<Instant>,
+        step: Duration,
+    }
+
+    impl Clock {
+        fn new(step: Duration) -> Clock {
+            Clock {
+                now: Cell::new(Instant::now()),
+                step,
+            }
+        }
+        fn read(&self) -> Instant {
+            self.now.set(self.now.get() + self.step);
+            self.now.get()
+        }
+    }
+
+    fn key(code: KeyCode) -> InputMsg {
+        InputMsg {
+            read_at: Instant::now(),
+            action: Action::RawKey(KeyEvent::new(code, KeyModifiers::NONE)),
+        }
+    }
+
+    /// A background action whose effect can be read back: it sets the status line.
+    fn note(text: &str) -> Action {
+        Action::ClipboardCopied {
+            outcome: text.to_string(),
+        }
+    }
+
+    fn status(app: &App) -> Option<&str> {
+        app.ctx.status_message.as_ref().map(|(s, _)| s.as_str())
     }
 
     /// A queued keypress is applied by the first `pump` iteration and reported
     /// as an `Action`, ahead of the redraw timer.
     #[tokio::test]
     async fn a_queued_keypress_is_applied_ahead_of_the_redraw_timer() {
-        let (act_tx, mut act_rx) = mpsc::unbounded_channel();
-        act_tx.send(key(KeyCode::Char('q'))).expect("send keypress");
+        let (tx, mut rx) = channels();
+        tx.input.send(key(KeyCode::Char('q'))).unwrap();
 
         let mut app = App::new_for_test();
         assert!(!app.should_quit, "precondition: app starts not quitting");
 
-        let outcome = pump(&mut app, &mut act_rx).await;
+        let outcome = pump(&mut app, &mut rx, &Instant::now).await;
 
         assert!(app.should_quit, "the keypress was not applied");
         assert_eq!(outcome, PumpOutcome::Action);
@@ -132,22 +256,117 @@ mod tests {
     /// with no message at all.
     #[tokio::test]
     async fn an_idle_loop_returns_on_the_redraw_timer() {
-        // Keep `_act_tx` alive: dropping it closes the channel, which would
-        // disable arm 1 and leave the test proving something weaker.
-        let (_act_tx, mut act_rx) = mpsc::unbounded_channel::<Action>();
+        // Keep `_tx` alive: dropping it closes the channels, which would
+        // disable their arms and leave the test proving something weaker.
+        let (_tx, mut rx) = channels();
         let mut app = App::new_for_test();
 
-        assert_eq!(pump(&mut app, &mut act_rx).await, PumpOutcome::RedrawTick);
+        assert_eq!(
+            pump(&mut app, &mut rx, &Instant::now).await,
+            PumpOutcome::RedrawTick
+        );
     }
 
-    /// A closed action channel does not panic the loop (Pitfall C): the timer
-    /// arm still answers.
+    /// Closed channels do not panic the loop (Pitfall C): the timer arm still
+    /// answers.
     #[tokio::test]
     async fn a_closed_action_channel_still_lets_the_loop_make_progress() {
-        let (act_tx, mut act_rx) = mpsc::unbounded_channel::<Action>();
-        drop(act_tx);
+        let (tx, mut rx) = channels();
+        drop(tx);
         let mut app = App::new_for_test();
 
-        assert_eq!(pump(&mut app, &mut act_rx).await, PumpOutcome::RedrawTick);
+        assert_eq!(
+            pump(&mut app, &mut rx, &Instant::now).await,
+            PumpOutcome::RedrawTick
+        );
+    }
+
+    /// The key quits the app before the backlog queued earlier is touched.
+    #[tokio::test]
+    async fn input_is_applied_before_a_background_backlog() {
+        let (tx, mut rx) = channels();
+        for i in 0..500 {
+            tx.actions.send(note(&format!("note {i}"))).unwrap();
+        }
+        tx.input.send(key(KeyCode::Char('q'))).unwrap();
+        let mut app = App::new_for_test();
+
+        pump(&mut app, &mut rx, &Instant::now).await;
+
+        assert!(app.should_quit);
+        assert_eq!(status(&app), None, "no background action went first");
+        assert_eq!(rx.actions.len(), 500);
+    }
+
+    /// The clock moves 1 ms per reading and is read once per action, so a batch is
+    /// eight actions long. One `pump` is one redraw.
+    #[tokio::test]
+    async fn a_background_backlog_is_drained_in_time_boxed_batches() {
+        let (tx, mut rx) = channels();
+        for i in 1..=20 {
+            tx.actions.send(note(&format!("note {i}"))).unwrap();
+        }
+        let clock = Clock::new(Duration::from_millis(1));
+        let mut app = App::new_for_test();
+
+        pump(&mut app, &mut rx, &|| clock.read()).await;
+        assert_eq!(status(&app), Some("note 8"));
+        assert_eq!(rx.actions.len(), 12);
+
+        // A key that arrives in between goes first; no input waits after it, so the
+        // batch has its full time box again.
+        tx.input.send(key(KeyCode::Char('M'))).unwrap();
+        let mouse = app.mouse_capture;
+        pump(&mut app, &mut rx, &|| clock.read()).await;
+        assert_ne!(app.mouse_capture, mouse, "the key was applied");
+        assert_eq!(status(&app), Some("note 16"));
+
+        pump(&mut app, &mut rx, &|| clock.read()).await;
+        assert_eq!(status(&app), Some("note 20"));
+        assert_eq!(rx.actions.len(), 0);
+    }
+
+    /// A slow clock ends the input batch after every key, and still one background
+    /// action is applied per turn; waiting input then ends the background batch.
+    #[tokio::test]
+    async fn a_background_action_is_applied_even_under_constant_input() {
+        let (tx, mut rx) = channels();
+        for i in 1..=5 {
+            tx.input.send(key(KeyCode::Char('j'))).unwrap();
+            tx.actions.send(note(&format!("note {i}"))).unwrap();
+        }
+        let clock = Clock::new(BATCH_TIME);
+        let mut app = App::new_for_test();
+
+        pump(&mut app, &mut rx, &|| clock.read()).await;
+        assert_eq!(rx.input.len(), 4);
+        assert_eq!(status(&app), Some("note 1"));
+        pump(&mut app, &mut rx, &|| clock.read()).await;
+        assert_eq!(rx.input.len(), 3);
+        assert_eq!(status(&app), Some("note 2"));
+    }
+
+    /// The channel has one slot, and a `pump` takes at most the one tick in it, also
+    /// while other work is queued.
+    #[tokio::test]
+    async fn ticks_do_not_pile_up() {
+        let (tx, mut rx) = channels();
+        for _ in 0..40 {
+            let _ = tx.ticks.try_send(());
+        }
+        tx.actions.send(note("work")).unwrap();
+        let mut app = App::new_for_test();
+
+        assert_eq!(
+            pump(&mut app, &mut rx, &Instant::now).await,
+            PumpOutcome::Action
+        );
+        assert_eq!(status(&app), Some("work"));
+        assert!(rx.ticks.is_empty(), "the tick was served beside the work");
+        assert_eq!(app.session_poll_counter, 1, "forty ticks became one");
+        assert_eq!(
+            pump(&mut app, &mut rx, &Instant::now).await,
+            PumpOutcome::RedrawTick
+        );
     }
 }

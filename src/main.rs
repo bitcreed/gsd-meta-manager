@@ -18,7 +18,7 @@ use gsd_meta_manager::app::App;
 use gsd_meta_manager::cli::{Cli, Commands, EnvelopeAction};
 use gsd_meta_manager::config::{load_config, save_config, update_config, Config};
 use gsd_meta_manager::input::run_with_terminal_suspended;
-use gsd_meta_manager::main_loop::{pump, PumpOutcome};
+use gsd_meta_manager::main_loop::{pump, PumpOutcome, Sources};
 use gsd_meta_manager::registry::{add_project, list_projects, remove_project};
 use gsd_meta_manager::watcher::FileWatcher;
 
@@ -628,9 +628,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // silently break session detection.
             event_bus.spawn_tick(250);
 
-            let mut rx = event_bus.rx;
+            let mut sources = event_bus.into_sources();
 
-            let result = run_tui_loop(&mut terminal, &mut app, &mut rx, &input).await;
+            let result = run_tui_loop(&mut terminal, &mut app, &mut sources, &input).await;
 
             tui::restore();
 
@@ -651,7 +651,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
 async fn run_tui_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<gsd_meta_manager::action::Action>,
+    sources: &mut Sources,
     input: &gsd_meta_manager::input::InputReader,
 ) -> anyhow::Result<()> {
     loop {
@@ -694,8 +694,8 @@ async fn run_tui_loop(
             }
         }
 
-        if pump(app, rx).await == PumpOutcome::Idle {
-            // Every arm disabled: the action channel is closed, so no further
+        if pump(app, sources, &std::time::Instant::now).await == PumpOutcome::Idle {
+            // Every arm disabled: the channels are closed, so no further
             // message can ever arrive and continuing would spin. Unreachable
             // while the redraw timer arm exists, but breaking is the only
             // non-spinning response if that ever changes.

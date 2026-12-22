@@ -16,12 +16,20 @@
 use crate::action::Action;
 use crossterm::event::{Event, KeyEventKind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// How long one `poll` may block. It bounds how long [`InputReader::suspend`]
 /// can wait for the thread to come back to its park point.
 const POLL_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// One terminal event on its way to the app, on a channel of its own.
+#[derive(Debug, Clone)]
+pub struct InputMsg {
+    /// When it was read from the terminal.
+    pub read_at: Instant,
+    pub action: Action,
+}
 
 /// Where the reader gets terminal events. A seam so a test can stand in for the
 /// tty and count every poll/read.
@@ -56,11 +64,9 @@ fn map_event_to_action(event: Event) -> Option<Action> {
             }
         }
         Event::Resize(_w, _h) => Some(Action::Resize),
-        // Mouse capture turns on any-motion tracking, and `pump` drains this
-        // FIFO on a biased-first arm: a continuous producer there starves every
-        // other arm (see `main_loop::pump`'s doc). So only a left press and
-        // vertical wheel steps are forwarded; everything else is dropped here
-        // (quick 260926-dyf, T-dyf-01).
+        // Mouse capture turns on any-motion tracking, and `pump` serves input
+        // first. So only a left press and vertical wheel steps are forwarded;
+        // everything else is dropped here (quick 260926-dyf, T-dyf-01).
         Event::Mouse(m) => crate::ui::mouse::routed(&m).map(|_| Action::Mouse(m)),
         _ => None,
     }
@@ -107,7 +113,7 @@ impl InputReader {
     /// Start the reader thread; mapped events are sent on `tx`.
     pub fn spawn<S: InputSource>(
         mut source: S,
-        tx: UnboundedSender<Action>,
+        tx: UnboundedSender<InputMsg>,
     ) -> std::io::Result<InputReader> {
         let shared: Shared = Arc::new((
             Mutex::new(Control {
@@ -145,8 +151,9 @@ impl InputReader {
                         Ok(false) => {}
                         Ok(true) => match source.read() {
                             Ok(event) => {
+                                let read_at = Instant::now();
                                 if let Some(action) = map_event_to_action(event) {
-                                    if tx.send(action).is_err() {
+                                    if tx.send(InputMsg { read_at, action }).is_err() {
                                         return;
                                     }
                                 }
@@ -230,7 +237,6 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    use std::time::Instant;
     use tokio::sync::mpsc::{self, UnboundedReceiver};
 
     /// State shared between the test and the fake tty.
@@ -311,7 +317,7 @@ mod tests {
         }
     }
 
-    fn start(fake: &Arc<Fake>) -> (InputReader, UnboundedReceiver<Action>) {
+    fn start(fake: &Arc<Fake>) -> (InputReader, UnboundedReceiver<InputMsg>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let reader = InputReader::spawn(FakeSource(Arc::clone(fake)), tx).unwrap();
         (reader, rx)
@@ -325,11 +331,12 @@ mod tests {
         }
     }
 
-    fn recv_key(rx: &mut UnboundedReceiver<Action>) -> bool {
+    fn recv_key(rx: &mut UnboundedReceiver<InputMsg>) -> bool {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            if let Ok(Action::RawKey(_)) = rx.try_recv() {
-                return true;
+            if let Ok(message) = rx.try_recv() {
+                assert!(message.read_at <= Instant::now());
+                return matches!(message.action, Action::RawKey(_));
             }
             std::thread::sleep(Duration::from_millis(2));
         }

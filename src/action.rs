@@ -20,7 +20,7 @@ pub enum Action {
     ///
     /// Only a left press and vertical wheel steps are ever sent:
     /// `ui::mouse::routed` drops motion, drag, release, the other buttons and
-    /// horizontal scroll in the reader, before the Action FIFO (I-5, T-dyf-01).
+    /// horizontal scroll in the reader, before the input channel (I-5, T-dyf-01).
     Mouse(crossterm::event::MouseEvent),
     Resize,
     /// A watched path under a project's `.planning/` changed.
