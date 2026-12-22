@@ -316,6 +316,14 @@ pub trait Screen: RenderAdjudicated {
     ) -> ScreenAction;
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext);
     fn name(&self) -> &str;
+    /// Whether a character typed now lands in a text field.
+    ///
+    /// Asked for keys that waited out a stall ([`crate::input::StaleGate`]): typed text
+    /// is kept, everything else is dropped. A confirmation never says yes here, so a
+    /// `y` typed before its question was on screen cannot answer it.
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        false
+    }
     /// One mouse input, already filtered and double-click-classified by `App`
     /// (quick 260926-dyf).
     ///

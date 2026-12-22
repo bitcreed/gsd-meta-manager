@@ -594,6 +594,10 @@ impl Screen for AnswerScreen {
         frame.render_widget(notes, footer[1]);
     }
 
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "driver_answer"
     }

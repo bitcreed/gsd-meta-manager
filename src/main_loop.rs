@@ -33,7 +33,7 @@
 
 use crate::action::Action;
 use crate::app::App;
-use crate::input::InputMsg;
+use crate::input::{ignored_input_message, InputMsg, StaleGate};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -55,6 +55,8 @@ pub struct Sources {
     pub actions: mpsc::UnboundedReceiver<Action>,
     /// The tick, one slot.
     pub ticks: mpsc::Receiver<()>,
+    /// Drops input that waited out a stall. Its state outlives one [`pump`] call.
+    pub gate: StaleGate,
 }
 
 /// What one [`pump`] iteration did.
@@ -133,7 +135,17 @@ pub async fn pump(
     // 1. Input, until the queue is empty or the time box is used up.
     let started = clock();
     while let Some(message) = input.take().or_else(|| sources.input.try_recv().ok()) {
-        app.update(message.action);
+        let age = clock().saturating_duration_since(message.read_at);
+        let applies = sources
+            .gate
+            .admits(age, &message.action, app.captures_text());
+        // Before the key is applied, so that its own status line wins.
+        if let Some(count) = sources.gate.take_ignored(!sources.input.is_empty()) {
+            app.show_status(ignored_input_message(count));
+        }
+        if applies {
+            app.update(message.action);
+        }
         if leaves_the_loop(app) {
             return PumpOutcome::Action;
         }
@@ -195,6 +207,7 @@ mod tests {
                 input,
                 actions,
                 ticks,
+                gate: StaleGate::default(),
             },
         )
     }
@@ -344,6 +357,71 @@ mod tests {
         pump(&mut app, &mut rx, &|| clock.read()).await;
         assert_eq!(rx.input.len(), 3);
         assert_eq!(status(&app), Some("note 2"));
+    }
+
+    fn aged_key(code: KeyCode, age: Duration) -> InputMsg {
+        InputMsg {
+            read_at: Instant::now() - age,
+            ..key(code)
+        }
+    }
+
+    /// The whole path: five stale keys and a stale Enter on the dashboard move and open
+    /// nothing, one line says how many, and Ctrl-C behind them still quits.
+    #[tokio::test]
+    async fn keys_that_waited_out_a_stall_are_not_replayed() {
+        let stall = Duration::from_secs(5);
+        let (tx, mut rx) = channels();
+        for _ in 0..5 {
+            tx.input.send(aged_key(KeyCode::Char('j'), stall)).unwrap();
+        }
+        tx.input.send(aged_key(KeyCode::Char('q'), stall)).unwrap();
+        let mut app = App::new_for_test();
+        while !rx.input.is_empty() {
+            pump(&mut app, &mut rx, &Instant::now).await;
+        }
+        assert!(!app.should_quit, "the stale q was replayed");
+        assert_eq!(
+            status(&app),
+            Some("Ignored 6 inputs from while the app was busy")
+        );
+
+        tx.input
+            .send(InputMsg {
+                read_at: Instant::now() - stall,
+                action: Action::RawKey(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            })
+            .unwrap();
+        pump(&mut app, &mut rx, &Instant::now).await;
+        assert!(app.should_quit);
+    }
+
+    /// `/` opens the dashboard search. What was typed into it during a stall is kept,
+    /// and the Enter behind it is not acted on.
+    #[tokio::test]
+    async fn text_typed_during_a_stall_stays_in_the_field() {
+        let stall = Duration::from_secs(5);
+        let (tx, mut rx) = channels();
+        let mut app = App::new_for_test();
+        tx.input.send(key(KeyCode::Char('/'))).unwrap();
+        pump(&mut app, &mut rx, &Instant::now).await;
+        assert!(app.captures_text());
+
+        for code in [KeyCode::Char('a'), KeyCode::Char('b'), KeyCode::Enter] {
+            tx.input.send(aged_key(code, stall)).unwrap();
+        }
+        while !rx.input.is_empty() {
+            pump(&mut app, &mut rx, &Instant::now).await;
+        }
+        assert_eq!(app.ctx.filter_text, "ab");
+        assert!(
+            app.captures_text(),
+            "the stale Enter did not close the field"
+        );
+        assert_eq!(
+            status(&app),
+            Some("Ignored 1 input from while the app was busy")
+        );
     }
 
     /// The channel has one slot, and a `pump` takes at most the one tick in it, also

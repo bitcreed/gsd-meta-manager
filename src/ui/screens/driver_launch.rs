@@ -1093,6 +1093,10 @@ impl Screen for LaunchFormScreen {
         })
     }
 
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        self.editing.is_some()
+    }
+
     fn name(&self) -> &str {
         "driver_launch_form"
     }
@@ -1475,6 +1479,10 @@ impl Screen for SlugInputScreen {
         .split(chunks[1]);
         frame.render_widget(ratatui::widgets::Paragraph::new(first), rows[0]);
         frame.render_widget(second, rows[1]);
+    }
+
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        true
     }
 
     fn name(&self) -> &str {

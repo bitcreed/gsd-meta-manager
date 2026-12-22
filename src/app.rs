@@ -4041,6 +4041,19 @@ impl App {
             .is_some_and(|top| top.name() == crate::ui::screens::detail::DetailScreen::NAME)
     }
 
+    /// Whether the top screen has a text field that takes the next character.
+    pub fn captures_text(&self) -> bool {
+        self.screen_stack
+            .last()
+            .is_some_and(|screen| screen.captures_text(&self.ctx))
+    }
+
+    /// Put one line on the status row.
+    pub fn show_status(&mut self, text: String) {
+        self.ctx.status_message = Some((text, std::time::Instant::now()));
+        self.needs_redraw = true;
+    }
+
     fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         // A key between two presses means they are not a double-click (I-6).
         self.click_tracker.reset();

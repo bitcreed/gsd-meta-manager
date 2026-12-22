@@ -14,7 +14,7 @@
 //! terminal to a child goes through [`run_with_terminal_suspended`].
 
 use crate::action::Action;
-use crossterm::event::{Event, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
@@ -29,6 +29,85 @@ pub struct InputMsg {
     /// When it was read from the terminal.
     pub read_at: Instant,
     pub action: Action,
+}
+
+/// The longest a terminal event may wait for the app before it counts as stale.
+pub const STALE_AFTER: Duration = Duration::from_millis(750);
+
+/// Decides which terminal events that waited out a stall are still acted on.
+///
+/// The user typed them at a screen that did not answer, so what they would do now
+/// is not what they were meant for: a freeze of half a minute used to replay every
+/// key into whatever screen came up. The rules:
+///
+/// * Ctrl-C and a resize are never dropped.
+/// * In a text field a stale character or Backspace is kept: it is what was typed.
+/// * Every other stale key and every stale mouse event is dropped, a stale Enter in a
+///   text field included.
+/// * After a dropped event every later stale one is dropped too, until a fresh one
+///   arrives: it was meant for what the dropped one would have led to.
+#[derive(Debug, Default)]
+pub struct StaleGate {
+    /// The last event was dropped.
+    dropping: bool,
+    /// Events dropped and not reported yet.
+    ignored: usize,
+}
+
+impl StaleGate {
+    /// Whether an event that waited `age` is acted on. `captures_text` is the top
+    /// screen's answer ([`crate::ui::screens::Screen::captures_text`]).
+    pub fn admits(&mut self, age: Duration, action: &Action, captures_text: bool) -> bool {
+        if is_always_kept(action) {
+            return true;
+        }
+        if age <= STALE_AFTER {
+            self.dropping = false;
+            return true;
+        }
+        if !self.dropping && captures_text && is_text(action) {
+            return true;
+        }
+        self.dropping = true;
+        self.ignored += 1;
+        false
+    }
+
+    /// The number of dropped events once their burst is over, which is when a fresh
+    /// event arrived or no more input waits. Each event is reported once.
+    pub fn take_ignored(&mut self, input_waits: bool) -> Option<usize> {
+        if self.ignored == 0 || (self.dropping && input_waits) {
+            return None;
+        }
+        Some(std::mem::take(&mut self.ignored))
+    }
+}
+
+/// What the status line says about `count` dropped events.
+pub fn ignored_input_message(count: usize) -> String {
+    let what = if count == 1 { "input" } else { "inputs" };
+    format!("Ignored {count} {what} from while the app was busy")
+}
+
+fn is_always_kept(action: &Action) -> bool {
+    match action {
+        Action::Resize => true,
+        Action::RawKey(key) => {
+            key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c')
+        }
+        _ => false,
+    }
+}
+
+/// A key that only edits text.
+fn is_text(action: &Action) -> bool {
+    let Action::RawKey(key) = action else {
+        return false;
+    };
+    matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace)
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 /// Where the reader gets terminal events. A seam so a test can stand in for the
@@ -234,7 +313,7 @@ pub fn run_with_terminal_suspended<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::KeyEvent;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use tokio::sync::mpsc::{self, UnboundedReceiver};
@@ -345,6 +424,128 @@ mod tests {
 
     fn key_a() -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+    }
+
+    const STALE: Duration = Duration::from_millis(751);
+
+    fn press(code: KeyCode, modifiers: KeyModifiers) -> Action {
+        Action::RawKey(KeyEvent::new(code, modifiers))
+    }
+
+    fn plain(code: KeyCode) -> Action {
+        press(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_stale_command_key_is_dropped_and_counted() {
+        let mut gate = StaleGate::default();
+        for code in [KeyCode::Char('j'), KeyCode::Char('y'), KeyCode::Enter] {
+            assert!(!gate.admits(STALE, &plain(code), false), "{code:?}");
+        }
+        assert_eq!(gate.take_ignored(false), Some(3));
+    }
+
+    #[test]
+    fn a_fresh_key_is_applied() {
+        let mut gate = StaleGate::default();
+        for code in [KeyCode::Char('j'), KeyCode::Char('y'), KeyCode::Enter] {
+            assert!(gate.admits(STALE_AFTER, &plain(code), false), "{code:?}");
+        }
+        assert_eq!(gate.take_ignored(false), None);
+    }
+
+    #[test]
+    fn ctrl_c_is_applied_at_any_age() {
+        let mut gate = StaleGate::default();
+        let ctrl_c = press(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(gate.admits(Duration::from_secs(60), &ctrl_c, false));
+        assert!(!gate.admits(STALE, &plain(KeyCode::Esc), true));
+        assert!(gate.admits(STALE, &ctrl_c, true), "also inside a burst");
+        assert!(
+            !gate.admits(STALE, &plain(KeyCode::Char('c')), false),
+            "a plain c is a key like any other"
+        );
+    }
+
+    #[test]
+    fn stale_text_is_kept_in_a_text_field() {
+        let mut gate = StaleGate::default();
+        for (code, modifiers) in [
+            (KeyCode::Char('a'), KeyModifiers::NONE),
+            (KeyCode::Char('A'), KeyModifiers::SHIFT),
+            (KeyCode::Char(' '), KeyModifiers::NONE),
+            (KeyCode::Backspace, KeyModifiers::NONE),
+        ] {
+            assert!(
+                gate.admits(STALE, &press(code, modifiers), true),
+                "{code:?}"
+            );
+        }
+        assert_eq!(gate.take_ignored(false), None);
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            let mut gate = StaleGate::default();
+            assert!(!gate.admits(STALE, &press(KeyCode::Char('a'), modifiers), true));
+        }
+    }
+
+    /// The Enter would have closed the field, so the text after it was never meant for
+    /// it.
+    #[test]
+    fn a_stale_enter_in_a_text_field_is_dropped_and_ends_the_burst() {
+        for code in [KeyCode::Enter, KeyCode::Esc, KeyCode::Tab, KeyCode::Left] {
+            let mut gate = StaleGate::default();
+            assert!(gate.admits(STALE, &plain(KeyCode::Char('a')), true));
+            assert!(!gate.admits(STALE, &plain(code), true), "{code:?}");
+            assert!(!gate.admits(STALE, &plain(KeyCode::Char('b')), true));
+            assert!(
+                gate.admits(Duration::ZERO, &plain(KeyCode::Char('c')), true),
+                "a fresh key ends the burst"
+            );
+            assert!(
+                gate.admits(STALE, &plain(KeyCode::Char('d')), true),
+                "and stale text counts again after it"
+            );
+            assert_eq!(gate.take_ignored(true), Some(2));
+        }
+    }
+
+    #[test]
+    fn a_stale_mouse_event_is_dropped() {
+        let click = Action::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        let mut gate = StaleGate::default();
+        assert!(gate.admits(Duration::ZERO, &click, true));
+        assert!(!gate.admits(STALE, &click, true));
+        assert_eq!(gate.take_ignored(false), Some(1));
+    }
+
+    #[test]
+    fn a_resize_is_never_dropped() {
+        let mut gate = StaleGate::default();
+        assert!(!gate.admits(STALE, &plain(KeyCode::Enter), false));
+        assert!(gate.admits(Duration::from_secs(60), &Action::Resize, false));
+    }
+
+    #[test]
+    fn the_count_is_shown_once_per_burst() {
+        let mut gate = StaleGate::default();
+        assert!(!gate.admits(STALE, &plain(KeyCode::Char('j')), false));
+        assert_eq!(gate.take_ignored(true), None, "more input waits");
+        assert!(!gate.admits(STALE, &plain(KeyCode::Char('j')), false));
+        assert_eq!(gate.take_ignored(false), Some(2));
+        assert_eq!(gate.take_ignored(false), None);
+        assert_eq!(
+            ignored_input_message(1),
+            "Ignored 1 input from while the app was busy"
+        );
+        assert_eq!(
+            ignored_input_message(4),
+            "Ignored 4 inputs from while the app was busy"
+        );
     }
 
     const CHILD: Duration = Duration::from_millis(200);

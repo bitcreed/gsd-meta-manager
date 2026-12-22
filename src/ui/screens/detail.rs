@@ -7407,6 +7407,12 @@ impl Screen for DetailScreen {
         );
     }
 
+    fn captures_text(&self, ctx: &AppContext) -> bool {
+        ctx.detail_sub_view_per_project
+            .get(&self.alias)
+            .is_some_and(|view| self.config_text_entry_active(view, ctx))
+    }
+
     fn name(&self) -> &str {
         Self::NAME
     }
@@ -31283,8 +31289,10 @@ mod tests {
         let before = config_row_values(&ctx);
         let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
 
+        assert!(!screen.captures_text(&ctx));
         let action = screen.handle_key(KeyCode::Char('/'), KeyModifiers::NONE, &mut ctx);
         assert!(matches!(action, ScreenAction::None));
+        assert!(screen.captures_text(&ctx), "the filter takes text");
         for c in ['x', 'q', '3', 'r', '?', 'j', 'k', 'g', 'd'] {
             let action = screen.handle_key(KeyCode::Char(c), KeyModifiers::NONE, &mut ctx);
             assert!(

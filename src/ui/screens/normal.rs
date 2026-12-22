@@ -931,6 +931,10 @@ impl Screen for NormalScreen {
         }
     }
 
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        self.searching
+    }
+
     fn name(&self) -> &str {
         "normal"
     }

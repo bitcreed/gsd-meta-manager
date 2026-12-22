@@ -1,5 +1,5 @@
 use gsd_meta_manager::action::Action;
-use gsd_meta_manager::input::{CrosstermSource, InputMsg, InputReader};
+use gsd_meta_manager::input::{CrosstermSource, InputMsg, InputReader, StaleGate};
 use gsd_meta_manager::main_loop::Sources;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -60,6 +60,7 @@ impl EventBus {
             input: self.input_rx,
             actions: self.rx,
             ticks: self.tick_rx,
+            gate: StaleGate::default(),
         }
     }
 }

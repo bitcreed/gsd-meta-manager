@@ -348,6 +348,12 @@ impl Screen for SettlePhaseScreen {
         frame.render_widget(Paragraph::new(rows), chunks[1]);
     }
 
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        // While nothing is typed `j` and `k` move the list, so only a started phase
+        // number is text.
+        !self.typed.is_empty()
+    }
+
     fn name(&self) -> &str {
         "settle_phase"
     }
@@ -512,6 +518,10 @@ impl Screen for SettleReasonScreen {
         let footer = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(chunks[1]);
         frame.render_widget(Paragraph::new(input_row), footer[0]);
         frame.render_widget(Paragraph::new(notes).wrap(Wrap { trim: false }), footer[1]);
+    }
+
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        true
     }
 
     fn name(&self) -> &str {

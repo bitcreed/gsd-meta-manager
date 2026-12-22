@@ -134,6 +134,10 @@ impl Screen for EnqueueScreen {
         frame.render_widget(footer, footer_area);
     }
 
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "enqueue"
     }

@@ -88,6 +88,10 @@ impl Screen for AddProjectScreen {
         render_input_footer(frame, chunks[1], ctx, label);
     }
 
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "add_project"
     }

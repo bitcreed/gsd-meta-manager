@@ -118,6 +118,10 @@ impl Screen for CreateProjectScreen {
         })
     }
 
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        !matches!(self.phase, CreatePhase::Confirm { .. })
+    }
+
     fn name(&self) -> &str {
         "create_project"
     }
@@ -344,6 +348,13 @@ mod tests {
         type_str(&mut screen, &mut ctx, "/tmp/where");
         assert!(matches!(screen.phase, CreatePhase::Confirm { .. }));
         (screen, ctx)
+    }
+
+    #[test]
+    fn text_entry_ends_at_the_confirmation() {
+        let (screen, ctx) = confirm_screen("Fresh App");
+        assert!(!screen.captures_text(&ctx));
+        assert!(CreateProjectScreen::new_name().captures_text(&ctx));
     }
 
     fn rows(screen: &CreateProjectScreen, ctx: &AppContext) -> String {

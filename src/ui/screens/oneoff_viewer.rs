@@ -559,6 +559,10 @@ impl Screen for OneoffViewerScreen {
         );
     }
 
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        self.composer.is_some() || self.soft_input.is_some()
+    }
+
     fn name(&self) -> &str {
         "oneoff_viewer"
     }
