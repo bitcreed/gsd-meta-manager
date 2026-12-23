@@ -50,7 +50,8 @@ const SPAWN_ALLOWLIST: &[&str] = &[
     "src/clipboard.rs",
     // The TUI's blocking `$EDITOR` shell-out. No agent.
     "src/main.rs",
-    // `git init` and the project-creation hook shell-out. No agent.
+    // `git init` and the project-creation hook shell-out, and `ps` to find what one of
+    // them started when it has to be stopped. No agent.
     "src/project_creator.rs",
     // `pgrep -x claude` / `pgrep -x codex` for session detection. Reads only,
     // spawns no agent.
