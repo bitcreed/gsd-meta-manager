@@ -406,7 +406,6 @@ Recent decisions affecting current work:
 - [2026-10-28] [driver] D-17 recovery block is unsatisfiable when DIRECTION.md parses no items (28-REVIEW WR-04) — [todo file](.planning/todos/pending/2026-10-28-d17-recovery-block-with-no-direction-items.md)
 - [2026-10-28] [driver] The driverctl fm_status port still has the IN-06 shapes (no value boundary, line-crossing whitespace, BOM -> None) — [todo file](.planning/todos/pending/2026-10-28-driverctl-fm-status-port-value-boundary-and-bom.md)
 - [2026-10-28] [ui] "Human check: does the help popup read as a scannable page at 80x24? (18-11 D6)" — [todo file](.planning/todos/pending/2026-10-28-help-popup-scannable-at-80x24.md)
-- [2026-10-28] [ui] Launcher-marker scan: add an in-flight flag like agents_scan_in_flight (30-REVIEW WR-11, separate part) — [todo file](.planning/todos/pending/2026-10-28-launcher-marker-scan-in-flight-flag.md)
 - [2026-10-28] [driver] Retire or cfg(test) the production-dead executor remnants (31-REVIEW IN-04) — [todo file](.planning/todos/pending/2026-10-28-retire-test-only-executor-remnants.md)
 - [2026-10-28] [driver] Sibling-run tmpfs is skipped when .planning or the drivers dir is reached through a symlink (28-REVIEW WR-02) — [todo file](.planning/todos/pending/2026-10-28-sandbox-drivers-tmpfs-skipped-for-symlinked-planning.md)
 - [2026-10-28] [ui] Unregister guard: read run locks at confirm time and share one live predicate (31-REVIEW IN-08, IN-10) — [todo file](.planning/todos/pending/2026-10-28-unregister-guard-cached-live-check.md)
@@ -634,6 +633,11 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261222-ih3 | Staged startup: first frame before any project is read, prioritized background loader, faster state parse | 2026-12-22 | 53890be2 | [261222-ih3-staged-startup-loading-first-frame-after](./quick/261222-ih3-staged-startup-loading-first-frame-after/) |
 | 261222-igx | UI decoupling: non-blocking UI thread, no reload loop, no replayed keys, clean end on terminal loss | 2026-12-22 | bc621753 | [261222-igx-ui-decoupling-nonblocking-ui-thread](./quick/261222-igx-ui-decoupling-nonblocking-ui-thread/) |
 | 261222-pum | Merge quick/ui-decoupling into the staged startup, fix the slow quit, verify the combination | 2026-12-22 | 416699d1 | [261222-pum-merge-quick-ui-decoupling-into-the-stage](./quick/261222-pum-merge-quick-ui-decoupling-into-the-stage/) |
+| 261222-tua | Project creation: time limits for git init and hooks, whole process tree killed, error shown | 2026-12-22 | a00a6cda | .planning/quick/261222-tua-bound-project-creation-project-creator-create-project-runs-g |
+| 261222-tub | Scan guards: marker scan proven, Driver tab run listing guarded, todo closed | 2026-12-22 | 3246ebe6 | .planning/quick/261222-tub-launcher-marker-scan-in-flight-flag-todo-planning-todos-pend |
+| 261222-tuc | Owner digest directory listing measured (2.1% of parse plus digest CPU) and left as is | 2026-12-22 | 33861148 | .planning/quick/261222-tuc-owner-digest-listing-reuse-the-owner-digest-reader-lists-the |
+| 261222-tud | Launcher tests wait for observed conditions instead of fixed times | 2026-12-22 | cace86fe | .planning/quick/261222-tud-launcher-tests-fixed-waits-tests-launcher-caps-rs-launcher-r |
+| 261222-tue | cargo update within Rust 1.89, resolver 3, unused chrono serde feature dropped | 2026-12-22 | 07e2353c | .planning/quick/261222-tue-dependencies-run-cargo-update-16-compatible-updates-incl-tok |
 
 ## Deferred Items
 
