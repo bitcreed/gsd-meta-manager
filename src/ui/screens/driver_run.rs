@@ -6529,18 +6529,15 @@ mod tests {
     fn the_status_tokens_are_dropped_whole_benign_first_and_never_split() {
         let entry = token_entry("20261020-a", true);
         let detail = token_detail("20261020-a");
-        let full = spans_text(&status_tokens(
-            &entry,
-            Some(&detail),
-            SystemTime::now(),
-            usize::MAX,
-        ));
+        // One clock for all renders, or an age may tick on in between.
+        let now = SystemTime::now();
+        let full = spans_text(&status_tokens(&entry, Some(&detail), now, usize::MAX));
         let whole: Vec<String> = full.split("  ").map(str::to_owned).collect();
         assert_eq!(whole.len(), 6, "{whole:?}");
 
         let mut previous: Option<Vec<String>> = None;
         for cells in (0..=full.chars().count() + 2).rev() {
-            let spans = status_tokens(&entry, Some(&detail), SystemTime::now(), cells);
+            let spans = status_tokens(&entry, Some(&detail), now, cells);
             let text = spans_text(&spans);
             assert!(
                 Span::raw(text.as_str()).width() <= cells,
@@ -6583,11 +6580,11 @@ mod tests {
         }
         // Specifically: at 40 cells MISMATCH and UNSANDBOXED outlive `prompt custom`
         // and the benign audit.
-        let at_40 = spans_text(&status_tokens(&entry, Some(&detail), SystemTime::now(), 40));
+        let at_40 = spans_text(&status_tokens(&entry, Some(&detail), now, 40));
         assert!(at_40.contains("MISMATCH"), "{at_40:?}");
         assert!(!at_40.contains("prompt custom"), "{at_40:?}");
         let ok = token_entry("20261020-b", false);
-        let at_30 = spans_text(&status_tokens(&ok, None, SystemTime::now(), 30));
+        let at_30 = spans_text(&status_tokens(&ok, None, now, 30));
         assert!(at_30.contains("UNSANDBOXED"), "{at_30:?}");
         assert!(!at_30.contains("audit 7/7/0") && !at_30.contains("prompt custom"));
     }

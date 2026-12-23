@@ -4,7 +4,7 @@
 //! `x` opens the default-No stop-waiting popup instead (quick 261125-khh).
 //!
 //! **No screen here writes a file or starts a process.** Yes hands the plan to
-//! `owner_settle::launch_settle` after `settle_recheck` found the row unchanged;
+//! `owner_settle::launch_and_track` after `settle_recheck` found the row unchanged;
 //! No, Esc and a clipped popup launch nothing.
 //!
 //! The chooser is replaced by the phase step (Move only) or the reason field, and
@@ -23,6 +23,7 @@ use super::owner_settle::{
     REASON_MAX_CHARS,
 };
 use super::{AppContext, Screen, ScreenAction};
+use crate::background::Job;
 use crate::ui::mouse::MouseInput;
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -97,12 +98,7 @@ impl Screen for SettleChooserScreen {
             KeyCode::Char('w') => self.choose(Outcome::WontDo, ctx),
             KeyCode::Char('p') => self.choose(Outcome::DeferPermanently, ctx),
             KeyCode::Char('m') => {
-                ctx.needs_redraw = true;
-                ScreenAction::Replace(Box::new(SettlePhaseScreen::open(
-                    ctx,
-                    self.host.clone(),
-                    self.draft.clone(),
-                )))
+                SettlePhaseScreen::open(ctx, self.host.clone(), self.draft.clone())
             }
             KeyCode::Esc => {
                 ctx.needs_redraw = true;
@@ -159,18 +155,25 @@ pub struct SettlePhaseScreen {
 }
 
 impl SettlePhaseScreen {
-    /// The step for `draft`. **Reads one directory** (the scope's backlog) and is
-    /// called from the chooser's key arm only.
-    pub(crate) fn open(ctx: &AppContext, host: AckHost, draft: SettleDraft) -> Self {
-        let workstream = draft.target.command.workstream.as_deref();
-        let (candidates, pick) = match ctx.project_states.get(&draft.target.alias) {
-            Some(state) => {
-                let backlog = owner_settle::backlog_for(&draft.cwd, workstream);
-                owner_settle::move_candidates(state, workstream, draft.target.phase(), &backlog)
-            }
-            None => (Vec::new(), 0),
-        };
-        Self::with_candidates(host, draft, candidates, pick)
+    /// Replace the chooser with the step for `draft`, once the scope's backlog directory
+    /// was listed.
+    fn open(ctx: &mut AppContext, host: AckHost, draft: SettleDraft) -> ScreenAction {
+        const LIST: Job = Job::read("list phases to move to").one_at_a_time("Still listing phases");
+        ctx.run_in_background(LIST, move || {
+            let workstream = draft.target.command.workstream.as_deref();
+            let backlog = owner_settle::backlog_for(&draft.cwd, workstream);
+            Box::new(move |ctx| {
+                let workstream = draft.target.command.workstream.as_deref();
+                let phase = draft.target.phase();
+                let state = ctx.project_states.get(&draft.target.alias);
+                let (candidates, pick) = state
+                    .map(|state| owner_settle::move_candidates(state, workstream, phase, &backlog))
+                    .unwrap_or_default();
+                ctx.needs_redraw = true;
+                let screen = Self::with_candidates(host, draft, candidates, pick);
+                ScreenAction::Replace(Box::new(screen))
+            })
+        })
     }
 
     pub(crate) fn with_candidates(
@@ -348,6 +351,12 @@ impl Screen for SettlePhaseScreen {
         frame.render_widget(Paragraph::new(rows), chunks[1]);
     }
 
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        // While nothing is typed `j` and `k` move the list, so only a started phase
+        // number is text.
+        !self.typed.is_empty()
+    }
+
     fn name(&self) -> &str {
         "settle_phase"
     }
@@ -514,6 +523,10 @@ impl Screen for SettleReasonScreen {
         frame.render_widget(Paragraph::new(notes).wrap(Wrap { trim: false }), footer[1]);
     }
 
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "settle_reason"
     }
@@ -556,15 +569,10 @@ impl SettleConfirmScreen {
     /// starts a new session, even beside a live one (quick 261125-khh): it never
     /// focuses a session and never touches the clipboard.
     fn confirm(&self, ctx: &mut AppContext) -> ScreenAction {
-        let fresh = match owner_settle::settle_recheck(ctx, &self.plan) {
-            Ok(fresh) => fresh,
-            Err(message) => {
-                ctx.status_message = Some((message, std::time::Instant::now()));
-                return ScreenAction::Pop;
-            }
-        };
-        let status = owner_settle::launch_and_track(ctx, &fresh);
-        ctx.status_message = Some((status, std::time::Instant::now()));
+        let refused = owner_settle::launch_and_track(ctx, &self.plan);
+        if let ScreenAction::SetStatusMessage(message) = refused {
+            ctx.status_message = Some((message, std::time::Instant::now()));
+        }
         ScreenAction::Pop
     }
 }
@@ -1253,7 +1261,7 @@ mod tests {
     /// The tracer plan of `uat-pending` as the popup holds it.
     fn tracer_plan(ctx: &AppContext, outcome: Outcome, reason: &str) -> SettlePlan {
         let row = stop_rows(ctx).remove(0);
-        let draft = owner_settle::resolve_draft(ctx, ALIAS, &row.src.key, None).unwrap();
+        let draft = owner_settle::resolve_draft(ctx, ALIAS, &row.src.key, None)().unwrap();
         SettlePlan {
             draft,
             choice: SettleChoice {
@@ -1782,7 +1790,7 @@ mod tests {
         let (dir, root) = temp_fixture(fixture);
         let ctx = fixture_ctx(&root, alias);
         let row = stop_rows(&ctx).remove(0);
-        let draft = owner_settle::resolve_draft(&ctx, alias, &row.src.key, item).unwrap();
+        let draft = owner_settle::resolve_draft(&ctx, alias, &row.src.key, item)().unwrap();
         let target = owner_settle::MoveTarget {
             number: "02".to_owned(),
             name: Some("Sync".to_owned()),
@@ -2852,7 +2860,7 @@ mod tests {
                     assert_eq!(stack.depth(), 1, "{label}: the popup closed");
 
                     let draft =
-                        owner_settle::resolve_draft(&ctx, PRICING, &row.src.key, item.as_deref())
+                        owner_settle::resolve_draft(&ctx, PRICING, &row.src.key, item.as_deref())()
                             .unwrap_or_else(|why| panic!("{label}: {why}"));
                     let choice = SettleChoice {
                         outcome,

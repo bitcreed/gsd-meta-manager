@@ -65,11 +65,14 @@ fn is_refusal(err: &LockError) -> bool {
 fn single_attempt_is_refused_under_a_probe_hold() {
     let dir = TempDir::new().expect("temp dir");
     let path = lock_file(&dir);
-    let holder = hold_shared(&path, Duration::from_millis(30));
+    // Held until the attempt has returned, not for a fixed time: on a loaded
+    // machine this thread can be scheduled later than any short hold lasts.
+    let holder = File::open(&path).expect("open the lock file read-only");
+    flock(&holder, FlockOperation::NonBlockingLockShared).expect("take LOCK_SH");
 
     let result = acquire_at(&path, "launcher", 1);
 
-    holder.join().expect("holder thread");
+    drop(holder);
     match result {
         Err(err) => assert!(
             is_refusal(&err),

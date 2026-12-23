@@ -23,6 +23,7 @@
 //! **This module and `settle_popup.rs` write no file** (D-13a). gsd-core records
 //! the outcome (and, for a move, the todo) when the launched command runs.
 
+use crate::background::Job;
 use crate::session_detector::ClaudeSession;
 use crate::state_reader::owner_items::{
     command_phase, command_token, is_command_token, is_phase_argument, is_workstream_name,
@@ -34,7 +35,7 @@ use crate::ui::screens::{AppContext, ScreenAction};
 use std::path::{Path, PathBuf};
 
 use super::ack_confirm::AckHost;
-use super::owner_actions::active_workstream_is_set;
+use super::owner_actions::{active_workstream_is_set, KeyJob};
 use super::owner_block::{self, GroupKey};
 use super::settle_pending;
 use super::settle_popup::SettleChooserScreen;
@@ -640,11 +641,34 @@ pub(crate) fn settle_refusal(
 
 /// The draft for the row `key` of `alias` under the current registry, state,
 /// digest, pointer file and session list.
+///
+/// Everything but the pointer file is read here. The answer reads that file, so it runs
+/// in the background.
 pub(crate) fn resolve_draft(
     ctx: &AppContext,
     alias: &str,
     key: &GroupKey,
     item: Option<&str>,
+) -> impl FnOnce() -> Result<SettleDraft, String> + Send + 'static {
+    let project = settle_inputs(ctx, alias).map(|(path, _, _)| path.to_path_buf());
+    let unset = draft_with_pointer(ctx, alias, key, item, false);
+    let set = draft_with_pointer(ctx, alias, key, item, true);
+    move || {
+        if active_workstream_is_set(&project?) {
+            set
+        } else {
+            unset
+        }
+    }
+}
+
+/// [`resolve_draft`] for one state of the pointer file. Pure.
+fn draft_with_pointer(
+    ctx: &AppContext,
+    alias: &str,
+    key: &GroupKey,
+    item: Option<&str>,
+    active_workstream_set: bool,
 ) -> Result<SettleDraft, String> {
     let (path, state, digest) = settle_inputs(ctx, alias)?;
     let target = settle_target_for(
@@ -654,7 +678,7 @@ pub(crate) fn resolve_draft(
         key,
         item,
         ctx.config.preferences.owner_fold_days(),
-        active_workstream_is_set(path),
+        active_workstream_set,
     )?;
     // Exact path equality (T-37-06): a sibling directory that merely shares the
     // project path as a string prefix is a different project.
@@ -686,7 +710,7 @@ pub(crate) fn backlog_for(cwd: &Path, workstream: Option<&str>) -> Vec<(String, 
 
 /// The phases a Move can go to (D-06) and the default pick: the scope's roadmap
 /// phases that are neither completed nor the `source` phase, in roadmap order, then
-/// its backlog phases by number. The pick is the first roadmap candidate after the
+/// its [`backlog_targets`]. The pick is the first roadmap candidate after the
 /// source phase in roadmap order, else the first. Every number is the phase's
 /// `command_token` (a phase with no safe spelling is not offered) and passes
 /// `is_phase_argument`; names go through [`clean`].
@@ -701,7 +725,6 @@ pub(crate) fn move_candidates(
         .phases
         .iter()
         .position(|phase| names_phase(scoped, &phase.number, source));
-    let named = |name: &str| Some(clean(name, NAME_MAX_CHARS)).filter(|name| !name.is_empty());
     let mut out: Vec<MoveTarget> = Vec::new();
     let mut pick: Option<usize> = None;
     for (at, phase) in scoped.phases.iter().enumerate() {
@@ -718,10 +741,20 @@ pub(crate) fn move_candidates(
         }
         out.push(MoveTarget {
             number,
-            name: named(&phase.name),
+            name: target_name(&phase.name),
             known: true,
         });
     }
+    out.extend(backlog_targets(source, backlog));
+    (out, pick.unwrap_or(0))
+}
+
+fn target_name(name: &str) -> Option<String> {
+    Some(clean(name, NAME_MAX_CHARS)).filter(|name| !name.is_empty())
+}
+
+/// The backlog phases a Move from `source` can go to, by number.
+fn backlog_targets(source: &str, backlog: &[(String, String, String)]) -> Vec<MoveTarget> {
     let order = |number: &str| -> Vec<u64> {
         number
             .split('.')
@@ -733,14 +766,14 @@ pub(crate) fn move_candidates(
         .filter(|(_, number, _)| is_command_token(number) && !same_phase(number, source))
         .collect();
     parked.sort_by_key(|(_, number, _)| order(number));
-    for (_, number, slug) in parked {
-        out.push(MoveTarget {
+    parked
+        .into_iter()
+        .map(|(_, number, slug)| MoveTarget {
             number: number.clone(),
-            name: named(&slug.replace('-', " ")),
+            name: target_name(&slug.replace('-', " ")),
             known: true,
-        });
-    }
-    (out, pick.unwrap_or(0))
+        })
+        .collect()
 }
 
 /// Whether the roadmap `number` is the phase the command token `token` names: the
@@ -795,62 +828,87 @@ pub(crate) fn move_target(
 }
 
 /// `x` on the row `key` (and one check `item`, if any) of `alias`: the chooser over
-/// `host`, or the status line that says why not. **Called from key arms only**: it
-/// reads one pointer file and starts nothing.
+/// `host`, or the status line that says why not. **Called from key arms only**; it
+/// starts nothing.
 pub(crate) fn settle_open(
     ctx: &AppContext,
     alias: &str,
     key: &GroupKey,
     item: Option<&str>,
     host: AckHost,
-) -> Result<ScreenAction, String> {
-    let draft = resolve_draft(ctx, alias, key, item)?;
-    Ok(ScreenAction::Push(Box::new(SettleChooserScreen::new(
-        host, draft,
-    ))))
+) -> Result<KeyJob, String> {
+    const PREPARE: Job = Job::read("prepare settle").one_at_a_time("Still preparing the last one");
+    // What no file can change is said at once.
+    draft_with_pointer(ctx, alias, key, item, false)?;
+    let draft = resolve_draft(ctx, alias, key, item);
+    Ok(Box::new(move |ctx| {
+        ctx.run_in_background(PREPARE, move || {
+            let draft = draft();
+            Box::new(move |_| match draft {
+                Ok(draft) => ScreenAction::Push(Box::new(SettleChooserScreen::new(host, draft))),
+                Err(message) => ScreenAction::SetStatusMessage(message),
+            })
+        })
+    }))
 }
 
 /// Yes re-checks what the popup showed (T-39-04): the row, found again by its
 /// identity, must still resolve to the same prompt and project path, and a known
 /// Move target must still be listed. Anything else says why and launches nothing.
 /// The fresh plan is the one launched against.
-pub(crate) fn settle_recheck(ctx: &AppContext, plan: &SettlePlan) -> Result<SettlePlan, String> {
+///
+/// Like [`resolve_draft`], the answer reads the disk and runs in the background.
+pub(crate) fn settle_recheck(
+    ctx: &AppContext,
+    plan: &SettlePlan,
+) -> impl FnOnce() -> Result<SettlePlan, String> + Send + 'static {
+    let plan = plan.clone();
     let target = &plan.draft.target;
     let item = match &target.scope {
         SettleScope::Check(id) => Some(id.as_str()),
         SettleScope::Phase => None,
     };
-    let gone = |message: String| {
+    let gone = move |message: String| {
         if message.starts_with("Row is no longer listed") {
             "Row is no longer listed; nothing launched".to_owned()
         } else {
             at_yes(message)
         }
     };
-    let draft = resolve_draft(ctx, &target.alias, &target.key, item).map_err(gone)?;
-    let fresh = SettlePlan {
-        draft,
-        choice: plan.choice.clone(),
-    };
-    if fresh.prompt() != plan.prompt() || fresh.draft.cwd != plan.draft.cwd {
-        return Err("The row changed since the popup opened; nothing launched".to_owned());
-    }
-    // A known Move target must still be listed under the same name (T-39-13).
-    if let Some(to) = plan.choice.move_to.as_ref().filter(|to| to.known) {
-        let workstream = target.command.workstream.as_deref();
-        let listed = ctx.project_states.get(&target.alias).is_some_and(|state| {
-            let backlog = backlog_for(&fresh.draft.cwd, workstream);
-            let (candidates, _) = move_candidates(state, workstream, target.phase(), &backlog);
-            candidates.iter().any(|c| c.known && c == to)
-        });
-        if !listed {
-            return Err(format!(
-                "Phase {} changed since the popup opened; nothing launched",
-                to.number
-            ));
+    let draft = resolve_draft(ctx, &target.alias, &target.key, item);
+    // A known Move target must still be listed under the same name (T-39-13), in the
+    // roadmap or else in the backlog.
+    let workstream = target.command.workstream.as_deref();
+    let in_roadmap = plan.choice.move_to.as_ref().is_some_and(|to| {
+        ctx.project_states.get(&target.alias).is_some_and(|state| {
+            let (candidates, _) = move_candidates(state, workstream, target.phase(), &[]);
+            candidates.contains(to)
+        })
+    });
+    move || {
+        let fresh = SettlePlan {
+            draft: draft().map_err(gone)?,
+            choice: plan.choice.clone(),
+        };
+        if fresh.prompt() != plan.prompt() || fresh.draft.cwd != plan.draft.cwd {
+            return Err("The row changed since the popup opened; nothing launched".to_owned());
         }
+        if let Some(to) = plan.choice.move_to.as_ref().filter(|to| to.known) {
+            let target = &plan.draft.target;
+            let workstream = target.command.workstream.as_deref();
+            let in_backlog = || {
+                let backlog = backlog_for(&fresh.draft.cwd, workstream);
+                backlog_targets(target.phase(), &backlog).contains(to)
+            };
+            if !in_roadmap && !in_backlog() {
+                return Err(format!(
+                    "Phase {} changed since the popup opened; nothing launched",
+                    to.number
+                ));
+            }
+        }
+        Ok(fresh)
     }
-    Ok(fresh)
 }
 
 /// The status line after a launch (D-12): `Launched {command} in {alias}: {phrase}
@@ -914,9 +972,8 @@ fn pending_done_words(plan: &SettlePlan) -> String {
     }
 }
 
-/// The pending entry for `plan`, built from the digest as it is before the launch
-/// (quick 261118-v6l, I-12: the fingerprints are taken first so a fast write is
-/// never missed). `None` without a digest or without a group behind the row.
+/// The pending entry for `plan`, built from the digest as it is before the launch. Its
+/// fingerprints are still to be taken. `None` without a digest or without a group behind the row.
 fn pending_for(ctx: &AppContext, plan: &SettlePlan) -> Option<settle_pending::PendingSettle> {
     let target = &plan.draft.target;
     let digest = ctx.owner_digest(&target.alias)?;
@@ -944,10 +1001,6 @@ fn pending_for(ctx: &AppContext, plan: &SettlePlan) -> Option<settle_pending::Pe
     if checks.is_empty() {
         return None;
     }
-    let fingerprints = files
-        .iter()
-        .map(|file| settle_pending::fingerprint(&plan.draft.cwd, file))
-        .collect();
     let mut entry = settle_pending::PendingSettle {
         alias: target.alias.clone(),
         root: plan.draft.cwd.clone(),
@@ -961,7 +1014,7 @@ fn pending_for(ctx: &AppContext, plan: &SettlePlan) -> Option<settle_pending::Pe
         done_words: pending_done_words(plan),
         started: std::time::Instant::now(),
         stage: settle_pending::Stage::Launched,
-        fingerprints,
+        fingerprints: Vec::new(),
         inbox_rows: Vec::new(),
         block_rows: Vec::new(),
     };
@@ -979,19 +1032,44 @@ pub(crate) fn launch_started(plan: &SettlePlan, status: &str) -> bool {
     status == launched_status(plan) || status.contains("opened in")
 }
 
-/// Yes: launch the plan in a new session and leave a pending entry on the context
-/// so the settled row shows `settling…` until its checks leave (quick 261118-v6l,
-/// I-10). The entry registers only when the launch started (the status is the
-/// launched line or reports a GUI terminal). Returns the status line of
-/// [`launch_settle`] unchanged.
-pub(crate) fn launch_and_track(ctx: &mut AppContext, plan: &SettlePlan) -> String {
-    let entry = pending_for(ctx, plan);
-    let status = launch_settle(plan);
-    if let Some(entry) = entry.filter(|_| launch_started(plan, &status)) {
-        ctx.settle_pending.insert(entry);
-    }
-    status
+/// Yes: check that the row is still what the popup showed ([`settle_recheck`]), launch
+/// the plan in a new session and leave a pending entry on the context so the settled row
+/// shows `settling…` until its checks leave (quick 261118-v6l, I-10). The entry registers
+/// only when the launch started (the status is the launched line or reports a GUI
+/// terminal). The status line says what happened.
+///
+/// Check, fingerprints and launch are one background job, in this order: nothing gets in
+/// between, and a fast write of the new session is never missed (quick 261118-v6l, I-12).
+pub(crate) fn launch_and_track(ctx: &mut AppContext, plan: &SettlePlan) -> ScreenAction {
+    let recheck = settle_recheck(ctx, plan);
+    let mut entry = pending_for(ctx, plan);
+    ctx.run_in_background(SETTLE, move || {
+        let status = match recheck() {
+            Ok(fresh) => {
+                if let Some(entry) = &mut entry {
+                    entry.take_fingerprints();
+                }
+                let status = launch_settle(&fresh);
+                entry = entry.filter(|_| launch_started(&fresh, &status));
+                status
+            }
+            Err(message) => {
+                entry = None;
+                message
+            }
+        };
+        Box::new(move |ctx| {
+            if let Some(entry) = entry {
+                ctx.settle_pending.insert(entry);
+            }
+            ctx.status_message = Some((status, std::time::Instant::now()));
+            ctx.needs_redraw = true;
+            ScreenAction::None
+        })
+    })
 }
+
+const SETTLE: Job = Job::read("launch settle").one_at_a_time("Still opening a session");
 
 /// The real action behind Yes: always launch a new session, even beside a live
 /// one (quick 261125-khh). The project path is the child's cwd, the prompt is ONE
@@ -2142,13 +2220,13 @@ mod tests {
         let (_d, root) = temp_fixture("heuristic-labels");
         let mut ctx = fixture_ctx(&root, ALIAS);
         let key = group_key(&ctx, Lane::Test, None);
-        let draft = resolve_draft(&ctx, ALIAS, &key, None).unwrap();
+        let draft = resolve_draft(&ctx, ALIAS, &key, None)().unwrap();
         let plan = SettlePlan {
             draft,
             choice: move_choice("", sync()),
         };
         // Unchanged: the recheck passes and the status names the phase.
-        let fresh = settle_recheck(&ctx, &plan).unwrap();
+        let fresh = settle_recheck(&ctx, &plan)().unwrap();
         assert_eq!(
             launched_status(&fresh),
             "Launched /gsd-verify-work 01 in alder-api: moved to phase 02 for phase 01 (7 checks)"
@@ -2163,7 +2241,7 @@ mod tests {
             .unwrap()
             .name = "Search".to_owned();
         assert_eq!(
-            settle_recheck(&ctx, &plan).unwrap_err(),
+            settle_recheck(&ctx, &plan)().unwrap_err(),
             "Phase 02 changed since the popup opened; nothing launched"
         );
         // An unknown phase is not rechecked against the roadmap.
@@ -2176,7 +2254,7 @@ mod tests {
             choice: move_choice("", unknown),
             ..plan
         };
-        assert!(settle_recheck(&ctx, &plan).is_ok());
+        assert!(settle_recheck(&ctx, &plan)().is_ok());
         assert!(take_settle_launches().is_empty());
     }
 

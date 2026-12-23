@@ -1936,9 +1936,9 @@ impl InboxScreen {
             }
         };
         match result {
-            Ok(action) => {
+            Ok(job) => {
                 ctx.needs_redraw = true;
-                action
+                job(ctx)
             }
             Err(message) => {
                 Self::say(ctx, message);
@@ -2014,9 +2014,9 @@ impl InboxScreen {
             Ok(Some(row)) => row,
         };
         match owner_actions::open_target(ctx, &row.alias, &row.src.files) {
-            Ok(action) => {
+            Ok(job) => {
                 ctx.needs_redraw = true;
-                action
+                job(ctx)
             }
             Err(message) => {
                 Self::say(ctx, message);
@@ -2046,9 +2046,9 @@ impl InboxScreen {
         // and the request path refuses it by lane.
         let group = owner_row_actions::row_group(ctx, &row.alias, &row.src);
         match owner_actions::ack_open(ctx, &row.alias, &group, AckHost::Inbox) {
-            Ok(action) => {
+            Ok(job) => {
                 ctx.needs_redraw = true;
-                action
+                job(ctx)
             }
             Err(message) => {
                 Self::say(ctx, message);
@@ -2100,9 +2100,9 @@ impl InboxScreen {
         // D-04: on an item line `x` settles that one check; on the row, the phase.
         let item = ctx.inbox_view.item_cursor.as_deref();
         match owner_settle::settle_open(ctx, &row.alias, &row.src.key, item, AckHost::Inbox) {
-            Ok(action) => {
+            Ok(job) => {
                 ctx.needs_redraw = true;
-                action
+                job(ctx)
             }
             Err(message) => {
                 Self::say(ctx, message);
@@ -2287,7 +2287,9 @@ impl Screen for InboxScreen {
                     ctx.experimental,
                 )))
             }
-            KeyCode::Char('v') if plain => self.run_key(ctx, &mut owner_actions::launch_real),
+            KeyCode::Char('v') if plain => {
+                owner_actions::run_in_background(ctx, |ctx, launch| self.run_key(ctx, launch))
+            }
             KeyCode::Char('o') if plain => self.open_key(ctx),
             KeyCode::Char('A') if plain => self.ack_key(ctx),
             KeyCode::Char('y') if plain => self.copy_key(ctx),
@@ -2511,7 +2513,7 @@ mod tests {
         Category, GroupCounts, Kind, OwnerDigest, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
     };
     use crate::ui::screens::normal::NormalScreen;
-    use crate::ui::screens::tests::{ctx_with_aliases, owe};
+    use crate::ui::screens::tests::{ctx_with_aliases, owe, said};
     use ratatui::backend::TestBackend;
     use ratatui::style::Color;
     use ratatui::Terminal;
@@ -5006,6 +5008,7 @@ mod tests {
         // A missing file is a status line, no push.
         keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('j')], size);
         let action = keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('o')], size).remove(0);
+        let action = said(&mut ctx, action);
         assert!(matches!(action, ScreenAction::None));
         assert_eq!(
             ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
@@ -5048,6 +5051,7 @@ mod tests {
         ctx.owner_ack_busy
             .insert(("dune-app".to_owned(), "phases/24/24-UAT.md".to_owned()));
         let action = keys_on(&mut *screen, &mut ctx, &[KeyCode::Char('A')], size).remove(0);
+        let action = said(&mut ctx, action);
         assert!(matches!(action, ScreenAction::None));
         assert_eq!(
             ctx.status_message.as_ref().map(|(m, _)| m.as_str()),

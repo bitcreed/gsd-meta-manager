@@ -478,18 +478,16 @@ impl AppContext {
         )
     }
 
-    /// Queue a project's first load: the summary, then the full parse. Returns
-    /// whether there is a loader to do it.
-    pub(crate) fn request_first_load(&mut self, alias: &str, root: &Path) -> bool {
+    /// Queue a project's first load: the summary, then the full parse.
+    pub(crate) fn request_first_load(&mut self, alias: &str, root: &Path) {
         let stale_days = self.config.preferences.owner_stale_days();
         let Some(loader) = self.loader() else {
-            return false;
+            return;
         };
         loader.submit(|queue| {
             queue.request_summary(alias, root, stale_days);
             queue.request_initial(alias, root, stale_days);
         });
-        true
     }
 
     /// Move the selected (or open) project to the front of the queue while its
@@ -522,6 +520,36 @@ impl AppContext {
             LoadPhase::Failed
         } else {
             LoadPhase::Loading
+        }
+    }
+}
+
+/// For tests of code that has a project loaded: a channel and the real reader behind it.
+#[cfg(test)]
+pub(crate) mod testing {
+    use crate::action::Action;
+    use crate::app::App;
+    use std::time::{Duration, Instant};
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+
+    pub(crate) fn connect(app: &mut App) -> UnboundedReceiver<Action> {
+        let (tx, rx) = unbounded_channel();
+        app.ctx.event_tx = Some(tx);
+        rx
+    }
+
+    /// Apply what the loader sends until every one of `aliases` has its state.
+    pub(crate) fn wait_loaded(app: &mut App, rx: &mut UnboundedReceiver<Action>, aliases: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !aliases
+            .iter()
+            .all(|alias| app.ctx.project_states.contains_key(*alias))
+        {
+            assert!(Instant::now() < deadline, "{aliases:?} did not load");
+            match rx.try_recv() {
+                Ok(action) => app.update(action),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
         }
     }
 }

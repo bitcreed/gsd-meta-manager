@@ -10,6 +10,7 @@ pub mod driver_launch;
 pub mod driver_run;
 pub mod driver_steer;
 pub mod enqueue;
+mod file_views;
 pub mod help;
 pub mod inbox;
 pub mod normal;
@@ -23,6 +24,8 @@ pub mod owner_row_actions;
 pub mod owner_settle;
 pub mod preferences;
 pub mod queue_delete_confirm;
+mod queue_edit;
+pub mod session_open;
 pub mod settle_pending;
 pub mod settle_popup;
 
@@ -37,6 +40,7 @@ mod render_escape_guard;
 
 use crate::action::Action;
 use crate::app::DetailSubView;
+use crate::background::Job;
 use crate::change_tracker::ChangeTracker;
 use crate::config::Config;
 use crate::state_reader::backlog::BacklogItem;
@@ -316,6 +320,14 @@ pub trait Screen: RenderAdjudicated {
     ) -> ScreenAction;
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext);
     fn name(&self) -> &str;
+    /// Whether a character typed now lands in a text field.
+    ///
+    /// Asked for keys that waited out a stall ([`crate::input::StaleGate`]): typed text
+    /// is kept, everything else is dropped. A confirmation never says yes here, so a
+    /// `y` typed before its question was on screen cannot answer it.
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        false
+    }
     /// One mouse input, already filtered and double-click-classified by `App`
     /// (quick 260926-dyf).
     ///
@@ -1273,29 +1285,27 @@ pub struct ProjectViewCache {
 }
 
 impl ProjectViewCache {
-    /// Re-read the viewed browser file if it is `edited`. Returns whether the
-    /// cached body was refreshed. Called when `$EDITOR` exits so the viewer
-    /// never shows pre-edit text.
-    pub fn reload_browser_file_if(&mut self, edited: &std::path::Path) -> bool {
-        if self.browser_file_content.is_some() && self.browser_file_path.as_deref() == Some(edited)
-        {
-            self.browser_file_content = Some(crate::browser::read_md_file(edited));
-            true
-        } else {
-            false
-        }
+    /// Whether the browser or the archive viewer shows the file at `path`.
+    pub fn shows_file(&self, path: &std::path::Path) -> bool {
+        self.browser_shows(path) || self.archive_shows(path)
     }
 
-    /// Re-read the viewed archive file if it is `edited`. Returns whether the
-    /// cached body was refreshed. The archive twin of
-    /// [`Self::reload_browser_file_if`].
-    pub fn reload_archive_file_if(&mut self, edited: &std::path::Path) -> bool {
-        if self.archive_file_content.is_some() && self.archive_file_path.as_deref() == Some(edited)
-        {
-            self.archive_file_content = Some(crate::archive::read_archive_file(edited));
-            true
-        } else {
-            false
+    fn browser_shows(&self, path: &std::path::Path) -> bool {
+        self.browser_file_content.is_some() && self.browser_file_path.as_deref() == Some(path)
+    }
+
+    fn archive_shows(&self, path: &std::path::Path) -> bool {
+        self.archive_file_content.is_some() && self.archive_file_path.as_deref() == Some(path)
+    }
+
+    /// Show the new text of the file at `path` in each viewer that has it open, as that
+    /// viewer reads it. For a return from `$EDITOR`.
+    pub fn replace_file_text(&mut self, path: &std::path::Path, browser: &str, archive: &str) {
+        if self.browser_shows(path) {
+            self.browser_file_content = Some(browser.to_string());
+        }
+        if self.archive_shows(path) {
+            self.archive_file_content = Some(archive.to_string());
         }
     }
 
@@ -1502,6 +1512,8 @@ pub struct AppContext {
     /// **discovery** gate, not an authorisation boundary — `driver_opt_in` is
     /// untouched by it (D4) and gates no launch; it only shapes the push policy.
     pub experimental: bool,
+    /// The work handed off the UI thread ([`crate::background`]).
+    pub background: crate::background::Background,
 }
 
 /// How the dashboard orders its rows (D-25, OBS-07).
@@ -1956,12 +1968,9 @@ impl AppContext {
 
     /// Run gsd-core's acknowledge writer for `req` on a blocking task (37 D-15,
     /// D-16) and answer with [`crate::action::Action::OwnerAcknowledged`].
-    pub(crate) fn start_owner_acknowledge(&mut self, req: owner_actions::AckRequest) {
-        self.start_owner_acknowledge_with(req, owner_actions::run_ack);
-    }
-
-    /// [`Self::start_owner_acknowledge`] with the runner injected, so a test never
-    /// starts a real child.
+    ///
+    /// `run` is [`owner_actions::run_ack`], or a stand-in, so a test never starts a real
+    /// child.
     ///
     /// Refuses visibly without an event channel (the result could not be reported),
     /// refuses a second run for the same `(alias, project-relative file)`, then marks the file busy,
@@ -2261,30 +2270,25 @@ impl AppContext {
     }
 
     /// Start tracking a project that just entered the registry: watch its
-    /// `.planning/` directory (when it is one) and have the loader read its state,
-    /// whose arrival schedules the owner digest.
+    /// `.planning/` directory, then have the loader read it. Its answer brings the state
+    /// and schedules the owner digest. No I/O here.
     ///
-    /// Without an event channel (tests) there is no loader and the state is parsed
-    /// here.
+    /// The order matters: the watcher reports every change from the request on, so one
+    /// made while the loader reads is not missed.
     pub(crate) fn track_project(&mut self, alias: &str, path: &std::path::Path) {
         let planning_dir = path.join(".planning");
-        if planning_dir.is_dir() {
-            if let Some(ref mut watcher) = self.watcher {
-                if let Err(e) = watcher.watch(&planning_dir) {
-                    tracing::warn!(
-                        alias = %alias,
-                        path = %planning_dir.display(),
-                        error = %e,
-                        "registry: watcher.watch failed",
-                    );
-                }
+        if let Some(ref mut watcher) = self.watcher {
+            if let Err(e) = watcher.watch(&planning_dir) {
+                tracing::warn!(
+                    alias = %alias,
+                    path = %planning_dir.display(),
+                    error = %e,
+                    "registry: watcher.watch failed",
+                );
             }
         }
 
-        if !self.request_first_load(alias, path) {
-            let state = crate::state_reader::parse_project_state(&planning_dir);
-            self.project_states.insert(alias.to_string(), state);
-        }
+        self.request_first_load(alias, path);
     }
 
     /// Stop tracking a project that left the registry: unwatch its `.planning/`
@@ -2321,10 +2325,12 @@ impl AppContext {
     ///
     /// The one way the TUI's registry changes after startup is by adopting a
     /// config that was read from or written to disk (quick 261125-kfc): an alias
-    /// new to the TUI gets project state, a `.planning/` watch and an owner
-    /// digest; an alias that vanished (or now points elsewhere) loses them. Entries
-    /// whose other fields changed (a driver opt-in) are simply replaced.
-    pub fn adopt_config(&mut self, fresh: crate::config::Config) {
+    /// new to the TUI gets a `.planning/` watch and is loaded; an alias that vanished
+    /// (or now points elsewhere) loses both. Entries whose other fields changed (a
+    /// driver opt-in) are simply replaced.
+    ///
+    /// No I/O: a new project reads as loading until the loader has answered.
+    pub fn adopt_config(&mut self, fresh: Config) {
         let old = std::mem::replace(&mut self.config, fresh);
 
         let vanished: Vec<(String, std::path::PathBuf)> = old
@@ -2394,6 +2400,40 @@ impl AppContext {
             status,
             phase: summary.and_then(crate::app::summary_phase_display),
         }
+    }
+
+    /// Apply `change` to `config.json` as it is on disk, off the UI thread and after
+    /// every write asked for earlier. The TUI then adopts the result, also when `change`
+    /// refused, and `done` runs with what it returned. A failure or a refusal becomes the
+    /// error line instead.
+    ///
+    /// The returned action is for the caller to hand on
+    /// ([`AppContext::run_in_background`]).
+    pub(crate) fn update_registry<T: Send + 'static>(
+        &mut self,
+        job: Job,
+        change: impl FnOnce(&mut crate::config::Config) -> anyhow::Result<T> + Send + 'static,
+        done: impl FnOnce(&mut AppContext, T) + Send + 'static,
+    ) -> ScreenAction {
+        let path = self.config_path.clone();
+        self.needs_redraw = true;
+        self.run_in_background(job, move || {
+            let updated = crate::config::update_config(&path, change);
+            Box::new(move |ctx| {
+                ctx.needs_redraw = true;
+                match updated {
+                    Err(e) => ctx.error_message = Some(format!("Failed to save config: {e}")),
+                    Ok((fresh, outcome)) => {
+                        ctx.adopt_config(fresh);
+                        match outcome {
+                            Err(e) => ctx.error_message = Some(e.to_string()),
+                            Ok(value) => done(ctx, value),
+                        }
+                    }
+                }
+                ScreenAction::None
+            })
+        })
     }
 
     pub fn recompute_filtered_aliases(&mut self) {
@@ -2895,6 +2935,18 @@ mod tests {
     /// here on purpose: the sort and filter behaviour under test is this
     /// module's, so its fixture belongs beside it rather than being borrowed
     /// from a screen's test module.
+    /// What the app does with a message that `action` carries: it goes to the status
+    /// line.
+    pub(super) fn said(ctx: &mut AppContext, action: ScreenAction) -> ScreenAction {
+        match action {
+            ScreenAction::SetStatusMessage(message) => {
+                ctx.status_message = Some((message, std::time::Instant::now()));
+                ScreenAction::None
+            }
+            action => action,
+        }
+    }
+
     /// `pub(super)` so the render-escape guard's probe fixtures reuse THIS
     /// fixture rather than growing a sixth full-field `AppContext` literal
     /// beside it.
@@ -2955,6 +3007,7 @@ mod tests {
             // written before 260917-fko keeps asserting what it always did;
             // the flag-off tests call `with_experimental(false)`.
             experimental: true,
+            background: Default::default(),
         };
         ctx.recompute_filtered_aliases();
         ctx
@@ -4010,7 +4063,7 @@ mod tests {
         );
         ctx.adopt_config(fresh);
 
-        assert!(ctx.project_states.contains_key("new"));
+        assert_eq!(ctx.load_phase("new"), crate::loader::LoadPhase::Loading);
         assert!(!ctx.project_states.contains_key("gone"));
         assert!(!ctx.last_refresh.contains_key("gone"));
         assert!(!ctx.owner_digests.contains_key("gone"));
@@ -4019,6 +4072,46 @@ mod tests {
         let selected = ctx.table_state.selected().expect("a row stays selected");
         assert!(selected < ctx.filtered_aliases.len());
         assert!(ctx.needs_redraw);
+    }
+
+    /// Adopting a registry reads nothing itself: it asks the loader, and the project is
+    /// loading until that answers.
+    #[test]
+    fn adopting_a_registry_has_the_loader_read_the_new_project() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".planning")).unwrap();
+        let mut ctx = ctx_with_aliases(&[]);
+        let mut rx = crate::background::testing::connect(&mut ctx);
+        // Reads nothing and names the job it was given.
+        let reader = std::sync::Arc::new(|job: &crate::loader::Job| {
+            Some(Action::ClipboardCopied {
+                outcome: format!("{} {} {:?}", job.alias, job.root.display(), job.kind),
+            })
+        });
+        let tx = ctx.event_tx.clone().unwrap();
+        ctx.loads.pool = Some(crate::loader::LoaderPool::spawn(1, reader, tx));
+        let mut config = ctx.config.clone();
+        config.projects.insert(
+            "new".to_string(),
+            crate::config::RegisteredProject {
+                path: dir.path().to_path_buf(),
+                added: "2026-08-01".to_string(),
+                driver_opt_in: None,
+                extra: Default::default(),
+            },
+        );
+        ctx.adopt_config(config);
+
+        assert!(!ctx.project_states.contains_key("new"));
+        assert_eq!(ctx.load_phase("new"), crate::loader::LoadPhase::Loading);
+        for kind in ["Summary", "Full { initial: true }"] {
+            match rx.blocking_recv() {
+                Some(Action::ClipboardCopied { outcome }) => {
+                    assert_eq!(outcome, format!("new {} {kind}", dir.path().display()));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

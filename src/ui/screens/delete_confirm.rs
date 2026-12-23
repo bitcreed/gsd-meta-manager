@@ -1,6 +1,6 @@
 use super::confirm_popup::{self, ConfirmOutcome, ConfirmPopup};
 use super::{AppContext, Screen, ScreenAction};
-use crate::config;
+use crate::background::Job;
 use crate::registry;
 use crate::ui::mouse::MouseInput;
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -44,7 +44,8 @@ impl Screen for DeleteConfirmScreen {
     ) -> ScreenAction {
         match self.popup.on_key(code) {
             ConfirmOutcome::Confirm => {
-                do_remove_project(ctx, &self.alias);
+                // The answer is a line on the dashboard this returns to.
+                let _ = do_remove_project(ctx, &self.alias);
                 ScreenAction::Pop
             }
             ConfirmOutcome::Cancel => {
@@ -118,7 +119,7 @@ impl Screen for DeleteConfirmScreen {
     }
 }
 
-fn do_remove_project(ctx: &mut AppContext, alias: &str) {
+fn do_remove_project(ctx: &mut AppContext, alias: &str) -> ScreenAction {
     // WR-03 (D-13): refuse to unregister a project whose launcher run still
     // holds its run lock. After an unregister the project drops out of
     // `launcher_markers_for`, so the Driven badge and the Driver tab vanish
@@ -138,7 +139,7 @@ fn do_remove_project(ctx: &mut AppContext, alias: &str) {
             crate::text::render_for_terminal(alias)
         ));
         ctx.needs_redraw = true;
-        return;
+        return ScreenAction::None;
     }
 
     // Applied to `config.json` as it is on disk now, then adopted (quick
@@ -156,38 +157,25 @@ fn do_remove_project(ctx: &mut AppContext, alias: &str) {
     // `as_raw_for_lookup_only` inside `remove_project`, so a legacy row an
     // older build accepted is still removable from this screen (D-17-3); what
     // the type buys is that the FAILURE echo cannot be written raw.
-    let updated = config::update_config(&ctx.config_path, |config| {
-        if !config.projects.contains_key(alias) {
-            return Ok(());
-        }
-        registry::remove_project(
-            config,
-            &registry::LegacyRegistryKey::from_argv(alias.to_string()),
-        )
-    });
-    match updated {
-        Err(e) => {
-            ctx.error_message = Some(format!("Failed to save config: {}", e));
-            ctx.needs_redraw = true;
-        }
-        Ok((fresh, Err(e))) => {
-            ctx.adopt_config(fresh);
-            ctx.error_message = Some(e.to_string());
-            ctx.needs_redraw = true;
-        }
-        Ok((fresh, Ok(()))) => {
-            ctx.adopt_config(fresh);
-
-            // Read, not looked up: the map removals in `forget_project` key off the
-            // RAW `alias`; only this toast is escaped, because only this toast is
-            // read by a person.
-            ctx.status_message = Some((
-                format!("Removed \"{}\"", crate::text::render_for_terminal(alias)),
-                std::time::Instant::now(),
-            ));
-            ctx.needs_redraw = true;
-        }
-    }
+    const REMOVE: Job = Job::write("remove project");
+    let shown = crate::text::render_for_terminal(alias);
+    ctx.status_message = Some((format!("Removing \"{shown}\""), std::time::Instant::now()));
+    let alias = alias.to_string();
+    ctx.update_registry(
+        REMOVE,
+        move |config| {
+            if !config.projects.contains_key(&alias) {
+                return Ok(());
+            }
+            registry::remove_project(config, &registry::LegacyRegistryKey::from_argv(alias))
+        },
+        // Read, not looked up: the map removals in `forget_project` key off the RAW
+        // alias; only this toast is escaped, because only this toast is read by a
+        // person.
+        move |ctx, ()| {
+            ctx.status_message = Some((format!("Removed \"{shown}\""), std::time::Instant::now()));
+        },
+    )
 }
 
 #[cfg(test)]
@@ -262,6 +250,7 @@ mod tests {
             // written before 260917-fko keeps asserting what it always did;
             // the flag-off tests call `with_experimental(false)`.
             experimental: true,
+            background: Default::default(),
         };
         crate::config::save_config(&ctx.config, &ctx.config_path).expect("seed config.json");
         (ctx, rx)

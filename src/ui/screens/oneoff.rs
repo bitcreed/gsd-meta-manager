@@ -1390,6 +1390,10 @@ impl Screen for OneoffScreen {
         );
     }
 
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        matches!(self.mode, OneoffMode::Input { .. })
+    }
+
     fn name(&self) -> &str {
         "oneoff"
     }

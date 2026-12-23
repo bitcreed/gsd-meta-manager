@@ -20,7 +20,7 @@ pub enum Action {
     ///
     /// Only a left press and vertical wheel steps are ever sent:
     /// `ui::mouse::routed` drops motion, drag, release, the other buttons and
-    /// horizontal scroll in the reader, before the Action FIFO (I-5, T-dyf-01).
+    /// horizontal scroll in the reader, before the input channel (I-5, T-dyf-01).
     Mouse(crossterm::event::MouseEvent),
     Resize,
     /// A watched path under a project's `.planning/` changed.
@@ -541,6 +541,87 @@ pub enum Action {
         alias: String,
         runs: Vec<crate::oneoff::store::OneoffView>,
     },
+    /// Work handed off with [`AppContext::run_in_background`] is done.
+    ///
+    /// [`AppContext::run_in_background`]: crate::ui::screens::AppContext::run_in_background
+    BackgroundDone(crate::background::Done),
+}
+
+impl Action {
+    /// The variant's name, for the log. A static name, so nothing the action carries,
+    /// a typed key included, can reach the log through it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::BackgroundDone(done) => done.name(),
+            Self::Tick => "Tick",
+            Self::RawKey(..) => "RawKey",
+            Self::Mouse(..) => "Mouse",
+            Self::Resize => "Resize",
+            Self::FileChanged { .. } => "FileChanged",
+            Self::CreateProjectResult { .. } => "CreateProjectResult",
+            Self::ProjectStateLoaded { .. } => "ProjectStateLoaded",
+            Self::InitialStateLoaded { .. } => "InitialStateLoaded",
+            Self::ProjectSummaryLoaded { .. } => "ProjectSummaryLoaded",
+            Self::ProjectLoadFailed { .. } => "ProjectLoadFailed",
+            Self::WorktreesPruned { .. } => "WorktreesPruned",
+            Self::InstallDetected { .. } => "InstallDetected",
+            Self::WatcherReady { .. } => "WatcherReady",
+            Self::GitLogLoaded { .. } => "GitLogLoaded",
+            Self::PlanningGitignoreProbed { .. } => "PlanningGitignoreProbed",
+            Self::GitCommitDetailLoaded { .. } => "GitCommitDetailLoaded",
+            Self::SessionsDetected { .. } => "SessionsDetected",
+            Self::SessionLocationsResolved { .. } => "SessionLocationsResolved",
+            Self::ArchiveMilestonesDiscovered { .. } => "ArchiveMilestonesDiscovered",
+            Self::ArchiveLoaded { .. } => "ArchiveLoaded",
+            Self::LauncherMarkersRescanned { .. } => "LauncherMarkersRescanned",
+            Self::AgentsScanned { .. } => "AgentsScanned",
+            Self::LauncherRunsRefreshed { .. } => "LauncherRunsRefreshed",
+            Self::LauncherRunRefreshed { .. } => "LauncherRunRefreshed",
+            Self::LauncherMarkerScanned { .. } => "LauncherMarkerScanned",
+            Self::OwnerDigestLoaded { .. } => "OwnerDigestLoaded",
+            Self::OwnerDigestFailed { .. } => "OwnerDigestFailed",
+            Self::LauncherStopRequested { .. } => "LauncherStopRequested",
+            Self::LauncherStopped { .. } => "LauncherStopped",
+            Self::OwnerAcknowledged { .. } => "OwnerAcknowledged",
+            Self::ClipboardCopied { .. } => "ClipboardCopied",
+            Self::DriverSteerRequested { .. } => "DriverSteerRequested",
+            Self::DriverSteered { .. } => "DriverSteered",
+            Self::DriverEditRequested { .. } => "DriverEditRequested",
+            Self::DriverEditReady { .. } => "DriverEditReady",
+            Self::DriverEditStale { .. } => "DriverEditStale",
+            Self::DriverEditFailed { .. } => "DriverEditFailed",
+            Self::DriverEditReopen { .. } => "DriverEditReopen",
+            Self::DriverEditApply { .. } => "DriverEditApply",
+            Self::DriverEditDone { .. } => "DriverEditDone",
+            Self::DriverEditDiscard { .. } => "DriverEditDiscard",
+            Self::DriverEditDiscarded { .. } => "DriverEditDiscarded",
+            Self::DriverLaunchPreflightRequested { .. } => "DriverLaunchPreflightRequested",
+            Self::DriverLaunchPreflighted { .. } => "DriverLaunchPreflighted",
+            Self::DriverLaunchRequested { .. } => "DriverLaunchRequested",
+            Self::DriverNewRunRequested { .. } => "DriverNewRunRequested",
+            Self::DriverNewRunCreated { .. } => "DriverNewRunCreated",
+            Self::DriverNewRunChecked { .. } => "DriverNewRunChecked",
+            Self::DriverNewRunLeft { .. } => "DriverNewRunLeft",
+            Self::DriverLaunched { .. } => "DriverLaunched",
+            Self::OneoffTodosRequested { .. } => "OneoffTodosRequested",
+            Self::OneoffTodosListed { .. } => "OneoffTodosListed",
+            Self::OneoffRunRequested { .. } => "OneoffRunRequested",
+            Self::OneoffRunStarted { .. } => "OneoffRunStarted",
+            Self::OneoffCommandRequested { .. } => "OneoffCommandRequested",
+            Self::OneoffResumeRequested { .. } => "OneoffResumeRequested",
+            Self::OneoffRecycled { .. } => "OneoffRecycled",
+            Self::OneoffCommandDone { .. } => "OneoffCommandDone",
+            Self::OneoffViewerOpen { .. } => "OneoffViewerOpen",
+            Self::OneoffDiffRequested { .. } => "OneoffDiffRequested",
+            Self::OneoffDiffLoaded { .. } => "OneoffDiffLoaded",
+            Self::OneoffDiffExportRequested { .. } => "OneoffDiffExportRequested",
+            Self::OneoffDiffExported { .. } => "OneoffDiffExported",
+            Self::OneoffStreamBatch { .. } => "OneoffStreamBatch",
+            Self::OneoffInjectRequested { .. } => "OneoffInjectRequested",
+            Self::OneoffInjectDone { .. } => "OneoffInjectDone",
+            Self::OneoffStatusRefreshed { .. } => "OneoffStatusRefreshed",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -614,5 +695,19 @@ mod tests {
             },
         };
         assert!(matches!(steered.clone(), Action::DriverSteered { .. }));
+    }
+
+    #[test]
+    fn the_name_of_a_key_action_does_not_contain_the_key() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        for code in [KeyCode::Char('z'), KeyCode::Char('7'), KeyCode::Enter] {
+            let key = Action::RawKey(KeyEvent::new(code, KeyModifiers::CONTROL));
+            assert_eq!(key.name(), "RawKey");
+        }
+        assert_eq!(Action::Tick.name(), "Tick");
+        let copied = Action::ClipboardCopied {
+            outcome: "secret".to_string(),
+        };
+        assert_eq!(copied.name(), "ClipboardCopied");
     }
 }

@@ -23,6 +23,7 @@
 //! value one element), [`ack_request`] adds the launcher, and [`run_ack`] runs it
 //! with the workstream and session selectors removed from the environment.
 
+use crate::background::Job;
 use crate::session_detector::ClaudeSession;
 use crate::state_reader::owner_items::{
     dir_token, handoff_no_command_reason, is_command_token, is_phase_argument, is_workstream_name,
@@ -130,9 +131,9 @@ pub(crate) fn focus_status(focus_message: String, command: &RunCommand) -> Strin
 }
 
 /// The real action behind `v` (D-12): focus the live session or launch a new one.
-/// **Called only from key arms**; tests drive [`run_group`] with a recording
+/// **Called only from [`run_in_background`]**; tests drive [`run_group`] with a recording
 /// closure instead, so none of them touches a multiplexer or a terminal.
-pub(crate) fn launch_real(plan: &RunPlan) -> String {
+fn launch_real(plan: &RunPlan) -> String {
     // Under test the plan is recorded and nothing starts (quick 261119-f5b, I-19):
     // the row menu and the footer tests press `v` through the real key arm.
     #[cfg(test)]
@@ -149,6 +150,23 @@ pub(crate) fn launch_real(plan: &RunPlan) -> String {
     #[cfg(not(test))]
     {
         launch_run_real(plan)
+    }
+}
+
+/// `v` in a key arm. `press` finds the plan and hands it to its second argument, or says
+/// why there is none; the plan is then launched off the UI thread.
+pub(crate) fn run_in_background(
+    ctx: &mut AppContext,
+    press: impl FnOnce(&mut AppContext, &mut dyn FnMut(&RunPlan) -> String) -> ScreenAction,
+) -> ScreenAction {
+    let mut chosen = None;
+    let action = press(ctx, &mut |plan| {
+        chosen = Some(plan.clone());
+        format!("Starting {} in {}", plan.command, plan.alias)
+    });
+    match chosen {
+        Some(plan) => super::session_open::open_session(ctx, move || launch_real(&plan)),
+        None => action,
     }
 }
 
@@ -244,17 +262,43 @@ fn read_capped(source: impl std::io::Read, cap: u64) -> Option<Vec<u8>> {
     (u64::try_from(bytes.len()).ok()? <= cap).then_some(bytes)
 }
 
-/// The text of `file` of project `alias`, read on the key press through
-/// [`read_owner_file`] (containment to `.planning/`, [`MAX_VIEW_BYTES`] cap), or
-/// the status line that says why not. The one copy of the read and of its
-/// refusal strings, shared by `o` and by Enter on a check or file line.
-fn read_for_view(ctx: &AppContext, alias: &str, file: &str) -> Result<String, String> {
+/// What is left to do for a key once its row was looked up: usually a background job whose
+/// answer opens a screen.
+pub(crate) type KeyJob = Box<dyn FnOnce(&mut AppContext) -> ScreenAction>;
+
+const READ_FILE: Job = Job::read("read owner file").one_at_a_time("Still opening a file");
+
+/// The job that opens the viewer on `file` of project `alias`, or the status line that
+/// says why not. The text is read through [`read_owner_file`] (containment to
+/// `.planning/`, [`MAX_VIEW_BYTES`] cap). `line` finds the line to show in it. The one
+/// copy of the read and of its refusal strings, shared by `o` and by Enter on a check or
+/// file line.
+fn view_file(
+    ctx: &AppContext,
+    alias: &str,
+    file: &str,
+    line: impl FnOnce(&str) -> Option<usize> + Send + 'static,
+) -> Result<KeyJob, String> {
     if file.is_empty() {
         return Err("Cannot open this row: no source file".to_owned());
     }
-    let not_readable = || format!("Cannot open {}: not readable", shown(file));
-    let project = ctx.config.projects.get(alias).ok_or_else(not_readable)?;
-    read_owner_file(&project.path, file).ok_or_else(not_readable)
+    let refusal = format!("Cannot open {}: not readable", shown(file));
+    let Some(project) = ctx.config.projects.get(alias) else {
+        return Err(refusal);
+    };
+    let (root, alias, file) = (project.path.clone(), alias.to_owned(), file.to_owned());
+    Ok(Box::new(move |ctx| {
+        ctx.run_in_background(READ_FILE, move || {
+            let screen = read_owner_file(&root, &file).map(|text| {
+                let screen = OwnerFileViewScreen::new(&alias, &file, &text);
+                screen.at_line(line(&text))
+            });
+            Box::new(move |_| match screen {
+                Some(screen) => ScreenAction::Push(Box::new(screen)),
+                None => ScreenAction::SetStatusMessage(refusal),
+            })
+        })
+    }))
 }
 
 /// Why `o` cannot open a row whose source files are `files`, or `None` when
@@ -282,7 +326,7 @@ pub(crate) fn merged_ack_refusal(files: usize) -> String {
     format!("{files} files behind this row: press g to pick a file in the Owner block, then A")
 }
 
-/// `o` (D-08): read the file behind a row and push the read-only viewer, or the
+/// `o` (D-08): open the file behind a row in the read-only viewer, or the
 /// status line that says why not. `files` are the row's distinct source files
 /// (one for a group, several for a BLOCKED aggregate). **Called from key arms
 /// only**: the read happens on the key press, never on the render path, and
@@ -292,7 +336,7 @@ pub(crate) fn open_target(
     ctx: &AppContext,
     alias: &str,
     files: &[String],
-) -> Result<ScreenAction, String> {
+) -> Result<KeyJob, String> {
     if let Some(message) = open_files_refusal(files) {
         return Err(message);
     }
@@ -300,10 +344,7 @@ pub(crate) fn open_target(
     let [file] = files.as_slice() else {
         return Err("Cannot open this row: no source file".to_owned());
     };
-    let text = read_for_view(ctx, alias, file)?;
-    Ok(ScreenAction::Push(Box::new(OwnerFileViewScreen::new(
-        alias, file, &text,
-    ))))
+    view_file(ctx, alias, file, |_| None)
 }
 
 /// Enter on a check or a `file PATH` line (quick 261118-u4e, I-2): read `file` of
@@ -317,12 +358,11 @@ pub(crate) fn open_at(
     file: &str,
     group: Option<&OwnerGroup>,
     item: Option<&OwnerItem>,
-) -> Result<ScreenAction, String> {
-    let text = read_for_view(ctx, alias, file)?;
-    let at = target_line(&text, group, item);
-    Ok(ScreenAction::Push(Box::new(
-        OwnerFileViewScreen::new(alias, file, &text).at_line(at),
-    )))
+) -> Result<KeyJob, String> {
+    let (group, item) = (group.cloned(), item.cloned());
+    view_file(ctx, alias, file, move |text| {
+        target_line(text, group.as_ref(), item.as_ref())
+    })
 }
 
 /// The file Enter on `item` opens: the item's own path for a role handoff's
@@ -858,19 +898,26 @@ pub(crate) fn fold_copy(
 /// an OSC 52 sequence handed to the main loop. The OSC 52 status says what is
 /// true: the sequence was sent and the terminal must allow it.
 pub(crate) fn copy(ctx: &mut AppContext, text: String, lines: usize) -> ScreenAction {
-    ctx.needs_redraw = true;
-    if let Some(tool) = crate::clipboard::pick_tool(&clipboard_probes()) {
-        start_native_copy(ctx, tool, text, lines);
-        return ScreenAction::None;
-    }
-    ctx.status_message = Some((
-        format!(
-            "Sent {} to the terminal clipboard (OSC 52; the terminal must allow it)",
-            line_count(lines)
-        ),
-        std::time::Instant::now(),
-    ));
-    ScreenAction::WriteOsc52(crate::clipboard::osc52(&text))
+    const FIND_TOOL: Job =
+        Job::read("find clipboard tool").one_at_a_time("Already copying; wait for it to finish");
+    ctx.run_in_background(FIND_TOOL, move || {
+        let tool = crate::clipboard::pick_tool(&clipboard_probes());
+        Box::new(move |ctx| {
+            ctx.needs_redraw = true;
+            if let Some(tool) = tool {
+                start_native_copy(ctx, tool, text, lines);
+                return ScreenAction::None;
+            }
+            ctx.status_message = Some((
+                format!(
+                    "Sent {} to the terminal clipboard (OSC 52; the terminal must allow it)",
+                    line_count(lines)
+                ),
+                std::time::Instant::now(),
+            ));
+            ScreenAction::WriteOsc52(crate::clipboard::osc52(&text))
+        })
+    })
 }
 
 #[cfg(not(test))]
@@ -944,6 +991,29 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// What pressing the key of `job` ends in, its reads included. `ctx` has no event channel,
+/// so nothing goes to another thread. A message in the status line is an `Err`.
+#[cfg(test)]
+pub(crate) fn opened(
+    ctx: &mut AppContext,
+    job: impl FnOnce(&AppContext) -> Result<KeyJob, String>,
+) -> Result<ScreenAction, String> {
+    match job(ctx)?(ctx) {
+        ScreenAction::SetStatusMessage(message) => Err(message),
+        action => Ok(action),
+    }
+}
+
+/// [`ack_request`] with its reads done at once.
+#[cfg(test)]
+pub(crate) fn ack_request_now(
+    ctx: &AppContext,
+    alias: &str,
+    group: &OwnerGroup,
+) -> Result<AckRequest, String> {
+    ack_request(ctx, alias, group)?()
+}
+
 /// Make `ack_request` on this thread resolve `launcher` instead of searching the
 /// machine (`None` is "no gsd-tools installed").
 #[cfg(test)]
@@ -1011,88 +1081,110 @@ pub(crate) fn ack_refusal(ctx: &AppContext, alias: &str, group: &OwnerGroup) -> 
 }
 
 /// Everything `A` needs before it may open the popup, or the status line that
-/// says why not (D-14, D-15). Reads one small pointer file on the key press.
+/// says why not (D-14, D-15). What the digest and the state decide is decided here; the
+/// answer reads the pointer file and looks for gsd-tools, so it runs in the background.
 pub(crate) fn ack_request(
     ctx: &AppContext,
     alias: &str,
     group: &OwnerGroup,
-) -> Result<AckRequest, String> {
+) -> Result<impl FnOnce() -> Result<AckRequest, String> + Send + 'static, String> {
     let (path, state, digest) = ack_inputs(ctx, alias)?;
-    let target = ack_target_for(alias, state, digest, group, active_workstream_is_set(path))?;
-    let launcher = resolve_launcher().ok_or_else(|| {
-        "gsd-tools.cjs not found. Install: npx -y @opengsd/gsd-core@latest --claude --local"
-            .to_owned()
-    })?;
-    if launcher.program == "node" && !on_path(std::env::var_os("PATH").as_deref(), "node") {
-        return Err("Cannot acknowledge: node not found on PATH".to_owned());
-    }
-    let mut argv = launcher.prefix_args.clone();
-    argv.extend(ack_args(&target));
-    Ok(AckRequest {
-        alias: alias.to_owned(),
-        cwd: path.to_path_buf(),
-        program: launcher.program,
-        argv,
-        target,
-        key: InboxKey {
-            alias: alias.to_owned(),
-            key: GroupKey::of(group),
-        },
+    let target = ack_target_for(alias, state, digest, group, false)?;
+    let with_workstream_set = ack_target_for(alias, state, digest, group, true);
+    let cwd = path.to_path_buf();
+    let alias = alias.to_owned();
+    let key = InboxKey {
+        alias: alias.clone(),
+        key: GroupKey::of(group),
+    };
+    Ok(move || {
+        if active_workstream_is_set(&cwd) {
+            with_workstream_set?;
+        }
+        let launcher = resolve_launcher().ok_or_else(|| {
+            "gsd-tools.cjs not found. Install: npx -y @opengsd/gsd-core@latest --claude --local"
+                .to_owned()
+        })?;
+        if launcher.program == "node" && !on_path(std::env::var_os("PATH").as_deref(), "node") {
+            return Err("Cannot acknowledge: node not found on PATH".to_owned());
+        }
+        let mut argv = launcher.prefix_args;
+        argv.extend(ack_args(&target));
+        Ok(AckRequest {
+            alias,
+            cwd,
+            program: launcher.program,
+            argv,
+            target,
+            key,
+        })
     })
 }
 
 /// `A` (D-14, D-16) on `group` of `alias`: the popup over `host`, or the status
 /// line that says why not. Both the inbox and the Owner block call it, so the
 /// refusals, the busy rule and the popup are the same on both surfaces. **Called
-/// from key arms only**: it reads one pointer file and starts nothing.
+/// from key arms only**; it starts nothing.
 pub(crate) fn ack_open(
     ctx: &AppContext,
     alias: &str,
     group: &OwnerGroup,
     host: AckHost,
-) -> Result<ScreenAction, String> {
+) -> Result<KeyJob, String> {
+    const PREPARE: Job =
+        Job::read("prepare acknowledge").one_at_a_time("Still preparing the last one");
     let request = ack_request(ctx, alias, group)?;
-    let name = request.target.name().to_owned();
-    if ctx
-        .owner_ack_busy
-        .contains(&(alias.to_owned(), request.target.rel_file.clone()))
-    {
-        return Err(format!("Already acknowledging {name}"));
-    }
-    Ok(ScreenAction::Push(Box::new(AckConfirmScreen::new(
-        host, request,
-    ))))
+    Ok(Box::new(move |ctx| {
+        ctx.run_in_background(PREPARE, move || {
+            let request = request();
+            Box::new(move |ctx| match request {
+                Ok(request) => {
+                    let file = (request.alias.clone(), request.target.rel_file.clone());
+                    if ctx.owner_ack_busy.contains(&file) {
+                        let name = request.target.name();
+                        let message = format!("Already acknowledging {name}");
+                        return ScreenAction::SetStatusMessage(message);
+                    }
+                    ScreenAction::Push(Box::new(AckConfirmScreen::new(host, request)))
+                }
+                Err(message) => ScreenAction::SetStatusMessage(message),
+            })
+        })
+    }))
 }
 
 /// Yes re-checks what the popup showed (T-37-20): the group, found again by its
 /// identity, must still resolve to the same target under the project's current
 /// state and active-workstream pointer. Only the item count may differ, because a
 /// refresh while the popup is open can change it without changing the file.
+///
+/// The answer reads the pointer file. It belongs in the job that runs the command, so
+/// that nothing comes in between.
 pub(crate) fn ack_recheck(
     ctx: &AppContext,
     req: &AckRequest,
     group: &OwnerGroup,
-) -> Result<(), String> {
+) -> Result<impl FnOnce() -> Result<(), String> + Send + 'static, String> {
     let gone = || "Group is no longer listed; nothing acknowledged".to_owned();
     let project = ctx.config.projects.get(&req.alias).ok_or_else(gone)?;
     let state = ctx.project_states.get(&req.alias).ok_or_else(gone)?;
     let digest = ctx.owner_digest(&req.alias).ok_or_else(gone)?;
-    let now = ack_target_for(
-        &req.alias,
-        state,
-        digest,
-        group,
-        active_workstream_is_set(&project.path),
-    )?;
+    let now = ack_target_for(&req.alias, state, digest, group, false)?;
+    let with_workstream_set = ack_target_for(&req.alias, state, digest, group, true);
     let same = AckTarget {
         items: req.target.items,
         ..now
     } == req.target;
-    if same {
-        Ok(())
-    } else {
-        Err("The file changed since the popup opened; nothing acknowledged".to_owned())
+    if !same {
+        return Err("The file changed since the popup opened; nothing acknowledged".to_owned());
     }
+    let root = project.path.clone();
+    Ok(move || {
+        if active_workstream_is_set(&root) {
+            with_workstream_set?;
+        }
+        Ok(())
+    })
 }
 
 /// The status line for a finished child (D-16, RESEARCH Pitfall 7): done on exit
@@ -1577,41 +1669,51 @@ mod tests {
 
     #[test]
     fn open_target_pushes_the_viewer_or_says_why_not() {
-        let (_dir, ctx) = project_with_uat("alder-api");
+        let (_dir, mut ctx) = project_with_uat("alder-api");
         let one = vec![".planning/phases/24-x/24-UAT.md".to_owned()];
-        let Ok(ScreenAction::Push(screen)) = open_target(&ctx, "alder-api", &one) else {
+        let Ok(ScreenAction::Push(screen)) =
+            opened(&mut ctx, |ctx| open_target(ctx, "alder-api", &one))
+        else {
             panic!("a readable file pushes the viewer");
         };
         assert_eq!(screen.name(), "owner_file_view");
         let missing = vec![".planning/phases/24-x/gone.md".to_owned()];
         assert_eq!(
-            open_target(&ctx, "alder-api", &missing).err().as_deref(),
+            opened(&mut ctx, |ctx| open_target(ctx, "alder-api", &missing))
+                .err()
+                .as_deref(),
             Some("Cannot open .planning/phases/24-x/gone.md: not readable")
         );
         assert_eq!(
-            open_target(&ctx, "nobody", &one).err().as_deref(),
+            opened(&mut ctx, |ctx| open_target(ctx, "nobody", &one))
+                .err()
+                .as_deref(),
             Some("Cannot open .planning/phases/24-x/24-UAT.md: not readable")
         );
         // A hostile file name is escaped in the message.
         let hostile = vec![".planning/\u{1b}[2J.md".to_owned()];
-        let message = open_target(&ctx, "alder-api", &hostile).err().unwrap();
+        let message = opened(&mut ctx, |ctx| open_target(ctx, "alder-api", &hostile))
+            .err()
+            .unwrap();
         assert!(!message.chars().any(char::is_control), "{message:?}");
     }
 
     #[test]
     fn a_blocked_row_over_two_files_points_at_the_file_lines() {
-        let (_dir, ctx) = project_with_uat("alder-api");
+        let (_dir, mut ctx) = project_with_uat("alder-api");
         let two = vec![
             ".planning/phases/24-x/24-UAT.md".to_owned(),
             ".planning/phases/24-x/24-VERIFICATION.md".to_owned(),
         ];
         assert_eq!(
-            open_target(&ctx, "alder-api", &two).err().as_deref(),
+            opened(&mut ctx, |ctx| open_target(ctx, "alder-api", &two))
+                .err()
+                .as_deref(),
             Some("2 files behind this row: expand it and press Enter on a file line")
         );
         // Duplicates and blanks do not count as files.
         let dup = vec![".planning/phases/24-x/24-UAT.md".to_owned(), String::new()];
-        assert!(open_target(&ctx, "alder-api", &dup).is_ok());
+        assert!(opened(&mut ctx, |ctx| open_target(ctx, "alder-api", &dup)).is_ok());
     }
 
     // ---- Enter on a check or file line: target_line and open_at (quick 261118-u4e) ----
@@ -1728,29 +1830,48 @@ mod tests {
 
     #[test]
     fn enter_open_pushes_the_viewer_at_the_line_or_says_why_not() {
-        let (_dir, ctx) = project_with_uat("alder-api");
+        let (_dir, mut ctx) = project_with_uat("alder-api");
         let file = ".planning/phases/24-x/24-UAT.md";
-        let Ok(ScreenAction::Push(screen)) = open_at(&ctx, "alder-api", file, None, None) else {
+        let Ok(ScreenAction::Push(screen)) =
+            opened(&mut ctx, |ctx| open_at(ctx, "alder-api", file, None, None))
+        else {
             panic!("a readable file pushes the viewer");
         };
         assert_eq!(screen.name(), "owner_file_view");
         assert_eq!(
-            open_at(&ctx, "alder-api", "", None, None).err().as_deref(),
+            opened(&mut ctx, |ctx| open_at(ctx, "alder-api", "", None, None))
+                .err()
+                .as_deref(),
             Some("Cannot open this row: no source file")
         );
         assert_eq!(
-            open_at(&ctx, "alder-api", ".planning/gone.md", None, None)
-                .err()
-                .as_deref(),
+            opened(&mut ctx, |ctx| open_at(
+                ctx,
+                "alder-api",
+                ".planning/gone.md",
+                None,
+                None
+            ))
+            .err()
+            .as_deref(),
             Some("Cannot open .planning/gone.md: not readable")
         );
         assert_eq!(
-            open_at(&ctx, "nobody", file, None, None).err().as_deref(),
+            opened(&mut ctx, |ctx| open_at(ctx, "nobody", file, None, None))
+                .err()
+                .as_deref(),
             Some("Cannot open .planning/phases/24-x/24-UAT.md: not readable")
         );
         // Containment is the same read path as `o` (T-u4e-01).
         let escape = "../../../../etc/passwd";
-        assert!(open_at(&ctx, "alder-api", escape, None, None).is_err());
+        assert!(opened(&mut ctx, |ctx| open_at(
+            ctx,
+            "alder-api",
+            escape,
+            None,
+            None
+        ))
+        .is_err());
     }
 
     // ---- `A`: the acknowledge argv, its refusals and its child (37-06) ----
@@ -2148,15 +2269,15 @@ mod tests {
         ctx.owner_digests.insert("alder-api".to_owned(), digest);
         force_launcher(None);
         assert_eq!(
-            ack_request(&ctx, "alder-api", &g).err().as_deref(),
+            ack_request_now(&ctx, "alder-api", &g).err().as_deref(),
             Some("gsd-tools.cjs not found. Install: npx -y @opengsd/gsd-core@latest --claude --local")
         );
         assert_eq!(
-            ack_request(&ctx, "nobody", &g).err().as_deref(),
+            ack_request_now(&ctx, "nobody", &g).err().as_deref(),
             Some("Cannot acknowledge: nobody is not a registered project")
         );
         force_launcher(Some(test_launcher()));
-        let request = ack_request(&ctx, "alder-api", &g).expect("a launcher resolves");
+        let request = ack_request_now(&ctx, "alder-api", &g).expect("a launcher resolves");
         assert_eq!(request.program, "gsd-tools");
         assert_eq!(request.cwd, ctx.config.projects["alder-api"].path);
         assert_eq!(request.argv[..2], expect_args(&[])[..]);
@@ -2228,7 +2349,7 @@ mod tests {
             },
         );
         force_launcher(Some(test_launcher()));
-        let mut request = ack_request(&ctx, "alder-api", &g).unwrap();
+        let mut request = ack_request_now(&ctx, "alder-api", &g).unwrap();
         request.program = "sh".to_owned();
         request.argv = vec!["-c".to_owned(), "exit 0".to_owned()];
         assert_eq!(
@@ -2262,7 +2383,7 @@ mod tests {
             },
         );
         force_launcher(Some(test_launcher()));
-        let mut request = ack_request(&ctx, "alder-api", &g).unwrap();
+        let mut request = ack_request_now(&ctx, "alder-api", &g).unwrap();
         request.program = "/nonexistent/program".to_owned();
         let line = run_ack(&request);
         assert!(

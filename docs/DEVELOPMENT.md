@@ -154,9 +154,8 @@ lost rather than crashing the binary.
 
 ### Filtering log output
 
-`main.rs` installs `EnvFilter::from_default_env()` on the subscriber, so the
-file appender honors `RUST_LOG`. With no `RUST_LOG` set, the default filter is
-empty and only `ERROR`-level events are recorded. Examples:
+The file appender honors `RUST_LOG`. With no `RUST_LOG` set, or an empty one, the
+filter is `error,gsd_meta_manager=warn` (`DEFAULT_LOG_FILTER` in `main.rs`). Examples:
 
 ```bash
 RUST_LOG=debug cargo run                       # everything at debug+
@@ -172,12 +171,28 @@ Tail the log in a separate terminal while the TUI runs:
 tail -F ~/.local/share/gsd-meta-manager/gsd-meta-manager.log
 ```
 
+### A frozen screen
+
+One thread handles every key and draws every frame. When an update or a draw takes
+more than 100 ms the log has a warning that names it:
+
+```bash
+grep "slow UI step" ~/.local/share/gsd-meta-manager/gsd-meta-manager.log*
+```
+
+Move the slow part into `AppContext::run_in_background` (`src/background.rs`; see
+[The UI Thread Never Blocks](ARCHITECTURE.md#the-ui-thread-never-blocks)).
+`cargo test --test ui_thread_blocking_guard` fails when code in `src/app.rs` or
+`src/ui/` calls something that blocks without handing it off. A new helper that
+blocks belongs in the list `HELPERS` of that test.
+
 ### Panics and error reports
 
-`color-eyre` is installed as the panic/report handler before the TUI starts. The
-terminal restore step lives in `tui::restore()` (called from `main`), but if a
-panic happens before that runs, the terminal may be left in raw mode. Recover
-with `reset` or `stty sane`.
+`color-eyre` is installed as the panic/report handler before the TUI starts. A
+panic on the thread that draws restores the terminal (`src/tui.rs`) and then
+prints the report. A panic on any other thread is only written to the log and the
+app runs on. If a terminal is left in raw mode all the same, for example after a
+`kill -9`, recover with `reset` or `stty sane`.
 
 ### Common debugging workflow
 

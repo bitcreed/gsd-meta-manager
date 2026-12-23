@@ -8,8 +8,9 @@ projects into one dashboard. It reads each project's `.planning/` directory from
 dashboard itself never invokes Claude or any GSD command), watches those directories for
 filesystem changes via `notify`, and renders an interactive ratatui interface backed by
 crossterm. The architecture is an asynchronous, message-driven event loop: terminal input,
-filesystem events, periodic ticks, and background I/O completions all funnel into a single
-`tokio::sync::mpsc::UnboundedReceiver<Action>` that drives state mutation and re-render decisions.
+filesystem events, periodic ticks, and background I/O completions all reach one loop that drives
+state mutation and re-render decisions. That loop is the UI thread, and it never waits for a disk,
+a lock or a child process (see [The UI Thread Never Blocks](#the-ui-thread-never-blocks)).
 
 The same binary also carries a set of synchronous, non-TUI entry points that start and control
 sandboxed headless agent sessions: `driver` (a long-running sandboxed driver for a project),
@@ -24,7 +25,9 @@ under [Sandboxed Agent Runs](#sandboxed-agent-runs).
 graph TD
     main[main.rs<br/>sync dispatch, then tokio runtime + TUI loop]
     cli[cli.rs<br/>clap subcommands]
+    input[input.rs<br/>terminal reader thread]
     eventbus[event.rs<br/>EventBus]
+    background[background.rs<br/>read and write lanes]
     mloop[main_loop.rs<br/>pump: select! biased]
     watcher[watcher.rs<br/>FileWatcher / notify]
     sessions[session_detector.rs<br/>/proc scan]
@@ -47,10 +50,13 @@ graph TD
     main --> eventbus
     main --> mloop
     main --> startup
-    startup -->|detached thread| watcher
+    startup --> watcher
     startup -->|detached thread| sessions
     startup --> loader
+    input -->|InputMsg| mloop
     eventbus -->|Action| mloop
+    app -->|run_in_background| background
+    background -->|BackgroundDone| eventbus
     mloop --> app
     watcher -->|FileChanged| eventbus
     sessions -->|SessionsDetected| eventbus
@@ -101,18 +107,22 @@ waits on exit for blocking tasks that have started, and `q` must not wait for a 
 
 A typical update cycle proceeds as follows:
 
-1. **Source emits an event.** One of three producers pushes an `Action` onto the channel
-   created in `event.rs`:
-   - `EventBus::spawn_crossterm_reader` reads `crossterm::event::EventStream` and maps
-     key / mouse / resize events into `Action::RawKey` / `Action::Mouse` / `Action::Resize`.
-   - `EventBus::spawn_tick` fires `Action::Tick` every 250ms (`spawn_tick(250)` in `main.rs`).
-   - `FileWatcher` (in `watcher.rs`) uses `notify_debouncer_full` with a 200ms debounce window;
-     each batch is reduced to unique project roots via `extract_project_root`, then sent as
-     `Action::FileChanged { project_path }`.
-2. **Main loop receives the action.** `run_tui_loop` in `main.rs` calls `main_loop::pump`,
-   whose `tokio::select!` is `biased;`: arm 1 awaits `rx.recv()` and calls `app.update(action)`
-   (input is never queued behind other traffic), arm 2 is a 16ms redraw timer
-   (`REDRAW_INTERVAL`) so the loop can progress when no message arrives.
+1. **Source emits an event.** Each kind of source has its own channel, created in `event.rs`:
+   - The terminal reader (`EventBus::spawn_input_reader`, `input.rs`) is a thread that maps key /
+     mouse / resize events into `Action::RawKey` / `Action::Mouse` / `Action::Resize` and stamps
+     each with the time it was read. When reading fails for good it sends
+     `InputMsg::TerminalLost`.
+   - Everything else sends an `Action` into the unbounded action channel. `FileWatcher` (in
+     `watcher.rs`) uses `notify_debouncer_full` with a 200ms debounce window; events that change
+     nothing (opening, reading and closing a file, attribute changes) are dropped, the rest is
+     reduced to unique project roots and sent as `Action::FileChanged { project_path }`.
+   - `EventBus::spawn_tick` fires `Action::Tick` every 250ms (`spawn_tick(250)` in `main.rs`) into
+     a channel with one slot, so a stall leaves one tick behind and not one per 250ms.
+2. **Main loop receives the message.** `run_tui_loop` in `main.rs` calls `main_loop::pump`,
+   whose `tokio::select!` is `biased;`: input first, then actions, then the tick, then a 16ms
+   redraw timer (`REDRAW_INTERVAL`). One call applies what is queued, each kind within a time box,
+   and the loop draws once afterwards. Waiting input ends the batch of actions, so a key never
+   queues behind background traffic.
 3. **State is mutated.** `App::update` matches the action variant and either mutates `AppContext`
    directly (e.g. setting `status_message`) or schedules background work. For `FileChanged`, it
    debounces per-alias (500ms minimum between refreshes) and asks the loader for a re-parse. A loader
@@ -150,8 +160,10 @@ A typical update cycle proceeds as follows:
   `OneoffResumeRequested`, `OneoffCommandDone`, `OneoffViewerOpen`, `OneoffDiff*`,
   `OneoffDiffExport*`, `OneoffStreamBatch`, `OneoffInject*`, `OneoffStatusRefreshed`).
   All side effects flow through this enum.
-- **`EventBus` (`src/event.rs`)** — Owns the `mpsc::UnboundedSender<Action>` and
-  `mpsc::UnboundedReceiver<Action>`. Spawns the crossterm reader and tick task.
+- **`EventBus` (`src/event.rs`)** — Owns the channels (input, actions, tick) and spawns the
+  terminal reader, the tick task and the hang-up listener.
+- **`Job` and `AppContext::run_in_background` (`src/background.rs`)** — The one way to hand work
+  off the UI thread.
 - **`main_loop::pump` (`src/main_loop.rs`)** — The testable core of the event loop, kept in the
   library (not the binary) so its priority ordering can be unit-tested without a terminal.
 - **`App` (`src/app.rs`)** — Top-level state holder: `should_quit`, `needs_redraw`, `ctx`
@@ -175,9 +187,13 @@ A typical update cycle proceeds as follows:
   `paused` / `stale_handoff` are decided once in the parser, so no consumer re-judges a HANDOFF.
 - **`ProjectSummary` (`src/state_reader/summary.rs`)** — What STATE.md and ROADMAP.md decide alone:
   the first step of the full parse, shown in a dashboard row until the full state replaces it.
-- **`FileWatcher` (`src/watcher.rs`)** — Wraps a `notify_debouncer_full::Debouncer` with a
-  200ms debounce. The callback extracts the project root (parent of `.planning/`) from each
-  changed path and emits one `Action::FileChanged` per unique root.
+- **`FileWatcher` (`src/watcher.rs`)** — A handle to a thread that owns a
+  `notify_debouncer_full::Debouncer` with a 200ms debounce. `watch` and `unwatch` only send that
+  thread a request, because notify's own calls wait for as long as it is busy walking a tree. The
+  callback extracts the project root (parent of `.planning/`) from each changed path and emits one
+  `Action::FileChanged` per unique root. A directory that does not exist yet, or that was deleted,
+  is looked for every 2s and watched when it appears. When the kernel reports lost events, every
+  project is watched anew and reported as changed.
 - **`ChangeTracker` (`src/change_tracker.rs`)** — In-memory log of status transitions and
   phase completions since launch. Not persisted (per design decision D-07).
 - **`ScreenAction::DispatchAction`** — Allows screens to enqueue arbitrary `Action`s back onto
@@ -197,8 +213,9 @@ State is **not** wrapped in `Arc<RwLock<...>>`. The app is single-threaded at th
 `App` and `AppContext` live on the main task and are mutated exclusively by `App::update`. All
 concurrency happens at the I/O boundary:
 
-- **Producers** (crossterm reader, tick task, watcher callback, loader threads, `spawn_blocking`
-  workers) own cloned `mpsc::UnboundedSender<Action>` handles and never touch `AppContext`.
+- **Producers** (terminal reader, tick task, watcher thread, loader threads, detached and
+  `spawn_blocking` workers) own cloned `mpsc::UnboundedSender<Action>` handles and never touch
+  `AppContext`.
 - **Consumer** is the single `run_tui_loop` task that owns the receiver and calls `update`.
 
 This is the classic Elm/Redux-style funnel: the channel itself provides the synchronization,
@@ -207,6 +224,46 @@ blocking I/O (git log queries, archive scans, one-off launches and landings) run
 `tokio::task::spawn_blocking`. Both send results back as `Action` variants — never mutating
 shared state from worker threads. `tests/async_blocking_guard.rs` mechanically checks that the
 synchronous launcher, `driverctl` and one-off code is not called from an `async fn`.
+
+## The UI Thread Never Blocks
+
+`App::update`, the key and mouse handlers and every render function run on one thread. If one of
+them waits, nothing is drawn and no key is handled, and the app looks frozen. So none of them reads
+or writes files, runs a process, waits on a channel or takes a lock that another thread may hold
+across I/O.
+
+**Handing work off.** `AppContext::run_in_background(job, work)` runs the closure `work` elsewhere.
+`work` returns a second closure, the effect, which comes back as `Action::BackgroundDone` and runs
+on the UI thread with `&mut AppContext`. The module documentation of `src/background.rs` has an
+example. There are two lanes:
+
+- *Reads* run in parallel on tokio's blocking pool.
+- *Writes* the user asked for (registry, queue, settings) run one after another on one thread, in
+  the order they were made. When the app quits it waits up to 5s for them.
+
+A job can be marked one-at-a-time (`Job::one_at_a_time`); a second request then only says that the
+first is still running. Child processes started by a job have a time limit, because the exit of the
+app waits for the blocking pool.
+
+**Late answers.** The user goes on while the work runs. An effect checks that what it changes is
+still shown; a cache that is kept per project may always be filled. If a screen was opened or closed
+since the request, the effect can no longer open or close one, or start the editor.
+
+**Stale input.** If the app does stall, keys pile up that were meant for what was on the screen
+before. A key that waited more than 750ms (`input::STALE_AFTER`) is dropped, and so is every stale
+key after it; the status line says how many were ignored. Ctrl-C, resizes and, in a text field, plain
+characters and Backspace are always kept.
+
+**Finding a stall.** An update or a draw that takes more than 100ms (`main_loop::SLOW`) is logged as
+a warning that names the action or screen. `tests/ui_thread_blocking_guard.rs` reads the source of
+`src/app.rs` and `src/ui/` and fails on a blocking call outside a hand-off.
+
+## Losing the Terminal
+
+When the terminal window or its session goes away, reads and draws fail with an I/O error or a
+SIGHUP arrives. The loop then ends normally: one warning in the log, pending writes are finished,
+exit code 0. Nothing more is written to the terminal that is gone. Should the loop not come back
+within 10s of a SIGHUP, the process is ended.
 
 ## Sandboxed Agent Runs
 
@@ -272,17 +329,19 @@ src/
 │                            envelope / driverctl / taskctl / bridge
 ├── driver_cli.rs, task_cli.rs, next_cli.rs, driverctl_cli.rs, taskctl_cli.rs
 │                            command bodies behind the non-TUI subcommands (binary-side)
-├── event.rs                 EventBus: crossterm reader + tick task + mpsc channel
+├── event.rs                 EventBus: the channels, the tick task, the hang-up listener
+├── input.rs                 terminal reader thread, and which late keys are dropped
 ├── main_loop.rs             pump(): the biased select! body of the TUI loop
 ├── startup.rs               first frame, initial load, background housekeeping
 ├── loader.rs                priority queue and threads that read project states
-├── tui.rs                   thin wrapper around ratatui::init / ratatui::restore
+├── background.rs            run_in_background(): work off the UI thread
+├── tui.rs                   terminal setup and restore, panic hook, bounded exit
 ├── action.rs                Action enum (all message variants)
 ├── app.rs                   App struct, App::update dispatcher, DetailSubView, filter logic
 ├── config.rs                Config / RegisteredProject / Preferences serde types + I/O
 ├── registry.rs              add/remove project validation, auto-register from sessions
 ├── launch_target.rs         resolve the CLI's positional <alias|path> target
-├── watcher.rs               FileWatcher around notify-debouncer-full
+├── watcher.rs               FileWatcher: a thread around notify-debouncer-full
 ├── session_detector.rs      /proc scan for active `claude` processes
 ├── multiplexer/             focus and launch inside a terminal multiplexer, or a GUI terminal
 │   ├── mod.rs               the MultiplexerBackend trait, detection and innermost ordering, the seam
@@ -347,20 +406,21 @@ The split between `state_reader/` (read-only `.planning/` parsing), `ui/screens/
 render), and the top-level orchestration modules (`app.rs`, `event.rs`, `watcher.rs`)
 keeps each layer independently testable. `lib.rs` exposes every module publicly so the
 integration test suite under `tests/` can drive the same code paths the binary uses. Source-walking
-guard tests (`async_blocking_guard`, `spawn_seam_guard`, `oneoff_runtime_seam_guard`,
+guard tests (`async_blocking_guard`, `ui_thread_blocking_guard`, `spawn_seam_guard`, `oneoff_runtime_seam_guard`,
 `agents_scan`) enforce the architectural boundaries above mechanically.
 
 ## Concurrency Model
 
-- **One async task per producer.** `tokio::spawn` is used for: the crossterm event stream
-  reader, the 250ms tick interval, and ad-hoc `spawn_blocking` workers for filesystem
-  reads, git commands, periodic session detection, and one-off launches, landings and diff reads.
+- **One thread or task per producer.** The terminal reader, the file watcher and the write lane
+  are threads of their own, the 250ms tick is a task. The session poll, the session locations and
+  the agents scan run on detached threads. `spawn_blocking` workers do other filesystem reads, git
+  commands, and one-off launches, landings and diff reads.
 - **Loader threads for projects.** 2 to 4 std threads take jobs from one priority queue behind a
   `Mutex` and `Condvar`, at most one job per project at a time. A panicking parse marks its project
   as failed and the thread goes on.
 - **One async task for the loop.** `run_tui_loop` runs to completion on the main `#[tokio::main]`
-  task. Each iteration calls `pump`, which handles at most one action (or a redraw tick), then
-  performs at most one render.
+  task. Each iteration calls `pump`, which handles what is queued for a bounded time (or a redraw
+  tick), then performs at most one render.
 - **No held locks across `.await`.** Because all shared state lives in `App` on the loop task
   and is never accessed off-task, the entire `tokio::sync::Mutex` vs `std::sync::Mutex`
   question is sidestepped.

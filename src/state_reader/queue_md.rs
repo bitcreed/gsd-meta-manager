@@ -236,14 +236,21 @@ fn smart_entry_command(launcher: &GsdToolsCmd, project_root: &Path) -> Command {
     cmd
 }
 
+/// How long `smart-entry` may take. It is a node start and a few file reads; past this
+/// the keyword heuristic answers.
+const SMART_ENTRY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Run `gsd-tools smart-entry --json` in `project_root` and parse its output.
 ///
 /// Returns `None` on launcher-resolution failure, spawn failure, non-zero
-/// exit, or parse failure. Never panics — every failure degrades to `None`
+/// exit, no answer within [`SMART_ENTRY_LIMIT`], or parse failure. Never panics — every failure degrades to `None`
 /// so the caller can fall back to the keyword heuristic.
 fn smart_entry_commands(project_root: &Path) -> Option<Vec<String>> {
     let launcher = resolve_gsd_tools(project_root)?;
-    let output = smart_entry_command(&launcher, project_root).output().ok()?;
+    let output = crate::bounded_output::stdout_within(
+        &mut smart_entry_command(&launcher, project_root),
+        SMART_ENTRY_LIMIT,
+    )?;
     if !output.status.success() {
         return None;
     }
@@ -351,18 +358,22 @@ pub fn save_queue(planning_dir: &Path, actions: &[QueuedAction]) -> anyhow::Resu
 /// the project has a resolvable launcher and smart-entry yields a non-empty
 /// list, that list is used; otherwise it falls back to the keyword heuristic.
 ///
-/// This runs on-demand (when building the suggestion list in response to a user
-/// action, not per-frame), so a brief synchronous subprocess is acceptable; any
-/// failure falls back to the keyword heuristic instantly.
-pub fn suggest_next_commands(state: &super::ProjectState) -> Vec<String> {
-    if !state.project_root.as_os_str().is_empty() {
-        if let Some(commands) = smart_entry_commands(&state.project_root) {
-            if !commands.is_empty() {
-                return commands;
-            }
-        }
+/// Any failure falls back to the keyword heuristic.
+///
+/// The answer is a closure, because `smart-entry` is a child process: `state` is read
+/// here, the closure runs in the background.
+pub fn suggest_next_commands(
+    state: &super::ProjectState,
+) -> impl FnOnce() -> Vec<String> + Send + 'static {
+    let root = state.project_root.clone();
+    let fallback = keyword_suggestions(state);
+    move || {
+        Some(root)
+            .filter(|root| !root.as_os_str().is_empty())
+            .and_then(|root| smart_entry_commands(&root))
+            .filter(|commands| !commands.is_empty())
+            .unwrap_or(fallback)
     }
-    keyword_suggestions(state)
 }
 
 /// gsd-core's status vocabulary key (`statusKey` in `state-document.cts`):
@@ -518,7 +529,7 @@ mod tests {
             completed_phases: 2,
             ..Default::default()
         };
-        let suggestions = suggest_next_commands(&state);
+        let suggestions = suggest_next_commands(&state)();
         assert!(suggestions[0].contains("discuss-phase 3"));
         assert!(suggestions.last().unwrap() == "/gsd-quick");
     }
@@ -530,7 +541,7 @@ mod tests {
             completed_phases: 3,
             ..Default::default()
         };
-        let suggestions = suggest_next_commands(&state);
+        let suggestions = suggest_next_commands(&state)();
         assert!(suggestions[0].contains("execute-phase 4"));
     }
 
@@ -713,7 +724,7 @@ mod tests {
             completed_phases: 5,
             ..Default::default()
         };
-        let suggestions = suggest_next_commands(&state);
+        let suggestions = suggest_next_commands(&state)();
         assert_eq!(suggestions[0], "/gsd-progress");
     }
 
@@ -746,7 +757,7 @@ mod tests {
             };
             assert_eq!(keyword_suggestions(&state), want, "status {status:?}");
             // No resolvable launcher (empty project_root) falls through to it.
-            assert_eq!(suggest_next_commands(&state), want, "status {status:?}");
+            assert_eq!(suggest_next_commands(&state)(), want, "status {status:?}");
         }
     }
 
@@ -859,7 +870,7 @@ mod tests {
             ..Default::default()
         };
         assert!(state.project_root.as_os_str().is_empty());
-        let suggestions = suggest_next_commands(&state);
+        let suggestions = suggest_next_commands(&state)();
         assert_eq!(suggestions, keyword_suggestions(&state));
         assert!(suggestions[0].contains("discuss-phase 2"));
     }

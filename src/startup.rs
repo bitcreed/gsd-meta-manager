@@ -127,7 +127,7 @@ impl App {
     }
 
     /// Start what is not about any one project's state. Nothing here blocks.
-    pub fn start_housekeeping(&self, launch: Option<&str>) {
+    pub fn start_housekeeping(&mut self, launch: Option<&str>) {
         // The one-off cleanup writes, so it stays on the blocking pool, whose
         // started tasks finish before the process ends.
         self.start_oneoff_recycle();
@@ -146,9 +146,8 @@ impl App {
             let _ = probes.send(Action::WorktreesPruned { entries });
             let global = detect_gsd_install(None, &InstallRoots::from_env());
             let _ = probes.send(Action::InstallDetected { global });
-            let sessions = crate::session_detector::detect_sessions();
-            let _ = probes.send(Action::SessionsDetected { sessions });
         });
+        self.poll_sessions();
 
         let projects = self.ctx.projects_launch_first(launch);
         let slot = self.ctx.loads.watcher_slot.clone();

@@ -634,6 +634,10 @@ pub(crate) fn parse_stat_ppid(stat: &str) -> Option<u32> {
     rest.split_whitespace().nth(1)?.parse::<u32>().ok()
 }
 
+/// How long one `tmux` or `herdr` call may take. They answer in milliseconds; a wedged
+/// server must not keep a background job, and with it the end of the app, waiting.
+const CLI_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The longest chain `ProcFs::chain` will walk. Bounds a cyclic or absurd chain.
 const PROC_CHAIN_MAX: usize = 64;
 
