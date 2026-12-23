@@ -1,6 +1,6 @@
 [package]
 name = "gsd-meta-manager"
-version = "2.7.0"
+version = "2.7.1"
 edition = "2021"
 # Resolver 3 is resolver 2 plus one rule: `cargo update` picks the newest
 # version whose declared `rust-version` fits the floor below. Without it, an

@@ -5,10 +5,10 @@ milestone_name: Owner Inbox
 current_phase: 39
 current_phase_name: Check actions through GSD
 status: verifying
-stopped_at: v2.7.0 released (release commit + annotated tag v2.7.0, pushed; tag push publishes to crates.io) — gsd-core 1.25.0 Sync, interim release inside the Owner Inbox milestone (now v2.8.0); Phase 39 ready to verify
+stopped_at: v2.7.1 released (release commit + annotated tag v2.7.1, pushed; tag push publishes to crates.io) — Fast startup and responsive UI, interim release inside the Owner Inbox milestone (v2.8.0); Phase 39 ready to verify
 last_updated: "2026-12-23T01:59:12.089Z"
 last_activity: 2026-12-22
-last_activity_desc: v2.7.0 released — gsd-core 1.24.0 + 1.25.0 sync (quick batch 261212-fpw), Owner Inbox milestone renumbered v2.7.0 → v2.8.0; position stays Phase 39 (verifying)
+last_activity_desc: v2.7.1 released — Fast startup and responsive UI (staged loading, non-blocking UI thread, no self-triggered reloads); interim release inside the Owner Inbox milestone (v2.8.0); position stays Phase 39 (verifying)
 state_head: 416699d196cac91e30e8aa2a6c83a0db1d07496f
 progress:
   total_phases: 7
@@ -32,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-11-14)
 Phase: 39 (Check actions through GSD) — EXECUTING
 Plan: 3 of 3
 Status: Phase complete — ready for verification
-Last activity: 2026-12-22 — quick tasks 261222-ih3 (staged startup loading) and 261222-igx (non-blocking UI thread), merged on branch quick/startup-staged-load. Before that, 2026-12-12 — quick task 261212-kny (rustls ring -> aws-lc-rs, rustls 0.23.49). Before that, 2026-12-12 — v2.7.0 released (gsd-core 1.25.0 Sync); Owner Inbox milestone renumbered v2.7.0 → v2.8.0. Before that, 2026-12-01 — Quick batch 261201-nhb (nhc..nhg) landed; Phase 40 UAT test 14 passed on the user's decision (custom and bracket ids drawn bare, fix 3772a4d1/cb5a1a02), UAT 14/14, re-verified 8/8 passed; position stays Phase 39 (verifying)
+Last activity: 2026-12-22 — v2.7.1 released — Fast startup and responsive UI (staged loading, non-blocking UI thread, no self-triggered reloads); interim release inside the Owner Inbox milestone (v2.8.0). Before that, 2026-12-22 — quick batch 261222-tu9 (pre-release fixes and dependency updates). Before that, 2026-12-22 — quick tasks 261222-ih3 (staged startup loading) and 261222-igx (non-blocking UI thread), merged on branch quick/startup-staged-load. Before that, 2026-12-12 — quick task 261212-kny (rustls ring -> aws-lc-rs, rustls 0.23.49). Before that, 2026-12-12 — v2.7.0 released (gsd-core 1.25.0 Sync); Owner Inbox milestone renumbered v2.7.0 → v2.8.0. Before that, 2026-12-01 — Quick batch 261201-nhb (nhc..nhg) landed; Phase 40 UAT test 14 passed on the user's decision (custom and bracket ids drawn bare, fix 3772a4d1/cb5a1a02), UAT 14/14, re-verified 8/8 passed; position stays Phase 39 (verifying)
 
 
 ## Deferred Verification
@@ -694,10 +694,11 @@ non-unique bullets in these narrative logs). Disclosed per file instead [inferre
 ## Session Continuity
 
 Last session: 2026-12-01T13:52:47.635Z
-Stopped at: v2.7.0 released (gsd-core 1.25.0 Sync); Phase 39 ready to verify
+Stopped at: v2.7.1 released (Fast startup and responsive UI); Phase 39 ready to verify
 Resume file: None
 
 Next: verify Phase 39 (`/gsd-verify-work 39`). The Owner Inbox milestone was renumbered v2.5.0 → v2.7.0 on 2026-11-26 and v2.7.0 → v2.8.0 on 2026-12-12 (v2.5.0, v2.6.0 and v2.7.0 shipped as gsd-core syncs meanwhile).
+Earlier (2026-12-22): v2.7.1 released and published to crates.io — Fast startup and responsive UI (interim, inside the Owner Inbox milestone).
 Earlier (2026-12-12): v2.7.0 released and published to crates.io — gsd-core 1.25.0 Sync (interim, inside the Owner Inbox milestone; it ships the Owner Inbox work merged so far).
 Earlier (2026-11-24): v2.6.0 released and published to crates.io — gsd-core 1.23.0 Sync.
 Earlier (2026-11-19): v2.5.0 released and published to crates.io — gsd-core 1.22.0 Sync.
