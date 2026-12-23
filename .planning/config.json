@@ -1,5 +1,6 @@
 {
   "model_profile": "quality",
+  "claude_md_path": "./AGENTS.md",
   "commit_docs": true,
   "parallelization": true,
   "search_gitignored": false,

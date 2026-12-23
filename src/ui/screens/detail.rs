@@ -3819,7 +3819,7 @@ fn disk_suffix_spans(
 ///   scopes.
 ///
 /// In-memory state only — no I/O — because the render loop calls it
-/// (CLAUDE.md: never block the render loop). Fold toggles come from `cache`
+/// (AGENTS.md: never block the render loop). Fold toggles come from `cache`
 /// (none when the project has no cache yet).
 pub(crate) fn roadmap_model_for(
     state: &state_reader::ProjectState,

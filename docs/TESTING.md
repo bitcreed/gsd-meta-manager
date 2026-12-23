@@ -193,7 +193,7 @@ skipping. To provision it the way the release runner does:
 
 ### Optional: cargo-nextest
 
-`cargo-nextest` is listed as a recommended dev tool in `CLAUDE.md`. If you have installed it
+`cargo-nextest` is listed as a recommended dev tool in `AGENTS.md`. If you have installed it
 (`cargo install cargo-nextest --locked`), you can substitute:
 
 ```bash
@@ -318,7 +318,7 @@ cargo llvm-cov --html
 
 ## Quality Gates
 
-The release process documented in `CLAUDE.md` requires the following to pass cleanly before
+The release process documented in `AGENTS.md` requires the following to pass cleanly before
 tagging a milestone. Treat these as the de-facto pre-merge checks even outside release time:
 
 ```bash

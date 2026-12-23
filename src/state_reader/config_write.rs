@@ -4,7 +4,7 @@
 //! # Why this still writes a GSD file
 //!
 //! GSD files are read-only for this tool: every change goes through gsd-tools
-//! or a GSD command (CLAUDE.md, PROJECT.md, commit cf7a246c). Project saves of
+//! or a GSD command (AGENTS.md, PROJECT.md, commit cf7a246c). Project saves of
 //! `.planning/config.json` therefore run gsd-tools `config-set`
 //! ([`super::config_set`], quick 261116-kft). gsd-core has no command that
 //! writes `defaults.json`: only its installer does (and the /gsd-settings

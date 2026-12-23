@@ -1009,7 +1009,7 @@ fi
 # drops target/package only for the rust-cache cleaner, which never runs here;
 # cargo overwrites it on the next run; and the .crate is useful evidence.
 #
-# WHY --allow-dirty, ALWAYS. CLAUDE.md Release Process step 3 runs BEFORE the
+# WHY --allow-dirty, ALWAYS. AGENTS.md Release Process step 3 runs BEFORE the
 # step-5 release commit, so the step-1 version bump and the step-2 `cargo update`
 # are uncommitted BY DESIGN. Without the flag this gate would fail on every
 # correctly run release. The container dispatch bind-mounts the same working

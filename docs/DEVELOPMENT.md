@@ -30,7 +30,7 @@ renderer), code organization, commit conventions, and the milestone release flow
   rehearsal (`scripts/pre-tag-check.sh`, see Release Process) and the router
   conformance oracle.
 
-Optional but recommended (matches the stack listed in `CLAUDE.md`):
+Optional but recommended (matches the stack listed in `AGENTS.md`):
 
 - [`cargo-watch`](https://crates.io/crates/cargo-watch) -- live rebuild on save.
 - [`bacon`](https://crates.io/crates/bacon) -- background `cargo check` runner.
@@ -268,7 +268,7 @@ Scope conventions seen in history:
   artifact commits use the bare `<YYMMDD>-<id>`, e.g. `docs(261103-klf): ...`).
 - `<phase-number>` for planned phase work.
 - `release` for milestone bumps, `sync` for gsd-core baseline syncs.
-- A bare module name (e.g. `defaults`, `state`, `CLAUDE.md`) when the change is
+- A bare module name (e.g. `defaults`, `state`, `AGENTS.md`) when the change is
   scoped to a specific module or file rather than a tracked task.
 
 Subject line is lowercase after the colon (matching the existing log). Body is
@@ -276,7 +276,7 @@ optional; use it for the "why" when the diff alone is not self-explanatory.
 
 ### GSD workflow gate
 
-Per the `CLAUDE.md` "GSD Workflow Enforcement" section, file-changing operations
+Per the `AGENTS.md` "GSD Workflow Enforcement" section, file-changing operations
 should start through a GSD command (`/gsd:quick`, `/gsd:debug`, or
 `/gsd:execute-phase`) so the planning artifacts in `.planning/` stay in sync with
 the commit history. The commit scope (`quick-...`, phase number, ...) ties each
@@ -318,7 +318,7 @@ per-PR CI jobs, so verification before a PR is on you. Practical guidelines:
 
 ## Release Process
 
-Milestone releases follow the procedure documented in `CLAUDE.md` under
+Milestone releases follow the procedure documented in `AGENTS.md` under
 "Release Process". In short, when tagging `vX.Y.Z`:
 
 1. Bump `Cargo.toml` `version` to `X.Y.Z` so `gsd-meta-manager --version` matches
@@ -339,7 +339,7 @@ Milestone releases follow the procedure documented in `CLAUDE.md` under
    `.github/workflows/release.yml`, which publishes to crates.io.
 
 The full template (including the `git tag -a vX.Y -F - <<'EOF'` form) lives in
-the `CLAUDE.md` Release Process section -- treat that file as the source of
+the `AGENTS.md` Release Process section -- treat that file as the source of
 truth.
 
 ## Next Steps
@@ -354,4 +354,4 @@ truth.
 - `docs/GSD-CORE-SYNC.md` -- how the tracked gsd-core baseline is synced.
 - `CONTRIBUTING.md` -- external-contributor flow.
 - `README.md` -- end-user installation and feature overview.
-- `CLAUDE.md` -- GSD workflow conventions and the canonical release procedure.
+- `AGENTS.md` -- GSD workflow conventions and the canonical release procedure.

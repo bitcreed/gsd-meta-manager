@@ -4,7 +4,7 @@
 //! # Why this exists
 //!
 //! GSD files are read-only for this tool: every change goes through gsd-tools or
-//! a GSD command (CLAUDE.md, PROJECT.md, commit cf7a246c). The Config tab used to
+//! a GSD command (AGENTS.md, PROJECT.md, commit cf7a246c). The Config tab used to
 //! write `.planning/config.json` itself, replicating gsd-core's lock. It now
 //! diffs the config before and after the edit and asks gsd-core's own writer,
 //! `config-set <key.path> <value>`, to make each changed leaf. This module is the

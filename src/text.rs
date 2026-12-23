@@ -168,7 +168,7 @@ pub fn carries_visible_content(value: &str) -> bool {
 ///
 /// **Maintenance obligation, so it is not inherited as timeless.** The class is
 /// exactly as current as `icu_properties`' pinned Unicode version. It refreshes
-/// under the release process's existing `cargo update` (CLAUDE.md, step 2), and
+/// under the release process's existing `cargo update` (AGENTS.md, step 2), and
 /// the exhaustive sweep in this module's test module goes red on version skew
 /// between the implementation's data and the independent oracle's.
 ///
