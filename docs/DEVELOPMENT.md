@@ -182,8 +182,9 @@ grep "slow UI step" ~/.local/share/gsd-meta-manager/gsd-meta-manager.log*
 
 Move the slow part into `AppContext::run_in_background` (`src/background.rs`; see
 [The UI Thread Never Blocks](ARCHITECTURE.md#the-ui-thread-never-blocks)).
-`cargo test --test ui_thread_blocking_guard` fails when code in `src/app.rs` or
-`src/ui/` calls something that blocks without handing it off. A new helper that
+`cargo test --test ui_thread_blocking_guard` fails when code in `src/app.rs`, `src/ui/`,
+`src/loader.rs`, `src/startup.rs` or `src/state_reader/summary.rs` calls something
+that blocks without handing it off. A new helper that
 blocks belongs in the list `HELPERS` of that test.
 
 ### Panics and error reports

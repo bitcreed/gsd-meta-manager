@@ -1,7 +1,7 @@
 //! No code on the UI thread may block: one slow call freezes every key and the screen.
 //!
-//! This test reads the production code of `src/app.rs` and `src/ui/`, which runs on the UI
-//! thread unless it is handed off, and reports calls that touch files, start or wait for
+//! This test reads the production code that runs on the UI thread unless it is handed off
+//! ([`SCANNED`]), and reports calls that touch files, start or wait for
 //! processes, wait for a lock or a channel, or sleep. Code inside a hand-off
 //! ([`HANDOFFS`]) is spared, except for the closures in it that get the app's state back
 //! (`|ctx| ...`): those run on the UI thread again.
@@ -18,6 +18,15 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+
+/// The files and directories that are looked at.
+const SCANNED: &[&str] = &[
+    "src/app.rs",
+    "src/loader.rs",
+    "src/startup.rs",
+    "src/state_reader/summary.rs",
+    "src/ui",
+];
 
 /// Calls that block.
 const CALLS: &[&str] = &[
@@ -71,6 +80,7 @@ const HELPERS: &[&str] = &[
     "discover_all_milestones(",
     "find_phase_dir_with(",
     "fingerprint(",
+    "is_prunable_worktree_entry(",
     "launch_preflight(",
     "list_docs_dir(",
     "load_backlog_content(",
@@ -83,14 +93,18 @@ const HELPERS: &[&str] = &[
     "parse_backlog_items(",
     "parse_project_state(",
     "planning_dir_gitignored(",
+    "prune_worktree_entries(",
     "read_archive_file(",
     "read_bounded(",
     "read_capped(",
+    "read_documents(",
+    "read_job(",
     "read_log_delta(",
     "read_md_file(",
     "read_owner_digest(",
     "read_owner_file(",
     "read_project_config(",
+    "read_summary(",
     "record_opt_in(",
     "release_map_badges(",
     "resolve_active_phase_dir(",
@@ -125,6 +139,27 @@ const HANDOFFS: &[&str] = &[
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
         "src/app.rs",
+        "new",
+        "reads the registry before the first frame",
+    ),
+    (
+        "src/app.rs",
+        "from_config",
+        "stamps the registry before the first frame",
+    ),
+    (
+        "src/startup.rs",
+        "resolve_or_register",
+        "registers the project to open before the first frame",
+    ),
+    (
+        "src/loader.rs",
+        "state",
+        "the lock of the loader's queue, held to move entries and never while a project is \
+         read",
+    ),
+    (
+        "src/app.rs",
         "editor_command",
         "one stat of the program in $VISUAL or $EDITOR, right before it takes the terminal",
     ),
@@ -137,36 +172,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "src/ui/screens/detail.rs",
         "waves_edit",
         "in a closure that the job a few lines below calls",
-    ),
-];
-
-/// The same for functions that run before the first frame, or that the start of the app
-/// owns. They may lose their blocking calls without anyone having to clean up here.
-const STARTUP: &[(&str, &str, &str)] = &[
-    (
-        "src/app.rs",
-        "new",
-        "reads the registry before the first frame",
-    ),
-    (
-        "src/app.rs",
-        "from_config",
-        "stamps the registry before the first frame",
-    ),
-    (
-        "src/app.rs",
-        "announce_gsd_install_with",
-        "looks for gsd-core once",
-    ),
-    (
-        "src/app.rs",
-        "schedule_reparse",
-        "hands its reads off itself",
-    ),
-    (
-        "src/app.rs",
-        "schedule_owner_digest",
-        "hands its reads off itself",
     ),
 ];
 
@@ -411,7 +416,7 @@ fn sources(below: &[&str]) -> Vec<(String, String)> {
 fn scan_the_ui() -> (Vec<Finding>, usize) {
     let mut findings = Vec::new();
     let mut lines = 0;
-    for (file, source) in sources(&["src/app.rs", "src/ui"]) {
+    for (file, source) in sources(SCANNED) {
         // Compiled for tests only.
         if file.ends_with("render_escape_guard.rs") {
             continue;
@@ -428,7 +433,7 @@ fn no_blocking_call_runs_on_the_ui_thread() {
     let (findings, lines) = scan_the_ui();
     let reported: Vec<String> = findings
         .iter()
-        .filter(|finding| !finding.is_in(ALLOWED) && !finding.is_in(STARTUP))
+        .filter(|finding| !finding.is_in(ALLOWED))
         .map(|f| format!("{}:{} in {}: {}", f.file, f.line, f.function, f.call))
         .collect();
     assert!(
