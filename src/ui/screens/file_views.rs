@@ -17,9 +17,9 @@ const BACKLOG: Job = Job::read("list backlog");
 pub(super) const BACKLOG_ITEM: Job = Job::read("read backlog item");
 const DOCS: Job = Job::read("list docs");
 const FILE: Job = Job::read("read file to show");
-/// On the write lane, so that it reads what the edits before it have saved and no older
+/// In order with the writes, so that it reads what the edits before it have saved and no older
 /// answer replaces theirs.
-pub(super) const CONFIG: Job = Job::write("read settings");
+pub(super) const CONFIG: Job = Job::read_in_order("read settings");
 
 fn planning_dir(ctx: &AppContext, alias: &str) -> Option<PathBuf> {
     Some(ctx.config.projects.get(alias)?.path.join(".planning"))

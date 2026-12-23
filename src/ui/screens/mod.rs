@@ -40,7 +40,7 @@ mod render_escape_guard;
 
 use crate::action::Action;
 use crate::app::DetailSubView;
-use crate::background::Job;
+use crate::background::{spawn_detached, Job};
 use crate::change_tracker::ChangeTracker;
 use crate::config::Config;
 use crate::state_reader::backlog::BacklogItem;
@@ -550,7 +550,7 @@ pub struct DriverOutputLine {
 /// context names.
 ///
 /// `Clone` because one of these travels as an `Action` payload from the
-/// `spawn_blocking` scan that read a selected run's journal off disk. It holds
+/// background scan that read a selected run's journal off disk. It holds
 /// owned strings, an enum and two counters — **never a file handle and never a
 /// join handle** — so cloning it copies data and nothing else (D-20).
 #[derive(Debug, Default, Clone)]
@@ -1462,10 +1462,10 @@ pub struct AppContext {
     ///   [`AgentView::summary_forms`](crate::agents::waves::AgentView::summary_forms)
     ///   and the view's fields only.
     pub agent_views: HashMap<String, crate::agents::waves::AgentView>,
-    /// Whether an agents scan is running on a blocking task (RESEARCH
+    /// Whether an agents scan is running in the background (RESEARCH
     /// Pitfall 6).
     ///
-    /// Set on the `Action::Tick` path **before** the `spawn_blocking`, and
+    /// Set on the `Action::Tick` path **with** the start of its thread, and
     /// cleared — first thing, unconditionally — by the `AgentsScanned`
     /// handler. While it is set no second scan is spawned, so a slow scan (a
     /// cold page cache, a fleet of worktrees) can never stack up behind
@@ -1651,7 +1651,7 @@ impl AppContext {
         // `<ws>/` or `<ws>/<version>`) is resolved by
         // `archive::parse_milestone_key` rather than as a path segment.
         let planning_dir = project_path.join(".planning");
-        tokio::task::spawn_blocking(move || {
+        let _ = spawn_detached("archive", move || {
             if rediscover {
                 let milestones = crate::archive::discover_all_milestones(&planning_dir);
                 let release_maps = crate::archive::release_map_badges(&planning_dir, &milestones);
@@ -1686,7 +1686,7 @@ impl AppContext {
         let tx = tx.clone();
         let alias = alias.to_string();
         let root = project_root.to_path_buf();
-        tokio::task::spawn_blocking(move || {
+        let _ = spawn_detached("gitignore", move || {
             let ignored = crate::state_reader::git_ops::planning_dir_gitignored(&root);
             let _ = tx.send(Action::PlanningGitignoreProbed { alias, ignored });
         });
@@ -1794,7 +1794,7 @@ impl AppContext {
     /// Schedule the off-thread listing of `alias`'s launcher runs (30-01, D-13, D-25).
     ///
     /// The listing, every `DIRECTION.md` read inside it and every run-lock probe are
-    /// blocking file work, so they run on `spawn_blocking` and come back as
+    /// blocking file work, so they run on a background thread and come back as
     /// [`crate::action::Action::LauncherRunsRefreshed`]; no render function and no
     /// key handler on the Driver tab opens a file. This is the **single producer** of
     /// launcher rows. Its callers are the Driver tab's `switch_to_tab` arm, a
@@ -1830,7 +1830,7 @@ impl AppContext {
             .get(alias)
             .is_some_and(|cache| !cache.oneoff_runs.is_empty());
         let alias = alias.to_string();
-        tokio::task::spawn_blocking(move || {
+        let _ = spawn_detached("runs", move || {
             let launcher_runs = crate::state_reader::driver_frontmatter::list_driver_runs(
                 &project,
                 LAUNCHER_RUNS_LISTED,
@@ -1887,7 +1887,7 @@ impl AppContext {
     }
 
     /// Schedule the re-read of **one** launcher run (30-02, D-24, D-25): its
-    /// `DIRECTION.md` (one read, the lock probe) on `spawn_blocking`, answered by
+    /// `DIRECTION.md` (one read, the lock probe) on a background thread, answered by
     /// [`crate::action::Action::LauncherRunRefreshed`].
     ///
     /// For a `DriverRun` watcher event that names the selected run, so a heartbeat
@@ -1922,7 +1922,7 @@ impl AppContext {
             });
         let alias = alias.to_string();
         let run_id = run_id.to_string();
-        tokio::task::spawn_blocking(move || {
+        let _ = spawn_detached("run", move || {
             let detail = driver_run::load_run_detail(&dir, &run_id).map(Box::new);
             let log = Some(Box::new(driver_run::read_log_delta(
                 &dir, &run_id, cursor, ident,
@@ -1937,7 +1937,7 @@ impl AppContext {
     }
 
     /// Schedule the one-project launcher-marker scan (30-03, D-13): `list_driver_runs`
-    /// for `project_path` reduced by [`driver_run::launcher_marker`], on `spawn_blocking`,
+    /// for `project_path` reduced by [`driver_run::launcher_marker`], on a background thread,
     /// answered by [`crate::action::Action::LauncherMarkerScanned`].
     ///
     /// For a `DriverRun` watcher event on a project whose Driver tab is not on top, so a
@@ -1956,7 +1956,7 @@ impl AppContext {
         let tx = tx.clone();
         let alias = alias.to_string();
         let project = project_path.to_path_buf();
-        tokio::task::spawn_blocking(move || {
+        let _ = spawn_detached("marker", move || {
             let entries = crate::state_reader::driver_frontmatter::list_driver_runs(
                 &project,
                 LAUNCHER_RUNS_LISTED,

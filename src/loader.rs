@@ -22,6 +22,7 @@
 //!    runs collapse into one more parse after it.
 
 use crate::action::Action;
+use crate::background::BACKGROUND_THREAD_PREFIX;
 use crate::state_reader::gsd_install::GsdInstallStatus;
 use crate::state_reader::summary::ProjectSummary;
 use crate::state_reader::ProjectState;
@@ -30,12 +31,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use tokio::sync::mpsc::UnboundedSender;
-
-/// The name prefix of every detached background thread the TUI starts.
-///
-/// The panic hook in `src/tui.rs` reads it: a panic on such a thread is caught
-/// or ends that thread alone, so it must not hand the terminal back.
-pub const BACKGROUND_THREAD_PREFIX: &str = "gsd-bg-";
 
 /// What a [`Job`] reads.
 #[derive(Debug, Clone)]

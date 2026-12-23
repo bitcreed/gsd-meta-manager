@@ -14,7 +14,7 @@ use crate::agents::waves::{AgentView, WaveRow};
 use crate::agents::worktree_plans::WorktreePlans;
 use crate::agents::AgentLiveness;
 use crate::app::{classify_status, DetailSubView, StatusCategory};
-use crate::background::Job;
+use crate::background::{spawn_detached, Job};
 use crate::change_tracker::ChangeTracker;
 use crate::state_reader::disk_status::{DiskInference, DiskStatus, VerificationStatus};
 use crate::state_reader::git_ops;
@@ -4677,7 +4677,7 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
     // backlog or the git log, this list changes while the user is looking away —
     // a run they started from the dashboard finishes, a new one begins — and a
     // cached-once run list would show a stale set of runs indefinitely. The
-    // listing is bounded by `LAUNCHER_RUNS_LISTED` and runs on `spawn_blocking`
+    // listing is bounded by `LAUNCHER_RUNS_LISTED` and runs in the background
     // (30-01, D-13): the selected run's status comes from the frontmatter plus the
     // run-lock probe, so it is re-read on every visit.
     if new_view == DetailSubView::Driver {
@@ -4699,7 +4699,7 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
                 // `archive::parse_milestone_key`, never as raw path segments.
                 let planning_dir = project.path.join(".planning");
                 let alias_owned = alias.to_string();
-                tokio::task::spawn_blocking(move || {
+                cache.archive_loading = spawn_detached("archive", move || {
                     let milestones = crate::archive::discover_all_milestones(&planning_dir);
                     let release_maps =
                         crate::archive::release_map_badges(&planning_dir, &milestones);
@@ -5964,18 +5964,19 @@ impl Screen for DetailScreen {
                                                 let tx = tx.clone();
                                                 let alias = self.alias.clone();
                                                 let ms = milestone.clone();
-                                                tokio::task::spawn_blocking(move || {
-                                                    let data =
-                                                        crate::archive::load_milestone_by_key(
-                                                            &planning_dir,
-                                                            &ms,
-                                                        );
-                                                    let _ = tx.send(Action::ArchiveLoaded {
-                                                        alias,
-                                                        milestone: ms,
-                                                        data,
+                                                cache.archive_loading =
+                                                    spawn_detached("milestone", move || {
+                                                        let data =
+                                                            crate::archive::load_milestone_by_key(
+                                                                &planning_dir,
+                                                                &ms,
+                                                            );
+                                                        let _ = tx.send(Action::ArchiveLoaded {
+                                                            alias,
+                                                            milestone: ms,
+                                                            data,
+                                                        });
                                                     });
-                                                });
                                             }
                                         }
                                     }

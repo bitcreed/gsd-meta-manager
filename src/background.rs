@@ -17,12 +17,21 @@
 //! })
 //! ```
 //!
-//! # Two lanes
+//! # Where a job runs, and what the end of the app waits for
 //!
-//! * **Reads** run in parallel on tokio's blocking pool.
-//! * **Writes** the user asked for (registry, queue, settings) run one after another, in
-//!   the order he made them, on one thread. At quit [`Background::finish_writes`] lets
-//!   that thread finish.
+//! Quitting must be instant, and it must not lose what the user asked for. So every kind
+//! of job says what it is:
+//!
+//! * [`Job::read`] only looks. It has a thread of its own ([`spawn_detached`]) and ends
+//!   with the process.
+//! * [`Job::act`] does something outside the app: it opens a session, starts a program.
+//!   It runs on tokio's blocking pool, and the runtime waits for the pool. So it needs a
+//!   time limit.
+//! * [`Job::write`] changes the registry, a queue or a settings file. Writes run one after
+//!   another, in the order the user made them, on one thread. Every way out of the app
+//!   waits for them ([`PendingWrites`]), also the one with a limit ([`exit_after`]).
+//! * [`Job::read_in_order`] only looks, but takes its turn among the writes, so it sees
+//!   what they wrote. The end of the app does not wait for it.
 //!
 //! # Late answers
 //!
@@ -41,16 +50,18 @@ use crate::action::Action;
 use crate::ui::screens::{AppContext, ScreenAction};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// What the answer does on the UI thread.
 pub type Effect = Box<dyn FnOnce(&mut AppContext) -> ScreenAction + Send>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lane {
+enum Kind {
     Read,
+    Act,
     Write,
+    ReadInOrder,
 }
 
 /// A kind of background work.
@@ -59,29 +70,40 @@ pub struct Job {
     /// Fixed text, because it is written to the log. Also what an answer to a panic
     /// calls the job.
     name: &'static str,
-    lane: Lane,
+    kind: Kind,
     /// What a second request says while one of this kind is running. `None` lets them
     /// run side by side.
     busy: Option<&'static str>,
 }
 
 impl Job {
-    /// Work that changes nothing the app depends on; runs beside other work.
-    pub const fn read(name: &'static str) -> Job {
+    const fn new(name: &'static str, kind: Kind) -> Job {
         Job {
             name,
-            lane: Lane::Read,
+            kind,
             busy: None,
         }
     }
 
-    /// A write the user asked for; runs after every earlier one.
+    /// Work that changes nothing; runs beside other work and ends with the app.
+    pub const fn read(name: &'static str) -> Job {
+        Job::new(name, Kind::Read)
+    }
+
+    /// Work that does something outside the app; runs beside other work. The end of the
+    /// app waits for it, so it must have a time limit.
+    pub const fn act(name: &'static str) -> Job {
+        Job::new(name, Kind::Act)
+    }
+
+    /// A write the user asked for; runs after every earlier one, and before the app ends.
     pub const fn write(name: &'static str) -> Job {
-        Job {
-            name,
-            lane: Lane::Write,
-            busy: None,
-        }
+        Job::new(name, Kind::Write)
+    }
+
+    /// Work that changes nothing but has to see every write asked for before it.
+    pub const fn read_in_order(name: &'static str) -> Job {
+        Job::new(name, Kind::ReadInOrder)
     }
 
     /// Refuse a second request while one is running and show `busy` instead.
@@ -93,35 +115,99 @@ impl Job {
     }
 }
 
+/// The name prefix of every detached thread the TUI starts.
+pub const BACKGROUND_THREAD_PREFIX: &str = "gsd-bg-";
+
+/// Start `task` on a thread that ends with the process, for work that only reads: the
+/// tokio runtime waits on exit for every blocking task that has started, and `q` must not
+/// wait for a disk or a scan.
+///
+/// `false` when no thread could be started. A flag that waits for an answer of the task
+/// must then not be set.
+#[must_use = "without a thread the task never answers"]
+pub fn spawn_detached(name: &str, task: impl FnOnce() + Send + 'static) -> bool {
+    let spawned = std::thread::Builder::new()
+        .name(format!("{BACKGROUND_THREAD_PREFIX}{name}"))
+        .spawn(task);
+    if let Err(e) = &spawned {
+        tracing::error!(thread = name, error = %e, "could not start a thread");
+    }
+    spawned.is_ok()
+}
+
+/// How many writes were asked for and are not done.
+#[derive(Clone, Default)]
+pub struct PendingWrites(Arc<(Mutex<usize>, Condvar)>);
+
+impl PendingWrites {
+    fn count(&self) -> MutexGuard<'_, usize> {
+        self.0 .0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self) -> PendingWrite {
+        *self.count() += 1;
+        PendingWrite(self.clone())
+    }
+
+    /// Wait until every write is done. There is no limit: each one has its own or is plain
+    /// file work.
+    pub fn wait(&self) {
+        let done = self.0 .1.wait_while(self.count(), |count| *count > 0);
+        drop(done.unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// Wait when the returned guard is dropped, whichever way that happens.
+    pub fn wait_on_drop(&self) -> impl Drop {
+        struct Wait(PendingWrites);
+        impl Drop for Wait {
+            fn drop(&mut self) {
+                self.0.wait();
+            }
+        }
+        Wait(self.clone())
+    }
+}
+
+/// One write that is not done, until it is dropped.
+struct PendingWrite(PendingWrites);
+
+impl Drop for PendingWrite {
+    fn drop(&mut self) {
+        *self.0.count() -= 1;
+        self.0 .0 .1.notify_all();
+    }
+}
+
+/// End the process with `exit` after `limit`, but never in the middle of a write.
+pub fn exit_after(limit: Duration, writes: &PendingWrites, exit: impl FnOnce()) {
+    std::thread::sleep(limit);
+    writes.wait();
+    exit();
+}
+
 /// The work under way, and the write lane. One per [`AppContext`].
 #[derive(Default)]
 pub struct Background {
     running: HashMap<&'static str, usize>,
-    writes: Option<WriteLane>,
+    lane: Option<mpsc::Sender<LaneJob>>,
+    writes: PendingWrites,
     /// Moves whenever a screen is opened or closed.
     screen_changes: u64,
 }
 
-struct WriteLane {
-    jobs: mpsc::Sender<Box<dyn FnOnce() + Send>>,
-    /// Never gets a message: it closes when the thread ends.
-    ended: mpsc::Receiver<()>,
-}
+type LaneJob = Box<dyn FnOnce() + Send>;
 
-impl WriteLane {
-    fn start() -> std::io::Result<WriteLane> {
-        let (jobs, queue) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
-        let (at_end, ended) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("gsdmm-writes".to_string())
-            .spawn(move || {
-                let _at_end: mpsc::Sender<()> = at_end;
-                for job in queue {
-                    job();
-                }
-            })?;
-        Ok(WriteLane { jobs, ended })
-    }
+/// The thread that writes. It ends when the sender is gone and the queue is empty.
+fn start_lane() -> std::io::Result<mpsc::Sender<LaneJob>> {
+    let (jobs, queue) = mpsc::channel::<LaneJob>();
+    std::thread::Builder::new()
+        .name("gsdmm-writes".to_string())
+        .spawn(move || {
+            for job in queue {
+                job();
+            }
+        })?;
+    Ok(jobs)
 }
 
 impl Background {
@@ -141,30 +227,36 @@ impl Background {
         self.screen_changes
     }
 
-    /// Wait until every write is done, at most `limit`. `false` when some were not.
-    /// Their effects are not applied. For the way out of the app.
-    pub fn finish_writes(&mut self, limit: Duration) -> bool {
-        let Some(WriteLane { jobs, ended }) = self.writes.take() else {
-            return true;
-        };
-        drop(jobs);
-        ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Disconnected)
+    /// The writes that are not done, for whoever ends the app. Their effects are not
+    /// applied then.
+    pub fn writes(&self) -> PendingWrites {
+        self.writes.clone()
     }
 
-    fn on_write_lane(&mut self, job: Box<dyn FnOnce() + Send>) {
-        if self.writes.is_none() {
-            match WriteLane::start() {
-                Ok(lane) => self.writes = Some(lane),
+    fn in_lane(&mut self, job: LaneJob) {
+        if self.lane.is_none() {
+            match start_lane() {
+                Ok(lane) => self.lane = Some(lane),
                 Err(e) => tracing::warn!("no thread for writes, writing here: {e}"),
             }
         }
-        match &self.writes {
+        match &self.lane {
             Some(lane) => {
-                if let Err(mpsc::SendError(job)) = lane.jobs.send(job) {
+                if let Err(mpsc::SendError(job)) = lane.send(job) {
                     job();
                 }
             }
             None => job(),
+        }
+    }
+
+    /// A job of this kind has answered, or never will.
+    fn ended(&mut self, name: &'static str) {
+        if let Some(count) = self.running.get_mut(name) {
+            *count -= 1;
+            if *count == 0 {
+                self.running.remove(name);
+            }
         }
     }
 }
@@ -196,12 +288,7 @@ impl Done {
     /// or closed since the request, that no longer includes opening, closing or leaving
     /// for the editor: it was meant for another screen.
     pub fn apply(self, ctx: &mut AppContext) -> ScreenAction {
-        if let Some(count) = ctx.background.running.get_mut(self.name) {
-            *count -= 1;
-            if *count == 0 {
-                ctx.background.running.remove(self.name);
-            }
-        }
+        ctx.background.ended(self.name);
         let effect = self
             .effect
             .lock()
@@ -266,9 +353,23 @@ impl AppContext {
                 effect: Arc::new(Mutex::new(Some(guarded()))),
             }));
         };
-        match job.lane {
-            Lane::Read => drop(runtime.spawn_blocking(run)),
-            Lane::Write => self.background.on_write_lane(Box::new(run)),
+        match job.kind {
+            Kind::Read => {
+                if !spawn_detached("read", run) {
+                    self.background.ended(name);
+                    let text = format!("Could not start \"{name}\", see the log");
+                    return ScreenAction::SetStatusMessage(text);
+                }
+            }
+            Kind::Act => drop(runtime.spawn_blocking(run)),
+            Kind::Write => {
+                let pending = self.background.writes.add();
+                self.background.in_lane(Box::new(move || {
+                    run();
+                    drop(pending);
+                }));
+            }
+            Kind::ReadInOrder => self.background.in_lane(Box::new(run)),
         }
         ScreenAction::None
     }
@@ -314,6 +415,8 @@ mod tests {
 
     const READ: Job = Job::read("test read");
     const WRITE: Job = Job::write("test write");
+    const ACT: Job = Job::act("test act");
+    const IN_ORDER: Job = Job::read_in_order("test read in order");
     const ONCE: Job = Job::read("test once").one_at_a_time("Still at it");
 
     fn new_ctx() -> AppContext {
@@ -344,7 +447,7 @@ mod tests {
     /// hang here.
     #[tokio::test]
     async fn with_a_channel_the_caller_returns_before_the_work_runs() {
-        for job in [READ, WRITE] {
+        for job in [READ, ACT, WRITE, IN_ORDER] {
             let mut ctx = new_ctx();
             let mut rx = connect(&mut ctx);
             let (open, gate) = mpsc::channel::<()>();
@@ -406,7 +509,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_panicking_job_still_answers_and_clears_its_flag() {
-        for job in [ONCE, WRITE] {
+        for job in [ONCE, ACT, WRITE] {
             let mut ctx = new_ctx();
             let mut rx = connect(&mut ctx);
             let _ = ctx.run_in_background(job, || panic!("a panic this test wants"));
@@ -454,30 +557,116 @@ mod tests {
         }
     }
 
+    /// Runs `wait` on a thread; the receiver hears when it is over.
+    fn waiting(wait: impl FnOnce() + Send + 'static) -> mpsc::Receiver<()> {
+        let (over, heard) = mpsc::channel();
+        std::thread::spawn(move || {
+            wait();
+            let _ = over.send(());
+        });
+        heard
+    }
+
+    const LONG: Duration = Duration::from_secs(20);
+
     #[tokio::test]
-    async fn quitting_waits_for_pending_writes_up_to_the_limit() {
+    async fn quitting_waits_for_every_queued_write() {
         let mut ctx = new_ctx();
         let _rx = connect(&mut ctx);
-        let written = Arc::new(Mutex::new(0));
-        for _ in 0..3 {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (open, gate) = mpsc::channel::<()>();
+        let _ = ctx.run_in_background(WRITE, move || {
+            gate.recv().unwrap();
+            says("first")
+        });
+        for n in 0..3 {
             let written = written.clone();
             let _ = ctx.run_in_background(WRITE, move || {
-                std::thread::sleep(Duration::from_millis(30));
-                *written.lock().unwrap() += 1;
+                written.lock().unwrap().push(n);
                 says("written")
             });
         }
-        assert!(ctx.background.finish_writes(Duration::from_secs(20)));
-        assert_eq!(*written.lock().unwrap(), 3);
+        let writes = ctx.background.writes();
+        // Quitting drops everything else.
+        drop(ctx);
+        let quit = waiting(move || drop(writes.wait_on_drop()));
+        let early = quit.recv_timeout(Duration::from_millis(100));
+        assert!(early.is_err(), "it did not wait");
+        open.send(()).unwrap();
+        quit.recv_timeout(LONG).expect("the writes are done");
+        assert_eq!(*written.lock().unwrap(), [0, 1, 2]);
+    }
 
-        let (_open, gate) = mpsc::channel::<()>();
+    #[tokio::test]
+    async fn quitting_does_not_wait_for_what_only_reads() {
+        let mut ctx = new_ctx();
+        let _rx = connect(&mut ctx);
+        let mut gates = Vec::new();
+        for job in [READ, IN_ORDER] {
+            let (open, gate) = mpsc::channel::<()>();
+            gates.push(open);
+            let _ = ctx.run_in_background(job, move || {
+                let _ = gate.recv();
+                says("read")
+            });
+        }
+        let writes = ctx.background.writes();
+        waiting(move || writes.wait())
+            .recv_timeout(LONG)
+            .expect("nothing is being written");
+    }
+
+    /// A write that waits behind a read in the lane is still waited for, and one that
+    /// panics counts as done.
+    #[tokio::test]
+    async fn a_write_is_waited_for_wherever_it_is_and_however_it_ends() {
+        let mut ctx = new_ctx();
+        let _rx = connect(&mut ctx);
+        let (open, gate) = mpsc::channel::<()>();
+        let _ = ctx.run_in_background(IN_ORDER, move || {
+            let _ = gate.recv();
+            says("read")
+        });
+        let _ = ctx.run_in_background(WRITE, || panic!("a panic this test wants"));
+        let writes = ctx.background.writes();
+        let quit = waiting(move || writes.wait());
+        assert!(quit.recv_timeout(Duration::from_millis(100)).is_err());
+        open.send(()).unwrap();
+        quit.recv_timeout(LONG).expect("the lane is empty");
+    }
+
+    /// The terminal is gone and the time is up.
+    #[tokio::test]
+    async fn the_exit_with_a_limit_lets_a_running_write_finish() {
+        let mut ctx = new_ctx();
+        let _rx = connect(&mut ctx);
+        let (_never, forever) = mpsc::channel::<()>();
+        let _ = ctx.run_in_background(READ, move || {
+            let _ = forever.recv();
+            says("read")
+        });
+        let exit = |writes: PendingWrites| {
+            let (exited, heard) = mpsc::channel();
+            std::thread::spawn(move || {
+                exit_after(Duration::from_millis(1), &writes, || {
+                    exited.send(()).unwrap()
+                })
+            });
+            heard
+        };
+        exit(ctx.background.writes())
+            .recv_timeout(LONG)
+            .expect("a read does not hold it");
+
+        let (open, gate) = mpsc::channel::<()>();
         let _ = ctx.run_in_background(WRITE, move || {
             let _ = gate.recv();
-            says("never")
+            says("written")
         });
-        let started = Instant::now();
-        assert!(!ctx.background.finish_writes(Duration::from_millis(50)));
-        assert!(started.elapsed() < Duration::from_secs(10));
+        let exited = exit(ctx.background.writes());
+        assert!(exited.recv_timeout(Duration::from_millis(100)).is_err());
+        open.send(()).unwrap();
+        exited.recv_timeout(LONG).expect("the write is done");
     }
 
     #[test]

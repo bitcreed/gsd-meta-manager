@@ -27,7 +27,7 @@ graph TD
     cli[cli.rs<br/>clap subcommands]
     input[input.rs<br/>terminal reader thread]
     eventbus[event.rs<br/>EventBus]
-    background[background.rs<br/>read and write lanes]
+    background[background.rs<br/>jobs off the UI thread]
     mloop[main_loop.rs<br/>pump: select! biased]
     watcher[watcher.rs<br/>FileWatcher / notify]
     sessions[session_detector.rs<br/>/proc scan]
@@ -65,7 +65,7 @@ graph TD
     screens --> ui
     app -->|re-parse, promote| loader
     loader --> state
-    app -->|spawn_blocking| agents
+    app -->|detached thread| agents
     loader -->|summary, state, digest| eventbus
     agents -->|AgentsScanned| eventbus
     app --> registry
@@ -88,9 +88,10 @@ how many projects are registered (`src/startup.rs`):
    The terminal is entered and the first frame drawn.
 3. `App::start_loader` asks the file watcher for a watch of every project and then queues them all in
    the loader (`src/loader.rs`), a queue with one entry per project, served by 2 to 4 threads. The
-   watcher reports every change since it was asked, so one made while a project is read is not missed. The order is: the launch target in full, then the
-   summary of every project (STATE.md and ROADMAP.md only), then the full parses, then the owner
-   digests. Selecting or opening a project that is still queued moves it to the front.
+   watcher reports every change since it was asked, so one made while a project is read is not
+   missed. The order is: the launch target in full, then the summary of every project (STATE.md and
+   ROADMAP.md only), then the full parses, then the owner digests. Selecting or opening a project
+   that is still queued moves it to the front.
 4. `App::start_housekeeping` starts the rest on detached threads: the probe for stale git-worktree
    entries, the global gsd-core install, and running sessions. Stale entries leave the registry
    through the write lane.
@@ -103,9 +104,8 @@ A project without a state is *loading*, *failed* (its parse panicked) or settled
 for one that is only not loaded yet. Attention sorting keeps the alphabetical order until the last
 project of the batch is ranked, so rows do not move under the cursor.
 
-The loader and the detached threads only read, and so do the periodic session poll, session location
-and agents scan, which run on detached threads too. They are std threads because the tokio runtime
-waits on exit for blocking tasks that have started, and `q` must not wait for a scan.
+The loader and the detached threads only read, so quitting does not wait for them (see
+[What Quitting Waits For](#what-quitting-waits-for)).
 
 ## Data Flow
 
@@ -140,7 +140,7 @@ A typical update cycle proceeds as follows:
    `Action::AgentsScanned` → `waves::derive` → `AppContext.agent_views`, which the dashboard
    Status cell and the detail view's Sessions › Agents sub-view read without computing anything.
    The Driver tab's launcher-run refresh and the one-off popups follow the same
-   request-action → `spawn_blocking` → result-action pairing (for example
+   request-action → background thread → result-action pairing (for example
    `OneoffRunRequested` → `OneoffRunStarted`, `OneoffDiffRequested` → `OneoffDiffLoaded`).
 5. **Render decision.** When state changes flip `app.needs_redraw = true`, the loop calls
    `terminal.draw(|frame| ui::render(frame, app))`. `ui::render` delegates to the top screen on
@@ -223,10 +223,10 @@ concurrency happens at the I/O boundary:
 - **Consumer** is the single `run_tui_loop` task that owns the receiver and calls `update`.
 
 This is the classic Elm/Redux-style funnel: the channel itself provides the synchronization,
-so no locks are needed inside the state. Project parsing runs on the loader's threads; other
-blocking I/O (git log queries, archive scans, one-off launches and landings) runs under
-`tokio::task::spawn_blocking`. Both send results back as `Action` variants — never mutating
-shared state from worker threads. `tests/async_blocking_guard.rs` mechanically checks that the
+so no locks are needed inside the state. Project parsing runs on the loader's threads, other
+reads (scans, archives, diffs) on detached threads, and what acts outside the app (one-off launches
+and landings, steering a run) under `tokio::task::spawn_blocking`. All send results back as `Action`
+variants — never mutating shared state from worker threads. `tests/async_blocking_guard.rs` mechanically checks that the
 synchronous launcher, `driverctl` and one-off code is not called from an `async fn`.
 
 ## The UI Thread Never Blocks
@@ -239,15 +239,20 @@ across I/O.
 **Handing work off.** `AppContext::run_in_background(job, work)` runs the closure `work` elsewhere.
 `work` returns a second closure, the effect, which comes back as `Action::BackgroundDone` and runs
 on the UI thread with `&mut AppContext`. The module documentation of `src/background.rs` has an
-example. There are two lanes:
+example. A job says what it does, and that decides where it runs:
 
-- *Reads* run in parallel on tokio's blocking pool.
-- *Writes* the user asked for (registry, queue, settings) run one after another on one thread, in
-  the order they were made. When the app quits it waits up to 5s for them.
+| Job | Runs | Quitting |
+|-----|------|----------|
+| `Job::read`: only looks | on a thread of its own, beside others | ends it |
+| `Job::act`: does something outside the app (opens a session, starts a program) | on tokio's blocking pool, beside others | waits; it needs a time limit |
+| `Job::write`: changes the registry, a queue or settings | one after another on the write lane, in the order they were asked for | waits until it is written |
+| `Job::read_in_order`: only looks, but must see the writes before it | on the write lane | does not wait |
 
 A job can be marked one-at-a-time (`Job::one_at_a_time`); a second request then only says that the
-first is still running. Child processes started by a job have a time limit, because the exit of the
-app waits for the blocking pool.
+first is still running.
+
+A few places answer with an `Action` of their own instead of an effect. They follow the same rule:
+`background::spawn_detached` for what only reads, `spawn_blocking` for what acts.
 
 **Late answers.** The user goes on while the work runs. An effect checks that what it changes is
 still shown; a cache that is kept per project may always be filled. If a screen was opened or closed
@@ -263,12 +268,20 @@ a warning that names the action or screen. `tests/ui_thread_blocking_guard.rs` r
 `src/app.rs`, `src/loader.rs`, `src/startup.rs`, `src/state_reader/summary.rs` and `src/ui/`, and
 fails on a blocking call outside a hand-off.
 
+## What Quitting Waits For
+
+`q` restores the terminal at once and then waits for two things: writes the user asked for
+(`background::PendingWrites`), and actions outside the app that have started (tokio's blocking
+pool). There is no limit on a write, because each one has its own (a settings write: 3s) or is plain
+file work. Everything that only reads ends with the process, even when a disk or a child process
+does not answer: the loader, the polls, open files. `tests/quit.rs` checks this on the real binary.
+
 ## Losing the Terminal
 
 When the terminal window or its session goes away, reads and draws fail with an I/O error or a
 SIGHUP arrives. The loop then ends normally: one warning in the log, pending writes are finished,
-exit code 0. Nothing more is written to the terminal that is gone. Should the loop not come back
-within 10s of a SIGHUP, the process is ended.
+exit code 0. Nothing more is written to the terminal that is gone. If the process is still there
+10s after that, it is ended, but not before a running or queued write is done.
 
 ## Sandboxed Agent Runs
 
@@ -417,9 +430,9 @@ guard tests (`async_blocking_guard`, `ui_thread_blocking_guard`, `spawn_seam_gua
 ## Concurrency Model
 
 - **One thread or task per producer.** The terminal reader, the file watcher and the write lane
-  are threads of their own, the 250ms tick is a task. The session poll, the session locations and
-  the agents scan run on detached threads. `spawn_blocking` workers do other filesystem reads, git
-  commands, and one-off launches, landings and diff reads.
+  are threads of their own, the 250ms tick is a task. The session poll, the session locations, the
+  agents scan and every read that fills a view run on detached threads. `spawn_blocking` workers
+  start, stop, steer and land runs.
 - **Loader threads for projects.** 2 to 4 std threads take jobs from one priority queue behind a
   `Mutex` and `Condvar`, at most one job per project at a time. A panicking parse marks its project
   as failed and the thread goes on.

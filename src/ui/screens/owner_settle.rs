@@ -1073,7 +1073,7 @@ pub(crate) fn launch_and_track(ctx: &mut AppContext, plan: &SettlePlan) -> Scree
     })
 }
 
-const SETTLE: Job = Job::read("launch settle").one_at_a_time("Still opening a session");
+const SETTLE: Job = Job::act("launch settle").one_at_a_time("Still opening a session");
 
 /// The real action behind Yes: always launch a new session, even beside a live
 /// one (quick 261125-khh). The project path is the child's cwd, the prompt is ONE

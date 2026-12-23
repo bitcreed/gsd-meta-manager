@@ -18,6 +18,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
+use gsd_meta_manager::background::{exit_after, PendingWrites};
 use gsd_meta_manager::input::TerminalHandoff;
 use ratatui::backend::CrosstermBackend;
 use ratatui::{DefaultTerminal, Terminal};
@@ -39,7 +40,11 @@ static PANIC_HOOK: Once = Once::new();
 /// The thread that draws. A panic anywhere else does not end the app.
 static UI_THREAD: OnceLock<ThreadId> = OnceLock::new();
 
-/// How long the app may take to end once its terminal is gone.
+/// What the process must not end in the middle of.
+static WRITES: OnceLock<PendingWrites> = OnceLock::new();
+
+/// How long the app may take to end once its terminal is gone. A write that is still
+/// running then is waited for all the same.
 const EXIT_LIMIT: Duration = Duration::from_secs(10);
 
 /// Enter the alternate screen and raw mode, and install the panic hook once.
@@ -75,7 +80,7 @@ fn install_panic_hook() {
         // The report is printed with `eprintln!`, which panics on a dead stderr, and
         // a panic in here aborts. Unwinding would print there too.
         if stderr().write_all(b"\n").is_err() {
-            std::process::exit(101);
+            exit_after(Duration::ZERO, &writes(), || std::process::exit(101));
         }
         previous(info);
     }));
@@ -95,6 +100,16 @@ pub fn restore() -> std::io::Result<()> {
     mouse.and(raw).and(screen)
 }
 
+/// From now on [`limit_exit`] and the panic hook wait for `writes` before they end the
+/// process.
+pub fn wait_before_exit(writes: PendingWrites) {
+    let _ = WRITES.set(writes);
+}
+
+fn writes() -> PendingWrites {
+    WRITES.get().cloned().unwrap_or_default()
+}
+
 /// End the process in [`EXIT_LIMIT`] if it has not ended by then. For a lost terminal:
 /// nobody can see or close the app any more, so it must not hang on the way out.
 pub fn limit_exit() {
@@ -103,9 +118,10 @@ pub fn limit_exit() {
         let _ = std::thread::Builder::new()
             .name("gsdmm-exit-limit".to_string())
             .spawn(|| {
-                std::thread::sleep(EXIT_LIMIT);
-                tracing::warn!("still busy long after the terminal went away, exiting");
-                std::process::exit(0);
+                exit_after(EXIT_LIMIT, &writes(), || {
+                    tracing::warn!("still busy long after the terminal went away, exiting");
+                    std::process::exit(0);
+                });
             });
     });
 }

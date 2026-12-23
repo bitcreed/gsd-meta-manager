@@ -10,7 +10,7 @@
 //! summary returns to the list; Esc in the list closes it.
 //!
 //! One screen with internal modes (I-14). It reads only the view cache and dispatches
-//! actions: every file read, git read, launch and landing runs on `spawn_blocking` in
+//! actions: every file read, git read, launch and landing runs off the UI thread in
 //! `App`. Every todo title, typed task, report field, path, run id, conflicted file
 //! name and diff line is drawn through [`render_for_terminal`]. The defaults shown come
 //! from `cli::task_run_defaults` and the models from the runtime seam, never a copy.

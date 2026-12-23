@@ -21,10 +21,9 @@
 
 use crate::action::Action;
 use crate::app::App;
-use crate::background::Job;
+use crate::background::{spawn_detached, Job};
 use crate::config::{self, Config};
 use crate::launch_target::{self, LaunchTargetError};
-use crate::loader::BACKGROUND_THREAD_PREFIX;
 use crate::registry;
 use crate::state_reader::gsd_install::{detect_gsd_install, GsdInstallStatus, InstallRoots};
 use crate::state_reader::summary::ProjectSummary;
@@ -164,7 +163,9 @@ impl App {
         };
 
         let registered = self.ctx.config.clone();
-        spawn_detached("probes", move || {
+        // Without a thread stale entries stay until the next start, and no line names the
+        // installed gsd-core.
+        let _ = spawn_detached("probes", move || {
             // Only probed here: every registry write goes through the write lane.
             let entries = registry::prune_worktree_entries(&mut registered.clone())
                 .into_iter()
@@ -320,17 +321,6 @@ impl AppContext {
             .projects
             .get(alias)
             .is_some_and(|project| root.as_os_str().is_empty() || project.path == root)
-    }
-}
-
-/// Run `task` on a detached thread. Only for work that reads: quitting ends the
-/// process in the middle of it.
-pub(crate) fn spawn_detached(name: &str, task: impl FnOnce() + Send + 'static) {
-    let spawned = std::thread::Builder::new()
-        .name(format!("{BACKGROUND_THREAD_PREFIX}{name}"))
-        .spawn(task);
-    if let Err(e) = spawned {
-        tracing::error!(thread = name, error = %e, "startup: could not start a thread");
     }
 }
 

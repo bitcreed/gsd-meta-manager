@@ -1287,7 +1287,7 @@ pub fn header_rows(
 /// the frontmatter with its derived status, the live `control` word and the items
 /// from the body.
 ///
-/// Plain data (`Clone`, no handle), because it travels from a `spawn_blocking` task
+/// Plain data (`Clone`, no handle), because it travels from a background thread
 /// to the app as an `Action` payload. It is display data only: the frontmatter in it
 /// is as forgeable as any other (28-SECURITY), so nothing here decides liveness.
 #[derive(Debug, Clone, PartialEq)]
@@ -1305,8 +1305,8 @@ pub struct RunDetail {
 
 /// Read `run_dir` once and split it into [`RunDetail`].
 ///
-/// **Blocking file I/O (the file read and the lock probe): call it only inside
-/// `spawn_blocking`** (D-25), never from a render function or a key handler. The
+/// **Blocking file I/O (the file read and the lock probe): call it only on a
+/// background thread** (D-25), never from a render function or a key handler. The
 /// error is the reader's own display text, shown as the unreadable copy.
 pub fn load_run_detail(run_dir: &Path, run_id: &str) -> Result<RunDetail, String> {
     let (view, text) = crate::state_reader::driver_frontmatter::read_driver_run_text(run_dir)
@@ -1836,7 +1836,7 @@ pub fn log_cursor_for(cache: &ProjectViewCache, run_id: &str) -> (TailCursor, Op
 
 /// Read what was appended to `<run_dir>/LOG.md` since `cursor` (D-23).
 ///
-/// **Blocking file I/O: call it only inside `spawn_blocking`** (D-25). It reads the
+/// **Blocking file I/O: call it only on a background thread** (D-25). It reads the
 /// log by byte offset, so an append costs only the new bytes. A file that is gone
 /// is `missing`; a file shorter than the cursor (`restarted`) or whose `(dev, ino)`
 /// differs from the known `ident` (replaced) sets `reset` and is read from the

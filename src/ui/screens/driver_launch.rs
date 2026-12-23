@@ -373,7 +373,7 @@ pub struct LaunchPreflight {
 
 /// Run the host check's decision and the `driver check` lint for `run_dir`.
 ///
-/// **Blocking: `spawn_blocking` only.** It reads `DIRECTION.md` (under the edit flow's
+/// **Blocking: background thread only.** It reads `DIRECTION.md` (under the edit flow's
 /// 1 MiB cap); the host probes themselves ran in `caps`, which the caller got from the
 /// injectable `detect` seam.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

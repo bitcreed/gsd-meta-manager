@@ -115,7 +115,7 @@ pub enum Action {
         sessions: Vec<crate::session_detector::ClaudeSession>,
     },
     /// Where each detected session lives in a terminal multiplexer. Computed on
-    /// `spawn_blocking` from the `SessionsDetected` handler; replaces the
+    /// a background thread from the `SessionsDetected` handler; replaces the
     /// PID-keyed cache wholesale.
     SessionLocationsResolved {
         locations: crate::multiplexer::ResolvedLocations,
@@ -147,11 +147,11 @@ pub enum Action {
         /// alias: the highest of crashed, parked, driven, stale and unknown across the
         /// project's launcher runs, and whether any holds its run lock.
         ///
-        /// Computed in a `spawn_blocking` task on the 20-tick counter, so a launcher
+        /// Computed on a background thread on the 20-tick counter, so a launcher
         /// killed with `SIGKILL` (no file event) turns into a crashed badge within one
         /// slow tick. Replaced wholesale: a project absent from the map has no marker.
-        /// **Empty with the experimental flag off**, since no launcher surface is shown
-        /// then and the scan's file reads are skipped.
+        /// **Never sent with the experimental flag off**, since no launcher surface is
+        /// shown then.
         launcher_markers:
             std::collections::HashMap<String, crate::ui::screens::driver_run::LauncherMarker>,
     },
@@ -331,7 +331,7 @@ pub enum Action {
         error: String,
     },
     /// `r` in the edit chooser: open the kept text again, against the live body as it
-    /// is now. The handler reads that body on `spawn_blocking` and answers
+    /// is now. The handler reads that body off the UI thread and answers
     /// [`Action::DriverEditReady`] with it as the new base.
     DriverEditReopen {
         alias: String,
@@ -365,7 +365,7 @@ pub enum Action {
         error: Option<String>,
     },
     /// `R` opened the launch form for `run_id` (30-05, D-20): run the host check and the
-    /// `driver check` lint on `spawn_blocking` and answer
+    /// `driver check` lint off the UI thread and answer
     /// [`Action::DriverLaunchPreflighted`]. Until that answer arrives the form shows
     /// `Sandbox: Loading...` and `y` does nothing.
     DriverLaunchPreflightRequested {

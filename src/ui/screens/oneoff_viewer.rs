@@ -5,7 +5,7 @@
 //!
 //! Runtime-neutral: the lines were classified and rendered by `oneoff::stream`. This
 //! screen reads only the view cache (the bounded [`OneoffStream`] ring) and dispatches
-//! actions; the tail itself runs on `spawn_blocking` in `App` and stops when the screen
+//! actions; the tail itself runs on a thread that `App` starts and stops when the screen
 //! drops. Every file-derived string is drawn through [`render_for_terminal`].
 
 use std::cell::Cell;

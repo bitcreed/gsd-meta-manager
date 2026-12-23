@@ -1,5 +1,5 @@
 use crate::action::Action;
-use crate::background::Job;
+use crate::background::{spawn_detached, Job};
 use crate::change_tracker::ChangeTracker;
 use crate::config::{self, Config};
 use crate::registry;
@@ -173,7 +173,7 @@ pub fn driver_tab_is_on_top(top_screen_name: &str, sub_view: Option<&DetailSubVi
 /// (at most [`LAUNCHER_RUNS_LISTED`](crate::ui::screens::LAUNCHER_RUNS_LISTED) runs, each
 /// `DIRECTION.md` read capped at 1 MiB, one lock probe per run) reduced by
 /// [`launcher_marker`](crate::ui::screens::driver_run::launcher_marker). **Blocking**: it
-/// runs inside the reconciliation `spawn_blocking` task on the existing 20-tick counter,
+/// runs on a background thread, started by the existing 20-tick counter,
 /// never on its own timer, and never on the render thread. A project with no launcher
 /// runs still gets an entry (no class), so the handler's wholesale replacement is the
 /// only place a marker is cleared.
@@ -672,6 +672,8 @@ pub struct App {
     config_stamp: std::sync::Arc<std::sync::Mutex<Option<(std::time::SystemTime, u64)>>>,
     /// A session poll has not answered yet, so no second one is started.
     session_poll_in_flight: bool,
+    /// A launcher-marker scan has not answered yet.
+    marker_scan_in_flight: bool,
     /// The host check and the launch call the launch form reaches (30-05).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub launch_seams: LaunchSeams,
@@ -837,7 +839,7 @@ struct TailSpec {
     attempt: Option<u32>,
 }
 
-/// The viewer's background tail (blocking file I/O, so always on `spawn_blocking`):
+/// The viewer's background tail (blocking file I/O, so always on a thread of its own):
 /// replay the stream from the start, then follow it. It stops when `cancel` is
 /// set (the viewer dropped), when the channel is gone, or once the run is finished and
 /// the stream is drained. A resolver attempt is live while its run's land lock is held
@@ -1122,6 +1124,7 @@ impl App {
             owner_age_hour: None,
             config_stamp: std::sync::Arc::new(std::sync::Mutex::new(stamp)),
             session_poll_in_flight: false,
+            marker_scan_in_flight: false,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             launch_seams: LaunchSeams::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1393,7 +1396,7 @@ impl App {
         };
         let detect = self.launch_seams.detect;
         let (alias, run_id) = (alias.to_string(), run_id.to_string());
-        tokio::task::spawn_blocking(move || {
+        let _ = spawn_detached("preflight", move || {
             let caps = detect();
             let preflight = crate::ui::screens::driver_launch::launch_preflight(&run_dir, &caps);
             let _ = tx.send(Action::DriverLaunchPreflighted {
@@ -1597,7 +1600,7 @@ impl App {
                     .unwrap_or_default(),
                 attempt,
             };
-            tokio::task::spawn_blocking(move || {
+            let _ = spawn_detached("tail", move || {
                 oneoff_tail_loop(&spec, info, &cancel, &tx);
             });
         }
@@ -1607,7 +1610,7 @@ impl App {
 
     /// `d` in the `T` run list: read the landed merge's diff off the render thread. The
     /// run, its recorded merge commit and its conflicted files come from the cache; the
-    /// git read runs on `spawn_blocking` (quick 261103-hx7, C-30, I-22).
+    /// git read runs on a background thread (quick 261103-hx7, C-30, I-22).
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "macos")),
         allow(unused_variables)
@@ -1635,7 +1638,7 @@ impl App {
         {
             let alias = alias.to_owned();
             let run_id = run_id.to_owned();
-            tokio::task::spawn_blocking(move || {
+            let _ = spawn_detached("diff", move || {
                 let result = crate::oneoff::land::merge_diff(&project, &sha, &conflicted);
                 let _ = tx.send(Action::OneoffDiffLoaded {
                     alias,
@@ -1793,7 +1796,7 @@ impl App {
             return;
         };
         let alias = alias.to_string();
-        tokio::task::spawn_blocking(move || {
+        let _ = spawn_detached("todos", move || {
             let todos = crate::oneoff::todos::list_pending(&path).map_err(|e| e.to_string());
             let _ = tx.send(Action::OneoffTodosListed { alias, todos });
         });
@@ -2260,7 +2263,7 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// `driver check` over the new run's edited DIRECTION.md, on `spawn_blocking`
+    /// `driver check` over the new run's edited DIRECTION.md, on a background thread
     /// (30-05, D-18). Answers [`Action::DriverNewRunChecked`].
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn request_new_run_check(&mut self, alias: &str, run_id: &str) {
@@ -2268,7 +2271,7 @@ impl App {
             return;
         };
         let (alias, run_id) = (alias.to_string(), run_id.to_string());
-        tokio::task::spawn_blocking(move || {
+        let _ = spawn_detached("check", move || {
             use crate::driver_templates::lint::lint_direction;
             let (problems, warnings) = match crate::driver::steer::read_direction(&run_dir) {
                 Ok(text) => {
@@ -2494,7 +2497,7 @@ impl App {
             return;
         };
         let (alias, run_id) = (alias.to_string(), run_id.to_string());
-        tokio::task::spawn_blocking(move || {
+        let _ = spawn_detached("reopen", move || {
             let temp = run_dir.join(crate::driver::steer::EDIT_TEMP_NAME);
             let kept = std::fs::symlink_metadata(&temp).is_ok_and(|m| m.file_type().is_file());
             let action = if !kept {
@@ -2712,7 +2715,7 @@ impl App {
     /// the render path (quick 261111-h9f). The result arrives as
     /// `Action::SessionLocationsResolved` and lands in `ctx.session_locations`.
     ///
-    /// At most one resolution runs at a time: `in_flight` is set BEFORE the
+    /// At most one resolution runs at a time: `in_flight` is set with the
     /// spawn and cleared first in the handler, and `catch_unwind` makes the send
     /// unconditional, so a wedged tmux or herdr CLI delays the next result but
     /// can never stack blocking threads (the `agents_scan_in_flight` pattern).
@@ -2724,8 +2727,7 @@ impl App {
             return;
         };
         let sessions = self.ctx.active_sessions.clone();
-        self.ctx.session_locations.in_flight = true;
-        crate::startup::spawn_detached("locate", move || {
+        self.ctx.session_locations.in_flight = spawn_detached("locate", move || {
             let locations = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::multiplexer::locate_sessions(&sessions)
             }))
@@ -2737,9 +2739,6 @@ impl App {
     /// Look for running sessions, off the UI thread. The answer is
     /// `Action::SessionsDetected`, which clears the flag; one look at a time. The
     /// first one starts with the app, the others ride the tick.
-    ///
-    /// A detached thread, not `spawn_blocking`: the runtime waits on exit for a
-    /// blocking task that has started, and a poll must not hold up `q`.
     pub(crate) fn poll_sessions(&mut self) {
         if self.session_poll_in_flight {
             return;
@@ -2747,12 +2746,35 @@ impl App {
         let Some(tx) = self.ctx.event_tx.clone() else {
             return;
         };
-        self.session_poll_in_flight = true;
-        crate::startup::spawn_detached("sessions", move || {
+        self.session_poll_in_flight = spawn_detached("sessions", move || {
             // Always answers, so the flag cannot stick.
             let sessions = std::panic::catch_unwind(crate::session_detector::detect_sessions)
                 .unwrap_or_default();
             let _ = tx.send(Action::SessionsDetected { sessions });
+        });
+    }
+
+    /// Look at every project's launcher runs for the dashboard's markers (30-03, D-13):
+    /// one `read_dir` plus bounded reads per project. The answer is
+    /// `Action::LauncherMarkersRescanned`, which clears the flag; one scan at a time, so
+    /// a disk that does not answer gets one waiting thread and not one every five
+    /// seconds. With the experimental flag off no launcher surface is shown and nothing
+    /// is read.
+    fn scan_launcher_markers(&mut self) {
+        if !self.ctx.experimental || self.marker_scan_in_flight {
+            return;
+        }
+        let Some(tx) = self.ctx.event_tx.clone() else {
+            return;
+        };
+        let projects = self.ctx.config.projects.clone();
+        self.marker_scan_in_flight = spawn_detached("markers", move || {
+            // Always answers, so the flag cannot stick.
+            let launcher_markers = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                launcher_markers_for(&projects, std::time::SystemTime::now())
+            }))
+            .unwrap_or_default();
+            let _ = tx.send(Action::LauncherMarkersRescanned { launcher_markers });
         });
     }
 
@@ -2764,10 +2786,10 @@ impl App {
     /// written. After the TUI's own write the next call finds an identical
     /// registry and changes nothing.
     ///
-    /// Runs in the write lane although it only reads: there it sees every write asked
+    /// Takes its turn among the writes although it only reads: so it sees every write asked
     /// for earlier, and its answer cannot overtake that of a later one.
     fn reload_config_if_changed(&mut self) {
-        const RELOAD: Job = Job::write("reload registry");
+        const RELOAD: Job = Job::read_in_order("reload registry");
         if self.ctx.background.is_running(RELOAD) {
             return;
         }
@@ -2911,27 +2933,9 @@ impl App {
                     // question with two answers. Do not tidy this into its own
                     // interval.
                     //
-                    // `spawn_blocking`, because lock probes and `DIRECTION.md` reads
-                    // are synchronous fs work. They are short, so the runtime's wait
-                    // for them on exit does not show.
-                    if let Some(ref tx) = self.ctx.event_tx {
-                        let tx: UnboundedSender<Action> = tx.clone();
-                        let projects = self.ctx.config.projects.clone();
-                        // The launcher-run markers (30-03, D-13): one `read_dir` plus
-                        // bounded reads per project, on the same counter, never a
-                        // timer of their own. With the experimental flag off no
-                        // launcher surface is shown, so the reads are skipped
-                        // altogether.
-                        let experimental = self.ctx.experimental;
-                        tokio::task::spawn_blocking(move || {
-                            let launcher_markers = if experimental {
-                                launcher_markers_for(&projects, std::time::SystemTime::now())
-                            } else {
-                                HashMap::new()
-                            };
-                            let _ = tx.send(Action::LauncherMarkersRescanned { launcher_markers });
-                        });
-                    }
+                    // On a thread, because lock probes and `DIRECTION.md` reads are
+                    // synchronous fs work.
+                    self.scan_launcher_markers();
 
                     // The Driver tab's run list, inbox and journal ride the SAME
                     // counter, for the same reason everything above does — and
@@ -2961,7 +2965,7 @@ impl App {
                     // detached thread, because on a busy box it takes long enough
                     // that the runtime's wait for a blocking task would keep `q`
                     // from ending the process for many seconds (quick 261222-ih3).
-                    // The in-flight flag is set BEFORE the spawn and cleared by the
+                    // The in-flight flag is set with the spawn and cleared by the
                     // `AgentsScanned` handler, so a slow scan can never stack
                     // up behind itself; the closure ALWAYS sends, an empty
                     // result after a panic, so the flag cannot stick
@@ -2982,8 +2986,7 @@ impl App {
                                 .iter()
                                 .map(|(alias, project)| (alias.clone(), project.path.clone()))
                                 .collect();
-                            self.ctx.agents_scan_in_flight = true;
-                            crate::startup::spawn_detached("agents", move || {
+                            self.ctx.agents_scan_in_flight = spawn_detached("agents", move || {
                                 let now = std::time::SystemTime::now();
                                 let per_project =
                                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3358,6 +3361,7 @@ impl App {
             // equality-guarded (`apply_launcher_markers` returns whether anything
             // changed): a scan lands every ~5s for the life of the process.
             Action::LauncherMarkersRescanned { launcher_markers } => {
+                self.marker_scan_in_flight = false;
                 if self.ctx.apply_launcher_markers(&launcher_markers) {
                     self.ctx.recompute_filtered_aliases();
                     self.needs_redraw = true;
@@ -8628,46 +8632,52 @@ mod tests {
     }
 
     /// The scan rides the 20-tick block: on the twentieth tick with the flag on the
-    /// `LauncherMarkersRescanned` it sends carries the marker, and with the flag off no
-    /// launcher scan runs, so the map is empty.
+    /// `LauncherMarkersRescanned` it sends carries the marker, and no second scan starts
+    /// before it was applied. With the flag off nothing is read.
     #[cfg(unix)]
     #[tokio::test]
     async fn launcher_marker_the_slow_tick_scans_only_with_the_flag_on() {
+        use std::time::{Duration, Instant};
         let alpha = tempfile::tempdir().expect("alpha dir");
         let beta = tempfile::tempdir().expect("beta dir");
         write_dead_launcher_run(alpha.path(), LAUNCHER_RUN);
-
-        for experimental in [true, false] {
-            let mut app = two_project_app(alpha.path(), beta.path());
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            app.ctx.event_tx = Some(tx);
-            app.ctx.experimental = experimental;
+        let mut app = two_project_app(alpha.path(), beta.path());
+        let mut rx = connect(&mut app);
+        let due_tick = |app: &mut App| {
             app.session_poll_counter = 19;
             app.update(Action::Tick);
+        };
 
-            let mut markers = None;
-            for _ in 0..300 {
-                while let Ok(action) = rx.try_recv() {
-                    if let Action::LauncherMarkersRescanned { launcher_markers } = action {
-                        markers = Some(launcher_markers);
-                    }
+        app.ctx.experimental = false;
+        due_tick(&mut app);
+        assert!(!app.marker_scan_in_flight, "no scan with the flag off");
+
+        app.ctx.experimental = true;
+        due_tick(&mut app);
+        due_tick(&mut app);
+        assert!(app.marker_scan_in_flight);
+        let mut scans = Vec::new();
+        let limit = Instant::now() + Duration::from_secs(20);
+        while scans.is_empty() {
+            assert!(Instant::now() < limit, "the slow tick scans the markers");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            while let Ok(action) = rx.try_recv() {
+                if matches!(action, Action::LauncherMarkersRescanned { .. }) {
+                    scans.push(action);
                 }
-                if markers.is_some() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            let markers = markers.expect("the slow tick sends LauncherMarkersRescanned");
-            if experimental {
-                assert_eq!(
-                    markers.get("alpha").and_then(|m| m.class),
-                    Some(crate::ui::screens::driver_run::MarkerClass::Crashed)
-                );
-                assert_eq!(markers.get("beta").and_then(|m| m.class), None);
-            } else {
-                assert!(markers.is_empty(), "no launcher scan with the flag off");
             }
         }
+        assert_eq!(scans.len(), 1, "one scan at a time");
+        let Some(Action::LauncherMarkersRescanned { launcher_markers }) = scans.pop() else {
+            unreachable!()
+        };
+        assert_eq!(
+            launcher_markers.get("alpha").and_then(|m| m.class),
+            Some(crate::ui::screens::driver_run::MarkerClass::Crashed)
+        );
+        assert_eq!(launcher_markers.get("beta").and_then(|m| m.class), None);
+        app.update(Action::LauncherMarkersRescanned { launcher_markers });
+        assert!(!app.marker_scan_in_flight, "the answer allows the next one");
     }
 
     /// `SessionsDetected` starts one off-thread location resolution; the result

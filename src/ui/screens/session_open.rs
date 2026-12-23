@@ -8,8 +8,8 @@ use crate::background::Job;
 use crate::session_detector::ClaudeSession;
 use std::time::Instant;
 
-const SWITCH: Job = Job::read("switch to session").one_at_a_time("Still switching to a session");
-const OPEN: Job = Job::read("open session").one_at_a_time("Still opening a session");
+const SWITCH: Job = Job::act("switch to session").one_at_a_time("Still switching to a session");
+const OPEN: Job = Job::act("open session").one_at_a_time("Still opening a session");
 
 /// Go to the pane or tab of `session`, the running session of `alias`, or say that there
 /// is none.

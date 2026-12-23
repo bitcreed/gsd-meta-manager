@@ -31,7 +31,7 @@ last_mapped_at: 2026-11-03
 │ `src/app.rs` App::update  — sole mutator of AppContext                    │
 │   owns screen_stack: Vec<Box<dyn Screen>>, AppContext (`ui/screens/mod`) │
 └──────────────┬──────────────────────────────────────┬────────────────────┘
-               │ render                               │ spawn_blocking
+               │ render                               │ background threads
                ▼                                      ▼
 ┌─────────────────────────────┐        ┌──────────────────────────────────┐
 │ `src/ui/` ratatui widgets   │        │ `src/state_reader/` .planning/   │
@@ -59,8 +59,10 @@ but never touch TUI state.
 **Key Characteristics:**
 - One `Action` enum (`src/action.rs`) is the only way event sources change TUI state.
 - All TUI state is mutated on one task by `App::update` (`src/app.rs`). No `RwLock` appears in `src/`; the only shared mutable state is a small set of `Arc<Mutex<…>>` handles (for example `App::oneoff_landings` in `src/app.rs` and `src/driverctl/serve.rs`), which worker threads touch and which never hold `AppContext`.
-- Blocking work (file parsing, git, `/proc` scans, agent-worktree scans) runs on
-  `tokio::task::spawn_blocking` and returns results as `Action` values.
+- Blocking work never runs on the UI thread and returns its results as `Action` values. What only
+  reads (file parsing, git, `/proc` and agent-worktree scans) runs on threads that end with the
+  process, what acts outside the app on `tokio::task::spawn_blocking`, and writes one after another
+  on the write lane (`src/background.rs`). Quitting waits for the last two only.
 - Agent-executing code (`src/launcher/`, `src/oneoff/`, `src/driverctl/`) is deliberately
   synchronous (std threads, `flock`, `/proc`), and is never called from an `async fn`.
   `tests/async_blocking_guard.rs` and `tests/spawn_seam_guard.rs` enforce these shapes.
@@ -118,7 +120,7 @@ but never touch TUI state.
   `config_json.rs`, `config_secrets.rs`, `config_write.rs`, `driver_frontmatter.rs`,
   `plan_waves.rs`, `phase_num.rs`, `workstreams.rs`, `gsd_install.rs`, `git_ops.rs`).
 - Depends on: `serde`, `serde_yml`, `regex`, git CLI via `bounded_output`.
-- Used by: `App` (via `spawn_blocking`), `next_cli`, `driver::router`.
+- Used by: `App` (in the background), `next_cli`, `driver::router`.
 
 **Project registry and config:**
 - Purpose: Persist which projects are registered and user preferences.

@@ -500,6 +500,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // effect, a config-load error no longer leaves the terminal in raw
             // mode on the alternate screen.
             let mut app = App::new(config_path)?;
+            // What the user asked to be written gets written, whichever way this ends.
+            let writes = app.ctx.background.writes();
+            let _writes_done = writes.wait_on_drop();
+            tui::wait_before_exit(writes);
             let launch_alias = match cli.target.as_deref() {
                 None => None,
                 Some(target) => {
@@ -584,10 +588,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 tui::limit_exit();
                 tracing::warn!("the terminal went away, ending: {reason}");
             }
-            // What the user asked to be written still gets written.
-            if !app.ctx.background.finish_writes(PENDING_WRITES_LIMIT) {
-                tracing::warn!("quit before the last change was written");
-            }
             if lost.is_none() {
                 result?;
             }
@@ -596,10 +596,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
 
     Ok(())
 }
-
-/// How long quitting waits for registry, queue and settings writes. A settings write
-/// takes up to three seconds.
-const PENDING_WRITES_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Why the event loop ended.
 enum LoopEnd {
