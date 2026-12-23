@@ -21,6 +21,8 @@ pub const LIMIT: Duration = Duration::from_secs(60);
 pub struct Setup {
     pub home: assert_fs::TempDir,
     projects: Vec<String>,
+    /// Shell command that runs before a project is created.
+    pub pre_create: Option<String>,
 }
 
 pub struct App {
@@ -51,6 +53,7 @@ impl Setup {
         let setup = Setup {
             home: assert_fs::TempDir::new().unwrap(),
             projects: Vec::new(),
+            pre_create: None,
         };
         // The app looks for running sessions with `pgrep`; a real one must not show up.
         setup.program("pgrep", "exit 1");
@@ -96,7 +99,11 @@ impl Setup {
         };
         let projects: Vec<String> = self.projects.iter().map(project).collect();
         let config = self.home.path().join("config.json");
-        let registry = format!(r#"{{"version":2,"projects":{{{}}}}}"#, projects.join(","));
+        let hooks = serde_json::json!({ "hooks": { "pre_create": self.pre_create } });
+        let registry = format!(
+            r#"{{"version":2,"projects":{{{}}},"preferences":{hooks}}}"#,
+            projects.join(",")
+        );
         std::fs::write(&config, registry).unwrap();
         let mut path = self.dir("bin").into_os_string();
         path.push(":");

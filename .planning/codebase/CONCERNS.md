@@ -89,11 +89,11 @@ last_mapped_at: 2026-11-03
 - Current mitigation: Tests assert `0o600` on sentinels and steering files (`src/driver/steer.rs` around lines 1995-1997).
 - Recommendations: Centralise file creation for run-state files in one helper that always applies `0o600`, and review whether `0o644` at `src/driver/lock.rs:342` and `src/driverctl/log.rs:97` must be world-readable.
 
-**Two `unsafe` blocks in the tree are text-only:**
-- Risk: The `unsafe` matches under `src/` are string literals and comments, not code. No real `unsafe` block was found, so the crate's safety depends on its dependencies.
-- Files: `src/ui/glyphs.rs` (line 205), `src/text.rs` (line 630)
-- Current mitigation: Not applicable.
-- Recommendations: Add `#![forbid(unsafe_code)]` to `src/lib.rs` to keep it that way.
+**The only `unsafe` code is the Windows Job Object in `src/project_creator.rs`:**
+- Risk: Three Win32 calls (`CreateJobObjectW`, `AssignProcessToJobObject`, `TerminateJobObject`) and the hand-over of the new handle to an `OwnedHandle`, compiled for Windows only. They are compiled and linted but no test runs them, because no test runs on Windows. The matches in `src/ui/glyphs.rs` and `src/text.rs` are string literals and comments.
+- Files: `src/project_creator.rs` (`Tree`, `cfg(windows)`)
+- Current mitigation: One call per `unsafe` block with a `SAFETY` comment, results checked, and the handle owned from its creation on.
+- Recommendations: `#![deny(unsafe_code)]` in `src/lib.rs` with an `#[allow]` on that type keeps it the only exception. `forbid` is not possible, because it cannot be allowed locally.
 
 ## Performance Bottlenecks
 

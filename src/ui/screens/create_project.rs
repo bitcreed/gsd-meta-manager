@@ -267,7 +267,7 @@ impl CreateProjectScreen {
                             project_creator::create_project(&name_clone, &path_clone, &hooks);
                         let (success, error): (bool, Option<String>) = match result {
                             Ok(()) => (true, None),
-                            Err(e) => (false, Some(format!("{}", e))),
+                            Err(e) => (false, Some(format!("{e:#}"))),
                         };
                         let _ = tx.send(Action::CreateProjectResult {
                             alias: alias_clone,
@@ -408,6 +408,25 @@ mod tests {
         let (screen, ctx) = confirm_screen(hostile);
         let text = rows(&screen, &ctx);
         assert!(!text.contains('\u{1b}') && !text.contains('\u{9b}'));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_creation_sends_step_reason_and_hook() {
+        let (mut screen, mut ctx) = confirm_screen("fresh");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ctx.event_tx = Some(tx);
+        ctx.config.preferences.hooks.pre_create = Some("exit 3".to_string());
+        let act = screen.handle_key(KeyCode::Enter, KeyModifiers::NONE, &mut ctx);
+        assert!(matches!(act, ScreenAction::Pop));
+        let Some(Action::CreateProjectResult { success, error, .. }) = rx.recv().await else {
+            panic!("no result of the creation");
+        };
+        assert!(!success);
+        assert_eq!(
+            error.as_deref(),
+            Some("Pre-create hook failed: exit status: 3: exit 3")
+        );
     }
 
     #[test]

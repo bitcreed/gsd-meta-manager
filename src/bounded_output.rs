@@ -136,6 +136,26 @@ fn spawn(command: &mut Command, stderr: Stdio) -> std::io::Result<Child> {
         .spawn()
 }
 
+/// Wait for `child` until `deadline`. `None` when it is still running then; it is not
+/// killed, that is the caller's decision.
+pub(crate) fn wait_until(
+    child: &mut Child,
+    deadline: Instant,
+) -> std::io::Result<Option<ExitStatus>> {
+    let mut gap = FIRST_POLL;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(gap.min(deadline - now));
+        gap = (gap * 2).min(MAX_POLL);
+    }
+}
+
 fn finish(
     mut child: Child,
     deadline: Instant,
@@ -153,29 +173,21 @@ fn finish(
         let _ = sender.send(Ok(Vec::new()));
     }
 
-    let mut gap = FIRST_POLL;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    tracing::warn!(
-                        budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
-                        "an external read exceeded its budget and was stopped"
-                    );
-                    return Err(BoundedFailure::TimedOut);
-                }
-                std::thread::sleep(gap.min(deadline - now));
-                gap = (gap * 2).min(MAX_POLL);
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(BoundedFailure::Io(err.kind()));
-            }
+    let status = match wait_until(&mut child, deadline) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            tracing::warn!(
+                budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+                "an external read exceeded its budget and was stopped"
+            );
+            return Err(BoundedFailure::TimedOut);
+        }
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BoundedFailure::Io(err.kind()));
         }
     };
 

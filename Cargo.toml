@@ -173,6 +173,14 @@ httparse = "1"
 # `event` is for `poll()` in `input::look`, which sees a terminal hang up.
 rustix = { version = "1.1", features = ["process", "fs", "system", "event"] }
 
+# A Job Object ends a project-creation hook with everything it started
+# (`src/project_creator.rs`). Following parent links is not enough there: `sh` is
+# Git Bash, whose `exec` starts a new process and ends the old one, which breaks the
+# links. Adds no package: this version is already compiled for Windows (tokio, mio,
+# notify, tempfile).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # TLS upstream for the egress server (see the egress block above). The feature
 # lists are the ones plan 28.1-01 chose, with the provider switched from `ring`

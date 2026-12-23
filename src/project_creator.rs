@@ -1,8 +1,86 @@
-use anyhow::{bail, Context};
+use anyhow::{anyhow, bail, Context};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
+use crate::bounded_output::wait_until;
 use crate::config::HooksConfig;
+
+/// `git init` writes a few small files; only a dead mount or a hanging git template
+/// hook takes this long.
+const GIT_LIMIT: Duration = Duration::from_secs(30);
+
+/// A hook may clone a template or ask a server, but `q` waits for it.
+const HOOK_LIMIT: Duration = Duration::from_secs(120);
+
+/// How long a killed command is given to be gone. One that is stuck in the kernel
+/// does not die, and waiting for it without a limit would hang the app after all.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// How long `ps` may take to list the processes to kill.
+#[cfg(unix)]
+const PS_LIMIT: Duration = Duration::from_secs(5);
+
+/// How often a waiting step looks whether the app is being ended.
+const LOOK_FOR_END: Duration = Duration::from_millis(100);
+
+/// The creations of this process.
+static CREATIONS: Creations = Creations::new();
+
+/// What the end of the app has to know about the creations that are under way.
+struct Creations {
+    ending: AtomicBool,
+    running: AtomicUsize,
+}
+
+/// Counts one creation for as long as it lives.
+struct Running<'a>(&'a Creations);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Creations {
+    const fn new() -> Self {
+        Self {
+            ending: AtomicBool::new(false),
+            running: AtomicUsize::new(0),
+        }
+    }
+
+    fn enter(&self) -> Running<'_> {
+        self.running.fetch_add(1, Ordering::SeqCst);
+        Running(self)
+    }
+
+    fn is_ending(&self) -> bool {
+        self.ending.load(Ordering::SeqCst)
+    }
+
+    /// The thread of each creation kills its own step, because only there the pid is
+    /// sure to be still that of the step.
+    fn stop(&self) {
+        self.ending.store(true, Ordering::SeqCst);
+        // `ps`, the wait for the killed command, and some time to notice.
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while self.running.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// Stop every creation that is under way, with everything its step started, and let no
+/// further step begin. For a process that is about to end without waiting for them: a
+/// step has a process group of its own, so a Ctrl-C in the terminal does not reach it,
+/// and its time limit ends with the app.
+///
+/// Blocking, for a few seconds at most.
+pub fn stop_all() {
+    CREATIONS.stop();
+}
 
 /// Expand tilde in a path string to the user's home directory.
 pub fn expand_tilde(path: &str) -> PathBuf {
@@ -30,62 +108,223 @@ pub fn resolve_path(input: &str) -> PathBuf {
     }
 }
 
-/// Create a new GSD project: run pre-create hook, create directory, git init, run post-create hook.
+/// Create a new GSD project: run the pre-create hook, create the directory, run
+/// `git init`, run the post-create hook. The first step that fails ends it.
+///
+/// Blocking, but for a limited time: `git init` has [`GIT_LIMIT`] and each hook
+/// [`HOOK_LIMIT`]. A step that runs longer is killed with everything it started.
 pub fn create_project(name: &str, path: &Path, hooks: &HooksConfig) -> anyhow::Result<()> {
+    create_project_within(name, path, hooks, HOOK_LIMIT, &CREATIONS)
+}
+
+fn create_project_within(
+    name: &str,
+    path: &Path,
+    hooks: &HooksConfig,
+    hook_limit: Duration,
+    creations: &Creations,
+) -> anyhow::Result<()> {
+    let _running = creations.enter();
     let alias = name.to_lowercase().replace(' ', "-");
 
-    // Run pre_create hook if configured
     if let Some(ref hook_cmd) = hooks.pre_create {
-        execute_hook(hook_cmd, name, path, &alias).context("Pre-create hook failed")?;
+        execute_hook(hook_cmd, name, path, &alias, hook_limit, creations)
+            .context("Pre-create hook failed")?;
     }
 
-    // Create the project directory
     std::fs::create_dir_all(path)
         .with_context(|| format!("Failed to create directory: {}", path.display()))?;
 
-    // Initialize git repository
-    let status = Command::new("git")
-        .arg("init")
-        .current_dir(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .context("Failed to run git init")?;
+    run_within(
+        Command::new("git").arg("init").current_dir(path),
+        GIT_LIMIT,
+        creations,
+    )
+    .context("git init failed")?;
 
-    if !status.success() {
-        bail!("git init failed with exit code: {:?}", status.code());
-    }
-
-    // Run post_create hook if configured
     if let Some(ref hook_cmd) = hooks.post_create {
-        execute_hook(hook_cmd, name, path, &alias).context("Post-create hook failed")?;
+        execute_hook(hook_cmd, name, path, &alias, hook_limit, creations)
+            .context("Post-create hook failed")?;
     }
 
     Ok(())
 }
 
-/// Execute a shell hook command with GSD environment variables set.
-pub fn execute_hook(hook_cmd: &str, name: &str, path: &Path, alias: &str) -> anyhow::Result<()> {
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(hook_cmd)
-        .env("GSD_PROJECT_NAME", name)
-        .env("GSD_PROJECT_PATH", path.as_os_str())
-        .env("GSD_PROJECT_ALIAS", alias)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .with_context(|| format!("Failed to execute hook: {}", hook_cmd))?;
+/// Run a hook through `sh` with the `GSD_PROJECT_*` variables set. The error names the
+/// hook last, because the status line cuts a long text at its end.
+fn execute_hook(
+    hook_cmd: &str,
+    name: &str,
+    path: &Path,
+    alias: &str,
+    limit: Duration,
+    creations: &Creations,
+) -> anyhow::Result<()> {
+    run_within(
+        Command::new("sh")
+            .arg("-c")
+            .arg(hook_cmd)
+            .env("GSD_PROJECT_NAME", name)
+            .env("GSD_PROJECT_PATH", path.as_os_str())
+            .env("GSD_PROJECT_ALIAS", alias),
+        limit,
+        creations,
+    )
+    .map_err(|err| anyhow!("{err:#}: {hook_cmd}"))
+}
 
-    if !status.success() {
-        bail!(
-            "Hook command failed with exit code {:?}: {}",
-            status.code(),
-            hook_cmd
-        );
+/// Run `command` for at most `limit`, without input and with its output dropped. Any
+/// end but a success is an error.
+///
+/// There is no pipe on purpose: a background process that a finished command leaves
+/// behind would hold it open. Such a process is left alone.
+fn run_within(command: &mut Command, limit: Duration, creations: &Creations) -> anyhow::Result<()> {
+    if creations.is_ending() {
+        bail!("not started, because the app is ending");
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let deadline = Instant::now() + limit;
+    let (mut child, tree) = Tree::start(command).context("could not be started")?;
+
+    let reason = loop {
+        let next_look = Instant::now() + LOOK_FOR_END;
+        match wait_until(&mut child, deadline.min(next_look)) {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => bail!("{status}"),
+            Ok(None) if creations.is_ending() => break "the app is ending".to_string(),
+            Ok(None) if Instant::now() < deadline => {}
+            Ok(None) => break format!("still running after {} s", limit.as_secs()),
+            Err(err) => break format!("waiting for it failed ({err})"),
+        }
+    };
+    // Without the command: a hook may hold a secret.
+    tracing::warn!("a step of a project creation is being stopped: {reason}");
+    tree.kill(&child);
+    let _ = child.kill();
+    match wait_until(&mut child, Instant::now() + KILL_WAIT) {
+        Ok(Some(_)) => bail!("{reason}, so it was stopped"),
+        _ => bail!("{reason} and could not be stopped"),
+    }
+}
+
+/// A command and everything it starts.
+///
+/// The command leads a process group of its own, but the group is not all of it: a
+/// shell with job control, `timeout` and `setsid` put their children into other groups.
+/// Those are found through the parent links.
+///
+/// What this cannot find is a process in a group of its own whose parent has already
+/// ended, a real daemon. It keeps running, and nothing here waits for it.
+#[cfg(unix)]
+struct Tree;
+
+#[cfg(unix)]
+impl Tree {
+    fn start(command: &mut Command) -> std::io::Result<(Child, Self)> {
+        use std::os::unix::process::CommandExt;
+        Ok((command.process_group(0).spawn()?, Self))
     }
 
-    Ok(())
+    /// `child` must not have been waited for successfully, so its pid is still its own.
+    fn kill(&self, child: &Child) {
+        // Before the first signal: a child of a dead process has lost its parent link.
+        // One `-o` per column, because POSIX takes all that follows a `=` as the title.
+        let table = crate::bounded_output::stdout_within(
+            Command::new("ps").args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="]),
+            PS_LIMIT,
+        );
+        let table = table.map_or_else(String::new, |ps| {
+            String::from_utf8_lossy(&ps.stdout).into_owned()
+        });
+        let mut groups = groups_below(&table, child.id());
+        groups.insert(child.id());
+        groups.remove(&rustix::process::getpgrp().as_raw_pid().unsigned_abs());
+        for group in groups {
+            // It may have ended by itself in the meantime.
+            let _ = crate::driver::kill::signal_group(group, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+/// The process groups of `root` and all its descendants, from lines of `pid ppid pgid`.
+#[cfg(unix)]
+fn groups_below(table: &str, root: u32) -> std::collections::BTreeSet<u32> {
+    let rows: Vec<[u32; 3]> = table
+        .lines()
+        .filter_map(|line| {
+            let numbers: Result<Vec<u32>, _> = line.split_whitespace().map(str::parse).collect();
+            numbers.ok()?.try_into().ok()
+        })
+        .collect();
+    let mut tree = std::collections::BTreeSet::from([root]);
+    loop {
+        let known = tree.len();
+        for [pid, parent, _] in &rows {
+            if tree.contains(parent) {
+                tree.insert(*pid);
+            }
+        }
+        if tree.len() == known {
+            break;
+        }
+    }
+    rows.iter()
+        .filter(|[pid, ..]| tree.contains(pid))
+        .map(|[.., group]| *group)
+        .collect()
+}
+
+/// A command and everything it starts, held together by a Job Object.
+///
+/// The job has no limit that ends it when its handle is closed: the background process
+/// of a finished hook lives on. What the command starts in the moment between its own
+/// start and its assignment is not in the job.
+#[cfg(windows)]
+struct Tree {
+    job: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(windows)]
+impl Tree {
+    fn start(command: &mut Command) -> std::io::Result<(Child, Self)> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+        // SAFETY: both arguments may be null: default security, no name.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `job` was just created, is not null, and nothing else owns it.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+
+        let child = command.spawn()?;
+        // SAFETY: `job` and `child` own their handles, and both are alive here.
+        let assigned =
+            unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) };
+        if assigned == 0 {
+            // Also when the command has already ended. `run_within` kills the command
+            // itself in any case.
+            let err = std::io::Error::last_os_error();
+            tracing::warn!("a step of a project creation runs outside its job: {err}");
+        }
+        Ok((child, Self { job }))
+    }
+
+    fn kill(&self, _child: &Child) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+        // SAFETY: `self.job` owns the handle, so it is open.
+        let ended = unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
+        if ended == 0 {
+            let err = std::io::Error::last_os_error();
+            tracing::warn!("the job of a project creation could not be ended: {err}");
+        }
+    }
 }
 
 /// Tab-complete a partial path input. Returns matching filesystem entries.
@@ -176,5 +415,224 @@ mod tests {
     fn test_tab_complete_nonexistent_returns_empty() {
         let results = tab_complete_path("/nonexistent_dir_abc123/");
         assert!(results.is_empty());
+    }
+
+    #[cfg(unix)]
+    mod limits {
+        use super::*;
+        use std::io::{ErrorKind, Read};
+
+        /// A FIFO that the hook opens as fd 3 and everything it starts inherits. End of
+        /// file means that all of those processes are gone.
+        struct Fifo {
+            _dir: tempfile::TempDir,
+            path: PathBuf,
+            reader: std::fs::File,
+        }
+
+        impl Fifo {
+            fn new() -> Self {
+                use rustix::fs::{open, Mode, OFlags};
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("fifo");
+                let made = Command::new("mkfifo").arg(&path).status().unwrap();
+                assert!(made.success());
+                // Opened before the hook, or its own open would block.
+                let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+                let reader = open(&path, flags, Mode::empty()).unwrap().into();
+                Self {
+                    _dir: dir,
+                    path,
+                    reader,
+                }
+            }
+
+            fn hook(&self, rest: &str) -> String {
+                format!("exec 3>'{}'; {rest}", self.path.display())
+            }
+
+            /// What is in the FIFO now, and whether it is at its end.
+            fn read_now(&mut self) -> (String, bool) {
+                let mut text = Vec::new();
+                match self.reader.read_to_end(&mut text) {
+                    Ok(_) => (String::from_utf8(text).unwrap(), true),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        (String::from_utf8(text).unwrap(), false)
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+
+            /// Everything written, once every writer is gone.
+            fn read_to_the_end(&mut self) -> String {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let mut text = String::new();
+                loop {
+                    let (more, end) = self.read_now();
+                    text.push_str(&more);
+                    if end {
+                        return text;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "a process of the hook is still running"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+
+        fn hooks(pre: Option<String>, post: Option<String>) -> HooksConfig {
+            HooksConfig {
+                pre_create: pre,
+                post_create: post,
+            }
+        }
+
+        /// Run a pre-create hook that writes `marker` and hangs, and check that it was
+        /// stopped with everything it started. On a busy machine the hook may not get
+        /// to its marker in time; then it gets longer.
+        fn assert_stopped(rest: &str, marker: &str) {
+            for limit in [1, 4, 16, 64] {
+                let mut fifo = Fifo::new();
+                let hook = fifo.hook(rest);
+                let place = tempfile::tempdir().unwrap();
+                let project = place.path().join("demo");
+                let err = create_project_within(
+                    "demo",
+                    &project,
+                    &hooks(Some(hook.clone()), None),
+                    Duration::from_secs(limit),
+                    &Creations::new(),
+                )
+                .unwrap_err();
+                if !fifo.read_to_the_end().contains(marker) {
+                    continue;
+                }
+                assert_eq!(
+                    format!("{err:#}"),
+                    format!(
+                        "Pre-create hook failed: still running after {limit} s, \
+                         so it was stopped: {hook}"
+                    )
+                );
+                assert!(!project.exists());
+                return;
+            }
+            panic!("the hook never wrote its marker");
+        }
+
+        #[test]
+        fn a_hanging_hook_is_stopped_with_its_background_child() {
+            assert_stopped(
+                "(echo grandchild >&3; exec sleep 600) & sleep 600",
+                "grandchild",
+            );
+        }
+
+        /// macOS has no `setsid`.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_hanging_hook_is_stopped_with_a_child_in_its_own_session() {
+            assert_stopped(
+                "setsid sh -c 'echo own session >&3; exec sleep 600'; :",
+                "own session",
+            );
+        }
+
+        #[test]
+        fn a_background_process_of_a_finished_hook_lives_on() {
+            let mut fifo = Fifo::new();
+            let hook = fifo.hook("sleep 120 & echo $! >&3");
+            let place = tempfile::tempdir().unwrap();
+            let created = create_project_within(
+                "demo",
+                &place.path().join("demo"),
+                &hooks(None, Some(hook)),
+                Duration::from_secs(60),
+                &Creations::new(),
+            );
+            let (pid, ended) = fifo.read_now();
+            let raw: Option<i32> = pid.trim().parse().ok();
+            if let Some(pid) = raw.and_then(rustix::process::Pid::from_raw) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+            created.unwrap();
+            assert!(raw.is_some(), "no pid: {pid:?}");
+            assert!(!ended, "the background process was gone");
+            fifo.read_to_the_end();
+        }
+
+        /// The app is told to end while a hook hangs: the hook goes, and no step follows.
+        #[test]
+        fn stopping_the_creations_kills_a_running_hook_and_starts_no_other() {
+            let creations = Creations::new();
+            let mut fifo = Fifo::new();
+            let hook = fifo.hook("(echo grandchild >&3; exec sleep 600) & sleep 600");
+            let place = tempfile::tempdir().unwrap();
+            let project = place.path().join("demo");
+            let create = |hook: &str| {
+                let hooks = hooks(Some(hook.to_string()), None);
+                let limit = Duration::from_secs(120);
+                create_project_within("demo", &project, &hooks, limit, &creations)
+            };
+            let stopped = std::thread::scope(|scope| {
+                let creation = scope.spawn(|| create(&hook));
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while fifo.read_now().0.is_empty() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                creations.stop();
+                assert_eq!(creations.running.load(Ordering::SeqCst), 0);
+                creation.join().unwrap().unwrap_err()
+            });
+            fifo.read_to_the_end();
+            assert_eq!(
+                format!("{stopped:#}"),
+                format!("Pre-create hook failed: the app is ending, so it was stopped: {hook}")
+            );
+            assert_eq!(
+                format!("{:#}", create("true").unwrap_err()),
+                "Pre-create hook failed: not started, because the app is ending: true"
+            );
+            assert!(!project.exists());
+        }
+
+        #[test]
+        fn a_failing_hook_reports_its_exit_status() {
+            let place = tempfile::tempdir().unwrap();
+            let err = create_project_within(
+                "demo",
+                &place.path().join("demo"),
+                &hooks(Some("exit 3".to_string()), None),
+                Duration::from_secs(60),
+                &Creations::new(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                "Pre-create hook failed: exit status: 3: exit 3"
+            );
+        }
+
+        #[test]
+        fn groups_below_follows_the_parent_links() {
+            let table = "\
+                40 30 40\n\
+                  PID PPID PGID\n\
+                1 0 1\n\
+                30 20 20\n\
+                20 10 20\n\
+                50 1 50\n\
+                10 1 7\n\
+                60 20\n\
+                61 20 x\n\
+                62 20 62 9\n\
+                0 0 0\n";
+            assert_eq!(groups_below(table, 20), [20, 40].into());
+            assert_eq!(groups_below(table, 10), [7, 20, 40].into());
+            assert!(groups_below(table, 99).is_empty());
+            assert!(groups_below("", 20).is_empty());
+        }
     }
 }

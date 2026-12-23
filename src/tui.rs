@@ -23,6 +23,8 @@ use gsd_meta_manager::input::TerminalHandoff;
 use ratatui::backend::CrosstermBackend;
 use ratatui::{DefaultTerminal, Terminal};
 use std::io::{stderr, stdout, Write};
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
 use std::thread::ThreadId;
@@ -120,10 +122,61 @@ pub fn limit_exit() {
             .spawn(|| {
                 exit_after(EXIT_LIMIT, &writes(), || {
                     tracing::warn!("still busy long after the terminal went away, exiting");
+                    gsd_meta_manager::project_creator::stop_all();
                     std::process::exit(0);
                 });
             });
     });
+}
+
+/// The exit code for the SIGINT or SIGTERM that came during the wait, 0 without one.
+#[cfg(unix)]
+static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
+
+/// After the main loop the app may still wait for a project creation. Ctrl-C and SIGTERM
+/// end that wait as before, but first stop the running hook, which they do not reach.
+///
+/// On a thread and a runtime of its own: the app's runtime is the one that waits, and it
+/// serves no signals while it does.
+#[cfg(unix)]
+pub fn stop_creations_when_interrupted() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let wait = || -> std::io::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let code = runtime.block_on(async {
+            let mut terminate = signal(SignalKind::terminate())?;
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            std::io::Result::Ok(tokio::select! {
+                _ = interrupt.recv() => 130,
+                _ = terminate.recv() => 143,
+            })
+        })?;
+        INTERRUPTED.store(code, Ordering::SeqCst);
+        gsd_meta_manager::project_creator::stop_all();
+        std::process::exit(code);
+    };
+    let started = std::thread::Builder::new()
+        .name("gsdmm-interrupt".to_string())
+        .spawn(move || {
+            if let Err(e) = wait() {
+                tracing::warn!("cannot listen for Ctrl-C: {e}");
+            }
+        });
+    if let Err(e) = started {
+        tracing::warn!("cannot listen for Ctrl-C: {e}");
+    }
+}
+
+/// End the process with the code of the interruption if there was one. The wait can be
+/// over before the thread that stopped it gets to do that.
+#[cfg(unix)]
+pub fn exit_if_interrupted() {
+    let code = INTERRUPTED.load(Ordering::SeqCst);
+    if code != 0 {
+        std::process::exit(code);
+    }
 }
 
 /// Turn terminal mouse capture on or off; the flag is recorded only on
