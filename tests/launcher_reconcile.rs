@@ -24,10 +24,9 @@ mod launcher_support;
 
 use std::fs;
 use std::process::{Child, Output};
-use std::time::Duration;
 
 use gsd_meta_manager::driver::direction::write_body;
-use launcher_support::{wait_until, Fixture};
+use launcher_support::{wait_until, Fixture, DEADLINE};
 use rustix::process::{kill_process_group, Pid, Signal};
 
 /// A lint-clean DIRECTION body: every item carries intent, done-when, a dispatch
@@ -142,10 +141,10 @@ fn stderr(out: &Output) -> String {
 }
 
 /// Wait for a spawned launcher, failing the test if it hangs.
-fn finish(mut child: Child, within: Duration) -> Output {
+fn finish(mut child: Child) -> Output {
     assert!(
-        wait_until(within, || child.try_wait().expect("try_wait").is_some()),
-        "the launcher did not finish within {within:?}"
+        wait_until(DEADLINE, || child.try_wait().expect("try_wait").is_some()),
+        "the launcher did not finish within {DEADLINE:?}"
     );
     child
         .wait_with_output()
@@ -190,11 +189,7 @@ fn sigkill_the_driver(fx: &Fixture) {
 fn crash_first_launch(fx: &Fixture, with_launcher: bool) {
     fx.write_scenario(CRASH_SCENARIO);
     let mut launcher = fx.spawn_launch(&[]);
-    assert!(
-        wait_until(Duration::from_secs(10), || fx.scenario_started()),
-        "the launcher never reached its driver:\n{}",
-        fx.log()
-    );
+    fx.wait_for_driver(&mut launcher);
     if with_launcher {
         launcher.kill().expect("SIGKILL the launcher");
         launcher.wait().expect("reap the launcher");
@@ -202,11 +197,11 @@ fn crash_first_launch(fx: &Fixture, with_launcher: bool) {
         fx.kill_fixture_processes();
     } else {
         sigkill_the_driver(fx);
-        let out = finish(launcher, Duration::from_secs(20));
+        let out = finish(launcher);
         assert!(out.status.success(), "{}", stderr(&out));
     }
     assert!(
-        wait_until(Duration::from_secs(10), || !fx.any_driver_alive()),
+        wait_until(DEADLINE, || !fx.any_driver_alive()),
         "the killed driver is still alive"
     );
     assert_eq!(
@@ -221,7 +216,7 @@ fn crash_first_launch(fx: &Fixture, with_launcher: bool) {
 fn relaunch(fx: &Fixture, action: &str) -> Output {
     fx.write_scenario(&relaunch_scenario(action));
     let child = fx.spawn_launch(&[]);
-    finish(child, Duration::from_secs(30))
+    finish(child)
 }
 
 /// The exit code a scenario recorded under `name`.
@@ -357,12 +352,8 @@ fn a_launcher_and_driver_crash_is_reconciled_on_relaunch() {
 /// Launch 1 of the pause tests: save `control: pause` while I-01's worker runs.
 fn pause_mid_dispatch(fx: &Fixture) -> Output {
     fx.write_scenario(PAUSE_SCENARIO);
-    let launcher = fx.spawn_launch(&[]);
-    assert!(
-        wait_until(Duration::from_secs(10), || fx.scenario_started()),
-        "the launcher never reached its driver:\n{}",
-        fx.log()
-    );
+    let mut launcher = fx.spawn_launch(&[]);
+    fx.wait_for_driver(&mut launcher);
     // The human-save path: the splice with driverctl's own writes tolerates it.
     write_body(&fx.run_dir, |body| {
         body.replace("- control: run", "- control: pause")
@@ -375,7 +366,7 @@ fn pause_mid_dispatch(fx: &Fixture) -> Output {
         "the pause edit did not land"
     );
     fx.release();
-    finish(launcher, Duration::from_secs(30))
+    finish(launcher)
 }
 
 #[test]

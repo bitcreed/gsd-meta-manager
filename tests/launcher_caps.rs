@@ -16,13 +16,15 @@
 mod launcher_support;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat};
 
 use gsd_meta_manager::driver::lock::run_lock_path;
-use launcher_support::{wait_until, Fixture, RUN_ID, STARTED_FILE, WELL_MANNERED_SCENARIO};
+use launcher_support::{
+    wait_until, write_executable, Fixture, DEADLINE, RUN_ID, WELL_MANNERED_SCENARIO,
+};
 
 fn stderr(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
@@ -61,25 +63,30 @@ fn gate_payload(prompt: &str) -> String {
 }
 
 /// Ask the running driver (the relay scenario) to put `prompt` to the gate and
-/// return what the hook printed.
+/// return what the hook printed. A driver that has ended will not answer any more,
+/// so that ends the wait too.
 fn ask_gate(fx: &Fixture, n: u32, prompt: &str) -> String {
     let rec = fx.rec_dir();
-    fs::write(rec.join(format!("gate_{n}.json")), gate_payload(prompt)).expect("gate request");
+    // The relay takes the request as soon as the file exists: it must appear whole.
+    let draft = rec.join(format!("gate_{n}.draft"));
+    fs::write(&draft, gate_payload(prompt)).expect("gate request");
+    fs::rename(&draft, rec.join(format!("gate_{n}.json"))).expect("hand over the gate request");
+    let done = rec.join(format!("gate_{n}.done"));
+    wait_until(DEADLINE, || done.exists() || !fx.any_driver_alive());
     assert!(
-        wait_until(Duration::from_secs(10), || rec
-            .join(format!("gate_{n}.done"))
-            .exists()),
-        "the driver never answered gate request {n}"
+        done.exists(),
+        "the driver never answered gate request {n}:\n{}",
+        fx.log()
     );
     fs::read_to_string(rec.join(format!("gate_{n}.out"))).unwrap_or_default()
 }
 
-/// Write a `gaps_found` VERIFICATION.md for phase 1 whose mtime is `slot * 50` s
-/// after a fixed point in the past, with content that differs per round.
-fn write_gaps(project: &Path, round: u32) {
-    let dir = project.join(".planning/phases/01-x");
+/// Write a `gaps_found` VERIFICATION.md for `phase` whose mtime is `round * 50` s
+/// after a point in the past, with content that differs per round.
+fn write_gaps(project: &Path, phase: u32, round: u32) {
+    let dir = project.join(format!(".planning/phases/{phase:02}-x"));
     fs::create_dir_all(&dir).expect("phase dir");
-    let path = dir.join("01-VERIFICATION.md");
+    let path = dir.join(format!("{phase:02}-VERIFICATION.md"));
     fs::write(
         &path,
         format!("---\nstatus: gaps_found\n---\nround {round}\n"),
@@ -93,6 +100,58 @@ fn write_gaps(project: &Path, round: u32) {
         .expect("reopen VERIFICATION.md")
         .set_modified(mtime)
         .expect("set the mtime");
+}
+
+/// Write gap round `round` of `phase` and wait until the launcher has logged it.
+fn observe_gap_round(fx: &Fixture, phase: u32, round: u32) {
+    write_gaps(fx.project(), phase, round);
+    let want = format!("RUN | gap-observed | phase={phase} | count={round} |");
+    assert!(
+        wait_until(DEADLINE, || fx.log().contains(&want)),
+        "round {round} of phase {phase} was never observed:\n{}",
+        fx.log()
+    );
+}
+
+/// Holds back every `systemctl stop` of a fixture until it is released.
+struct HeldStop {
+    marker: PathBuf,
+}
+
+impl HeldStop {
+    /// Put a `systemctl` in front of the fixture's own one. A `stop` waits while the
+    /// marker file exists; then, like every other verb at once, it runs the real shim
+    /// (which finds its pid files next to itself). The marker goes with the fixture's
+    /// scratch directory, so a failed test leaves no waiting stop behind.
+    fn install(fx: &Fixture) -> Self {
+        let shims = fx.shims();
+        fs::rename(shims.join("systemctl"), shims.join("systemctl-real")).expect("move the shim");
+        let marker = shims.join("hold-stop");
+        fs::write(&marker, "").expect("hold the stop");
+        write_executable(
+            &shims,
+            "systemctl",
+            r#"#!/bin/sh
+SHIMS=$(dirname "$0")
+verb=$1
+[ "$verb" = "--user" ] && verb=$2
+if [ "$verb" = "stop" ]; then
+  while [ -e "$SHIMS/hold-stop" ]; do sleep 0.1; done
+fi
+exec "$SHIMS/systemctl-real" "$@"
+"#,
+        );
+        HeldStop { marker }
+    }
+
+    fn release(self) {
+        fs::remove_file(&self.marker).expect("release the stop");
+    }
+}
+
+/// Seconds as the wall-clock cap shows them: minutes with one decimal.
+fn display_minutes(secs: f64) -> f64 {
+    (secs / 60.0 * 10.0).round() / 10.0
 }
 
 /// A `state.json` of a run that already used `secs` active seconds, as an earlier
@@ -194,21 +253,12 @@ printf '%s\n' '{"type":"result","subtype":"success"}'
 fn gap_cap_denies_at_limit_plus_one_and_kills_at_limit_plus_two() {
     let fx = Fixture::new();
     fx.write_scenario(RELAY_SCENARIO);
-    let launcher = fx.spawn_launch(&["--cap-gap-rounds", "2", "--cap-dispatches", "50"]);
-    assert!(
-        wait_until(Duration::from_secs(10), || fx.scenario_started()),
-        "the launcher never reached its driver"
-    );
+    let mut launcher = fx.spawn_launch(&["--cap-gap-rounds", "2", "--cap-dispatches", "50"]);
+    fx.wait_for_driver(&mut launcher);
 
     // Three gap rounds: the count reaches L + 1 = 3.
     for round in 1..=3 {
-        write_gaps(fx.project(), round);
-        let want = format!("RUN | gap-observed | phase=1 | count={round} |");
-        assert!(
-            wait_until(Duration::from_secs(15), || fx.log().contains(&want)),
-            "round {round} was never observed:\n{}",
-            fx.log()
-        );
+        observe_gap_round(&fx, 1, round);
     }
 
     // At count 3 = L + 1 a dispatch naming phase 1 is denied; one naming phase 2 is not.
@@ -225,12 +275,24 @@ fn gap_cap_denies_at_limit_plus_one_and_kills_at_limit_plus_two() {
         fx.log()
     );
 
-    // Rescanning the unchanged file adds no round (Phase 27 digest dedupe).
-    std::thread::sleep(Duration::from_millis(4500));
-    assert_eq!(gap_lines(&fx.log()).len(), 3, "{}", fx.log());
+    // Rescanning the unchanged file adds no round (Phase 27 digest dedupe). A rescan
+    // that changes nothing leaves no trace, so two rounds of phase 2 prove that it
+    // ran: one scan reads every phase and judges them in path order in one call, so
+    // the scan that logs a phase 2 round has judged the unchanged phase 1 file just
+    // before. Two scans, because the second round is written after the first is
+    // logged. Phase 2 stays below every limit (it would be denied at 3).
+    observe_gap_round(&fx, 2, 1);
+    observe_gap_round(&fx, 2, 2);
+    let log = fx.log();
+    let phase_1 = gap_lines(&log)
+        .into_iter()
+        .filter(|l| l.contains("| phase=1 |"))
+        .count();
+    assert_eq!(phase_1, 3, "{log}");
+    assert_eq!(gap_lines(&log).len(), 5, "{log}");
 
     // The fourth round is L + 2: the whole scope is killed.
-    write_gaps(fx.project(), 4);
+    write_gaps(fx.project(), 1, 4);
     let out = launcher
         .wait_with_output()
         .expect("the launcher ends after the kill");
@@ -280,10 +342,11 @@ fn gap_cap_denies_at_limit_plus_one_and_kills_at_limit_plus_two() {
 #[test]
 fn wall_clock_cap_kills_the_scope() {
     let fx = Fixture::new();
+    // The sleep outlasts every deadline here: only the cap can end the run.
     fx.write_scenario(
         "driverctl log start --mode headless --loop-mode loop\n\
          touch \"$FAKE_CLAUDE_DIR/started\"\n\
-         sleep 60\n",
+         sleep 600\n",
     );
 
     // 0.05 min = 3 s of active wall clock.
@@ -298,11 +361,11 @@ fn wall_clock_cap_kills_the_scope() {
     let log = fx.log();
     let tripped = cap_tripped_lines(&log);
     assert_eq!(tripped.len(), 1, "{log}");
-    assert!(
-        tripped[0].contains("cap=wall_clock_min | used=0.1 | limit=0.05 | action=kill-scope"),
-        "{}",
-        tripped[0]
-    );
+    let used_at_trip: f64 = tripped[0]
+        .split_once("cap=wall_clock_min | used=")
+        .and_then(|(_, rest)| rest.strip_suffix(" | limit=0.05 | action=kill-scope"))
+        .and_then(|used| used.parse().ok())
+        .unwrap_or_else(|| panic!("{}", tripped[0]));
     let state = fx.state_json();
     assert_eq!(state["status"], "stopped");
     assert_eq!(state["status_reason"], "launcher-cap:wall_clock_min");
@@ -311,7 +374,16 @@ fn wall_clock_cap_kills_the_scope() {
         (3.0..30.0).contains(&active),
         "the run was killed soon after its 3 s: {active}"
     );
-    assert_eq!(state["caps"]["wall_clock_min"]["used"], 0.1);
+    // Measured against the recorded seconds, not against a fast machine: the record
+    // is written once more after the scope stop, so it is never below the value at
+    // the trip. For a run under 9 s both are exactly 0.1.
+    let used = display_minutes(active);
+    assert_eq!(state["caps"]["wall_clock_min"]["used"], used);
+    assert!(
+        (0.1..=used).contains(&used_at_trip),
+        "used at the trip is between 0.1 and the final {used}: {}",
+        tripped[0]
+    );
 
     // D-13: ceil(3.0) + 300 as the systemd backstop.
     let unit_line = fx
@@ -384,20 +456,17 @@ fn exhausted_wall_clock_refuses_the_launch() {
 #[test]
 fn a_tripped_run_denies_every_later_dispatch_before_the_scope_has_exited() {
     let fx = Fixture::new();
-    // A driver that ignores SIGTERM: the fake `systemctl stop` waits for it, so the
-    // run stays alive (and answering the gate) well after `cap-tripped` is recorded.
+    // The scope stop is held until the gate has answered, so the run is alive (and
+    // answering) after `cap-tripped` is recorded, and it does not matter whether the
+    // 3 s cap trips before or after the driver is up. The limit left is the
+    // launcher's own 60 s for the stop. Once released, the stop meets a driver that
+    // ignores SIGTERM.
+    let held = HeldStop::install(&fx);
     fx.write_scenario(&format!("trap '' TERM\n{RELAY_SCENARIO}"));
-    let launcher = fx.spawn_launch(&["--cap-minutes", "0.05", "--cap-dispatches", "50"]);
+    let mut launcher = fx.spawn_launch(&["--cap-minutes", "0.05", "--cap-dispatches", "50"]);
+    fx.wait_for_driver(&mut launcher);
     assert!(
-        wait_until(Duration::from_secs(10), || fx
-            .rec_dir()
-            .join(STARTED_FILE)
-            .exists()),
-        "the launcher never reached its driver"
-    );
-    assert!(
-        wait_until(Duration::from_secs(20), || !cap_tripped_lines(&fx.log())
-            .is_empty()),
+        wait_until(DEADLINE, || !cap_tripped_lines(&fx.log()).is_empty()),
         "the wall clock never tripped:\n{}",
         fx.log()
     );
@@ -407,6 +476,7 @@ fn a_tripped_run_denies_every_later_dispatch_before_the_scope_has_exited() {
         printed.contains("LAUNCHER CAP: run stopped by launcher cap wall_clock_min"),
         "{printed}"
     );
+    held.release();
 
     let out = launcher.wait_with_output().expect("the launcher ends");
     assert!(out.status.success(), "{}", stderr(&out));
@@ -779,15 +849,12 @@ if [ "$n" -lt 2 ]; then
   exit 0
 fi
 touch "$FAKE_CLAUDE_DIR/started"
-sleep 60
+sleep 600
 "#,
     );
-    let launcher = fx.spawn_launch(&["--loop-mode", "fresh-per-item"]);
-    assert!(
-        wait_until(Duration::from_secs(15), || fx.scenario_started()),
-        "the second launch never started:\n{}",
-        fx.log()
-    );
+    let mut launcher = fx.spawn_launch(&["--loop-mode", "fresh-per-item"]);
+    // Only the second launch announces itself.
+    fx.wait_for_driver(&mut launcher);
     assert_eq!(launch_lines(&fx.log()), 2, "{}", fx.log());
     let stop = fx
         .stop_command(RUN_ID, &[])
@@ -808,15 +875,16 @@ sleep 60
 #[test]
 fn a_gaps_found_file_present_at_launch_is_counted_on_the_first_tick() {
     let fx = Fixture::new();
-    write_gaps(fx.project(), 1);
+    write_gaps(fx.project(), 1, 1);
     let log_path = fx.run_dir.join("LOG.md");
+    // 1200 rounds of 0.1 s: as long as `DEADLINE`, and only to end a hang.
     fx.write_scenario(&format!(
         r#"
 D="$FAKE_CLAUDE_DIR"
 driverctl log start --mode headless --loop-mode loop
 seen=no
 i=0
-while [ "$i" -lt 150 ]; do
+while [ "$i" -lt 1200 ]; do
   if grep -q 'RUN | gap-observed' '{log}'; then seen=yes; break; fi
   sleep 0.1
   i=$((i + 1))
