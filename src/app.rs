@@ -3193,9 +3193,8 @@ impl App {
             Action::InitialStateLoaded { alias, state } => self.on_initial_state(&alias, *state),
             Action::ProjectSummaryLoaded { alias, summary } => self.on_summary(&alias, *summary),
             Action::ProjectLoadFailed { alias, root } => self.on_load_failed(&alias, &root),
-            Action::WorktreesPruned { entries } => self.on_worktrees_pruned(&entries),
+            Action::WorktreesPruned { entries } => self.on_worktrees_pruned(entries),
             Action::InstallDetected { global } => self.on_install_detected(global),
-            Action::WatcherReady { result } => self.on_watcher_ready(result),
             Action::GitLogLoaded {
                 alias,
                 entries,
@@ -4119,7 +4118,7 @@ impl App {
         self.ctx.load_selected_first();
     }
 
-    fn process_screen_action(&mut self, action: ScreenAction) {
+    pub(crate) fn process_screen_action(&mut self, action: ScreenAction) {
         match action {
             ScreenAction::None => {}
             ScreenAction::Push(screen) => {
@@ -7346,7 +7345,7 @@ mod tests {
             app.ctx.loads.unranked.insert(alias.to_string());
             app.ctx.loads.summaries.insert(
                 alias.to_string(),
-                ProjectSummary::read(std::path::Path::new("/nonexistent/.planning")),
+                ProjectSummary::read_summary(std::path::Path::new("/nonexistent/.planning")),
             );
             app.ctx
                 .settle_pending

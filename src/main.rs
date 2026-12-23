@@ -553,7 +553,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             event_bus.spawn_hang_up_listener();
 
             app.start_loader(launch_alias);
-            app.start_housekeeping(launch_alias);
+            app.start_housekeeping();
 
             let mut sources = event_bus.into_sources();
 

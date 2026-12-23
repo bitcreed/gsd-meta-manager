@@ -26,6 +26,10 @@ fn planning_dir(ctx: &AppContext, alias: &str) -> Option<PathBuf> {
 }
 
 /// Whether `alias` has a `.planning/` directory, as far as its last read knows.
+///
+/// A project without a state counts as having one: nobody knows yet, and asking the disk
+/// here would block. So the job behind the key has to look for itself, as
+/// `queue_md::save_queue` does, which refuses and creates nothing.
 pub(super) fn has_planning(ctx: &AppContext, alias: &str) -> bool {
     ctx.config.projects.contains_key(alias)
         && ctx

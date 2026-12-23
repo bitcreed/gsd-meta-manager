@@ -2102,7 +2102,7 @@ impl DetailScreen {
     ) -> ScreenAction {
         use crate::state_reader::phase_num::phase_key;
         let Some(state) = ctx.project_states.get(&self.alias) else {
-            return ScreenAction::None;
+            return ctx.not_loaded(&self.alias);
         };
         let wanted = phase_key(&plan.phase.to_string());
         // The phase is found by (workstream, number): an agent's plan was
@@ -5807,7 +5807,7 @@ impl Screen for DetailScreen {
                     DetailSubView::Pipeline => self.focus_waves_pane(ctx),
                     DetailSubView::Queue => {
                         let Some((index, command)) = queue_edit::selected(ctx, &self.alias) else {
-                            return ScreenAction::None;
+                            return ctx.not_loaded(&self.alias);
                         };
                         let done = Some(format!("Done: {command}"));
                         let edit = QueueEdit::Remove { index, command };
@@ -6401,7 +6401,7 @@ impl Screen for DetailScreen {
             // 'd' or 'x' key: delete queue item with confirmation (Queue tab only)
             KeyCode::Char('d') | KeyCode::Char('x') if current_view == DetailSubView::Queue => {
                 let Some((index, command)) = queue_edit::selected(ctx, &self.alias) else {
-                    return ScreenAction::None;
+                    return ctx.not_loaded(&self.alias);
                 };
                 ctx.needs_redraw = true;
                 ScreenAction::Push(Box::new(QueueDeleteConfirmScreen::new(
@@ -6920,7 +6920,7 @@ impl Screen for DetailScreen {
                 } else if current_view == DetailSubView::Queue {
                     // Queue tab: edit selected item (pre-fill + remove old)
                     let Some((index, command)) = queue_edit::selected(ctx, &alias) else {
-                        return ScreenAction::None;
+                        return ctx.not_loaded(&alias);
                     };
                     ctx.input_buffer = command.clone();
                     ctx.suggestion_index = 0;
@@ -7620,7 +7620,7 @@ impl DetailScreen {
     /// `by` rows down, and the cursor goes with it.
     fn move_queue_item(&self, ctx: &mut AppContext, by: isize) -> ScreenAction {
         let Some((index, command)) = queue_edit::selected(ctx, &self.alias) else {
-            return ScreenAction::None;
+            return ctx.not_loaded(&self.alias);
         };
         let len = ctx.project_states[&self.alias].queued_actions.len();
         let Some(with) = index.checked_add_signed(by).filter(|with| *with < len) else {

@@ -165,10 +165,12 @@ impl SettlePhaseScreen {
             Box::new(move |ctx| {
                 let workstream = draft.target.command.workstream.as_deref();
                 let phase = draft.target.phase();
-                let state = ctx.project_states.get(&draft.target.alias);
-                let (candidates, pick) = state
-                    .map(|state| owner_settle::move_candidates(state, workstream, phase, &backlog))
-                    .unwrap_or_default();
+                let Some(state) = ctx.project_states.get(&draft.target.alias) else {
+                    // An empty list would say that there is no phase to move to.
+                    return ctx.not_loaded(&draft.target.alias);
+                };
+                let (candidates, pick) =
+                    owner_settle::move_candidates(state, workstream, phase, &backlog);
                 ctx.needs_redraw = true;
                 let screen = Self::with_candidates(host, draft, candidates, pick);
                 ScreenAction::Replace(Box::new(screen))

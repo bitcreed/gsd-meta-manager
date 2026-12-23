@@ -24,6 +24,7 @@
 //! the outcome (and, for a move, the todo) when the launched command runs.
 
 use crate::background::Job;
+use crate::loader::LoadPhase;
 use crate::session_detector::ClaudeSession;
 use crate::state_reader::owner_items::{
     command_phase, command_token, is_command_token, is_phase_argument, is_workstream_name,
@@ -604,7 +605,10 @@ fn settle_inputs<'a>(
     let state = ctx
         .project_states
         .get(alias)
-        .ok_or_else(|| format!("Cannot settle: {alias} has no project state yet"))?;
+        .ok_or_else(|| match ctx.load_phase(alias) {
+            LoadPhase::Failed => format!("Cannot settle: {alias} could not be loaded"),
+            _ => format!("Cannot settle: {alias} has no project state yet"),
+        })?;
     let digest = ctx
         .owner_digest(alias)
         .ok_or_else(|| format!("Cannot settle: {alias} has no owner data yet"))?;

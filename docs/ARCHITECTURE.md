@@ -86,13 +86,17 @@ how many projects are registered (`src/startup.rs`):
 1. `App::new` reads `config.json`; `App::resolve_launch` finds the command line's project.
 2. `App::prepare_first_frame` marks every project as loading and opens the launch target's view.
    The terminal is entered and the first frame drawn.
-3. `App::start_loader` queues all projects in the loader (`src/loader.rs`), a queue with one entry
-   per project, served by 2 to 4 threads. The order is: the launch target in full, then the
+3. `App::start_loader` asks the file watcher for a watch of every project and then queues them all in
+   the loader (`src/loader.rs`), a queue with one entry per project, served by 2 to 4 threads. The
+   watcher reports every change since it was asked, so one made while a project is read is not missed. The order is: the launch target in full, then the
    summary of every project (STATE.md and ROADMAP.md only), then the full parses, then the owner
    digests. Selecting or opening a project that is still queued moves it to the front.
 4. `App::start_housekeeping` starts the rest on detached threads: the probe for stale git-worktree
-   entries, the global gsd-core install, running sessions, and the file watcher. When the watcher
-   is ready, every watched project is re-parsed once to pick up what changed in between.
+   entries, the global gsd-core install, and running sessions. Stale entries leave the registry
+   through the write lane.
+
+A project that enters the registry later takes the same way: `AppContext::adopt_config` asks for its
+watch and then has the loader read it. Nothing else in the TUI parses a project.
 
 A project without a state is *loading*, *failed* (its parse panicked) or settled
 (`AppContext::load_phase`); the screens say which, and never show an unknown, empty or missing value
@@ -152,7 +156,7 @@ A typical update cycle proceeds as follows:
   `ProjectSummaryLoaded`, `InitialStateLoaded`, `ProjectStateLoaded`, `ProjectLoadFailed`,
   `CreateProjectResult`, `GitLogLoaded`, `GitCommitDetailLoaded`,
   `SessionsDetected`, `ArchiveMilestonesDiscovered`, `ArchiveLoaded`, `AgentsScanned`);
-  startup housekeeping (`WorktreesPruned`, `InstallDetected`, `WatcherReady`);
+  startup housekeeping (`WorktreesPruned`, `InstallDetected`);
   launcher and driver (`LauncherRunsRefreshed`, `LauncherRunRefreshed`, `LauncherMarker*`,
   `LauncherStopRequested` / `LauncherStopped`, `DriverSteer*`, `DriverEdit*`,
   `DriverLaunch*`, `DriverNewRun*`, `DriverLaunched`); and one-offs (`OneoffTodos*`,
@@ -256,7 +260,8 @@ characters and Backspace are always kept.
 
 **Finding a stall.** An update or a draw that takes more than 100ms (`main_loop::SLOW`) is logged as
 a warning that names the action or screen. `tests/ui_thread_blocking_guard.rs` reads the source of
-`src/app.rs` and `src/ui/` and fails on a blocking call outside a hand-off.
+`src/app.rs`, `src/loader.rs`, `src/startup.rs`, `src/state_reader/summary.rs` and `src/ui/`, and
+fails on a blocking call outside a hand-off.
 
 ## Losing the Terminal
 

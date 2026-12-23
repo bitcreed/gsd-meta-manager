@@ -182,12 +182,11 @@ but never touch TUI state.
 
 1. `App::new` reads `config.json`; `App::resolve_launch` resolves the positional target.
 2. `App::prepare_first_frame` marks every project as loading; `src/main.rs` draws the first frame.
-3. `App::start_loader` queues the projects: launch target in full, all summaries
+3. `App::start_loader` requests a watch of every project from `FileWatcher`, then queues them: launch target in full, all summaries
    (`ProjectSummaryLoaded`), full parses (`InitialStateLoaded` or `ProjectLoadFailed`), owner
    digests (`OwnerDigestLoaded`). Selecting a queued project promotes it.
 4. `App::start_housekeeping` runs the worktree probe (`WorktreesPruned`), install and session
-   detection (`InstallDetected`, `SessionsDetected`) and watch registration (`WatcherReady`) on
-   detached threads.
+   detection (`InstallDetected`, `SessionsDetected`) on detached threads.
 
 ### Primary TUI Request Path (file change → screen)
 

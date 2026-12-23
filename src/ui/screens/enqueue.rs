@@ -8,6 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
+use std::time::Instant;
 
 pub struct EnqueueScreen {
     pub alias: String,
@@ -25,6 +26,12 @@ const SUGGEST: Job = Job::read("suggest commands").one_at_a_time("Still looking 
 /// with the first suggestion, unless the user has typed something or left by the time it
 /// arrives.
 pub(super) fn suggest_first(ctx: &mut AppContext, alias: &str) {
+    if !ctx.project_states.contains_key(alias) {
+        if let ScreenAction::SetStatusMessage(why) = ctx.not_loaded(alias) {
+            ctx.status_message = Some((why, Instant::now()));
+        }
+        return;
+    }
     // The screen itself is the one change of the stack to expect.
     let _ = suggest(ctx, alias, 1, |_| 0);
 }
@@ -47,7 +54,7 @@ fn suggest(
         return ScreenAction::None;
     }
     let Some(state) = ctx.project_states.get(alias) else {
-        return ScreenAction::None;
+        return ctx.not_loaded(alias);
     };
     let look_up = queue_md::suggest_next_commands(state);
     let field = ctx.input_buffer.clone();

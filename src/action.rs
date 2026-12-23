@@ -54,8 +54,7 @@ pub enum Action {
         digest: Option<Box<OwnerDigest>>,
     },
     /// A project's first full parse (quick 261222-ih3): the startup batch, or a
-    /// project registered while the TUI runs. Silent, and dropped when the alias
-    /// has a state already: that one is never older. The owner digest follows on
+    /// project registered while the TUI runs. Silent. The owner digest follows on
     /// its own as [`Action::OwnerDigestLoaded`].
     InitialStateLoaded {
         alias: String,
@@ -84,12 +83,6 @@ pub enum Action {
     /// The global gsd-core install was detected at startup (quick 261222-ih3).
     InstallDetected {
         global: crate::state_reader::gsd_install::GsdInstallStatus,
-    },
-    /// The startup thread built the file watcher (quick 261222-ih3): the
-    /// `(alias, project root)` pairs it watches, or why there is none. The watcher
-    /// itself waits in `Loads::watcher_slot`, because an `Action` is `Clone`.
-    WatcherReady {
-        result: Result<Vec<(String, std::path::PathBuf)>, String>,
     },
     GitLogLoaded {
         alias: String,
@@ -565,7 +558,6 @@ impl Action {
             Self::ProjectLoadFailed { .. } => "ProjectLoadFailed",
             Self::WorktreesPruned { .. } => "WorktreesPruned",
             Self::InstallDetected { .. } => "InstallDetected",
-            Self::WatcherReady { .. } => "WatcherReady",
             Self::GitLogLoaded { .. } => "GitLogLoaded",
             Self::PlanningGitignoreProbed { .. } => "PlanningGitignoreProbed",
             Self::GitCommitDetailLoaded { .. } => "GitCommitDetailLoaded",

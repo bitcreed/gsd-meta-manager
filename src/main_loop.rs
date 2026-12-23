@@ -325,6 +325,42 @@ mod tests {
         assert_eq!(rx.actions.len(), 500);
     }
 
+    /// What the loader sends is a background action like any other: a key goes first.
+    #[tokio::test]
+    async fn input_is_applied_before_the_answers_of_the_loader() {
+        let (tx, mut rx) = channels();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new_for_test();
+        app.ctx.event_tx = Some(tx.actions.clone());
+        let mut config = app.ctx.config.clone();
+        for alias in ["a", "b", "c"] {
+            let project = crate::config::RegisteredProject {
+                path: dir.path().join(alias),
+                added: "2026-12-22".to_string(),
+                driver_opt_in: None,
+                extra: Default::default(),
+            };
+            config.projects.insert(alias.to_string(), project);
+        }
+        app.ctx.adopt_config(config);
+        // Three states at least; a summary each unless the full parse was quicker.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while rx.actions.len() < 3 {
+            assert!(Instant::now() < deadline, "the loader did not answer");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tx.input.send(key(KeyCode::Char('q'))).unwrap();
+
+        pump(&mut app, &mut rx, &Instant::now).await;
+
+        assert!(app.should_quit);
+        assert!(app.ctx.loads.summaries.is_empty() && app.ctx.project_states.is_empty());
+        while app.ctx.project_states.len() < 3 {
+            assert!(Instant::now() < deadline, "the answers were not applied");
+            pump(&mut app, &mut rx, &Instant::now).await;
+        }
+    }
+
     /// The clock moves 1 ms per reading and is read once per action, so a batch is
     /// eight actions long. One `pump` is one redraw.
     #[tokio::test]
