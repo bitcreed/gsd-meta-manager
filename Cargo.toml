@@ -2,17 +2,18 @@
 name = "gsd-meta-manager"
 version = "2.7.0"
 edition = "2021"
+# Resolver 3 is resolver 2 plus one rule: `cargo update` picks the newest
+# version whose declared `rust-version` fits the floor below. Without it, an
+# ordinary `cargo update` (a release step) raises the floor unnoticed.
+resolver = "3"
 # FLOOR PROVENANCE. This value is not hand-chosen: it is the highest
-# `rust-version` declared anywhere in the resolved dependency graph. It is
-# currently 1.89.0, set by `uuid` 1.28 alone (since Phase 31 no longer a direct
+# `rust-version` declared anywhere in the locked dependency graph. It is
+# currently 1.89.0, set by `uuid` (since Phase 31 no longer a direct
 # dependency: it stays in the lock through `wezterm-blob-leases`, reached from
-# ratatui's unenabled termwiz backend, and cargo metadata counts it); the
-# `ratatui` 0.30.x family,
-# `time`, `darling` and the `icu_*` 2.3.x crates reached through
-# `icu_properties` sit one step below at 1.88.0. It moves under an ordinary `cargo update` with no
-# edit to this manifest, which is exactly how it drifted past the previously
-# declared value unnoticed; the `msrv` job in .github/workflows/release.yml is
-# what now catches that before a publish. Re-measure with:
+# ratatui's unenabled termwiz backend, and cargo metadata counts it).
+# `resolver = "3"` keeps `cargo update` at versions that fit. The `msrv` job in
+# .github/workflows/release.yml stays necessary, because a crate can declare no
+# `rust-version`, or one that is too low. Re-measure with:
 #   cargo metadata --format-version 1 --locked \
 #     | jq -r '.packages[].rust_version | select(. != null)' | sort -V | tail -1
 rust-version = "1.89"
@@ -164,12 +165,12 @@ httparse = "1"
 # One crate covers BOTH jobs the supervisor needs — process-group signalling
 # (`kill_process_group`, plan 17-06) and the single-execution advisory lock
 # (`flock`, plan 17-02) — which is why `fs4` was declined (D-08).
-# It resolves to 1.1.4, the exact version already present in Cargo.lock
-# transitively via ratatui/crossterm, so it adds zero new compilation units to
-# the graph. It is pure Rust with no libc linkage, which matches the deliberate
-# no-`nix`/no-`libc` posture the process-group code in `src/driver/kill.rs` keeps.
+# It is already in Cargo.lock transitively via ratatui/crossterm, so it adds
+# zero new compilation units to the graph. It is pure Rust with no libc linkage,
+# which matches the deliberate no-`nix`/no-`libc` posture the process-group code
+# in `src/driver/kill.rs` keeps.
 # `system` is for `uname()` in `driverctl::store::host_name` (28 WR-05); like the
-# original add it adds no crate, because rustix 1.1.5 is already locked.
+# original add it adds no crate, because rustix is already locked.
 # `event` is for `poll()` in `input::look`, which sees a terminal hang up.
 rustix = { version = "1.1", features = ["process", "fs", "system", "event"] }
 
@@ -201,7 +202,7 @@ assert_fs = "1"
 unicode-properties = { version = "0.1.4", features = ["general-category"] }
 # The SECOND, independent width oracle for the glyph registry
 # (`src/ui/glyphs.rs` tests), beside `icu_properties`' East_Asian_Width class.
-# It is already locked as ratatui's `=`-pinned transitive dependency (0.2.0), so
+# It is already locked as an ordinary transitive dependency of ratatui, so
 # naming it here adds a dev-only edge and fetches nothing new. `cjk` is named
 # explicitly even though it is a default feature: `width_cjk` is half of the
 # check, and a default-feature change upstream should fail resolution instead of
@@ -223,7 +224,7 @@ opt-level = 3
 [target.'cfg(unix)'.dev-dependencies]
 # `net` for ONE test: `driverctl_cli`'s full-backlog test calls `listen(2)` a
 # second time to pick its own backlog, so it needs neither a high `RLIMIT_NOFILE`
-# nor a particular `net.core.somaxconn`. Dev-only on purpose (resolver 2 does not
+# nor a particular `net.core.somaxconn`. Dev-only on purpose (resolver 3 does not
 # unify a dev-dependency's features into the release build), and it adds no crate:
 # `rustix` and everything `net` pulls in are already locked.
 # `pty` and `termios` are for `tests/common/pty.rs`.
