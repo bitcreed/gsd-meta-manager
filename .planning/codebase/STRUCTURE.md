@@ -208,8 +208,8 @@ last_mapped_at: 2026-11-03
   folder.
 
 **New background (async) data load:**
-- Add an `Action` variant in `src/action.rs`; spawn a `spawn_blocking` worker from `App::update`
-  in `src/app.rs` that sends the result back on `event_tx`.
+- Pass the read to `AppContext::run_in_background` (`src/background.rs`) as a `Job::read`; the effect
+  it returns stores the result on the UI thread. No `Action` variant is needed.
 
 **New CLI subcommand:**
 - Add the clap variant in `src/cli.rs` (`Commands`), handle it in `src/main.rs` before
