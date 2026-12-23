@@ -754,6 +754,13 @@ impl OwnerDigest {
 ///
 /// Never called from `parse_project_state` (D-15). `now` and `stale_days` come from
 /// the caller (D-13, D-14).
+///
+/// It lists the phase directories itself although the parse just listed them, on
+/// purpose. The loader can run it later than the parse that made `state`, so a listing
+/// carried over could miss a file written in between. The repeats are cheap: over 25
+/// projects, listing again what the parse listed costs 7.7 ms of CPU, 2% of the 358 ms
+/// that a warm parse and digest take. The digest listing a directory more than once
+/// costs another 12.8 ms, 4% (quick 261222-tuc).
 pub fn read_owner_digest(
     planning_dir: &Path,
     state: &ProjectState,
