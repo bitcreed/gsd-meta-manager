@@ -18,8 +18,21 @@ use gsd_meta_manager::app::App;
 use gsd_meta_manager::cli::{Cli, Commands, EnvelopeAction};
 use gsd_meta_manager::config::{load_config, save_config, Config};
 use gsd_meta_manager::input::run_with_terminal_suspended;
-use gsd_meta_manager::main_loop::{pump, PumpOutcome};
+use gsd_meta_manager::main_loop::{pump, warn_if_slow, PumpOutcome, Sources};
 use gsd_meta_manager::registry::{add_project, list_projects, remove_project};
+
+/// What is logged when `RUST_LOG` does not say: this app's warnings and every error.
+///
+/// It used to be errors only, so the log stayed empty through every freeze, watcher
+/// failure and slow update the app warned about.
+const DEFAULT_LOG_FILTER: &str = "error,gsd_meta_manager=warn";
+
+/// `RUST_LOG` when it is set to something, else [`DEFAULT_LOG_FILTER`].
+fn log_filter(rust_log: Option<String>) -> String {
+    rust_log
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_LOG_FILTER.to_string())
+}
 
 /// Install the file-logging subscriber, or install nothing.
 ///
@@ -47,7 +60,9 @@ fn init_tracing() {
     tracing_subscriber::fmt()
         .with_writer(file_appender)
         .with_ansi(false)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(tracing_subscriber::EnvFilter::new(log_filter(
+            std::env::var("RUST_LOG").ok(),
+        )))
         .init();
 }
 
@@ -150,10 +165,16 @@ fn main() -> anyhow::Result<()> {
 
     // Built explicitly, with every driver enabled and the multi-thread flavour,
     // so the runtime is exactly what `#[tokio::main]` used to build.
-    tokio::runtime::Builder::new_multi_thread()
+    let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(async_main(cli))
+        .block_on(async_main(cli));
+    // An error during startup: without this it is printed on the alternate screen and
+    // the shell is left in raw mode.
+    if tui::is_active() {
+        let _ = tui::restore();
+    }
+    result
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
@@ -479,6 +500,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // effect, a config-load error no longer leaves the terminal in raw
             // mode on the alternate screen.
             let mut app = App::new(config_path)?;
+            // What the user asked to be written gets written, whichever way this ends.
+            let writes = app.ctx.background.writes();
+            let _writes_done = writes.wait_on_drop();
+            tui::wait_before_exit(writes);
             let launch_alias = match cli.target.as_deref() {
                 None => None,
                 Some(target) => {
@@ -501,23 +526,25 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 }
             };
             let launch_alias = launch_alias.as_deref();
+
+            // Before the view opens: without a channel a job it asks for would run on
+            // this thread, in front of the first frame.
+            let event_bus = EventBus::new();
+            app.ctx.event_tx = Some(event_bus.tx.clone());
             app.prepare_first_frame(launch_alias);
 
-            let mut terminal = tui::init();
+            let mut terminal = tui::init()?;
             if let Err(e) = terminal.draw(|frame| gsd_meta_manager::ui::render(frame, &mut app)) {
-                tui::restore();
+                let _ = tui::restore();
+                // Dropping it would print on a terminal that may be gone.
+                std::mem::forget(terminal);
                 return Err(e.into());
             }
-
-            let event_bus = EventBus::new();
-
-            // Store event_tx on App context so creation flow can send actions back
-            app.ctx.event_tx = Some(event_bus.tx.clone());
 
             let input = match event_bus.spawn_input_reader() {
                 Ok(r) => r,
                 Err(e) => {
-                    tui::restore();
+                    let _ = tui::restore();
                     return Err(e.into());
                 }
             };
@@ -526,21 +553,55 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // separate concern and purely additive. Removing this would
             // silently break session detection.
             event_bus.spawn_tick(250);
+            #[cfg(unix)]
+            event_bus.spawn_hang_up_listener();
 
             app.start_loader(launch_alias);
-            app.start_housekeeping(launch_alias);
+            app.start_housekeeping();
 
-            let mut rx = event_bus.rx;
+            let mut sources = event_bus.into_sources();
 
-            let result = run_tui_loop(&mut terminal, &mut app, &mut rx, &input).await;
+            let result = run_tui_loop(&mut terminal, &mut app, &mut sources, &input).await;
 
-            tui::restore();
-
-            result?;
+            let lost = match &result {
+                Ok(LoopEnd::Quit) => {
+                    if let Err(e) = tui::restore() {
+                        tracing::warn!("could not restore the terminal: {e}");
+                    }
+                    None
+                }
+                Ok(LoopEnd::TerminalLost(reason)) => {
+                    // A SIGHUP sent by hand leaves the terminal alive.
+                    if !gsd_meta_manager::input::terminal_is_gone() {
+                        let _ = tui::restore();
+                    }
+                    Some(reason.clone())
+                }
+                // A failed draw means a lost terminal if the terminal cannot be
+                // restored either.
+                Err(e) => tui::restore().err().map(|_| e.to_string()),
+            };
+            // Dropping it would only show the cursor, which `restore` did, and print
+            // when that fails.
+            std::mem::forget(terminal);
+            if let Some(reason) = &lost {
+                tui::limit_exit();
+                tracing::warn!("the terminal went away, ending: {reason}");
+            }
+            if lost.is_none() {
+                result?;
+            }
         }
     }
 
     Ok(())
+}
+
+/// Why the event loop ended.
+enum LoopEnd {
+    Quit,
+    /// The terminal is gone, for the reason given. A normal end: exit code 0.
+    TerminalLost(String),
 }
 
 /// Draw, [`pump`], the editor shell-out (through `input`, which is parked while
@@ -553,9 +614,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
 async fn run_tui_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<gsd_meta_manager::action::Action>,
+    sources: &mut Sources,
     input: &gsd_meta_manager::input::InputReader,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<LoopEnd> {
     loop {
         // Apply the desired mouse capture (quick 260926-dyf, I-14). This is
         // also the session's FIRST enable: it runs after every fallible startup
@@ -579,7 +640,12 @@ async fn run_tui_loop(
         }
 
         if app.needs_redraw {
+            let started = std::time::Instant::now();
             terminal.draw(|frame| gsd_meta_manager::ui::render(frame, app))?;
+            warn_if_slow(
+                &format!("draw of {}", app.top_screen_name()),
+                started.elapsed(),
+            );
             app.needs_redraw = false;
         }
 
@@ -596,13 +662,17 @@ async fn run_tui_loop(
             }
         }
 
-        if pump(app, rx).await == PumpOutcome::Idle {
-            // Every arm disabled: the action channel is closed, so no further
+        match pump(app, sources, &std::time::Instant::now).await {
+            PumpOutcome::Action | PumpOutcome::RedrawTick => {}
+            PumpOutcome::TerminalLost(reason) => return Ok(LoopEnd::TerminalLost(reason)),
+            // Every arm disabled: the channels are closed, so no further
             // message can ever arrive and continuing would spin. Unreachable
             // while the redraw timer arm exists, but breaking is the only
             // non-spinning response if that ever changes.
-            tracing::warn!("event loop: all message sources closed, exiting");
-            break;
+            PumpOutcome::Idle => {
+                tracing::warn!("event loop: all message sources closed, exiting");
+                break;
+            }
         }
 
         // Check if a screen action requested an editor launch
@@ -622,10 +692,11 @@ async fn run_tui_loop(
             // and comes back on return only if it was on. The input reader is
             // parked first, so it cannot race the editor for keystrokes
             // (quick 261103-tn4).
-            let status =
-                run_with_terminal_suspended(input, &mut tui::Handoff::new(terminal), || {
-                    std::process::Command::new(&program).args(&argv).status()
-                });
+            let mut handoff = tui::Handoff::new(terminal);
+            let status = run_with_terminal_suspended(input, &mut handoff, || {
+                std::process::Command::new(&program).args(&argv).status()
+            });
+            let lost = handoff.lost;
 
             // The exit status also reaches the library: a DIRECTION.md edit temp is
             // applied (or kept, on a failed editor) by `App::after_editor`, not here.
@@ -660,6 +731,9 @@ async fn run_tui_loop(
             // temp is applied.
             app.after_editor(&path, exit);
 
+            if let Some(e) = lost {
+                return Ok(LoopEnd::TerminalLost(e.to_string()));
+            }
             app.needs_redraw = true;
         }
 
@@ -668,5 +742,17 @@ async fn run_tui_loop(
         }
     }
 
-    Ok(())
+    Ok(LoopEnd::Quit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{log_filter, DEFAULT_LOG_FILTER};
+
+    #[test]
+    fn rust_log_wins_over_the_default_filter() {
+        assert_eq!(log_filter(None), DEFAULT_LOG_FILTER);
+        assert_eq!(log_filter(Some(" ".into())), DEFAULT_LOG_FILTER);
+        assert_eq!(log_filter(Some("off".into())), "off");
+    }
 }

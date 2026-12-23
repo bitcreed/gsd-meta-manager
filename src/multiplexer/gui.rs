@@ -1,8 +1,13 @@
 //! The GUI-terminal fallback chain (D-02, D-10): which emulator to open when no
 //! multiplexer applies or the innermost one failed, and the spawn itself.
 
+use crate::bounded_output::stdout_within;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
+
+/// How long one probe may take.
+const PROBE_LIMIT: Duration = Duration::from_secs(3);
 
 /// The four facts the GUI choice is made from, gathered at the impure edge by
 /// [`probe_terminals`] so that [`rank_gui`] can be a pure function over them.
@@ -61,30 +66,24 @@ pub fn rank_gui(probes: &TerminalProbes) -> Option<String> {
 /// holds no ordering of its own, which is why the order is testable without it.
 ///
 /// `xdg-terminal-exec --print-id` is BOTH the existence check and the
-/// capability check: a missing binary makes `.output()` an `Err`, and a present
+/// capability check: a missing binary cannot be started, and a present
 /// binary that cannot resolve a terminal exits non-zero. Per D-02 `--print-id`
 /// resolves the desktop's default-terminal association WITHOUT spawning a
 /// terminal, which is what lets the launcher fall through — a bare `spawn()`
 /// fails asynchronously, after which there is nothing left to fall through to.
-/// It is run with no untrusted argument (T-W0D-06).
+/// It is run with no untrusted argument (T-W0D-06). A probe that does not answer
+/// within [`PROBE_LIMIT`] counts as a no.
 pub fn probe_terminals(fallback_candidates: &[&str]) -> TerminalProbes {
-    let on_path = |program: &str| -> bool {
-        Command::new("which")
-            .arg(program)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+    let succeeds = |command: &mut Command| -> bool {
+        stdout_within(command, PROBE_LIMIT).is_some_and(|output| output.status.success())
     };
+    let on_path = |program: &str| succeeds(Command::new("which").arg(program));
 
     TerminalProbes {
         terminal_env: std::env::var("TERMINAL")
             .ok()
             .filter(|term| !term.is_empty()),
-        xdg_terminal_exec_ok: Command::new("xdg-terminal-exec")
-            .arg("--print-id")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false),
+        xdg_terminal_exec_ok: succeeds(Command::new("xdg-terminal-exec").arg("--print-id")),
         x_terminal_emulator_present: on_path("x-terminal-emulator"),
         fallback_present: fallback_candidates
             .iter()

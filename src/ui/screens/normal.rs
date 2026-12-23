@@ -887,13 +887,7 @@ impl Screen for NormalScreen {
                         .find(|s| s.working_dir == path)
                         .cloned()
                 });
-                let msg = match session {
-                    Some(s) => crate::multiplexer::focus_message(&s, &alias),
-                    None => no_active_session_status(&alias),
-                };
-                ctx.status_message = Some((msg, std::time::Instant::now()));
-                ctx.needs_redraw = true;
-                ScreenAction::None
+                super::session_open::focus_session(ctx, session, &alias)
             }
             _ => ScreenAction::None,
         }
@@ -931,6 +925,10 @@ impl Screen for NormalScreen {
             self.render_main(frame, chunks[0], ctx);
             self.render_footer(frame, chunks[1], ctx);
         }
+    }
+
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        self.searching
     }
 
     fn name(&self) -> &str {
@@ -1830,6 +1828,7 @@ mod tests {
             // written before 260917-fko keeps asserting what it always did;
             // the flag-off tests call `with_experimental(false)`.
             experimental: true,
+            background: Default::default(),
         };
         ctx.recompute_filtered_aliases();
         ctx

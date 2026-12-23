@@ -20,7 +20,7 @@ pub enum Action {
     ///
     /// Only a left press and vertical wheel steps are ever sent:
     /// `ui::mouse::routed` drops motion, drag, release, the other buttons and
-    /// horizontal scroll in the reader, before the Action FIFO (I-5, T-dyf-01).
+    /// horizontal scroll in the reader, before the input channel (I-5, T-dyf-01).
     Mouse(crossterm::event::MouseEvent),
     Resize,
     /// A watched path under a project's `.planning/` changed.
@@ -54,8 +54,7 @@ pub enum Action {
         digest: Option<Box<OwnerDigest>>,
     },
     /// A project's first full parse (quick 261222-ih3): the startup batch, or a
-    /// project registered while the TUI runs. Silent, and dropped when the alias
-    /// has a state already: that one is never older. The owner digest follows on
+    /// project registered while the TUI runs. Silent. The owner digest follows on
     /// its own as [`Action::OwnerDigestLoaded`].
     InitialStateLoaded {
         alias: String,
@@ -84,12 +83,6 @@ pub enum Action {
     /// The global gsd-core install was detected at startup (quick 261222-ih3).
     InstallDetected {
         global: crate::state_reader::gsd_install::GsdInstallStatus,
-    },
-    /// The startup thread built the file watcher (quick 261222-ih3): the
-    /// `(alias, project root)` pairs it watches, or why there is none. The watcher
-    /// itself waits in `Loads::watcher_slot`, because an `Action` is `Clone`.
-    WatcherReady {
-        result: Result<Vec<(String, std::path::PathBuf)>, String>,
     },
     GitLogLoaded {
         alias: String,
@@ -122,7 +115,7 @@ pub enum Action {
         sessions: Vec<crate::session_detector::ClaudeSession>,
     },
     /// Where each detected session lives in a terminal multiplexer. Computed on
-    /// `spawn_blocking` from the `SessionsDetected` handler; replaces the
+    /// a background thread from the `SessionsDetected` handler; replaces the
     /// PID-keyed cache wholesale.
     SessionLocationsResolved {
         locations: crate::multiplexer::ResolvedLocations,
@@ -154,11 +147,11 @@ pub enum Action {
         /// alias: the highest of crashed, parked, driven, stale and unknown across the
         /// project's launcher runs, and whether any holds its run lock.
         ///
-        /// Computed in a `spawn_blocking` task on the 20-tick counter, so a launcher
+        /// Computed on a background thread on the 20-tick counter, so a launcher
         /// killed with `SIGKILL` (no file event) turns into a crashed badge within one
         /// slow tick. Replaced wholesale: a project absent from the map has no marker.
-        /// **Empty with the experimental flag off**, since no launcher surface is shown
-        /// then and the scan's file reads are skipped.
+        /// **Never sent with the experimental flag off**, since no launcher surface is
+        /// shown then.
         launcher_markers:
             std::collections::HashMap<String, crate::ui::screens::driver_run::LauncherMarker>,
     },
@@ -338,7 +331,7 @@ pub enum Action {
         error: String,
     },
     /// `r` in the edit chooser: open the kept text again, against the live body as it
-    /// is now. The handler reads that body on `spawn_blocking` and answers
+    /// is now. The handler reads that body off the UI thread and answers
     /// [`Action::DriverEditReady`] with it as the new base.
     DriverEditReopen {
         alias: String,
@@ -372,7 +365,7 @@ pub enum Action {
         error: Option<String>,
     },
     /// `R` opened the launch form for `run_id` (30-05, D-20): run the host check and the
-    /// `driver check` lint on `spawn_blocking` and answer
+    /// `driver check` lint off the UI thread and answer
     /// [`Action::DriverLaunchPreflighted`]. Until that answer arrives the form shows
     /// `Sandbox: Loading...` and `y` does nothing.
     DriverLaunchPreflightRequested {
@@ -541,6 +534,86 @@ pub enum Action {
         alias: String,
         runs: Vec<crate::oneoff::store::OneoffView>,
     },
+    /// Work handed off with [`AppContext::run_in_background`] is done.
+    ///
+    /// [`AppContext::run_in_background`]: crate::ui::screens::AppContext::run_in_background
+    BackgroundDone(crate::background::Done),
+}
+
+impl Action {
+    /// The variant's name, for the log. A static name, so nothing the action carries,
+    /// a typed key included, can reach the log through it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::BackgroundDone(done) => done.name(),
+            Self::Tick => "Tick",
+            Self::RawKey(..) => "RawKey",
+            Self::Mouse(..) => "Mouse",
+            Self::Resize => "Resize",
+            Self::FileChanged { .. } => "FileChanged",
+            Self::CreateProjectResult { .. } => "CreateProjectResult",
+            Self::ProjectStateLoaded { .. } => "ProjectStateLoaded",
+            Self::InitialStateLoaded { .. } => "InitialStateLoaded",
+            Self::ProjectSummaryLoaded { .. } => "ProjectSummaryLoaded",
+            Self::ProjectLoadFailed { .. } => "ProjectLoadFailed",
+            Self::WorktreesPruned { .. } => "WorktreesPruned",
+            Self::InstallDetected { .. } => "InstallDetected",
+            Self::GitLogLoaded { .. } => "GitLogLoaded",
+            Self::PlanningGitignoreProbed { .. } => "PlanningGitignoreProbed",
+            Self::GitCommitDetailLoaded { .. } => "GitCommitDetailLoaded",
+            Self::SessionsDetected { .. } => "SessionsDetected",
+            Self::SessionLocationsResolved { .. } => "SessionLocationsResolved",
+            Self::ArchiveMilestonesDiscovered { .. } => "ArchiveMilestonesDiscovered",
+            Self::ArchiveLoaded { .. } => "ArchiveLoaded",
+            Self::LauncherMarkersRescanned { .. } => "LauncherMarkersRescanned",
+            Self::AgentsScanned { .. } => "AgentsScanned",
+            Self::LauncherRunsRefreshed { .. } => "LauncherRunsRefreshed",
+            Self::LauncherRunRefreshed { .. } => "LauncherRunRefreshed",
+            Self::LauncherMarkerScanned { .. } => "LauncherMarkerScanned",
+            Self::OwnerDigestLoaded { .. } => "OwnerDigestLoaded",
+            Self::OwnerDigestFailed { .. } => "OwnerDigestFailed",
+            Self::LauncherStopRequested { .. } => "LauncherStopRequested",
+            Self::LauncherStopped { .. } => "LauncherStopped",
+            Self::OwnerAcknowledged { .. } => "OwnerAcknowledged",
+            Self::ClipboardCopied { .. } => "ClipboardCopied",
+            Self::DriverSteerRequested { .. } => "DriverSteerRequested",
+            Self::DriverSteered { .. } => "DriverSteered",
+            Self::DriverEditRequested { .. } => "DriverEditRequested",
+            Self::DriverEditReady { .. } => "DriverEditReady",
+            Self::DriverEditStale { .. } => "DriverEditStale",
+            Self::DriverEditFailed { .. } => "DriverEditFailed",
+            Self::DriverEditReopen { .. } => "DriverEditReopen",
+            Self::DriverEditApply { .. } => "DriverEditApply",
+            Self::DriverEditDone { .. } => "DriverEditDone",
+            Self::DriverEditDiscard { .. } => "DriverEditDiscard",
+            Self::DriverEditDiscarded { .. } => "DriverEditDiscarded",
+            Self::DriverLaunchPreflightRequested { .. } => "DriverLaunchPreflightRequested",
+            Self::DriverLaunchPreflighted { .. } => "DriverLaunchPreflighted",
+            Self::DriverLaunchRequested { .. } => "DriverLaunchRequested",
+            Self::DriverNewRunRequested { .. } => "DriverNewRunRequested",
+            Self::DriverNewRunCreated { .. } => "DriverNewRunCreated",
+            Self::DriverNewRunChecked { .. } => "DriverNewRunChecked",
+            Self::DriverNewRunLeft { .. } => "DriverNewRunLeft",
+            Self::DriverLaunched { .. } => "DriverLaunched",
+            Self::OneoffTodosRequested { .. } => "OneoffTodosRequested",
+            Self::OneoffTodosListed { .. } => "OneoffTodosListed",
+            Self::OneoffRunRequested { .. } => "OneoffRunRequested",
+            Self::OneoffRunStarted { .. } => "OneoffRunStarted",
+            Self::OneoffCommandRequested { .. } => "OneoffCommandRequested",
+            Self::OneoffResumeRequested { .. } => "OneoffResumeRequested",
+            Self::OneoffRecycled { .. } => "OneoffRecycled",
+            Self::OneoffCommandDone { .. } => "OneoffCommandDone",
+            Self::OneoffViewerOpen { .. } => "OneoffViewerOpen",
+            Self::OneoffDiffRequested { .. } => "OneoffDiffRequested",
+            Self::OneoffDiffLoaded { .. } => "OneoffDiffLoaded",
+            Self::OneoffDiffExportRequested { .. } => "OneoffDiffExportRequested",
+            Self::OneoffDiffExported { .. } => "OneoffDiffExported",
+            Self::OneoffStreamBatch { .. } => "OneoffStreamBatch",
+            Self::OneoffInjectRequested { .. } => "OneoffInjectRequested",
+            Self::OneoffInjectDone { .. } => "OneoffInjectDone",
+            Self::OneoffStatusRefreshed { .. } => "OneoffStatusRefreshed",
+        }
+    }
 }
 
 #[cfg(test)]
@@ -614,5 +687,19 @@ mod tests {
             },
         };
         assert!(matches!(steered.clone(), Action::DriverSteered { .. }));
+    }
+
+    #[test]
+    fn the_name_of_a_key_action_does_not_contain_the_key() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        for code in [KeyCode::Char('z'), KeyCode::Char('7'), KeyCode::Enter] {
+            let key = Action::RawKey(KeyEvent::new(code, KeyModifiers::CONTROL));
+            assert_eq!(key.name(), "RawKey");
+        }
+        assert_eq!(Action::Tick.name(), "Tick");
+        let copied = Action::ClipboardCopied {
+            outcome: "secret".to_string(),
+        };
+        assert_eq!(copied.name(), "ClipboardCopied");
     }
 }

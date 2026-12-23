@@ -22,21 +22,15 @@
 //!    runs collapse into one more parse after it.
 
 use crate::action::Action;
+use crate::background::BACKGROUND_THREAD_PREFIX;
 use crate::state_reader::gsd_install::GsdInstallStatus;
 use crate::state_reader::summary::ProjectSummary;
 use crate::state_reader::ProjectState;
-use crate::ui::screens::AppContext;
-use crate::watcher::FileWatcher;
+use crate::ui::screens::{AppContext, ScreenAction};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use tokio::sync::mpsc::UnboundedSender;
-
-/// The name prefix of every detached background thread the TUI starts.
-///
-/// The panic hook in `src/tui.rs` reads it: a panic on such a thread is caught
-/// or ends that thread alone, so it must not hand the terminal back.
-pub const BACKGROUND_THREAD_PREFIX: &str = "gsd-bg-";
 
 /// What a [`Job`] reads.
 #[derive(Debug, Clone)]
@@ -265,7 +259,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, PoolState> {
+    fn state(&self) -> MutexGuard<'_, PoolState> {
         // A panic never happens under this lock (the reader runs outside it), and
         // the queue would still be consistent if one did.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -302,14 +296,14 @@ impl LoaderPool {
     /// Change the queue and wake the workers. One call is atomic: no worker takes
     /// a job between two requests made in the same `change`.
     pub fn submit(&self, change: impl FnOnce(&mut Queue)) {
-        change(&mut self.shared.lock().queue);
+        change(&mut self.shared.state().queue);
         self.shared.wake.notify_all();
     }
 }
 
 impl Drop for LoaderPool {
     fn drop(&mut self) {
-        self.shared.lock().stopped = true;
+        self.shared.state().stopped = true;
         self.shared.wake.notify_all();
     }
 }
@@ -324,7 +318,7 @@ fn worker_count() -> usize {
 fn work(shared: &Shared, reader: &Reader, tx: &UnboundedSender<Action>) {
     loop {
         let job = {
-            let mut state = shared.lock();
+            let mut state = shared.state();
             loop {
                 if state.stopped {
                     return;
@@ -347,7 +341,7 @@ fn work(shared: &Shared, reader: &Reader, tx: &UnboundedSender<Action>) {
         if answer.is_some_and(|action| tx.send(action).is_err()) {
             return;
         }
-        shared.lock().queue.finish(&job.alias);
+        shared.state().queue.finish(&job.alias);
         shared.wake.notify_all();
     }
 }
@@ -368,7 +362,7 @@ fn panicked(job: &Job) -> Option<Action> {
 }
 
 /// The production reader: files only, nothing in a project is written.
-pub(crate) fn read(job: &Job) -> Option<Action> {
+pub(crate) fn read_job(job: &Job) -> Option<Action> {
     let planning_dir = job.root.join(".planning");
     // The owner reader has its own guard, so its panic never loses a parsed state
     // (WR-04).
@@ -387,7 +381,7 @@ pub(crate) fn read(job: &Job) -> Option<Action> {
     Some(match &job.kind {
         JobKind::Summary => Action::ProjectSummaryLoaded {
             alias,
-            summary: Box::new(ProjectSummary::read(&planning_dir)),
+            summary: Box::new(ProjectSummary::read_summary(&planning_dir)),
         },
         JobKind::Full { initial: true } => Action::InitialStateLoaded {
             alias,
@@ -438,9 +432,6 @@ pub struct Loads {
     pub(crate) unranked: HashSet<String>,
     /// The early values of projects that have no full state yet.
     pub(crate) summaries: HashMap<String, ProjectSummary>,
-    /// Where the startup thread leaves the finished file watcher; an `Action` is
-    /// `Clone` and cannot carry it.
-    pub(crate) watcher_slot: Arc<Mutex<Option<FileWatcher>>>,
     /// The global gsd-core install, held until it is announced.
     pub(crate) install: Option<GsdInstallStatus>,
 }
@@ -471,25 +462,21 @@ impl AppContext {
     /// only tests lack.
     pub(crate) fn loader(&mut self) -> Option<&LoaderPool> {
         let tx = self.event_tx.as_ref()?;
-        Some(
-            self.loads.pool.get_or_insert_with(|| {
-                LoaderPool::spawn(worker_count(), Arc::new(read), tx.clone())
-            }),
-        )
+        Some(self.loads.pool.get_or_insert_with(|| {
+            LoaderPool::spawn(worker_count(), Arc::new(read_job), tx.clone())
+        }))
     }
 
-    /// Queue a project's first load: the summary, then the full parse. Returns
-    /// whether there is a loader to do it.
-    pub(crate) fn request_first_load(&mut self, alias: &str, root: &Path) -> bool {
+    /// Queue a project's first load: the summary, then the full parse.
+    pub(crate) fn request_first_load(&mut self, alias: &str, root: &Path) {
         let stale_days = self.config.preferences.owner_stale_days();
         let Some(loader) = self.loader() else {
-            return false;
+            return;
         };
         loader.submit(|queue| {
             queue.request_summary(alias, root, stale_days);
             queue.request_initial(alias, root, stale_days);
         });
-        true
     }
 
     /// Move the selected (or open) project to the front of the queue while its
@@ -504,6 +491,17 @@ impl AppContext {
         if let Some(pool) = &self.loads.pool {
             pool.submit(|queue| queue.promote(&alias));
         }
+    }
+
+    /// What a key that needs the state of `alias` answers when there is none. Nothing
+    /// when no load is outstanding: then what the key looks for is not there.
+    pub(crate) fn not_loaded(&self, alias: &str) -> ScreenAction {
+        let why = match self.load_phase(alias) {
+            LoadPhase::Loading => "This project is still loading",
+            LoadPhase::Failed => "This project could not be loaded",
+            LoadPhase::Settled => return ScreenAction::None,
+        };
+        ScreenAction::SetStatusMessage(why.to_string())
     }
 
     /// The early values of `alias`, while it has no full state.
@@ -522,6 +520,36 @@ impl AppContext {
             LoadPhase::Failed
         } else {
             LoadPhase::Loading
+        }
+    }
+}
+
+/// For tests of code that has a project loaded: a channel and the real reader behind it.
+#[cfg(test)]
+pub(crate) mod testing {
+    use crate::action::Action;
+    use crate::app::App;
+    use std::time::{Duration, Instant};
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+
+    pub(crate) fn connect(app: &mut App) -> UnboundedReceiver<Action> {
+        let (tx, rx) = unbounded_channel();
+        app.ctx.event_tx = Some(tx);
+        rx
+    }
+
+    /// Apply what the loader sends until every one of `aliases` has its state.
+    pub(crate) fn wait_loaded(app: &mut App, rx: &mut UnboundedReceiver<Action>, aliases: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !aliases
+            .iter()
+            .all(|alias| app.ctx.project_states.contains_key(*alias))
+        {
+            assert!(Instant::now() < deadline, "{aliases:?} did not load");
+            match rx.try_recv() {
+                Ok(action) => app.update(action),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
         }
     }
 }

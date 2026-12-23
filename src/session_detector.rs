@@ -65,7 +65,7 @@ pub struct ClaudeSession {
 /// processes that are not interactive TUIs (see [`build_codex_session`]) are
 /// dropped. Silently skips any PID where reads fail (stale/exited processes),
 /// and a missing `pgrep` yields no sessions of that kind.
-/// Uses std::process::Command (not tokio) — called from spawn_blocking.
+/// Uses std::process::Command (not tokio) — called on a background thread.
 ///
 /// The running-agents view reads the process table through a separate,
 /// narrower seam: [`process_probe`] is the ONE cfg-selected swap point for its

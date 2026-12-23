@@ -217,7 +217,7 @@ pub struct ProjectSummary {
 impl ProjectSummary {
     /// Read the summary of the project whose `.planning/` is `planning_dir`. Never
     /// panics on a missing or malformed file, like the full parse.
-    pub fn read(planning_dir: &Path) -> Self {
+    pub fn read_summary(planning_dir: &Path) -> Self {
         let state = read_documents(planning_dir).state;
         Self {
             project_root: state.project_root,
@@ -250,7 +250,7 @@ mod tests {
     /// when the documents decide it. Returns whether they did.
     fn assert_agrees(planning: &Path) -> bool {
         let full = parse_project_state(planning);
-        let summary = ProjectSummary::read(planning);
+        let summary = ProjectSummary::read_summary(planning);
         // Exhaustive, so a new field is a compile error until it is compared.
         let ProjectSummary {
             project_root,
@@ -336,7 +336,7 @@ mod tests {
             planning
         };
         let broken = write("broken", "---\nstatus: [unclosed\n---\n", "# Roadmap\n");
-        assert!(ProjectSummary::read(&broken).state_md_unreadable);
+        assert!(ProjectSummary::read_summary(&broken).state_md_unreadable);
         assert!(assert_agrees(&broken));
 
         // STATE.md names no milestone: the roadmap's own is shown by both.
@@ -345,7 +345,10 @@ mod tests {
             "---\nstatus: planning\nprogress:\n  total_phases: 2\n  completed_phases: 2\n---\n",
             "## Milestones\n\n- \u{1F6A7} **v2.0 Next** - Phases 1-2 (in progress)\n",
         );
-        assert_eq!(ProjectSummary::read(&unnamed).milestone, "v2.0 Next");
+        assert_eq!(
+            ProjectSummary::read_summary(&unnamed).milestone,
+            "v2.0 Next"
+        );
         assert!(assert_agrees(&unnamed), "a finished milestone has a label");
 
         // The active phase comes from the phases on disk: no label yet.

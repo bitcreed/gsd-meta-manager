@@ -629,7 +629,7 @@ deletes a clone, an orphan or a resolver clone whose commits beyond the run's ba
 not contained in a branch of the project (`git for-each-ref --contains`, after a clean
 planted-file gate). A clone that fails the check is kept and the output says why.
 
-The binary additionally reads `dirs::data_local_dir()` (typically `~/.local/share` on Linux) to choose the log directory `gsd-meta-manager/`. If `dirs::data_local_dir()` returns `None`, logs are written to `/tmp` (see `src/main.rs`). Logs themselves are configured by `tracing-subscriber` with `.with_env_filter(EnvFilter::from_default_env())`, so `RUST_LOG` controls the log filter (see `src/main.rs`).
+The binary additionally reads `dirs::data_local_dir()` (typically `~/.local/share` on Linux) to choose the log directory `gsd-meta-manager/`. If `dirs::data_local_dir()` returns `None`, logs are written to `/tmp` (see `src/main.rs`). `RUST_LOG` controls the log filter. When it is unset or empty the filter is `error,gsd_meta_manager=warn`: errors of every crate and the warnings of this one, among them each update or draw that took more than 100 ms and the loss of the terminal.
 
 ## Required vs optional settings
 

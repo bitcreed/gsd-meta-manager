@@ -1,0 +1,394 @@
+//! What the tabs of the detail view read from disk, off the UI thread.
+//!
+//! An answer goes into the view cache of the project it was read for, also when another
+//! tab or project is shown by then. Where a tab shows one directory or file at a time,
+//! the answer is dropped if the user has gone on to another one.
+
+use super::{AppContext, ProjectViewCache, ScreenAction};
+use crate::archive::ArchiveDepth;
+use crate::background::Job;
+use crate::browser::{self, BrowserDepth, BrowserEntry};
+use crate::state_reader::{backlog, config_json, ProjectPresence};
+use crate::text::Untrusted;
+use std::path::PathBuf;
+use std::time::Instant;
+
+const BACKLOG: Job = Job::read("list backlog");
+pub(super) const BACKLOG_ITEM: Job = Job::read("read backlog item");
+const DOCS: Job = Job::read("list docs");
+const FILE: Job = Job::read("read file to show");
+/// In order with the writes, so that it reads what the edits before it have saved and no older
+/// answer replaces theirs.
+pub(super) const CONFIG: Job = Job::read_in_order("read settings");
+
+fn planning_dir(ctx: &AppContext, alias: &str) -> Option<PathBuf> {
+    Some(ctx.config.projects.get(alias)?.path.join(".planning"))
+}
+
+/// Whether `alias` has a `.planning/` directory, as far as its last read knows.
+///
+/// A project without a state counts as having one: nobody knows yet, and asking the disk
+/// here would block. So the job behind the key has to look for itself, as
+/// `queue_md::save_queue` does, which refuses and creates nothing.
+pub(super) fn has_planning(ctx: &AppContext, alias: &str) -> bool {
+    ctx.config.projects.contains_key(alias)
+        && ctx
+            .project_states
+            .get(alias)
+            .is_none_or(|state| state.presence == ProjectPresence::Present)
+}
+
+/// Do `read` in the background and `put` what it found into the view cache of `alias`.
+fn fill<T: Send + 'static>(
+    ctx: &mut AppContext,
+    alias: &str,
+    job: Job,
+    read: impl FnOnce() -> T + Send + 'static,
+    put: impl FnOnce(&mut ProjectViewCache, T) + Send + 'static,
+) {
+    let alias = alias.to_string();
+    let _ = ctx.run_in_background(job, move || {
+        let found = read();
+        Box::new(move |ctx| {
+            if let Some(cache) = ctx.view_cache.get_mut(&alias) {
+                put(cache, found);
+                ctx.needs_redraw = true;
+            }
+            ScreenAction::None
+        })
+    });
+}
+
+/// The Backlog tab's list, once per project.
+pub(super) fn load_backlog(ctx: &mut AppContext, alias: &str) {
+    let planning = planning_dir(ctx, alias);
+    let cache = ctx.view_cache.entry(alias.to_string()).or_default();
+    let Some(planning) = planning.filter(|_| cache.backlog_items.is_empty()) else {
+        return;
+    };
+    if std::mem::replace(&mut cache.loading_backlog, true) {
+        return;
+    }
+    fill(
+        ctx,
+        alias,
+        BACKLOG,
+        move || backlog::parse_backlog_items(&planning),
+        |cache, items| {
+            cache.loading_backlog = false;
+            cache.backlog_items = items;
+        },
+    );
+}
+
+/// The text of the backlog item under the cursor, unless it was read before.
+pub(super) fn load_backlog_item(ctx: &mut AppContext, alias: &str) {
+    let Some(planning) = planning_dir(ctx, alias) else {
+        return;
+    };
+    let item = ctx
+        .view_cache
+        .get(alias)
+        .and_then(|cache| cache.backlog_items.get(cache.backlog_selected))
+        .filter(|item| item.content.is_none());
+    let Some(dir) = item.map(|item| item.dir_name.clone()) else {
+        return;
+    };
+    let name = dir.clone();
+    fill(
+        ctx,
+        alias,
+        BACKLOG_ITEM,
+        // A PATH SEGMENT, so the raw bytes are what the filesystem needs.
+        move || backlog::load_backlog_content(&planning, name.as_raw_for_logic_only()),
+        move |cache, content| {
+            let item = cache
+                .backlog_items
+                .iter_mut()
+                .find(|item| item.dir_name == dir);
+            if let Some(item) = item {
+                // A file BODY read off disk; the carrier travels with it.
+                item.content = content.map(Untrusted::from_untrusted_source);
+            }
+        },
+    );
+}
+
+/// Where the Files browser is: its directory, and the open file at the View depth.
+fn docs_place(cache: &ProjectViewCache) -> (Option<PathBuf>, Option<PathBuf>) {
+    let file = cache
+        .browser_file_path
+        .clone()
+        .filter(|_| cache.browser_depth == BrowserDepth::View);
+    (cache.browser_current_dir.clone(), file)
+}
+
+/// The Files browser on its first visit: the active phase's directory, or the planning
+/// root when there is none. Later visits keep the place the user left.
+pub(super) fn open_docs(ctx: &mut AppContext, alias: &str) {
+    let planning = planning_dir(ctx, alias);
+    let state = ctx.project_states.get(alias).cloned();
+    let cache = ctx.view_cache.entry(alias.to_string()).or_default();
+    let (Some(planning), Some(state), None) = (planning, state, &cache.browser_current_dir) else {
+        return;
+    };
+    fill(
+        ctx,
+        alias,
+        DOCS,
+        move || {
+            let dir = browser::resolve_active_phase_dir(&planning, &state);
+            let entries = browser::list_docs_dir(&dir, Some(&planning));
+            (planning, dir, entries)
+        },
+        |cache, (planning, dir, entries)| {
+            if cache.browser_current_dir.is_none() {
+                cache.browser_root = Some(planning);
+                cache.browser_entry_dir = Some(dir.clone());
+                show_docs_dir(cache, dir, entries);
+            }
+        },
+    );
+}
+
+/// Go to `dir` in the Files browser. The present listing stays until the new one is
+/// there.
+pub(super) fn open_docs_dir(ctx: &mut AppContext, alias: &str, dir: PathBuf) {
+    let cache = ctx.view_cache.entry(alias.to_string()).or_default();
+    let root = cache.browser_root.clone();
+    let from = docs_place(cache);
+    fill(
+        ctx,
+        alias,
+        DOCS,
+        move || (browser::list_docs_dir(&dir, root.as_deref()), dir),
+        move |cache, (entries, dir)| {
+            if docs_place(cache) == from {
+                show_docs_dir(cache, dir, entries);
+            }
+        },
+    );
+}
+
+fn show_docs_dir(cache: &mut ProjectViewCache, dir: PathBuf, entries: Vec<BrowserEntry>) {
+    cache.browser_entries = entries;
+    cache.browser_current_dir = Some(dir);
+    cache.browser_selected = 0;
+    cache.browser_scroll_offset = 0;
+    cache.browser_depth = BrowserDepth::List;
+    cache.browser_file_content = None;
+    cache.browser_file_name = None;
+}
+
+/// Open the file `entry` in the Files browser.
+pub(super) fn open_docs_file(ctx: &mut AppContext, alias: &str, entry: BrowserEntry) {
+    let cache = ctx.view_cache.entry(alias.to_string()).or_default();
+    cache.browser_file_content = None;
+    cache.browser_file_path = Some(entry.path.clone());
+    cache.browser_file_name = Some(entry.name);
+    cache.browser_depth = BrowserDepth::View;
+    cache.browser_scroll_offset = 0;
+    let shown = docs_place(cache);
+    let path = entry.path;
+    fill(
+        ctx,
+        alias,
+        FILE,
+        move || browser::read_md_file(&path),
+        move |cache, text| {
+            if docs_place(cache) == shown {
+                cache.browser_file_content = Some(text);
+            }
+        },
+    );
+}
+
+/// Read the milestone file `path`, which the Milestones tab was just switched to.
+pub(super) fn load_archive_file(ctx: &mut AppContext, alias: &str, path: PathBuf) {
+    let cache = ctx.view_cache.entry(alias.to_string()).or_default();
+    cache.archive_file_content = None;
+    cache.archive_file_path = Some(path.clone());
+    let shown = path.clone();
+    fill(
+        ctx,
+        alias,
+        FILE,
+        move || crate::archive::read_archive_file(&path),
+        move |cache, text| {
+            if matches!(cache.archive_depth, ArchiveDepth::FileView { .. })
+                && cache.archive_file_path.as_ref() == Some(&shown)
+            {
+                cache.archive_file_content = Some(text);
+            }
+        },
+    );
+}
+
+/// The two files behind the Config tab, and `done` in the status line.
+pub(super) fn open_settings(ctx: &mut AppContext, alias: &str, done: Option<&'static str>) {
+    let project = planning_dir(ctx, alias).map(|planning| planning.join("config.json"));
+    let cache = ctx.view_cache.entry(alias.to_string()).or_default();
+    // The global file is resolved once here and stored, so the file the tab loads is the
+    // file it writes (quick 260927-t3s, I-7).
+    let user = config_json::user_defaults_path();
+    cache.defaults_user_path = user.clone();
+    let had_user = cache.defaults_user_config.is_some();
+    let alias = alias.to_string();
+    let _ = ctx.run_in_background(CONFIG, move || {
+        let project = project.map(|path| {
+            let text = std::fs::read_to_string(path).ok()?;
+            config_json::parse_gsd_config(&text)
+        });
+        let user = user
+            .as_deref()
+            .and_then(config_json::load_user_defaults_from);
+        Box::new(move |ctx| {
+            if let Some(cache) = ctx.view_cache.get_mut(&alias) {
+                super::detail::adopt_config(cache, |cache| {
+                    if let Some(project) = project {
+                        cache.defaults_config = project;
+                    }
+                    // Without a file, the empty one that `g` made up meanwhile stays.
+                    if user.is_some() || had_user {
+                        cache.defaults_user_config = user;
+                    }
+                });
+            }
+            if let Some(done) = done {
+                ctx.status_message = Some((done.to_string(), Instant::now()));
+            }
+            ctx.needs_redraw = true;
+            ScreenAction::None
+        })
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::background::testing::{connect, next_done};
+    use crate::config::RegisteredProject;
+    use crate::ui::screens::tests::ctx_with_aliases;
+
+    const ALIAS: &str = "alpha";
+
+    /// A project with `.planning/{config.json,one.md,docs/two.md,phases/999.1-idea/}`.
+    fn project() -> (AppContext, PathBuf, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let planning = dir.path().join(".planning");
+        std::fs::create_dir_all(planning.join("docs")).unwrap();
+        std::fs::create_dir_all(planning.join("phases/999.1-idea")).unwrap();
+        std::fs::write(planning.join("phases/999.1-idea/NOTE.md"), "# An idea\n").unwrap();
+        std::fs::write(planning.join("one.md"), "first").unwrap();
+        std::fs::write(planning.join("docs/two.md"), "second").unwrap();
+        std::fs::write(planning.join("config.json"), r#"{"mode":"yolo"}"#).unwrap();
+        let mut ctx = ctx_with_aliases(&[ALIAS]);
+        ctx.config.projects.insert(
+            ALIAS.to_string(),
+            RegisteredProject {
+                path: dir.path().to_path_buf(),
+                added: "2026-12-22".to_string(),
+                driver_opt_in: None,
+                extra: Default::default(),
+            },
+        );
+        let cache = ctx.view_cache.entry(ALIAS.to_string()).or_default();
+        cache.browser_root = Some(planning.clone());
+        cache.browser_current_dir = Some(planning.clone());
+        (ctx, planning, dir)
+    }
+
+    fn file(planning: &std::path::Path, name: &str) -> BrowserEntry {
+        BrowserEntry {
+            name: Untrusted::from_untrusted_source(name.to_string()),
+            path: planning.join(name),
+            is_dir: false,
+        }
+    }
+
+    /// The list is asked for on the Backlog tab and arrives when the user is elsewhere:
+    /// the tab he is on stays, the list is there when he comes back.
+    #[tokio::test]
+    async fn an_answer_for_a_tab_the_user_left_fills_only_its_own_cache() {
+        use crate::app::DetailSubView;
+        let (mut ctx, _planning, _dir) = project();
+        let mut rx = connect(&mut ctx);
+        let tabs = &mut ctx.detail_sub_view_per_project;
+        tabs.insert(ALIAS.to_string(), DetailSubView::Backlog);
+        load_backlog(&mut ctx, ALIAS);
+        assert!(ctx.view_cache[ALIAS].loading_backlog);
+        // Coming back before the answer asks no second time.
+        load_backlog(&mut ctx, ALIAS);
+        let tabs = &mut ctx.detail_sub_view_per_project;
+        tabs.insert(ALIAS.to_string(), DetailSubView::Queue);
+
+        let action = next_done(&mut rx).await.apply(&mut ctx);
+        assert!(matches!(action, ScreenAction::None));
+        let cache = &ctx.view_cache[ALIAS];
+        assert!(!cache.loading_backlog);
+        assert_eq!(cache.backlog_items.len(), 1);
+        assert_eq!(ctx.detail_sub_view_per_project[ALIAS], DetailSubView::Queue);
+        assert!(!ctx.background.is_running(BACKLOG));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_arrives_late_does_not_replace_the_one_shown() {
+        let (mut ctx, planning, _dir) = project();
+        let mut rx = connect(&mut ctx);
+        open_docs_file(&mut ctx, ALIAS, file(&planning, "one.md"));
+        let first = next_done(&mut rx).await;
+        assert_eq!(ctx.view_cache[ALIAS].browser_file_content, None, "loading");
+        open_docs_file(&mut ctx, ALIAS, file(&planning, "docs/two.md"));
+        let second = next_done(&mut rx).await;
+
+        first.apply(&mut ctx);
+        assert_eq!(ctx.view_cache[ALIAS].browser_file_content, None);
+        second.apply(&mut ctx);
+        let shown = ctx.view_cache[ALIAS].browser_file_content.as_deref();
+        assert_eq!(shown, Some("second"));
+    }
+
+    #[tokio::test]
+    async fn a_directory_that_arrives_late_does_not_close_an_open_file() {
+        let (mut ctx, planning, _dir) = project();
+        let mut rx = connect(&mut ctx);
+        open_docs_dir(&mut ctx, ALIAS, planning.join("docs"));
+        let listing = next_done(&mut rx).await;
+        open_docs_file(&mut ctx, ALIAS, file(&planning, "one.md"));
+        next_done(&mut rx).await.apply(&mut ctx);
+        listing.apply(&mut ctx);
+        let cache = &ctx.view_cache[ALIAS];
+        assert_eq!(cache.browser_depth, BrowserDepth::View);
+        assert_eq!(cache.browser_current_dir, Some(planning));
+        assert_eq!(cache.browser_file_content.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn a_project_that_was_removed_gets_no_new_cache() {
+        let (mut ctx, _planning, _dir) = project();
+        ctx.view_cache.clear();
+        fill(&mut ctx, ALIAS, FILE, || (), |_, ()| panic!("filled"));
+        assert!(ctx.view_cache.is_empty());
+    }
+
+    /// A reload that comes in while a row is being edited: the editor stays on its key.
+    #[tokio::test]
+    async fn reloading_the_settings_keeps_the_cursor_on_its_row() {
+        let (mut ctx, planning, _dir) = project();
+        open_settings(&mut ctx, ALIAS, None);
+        let config = ctx.view_cache[ALIAS].defaults_config.as_ref().unwrap();
+        assert_eq!(config.mode, "yolo");
+
+        let mut rx = connect(&mut ctx);
+        std::fs::write(planning.join("config.json"), r#"{"mode":"interactive"}"#).unwrap();
+        open_settings(&mut ctx, ALIAS, Some("Config reloaded"));
+        assert!(ctx.background.is_running(CONFIG));
+        ctx.view_cache.get_mut(ALIAS).unwrap().defaults_selected = 3;
+        next_done(&mut rx).await.apply(&mut ctx);
+        let cache = &ctx.view_cache[ALIAS];
+        let config = cache.defaults_config.as_ref().unwrap();
+        assert_eq!(config.mode, "interactive");
+        assert_eq!(cache.defaults_selected, 3);
+        assert_eq!(ctx.status_message.as_ref().unwrap().0, "Config reloaded");
+    }
+}

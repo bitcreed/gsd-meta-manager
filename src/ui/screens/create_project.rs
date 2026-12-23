@@ -1,6 +1,7 @@
 use super::confirm_popup::{self, ConfirmOutcome, ConfirmPopup};
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
+use crate::background::Job;
 use crate::project_creator;
 use crate::ui::mouse::MouseInput;
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -10,6 +11,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use std::path::{Path, PathBuf};
+
+const COMPLETE: Job = Job::read("complete path").one_at_a_time("Still completing the path");
+const LOOK: Job = Job::read("look for directory");
 
 enum CreatePhase {
     Name,
@@ -118,6 +122,10 @@ impl Screen for CreateProjectScreen {
         })
     }
 
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        !matches!(self.phase, CreatePhase::Confirm { .. })
+    }
+
     fn name(&self) -> &str {
         "create_project"
     }
@@ -183,27 +191,31 @@ impl CreateProjectScreen {
                 ScreenAction::None
             }
             KeyCode::Tab => {
-                let completions = project_creator::tab_complete_path(&ctx.input_buffer);
-                if completions.len() == 1 {
-                    ctx.input_buffer = completions[0].clone();
-                    ctx.needs_redraw = true;
-                } else if completions.len() > 1 {
-                    ctx.status_message = Some((
-                        format!("{} matches", completions.len()),
-                        std::time::Instant::now(),
-                    ));
-                    ctx.needs_redraw = true;
-                }
-                ScreenAction::None
+                let typed = ctx.input_buffer.clone();
+                let screens = ctx.background.screen_changes();
+                ctx.run_in_background(COMPLETE, move || {
+                    let mut completions = project_creator::tab_complete_path(&typed);
+                    Box::new(move |ctx| {
+                        // Typed on or left: the answer is for another text.
+                        let same_screen = ctx.background.screen_changes() == screens;
+                        if !same_screen || ctx.input_buffer != typed {
+                            return ScreenAction::None;
+                        }
+                        match completions.len() {
+                            0 => ScreenAction::None,
+                            1 => {
+                                ctx.input_buffer = completions.remove(0);
+                                ctx.needs_redraw = true;
+                                ScreenAction::None
+                            }
+                            n => ScreenAction::SetStatusMessage(format!("{n} matches")),
+                        }
+                    })
+                })
             }
             KeyCode::Enter => {
                 let path = project_creator::resolve_path(&ctx.input_buffer);
-                if path.is_dir() {
-                    ctx.status_message = Some((
-                        "Directory exists; will git-init in it.".to_string(),
-                        std::time::Instant::now(),
-                    ));
-                }
+                let wanted = path.clone();
                 self.phase = CreatePhase::Confirm {
                     name: name.to_string(),
                     path,
@@ -212,7 +224,17 @@ impl CreateProjectScreen {
                 ctx.input_buffer.clear();
                 ctx.error_message = None;
                 ctx.needs_redraw = true;
-                ScreenAction::None
+                let screens = ctx.background.screen_changes();
+                ctx.run_in_background(LOOK, move || {
+                    let exists = wanted.is_dir();
+                    Box::new(move |ctx| {
+                        if exists && ctx.background.screen_changes() == screens {
+                            let message = "Directory exists; will git-init in it.";
+                            return ScreenAction::SetStatusMessage(message.to_string());
+                        }
+                        ScreenAction::None
+                    })
+                })
             }
             KeyCode::Esc => {
                 ctx.input_buffer.clear();
@@ -344,6 +366,13 @@ mod tests {
         type_str(&mut screen, &mut ctx, "/tmp/where");
         assert!(matches!(screen.phase, CreatePhase::Confirm { .. }));
         (screen, ctx)
+    }
+
+    #[test]
+    fn text_entry_ends_at_the_confirmation() {
+        let (screen, ctx) = confirm_screen("Fresh App");
+        assert!(!screen.captures_text(&ctx));
+        assert!(CreateProjectScreen::new_name().captures_text(&ctx));
     }
 
     fn rows(screen: &CreateProjectScreen, ctx: &AppContext) -> String {

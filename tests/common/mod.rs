@@ -1,12 +1,16 @@
 // ============================================================================
 // The shared `git` helper for the integration tests that build throwaway
-// repositories (`agents_*`, `registry_worktree_guard`).
+// repositories (`agents_*`, `registry_worktree_guard`), and the real binary on a
+// pty (`terminal_loss`, `quit`).
 //
 // `#![allow(dead_code)]` because cargo compiles this module into every
 // integration target that declares it, and a helper one target does not happen
 // to call is not dead code, it is a helper the other target uses.
 // ============================================================================
 #![allow(dead_code)]
+
+#[cfg(target_os = "linux")]
+pub mod pty;
 
 use std::path::Path;
 use std::process::Command;

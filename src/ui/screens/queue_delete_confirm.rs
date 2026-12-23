@@ -1,6 +1,6 @@
 use super::confirm_popup::{self, ConfirmOutcome, ConfirmPopup};
+use super::queue_edit::{self, QueueEdit};
 use super::{AppContext, Screen, ScreenAction};
-use crate::state_reader::{self, queue_md};
 use crate::ui::mouse::MouseInput;
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
@@ -43,33 +43,12 @@ impl Screen for QueueDeleteConfirmScreen {
     ) -> ScreenAction {
         match self.popup.on_key(code) {
             ConfirmOutcome::Confirm => {
-                if let Some(project) = ctx.config.projects.get(&self.alias) {
-                    let planning_dir = project.path.join(".planning");
-                    let mut actions = queue_md::load_queue(&planning_dir);
-                    if self.index < actions.len() {
-                        actions.remove(self.index);
-                        if let Err(e) = queue_md::save_queue(&planning_dir, &actions) {
-                            ctx.status_message =
-                                Some((format!("Queue error: {}", e), std::time::Instant::now()));
-                        } else {
-                            ctx.status_message = Some((
-                                format!("Removed: {}", self.command_text),
-                                std::time::Instant::now(),
-                            ));
-                            // Reload project state
-                            let new_state = state_reader::parse_project_state(&planning_dir);
-                            ctx.project_states.insert(self.alias.clone(), new_state);
-                            // Clamp queue_selected
-                            let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                            let new_len = actions.len();
-                            if new_len == 0 {
-                                cache.queue_selected = 0;
-                            } else if cache.queue_selected >= new_len {
-                                cache.queue_selected = new_len - 1;
-                            }
-                        }
-                    }
-                }
+                let edit = QueueEdit::Remove {
+                    index: self.index,
+                    command: self.command_text.clone(),
+                };
+                let done = Some(format!("Removed: {}", self.command_text));
+                let _ = queue_edit::edit_queue(ctx, &self.alias, edit, done);
                 ctx.needs_redraw = true;
                 ScreenAction::Pop
             }
@@ -125,8 +104,8 @@ impl Screen for QueueDeleteConfirmScreen {
 /// behaviour changed in the extraction; the escape, the cap and the truncation
 /// are carried across verbatim.
 ///
-/// The split: `command_text` is only ever RENDERED — the removal in `handle_key`
-/// is by `self.index` into the queue file, never by this string — so escaping it
+/// The split: this rendering of `command_text` is only ever READ. The removal in
+/// `handle_key` compares the raw string with the queue file, so escaping it here
 /// changes nothing about what is deleted. It is read from the project's
 /// `.planning/queue.md`, which is third-party text under SAFE-07, and it is the
 /// name in a destructive [y/n] prompt.

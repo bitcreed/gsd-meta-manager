@@ -8,8 +8,8 @@
 //! is no second detector: a backend that focus would not ask is not asked here.
 //!
 //! Resolution is **blocking** (it runs the tmux and herdr CLIs) and therefore
-//! runs only off the render path: `app.rs` calls [`locate_sessions`] on
-//! `spawn_blocking` and stores the result in a PID-keyed
+//! runs only off the render path: `app.rs` calls [`locate_sessions`] on a
+//! background thread and stores the result in a PID-keyed
 //! [`SessionLocationCache`]. The Sessions tab only reads that cache.
 
 use super::{
@@ -205,8 +205,8 @@ pub(crate) fn locate_sessions_in(
 }
 
 /// Resolve the location of every session over the real environment. **The
-/// real-environment entry: blocking, called only from `app.rs` on
-/// `spawn_blocking`** (`tests/focus_entry_guard.rs` pins that).
+/// real-environment entry: blocking, called only from `app.rs` on a
+/// background thread** (`tests/focus_entry_guard.rs` pins that).
 pub fn locate_sessions(sessions: &[ClaudeSession]) -> ResolvedLocations {
     if sessions.is_empty() {
         return ResolvedLocations::new();

@@ -492,7 +492,7 @@ pub fn read_release_map(milestones_dir: &Path, version: &str) -> Option<ReleaseM
 
 /// The release-map badge of every milestone key that has a map on disk, keyed by
 /// the milestone key. Keys without a map are absent. Blocking I/O: call it from
-/// the discovery's `spawn_blocking`, never from the render path.
+/// the discovery's background thread, never from the render path.
 ///
 /// Each key is resolved through [`parse_milestone_key`] first, so a key can never
 /// walk out of the project (T-89k-04).

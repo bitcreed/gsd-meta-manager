@@ -80,14 +80,15 @@ impl AckConfirmScreen {
             );
             return;
         };
-        if let Err(message) = owner_actions::ack_recheck(ctx, request, &group) {
-            say(ctx, message);
-            return;
-        }
-        match self.runner {
-            Some(runner) => ctx.start_owner_acknowledge_with(request.clone(), runner),
-            None => ctx.start_owner_acknowledge(request.clone()),
-        }
+        let recheck = match owner_actions::ack_recheck(ctx, request, &group) {
+            Ok(recheck) => recheck,
+            Err(message) => return say(ctx, message),
+        };
+        let run = self.runner.unwrap_or(owner_actions::run_ack);
+        ctx.start_owner_acknowledge_with(request.clone(), move |request| match recheck() {
+            Ok(()) => run(request),
+            Err(message) => message,
+        });
     }
 }
 
@@ -305,7 +306,7 @@ mod tests {
             },
         );
         owner_actions::force_launcher(Some(owner_actions::test_launcher()));
-        let request = owner_actions::ack_request(&ctx, ALIAS, &g).expect("a request");
+        let request = owner_actions::ack_request_now(&ctx, ALIAS, &g).expect("a request");
         (ctx, request)
     }
 
@@ -444,14 +445,15 @@ mod tests {
     #[tokio::test]
     async fn a_same_named_file_elsewhere_is_not_busy() {
         let (mut ctx, _request) = setup();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        ctx.event_tx = Some(tx);
         ctx.owner_ack_busy.insert((
             ALIAS.to_owned(),
             ".planning/workstreams/beta/phases/24-x/24-UAT.md".to_owned(),
         ));
         assert!(
-            owner_actions::ack_open(&ctx, ALIAS, &group(), AckHost::Inbox).is_ok(),
+            owner_actions::opened(&mut ctx, |ctx| {
+                owner_actions::ack_open(ctx, ALIAS, &group(), AckHost::Inbox)
+            })
+            .is_ok(),
             "another file with the same basename is not busy"
         );
     }
@@ -459,18 +461,20 @@ mod tests {
     #[tokio::test]
     async fn a_busy_file_is_not_acknowledged_twice() {
         let (mut ctx, request) = setup();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        ctx.event_tx = Some(tx);
         ctx.owner_ack_busy
             .insert((ALIAS.to_owned(), FILE.to_owned()));
         // `A` on a busy file never opens the popup.
         let g = group();
         assert_eq!(
-            owner_actions::ack_open(&ctx, ALIAS, &g, AckHost::Inbox)
-                .err()
-                .as_deref(),
+            owner_actions::opened(&mut ctx, |ctx| {
+                owner_actions::ack_open(ctx, ALIAS, &g, AckHost::Inbox)
+            })
+            .err()
+            .as_deref(),
             Some("Already acknowledging 24-UAT.md")
         );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        ctx.event_tx = Some(tx);
         // And a popup that was open already refuses at Yes.
         let mut screen = AckConfirmScreen::new(AckHost::Inbox, request).with_runner(busy_runner);
         let action = press(&mut screen, &mut ctx, KeyCode::Char('y'));

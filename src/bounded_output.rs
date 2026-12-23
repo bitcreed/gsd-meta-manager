@@ -21,8 +21,8 @@
 //! sent to a file the caller owns): the callers read stdout only, and an
 //! undrained stderr pipe would be the same deadlock over again.
 
-use std::io::Read;
-use std::process::{Command, ExitStatus, Stdio};
+use std::io::{Read, Seek};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -98,13 +98,49 @@ pub fn try_stdout_within_with_stderr(
     stderr: Stdio,
 ) -> Result<BoundedOutput, BoundedFailure> {
     let deadline = Instant::now() + budget;
-    let mut child = command
+    let child = spawn(command, stderr).map_err(|err| BoundedFailure::Spawn(err.kind()))?;
+    finish(child, deadline, budget)
+}
+
+/// `Command::output` with a time limit: exit status, stdout and stderr, or the error
+/// that a caller can show. Past `budget` the command is killed and the error says so.
+pub fn output_within(command: &mut Command, budget: Duration) -> std::io::Result<Output> {
+    let deadline = Instant::now() + budget;
+    let mut log = tempfile::tempfile()?;
+    let child = spawn(command, Stdio::from(log.try_clone()?))?;
+    let BoundedOutput { status, stdout } =
+        finish(child, deadline, budget).map_err(|failure| match failure {
+            BoundedFailure::TimedOut => std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("no answer within {} s", budget.as_secs_f32()),
+            ),
+            BoundedFailure::Spawn(kind) | BoundedFailure::Io(kind) | BoundedFailure::Sink(kind) => {
+                kind.into()
+            }
+        })?;
+    let mut stderr = Vec::new();
+    log.rewind()?;
+    log.read_to_end(&mut stderr)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn spawn(command: &mut Command, stderr: Stdio) -> std::io::Result<Child> {
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(stderr)
         .spawn()
-        .map_err(|err| BoundedFailure::Spawn(err.kind()))?;
+}
 
+fn finish(
+    mut child: Child,
+    deadline: Instant,
+    budget: Duration,
+) -> Result<BoundedOutput, BoundedFailure> {
     let (sender, receiver) = mpsc::channel();
     if let Some(mut pipe) = child.stdout.take() {
         std::thread::spawn(move || {

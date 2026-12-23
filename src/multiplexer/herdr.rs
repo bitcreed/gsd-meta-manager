@@ -73,8 +73,9 @@
 
 use super::{
     proc_chain, Detection, EnvSnapshot, ExecArgv, FocusOutcome, MatchedBy, MultiplexerBackend,
-    MuxError, PaneLocation, ProcEntry, ProcScan,
+    MuxError, PaneLocation, ProcEntry, ProcScan, CLI_LIMIT,
 };
+use crate::bounded_output::output_within;
 use crate::session_detector::{ClaudeSession, SessionKind};
 use crate::text::Untrusted;
 use serde::Deserialize;
@@ -499,7 +500,7 @@ impl HerdrBackend {
     ///   [`error_code`].
     ///
     /// Blocking; each call measured under 10 ms (research E2). A wedged server
-    /// could stall it, the same exposure the tmux CLI path has (T-33-13).
+    /// costs at most [`CLI_LIMIT`] (T-33-13).
     fn herdr_cli(&self, env: &EnvSnapshot, args: &[&str]) -> Result<String, MuxError> {
         let (Some(group), Some(verb)) = (args.first(), args.get(1)) else {
             return Err(MuxError::RefusedForSafety(
@@ -518,10 +519,9 @@ impl HerdrBackend {
             .filter(|path| !path.is_empty())
             .ok_or_else(|| MuxError::Failed("HERDR_SOCKET_PATH is unset".to_string()))?;
 
-        let output = Command::new(self.program)
-            .args(args)
-            .env("HERDR_SOCKET_PATH", socket)
-            .output()
+        let mut command = Command::new(self.program);
+        command.args(args).env("HERDR_SOCKET_PATH", socket);
+        let output = output_within(&mut command, CLI_LIMIT)
             .map_err(|e| MuxError::Failed(format!("herdr {group} {verb} failed: {e}")))?;
         if !output.status.success() {
             return Err(MuxError::Failed(format!(

@@ -1,5 +1,5 @@
 use super::{AppContext, Screen, ScreenAction};
-use crate::config;
+use crate::background::Job;
 use crate::registry;
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
@@ -88,6 +88,10 @@ impl Screen for AddProjectScreen {
         render_input_footer(frame, chunks[1], ctx, label);
     }
 
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "add_project"
     }
@@ -163,7 +167,8 @@ impl AddProjectScreen {
             }
             KeyCode::Enter => {
                 let path = PathBuf::from(ctx.input_buffer.trim());
-                do_add_project(ctx, alias, &path);
+                // The answer is a line on the dashboard this returns to.
+                let _ = do_add_project(ctx, alias, &path);
                 ScreenAction::Pop
             }
             KeyCode::Esc => {
@@ -177,8 +182,8 @@ impl AddProjectScreen {
     }
 }
 
-fn do_add_project(ctx: &mut AppContext, alias: &str, path: &Path) {
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+fn do_add_project(ctx: &mut AppContext, alias: &str, path: &Path) -> ScreenAction {
+    const ADD: Job = Job::write("add project");
 
     // The TUI registration path gets the SAME refusal as the CLI, with the same
     // message (D-17-2). A screen that admitted an alias the command line refuses
@@ -189,40 +194,32 @@ fn do_add_project(ctx: &mut AppContext, alias: &str, path: &Path) {
         Err(refusal) => {
             ctx.error_message = Some(refusal.to_string());
             ctx.needs_redraw = true;
-            return;
+            return ScreenAction::None;
         }
     };
 
+    ctx.input_buffer.clear();
+    ctx.error_message = None;
+    ctx.status_message = Some((format!("Adding \"{alias}\""), std::time::Instant::now()));
     // Applied to `config.json` as it is on disk now, then adopted (quick
     // 261125-kfc): an entry another process added or removed meanwhile is kept,
-    // and `adopt_config` loads the new project's state and watches its
-    // `.planning/`.
-    match config::update_config(&ctx.config_path, |config| {
-        registry::add_project(config, &judged, &canonical)
-    }) {
-        Err(e) => {
-            ctx.error_message = Some(format!("Failed to save config: {}", e));
-            ctx.needs_redraw = true;
-        }
-        Ok((fresh, Err(e))) => {
-            ctx.adopt_config(fresh);
-            ctx.error_message = Some(e.to_string());
-            ctx.needs_redraw = true;
-        }
-        Ok((fresh, Ok(()))) => {
-            ctx.adopt_config(fresh);
-
-            ctx.status_message = Some((format!("Added \"{}\"", alias), std::time::Instant::now()));
-            ctx.input_buffer.clear();
-            ctx.error_message = None;
-
+    // and the new project's state is loaded and its `.planning/` watched.
+    let path = path.to_path_buf();
+    let alias = alias.to_string();
+    ctx.update_registry(
+        ADD,
+        move |config| {
+            let canonical = path.canonicalize().unwrap_or(path);
+            registry::add_project(config, &judged, &canonical)
+        },
+        move |ctx, ()| {
+            ctx.status_message = Some((format!("Added \"{alias}\""), std::time::Instant::now()));
             ctx.recompute_filtered_aliases();
-            if let Some(pos) = ctx.filtered_aliases.iter().position(|a| a == alias) {
+            if let Some(pos) = ctx.filtered_aliases.iter().position(|a| *a == alias) {
                 ctx.table_state.select(Some(pos));
             }
-            ctx.needs_redraw = true;
-        }
-    }
+        },
+    )
 }
 
 fn render_project_list_background(frame: &mut Frame, area: Rect, _ctx: &AppContext) {
@@ -282,7 +279,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (main, worktree) = fake_linked_worktree(tmp.path());
         let mut app = crate::app::App::new_for_test();
-        do_add_project(&mut app.ctx, "agent-x", &worktree);
+        let _ = do_add_project(&mut app.ctx, "agent-x", &worktree);
         assert!(app.ctx.config.projects.is_empty());
         let err = app.ctx.error_message.as_deref().expect("an error is shown");
         assert!(
@@ -317,7 +314,8 @@ mod tests {
             .insert("ext".to_owned(), entry("ext", "2026-02-02"));
         crate::config::save_config(&seeded, &config_path).unwrap();
 
-        do_add_project(&mut app.ctx, "new", &tmp.path().join("new"));
+        let mut rx = crate::loader::testing::connect(&mut app);
+        let _ = do_add_project(&mut app.ctx, "new", &tmp.path().join("new"));
 
         assert_eq!(app.ctx.error_message, None);
         let on_disk = crate::config::load_config(&config_path).unwrap();
@@ -327,7 +325,6 @@ mod tests {
             assert_eq!(keys, ["ext", "new", "x"]);
         }
         assert_eq!(on_disk.projects["ext"].added, "2026-02-02");
-        assert!(app.ctx.project_states.contains_key("new"));
-        assert!(app.ctx.project_states.contains_key("ext"));
+        crate::loader::testing::wait_loaded(&mut app, &mut rx, &["new", "ext"]);
     }
 }

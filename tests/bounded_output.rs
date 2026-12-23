@@ -6,7 +6,7 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use gsd_meta_manager::bounded_output::stdout_within;
+use gsd_meta_manager::bounded_output::{output_within, stdout_within};
 
 fn sh(script: &str) -> Command {
     let mut command = Command::new("sh");
@@ -74,4 +74,21 @@ fn a_leftover_process_holding_stdout_cannot_stall_the_caller() {
         "the reader was abandoned, not joined ({:?})",
         started.elapsed()
     );
+}
+
+#[test]
+fn output_within_returns_both_streams_or_an_error_to_show() {
+    let limit = Duration::from_secs(10);
+    let output = output_within(&mut sh("echo out; echo err >&2; exit 3"), limit).unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.stdout, b"out\n");
+    assert_eq!(output.stderr, b"err\n");
+
+    let started = Instant::now();
+    let error = output_within(&mut sh("exec sleep 30"), Duration::from_millis(500)).unwrap_err();
+    assert_eq!(error.to_string(), "no answer within 0.5 s");
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    let error = output_within(&mut Command::new("/nonexistent/gsdmm"), limit).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
 }

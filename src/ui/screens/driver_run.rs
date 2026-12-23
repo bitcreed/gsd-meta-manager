@@ -1287,7 +1287,7 @@ pub fn header_rows(
 /// the frontmatter with its derived status, the live `control` word and the items
 /// from the body.
 ///
-/// Plain data (`Clone`, no handle), because it travels from a `spawn_blocking` task
+/// Plain data (`Clone`, no handle), because it travels from a background thread
 /// to the app as an `Action` payload. It is display data only: the frontmatter in it
 /// is as forgeable as any other (28-SECURITY), so nothing here decides liveness.
 #[derive(Debug, Clone, PartialEq)]
@@ -1305,8 +1305,8 @@ pub struct RunDetail {
 
 /// Read `run_dir` once and split it into [`RunDetail`].
 ///
-/// **Blocking file I/O (the file read and the lock probe): call it only inside
-/// `spawn_blocking`** (D-25), never from a render function or a key handler. The
+/// **Blocking file I/O (the file read and the lock probe): call it only on a
+/// background thread** (D-25), never from a render function or a key handler. The
 /// error is the reader's own display text, shown as the unreadable copy.
 pub fn load_run_detail(run_dir: &Path, run_id: &str) -> Result<RunDetail, String> {
     let (view, text) = crate::state_reader::driver_frontmatter::read_driver_run_text(run_dir)
@@ -1836,7 +1836,7 @@ pub fn log_cursor_for(cache: &ProjectViewCache, run_id: &str) -> (TailCursor, Op
 
 /// Read what was appended to `<run_dir>/LOG.md` since `cursor` (D-23).
 ///
-/// **Blocking file I/O: call it only inside `spawn_blocking`** (D-25). It reads the
+/// **Blocking file I/O: call it only on a background thread** (D-25). It reads the
 /// log by byte offset, so an append costs only the new bytes. A file that is gone
 /// is `missing`; a file shorter than the cursor (`restarted`) or whose `(dev, ino)`
 /// differs from the known `ident` (replaced) sets `reset` and is read from the
@@ -6529,18 +6529,15 @@ mod tests {
     fn the_status_tokens_are_dropped_whole_benign_first_and_never_split() {
         let entry = token_entry("20261020-a", true);
         let detail = token_detail("20261020-a");
-        let full = spans_text(&status_tokens(
-            &entry,
-            Some(&detail),
-            SystemTime::now(),
-            usize::MAX,
-        ));
+        // One clock for all renders, or an age may tick on in between.
+        let now = SystemTime::now();
+        let full = spans_text(&status_tokens(&entry, Some(&detail), now, usize::MAX));
         let whole: Vec<String> = full.split("  ").map(str::to_owned).collect();
         assert_eq!(whole.len(), 6, "{whole:?}");
 
         let mut previous: Option<Vec<String>> = None;
         for cells in (0..=full.chars().count() + 2).rev() {
-            let spans = status_tokens(&entry, Some(&detail), SystemTime::now(), cells);
+            let spans = status_tokens(&entry, Some(&detail), now, cells);
             let text = spans_text(&spans);
             assert!(
                 Span::raw(text.as_str()).width() <= cells,
@@ -6583,11 +6580,11 @@ mod tests {
         }
         // Specifically: at 40 cells MISMATCH and UNSANDBOXED outlive `prompt custom`
         // and the benign audit.
-        let at_40 = spans_text(&status_tokens(&entry, Some(&detail), SystemTime::now(), 40));
+        let at_40 = spans_text(&status_tokens(&entry, Some(&detail), now, 40));
         assert!(at_40.contains("MISMATCH"), "{at_40:?}");
         assert!(!at_40.contains("prompt custom"), "{at_40:?}");
         let ok = token_entry("20261020-b", false);
-        let at_30 = spans_text(&status_tokens(&ok, None, SystemTime::now(), 30));
+        let at_30 = spans_text(&status_tokens(&ok, None, now, 30));
         assert!(at_30.contains("UNSANDBOXED"), "{at_30:?}");
         assert!(!at_30.contains("audit 7/7/0") && !at_30.contains("prompt custom"));
     }

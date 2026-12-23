@@ -5,7 +5,7 @@
 //!
 //! Runtime-neutral: the lines were classified and rendered by `oneoff::stream`. This
 //! screen reads only the view cache (the bounded [`OneoffStream`] ring) and dispatches
-//! actions; the tail itself runs on `spawn_blocking` in `App` and stops when the screen
+//! actions; the tail itself runs on a thread that `App` starts and stops when the screen
 //! drops. Every file-derived string is drawn through [`render_for_terminal`].
 
 use std::cell::Cell;
@@ -559,6 +559,10 @@ impl Screen for OneoffViewerScreen {
         );
     }
 
+    fn captures_text(&self, _ctx: &AppContext) -> bool {
+        self.composer.is_some() || self.soft_input.is_some()
+    }
+
     fn name(&self) -> &str {
         "oneoff_viewer"
     }
@@ -684,6 +688,15 @@ pub(crate) mod tests {
     #[test]
     fn a_scrolled_view_stays_put_while_lines_arrive() {
         let (mut ctx, mut screen) = viewer_over("oneoff-x", numbered(100), LiveState::Running);
+        // No start, no clock that ticks between two renders.
+        let cache = ctx.view_cache.get_mut(ALIAS).unwrap();
+        cache
+            .oneoff_stream
+            .as_mut()
+            .unwrap()
+            .info
+            .started_at
+            .clear();
         text(&screen, &ctx, 100, 20);
         key(&mut screen, &mut ctx, KeyCode::PageUp);
         let before = text(&screen, &ctx, 100, 20);

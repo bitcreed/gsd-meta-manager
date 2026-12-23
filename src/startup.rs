@@ -7,11 +7,12 @@
 //!    target.
 //! 2. [`App::prepare_first_frame`] opens it. Then the first frame is drawn. No
 //!    project file was read so far (D-01).
-//! 3. [`App::start_loader`] queues the projects: the launch target first, then
-//!    the others ([`crate::loader`]).
+//! 3. [`App::start_loader`] asks for a watch of every project and then queues them
+//!    for the loader ([`crate::loader`]), the launch target first in both. A change
+//!    made while a project is read is therefore reported.
 //! 4. [`App::start_housekeeping`] starts the work that is not about a project's
 //!    state, on detached threads (D-05): stale worktree entries, the installed
-//!    gsd-core, running sessions, the file watcher.
+//!    gsd-core, running sessions.
 //!
 //! Each step answers with an `Action`; `App::update` delegates those here.
 //! Detached std threads rather than tokio blocking tasks, because the runtime
@@ -20,18 +21,17 @@
 
 use crate::action::Action;
 use crate::app::App;
+use crate::background::{spawn_detached, Job};
 use crate::config::{self, Config};
 use crate::launch_target::{self, LaunchTargetError};
-use crate::loader::BACKGROUND_THREAD_PREFIX;
 use crate::registry;
 use crate::state_reader::gsd_install::{detect_gsd_install, GsdInstallStatus, InstallRoots};
 use crate::state_reader::summary::ProjectSummary;
 use crate::state_reader::ProjectState;
-use crate::ui::screens::AppContext;
+use crate::ui::screens::{AppContext, ScreenAction};
 use crate::watcher::FileWatcher;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
 use std::time::Instant;
 
 impl App {
@@ -107,11 +107,13 @@ impl App {
             Some((format!("Could not open project '{shown}'"), Instant::now()));
     }
 
-    /// Queue every project for its first load, the launch target in front. One
-    /// submission, so no worker takes another project before the promotion.
+    /// Watch every project, then queue it for its first load, the launch target in
+    /// front. One submission, so no worker takes another project before the
+    /// promotion.
     pub fn start_loader(&mut self, launch: Option<&str>) {
         let stale_days = self.ctx.config.preferences.owner_stale_days();
         let projects = self.ctx.projects_launch_first(launch);
+        self.watch_projects(&projects);
         let Some(loader) = self.ctx.loader() else {
             return;
         };
@@ -126,8 +128,33 @@ impl App {
         });
     }
 
+    /// Create the file watcher and ask it for every project's `.planning/`. The
+    /// requests return at once; the watcher's own thread sets the watches up, and
+    /// reports what was written since the request.
+    fn watch_projects(&mut self, projects: &[(String, PathBuf)]) {
+        let Some(tx) = self.ctx.event_tx.clone() else {
+            return;
+        };
+        let watching = FileWatcher::new(tx).and_then(|mut watcher| {
+            for (_, root) in projects {
+                watcher.watch(&root.join(".planning"))?;
+            }
+            Ok(watcher)
+        });
+        match watching {
+            Ok(watcher) => self.ctx.watcher = Some(watcher),
+            Err(e) => {
+                tracing::error!(error = %e, "file watcher could not be created");
+                self.ctx.status_message = Some((
+                    format!("File watching unavailable, changes will not show: {e}"),
+                    Instant::now(),
+                ));
+            }
+        }
+    }
+
     /// Start what is not about any one project's state. Nothing here blocks.
-    pub fn start_housekeeping(&self, launch: Option<&str>) {
+    pub fn start_housekeeping(&mut self) {
         // The one-off cleanup writes, so it stays on the blocking pool, whose
         // started tasks finish before the process ends.
         self.start_oneoff_recycle();
@@ -136,54 +163,43 @@ impl App {
         };
 
         let registered = self.ctx.config.clone();
-        let probes = tx.clone();
-        spawn_detached("probes", move || {
-            // Only probed here: the registry is written on the UI thread alone.
+        // Without a thread stale entries stay until the next start, and no line names the
+        // installed gsd-core.
+        let _ = spawn_detached("probes", move || {
+            // Only probed here: every registry write goes through the write lane.
             let entries = registry::prune_worktree_entries(&mut registered.clone())
                 .into_iter()
                 .map(|entry| (entry.alias, entry.path))
                 .collect();
-            let _ = probes.send(Action::WorktreesPruned { entries });
+            let _ = tx.send(Action::WorktreesPruned { entries });
             let global = detect_gsd_install(None, &InstallRoots::from_env());
-            let _ = probes.send(Action::InstallDetected { global });
-            let sessions = crate::session_detector::detect_sessions();
-            let _ = probes.send(Action::SessionsDetected { sessions });
+            let _ = tx.send(Action::InstallDetected { global });
         });
-
-        let projects = self.ctx.projects_launch_first(launch);
-        let slot = self.ctx.loads.watcher_slot.clone();
-        spawn_detached("watch", move || {
-            let result = watch_all(&tx, projects).map(|(watcher, watched)| {
-                *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(watcher);
-                watched
-            });
-            let _ = tx.send(Action::WatcherReady { result });
-        });
+        self.poll_sessions();
     }
 
     /// `InitialStateLoaded`: store a project's first state, silently, and ask for
     /// its owner digest.
     ///
-    /// A state that is already there is newer and stays: a re-parse brought it, or
-    /// an edit of the queue, which brings no digest.
+    /// The answers for one alias arrive in the order they were read, so this state is
+    /// never older than the one that is here. One can be here all the same: an alias
+    /// that was removed and registered again while its first load ran gets that load's
+    /// answer, and then its own.
     pub(crate) fn on_initial_state(&mut self, alias: &str, state: ProjectState) {
         if !self.ctx.is_registered_at(alias, &state.project_root) {
             return;
         }
         let root = state.project_root.clone();
-        if !self.ctx.project_states.contains_key(alias) {
-            // Without a state there was no digest of this project: one that is here
-            // belongs to an earlier registration of the alias, and would refuse the
-            // new one.
-            self.ctx.owner_digests.remove(alias);
-            self.ctx.owner_digest_failed.remove(alias);
-            self.ctx.project_states.insert(alias.to_string(), state);
-        }
+        // A digest that is here belongs to an earlier registration of the alias, and
+        // would refuse the new one.
+        self.ctx.owner_digests.remove(alias);
+        self.ctx.owner_digest_failed.remove(alias);
+        self.ctx.project_states.insert(alias.to_string(), state);
         self.settle_first_load(alias);
         if self.ctx.owner_state_unavailable(alias) {
             // No digest will come for a folder that is gone (WR-01).
             self.ctx.loads.unranked.remove(alias);
-        } else if !self.ctx.owner_digests.contains_key(alias) {
+        } else {
             self.ctx.schedule_owner_digest(alias, &root);
         }
         self.ctx.recompute_filtered_aliases();
@@ -229,86 +245,34 @@ impl App {
     }
 
     /// `WorktreesPruned`: remove the probed entries from the registry, as it is on
-    /// disk now. An alias that points elsewhere by now is kept.
-    pub(crate) fn on_worktrees_pruned(&mut self, entries: &[(String, PathBuf)]) {
+    /// disk when the write lane gets there. An alias that points elsewhere by then is
+    /// kept. If the file cannot be written they still leave the registry in memory.
+    pub(crate) fn on_worktrees_pruned(&mut self, entries: Vec<(String, PathBuf)>) {
+        const PRUNE: Job = Job::write("prune worktree entries");
         if entries.is_empty() {
             return;
         }
-        let prune = |config: &mut Config| {
-            for (alias, path) in entries {
-                if config.projects.get(alias).is_some_and(|p| p.path == *path) {
-                    config.projects.remove(alias);
-                    // RAW alias: a log line is a machine record.
+        let path = self.ctx.config_path.clone();
+        let action = self.ctx.run_in_background(PRUNE, move || {
+            let updated = config::update_config(&path, |config| {
+                remove_entries(config, &entries);
+                Ok::<_, Infallible>(())
+            });
+            Box::new(move |ctx| {
+                let fresh = updated.map(|(fresh, _)| fresh).unwrap_or_else(|e| {
                     tracing::warn!(
-                        alias = %alias,
-                        path = %path.display(),
-                        "registry: pruned worktree entry from config",
+                        error = %e,
+                        "registry: failed to save config after pruning worktree entries",
                     );
-                }
-            }
-        };
-        let fresh = match config::update_config(&self.ctx.config_path, |config| {
-            prune(config);
-            Ok::<_, Infallible>(())
-        }) {
-            Ok((fresh, _)) => fresh,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "registry: failed to save config after pruning worktree entries",
-                );
-                let mut fresh = self.ctx.config.clone();
-                prune(&mut fresh);
-                fresh
-            }
-        };
-        self.ctx.adopt_config(fresh);
-        self.needs_redraw = true;
-    }
-
-    /// `WatcherReady`: take the watcher over, bring it in line with a registry
-    /// that may have changed meanwhile, and re-parse every watched project once.
-    ///
-    /// The re-parse closes the gap between a project's first parse and its watch:
-    /// a file changed in between would otherwise stay unseen until the next change
-    /// [inferred].
-    pub(crate) fn on_watcher_ready(&mut self, result: Result<Vec<(String, PathBuf)>, String>) {
-        let watched = match result {
-            Ok(watched) => watched,
-            Err(e) => {
-                tracing::error!(error = %e, "file watcher could not be created");
-                self.ctx.status_message = Some((
-                    format!("File watching unavailable, changes will not show: {e}"),
-                    Instant::now(),
-                ));
-                self.needs_redraw = true;
-                return;
-            }
-        };
-        let watcher = self
-            .ctx
-            .loads
-            .watcher_slot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let Some(mut watcher) = watcher else {
-            return;
-        };
-
-        let projects = &self.ctx.config.projects;
-        for (_, root) in &watched {
-            if !projects.values().any(|p| p.path == *root) {
-                let _ = watcher.unwatch(&root.join(".planning"));
-            }
-        }
-        for (alias, project) in projects {
-            let known = watched.iter().any(|(_, root)| *root == project.path);
-            if known || watch_project(&mut watcher, &project.path) {
-                self.reparse_pending.insert(alias.clone());
-            }
-        }
-        self.ctx.watcher = Some(watcher);
+                    let mut fresh = ctx.config.clone();
+                    remove_entries(&mut fresh, &entries);
+                    fresh
+                });
+                ctx.adopt_config(fresh);
+                ScreenAction::None
+            })
+        });
+        self.process_screen_action(action);
     }
 
     /// Post the startup line about the installed gsd-core once the global install
@@ -360,36 +324,19 @@ impl AppContext {
     }
 }
 
-/// Run `task` on a detached thread. Only for work that reads: quitting ends the
-/// process in the middle of it.
-pub(crate) fn spawn_detached(name: &str, task: impl FnOnce() + Send + 'static) {
-    let spawned = std::thread::Builder::new()
-        .name(format!("{BACKGROUND_THREAD_PREFIX}{name}"))
-        .spawn(task);
-    if let Err(e) = spawned {
-        tracing::error!(thread = name, error = %e, "startup: could not start a thread");
+/// Remove each `(alias, path)` entry from `config` while it still has that path.
+fn remove_entries(config: &mut Config, entries: &[(String, PathBuf)]) {
+    for (alias, path) in entries {
+        if config.projects.get(alias).is_some_and(|p| p.path == *path) {
+            config.projects.remove(alias);
+            // RAW alias: a log line is a machine record.
+            tracing::warn!(
+                alias = %alias,
+                path = %path.display(),
+                "registry: pruned worktree entry from config",
+            );
+        }
     }
-}
-
-/// Watch every project's `.planning/` in the order given. Returns the watcher
-/// with the projects it watches.
-fn watch_all(
-    tx: &tokio::sync::mpsc::UnboundedSender<Action>,
-    projects: Vec<(String, PathBuf)>,
-) -> Result<(FileWatcher, Vec<(String, PathBuf)>), String> {
-    let mut watcher = FileWatcher::new(tx.clone()).map_err(|e| e.to_string())?;
-    let watched = projects
-        .into_iter()
-        .filter(|(_, root)| watch_project(&mut watcher, root))
-        .collect();
-    Ok((watcher, watched))
-}
-
-/// Watch `root`'s `.planning/` when there is one. A refused watch is logged by
-/// the watcher.
-fn watch_project(watcher: &mut FileWatcher, root: &Path) -> bool {
-    let planning_dir = root.join(".planning");
-    planning_dir.is_dir() && watcher.watch(&planning_dir).is_ok()
 }
 
 #[cfg(test)]
@@ -431,8 +378,8 @@ mod tests {
         .unwrap();
     }
 
-    /// An app on a scratch registry holding `aliases`, each a real project.
-    /// It has no event channel yet: `main` sets one after the first frame.
+    /// An app on a scratch registry holding `aliases`, each a real project. It has no
+    /// event channel yet.
     fn app_with(root: &Path, aliases: &[&str]) -> App {
         let mut config = Config::new();
         for alias in aliases {
@@ -556,13 +503,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_with(dir.path(), &["alder", "birch", "cedar", "zebra"]);
 
-        // What `main` does before the first frame: no channel, no pool.
-        app.prepare_first_frame(Some("zebra"));
-        let first = draw(&mut app);
-        assert!(first.contains("zebra"), "{first}");
-        assert!(app.ctx.project_states.is_empty());
-        assert!(app.ctx.loads.pool.is_none(), "nothing was read for it");
-
         let (jobs_tx, jobs) = mpsc::channel::<Job>();
         let (release, gate) = mpsc::channel::<()>();
         let gate = Mutex::new(gate);
@@ -571,11 +511,23 @@ mod tests {
             // Blocks until the test releases; afterwards the sender is gone and
             // every receive returns at once.
             let _ = gate.lock().unwrap().recv();
-            crate::loader::read(job)
+            crate::loader::read_job(job)
         });
         let mut rx = connect(&mut app, reader);
-        app.start_loader(Some("zebra"));
+        // The tabs hand their reads to it.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
 
+        // What `main` does up to the first frame.
+        app.prepare_first_frame(Some("zebra"));
+        let first = draw(&mut app);
+        assert!(first.contains("zebra"), "{first}");
+        assert!(app.ctx.project_states.is_empty());
+        assert!(jobs.try_recv().is_err(), "nothing was read for it");
+        assert!(app.ctx.watcher.is_none());
+
+        app.start_loader(Some("zebra"));
+        assert!(app.ctx.watcher.is_some());
         let job = jobs
             .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
@@ -601,11 +553,7 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.screen_stack.last().unwrap().name(), "detail");
         assert!(draw(&mut app).contains("alder"));
-        // The History tab starts its git job on the runtime.
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let entered = runtime.enter();
         assert_no_tab_claims_anything(&mut app);
-        drop(entered);
         leave_detail(&mut app);
         press(&mut app, KeyCode::Char('q'));
         assert!(app.should_quit);
@@ -629,6 +577,169 @@ mod tests {
         assert!(row(&loaded, "zebra").contains("Core"), "{loaded}");
     }
 
+    /// The real reader, held back after a first full parse: it reports the parse and
+    /// keeps the answer until it gets one message (or the end) of the returned sender.
+    fn held_reader() -> (Reader, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (parsed_tx, parsed) = mpsc::channel();
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let reader: Reader = Arc::new(move |job: &Job| {
+            let answer = crate::loader::read_job(job);
+            if matches!(job.kind, JobKind::Full { initial: true }) {
+                let _ = parsed_tx.send(());
+                let _ = gate.lock().unwrap().recv();
+            }
+            answer
+        });
+        (reader, parsed, release)
+    }
+
+    /// `app`'s registry with `alias` added at `path`, or without it.
+    fn registry_with(app: &App, alias: &str, path: Option<&Path>) -> Config {
+        let mut config = app.ctx.config.clone();
+        config.projects.remove(alias);
+        if let Some(path) = path {
+            config.projects.insert(alias.to_string(), registered(path));
+        }
+        config
+    }
+
+    const LONG: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// The watch is asked for before the project is read, at startup and for a project
+    /// that is registered later. So a change made after the first read has read the file
+    /// shows up by itself, and only that change is announced.
+    #[test]
+    fn an_edit_during_the_first_read_shows_up_without_another_edit() {
+        for registered_later in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a");
+            write_project(&path);
+            let at_start: &[&str] = if registered_later { &[] } else { &["a"] };
+            let mut app = app_with(dir.path(), at_start);
+            let (reader, parsed, release) = held_reader();
+            let mut rx = connect(&mut app, reader);
+            app.prepare_first_frame(None);
+            app.start_loader(None);
+            if registered_later {
+                app.ctx
+                    .adopt_config(registry_with(&app, "a", Some(path.as_path())));
+                assert!(app.ctx.project_states.is_empty(), "adopting reads nothing");
+            }
+            assert_eq!(app.ctx.load_phase("a"), LoadPhase::Loading);
+
+            parsed.recv_timeout(LONG).unwrap();
+            let state_md = path.join(".planning/STATE.md");
+            let edited = std::fs::read_to_string(&state_md)
+                .unwrap()
+                .replace("status: executing", "status: verifying");
+            std::fs::write(&state_md, edited).unwrap();
+            drop(release);
+
+            let status = |app: &App| Some(app.ctx.project_states.get("a")?.status.clone());
+            let message = |app: &App| app.ctx.status_message.as_ref().map(|(m, _)| m.clone());
+            let deadline = Instant::now() + LONG;
+            while status(&app).as_deref() != Some("verifying") {
+                assert!(
+                    Instant::now() < deadline,
+                    "the edit was lost, registered later: {registered_later}"
+                );
+                match rx.try_recv() {
+                    Ok(action) => {
+                        app.update(action);
+                        if status(&app).as_deref() != Some("verifying") {
+                            assert_eq!(message(&app), None, "a first load is silent");
+                        }
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            }
+        }
+    }
+
+    /// A project that leaves the registry while it is read does not come back with the
+    /// answer, and registered again at the same place it ends with its own answer, not
+    /// with that of the earlier read.
+    #[test]
+    fn a_project_removed_while_it_is_read_does_not_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        for again in [false, true] {
+            let mut app = app_with(dir.path(), &["a"]);
+            let (reader, parsed, release) = held_reader();
+            let mut rx = connect(&mut app, reader);
+            app.prepare_first_frame(None);
+            app.start_loader(None);
+            parsed.recv_timeout(LONG).unwrap();
+            app.ctx.adopt_config(registry_with(&app, "a", None));
+            if again {
+                std::fs::write(
+                    path.join(".planning/STATE.md"),
+                    "---\nstatus: verifying\n---\n",
+                )
+                .unwrap();
+                app.ctx
+                    .adopt_config(registry_with(&app, "a", Some(path.as_path())));
+            }
+            drop(release);
+
+            // The answers of the first loads that were asked for: one, or two.
+            let mut answers = 0;
+            let deadline = Instant::now() + LONG;
+            while answers < 1 + usize::from(again) {
+                assert!(Instant::now() < deadline, "{answers} answers");
+                let Ok(action) = rx.try_recv() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                // A re-parse the watcher asks for may take the place of the second.
+                answers += usize::from(matches!(
+                    action,
+                    Action::InitialStateLoaded { .. } | Action::ProjectStateLoaded { .. }
+                ));
+                app.update(action);
+            }
+            let status = app.ctx.project_states.get("a").map(|s| s.status.as_str());
+            assert_eq!(status, again.then_some("verifying"));
+        }
+    }
+
+    /// A key that needs the state of a project that has none says so. The queue can be
+    /// filled all the same, but not in a project without `.planning/`, which nobody
+    /// knows about yet.
+    #[test]
+    fn keys_on_a_project_that_is_not_loaded_say_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(dir.path(), &["a"]);
+        let planning = dir.path().join("a/.planning");
+        std::fs::remove_dir_all(&planning).unwrap();
+        app.prepare_first_frame(Some("a"));
+        let message = |app: &mut App| app.ctx.status_message.take().map(|(m, _)| m);
+        press(&mut app, KeyCode::Char('5'));
+        for (failed, expected) in [
+            (false, "This project is still loading"),
+            (true, "This project could not be loaded"),
+        ] {
+            if failed {
+                app.on_load_failed("a", &dir.path().join("a"));
+            }
+            for key in ['x', 'J', ' ', 'e'] {
+                press(&mut app, KeyCode::Char(key));
+                assert_eq!(message(&mut app).as_deref(), Some(expected), "{key:?}");
+                assert_eq!(app.screen_stack.last().unwrap().name(), "detail");
+            }
+            press(&mut app, KeyCode::Char('a'));
+            assert_eq!(app.screen_stack.last().unwrap().name(), "enqueue");
+            press(&mut app, KeyCode::Tab);
+            assert_eq!(message(&mut app).as_deref(), Some(expected));
+            press(&mut app, KeyCode::Char('x'));
+            press(&mut app, KeyCode::Enter);
+            let refused = message(&mut app).unwrap();
+            assert!(refused.contains("Run GSD in this project"), "{refused}");
+            assert!(!planning.exists(), "nothing was created");
+        }
+    }
+
     /// The aliases a worker takes, in order, as `S`ummary, `F`ull and `D`igest jobs.
     /// Every job waits for one message (or for the end) of the returned sender.
     fn stepped_reader() -> (Reader, mpsc::Receiver<String>, mpsc::Sender<()>) {
@@ -643,7 +754,7 @@ mod tests {
             };
             jobs_tx.send(format!("{kind} {}", job.alias)).unwrap();
             let _ = gate.lock().unwrap().recv();
-            crate::loader::read(job)
+            crate::loader::read_job(job)
         });
         (reader, jobs, step)
     }
@@ -784,7 +895,7 @@ mod tests {
         let reader: Reader = Arc::new(|job: &Job| {
             let first = matches!(job.kind, JobKind::Full { initial: true });
             assert!(job.alias != "bad" || !first, "a synthetic panic");
-            crate::loader::read(job)
+            crate::loader::read_job(job)
         });
         let mut rx = connect(&mut app, reader);
         app.start_loader(None);
@@ -807,8 +918,8 @@ mod tests {
         assert!(app.ctx.status_message.is_none(), "a first state is silent");
     }
 
-    /// A result read from a path the alias no longer points to is dropped, and a
-    /// late first load never replaces a newer state.
+    /// A result read from a path the alias no longer points to is dropped, and so are
+    /// early values that come after the state.
     #[test]
     fn late_and_misplaced_results_are_dropped() {
         let dir = tempfile::tempdir().unwrap();
@@ -840,7 +951,7 @@ mod tests {
         });
         let summary = |root: &str| Action::ProjectSummaryLoaded {
             alias: "a".to_string(),
-            summary: Box::new(ProjectSummary::read(
+            summary: Box::new(ProjectSummary::read_summary(
                 &dir.path().join(root).join(".planning"),
             )),
         };
@@ -855,10 +966,6 @@ mod tests {
             digest: None,
         });
         assert!(app.ctx.status_message.is_none(), "a first state is silent");
-        app.update(Action::InitialStateLoaded {
-            alias: "a".to_string(),
-            state: state("a", "older"),
-        });
         app.update(summary("a"));
         assert!(app.ctx.loads.summaries.is_empty(), "a stale summary");
         assert_eq!(app.ctx.project_states["a"].status, "newer");
@@ -909,6 +1016,21 @@ mod tests {
         assert!(!app.ctx.loads.pending.contains("stale"));
     }
 
+    /// A registry that cannot be written still loses the stale entries in memory.
+    #[test]
+    fn a_prune_that_cannot_be_written_counts_for_this_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(dir.path(), &["a", "stale"]);
+        app.prepare_first_frame(None);
+        let unwritable = dir.path().join("a-directory");
+        std::fs::create_dir(&unwritable).unwrap();
+        app.ctx.config_path = unwritable;
+        app.update(Action::WorktreesPruned {
+            entries: vec![("stale".to_string(), dir.path().join("stale"))],
+        });
+        assert_eq!(app.ctx.config.projects.keys().collect::<Vec<_>>(), ["a"]);
+    }
+
     /// The launch target is resolved as before: a target that is itself a stale
     /// worktree entry resolves to the project behind it, and an alias held by one
     /// does not block registering a folder of that name.
@@ -945,47 +1067,6 @@ mod tests {
             on_disk.projects["fresh"].path,
             fresh.canonicalize().unwrap()
         );
-    }
-
-    /// `WatcherReady`: a project registered meanwhile is watched too, every
-    /// watched project is re-parsed once, and a watcher that failed is a message.
-    #[test]
-    fn a_finished_watcher_is_taken_over_and_a_failed_one_is_reported() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = app_with(dir.path(), &["a", "b"]);
-        let (tx, _rx) = unbounded_channel();
-        let projects = app.ctx.projects_launch_first(Some("b"));
-        assert_eq!(projects[0].0, "b", "the launch target is watched first");
-        let (watcher, watched) = watch_all(&tx, projects).unwrap();
-        assert_eq!(watched.len(), 2);
-        *app.ctx.loads.watcher_slot.lock().unwrap() = Some(watcher);
-
-        app.ctx.config.projects.remove("a");
-        let late = dir.path().join("late");
-        write_project(&late);
-        app.ctx
-            .config
-            .projects
-            .insert("late".to_string(), registered(&late));
-        let bare = dir.path().join("bare");
-        std::fs::create_dir(&bare).unwrap();
-        app.ctx
-            .config
-            .projects
-            .insert("bare".to_string(), registered(&bare));
-        app.update(Action::WatcherReady {
-            result: Ok(watched),
-        });
-        assert!(app.ctx.watcher.is_some());
-        let mut pending: Vec<&String> = app.reparse_pending.iter().collect();
-        pending.sort();
-        assert_eq!(pending, ["b", "late"], "`bare` has nothing to watch");
-
-        app.update(Action::WatcherReady {
-            result: Err("too many open files".to_string()),
-        });
-        let (message, _) = app.ctx.status_message.as_ref().unwrap();
-        assert!(message.contains("too many open files"), "{message}");
     }
 
     /// The startup line waits for the batch, because the project-local installs
