@@ -85,7 +85,7 @@ Older configs may also carry `preferences.default_runtime`, `preferences.driver_
 
 A creation goes on only when a hook exits `0`. Otherwise it ends there, the project is not registered, and the dashboard shows which step failed, why, and the hook.
 
-A hook has 120 s (`git init` has 30 s). If it runs longer, it is killed with everything it started, and the creation has failed. `q` waits for a running creation, so it also waits no longer than these limits. A process that a hook leaves in the background (`command &`) when it ends in time keeps running and nothing waits for it, so longer work can go there. On Linux and macOS, a process that detached itself completely (its own session, and its parent has ended) is not found and keeps running after the limit too.
+A hook has 120 s (`git init` has 30 s). If it runs longer, it is killed with everything it started, and the creation has failed. `q` waits for a running creation, so it also waits no longer than these limits. Ctrl-C in the terminal ends that wait at once and stops the running step the same way. A process that a hook leaves in the background (`command &`) when it ends in time keeps running and nothing waits for it, so longer work can go there. On Linux and macOS, a process that detached itself completely (its own session, and its parent has ended) is not found and keeps running after the limit too.
 
 ## CLI flags
 
@@ -645,7 +645,7 @@ Settings that are required only for specific features:
 
 | Setting | Required for |
 |---------|--------------|
-| `preferences.hooks.pre_create` / `post_create` | Running custom commands around `gsd-meta-manager`'s "create new project" flow (TUI `n` key). |
+| `preferences.hooks.pre_create` / `post_create` | Running custom commands around `gsd-meta-manager`'s "create new project" flow (TUI `c` key). |
 | `$TMUX` | Switching to an existing Claude session pane (tab-switching) and opening a launched session in a tmux window. |
 | `$HERDR_ENV` (equal to `1`) with `$HERDR_SOCKET_PATH` | Switching to an existing Claude session pane inside herdr, and opening a launched session in a herdr tab. |
 | `$TERMINAL` or one of `kitty`/`alacritty`/`gnome-terminal`/`xterm` on `$PATH` | Launching a new terminal window for a Claude session from the TUI. |

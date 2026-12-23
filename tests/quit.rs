@@ -78,3 +78,38 @@ fn a_setting_that_is_being_saved_is_saved_before_the_app_ends() {
     let saved = std::fs::read_to_string(&config).unwrap();
     assert!(saved.contains("saved"), "{saved}");
 }
+
+/// Ctrl-C ends the wait for a hanging hook. The hook has a process group of its own, so
+/// the app has to stop it.
+#[test]
+fn ctrl_c_after_quitting_stops_a_hanging_hook() {
+    let mut setup = Setup::new();
+    let started = setup.home.path().join("started");
+    setup.pre_create = Some(format!("echo $$ > '{}'; sleep 600; :", started.display()));
+    let new = setup.home.path().join("new");
+    let mut app = setup.start(&[]);
+    app.wait_until_it_runs();
+    let path = format!("{}\r", new.display());
+    let hook = app.type_until(&["c", "fresh\r", &path, "y"], "running the hook", || {
+        std::fs::read_to_string(&started)
+            .ok()?
+            .trim()
+            .parse::<i32>()
+            .ok()
+    });
+    app.type_keys("q");
+    app.wait_for(b"\x1b[?1049l");
+    // The app is waiting for the hook now.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(app.child.try_wait().unwrap(), None, "did not wait");
+
+    let pid = |raw| rustix::process::Pid::from_raw(raw).unwrap();
+    let app_pid = pid(app.child.id() as i32);
+    rustix::process::kill_process(app_pid, rustix::process::Signal::INT).unwrap();
+    assert_eq!(app.exit().code(), Some(130), "{}", app.log());
+    assert!(
+        rustix::process::test_kill_process_group(pid(hook)).is_err(),
+        "the hook is still running"
+    );
+    assert!(!new.exists());
+}

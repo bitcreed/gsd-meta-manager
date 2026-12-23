@@ -174,6 +174,8 @@ fn main() -> anyhow::Result<()> {
     if tui::is_active() {
         let _ = tui::restore();
     }
+    #[cfg(unix)]
+    tui::exit_if_interrupted();
     result
 }
 
@@ -562,6 +564,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let mut sources = event_bus.into_sources();
 
             let result = run_tui_loop(&mut terminal, &mut app, &mut sources, &input).await;
+            #[cfg(unix)]
+            tui::stop_creations_when_interrupted();
 
             let lost = match &result {
                 Ok(LoopEnd::Quit) => {
