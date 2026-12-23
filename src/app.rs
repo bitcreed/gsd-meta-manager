@@ -1279,6 +1279,9 @@ impl App {
     /// **Gated on visibility, and deliberately so.** The listing is a `read_dir` plus
     /// a bounded read and a lock probe per run; running it for every registered project
     /// on every tick would pay a fleet-sized cost for one pane's freshness.
+    ///
+    /// Skipped while a listing of the project still runs, so a disk that does not answer
+    /// gets no further waiting thread every five seconds.
     fn rescan_driver_tab_if_open(&mut self) {
         let Some(top) = self.screen_stack.last() else {
             return;
@@ -1292,6 +1295,14 @@ impl App {
         let Some(path) = self.ctx.config.projects.get(&alias).map(|p| p.path.clone()) else {
             return;
         };
+        let listing_runs = self
+            .ctx
+            .view_cache
+            .get(&alias)
+            .is_some_and(|cache| cache.launcher_listing.strong_count() > 0);
+        if listing_runs {
+            return;
+        }
         // The launcher rows ride the same slow tick (D-13): a lock released by
         // SIGKILL emits no file event, so this is what turns that run into
         // `crashed` within one tick while the tab is open.
@@ -8718,6 +8729,130 @@ mod tests {
         assert_eq!(launcher_markers.get("beta").and_then(|m| m.class), None);
         app.update(Action::LauncherMarkersRescanned { launcher_markers });
         assert!(!app.marker_scan_in_flight, "the answer allows the next one");
+    }
+
+    /// While the answer of a periodic scan is out, further slow ticks start no second
+    /// one; once it was applied, the next slow tick scans again. The whole list of answers
+    /// is compared, so a scan added to the block without a guard fails here too.
+    ///
+    /// No flag is preset: an answer that waits in the channel stands for a scan that has
+    /// not answered. Only the Driver tab's listing is marked by its thread and not by its
+    /// answer, so a mark the test holds stands for one that hangs.
+    #[tokio::test]
+    async fn the_slow_tick_starts_no_scan_while_its_last_one_runs() {
+        use std::time::{Duration, Instant};
+
+        /// The actions that arrive until each of `names` was seen, at most 20 s, and those
+        /// of another `more` after that.
+        async fn collect(
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
+            names: &[&str],
+            more: Duration,
+        ) -> Vec<Action> {
+            let mut seen: Vec<Action> = Vec::new();
+            let mut until = Instant::now() + Duration::from_secs(20);
+            let mut complete = false;
+            while Instant::now() < until {
+                while let Ok(action) = rx.try_recv() {
+                    seen.push(action);
+                }
+                if !complete && names.iter().all(|n| seen.iter().any(|a| a.name() == *n)) {
+                    complete = true;
+                    until = Instant::now() + more;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            seen
+        }
+        fn sorted_names(actions: &[Action]) -> Vec<&'static str> {
+            let mut names: Vec<_> = actions.iter().map(Action::name).collect();
+            names.sort_unstable();
+            names
+        }
+
+        const SCANS: [&str; 4] = [
+            "AgentsScanned",
+            "LauncherMarkersRescanned",
+            "SessionsDetected",
+            "reload registry",
+        ];
+        let dir = tempfile::tempdir().expect("temp dir");
+        launcher_project(dir.path());
+        let (mut app, mut rx) = app_on_the_driver_tab(dir.path());
+        let hung_listing = std::sync::Arc::new(());
+        app.ctx
+            .view_cache
+            .entry(OBS_ALIAS.to_string())
+            .or_default()
+            .launcher_listing = std::sync::Arc::downgrade(&hung_listing);
+        let slow_tick = |app: &mut App| {
+            app.session_poll_counter = 19;
+            app.update(Action::Tick);
+        };
+
+        for _ in 0..3 {
+            slow_tick(&mut app);
+        }
+        let answers = collect(&mut rx, &SCANS, Duration::from_millis(500)).await;
+        assert_eq!(
+            sorted_names(&answers),
+            SCANS,
+            "three slow ticks start each scan once, and no listing beside the hung one"
+        );
+
+        // Empty answers, and never the real `SessionsDetected`: it holds the sessions of
+        // this machine, and its handler would register their projects.
+        app.update(Action::LauncherMarkersRescanned {
+            launcher_markers: HashMap::new(),
+        });
+        app.update(Action::AgentsScanned {
+            per_project: vec![],
+        });
+        app.update(Action::SessionsDetected { sessions: vec![] });
+        for action in answers {
+            if matches!(action, Action::BackgroundDone(_)) {
+                app.update(action);
+            }
+        }
+        drop(hung_listing);
+        slow_tick(&mut app);
+        let expected = [&SCANS[..], &["LauncherRunsRefreshed"]].concat();
+        let again = sorted_names(&collect(&mut rx, &expected, Duration::ZERO).await);
+        for scan in expected {
+            assert!(
+                again.contains(&scan),
+                "a scan that ended allows the next {scan}: {again:?}"
+            );
+        }
+    }
+
+    /// The mark the slow tick looks at is held by the listing's thread and by nothing else.
+    /// Tried repeatedly, because the listing of one small run can end before the test looks.
+    #[test]
+    fn a_running_listing_is_marked_until_its_thread_ends() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().expect("temp dir");
+        launcher_project(dir.path());
+        let (mut app, _rx) = obs_app(dir.path());
+        let running = |app: &App| {
+            app.ctx.view_cache[OBS_ALIAS]
+                .launcher_listing
+                .strong_count()
+        };
+
+        let limit = Instant::now() + Duration::from_secs(20);
+        loop {
+            app.ctx.schedule_launcher_refresh(OBS_ALIAS, dir.path());
+            if running(&app) > 0 {
+                break;
+            }
+            assert!(Instant::now() < limit, "a running listing is marked");
+        }
+        let limit = Instant::now() + Duration::from_secs(20);
+        while running(&app) > 0 {
+            assert!(Instant::now() < limit, "an ended listing is not marked");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// `SessionsDetected` starts one off-thread location resolution; the result

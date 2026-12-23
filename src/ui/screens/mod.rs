@@ -1227,6 +1227,11 @@ pub struct ProjectViewCache {
     /// Until it has, the detail pane shows `Loading...` rather than an empty state
     /// that would claim there are no runs.
     pub launcher_listed: bool,
+    /// Alive while a listing of this project's launcher runs is running
+    /// ([`AppContext::schedule_launcher_refresh`]): every running listing holds the other
+    /// end, which goes away with its thread however that ends, so the mark cannot stick.
+    /// Per project, so one on a dead disk does not stop the listing of another.
+    pub(crate) launcher_listing: std::sync::Weak<()>,
     /// The id of the run the selection is pinned to. A refresh that adds a newer run
     /// above the selected one keeps this run selected; if the run is gone the index
     /// is clamped into range instead.
@@ -1802,6 +1807,10 @@ impl AppContext {
     /// rescan, which is what turns a lock released by `SIGKILL` into `crashed`
     /// without any file event.
     ///
+    /// Its thread holds `ProjectViewCache::launcher_listing` until it ends. Only the slow
+    /// tick skips a listing for that mark: the other callers list because something has just
+    /// changed, and one that already runs may have read the old state.
+    ///
     /// With no event channel it refuses visibly (S4), like its sibling.
     pub fn schedule_launcher_refresh(&mut self, alias: &str, project_path: &std::path::Path) {
         let Some(tx) = &self.event_tx else {
@@ -1830,7 +1839,17 @@ impl AppContext {
             .get(alias)
             .is_some_and(|cache| !cache.oneoff_runs.is_empty());
         let alias = alias.to_string();
+        // Listings that run at once share the mark.
+        let mark = &mut self
+            .view_cache
+            .entry(alias.clone())
+            .or_default()
+            .launcher_listing;
+        let listing = mark.upgrade().unwrap_or_default();
+        *mark = std::sync::Arc::downgrade(&listing);
         let _ = spawn_detached("runs", move || {
+            // Named, so that the thread owns it: `let _` would not capture it.
+            let _running = listing;
             let launcher_runs = crate::state_reader::driver_frontmatter::list_driver_runs(
                 &project,
                 LAUNCHER_RUNS_LISTED,

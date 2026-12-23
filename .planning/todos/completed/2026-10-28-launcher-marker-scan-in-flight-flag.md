@@ -14,6 +14,9 @@ files:
 audit_acknowledged:
   milestone: v2.0
   at: 2026-10-29
+resolved_by: 2ad862d4 (quick 261222-pum) added the flag, quick 261222-tub the test that fails without it
+completed: 2026-12-22
+status: completed
 ---
 
 ## Problem
@@ -35,3 +38,8 @@ closure always sends (an empty map after a panic), and clear the flag first thin
 `LauncherMarkersRescanned` handler. Classify the new field in the exhaustive destructure in
 `every_per_alias_map_is_pruned`. Add tests mirroring `no_second_agents_scan_spawns_while_one_is_in_flight`
 and `the_agents_scan_handler_clears_the_in_flight_flag_for_an_empty_result`.
+
+## Resolution
+
+The flag is `marker_scan_in_flight`, a private field of `App` and not of `AppContext` as proposed above, so no
+struct literal and no exhaustive destructure had to change.
