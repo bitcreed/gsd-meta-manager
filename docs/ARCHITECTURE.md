@@ -197,7 +197,7 @@ A typical update cycle proceeds as follows:
   callback extracts the project root (parent of `.planning/`) from each changed path and emits one
   `Action::FileChanged` per unique root. A directory that does not exist yet, or that was deleted,
   is looked for every 2s and watched when it appears. When the kernel reports lost events, every
-  project is watched anew and reported as changed.
+  project is watched anew and those with a file changed since the last certain moment are reported.
 - **`ChangeTracker` (`src/change_tracker.rs`)** — In-memory log of status transitions and
   phase completions since launch. Not persisted (per design decision D-07).
 - **`ScreenAction::DispatchAction`** — Allows screens to enqueue arbitrary `Action`s back onto

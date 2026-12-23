@@ -11,7 +11,7 @@ use notify::RecursiveMode;
 use notify_debouncer_full::{
     new_debouncer, DebounceEventResult, DebouncedEvent, Debouncer, RecommendedCache,
 };
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
@@ -64,8 +64,9 @@ struct Worker<B> {
     backend: B,
     requests: mpsc::Receiver<Request>,
     tx: UnboundedSender<Action>,
-    /// Directories the backend watches.
-    watched: BTreeSet<PathBuf>,
+    /// Directories the backend watches. Every change until the time beside it is
+    /// reported.
+    watched: BTreeMap<PathBuf, SystemTime>,
     /// Directories that are wanted but do not exist. They are looked for every
     /// `check_every`, and only while there are any.
     missing: BTreeSet<PathBuf>,
@@ -82,7 +83,7 @@ impl<B: Backend> Worker<B> {
                     Ok(request) => Some(request),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         for dir in std::mem::take(&mut self.missing) {
-                            if self.start(&dir) {
+                            if self.start(&dir, just_now()) {
                                 self.report(&dir);
                             }
                         }
@@ -93,8 +94,8 @@ impl<B: Backend> Worker<B> {
             };
             match request {
                 Some(Request::Watch(dir, since)) => {
-                    if !self.watched.contains(&dir)
-                        && self.start(&dir)
+                    if !self.watched.contains_key(&dir)
+                        && self.start(&dir, just_now())
                         && changed_since(&dir, since)
                     {
                         self.report(&dir);
@@ -102,27 +103,28 @@ impl<B: Backend> Worker<B> {
                 }
                 Some(Request::Unwatch(dir)) => {
                     self.missing.remove(&dir);
-                    if self.watched.remove(&dir) {
+                    if self.watched.remove(&dir).is_some() {
                         if let Err(e) = self.backend.unwatch(&dir) {
                             tracing::debug!("Failed to unwatch {}: {}", dir.display(), e);
                         }
                     }
                 }
                 Some(Request::Gone(dir)) => {
-                    if self.watched.remove(&dir) {
+                    if self.watched.remove(&dir).is_some() {
                         // notify drops the watch of a deleted directory itself and
                         // keeps a stale one on a renamed directory.
                         let _ = self.backend.unwatch(&dir);
-                        if self.start(&dir) {
+                        if self.start(&dir, just_now()) {
                             self.report(&dir);
                         }
                     }
                 }
                 Some(Request::Rescan) => {
-                    tracing::warn!("file events were lost; re-reading every watched project");
-                    for dir in std::mem::take(&mut self.watched) {
-                        self.start(&dir);
-                        self.report(&dir);
+                    tracing::warn!("file events were lost; looking for what changed");
+                    for (dir, since) in std::mem::take(&mut self.watched) {
+                        if !self.start(&dir, just_now()) || changed_since(&dir, since) {
+                            self.report(&dir);
+                        }
                     }
                 }
                 Some(Request::Stop) | None => return,
@@ -130,13 +132,14 @@ impl<B: Backend> Worker<B> {
         }
     }
 
-    /// Watch `dir` now, or remember it as missing. `true` when it is watched.
-    fn start(&mut self, dir: &Path) -> bool {
+    /// Watch `dir` now, or remember it as missing. `true` when it is watched. The
+    /// caller sees to changes made before `now`.
+    fn start(&mut self, dir: &Path, now: SystemTime) -> bool {
         if dir.is_dir() {
             match self.backend.watch(dir) {
                 Ok(()) => {
                     self.missing.remove(dir);
-                    self.watched.insert(dir.to_path_buf());
+                    self.watched.insert(dir.to_path_buf(), now);
                     return true;
                 }
                 // It exists and still cannot be watched (the inotify limit, no
@@ -178,15 +181,38 @@ fn send_change(tx: &UnboundedSender<Action>, action: Action) {
     let _ = tx.send(action);
 }
 
-/// Whether anything below `dir` was written after `since`.
+/// The time to compare file times with. They come from the kernel's coarse clock, which
+/// lags a few milliseconds behind this one.
+fn just_now() -> SystemTime {
+    let now = SystemTime::now();
+    now.checked_sub(Duration::from_millis(20)).unwrap_or(now)
+}
+
+/// When a file was last written, or on Unix changed in any way: a write that sets its
+/// time back, new permissions and a rename count too, reading does not.
+fn last_change(meta: &std::fs::Metadata) -> Option<SystemTime> {
+    let written = meta.modified().ok();
+    #[cfg(unix)]
+    let written = {
+        use std::os::unix::fs::MetadataExt;
+        let seconds = u64::try_from(meta.ctime()).unwrap_or_default();
+        let nanos = u32::try_from(meta.ctime_nsec()).unwrap_or_default();
+        let changed = SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos));
+        written.max(changed)
+    };
+    written
+}
+
+/// Whether anything below `dir` was changed after `since`.
 ///
-/// [`FileWatcher::watch`] returns before the kernel watch exists. A write in between
-/// makes no event, so the worker looks for one once the watch is up.
+/// For changes without an event: [`FileWatcher::watch`] returns before the kernel watch
+/// exists, and the kernel drops events when its queue is full.
 fn changed_since(dir: &Path, since: SystemTime) -> bool {
     let newer = |path: &Path| {
         path.symlink_metadata()
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|modified| modified > since)
+            .ok()
+            .and_then(|meta| last_change(&meta))
+            .is_some_and(|changed| changed > since)
     };
     if newer(dir) {
         return true;
@@ -223,9 +249,10 @@ fn changes_something(kind: &EventKind) -> bool {
 /// worker thread.
 ///
 /// When the kernel's event queue overflowed, events are missing and nobody knows
-/// which, so the worker watches every directory anew and reports it as changed.
+/// which. So the worker watches every directory anew and compares the file times.
 /// Without that a missed write would never be repaired: nothing re-parses an
-/// unchanged project.
+/// unchanged project. Reporting every directory instead would not end on a busy
+/// machine: reading all projects makes enough events to fill the queue again.
 fn sort_batch(events: &[DebouncedEvent]) -> (Vec<Action>, Vec<Request>) {
     if events.iter().any(|event| event.need_rescan()) {
         return (Vec::new(), vec![Request::Rescan]);
@@ -370,7 +397,7 @@ impl FileWatcher {
             backend,
             requests: inbox,
             tx,
-            watched: BTreeSet::new(),
+            watched: BTreeMap::new(),
             missing: BTreeSet::new(),
             check_every,
         };
@@ -388,11 +415,7 @@ impl FileWatcher {
     /// appears; the same goes for a watched one that is deleted or renamed away. A
     /// failure to watch is logged by the worker.
     pub fn watch(&mut self, planning_dir: &Path) -> anyhow::Result<()> {
-        // File times come from the kernel's coarse clock, which lags a few
-        // milliseconds behind this one.
-        let now = SystemTime::now();
-        let since = now.checked_sub(Duration::from_millis(20)).unwrap_or(now);
-        self.request(Request::Watch(planning_dir.to_path_buf(), since))
+        self.request(Request::Watch(planning_dir.to_path_buf(), just_now()))
     }
 
     /// Stop watching a `.planning/` directory. Returns at once.
@@ -650,9 +673,10 @@ mod tests {
     }
 
     /// The queue overflow arrives without a path, so the paths beside it cannot say
-    /// what else was lost: every root is watched anew and reported once.
+    /// what else was lost: every root is watched anew, and reported when a file in it
+    /// has changed. Reading a file is no change.
     #[test]
-    fn an_overflow_reports_every_watched_root() {
+    fn an_overflow_reports_the_roots_that_changed() {
         let overflow = DebouncedEvent::new(
             notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan),
             std::time::Instant::now(),
@@ -672,15 +696,34 @@ mod tests {
         );
         assert!(none.is_empty());
 
-        let mut rig = Rig::new(&["a", "b"], Duration::from_secs(60));
-        for name in ["a", "b"] {
+        let mut rig = Rig::new(&["a", "b", "c"], Duration::from_secs(60));
+        let file = |name: &str| rig.dir(name).join("STATE.md");
+        let (a, b, c) = (file("a"), file("b"), file("c"));
+        for file in [&a, &b, &c] {
+            std::fs::write(file, "old").unwrap();
+        }
+        // Older than what `watch` allows for the coarse clock.
+        std::thread::sleep(Duration::from_millis(100));
+        for name in ["a", "b", "c"] {
             rig.watcher.watch(&rig.dir(name)).unwrap();
         }
-        rig.wait_for_calls(2);
+        rig.wait_for_calls(3);
+        std::fs::read(&a).unwrap();
+        std::fs::write(&b, "new").unwrap();
+        std::fs::remove_file(&c).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
         rig.watcher.request(requests.remove(0)).unwrap();
-        assert_eq!(rig.next(), Some(rig.dir("a")));
         assert_eq!(rig.next(), Some(rig.dir("b")));
-        assert_eq!(rig.calls().len(), 4, "both roots were watched anew");
+        assert_eq!(rig.next(), Some(rig.dir("c")));
+        assert_eq!(rig.calls().len(), 6, "every root was watched anew");
+
+        // The next one reports only what came after it.
+        std::fs::write(&a, "new").unwrap();
+        rig.watcher.request(Request::Rescan).unwrap();
+        assert_eq!(rig.next(), Some(rig.dir("a")));
+        rig.watcher.request(Request::Stop).unwrap();
+        let more = rig.rx.blocking_recv();
+        assert!(more.is_none(), "one report each, not {more:?}");
         assert_eq!(
             classify_change(rig.tmp.path(), &rig.tmp.path().join(".planning")),
             ChangeKind::Planning,
