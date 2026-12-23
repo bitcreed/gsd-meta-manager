@@ -226,5 +226,5 @@ opt-level = 3
 # nor a particular `net.core.somaxconn`. Dev-only on purpose (resolver 2 does not
 # unify a dev-dependency's features into the release build), and it adds no crate:
 # `rustix` and everything `net` pulls in are already locked.
-# `pty` and `termios` are for `tests/terminal_loss.rs`.
+# `pty` and `termios` are for `tests/common/pty.rs`.
 rustix = { version = "1.1", features = ["net", "pty", "termios"] }
