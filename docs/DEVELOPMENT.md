@@ -8,12 +8,11 @@ renderer), code organization, commit conventions, and the milestone release flow
 ## Prerequisites
 
 - **Rust 1.89+** (stable) -- `rust-version = "1.89"` in `Cargo.toml`. The floor is not
-  hand-chosen: it is the highest `rust-version` declared across the resolved dependency
-  graph, currently set by `uuid` 1.28 (locked transitively through
-  `wezterm-blob-leases`), with the `ratatui` 0.30.x family, `time`, `darling` and the
-  `icu_*` crates one step below at 1.88.0. It can move under an ordinary `cargo update`
-  with no manifest edit, which is why the `msrv` job in
-  `.github/workflows/release.yml` re-verifies it before any publish. Install via
+  hand-chosen: it is the highest `rust-version` declared across the locked dependency
+  graph, currently set by `uuid` (locked transitively through `wezterm-blob-leases`).
+  `resolver = "3"` keeps `cargo update` at versions that fit the floor. A crate can still
+  declare no `rust-version`, or one that is too low, which is why the `msrv` job in
+  `.github/workflows/release.yml` compiles on the floor before any publish. Install via
   [rustup](https://rustup.rs) and confirm with `rustc --version`.
 - **A C compiler on Linux** -- the Linux-only TLS egress dependencies pull in `aws-lc-rs`,
   whose `aws-lc-sys` builds AWS-LC's C/asm sources (no CMake needed). macOS and
