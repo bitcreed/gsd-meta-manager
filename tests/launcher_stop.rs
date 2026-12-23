@@ -10,10 +10,9 @@
 mod launcher_support;
 
 use std::fs;
-use std::time::Duration;
 
 use gsd_meta_manager::driver::lock::{probe_at, run_lock_path, LockProbe};
-use launcher_support::{wait_until, Fixture, RUN_ID, WAITING_SCENARIO};
+use launcher_support::{wait_until, Fixture, DEADLINE, RUN_ID, WAITING_SCENARIO};
 
 fn stdout(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
@@ -26,17 +25,15 @@ fn stderr(out: &std::process::Output) -> String {
 #[test]
 fn stop_signals_the_launcher_which_records_stop_user() {
     let fx = Fixture::new();
-    // The driver never ends the run itself: only the stop can.
+    // The driver never ends the run itself: only the stop can. Its sleep outlasts
+    // every deadline here and still ends if the test process is killed.
     fx.write_scenario(
         "driverctl log start --mode headless --loop-mode loop\n\
          touch \"$FAKE_CLAUDE_DIR/started\"\n\
-         sleep 60\n",
+         sleep 600\n",
     );
-    let launcher = fx.spawn_launch(&[]);
-    assert!(
-        wait_until(Duration::from_secs(10), || fx.scenario_started()),
-        "the launcher never reached its driver"
-    );
+    let mut launcher = fx.spawn_launch(&[]);
+    fx.wait_for_driver(&mut launcher);
 
     let stop = fx
         .stop_command(RUN_ID, &[])
@@ -82,10 +79,7 @@ fn stop_after_launcher_death_stops_the_recorded_scope() {
     let fx = Fixture::new();
     fx.write_scenario(WAITING_SCENARIO);
     let mut launcher = fx.spawn_launch(&[]);
-    assert!(
-        wait_until(Duration::from_secs(10), || fx.scenario_started()),
-        "the launcher never reached its driver"
-    );
+    fx.wait_for_driver(&mut launcher);
     launcher.kill().expect("SIGKILL the launcher");
     launcher.wait().expect("reap the launcher");
     assert_eq!(probe_at(&run_lock_path(&fx.run_dir)), LockProbe::Free);
@@ -108,7 +102,7 @@ fn stop_after_launcher_death_stops_the_recorded_scope() {
         stdout(&stop)
     );
     assert!(
-        wait_until(Duration::from_secs(10), || !fx.any_driver_alive()),
+        wait_until(DEADLINE, || !fx.any_driver_alive()),
         "the orphaned driver survived the scope stop"
     );
     assert!(

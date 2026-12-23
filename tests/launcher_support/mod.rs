@@ -24,6 +24,7 @@
 // ============================================================================
 
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -520,6 +521,42 @@ impl Fixture {
     pub fn scenario_started(&self) -> bool {
         self.rec_dir().join(STARTED_FILE).exists()
     }
+
+    /// Wait until the scenario has started, or fail as soon as `launcher` has ended
+    /// without it. The failure shows how the launcher ended, its stderr and LOG.md.
+    #[track_caller]
+    pub fn wait_for_driver(&self, launcher: &mut Child) {
+        let mut ended = None;
+        wait_until(DEADLINE, || {
+            if self.scenario_started() {
+                return true;
+            }
+            ended = launcher.try_wait().expect("try_wait");
+            ended.is_some()
+        });
+        // Looked at once more after an exit: a short scenario can start and end
+        // between two polls.
+        if self.scenario_started() {
+            return;
+        }
+        let how = match ended {
+            Some(status) => format!("it ended first ({status})"),
+            None => format!("it was still running after {DEADLINE:?}"),
+        };
+        // Nothing may be left that holds the pipe open when stderr is read.
+        let _ = launcher.kill();
+        let _ = launcher.wait();
+        self.kill_fixture_processes();
+        let mut stderr = Vec::new();
+        if let Some(pipe) = launcher.stderr.as_mut() {
+            let _ = pipe.read_to_end(&mut stderr);
+        }
+        panic!(
+            "the launcher never reached its driver: {how}\nstderr:\n{}\nLOG.md:\n{}",
+            String::from_utf8_lossy(&stderr),
+            self.log()
+        );
+    }
 }
 
 impl Drop for Fixture {
@@ -527,6 +564,12 @@ impl Drop for Fixture {
         self.kill_fixture_processes();
     }
 }
+
+/// How long a test waits for something that MUST happen. It only ends a hang, so it
+/// is far longer than a busy machine needs and a pass never waits for it. A check
+/// that something does NOT happen must not use it: such a check needs an event that
+/// proves the moment has passed.
+pub const DEADLINE: Duration = Duration::from_secs(120);
 
 /// Poll `cond` every 50 ms until it holds or `timeout` passes.
 pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
