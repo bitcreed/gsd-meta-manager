@@ -61,6 +61,9 @@ last_mapped_at: 2026-11-03
 - `rustls` 0.23 (features `aws_lc_rs`, `prefer-post-quantum`, `std`, `tls12`, `logging`, default features off), `tokio-rustls` 0.26 (`aws_lc_rs`, `tls12`, `logging`), `webpki-roots` 1 - TLS client for the launcher's egress proxy to `api.anthropic.com` (`src/launcher/egress/upstream.rs`).
 - `httparse` 1 (cross-platform) - HTTP/1 head parsing in the egress server (`src/launcher/egress/http1.rs`).
 
+**Windows-only (target table in `Cargo.toml`):**
+- `windows-sys` 0.61 (features `Win32_Foundation`, `Win32_Security`, `Win32_System_JobObjects`) - Job Object that ends a project-creation step with everything it started (`src/project_creator.rs`). Already in the graph through tokio, mio, notify and tempfile.
+
 **Infrastructure / supporting:**
 - `clap`, `anyhow` 1, `color-eyre` 0.6, `tracing` 0.1, `tracing-subscriber` 0.3 (feature `env-filter`), `tracing-appender` 0.2 - error reporting and file logging (`src/main.rs`, `src/error.rs`).
 - `tempfile` 3 (runtime use as well as tests).

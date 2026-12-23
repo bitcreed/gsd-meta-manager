@@ -195,17 +195,54 @@ fn groups_below(table: &str, root: u32) -> std::collections::BTreeSet<u32> {
         .collect()
 }
 
-/// A command and everything it starts. Here only the command itself.
-#[cfg(not(unix))]
-struct Tree;
+/// A command and everything it starts, held together by a Job Object.
+///
+/// The job has no limit that ends it when its handle is closed: the background process
+/// of a finished hook lives on. What the command starts in the moment between its own
+/// start and its assignment is not in the job.
+#[cfg(windows)]
+struct Tree {
+    job: std::os::windows::io::OwnedHandle,
+}
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 impl Tree {
     fn start(command: &mut Command) -> std::io::Result<(Child, Self)> {
-        Ok((command.spawn()?, Self))
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+        // SAFETY: both arguments may be null: default security, no name.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `job` was just created, is not null, and nothing else owns it.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+
+        let child = command.spawn()?;
+        // SAFETY: `job` and `child` own their handles, and both are alive here.
+        let assigned =
+            unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) };
+        if assigned == 0 {
+            // Also when the command has already ended. `run_within` kills the command
+            // itself in any case.
+            let err = std::io::Error::last_os_error();
+            tracing::warn!("a step of a project creation runs outside its job: {err}");
+        }
+        Ok((child, Self { job }))
     }
 
-    fn kill(&self, _child: &Child) {}
+    fn kill(&self, _child: &Child) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+        // SAFETY: `self.job` owns the handle, so it is open.
+        let ended = unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
+        if ended == 0 {
+            let err = std::io::Error::last_os_error();
+            tracing::warn!("the job of a project creation could not be ended: {err}");
+        }
+    }
 }
 
 /// Tab-complete a partial path input. Returns matching filesystem entries.
