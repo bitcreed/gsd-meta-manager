@@ -6,10 +6,10 @@ current_phase: 39
 current_phase_name: Check actions through GSD
 status: verifying
 stopped_at: v2.7.0 released (release commit + annotated tag v2.7.0, pushed; tag push publishes to crates.io) — gsd-core 1.25.0 Sync, interim release inside the Owner Inbox milestone (now v2.8.0); Phase 39 ready to verify
-last_updated: "2026-12-22T22:44:11.718Z"
-last_activity: 2026-12-12
+last_updated: "2026-12-23T01:59:12.089Z"
+last_activity: 2026-12-22
 last_activity_desc: v2.7.0 released — gsd-core 1.24.0 + 1.25.0 sync (quick batch 261212-fpw), Owner Inbox milestone renumbered v2.7.0 → v2.8.0; position stays Phase 39 (verifying)
-state_head: bc621753862f71db8bdb8dc9d4a21796474005e9
+state_head: 416699d196cac91e30e8aa2a6c83a0db1d07496f
 progress:
   total_phases: 7
   completed_phases: 1
@@ -633,6 +633,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 53 | Scope httparse and rustix to the targets that use them (no unused deps on Windows) | 2026-12-13 | 45de6447 | — |
 | 261222-ih3 | Staged startup: first frame before any project is read, prioritized background loader, faster state parse | 2026-12-22 | 53890be2 | [261222-ih3-staged-startup-loading-first-frame-after](./quick/261222-ih3-staged-startup-loading-first-frame-after/) |
 | 261222-igx | UI decoupling: non-blocking UI thread, no reload loop, no replayed keys, clean end on terminal loss | 2026-12-22 | bc621753 | [261222-igx-ui-decoupling-nonblocking-ui-thread](./quick/261222-igx-ui-decoupling-nonblocking-ui-thread/) |
+| 261222-pum | Merge quick/ui-decoupling into the staged startup, fix the slow quit, verify the combination | 2026-12-22 | 416699d1 | [261222-pum-merge-quick-ui-decoupling-into-the-stage](./quick/261222-pum-merge-quick-ui-decoupling-into-the-stage/) |
 
 ## Deferred Items
 
