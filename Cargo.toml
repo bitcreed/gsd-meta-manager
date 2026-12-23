@@ -51,7 +51,7 @@ tracing-appender = "0.2"
 dirs = "7"
 regex = "1"
 tempfile = "3"
-chrono = { version = "0.4", features = ["serde"] }
+chrono = "0.4"
 notify = "8"
 notify-debouncer-full = "0.7"
 # SHA-256 for the driver opt-in's re-confirmation digest (C-4). A maintained
