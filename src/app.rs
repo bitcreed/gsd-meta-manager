@@ -617,9 +617,17 @@ impl Default for OneoffSeams {
     }
 }
 
-/// How much longer an acknowledge outcome stays on the status line than the usual
-/// 3 s (37 UI review #7).
-const OWNER_ACK_STATUS_EXTRA: std::time::Duration = std::time::Duration::from_secs(9);
+/// How much longer a [`lasting_status`] stays on the status line than the usual 3 s
+/// (37 UI review #7).
+const LASTING_STATUS_EXTRA: std::time::Duration = std::time::Duration::from_secs(9);
+
+/// A status line for the outcome of work that ran on for a while and that nothing else
+/// explains: an acknowledge, a failed project creation. It outlives the usual 3 s,
+/// because its stamp is ahead of now (`elapsed` reads zero until then).
+fn lasting_status(text: String) -> Option<(String, std::time::Instant)> {
+    let now = std::time::Instant::now();
+    Some((text, now.checked_add(LASTING_STATUS_EXTRA).unwrap_or(now)))
+}
 
 pub struct App {
     pub should_quit: bool,
@@ -3259,14 +3267,13 @@ impl App {
                     let judged = match registry::Alias::new(&alias) {
                         Ok(judged) => judged,
                         Err(refusal) => {
-                            self.ctx.error_message =
-                                Some(format!("Failed to register: {}", refusal));
+                            self.ctx.status_message = lasting_status(format!(
+                                "Created \"{alias}\", but failed to register it: {refusal}"
+                            ));
                             self.needs_redraw = true;
                             return;
                         }
                     };
-                    // The create screen has closed itself long ago.
-                    self.ctx.input_buffer.clear();
                     self.ctx.error_message = None;
                     // Applied to `config.json` as it is on disk now, then adopted
                     // (quick 261125-kfc): an `add` or `remove` another process made
@@ -3294,9 +3301,11 @@ impl App {
                     self.process_screen_action(action);
                     self.needs_redraw = true;
                 } else {
-                    self.ctx.error_message =
-                        Some(error.unwrap_or_else(|| "Unknown error creating project".to_string()));
-                    self.ctx.input_buffer.clear();
+                    // The create screen closed long ago, and what is in the input
+                    // buffer by now belongs to another one.
+                    let error = error.as_deref().unwrap_or("unknown error");
+                    self.ctx.status_message =
+                        lasting_status(format!("Could not create \"{alias}\": {error}"));
                     self.needs_redraw = true;
                 }
             }
@@ -3469,15 +3478,8 @@ impl App {
                 outcome,
             } => {
                 self.ctx.owner_ack_busy.remove(&(alias, file));
-                // The child may run 10 s and its failure line is the owner's only
-                // explanation, so the line outlives the usual 3 s: the stamp is set
-                // ahead of now (`elapsed` reads zero until then).
-                let stamp = std::time::Instant::now();
-                let stamp = stamp.checked_add(OWNER_ACK_STATUS_EXTRA).unwrap_or(stamp);
-                self.ctx.status_message = Some((
-                    crate::text::render_for_terminal(&outcome).to_string(),
-                    stamp,
-                ));
+                self.ctx.status_message =
+                    lasting_status(crate::text::render_for_terminal(&outcome).to_string());
                 self.needs_redraw = true;
             }
             // 37-07 D-09: the clipboard tool answered. The outcome names the tool
@@ -7183,6 +7185,44 @@ mod tests {
             app.ctx.owner_ack_busy.iter().collect::<Vec<_>>(),
             [&("p".to_string(), "04-UAT.md".to_string())],
             "only the answered file leaves the busy set"
+        );
+    }
+
+    #[test]
+    fn a_failed_create_project_result_stays_readable_on_the_dashboard() {
+        let mut app = App::new_for_test();
+        app.ctx.input_buffer = "typed meanwhile".to_string();
+        app.update(Action::CreateProjectResult {
+            alias: "demo".to_string(),
+            path: PathBuf::from("/tmp/demo"),
+            success: false,
+            error: Some("Pre-create hook failed: exit status: 3: exit 3".to_string()),
+        });
+        let line = "Could not create \"demo\": Pre-create hook failed: exit status: 3: exit 3";
+        assert!(render_top_screen(&app).contains(line));
+
+        // As if more than the usual 3 s had passed.
+        let (_, stamp) = app.ctx.status_message.as_mut().expect("status line");
+        *stamp -= std::time::Duration::from_millis(3100);
+        app.update(Action::Tick);
+        assert!(render_top_screen(&app).contains(line));
+        assert_eq!(app.ctx.input_buffer, "typed meanwhile");
+    }
+
+    /// The other result of the same work: created, but its name is no valid alias.
+    #[test]
+    fn a_create_project_result_that_cannot_be_registered_is_shown() {
+        let mut app = App::new_for_test();
+        app.update(Action::CreateProjectResult {
+            alias: "a/../b".to_string(),
+            path: PathBuf::from("/tmp/demo"),
+            success: true,
+            error: None,
+        });
+        let screen = render_top_screen(&app);
+        assert!(
+            screen.contains("Created \"a/../b\", but failed to register it: "),
+            "{screen}"
         );
     }
 
