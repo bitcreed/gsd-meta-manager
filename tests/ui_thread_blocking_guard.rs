@@ -149,6 +149,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "src/startup.rs",
+        "resolve_launch",
+        "finds the project to open before the first frame",
+    ),
+    (
+        "src/startup.rs",
         "resolve_or_register",
         "registers the project to open before the first frame",
     ),
@@ -172,6 +177,26 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "src/ui/screens/detail.rs",
         "waves_edit",
         "in a closure that the job a few lines below calls",
+    ),
+    (
+        "src/ui/screens/owner_actions.rs",
+        "ack_request",
+        "returns the closure that reads; the caller runs it in a job",
+    ),
+    (
+        "src/ui/screens/owner_actions.rs",
+        "ack_recheck",
+        "returns the closure that reads; the caller runs it in a job",
+    ),
+    (
+        "src/ui/screens/owner_settle.rs",
+        "resolve_draft",
+        "returns the closure that reads; the caller runs it in a job",
+    ),
+    (
+        "src/ui/screens/owner_settle.rs",
+        "settle_recheck",
+        "returns the closure that reads; the caller runs it in a job",
     ),
 ];
 
@@ -316,9 +341,17 @@ fn functions(code: &str) -> Vec<(String, Range<usize>)> {
             .chars()
             .take_while(|&c| c.is_ascii() && is_word(c as u8))
             .collect();
-        let end = end_of(code, at, true);
-        if !name.is_empty() && code[..end].ends_with('}') {
-            found.push((name, at..end));
+        // A comma does not end it: `-> Result<(), Error>`.
+        let mut body = at;
+        while let Some(&byte) = code.as_bytes().get(body) {
+            match byte {
+                b'(' | b'[' => body = closing(code, body),
+                b'{' | b';' | b'}' => break,
+                _ => body += 1,
+            }
+        }
+        if !name.is_empty() && code[body..].starts_with('{') {
+            found.push((name, at..closing(code, body)));
         }
     }
     found
@@ -492,7 +525,7 @@ fn the_scanner_reports_a_planted_call_and_spares_a_handed_off_one() {
         #[cfg(test)]
         #[allow(dead_code)]
         fn helper() { std::fs::read(path); }
-        fn last() { path.is_file(); }
+        fn last() -> Result<(), Error> { path.is_file(); }
         #[cfg(test)]
         mod tests { fn t() { std::fs::read(path); } }
     "##;
