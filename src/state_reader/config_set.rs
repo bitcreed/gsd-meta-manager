@@ -563,10 +563,13 @@ mod tests {
             plan_config_set(&before, &flag).unwrap_err().reason,
             RefusalReason::FlagShaped
         );
-        // An unset (a JSON null on disk) still goes through config-set.
-        let mut unset = serde_json::to_value(&after).unwrap();
-        unset["model_profile"] = Value::Null;
-        let _ = unset;
+        // Clearing it goes through config-set: the profile command takes no null.
+        let mut cleared = after.clone();
+        cleared.model_profile = String::new();
+        assert_eq!(
+            args(&plan_config_set(&after, &cleared).unwrap()),
+            vec![sv(&["config-set", "model_profile", "null"])]
+        );
         let mut changed = after.clone();
         changed.model_profile = "budget".into();
         assert_eq!(
