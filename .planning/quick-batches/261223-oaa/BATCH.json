@@ -4,7 +4,7 @@
   "created_at": "2026-12-23T22:29:08.065Z",
   "options": {},
   "base_revision": "f3e36f3e1f0b0460e313bbb658d2136bf49ea9f2",
-  "head_revision": "f915e96ec592e93d9a8dc414856f16896a365f79",
+  "head_revision": "d45a059cccaa91e661408b53c19cb77aa5dcd6ca",
   "items": [
     {
       "quick_id": "261223-oab",
@@ -290,7 +290,7 @@
       "quick_id": "261223-oai",
       "client_id": null,
       "description": "Fix the 13 verified review findings in src/oneoff (review findings set 15)",
-      "status": "pending",
+      "status": "complete",
       "depends_on": [
         "261223-oab",
         "261223-oad"
@@ -325,7 +325,7 @@
       "dispatched_branch": null,
       "dispatched_base": null,
       "wave": 6,
-      "commit": null,
+      "commit": "d45a059c",
       "failure_reason": null,
       "planned": true,
       "merged": false,
