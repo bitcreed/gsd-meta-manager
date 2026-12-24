@@ -494,6 +494,7 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
         pause_message: Some(ctx.runtime.pause_message()),
     };
     let mut on_event = |event: SessionEvent<'_>| match event {
+        SessionEvent::Notice(notice) => eprintln!("task run: {notice}"),
         SessionEvent::ScopeUnit(unit) => record.scope_unit = unit.map(str::to_owned),
         SessionEvent::Running => {
             record.status = RecordStatus::Running;
@@ -780,6 +781,9 @@ pub(crate) struct SessionSpec<'a> {
 /// What the session tells its caller while it runs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SessionEvent<'a> {
+    /// A line about the sandbox for the operator. The caller decides where it goes: a
+    /// resolver may run inside the TUI, whose terminal takes no stray lines.
+    Notice(&'a str),
     /// The scope unit the session runs in, before the spawn.
     ScopeUnit(Option<&'a str>),
     /// The agent was spawned.
@@ -827,6 +831,11 @@ pub(crate) fn run_sandboxed_session(
     let home_setup = HomeSetup::for_host_with(&host_dirs, &binary, spec.overlay, session_dir)
         .map_err(|e| io_error("derive the sandbox's $HOME allowlist", e))?;
     let sandboxed = matches!(spec.posture, Posture::BwrapScope);
+    if sandboxed {
+        if let Some(notice) = home_setup.hidden_notice() {
+            on_event(SessionEvent::Notice(&notice));
+        }
+    }
     spec.runtime
         .seed_config(
             &config_dir,
@@ -893,11 +902,14 @@ pub(crate) fn run_sandboxed_session(
     };
     on_event(SessionEvent::ScopeUnit(unit.as_deref()));
 
-    let mut path = config_dir.join("bin").into_os_string();
-    if let Some(host_path) = std::env::var_os("PATH") {
-        path.push(":");
-        path.push(host_path);
+    let host_path = std::env::var_os("PATH");
+    let path = if sandboxed {
+        home_setup
+    } else {
+        // Nothing is hidden from an unsandboxed agent.
+        HomeSetup::default()
     }
+    .child_path(&config_dir.join("bin"), host_path.as_deref());
     let mut sets = spec
         .runtime
         .env_sets(&config_dir, spec.posture, spec.credential);

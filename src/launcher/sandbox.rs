@@ -482,7 +482,8 @@ fn os(s: &str) -> OsString {
 /// The entries of the `$HOME` phase whose path `select` accepts: the allowlist binds,
 /// the per-run gitconfig at `~/.gitconfig` and the `/dev/null` credential masks, in that
 /// order. [`bwrap_argv`] calls it twice, so an entry under the project path follows the
-/// project bind (WR-05).
+/// project bind (WR-05). A symlink entry under the project path is left out: the project
+/// bind shows the link already, and bwrap aborts on a link that exists.
 fn push_home_entries(argv: &mut Vec<OsString>, spec: &SandboxSpec, select: impl Fn(&Path) -> bool) {
     for entry in spec.home_binds.iter().filter(|entry| select(entry.path())) {
         match entry {
@@ -504,6 +505,13 @@ fn push_home_entries(argv: &mut Vec<OsString>, spec: &SandboxSpec, select: impl 
                 argv.push(OsString::from(size.to_string()));
                 argv.push(os("--tmpfs"));
                 argv.push(path.as_os_str().to_owned());
+            }
+            HomeBind::Symlink { target, path } => {
+                if !path.starts_with(&spec.paths.project) {
+                    argv.push(os("--symlink"));
+                    argv.push(target.as_os_str().to_owned());
+                    argv.push(path.as_os_str().to_owned());
+                }
             }
         }
     }
@@ -1275,6 +1283,26 @@ mod tests {
         assert_eq!(
             argv.iter().filter(|a| *a == "/work/proj/tools/bin").count(),
             2
+        );
+    }
+
+    #[test]
+    fn a_symlink_entry_inside_the_project_is_left_to_the_project_bind() {
+        let mut s = spec();
+        s.home = PathBuf::from("/work");
+        let link = |path: &str| HomeBind::Symlink {
+            target: PathBuf::from("/usr/lib/npm/bin/npm-cli.js"),
+            path: PathBuf::from(path),
+        };
+        s.home_binds = vec![link("/work/bin/npm"), link("/work/proj/tools/npm")];
+        s.etc_entries.clear();
+        let argv = strings(&bwrap_argv(&s, &[OsString::from("claude")]));
+        let at = pos(&argv, "--symlink", "/usr/lib/npm/bin/npm-cli.js");
+        assert_eq!(argv[at + 2], "/work/bin/npm");
+        assert!(at < pos(&argv, "--bind", "/work/proj"));
+        assert!(
+            !argv.iter().any(|a| a == "/work/proj/tools/npm"),
+            "{argv:?}"
         );
     }
 

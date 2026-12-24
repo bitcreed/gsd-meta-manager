@@ -1382,6 +1382,13 @@ pub(crate) fn clear_tracking_after_landing(
     }
 }
 
+/// The commit up to which the history of a run is the user's own: where the first
+/// clone of its resume chain started. A resumed run's own `base` is the head of the run
+/// it continues, whose commits an agent wrote.
+fn scan_base(record: &RunRecord) -> Option<&str> {
+    record.dispatch_tip.as_deref().or(record.base.as_deref())
+}
+
 /// Push the run's recorded head to `refs/heads/gsd-auto/<alias>/<run-id>`. Once the head is
 /// there the run's clone is removed when the preservation rule agrees (o2r, D-A).
 pub fn push(
@@ -1428,11 +1435,7 @@ fn push_locked(
         return Err("the run made no commits; there is nothing to push".to_owned());
     }
     let mirror = mirror_path(driver_root, project);
-    let url = pinned_push_url(&mirror).ok_or_else(|| {
-        "no push remote was pinned when the mirror was created (the project had no \
-         remote.origin.url when the run started)"
-            .to_owned()
-    })?;
+    let url = pinned_push_url(&mirror).ok_or_else(|| push::no_push_remote_detail(&mirror))?;
     let dest = dest_ref(alias, run_id);
     let private_ref = format!("refs/gsdmm/{run_id}");
     for name in [&dest, &private_ref] {
@@ -1475,11 +1478,12 @@ fn push_locked(
         private_ref: &private_ref,
         dest: &dest,
         start_sha: record.base.as_deref(),
+        scan_base: scan_base(record),
         prior_pushed_sha: prior.as_deref(),
         scan_dir: &scan_dir,
     });
     match pushed {
-        TipPushed::Pushed { sha } => {
+        TipPushed::Pushed { sha, not_scanned } => {
             let unrecorded = record_landing(
                 &view,
                 Landing::plain(
@@ -1490,6 +1494,7 @@ fn push_locked(
             );
             let mut lines = vec![format!("pushed {} to {dest}", &sha[..sha.len().min(12)])];
             lines.extend(unrecorded);
+            lines.extend(not_scanned.warning());
             Ok((lines.join("\n"), Some(dest)))
         }
         TipPushed::AlreadyPushed => Ok((
@@ -1501,9 +1506,10 @@ fn push_locked(
             None,
         )),
         // The report names file, line and rule, never the secret.
-        TipPushed::SecretFound { findings, rendered } => Err(format!(
-            "the credential scan found {findings} finding(s) in the tip; nothing was pushed\n{}",
-            rendered.trim_end()
+        TipPushed::SecretFound(found) => Err(format!(
+            "{}\n{}",
+            found.refusal(),
+            found.rendered.trim_end()
         )),
         TipPushed::FetchFailed { detail }
         | TipPushed::ScanFailed { detail }
@@ -1598,6 +1604,17 @@ mod tests {
             branch: Some("main".to_owned()),
             ancestor: true,
         }
+    }
+
+    #[test]
+    fn the_scan_base_is_where_the_first_clone_started() {
+        let mut record = crate::oneoff::store::tests::record();
+        assert_eq!(scan_base(&record), None);
+        record.base = Some("b".repeat(40));
+        assert_eq!(scan_base(&record), record.base.as_deref());
+        // A resumed run: its base is the head of the run it continues.
+        record.dispatch_tip = Some("d".repeat(40));
+        assert_eq!(scan_base(&record), record.dispatch_tip.as_deref());
     }
 
     #[test]

@@ -46,6 +46,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::journal::redact;
+use crate::text::is_invisible_formatting_char;
 
 /// The directory whose contents are the object database, not the worktree.
 const GIT_DIR: &str = ".git";
@@ -196,10 +197,15 @@ impl ScanReport {
     /// and [`ExternalScanner`] deliberately never carries the external tool's
     /// output.
     pub fn render(&self) -> String {
+        self.render_as("worktree credential scan", "files")
+    }
+
+    /// [`render`](Self::render) under another headline. `unit` names what was read.
+    pub(crate) fn render_as(&self, headline: &str, unit: &str) -> String {
         let mut out = String::new();
-        out.push_str("gsd-meta-manager envelope: worktree credential scan\n");
+        out.push_str(&format!("gsd-meta-manager envelope: {headline}\n"));
         out.push_str(&format!(
-            "  read:     {} files, {} bytes\n",
+            "  read:     {} {unit}, {} bytes\n",
             self.files_scanned, self.bytes_scanned
         ));
 
@@ -218,7 +224,7 @@ impl ScanReport {
                 // File, line, rule — and never the matched text (D-15).
                 out.push_str(&format!(
                     "    {}:{}  rule={}\n",
-                    finding.path.display(),
+                    printable(&finding.path.to_string_lossy()),
                     finding.line,
                     finding.rule
                 ));
@@ -237,7 +243,11 @@ impl ScanReport {
                 self.skipped.len()
             ));
             for (path, reason) in &self.skipped {
-                out.push_str(&format!("    {}  {}\n", path.display(), reason));
+                out.push_str(&format!(
+                    "    {}  {}\n",
+                    printable(&path.to_string_lossy()),
+                    reason
+                ));
             }
         }
 
@@ -266,9 +276,79 @@ impl ScanReport {
         }
     }
 
-    fn skip(&mut self, path: PathBuf, reason: SkipReason) {
+    pub(crate) fn skip(&mut self, path: PathBuf, reason: SkipReason) {
         self.skipped.push((path, reason));
     }
+
+    /// Findings by path, line and rule; skipped paths by name.
+    pub(crate) fn sort(&mut self) {
+        self.findings
+            .sort_by(|a, b| (&a.path, a.line, a.rule).cmp(&(&b.path, b.line, b.rule)));
+        self.skipped.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    /// How much this scan left unread, by reason.
+    pub fn skip_counts(&self) -> SkipCounts {
+        let mut counts = SkipCounts::default();
+        for (_, reason) in &self.skipped {
+            match reason {
+                SkipReason::TooLarge { .. } => counts.too_large += 1,
+                SkipReason::Binary => counts.binary += 1,
+                SkipReason::Unreadable { .. } => counts.unreadable += 1,
+                SkipReason::BudgetExhausted => counts.over_budget += 1,
+                // Its target text is in the commits, and nothing else is pushed of it.
+                SkipReason::Symlink => {}
+            }
+        }
+        counts
+    }
+}
+
+/// How many files or objects a scan left unread, by reason. Symlinks are not counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SkipCounts {
+    pub too_large: usize,
+    pub binary: usize,
+    pub unreadable: usize,
+    pub over_budget: usize,
+}
+
+impl SkipCounts {
+    /// The counts a person should see, such as `2 too large, 14 over the budget`.
+    /// Binary files are left out: most repositories hold some, and a warning on every
+    /// push is one nobody reads. `None` when nothing else was left unread.
+    pub fn warning(&self) -> Option<String> {
+        SkipCounts { binary: 0, ..*self }.log_value()
+    }
+
+    /// Every count, binary files included. `None` when nothing was left unread.
+    pub fn log_value(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            (self.too_large, "too large"),
+            (self.binary, "binary"),
+            (self.unreadable, "unreadable"),
+            (self.over_budget, "over the budget"),
+        ]
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{count} {what}"))
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+}
+
+/// `text` with every control and invisible formatting character replaced by `?`, for
+/// names an agent chose and a terminal shows.
+pub(crate) fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || is_invisible_formatting_char(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// The explicit caps, because an unbounded walk on a large repository is a
@@ -298,6 +378,21 @@ impl Default for ScanLimits {
     }
 }
 
+impl ScanLimits {
+    /// Why something of `size` bytes is not read once `spent` bytes were, or `None`
+    /// when it is. The budget comes first, so what comes up after it is spent is
+    /// reported for the reason that applies to it.
+    pub(crate) fn declines(&self, spent: u64, size: u64) -> Option<SkipReason> {
+        if spent >= self.max_total_bytes {
+            Some(SkipReason::BudgetExhausted)
+        } else if size > self.max_file_bytes {
+            Some(SkipReason::TooLarge { bytes: size })
+        } else {
+            None
+        }
+    }
+}
+
 /// Read every file the walk rules permit and report what was found and what was
 /// declined.
 ///
@@ -307,8 +402,6 @@ impl Default for ScanLimits {
 /// problem", and that is a fail-open.
 pub fn scan_worktree(root: &Path, limits: ScanLimits) -> ScanReport {
     let mut report = ScanReport::default();
-    let alternation = redact::credential_alternation();
-    let rule_names = redact::credential_rule_names();
 
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -386,14 +479,11 @@ pub fn scan_worktree(root: &Path, limits: ScanLimits) -> ScanReport {
                 continue;
             }
 
-            scan_file(&mut report, root, &path, limits, alternation, rule_names);
+            scan_file(&mut report, root, &path, limits);
         }
     }
 
-    report
-        .findings
-        .sort_by(|a, b| (&a.path, a.line, a.rule).cmp(&(&b.path, b.line, b.rule)));
-    report.skipped.sort_by(|a, b| a.0.cmp(&b.0));
+    report.sort();
     report
 }
 
@@ -444,38 +534,14 @@ fn run_gitleaks(root: &Path) -> ExternalScanner {
     }
 }
 
-/// One file: the caps, the binary probe, and the match pass.
-fn scan_file(
-    report: &mut ScanReport,
-    root: &Path,
-    path: &Path,
-    limits: ScanLimits,
-    alternation: &regex::Regex,
-    rule_names: &[&'static str],
-) {
+/// One file: the caps, then [`scan_object`].
+fn scan_file(report: &mut ScanReport, root: &Path, path: &Path, limits: ScanLimits) {
     let rel = relative(root, path);
 
-    // Budget first, so a file that comes up after the budget is spent is
-    // reported for the reason that actually applies to it.
-    if report.bytes_scanned >= limits.max_total_bytes {
-        report.skip(rel, SkipReason::BudgetExhausted);
-        return;
-    }
-
-    let size = match std::fs::metadata(path) {
-        Ok(meta) => meta.len(),
-        Err(err) => {
-            report.skip(
-                rel,
-                SkipReason::Unreadable {
-                    detail: err.to_string(),
-                },
-            );
-            return;
-        }
-    };
-    if size > limits.max_file_bytes {
-        report.skip(rel, SkipReason::TooLarge { bytes: size });
+    // A file without a size still meets the budget; the read below reports its error.
+    let size = std::fs::metadata(path).map_or(0, |meta| meta.len());
+    if let Some(reason) = limits.declines(report.bytes_scanned, size) {
+        report.skip(rel, reason);
         return;
     }
 
@@ -491,16 +557,29 @@ fn scan_file(
             return;
         }
     };
+    scan_object(report, rel, &bytes);
+}
+
+/// The binary probe and the match pass over the whole content of one file or git
+/// object, reported under `label`. The caller has applied the limits
+/// ([`ScanLimits::declines`]).
+pub(crate) fn scan_object(report: &mut ScanReport, label: PathBuf, bytes: &[u8]) {
     if bytes.iter().take(NUL_PROBE_BYTES).any(|byte| *byte == 0) {
-        report.skip(rel, SkipReason::Binary);
+        report.skip(label, SkipReason::Binary);
         return;
     }
 
     report.files_scanned += 1;
     report.bytes_scanned += bytes.len() as u64;
 
-    let text = String::from_utf8_lossy(&bytes);
-    collect_findings(&text, &rel, alternation, rule_names, &mut report.findings);
+    let text = String::from_utf8_lossy(bytes);
+    collect_findings(
+        &text,
+        &label,
+        redact::credential_alternation(),
+        redact::credential_rule_names(),
+        &mut report.findings,
+    );
 }
 
 /// Match over the **whole file text**, not line by line, and derive the line
@@ -772,6 +851,49 @@ mod tests {
         for (_, reason) in &report.skipped {
             assert_eq!(*reason, SkipReason::BudgetExhausted);
         }
+    }
+
+    #[test]
+    fn the_counts_warn_about_gaps_but_only_log_binary_files() {
+        let mut report = ScanReport::default();
+        assert_eq!(report.skip_counts().warning(), None);
+        assert_eq!(report.skip_counts().log_value(), None);
+
+        report.skip(PathBuf::from("link"), SkipReason::Symlink);
+        assert_eq!(report.skip_counts().log_value(), None, "not counted");
+        report.skip(PathBuf::from("a.png"), SkipReason::Binary);
+        assert_eq!(report.skip_counts().warning(), None);
+        assert_eq!(
+            report.skip_counts().log_value().as_deref(),
+            Some("1 binary")
+        );
+
+        report.skip(PathBuf::from("big"), SkipReason::TooLarge { bytes: 9 });
+        report.skip(
+            PathBuf::from("no"),
+            SkipReason::Unreadable {
+                detail: "denied".to_owned(),
+            },
+        );
+        for name in ["x", "y"] {
+            report.skip(PathBuf::from(name), SkipReason::BudgetExhausted);
+        }
+        assert_eq!(
+            report.skip_counts().warning().as_deref(),
+            Some("1 too large, 1 unreadable, 2 over the budget")
+        );
+        assert_eq!(
+            report.skip_counts().log_value().as_deref(),
+            Some("1 too large, 1 binary, 1 unreadable, 2 over the budget")
+        );
+    }
+
+    #[test]
+    fn a_rendered_path_carries_no_control_character() {
+        let mut report = ScanReport::default();
+        report.skip(PathBuf::from("a\u{1b}[2Jb\u{202e}c"), SkipReason::Binary);
+        let rendered = report.render();
+        assert!(rendered.contains("a?[2Jb?c"), "{rendered}");
     }
 
     #[test]

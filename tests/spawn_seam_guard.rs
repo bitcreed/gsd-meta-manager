@@ -965,7 +965,7 @@ const HOST_GIT_STARTS: &[(&str, &str, GitStart)] = &[
     ),
     ("src/launcher/push.rs", "git_with_env", GitStart::Hardened),
     ("src/launcher/push.rs", "git_capped", GitStart::Hardened),
-    ("src/launcher/push.rs", "git_to_file", GitStart::Hardened),
+    ("src/launcher/push.rs", "git_files", GitStart::Hardened),
     (
         "src/oneoff/land.rs",
         "merge_locked",

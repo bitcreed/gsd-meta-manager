@@ -1006,10 +1006,10 @@ fn resolve_conflicts(
         control: Some(job.control),
         pause_message: None,
     };
-    let session = run_sandboxed_session(&spec, &mut |event| {
-        if let SessionEvent::ScopeUnit(Some(unit)) = event {
-            log_line(dir, &format!("scope unit {unit}"));
-        }
+    let session = run_sandboxed_session(&spec, &mut |event| match event {
+        SessionEvent::ScopeUnit(Some(unit)) => log_line(dir, &format!("scope unit {unit}")),
+        SessionEvent::Notice(notice) => log_line(dir, notice),
+        _ => {}
     });
 
     // C-23, D-08: the resolver's spend counts against the run, kept even when the

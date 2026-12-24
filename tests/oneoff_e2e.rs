@@ -286,6 +286,41 @@ fn a_push_lands_on_the_reserved_branch_once() {
 }
 
 #[test]
+fn a_one_off_push_scans_every_commit_it_sends() {
+    let fx = fixture();
+    let origin = with_origin(&fx);
+    // The key header is assembled here so this file holds no key shape.
+    let kind = "PRIVATE KEY";
+    let body = "MIIBOgIBAAJBAKj34GkxFhD9";
+    fx.write_scenario(&format!(
+        r#"
+set -e
+G="git -c user.name=t -c user.email=t@example.com"
+printf '%s\n' '-----BEGIN RSA {kind}-----' '{body}' '-----END RSA {kind}-----' > id_rsa
+$G add id_rsa
+$G commit -qm "add"
+$G rm -q id_rsa
+$G commit -qm "remove"
+gsd-meta-manager taskctl report --status done --headline "Did it" --changed "x" --verified "true: ok"
+printf '%s\n' '{{"type":"result","subtype":"success"}}'
+"#
+    ));
+    let out = run(&fx, &["run", ALIAS, "--todo", TODO]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let id = started_id(&out);
+    let finished = wait_finished(&fx);
+    assert_eq!(finished["record"]["commits"], 2, "{finished}");
+
+    let pushed = run(&fx, &["land", "push", ALIAS, &id]);
+    assert_eq!(pushed.status.code(), Some(1), "{pushed:?}");
+    let said = String::from_utf8_lossy(&pushed.stderr);
+    assert!(said.contains("rewrite the run's branch"), "{said}");
+    assert!(said.contains(":id_rsa:1"), "commit and path: {said}");
+    assert!(!said.contains(body), "{said}");
+    assert_eq!(git_text(&origin, &["for-each-ref"]), "");
+}
+
+#[test]
 fn no_report_is_synthesized_from_the_outcome() {
     let fx = fixture();
     fx.write_scenario(
