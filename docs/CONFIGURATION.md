@@ -369,7 +369,7 @@ BEFORE it is written to the agent.
 (lower bound) / soft ... / hard $Z (notional)`, and `spend $X.XX / ...` once the figure
 is exact, that is right after a turn's `result` reported the session's cumulative cost.
 The figure is that reported cost plus the token usage seen since, priced from a built-in
-table of first-party list prices (dated 2026-10-06), with 1-hour cache writes at 2 x the
+table of first-party list prices (dated 2026-12-23), with 1-hour cache writes at 2 x the
 input price (5-minute and unsplit writes at 1.25 x). Subagent usage IS included: their
 messages are forwarded in the stream and folded, and the reported cumulative cost covers
 them. The live part undercounts, because the streamed output-token counts are the

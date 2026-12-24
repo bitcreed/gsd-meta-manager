@@ -203,48 +203,62 @@ const fn prices(input: f64, output: f64, cache_write: f64, cache_read: f64) -> P
 /// as 1-hour is 2.0 x input (verified against a recorded run's reported cost).
 const CACHE_WRITE_1H_FACTOR: f64 = 2.0;
 
-/// Notional first-party list prices in USD per MTok, from the claude-api skill's model
-/// table (cached 2026-10-06). Cache write is 1.25 x input for the 5-minute (and the
-/// unsplit) rate and 2.0 x input for 1-hour writes ([`CACHE_WRITE_1H_FACTOR`]).
-/// Subscription tokens are not billed per token, so every figure derived from this
-/// table is notional. The longest model-id prefix wins.
+/// Notional first-party list prices in USD per MTok, from Anthropic's pricing page as of
+/// 2026-12-23. Cache write is 1.25 x input for the 5-minute (and the unsplit) rate and
+/// 2.0 x input for 1-hour writes ([`CACHE_WRITE_1H_FACTOR`]). Subscription tokens are not
+/// billed per token, so every figure derived from this table is notional. A row prices
+/// its own model id, also with a date or the long-context suffix behind it
+/// ([`names_model`]); any other id takes the newest row of its family.
 const PRICES: &[(&str, Prices)] = &[
+    ("claude-fable-5-2", prices(8.0, 40.0, 10.0, 0.20)),
     ("claude-fable-5-1", prices(10.0, 50.0, 12.5, 0.25)),
     ("claude-fable-5", prices(10.0, 50.0, 12.5, 1.0)),
+    ("claude-opus-5-6", prices(4.0, 20.0, 5.0, 0.20)),
     ("claude-opus-5-5", prices(4.0, 20.0, 5.0, 0.20)),
     ("claude-opus-5", prices(5.0, 25.0, 6.25, 0.50)),
     ("claude-opus-4-8", prices(5.0, 25.0, 6.25, 0.50)),
     ("claude-opus-4-7", prices(5.0, 25.0, 6.25, 0.50)),
     ("claude-opus-4-6", prices(5.0, 25.0, 6.25, 0.50)),
-    ("claude-sonnet-5-5", prices(2.0, 10.0, 2.5, 0.20)),
+    ("claude-sonnet-5-6", prices(2.0, 10.0, 2.5, 0.10)),
+    ("claude-sonnet-5-5", prices(2.0, 10.0, 2.5, 0.10)),
     ("claude-sonnet-5", prices(2.0, 10.0, 2.5, 0.20)),
     ("claude-sonnet-4-6", prices(3.0, 15.0, 3.75, 0.30)),
     ("claude-haiku-5-5", prices(0.10, 0.50, 0.125, 0.01)),
     ("claude-haiku-4-5", prices(1.0, 5.0, 1.25, 0.10)),
 ];
 
-/// Family fallbacks for an id no prefix matches.
+/// The newest row of each family, for an id no row names.
 const FAMILY_FALLBACK: &[(&str, &str)] = &[
-    ("fable", "claude-fable-5-1"),
-    ("opus", "claude-opus-5-5"),
-    ("sonnet", "claude-sonnet-5-5"),
+    ("fable", "claude-fable-5-2"),
+    ("opus", "claude-opus-5-6"),
+    ("sonnet", "claude-sonnet-5-6"),
     ("haiku", "claude-haiku-5-5"),
 ];
 
 /// The price of the unknown.
 const DEFAULT_PRICES: Prices = prices(5.0, 25.0, 6.25, 0.50);
 
+/// Whether `model` is the row id `id`: the id itself, optionally followed by a release
+/// date (`-YYYYMMDD`), the long-context suffix `[1m]`, or both in that order. A longer
+/// version number is another model.
+fn names_model(model: &str, id: &str) -> bool {
+    let Some(rest) = model.strip_prefix(id) else {
+        return false;
+    };
+    let rest = rest.strip_suffix("[1m]").unwrap_or(rest);
+    rest.is_empty()
+        || rest
+            .strip_prefix('-')
+            .is_some_and(|date| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn prices_for(model: &str) -> Prices {
-    let by_prefix = PRICES
-        .iter()
-        .filter(|(prefix, _)| model.starts_with(prefix))
-        .max_by_key(|(prefix, _)| prefix.len());
-    if let Some((_, found)) = by_prefix {
+    if let Some((_, found)) = PRICES.iter().find(|(id, _)| names_model(model, id)) {
         return *found;
     }
     for (family, row) in FAMILY_FALLBACK {
         if model.contains(family) {
-            if let Some((_, found)) = PRICES.iter().find(|(prefix, _)| prefix == row) {
+            if let Some((_, found)) = PRICES.iter().find(|(id, _)| id == row) {
                 return *found;
             }
         }
@@ -1352,7 +1366,7 @@ mod tests {
     }
 
     #[test]
-    fn the_price_table_is_notional_and_the_longest_prefix_wins() {
+    fn the_price_table_matches_whole_model_ids() {
         let rt = AgentRuntime::default();
         let one = |model: &str, field: &str| {
             let mut t = UsageTokens::default();
@@ -1379,6 +1393,36 @@ mod tests {
         assert!(close(one("claude-haiku-4-5", "in"), 1.0));
         assert!(close(one("claude-haiku-4-5", "out"), 5.0));
         assert!(close(one("some-opus-thing", "in"), 4.0), "family fallback");
+        let all = |model: &str| {
+            [
+                one(model, "in"),
+                one(model, "out"),
+                one(model, "cw"),
+                one(model, "cr"),
+            ]
+        };
+        let same = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(a, b)| close(*a, b));
+        for (model, expected) in [
+            ("claude-opus-5-6", [4.0, 20.0, 5.0, 0.20]),
+            ("claude-sonnet-5-6", [2.0, 10.0, 2.5, 0.10]),
+            ("claude-fable-5-2", [8.0, 40.0, 10.0, 0.20]),
+        ] {
+            assert!(same(all(model), expected), "{model}: {:?}", all(model));
+            for suffix in ["-20270101", "[1m]", "-20270101[1m]"] {
+                let id = format!("{model}{suffix}");
+                assert!(same(all(&id), expected), "{id}: {:?}", all(&id));
+            }
+        }
+        assert!(close(one("claude-sonnet-5-5", "cr"), 0.10));
+        // A version the table does not know costs what the newest known one of its
+        // family costs, not what an older version with a shorter id costs.
+        for (unknown, newest) in [
+            ("claude-opus-5-7", "claude-opus-5-6"),
+            ("claude-sonnet-5-7", "claude-sonnet-5-6"),
+            ("claude-fable-5-3", "claude-fable-5-2"),
+        ] {
+            assert!(same(all(unknown), all(newest)), "{unknown}");
+        }
         assert!(close(one("mystery", "in"), 5.0));
         assert!(close(one("mystery", "out"), 25.0));
     }
