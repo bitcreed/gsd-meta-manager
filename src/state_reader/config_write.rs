@@ -751,6 +751,32 @@ mod tests {
         assert_eq!(keys, ["commit_docs", "mode"], "{saved}");
     }
 
+    /// gsd-core spreads this file over its defaults when it creates a project, so a null
+    /// in a section switches a default off.
+    #[test]
+    fn a_save_writes_only_the_set_keys_of_a_section() {
+        let saved_after_setting_tdd_mode = |before: &str| -> serde_json::Value {
+            let td = TempDir::new().unwrap();
+            let path = global(&td);
+            fs::write(&path, before).unwrap();
+            update_global_defaults(&path, policy(1000), &GsdConfig::default(), |c| {
+                c.workflow.get_or_insert_default().tdd_mode = Some(true);
+                true
+            })
+            .unwrap();
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap()
+        };
+        let want = serde_json::json!({"mode": "yolo", "workflow": {"tdd_mode": true}});
+        assert_eq!(saved_after_setting_tdd_mode(r#"{"mode":"yolo"}"#), want);
+        assert_eq!(
+            saved_after_setting_tdd_mode(
+                r#"{"mode":"yolo","workflow":{"code_review":null,"node_repair":null}}"#
+            ),
+            want,
+            "the nulls of an earlier save go"
+        );
+    }
+
     #[test]
     fn update_without_a_mutation_writes_nothing() {
         let td = TempDir::new().unwrap();
