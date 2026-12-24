@@ -91,14 +91,12 @@
 //!   herdr's `pane run`) answers [`MuxError::Unsupported`] or refuses; it is
 //!   never given a quoted command line.
 //!
-//! ## The five call sites that use the seam
+//! ## Who uses the seam
 //!
-//! `ui::screens::detail` calls [`launch`] twice (resume and new session) and
-//! [`focus_message`] once, and builds its plan through [`plan_launch`] over
-//! [`detect_current`]; `ui::screens::normal` calls [`focus_message`] once. No UI
-//! code spawns a multiplexer command itself, and `tests/focus_entry_guard.rs`
-//! pins that these two are the only focus callers and that nothing outside
-//! this module reaches a backend.
+//! The UI opens a session through [`launch`] and focuses one through
+//! [`focus_message`], and spawns no multiplexer command itself.
+//! `tests/focus_entry_guard.rs` holds the list of the files that may call
+//! [`focus_message`] and pins that nothing outside this module reaches a backend.
 //!
 //! ## Recorded but unused, and superseded
 //!
@@ -1033,10 +1031,9 @@ pub fn launch_with(
     }
 }
 
-/// [`launch_with`] with the real GUI spawner. **The real-environment entry,
-/// called from `detail.rs` and from `owner_actions.rs` (the Owner inbox's `v`,
-/// 37-03).** A test that called it inside herdr would open
-/// a real tab, so tests use [`launch_with`] with injected backends.
+/// [`launch_with`] with the real GUI spawner. **The real-environment entry.** A
+/// test that called it inside herdr would open a real tab, so tests use
+/// [`launch_with`] with injected backends.
 pub fn launch(
     plan: &LaunchPlan,
     cwd: &Path,
@@ -1241,13 +1238,11 @@ fn reveal_client(
 }
 
 /// [`focus_with`] over the detected process environment. **The
-/// real-environment entry, called only from `normal.rs`, `detail.rs` and
-/// `owner_actions.rs` (the Owner inbox's `v` on a project with a live session,
-/// 37-03).**
+/// real-environment entry.**
 ///
-/// There is ONE entry for both focus paths, the Sessions panel and the
-/// tab-switch, so they cannot route differently (`tests/focus_entry_guard.rs`
-/// pins that no UI code reaches a backend another way).
+/// There is ONE entry for every focus path, so they cannot route differently.
+/// `tests/focus_entry_guard.rs` pins its callers and that no UI code reaches a
+/// backend another way.
 pub fn focus_message(session: &ClaudeSession, label: &str) -> String {
     focus_message_in(
         &ProcFs::system(),
@@ -3150,10 +3145,9 @@ mod tests {
 
     // ---- focus_message_in: fake /proc + fixture programs, end to end ---------
     //
-    // Both UI paths (the Sessions panel in `normal.rs` and the project tab-switch
-    // in `detail.rs`) call the one `focus_message`, which is `focus_message_in`
-    // over the real `/proc`; `tests/focus_entry_guard.rs` pins that nothing else
-    // reaches a backend. These tests drive that entry with a process table laid
+    // Both UI paths (the Sessions panel and the project tab-switch) call the one
+    // `focus_message`, which is `focus_message_in` over the real `/proc`;
+    // `tests/focus_entry_guard.rs` pins that nothing else reaches a backend. These tests drive that entry with a process table laid
     // out in a directory and `herdr` / `tmux` fixture scripts, so they cover the
     // SAME code for both.
 
