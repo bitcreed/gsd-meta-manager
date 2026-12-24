@@ -317,7 +317,7 @@ to ONE sandboxed resolver attempt under the new run's `land/1/`, whose result th
 re-checks exactly as for a landing. The merge commit is the new `base`, and
 `resume_merge {how, merge_sha, conflicted, attempts, failure}` records it. The resolver's
 spend counts against the new run's budget, the agent session gets the remainder, and
-below $0.25 the run ends `failed`. A failed merge ends the new run `failed` before the
+when that spend leaves less than $0.25 the run ends `failed`. A failed merge ends the new run `failed` before the
 agent starts and never strands the old one: a run whose successor failed its resume merge
 (or whose dir is gone) can be resumed again. The new budget is `--budget`, else what the
 old run had left (refused below $0.25 with "no budget left to resume; pass --budget");

@@ -465,12 +465,8 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
         }
     }
     // klf I-20: what the resume merge cost comes off the budget the agent session gets.
-    let budget_usd = opts.max_budget_usd - record.spend_usd.unwrap_or(0.0);
-    if budget_usd < MIN_RESOLVER_BUDGET_USD {
-        return Err(LauncherError::InvalidRun {
-            detail: "no budget left after the resume merge".to_owned(),
-        });
-    }
+    let budget_usd = session_budget(opts.max_budget_usd, record.spend_usd.unwrap_or(0.0))
+        .map_err(|detail| LauncherError::InvalidRun { detail })?;
     let prompt = match &old {
         Some(old) => resume_prompt(ctx, record, old, &work),
         None => prompt::build(opts.mode, &opts.task, ctx.run_id),
@@ -544,6 +540,21 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
         pause_end_with_report(session.end, report_status),
     );
     write_record(run_dir, record).map_err(|e| io_error("write run.json", e))
+}
+
+/// The budget of the agent session (pure): all of `max_usd` while the run has spent
+/// nothing, however small it is (`validate` demands more than 0); otherwise what a resume
+/// merge's resolver left, refused when that is too little to work with.
+fn session_budget(max_usd: f64, spent_usd: f64) -> Result<f64, String> {
+    if spent_usd <= 0.0 {
+        return Ok(max_usd);
+    }
+    let left = max_usd - spent_usd;
+    if left >= MIN_RESOLVER_BUDGET_USD {
+        Ok(left)
+    } else {
+        Err("no budget left after the resume merge".to_owned())
+    }
 }
 
 /// A delivered pause ends the run `Paused` only when the agent answered it with a
@@ -1899,6 +1910,16 @@ mod tests {
         assert!(argv.windows(2).any(|w| w == ["--resume-start", "master"]));
         assert!(!argv.contains(&"--text".to_owned()));
         assert!(!argv.contains(&"--todo".to_owned()));
+    }
+
+    #[test]
+    fn a_small_budget_is_refused_only_after_a_resume_merge_spent_some() {
+        assert_eq!(session_budget(0.2, 0.0), Ok(0.2));
+        assert_eq!(session_budget(10.0, 1.5), Ok(8.5));
+        assert_eq!(
+            session_budget(10.0, 9.9),
+            Err("no budget left after the resume merge".to_owned())
+        );
     }
 
     #[test]
