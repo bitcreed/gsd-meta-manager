@@ -225,7 +225,7 @@ popup's default model and the default spend ceiling and wall clock. The task's f
 line is `Implement backlog item 999.N: <title>`; then comes the item's ROADMAP.md
 section (its `### Phase 999.N:` heading down to the next same-or-higher heading or
 thematic break), or the item directory's `.md` files when ROADMAP.md has no section for
-it, inlined as data between BEGIN/END markers, with control and invisible formatting
+it (only regular files of at most 1 MiB are read, never links), inlined as data between BEGIN/END markers, with control and invisible formatting
 characters removed and capped at 48 KiB behind a visible truncation note. The agent is
 told to delete the `### Phase 999.N:` section from the `## Backlog` section of
 ROADMAP.md, and the `.planning/phases/999.N-*` directory if there is one, if and only

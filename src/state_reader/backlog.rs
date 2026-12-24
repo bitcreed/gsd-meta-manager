@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use super::disk_status::read_document;
+use super::driver_frontmatter::read_run_file_capped;
 use crate::text::Untrusted;
 
 /// One `999.*` directory under a project's `.planning/phases/`.
@@ -283,7 +284,7 @@ fn dir_md_parts(planning_dir: &Path, dir_name: &str) -> Vec<String> {
     md_files(&item_dir)
         .into_iter()
         .filter_map(|md_path| {
-            let body = read_document(&md_path).ok()?;
+            let body = read_item_file(&md_path)?;
             let name = md_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -351,7 +352,7 @@ pub fn backlog_edit_target(
 /// Find the first .md file in a directory and extract its first `# heading`.
 fn find_first_heading(dir: &Path) -> Option<String> {
     let md_path = find_first_md_file(dir)?;
-    let content = read_document(md_path).ok()?;
+    let content = read_item_file(&md_path)?;
     for line in content.lines() {
         let trimmed = line.trim();
         if let Some(heading) = trimmed.strip_prefix("# ") {
@@ -361,13 +362,21 @@ fn find_first_heading(dir: &Path) -> Option<String> {
     None
 }
 
+/// The text of one of an item's [`md_files`]; `None` when it cannot be read, is no
+/// UTF-8 or is larger than 1 MiB. Opened without following a link, so that a file
+/// swapped in after the listing is refused too.
+fn read_item_file(path: &Path) -> Option<String> {
+    String::from_utf8(read_run_file_capped(path).ok()?).ok()
+}
+
 /// Find the first .md file in a directory (alphabetically).
 fn find_first_md_file(dir: &Path) -> Option<std::path::PathBuf> {
     md_files(dir).into_iter().next()
 }
 
-/// Every `.md` file in a directory, sorted by name. Empty when the directory
-/// cannot be read.
+/// Every regular `.md` file in a directory, sorted by name. Empty when the directory
+/// cannot be read. Links do not count: the text goes to the content pane and into a
+/// dispatched prompt, so it has to come from the item's own directory.
 fn md_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(read) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -375,6 +384,7 @@ fn md_files(dir: &Path) -> Vec<PathBuf> {
     let mut entries: Vec<_> = read
         .filter_map(|e| e.ok())
         .filter(|e| e.path().extension().map(|ext| ext == "md").unwrap_or(false))
+        .filter(|e| e.file_type().is_ok_and(|kind| kind.is_file()))
         .collect();
     entries.sort_by_key(|e| e.file_name());
     entries.into_iter().map(|e| e.path()).collect()
@@ -1007,5 +1017,57 @@ Plans:
         assert!(entry.contains("Do it this way."));
         // The same labelling as the content pane.
         assert_eq!(Some(entry), load_backlog_content(&planning, dir));
+    }
+
+    /// One backlog item directory without a ROADMAP.md.
+    fn item_dir(dir_name: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let td = tempfile::TempDir::new().unwrap();
+        let planning = td.path().join(".planning");
+        let item = planning.join("phases").join(dir_name);
+        std::fs::create_dir_all(&item).unwrap();
+        (td, planning, item)
+    }
+
+    fn only_item(planning: &Path) -> BacklogItem {
+        let mut items = parse_backlog_items(planning);
+        assert_eq!(items.len(), 1);
+        assert_eq!(count_backlog_dirs(planning), 1);
+        items.remove(0)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_regular_md_files_of_an_item_are_read() {
+        const DIR: &str = "999.1-some-idea";
+        let (td, planning, item) = item_dir(DIR);
+        let outside = td.path().join("outside.txt");
+        std::fs::write(&outside, "# Elsewhere\n\nOTHER TEXT\n").unwrap();
+        std::os::unix::fs::symlink(&outside, item.join("1-link.md")).unwrap();
+
+        let alone = only_item(&planning);
+        assert_eq!(alone.description.as_raw_for_logic_only(), "Some idea");
+        assert_eq!(alone.path, None);
+        assert_eq!(load_backlog_content(&planning, DIR), None);
+        assert_eq!(backlog_dispatch_entry(&planning, DIR), None);
+
+        let note = item.join("2-note.md");
+        std::fs::write(&note, "# The note\n\nOWN TEXT\n").unwrap();
+        let both = only_item(&planning);
+        assert_eq!(both.description.as_raw_for_logic_only(), "The note");
+        assert_eq!(both.path, Some(note));
+        let content = load_backlog_content(&planning, DIR).unwrap();
+        assert_eq!(content, "── 2-note.md ──\n\n# The note\n\nOWN TEXT");
+        assert_eq!(backlog_dispatch_entry(&planning, DIR), Some(content));
+    }
+
+    #[test]
+    fn an_oversized_md_file_is_left_out() {
+        const DIR: &str = "999.1-some-idea";
+        let (_td, planning, item) = item_dir(DIR);
+        let big = std::fs::File::create(item.join("1-big.md")).unwrap();
+        big.set_len((1 << 20) + 1).unwrap();
+        std::fs::write(item.join("2-note.md"), "small\n").unwrap();
+        let content = load_backlog_content(&planning, DIR).unwrap();
+        assert_eq!(content, "── 2-note.md ──\n\nsmall");
     }
 }
