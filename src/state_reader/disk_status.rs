@@ -453,6 +453,12 @@ fn parse_review_disposition(content: &str) -> Option<ReviewDisposition> {
 /// project cannot make the reader allocate without bound (WR-03). Symlinks are
 /// followed, as before.
 pub(crate) fn read_text_file(path: impl AsRef<Path>) -> std::io::Result<String> {
+    read_text_file_capped(path, READ_TEXT_CAP)
+}
+
+/// [`read_text_file`] with a cap of the caller's choice: exactly `cap` bytes are read,
+/// one byte more is an error.
+pub(crate) fn read_text_file_capped(path: impl AsRef<Path>, cap: u64) -> std::io::Result<String> {
     use std::io::Read;
     let path = path.as_ref();
     #[cfg(unix)]
@@ -477,15 +483,15 @@ pub(crate) fn read_text_file(path: impl AsRef<Path>) -> std::io::Result<String> 
     let too_large =
         || std::io::Error::new(std::io::ErrorKind::InvalidInput, "larger than the read cap");
     let len = file.metadata()?.len();
-    if len > READ_TEXT_CAP {
+    if len > cap {
         return Err(too_large());
     }
     // The length can grow after the check: bound the read itself too. Sized up
     // front, because `Take` gives `read_to_string` no hint and growing the buffer
     // cost more than reading the file (quick 261222-ih3).
     let mut text = String::with_capacity(len as usize + 1);
-    file.take(READ_TEXT_CAP + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > READ_TEXT_CAP {
+    file.take(cap + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > cap {
         return Err(too_large());
     }
     Ok(text)
@@ -2757,6 +2763,12 @@ mod tests {
             read_text_file(&sparse).is_err(),
             "a sparse giant is refused"
         );
+
+        // The same edge at a cap of the caller's choice.
+        let small = dir.path().join("small.md");
+        fs::write(&small, "x".repeat(10)).unwrap();
+        assert_eq!(read_text_file_capped(&small, 10).unwrap().len(), 10);
+        assert!(read_text_file_capped(&small, 9).is_err());
     }
 
     #[test]

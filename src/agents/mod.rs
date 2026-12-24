@@ -9,8 +9,9 @@
 //!   `tests/agents_scan.rs::no_file_under_src_agents_writes_reads_proc_or_spawns`,
 //!   which walks this directory at runtime.
 //! * **No `worktree prune`, no fetch, no gc, no ref write, no index refresh.**
-//!   Every git call goes through `git_ops::git_read_raw`, which takes no
-//!   optional lock (D-B02). A `prunable` worktree is reported, never pruned.
+//!   Every git call is one of `git_ops`' reads, which take no optional lock
+//!   (D-B02) and run in a worktree only when it is the project's own. A
+//!   `prunable` worktree is reported, never pruned.
 //! * **`src/agents` performs no process inspection itself, and no runtime
 //!   invocation** (D-B03): state comes from git reads and file stats, never
 //!   from running Claude, Codex or GSD. On Linux an optional process snapshot,
@@ -469,7 +470,7 @@ pub fn scan_project_with_probe(
         .zip(claims)
         .filter(|(wt, claim)| wt.agent_pattern || claim.is_some())
         .map(|(wt, claim)| {
-            let (commits_ahead, dirty) = worktrees::worktree_counts(wt, base_sha);
+            let (commits_ahead, dirty) = worktrees::worktree_counts(project_root, wt, base_sha);
             let facts = claim.as_ref().map(|(_, facts)| facts);
             // Attribution BEFORE classification: the plan is what the SUMMARY
             // check (and so `Finished`) is keyed on.
@@ -483,7 +484,7 @@ pub fn scan_project_with_probe(
             let plan = waves::attribute_with(identity, description, branch_plan, None, None)
                 .or_else(|| {
                     let scope = base_sha
-                        .map(|base| worktrees::commit_subjects(wt, base))
+                        .map(|base| worktrees::commit_subjects(project_root, wt, base))
                         .and_then(|subjects| waves::commit_scope_plan_with(identity, &subjects));
                     waves::attribute_with(
                         identity,

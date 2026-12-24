@@ -204,6 +204,11 @@ The steps that check out the agent's commits (the credential-scan worktree) addi
 your global and system git configuration switched off, so a committed `.gitattributes` cannot
 activate a filter driver you defined there (git-lfs, for example).
 
+The dashboard reads an agent worktree only when the worktree's `.git` file leads into the project's
+own git directory and the worktree has no git configuration of its own (`config.worktree`, which git
+reads only in a repository that sets `extensions.worktreeConfig`). Otherwise its commit and change
+counts show `?`.
+
 **Large checkouts.** The nested-repository walk visits at most 1,000,000 directory entries. A
 checkout that exceeds it is scanned only in part. That is reported as `scan-truncated` and parks
 the push when the walk was complete at launch (the agent made the checkout that large). When the
