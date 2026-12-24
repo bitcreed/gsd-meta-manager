@@ -124,7 +124,7 @@ pub mod location;
 pub mod tmux;
 
 pub use location::{
-    locate_sessions, LocatedEntry, LocationLookup, PaneLocation, ResolvedLocations,
+    locate_sessions, LocatedEntry, LocationLookup, PaneLocation, ReadMemo, ResolvedLocations,
     SessionLocation, SessionLocationCache,
 };
 
@@ -484,11 +484,13 @@ pub trait MultiplexerBackend: Sync {
     /// without the act. The Sessions tab's location column is built on it, and
     /// `focus` is rebuilt on the same join, so the two cannot disagree. Like
     /// `focus`, it answers [`MuxError::NotFound`] when the session is not here
-    /// and [`MuxError::Unsupported`] by default.
+    /// and [`MuxError::Unsupported`] by default. What it reads goes through `memo`,
+    /// so that many sessions on one server cost one listing.
     fn locate_session(
         &self,
         _env: &EnvSnapshot,
         _session: &ClaudeSession,
+        _memo: &ReadMemo,
     ) -> Result<PaneLocation, MuxError> {
         Err(MuxError::Unsupported(format!(
             "{} cannot locate a session",
@@ -523,11 +525,13 @@ pub trait MultiplexerBackend: Sync {
     /// Find the pane that shows one of `ttys` and select nothing: the reveal
     /// step's lookup ([`MultiplexerBackend::focus_tty`]) without the select. The
     /// Sessions tab's `via` part is built on it. Returns the pane's address in
-    /// this backend's own terms. The default is [`MuxError::Unsupported`].
+    /// this backend's own terms. What it reads goes through `memo`, as in
+    /// [`MultiplexerBackend::locate_session`]. The default is [`MuxError::Unsupported`].
     fn locate_tty(
         &self,
         _env: &EnvSnapshot,
         _ttys: &[String],
+        _memo: &ReadMemo,
     ) -> Result<crate::text::Untrusted, MuxError> {
         Err(MuxError::Unsupported(format!(
             "{} cannot locate a client terminal",
@@ -1137,6 +1141,7 @@ fn reveal_targets<'a>(
     winner: &Detected,
     backends: &'a [Detected],
     procfs: &ProcFs,
+    memo: &ReadMemo,
 ) -> Option<(Vec<&'a Detected>, Vec<String>)> {
     let winner_name = winner.backend.name();
     let others: Vec<&Detected> = backends
@@ -1146,7 +1151,9 @@ fn reveal_targets<'a>(
     if others.is_empty() {
         return None;
     }
-    let ttys = winner.backend.client_ttys(&|comm| procfs.scan(comm))?;
+    let ttys = winner
+        .backend
+        .client_ttys(&|comm| memo.scan(comm, |comm| procfs.scan(comm)))?;
     Some((others, ttys))
 }
 
@@ -1178,7 +1185,8 @@ fn reveal_client(
     mut outcome: FocusOutcome,
 ) -> FocusOutcome {
     let winner_name = winner.backend.name();
-    let Some((others, ttys)) = reveal_targets(winner, &plan.backends, procfs) else {
+    let fresh = ReadMemo::default();
+    let Some((others, ttys)) = reveal_targets(winner, &plan.backends, procfs, &fresh) else {
         return outcome;
     };
 

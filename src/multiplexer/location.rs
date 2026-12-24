@@ -13,12 +13,69 @@
 //! [`SessionLocationCache`]. The Sessions tab only reads that cache.
 
 use super::{
-    plan_focus, reveal_targets, Detected, EnvSnapshot, MatchedBy, MultiplexerBackend, ProcFs,
-    REGISTRY,
+    plan_focus, reveal_targets, Detected, EnvSnapshot, MatchedBy, MultiplexerBackend, MuxError,
+    ProcEntry, ProcFs, REGISTRY,
 };
 use crate::session_detector::ClaudeSession;
 use crate::text::Untrusted;
+use std::cell::RefCell;
 use std::collections::HashMap;
+
+/// What the multiplexers and `/proc` answered so far in ONE run.
+///
+/// Every session of one server asks for the same listing and the same process scan,
+/// and [`locate_sessions`] runs every few seconds, so one run asks once and reads the
+/// answers from here. An error is an answer too: a server that does not reply is waited
+/// for once, not once per session.
+///
+/// A memo never outlives the run it was made for. A user's focus takes a fresh one, so
+/// it cannot act on an old listing. Only reads go through it, never a call that selects,
+/// switches or opens something.
+#[derive(Default)]
+pub struct ReadMemo {
+    reads: RefCell<HashMap<ReadKey, Result<String, MuxError>>>,
+    scans: RefCell<HashMap<String, Vec<ProcEntry>>>,
+}
+
+/// Backend, socket (`None`: the tool's own default) and arguments of a read command.
+type ReadKey = (&'static str, Option<String>, Vec<String>);
+
+impl ReadMemo {
+    /// The answer of the read command `args` of `backend` on `socket`, from `run` when it
+    /// was not asked before.
+    pub(crate) fn read(
+        &self,
+        backend: &'static str,
+        socket: Option<&str>,
+        args: &[&str],
+        run: impl FnOnce() -> Result<String, MuxError>,
+    ) -> Result<String, MuxError> {
+        let args = args.iter().map(|arg| (*arg).to_string()).collect();
+        let key = (backend, socket.map(str::to_string), args);
+        if let Some(known) = self.reads.borrow().get(&key) {
+            return known.clone();
+        }
+        let answer = run();
+        self.reads.borrow_mut().insert(key, answer.clone());
+        answer
+    }
+
+    /// The processes named `comm`, from `scan` when they were not asked for before.
+    pub(crate) fn scan(
+        &self,
+        comm: &str,
+        scan: impl FnOnce(&str) -> Vec<ProcEntry>,
+    ) -> Vec<ProcEntry> {
+        if let Some(known) = self.scans.borrow().get(comm) {
+            return known.clone();
+        }
+        let found = scan(comm);
+        self.scans
+            .borrow_mut()
+            .insert(comm.to_string(), found.clone());
+        found
+    }
+}
 
 /// One pane a session was found in. The target is tool output (a tmux session
 /// name is whatever its owner typed), so it is [`Untrusted`] and only ever drawn
@@ -123,6 +180,7 @@ pub(crate) fn locate_with_procs(
     env: &EnvSnapshot,
     session: &ClaudeSession,
     procfs: &ProcFs,
+    memo: &ReadMemo,
 ) -> Option<SessionLocation> {
     for detected in backends {
         let name = detected.backend.name();
@@ -130,9 +188,9 @@ pub(crate) fn locate_with_procs(
             tracing::debug!(backend = name, reason = %why, "location: backend unreachable");
             continue;
         }
-        match detected.backend.locate_session(env, session) {
+        match detected.backend.locate_session(env, session, memo) {
             Ok(pane) => {
-                let via = locate_via(detected, backends, env, procfs);
+                let via = locate_via(detected, backends, env, procfs, memo);
                 return Some(SessionLocation { pane, via });
             }
             Err(e) => {
@@ -152,14 +210,15 @@ fn locate_via(
     backends: &[Detected],
     env: &EnvSnapshot,
     procfs: &ProcFs,
+    memo: &ReadMemo,
 ) -> Option<PaneLocation> {
-    let (others, ttys) = reveal_targets(winner, backends, procfs)?;
+    let (others, ttys) = reveal_targets(winner, backends, procfs, memo)?;
     if ttys.is_empty() {
         return None;
     }
     others
         .iter()
-        .find_map(|other| match other.backend.locate_tty(env, &ttys) {
+        .find_map(|other| match other.backend.locate_tty(env, &ttys, memo) {
             Ok(target) => Some(PaneLocation {
                 backend: other.backend.name(),
                 target,
@@ -178,7 +237,7 @@ fn locate_via(
 
 /// [`locate_sessions`] with its inputs explicit: the `/proc` to read, the
 /// registry, the TUI's own environment and pid. Per session it builds the same
-/// plan `focus_message_in` builds.
+/// plan `focus_message_in` builds. All sessions share one [`ReadMemo`].
 pub(crate) fn locate_sessions_in(
     procfs: &ProcFs,
     registry: &[&'static dyn MultiplexerBackend],
@@ -187,12 +246,13 @@ pub(crate) fn locate_sessions_in(
     sessions: &[ClaudeSession],
 ) -> ResolvedLocations {
     let tui_ancestry = procfs.chain(tui_pid);
+    let memo = ReadMemo::default();
     sessions
         .iter()
         .map(|session| {
             let context = procfs.session_context(session.pid);
             let plan = plan_focus(registry, tui_env, &tui_ancestry, &context);
-            let location = locate_with_procs(&plan.backends, &plan.env, session, procfs);
+            let location = locate_with_procs(&plan.backends, &plan.env, session, procfs, &memo);
             (
                 session.pid,
                 LocatedEntry {
@@ -223,7 +283,7 @@ pub fn locate_sessions(sessions: &[ClaudeSession]) -> ResolvedLocations {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multiplexer::{Detection, FocusOutcome, MuxError};
+    use crate::multiplexer::{Detection, FocusOutcome};
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -277,6 +337,7 @@ mod tests {
             &self,
             _env: &EnvSnapshot,
             _session: &ClaudeSession,
+            _memo: &ReadMemo,
         ) -> Result<PaneLocation, MuxError> {
             *self.asked.lock().unwrap() += 1;
             self.answer.clone()
@@ -406,6 +467,7 @@ mod tests {
             &EnvSnapshot::default(),
             &session(1, None),
             &ProcFs::none(),
+            &ReadMemo::default(),
         )
         .expect("the second backend finds it");
         assert_eq!(found.pane.backend, "second");
@@ -433,9 +495,163 @@ mod tests {
             &EnvSnapshot::default(),
             &session(1, None),
             &ProcFs::none(),
+            &ReadMemo::default(),
         )
         .expect("the reachable backend answers");
         assert_eq!(found.pane.backend, "open");
         assert_eq!(*blocked.asked.lock().unwrap(), 0, "never asked");
+    }
+
+    #[test]
+    fn the_process_scan_runs_once_per_name_and_run() {
+        let entry = |pid: u32, comm: &str| ProcEntry {
+            pid,
+            comm: comm.to_string(),
+            argv: Vec::new(),
+            tty: None,
+        };
+        let scans = std::cell::Cell::new(0);
+        let scan = |comm: &str| {
+            scans.set(scans.get() + 1);
+            vec![entry(scans.get(), comm)]
+        };
+        let memo = ReadMemo::default();
+        assert_eq!(memo.scan("herdr", scan), [entry(1, "herdr")]);
+        assert_eq!(memo.scan("herdr", scan), [entry(1, "herdr")]);
+        assert_eq!(memo.scan("other", scan), [entry(2, "other")]);
+        assert_eq!(ReadMemo::default().scan("herdr", scan), [entry(3, "herdr")]);
+    }
+
+    /// Another server, socket or argument is another question.
+    #[test]
+    fn an_answer_is_reused_for_the_same_question_only() {
+        let memo = ReadMemo::default();
+        let asked = std::cell::Cell::new(0);
+        let ask = |backend, socket, args: &[&str]| {
+            let run = || {
+                asked.set(asked.get() + 1);
+                Ok(asked.get().to_string())
+            };
+            memo.read(backend, socket, args, run).unwrap()
+        };
+        assert_eq!(ask("tmux", Some("/a"), &["list-panes"]), "1");
+        assert_eq!(ask("tmux", Some("/a"), &["list-panes"]), "1");
+        assert_eq!(ask("tmux", Some("/b"), &["list-panes"]), "2");
+        assert_eq!(ask("tmux", None, &["list-panes"]), "3");
+        assert_eq!(ask("herdr", Some("/a"), &["list-panes"]), "4");
+        assert_eq!(ask("tmux", Some("/a"), &["list-panes", "-a"]), "5");
+    }
+
+    // ---- one run asks once ------------------------------------------------
+
+    #[cfg(unix)]
+    mod one_run {
+        use super::*;
+        use crate::multiplexer::fixtures::{
+            claude, pane_list_json, tmux_call, FakeProc, World, HERDR_SOCKET, LIST_PANES_ARGS,
+            TMUX_SOCKET,
+        };
+
+        const TUI: u32 = 100;
+
+        /// Two sessions under one herdr server, whose client is a tmux pane, and one
+        /// session in a pane of the same tmux server.
+        fn three_sessions() -> (FakeProc, Vec<ClaudeSession>) {
+            let proc = FakeProc::new();
+            let herdr_env = format!("HERDR_SOCKET_PATH={HERDR_SOCKET}");
+            let herdr_env = ["HERDR_ENV=1", herdr_env.as_str()];
+            let tmux_env = format!("TMUX={TMUX_SOCKET},50,0");
+            proc.process(1, "systemd", 0, &[], &[], None)
+                .process(40, "herdr", 1, &["herdr", "server"], &[], Some("/dev/null"))
+                .process(
+                    41,
+                    "claude",
+                    40,
+                    &["claude"],
+                    &herdr_env,
+                    Some("/dev/pts/3"),
+                )
+                .process(
+                    42,
+                    "claude",
+                    40,
+                    &["claude"],
+                    &herdr_env,
+                    Some("/dev/pts/4"),
+                )
+                .process(50, "tmux: server", 1, &["tmux"], &[], None)
+                .process(51, "herdr", 50, &["herdr"], &[], Some("/dev/pts/13"))
+                .process(
+                    52,
+                    "claude",
+                    50,
+                    &["claude"],
+                    &[&tmux_env],
+                    Some("/dev/pts/21"),
+                )
+                .process(TUI, "gsd-meta-manager", 50, &[], &[], Some("/dev/pts/8"));
+            let sessions = vec![
+                claude(41, Some("sid-1"), Some("pts/3")),
+                claude(42, Some("sid-2"), Some("pts/4")),
+                claude(52, None, Some("pts/21")),
+            ];
+            (proc, sessions)
+        }
+
+        #[test]
+        fn one_locate_run_asks_each_multiplexer_once() {
+            let (proc, sessions) = three_sessions();
+            let panes = pane_list_json(&[("w1:p1", "w1:t1", "sid-1"), ("w1:p2", "w1:t2", "sid-2")]);
+            let world = World::new(&panes, "/dev/pts/13 0:0.0\n/dev/pts/21 0:1.0\n");
+            let tui_env = EnvSnapshot::from_pairs(&[("TMUX", &format!("{TMUX_SOCKET},50,0"))]);
+            let locate = || {
+                world.run(|| {
+                    let found = locate_sessions_in(
+                        &proc.procfs(),
+                        &world.registry(),
+                        &tui_env,
+                        TUI,
+                        &sessions,
+                    );
+                    let label = |s: &ClaudeSession| {
+                        let location = found[&s.pid].location.as_ref();
+                        location.map_or_else(|| "-".to_string(), SessionLocation::label)
+                    };
+                    sessions.iter().map(label).collect::<Vec<_>>().join(", ")
+                })
+            };
+            let once = [
+                format!("herdr pane list sock={HERDR_SOCKET}"),
+                tmux_call(Some(TMUX_SOCKET), LIST_PANES_ARGS),
+            ];
+            // The log starts anew with every run: the second one asks again.
+            for run in ["first", "second"] {
+                let (labels, calls) = locate();
+                assert_eq!(
+                    labels,
+                    "herdr w1:p1 (via tmux 0:0.0), herdr w1:p2 (via tmux 0:0.0), tmux 0:1.0",
+                    "{run} run"
+                );
+                assert_eq!(calls, once, "{run} run");
+            }
+        }
+
+        #[test]
+        fn a_failed_listing_is_asked_once_per_run() {
+            let (_, sessions) = three_sessions();
+            let world = World::new("", "");
+            world.fail("list-panes");
+            let env = EnvSnapshot::from_pairs(&[("TMUX", &format!("{TMUX_SOCKET},50,0"))]);
+            let memo = ReadMemo::default();
+            for session in &sessions {
+                assert_eq!(
+                    world.tmux.locate_session(&env, session, &memo),
+                    Err(MuxError::Failed(
+                        "tmux list-panes exited exit status: 1: list-panes refused".to_string()
+                    ))
+                );
+            }
+            assert_eq!(world.calls().len(), 1, "{:?}", world.calls());
+        }
     }
 }

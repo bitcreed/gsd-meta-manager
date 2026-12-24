@@ -73,7 +73,7 @@
 
 use super::{
     proc_chain, Detection, EnvSnapshot, ExecArgv, FocusOutcome, MatchedBy, MultiplexerBackend,
-    MuxError, PaneLocation, ProcEntry, ProcScan, CLI_LIMIT,
+    MuxError, PaneLocation, ProcEntry, ProcScan, ReadMemo, CLI_LIMIT,
 };
 use crate::bounded_output::output_within;
 use crate::session_detector::{ClaudeSession, SessionKind};
@@ -222,8 +222,9 @@ impl MultiplexerBackend for HerdrBackend {
         &self,
         env: &EnvSnapshot,
         session: &ClaudeSession,
+        memo: &ReadMemo,
     ) -> Result<PaneLocation, MuxError> {
-        let (panes, index, by) = self.join_session(env, session)?;
+        let (panes, index, by) = self.join_session(env, session, memo)?;
         let pane_id = validate_id(&panes[index].pane_id)?;
         Ok(PaneLocation {
             backend: self.name(),
@@ -241,7 +242,7 @@ impl MultiplexerBackend for HerdrBackend {
         _viewer: &EnvSnapshot,
         session: &ClaudeSession,
     ) -> Result<FocusOutcome, MuxError> {
-        let (panes, index, by) = self.join_session(env, session)?;
+        let (panes, index, by) = self.join_session(env, session, &ReadMemo::default())?;
         let pane = &panes[index];
 
         let pane_id = validate_id(&pane.pane_id)?;
@@ -538,10 +539,26 @@ impl HerdrBackend {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
+    /// [`HerdrBackend::herdr_cli`] for the two reads, asked once per `memo`.
+    fn herdr_read(
+        &self,
+        env: &EnvSnapshot,
+        args: &[&str],
+        memo: &ReadMemo,
+    ) -> Result<String, MuxError> {
+        let socket = env.get("HERDR_SOCKET_PATH");
+        memo.read(self.name(), socket, args, || self.herdr_cli(env, args))
+    }
+
     /// `herdr pane process-info --pane <id>`, parsed. `id` must already have
     /// passed [`validate_id`].
-    fn process_info(&self, env: &EnvSnapshot, id: &str) -> Result<ProcessInfo, MuxError> {
-        let out = self.herdr_cli(env, &["pane", "process-info", "--pane", id])?;
+    fn process_info(
+        &self,
+        env: &EnvSnapshot,
+        id: &str,
+        memo: &ReadMemo,
+    ) -> Result<ProcessInfo, MuxError> {
+        let out = self.herdr_read(env, &["pane", "process-info", "--pane", id], memo)?;
         parse_process_info(&out)
     }
 
@@ -556,8 +573,9 @@ impl HerdrBackend {
         &self,
         env: &EnvSnapshot,
         session: &ClaudeSession,
+        memo: &ReadMemo,
     ) -> Result<(Vec<HerdrPane>, usize, MatchedBy), MuxError> {
-        let listing = self.herdr_cli(env, &["pane", "list"])?;
+        let listing = self.herdr_read(env, &["pane", "list"], memo)?;
         let panes = parse_pane_list(&listing)?;
 
         let session_id = session
@@ -583,7 +601,7 @@ impl HerdrBackend {
                         unprobed.push(candidate);
                         continue;
                     };
-                    match self.process_info(env, id) {
+                    match self.process_info(env, id, memo) {
                         Ok(info) => probed.push((*candidate, info)),
                         // One dead pane must not block focusing the others.
                         Err(e) => {
@@ -1287,7 +1305,7 @@ mod tests {
         assert!(own.tab_id.is_some(), "a pane carries its tab id");
 
         let info = HERDR
-            .process_info(&env, validate_id(&own_pane).unwrap())
+            .process_info(&env, validate_id(&own_pane).unwrap(), &ReadMemo::default())
             .expect("herdr pane process-info");
         assert!(
             !info.foreground_pids.is_empty(),

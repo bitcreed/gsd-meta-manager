@@ -37,7 +37,7 @@
 
 use super::{
     Detection, EnvSnapshot, ExecArgv, FocusOutcome, MatchedBy, MultiplexerBackend, MuxError,
-    PaneLocation, CLI_LIMIT,
+    PaneLocation, ReadMemo, CLI_LIMIT,
 };
 use crate::bounded_output::output_within;
 use crate::session_detector::ClaudeSession;
@@ -207,19 +207,26 @@ impl TmuxBackend {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    /// `tmux list-panes -a` as [`PANE_FORMAT`] lines.
-    fn list_panes(&self, env: &EnvSnapshot) -> Result<String, MuxError> {
-        self.run(env, &["list-panes", "-a", "-F", PANE_FORMAT])
+    /// `tmux list-panes -a` as [`PANE_FORMAT`] lines, asked once per `memo`.
+    fn list_panes(&self, env: &EnvSnapshot, memo: &ReadMemo) -> Result<String, MuxError> {
+        let args = ["list-panes", "-a", "-F", PANE_FORMAT];
+        let socket = env.get("TMUX").and_then(socket_of);
+        memo.read(self.name(), socket, &args, || self.run(env, &args))
     }
 
     /// Find the pane whose tty is the session's. Every reason string is byte-identical
     /// to the one `switch_to_session` produced.
-    fn session_pane(&self, env: &EnvSnapshot, session: &ClaudeSession) -> Result<Pane, MuxError> {
+    fn session_pane(
+        &self,
+        env: &EnvSnapshot,
+        session: &ClaudeSession,
+        memo: &ReadMemo,
+    ) -> Result<Pane, MuxError> {
         let tty = session
             .tty
             .as_ref()
             .ok_or_else(|| MuxError::NotFound("Session has no TTY recorded".to_string()))?;
-        let listing = self.list_panes(env)?;
+        let listing = self.list_panes(env, memo)?;
         find_pane_target(&listing, std::slice::from_ref(tty)).ok_or_else(|| {
             MuxError::NotFound(format!(
                 "TTY {tty} not found in any tmux pane (session may have exited)"
@@ -228,8 +235,13 @@ impl TmuxBackend {
     }
 
     /// Find the pane that shows one of `ttys`.
-    fn tty_pane(&self, env: &EnvSnapshot, ttys: &[String]) -> Result<Pane, MuxError> {
-        let listing = self.list_panes(env)?;
+    fn tty_pane(
+        &self,
+        env: &EnvSnapshot,
+        ttys: &[String],
+        memo: &ReadMemo,
+    ) -> Result<Pane, MuxError> {
+        let listing = self.list_panes(env, memo)?;
         find_pane_target(&listing, ttys)
             .ok_or_else(|| MuxError::NotFound("no tmux pane shows that terminal".to_string()))
     }
@@ -332,8 +344,9 @@ impl MultiplexerBackend for TmuxBackend {
         &self,
         env: &EnvSnapshot,
         session: &ClaudeSession,
+        memo: &ReadMemo,
     ) -> Result<PaneLocation, MuxError> {
-        let pane = self.session_pane(env, session)?;
+        let pane = self.session_pane(env, session, memo)?;
         Ok(PaneLocation {
             backend: self.name(),
             target: Untrusted::from_untrusted_source(pane.target),
@@ -350,14 +363,20 @@ impl MultiplexerBackend for TmuxBackend {
         viewer: &EnvSnapshot,
         session: &ClaudeSession,
     ) -> Result<FocusOutcome, MuxError> {
-        self.show(env, viewer, &self.session_pane(env, session)?)
+        let pane = self.session_pane(env, session, &ReadMemo::default())?;
+        self.show(env, viewer, &pane)
     }
 
     /// Find the pane that shows one of `ttys` and select nothing: the lookup
     /// [`TmuxBackend::focus_tty`] runs. Same exact-tty rule as
     /// [`TmuxBackend::locate_session`].
-    fn locate_tty(&self, env: &EnvSnapshot, ttys: &[String]) -> Result<Untrusted, MuxError> {
-        let pane = self.tty_pane(env, ttys)?;
+    fn locate_tty(
+        &self,
+        env: &EnvSnapshot,
+        ttys: &[String],
+        memo: &ReadMemo,
+    ) -> Result<Untrusted, MuxError> {
+        let pane = self.tty_pane(env, ttys, memo)?;
         Ok(Untrusted::from_untrusted_source(pane.target))
     }
 
@@ -369,7 +388,8 @@ impl MultiplexerBackend for TmuxBackend {
         viewer: &EnvSnapshot,
         ttys: &[String],
     ) -> Result<FocusOutcome, MuxError> {
-        self.show(env, viewer, &self.tty_pane(env, ttys)?)
+        let pane = self.tty_pane(env, ttys, &ReadMemo::default())?;
+        self.show(env, viewer, &pane)
     }
 
     /// Open `argv` as a new window on the running tmux server, in `cwd`.
