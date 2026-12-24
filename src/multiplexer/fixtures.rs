@@ -153,15 +153,20 @@ pub(crate) struct World {
 }
 
 impl World {
-    /// `pane_list`: what `herdr pane list` prints. `list_panes`: what
-    /// `tmux list-panes -a -F ...` prints.
+    /// `pane_list`: what `herdr pane list` prints. `list_panes`: the panes
+    /// `tmux list-panes` prints, as short `<tty> <session:window.pane>` lines (see
+    /// [`list_panes_output`]).
     #[cfg(unix)]
     pub(crate) fn new(pane_list: &str, list_panes: &str) -> Self {
         let guard = exec_lock();
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("log");
         std::fs::write(dir.path().join("pane_list.json"), pane_list).expect("pane list");
-        std::fs::write(dir.path().join("list_panes.txt"), list_panes).expect("list-panes");
+        std::fs::write(
+            dir.path().join("list_panes.txt"),
+            list_panes_output(list_panes),
+        )
+        .expect("list-panes");
 
         let herdr_script = format!(
             "#!/bin/sh\n\
@@ -251,4 +256,25 @@ pub(crate) fn tmux_call(socket: Option<&str>, rest: &str) -> String {
 /// The `list-panes` call the tmux backend makes (the format string is the
 /// backend's, pinned here so a drift shows up).
 pub(crate) const LIST_PANES_ARGS: &str =
-    "list-panes -a -F #{pane_tty} #{session_name}:#{window_index}.#{pane_index}";
+    "list-panes -a -F #{pane_tty} #{pane_id} #{session_id} #{session_attached} \
+     #{session_name}:#{window_index}.#{pane_index}";
+
+/// The `list-panes` output for short `<tty> <session:window.pane>` lines. The pane
+/// ids are made up: `%1` for the first line, `%2` for the second and so on. So are
+/// the session ids: `$0` for the first name, `$1` for the next new one. Every
+/// session is attached to one terminal.
+pub(crate) fn list_panes_output(short: &str) -> String {
+    let mut sessions: Vec<&str> = Vec::new();
+    let mut out = String::new();
+    for (index, line) in short.lines().enumerate() {
+        let (tty, target) = line.split_once(' ').expect("<tty> <target>");
+        let name = target.rsplit_once(':').expect("session:window.pane").0;
+        let session = sessions.iter().position(|known| *known == name);
+        let session = session.unwrap_or_else(|| {
+            sessions.push(name);
+            sessions.len() - 1
+        });
+        out.push_str(&format!("{tty} %{} ${session} 1 {target}\n", index + 1));
+    }
+    out
+}

@@ -66,35 +66,42 @@ fn pane_tty_matches(pane_tty: &str, session_tty: &str) -> bool {
     strip_dev_prefix(pane_tty) == session
 }
 
-/// Pick the `session:window.pane` target of the first `tmux list-panes -a`
-/// line (format `#{pane_tty} <target>`) whose pane TTY matches `session_tty`.
-/// The target is the rest of the line after the first space, so a session
-/// name containing spaces is kept whole. Lines without a target are skipped.
-fn find_pane_target<'a>(list_panes_stdout: &'a str, session_tty: &str) -> Option<&'a str> {
-    for line in list_panes_stdout.lines() {
-        let mut parts = line.splitn(2, ' ');
-        let pane_tty = parts.next().unwrap_or("");
-        let target = match parts.next() {
-            Some(t) => t,
-            None => continue,
-        };
-        if pane_tty_matches(pane_tty, session_tty) {
-            return Some(target);
-        }
-    }
-    None
+/// What [`TmuxBackend::list_panes`] asks for, one line per pane. The readable target
+/// comes last, because a session name can contain spaces.
+const PANE_FORMAT: &str = "#{pane_tty} #{pane_id} #{session_id} #{session_attached} \
+                           #{session_name}:#{window_index}.#{pane_index}";
+
+/// Is `id` a tmux pane id: `%` and digits? Only such a value is used as a target.
+fn is_pane_id(id: &str) -> bool {
+    id.strip_prefix('%')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Like [`find_pane_target`] for several candidate ttys: the first
-/// `list-panes` line, in tmux's own order, whose pane tty matches ANY of
-/// `ttys`. The order is the listing's, never the order of `ttys`, so the pick
-/// is deterministic for a given tmux state.
-fn find_pane_target_any<'a>(list_panes_stdout: &'a str, ttys: &[String]) -> Option<&'a str> {
-    list_panes_stdout.lines().find_map(|line| {
-        let (pane_tty, target) = line.split_once(' ')?;
-        ttys.iter()
-            .any(|tty| pane_tty_matches(pane_tty, tty))
-            .then_some(target)
+/// One pane of a [`PANE_FORMAT`] listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pane {
+    /// `%<n>`. Every tmux command is addressed with it: a target built from names is
+    /// ambiguous, because a session name can contain `:` and `.`.
+    id: String,
+    /// `session:window.pane`, for the reader only.
+    target: String,
+}
+
+/// The first pane of the listing, in tmux's own order, whose tty matches ANY of
+/// `ttys` ([`pane_tty_matches`]). The order is the listing's, never the order of
+/// `ttys`, so the pick is deterministic for a given tmux state. Lines without all
+/// the fields are skipped.
+fn find_pane_target(listing: &str, ttys: &[String]) -> Option<Pane> {
+    listing.lines().find_map(|line| {
+        let mut fields = line.splitn(5, ' ');
+        let (tty, id) = (fields.next()?, fields.next()?);
+        let (_session, _attached) = (fields.next()?, fields.next()?);
+        let target = fields.next()?;
+        let found = is_pane_id(id) && ttys.iter().any(|wanted| pane_tty_matches(tty, wanted));
+        found.then(|| Pane {
+            id: id.to_string(),
+            target: target.to_string(),
+        })
     })
 }
 
@@ -127,15 +134,10 @@ impl TmuxBackend {
         command
     }
 
-    /// `tmux list-panes -a` as `#{pane_tty} <session:window.pane>` lines.
+    /// `tmux list-panes -a` as [`PANE_FORMAT`] lines.
     fn list_panes(&self, env: &EnvSnapshot) -> Result<String, MuxError> {
         let mut command = self.focus_command(env);
-        command.args([
-            "list-panes",
-            "-a",
-            "-F",
-            "#{pane_tty} #{session_name}:#{window_index}.#{pane_index}",
-        ]);
+        command.args(["list-panes", "-a", "-F", PANE_FORMAT]);
         let output = output_within(&mut command, CLI_LIMIT)
             .map_err(|e| MuxError::Failed(format!("tmux list-panes failed: {e}")))?;
 
@@ -149,12 +151,34 @@ impl TmuxBackend {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    /// Select the window, then the pane, of `target`. Best-effort: even if
+    /// Find the pane whose tty is the session's. Every reason string is byte-identical
+    /// to the one `switch_to_session` produced.
+    fn session_pane(&self, env: &EnvSnapshot, session: &ClaudeSession) -> Result<Pane, MuxError> {
+        let tty = session
+            .tty
+            .as_ref()
+            .ok_or_else(|| MuxError::NotFound("Session has no TTY recorded".to_string()))?;
+        let listing = self.list_panes(env)?;
+        find_pane_target(&listing, std::slice::from_ref(tty)).ok_or_else(|| {
+            MuxError::NotFound(format!(
+                "TTY {tty} not found in any tmux pane (session may have exited)"
+            ))
+        })
+    }
+
+    /// Find the pane that shows one of `ttys`.
+    fn tty_pane(&self, env: &EnvSnapshot, ttys: &[String]) -> Result<Pane, MuxError> {
+        let listing = self.list_panes(env)?;
+        find_pane_target(&listing, ttys)
+            .ok_or_else(|| MuxError::NotFound("no tmux pane shows that terminal".to_string()))
+    }
+
+    /// Select the window, then the pane, of `pane`. Best-effort: even if
     /// select-pane errors, select-window is the primary effect the user notices.
-    fn select(&self, env: &EnvSnapshot, target: &str) {
+    fn select(&self, env: &EnvSnapshot, pane: &Pane) {
         for verb in ["select-window", "select-pane"] {
             let mut command = self.focus_command(env);
-            let _ = output_within(command.args([verb, "-t", target]), CLI_LIMIT);
+            let _ = output_within(command.args([verb, "-t", &pane.id]), CLI_LIMIT);
         }
     }
 }
@@ -182,43 +206,28 @@ impl MultiplexerBackend for TmuxBackend {
     }
 
     /// Find the tmux pane whose tty is the session's, and select nothing: the
-    /// join [`TmuxBackend::focus`] runs. Every reason string is byte-identical to
-    /// the one `switch_to_session` produced. The server is the one `env`'s
-    /// `$TMUX` names (see the module docs).
+    /// join [`TmuxBackend::focus`] runs. The server is the one `env`'s `$TMUX`
+    /// names (see the module docs).
     fn locate_session(
         &self,
         env: &EnvSnapshot,
         session: &ClaudeSession,
     ) -> Result<PaneLocation, MuxError> {
-        let tty = session
-            .tty
-            .as_ref()
-            .ok_or_else(|| MuxError::NotFound("Session has no TTY recorded".to_string()))?;
-
-        let stdout = self.list_panes(env)?;
-        if let Some(target) = find_pane_target(&stdout, tty) {
-            return Ok(PaneLocation {
-                backend: self.name(),
-                target: Untrusted::from_untrusted_source(target.to_string()),
-                by: MatchedBy::Tty,
-            });
-        }
-
-        Err(MuxError::NotFound(format!(
-            "TTY {} not found in any tmux pane (session may have exited)",
-            tty
-        )))
+        let pane = self.session_pane(env, session)?;
+        Ok(PaneLocation {
+            backend: self.name(),
+            target: Untrusted::from_untrusted_source(pane.target),
+            by: MatchedBy::Tty,
+        })
     }
 
     /// Switch the focused tmux pane to the given Claude session: locate it, then
     /// select. Detection already gated on `$TMUX`, so there is no `in_tmux`
     /// check here.
     fn focus(&self, env: &EnvSnapshot, session: &ClaudeSession) -> Result<FocusOutcome, MuxError> {
-        let location = self.locate_session(env, session)?;
-        // Question 2 of `Untrusted`'s doc: the target becomes an argv element.
-        self.select(env, location.target.as_raw_for_logic_only());
+        self.select(env, &self.session_pane(env, session)?);
         Ok(FocusOutcome {
-            by: location.by,
+            by: MatchedBy::Tty,
             partial: None,
         })
     }
@@ -227,20 +236,14 @@ impl MultiplexerBackend for TmuxBackend {
     /// [`TmuxBackend::focus_tty`] runs. Same exact-tty rule as
     /// [`TmuxBackend::locate_session`].
     fn locate_tty(&self, env: &EnvSnapshot, ttys: &[String]) -> Result<Untrusted, MuxError> {
-        let stdout = self.list_panes(env)?;
-        match find_pane_target_any(&stdout, ttys) {
-            Some(target) => Ok(Untrusted::from_untrusted_source(target.to_string())),
-            None => Err(MuxError::NotFound(
-                "no tmux pane shows that terminal".to_string(),
-            )),
-        }
+        let pane = self.tty_pane(env, ttys)?;
+        Ok(Untrusted::from_untrusted_source(pane.target))
     }
 
     /// Select the pane that shows one of `ttys`: the reveal of a client that
     /// another multiplexer's server is displayed through.
     fn focus_tty(&self, env: &EnvSnapshot, ttys: &[String]) -> Result<FocusOutcome, MuxError> {
-        let target = self.locate_tty(env, ttys)?;
-        self.select(env, target.as_raw_for_logic_only());
+        self.select(env, &self.tty_pane(env, ttys)?);
         Ok(FocusOutcome {
             by: MatchedBy::Tty,
             partial: None,
@@ -299,18 +302,28 @@ mod tests {
         );
     }
 
+    /// The readable target of the pane the parser picks.
+    fn target_of(listing: &str, ttys: &[&str]) -> Option<String> {
+        let ttys: Vec<String> = ttys.iter().map(|tty| (*tty).to_string()).collect();
+        find_pane_target(listing, &ttys).map(|pane| pane.target)
+    }
+
     /// **The end-to-end shape of the bug**: the longer TTY is listed FIRST, so
     /// the old first-substring-hit rule returned the wrong target.
     #[test]
     fn pane_tty_find_target_skips_a_longer_tty_listed_first() {
+        let listing = "/dev/pts/12 %3 $1 1 work:1.0\n/dev/pts/1 %7 $0 1 main:0.0\n";
         assert_eq!(
-            find_pane_target("/dev/pts/12 work:1.0\n/dev/pts/1 main:0.0\n", "pts/1"),
-            Some("main:0.0"),
+            find_pane_target(listing, &["pts/1".to_string()]),
+            Some(Pane {
+                id: "%7".to_string(),
+                target: "main:0.0".to_string(),
+            }),
             "with /dev/pts/12 listed before /dev/pts/1, the session on pts/1 must \
              focus main:0.0; any other target misfocuses the operator's input"
         );
         assert_eq!(
-            find_pane_target("/dev/pts/12 work:1.0\n", "pts/1"),
+            target_of("/dev/pts/12 %3 $1 1 work:1.0\n", &["pts/1"]),
             None,
             "only /dev/pts/12 is listed, so pts/1 must find no pane (and reach the \
              not-found error) instead of focusing the unrelated work:1.0 pane"
@@ -371,21 +384,27 @@ mod tests {
     fn pane_tty_find_target_parsing_edge_cases() {
         let rows: Vec<(&str, &str, &str, Option<&str>)> = vec![
             (
-                "a target containing spaces is kept whole",
-                "/dev/pts/1 my session:0.1\n",
+                "a target containing spaces, a colon and a dot is kept whole",
+                "/dev/pts/1 %1 $0 1 my v1.2: session:0.1\n",
                 "pts/1",
-                Some("my session:0.1"),
+                Some("my v1.2: session:0.1"),
             ),
             (
                 "a line without a target is skipped",
-                "/dev/pts/1\n/dev/pts/1 main:0.0\n",
+                "/dev/pts/1\n/dev/pts/1 %1 $0 1\n/dev/pts/1 %1 $0 1 main:0.0\n",
                 "pts/1",
                 Some("main:0.0"),
+            ),
+            (
+                "a line whose pane id is none is skipped",
+                "/dev/pts/1 -x $0 1 a:0.0\n/dev/pts/1 % $0 1 b:0.0\n/dev/pts/1 %2 $0 1 c:0.0\n",
+                "pts/1",
+                Some("c:0.0"),
             ),
             ("empty list-panes output finds nothing", "", "pts/1", None),
             (
                 "an empty session TTY focuses no pane",
-                "/dev/pts/3 a:0.0\n/dev/pts/4 b:0.0\n",
+                "/dev/pts/3 %1 $0 1 a:0.0\n/dev/pts/4 %2 $1 1 b:0.0\n",
                 "",
                 None,
             ),
@@ -393,7 +412,7 @@ mod tests {
 
         for (label, stdout, session_tty, expected) in rows {
             assert_eq!(
-                find_pane_target(stdout, session_tty),
+                target_of(stdout, &[session_tty]).as_deref(),
                 expected,
                 "find_pane_target wrong for the case: {label}"
             );
@@ -434,25 +453,25 @@ mod tests {
 
     #[test]
     fn the_first_pane_in_listing_order_wins_across_several_ttys() {
-        let listing = "/dev/pts/8 0:0.1\n/dev/pts/9 0:1.0\n/dev/pts/13 0:0.0\n";
-        let ttys = |t: &[&str]| t.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let listing =
+            "/dev/pts/8 %1 $0 1 0:0.1\n/dev/pts/9 %2 $0 1 0:1.0\n/dev/pts/13 %3 $0 1 0:0.0\n";
         assert_eq!(
-            find_pane_target_any(listing, &ttys(&["pts/13", "pts/9"])),
+            target_of(listing, &["pts/13", "pts/9"]).as_deref(),
             Some("0:1.0"),
             "the listing's order decides, not the order of the candidates"
         );
         assert_eq!(
-            find_pane_target_any(listing, &ttys(&["pts/1"])),
+            target_of(listing, &["pts/1"]),
             None,
             "pts/1 is not pts/13 (exact match, never a prefix)"
         );
-        assert_eq!(find_pane_target_any(listing, &[]), None);
+        assert_eq!(target_of(listing, &[]), None);
         assert_eq!(
-            find_pane_target_any(listing, &ttys(&[""])),
+            target_of(listing, &[""]),
             None,
             "an empty tty matches nothing"
         );
-        assert_eq!(find_pane_target_any("", &ttys(&["pts/13"])), None);
+        assert_eq!(target_of("", &["pts/13"]), None);
     }
 
     #[cfg(unix)]
@@ -483,8 +502,8 @@ mod tests {
                 world.calls(),
                 vec![
                     tmux_call(Some("/tmp/tmux-1000/work"), LIST_PANES_ARGS),
-                    tmux_call(Some("/tmp/tmux-1000/work"), "select-window -t 0:0.0"),
-                    tmux_call(Some("/tmp/tmux-1000/work"), "select-pane -t 0:0.0"),
+                    tmux_call(Some("/tmp/tmux-1000/work"), "select-window -t %2"),
+                    tmux_call(Some("/tmp/tmux-1000/work"), "select-pane -t %2"),
                 ],
                 "-S comes from the environment's $TMUX, so the session's server is the one asked"
             );
@@ -570,8 +589,8 @@ mod tests {
                 world.calls(),
                 vec![
                     tmux_call(Some(TMUX_SOCKET), LIST_PANES_ARGS),
-                    tmux_call(Some(TMUX_SOCKET), "select-window -t 0:0.0"),
-                    tmux_call(Some(TMUX_SOCKET), "select-pane -t 0:0.0"),
+                    tmux_call(Some(TMUX_SOCKET), "select-window -t %2"),
+                    tmux_call(Some(TMUX_SOCKET), "select-pane -t %2"),
                 ]
             );
         }

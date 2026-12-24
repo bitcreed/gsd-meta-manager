@@ -3259,8 +3259,8 @@ mod tests {
                     herdr_call("pane list"),
                     herdr_call("agent focus w2:p1"),
                     tmux_call(Some(TMUX_SOCKET), LIST_PANES_ARGS),
-                    tmux_call(Some(TMUX_SOCKET), "select-window -t 0:0.0"),
-                    tmux_call(Some(TMUX_SOCKET), "select-pane -t 0:0.0"),
+                    tmux_call(Some(TMUX_SOCKET), "select-window -t %1"),
+                    tmux_call(Some(TMUX_SOCKET), "select-pane -t %1"),
                 ],
                 "the session id joins the pane (no process-info, no cwd guess); herdr acts on \
                  the SESSION's socket; tmux then selects the pane showing the herdr client"
@@ -3334,7 +3334,7 @@ mod tests {
             assert_eq!(first, "Switched to sentriq");
             assert_eq!(first, second);
             assert!(
-                calls.contains(&tmux_call(Some(TMUX_SOCKET), "select-pane -t 0:1.0")),
+                calls.contains(&tmux_call(Some(TMUX_SOCKET), "select-pane -t %2")),
                 "the first matching pane in tmux's listing order: {calls:?}"
             );
         }
@@ -3697,8 +3697,8 @@ mod tests {
                 calls,
                 vec![
                     tmux_call(Some(TMUX_SOCKET), LIST_PANES_ARGS),
-                    tmux_call(Some(TMUX_SOCKET), "select-window -t 0:1.2"),
-                    tmux_call(Some(TMUX_SOCKET), "select-pane -t 0:1.2"),
+                    tmux_call(Some(TMUX_SOCKET), "select-window -t %1"),
+                    tmux_call(Some(TMUX_SOCKET), "select-pane -t %1"),
                 ],
                 "tmux first, on the session's socket; herdr (the TUI's) is never needed"
             );
@@ -3751,8 +3751,8 @@ mod tests {
                 calls,
                 vec![
                     tmux_call(Some("/tmp/tmux-1000/work"), LIST_PANES_ARGS),
-                    tmux_call(Some("/tmp/tmux-1000/work"), "select-window -t work:0.0"),
-                    tmux_call(Some("/tmp/tmux-1000/work"), "select-pane -t work:0.0"),
+                    tmux_call(Some("/tmp/tmux-1000/work"), "select-window -t %1"),
+                    tmux_call(Some("/tmp/tmux-1000/work"), "select-pane -t %1"),
                 ]
             );
         }
