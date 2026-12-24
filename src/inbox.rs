@@ -1408,7 +1408,12 @@ fn collapsed_of_in(
     if count.is_none()
         || (group.lane == Lane::Fix && (group.counts.failed > 0 || group.counts.unreadable > 0))
     {
-        phrase.push(detail(group));
+        // The command has a cell of its own; in the phrase it would be cut.
+        phrase.push(if group.bookkeeping_only {
+            "all checks passed".to_owned()
+        } else {
+            detail(group)
+        });
     }
     if group.closes_phase && closes_shown {
         phrase.push("\u{2192} closes phase".to_owned());
@@ -1431,14 +1436,10 @@ fn collapsed_of_in(
         age: group.age_days.map_or_else(String::new, |days| {
             format!("{days} d{}", if group.stale { " stale" } else { "" })
         }),
-        command: if group.bookkeeping_only {
-            String::new()
-        } else {
-            group
-                .command
-                .as_deref()
-                .map_or_else(String::new, terminal_capped)
-        },
+        command: group
+            .command
+            .as_deref()
+            .map_or_else(String::new, terminal_capped),
     }
 }
 
@@ -2348,6 +2349,25 @@ mod tests {
             [format!(
                 "  a  workstream img  /gsd-new-milestone --ws img  {says}"
             )]
+        );
+    }
+
+    #[test]
+    fn a_collapsed_all_passed_row_keeps_its_command() {
+        let mut passed = fresh(group(Lane::Test), "24", Some(3));
+        passed.bookkeeping_only = true;
+        let entry = only_entry(passed);
+        let alias = "a".repeat(25);
+        let row = collapsed_of(&alias, PhaseIdConvention::Legacy, &entry);
+        let line = collapsed_block(&[row]).remove(0);
+        assert!(
+            line.ends_with("  /gsd-verify-work 24  all checks passed"),
+            "{line}"
+        );
+        let line = entry_line(&alias, PhaseIdConvention::Legacy, &entry);
+        assert!(
+            line.contains("  all checks passed, run /gsd-verify-work 24 to finalize"),
+            "{line}"
         );
     }
 
