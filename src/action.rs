@@ -37,6 +37,13 @@ pub enum Action {
         project_path: std::path::PathBuf,
         changed_path: std::path::PathBuf,
     },
+    /// The system refuses to watch a project's `.planning/`. The watcher checks it
+    /// every ten seconds instead. Sent once, not at every retry.
+    WatchFailed {
+        /// The directory containing `.planning/`.
+        project_path: std::path::PathBuf,
+        error: String,
+    },
     CreateProjectResult {
         alias: String,
         path: std::path::PathBuf,
@@ -551,6 +558,7 @@ impl Action {
             Self::Mouse(..) => "Mouse",
             Self::Resize => "Resize",
             Self::FileChanged { .. } => "FileChanged",
+            Self::WatchFailed { .. } => "WatchFailed",
             Self::CreateProjectResult { .. } => "CreateProjectResult",
             Self::ProjectStateLoaded { .. } => "ProjectStateLoaded",
             Self::InitialStateLoaded { .. } => "InitialStateLoaded",
