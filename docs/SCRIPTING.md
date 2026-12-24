@@ -395,7 +395,7 @@ Schema version 1:
 | `projects[].hidden.noise` | integer | items with an unknown result in a finished file |
 | `projects[].hidden.todos_oldest_days` | integer or null | whole days since the oldest pending todo's `created:` value, else its file time; null without todos |
 | `projects[].hidden.todos_unreadable` | boolean | listing the pending todos failed, so `hidden.todos` of 0 is not a clean list |
-| `projects[].todos` | array | pending todos; empty unless `--include todos` |
+| `projects[].todos` | array | the newest 200 pending todos, by file name; empty unless `--include todos` |
 | `projects[].todos[].file` | string | the todo's file name |
 | `projects[].todos[].title` | string | its title |
 

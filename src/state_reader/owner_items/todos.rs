@@ -2,8 +2,7 @@
 //!
 //! Todos have no upstream audit reader, so this is native and fixture-tested. The
 //! enumeration is [`crate::oneoff::todos::pending_paths`], the same one the todo
-//! listing uses, so the count and the list cannot drift (regular files with a valid
-//! name, at most 200).
+//! listing uses, so both see the same files (regular ones with a valid name).
 //!
 //! # Numbered facts
 //!
@@ -14,7 +13,9 @@
 //! 2. **Fail-safe.** When the pending folder cannot be listed (it is a regular file,
 //!    unreadable, ...) the count is 0 and `unreadable` is true, so a failure is never
 //!    reported as a clean list (34-REVIEW IN-05).
-//! 3. **Bounded reads.** Only the first 8 KiB of each file is read.
+//! 3. **Bounded reads.** At most the first 200 files by name are counted and read, each
+//!    for its first 8 KiB. Names start with a date, so these are the oldest; the listing
+//!    keeps the newest 200 instead.
 
 use std::io::Read;
 use std::path::Path;
@@ -22,7 +23,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 
 use super::frontmatter;
-use crate::oneoff::todos::{pending_paths, READ_PREFIX};
+use crate::oneoff::todos::{pending_paths, MAX_TODOS, READ_PREFIX};
 
 /// What the pending folder holds, as the inbox's `hidden` object reports it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,13 +53,14 @@ fn created_at(path: &Path) -> Option<DateTime<Utc>> {
 
 /// The pending todos of the project at `project_root` as of `now`.
 pub(super) fn todo_stats(project_root: &Path, now: DateTime<Utc>) -> TodoStats {
-    let Ok(paths) = pending_paths(project_root) else {
+    let Ok(mut paths) = pending_paths(project_root) else {
         return TodoStats {
             count: 0,
             oldest_days: None,
             unreadable: true,
         };
     };
+    paths.truncate(MAX_TODOS);
     let oldest_days = paths
         .iter()
         .filter_map(|path| created_at(path))
@@ -169,12 +171,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pending = dir.path().join(PENDING_REL);
         std::fs::create_dir_all(&pending).unwrap();
-        for n in 0..(crate::oneoff::todos::MAX_TODOS + 5) {
+        for n in 0..(MAX_TODOS + 5) {
             std::fs::write(pending.join(format!("t{n:04}.md")), "# t\n").unwrap();
         }
-        assert_eq!(
-            todo_stats(dir.path(), now()).count,
-            crate::oneoff::todos::MAX_TODOS
-        );
+        assert_eq!(todo_stats(dir.path(), now()).count, MAX_TODOS);
     }
 }

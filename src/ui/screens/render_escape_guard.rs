@@ -3076,10 +3076,13 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             use crossterm::event::{KeyCode, KeyModifiers};
             let seed = |identity: &str, ctx: &mut AppContext| {
                 let cache = ctx.view_cache.entry(identity.to_string()).or_default();
-                cache.oneoff_todos = Some(Ok(vec![crate::oneoff::todos::PendingTodo {
-                    file_name: format!("{identity}.md"),
-                    title: identity.to_string(),
-                }]));
+                cache.oneoff_todos = Some(Ok(crate::oneoff::todos::PendingTodos {
+                    todos: vec![crate::oneoff::todos::PendingTodo {
+                        file_name: format!("{identity}.md"),
+                        title: identity.to_string(),
+                    }],
+                    older: 1,
+                }));
                 // A finished run an agent resolved a merge for, with the hostile
                 // identity in every run-derived field: its id, the conflicted file
                 // names and the land-failure reason; and a second, live one.
@@ -3093,6 +3096,9 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                     note: identity.to_string(),
                 });
                 view.land_attempts = vec![1];
+                // A tracked branch that outlived the landing, with git's reason.
+                view.record.tracked_branch = Some(format!("refs/heads/gsd-oneoff/{identity}"));
+                view.record.tracking_note = Some(identity.to_string());
                 // pd7: an already-landed record, every field run-derived.
                 view.record.landed.push(crate::oneoff::store::Landing {
                     merge_sha: Some(identity.to_string()),

@@ -6,6 +6,9 @@
 //! line of at most [`MAX_TITLE`] characters with control characters dropped. The title
 //! is still untrusted repository text: every renderer draws it through
 //! `text::render_for_terminal`.
+//!
+//! At most [`MAX_TODOS`] are listed, the newest by file name (a todo's name starts with
+//! its date), and the listing says how many older ones it leaves out.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -35,6 +38,15 @@ static TODO_NAME: LazyLock<Regex> =
 pub struct PendingTodo {
     pub file_name: String,
     pub title: String,
+}
+
+/// The pending todos of a project as they are listed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingTodos {
+    /// The newest [`MAX_TODOS`], in file name order.
+    pub todos: Vec<PendingTodo>,
+    /// How many older ones were left out.
+    pub older: usize,
 }
 
 /// Whether `name` is an acceptable todo file name: one component, `.md`, not hidden.
@@ -99,10 +111,9 @@ pub fn title_from(text: &str, file_name: &str) -> String {
     sanitize_title(stem)
 }
 
-/// The paths of the pending todos of `project`, sorted by file name: the one
+/// The paths of all pending todos of `project`, sorted by file name: the one
 /// enumeration the listing and the owner inbox's count share. An absent directory is
-/// an empty list. Only regular files (never a symlink) with a valid name are kept, at
-/// most [`MAX_TODOS`].
+/// an empty list. Only regular files (never a symlink) with a valid name are kept.
 pub fn pending_paths(project: &Path) -> io::Result<Vec<PathBuf>> {
     let dir = project.join(PENDING_REL);
     let entries = match std::fs::read_dir(&dir) {
@@ -120,16 +131,18 @@ pub fn pending_paths(project: &Path) -> io::Result<Vec<PathBuf>> {
         .into_iter()
         .map(|name| dir.join(name))
         .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file()))
-        .take(MAX_TODOS)
         .collect())
 }
 
-/// The pending todos of `project`, sorted by file name. An absent directory is an
-/// empty list. Only regular files (never a symlink) with a valid name are listed, at
-/// most [`MAX_TODOS`], each read for its first 8 KiB only.
-pub fn list_pending(project: &Path) -> io::Result<Vec<PendingTodo>> {
+/// The newest [`MAX_TODOS`] pending todos of `project`, sorted by file name, and how many
+/// older ones there are. An absent directory is an empty list. Only regular files (never
+/// a symlink) with a valid name count; only the listed ones are opened, each for its first
+/// 8 KiB.
+pub fn list_pending(project: &Path) -> io::Result<PendingTodos> {
+    let paths = pending_paths(project)?;
+    let older = paths.len().saturating_sub(MAX_TODOS);
     let mut todos = Vec::new();
-    for path in pending_paths(project)? {
+    for path in paths.into_iter().skip(older) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
             continue;
         };
@@ -143,7 +156,7 @@ pub fn list_pending(project: &Path) -> io::Result<Vec<PendingTodo>> {
             file_name: name,
         });
     }
-    Ok(todos)
+    Ok(PendingTodos { todos, older })
 }
 
 #[cfg(test)]
@@ -177,7 +190,22 @@ mod tests {
     #[test]
     fn an_absent_dir_is_an_empty_list() {
         let root = TempDir::new().unwrap();
-        assert!(list_pending(root.path()).unwrap().is_empty());
+        assert_eq!(list_pending(root.path()).unwrap(), PendingTodos::default());
+    }
+
+    #[test]
+    fn the_newest_todos_are_listed_and_the_older_ones_counted() {
+        let root = TempDir::new().unwrap();
+        let dir = root.path().join(PENDING_REL);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names: Vec<String> = (0..MAX_TODOS + 5).map(|n| format!("t{n:04}.md")).collect();
+        for name in &names {
+            std::fs::write(dir.join(name), "# t\n").unwrap();
+        }
+        let listed = list_pending(root.path()).unwrap();
+        assert_eq!(listed.older, 5);
+        let listed: Vec<String> = listed.todos.into_iter().map(|t| t.file_name).collect();
+        assert_eq!(listed, names[5..]);
     }
 
     #[test]
@@ -192,9 +220,10 @@ mod tests {
         std::fs::create_dir(dir.join("sub.md")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join("a.md"), dir.join("link.md")).unwrap();
-        let todos = list_pending(root.path()).unwrap();
+        let listed = list_pending(root.path()).unwrap();
+        assert_eq!(listed.older, 0);
         assert_eq!(
-            todos,
+            listed.todos,
             vec![
                 PendingTodo {
                     file_name: "a.md".to_owned(),

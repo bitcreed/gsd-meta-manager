@@ -323,7 +323,9 @@ re-checks exactly as for a landing. The merge commit is the new `base`, and
 spend counts against the new run's budget, the agent session gets the remainder, and
 when that spend leaves less than $0.25 the run ends `failed`. A failed merge ends the new run `failed` before the
 agent starts and never strands the old one: a run whose successor failed its resume merge
-(or whose dir is gone) can be resumed again. The new budget is `--budget`, else what the
+(or whose dir is gone) can be resumed again. A successor that ended without a recorded
+head, for example because the clone failed or no budget was left, does not block either; one
+that is still starting does. The new budget is `--budget`, else what the
 old run had left (refused below $0.25 with "no budget left to resume; pass --budget");
 mode, model, task and wall clock are the old run's, and `--unsandboxed` is never
 inherited. `task resume` stays in the terminal unless `--detach`; the TUI always detaches.
@@ -362,7 +364,7 @@ the CLI and exits non-zero when the run is not live. A message is 1 to 4000
 characters, at most 200 per run, and is put in `<run-dir>/inbox/` (0700, host-only,
 never mounted into the sandbox: only you can inject, never the agent). The inbox is removed
 when the session ends, so a message sent while the run is still being finalized is refused
-at once, and one that was still queued is recorded as refused.
+at once, and one that was still queued is recorded as refused, with its text.
 `<run-dir>/injections.jsonl` (0600) records every message, delivered or refused,
 BEFORE it is written to the agent.
 
@@ -370,15 +372,15 @@ BEFORE it is written to the agent.
 (lower bound) / soft ... / hard $Z (notional)`, and `spend $X.XX / ...` once the figure
 is exact, that is right after a turn's `result` reported the session's cumulative cost.
 The figure is that reported cost plus the token usage seen since, priced from a built-in
-table of first-party list prices (dated 2026-10-06), with 1-hour cache writes at 2 x the
+table of first-party list prices (dated 2026-12-23), with 1-hour cache writes at 2 x the
 input price (5-minute and unsplit writes at 1.25 x). Subagent usage IS included: their
 messages are forwarded in the stream and folded, and the reported cumulative cost covers
 them. The live part undercounts, because the streamed output-token counts are the
 message-start snapshot and the agent's thinking is not visible: each message's output is
 estimated as the larger of the reported count and the visible text plus tool input
 divided by four, and a message already folded into a reported total is not counted
-again. It is a lower bound that each result snaps to the exact figure. It is an estimate,
-not an invoice: subscription tokens are not billed per token. `--max-budget-usd` stays
+again. It is a lower bound that each result snaps to the exact figure: a reported total
+replaces the estimate, also when it is lower. It is an estimate, not an invoice: subscription tokens are not billed per token. `--max-budget-usd` stays
 the real hard ceiling, fixed at launch. The latest rate-limit event of the stream is
 shown next to it (status, window, the window's utilization and the reset time in local
 time).
@@ -399,9 +401,10 @@ in `injections.jsonl` as `wrap_up`, and starts a 5-minute grace. If the session 
 still alive when the grace ends it is stopped and recorded as `over_budget`. Raising
 or clearing the cap during the grace cancels the stop (the wrap-up stays sent), and a
 second crossing restarts the grace without a second message. `run.json` records
-`soft_cap_usd` and `soft_cap_hit_at`. The cap is judged against the lower-bound estimate above, so it can
-fire late, by roughly the unseen output and thinking of the current turn; each result
-snaps the estimate to the exact cumulative figure. `--max-budget-usd` is enforced by the
+`soft_cap_usd` and `soft_cap_hit_at`. The cap is judged against the highest value the
+estimate above has reached, so a lower reported total does not undo a cap that was hit. It
+is a lower bound, so the cap can fire late, by roughly the unseen output and thinking of
+the current turn; each result snaps the estimate to the exact cumulative figure. `--max-budget-usd` is enforced by the
 agent itself and is exact: it stays the real limit.
 
 **Where runs live.** `<data dir>/gsd-meta-manager/oneoff/<hash8 of the
@@ -557,15 +560,17 @@ refused with "the run's clone was removed after it landed in <branch>; its work 
 (see below) while it still points at the run's recorded head. While that branch is checked
 out in the project or in a linked worktree, `discard` refuses, names the path and changes
 nothing: check out another branch there first. A landing that succeeds
-deletes the tracked branch with a safe `git branch -d`, because the work is then
-reachable from the branch you merged into.
+deletes the tracked branch, whatever is checked out, once it has checked that the branch
+the run landed in contains the run's head: the work is then reachable from there. A branch
+that a worktree has checked out stays.
 
 Every landing records the git range it advanced your branch over, as `range` in
 `run.json`: `<your HEAD before>..<head>` for `ff` (with `merge_sha` equal to the head)
 and `<your branch's tip>..<merge commit>` for `merge` and `resolved`. Once the landing
 has deleted `gsd-oneoff/<run-id>`, `tracked_branch` is cleared and `tracking_note` reads
-`deleted after landing`; a `discard` that deletes the branch does the same before it
-removes the run dir (`deleted by discard`), so a removal that fails half-way never
+`deleted after landing`. When the branch could not be deleted, `tracked_branch` stays,
+`tracking_note` says why, and a later scan tries again. A `discard` that deletes the
+branch clears the field too, before it removes the run dir (`deleted by discard`), so a removal that fails half-way never
 leaves `run.json` naming a branch that is gone. A `run.json` written before this (a
 merged landing with `tracked_branch` still set, no `range`) is still read: every
 display shows it as landed with no live branch. `task status` prints the landed range
@@ -613,7 +618,8 @@ branch and a `tracking_note` saying why. With a planted finding no git runs in t
 at all, so the record has no head, commit count or changed files either, and `discard` is
 the only way on. A tracking failure never fails the run.
 `task status` prints `branch: gsd-oneoff/<run-id> @ <sha12>` while the branch is
-tracked, and `branch: none (<why>)` once a landing or a discard removed it.
+tracked, with the reason behind it when a landing could not delete it, and `branch: none
+(<why>)` once a landing, a later scan or a discard removed it.
 
 **Cleanup and recovery.** A scan puts a project's run directories in order: on TUI start
 (experimental flag on, off the render thread, one status line when it did something),
@@ -640,7 +646,8 @@ run that needs it) and does the following.
   and a resumed run is not slimmed before a run in its chain lands. A free `run.lock` of
   every finished run is removed first, whatever else happens to the run. Stale `.tmp*`
   files, stop requests and `inbox/` of finished runs are removed, and the resolver clone of an unlanded run's failed attempt is removed only
-  when everything in it is already in a branch of the project.
+  when everything in it is already in a branch of the project. The tracked branch of a
+  landed run that is still there is deleted under the same conditions as after a landing.
 - *Runs already in their target.* A finished, not-paused run that made commits, whose
   recorded dispatch branch still exists and has the run's head among its ancestors (a
   manual merge or fast-forward), is recorded as `already-landed`, its tracked branch is
@@ -653,10 +660,13 @@ run that needs it) and does the following.
   detached or legacy target, a target branch that is gone or no commits is left alone, and
   so are a paused run that no landed successor continues and a run whose successors have
   not landed (discarded, failed or only pushed).
-- *Orphans.* A directory named like a run id with no valid `run.json`, with no lock held
+- *Orphans.* A directory named like a run id with no `run.json`, with no lock held
   and untouched for more than an hour (the daemon creates its directory before its lock)
   has its clone's work preserved as `gsd-oneoff/<dirname>` first (same gate; a finding
-  keeps the directory and warns) and is then removed. Other entries are never touched.
+  keeps the directory and warns) and is then removed. A directory whose `run.json` is
+  there but cannot be read (damaged, or written by a newer version) is not an orphan: it
+  stays until you delete it, with a warning that names the file. Other entries are never
+  touched.
 - *Retention.* Finished records age out after 30 days or beyond the newest 50 per
   project, and only when they are terminal and clean: no clone and no
   `gsd-oneoff/<run-id>` branch. The limits are constants; the config file has no one-off

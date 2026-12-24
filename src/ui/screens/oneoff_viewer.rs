@@ -869,12 +869,17 @@ pub(crate) mod tests {
 
     #[test]
     fn the_launchers_wrap_up_renders_as_launcher_not_you() {
-        let wrap = crate::oneoff::runtime::AgentRuntime::default().wrap_up_message();
+        let runtime = crate::oneoff::runtime::AgentRuntime::default();
         let mut r = crate::oneoff::stream::Renderer::default();
-        let first = crate::oneoff::stream::StreamEvent::UserReplay { text: "go".into() };
-        let wrapped = crate::oneoff::stream::StreamEvent::UserReplay { text: wrap.into() };
-        r.render(&first);
-        assert!(r.render(&wrapped)[0].starts_with("launcher: Budget reached"));
+        let replay =
+            |text: &str| crate::oneoff::stream::StreamEvent::UserReplay { text: text.into() };
+        r.render(&replay("go"));
+        assert!(
+            r.render(&replay(runtime.wrap_up_message()))[0].starts_with("launcher: Budget reached")
+        );
+        assert!(
+            r.render(&replay(runtime.pause_message()))[0].starts_with("launcher: Pause requested")
+        );
     }
     #[test]
     fn a_resolver_stream_refuses_the_composer_and_the_soft_cap_and_names_the_attempt() {

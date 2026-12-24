@@ -443,7 +443,7 @@ pub enum Action {
     /// The pending todos, or why they could not be listed.
     OneoffTodosListed {
         alias: String,
-        todos: Result<Vec<crate::oneoff::todos::PendingTodo>, String>,
+        todos: Result<crate::oneoff::todos::PendingTodos, String>,
     },
     /// The confirm popup's Enter: start a detached one-off (never on the render
     /// thread), answered by [`Action::OneoffRunStarted`].

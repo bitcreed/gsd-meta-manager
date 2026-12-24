@@ -114,7 +114,7 @@ fn read_entry(
         config.preferences.owner_stale_days(),
     );
     let pending = if filters.todos {
-        list_pending(&root).unwrap_or_default()
+        list_pending(&root).unwrap_or_default().todos
     } else {
         Vec::new()
     };

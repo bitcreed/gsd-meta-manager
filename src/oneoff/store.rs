@@ -114,8 +114,13 @@ const BRANCH_GONE_NOTES: &[&str] = &[
 /// A run's tracked branch as it is displayed (quick 261103-klf, C-17, I-05).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchState {
-    /// `gsd-oneoff/<id>` (no `refs/heads/`) at the run's head.
-    Tracked { name: String, head: Option<String> },
+    /// `gsd-oneoff/<id>` (no `refs/heads/`) at the run's head. `note` says why the branch
+    /// is still there although the run landed; `None` for a run that has not landed.
+    Tracked {
+        name: String,
+        head: Option<String>,
+        note: Option<String>,
+    },
     /// The branch existed and a landing or a discard removed it.
     Gone { why: String },
     /// Never tracked; `note` is the host's reason, if it kept one.
@@ -295,7 +300,7 @@ pub struct RunRecord {
     /// (quick 261103-hx7, C-05, C-06).
     #[serde(default)]
     pub tracked_branch: Option<String>,
-    /// Why there is no tracked branch, or why it was refused.
+    /// Why there is no tracked branch, why it was refused, or why it outlived a landing.
     #[serde(default)]
     pub tracking_note: Option<String>,
     /// The run's spend in notional dollars: the session's estimate at finish plus every
@@ -430,11 +435,13 @@ impl RunRecord {
     /// What the record says about the run's tracked branch, normalised for display
     /// (quick 261103-klf, C-17, I-05). An old record whose merge landing deleted the
     /// branch still carries the ref; that reads as gone here, so no migration rewrite
-    /// is needed. Every display uses this, never the raw field.
+    /// is needed. A landing that could not delete the branch leaves the ref with a note
+    /// that says why, and that reads as tracked. Every display uses this, never the raw
+    /// field.
     pub fn branch_state(&self) -> BranchState {
         let landed = self.landed.iter().any(|l| l.kind.puts_work_on_target());
         match &self.tracked_branch {
-            Some(_) if landed => BranchState::Gone {
+            Some(_) if landed && self.tracking_note.is_none() => BranchState::Gone {
                 why: "deleted after landing".to_owned(),
             },
             Some(reference) => BranchState::Tracked {
@@ -443,6 +450,7 @@ impl RunRecord {
                     .unwrap_or(reference)
                     .to_owned(),
                 head: self.head.clone(),
+                note: self.tracking_note.clone().filter(|_| landed),
             },
             None => match self.tracking_note.as_deref() {
                 Some(note) if BRANCH_GONE_NOTES.contains(&note) => BranchState::Gone {
@@ -651,6 +659,9 @@ pub struct OneoffView {
     /// checked off the render thread to be a regular file whose canonical path sits
     /// under the clone. `None` when there is no such file.
     pub summary_file: Option<PathBuf>,
+    /// The run named by `resumed_by` still stands for this one, so this one is not resumed
+    /// again. Judged by the loader, off the render thread.
+    pub successor_blocks: bool,
 }
 
 /// The most runs the Driver tab reads and lists (quick 261103-hx7, I-21).
@@ -727,6 +738,8 @@ pub enum RunPick {
     NoRuns,
     /// The id is not a run of this project (or is not a run id).
     NotFound(String),
+    /// The run's directory is there, but its record cannot be read: the id and why.
+    Unreadable(String, String),
     /// Several runs may be live and no id was given: the live ids, newest first.
     SeveralLive(Vec<String>),
 }
@@ -738,6 +751,9 @@ impl RunPick {
         match self {
             RunPick::NoRuns => "this project has no one-off runs".to_owned(),
             RunPick::NotFound(id) => format!("no one-off run {id:?} for this project"),
+            RunPick::Unreadable(id, why) => {
+                format!("the record of one-off run {id} cannot be read: {why}")
+            }
             RunPick::SeveralLive(ids) => format!(
                 "several one-offs may be live; pass --run-id: {}",
                 ids.join(", ")
@@ -765,8 +781,8 @@ mod fs_store {
     use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
     use super::{
-        derive_live, summary_path_from, valid_oneoff_run_id, LockSeen, OneoffView, RunPick,
-        RunRecord,
+        derive_live, summary_path_from, valid_oneoff_run_id, LockSeen, OneoffView, RecordStatus,
+        RunPick, RunRecord,
     };
     use crate::oneoff::{
         KEPT_SUMMARY_FILE, LAND_DIR, LAND_LOCK_FILE, LOCK_FILE, RUN_FILE, RUN_LOCK_FILE, WORK_DIR,
@@ -838,17 +854,6 @@ mod fs_store {
         serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// The greatest valid run id under `project_dir` (ids sort by time).
-    pub fn latest_run_id(project_dir: &Path) -> Option<String> {
-        fs::read_dir(project_dir)
-            .ok()?
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| valid_oneoff_run_id(name))
-            .max_by(|a, b| run_id_order(a).cmp(&run_id_order(b)))
-    }
-
     /// Sort key: the timestamp, then the numeric collision suffix.
     fn run_id_order(id: &str) -> (String, u32) {
         let base: String = id.chars().take("oneoff-YYYYMMDD-HHMMSS".len()).collect();
@@ -907,13 +912,21 @@ mod fs_store {
             .map(|_| path)
     }
 
-    /// The view of one run.
-    pub fn read_view(project_dir: &Path, run_id: &str) -> Option<OneoffView> {
+    /// The view of one run, or why there is none: [`RunPick::NotFound`] for an invalid id
+    /// or a missing directory, [`RunPick::Unreadable`] for a directory whose record cannot
+    /// be read.
+    pub fn load_view(project_dir: &Path, run_id: &str) -> Result<OneoffView, RunPick> {
         if !valid_oneoff_run_id(run_id) {
-            return None;
+            return Err(RunPick::NotFound(run_id.to_owned()));
         }
         let run_dir = project_dir.join(run_id);
-        let record = read_record(&run_dir).ok()?;
+        let record = read_record(&run_dir).map_err(|why| {
+            if fs::symlink_metadata(&run_dir).is_ok() {
+                RunPick::Unreadable(run_id.to_owned(), why)
+            } else {
+                RunPick::NotFound(run_id.to_owned())
+            }
+        })?;
         let live = derive_live(&record, &live_seen(project_dir, &run_dir));
         let summary_file = record
             .summary_path
@@ -921,14 +934,55 @@ mod fs_store {
             .and_then(|rel| verified_summary(&run_dir, rel));
         let landing = landing_held(&run_dir);
         let land_attempts = land_attempts_of(&run_dir);
-        Some(OneoffView {
+        let successor_blocks = successor_blocks(project_dir, &record);
+        Ok(OneoffView {
             record,
             live,
             run_dir,
             landing,
             land_attempts,
             summary_file,
+            successor_blocks,
         })
+    }
+
+    /// Whether the run that `old` was resumed as still stands for it, so that `old` cannot
+    /// be resumed again (I-18). It does while it starts, runs or holds work. It does not
+    /// once it is gone, failed its resume merge or finished without a recorded head: such
+    /// a run can be neither landed nor resumed, and must not strand its predecessor.
+    ///
+    /// A successor whose record cannot be read blocks as long as its directory exists,
+    /// because a new run claims its directory before it writes the record. That ends by
+    /// itself: a start that fails clears `resumed_by`, and the scan removes the directory
+    /// a killed starter left behind.
+    ///
+    /// Reads the one record only, never a view, so a chain or a cycle of resumed runs is
+    /// not followed.
+    fn successor_blocks(project_dir: &Path, old: &RunRecord) -> bool {
+        let Some(id) = old
+            .resumed_by
+            .as_deref()
+            .filter(|id| valid_oneoff_run_id(id))
+        else {
+            return false;
+        };
+        let run_dir = project_dir.join(id);
+        match read_record(&run_dir) {
+            Ok(next) => {
+                let merge_failed = next
+                    .resume_merge
+                    .as_ref()
+                    .is_some_and(|m| m.failure.is_some());
+                let ended_empty = next.status == RecordStatus::Finished && next.head.is_none();
+                !merge_failed && !ended_empty
+            }
+            Err(_) => fs::symlink_metadata(&run_dir).is_ok(),
+        }
+    }
+
+    /// [`load_view`] for a caller that does not need the reason.
+    pub fn read_view(project_dir: &Path, run_id: &str) -> Option<OneoffView> {
+        load_view(project_dir, run_id).ok()
     }
 
     /// How many links a walk over a resume chain follows at most (quick 261103-qqm, I-07).
@@ -1047,7 +1101,7 @@ mod fs_store {
     }
 
     /// The run a verb acts on (quick 261103-hx7, I-03). `Some(id)` is that run, or
-    /// `NotFound`. `None` is the newest run, except when `refuse_several_live` is set:
+    /// `NotFound` or `Unreadable`. `None` is the newest run, except when `refuse_several_live` is set:
     /// then exactly one live run is that run (even when a newer one has finished), and
     /// more than one run that may be live is `SeveralLive` (newest first), never a
     /// guess `[inferred — audit]`.
@@ -1057,7 +1111,7 @@ mod fs_store {
         refuse_several_live: bool,
     ) -> Result<OneoffView, RunPick> {
         if let Some(id) = run_id {
-            return read_view(project_dir, id).ok_or_else(|| RunPick::NotFound(id.to_owned()));
+            return load_view(project_dir, id);
         }
         let views = read_runs_in(project_dir, None);
         if refuse_several_live {
@@ -1081,7 +1135,7 @@ mod fs_store {
         use tempfile::TempDir;
 
         #[test]
-        fn the_latest_run_id_honours_the_collision_suffix() {
+        fn the_newest_run_id_honors_the_collision_suffix() {
             let root = TempDir::new().unwrap();
             for id in [
                 "oneoff-20261103-100000",
@@ -1093,9 +1147,48 @@ mod fs_store {
                 fs::create_dir(root.path().join(id)).unwrap();
             }
             assert_eq!(
-                latest_run_id(root.path()).as_deref(),
-                Some("oneoff-20261103-100000-10")
+                run_ids_newest_first(root.path()),
+                [
+                    "oneoff-20261103-100000-10",
+                    "oneoff-20261103-100000-2",
+                    "oneoff-20261103-100000",
+                    "oneoff-20261102-235959",
+                ]
             );
+        }
+
+        #[test]
+        fn an_unreadable_run_is_named_with_its_reason() {
+            let root = TempDir::new().unwrap();
+            let id = "oneoff-20261103-100000";
+            let dir = root.path().join(id);
+            fs::create_dir(&dir).unwrap();
+            // Damaged, then a landing kind of a newer build.
+            let mut record =
+                serde_json::to_value(crate::ui::screens::oneoff::tests::finished_view(id).record)
+                    .unwrap();
+            record["landed"] = serde_json::json!([
+                {"kind": "teleported", "at": "2026-11-03T10:00:00Z", "detail": "main"}
+            ]);
+            for (text, reason) in [
+                ("{\"schema\": 1,".to_owned(), "EOF"),
+                (record.to_string(), "teleported"),
+            ] {
+                fs::write(dir.join(RUN_FILE), text).unwrap();
+                let pick = resolve_run(root.path(), Some(id), true).unwrap_err();
+                let RunPick::Unreadable(named, why) = &pick else {
+                    panic!("{pick:?}");
+                };
+                assert_eq!(named, id);
+                assert!(why.contains(reason), "{why}");
+                assert!(pick.detail().contains("cannot be read"), "{pick:?}");
+            }
+            for unknown in ["oneoff-20261103-100001", "../x"] {
+                assert_eq!(
+                    resolve_run(root.path(), Some(unknown), true),
+                    Err(RunPick::NotFound(unknown.to_owned()))
+                );
+            }
         }
 
         #[test]
@@ -1683,6 +1776,7 @@ pub(crate) mod tests {
             landing,
             land_attempts: Vec::new(),
             summary_file: None,
+            successor_blocks: false,
         }
     }
 
@@ -1808,6 +1902,24 @@ pub(crate) mod tests {
             BranchState::Tracked {
                 name: format!("gsd-oneoff/{}", r.run_id),
                 head: Some("a".repeat(40)),
+                note: None,
+            }
+        );
+        // Landed: gone without a note, still there with one.
+        let mut landed = r.clone();
+        landed.landed.push(Landing::plain(
+            LandingKind::Merged,
+            "t".to_owned(),
+            "main".to_owned(),
+        ));
+        assert!(matches!(landed.branch_state(), BranchState::Gone { .. }));
+        landed.tracking_note = Some("the tracked branch was not deleted: why".to_owned());
+        assert_eq!(
+            landed.branch_state(),
+            BranchState::Tracked {
+                name: format!("gsd-oneoff/{}", r.run_id),
+                head: Some("a".repeat(40)),
+                note: Some("the tracked branch was not deleted: why".to_owned()),
             }
         );
         r.tracked_branch = None;

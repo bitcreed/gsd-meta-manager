@@ -1279,7 +1279,7 @@ pub struct ProjectViewCache {
     pub new_run_status: Option<driver_launch::NewRunStatus>,
     /// The pending todos the one-off picker lists (quick 261103-f5y): `None` while
     /// the listing is in flight, filled by `Action::OneoffTodosListed`.
-    pub oneoff_todos: Option<Result<Vec<crate::oneoff::todos::PendingTodo>, String>>,
+    pub oneoff_todos: Option<Result<crate::oneoff::todos::PendingTodos, String>>,
     /// The project's newest one-off runs, newest first, read by the Driver tab's
     /// slow-tick refresh (`Action::OneoffStatusRefreshed`). Empty when the project has
     /// none (quick 261103-hx7, C-27).
