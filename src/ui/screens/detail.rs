@@ -9634,26 +9634,41 @@ impl DetailScreen {
         );
 
         if entries.is_empty() {
-            let msg_text = match edit_target {
-                _ if ctx.background.is_running(file_views::CONFIG) => "  Loading...",
-                DefaultsEditTarget::Project => {
-                    "  No config loaded (project may not have .planning/config.json)"
-                }
-                DefaultsEditTarget::Global => {
-                    "  No global template loaded ($GSD_HOME/.gsd/defaults.json missing — saving will create it)"
-                }
+            let dim = Style::default().fg(Color::DarkGray);
+            let (file, reason, absent) = match edit_target {
+                DefaultsEditTarget::Project => (
+                    ".planning/config.json",
+                    cache.and_then(|c| c.defaults_config_error.as_deref()),
+                    "  No config loaded (project may not have .planning/config.json)",
+                ),
+                DefaultsEditTarget::Global => (
+                    "$GSD_HOME/.gsd/defaults.json",
+                    cache.and_then(|c| c.defaults_user_config_error.as_deref()),
+                    "  No global template loaded ($GSD_HOME/.gsd/defaults.json missing — saving will create it)",
+                ),
             };
-            let mut lines = vec![Line::from(Span::styled(
-                msg_text,
-                Style::default().fg(Color::DarkGray),
-            ))];
+            let mut lines = if ctx.background.is_running(file_views::CONFIG) {
+                vec![Line::from(Span::styled("  Loading...", dim))]
+            } else if let Some(reason) = reason {
+                vec![
+                    Line::from(Span::styled(
+                        format!("  {file} {}", shown(reason)),
+                        Style::default().fg(Color::Red),
+                    )),
+                    Line::from(Span::styled("  Fix the file, then press r to reload", dim)),
+                ]
+            } else {
+                vec![Line::from(Span::styled(absent, dim))]
+            };
             if let Some((label, style)) = &gsd_install {
                 lines.push(Line::from(Span::styled(
                     format!("  {}", shown(label)),
                     *style,
                 )));
             }
-            frame.render_widget(Paragraph::new(lines), area);
+            // Wrapped, so that a narrow terminal shows the position in a reason too.
+            let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+            frame.render_widget(text, area);
             return;
         }
 
@@ -15644,22 +15659,34 @@ fn set_config_scope(
     cache: &mut super::ProjectViewCache,
     target: super::DefaultsEditTarget,
 ) -> bool {
-    use super::DefaultsEditTarget;
     if cache.defaults_editing.is_some() || cache.defaults_edit_target == target {
         return false;
     }
     cache.defaults_edit_target = target;
-    // Bootstrap an empty global defaults so switching into the Global view
-    // always has something editable, even before ~/.gsd/defaults.json exists
-    // on disk.
-    if target == DefaultsEditTarget::Global && cache.defaults_user_config.is_none() {
-        cache.defaults_user_config = Some(crate::state_reader::config_json::GsdConfig::default());
-    }
+    fill_absent_global_config(cache);
     cache.defaults_selected = 0;
     // The filter is kept across targets ([INFERRED A8]); row 0 may be one it
     // hides.
     snap_defaults_selection(cache);
     true
+}
+
+/// Give the active Global scope an empty config when it has none, so that it has rows to
+/// edit before the file exists. Never for a file that is there and could not be used: an
+/// empty config would show its settings as unset.
+pub(super) fn fill_absent_global_config(cache: &mut super::ProjectViewCache) {
+    if cache.defaults_edit_target == super::DefaultsEditTarget::Global
+        && cache.defaults_user_config.is_none()
+        && cache.defaults_user_config_error.is_none()
+    {
+        cache.defaults_user_config = Some(crate::state_reader::config_json::GsdConfig::default());
+    }
+}
+
+/// `g` on the Config tab, for the tests of the loader.
+#[cfg(test)]
+pub(super) fn select_global_scope(cache: &mut super::ProjectViewCache) {
+    assert!(set_config_scope(cache, super::DefaultsEditTarget::Global));
 }
 
 /// The status message shown when the Config scope switches to `target`
@@ -15798,8 +15825,14 @@ fn persist_active_config(
         Box::new(move |ctx| {
             if let (Some(fresh), Some(cache)) = (fresh, ctx.view_cache.get_mut(&alias)) {
                 adopt_config(cache, |cache| match target {
-                    super::DefaultsEditTarget::Project => cache.defaults_config = Some(fresh),
-                    super::DefaultsEditTarget::Global => cache.defaults_user_config = Some(fresh),
+                    super::DefaultsEditTarget::Project => {
+                        cache.defaults_config = Some(fresh);
+                        cache.defaults_config_error = None;
+                    }
+                    super::DefaultsEditTarget::Global => {
+                        cache.defaults_user_config = Some(fresh);
+                        cache.defaults_user_config_error = None;
+                    }
                 });
             }
             ctx.status_message = match report(outcome).or(status) {
@@ -29894,6 +29927,58 @@ mod tests {
         let rows = draw_config_tab(&screen, &ctx, 120, 10);
         assert!(rows[0].starts_with(" [Project]"), "{:?}", rows[0]);
         assert!(rows[1].contains("No config loaded"), "{:?}", rows[1]);
+    }
+
+    #[test]
+    fn a_config_that_does_not_parse_is_named_with_its_position() {
+        let mut ctx = test_ctx();
+        let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+        cache.defaults_config = None;
+        cache.defaults_config_error =
+            Some("does not parse: syntax error at line 3, column 1".to_string());
+        cache.defaults_user_config_error =
+            Some("does not parse: syntax error at line 14, column 27".to_string());
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        ctx.detail_sub_view_per_project
+            .insert(TEST_ALIAS.to_string(), DetailSubView::Defaults);
+        let text = |screen: &DetailScreen, ctx: &AppContext, width| {
+            let rows = draw_config_tab(screen, ctx, width, 10);
+            let words: Vec<_> = rows[1..]
+                .iter()
+                .flat_map(|r| r.split_whitespace())
+                .collect();
+            words.join(" ")
+        };
+        for width in [120, 60] {
+            let shown = text(&screen, &ctx, width);
+            assert!(
+                shown.starts_with(
+                    ".planning/config.json does not parse: syntax error at line 3, column 1 \
+                     Fix the file, then press r to reload"
+                ),
+                "{width}: {shown}"
+            );
+            assert!(!shown.contains("No config loaded"), "{width}: {shown}");
+        }
+
+        press(&mut screen, &mut ctx, KeyCode::Char('g'));
+        let cache = &ctx.view_cache[TEST_ALIAS];
+        assert_eq!(
+            cache.defaults_edit_target,
+            super::super::DefaultsEditTarget::Global
+        );
+        assert!(cache.defaults_user_config.is_none());
+        assert!(entries_for_cache(cache).is_empty());
+        for width in [120, 60] {
+            let shown = text(&screen, &ctx, width);
+            assert!(
+                shown.starts_with(
+                    "$GSD_HOME/.gsd/defaults.json does not parse: syntax error at line 14, \
+                     column 27 Fix the file"
+                ),
+                "{width}: {shown}"
+            );
+        }
     }
 
     // --- quick 260929-g9u: the scope strip is a keyboard focus level ------

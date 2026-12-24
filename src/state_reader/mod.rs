@@ -2007,7 +2007,7 @@ mod tests {
         let td = TempDir::new().unwrap();
         let defaults = td.path().join("defaults.json");
         mkfifo(&defaults);
-        assert!(within_5s(move || config_json::load_user_defaults_from(&defaults)).is_none());
+        assert!(within_5s(move || config_json::load_config_file(&defaults)).is_err());
     }
 
     #[test]

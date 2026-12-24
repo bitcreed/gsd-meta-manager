@@ -1128,6 +1128,11 @@ pub struct GraphifyConfig {
 /// Parse GSD's .planning/config.json content.
 /// Returns None on invalid JSON or missing content.
 pub fn parse_gsd_config(content: &str) -> Option<GsdConfig> {
+    parse_or_summary(content).ok()
+}
+
+/// [`parse_gsd_config`] with the [`parse_error_summary`] of text that does not parse.
+fn parse_or_summary(content: &str) -> Result<GsdConfig, String> {
     match serde_json::from_str::<GsdConfig>(content) {
         Ok(mut config) => {
             // The typed parse is kept for its line/column-bearing error; the
@@ -1155,14 +1160,15 @@ pub fn parse_gsd_config(content: &str) -> Option<GsdConfig> {
                     }
                 }
             }
-            Some(config)
+            Ok(config)
         }
         Err(e) => {
             // T-jnf-03 (quick task 260926-jnf): NEVER the serde Display — it
             // quotes the offending value (`invalid type: string "sk-…"`), and
             // that value can be an API key. Category and position only.
-            tracing::warn!("Failed to parse config.json: {}", parse_error_summary(&e));
-            None
+            let summary = parse_error_summary(&e);
+            tracing::warn!("Failed to parse config.json: {summary}");
+            Err(summary)
         }
     }
 }
@@ -1450,22 +1456,21 @@ fn user_defaults_path_from(
     Some(p)
 }
 
-/// Load `$GSD_HOME/.gsd/defaults.json` (`GSD_HOME` unset or empty falls
-/// back to `$HOME`; see [`user_defaults_path`]) if present and parsable.
-/// GSD layers this under project config at `/gsd-new-project` time;
-/// we surface it in the TUI so users can see which fields fall back
-/// to global defaults.
-pub fn load_user_defaults() -> Option<GsdConfig> {
-    load_user_defaults_from(&user_defaults_path()?)
-}
-
-/// Load a GSD defaults file from an explicit `path`, if present and
-/// parsable. The Config tab resolves the global path once and loads it
-/// through here, so the file it reads is the file it writes (quick
-/// 260927-t3s, I-7).
-pub fn load_user_defaults_from(path: &std::path::Path) -> Option<GsdConfig> {
-    let content = super::disk_status::read_text_file(path).ok()?;
-    parse_gsd_config(&content)
+/// Read one of the two files behind the Config tab: a project's
+/// `.planning/config.json` or the global defaults file.
+///
+/// `Ok(None)` only for a file that does not exist. A file that is there and cannot be
+/// used gives the reason, which reads on from the file's name: `cannot be read: ..` or
+/// `does not parse: ..`. It holds our own words, a position and the operating system's
+/// error text, never a value from the file, which can hold API keys.
+pub fn load_config_file(path: &std::path::Path) -> Result<Option<GsdConfig>, String> {
+    match super::disk_status::read_text_file(path) {
+        Ok(content) => parse_or_summary(&content)
+            .map(Some)
+            .map_err(|summary| format!("does not parse: {summary}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot be read: {e}")),
+    }
 }
 
 #[cfg(test)]
@@ -1474,13 +1479,37 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn load_user_defaults_from_reads_a_given_path() {
+    fn load_config_file_tells_absent_parsed_and_unusable_apart() {
         let td = tempfile::TempDir::new().expect("temp dir");
         let path = td.path().join("defaults.json");
+        assert!(matches!(load_config_file(&path), Ok(None)));
         std::fs::write(&path, r#"{"mode":"yolo"}"#).unwrap();
-        let config = load_user_defaults_from(&path).expect("a present file loads");
+        let config = load_config_file(&path).unwrap().expect("a present file");
         assert_eq!(config.mode, "yolo");
-        assert!(load_user_defaults_from(&td.path().join("missing.json")).is_none());
+        std::fs::write(&path, "{\n  \"mode\": \"yolo\",\n}\n").unwrap();
+        let reason = load_config_file(&path).unwrap_err();
+        assert!(
+            reason.contains("does not parse: syntax error at line 3"),
+            "{reason}"
+        );
+        let reason = load_config_file(td.path()).unwrap_err();
+        assert!(reason.starts_with("cannot be read"), "{reason}");
+    }
+
+    #[test]
+    fn the_reason_for_an_unusable_config_carries_no_value() {
+        let td = tempfile::TempDir::new().expect("temp dir");
+        let path = td.path().join("config.json");
+        for text in [
+            r#"{"brave_search":{"key":"sk-SECRET"}}"#,
+            r#"{"brave_search":["sk-SECRET"]}"#,
+            r#"{"workflow":{"research":"sk-SECRET"}}"#,
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let reason = load_config_file(&path).unwrap_err();
+            assert!(reason.starts_with("does not parse: data error"), "{reason}");
+            assert!(!reason.contains("SECRET"), "{reason}");
+        }
     }
 
     fn os(s: &str) -> Option<&std::ffi::OsStr> {

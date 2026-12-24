@@ -226,32 +226,39 @@ pub(super) fn load_archive_file(ctx: &mut AppContext, alias: &str, path: PathBuf
 
 /// The two files behind the Config tab, and `done` in the status line.
 pub(super) fn open_settings(ctx: &mut AppContext, alias: &str, done: Option<&'static str>) {
+    open_settings_with(ctx, alias, config_json::user_defaults_path(), done);
+}
+
+/// [`open_settings`] with `user` as the global file.
+fn open_settings_with(
+    ctx: &mut AppContext,
+    alias: &str,
+    user: Option<PathBuf>,
+    done: Option<&'static str>,
+) {
     let project = planning_dir(ctx, alias).map(|planning| planning.join("config.json"));
     let cache = ctx.view_cache.entry(alias.to_string()).or_default();
-    // The global file is resolved once here and stored, so the file the tab loads is the
-    // file it writes (quick 260927-t3s, I-7).
-    let user = config_json::user_defaults_path();
+    // The global file is resolved once and stored, so the file the tab loads is the file
+    // it writes.
     cache.defaults_user_path = user.clone();
     let had_user = cache.defaults_user_config.is_some();
     let alias = alias.to_string();
     let _ = ctx.run_in_background(CONFIG, move || {
-        let project = project.map(|path| {
-            let text = std::fs::read_to_string(path).ok()?;
-            config_json::parse_gsd_config(&text)
-        });
-        let user = user
-            .as_deref()
-            .and_then(config_json::load_user_defaults_from);
+        let project = project.map(|path| config_json::load_config_file(&path));
+        let user = user.map_or(Ok(None), |path| config_json::load_config_file(&path));
         Box::new(move |ctx| {
             if let Some(cache) = ctx.view_cache.get_mut(&alias) {
                 super::detail::adopt_config(cache, |cache| {
                     if let Some(project) = project {
-                        cache.defaults_config = project;
+                        cache.defaults_config_error = project.as_ref().err().cloned();
+                        cache.defaults_config = project.ok().flatten();
                     }
+                    cache.defaults_user_config_error = user.as_ref().err().cloned();
                     // Without a file, the empty one that `g` made up meanwhile stays.
-                    if user.is_some() || had_user {
-                        cache.defaults_user_config = user;
+                    if !matches!(user, Ok(None)) || had_user {
+                        cache.defaults_user_config = user.ok().flatten();
                     }
+                    super::detail::fill_absent_global_config(cache);
                 });
             }
             if let Some(done) = done {
@@ -390,5 +397,70 @@ mod tests {
         assert_eq!(config.mode, "interactive");
         assert_eq!(cache.defaults_selected, 3);
         assert_eq!(ctx.status_message.as_ref().unwrap().0, "Config reloaded");
+    }
+
+    const TRAILING_COMMA: &str = "{\n  \"mode\": \"yolo\",\n}\n";
+
+    #[tokio::test]
+    async fn a_config_that_does_not_parse_gives_its_reason_in_both_scopes() {
+        let (mut ctx, planning, dir) = project();
+        let global = dir.path().join("defaults.json");
+        let load = |ctx: &mut AppContext| {
+            open_settings_with(ctx, ALIAS, Some(global.clone()), None);
+        };
+        std::fs::write(planning.join("config.json"), TRAILING_COMMA).unwrap();
+        std::fs::write(&global, TRAILING_COMMA).unwrap();
+        load(&mut ctx);
+        let cache = &ctx.view_cache[ALIAS];
+        assert!(cache.defaults_config.is_none() && cache.defaults_user_config.is_none());
+        let reasons = [
+            &cache.defaults_config_error,
+            &cache.defaults_user_config_error,
+        ];
+        for reason in reasons {
+            let reason = reason.as_deref().expect("a reason");
+            assert!(reason.contains("does not parse"), "{reason}");
+        }
+
+        std::fs::write(planning.join("config.json"), r#"{"mode":"yolo"}"#).unwrap();
+        std::fs::write(&global, r#"{"mode":"interactive"}"#).unwrap();
+        load(&mut ctx);
+        let cache = &ctx.view_cache[ALIAS];
+        assert_eq!(cache.defaults_config.as_ref().unwrap().mode, "yolo");
+        let user = cache.defaults_user_config.as_ref().unwrap();
+        assert_eq!(user.mode, "interactive");
+        assert_eq!(cache.defaults_config_error, None);
+        assert_eq!(cache.defaults_user_config_error, None);
+    }
+
+    #[tokio::test]
+    async fn a_broken_global_file_replaces_the_empty_config_made_while_it_was_read() {
+        let (mut ctx, _planning, dir) = project();
+        let global = dir.path().join("defaults.json");
+        std::fs::write(&global, TRAILING_COMMA).unwrap();
+        let mut rx = connect(&mut ctx);
+        open_settings_with(&mut ctx, ALIAS, Some(global), None);
+        let answer = next_done(&mut rx).await;
+        let cache = ctx.view_cache.get_mut(ALIAS).unwrap();
+        super::super::detail::select_global_scope(cache);
+        assert!(cache.defaults_user_config.is_some());
+        answer.apply(&mut ctx);
+        let cache = &ctx.view_cache[ALIAS];
+        assert!(cache.defaults_user_config.is_none());
+        assert!(cache.defaults_user_config_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_absent_global_file_stays_editable_after_a_reload() {
+        let (mut ctx, _planning, dir) = project();
+        let global = dir.path().join("defaults.json");
+        let cache = ctx.view_cache.get_mut(ALIAS).unwrap();
+        super::super::detail::select_global_scope(cache);
+        for load in 1..=2 {
+            open_settings_with(&mut ctx, ALIAS, Some(global.clone()), None);
+            let cache = &ctx.view_cache[ALIAS];
+            assert!(cache.defaults_user_config.is_some(), "load {load}");
+            assert_eq!(cache.defaults_user_config_error, None);
+        }
     }
 }
