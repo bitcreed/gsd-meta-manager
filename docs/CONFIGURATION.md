@@ -602,8 +602,10 @@ run that needs it) and does the following.
   unprobeable scope each mean the run is not touched at all. A crashed run can be
   resumed (`task resume`, `u`).
 - *Landed runs from before.* A finished run with a recorded merge or push that still has
-  its clone (a leftover from before the slim existed, or a slim that was cut short) is
-  slimmed. A finished run that nothing landed keeps its clone: that is the unmerged work,
+  its clone (a leftover from before the slim existed) is slimmed. A slim that was cut
+  short is finished by the next scan wherever it stopped, for a recovered crashed run too:
+  the checked clone is renamed to `work.removing` in one step before it is deleted, so a
+  half-deleted clone is never judged again. A finished run that nothing landed keeps its clone: that is the unmerged work,
   and a resumed run is not slimmed before a run in its chain lands. A free `run.lock` of
   every finished run is removed first, whatever else happens to the run. Stale `.tmp*`
   files, stop requests and `inbox/` of finished runs are removed, and the resolver clone of an unlanded run's failed attempt is removed only

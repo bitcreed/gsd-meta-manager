@@ -1357,7 +1357,8 @@ pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
             }
         }
     }
-    fs::remove_dir_all(&canonical).map_err(|e| format!("remove {}: {e}", canonical.display()))?;
+    super::recycle::remove_entry(&canonical)
+        .map_err(|e| format!("remove {}: {e}", canonical.display()))?;
     lines.insert(0, format!("discarded {run_id}"));
     Ok(lines.join("\n"))
 }

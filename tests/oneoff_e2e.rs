@@ -2997,6 +2997,25 @@ fn recycle_a_crashed_run_is_finished_tracked_and_slimmed() {
 }
 
 #[test]
+fn recycle_an_interrupted_slim_is_finished_by_the_next_scan() {
+    let fx = fixture();
+    let (id, _) = crashed_run(&fx);
+    let list = run(&fx, &["list", ALIAS]);
+    assert_eq!(list.status.code(), Some(0), "{list:?}");
+    let record = &status_of_run(&fx, &id)["record"];
+    assert!(!record["pruned"].is_null(), "{record}");
+    assert_eq!(record["landed"], serde_json::json!([]), "{record}");
+    // What a slim killed while it deletes the clone leaves behind.
+    let aside = run_dir(&fx, &id).join("work.removing");
+    fs::create_dir_all(aside.join("src")).unwrap();
+    fs::write(aside.join("src/a.rs"), "x").unwrap();
+    let list = run(&fx, &["list", ALIAS]);
+    assert_eq!(list.status.code(), Some(0), "{list:?}");
+    assert!(!aside.exists(), "{list:?}");
+    assert!(run_dir(&fx, &id).join("run.json").is_file());
+}
+
+#[test]
 fn recycle_a_crashed_run_with_a_planted_file_keeps_its_clone() {
     let fx = fixture();
     let (id, _) = crashed_run(&fx);
