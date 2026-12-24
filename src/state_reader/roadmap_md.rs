@@ -447,6 +447,24 @@ pub(crate) fn is_sentinel_phase(number: &str) -> bool {
     }
 }
 
+/// A `**Depends on**: …` line, the emphasis markers optional. Group 1 is the
+/// text after the colon (for `**Depends on:** x` it starts with the closing
+/// `**`).
+static DEPENDS_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\s*\*{0,2}Depends on\*{0,2}\s*:\s*(.*)$").unwrap());
+
+/// A parenthetical group, which every dependency grammar reads as prose.
+static PARENTHETICAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^)]*\)").unwrap());
+
+/// Whether a dependency line's text leads with Nothing or None and so declares
+/// no dependencies (gsd-core #6507, `isNegatedDependencyLead`): blanks and a
+/// leading `*` are skipped, then the word is matched case-insensitively and
+/// whole, so `Nonesuch Phase 3` is no such lead.
+fn is_negated_dependency_lead(text: &str) -> bool {
+    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:nothing|none)\b").unwrap());
+    RE.is_match(text.trim().trim_start_matches('*').trim_start())
+}
+
 /// Extract the phase identifiers declared by a `**Depends on**:` line's text,
 /// for the entry whose own recognised number is `own_number`.
 ///
@@ -515,16 +533,11 @@ fn parse_depends_on(text: &str, own_number: &str, convention: PhaseIdConvention)
     if convention == PhaseIdConvention::Bracket {
         return parse_bracket_depends_on(text, own_number);
     }
-    static QUALIFIER: OnceLock<Regex> = OnceLock::new();
     static REFERENCE: OnceLock<Regex> = OnceLock::new();
     static TOKEN: OnceLock<Regex> = OnceLock::new();
-    static NEGATED_LEAD: OnceLock<Regex> = OnceLock::new();
-    let negated_lead = NEGATED_LEAD.get_or_init(|| Regex::new(r"(?i)^(?:nothing|none)\b").unwrap());
-    // gsd-core #6507 (v1.24.0): a Nothing/None lead declares no dependencies.
-    if negated_lead.is_match(text.trim().trim_start_matches('*').trim_start()) {
+    if is_negated_dependency_lead(text) {
         return Vec::new();
     }
-    let qualifier = QUALIFIER.get_or_init(|| Regex::new(r"\([^)]*\)").unwrap());
     let reference = REFERENCE.get_or_init(|| {
         Regex::new(&format!(
             r"(?i)\bphases?\s+({id}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*|\s+(?:to|through)\s+|\s*-\s*){id})*)",
@@ -534,7 +547,7 @@ fn parse_depends_on(text: &str, own_number: &str, convention: PhaseIdConvention)
     });
     let token = TOKEN.get_or_init(|| Regex::new(PHASE_ID).unwrap());
 
-    let without_qualifiers = qualifier.replace_all(text, " ");
+    let without_qualifiers = PARENTHETICAL.replace_all(text, " ");
     let own = dep_ref_key(own_number);
     let mut seen: Vec<String> = Vec::new();
     let mut out: Vec<String> = Vec::new();
@@ -621,8 +634,6 @@ fn parse_bracket_depends_on(text: &str, own_number: &str) -> Vec<String> {
     use super::phase_identity::{bracket_key, canonical_pad, qualified_key, split_canonical};
 
     const TOKEN: &str = r"[0-9]+[A-Za-z]?(?:\.[0-9]+)*";
-    static NEGATED_LEAD: OnceLock<Regex> = OnceLock::new();
-    static QUALIFIER: OnceLock<Regex> = OnceLock::new();
     static LEGACY_REF: OnceLock<Regex> = OnceLock::new();
     static DISPLAY_REF: OnceLock<Regex> = OnceLock::new();
     static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
@@ -637,15 +648,13 @@ fn parse_bracket_depends_on(text: &str, own_number: &str) -> Vec<String> {
         Key(Option<String>),
     }
 
-    let negated_lead = NEGATED_LEAD.get_or_init(|| Regex::new(r"(?i)^(?:nothing|none)\b").unwrap());
-    if negated_lead.is_match(text.trim().trim_start_matches('*').trim_start()) {
+    if is_negated_dependency_lead(text) {
         return Vec::new();
     }
     let list = format!(
         r"{t}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*|\s+(?:to|through)\s+|\s*-\s*){t})*",
         t = TOKEN
     );
-    let qualifier = QUALIFIER.get_or_init(|| Regex::new(r"\([^)]*\)").unwrap());
     let legacy_ref =
         LEGACY_REF.get_or_init(|| Regex::new(&format!(r"(?i)\bphases?\s+({list})")).unwrap());
     let display_ref = DISPLAY_REF.get_or_init(|| {
@@ -663,7 +672,7 @@ fn parse_bracket_depends_on(text: &str, own_number: &str) -> Vec<String> {
     });
     let bare = BARE.get_or_init(|| Regex::new(&format!(r"^{TOKEN}$")).unwrap());
 
-    let input = qualifier.replace_all(text, " ").into_owned();
+    let input = PARENTHETICAL.replace_all(text, " ").into_owned();
     let mut found: Vec<(usize, Found)> = Vec::new();
     let mut qualified_spans: Vec<(usize, usize)> = Vec::new();
 
@@ -1054,16 +1063,12 @@ fn recognize_phase_line(
 /// line's tally and the scanned items. A heading is complete only in the
 /// closed region, and only when it lists plans and every one is checked.
 fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<RoadmapPhase> {
-    static DEPENDS: OnceLock<Regex> = OnceLock::new();
     let convention = mode.convention;
     // The phase part of a plan filename may be decimal: an inserted phase's
     // plans are `07.1-01-PLAN.md`, and `\d+-` alone never counted them. It
     // may carry a letter too (`12A-01-PLAN.md`, `23A.1.2-01-PLAN.md`), the
     // same token [`PHASE_ID`] recognises in the phase line itself.
     let plan_re = plan_checklist_re(convention);
-    // `**Depends on**: …`, with the emphasis markers optional.
-    let depends_re = DEPENDS
-        .get_or_init(|| Regex::new(r"(?i)^\s*\*{0,2}Depends on\*{0,2}\s*:\s*(.*)$").unwrap());
 
     let lines: Vec<&str> = content.lines().collect();
     let closed = closed_milestone_lines(&lines);
@@ -1119,7 +1124,7 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
             // checklist copy stops at the next header, so its list stays
             // empty and `merge_duplicate_phases` takes the detail copy's.
             if phase.depends_on.is_empty() {
-                if let Some(dep_caps) = depends_re.captures(l) {
+                if let Some(dep_caps) = DEPENDS_LINE.captures(l) {
                     phase.depends_on = parse_depends_on(&dep_caps[1], &phase.number, convention);
                 }
             }
@@ -1595,8 +1600,7 @@ fn parse_build_depends_on(text: &str, known_ids: &[String]) -> Vec<String> {
     });
     let single = SINGLE.get_or_init(|| Regex::new(&format!(r"^({id})$", id = PHASE_ID)).unwrap());
 
-    static QUALIFIER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^)]*\)").unwrap());
-    let without_qualifiers = QUALIFIER.replace_all(text, " ");
+    let without_qualifiers = PARENTHETICAL.replace_all(text, " ");
     let mut out: Vec<String> = Vec::new();
     fn push(id: String, out: &mut Vec<String>) {
         if !id.is_empty() && !out.iter().any(|seen| phase_key(seen) == phase_key(&id)) {
@@ -1643,8 +1647,6 @@ pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> V
     let mode = mode.into();
     let convention = mode.convention;
     let plan_re = plan_checklist_re(convention);
-    static DEPENDS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^\s*\*{0,2}Depends on\*{0,2}\s*:\s*(.*)$").unwrap());
     let heading = build_heading_re();
     let any_heading = any_heading_re();
 
@@ -1680,7 +1682,7 @@ pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> V
                 }
             }
             if depends.is_none() {
-                if let Some(dep_caps) = DEPENDS.captures(l) {
+                if let Some(dep_caps) = DEPENDS_LINE.captures(l) {
                     depends = Some(dep_caps[1].to_string());
                 }
             }
