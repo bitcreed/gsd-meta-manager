@@ -78,6 +78,14 @@ impl AgentRuntime {
         }
     }
 
+    /// The file name of the agent's own instruction file, which steers every session in the
+    /// directory it lies in. A merge that changes one is called out (I-10).
+    pub fn project_instruction_file(self) -> &'static str {
+        match self {
+            AgentRuntime::Claude => "CLAUDE.md",
+        }
+    }
+
     /// The models a user may pick, the default first.
     pub fn models(self) -> &'static [&'static str] {
         match self {

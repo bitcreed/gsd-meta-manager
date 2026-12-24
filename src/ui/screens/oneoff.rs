@@ -508,14 +508,17 @@ impl OneoffScreen {
             },
             KeyCode::Char('m') => {
                 if view.landing {
-                    return message(ctx, format!("A landing of {id} is already in progress"));
+                    return message(
+                        ctx,
+                        format!("A landing or push of {id} is already in progress"),
+                    );
                 }
                 let question = match merge_question(&view, &id) {
                     Ok(question) => question,
                     Err(refusal) => return message(ctx, refusal),
                 };
                 let mut prompt = vec![question];
-                prompt.extend(merge_warning(&view));
+                prompt.extend(merge_warning(&view, self.runs(ctx)));
                 self.mode = ask(OneoffCommand::Merge, prompt);
                 ScreenAction::None
             }
@@ -1009,18 +1012,21 @@ fn list_lines(runs: &[OneoffView], selected: usize, avail: usize) -> Vec<Line<'s
     lines
 }
 
-/// The merge prompt's sensitive-path warning (I-10).
-fn merge_warning(view: &OneoffView) -> Vec<String> {
+/// The merge prompt's sensitive-path warning (I-10), over the recorded files of the run
+/// and of the runs it continues, which land with it. `runs` are the popup's loaded runs:
+/// this is on the UI thread, so it reads no file and runs no git.
+fn merge_warning(view: &OneoffView, runs: &[OneoffView]) -> Vec<String> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        crate::oneoff::land::sensitive_warning(&view.record.changed_files)
+        use crate::oneoff::land::{chain_changed_files, sensitive_warning};
+        sensitive_warning(&chain_changed_files(&view.record, runs))
             .iter()
             .map(|l| shown(l))
             .collect()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = view;
+        let _ = (view, runs);
         Vec::new()
     }
 }
@@ -1276,7 +1282,7 @@ pub fn result_lines(view: &OneoffView) -> Vec<Line<'static>> {
     }
     if view.landing {
         lines.push(Line::from(Span::styled(
-            "Landing:   a merge landing of this run is in progress",
+            "Landing:   a landing or push of this run is in progress",
             Style::default().fg(Color::Yellow),
         )));
     }
@@ -2023,6 +2029,19 @@ pub(crate) mod tests {
             "{text}"
         );
         assert!(!text.contains("Clone:"), "{text}");
+    }
+
+    #[test]
+    fn the_merge_prompt_lists_the_sensitive_paths_of_the_runs_it_continues() {
+        let mut runs = three_runs();
+        runs[1].record.resumed_from = Some(OLDEST.to_owned());
+        runs[2].record.resumed_by = Some(MIDDLE.to_owned());
+        runs[2].record.changed_files = vec![".github/workflows/ci.yml".to_owned()];
+        let (mut ctx, mut screen) = list_over(runs);
+        key(&mut screen, &mut ctx, KeyCode::Char('j'));
+        key(&mut screen, &mut ctx, KeyCode::Char('m'));
+        let text = render_text(&screen, &ctx);
+        assert!(text.contains(".github/workflows/ci.yml"), "{text}");
     }
 
     #[test]

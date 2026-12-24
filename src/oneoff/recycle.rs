@@ -34,8 +34,8 @@ use crate::launcher::process::run_bounded;
 use crate::launcher::push;
 
 use super::land::{
-    git_relevant_planted, land_lock_path, record_already_landed, ref_commit, take_land_lock,
-    track_branch, tracked_ref, try_land_lock,
+    git_relevant_planted, land_lock_path, record_already_landed, recorded_branch, ref_commit,
+    take_land_lock, track_branch, tracked_ref, try_land_lock,
 };
 use super::launch::settle_work;
 use super::report::read_validated;
@@ -46,8 +46,9 @@ use super::store::{
 };
 use super::stream::spend_of_file;
 use super::{
-    AgentOutcome, INBOX_DIR, INJECTIONS_FILE, KEPT_SUMMARY_FILE, LAND_DIR, LAND_LOCK_FILE,
-    LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, RUN_FILE, RUN_LOCK_FILE, STREAM_FILE, WORK_DIR,
+    AgentOutcome, INBOX_CLOSED_DIR, INBOX_DIR, INJECTIONS_FILE, KEPT_SUMMARY_FILE, LAND_DIR,
+    LAND_LOCK_FILE, LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, RUN_FILE, RUN_LOCK_FILE, STREAM_FILE,
+    WORK_DIR,
 };
 
 /// How much of `stream.jsonl` a slimmed run keeps (D-A).
@@ -765,14 +766,15 @@ impl RecycleReport {
     }
 }
 
-/// Remove the run dir `<project_dir>/<id>`: a real directory (never a symlink) whose
-/// canonical parent is the project's one-off directory (T-o2r-03), as `discard` checks.
-fn remove_run_dir(project_dir: &Path, id: &str) -> Result<(), String> {
+/// The canonical path of the run dir `<project_dir>/<id>`, checked for a recursive delete:
+/// a real directory (never a symlink) whose canonical parent is the project's one-off
+/// directory (T-o2r-03). The one check in front of the cleanup's delete and `discard`'s.
+pub(crate) fn checked_run_dir(project_dir: &Path, id: &str) -> Result<PathBuf, String> {
     if !super::store::valid_oneoff_run_id(id) {
         return Err(format!("{id:?} is not a one-off run id"));
     }
     let run_dir = project_dir.join(id);
-    let meta = fs::symlink_metadata(&run_dir).map_err(|e| e.to_string())?;
+    let meta = fs::symlink_metadata(&run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
     if !meta.file_type().is_dir() {
         return Err(format!("{} is not a directory", run_dir.display()));
     }
@@ -784,6 +786,12 @@ fn remove_run_dir(project_dir: &Path, id: &str) -> Result<(), String> {
             run_dir.display()
         ));
     }
+    Ok(canonical)
+}
+
+/// Remove the run dir `<project_dir>/<id>` once [`checked_run_dir`] accepts it.
+fn remove_run_dir(project_dir: &Path, id: &str) -> Result<(), String> {
+    let canonical = checked_run_dir(project_dir, id)?;
     // The callers judged the clone, or there is none: a removal cut short must not leave
     // half a clone to judge.
     remove_clone_in(&canonical)
@@ -953,8 +961,9 @@ pub fn close_out_predecessors(project: &Path, run_id: &str) -> Vec<String> {
 
 /// Record the run `id` as already landed when its head is an ancestor of `branch`'s tip,
 /// then slim it and delete its tracked branch (pd7 D-03). Takes the land lock without
-/// waiting. Returns `true` when the run was dealt with this scan (recorded, or its lock is
-/// held by a landing), `false` when it is not contained and the normal tidy applies.
+/// waiting. `branch` is the name as recorded ([`recorded_branch`]). Returns `true` when the
+/// run was dealt with this scan (recorded, or its lock is held by a landing or push),
+/// `false` when it is not contained and the normal tidy applies.
 fn tend_contained(
     project: &Path,
     project_dir: &Path,
@@ -968,7 +977,8 @@ fn tend_contained(
     let Some(head) = view.record.head.clone() else {
         return false;
     };
-    let Some(tip) = ref_commit(project, &format!("refs/heads/{branch}")) else {
+    let target = recorded_branch(project, branch);
+    let Some(tip) = ref_commit(project, &format!("refs/heads/{target}")) else {
         return false;
     };
     if !push::git_in(
@@ -987,23 +997,23 @@ fn tend_contained(
     let Some(view) = read_view(project_dir, id) else {
         return true;
     };
-    let tip = ref_commit(project, &format!("refs/heads/{branch}")).unwrap_or(tip);
+    let tip = ref_commit(project, &format!("refs/heads/{target}")).unwrap_or(tip);
     if view.live != LiveState::Finished
         || contained_candidate(project_dir, &view.record).as_deref() != Some(branch)
     {
         return true;
     }
     let mut record = view.record.clone();
-    if let Err(why) = record_already_landed(project, &view.run_dir, &mut record, branch, &tip) {
+    if let Err(why) = record_already_landed(project, &view.run_dir, &mut record, &target, &tip) {
         report.warnings.push(format!("{id}: {why}"));
         return true;
     }
     report.already_landed += 1;
     report.warnings.push(format!(
-        "{id}: its head is already in {branch}; recorded as landed"
+        "{id}: its head is already in {target}; recorded as landed"
     ));
     if let Some(view) = read_view(project_dir, id) {
-        let note = format!("removed after landing in {branch}");
+        let note = format!("removed after landing in {target}");
         report.note_slim(id, slim_locked(project, &view, &note, true));
     }
     drop(lock);
@@ -1043,6 +1053,8 @@ fn tidy_finished(project: &Path, view: &OneoffView, report: &mut RecycleReport) 
         }
     }
     remove(&run_dir.join(INBOX_DIR));
+    // Left by a launcher that died while it closed the inbox.
+    remove(&run_dir.join(INBOX_CLOSED_DIR));
     // A stop request left in a finished run's dir is stale: nothing is left to stop.
     if super::cancel::read_request(run_dir)
         .ok()

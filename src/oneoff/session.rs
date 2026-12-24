@@ -340,7 +340,7 @@ mod supervisor {
     use crate::oneoff::runtime::AgentRuntime;
     use crate::oneoff::store::rfc3339;
     use crate::oneoff::stream::{SpendEstimate, StreamTail};
-    use crate::oneoff::{MAX_INJECTIONS, STREAM_FILE};
+    use crate::oneoff::{INBOX_DIR, MAX_INJECTIONS, STREAM_FILE};
 
     /// What one tick asks of the wait loop.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -556,7 +556,7 @@ mod supervisor {
                     }
                 }
             }
-            for taken in inbox::take(&self.run_dir) {
+            for taken in inbox::take(&self.run_dir.join(INBOX_DIR)) {
                 self.handle(taken, now, &mut outcome);
             }
             match self.soft_cap.tick(self.estimate.usd(), now) {
@@ -614,11 +614,11 @@ mod supervisor {
             self.input.close();
         }
 
-        /// The session ended: refuse whatever is still in the inbox and hand back the
-        /// warnings and the soft-cap facts for `run.json`.
+        /// The session ended: close the inbox, refuse whatever was still in it and hand
+        /// back the warnings and the soft-cap facts for `run.json`.
         pub fn finish(mut self) -> SessionEnd {
             self.close_input();
-            for taken in inbox::take(&self.run_dir) {
+            for taken in inbox::close(&self.run_dir) {
                 let kind = match taken.request {
                     Ok(InboxRequest::SoftCap { .. }) => InjectionKind::SoftCap,
                     _ => InjectionKind::Message,

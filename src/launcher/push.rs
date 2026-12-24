@@ -516,6 +516,20 @@ pub fn prepare_mirror(
     Ok(mirror)
 }
 
+/// The local branch `HEAD` of `dir` points at, by its name below `refs/heads/`. `None` on a
+/// detached `HEAD` and on a ref outside `refs/heads/`.
+///
+/// The one reader of the checked-out branch. It reads the full ref: git lengthens the short
+/// form to `heads/<name>` when a tag has the branch's name, and a comparison with that would
+/// miss that the branch is checked out.
+pub(crate) fn head_branch(dir: &Path) -> Option<String> {
+    let head = git_in(dir, &["symbolic-ref", "-q", "HEAD"], GIT_QUICK);
+    if !head.success {
+        return None;
+    }
+    head.stdout.strip_prefix("refs/heads/").map(str::to_owned)
+}
+
 /// The branch and commit to record at the first launch: `(branch, sha)`. The
 /// branch is `None` on a detached `HEAD`; the whole pair is `None` when the project
 /// has no commit.
@@ -524,12 +538,7 @@ pub fn current_branch_and_sha(canonical_project: &Path) -> Option<(Option<String
     if !head.success || !is_hex_sha(&head.stdout) {
         return None;
     }
-    let branch = git_in(
-        canonical_project,
-        &["symbolic-ref", "--short", "-q", "HEAD"],
-        GIT_QUICK,
-    );
-    let branch = (branch.success && plausible_branch(&branch.stdout)).then_some(branch.stdout);
+    let branch = head_branch(canonical_project).filter(|name| plausible_branch(name));
     Some((branch, head.stdout))
 }
 

@@ -291,8 +291,10 @@ pause grace) and then lands NOTHING and starts no further attempt. All three lea
 run unlanded with its branch, keep the attempt dirs, and record `land_failure` with the
 reason `stopped by user`, `killed by user` or `paused` and `stop` set to `hard`, `kill`
 or `pause`. A request that arrives after the landing's last check changes nothing: the
-work lands, and `task stop` says so and names the branch (exit 0). `task land merge` (or `u` in the TUI) tries again; a stale request is
-cleared when a landing takes its lock. The two graces are read by the daemon at start
+work lands, and `task stop` says so and names the branch (exit 0). `task land merge` (or
+`u` in the TUI) tries again; a stale request is cleared when a landing takes its lock. A
+push holds the same lock but cannot be stopped: a stop, kill or pause aimed at it is
+refused, says so and writes no request. The two graces are read by the daemon at start
 and can be shortened for tests with `GSDMM_ONEOFF_STOP_GRACE_SECS` and
 `GSDMM_ONEOFF_PAUSE_GRACE_SECS` (integers 1-600).
 
@@ -357,7 +359,9 @@ the soft-cap grace stop and a stop or kill still end a session at any time.
 `gsd-meta-manager task send <project> <text> [--wait-secs 10]` does the same from
 the CLI and exits non-zero when the run is not live. A message is 1 to 4000
 characters, at most 200 per run, and is put in `<run-dir>/inbox/` (0700, host-only,
-never mounted into the sandbox: only you can inject, never the agent).
+never mounted into the sandbox: only you can inject, never the agent). The inbox is removed
+when the session ends, so a message sent while the run is still being finalized is refused
+at once, and one that was still queued is recorded as refused.
 `<run-dir>/injections.jsonl` (0600) records every message, delivered or refused,
 BEFORE it is written to the agent.
 
@@ -503,8 +507,10 @@ moving". A dirty checkout at the last step refuses and keeps the resolved merge 
 attempt dir. On any failure nothing lands, the tracked branch stays, every attempt dir
 is kept, and `run.json` `land_failure` (reason, conflicted files, attempts) says why; a
 later success clears it. A landing is never a rebase. One landing of a run runs at a
-time (`<run-dir>/land.lock`): a second `merge`, and `discard`, refuse while it runs.
-`land.lock` exists only while a landing, a slim or a scan holds it: the holder unlinks it
+time (`<run-dir>/land.lock`), and a push or a `discard` takes the same lock: while one of them
+runs, any other, a slim and a resume of that run refuse. A push holds it until the push is
+recorded, a `discard` until the run dir is gone.
+`land.lock` exists only while a landing, a push, a discard, a slim or a scan holds it: the holder unlinks it
 when it releases it, and a probe never creates it. A `merge` of a run whose head is
 already in the target branch (you merged or fast-forwarded it yourself) changes nothing in
 your checkout: it records a landing of kind `already-landed` (the target branch, the
@@ -514,9 +520,12 @@ commit that brought the head in, the target's tip when it was found), clears
 cannot read an `already-landed` record in `run.json`.
 `task land merge` blocks until it ends and Ctrl-C stops a resolver; the TUI runs it off
 the render thread. Changed paths under `.claude/`, `.github/`, `.husky/` or named
-`.gitattributes`, `.gitmodules`, `.envrc` are listed as a warning; for a merge landing it
-covers everything the merge brings into the branch, the resolver's edits included, and a
-`resolved` landing also prints `review it: git diff <merge>^1 <merge>`. `push` sends the head
+`.gitattributes`, `.gitmodules`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, `AGENTS.md`
+or `CLAUDE.md` (in any directory) are listed as a warning. After a landing the warning
+covers everything the landing changed on the target branch, the runs a resumed run
+continues and a resolver's edits included; the TUI's merge question covers the recorded
+files of the run and of the runs it continues. A `resolved` landing also prints
+`review it: git diff <merge>^1 <merge>`. `push` sends the head
 only to `refs/heads/gsd-auto/<alias>/<run-id>` from the launcher's pinned mirror after
 the credential scan; no pull request is opened, and a planted file refuses it too.
 After a push the run's clone is removed when `gsd-oneoff/<run-id>` (or any branch of the
@@ -528,7 +537,9 @@ the project once it points at the recorded head, with no planted-file gate (it r
 before that branch was made). A `push` of a run that a merge landing already slimmed is
 refused with "the run's clone was removed after it landed in <branch>; its work is in
 <branch>". `discard` deletes the run dir once the run is not live, and the run's tracked branch
-(see below) while it still points at the run's recorded head. A landing that succeeds
+(see below) while it still points at the run's recorded head. While that branch is checked
+out in the project or in a linked worktree, `discard` refuses, names the path and changes
+nothing: check out another branch there first. A landing that succeeds
 deletes the tracked branch with a safe `git branch -d`, because the work is then
 reachable from the branch you merged into.
 

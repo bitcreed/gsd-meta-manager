@@ -611,6 +611,66 @@ fn a_finished_run_is_tracked_as_a_branch_and_discard_deletes_it() {
 }
 
 #[test]
+fn discard_refuses_while_the_run_branch_is_checked_out() {
+    let fx = fixture();
+    let (id, status) = quick_run(&fx);
+    let head = status["record"]["head"].as_str().unwrap().to_owned();
+    let branch = format!("gsd-oneoff/{id}");
+    let project = fs::canonicalize(fx.project()).unwrap();
+
+    // In the project itself, then in a linked worktree: refused, naming the path.
+    let refused_at = |path: &Path| {
+        let out = run(&fx, &["land", "discard", ALIAS, &id]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(&branch), "{out:?}");
+        assert!(stderr.contains(path.to_str().unwrap()), "{out:?}");
+        assert!(stderr.contains("nothing was discarded"), "{out:?}");
+        assert_eq!(branch_head(&project, &id).as_deref(), Some(head.as_str()));
+        assert!(run_dir(&fx, &id).is_dir());
+    };
+    git(&project, &["switch", "-q", &branch]);
+    refused_at(&project);
+    assert_eq!(git_text(&project, &["rev-parse", "HEAD"]), head);
+
+    git(&project, &["switch", "-q", "main"]);
+    let linked = fx.scratch.path().join("linked-worktree");
+    git(
+        &project,
+        &["worktree", "add", "-q", linked.to_str().unwrap(), &branch],
+    );
+    let linked = fs::canonicalize(&linked).unwrap();
+    refused_at(&linked);
+    assert_eq!(git_text(&linked, &["rev-parse", "HEAD"]), head);
+
+    git(&project, &["worktree", "remove", linked.to_str().unwrap()]);
+    let out = run(&fx, &["land", "discard", ALIAS, &id]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(branch_head(&project, &id), None);
+    assert!(!run_dir(&fx, &id).exists());
+}
+
+#[test]
+fn a_refused_landing_names_the_planted_files() {
+    let fx = fixture();
+    let (id, _) = quick_run(&fx);
+    fs::write(
+        run_dir(&fx, &id).join("work/.gitattributes"),
+        "* filter=planted\n",
+    )
+    .unwrap();
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(1), "{merged:?}");
+    let stderr = String::from_utf8_lossy(&merged.stderr);
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l.starts_with("task land merge:") && l.contains(".gitattributes")),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_run_without_commits_has_no_branch_and_says_why() {
     let fx = fixture();
     fx.write_scenario("printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\"}'\n");
@@ -918,6 +978,12 @@ fn task_send_is_delivered_recorded_replayed_and_refused_once_the_run_is_over() {
     let id = live["record"]["run_id"].as_str().unwrap().to_owned();
     let dir = run_dir(&fx, &id);
 
+    // Checked before the message ends the session, which takes the inbox with it.
+    assert_eq!(
+        fs::metadata(dir.join("inbox")).unwrap().mode() & 0o777,
+        0o700
+    );
+
     let sent = run(&fx, &["send", ALIAS, "hello there"]);
     assert_eq!(sent.status.code(), Some(0), "{sent:?}");
     assert!(
@@ -935,10 +1001,6 @@ fn task_send_is_delivered_recorded_replayed_and_refused_once_the_run_is_over() {
         fs::metadata(dir.join("injections.jsonl")).unwrap().mode() & 0o777,
         0o600
     );
-    assert_eq!(
-        fs::metadata(dir.join("inbox")).unwrap().mode() & 0o777,
-        0o700
-    );
 
     let done = wait_finished(&fx);
     assert_eq!(done["record"]["outcome"]["kind"], "finished", "{done}");
@@ -951,6 +1013,10 @@ fn task_send_is_delivered_recorded_replayed_and_refused_once_the_run_is_over() {
     );
     assert!(fx.rec_dir().join("eof").exists());
 
+    assert!(
+        !dir.join("inbox").exists(),
+        "the inbox outlived its session"
+    );
     let late = run(&fx, &["send", ALIAS, "too late"]);
     assert_ne!(late.status.code(), Some(0), "{late:?}");
     assert!(
@@ -1704,6 +1770,12 @@ fn a_second_landing_of_the_same_run_is_refused_while_one_is_in_progress() {
         String::from_utf8_lossy(&second.stderr).contains("already in progress"),
         "{second:?}"
     );
+    let push = run(&fx, &["land", "push", ALIAS, &id]);
+    assert_eq!(push.status.code(), Some(1), "{push:?}");
+    assert!(
+        String::from_utf8_lossy(&push.stderr).contains("already in progress"),
+        "{push:?}"
+    );
     let discard = run(&fx, &["land", "discard", ALIAS, &id]);
     assert_eq!(discard.status.code(), Some(1), "{discard:?}");
     assert!(
@@ -1820,25 +1892,40 @@ fn a_huge_merge_diff_is_capped_summarized_and_exported_in_full() {
 }
 
 #[test]
+fn discard_removes_a_run_dir_with_a_read_only_directory_in_it() {
+    let fx = fixture();
+    let (id, _) = quick_run(&fx);
+    let dir = run_dir(&fx, &id);
+    let stuck = dir.join("work/cache");
+    fs::create_dir_all(&stuck).unwrap();
+    fs::write(stuck.join("f"), "x").unwrap();
+    fs::set_permissions(&stuck, std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
+    let discarded = run(&fx, &["land", "discard", ALIAS, &id]);
+    assert_eq!(discarded.status.code(), Some(0), "{discarded:?}");
+    assert_eq!(branch_head(fx.project(), &id), None, "the branch is gone");
+    assert!(!dir.exists());
+}
+
+#[test]
 fn a_failed_discard_leaves_no_stale_branch_ref() {
     let fx = fixture();
     let (id, _) = quick_run(&fx);
     let dir = run_dir(&fx, &id);
-    // An unremovable subdirectory with an entry makes `remove_dir_all` fail half-way.
-    let stuck = dir.join("report/stuck");
-    fs::create_dir_all(&stuck).unwrap();
-    fs::write(stuck.join("f"), "x").unwrap();
-    fs::set_permissions(&stuck, std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
+    // The run dir cannot be unlinked from a read-only parent, so the removal fails after
+    // the branch went. (A read-only directory inside the run dir would not do: `discard`
+    // makes those writable.)
+    let parent = dir.parent().unwrap();
+    fs::set_permissions(parent, std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
     // A superuser would remove it anyway; the test is about the unprivileged case.
     let discarded = run(&fx, &["land", "discard", ALIAS, &id]);
-    fs::set_permissions(&stuck, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    fs::set_permissions(parent, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     if discarded.status.success() {
         return;
     }
     assert_eq!(discarded.status.code(), Some(1), "{discarded:?}");
     assert_eq!(branch_head(fx.project(), &id), None, "the branch is gone");
-    // `remove_dir_all` may have unlinked run.json before it met the stuck directory
-    // (the order is the filesystem's); when it survives it must not name the branch.
+    // The removal may have unlinked run.json before it failed; when it survives it must
+    // not name the branch.
     if let Ok(text) = fs::read_to_string(dir.join("run.json")) {
         let record: Value = serde_json::from_str(&text).unwrap();
         assert!(record["tracked_branch"].is_null(), "{record}");

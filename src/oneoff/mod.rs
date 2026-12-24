@@ -77,7 +77,8 @@ pub const LOCK_FILE: &str = "oneoff.lock";
 /// and held for the run's life, released last (quick 261103-hx7, C-01). Host-only,
 /// never mounted.
 pub const RUN_LOCK_FILE: &str = "run.lock";
-/// The per-run land lock: one landing of a run at a time (quick 261103-hx7, I-13).
+/// The per-run land lock: one landing, push, discard, slim or resume of a run at a time
+/// (quick 261103-hx7, I-13).
 pub const LAND_LOCK_FILE: &str = "land.lock";
 /// The copy of the run's SUMMARY.md a slimmed run keeps in its run dir (quick
 /// 261103-o2r, D-A).
@@ -88,6 +89,8 @@ pub const LAND_DIR: &str = "land";
 pub const BRANCH_PREFIX: &str = "gsd-oneoff/";
 /// The host-only directory operator requests are put in (never mounted).
 pub const INBOX_DIR: &str = "inbox";
+/// What [`INBOX_DIR`] is renamed to when the session has ended, until it is emptied.
+pub const INBOX_CLOSED_DIR: &str = "inbox.closed";
 /// The host's record of every injection, delivered or refused.
 pub const INJECTIONS_FILE: &str = "injections.jsonl";
 /// The most injections the launcher accepts per run.
