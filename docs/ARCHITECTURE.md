@@ -286,6 +286,9 @@ SIGHUP arrives. The loop then ends normally: one warning in the log, pending wri
 exit code 0. Nothing more is written to the terminal that is gone. If the process is still there
 10s after that, it is ended, but not before a running or queued write is done.
 
+SIGTERM quits like Ctrl-C: the terminal is restored, pending writes are finished, exit code 0. A
+second one during that wait ends the app at once.
+
 ## Sandboxed Agent Runs
 
 Everything below is synchronous (std threads, no tokio) and is dispatched from `main` before the
