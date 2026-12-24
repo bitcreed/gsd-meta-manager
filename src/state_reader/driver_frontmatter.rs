@@ -878,6 +878,9 @@ pub fn open_run_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 /// on the open handle, then the read itself is bounded by `take(cap + 1)` in case it
 /// grew), and a missing name stays [`std::io::ErrorKind::NotFound`].
 ///
+/// The `.md` files of a backlog item are read with it too
+/// ([`crate::state_reader::backlog`]): their text goes into a dispatched prompt.
+///
 /// Blocking file I/O: call it only inside `spawn_blocking` on an async runtime.
 pub fn read_run_file_capped(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     let too_big = || {

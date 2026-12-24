@@ -2044,8 +2044,26 @@ pub fn phase_section_line(content: &str, phase_id: &str) -> Option<usize> {
     locate_phase_section(content, phase_id, None).map(|(line, _)| line)
 }
 
-/// `(1-based heading line, section text)` for [`phase_section`] and
-/// [`phase_section_line`].
+/// The title in the heading [`phase_section`] opens on, without `Phase N:` and an
+/// optional tag before the separator. The SAME locator, so the title and the displayed
+/// section cannot disagree about which entry is meant. A tag after the title
+/// (`(BACKLOG)`) is part of it.
+pub fn phase_section_title(content: &str, phase_id: &str) -> Option<String> {
+    let (_, section) = locate_phase_section(content, phase_id, None)?;
+    let heading = section.lines().next()?;
+    // The grammars of the locator, in its order.
+    [
+        PhaseIdConvention::MilestonePrefixed,
+        PhaseIdConvention::Bracket,
+    ]
+    .into_iter()
+    .find_map(|convention| phase_heading_re(convention).captures(heading))
+    .map(|caps| caps[2].to_string())
+    .or_else(|| custom_heading(heading, false).map(|(_, title)| title))
+}
+
+/// `(1-based heading line, section text)` for [`phase_section`],
+/// [`phase_section_line`] and [`phase_section_title`].
 ///
 /// Headings are read with the milestone-prefixed id token under every
 /// convention: upstream looks an already-known id up the same way
@@ -2173,7 +2191,7 @@ fn is_progress_sentinel(phase_cell: &str, convention: PhaseIdConvention) -> bool
 /// surrounding whitespace removed; a title made only of `#` is empty. A
 /// trailing `\r` is ignored. Four leading spaces, or `#` glued to the title
 /// (`##Progress`), make no heading.
-fn atx_heading(line: &str) -> Option<(usize, String)> {
+pub(super) fn atx_heading(line: &str) -> Option<(usize, String)> {
     static RE: OnceLock<Regex> = OnceLock::new();
     static CLOSING: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"^ {0,3}(#{1,6})([ \t]+.*|[ \t]*)$").unwrap());
@@ -2200,8 +2218,9 @@ fn atx_heading(line: &str) -> Option<(usize, String)> {
 ///   followed by only whitespace, closes it; every other line is content;
 /// - an unterminated fence runs to the end of the input.
 ///
-/// Every reader of this file that skips fenced code asks this one mask.
-fn fenced_line_mask(lines: &[&str]) -> Vec<bool> {
+/// Every reader of this file that skips fenced code asks this one mask, and so does the
+/// title of a backlog item's `.md` file.
+pub(super) fn fenced_line_mask(lines: &[&str]) -> Vec<bool> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let delim = RE.get_or_init(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})(.*)$").unwrap());
     let mut open: Option<(char, usize)> = None;
@@ -5538,11 +5557,29 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert_eq!(phase_section_line(roadmap, "999.1"), Some(13));
         assert_eq!(phase_section_line(roadmap, "999.10"), Some(9));
         assert_eq!(phase_section_line(roadmap, "999.2"), None);
+        assert_eq!(phase_section_title(roadmap, "999.2"), None);
         assert_eq!(
             roadmap.lines().nth(12),
             Some("### Phase 999.1: One (BACKLOG)"),
             "fixture self-check: line 13 is the 999.1 heading"
         );
+    }
+
+    #[test]
+    fn a_phase_section_title_comes_from_every_heading_the_locator_finds() {
+        let roadmap = "## Phases\n\n### Phase 3 (v1.0): Third (BACKLOG)\n\n\
+                       ### [GSD.02] 05: Fifth\n\n### Phase AUTH: Sign in\n";
+        for (id, want) in [
+            ("3", "Third (BACKLOG)"),
+            ("GSD.02-05", "Fifth"),
+            ("auth", "Sign in"),
+        ] {
+            assert_eq!(
+                phase_section_title(roadmap, id).as_deref(),
+                Some(want),
+                "{id}"
+            );
+        }
     }
 
     // ── quick 260926-fi9: shipped-milestone collapses ───────────────────────

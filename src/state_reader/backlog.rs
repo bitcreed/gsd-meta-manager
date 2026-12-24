@@ -1,15 +1,17 @@
 use std::path::{Path, PathBuf};
 
 use super::disk_status::read_document;
+use super::driver_frontmatter::read_run_file_capped;
+use super::roadmap_md::{atx_heading, fenced_line_mask, phase_section_title};
 use crate::text::Untrusted;
 
 /// One `999.*` directory under a project's `.planning/phases/`.
 ///
 /// **Every text field is [`Untrusted`]** (D-21-19). Each of them is read off
 /// disk from a repository the user cloned: `dir_name` is a directory name,
-/// `number` and `description` are parsed out of it and out of the first
-/// heading of a `.md` file inside it, and `content` is the item's ROADMAP.md
-/// entry plus any `.md` bodies ([`load_backlog_content`]). None of it was
+/// `number` is parsed out of it, `description` is the item's title
+/// ([`parse_backlog_items`]), and `content` is the item's ROADMAP.md entry
+/// plus any `.md` bodies ([`load_backlog_content`]). None of it was
 /// authored by this build, which is SAFE-07's own trust boundary.
 ///
 /// The carrier is what makes that checkable rather than remembered: it
@@ -102,8 +104,14 @@ pub fn count_backlog_dirs(planning_dir: &Path) -> usize {
 /// Parse all backlog items from the `.planning/phases/` directory.
 /// Matches via [`backlog_dirs`], so the list cannot diverge from the count.
 /// Does NOT load content (leaves it as None).
+///
+/// The description is the first of these that is not empty: the title of the item's
+/// ROADMAP.md entry without its `(BACKLOG)` marker, the first level-1 heading of the
+/// first `.md` file in its directory, the humanized slug. Another marker, such as
+/// `(PROMOTED AND DELIVERED)`, stays: it says something about the item.
 pub fn parse_backlog_items(planning_dir: &Path) -> Vec<BacklogItem> {
     let phases_dir = planning_dir.join("phases");
+    let roadmap = read_document(planning_dir.join("ROADMAP.md")).unwrap_or_default();
 
     let mut items: Vec<BacklogItem> = backlog_dirs(planning_dir)
         .into_iter()
@@ -117,9 +125,9 @@ pub fn parse_backlog_items(planning_dir: &Path) -> Vec<BacklogItem> {
             // than deciding whether the item exists at all.
             let md_path = find_first_md_file(&item_dir);
 
-            // Description: the first heading when there IS a `.md`, the
-            // humanized slug when there is not.
-            let description = find_first_heading(&item_dir).unwrap_or_else(|| humanize_slug(&slug));
+            let description = roadmap_title(&roadmap, &number)
+                .or_else(|| first_heading(&read_item_file(md_path.as_deref()?)?))
+                .unwrap_or_else(|| humanize_slug(&slug));
 
             // The ONE place these four values are created, so the ONE place
             // they are wrapped. Everything downstream inherits the carrier.
@@ -283,7 +291,7 @@ fn dir_md_parts(planning_dir: &Path, dir_name: &str) -> Vec<String> {
     md_files(&item_dir)
         .into_iter()
         .filter_map(|md_path| {
-            let body = read_document(&md_path).ok()?;
+            let body = read_item_file(&md_path)?;
             let name = md_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -348,17 +356,39 @@ pub fn backlog_edit_target(
     }
 }
 
-/// Find the first .md file in a directory and extract its first `# heading`.
-fn find_first_heading(dir: &Path) -> Option<String> {
-    let md_path = find_first_md_file(dir)?;
-    let content = read_document(md_path).ok()?;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some(heading) = trimmed.strip_prefix("# ") {
-            return Some(heading.trim().to_string());
+/// The title of the item's ROADMAP.md entry without its `(BACKLOG)` marker. `None`
+/// without an entry and for an entry without a title.
+fn roadmap_title(roadmap: &str, number: &str) -> Option<String> {
+    let title = phase_section_title(roadmap, number)?;
+    let title = title.strip_suffix("(BACKLOG)").unwrap_or(&title).trim();
+    (!title.is_empty()).then(|| title.to_string())
+}
+
+/// The first level-1 heading of `text` outside frontmatter and fenced code, where a `#`
+/// line is a comment. Frontmatter is a first line `---` up to the next line `---`.
+fn first_heading(text: &str) -> Option<String> {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let is_marker = |line: &&str| line.trim_end() == "---";
+    if lines.first().is_some_and(is_marker) {
+        if let Some(end) = lines.iter().skip(1).position(is_marker) {
+            lines.drain(..end + 2);
         }
     }
-    None
+    let fenced = fenced_line_mask(&lines);
+    lines
+        .iter()
+        .zip(fenced)
+        .filter(|(_, fenced)| !fenced)
+        .filter_map(|(line, _)| atx_heading(line))
+        .find(|(level, title)| *level == 1 && !title.is_empty())
+        .map(|(_, title)| title)
+}
+
+/// The text of one of an item's [`md_files`]; `None` when it cannot be read, is no
+/// UTF-8 or is larger than 1 MiB. Opened without following a link, so that a file
+/// swapped in after the listing is refused too.
+fn read_item_file(path: &Path) -> Option<String> {
+    String::from_utf8(read_run_file_capped(path).ok()?).ok()
 }
 
 /// Find the first .md file in a directory (alphabetically).
@@ -366,8 +396,9 @@ fn find_first_md_file(dir: &Path) -> Option<std::path::PathBuf> {
     md_files(dir).into_iter().next()
 }
 
-/// Every `.md` file in a directory, sorted by name. Empty when the directory
-/// cannot be read.
+/// Every regular `.md` file in a directory, sorted by name. Empty when the directory
+/// cannot be read. Links do not count: the text goes to the content pane and into a
+/// dispatched prompt, so it has to come from the item's own directory.
 fn md_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(read) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -375,6 +406,7 @@ fn md_files(dir: &Path) -> Vec<PathBuf> {
     let mut entries: Vec<_> = read
         .filter_map(|e| e.ok())
         .filter(|e| e.path().extension().map(|ext| ext == "md").unwrap_or(false))
+        .filter(|e| e.file_type().is_ok_and(|kind| kind.is_file()))
         .collect();
     entries.sort_by_key(|e| e.file_name());
     entries.into_iter().map(|e| e.path()).collect()
@@ -1007,5 +1039,97 @@ Plans:
         assert!(entry.contains("Do it this way."));
         // The same labelling as the content pane.
         assert_eq!(Some(entry), load_backlog_content(&planning, dir));
+    }
+
+    /// One backlog item directory without a ROADMAP.md.
+    fn item_dir(dir_name: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let td = tempfile::TempDir::new().unwrap();
+        let planning = td.path().join(".planning");
+        let item = planning.join("phases").join(dir_name);
+        std::fs::create_dir_all(&item).unwrap();
+        (td, planning, item)
+    }
+
+    fn only_item(planning: &Path) -> BacklogItem {
+        let mut items = parse_backlog_items(planning);
+        assert_eq!(items.len(), 1);
+        assert_eq!(count_backlog_dirs(planning), 1);
+        items.remove(0)
+    }
+
+    fn title(planning: &Path) -> String {
+        let item = only_item(planning);
+        item.description.as_raw_for_logic_only().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_regular_md_files_of_an_item_are_read() {
+        const DIR: &str = "999.1-some-idea";
+        let (td, planning, item) = item_dir(DIR);
+        let outside = td.path().join("outside.txt");
+        std::fs::write(&outside, "# Elsewhere\n\nOTHER TEXT\n").unwrap();
+        std::os::unix::fs::symlink(&outside, item.join("1-link.md")).unwrap();
+
+        let alone = only_item(&planning);
+        assert_eq!(alone.description.as_raw_for_logic_only(), "Some idea");
+        assert_eq!(alone.path, None);
+        assert_eq!(load_backlog_content(&planning, DIR), None);
+        assert_eq!(backlog_dispatch_entry(&planning, DIR), None);
+
+        let note = item.join("2-note.md");
+        std::fs::write(&note, "# The note\n\nOWN TEXT\n").unwrap();
+        let both = only_item(&planning);
+        assert_eq!(both.description.as_raw_for_logic_only(), "The note");
+        assert_eq!(both.path, Some(note));
+        let content = load_backlog_content(&planning, DIR).unwrap();
+        assert_eq!(content, "── 2-note.md ──\n\n# The note\n\nOWN TEXT");
+        assert_eq!(backlog_dispatch_entry(&planning, DIR), Some(content));
+    }
+
+    #[test]
+    fn an_oversized_md_file_is_left_out() {
+        const DIR: &str = "999.1-some-idea";
+        let (_td, planning, item) = item_dir(DIR);
+        let big = std::fs::File::create(item.join("1-big.md")).unwrap();
+        big.set_len((1 << 20) + 1).unwrap();
+        std::fs::write(item.join("2-note.md"), "small\n").unwrap();
+        let content = load_backlog_content(&planning, DIR).unwrap();
+        assert_eq!(content, "── 2-note.md ──\n\nsmall");
+    }
+
+    #[test]
+    fn the_title_is_the_roadmap_heading_without_id_and_backlog_marker() {
+        let (_td, planning, item) = item_dir("999.1-a-different-slug");
+        std::fs::write(item.join("999.1-CONTEXT.md"), "# Context\n").unwrap();
+        for (heading, want) in [
+            ("### Phase 999.1: Title (BACKLOG)", "Title"),
+            ("### Phase 999.1 (BACKLOG): Title", "Title"),
+            ("### Phase 999.1 - Title", "Title"),
+            (
+                "### Phase 999.1: Title (PROMOTED AND DELIVERED)",
+                "Title (PROMOTED AND DELIVERED)",
+            ),
+            // No title of its own: the next source is asked.
+            ("### Phase 999.1: (BACKLOG)", "Context"),
+        ] {
+            let roadmap =
+                format!("## Backlog\n\n### Phase 999.10: Ten (BACKLOG)\n\n{heading}\n\nBody\n");
+            std::fs::write(planning.join("ROADMAP.md"), roadmap).unwrap();
+            assert_eq!(title(&planning), want, "{heading}");
+        }
+    }
+
+    #[test]
+    fn a_comment_in_frontmatter_or_a_code_block_is_not_a_title() {
+        let (_td, planning, item) = item_dir("999.1-some-idea");
+        let plan = item.join("999.1-01-PLAN.md");
+        let text = "---\n# note\nphase: 999.1\n---\n\n```sh\n# install deps\n```\n";
+        std::fs::write(&plan, text).unwrap();
+        assert_eq!(title(&planning), "Some idea");
+        std::fs::write(&plan, format!("{text}\n## Sub\n\n# The plan\n")).unwrap();
+        assert_eq!(title(&planning), "The plan");
+        std::fs::write(&plan, "---\n\n# After a break\n").unwrap();
+        assert_eq!(title(&planning), "After a break", "no closing line");
     }
 }

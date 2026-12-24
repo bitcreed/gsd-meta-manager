@@ -222,10 +222,12 @@ has none.
 content pane open, starts a `/gsd-quick` one-off at once: no picker, no typing, no
 confirm popup, and another run starts even while others are live. It uses the confirm
 popup's default model and the default spend ceiling and wall clock. The task's first
-line is `Implement backlog item 999.N: <title>`; then comes the item's ROADMAP.md
+line is `Implement backlog item 999.N: <title>`, with the title the tab lists: that of the
+item's ROADMAP.md heading without `(BACKLOG)`, else the first `# ` heading of the item
+directory's first `.md` file, else the directory name. Then comes the item's ROADMAP.md
 section (its `### Phase 999.N:` heading down to the next same-or-higher heading or
 thematic break), or the item directory's `.md` files when ROADMAP.md has no section for
-it, inlined as data between BEGIN/END markers, with control and invisible formatting
+it (only regular files of at most 1 MiB are read, never links), inlined as data between BEGIN/END markers, with control and invisible formatting
 characters removed and capped at 48 KiB behind a visible truncation note. The agent is
 told to delete the `### Phase 999.N:` section from the `## Backlog` section of
 ROADMAP.md, and the `.planning/phases/999.N-*` directory if there is one, if and only
@@ -760,7 +762,7 @@ A project save hands the key to `gsd-tools config-set` as a command-line argumen
 
 **How a project save works.** The Config tab never writes `.planning/config.json` itself. It applies your edit to a fresh read of the file, diffs the two, and runs your own gsd-tools (`${CLAUDE_CONFIG_DIR:-~/.claude}/gsd-core`, then `${CODEX_HOME:-~/.codex}/gsd-core`, then an absolute `PATH` entry; never one the project ships) once per changed key: `config-set <key.path> <value>`, `config-set <key.path> null` for a clear, `config-set-model-profile <profile>` for `model_profile`. The children run in the project root with the GSD workstream/session variables removed, under one 3 s budget per edit; afterwards the tab re-reads the file. A save is refused before anything runs when no gsd-tools is installed, `node` is not on `PATH`, `.planning/active-workstream` names a workstream, a value would be retyped (above), or the file no longer parses. A gsd-tools error is shown as `Config NOT saved: <its last stderr line>`, or `Config partly saved (k of n changes): …` when earlier keys already landed. Keys gsd-core does not know (at 1.21.0, for example `context_profile`) fail this way. Global (`d`/`g`) saves still write `$GSD_HOME/.gsd/defaults.json` directly, because gsd-core has no command for that file.
 
-**Logs.** When a `config.json` fails to parse, the log line names only the error category and its line and column, never the offending value.
+**Logs.** When a `config.json` or the global `defaults.json` fails to parse, the log line and the Config tab name only the error category and its line and column, never the offending value.
 
 ## Related files in the repository
 

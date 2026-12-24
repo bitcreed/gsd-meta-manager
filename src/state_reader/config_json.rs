@@ -64,9 +64,13 @@ pub const GSD_CORE_SYNCED_TREE_VERSION: &str = "1.25.0";
 /// straight over the operator's `.planning/config.json`, and serde drops what
 /// it did not parse — so before this field existed, toggling one checkbox
 /// silently deleted every gsd-core key this build does not model. Capturing the
-/// remainder makes the writer lossless. The save also never invents a blank
-/// top-level key the file did not carry (gsd-core v1.23.0 reads a null section
-/// as a barrier, #5096; quick task 261124-fox).
+/// remainder makes the writer lossless. The save also never invents a key the
+/// file did not carry, neither a blank top-level one (gsd-core reads a null
+/// section as a barrier) nor a null inside a section: every `Option` field of a
+/// section needs `skip_serializing_if`, because gsd-core lets a null in
+/// `defaults.json` replace its own default when it creates a project. A new
+/// section needs a row in the test
+/// `a_section_serializes_only_the_keys_that_are_set`.
 ///
 /// `#[serde(flatten)]` removes the CONSUMED keys before filling the map, so a
 /// typed field can never also appear here and the serialised output cannot
@@ -617,11 +621,11 @@ pub struct AutopauseConfig {
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct ClaudeOrchestrationConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_backend: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_agent_sdk_version: Option<String>,
     /// See [`ExtraKeys`].
     #[serde(flatten)]
@@ -630,11 +634,11 @@ pub struct ClaudeOrchestrationConfig {
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct StatuslineConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_context_tokens: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_format: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_git: Option<bool>,
     // --- gsd-core re-sync at 1.14.0 (quick task 260916-vqw) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -650,9 +654,9 @@ pub struct StatuslineConfig {
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct DynamicRoutingConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_escalation: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_escalations: Option<u32>,
     // --- gsd-core re-sync at 1.14.0 (quick task 260916-vqw) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -797,11 +801,11 @@ pub fn review_effective_global_cap(
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct ExternalJobConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submit_timeout_ms: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll_timeout_ms: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_dir: Option<String>,
     /// See [`ExtraKeys`].
     #[serde(flatten)]
@@ -854,7 +858,7 @@ pub struct CapabilitiesConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub strict_known_registries: Option<Option<RegistryAllowlist>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
     /// See [`ExtraKeys`].
     #[serde(flatten)]
@@ -863,15 +867,15 @@ pub struct CapabilitiesConfig {
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct GitConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branching_strategy: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase_branch_template: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub milestone_branch_template: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quick_branch_template: Option<serde_json::Value>,
     // --- gsd-core re-sync at 1.14.0 (quick task 260916-vqw) ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -900,49 +904,53 @@ pub struct GitConfig {
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct WorkflowConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_check: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verifier: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nyquist_validation: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_advance: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_repair: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_repair_budget: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_phase: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_safety_gate: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_mode: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research_before_questions: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discuss_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_discuss: Option<bool>,
-    #[serde(rename = "_auto_chain_active", default)]
+    #[serde(
+        rename = "_auto_chain_active",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub auto_chain_active: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_worktrees: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_timeout: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern_mapper: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_integration_phase: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tdd_mode: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_review: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_review_depth: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_review: Option<bool>,
     // --- GSD 1.8 gates ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1094,7 +1102,7 @@ pub struct HooksConfig {
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct IntelConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     /// See [`ExtraKeys`].
     #[serde(flatten)]
@@ -1103,9 +1111,9 @@ pub struct IntelConfig {
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct GraphifyConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_timeout: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_path: Option<String>,
@@ -1120,6 +1128,11 @@ pub struct GraphifyConfig {
 /// Parse GSD's .planning/config.json content.
 /// Returns None on invalid JSON or missing content.
 pub fn parse_gsd_config(content: &str) -> Option<GsdConfig> {
+    parse_or_summary(content).ok()
+}
+
+/// [`parse_gsd_config`] with the [`parse_error_summary`] of text that does not parse.
+fn parse_or_summary(content: &str) -> Result<GsdConfig, String> {
     match serde_json::from_str::<GsdConfig>(content) {
         Ok(mut config) => {
             // The typed parse is kept for its line/column-bearing error; the
@@ -1147,14 +1160,15 @@ pub fn parse_gsd_config(content: &str) -> Option<GsdConfig> {
                     }
                 }
             }
-            Some(config)
+            Ok(config)
         }
         Err(e) => {
             // T-jnf-03 (quick task 260926-jnf): NEVER the serde Display — it
             // quotes the offending value (`invalid type: string "sk-…"`), and
             // that value can be an API key. Category and position only.
-            tracing::warn!("Failed to parse config.json: {}", parse_error_summary(&e));
-            None
+            let summary = parse_error_summary(&e);
+            tracing::warn!("Failed to parse config.json: {summary}");
+            Err(summary)
         }
     }
 }
@@ -1178,7 +1192,9 @@ pub fn parse_error_summary(e: &serde_json::Error) -> String {
 ///
 /// A save never writes a top-level key the file did not carry (no invented
 /// `null`, no invented `""`): gsd-core v1.23.0 reads a null `workflow`, `git`,
-/// `planning`, `planner` or `review` as an inheritance barrier (#5096). A
+/// `planning`, `planner` or `review` as an inheritance barrier (#5096). The
+/// same holds inside a section: only its set keys are written, and a null the
+/// file carried there goes (see [`ExtraKeys`]). A
 /// barrier null the file really carried is recorded at parse time in
 /// [`GsdConfig::null_barrier_sections`] and written back while its section is
 /// still unset. That path goes through a `serde_json::Value`, so the output's
@@ -1440,36 +1456,60 @@ fn user_defaults_path_from(
     Some(p)
 }
 
-/// Load `$GSD_HOME/.gsd/defaults.json` (`GSD_HOME` unset or empty falls
-/// back to `$HOME`; see [`user_defaults_path`]) if present and parsable.
-/// GSD layers this under project config at `/gsd-new-project` time;
-/// we surface it in the TUI so users can see which fields fall back
-/// to global defaults.
-pub fn load_user_defaults() -> Option<GsdConfig> {
-    load_user_defaults_from(&user_defaults_path()?)
-}
-
-/// Load a GSD defaults file from an explicit `path`, if present and
-/// parsable. The Config tab resolves the global path once and loads it
-/// through here, so the file it reads is the file it writes (quick
-/// 260927-t3s, I-7).
-pub fn load_user_defaults_from(path: &std::path::Path) -> Option<GsdConfig> {
-    let content = super::disk_status::read_text_file(path).ok()?;
-    parse_gsd_config(&content)
+/// Read one of the two files behind the Config tab: a project's
+/// `.planning/config.json` or the global defaults file.
+///
+/// `Ok(None)` only for a file that does not exist. A file that is there and cannot be
+/// used gives the reason, which reads on from the file's name: `cannot be read: ..` or
+/// `does not parse: ..`. It holds our own words, a position and the operating system's
+/// error text, never a value from the file, which can hold API keys.
+pub fn load_config_file(path: &std::path::Path) -> Result<Option<GsdConfig>, String> {
+    match super::disk_status::read_text_file(path) {
+        Ok(content) => parse_or_summary(&content)
+            .map(Some)
+            .map_err(|summary| format!("does not parse: {summary}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot be read: {e}")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn load_user_defaults_from_reads_a_given_path() {
+    fn load_config_file_tells_absent_parsed_and_unusable_apart() {
         let td = tempfile::TempDir::new().expect("temp dir");
         let path = td.path().join("defaults.json");
+        assert!(matches!(load_config_file(&path), Ok(None)));
         std::fs::write(&path, r#"{"mode":"yolo"}"#).unwrap();
-        let config = load_user_defaults_from(&path).expect("a present file loads");
+        let config = load_config_file(&path).unwrap().expect("a present file");
         assert_eq!(config.mode, "yolo");
-        assert!(load_user_defaults_from(&td.path().join("missing.json")).is_none());
+        std::fs::write(&path, "{\n  \"mode\": \"yolo\",\n}\n").unwrap();
+        let reason = load_config_file(&path).unwrap_err();
+        assert!(
+            reason.contains("does not parse: syntax error at line 3"),
+            "{reason}"
+        );
+        let reason = load_config_file(td.path()).unwrap_err();
+        assert!(reason.starts_with("cannot be read"), "{reason}");
+    }
+
+    #[test]
+    fn the_reason_for_an_unusable_config_carries_no_value() {
+        let td = tempfile::TempDir::new().expect("temp dir");
+        let path = td.path().join("config.json");
+        for text in [
+            r#"{"brave_search":{"key":"sk-SECRET"}}"#,
+            r#"{"brave_search":["sk-SECRET"]}"#,
+            r#"{"workflow":{"research":"sk-SECRET"}}"#,
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let reason = load_config_file(&path).unwrap_err();
+            assert!(reason.starts_with("does not parse: data error"), "{reason}");
+            assert!(!reason.contains("SECRET"), "{reason}");
+        }
     }
 
     fn os(s: &str) -> Option<&std::ffi::OsStr> {
@@ -1877,6 +1917,44 @@ mod tests {
         assert_eq!(keys(r#"{"mode":"yolo"}"#), ["mode"]);
         assert!(keys("{}").is_empty());
         assert_eq!(keys(r#"{"workflow":{"research":true}}"#), ["workflow"]);
+    }
+
+    /// The same inside a section: gsd-core lets a null there replace its default.
+    #[test]
+    fn a_section_serializes_only_the_keys_that_are_set() {
+        for (section, key, value) in [
+            ("git", "create_tag", json!(true)),
+            ("workflow", "tdd_mode", json!(true)),
+            ("workflow", "_auto_chain_active", json!(true)),
+            ("hooks", "community", json!(true)),
+            ("intel", "enabled", json!(true)),
+            ("graphify", "auto_update", json!(true)),
+            ("claude_orchestration", "enabled", json!(true)),
+            ("statusline", "show_last_command", json!(true)),
+            ("dynamic_routing", "enabled", json!(true)),
+            ("review", "parallel_lanes", json!(true)),
+            ("external_job", "artifact_dir", json!("jobs")),
+            ("capabilities", "strict_known_registries", json!([])),
+            ("features", "thinking_partner", json!(true)),
+            ("gates", "execute_next_plan", json!(true)),
+            ("planning", "pr_strict", json!(true)),
+            ("plan_review", "source_grounding", json!(true)),
+            ("planner", "stall_threshold_minutes", json!(5)),
+            ("refactor", "trigger_enabled", json!(true)),
+            ("security", "injection_blocking", json!(true)),
+            ("autopause", "enabled", json!(true)),
+            ("audit", "enabled", json!(true)),
+            ("parallelization", "plan_level", json!(true)),
+        ] {
+            let input = json!({section: {key: value}});
+            assert_eq!(saved_value(&input.to_string()), input, "{section}.{key}");
+        }
+        // One key with nothing else set, in the sections whose row above is one of several
+        // fields that used to be written as null.
+        for section in ["intel", "graphify", "external_job", "capabilities"] {
+            let input = json!({section: {"a_key_of_a_later_release": 1}});
+            assert_eq!(saved_value(&input.to_string()), input, "{section}");
+        }
     }
 
     /// A deliberate barrier is not ours to drop on a save of an unrelated row.
