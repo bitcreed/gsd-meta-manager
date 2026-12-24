@@ -113,9 +113,11 @@ A typical update cycle proceeds as follows:
 
 1. **Source emits an event.** Each kind of source has its own channel, created in `event.rs`:
    - The terminal reader (`EventBus::spawn_input_reader`, `input.rs`) is a thread that maps key /
-     mouse / resize events into `Action::RawKey` / `Action::Mouse` / `Action::Resize` and stamps
-     each with the time it was read. When reading fails for good it sends
-     `InputMsg::TerminalLost`.
+     mouse / paste / resize events into `Action::RawKey` / `Action::Mouse` / `Action::Paste` /
+     `Action::Resize` and stamps each with the time it was read. When reading fails for good it
+     sends `InputMsg::TerminalLost`. The terminal marks a paste as such (bracketed paste, on while
+     the TUI owns the screen), so pasted text never acts as keys: it is typed into the open text
+     field as one line, and ignored when there is none.
    - Everything else sends an `Action` into the unbounded action channel. `FileWatcher` (in
      `watcher.rs`) uses `notify_debouncer_full` with a 200ms debounce window; events that change
      nothing (opening, reading and closing a file, attribute changes) are dropped, the rest is
@@ -152,7 +154,7 @@ A typical update cycle proceeds as follows:
 ## Key Abstractions
 
 - **`Action` enum (`src/action.rs`)** — Tagged union of every event the app can react to. Groups:
-  input and timing (`Tick`, `RawKey`, `Mouse`, `Resize`); project state (`FileChanged`,
+  input and timing (`Tick`, `RawKey`, `Mouse`, `Paste`, `Resize`); project state (`FileChanged`,
   `ProjectSummaryLoaded`, `InitialStateLoaded`, `ProjectStateLoaded`, `ProjectLoadFailed`,
   `CreateProjectResult`, `GitLogLoaded`, `GitCommitDetailLoaded`,
   `SessionsDetected`, `ArchiveMilestonesDiscovered`, `ArchiveLoaded`, `AgentsScanned`);

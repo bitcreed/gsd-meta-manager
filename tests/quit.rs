@@ -55,6 +55,16 @@ fn a_session_poll_that_hangs_does_not_hold_the_app() {
     quits_cleanly(&mut app);
 }
 
+/// Without this mode a paste arrives as keys, and as commands.
+#[test]
+fn bracketed_paste_is_on_while_the_app_runs() {
+    let mut app = Setup::new().start(&[]);
+    app.wait_for(b"\x1b[?2004h");
+    let status = app.quit(SOON);
+    assert_eq!(status.code(), Some(0), "{}", app.log());
+    app.wait_for(b"\x1b[?2004l");
+}
+
 /// The save runs the user's gsd-tools, here one that takes a second.
 #[test]
 fn a_setting_that_is_being_saved_is_saved_before_the_app_ends() {

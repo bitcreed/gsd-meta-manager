@@ -22,6 +22,8 @@ pub enum Action {
     /// `ui::mouse::routed` drops motion, drag, release, the other buttons and
     /// horizontal scroll in the reader, before the input channel (I-5, T-dyf-01).
     Mouse(crossterm::event::MouseEvent),
+    /// One pasted text, line breaks and all.
+    Paste(String),
     Resize,
     /// A watched path under a project's `.planning/` changed.
     ///
@@ -549,6 +551,7 @@ impl Action {
             Self::Tick => "Tick",
             Self::RawKey(..) => "RawKey",
             Self::Mouse(..) => "Mouse",
+            Self::Paste(..) => "Paste",
             Self::Resize => "Resize",
             Self::FileChanged { .. } => "FileChanged",
             Self::CreateProjectResult { .. } => "CreateProjectResult",

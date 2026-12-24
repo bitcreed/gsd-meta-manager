@@ -1,8 +1,11 @@
-//! Terminal setup and teardown, including mouse capture (quick 260926-dyf).
+//! Terminal setup and teardown, including mouse capture (quick 260926-dyf) and
+//! bracketed paste.
 //!
 //! Mouse-reporting modes are global terminal state that outlives the process,
 //! so every path that hands the terminal back (normal exit, the panic hook and
 //! the editor handoff, [`Handoff`]) turns capture OFF first (D-05, T-dyf-02).
+//! The same holds for bracketed paste, with which the terminal hands over a paste as
+//! one text instead of as keys: [`init`] turns it on and [`restore`] off.
 //!
 //! # The terminal can go away at any time
 //!
@@ -13,7 +16,9 @@
 //! it lets the report be printed.
 
 use crossterm::cursor::Show;
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -59,6 +64,9 @@ pub fn init() -> std::io::Result<DefaultTerminal> {
     ACTIVE.store(true, Ordering::SeqCst);
     if entered.is_err() {
         let _ = restore();
+    } else if let Err(e) = execute!(stdout(), EnableBracketedPaste) {
+        // An old Windows console has no such mode.
+        tracing::warn!("a paste will arrive as keys: {e}");
     }
     entered
 }
@@ -88,8 +96,9 @@ fn install_panic_hook() {
     }));
 }
 
-/// Leave the TUI: capture off (when on), raw mode off, back to the normal screen with
-/// its cursor. Every step is tried; the first error is returned.
+/// Leave the TUI: capture off (when on), bracketed paste off, raw mode off, back to the
+/// normal screen with its cursor. Every step is tried; the first error is returned, but
+/// not that of bracketed paste, which some terminals do not have.
 pub fn restore() -> std::io::Result<()> {
     ACTIVE.store(false, Ordering::SeqCst);
     let mouse = if MOUSE_CAPTURED.swap(false, Ordering::SeqCst) {
@@ -97,6 +106,7 @@ pub fn restore() -> std::io::Result<()> {
     } else {
         Ok(())
     };
+    let _ = execute!(stdout(), DisableBracketedPaste);
     let raw = disable_raw_mode();
     let screen = execute!(stdout(), LeaveAlternateScreen, Show);
     mouse.and(raw).and(screen)

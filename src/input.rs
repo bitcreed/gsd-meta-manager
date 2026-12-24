@@ -50,7 +50,8 @@ pub const STALE_AFTER: Duration = Duration::from_millis(750);
 /// key into whatever screen came up. The rules:
 ///
 /// * Ctrl-C and a resize are never dropped.
-/// * In a text field a stale character or Backspace is kept: it is what was typed.
+/// * In a text field a stale character, Backspace or paste is kept: it is what was
+///   typed.
 /// * Every other stale key and every stale mouse event is dropped, a stale Enter in a
 ///   text field included.
 /// * After a dropped event every later stale one is dropped too, until a fresh one
@@ -108,15 +109,29 @@ fn is_always_kept(action: &Action) -> bool {
     }
 }
 
-/// A key that only edits text.
+/// A key that only edits text, or a paste.
 fn is_text(action: &Action) -> bool {
-    let Action::RawKey(key) = action else {
-        return false;
-    };
-    matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace)
-        && !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    match action {
+        Action::Paste(_) => true,
+        Action::RawKey(key) => {
+            matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace)
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        }
+        _ => false,
+    }
+}
+
+/// A pasted text as the one line a text field takes: its lines joined by a space, empty
+/// ones left out, and without control characters.
+pub fn pasted_line(text: &str) -> String {
+    let lines: Vec<String> = text
+        .split(['\r', '\n'])
+        .map(|line| line.chars().filter(|c| !c.is_control()).collect())
+        .filter(|line: &String| !line.is_empty())
+        .collect();
+    lines.join(" ")
 }
 
 /// Where the reader gets terminal events. A seam so a test can stand in for the
@@ -225,6 +240,7 @@ fn map_event_to_action(event: Event) -> Option<Action> {
             }
         }
         Event::Resize(_w, _h) => Some(Action::Resize),
+        Event::Paste(text) => Some(Action::Paste(text)),
         // Mouse capture turns on any-motion tracking, and `pump` serves input
         // first. So only a left press and vertical wheel steps are forwarded;
         // everything else is dropped here (quick 260926-dyf, T-dyf-01).
@@ -708,6 +724,48 @@ mod tests {
             ignored_input_message(4),
             "Ignored 4 inputs from while the app was busy"
         );
+    }
+
+    #[test]
+    fn a_pasted_line_break_does_not_submit_the_field() {
+        let mut app = crate::app::App::new_for_test();
+        let screen = crate::ui::screens::enqueue::EnqueueScreen::new("a".to_string());
+        app.process_screen_action(crate::ui::screens::ScreenAction::Push(Box::new(screen)));
+        let paste = Event::Paste("one\r\n\ntwo".to_string());
+        let action = map_event_to_action(paste).expect("a paste reaches the app");
+        app.update(action);
+        assert_eq!(app.ctx.input_buffer, "one two");
+        assert_eq!(app.top_screen_name(), "enqueue");
+    }
+
+    #[test]
+    fn a_paste_without_a_text_field_does_nothing() {
+        let mut app = crate::app::App::new_for_test();
+        app.update(Action::Paste("q".to_string()));
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn a_pasted_text_becomes_one_line() {
+        for (pasted, line) in [
+            ("one\r\n\ntwo", "one two"),
+            ("\nabc\n", "abc"),
+            ("a b", "a b"),
+            ("a\u{1b}[31m\tb\u{7f}", "a[31mb"),
+            ("\r\n", ""),
+        ] {
+            assert_eq!(pasted_line(pasted), line, "{pasted:?}");
+        }
+    }
+
+    #[test]
+    fn a_stale_paste_is_kept_in_a_text_field_only() {
+        let paste = Action::Paste("text".to_string());
+        let mut gate = StaleGate::default();
+        assert!(gate.admits(STALE, &paste, true));
+        assert_eq!(gate.take_ignored(false), None);
+        assert!(!gate.admits(STALE, &paste, false));
+        assert_eq!(gate.take_ignored(false), Some(1));
     }
 
     const CHILD: Duration = Duration::from_millis(200);
