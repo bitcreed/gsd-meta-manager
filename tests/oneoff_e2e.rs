@@ -1184,13 +1184,13 @@ fn a_soft_cap_wraps_up_once_then_stops_the_run_as_over_budget() {
 }
 
 /// The real rate-limit shape, one assistant line that prices at $4, then a wait for
-/// `release` and a result that reports $4.50.
+/// `release` and a result that reports less than the estimate: $2.50.
 const LIVE_SPEND_SCENARIO: &str = r#"
 printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day","resetsAt":1794326400,"unifiedWindows":{"seven_day":{"status":"allowed","resetsAt":1794326400,"utilization":0.21}}}}'
 printf '%s\n' '{"type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","content":[{"type":"text","text":"working"}],"usage":{"input_tokens":1000000,"output_tokens":0}},"parent_tool_use_id":null}'
 touch "$FAKE_CLAUDE_DIR/started"
 while [ ! -f "$FAKE_CLAUDE_DIR/release" ]; do sleep 0.1; done
-printf '%s\n' '{"type":"result","subtype":"success","total_cost_usd":4.5,"num_turns":1}'
+printf '%s\n' '{"type":"result","subtype":"success","total_cost_usd":2.5,"num_turns":1}'
 "#;
 
 #[test]
@@ -1236,7 +1236,7 @@ fn task_status_shows_live_spend_and_the_rate_limit_of_a_running_run() {
         .lines()
         .find(|l| l.starts_with("spend:"))
         .unwrap_or_else(|| panic!("no spend line in {text}"));
-    assert!(spend.contains("$4.50"), "{spend}");
+    assert!(spend.contains("$2.50"), "{spend}");
     assert!(!spend.contains('≥'), "{spend}");
 }
 

@@ -357,8 +357,8 @@ mod supervisor {
         pub warnings: Vec<String>,
         pub soft_cap_usd: Option<f64>,
         pub soft_cap_hit_at: Option<String>,
-        /// The session's spend estimate as the supervisor last saw it (quick
-        /// 261103-hx7, I-17).
+        /// The session's spend as the supervisor last saw it (quick 261103-hx7, I-17):
+        /// the reported total once there is one, not the peak the soft cap is judged by.
         pub spend_usd: f64,
     }
 
@@ -509,7 +509,7 @@ mod supervisor {
             match request {
                 Err(reason) => self.refused(&id, InjectionKind::Message, None, &reason),
                 Ok(InboxRequest::SoftCap { usd }) => {
-                    match self.soft_cap.set(usd, self.estimate.usd()) {
+                    match self.soft_cap.set(usd, self.estimate.peak_usd()) {
                         Ok(()) => {
                             self.record(Self::record_of(
                                 &id,
@@ -559,7 +559,7 @@ mod supervisor {
             for taken in inbox::take(&self.run_dir.join(INBOX_DIR)) {
                 self.handle(taken, now, &mut outcome);
             }
-            match self.soft_cap.tick(self.estimate.usd(), now) {
+            match self.soft_cap.tick(self.estimate.peak_usd(), now) {
                 SoftCapStep::None | SoftCapStep::Wait => {}
                 SoftCapStep::WrapUp => {
                     if self.soft_cap_hit_at.is_none() {

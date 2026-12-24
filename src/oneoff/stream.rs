@@ -217,16 +217,18 @@ struct PendingMessage {
 /// visible, so the live figure undercounts: each message's output is estimated as the
 /// larger of the reported count and the visible characters / 4. It is therefore a LOWER
 /// BOUND until a `result` snaps it to the reported cumulative total
-/// ([`is_exact`](Self::is_exact)). A message id already folded into a result's baseline
-/// is ignored if it repeats. One pure fold, shared by the daemon (soft cap) and the
-/// viewer (meter). [`usd`](Self::usd) never decreases.
+/// ([`is_exact`](Self::is_exact)), which may be below what was estimated. A message id
+/// already folded into a result's baseline is ignored if it repeats. One pure fold,
+/// shared by the daemon and the viewer: the spend that is shown and stored is
+/// [`usd`](Self::usd), the soft cap is judged against [`peak_usd`](Self::peak_usd).
 #[derive(Debug, Clone, Default)]
 pub struct SpendEstimate {
     baseline: f64,
     per_message: BTreeMap<String, PendingMessage>,
     /// Ids already folded into `baseline`.
     folded: BTreeSet<String>,
-    high: f64,
+    /// The highest [`usd`](Self::usd) so far.
+    peak: f64,
     /// Whether the latest spend-changing event was a result with a reported cost.
     reported: bool,
 }
@@ -289,19 +291,25 @@ impl SpendEstimate {
             }
             _ => {}
         }
-        self.high = self.high.max(self.baseline + self.pending());
+        self.peak = self.peak.max(self.usd());
     }
 
-    /// The estimate, in notional dollars.
+    /// The spend, in notional dollars: the last reported total plus the estimate of what
+    /// was seen since. It drops when a reported total is below the estimate.
     pub fn usd(&self) -> f64 {
-        self.high
+        self.baseline + self.pending()
+    }
+
+    /// The highest spend seen so far. It never decreases, so a soft cap that was reached
+    /// stays reached.
+    pub fn peak_usd(&self) -> f64 {
+        self.peak
     }
 
     /// Whether the figure is a result's reported cumulative total, not an estimate: the
-    /// latest spend-changing event was a result with a reported cost and the high-water
-    /// mark equals it.
+    /// latest spend-changing event was a result with a reported cost.
     pub fn is_exact(&self) -> bool {
-        self.reported && (self.high - self.baseline).abs() < 1e-9
+        self.reported
     }
 }
 
@@ -780,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn the_estimate_never_decreases() {
+    fn the_peak_never_decreases() {
         let mut e = SpendEstimate::default();
         let mut last = 0.0;
         for event in [
@@ -790,8 +798,9 @@ mod tests {
             result(Some(1.0)),
         ] {
             e.apply(&event);
-            assert!(e.usd() >= last, "{} < {last}", e.usd());
-            last = e.usd();
+            assert!(e.peak_usd() >= last, "{} < {last}", e.peak_usd());
+            assert!(e.peak_usd() >= e.usd());
+            last = e.peak_usd();
         }
     }
 
@@ -1000,7 +1009,8 @@ mod tests {
         let mut e = SpendEstimate::default();
         e.apply(&usage("m1", &opus(), 1_000_000, 0));
         e.apply(&result(Some(2.0)));
-        assert!((e.usd() - 4.0).abs() < 1e-9, "the estimate led the report");
+        assert!((e.usd() - 2.0).abs() < 1e-9, "the report replaces it");
+        assert!((e.peak_usd() - 4.0).abs() < 1e-9, "the estimate led");
         let mut e = SpendEstimate::default();
         e.apply(&usage("m1", &opus(), 100, 0));
         e.apply(&result(Some(2.0)));
@@ -1026,11 +1036,13 @@ mod tests {
         assert!(!e.is_exact(), "later usage");
         e.apply(&result(None));
         assert!(!e.is_exact(), "a result without a cost");
-        // An estimate that overshot the report is not exact either.
+        // A report below the estimate is exact too: it replaces the estimate.
         let mut e = SpendEstimate::default();
         e.apply(&usage("m1", &opus(), 1_000_000, 0));
-        e.apply(&result(Some(1.0)));
-        assert!(!e.is_exact());
+        e.apply(&result(Some(2.0)));
+        assert!(e.is_exact());
+        assert!((e.usd() - 2.0).abs() < 1e-9, "{}", e.usd());
+        assert!((e.peak_usd() - 4.0).abs() < 1e-9, "{}", e.peak_usd());
     }
 
     #[test]

@@ -806,7 +806,8 @@ pub(crate) struct SessionRun {
     pub soft_cap_usd: Option<f64>,
     pub soft_cap_hit_at: Option<String>,
     /// The session's spend in notional dollars, read from the whole stream after the
-    /// capture pump drained (the supervisor's last tick can miss the final lines).
+    /// capture pump drained. The supervisor's last tick can miss the final lines, so its
+    /// figure counts only when the file gives none.
     pub spend_usd: f64,
     /// How the user stopped, killed or paused the session, completed (klf, C-07).
     pub stop: Option<StopRecord>,
@@ -1078,7 +1079,10 @@ pub(crate) fn run_sandboxed_session(
     let rc = status
         .ok()
         .and_then(|s| s.code().or_else(|| s.signal().map(|signal| 128 + signal)));
-    let spend_usd = spend_of_file(&stream_path).max(end_of_session.spend_usd);
+    let spend_usd = match spend_of_file(&stream_path) {
+        spent if spent > 0.0 => spent,
+        _ => end_of_session.spend_usd,
+    };
 
     Ok(SessionRun {
         rc,

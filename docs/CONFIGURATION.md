@@ -376,8 +376,8 @@ them. The live part undercounts, because the streamed output-token counts are th
 message-start snapshot and the agent's thinking is not visible: each message's output is
 estimated as the larger of the reported count and the visible text plus tool input
 divided by four, and a message already folded into a reported total is not counted
-again. It is a lower bound that each result snaps to the exact figure. It is an estimate,
-not an invoice: subscription tokens are not billed per token. `--max-budget-usd` stays
+again. It is a lower bound that each result snaps to the exact figure: a reported total
+replaces the estimate, also when it is lower. It is an estimate, not an invoice: subscription tokens are not billed per token. `--max-budget-usd` stays
 the real hard ceiling, fixed at launch. The latest rate-limit event of the stream is
 shown next to it (status, window, the window's utilization and the reset time in local
 time).
@@ -398,9 +398,10 @@ in `injections.jsonl` as `wrap_up`, and starts a 5-minute grace. If the session 
 still alive when the grace ends it is stopped and recorded as `over_budget`. Raising
 or clearing the cap during the grace cancels the stop (the wrap-up stays sent), and a
 second crossing restarts the grace without a second message. `run.json` records
-`soft_cap_usd` and `soft_cap_hit_at`. The cap is judged against the lower-bound estimate above, so it can
-fire late, by roughly the unseen output and thinking of the current turn; each result
-snaps the estimate to the exact cumulative figure. `--max-budget-usd` is enforced by the
+`soft_cap_usd` and `soft_cap_hit_at`. The cap is judged against the highest value the
+estimate above has reached, so a lower reported total does not undo a cap that was hit. It
+is a lower bound, so the cap can fire late, by roughly the unseen output and thinking of
+the current turn; each result snaps the estimate to the exact cumulative figure. `--max-budget-usd` is enforced by the
 agent itself and is exact: it stays the real limit.
 
 **Where runs live.** `<data dir>/gsd-meta-manager/oneoff/<hash8 of the
