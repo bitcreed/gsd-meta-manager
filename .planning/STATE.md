@@ -644,6 +644,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261223-oad | Fix the 9 verified review findings in src/oneoff (review findings set 13) | 2026-12-24 | 681b187d | .planning/quick/261223-oad-fix-the-9-verified-review-findings-in-src-oneoff-review-find |
 | 261223-oag | Fix the 13 verified review findings in src/launcher (review findings set 10) | 2026-12-24 | 86478c9c | .planning/quick/261223-oag-fix-the-13-verified-review-findings-in-src-launcher-review-f |
 | 261223-oah | Fix the 13 verified review findings in src (review findings set 12) | 2026-12-24 | 5b402f49 | .planning/quick/261223-oah-fix-the-13-verified-review-findings-in-src-review-findings-s |
+| 261224-099 | Fix the 11 verified review findings in src/state_reader/roadmap_md.rs (review findings set 20) | 2026-12-24 | 282a4cf5 | .planning/quick/261224-099-fix-the-11-verified-review-findings-in-src-state-reader-road |
 
 ## Deferred Items
 

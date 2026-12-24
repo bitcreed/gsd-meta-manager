@@ -4,7 +4,7 @@
   "created_at": "2026-12-24T05:11:03.524Z",
   "options": {},
   "base_revision": "338c0f82f52d46d3b61ae7cce1c04ebea857e01b",
-  "head_revision": null,
+  "head_revision": "282a4cf51117d437280b8cf4f27effba69ff7619",
   "items": [
     {
       "quick_id": "261224-098",
@@ -45,7 +45,7 @@
       "quick_id": "261224-099",
       "client_id": null,
       "description": "Fix the 11 verified review findings in src/state_reader/roadmap_md.rs (review findings set 20)",
-      "status": "pending",
+      "status": "complete",
       "depends_on": [],
       "planned_files": [
         "src/state_reader/roadmap_md.rs",
@@ -59,7 +59,7 @@
       "dispatched_branch": null,
       "dispatched_base": null,
       "wave": 1,
-      "commit": null,
+      "commit": "282a4cf5",
       "failure_reason": null,
       "planned": true,
       "merged": false,
