@@ -9866,6 +9866,7 @@ mod tests {
         crate::launcher::host::HostCaps {
             missing: Vec::new(),
             claude_version: Some((2, 1, 295)),
+            claude_problem: None,
             overlay: true,
         }
     }
@@ -10051,6 +10052,7 @@ mod tests {
         crate::launcher::host::HostCaps {
             missing: vec!["bwrap".to_string()],
             claude_version: Some((2, 1, 295)),
+            claude_problem: None,
             overlay: false,
         }
     }
@@ -10061,6 +10063,7 @@ mod tests {
         crate::launcher::host::HostCaps {
             missing: Vec::new(),
             claude_version: Some((2, 0, 1)),
+            claude_problem: None,
             overlay: true,
         }
     }

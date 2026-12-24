@@ -28,13 +28,15 @@
 //!
 //! Every probe goes through [`process::run_bounded`](super::process::run_bounded)
 //! (the one launcher spawn file) with a [`PROBE_BUDGET`], so a hung tool cannot
-//! hang the launch. The parsers are pure.
+//! hang the launch. `claude --version` gets the longer [`CLAUDE_BUDGET`], and why it
+//! gave no version is kept for the refusal. The parsers are pure.
 
 use std::ffi::OsString;
 use std::time::Duration;
 
-use super::process::run_bounded;
+use super::process::{run_bounded, try_run_bounded_with_stderr_env};
 use super::LauncherError;
+use crate::bounded_output::BoundedFailure;
 
 /// The oldest Claude Code whose hooks understand `onFailure` (RESEARCH §3).
 pub const MIN_CLAUDE_VERSION: (u32, u32, u32) = (2, 1, 295);
@@ -45,6 +47,10 @@ pub const BWRAP_OVERLAY_MIN: (u32, u32, u32) = (0, 11, 0);
 
 /// How long each probe may take.
 const PROBE_BUDGET: Duration = Duration::from_secs(5);
+
+/// How long `claude --version` may take: a cold start on a busy machine needs more than
+/// the other probes, and without an answer nothing launches.
+pub(crate) const CLAUDE_BUDGET: Duration = Duration::from_secs(20);
 
 /// The names [`HostCaps::missing`] uses.
 pub const MISSING_BWRAP: &str = "bwrap";
@@ -88,6 +94,8 @@ pub struct HostCaps {
     pub missing: Vec<String>,
     /// The version `claude --version` answered, `None` when it could not be read.
     pub claude_version: Option<(u32, u32, u32)>,
+    /// Why there is no `claude_version`, for the refusal.
+    pub claude_problem: Option<String>,
     /// Whether `bwrap` can build the cargo-registry overlay (version at least
     /// [`BWRAP_OVERLAY_MIN`] and a working dry overlay probe). Probed only when
     /// `bwrap` works; `false` off-platform and on a failed `bwrap`.
@@ -227,6 +235,48 @@ fn probe_sandbox_pieces() -> (Vec<String>, bool) {
     (missing, overlay)
 }
 
+/// The version in the answer to `claude --version` (its success and stdout), or why
+/// there is none.
+fn claude_answer(
+    answer: Result<(bool, String), BoundedFailure>,
+) -> Result<(u32, u32, u32), String> {
+    match answer {
+        Ok((true, stdout)) => parse_claude_version(&stdout)
+            .ok_or_else(|| "`claude --version` gave no readable version".to_owned()),
+        Ok((false, _)) => Err("`claude --version` exited with an error".to_owned()),
+        Err(BoundedFailure::Spawn(std::io::ErrorKind::NotFound)) => {
+            Err("`claude` was not found on PATH".to_owned())
+        }
+        Err(BoundedFailure::Spawn(kind)) => Err(format!("`claude` could not be started ({kind})")),
+        Err(BoundedFailure::TimedOut) => Err(format!(
+            "`claude --version` did not answer within {} s",
+            CLAUDE_BUDGET.as_secs()
+        )),
+        Err(BoundedFailure::Io(kind) | BoundedFailure::Sink(kind)) => {
+            Err(format!("`claude --version` could not be read ({kind})"))
+        }
+    }
+}
+
+fn probe_claude() -> Result<(u32, u32, u32), String> {
+    claude_answer(
+        try_run_bounded_with_stderr_env(
+            "claude",
+            &["--version".into()],
+            None,
+            &[],
+            &[],
+            CLAUDE_BUDGET,
+        )
+        .map(|(out, _)| {
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        }),
+    )
+}
+
 /// Run the probes on this host. Writes nothing.
 ///
 /// Off Linux ([`SANDBOX_SUPPORTED`] is false) the sandbox probes are skipped and
@@ -237,12 +287,11 @@ pub fn detect() -> HostCaps {
     } else {
         (off_platform_missing(), false)
     };
-    let claude_version = run_probe("claude", &["--version"])
-        .filter(|(ok, _)| *ok)
-        .and_then(|(_, stdout)| parse_claude_version(&stdout));
+    let claude = probe_claude();
     HostCaps {
         missing,
-        claude_version,
+        claude_version: claude.as_ref().ok().copied(),
+        claude_problem: claude.err(),
         overlay,
     }
 }
@@ -276,8 +325,9 @@ fn version_text((major, minor, patch): (u32, u32, u32)) -> String {
 
 /// Turn the probes and the `--unsandboxed` flag into how this launch is contained.
 ///
-/// * a `claude` that is absent, unparseable or older than [`MIN_CLAUDE_VERSION`]
-///   is refused in both modes `[inferred — audit]`;
+/// * a `claude` that is absent, silent, unparseable or older than
+///   [`MIN_CLAUDE_VERSION`] is refused in both modes, saying which
+///   `[inferred — audit]`;
 /// * with the flag, the launch is degraded whatever the probes found (the flag is
 ///   the operator's explicit choice, D-29), recording what was missing;
 /// * without it, anything missing refuses the launch, naming each piece and the
@@ -289,8 +339,10 @@ pub fn decide(caps: &HostCaps, unsandboxed: bool) -> Result<Posture, LauncherErr
         None => {
             return Err(LauncherError::ClaudeVersion {
                 detail: format!(
-                    "`claude --version` gave no readable version; Claude Code {minimum} or newer \
-                     is required (the hook `onFailure` field)"
+                    "{}; Claude Code {minimum} or newer is required (the hook `onFailure` field)",
+                    caps.claude_problem
+                        .as_deref()
+                        .unwrap_or("`claude --version` gave no readable version")
                 ),
             })
         }
@@ -372,6 +424,7 @@ mod tests {
         HostCaps {
             missing: missing.iter().map(|m| (*m).to_owned()).collect(),
             claude_version: claude,
+            claude_problem: None,
             overlay: missing.is_empty(),
         }
     }
@@ -421,6 +474,39 @@ mod tests {
     }
 
     #[test]
+    fn the_refusal_names_why_claude_gave_no_version() {
+        use std::io::ErrorKind;
+        for (answer, why) in [
+            (
+                Err(BoundedFailure::Spawn(ErrorKind::NotFound)),
+                "`claude` was not found on PATH",
+            ),
+            (
+                Err(BoundedFailure::Spawn(ErrorKind::PermissionDenied)),
+                "could not be started",
+            ),
+            (Err(BoundedFailure::TimedOut), "did not answer within 20 s"),
+            (Ok((false, String::new())), "exited with an error"),
+            (Ok((true, "garbage".to_owned())), "no readable version"),
+        ] {
+            let problem = claude_answer(answer).unwrap_err();
+            let host = HostCaps {
+                claude_problem: Some(problem),
+                ..caps(&[], None)
+            };
+            for unsandboxed in [false, true] {
+                let text = decide(&host, unsandboxed).unwrap_err().to_string();
+                assert!(text.contains(why), "{why}: {text}");
+                assert!(text.contains("2.1.295"), "{text}");
+            }
+        }
+        assert_eq!(
+            claude_answer(Ok((true, "2.1.303 (Claude Code)".to_owned()))),
+            Ok((2, 1, 303))
+        );
+    }
+
+    #[test]
     fn the_version_refusal_wins_over_the_sandbox_refusal() {
         let error = decide(&caps(&["bwrap"], Some((2, 1, 200))), false).unwrap_err();
         assert!(
@@ -439,6 +525,7 @@ mod tests {
         let host = HostCaps {
             missing: off_platform_missing(),
             claude_version: Some(MIN_CLAUDE_VERSION),
+            claude_problem: None,
             overlay: false,
         };
         let refusal = decide(&host, false).unwrap_err();
@@ -454,6 +541,7 @@ mod tests {
         let host = HostCaps {
             missing: off_platform_missing(),
             claude_version: Some(MIN_CLAUDE_VERSION),
+            claude_problem: None,
             overlay: false,
         };
         let posture = decide(&host, true).unwrap();

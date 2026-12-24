@@ -127,8 +127,10 @@ const CHILD_EXIT_WAIT: Duration = Duration::from_secs(5);
 /// How often the monitor loop looks at the child between ticks.
 const CHILD_POLL: Duration = Duration::from_millis(100);
 
-/// How long [`launch_detached`] waits for the daemon to hold the run lock.
-pub(crate) const DETACH_BUDGET: Duration = Duration::from_secs(10);
+/// How long [`launch_detached`] waits for the daemon to hold the run lock. The daemon
+/// probes the host first, so this is longer than its slowest probe may take.
+pub(crate) const DETACH_BUDGET: Duration = Duration::from_secs(30);
+const _: () = assert!(DETACH_BUDGET.as_secs() > super::host::CLAUDE_BUDGET.as_secs());
 
 /// How often [`launch_detached`] looks at the daemon while it waits.
 pub(crate) const DETACH_POLL: Duration = Duration::from_millis(100);
