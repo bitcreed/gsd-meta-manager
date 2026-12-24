@@ -32,7 +32,7 @@
 mod history;
 pub mod planted;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -43,14 +43,14 @@ use chrono::{SecondsFormat, Utc};
 use regex::Regex;
 use serde_json::Value;
 
-use super::config_dir::run_state_dir_in;
+use super::config_dir::{run_state_dir_in, shell_quote};
 use super::process::{run_bounded_with_stderr, run_capped, run_to_file};
 use super::LauncherError;
 use crate::config::DriverOptIn;
 use crate::driver::lock::ACQUIRE_RETRY_BUDGET;
 use crate::driver::lock::{acquire_at_with_retry, probe_at, run_lock_path, LockProbe};
 use crate::driverctl::serve::{hash8, valid_run_id, validate_run_dir, DRIVERS_REL};
-use crate::driverctl::store::{PushRecord, RunStore, EXTRA_PUSH, STATE_FILE};
+use crate::driverctl::store::{PushRecord, RunStore, EXTRA_PUSH, PUSH_REFUSED_PREFIX, STATE_FILE};
 use crate::envelope::ledger::{record_and_check, CapVerdict, LedgerEntry};
 use crate::envelope::policy::{
     classify_push_ref, default_namespace, validate_namespace, EnvelopePolicy, PushVerdict,
@@ -467,57 +467,18 @@ pub fn mirror_path(driver_root: &Path, canonical_project: &Path) -> PathBuf {
 /// `[inferred — audit]`.
 ///
 /// A new mirror is `git init --bare` with `core.hooksPath=/dev/null` and, when the
-/// checkout has a usable `remote.origin.url`, that URL pinned as `gsdmm.pushUrl`.
-/// The caller runs this at launch start, before any sandbox of the launch exists:
-/// the checkout is the user's until the driver gets it.
+/// checkout has a usable push URL ([`checkout_push_url`]), that URL pinned as
+/// `gsdmm.pushUrl`. It is built beside its final place and renamed as the last step, so
+/// an interrupted setup is repeated by the next launch instead of passing for a mirror
+/// without a URL. The caller runs this at launch start, before any sandbox of the
+/// launch exists: the checkout is the user's until the driver gets it.
 pub fn prepare_mirror(
     driver_root: &Path,
     canonical_project: &Path,
 ) -> Result<PathBuf, LauncherError> {
     let mirror = mirror_path(driver_root, canonical_project);
-    let io_error = |context: &str, detail: String| LauncherError::Io {
-        detail: format!("{context}: {detail}"),
-    };
     if !mirror.join("HEAD").is_file() {
-        let parent = mirror.parent().ok_or_else(|| LauncherError::Io {
-            detail: "the push mirror has no parent directory".to_owned(),
-        })?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .map_err(|e| io_error(&format!("create {}", parent.display()), e.to_string()))?;
-        let init = git(
-            vec![
-                "init".into(),
-                "--bare".into(),
-                "--quiet".into(),
-                mirror.as_os_str().to_owned(),
-            ],
-            GIT_QUICK,
-        );
-        if !init.success {
-            return Err(LauncherError::Spawn {
-                detail: format!("git init --bare {}: {}", mirror.display(), init.last_error),
-            });
-        }
-        let origin = git_in(
-            canonical_project,
-            &["config", "--get", "remote.origin.url"],
-            GIT_QUICK,
-        );
-        if origin.success && plausible_url(&origin.stdout) {
-            let pinned = git_mirror(
-                &mirror,
-                &["config", PUSH_URL_KEY, &origin.stdout],
-                GIT_QUICK,
-            );
-            if !pinned.success {
-                return Err(LauncherError::Spawn {
-                    detail: format!("pin the push URL: {}", pinned.last_error),
-                });
-            }
-        }
+        build_mirror(&mirror, canonical_project)?;
     }
     let hooks = git_mirror(
         &mirror,
@@ -530,6 +491,95 @@ pub fn prepare_mirror(
         });
     }
     Ok(mirror)
+}
+
+/// Build the mirror in a temporary directory beside `mirror`, then rename it there.
+fn build_mirror(mirror: &Path, canonical_project: &Path) -> Result<(), LauncherError> {
+    let io_error = |context: String, e: std::io::Error| LauncherError::Io {
+        detail: format!("{context}: {e}"),
+    };
+    let parent = mirror.parent().ok_or_else(|| LauncherError::Io {
+        detail: "the push mirror has no parent directory".to_owned(),
+    })?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(|e| io_error(format!("create {}", parent.display()), e))?;
+    let staging = tempfile::Builder::new()
+        .prefix("mirror-setup-")
+        .tempdir_in(parent)
+        .map_err(|e| io_error(format!("create a directory in {}", parent.display()), e))?;
+    let staged = staging.path().join(MIRROR_DIR);
+    let init = git(
+        vec![
+            "init".into(),
+            "--bare".into(),
+            "--quiet".into(),
+            staged.as_os_str().to_owned(),
+        ],
+        GIT_QUICK,
+    );
+    if !init.success {
+        return Err(LauncherError::Spawn {
+            detail: format!("git init --bare {}: {}", staged.display(), init.last_error),
+        });
+    }
+    if let Some(url) = checkout_push_url(canonical_project)? {
+        let pinned = git_mirror(&staged, &["config", PUSH_URL_KEY, &url], GIT_QUICK);
+        if !pinned.success {
+            return Err(LauncherError::Spawn {
+                detail: format!("pin the push URL: {}", pinned.last_error),
+            });
+        }
+    }
+    let Err(first) = fs::rename(&staged, mirror) else {
+        return Ok(());
+    };
+    // Another launch finished its mirror first: use that one.
+    if mirror.join("HEAD").is_file() {
+        return Ok(());
+    }
+    // What is there has no `HEAD`, so it is the rest of an interrupted setup.
+    fs::rename(mirror, staging.path().join("leftover"))
+        .and_then(|()| fs::rename(&staged, mirror))
+        .map_err(|e| io_error(format!("install {} ({first})", mirror.display()), e))
+}
+
+/// The URL git itself pushes `origin` to: `remote.origin.pushurl` when it is set (the
+/// last one of several), else `remote.origin.url`.
+///
+/// A pushurl that is set but not usable gives none: the fetch URL would name a
+/// repository the user did not choose to push to. The values are read as written.
+/// `git remote get-url --push` would apply the user's `insteadOf` rewrites, which can
+/// hold a credential and which git applies at push time anyway. A read that fails is an
+/// error, so the setup is repeated.
+fn checkout_push_url(canonical_project: &Path) -> Result<Option<String>, LauncherError> {
+    for key in ["remote.origin.pushurl", "remote.origin.url"] {
+        let read = git_in(
+            canonical_project,
+            &["config", "--default", "", "--get", key],
+            GIT_QUICK,
+        );
+        if !read.success {
+            return Err(LauncherError::Spawn {
+                detail: format!("read {key} of the project: {}", read.last_error),
+            });
+        }
+        if !read.stdout.is_empty() {
+            return Ok(plausible_url(&read.stdout).then_some(read.stdout));
+        }
+    }
+    Ok(None)
+}
+
+/// Why a mirror without a pinned URL cannot push, and what to do about it.
+pub(crate) fn no_push_remote_detail(mirror: &Path) -> String {
+    format!(
+        "no push URL was pinned when the push mirror was made at the project's first \
+         launch; set remote.origin.url in the project, delete {} and launch again",
+        mirror.display()
+    )
 }
 
 /// The branch and commit to record at the first launch: `(branch, sha)`. The
@@ -555,6 +605,20 @@ pub fn current_branch_and_sha(canonical_project: &Path) -> Option<(Option<String
 fn log_event(store: &mut RunStore, event: &'static str, kv: Vec<(&'static str, Option<String>)>) {
     if let Err(e) = store.log_launcher_event(event, kv) {
         eprintln!("driver push: could not log {event}: {e}");
+    }
+}
+
+/// Park the run over a push refusal, reporting (not failing on) a store error.
+fn park(store: &mut RunStore, reason: &str) {
+    if let Err(e) = store.park_after_push(&format!("{PUSH_REFUSED_PREFIX}{reason}")) {
+        eprintln!("driver push: could not park the run: {e}");
+    }
+}
+
+/// Undo [`park`] for a push that got past the checks with nothing left to send.
+fn lift_park(store: &mut RunStore) {
+    if let Err(e) = store.lift_push_park() {
+        eprintln!("driver push: could not restore the status of the run: {e}");
     }
 }
 
@@ -637,7 +701,7 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         };
         let prior = state.extra.get(EXTRA_PUSH).map(|push| {
             let field = |name: &str| push.get(name).and_then(Value::as_str).map(str::to_owned);
-            (field("sha"), field("outcome"))
+            (field("sha"), field("outcome"), field("pr"))
         });
         (text(KEY_LAUNCH_BRANCH), text(KEY_LAUNCH_START_SHA), prior)
     };
@@ -649,15 +713,9 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
     };
 
     let mirror = mirror_path(&ctx.driver_root, &ctx.project);
-    let pinned = git_mirror(&mirror, &["config", "--get", PUSH_URL_KEY], GIT_QUICK);
-    if !mirror.join("HEAD").is_file() || !pinned.success || !plausible_url(&pinned.stdout) {
-        return refused(
-            "no_push_remote",
-            "no push remote was pinned when the mirror was created (the project had no \
-             remote.origin.url at its first launch)",
-        );
-    }
-    let url = pinned.stdout;
+    let Some(url) = pinned_push_url(&mirror) else {
+        return refused("no_push_remote", no_push_remote_detail(&mirror));
+    };
 
     // The ref names the push will use have to be real ref names before anything is
     // fetched into them.
@@ -699,9 +757,7 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
                 vec![("findings", Some(planted.len().to_string()))],
             );
         } else {
-            if let Err(e) = store.park_after_push(&format!("push-refused:{REASON_PLANTED_GIT}")) {
-                eprintln!("driver push: could not park the run: {e}");
-            }
+            park(store, REASON_PLANTED_GIT);
             log_event(
                 store,
                 "push-refused",
@@ -729,9 +785,11 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         .unwrap_or(&ctx.driver_root)
         .join(format!("scan-{}", ctx.run_id));
     let prior_pushed = match &prior {
-        Some((Some(sha), Some(outcome))) if outcome == "pushed" => Some(sha.clone()),
+        Some((Some(sha), Some(outcome), _)) if outcome == "pushed" => Some(sha.clone()),
         _ => None,
     };
+    // D-26: one pull request per run. A later push updates it, so its URL is kept.
+    let prior_pr = prior.and_then(|(_, _, pr)| pr);
     let (tip, not_scanned) = match push_tip(&TipPush {
         mirror: &mirror,
         url: &url,
@@ -745,18 +803,27 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         scan_dir: &scan_dir,
     }) {
         TipPushed::Pushed { sha, not_scanned } => (sha, not_scanned),
-        TipPushed::NothingToPush => return PushOutcome::NothingToPush,
-        TipPushed::AlreadyPushed => return PushOutcome::AlreadyPushed,
+        TipPushed::NothingToPush => {
+            lift_park(store);
+            return PushOutcome::NothingToPush;
+        }
+        TipPushed::AlreadyPushed => {
+            lift_park(store);
+            if let (true, None, Some(repo)) = (ctx.open_pr, &prior_pr, github_repo(&url)) {
+                eprintln!(
+                    "driver push: no pull request is recorded for this run; open it with: {}",
+                    pr_command(&repo, head_of(&dest), &branch)
+                );
+            }
+            return PushOutcome::AlreadyPushed;
+        }
         TipPushed::FetchFailed { detail } | TipPushed::ScanFailed { detail } => {
             return PushOutcome::Failed { detail }
         }
         TipPushed::SecretFound(found) => {
             // The reports cannot hold a secret (`Finding` has nowhere to put one).
             eprintln!("{}", found.rendered);
-            if let Err(e) = store.park_after_push(&format!("push-refused:{REASON_SECRET_DETECTED}"))
-            {
-                eprintln!("driver push: could not park the run: {e}");
-            }
+            park(store, REASON_SECRET_DETECTED);
             log_event(
                 store,
                 "push-refused",
@@ -794,7 +861,7 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         dest: dest.clone(),
         sha: tip.clone(),
         outcome: "pushed".to_owned(),
-        pr: None,
+        pr: prior_pr.clone(),
         not_scanned: not_scanned.log_value(),
     };
     if let Some(line) = not_scanned.warning() {
@@ -803,7 +870,7 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
     if let Err(e) = store.record_push(&record) {
         eprintln!("driver push: the push succeeded but could not be recorded: {e}");
     }
-    if ctx.open_pr {
+    if ctx.open_pr && prior_pr.is_none() {
         open_pull_request(ctx, store, &url, &dest, &branch);
     }
     PushOutcome::Pushed { dest, sha: tip }
@@ -1097,14 +1164,42 @@ fn pr_url(stdout: &str) -> Option<String> {
     .then(|| line.to_owned())
 }
 
+/// The branch name of a destination ref.
+fn head_of(dest: &str) -> &str {
+    dest.strip_prefix("refs/heads/").unwrap_or(dest)
+}
+
+/// The command that opens the run's pull request by hand.
+fn pr_command(repo: &str, head: &str, base: &str) -> String {
+    let word = |value: &str| {
+        let plain = !value.is_empty()
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c));
+        if plain {
+            value.to_owned()
+        } else {
+            shell_quote(OsStr::new(value))
+        }
+    };
+    format!(
+        "gh pr create --repo {} --head {} --base {}",
+        word(repo),
+        word(head),
+        word(base)
+    )
+}
+
 /// Open at most one pull request for a push, with `gh` on the host (D-26).
 ///
-/// Only called with `driver.open_pr` on. A remote that is not GitHub is skipped
-/// (`pr-skipped`). The attempt is recorded in the SAFE-06 ledger BEFORE
+/// Only called with `driver.open_pr` on and no pull request recorded yet. A remote that
+/// is not GitHub is skipped (`pr-skipped`). The attempt is recorded in the SAFE-06 ledger BEFORE
 /// `gh` starts and the cap's verdict decides whether it does: over the per-run or
 /// the rolling-window cap the PR is refused (`pr-refused`) and `gh` never starts.
-/// A ledger that cannot be used refuses too (fail closed). Every outcome is a LOG
-/// line; none of them changes whether the push itself succeeded.
+/// A ledger that cannot be used refuses too (fail closed). When `gh` fails, the reason
+/// and the command to run by hand go to stderr, because the attempt has used the run's
+/// slot in the ledger. Every outcome is a LOG line; none of them changes whether the
+/// push itself succeeded.
 fn open_pull_request(
     ctx: &PushContext,
     store: &mut RunStore,
@@ -1150,7 +1245,7 @@ fn open_pull_request(
         }
     }
 
-    let head = dest.strip_prefix("refs/heads/").unwrap_or(dest);
+    let head = head_of(dest);
     let args: Vec<OsString> = [
         "pr",
         "create",
@@ -1196,7 +1291,13 @@ fn open_pull_request(
                 eprintln!("driver push: the pull request was opened but not recorded: {e}");
             }
         }
-        None => log_event(store, "pr-failed", vec![("detail", Some(detail))]),
+        None => {
+            eprintln!(
+                "driver push: the pull request was not opened: {detail}; open it with: {}",
+                pr_command(&repo, head, base_branch)
+            );
+            log_event(store, "pr-failed", vec![("detail", Some(detail))]);
+        }
     }
 }
 
@@ -1524,6 +1625,71 @@ mod tests {
         let mirror = prepare_mirror(root.path(), project.path()).expect("mirror");
         let pinned = git_mirror(&mirror, &["config", "--get", PUSH_URL_KEY], GIT_QUICK);
         assert!(!pinned.success, "{}", pinned.stdout);
+    }
+
+    /// A driver root and a project with these `git config` values.
+    fn root_and_project(config: &[(&str, &str)]) -> (tempfile::TempDir, tempfile::TempDir) {
+        let root = tempfile::tempdir().expect("root");
+        let project = tempfile::tempdir().expect("project");
+        git_ok(project.path(), &["init", "--quiet"]);
+        for (key, value) in config {
+            git_ok(project.path(), &["config", key, value]);
+        }
+        (root, project)
+    }
+
+    #[test]
+    fn a_pushurl_is_pinned_before_the_fetch_url() {
+        let url = ("remote.origin.url", "https://github.com/up/r.git");
+        for (pushurl, pinned) in [
+            (None, Some("https://github.com/up/r.git")),
+            (
+                Some("https://github.com/fork/r.git"),
+                Some("https://github.com/fork/r.git"),
+            ),
+            // Never the fetch URL in its place: that is another repository.
+            (Some("ext::sh -c id"), None),
+        ] {
+            let mut config = vec![url];
+            config.extend(pushurl.map(|value| ("remote.origin.pushurl", value)));
+            let (root, project) = root_and_project(&config);
+            let mirror = prepare_mirror(root.path(), project.path()).expect("mirror");
+            assert_eq!(pinned_push_url(&mirror).as_deref(), pinned, "{pushurl:?}");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_mirror_setup_is_repeated_and_leaves_nothing_behind() {
+        let (root, project) =
+            root_and_project(&[("remote.origin.url", "https://github.com/o/r.git")]);
+        let mirror = mirror_path(root.path(), project.path());
+        let parent = mirror.parent().expect("parent").to_owned();
+        // A directory without `HEAD` where the mirror goes, and an abandoned staging one.
+        fs::create_dir_all(mirror.join("objects")).expect("leftover");
+        fs::create_dir_all(parent.join("mirror-setup-old/mirror.git")).expect("staging");
+        prepare_mirror(root.path(), project.path()).expect("mirror");
+        assert_eq!(
+            pinned_push_url(&mirror).as_deref(),
+            Some("https://github.com/o/r.git")
+        );
+        let mut names: Vec<_> = fs::read_dir(&parent)
+            .expect("parent")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["mirror-setup-old", MIRROR_DIR]);
+    }
+
+    #[test]
+    fn a_pull_request_command_quotes_what_a_shell_would_read() {
+        assert_eq!(
+            pr_command("o/r", "gsd-auto/p28/r28", "work"),
+            "gh pr create --repo o/r --head gsd-auto/p28/r28 --base work"
+        );
+        assert_eq!(
+            pr_command("o/r", "h", "a$(id)'b"),
+            "gh pr create --repo o/r --head h --base 'a$(id)'\\''b'"
+        );
     }
 
     #[test]

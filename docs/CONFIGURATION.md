@@ -520,6 +520,18 @@ scan covers the files of the head and every commit since the first run of the re
 chain started, so a credential that a later commit removed still refuses the push, until
 the run's branch is rewritten. Objects over 1 MiB and what comes after 64 MiB are not
 read; the output then has a `not scanned: ...` line with the counts.
+
+The mirror (`<data dir>/gsd-meta-manager/driver/<hash>/mirror.git`, where the data dir is
+`$XDG_DATA_HOME` or `~/.local/share` on Linux) is made at the project's first launch,
+driver or one-off, and shared by both. It pins the URL to push to at that moment:
+`remote.origin.pushurl` of your checkout when it is set, else `remote.origin.url`. A
+pushurl that is set but not usable pins nothing. The pin is never refreshed, because an
+agent may have changed the checkout since. So after a change of remote, or when a push is
+refused with `no push URL was pinned`, set the remote, delete that directory and launch
+again. The next launch reads the URL from the checkout, so look at `git remote -v` first.
+A driver run that was launched before the change then reports the edited `.git/config` as
+planted; look at it and push with `driver push <alias> <run-id> --ack-planted`.
+
 After a push the run's clone is removed when `gsd-oneoff/<run-id>` (or any branch of the
 project) holds its head, since the commits then live in that branch and on the remote;
 a push-only run with no such branch keeps its clone and the output says so. A slimmed

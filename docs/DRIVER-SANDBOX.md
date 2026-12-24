@@ -197,6 +197,8 @@ explicitly:
 gsd-meta-manager driver push <project> <run-id> --ack-planted
 ```
 
+A push that then goes through gives the run the status and reason it had before the refusal.
+
 Push also runs its own git commands with `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
 The steps that check out the agent's commits (the credential-scan worktree) additionally run with
 your global and system git configuration switched off, so a committed `.gitattributes` cannot

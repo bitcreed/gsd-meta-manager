@@ -1217,11 +1217,7 @@ pub fn push(
         return Err("the run made no commits; there is nothing to push".to_owned());
     }
     let mirror = mirror_path(driver_root, &project);
-    let url = pinned_push_url(&mirror).ok_or_else(|| {
-        "no push remote was pinned when the mirror was created (the project had no \
-         remote.origin.url when the run started)"
-            .to_owned()
-    })?;
+    let url = pinned_push_url(&mirror).ok_or_else(|| push::no_push_remote_detail(&mirror))?;
     let dest = dest_ref(alias, run_id);
     let private_ref = format!("refs/gsdmm/{run_id}");
     for name in [&dest, &private_ref] {
