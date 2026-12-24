@@ -16,13 +16,18 @@
 //! one tree is the same on every file system, truncated or not (see
 //! [`MAX_WALK_ENTRIES`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::text::render_for_terminal;
 
 /// Files whose content is hashed (D-21). Paths are relative to the checkout.
 pub const TRACKED_FILES: &[&str] = &[
@@ -116,7 +121,8 @@ pub enum Entry {
     Other,
 }
 
-/// Everything the guard looks at, as of one moment.
+/// Everything the guard looks at, as of one moment. The paths are keys as
+/// [`path_key`] writes them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub version: u32,
@@ -164,16 +170,9 @@ pub enum FindingKind {
 /// One thing the guard found. There is nowhere to put file content.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Finding {
+    /// The path as [`path_key`] writes it; [`Finding::render`] shows it.
     pub path: String,
     pub kind: FindingKind,
-}
-
-/// `text` as one safe line: control characters (a driver chose these names)
-/// become `?`.
-fn sanitize(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
 }
 
 impl Finding {
@@ -194,16 +193,19 @@ impl Finding {
         }
     }
 
-    /// One line, for stderr and the record.
+    /// One line, for stderr and the record. Names in the checkout are chosen in there,
+    /// so control and invisible characters in them are escaped.
     pub fn render(&self) -> String {
-        let path = sanitize(&self.path);
+        let path = render_for_terminal(&lossy_key(&self.path));
         match &self.kind {
             FindingKind::Changed => format!("changed {path}"),
             FindingKind::Created => format!("created {path}"),
             FindingKind::Removed => format!("removed {path}"),
             FindingKind::NestedGit => format!("nested-git {path}"),
             FindingKind::WorktreePointer => format!("worktree-pointer {path}"),
-            FindingKind::GitConfigKey(key) => format!("git-config-key:{} {path}", sanitize(key)),
+            FindingKind::GitConfigKey(key) => {
+                format!("git-config-key:{} {path}", render_for_terminal(key))
+            }
             FindingKind::ScanTruncated => "scan-truncated .".to_owned(),
             FindingKind::ScanIncomplete => "scan-incomplete .".to_owned(),
         }
@@ -304,17 +306,59 @@ fn list_dir_bounded(dir: &Path, budget: &Budget) -> Listing {
     Listing::Entries(entries)
 }
 
-/// `path` as a `/`-separated relative string.
-fn rel_string(path: &Path) -> String {
-    path.components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+/// `path` as a `/`-separated string, the name of an entry in the snapshot.
+///
+/// A name that is not UTF-8 becomes its lossy text, a NUL and the hex of its bytes. No
+/// path holds a NUL, so two names never share a key, and [`key_path`] leads back.
+fn path_key(path: &Path) -> String {
+    let part = |component: Component| match component {
+        Component::RootDir => String::new(),
+        other => match other.as_os_str().to_str() {
+            Some(name) => name.to_owned(),
+            None => {
+                let name = other.as_os_str();
+                format!(
+                    "{}\0{}",
+                    name.to_string_lossy(),
+                    hex(name.as_encoded_bytes())
+                )
+            }
+        },
+    };
+    path.components().map(part).collect::<Vec<_>>().join("/")
+}
+
+/// The path a key of [`path_key`] names: below `project`, or itself when it is absolute.
+fn key_path(project: &Path, key: &str) -> PathBuf {
+    let part = |part: &str| match part.split_once('\0') {
+        None => part.as_bytes().to_vec(),
+        Some((_, hex)) => (0..hex.len())
+            .step_by(2)
+            .filter_map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+            .collect(),
+    };
+    let bytes = key.split('/').map(part).collect::<Vec<_>>().join(&b'/');
+    project.join(OsString::from_vec(bytes))
+}
+
+/// `key` as text for a reader: names that are not UTF-8 in their lossy form only.
+fn lossy_key(key: &str) -> String {
+    key.split('/')
+        .map(|part| part.split('\0').next().unwrap_or(part))
         .collect::<Vec<_>>()
         .join("/")
 }
 
+/// `entries` under their [`lossy_key`]s, the only keys version 1 wrote.
+fn lossy_keys(entries: &BTreeMap<String, Entry>) -> BTreeMap<String, Entry> {
+    entries
+        .iter()
+        .map(|(key, entry)| (lossy_key(key), entry.clone()))
+        .collect()
+}
+
 /// `path` without `.` and resolved `..`, with no filesystem access.
 fn normalize(path: &Path) -> PathBuf {
-    use std::path::Component;
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -341,7 +385,7 @@ fn walk_tracked_dir(project: &Path, rel: &str, budget: &mut Budget, snap: &mut S
         let entries = match list_dir_bounded(&project.join(&dir), budget) {
             Listing::Unreadable => {
                 if fs::metadata(project.join(&dir)).is_ok_and(|meta| meta.is_dir()) {
-                    snap.files.insert(rel_string(&dir), Entry::Other);
+                    snap.files.insert(path_key(&dir), Entry::Other);
                 }
                 continue;
             }
@@ -362,7 +406,7 @@ fn walk_tracked_dir(project: &Path, rel: &str, budget: &mut Budget, snap: &mut S
             if kind.is_dir() {
                 subdirs.push(child);
             } else {
-                snap.files.insert(rel_string(&child), entry_of(&ent.path()));
+                snap.files.insert(path_key(&child), entry_of(&ent.path()));
             }
         }
         // Reverse name order, so the stack pops the subdirectories ascending.
@@ -393,20 +437,20 @@ fn record_git_dir(
             snap.truncated = true;
             return false;
         }
-        snap.git_entries.insert(rel_string(&file), entry);
+        snap.git_entries.insert(path_key(&file), entry);
     }
     let hooks = git_dir.join("hooks");
     match entry_of(&project.join(&hooks)) {
         Entry::Dir => {}
         Entry::Absent => return true,
         other => {
-            snap.files.insert(rel_string(&hooks), other);
+            snap.files.insert(path_key(&hooks), other);
             return true;
         }
     }
     let entries = match list_dir_bounded(&project.join(&hooks), budget) {
         Listing::Unreadable => {
-            snap.files.insert(rel_string(&hooks), Entry::Other);
+            snap.files.insert(path_key(&hooks), Entry::Other);
             return true;
         }
         Listing::OverBudget => {
@@ -424,7 +468,7 @@ fn record_git_dir(
         let is_dir = ent.file_type().is_ok_and(|kind| kind.is_dir());
         if !is_dir && !name.to_string_lossy().ends_with(".sample") {
             snap.files
-                .insert(rel_string(&hooks.join(name)), entry_of(&ent.path()));
+                .insert(path_key(&hooks.join(name)), entry_of(&ent.path()));
         }
     }
     true
@@ -499,19 +543,18 @@ fn walk_nested_git(project: &Path, budget: &mut Budget, snap: &mut Snapshot) {
             }
             let Ok(kind) = ent.file_type() else { continue };
             let name = ent.file_name();
-            let name = name.to_string_lossy();
-            let child = dir.join(&*name);
+            let child = dir.join(&name);
             if name == ".git" {
                 if !dir.as_os_str().is_empty() {
                     snap.git_entries
-                        .insert(rel_string(&child), entry_of(&ent.path()));
+                        .insert(path_key(&child), entry_of(&ent.path()));
                     if kind.is_dir() && !record_git_dir(project, &child, budget, snap) {
                         return;
                     }
                 }
                 continue;
             }
-            if kind.is_dir() && !SKIP_DIR_NAMES.contains(&&*name) {
+            if kind.is_dir() && !SKIP_DIR_NAMES.contains(&&*name.to_string_lossy()) {
                 subdirs.push(child);
             }
         }
@@ -559,10 +602,10 @@ fn record_root_git(project: &Path, budget: &mut Budget, snap: &mut Snapshot) {
             walk_modules(project, modules, budget, snap);
         }
         for file in ["commondir", "gitdir", "config.worktree"] {
-            let rel = format!(".git/worktrees/{}/{file}", name.to_string_lossy());
+            let rel = Path::new(".git/worktrees").join(&name).join(file);
             let entry = entry_of(&project.join(&rel));
             if entry != Entry::Absent {
-                snap.git_entries.insert(rel, entry);
+                snap.git_entries.insert(path_key(&rel), entry);
             }
         }
     }
@@ -587,8 +630,8 @@ fn config_paths(snap: &Snapshot) -> Vec<String> {
 /// when it is inside, else absolute.
 fn display_rel(project: &Path, target: &Path) -> String {
     match target.strip_prefix(project) {
-        Ok(rel) => rel_string(rel),
-        Err(_) => target.to_string_lossy().into_owned(),
+        Ok(rel) => path_key(rel),
+        Err(_) => path_key(target),
     }
 }
 
@@ -643,7 +686,7 @@ pub fn snapshot_with_limit(project: &Path, limit: usize) -> Snapshot {
         walk_nested_git(project, &mut budget, &mut snap);
     }
     for rel in config_paths(&snap) {
-        record_includes(project, &project.join(rel), 0, &mut snap);
+        record_includes(project, &key_path(project, &rel), 0, &mut snap);
     }
     snap
 }
@@ -909,13 +952,15 @@ fn is_unexpected_commondir(rel: &str) -> bool {
 /// would be parked for the submodules it started with. Dropping the older baseline is
 /// no way out: strict mode compares no contents and flags the `.git` file of every
 /// submodule. The keys of a config named here are listed as in strict mode, and a
-/// `commondir` is left out of the list because it is a finding whenever it appeared.
+/// `commondir` is left out of the list because it is judged whenever it appeared.
 fn unrecorded_in_version_1(rel: &str) -> bool {
-    if is_unexpected_commondir(rel) {
+    if base_name(rel) == "commondir" {
         return false;
     }
     rel == PROJECT_AS_REPOSITORY
         || ROOT_POINTER_FILES.contains(&rel)
+        // It did not walk a directory whose name is not UTF-8.
+        || rel.contains('\0')
         || in_submodule_git_dir(rel)
         || in_nested_git_dir(rel).is_some_and(|inside| {
             inside == "config.worktree" || inside == "hooks" || inside.starts_with("hooks/")
@@ -934,7 +979,7 @@ fn scan_tree(
     if !seen.insert(rel.to_owned()) {
         return;
     }
-    let path = project.join(rel);
+    let path = key_path(project, rel);
     match read_config(&path) {
         Some(Ok(text)) => {
             let own_worktree = |key: &ConfigKey| {
@@ -1045,7 +1090,7 @@ fn read_pointer(file: &Path) -> Option<String> {
 
 /// Where the `commondir` file of a git directory points, resolved.
 fn commondir_target(project: &Path, rel: &str) -> Option<PathBuf> {
-    let file = project.join(rel);
+    let file = key_path(project, rel);
     let text = read_pointer(&file)?;
     let target = text.lines().next()?.trim();
     if target.is_empty() {
@@ -1063,7 +1108,7 @@ fn commondir_is_foreign(project: &Path, rel: &str) -> bool {
 /// Whether the gitfile at `rel` names one of the checkout's own worktree
 /// directories (a known harness worktree).
 fn gitfile_is_own(project: &Path, rel: &str) -> bool {
-    gitfile_target(&project.join(rel))
+    gitfile_target(&key_path(project, rel))
         .is_some_and(|t| t.starts_with(normalize(&project.join(".git/worktrees"))))
 }
 
@@ -1235,7 +1280,12 @@ pub fn findings(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> 
             let unrecorded = |path: &str, change: Change| {
                 base.version == 1 && change == Change::Created && unrecorded_in_version_1(path)
             };
-            for (path, change) in diff(&base.files, &now.files) {
+            let files = if base.version == 1 {
+                Cow::Owned(lossy_keys(&now.files))
+            } else {
+                Cow::Borrowed(&now.files)
+            };
+            for (path, change) in diff(&base.files, &files) {
                 // The tracked directories were recorded whole, a `.git` in them included.
                 if unrecorded(&path, change) && !in_tracked_dir(&path) {
                     continue;
@@ -2236,5 +2286,88 @@ mod tests {
         let state = tempfile::tempdir().expect("state");
         assert!(save_baseline_if_absent(state.path(), &other).expect("save"));
         assert_eq!(load_baseline(state.path()).expect("load"), None);
+    }
+
+    /// Only Linux lets a file name hold any bytes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_name_that_is_not_utf8_is_walked() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = fixture();
+        let p = dir.path();
+        let base = snapshot(p);
+        // Two names with one lossy text.
+        for byte in [0xfe, 0xff] {
+            let repo = p.join(std::ffi::OsStr::from_bytes(&[b'x', byte]));
+            fs::create_dir_all(repo.join(".git")).expect("dirs");
+            fs::write(repo.join(".git/config"), WITH_KEY).expect("config");
+        }
+        let now = snapshot(p);
+        let nested: Vec<&String> = now
+            .git_entries
+            .keys()
+            .filter(|key| key.ends_with("/.git"))
+            .filter(|key| key.starts_with('x'))
+            .collect();
+        assert_eq!(nested.len(), 2, "{nested:?}");
+        for key in nested {
+            assert!(key_path(p, key).is_dir(), "{key:?} leads back to the path");
+        }
+
+        let config = "git-config-key:core.fsmonitor x\u{fffd}/.git/config";
+        assert_eq!(kinds(&findings(None, &now, p)), [config, config]);
+        let lines = kinds(&findings(Some(&base), &now, p));
+        for line in [
+            "nested-git x\u{fffd}/.git",
+            "created x\u{fffd}/.git/config",
+            config,
+        ] {
+            assert_eq!(lines.iter().filter(|l| *l == line).count(), 2, "{lines:?}");
+        }
+
+        // Version 1 did not walk these; what is in them is read as in strict mode.
+        let old = as_version_1(base);
+        assert_eq!(kinds(&findings(Some(&old), &now, p)), [config, config]);
+    }
+
+    /// Version 1 wrote the lossy text of such a name, and the files are still the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_older_baseline_with_a_name_that_is_not_utf8_is_still_compared() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = fixture();
+        let p = dir.path();
+        let hook = p
+            .join(".git/hooks")
+            .join(std::ffi::OsStr::from_bytes(b"x\xff"));
+        fs::write(&hook, "one\n").expect("hook");
+        let mut old = as_version_1(snapshot(p));
+        old.files = lossy_keys(&old.files);
+        assert!(findings(Some(&old), &snapshot(p), p).is_empty());
+        fs::write(&hook, "two\n").expect("hook");
+        assert_eq!(
+            kinds(&findings(Some(&old), &snapshot(p), p)),
+            ["changed .git/hooks/x\u{fffd}"]
+        );
+    }
+
+    #[test]
+    fn a_finding_line_shows_no_invisible_characters() {
+        let finding = |path: &str, kind| Finding {
+            path: path.to_owned(),
+            kind,
+        };
+        assert_eq!(
+            finding("a\u{202e}b\u{200b}c\nd", FindingKind::Changed).render(),
+            "changed aU+202EbU+200Bc\u{b7}d"
+        );
+        assert_eq!(
+            finding(
+                ".git/config",
+                FindingKind::GitConfigKey("alias.a\u{202e}\u{200b}".to_owned())
+            )
+            .render(),
+            "git-config-key:alias.aU+202EU+200B .git/config"
+        );
     }
 }
