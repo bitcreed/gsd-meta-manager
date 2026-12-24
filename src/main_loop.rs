@@ -433,7 +433,7 @@ mod tests {
         assert!(!app.should_quit, "the stale q was replayed");
         assert_eq!(
             status(&app),
-            Some("Ignored 6 inputs from while the app was busy")
+            Some("Ignored 6 inputs made while the app was busy")
         );
 
         tx.input
@@ -543,7 +543,7 @@ mod tests {
         );
         assert_eq!(
             status(&app),
-            Some("Ignored 1 input from while the app was busy")
+            Some("Ignored 1 input made while the app was busy")
         );
     }
 

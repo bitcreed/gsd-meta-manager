@@ -96,7 +96,7 @@ impl StaleGate {
 /// What the status line says about `count` dropped events.
 pub fn ignored_input_message(count: usize) -> String {
     let what = if count == 1 { "input" } else { "inputs" };
-    format!("Ignored {count} {what} from while the app was busy")
+    format!("Ignored {count} {what} made while the app was busy")
 }
 
 fn is_always_kept(action: &Action) -> bool {
@@ -718,11 +718,11 @@ mod tests {
         assert_eq!(gate.take_ignored(false), None);
         assert_eq!(
             ignored_input_message(1),
-            "Ignored 1 input from while the app was busy"
+            "Ignored 1 input made while the app was busy"
         );
         assert_eq!(
             ignored_input_message(4),
-            "Ignored 4 inputs from while the app was busy"
+            "Ignored 4 inputs made while the app was busy"
         );
     }
 
