@@ -640,12 +640,11 @@ pub fn scan_project_with_probe(
 ///
 /// **What the unwinding guard does and does not buy (Pitfall 6).** It keeps
 /// the scan — and therefore its caller's in-flight flag, which is cleared only
-/// when a result arrives — alive through a panicking adapter. It cannot undo
-/// the process-wide panic hook `ratatui::init` installs, which restores the
-/// terminal *before* unwinding starts: a caught panic can still leave the TUI
-/// visibly disturbed. So adapters must be panic-free by construction — failure
-/// as data, no `unwrap` on external input — and this guard is defence in
-/// depth, not a licence.
+/// when a result arrives — alive through a panicking adapter. The screen is safe
+/// too: the TUI's panic hook (`tui.rs`) only logs a panic outside the UI thread and
+/// leaves the terminal alone. But a caught panic costs the project all its rows, so
+/// adapters report failure as data, with no `unwrap` on external input, and this
+/// guard is defense in depth, not a license.
 ///
 /// `probe` is the one process snapshot for this whole scan (quick
 /// 260926-06g): the caller builds it with
