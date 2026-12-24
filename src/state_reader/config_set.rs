@@ -234,7 +234,7 @@ fn js_number(n: &serde_json::Number) -> Option<f64> {
 }
 
 /// The name of the JSON type gsd-tools would store, for the refusal text.
-fn type_name(v: &Value) -> &'static str {
+pub(crate) fn type_name(v: &Value) -> &'static str {
     match v {
         Value::Null => "null (unset)",
         Value::Bool(_) => "boolean",
@@ -320,10 +320,22 @@ fn walk(
             return Ok(());
         }
     }
+    out.push(plan_leaf(path, after)?);
+    Ok(())
+}
+
+/// The one call that sets `key` (a dotted path) to `value`, or unsets it when there is
+/// none, under the guards of [`plan_config_set`].
+pub fn plan_value(key: &str, value: Option<&Value>) -> Result<ConfigSetCall, ConfigSetRefusal> {
+    let path: Vec<String> = key.split('.').map(str::to_owned).collect();
+    plan_leaf(&path, present(value))
+}
+
+/// The call that makes `path` hold `after`, or unsets it when there is none.
+fn plan_leaf(path: &[String], after: Option<&Value>) -> Result<ConfigSetCall, ConfigSetRefusal> {
     let key = checked_key(path)?;
     let Some(after) = after else {
-        out.push(ConfigSetCall::Unset { key });
-        return Ok(());
+        return Ok(ConfigSetCall::Unset { key });
     };
     let arg = match after {
         Value::String(s) => s.clone(),
@@ -343,8 +355,7 @@ fn walk(
     }
     if key == "model_profile" && after.is_string() && !arg.is_empty() {
         // config-set-model-profile takes the profile as text: no coercion.
-        out.push(ConfigSetCall::ModelProfile { profile: arg });
-        return Ok(());
+        return Ok(ConfigSetCall::ModelProfile { profile: arg });
     }
     let stored = cli_parse(&key, &arg);
     if !json_equal(&stored, after) {
@@ -352,8 +363,7 @@ fn walk(
             stored_as: type_name(&stored),
         }));
     }
-    out.push(ConfigSetCall::Set { key, arg });
-    Ok(())
+    Ok(ConfigSetCall::Set { key, arg })
 }
 
 /// The dotted key for `path`, or a KeyPath refusal (named by the escaped-later
@@ -573,6 +583,44 @@ mod tests {
             args(&plan_config_set(&after, &changed).unwrap()),
             vec![sv(&["config-set-model-profile", "budget"])]
         );
+    }
+
+    #[test]
+    fn plan_value_plans_a_single_key_like_an_edit_of_it() {
+        type Edit = fn(&mut GsdConfig);
+        let edits: [(&str, Value, Edit); 4] = [
+            ("commit_docs", json!(false), |c| c.commit_docs = Some(false)),
+            ("response_language", json!("Deutsch"), |c| {
+                c.response_language = Some("Deutsch".into())
+            }),
+            ("commit_docs", Value::Null, |c| c.commit_docs = None),
+            ("model_profile", json!("quality"), |c| {
+                c.model_profile = "quality".into()
+            }),
+        ];
+        for (key, value, edit) in edits {
+            let mut after = base();
+            edit(&mut after);
+            let planned = plan_config_set(&base(), &after).unwrap();
+            assert_eq!(vec![plan_value(key, Some(&value)).unwrap()], planned);
+        }
+        assert_eq!(
+            plan_value("commit_docs", None),
+            plan_value("commit_docs", Some(&Value::Null))
+        );
+    }
+
+    #[test]
+    fn plan_value_refuses_what_an_edit_refuses() {
+        let reason = |key: &str, value: Value| plan_value(key, Some(&value)).unwrap_err().reason;
+        assert_eq!(reason("mode", json!("--cwd")), RefusalReason::FlagShaped);
+        assert_eq!(reason("mode", json!(-1)), RefusalReason::FlagShaped);
+        assert_eq!(reason("mode", json!("a\0b")), RefusalReason::Nul);
+        for key in ["", "a..b", "--cwd", "workflow.-x", "a\0b"] {
+            assert_eq!(reason(key, json!(true)), RefusalReason::KeyPath, "{key:?}");
+            let refusal = plan_value(key, None).unwrap_err();
+            assert_eq!(refusal.reason, RefusalReason::KeyPath, "{key:?}");
+        }
     }
 
     #[test]

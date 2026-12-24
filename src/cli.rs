@@ -222,6 +222,15 @@ pub enum Commands {
         #[command(subcommand)]
         action: TaskAction,
     },
+    // One GSD config value for many projects. The projects are named `projects`, not
+    // `alias`, for the `tests/spawn_seam_guard.rs` reason given at `Status`.
+    /// Change one GSD setting in the .planning/config.json of the named projects
+    ///
+    /// gsd-tools makes the change in each project. Nothing is committed.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     // The read-only half of the master prompt's "what next" citation (Phase 29,
     // D-20, D-21). The Phase 20 router answers from the state reader and nothing
     // else, so the hint needs no registry write, no lock, no journal and no log
@@ -279,6 +288,21 @@ pub enum Commands {
         /// Also list these otherwise hidden sections (comma-separated)
         #[arg(long, value_delimiter = ',')]
         include: Vec<InboxInclude>,
+    },
+}
+
+/// What `config` does with one key.
+#[derive(Subcommand)]
+pub enum ConfigAction {
+    /// Set a key, e.g. `config set workflow.auto_prune_state true my-project`
+    Set {
+        /// Dotted key, as in `gsd-tools config-set`
+        key: String,
+        /// The value, read as `gsd-tools config-set` reads it: true, 12, [1,2] or text
+        value: String,
+        /// Aliases of registered projects, or paths to directories containing .planning/
+        #[arg(required = true)]
+        projects: Vec<String>,
     },
 }
 

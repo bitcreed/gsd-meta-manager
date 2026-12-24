@@ -11,6 +11,8 @@ pub mod change_tracker;
 pub mod cli;
 pub mod clipboard;
 pub mod config;
+/// One GSD config value for many projects: the `config` command and the Config tab's `a`.
+pub mod config_apply;
 pub mod driver;
 /// Run templates for `driver new` and the DIRECTION lint of `driver check` (Phase 29).
 pub mod driver_templates;

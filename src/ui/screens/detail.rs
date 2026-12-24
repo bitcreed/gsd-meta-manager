@@ -15943,7 +15943,7 @@ fn save_project_config_within(
 /// Read and parse `<root>/.planning/config.json` with the bounded reader.
 /// `Ok(None)` when the file is absent; `Err` carries the refusal status.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn read_project_config(
+pub(crate) fn read_project_config(
     path: &std::path::Path,
 ) -> Result<Option<crate::state_reader::config_json::GsdConfig>, String> {
     use crate::state_reader::config_json::parse_gsd_config;
@@ -15987,8 +15987,6 @@ fn save_project_config_within(
     budget: std::time::Duration,
     mutate: impl FnOnce(&mut crate::state_reader::config_json::GsdConfig) -> bool,
 ) -> ProjectSave {
-    use crate::bounded_output::BoundedFailure as F;
-    use crate::state_reader::config_secrets::is_secret_key;
     use crate::state_reader::config_set::plan_config_set;
     let fail = |status: String, fresh| ProjectSave::Failed { status, fresh };
     if owner_actions::active_workstream_is_set(root) {
@@ -16028,25 +16026,49 @@ fn save_project_config_within(
             changed: false,
         };
     }
+    let ran = run_config_calls(root, &plan, budget);
+    let fresh = read_project_config(&path).ok().flatten();
+    match ran {
+        Ok(()) => ProjectSave::Saved {
+            fresh,
+            changed: true,
+        },
+        Err((0, reason)) => fail(format!("Config NOT saved: {reason}"), fresh),
+        Err((done, reason)) => fail(
+            format!(
+                "Config partly saved ({done} of {} changes): {reason}",
+                plan.len()
+            ),
+            fresh,
+        ),
+    }
+}
+
+/// Run the planned gsd-tools calls in the project at `root`, all within `budget`. The
+/// error is how many calls had succeeded and why the next one did not; the value of a
+/// secret key is cut out of it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn run_config_calls(
+    root: &std::path::Path,
+    plan: &[crate::state_reader::config_set::ConfigSetCall],
+    budget: std::time::Duration,
+) -> Result<(), (usize, String)> {
+    use crate::bounded_output::BoundedFailure as F;
+    use crate::state_reader::config_secrets::is_secret_key;
     let Some(launcher) = owner_actions::resolve_launcher() else {
-        return fail(
-            "Config NOT saved: gsd-tools.cjs not found. Install: npx -y @opengsd/gsd-core@latest --claude --local"
+        return Err((
+            0,
+            "gsd-tools.cjs not found. Install: npx -y @opengsd/gsd-core@latest --claude --local"
                 .to_string(),
-            disk(),
-        );
+        ));
     };
     if launcher.program == "node"
         && !owner_actions::on_path(std::env::var_os("PATH").as_deref(), "node")
     {
-        return fail(
-            "Config NOT saved: node not found on PATH".to_string(),
-            disk(),
-        );
+        return Err((0, "node not found on PATH".to_string()));
     }
 
     let deadline = std::time::Instant::now() + budget;
-    let total = plan.len();
-    let mut failure: Option<(usize, String)> = None;
     for (done, call) in plan.iter().enumerate() {
         let secret = if is_secret_key(call.key()) {
             call.value()
@@ -16061,8 +16083,7 @@ fn save_project_config_within(
         };
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
-            failure = Some((done, timed_out()));
-            break;
+            return Err((done, timed_out()));
         }
         let mut argv = launcher.prefix_args.clone();
         argv.extend(call.args());
@@ -16073,8 +16094,7 @@ fn save_project_config_within(
             Ok((false, stdout, stderr_line)) => {
                 let reason = gsd_tools_reason(&stderr_line, &stdout, secret);
                 tracing::warn!(key = %call.key(), %reason, "config-set failed");
-                failure = Some((done, reason));
-                break;
+                return Err((done, reason));
             }
             Err(f) => {
                 let reason = match f {
@@ -16087,23 +16107,11 @@ fn save_project_config_within(
                     ),
                 };
                 tracing::warn!(key = %call.key(), ?f, "config-set did not finish");
-                failure = Some((done, reason));
-                break;
+                return Err((done, reason));
             }
         }
     }
-    let fresh = read_project_config(&path).ok().flatten();
-    match failure {
-        None => ProjectSave::Saved {
-            fresh,
-            changed: true,
-        },
-        Some((0, reason)) => fail(format!("Config NOT saved: {reason}"), fresh),
-        Some((done, reason)) => fail(
-            format!("Config partly saved ({done} of {total} changes): {reason}"),
-            fresh,
-        ),
-    }
+    Ok(())
 }
 
 /// Returns the list of selectable values for an entry's kind, or empty if the
