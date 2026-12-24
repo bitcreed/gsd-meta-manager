@@ -577,6 +577,18 @@ pub(crate) fn choose_target(
     }
 }
 
+/// The branch a record names, as a name below `refs/heads/`. Runs dispatched while a tag had
+/// the branch's name recorded git's lengthened short form `heads/<name>`: that prefix goes
+/// unless a branch of the recorded name exists.
+pub(crate) fn recorded_branch(project: &Path, name: &str) -> String {
+    match name.strip_prefix("heads/") {
+        Some(rest) if ref_commit(project, &format!("refs/heads/{name}")).is_none() => {
+            rest.to_owned()
+        }
+        _ => name.to_owned(),
+    }
+}
+
 /// One entry of `git worktree list --porcelain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Worktree {
@@ -709,8 +721,7 @@ pub(crate) fn update_target(
     if ref_commit(project, &reference).as_deref() != Some(old) {
         return Err(moved());
     }
-    let current = git_in(project, &["symbolic-ref", "-q", "--short", "HEAD"]);
-    if current.success && current.stdout == branch {
+    if push::head_branch(project).as_deref() == Some(branch) {
         return Err(format!(
             "the target branch {branch} was checked out during the landing; nothing changed"
         ));
@@ -856,10 +867,17 @@ fn merge_locked(
     let head = head.unwrap_or_default();
 
     // D-C: where to land, looked up in the project.
-    let checkout = git_in(project, &["symbolic-ref", "-q", "--short", "HEAD"]);
-    let checkout_branch =
-        (checkout.success && push::plausible_branch(&checkout.stdout)).then_some(checkout.stdout);
-    let choice = choose_target(opts.into.as_deref(), &record.land_target())?;
+    let checkout_branch = push::head_branch(project).filter(|name| push::plausible_branch(name));
+    let choice = match choose_target(opts.into.as_deref(), &record.land_target())? {
+        TargetChoice::Branch {
+            name,
+            explicit: false,
+        } => TargetChoice::Branch {
+            name: recorded_branch(project, &name),
+            explicit: false,
+        },
+        other => other,
+    };
     let target = resolve_target(project, choice, checkout_branch.as_deref())?;
     facts.target_checked_out = target.checked_out;
     facts.branch = checkout_branch;
@@ -1674,6 +1692,40 @@ mod tests {
         let (_root, repo, _) = two_branch_repo();
         let tip = tgit(&repo, &["rev-parse", "HEAD"]);
         assert_eq!(containing_commit(&repo, &"f".repeat(40), &tip), None);
+    }
+
+    #[test]
+    fn a_tag_named_like_the_branch_does_not_hide_that_it_is_checked_out() {
+        let (_root, repo, head) = two_branch_repo();
+        let old = tgit(&repo, &["rev-parse", "refs/heads/main"]);
+        tgit(&repo, &["tag", "main"]);
+        let moved = update_target(&repo, "main", &head, &old, "oneoff-x");
+        assert!(
+            moved.as_ref().is_err_and(|e| e.contains("was checked out")),
+            "{moved:?}"
+        );
+        assert_eq!(tgit(&repo, &["rev-parse", "refs/heads/main"]), old);
+    }
+
+    #[test]
+    fn head_branch_is_the_name_below_refs_heads_or_nothing() {
+        let (_root, repo, _) = two_branch_repo();
+        assert_eq!(push::head_branch(&repo).as_deref(), Some("main"));
+        tgit(&repo, &["tag", "main"]);
+        assert_eq!(push::head_branch(&repo).as_deref(), Some("main"));
+        let recorded = push::current_branch_and_sha(&repo).unwrap().0;
+        assert_eq!(recorded.as_deref(), Some("main"));
+        tgit(&repo, &["checkout", "-q", "--detach"]);
+        assert_eq!(push::head_branch(&repo), None);
+    }
+
+    #[test]
+    fn a_recorded_heads_prefix_goes_unless_a_branch_has_that_name() {
+        let (_root, repo, _) = two_branch_repo();
+        assert_eq!(recorded_branch(&repo, "main"), "main");
+        assert_eq!(recorded_branch(&repo, "heads/main"), "main");
+        tgit(&repo, &["branch", "heads/main"]);
+        assert_eq!(recorded_branch(&repo, "heads/main"), "heads/main");
     }
 
     #[test]

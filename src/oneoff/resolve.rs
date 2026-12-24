@@ -482,8 +482,7 @@ fn attempt(
     // The target branch and its tip, read again for every attempt. A checked-out target
     // is the checkout's current branch; any other is read from its ref (o2r, D-C).
     let tip = if land.checked_out {
-        let branch = pgit(project, &["symbolic-ref", "-q", "--short", "HEAD"]);
-        if !branch.success || branch.stdout != land.target_branch {
+        if push::head_branch(project).as_deref() != Some(land.target_branch) {
             return fail("the checkout switched branches; nothing was merged".to_owned());
         }
         let Some(tip) = rev_of(&pgit(
@@ -1109,8 +1108,7 @@ fn fast_forward(
         return update_target(project, land.target_branch, merge_sha, tip, land.run_id)
             .map(|()| Forwarded::Landed);
     }
-    let branch = pgit(project, &["symbolic-ref", "-q", "--short", "HEAD"]);
-    if !branch.success || branch.stdout != land.target_branch {
+    if push::head_branch(project).as_deref() != Some(land.target_branch) {
         return Err("the checkout switched branches; nothing was merged".to_owned());
     }
     let status = pgit(project, &["status", "--porcelain"]);

@@ -32,8 +32,8 @@ use crate::launcher::process::run_bounded;
 use crate::launcher::push;
 
 use super::land::{
-    git_relevant_planted, land_lock_path, record_already_landed, ref_commit, take_land_lock,
-    track_branch, tracked_ref, try_land_lock,
+    git_relevant_planted, land_lock_path, record_already_landed, recorded_branch, ref_commit,
+    take_land_lock, track_branch, tracked_ref, try_land_lock,
 };
 use super::launch::settle_work;
 use super::report::read_validated;
@@ -856,7 +856,7 @@ pub fn close_out_predecessors(project: &Path, run_id: &str) -> Vec<String> {
 
 /// Record the run `id` as already landed when its head is an ancestor of `branch`'s tip,
 /// then slim it and delete its tracked branch (pd7 D-03). Takes the land lock without
-/// waiting. Returns `true` when the run was dealt with this scan (recorded, or its lock is
+/// waiting. `branch` is the name as recorded ([`recorded_branch`]). Returns `true` when the run was dealt with this scan (recorded, or its lock is
 /// held by a landing), `false` when it is not contained and the normal tidy applies.
 fn tend_contained(
     project: &Path,
@@ -871,7 +871,8 @@ fn tend_contained(
     let Some(head) = view.record.head.clone() else {
         return false;
     };
-    let Some(tip) = ref_commit(project, &format!("refs/heads/{branch}")) else {
+    let target = recorded_branch(project, branch);
+    let Some(tip) = ref_commit(project, &format!("refs/heads/{target}")) else {
         return false;
     };
     if !push::git_in(
@@ -890,26 +891,26 @@ fn tend_contained(
     let Some(view) = read_view(project_dir, id) else {
         return true;
     };
-    let tip = ref_commit(project, &format!("refs/heads/{branch}")).unwrap_or(tip);
+    let tip = ref_commit(project, &format!("refs/heads/{target}")).unwrap_or(tip);
     if view.live != LiveState::Finished
         || contained_candidate(project_dir, &view.record).as_deref() != Some(branch)
     {
         return true;
     }
     let mut record = view.record.clone();
-    if let Err(why) = record_already_landed(project, &view.run_dir, &mut record, branch, &tip) {
+    if let Err(why) = record_already_landed(project, &view.run_dir, &mut record, &target, &tip) {
         report.warnings.push(format!("{id}: {why}"));
         return true;
     }
     report.already_landed += 1;
     report.warnings.push(format!(
-        "{id}: its head is already in {branch}; recorded as landed"
+        "{id}: its head is already in {target}; recorded as landed"
     ));
     if let Some(view) = read_view(project_dir, id) {
         match slim_locked(
             project,
             &view,
-            &format!("removed after landing in {branch}"),
+            &format!("removed after landing in {target}"),
             true,
         ) {
             SlimOutcome::Slimmed { notes, .. } => {
