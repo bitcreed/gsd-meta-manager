@@ -578,7 +578,9 @@ checks that it equals the recorded head, and records it as `tracked_branch` in
 `run.json`; `git branch --no-merged` then lists unmerged one-off work. A branch of
 that name that points elsewhere is never overwritten: nothing is fetched and
 `tracking_note` says so. A run with no commits, a planted finding or no head gets no
-branch and a `tracking_note` saying why. A tracking failure never fails the run.
+branch and a `tracking_note` saying why. With a planted finding no git runs in the clone
+at all, so the record has no head, commit count or changed files either, and `discard` is
+the only way on. A tracking failure never fails the run.
 `task status` prints `branch: gsd-oneoff/<run-id> @ <sha12>` while the branch is
 tracked, and `branch: none (<why>)` once a landing or a discard removed it.
 
@@ -595,7 +597,8 @@ run that needs it) and does the following.
   warning). Its commits beyond the base are tracked as `gsd-oneoff/<run-id>` through the
   same planted-file gate and tracking as a normal finish, and only then is its clone
   removed. A planted finding or a refused tracking keeps the clone and records the reason
-  in `tracking_note`. A lock that cannot be probed, a held land lock, an active or
+  in `tracking_note`; after a planted finding nothing is read from the clone, so the run
+  has no recorded head or commit count and only `discard` is left. A lock that cannot be probed, a held land lock, an active or
   unprobeable scope each mean the run is not touched at all. A crashed run can be
   resumed (`task resume`, `u`).
 - *Landed runs from before.* A finished run with a recorded merge or push that still has

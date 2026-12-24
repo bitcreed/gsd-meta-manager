@@ -3027,6 +3027,12 @@ fn recycle_a_crashed_run_with_a_planted_file_keeps_its_clone() {
         "the clone with unpreserved commits is kept"
     );
     assert!(record["pruned"].is_null(), "{record}");
+    // Nothing was read from the clone, and a landing says why there is no head.
+    assert!(record["head"].is_null(), "{record}");
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(1), "{merged:?}");
+    let err = String::from_utf8_lossy(&merged.stderr);
+    assert!(err.contains("planted"), "{err}");
 }
 
 #[test]

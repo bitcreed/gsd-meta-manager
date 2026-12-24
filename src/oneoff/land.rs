@@ -229,6 +229,17 @@ pub fn merge_decision(facts: &MergeFacts) -> Result<(), String> {
     Ok(())
 }
 
+/// `why`, with the record's `tracking_note` when a finished run has no head: the note
+/// says why nothing was read from its clone.
+fn with_headless_note(why: String, record: &RunRecord) -> String {
+    match &record.tracking_note {
+        Some(note) if record.status == RecordStatus::Finished && record.head.is_none() => {
+            format!("{why} ({note})")
+        }
+        _ => why,
+    }
+}
+
 /// The changed paths the merge confirmation calls out (I-10).
 pub fn sensitive_paths(paths: &[String]) -> Vec<String> {
     paths
@@ -819,7 +830,7 @@ fn merge_locked(
         branch: Some(String::new()),
         ancestor: true,
     };
-    merge_decision(&facts)?;
+    merge_decision(&facts).map_err(|why| with_headless_note(why, record))?;
     let head = head.unwrap_or_default();
 
     // D-C: where to land, looked up in the project.
@@ -1204,7 +1215,10 @@ pub fn push(
         return Err("the run is still live; stop it or wait for it to finish".to_owned());
     }
     if record.status != RecordStatus::Finished || record.head.is_none() {
-        return Err("the run has no recorded head to push".to_owned());
+        return Err(with_headless_note(
+            "the run has no recorded head to push".to_owned(),
+            record,
+        ));
     }
     if record.commits.unwrap_or(0) == 0 {
         return Err("the run made no commits; there is nothing to push".to_owned());

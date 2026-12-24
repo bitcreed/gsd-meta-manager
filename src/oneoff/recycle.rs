@@ -17,7 +17,6 @@
 //! `symlink_metadata` and `remove_dir_all`/`remove_file`, so a symlink is removed as a
 //! link and never followed.
 
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -57,9 +56,6 @@ pub const ATTEMPT_STREAM_KEEP_BYTES: u64 = 64 * 1024;
 pub const ATTEMPT_LAUNCH_KEEP_BYTES: u64 = 16 * 1024;
 /// The largest report or SUMMARY copy that is kept (I-13).
 const SMALL_FILE_MAX: u64 = 256 * 1024;
-
-/// The longest a git read in a clone may run.
-const READ_BUDGET: std::time::Duration = push::GIT_QUICK;
 
 /// What slimming a run came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,14 +164,6 @@ pub fn tail_cut(path: &Path, keep: u64) -> io::Result<Option<u64>> {
     Ok(Some(dropped))
 }
 
-/// `git -C <clone> <args>` in an agent-written clone: hooks off, the host's global and
-/// system config off (the same hardening `finalize` reads the clone with).
-fn clone_git(clone: &Path, args: &[&str]) -> push::GitRun {
-    let mut full: Vec<OsString> = vec!["-C".into(), clone.as_os_str().to_owned()];
-    full.extend(args.iter().map(OsString::from));
-    push::git_mirror_only(full, READ_BUDGET)
-}
-
 /// Whether deleting `clone` loses nothing (I-04): the planted-file gate is clean, and
 /// the clone's `HEAD` and every `refs/heads/*` tip is either an ancestor of `base` (the
 /// work the run started from) or contained in a branch of `project`. `Err` says what is
@@ -194,16 +182,18 @@ pub fn clone_preserved(
         ));
     }
     let mut tips: Vec<String> = Vec::new();
-    let head = clone_git(
+    let head = push::git_in_clone(
         clone,
         &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        push::GIT_QUICK,
     );
     if head.success && push::is_hex_sha(&head.stdout) {
         tips.push(head.stdout);
     }
-    let refs = clone_git(
+    let refs = push::git_in_clone(
         clone,
         &["for-each-ref", "--format=%(objectname)", "refs/heads/"],
+        push::GIT_QUICK,
     );
     if !refs.success {
         return Err(format!(
@@ -219,7 +209,13 @@ pub fn clone_preserved(
     }
     for tip in tips {
         if let Some(base) = base {
-            if clone_git(clone, &["merge-base", "--is-ancestor", &tip, base]).success {
+            if push::git_in_clone(
+                clone,
+                &["merge-base", "--is-ancestor", &tip, base],
+                push::GIT_QUICK,
+            )
+            .success
+            {
                 continue;
             }
         }
@@ -1110,7 +1106,7 @@ fn tend_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recycl
             return;
         }
         if clone_preserved(project, &dir, &work, None).is_err() {
-            let tip = clone_git(
+            let tip = push::git_in_clone(
                 &work,
                 &[
                     "rev-parse",
@@ -1118,6 +1114,7 @@ fn tend_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recycl
                     "--quiet",
                     &format!("{}^{{commit}}", tracked_ref(id)),
                 ],
+                push::GIT_QUICK,
             );
             if tip.success && push::is_hex_sha(&tip.stdout) {
                 match track_branch(project, &work, id, &tip.stdout) {
@@ -1190,6 +1187,7 @@ fn age_out(project: &Path, project_dir: &Path, report: &mut RecycleReport) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Mode, BRANCH_PREFIX};
     use super::*;
     use std::path::PathBuf;
 
@@ -1310,6 +1308,36 @@ mod tests {
         fs::write(clone.join(".gitattributes"), "* filter=x\n").unwrap();
         let why = clone_preserved(&project, &run_dir, &clone, Some(&base)).unwrap_err();
         assert!(why.contains("planted"), "{why}");
+    }
+
+    #[test]
+    fn settling_a_clone_with_a_finding_records_nothing_from_it() {
+        let (_root, project, run_dir, clone, base) = fixture();
+        let mut record = super::super::store::tests::record();
+        record.base = Some(base);
+        let id = record.run_id.clone();
+        git(
+            &clone,
+            &["switch", "-q", "-c", &format!("{BRANCH_PREFIX}{id}")],
+        );
+        fs::write(clone.join("b.txt"), "b").unwrap();
+        git(&clone, &["add", "-A"]);
+        git(&clone, &["commit", "-qm", "work"]);
+        fs::write(clone.join(".gitattributes"), "* text=auto\n").unwrap();
+        settle_work(&project, &run_dir, &clone, &id, Mode::Quick, &mut record);
+        assert_eq!(record.head, None, "the clone was read");
+        assert_eq!(record.commits, None);
+        assert!(record.changed_files.is_empty(), "{record:?}");
+        assert_eq!(record.tracked_branch, None);
+        assert_eq!(ref_commit(&project, &tracked_ref(&id)), None);
+        let note = record.tracking_note.clone().unwrap_or_default();
+        assert!(note.contains("planted"), "{note}");
+        // The same clone without the finding is read and tracked.
+        fs::remove_file(clone.join(".gitattributes")).unwrap();
+        settle_work(&project, &run_dir, &clone, &id, Mode::Quick, &mut record);
+        assert!(record.head.is_some());
+        assert_eq!(record.commits, Some(1));
+        assert_eq!(record.tracked_branch, Some(tracked_ref(&id)));
     }
 
     #[test]

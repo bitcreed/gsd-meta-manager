@@ -124,13 +124,6 @@ fn stop_reason(kind: StopKind) -> &'static str {
     }
 }
 
-/// `git -C <work> <args>` with hooks off and the host's global and system config off.
-fn wgit(work: &Path, args: &[&str]) -> push::GitRun {
-    let mut full = vec![OsString::from("-C"), work.as_os_str().to_owned()];
-    full.extend(args.iter().map(OsString::from));
-    push::git_mirror_only(full, push::GIT_QUICK)
-}
-
 /// `git -C <project> <args>` (hardened, the user's configuration on).
 fn pgit(project: &Path, args: &[&str]) -> push::GitRun {
     push::git_in(project, args, push::GIT_QUICK)
@@ -546,9 +539,10 @@ fn attempt(
     if !clone.success {
         return fail(format!("could not clone the project: {}", clone.last_error));
     }
-    let switch = wgit(
+    let switch = push::git_in_clone(
         &work,
         &["checkout", "--quiet", "-B", land.target_branch, &tip],
+        push::GIT_QUICK,
     );
     if !switch.success {
         return fail(format!(
@@ -579,7 +573,7 @@ fn attempt(
             fetch.last_error
         ));
     }
-    if rev_of(&wgit(
+    if rev_of(&push::git_in_clone(
         &work,
         &[
             "rev-parse",
@@ -587,6 +581,7 @@ fn attempt(
             "--quiet",
             &format!("{reference}^{{commit}}"),
         ],
+        push::GIT_QUICK,
     ))
     .as_deref()
         != Some(land.head)
@@ -601,7 +596,7 @@ fn attempt(
         .map(|r| r.headline.as_str())
         .unwrap_or_default();
     let subject = merge_message(land.run_id, headline);
-    let merge = wgit(
+    let merge = push::git_in_clone(
         &work,
         &[
             "-c",
@@ -615,13 +610,15 @@ fn attempt(
             &subject,
             land.head,
         ],
+        push::GIT_QUICK,
     );
     let how;
     let names;
     if merge.success {
-        let head_now = rev_of(&wgit(
+        let head_now = rev_of(&push::git_in_clone(
             &work,
             &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            push::GIT_QUICK,
         ));
         if head_now.as_deref() == Some(tip.as_str()) {
             return Step::AlreadyLanded { tip };
@@ -630,7 +627,7 @@ fn attempt(
         names = Vec::new();
         log_line(&dir, "the merge was clean");
     } else {
-        let unmerged = wgit(&work, &["ls-files", "-u", "-z"]);
+        let unmerged = push::git_in_clone(&work, &["ls-files", "-u", "-z"], push::GIT_QUICK);
         let found = if unmerged.success {
             parse_unmerged(&unmerged.stdout)
         } else {
@@ -673,7 +670,11 @@ fn attempt(
 
     // C-15 for both kinds: HEAD is a merge of exactly [target tip, run head], so the
     // final fast-forward lands only what was reviewed.
-    let parents = wgit(&work, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    let parents = push::git_in_clone(
+        &work,
+        &["rev-list", "--parents", "-n", "1", "HEAD"],
+        push::GIT_QUICK,
+    );
     if !parents.success || !merge_parents_ok(&parents.stdout, &tip, land.head) {
         return fail(
             "the merge commit does not have exactly the target tip and the run's head as parents"
@@ -755,7 +756,13 @@ pub(crate) fn merge_master_into_run(
     let work = job.work;
     let (name, email) =
         merge_identity(job.project).map_err(|why| failed(why, Vec::new(), Vec::new()))?;
-    if wgit(work, &["merge-base", "--is-ancestor", job.tip, "HEAD"]).success {
+    if push::git_in_clone(
+        work,
+        &["merge-base", "--is-ancestor", job.tip, "HEAD"],
+        push::GIT_QUICK,
+    )
+    .success
+    {
         return Ok(None);
     }
     let subject = format!(
@@ -764,7 +771,7 @@ pub(crate) fn merge_master_into_run(
         job.old_run_id,
         job.run_id
     );
-    let merge = wgit(
+    let merge = push::git_in_clone(
         work,
         &[
             "-c",
@@ -778,6 +785,7 @@ pub(crate) fn merge_master_into_run(
             &subject,
             job.tip,
         ],
+        push::GIT_QUICK,
     );
     let mut attempts = Vec::new();
     let mut conflicted = Vec::new();
@@ -786,7 +794,7 @@ pub(crate) fn merge_master_into_run(
     if merge.success {
         how = MergeHow::Merge;
     } else {
-        let unmerged = wgit(work, &["ls-files", "-u", "-z"]);
+        let unmerged = push::git_in_clone(work, &["ls-files", "-u", "-z"], push::GIT_QUICK);
         let found = if unmerged.success {
             parse_unmerged(&unmerged.stdout)
         } else {
@@ -837,7 +845,11 @@ pub(crate) fn merge_master_into_run(
         how = MergeHow::Resolved;
         names = found;
     }
-    let parents = wgit(work, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    let parents = push::git_in_clone(
+        work,
+        &["rev-list", "--parents", "-n", "1", "HEAD"],
+        push::GIT_QUICK,
+    );
     if !parents.success || !merge_parents_ok(&parents.stdout, job.old_head, job.tip) {
         return Err(failed(
             "the merge commit does not have exactly the run's head and the checkout's tip as parents"
@@ -1039,7 +1051,11 @@ fn resolve_conflicts(
     if report.verified.is_empty() {
         return Err("the resolver's report has no --verified item".to_owned());
     }
-    let parents = wgit(work, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    let parents = push::git_in_clone(
+        work,
+        &["rev-list", "--parents", "-n", "1", "HEAD"],
+        push::GIT_QUICK,
+    );
     let (first, second) = match job.direction {
         Direction::IntoTarget => (tip, job.head),
         Direction::IntoRun => (job.head, tip),
@@ -1047,7 +1063,11 @@ fn resolve_conflicts(
     if !parents.success || !merge_parents_ok(&parents.stdout, first, second) {
         return Err("the resolver did not commit a merge of the two heads it was given".to_owned());
     }
-    let status = wgit(work, &["status", "--porcelain", "--untracked-files=all"]);
+    let status = push::git_in_clone(
+        work,
+        &["status", "--porcelain", "--untracked-files=all"],
+        push::GIT_QUICK,
+    );
     if !status.success || !status.stdout.is_empty() {
         return Err("the resolver left uncommitted or untracked changes".to_owned());
     }
@@ -1066,7 +1086,7 @@ fn fast_forward(
     merge_sha: &str,
 ) -> Result<Forwarded, String> {
     let project = land.project;
-    let pinned = wgit(work, &["update-ref", MERGE_REF, merge_sha]);
+    let pinned = push::git_in_clone(work, &["update-ref", MERGE_REF, merge_sha], push::GIT_QUICK);
     if !pinned.success {
         return Err(format!(
             "could not pin the merge commit: {}",

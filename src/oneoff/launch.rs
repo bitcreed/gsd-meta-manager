@@ -355,13 +355,6 @@ struct Ctx<'a> {
     user_stop: &'a AtomicBool,
 }
 
-/// One hardened `git` in the clone, with the host's global and system config off.
-fn git_read(work: &Path, args: &[&str]) -> push::GitRun {
-    let mut full = vec![OsString::from("-C"), work.as_os_str().to_owned()];
-    full.extend(args.iter().map(OsString::from));
-    push::git_mirror_only(full, READ_BUDGET)
-}
-
 /// Clone, sandbox, spawn, wait and finalize. Errors are recorded by the caller.
 fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherError> {
     let opts = ctx.opts;
@@ -423,7 +416,11 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
         return Err(step("clone the project")(clone.last_error));
     }
     let branch = format!("{BRANCH_PREFIX}{}", ctx.run_id);
-    let switch = git_read(&work, &["switch", "--quiet", "-c", &branch, &base]);
+    let switch = push::git_in_clone(
+        &work,
+        &["switch", "--quiet", "-c", &branch, &base],
+        READ_BUDGET,
+    );
     if !switch.success {
         return Err(step("create the work branch")(switch.last_error));
     }
@@ -688,7 +685,11 @@ fn resume_prompt(
     let old_record = &old.record;
     let commit_lines: Vec<String> = match (&old_record.base, &old_record.head) {
         (Some(base), Some(head)) => {
-            let log = git_read(work, &["log", "--format=%h %s", &format!("{base}..{head}")]);
+            let log = push::git_in_clone(
+                work,
+                &["log", "--format=%h %s", &format!("{base}..{head}")],
+                READ_BUDGET,
+            );
             if log.success {
                 log.stdout.lines().take(50).map(str::to_owned).collect()
             } else {
@@ -1146,11 +1147,13 @@ fn finalize(
 }
 
 /// Derive the work facts of a run from its clone and track its branch in the project:
-/// the planted-file gate (file reads only, before any git touches the clone), then the
-/// tip, the commit count, the changed files and the SUMMARY path read with hardened git,
-/// then `track_branch` for a run with commits and a clean gate. A tracking failure is a
-/// `tracking_note`, never an error. Used by `finalize` and by crash recovery (quick
-/// 261103-o2r, D-B); the caller sets `status` and `ended_at`.
+/// the planted-file gate first (file reads only). With a git-relevant finding nothing
+/// else happens: no git runs in the clone, the head and the commits stay unrecorded and
+/// the `tracking_note` says so. Otherwise the tip, the commit count, the changed files
+/// and the SUMMARY path are read with hardened git, and `track_branch` runs for a run
+/// with commits. A tracking failure is a `tracking_note`, never an error. Used by
+/// `finalize` and by crash recovery (quick 261103-o2r, D-B); the caller sets `status` and
+/// `ended_at`.
 pub(crate) fn settle_work(
     project: &Path,
     run_dir: &Path,
@@ -1159,12 +1162,20 @@ pub(crate) fn settle_work(
     mode: Mode,
     record: &mut RunRecord,
 ) {
-    // C-05: the planted-file gate reads files only, so it runs before any git touches
-    // the clone (the tracking fetch starts `upload-pack` inside the agent's repository).
+    // C-05: the planted-file gate reads files only. It decides whether git may touch the
+    // clone at all, for the reads below and for the tracking fetch (which starts
+    // `upload-pack` inside the agent's repository).
     let planted_findings = git_relevant_planted(run_dir, work).len();
+    if planted_findings > 0 {
+        record.tracking_note = Some(format!(
+            "{planted_findings} git-relevant planted finding(s) in the clone; it was not \
+             read or tracked"
+        ));
+        return;
+    }
     // I-9: only the tip of the work branch is recorded and landed.
     let branch_ref = format!("refs/heads/{BRANCH_PREFIX}{}", run_id);
-    let head = git_read(
+    let head = push::git_in_clone(
         work,
         &[
             "rev-parse",
@@ -1172,16 +1183,18 @@ pub(crate) fn settle_work(
             "--quiet",
             &format!("{branch_ref}^{{commit}}"),
         ],
+        READ_BUDGET,
     );
     if head.success && push::is_hex_sha(&head.stdout) {
         let head = head.stdout;
         if let Some(base) = record.base.clone() {
             let range = format!("{base}..{head}");
-            let count = git_read(work, &["rev-list", "--count", &range]);
+            let count = push::git_in_clone(work, &["rev-list", "--count", &range], READ_BUDGET);
             record.commits = count.stdout.trim().parse().ok().filter(|_| count.success);
-            let diff = git_read(
+            let diff = push::git_in_clone(
                 work,
                 &["diff", "--name-status", "--no-renames", "-z", &base, &head],
+                READ_BUDGET,
             );
             let mut changes: Vec<(char, String)> = Vec::new();
             if diff.success {
@@ -1207,7 +1220,11 @@ pub(crate) fn settle_work(
                 .map(|(_, path)| clean(&path, 512))
                 .collect();
         }
-        let current = git_read(work, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+        let current = push::git_in_clone(
+            work,
+            &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            READ_BUDGET,
+        );
         if current.success && current.stdout != head {
             record.warnings.push(format!(
                 "the clone's HEAD is not the tip of {BRANCH_PREFIX}{}; only the branch tip is recorded",
@@ -1215,13 +1232,9 @@ pub(crate) fn settle_work(
             ));
         }
         record.head = Some(head.clone());
-        // C-05, C-06: the branch is tracked in the project only for a run with commits
-        // and a clean planted gate. A tracking failure is never a run failure.
-        if planted_findings > 0 {
-            record.tracking_note = Some(format!(
-                "{planted_findings} git-relevant planted finding(s) in the clone; not tracked"
-            ));
-        } else if record.commits.unwrap_or(0) == 0 {
+        // C-05, C-06: the branch is tracked in the project only for a run with commits.
+        // A tracking failure is never a run failure.
+        if record.commits.unwrap_or(0) == 0 {
             record.tracking_note = Some("the run made no commits; no branch tracked".to_owned());
         } else {
             match track_branch(project, work, run_id, &head) {
