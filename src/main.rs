@@ -557,6 +557,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             event_bus.spawn_tick(250);
             #[cfg(unix)]
             event_bus.spawn_hang_up_listener();
+            #[cfg(unix)]
+            event_bus.spawn_terminate_listener();
 
             app.start_loader(launch_alias);
             app.start_housekeeping();

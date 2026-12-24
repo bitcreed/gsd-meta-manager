@@ -14,11 +14,15 @@ use notify_debouncer_full::{
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// How often the worker looks for a wanted directory that does not exist.
 const MISSING_CHECK: Duration = Duration::from_secs(2);
+
+/// How often the worker looks for changes in a directory that the system refuses to
+/// watch, and tries to watch it again.
+pub(crate) const UNWATCHED_CHECK: Duration = Duration::from_secs(10);
 
 /// Watches `.planning/` directories for filesystem changes and sends
 /// `Action::FileChanged` events through the EventBus channel.
@@ -71,30 +75,43 @@ struct Worker<B> {
     /// `check_every`, and only while there are any.
     missing: BTreeSet<PathBuf>,
     check_every: Duration,
+    next_check: Instant,
+    /// Directories that exist and that the backend refused. Every `poll_every` they are
+    /// searched for changes and tried again. Every change until the time beside each is
+    /// reported.
+    unwatched: BTreeMap<PathBuf, SystemTime>,
+    poll_every: Duration,
+    next_poll: Instant,
 }
 
 impl<B: Backend> Worker<B> {
     fn run(mut self) {
         loop {
-            let request = if self.missing.is_empty() {
-                self.requests.recv().ok()
-            } else {
-                match self.requests.recv_timeout(self.check_every) {
-                    Ok(request) => Some(request),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        for dir in std::mem::take(&mut self.missing) {
-                            if self.start(&dir, just_now()) {
-                                self.report(&dir);
-                            }
-                        }
-                        continue;
+            // Before each request, so that requests which keep coming postpone nothing.
+            let now = Instant::now();
+            if !self.missing.is_empty() && now >= self.next_check {
+                self.look_for_missing();
+            }
+            if !self.unwatched.is_empty() && now >= self.next_poll {
+                self.poll_unwatched();
+            }
+            let check = (!self.missing.is_empty()).then_some(self.next_check);
+            let poll = (!self.unwatched.is_empty()).then_some(self.next_poll);
+            let request = match check.into_iter().chain(poll).min() {
+                None => self.requests.recv().ok(),
+                Some(due) => {
+                    let wait = due.saturating_duration_since(Instant::now());
+                    match self.requests.recv_timeout(wait) {
+                        Ok(request) => Some(request),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => None,
                     }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
                 }
             };
             match request {
                 Some(Request::Watch(dir, since)) => {
                     if !self.watched.contains_key(&dir)
+                        && !self.unwatched.contains_key(&dir)
                         && self.start(&dir, just_now())
                         && changed_since(&dir, since)
                     {
@@ -103,8 +120,11 @@ impl<B: Backend> Worker<B> {
                 }
                 Some(Request::Unwatch(dir)) => {
                     self.missing.remove(&dir);
-                    if self.watched.remove(&dir).is_some() {
-                        if let Err(e) = self.backend.unwatch(&dir) {
+                    let was_watched = self.watched.remove(&dir).is_some();
+                    if was_watched || self.unwatched.remove(&dir).is_some() {
+                        // A failed watch can leave a part of the tree watched, or
+                        // nothing, which is then an error here.
+                        if let (Err(e), true) = (self.backend.unwatch(&dir), was_watched) {
                             tracing::debug!("Failed to unwatch {}: {}", dir.display(), e);
                         }
                     }
@@ -132,28 +152,74 @@ impl<B: Backend> Worker<B> {
         }
     }
 
-    /// Watch `dir` now, or remember it as missing. `true` when it is watched. The
+    /// Take up the wanted directories that have appeared.
+    fn look_for_missing(&mut self) {
+        for dir in std::mem::take(&mut self.missing) {
+            if self.start(&dir, just_now()) {
+                self.report(&dir);
+            }
+        }
+        self.next_check = Instant::now() + self.check_every;
+    }
+
+    /// Report the refused directories that changed or are gone, and try to watch each
+    /// one again. The new time is taken before the look, so no change falls between two
+    /// of them.
+    fn poll_unwatched(&mut self) {
+        for (dir, since) in self.unwatched.clone() {
+            if !self.start(&dir, just_now()) || changed_since(&dir, since) {
+                self.report(&dir);
+            }
+        }
+        self.next_poll = Instant::now() + self.poll_every;
+    }
+
+    /// Take care of `dir` from `now` on: watched, or checked by hand when the system
+    /// refuses that. `false` when it does not exist and is remembered as missing. The
     /// caller sees to changes made before `now`.
     fn start(&mut self, dir: &Path, now: SystemTime) -> bool {
         if dir.is_dir() {
             match self.backend.watch(dir) {
                 Ok(()) => {
                     self.missing.remove(dir);
+                    self.unwatched.remove(dir);
                     self.watched.insert(dir.to_path_buf(), now);
                     return true;
                 }
-                // It exists and still cannot be watched (the inotify limit, no
-                // permission): trying again every two seconds would not help.
+                // It exists and cannot be watched: the inotify limit, no permission, or
+                // a directory in it that vanished during the walk.
                 Err(e) if dir.is_dir() => {
                     self.missing.remove(dir);
-                    tracing::warn!("Failed to watch {}: {}", dir.display(), e);
-                    return false;
+                    self.refused(dir, now, &e);
+                    return true;
                 }
                 Err(_) => {}
             }
         }
+        self.unwatched.remove(dir);
+        if self.missing.is_empty() {
+            self.next_check = Instant::now() + self.check_every;
+        }
         self.missing.insert(dir.to_path_buf());
         false
+    }
+
+    /// Check `dir` by hand from `now` on. The log and the user hear of it once, not at
+    /// every retry.
+    fn refused(&mut self, dir: &Path, now: SystemTime, error: &notify::Error) {
+        if self.unwatched.is_empty() {
+            self.next_poll = Instant::now() + self.poll_every;
+        }
+        if self.unwatched.insert(dir.to_path_buf(), now).is_some() {
+            return;
+        }
+        tracing::warn!("Failed to watch {}: {}", dir.display(), error);
+        if let Some(root) = dir.parent() {
+            let _ = self.tx.send(Action::WatchFailed {
+                project_path: root.to_path_buf(),
+                error: error.to_string(),
+            });
+        }
     }
 
     /// Report the whole directory as changed. It classifies as a planning change,
@@ -383,6 +449,7 @@ impl FileWatcher {
             (requests, inbox),
             tx,
             MISSING_CHECK,
+            UNWATCHED_CHECK,
         )?)
     }
 
@@ -392,6 +459,7 @@ impl FileWatcher {
         (requests, inbox): (mpsc::Sender<Request>, mpsc::Receiver<Request>),
         tx: UnboundedSender<Action>,
         check_every: Duration,
+        poll_every: Duration,
     ) -> std::io::Result<Self> {
         let worker = Worker {
             backend,
@@ -400,6 +468,10 @@ impl FileWatcher {
             watched: BTreeMap::new(),
             missing: BTreeSet::new(),
             check_every,
+            next_check: Instant::now(),
+            unwatched: BTreeMap::new(),
+            poll_every,
+            next_poll: Instant::now(),
         };
         std::thread::Builder::new()
             .name("gsdmm-watcher".to_string())
@@ -412,8 +484,9 @@ impl FileWatcher {
     /// Every change from this call on is reported, also one made before the kernel
     /// watch exists. A directory that is already watched stays as it is. One that does
     /// not exist is remembered, and is watched and reported as changed when it
-    /// appears; the same goes for a watched one that is deleted or renamed away. A
-    /// failure to watch is logged by the worker.
+    /// appears; the same goes for a watched one that is deleted or renamed away. One the
+    /// system refuses to watch is announced once ([`Action::WatchFailed`]), then
+    /// checked for changes every [`UNWATCHED_CHECK`] and watched when that is possible.
     pub fn watch(&mut self, planning_dir: &Path) -> anyhow::Result<()> {
         self.request(Request::Watch(planning_dir.to_path_buf(), just_now()))
     }
@@ -763,6 +836,8 @@ mod tests {
         calls: Mutex<Vec<(&'static str, PathBuf)>>,
         closed: Mutex<bool>,
         opened: Condvar,
+        /// Directories the system does not let us watch.
+        refused: Mutex<BTreeSet<PathBuf>>,
     }
 
     struct FakeBackend(Arc<FakeState>);
@@ -780,7 +855,11 @@ mod tests {
 
     impl Backend for FakeBackend {
         fn watch(&mut self, dir: &Path) -> notify::Result<()> {
-            self.call("watch", dir)
+            self.call("watch", dir)?;
+            if self.0.refused.lock().unwrap().contains(dir) {
+                return Err(notify::Error::generic("no space left"));
+            }
+            Ok(())
         }
         fn unwatch(&mut self, dir: &Path) -> notify::Result<()> {
             self.call("unwatch", dir)
@@ -797,6 +876,9 @@ mod tests {
 
     impl Rig {
         fn new(projects: &[&str], check_every: Duration) -> Rig {
+            Rig::polling(projects, check_every, Duration::from_secs(60))
+        }
+        fn polling(projects: &[&str], check_every: Duration, poll_every: Duration) -> Rig {
             let tmp = tempfile::tempdir().unwrap();
             for name in projects {
                 std::fs::create_dir_all(tmp.path().join(name).join(".planning")).unwrap();
@@ -810,6 +892,7 @@ mod tests {
                 mpsc::channel(),
                 tx,
                 check_every,
+                poll_every,
             )
             .unwrap();
             Rig {
@@ -828,6 +911,33 @@ mod tests {
         fn gate(&self, closed: bool) {
             *self.fake.closed.lock().unwrap() = closed;
             self.fake.opened.notify_all();
+        }
+        fn refuse(&self, dir: &Path, refused: bool) {
+            let mut all = self.fake.refused.lock().unwrap();
+            if refused {
+                all.insert(dir.to_path_buf());
+            } else {
+                all.remove(dir);
+            }
+        }
+        /// The next action must be the failure to watch `dir`.
+        fn expect_watch_failed(&mut self, dir: &Path) {
+            let end = std::time::Instant::now() + LONG;
+            loop {
+                match self.rx.try_recv() {
+                    Ok(Action::WatchFailed {
+                        project_path,
+                        error,
+                    }) => {
+                        assert_eq!(Some(project_path.as_path()), dir.parent());
+                        assert!(error.contains("no space left"), "{error}");
+                        return;
+                    }
+                    Ok(other) => panic!("expected WatchFailed, got {other:?}"),
+                    Err(_) => assert!(std::time::Instant::now() < end, "no WatchFailed"),
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         fn wait_for_calls(&self, n: usize) {
             let end = std::time::Instant::now() + LONG;
@@ -934,6 +1044,111 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(rig.next(), Some(dir.clone()));
         assert_eq!(rig.calls(), [("watch", dir)]);
+    }
+
+    /// Short enough to wait for, longer than the slack of the file clock.
+    const POLL: Duration = Duration::from_millis(60);
+
+    /// The system may refuse to watch a directory (the inotify limit, an unreadable
+    /// subdirectory). Its changes are then found by looking.
+    #[test]
+    fn a_change_in_a_refused_directory_is_reported() {
+        let mut rig = Rig::polling(&["a"], Duration::from_secs(60), POLL);
+        let a = rig.dir("a");
+        rig.refuse(&a, true);
+        rig.watcher.watch(&a).unwrap();
+        rig.wait_for_calls(1);
+        std::fs::write(a.join("STATE.md"), "x").unwrap();
+        rig.expect_watch_failed(&a);
+        assert_eq!(rig.next(), Some(a));
+    }
+
+    #[test]
+    fn a_refused_directory_is_announced_once_and_not_reported_without_a_change() {
+        let mut rig = Rig::polling(&["a"], Duration::from_secs(60), POLL);
+        let a = rig.dir("a");
+        rig.refuse(&a, true);
+        rig.watcher.watch(&a).unwrap();
+        rig.expect_watch_failed(&a);
+        // Asking again changes nothing: it is taken care of.
+        rig.watcher.watch(&a).unwrap();
+        rig.wait_for_calls(6);
+        // `next` panics on a second WatchFailed.
+        assert_eq!(next(&mut rig.rx, Duration::from_millis(200)), None);
+    }
+
+    #[test]
+    fn requests_do_not_postpone_the_look_at_a_refused_directory() {
+        let mut rig = Rig::polling(&["a", "b"], Duration::from_secs(60), POLL);
+        let (a, b) = (rig.dir("a"), rig.dir("b"));
+        rig.refuse(&a, true);
+        rig.watcher.watch(&a).unwrap();
+        let end = std::time::Instant::now() + LONG;
+        let looked = |rig: &Rig| rig.calls().iter().filter(|(_, dir)| *dir == a).count();
+        while looked(&rig) < 3 {
+            assert!(std::time::Instant::now() < end, "{:?}", rig.calls().len());
+            rig.watcher.watch(&b).unwrap();
+            std::thread::sleep(POLL / 10);
+        }
+    }
+
+    #[test]
+    fn a_refused_directory_is_watched_again_when_that_becomes_possible() {
+        let mut rig = Rig::polling(&["a"], Duration::from_secs(60), POLL);
+        let a = rig.dir("a");
+        rig.refuse(&a, true);
+        rig.watcher.watch(&a).unwrap();
+        rig.expect_watch_failed(&a);
+        // Hold the worker in its next attempt, and change a file before that succeeds.
+        rig.gate(true);
+        std::thread::sleep(POLL * 3);
+        std::fs::write(a.join("STATE.md"), "x").unwrap();
+        rig.refuse(&a, false);
+        rig.gate(false);
+        assert_eq!(rig.next(), Some(a.clone()));
+        let calls = rig.calls().len();
+        std::fs::write(a.join("STATE.md"), "y").unwrap();
+        assert_eq!(next(&mut rig.rx, POLL * 5), None, "still checked by hand");
+        assert_eq!(rig.calls().len(), calls);
+
+        // It counts as watched, so letting go of it reaches the backend.
+        rig.watcher.unwatch(&a).unwrap();
+        rig.wait_for_calls(calls + 1);
+        assert_eq!(rig.calls().last(), Some(&("unwatch", a)));
+    }
+
+    /// A failed watch can leave a part of the tree watched.
+    #[test]
+    fn unwatching_a_refused_directory_ends_the_checks_and_reaches_the_backend() {
+        let mut rig = Rig::polling(&["a"], Duration::from_secs(60), POLL);
+        let a = rig.dir("a");
+        rig.refuse(&a, true);
+        rig.watcher.watch(&a).unwrap();
+        rig.expect_watch_failed(&a);
+        rig.watcher.unwatch(&a).unwrap();
+        let end = std::time::Instant::now() + LONG;
+        while rig.calls().last() != Some(&("unwatch", a.clone())) {
+            assert!(std::time::Instant::now() < end, "{:?}", rig.calls());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let calls = rig.calls();
+        std::fs::write(a.join("STATE.md"), "x").unwrap();
+        assert_eq!(next(&mut rig.rx, POLL * 5), None);
+        assert_eq!(rig.calls(), calls);
+    }
+
+    #[test]
+    fn a_refused_directory_that_is_deleted_is_reported_and_taken_up_again() {
+        let mut rig = Rig::polling(&["a"], Duration::from_millis(20), POLL);
+        let a = rig.dir("a");
+        rig.refuse(&a, true);
+        rig.watcher.watch(&a).unwrap();
+        rig.expect_watch_failed(&a);
+        std::fs::remove_dir(&a).unwrap();
+        assert_eq!(rig.next(), Some(a.clone()), "gone");
+        rig.refuse(&a, false);
+        std::fs::create_dir(&a).unwrap();
+        assert_eq!(rig.next(), Some(a), "back");
     }
 
     #[test]

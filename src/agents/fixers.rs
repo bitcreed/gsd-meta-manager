@@ -3,7 +3,7 @@
 //! many of its findings are fixed out of the total.
 //!
 //! **An estimate, never a count of record.** The numerator is the number of
-//! distinct finding ids (`CR-`, `WR-`, `IN-` plus digits) named in `fix(NN): …`
+//! distinct finding ids (`CR-`, `BL-`, `WR-`, `IN-` plus digits) named in `fix(NN): …`
 //! commit subjects — a fixer that fixes two findings in one commit naming only
 //! one, or names an id it did not fix, moves it. Every rendering therefore
 //! carries `~`, and the widest one keeps the word `fixed`
@@ -14,7 +14,8 @@
 //! * the phase's `NN-REVIEW.md` leading frontmatter, through the existing nested
 //!   reader [`disk_status::leading_frontmatter_nested_value`] (no second YAML
 //!   reader, D-C11), capped at [`REVIEW_READ_CAP`] bytes;
-//! * the entry NAMES of that phase's directory in the main worktree;
+//! * the entry NAMES of that phase's directory in the main worktree, the project's or a
+//!   workstream's;
 //! * commit subjects, through [`git_ops::log_subjects`] only — whose range is
 //!   `HEAD` or `<hex>..HEAD` and is refused otherwise (D-B02).
 //!
@@ -32,8 +33,8 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use super::workstream_scope::{self, ScopeIdentities};
 use super::{AgentLiveness, AgentRow};
-use crate::state_reader::phase_identity::IdentityContext;
 use crate::state_reader::phase_num::{same_phase, PhaseNum};
 use crate::state_reader::{disk_status, git_ops};
 use crate::text::Untrusted;
@@ -54,7 +55,8 @@ pub const REVIEW_READ_CAP: u64 = 256 * 1024;
 /// One project's fix-run estimate, as of one scan.
 ///
 /// `fixed` and `total` are shown only when BOTH are `Some`; either is `None`
-/// when no phase was determined or the phase has no readable `findings.total`.
+/// when no phase was determined, when it is unclear which scope's phase it is, or
+/// when the phase has no readable `findings.total`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FixerEstimate {
     /// Active (`Live`, `Idle` or `Finished`) unattributed fixer agents working
@@ -72,23 +74,25 @@ pub struct FixerEstimate {
     pub total: Option<u32>,
 }
 
-/// `fix(NN): …` or `fix(NN-anything): …`, capturing the phase.
+/// `fix(NN): …` or `fix(NN-anything): …`, capturing the phase, which can have several
+/// decimal parts (`23.1.2`).
 fn fix_subject_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^fix\((\d+(?:\.\d+)?)(?:-[^)]*)?\):").expect("static regex"))
+    RE.get_or_init(|| Regex::new(r"^fix\((\d+(?:\.\d+)*)(?:-[^)]*)?\):").expect("static regex"))
 }
 
-/// A GSD review finding id: `CR-01`, `WR-8`, `IN-003`.
+/// A GSD review finding id: `CR-01`, `WR-8`, `IN-003`. A review may label its
+/// critical findings `BL` instead of `CR`.
 fn finding_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(?:CR|WR|IN)-\d+\b").expect("static regex"))
+    RE.get_or_init(|| Regex::new(r"\b(?:CR|BL|WR|IN)-\d+\b").expect("static regex"))
 }
 
 /// A finding heading of a REVIEW.md: `### WR-03: …`, capturing the kind and
 /// the number.
 fn finding_heading_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?m)^###\s+(CR|WR|IN)-(\d+)\b").expect("static regex"))
+    RE.get_or_init(|| Regex::new(r"(?m)^###\s+(CR|BL|WR|IN)-(\d+)\b").expect("static regex"))
 }
 
 /// A finding id with its number's padding dropped, so `WR-1` and `WR-01` are
@@ -98,10 +102,10 @@ fn id_key(id: &str) -> Option<(String, u32)> {
     Some((kind.to_string(), number.parse().ok()?))
 }
 
-/// `phase 12`, `Phase 07.1`, `FIX PHASE 12` in a fixer's description.
+/// `phase 12`, `Phase 07.1`, `phase 23.1.2`, `FIX PHASE 12` in a fixer's description.
 fn description_phase_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bphase (\d+(?:\.\d+)?)\b").expect("static regex"))
+    RE.get_or_init(|| Regex::new(r"(?i)\bphase (\d+(?:\.\d+)*)\b").expect("static regex"))
 }
 
 /// The distinct finding ids named in `subjects` that are `fix` commits of
@@ -200,7 +204,7 @@ fn review_file(phase_dir: &Path, phase: &PhaseNum) -> Option<PathBuf> {
 struct Review {
     /// `findings.total` from the leading frontmatter.
     total: u32,
-    /// The ids of its `### CR-/WR-/IN-NN` finding headings, padding dropped.
+    /// The ids of its `### CR-/BL-/WR-/IN-NN` finding headings, padding dropped.
     findings: BTreeSet<(String, u32)>,
 }
 
@@ -245,6 +249,43 @@ fn fixed_count(ids: &BTreeSet<String>, review: &Review) -> u32 {
     u32::try_from(counted).unwrap_or(u32::MAX).min(review.total)
 }
 
+/// The directory of `phase` in the scope that `fixers` work in; `None` when no scope
+/// has the phase or when it is unclear which one is meant.
+///
+/// The number is looked up under each scope's identity, so a bracket project
+/// (`GSD.02-05-real-work`) resolves. The regexes above read only the number before a
+/// dash, so the phase of a milestone-prefixed project (`03-01`) does not, and a custom
+/// project's fixer names no numeric phase and never gets here.
+fn phase_dir(
+    planning: &Path,
+    phase: &PhaseNum,
+    fixers: &[&AgentRow],
+    workstreams: &[String],
+    scopes: &ScopeIdentities,
+) -> Option<PathBuf> {
+    let padded = phase.padded();
+    let (found, mut dirs): (Vec<Option<&str>>, Vec<PathBuf>) = std::iter::once(None)
+        .chain(workstreams.iter().map(|name| Some(name.as_str())))
+        .filter_map(|scope| {
+            let planning = workstream_scope::scope_planning(planning, scope);
+            let dir = disk_status::find_phase_dir_with(&planning, &padded, scopes.get(scope))?;
+            Some((scope, dir))
+        })
+        .unzip();
+    let index = if found.len() == 1 {
+        0
+    } else {
+        let texts: Vec<&str> = fixers
+            .iter()
+            .flat_map(|row| row.description.iter().chain(&row.branch))
+            .map(Untrusted::as_raw_for_logic_only)
+            .collect();
+        let named = workstream_scope::named(&found, &texts)?;
+        found.iter().position(|scope| *scope == Some(named))?
+    };
+    Some(dirs.swap_remove(index))
+}
+
 /// The fix-run estimate for one project's scanned rows, or `None` when no
 /// running (`Live` or `Idle`) unattributed `gsd-code-fixer` row exists — in
 /// which case no git call and no file read is made at all.
@@ -264,15 +305,23 @@ fn fixed_count(ids: &BTreeSet<String>, review: &Review) -> u32 {
 ///    finished fixer of another phase — an aborted run's orphan — adds neither
 ///    to `fixers` nor to `fixed` (WR-06, the tiering `waves::derive` gives the
 ///    active phase). With no phase, only the fixer count is returned.
-/// 4. `total` is `findings.total` from the phase directory's `NN-REVIEW.md` —
+/// 4. The phase directory is that of the scope the run works in ([`phase_dir`]): the
+///    project or the workstream in `workstreams` that alone has the phase, else the
+///    one workstream among them that a description or branch of the run names. When
+///    neither says which, only the fixers and the phase are returned: the review of
+///    the wrong scope would give a wrong count.
+/// 5. `total` is `findings.total` from that directory's `NN-REVIEW.md` —
 ///    the code review itself, never `NN-EVAL-REVIEW.md` or `NN-UI-REVIEW.md`
 ///    ([`is_code_review_name`], WR-03). A `*-REVIEW-FIX.md` beside it does not
 ///    matter: the gate in step 1 already says whether the run is over (WR-04).
-/// 5. `fixed` is the size of the union of [`finding_ids`] over every fixer's
+/// 6. `fixed` is the size of the union of [`finding_ids`] over every fixer's
 ///    subjects plus the main worktree's last 300 — an id fixed twice, on two
 ///    worktrees or on a worktree and main, counts once — kept to the findings
 ///    that REVIEW.md lists and clamped to `total` ([`fixed_count`], WR-04).
-/// 6. `fixed` and `total` are `Some` only when the total parsed.
+/// 7. `fixed` and `total` are `Some` only when the total parsed.
+///
+/// `scopes` holds the identity of the project and of each workstream, as the scan
+/// loaded it.
 ///
 /// **Assumption A7 (flagged for audit, not changed).** The denominator is
 /// `findings.total` verbatim (D-C12). It includes the `info` findings fixers
@@ -283,6 +332,8 @@ pub fn estimate(
     main_worktree: Option<&Path>,
     base_sha: Option<&str>,
     rows: &[AgentRow],
+    workstreams: &[String],
+    scopes: &ScopeIdentities,
 ) -> Option<FixerEstimate> {
     let fixers: Vec<&AgentRow> = rows.iter().filter(|r| is_active_fixer(r)).collect();
     // CR-01: a finished fixer counts inside a running run, but never switches
@@ -350,15 +401,8 @@ pub fn estimate(
     };
     estimate.phase = Some(phase.clone());
 
-    // The numeric phase of a fixer is found under the project's identity, so a
-    // milestone-prefixed or bracket project (`GSD.02-05-real-work`) resolves.
-    // A custom project's fixer names no numeric phase, so it reports `phase:
-    // None` above and never reaches here [inferred: `FixerEstimate` is pinned by
-    // tests/agents_fixers.rs literals and gains no field].
     let planning = project_root.join(".planning");
-    let identity = IdentityContext::load(&planning);
-    let Some(phase_dir) = disk_status::find_phase_dir_with(&planning, &phase.padded(), &identity)
-    else {
+    let Some(phase_dir) = phase_dir(&planning, &phase, &fixers, workstreams, scopes) else {
         return Some(estimate);
     };
     let Some(review) = review_file(&phase_dir, &phase)
@@ -451,6 +495,35 @@ mod tests {
             BTreeSet::new(),
             "7 is not 7.1"
         );
+    }
+
+    /// A phase inserted into an inserted phase has two decimal parts.
+    #[test]
+    fn a_nested_inserted_phase_is_its_own_phase() {
+        let subjects = strs(&["fix(23.1.2): CR-01 x", "fix(23.1.2-sec): WR-02 y"]);
+        assert_eq!(
+            finding_ids(&subjects, &phase("23.1.2")),
+            ids(&["CR-01", "WR-02"])
+        );
+        assert_eq!(finding_ids(&subjects, &phase("23.1")), BTreeSet::new());
+        assert_eq!(
+            fixer_phase(Some("Fix phase 23.1.2 findings."), &[]),
+            Some(phase("23.1.2"))
+        );
+        assert_eq!(fixer_phase(None, &subjects), Some(phase("23.1.2")));
+    }
+
+    /// A review may label its critical findings BL (blocker) as well as CR.
+    #[test]
+    fn blocker_findings_count_in_subjects_and_headings() {
+        let collected = finding_ids(&strs(&["fix(12): BL-1 and WR-02"]), &phase("12"));
+        assert_eq!(collected, ids(&["BL-1", "WR-02"]));
+        let review = parse_review(
+            "---\nfindings:\n  total: 3\n---\n\n### BL-01: a\n\n### BL-02: b\n\n### WR-02: c\n",
+        )
+        .expect("the total parses");
+        assert_eq!(review.findings.len(), 3);
+        assert_eq!(fixed_count(&collected, &review), 2);
     }
 
     #[test]

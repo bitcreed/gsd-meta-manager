@@ -3143,6 +3143,21 @@ impl App {
                     }
                 }
             }
+            Action::WatchFailed {
+                project_path,
+                error,
+            } => {
+                let mut projects = self.ctx.config.projects.iter();
+                if let Some((alias, _)) = projects.find(|(_, p)| p.path == project_path) {
+                    let text = format!(
+                        "Cannot watch {}, checking it every {} seconds: {}",
+                        crate::text::render_for_terminal(alias),
+                        crate::watcher::UNWATCHED_CHECK.as_secs(),
+                        crate::text::render_for_terminal(&error)
+                    );
+                    self.show_status(text);
+                }
+            }
             Action::ProjectStateLoaded {
                 alias,
                 state,
@@ -5195,6 +5210,28 @@ mod tests {
             project_path: root.to_path_buf(),
             changed_path: root.join(".planning/STATE.md"),
         }
+    }
+
+    #[tokio::test]
+    async fn watch_failed_says_which_project_is_only_checked_now_and_then() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = obs_app(dir.path());
+        let failed = |path: &std::path::Path| Action::WatchFailed {
+            project_path: path.to_path_buf(),
+            error: "no space\u{1b}[2J left".to_string(),
+        };
+
+        app.update(failed(&dir.path().join("unknown")));
+        assert!(app.ctx.status_message.is_none(), "not a registered project");
+
+        app.needs_redraw = false;
+        app.update(failed(dir.path()));
+        let (text, _) = app.ctx.status_message.clone().expect("a status line");
+        assert!(text.contains(OBS_ALIAS), "{text}");
+        assert!(text.contains("every 10 seconds"), "{text}");
+        assert!(text.contains("no space"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(app.needs_redraw);
     }
 
     #[tokio::test]

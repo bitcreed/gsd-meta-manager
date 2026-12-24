@@ -101,10 +101,23 @@ fn plan_entries(dir: &Path, plan: &PlanRef, identity: &IdentityContext) -> Vec<S
 }
 
 /// Whether `text` has a token (a run of identity characters,
-/// [`crate::text::is_identity_char`]: `[A-Za-z0-9._-]`) equal to `name`.
+/// [`crate::text::is_identity_char`]: `[A-Za-z0-9._-]`) equal to `name`, as it is or
+/// without the dots that end a sentence.
 fn names_token(text: &str, name: &str) -> bool {
     text.split(|c: char| !crate::text::is_identity_char(c))
-        .any(|token| token == name)
+        .any(|token| token == name || token.trim_end_matches('.') == name)
+}
+
+/// The one candidate workstream that `texts` name; `None` when they name none or
+/// several. A name can only choose among the candidates, it never builds a path.
+pub(super) fn named<'a>(candidates: &[Option<&'a str>], texts: &[&str]) -> Option<&'a str> {
+    let mut named = candidates
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|name| texts.iter().any(|text| names_token(text, name)));
+    let only = named.next()?;
+    named.next().is_none().then_some(only)
 }
 
 /// The scope an agent row's plan belongs to: `Some(workstream)` or `None` for
@@ -172,14 +185,8 @@ pub fn resolve_with(
         .collect();
     let owned = |scope: Option<&str>| scope.map(str::to_string);
 
-    let named: Vec<&str> = candidates
-        .iter()
-        .flatten()
-        .copied()
-        .filter(|name| texts.iter().any(|text| names_token(text, name)))
-        .collect();
-    if let [only] = named.as_slice() {
-        return Some((*only).to_string());
+    if let Some(only) = named(&candidates, texts) {
+        return Some(only.to_string());
     }
 
     let with_evidence: Vec<Option<&str>> = candidates
@@ -384,6 +391,18 @@ mod tests {
 
     fn resolve_in(main: &Path, wt: &Path, id: &str) -> Option<String> {
         resolve(&pr(id), &[], wt, main, &ws_names())
+    }
+
+    #[test]
+    fn a_workstream_named_at_the_end_of_a_sentence_is_recognized() {
+        assert!(names_token(
+            "Execute plan 01 of phase 16 in workstream v0-13-public-beta.",
+            WS13
+        ));
+        assert!(names_token("in v0-13-public-beta...", WS13));
+        assert!(!names_token("in v0-13-public-beta-2.", WS13));
+        assert!(!names_token("in v0-13-public-beta.2", WS13));
+        assert!(names_token("in beta.", "beta."), "a name may end in a dot");
     }
 
     #[test]

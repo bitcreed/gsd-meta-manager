@@ -1923,7 +1923,7 @@ impl DetailScreen {
                 entry.owner.identity.same(&id, &phase.number)
             }
         });
-        let mut model = waves_model(&phase.number, inf, view, active);
+        let mut model = waves_model_with(&phase.number, inf, view, active, &entry.owner.identity);
         if let Some(ws) = entry.workstream {
             // The fold toggles and the cursor are keyed by `phase_key`: scoped,
             // so v0.13's Phase 16 does not fold the project's.
@@ -2032,16 +2032,12 @@ impl DetailScreen {
         ctx: &mut AppContext,
     ) -> ScreenAction {
         const NO_AGENT: &str = "No agent is attributed to this plan";
-        let Some(key) = crate::state_reader::disk_status::plan_index(stem) else {
-            return ScreenAction::SetStatusMessage(NO_AGENT.to_string());
-        };
         let line = ctx.agent_views.get(&self.alias).and_then(|view| {
+            // The stem is read as the scan read this scope's plans.
+            let scope = workstream.map_or(Some(view), |name| view.workstreams.get(name))?;
+            let plan = crate::agents::waves::plan_ref_or_index(&scope.identity, stem)?;
             let attributed = |row: &crate::agents::AgentRow| {
-                row.workstream.as_deref() == workstream
-                    && row
-                        .plan
-                        .as_ref()
-                        .is_some_and(|p| p.phase == key.0 && p.plan == key.1)
+                row.workstream.as_deref() == workstream && row.plan.as_ref() == Some(&plan)
             };
             view.agents
                 .iter()
@@ -2124,12 +2120,16 @@ impl DetailScreen {
             share_pipeline_selection(cache, ctx.project_states.get(&self.alias));
         }
         let action = switch_to_tab(&self.alias, tab_index(&DetailSubView::Pipeline), ctx);
-        if let Some((model, rows)) = self.selected_waves(ctx) {
+        let identity = ctx.project_states.get(&self.alias).map(|state| {
+            crate::state_reader::owner_items::scope_state(state, workstream)
+                .identity
+                .clone()
+        });
+        if let (Some((model, rows)), Some(identity)) = (self.selected_waves(ctx), identity) {
             let stem = model
                 .plans()
                 .find(|p| {
-                    crate::state_reader::disk_status::plan_index(&p.id)
-                        .is_some_and(|(phase, n)| phase == plan.phase && n == plan.plan)
+                    crate::agents::waves::plan_ref_or_index(&identity, &p.id).as_ref() == Some(plan)
                 })
                 .map(|p| p.id.clone());
             if let Some(stem) = stem {
@@ -10932,13 +10932,17 @@ impl WavesModel {
 ///   finished phase 05 is not its active phase), else `Queued` on the active
 ///   phase and `Planned` on any other. An `Unmerged` plan carries its
 ///   [`UnmergedHint`].
-fn waves_model(
+///
+/// `identity` is that of the scope the phase belongs to: the manifest's ids and the
+/// scanned stems are matched by the plan they name under it.
+fn waves_model_with(
     phase_number: &str,
     inf: &DiskInference,
     view: Option<&AgentView>,
     phase_is_active: bool,
+    identity: &state_reader::phase_identity::IdentityContext,
 ) -> WavesModel {
-    use crate::state_reader::disk_status::plan_index;
+    use crate::agents::waves::plan_ref_or_index;
     use crate::state_reader::phase_num::{phase_key, same_phase};
 
     let unfiltered = view;
@@ -11037,8 +11041,9 @@ fn waves_model(
                 .plans
                 .iter()
                 .map(|mp| {
+                    let wanted = plan_ref_or_index(identity, &mp.id);
                     let matched = universe.iter().find(|u| {
-                        **u == mp.id || plan_index(u).is_some_and(|k| plan_index(&mp.id) == Some(k))
+                        **u == mp.id || wanted.is_some() && plan_ref_or_index(identity, u) == wanted
                     });
                     match matched {
                         Some(id) => make(id),
@@ -11134,6 +11139,18 @@ fn waves_model(
         worktree: None,
         workstream: None,
     }
+}
+
+/// [`waves_model_with`] for a numeric project.
+#[cfg(test)]
+fn waves_model(
+    phase_number: &str,
+    inf: &DiskInference,
+    view: Option<&AgentView>,
+    phase_is_active: bool,
+) -> WavesModel {
+    let numeric = Default::default();
+    waves_model_with(phase_number, inf, view, phase_is_active, &numeric)
 }
 
 /// What one Waves-pane row is.
@@ -42415,6 +42432,92 @@ mod tests {
             screen.agents_enter(&mut ctx);
             assert_eq!(opened(&ctx), want, "from {path}");
         }
+    }
+
+    /// Phase 3-01 of a milestone-prefixed project with two plans and a live agent on
+    /// each, parked on the Phases tab. `wave` is what the plans' frontmatter says.
+    fn milestone_prefixed_ctx(wave: Option<u32>, manifest: Option<&str>) -> AppContext {
+        use crate::agents::waves::{derive, PlanPhase, PlanRef};
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("config.json"),
+            r#"{"phase_id_convention":"milestone-prefixed"}"#,
+        )
+        .unwrap();
+        let mut inf = waves_inference(
+            &[
+                ("03-01-01-one", Some("One"), wave),
+                ("03-01-02-two", Some("Two"), wave),
+            ],
+            &[],
+        );
+        inf.waves_manifest =
+            manifest.and_then(crate::state_reader::plan_waves::parse_waves_manifest);
+        let mut ctx = waves_ctx(vec![("3-01", "Alpha", inf)], "3-01");
+        let state = ctx.project_states.get_mut(TEST_ALIAS).unwrap();
+        state.identity = crate::state_reader::phase_identity::IdentityContext::load(tmp.path());
+        let row = |path: &str, plan| crate::agents::AgentRow {
+            path: std::path::PathBuf::from(path),
+            plan: Some(PlanRef {
+                phase: PlanPhase::from_id("3-01"),
+                plan,
+            }),
+            liveness: crate::agents::AgentLiveness::Live,
+            ..Default::default()
+        };
+        let agents = crate::agents::ProjectAgents {
+            rows: vec![row("/wt/agent-one", 1), row("/wt/agent-two", 2)],
+            ..Default::default()
+        };
+        let view = derive(&agents, &ctx.project_states[TEST_ALIAS]);
+        ctx.agent_views.insert(TEST_ALIAS.to_string(), view);
+        ctx
+    }
+
+    #[test]
+    fn a_milestone_prefixed_plan_and_its_agent_find_each_other() {
+        let mut ctx = milestone_prefixed_ctx(Some(1), None);
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        for (stem, path) in [
+            ("03-01-01-one", "/wt/agent-one"),
+            ("03-01-02-two", "/wt/agent-two"),
+        ] {
+            screen.focus_agent_of_plan(stem, None, &mut ctx);
+            let view = &ctx.agent_views[TEST_ALIAS];
+            let index = view
+                .agents
+                .iter()
+                .position(|row| row.path == std::path::Path::new(path))
+                .unwrap();
+            assert_eq!(
+                ctx.view_cache[TEST_ALIAS].agents_selected,
+                agent_line_index(view, index),
+                "{stem}"
+            );
+            assert_eq!(
+                ctx.detail_sub_view_per_project.get(TEST_ALIAS),
+                Some(&DetailSubView::Agents)
+            );
+
+            screen.agents_enter(&mut ctx);
+            assert_eq!(
+                ctx.view_cache[TEST_ALIAS].waves_cursor,
+                Some(crate::ui::screens::WavesCursor::Plan(stem.to_string())),
+                "back from {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_manifest_lists_both_plans_of_a_milestone_prefixed_phase() {
+        let ctx = milestone_prefixed_ctx(
+            None,
+            Some(r#"{"waves":[{"id":"w1","plans":[{"id":"03-01-01"},{"id":"03-01-02"}]}]}"#),
+        );
+        let screen = DetailScreen::new(TEST_ALIAS.to_string());
+        let (model, _) = screen.selected_waves(&ctx).expect("a pane");
+        let ids: Vec<&str> = model.plans().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["03-01-01-one", "03-01-02-two"]);
     }
 
     // ── Owner block on the Phases tab (36-03) ───────────────────────────────

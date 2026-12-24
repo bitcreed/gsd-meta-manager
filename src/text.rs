@@ -16,61 +16,28 @@
 //! enumerated. Two predicates consume it and they ask different things:
 //!
 //! * [`carries_visible_content`] — *emptiness*: is anything visible at all?
-//!   Consumed by [`crate::driver::payload::NonBlank::new`],
-//!   [`crate::journal::is_plain_path_component`]'s blank half,
-//!   and `crate::ui::screens::driver::goal_lines`.
+//!   Consumed by `crate::registry::Alias::new`,
+//!   [`crate::journal::is_plain_path_component`]'s blank half and
+//!   `crate::ui::screens::driver_run`.
 //! * [`carries_invisible_formatting`] — *identity*: does it carry bytes that
-//!   render as nothing? Consumed by
-//!   [`crate::journal::is_plain_path_component`]'s identity half (and so,
-//!   transitively, by every run directory, envelope root, credential scope and
-//!   phase token) and by `crate::registry::Alias::new`.
+//!   render as nothing? Consumed by `crate::registry::Alias::new`,
+//!   [`crate::journal::is_plain_path_component`]'s identity half,
+//!   `crate::state_reader::phase_identity` for phase ids, and the readers and
+//!   writers of one-off texts in `crate::oneoff` (backlog, todos, prompt, merge,
+//!   report, inbox).
+//!
+//! `crate::ui::screens::owner_settle` asks [`is_invisible_formatting_char`] itself,
+//! character by character.
 //!
 //! The second judgment exists because the first **structurally cannot** close
 //! the look-alike harm: `carries_visible_content` refuses `"\u{200b}"` and
 //! accepts `"demo\u{200b}"` by construction, so it can never tell two values
-//! apart that render identically. Pass 5 named that harm, round 5 claimed to
-//! close it with the emptiness judgment alone, and pass 6 reproduced it
-//! unchanged. Both judgments over ONE class spelling is what stops the two from
-//! drifting the way the two blankness spellings drifted below.
+//! apart that render identically. Both judge over ONE spelling of the class, so
+//! they cannot drift apart. `str::trim` is no substitute for either: it does not
+//! see `U+200B` or `U+FEFF`.
 //!
-//! **Why this module exists at all: two spellings shipped in one commit and
-//! disagreed.** Round 4 built [`crate::driver::payload::NonBlank`] around an
-//! explicit character-class test — whitespace, control, and the zero-width and
-//! format ranges — while [`crate::journal::is_plain_path_component`] kept
-//! judging blankness with `str::trim`. `str::trim` cannot see `U+200B` or
-//! `U+FEFF`, so the two predicates answered differently for the same value, and
-//! pass 5 reproduced what that cost end to end: `--run-id '\u{200b}'` drove a
-//! **complete run** whose directory name was one invisible character, and two
-//! visually identical registry aliases resolved to two different envelope paths.
-//!
-//! One judgment, one place. Every production consumer delegates here:
-//! [`crate::driver::payload::NonBlank::new`],
-//! [`crate::journal::is_plain_path_component`], [`crate::app::goal_or_none`] and
-//! `crate::ui::screens::driver::goal_lines`.
-//!
-//! **The deliberate exception, restated rather than repointed** (D-19-3). The
-//! test-side detector `visibly_empty_numbered_entry` in `src/driver/mod.rs` is
-//! an oracle for the guard, and it MUST NOT read
-//! [`is_invisible_formatting_char`]. Its old doc here said it "re-spells these
-//! classes independently"; after this round that sentence is false in one
-//! direction and stronger in another, so both halves are said plainly:
-//!
-//! * **It is no longer independent OF THE TESTS.** It now shares the
-//!   `unicode-properties` dev-dependency — and the named non-`Cf`
-//!   default-ignorable member list — with THIS module's own test module. The two
-//!   are the second and third consumers of one oracle, and a wrong oracle
-//!   deceives both.
-//! * **It is still independent OF PRODUCTION, which is the only property that
-//!   was ever load-bearing.** It shares no code with
-//!   [`is_invisible_formatting_char`], which reads `icu_properties` and nothing
-//!   else. So the tautology round-3 WR-03 named — an oracle that consumes the
-//!   predicate it checks and can therefore only agree with it — remains closed,
-//!   and if this predicate were ever narrowed that detector is what goes red.
-//!
-//! The residual, named because it is real: a defect in `unicode-properties`
-//! itself is invisible to every test in this tree. Only a defect in the
-//! IMPLEMENTATION's derivation is caught, which is the defect this phase kept
-//! shipping.
+//! The tests compare against `unicode-properties`, which is independent of the
+//! `icu_properties` tables the code uses.
 
 use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory};
 use icu_properties::{
@@ -1252,6 +1219,32 @@ mod tests {
     /// gives up.
     const ALPHABET_CLAUSE_JOIN_LINES: usize = 3;
 
+    /// Whether `logical` is syntactically UNFINISHED, so the next physical line
+    /// is part of the same clause.
+    ///
+    /// **This predicate is what keeps the anti-self-match property alive under
+    /// joining, and it was added because joining broke it.** Measured, not
+    /// reasoned about: with an unconditional join, the census reported TWO sites
+    /// — `src/text.rs:251` and `src/text.rs:1086` — because
+    /// [`ALPHABET_CLAUSE_HEAD`]'s own line (atoms `['.']`) joined onto
+    /// [`ALPHABET_CLAUSE_TAIL`]'s (atoms `['-', '_']`) and the union is exactly
+    /// the clause. The two halves are meaningless apart *as strings*, but they
+    /// were not meaningless apart as ADJACENT SOURCE LINES.
+    ///
+    /// A line is unfinished when an alternation is left open (`|` at the end) or
+    /// a delimiter is still unclosed. `const ALPHABET_CLAUSE_HEAD: &str = "'.' |";`
+    /// is finished on both counts — it ends with `;` and its parens balance — so
+    /// it never starts a join.
+    fn continues_onto_the_next_line(logical: &str) -> bool {
+        let trimmed = logical.trim_end();
+        if trimmed.ends_with('|') {
+            return true;
+        }
+        let opened = trimmed.matches('(').count();
+        let closed = trimmed.matches(')').count();
+        opened > closed
+    }
+
     /// The **bare single-character literal atoms** on `line`, sorted and
     /// deduplicated — the normal form the census matches on (WR-05).
     ///
@@ -1296,32 +1289,6 @@ mod tests {
     /// and is NOT counted. **Under-detection, silent.** What bounds that is the
     /// delegation — one function every seam calls — exactly as it bounds the
     /// non-textual constructions named below.
-    /// Whether `logical` is syntactically UNFINISHED, so the next physical line
-    /// is part of the same clause.
-    ///
-    /// **This predicate is what keeps the anti-self-match property alive under
-    /// joining, and it was added because joining broke it.** Measured, not
-    /// reasoned about: with an unconditional join, the census reported TWO sites
-    /// — `src/text.rs:251` and `src/text.rs:1086` — because
-    /// [`ALPHABET_CLAUSE_HEAD`]'s own line (atoms `['.']`) joined onto
-    /// [`ALPHABET_CLAUSE_TAIL`]'s (atoms `['-', '_']`) and the union is exactly
-    /// the clause. The two halves are meaningless apart *as strings*, but they
-    /// were not meaningless apart as ADJACENT SOURCE LINES.
-    ///
-    /// A line is unfinished when an alternation is left open (`|` at the end) or
-    /// a delimiter is still unclosed. `const ALPHABET_CLAUSE_HEAD: &str = "'.' |";`
-    /// is finished on both counts — it ends with `;` and its parens balance — so
-    /// it never starts a join.
-    fn continues_onto_the_next_line(logical: &str) -> bool {
-        let trimmed = logical.trim_end();
-        if trimmed.ends_with('|') {
-            return true;
-        }
-        let opened = trimmed.matches('(').count();
-        let closed = trimmed.matches(')').count();
-        opened > closed
-    }
-
     fn bare_char_literal_atoms(line: &str) -> Vec<char> {
         let compact: Vec<char> = line.chars().filter(|c| !c.is_whitespace()).collect();
         let mut atoms = Vec::new();
@@ -1576,12 +1543,6 @@ mod tests {
         );
     }
 
-    /// The normal form the census matches on, driven directly (WR-05).
-    ///
-    /// Every arm here is a spelling the OLD single-byte-string needle missed or
-    /// would have missed. It drives the same [`bare_char_literal_atoms`] the
-    /// live census consumes, so a normalisation that stopped normalising cannot
-    /// leave this green.
     /// One arm of the identity alphabet's punctuation set, alone on its line.
     ///
     /// **Assembled at runtime for the same reason the needle is** (WR-05, and it
@@ -1598,6 +1559,12 @@ mod tests {
     /// See [`ATOM_DOT`].
     const ATOM_DASH: &str = "'-'";
 
+    /// The normal form the census matches on, driven directly (WR-05).
+    ///
+    /// Every arm here is a spelling the OLD single-byte-string needle missed or
+    /// would have missed. It drives the same [`bare_char_literal_atoms`] the
+    /// live census consumes, so a normalisation that stopped normalising cannot
+    /// leave this green.
     #[test]
     fn the_alphabet_needle_survives_a_reorder_and_a_respacing() {
         let identity_atoms =
@@ -2232,8 +2199,11 @@ mod tests {
     /// the first assertion green while certifying nothing.
     #[test]
     fn the_interpreter_census_does_not_report_the_module_that_builds_its_needle() {
-        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sites = interpreter_program_sites(&base.join("src").join("text.rs"));
+        let own = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/text.rs");
+        let text = std::fs::read_to_string(&own).expect("this module's own source");
+        let lines: Vec<(usize, String)> = (1..).zip(text.lines().map(str::to_string)).collect();
+        assert!(!lines.is_empty(), "nothing to scan in {own:?}");
+        let sites = interpreter_sites_in("src/text.rs", &lines);
         assert!(
             sites.is_empty(),
             "the census reported its own module at {sites:?}. The needle must \

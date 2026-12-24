@@ -11,21 +11,27 @@
 //! worktree's `.planning/phases/*/` holds its `*-SUMMARY.md` and main's
 //! `.planning/phases/*/` and `.planning/milestones/*-phases/*/` do not. A quick
 //! task is unmerged when a worktree's `.planning/quick/<id>-*/` holds a
-//! `*-SUMMARY.md` and no main quick dir with that id does (I-5). Commit
+//! `*-SUMMARY.md` and no main quick dir with that id does (I-5), neither in
+//! `.planning/quick/` nor in the archive `.planning/milestones/*-quick/`. Commit
 //! ancestry is never consulted: a squash- or rebase-merged branch stays
 //! "ahead" of main forever, while a SUMMARY that reached main — however it got
 //! there — clears the item.
 //!
+//! In a bracket project the plan belongs to the milestone its directory names
+//! (`GSD.01-05-old`), because the file name (`05-01-SUMMARY.md`) says none.
+//!
 //! **Known limits (I-6).** A SUMMARY main deleted outright (rather than
 //! archiving it) still flags in a stale worktree, and a renumbered phase whose
-//! key collides with an archived one reads as merged.
+//! key collides with an archived one reads as merged, unless the directories
+//! name their milestones.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use super::waves::{plan_ref_of_stem, PlanRef};
+use super::waves::{plan_of_bracket_stem, plan_ref_of_stem, PlanPhase, PlanRef};
+use super::worktree_phases::split_dir_marked;
 use super::{worktrees, AgentLiveness, AgentRow};
-use crate::state_reader::phase_identity::IdentityContext;
+use crate::state_reader::phase_identity::{split_canonical, IdentityContext};
 use crate::text::Untrusted;
 
 /// The glyph every surface draws for unmerged work (U+2206 INCREMENT, one cell).
@@ -92,9 +98,17 @@ pub(super) fn subdirs(dir: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// The plan a SUMMARY file name completes. FIX and GAPCLOSURE summaries are
-/// never plan partners — `worktree_holds_summary`'s exclusion — and a
-/// phase-level or remediation summary has no plan index.
+/// The stem of a SUMMARY file name that can complete a plan. FIX and GAPCLOSURE
+/// summaries are never plan partners — `worktree_holds_summary`'s exclusion.
+fn summary_stem(name: &str) -> Option<&str> {
+    if name.contains("-FIX-") || name.ends_with("-GAPCLOSURE-SUMMARY.md") {
+        return None;
+    }
+    name.strip_suffix("-SUMMARY.md")
+}
+
+/// The plan a SUMMARY file name completes ([`summary_stem`]). A phase-level or
+/// remediation summary has no plan index.
 #[cfg(test)]
 fn summary_plan(name: &str) -> Option<PlanRef> {
     summary_plan_with(name, &IdentityContext::default())
@@ -104,10 +118,15 @@ fn summary_plan(name: &str) -> Option<PlanRef> {
 /// summary is plan 1 of `PRODUCT-BOUNDARY`, a bracket `05-01` one of the active
 /// milestone's `05` (D-16); a numeric project reads the stem exactly as before.
 fn summary_plan_with(name: &str, identity: &IdentityContext) -> Option<PlanRef> {
-    if name.contains("-FIX-") || name.ends_with("-GAPCLOSURE-SUMMARY.md") {
-        return None;
-    }
-    plan_ref_of_stem(identity, name.strip_suffix("-SUMMARY.md")?)
+    plan_ref_of_stem(identity, summary_stem(name)?)
+}
+
+/// The plan that the SUMMARY `name` in the bracket phase directory `key` completes.
+fn bracket_summary_plan(name: &str, key: &str) -> Option<PlanRef> {
+    Some(PlanRef {
+        phase: PlanPhase::from_id(key),
+        plan: plan_of_bracket_stem(key, summary_stem(name)?)?,
+    })
 }
 
 /// The `YYMMDD-xxx` id a quick dir name starts with: six digits, a dash, three
@@ -131,21 +150,43 @@ fn holds_summary(dir: &Path) -> bool {
     names(dir).iter().any(|n| n.ends_with("-SUMMARY.md"))
 }
 
-/// The plan keys every SUMMARY in `phases_root/*/` completes.
+/// The plan keys every SUMMARY in `phases_root/*/` completes. A bracket directory's
+/// own key decides the milestone of the summaries of its phase: gsd-core names those
+/// without it, and the identity alone would read each as one of the active milestone.
 fn phase_keys(phases_root: &Path, out: &mut BTreeSet<UnmergedKey>, identity: &IdentityContext) {
-    for (_, dir) in subdirs(phases_root) {
+    for (dir_name, dir) in subdirs(phases_root) {
+        let key = identity
+            .is_bracket()
+            .then(|| split_dir_marked(&dir_name, &dir, identity))
+            .flatten()
+            .map(|(id, _)| id)
+            .filter(|id| split_canonical(id).is_some());
         out.extend(
             names(&dir)
                 .iter()
-                .filter_map(|n| summary_plan_with(n, identity))
+                .filter_map(|n| {
+                    key.as_deref()
+                        .and_then(|key| bracket_summary_plan(n, key))
+                        .or_else(|| summary_plan_with(n, identity))
+                })
                 .map(UnmergedKey::Plan),
         );
     }
 }
 
+/// The ids of the quick tasks in `quick_root/<id>-*/` that hold a SUMMARY.
+fn quick_keys(quick_root: &Path, out: &mut BTreeSet<UnmergedKey>) {
+    for (name, dir) in subdirs(quick_root) {
+        if let Some(id) = quick_id(&name).filter(|_| holds_summary(&dir)) {
+            out.insert(UnmergedKey::Quick(id.to_string()));
+        }
+    }
+}
+
 /// Main's done keys: plan SUMMARYs under `phases/*/` and
-/// `milestones/*-phases/*/`, and quick ids whose `quick/<id>-*/` dir holds a
-/// SUMMARY (I-1, I-5, I-6).
+/// `milestones/*-phases/*/`, and quick ids whose dir under `quick/` or
+/// `milestones/*-quick/`, where gsd-core archives them, holds a SUMMARY (I-1, I-5,
+/// I-6).
 pub fn main_done_keys(main_planning: &Path) -> BTreeSet<UnmergedKey> {
     main_done_keys_with(main_planning, &IdentityContext::default())
 }
@@ -160,15 +201,11 @@ pub fn main_done_keys_with(
     for (name, dir) in subdirs(&main_planning.join("milestones")) {
         if name.ends_with("-phases") {
             phase_keys(&dir, &mut keys, identity);
+        } else if name.ends_with("-quick") {
+            quick_keys(&dir, &mut keys);
         }
     }
-    for (name, dir) in subdirs(&main_planning.join("quick")) {
-        if let Some(id) = quick_id(&name) {
-            if holds_summary(&dir) {
-                keys.insert(UnmergedKey::Quick(id.to_string()));
-            }
-        }
-    }
+    quick_keys(&main_planning.join("quick"), &mut keys);
     keys
 }
 
@@ -268,7 +305,8 @@ pub fn detect(
 }
 
 /// [`detect`] over one scope's planning directory: `planning_rel` is joined
-/// onto the main root and onto each worktree path, so `.planning` is the
+/// onto the project's folder in the main root and in each worktree
+/// ([`worktrees::CoreScan::in_checkout`]), so `.planning` is the
 /// project and `.planning/workstreams/<name>` one workstream (quick
 /// 261023-05i). The same rules apply inside a workstream's planning directory.
 pub fn detect_in(
@@ -285,8 +323,9 @@ pub fn detect_in(
     live.sort_by(|a, b| a.path.cmp(&b.path));
     let main_root = core.main_worktree.as_deref().unwrap_or(project_root);
     // One identity read per scan (T-40-11), the main project's.
-    let identity = IdentityContext::load(&main_root.join(planning_rel));
-    let main = main_done_keys_with(&main_root.join(planning_rel), &identity);
+    let main_planning = core.in_checkout(main_root, planning_rel);
+    let identity = IdentityContext::load(&main_planning);
+    let main = main_done_keys_with(&main_planning, &identity);
     let agent_ids: Vec<&str> = core
         .worktrees
         .iter()
@@ -295,7 +334,8 @@ pub fn detect_in(
 
     let mut items: Vec<UnmergedItem> = Vec::new();
     for wt in live {
-        let keys = worktree_done_keys_with(&wt.path.join(planning_rel), &main, &identity);
+        let keys =
+            worktree_done_keys_with(&core.in_checkout(&wt.path, planning_rel), &main, &identity);
         if keys.is_empty() {
             continue;
         }
@@ -493,6 +533,30 @@ mod tests {
         assert!(main_done_keys_with(empty.path(), &custom).is_empty());
     }
 
+    /// Two plans of one milestone-prefixed phase are two keys.
+    #[test]
+    fn a_milestone_prefixed_summary_does_not_stand_for_its_neighbor() {
+        let (_tmp, prefixed) =
+            identity_of(r#"{"phase_id_convention":"milestone-prefixed"}"#, "", "");
+        let tmp = tempfile::tempdir().unwrap();
+        let touch = |rel: &str| {
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        };
+        touch("main/phases/03-01-alpha/03-01-01-SUMMARY.md");
+        touch("wt/phases/03-01-alpha/03-01-01-SUMMARY.md");
+        touch("wt/phases/03-01-alpha/03-01-02-SUMMARY.md");
+        let main = main_done_keys_with(&tmp.path().join("main"), &prefixed);
+        assert_eq!(
+            worktree_done_keys_with(&tmp.path().join("wt"), &main, &prefixed),
+            vec![UnmergedKey::Plan(PlanRef {
+                phase: crate::agents::waves::PlanPhase::from_id("3-01"),
+                plan: 2,
+            })]
+        );
+    }
+
     fn row(locked: bool, liveness: AgentLiveness) -> AgentRow {
         AgentRow {
             locked,
@@ -530,12 +594,17 @@ mod tests {
         touch("main/milestones/v1.0-notes/05-01-SUMMARY.md");
         touch("main/quick/260929-abc-a/260929-abc-SUMMARY.md");
         touch("main/quick/260929-def-b/260929-def-PLAN.md");
+        // Archived quick tasks, one that never got a summary among them.
+        touch("main/milestones/v1.0-quick/260901-aaa-x/260901-aaa-SUMMARY.md");
+        touch("main/milestones/v1.0-quick/260901-bbb-y/260901-bbb-PLAN.md");
         touch("wt/phases/13-x/13-01-SUMMARY.md");
         touch("wt/phases/13-x/13-02-SUMMARY.md");
         touch("wt/phases/13-x/13-REVIEW.md");
         touch("wt/phases/04-y/04-03-SUMMARY.md");
         touch("wt/quick/260929-abc-a/260929-abc-SUMMARY.md");
         touch("wt/quick/260929-def-b/260929-def-SUMMARY.md");
+        touch("wt/quick/260901-aaa-x/260901-aaa-SUMMARY.md");
+        touch("wt/quick/260901-bbb-y/260901-bbb-SUMMARY.md");
         touch("wt/quick-batches/260929-ghi/260929-ghi-SUMMARY.md");
 
         let main = main_done_keys(&tmp.path().join("main"));
@@ -549,8 +618,56 @@ mod tests {
             worktree_done_keys(&tmp.path().join("wt"), &main),
             vec![
                 UnmergedKey::Plan(PlanRef::from_id("13-02").unwrap()),
+                UnmergedKey::Quick("260901-bbb".into()),
                 UnmergedKey::Quick("260929-def".into()),
             ]
         );
+    }
+
+    fn touch(root: &Path, rel: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "").unwrap();
+    }
+
+    /// Both milestones have a phase 05. A summary is named without the milestone, but
+    /// its directory says which one it belongs to.
+    #[test]
+    fn a_summary_of_an_older_milestone_does_not_hide_the_active_ones_work() {
+        let (_tmp, bracket) = identity_of(
+            r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,
+            "## v2.0\n\n### [GSD.02] 05: Real work\n",
+            "---\nstatus: executing\nmilestone: v2.0\n---\n",
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let (main, wt) = (tmp.path().join("main"), tmp.path().join("wt"));
+        let unmerged = || {
+            let done = main_done_keys_with(&main, &bracket);
+            worktree_done_keys_with(&wt, &done, &bracket)
+        };
+        let plan = |phase: &str, plan| {
+            UnmergedKey::Plan(PlanRef {
+                phase: crate::agents::waves::PlanPhase::Id(phase.to_string()),
+                plan,
+            })
+        };
+        touch(
+            &main,
+            "milestones/v1.0-phases/GSD.01-05-old/05-01-SUMMARY.md",
+        );
+        touch(&wt, "phases/GSD.02-05-real-work/05-01-SUMMARY.md");
+        // Main has archived this one; the worktree still has it among the active phases.
+        touch(&wt, "phases/GSD.01-05-old/05-01-SUMMARY.md");
+        assert_eq!(unmerged(), [plan("GSD.02-05", 1)]);
+
+        // Archived for the active milestone, it is done.
+        touch(
+            &main,
+            "milestones/v2.0-phases/GSD.02-05-real-work/05-01-SUMMARY.md",
+        );
+        assert_eq!(unmerged(), []);
+        touch(&wt, "phases/GSD.02-05-real-work/GSD.02-05-02-SUMMARY.md");
+        touch(&wt, "phases/GSD.02-05-real-work/05-03-FIX-SUMMARY.md");
+        assert_eq!(unmerged(), [plan("GSD.02-05", 2)]);
     }
 }

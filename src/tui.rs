@@ -2,7 +2,8 @@
 //!
 //! Mouse-reporting modes are global terminal state that outlives the process,
 //! so every path that hands the terminal back (normal exit, the panic hook and
-//! the editor handoff, [`Handoff`]) turns capture OFF first (D-05, T-dyf-02).
+//! the editor handoff, [`Handoff`]) turns capture OFF first (D-05, T-dyf-02). A
+//! SIGTERM is a normal exit too (`EventBus::spawn_terminate_listener`).
 //!
 //! # The terminal can go away at any time
 //!
@@ -134,7 +135,9 @@ pub fn limit_exit() {
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 
 /// After the main loop the app may still wait for a project creation. Ctrl-C and SIGTERM
-/// end that wait as before, but first stop the running hook, which they do not reach.
+/// end that wait, but first stop the running hook, which they do not reach. During the
+/// loop a SIGTERM only quits it, so one that comes here is the second, or the first after
+/// a quit by key.
 ///
 /// On a thread and a runtime of its own: the app's runtime is the one that waits, and it
 /// serves no signals while it does.

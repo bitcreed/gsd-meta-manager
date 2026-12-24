@@ -493,6 +493,7 @@ pub fn scan_project_with_probe(
                         wt.ledger_plan.as_deref(),
                     )
                 });
+            let wt_planning = core.in_checkout(&wt.path, Path::new(".planning"));
             // The scope the plan belongs to (quick 261023-05i): names only,
             // from the row's description and branch plus the directory
             // listings of main and of this worktree. A project with no
@@ -503,7 +504,7 @@ pub fn scan_project_with_probe(
                 workstream_scope::resolve_with(
                     plan,
                     &texts,
-                    &wt.path.join(".planning"),
+                    &wt_planning,
                     &planning,
                     &workstream_names,
                     &scopes,
@@ -525,10 +526,8 @@ pub fn scan_project_with_probe(
                         )
                         .and_then(|dir| dir.strip_prefix(&main_scope).ok().map(Path::to_path_buf))
                     });
-                let wt_scope = workstream_scope::scope_planning(
-                    &wt.path.join(".planning"),
-                    workstream.as_deref(),
-                );
+                let wt_scope =
+                    workstream_scope::scope_planning(&wt_planning, workstream.as_deref());
                 !wt.prunable
                     && relative.as_deref().is_some_and(|relative| {
                         worktree_holds_summary(
@@ -612,6 +611,8 @@ pub fn scan_project_with_probe(
         core.main_worktree.as_deref(),
         core.base_sha.as_deref(),
         &rows,
+        &workstream_names,
+        &scopes,
     );
 
     ProjectAgents {
@@ -639,12 +640,11 @@ pub fn scan_project_with_probe(
 ///
 /// **What the unwinding guard does and does not buy (Pitfall 6).** It keeps
 /// the scan — and therefore its caller's in-flight flag, which is cleared only
-/// when a result arrives — alive through a panicking adapter. It cannot undo
-/// the process-wide panic hook `ratatui::init` installs, which restores the
-/// terminal *before* unwinding starts: a caught panic can still leave the TUI
-/// visibly disturbed. So adapters must be panic-free by construction — failure
-/// as data, no `unwrap` on external input — and this guard is defence in
-/// depth, not a licence.
+/// when a result arrives — alive through a panicking adapter. The screen is safe
+/// too: the TUI's panic hook (`tui.rs`) only logs a panic outside the UI thread and
+/// leaves the terminal alone. But a caught panic costs the project all its rows, so
+/// adapters report failure as data, with no `unwrap` on external input, and this
+/// guard is defense in depth, not a license.
 ///
 /// `probe` is the one process snapshot for this whole scan (quick
 /// 260926-06g): the caller builds it with

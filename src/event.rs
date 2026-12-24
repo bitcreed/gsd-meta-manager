@@ -60,6 +60,36 @@ impl EventBus {
         });
     }
 
+    /// Turn a SIGTERM into Ctrl-C, which quits in every mode and is never dropped as
+    /// stale: the loop ends, the terminal is restored and pending writes are finished.
+    ///
+    /// The signal's default action is gone from here on. While an editor is open the
+    /// loop waits for it, so the signal takes effect when the editor closes. While the
+    /// app finishes its writes, a second signal ends it at once
+    /// ([`crate::tui::stop_creations_when_interrupted`]).
+    #[cfg(unix)]
+    pub fn spawn_terminate_listener(&self) {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use tokio::signal::unix::{signal, SignalKind};
+        let tx = self.input_tx.clone();
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(stream) => stream,
+            Err(e) => {
+                tracing::warn!("cannot listen for SIGTERM: {e}");
+                return;
+            }
+        };
+        tokio::spawn(async move {
+            while terminate.recv().await.is_some() {
+                let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+                let _ = tx.send(InputMsg::Event {
+                    read_at: std::time::Instant::now(),
+                    action: Box::new(Action::RawKey(ctrl_c)),
+                });
+            }
+        });
+    }
+
     /// Tick every `interval_ms`. A tick the loop has not taken yet is not followed by
     /// a second one, so a stall or an open editor leaves one behind, not hundreds.
     pub fn spawn_tick(&self, interval_ms: u64) {

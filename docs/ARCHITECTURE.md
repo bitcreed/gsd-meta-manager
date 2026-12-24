@@ -196,8 +196,11 @@ A typical update cycle proceeds as follows:
   thread a request, because notify's own calls wait for as long as it is busy walking a tree. The
   callback extracts the project root (parent of `.planning/`) from each changed path and emits one
   `Action::FileChanged` per unique root. A directory that does not exist yet, or that was deleted,
-  is looked for every 2s and watched when it appears. When the kernel reports lost events, every
-  project is watched anew and those with a file changed since the last certain moment are reported.
+  is looked for every 2s and watched when it appears. One that the system refuses to watch (the
+  inotify limit, an unreadable directory in it) is searched for changed files every 10s and tried
+  again; `Action::WatchFailed` puts that on the status line once. When the kernel reports lost
+  events, every project is watched anew and those with a file changed since the last certain moment
+  are reported.
 - **`ChangeTracker` (`src/change_tracker.rs`)** — In-memory log of status transitions and
   phase completions since launch. Not persisted (per design decision D-07).
 - **`ScreenAction::DispatchAction`** — Allows screens to enqueue arbitrary `Action`s back onto
@@ -282,6 +285,9 @@ When the terminal window or its session goes away, reads and draws fail with an 
 SIGHUP arrives. The loop then ends normally: one warning in the log, pending writes are finished,
 exit code 0. Nothing more is written to the terminal that is gone. If the process is still there
 10s after that, it is ended, but not before a running or queued write is done.
+
+SIGTERM quits like Ctrl-C: the terminal is restored, pending writes are finished, exit code 0. A
+second one during that wait ends the app at once.
 
 ## Sandboxed Agent Runs
 
