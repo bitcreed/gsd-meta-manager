@@ -293,9 +293,10 @@ descriptive branch names otherwise.
 ## PR Process
 
 This is a single-maintainer open-source project (see the LICENSE and README).
-`.github/` contains a single workflow, `release.yml`, which runs only on a
+`.github/` contains a single workflow, `release.yml`, which runs on a
 `vX.Y.Z` tag push (MSRV check, macOS/Windows cross-target check and clippy, then
-build, test, clippy and `cargo publish`). There are no PR templates, issue templates, or
+build, test, clippy and `cargo publish`) and, started by hand, as a dry run of the
+same jobs that publishes nothing. There are no PR templates, issue templates, or
 per-PR CI jobs, so verification before a PR is on you. Practical guidelines:
 
 - Open an issue first to discuss non-trivial changes (per the README).
@@ -337,6 +338,13 @@ Milestone releases follow the procedure documented in `AGENTS.md` under
    the canonical changelog -- `git tag -l --format='%(contents)' vX.Y.Z` must
    render what shipped without consulting the commit log). Pushing the tag triggers
    `.github/workflows/release.yml`, which publishes to crates.io.
+
+The release workflow can also be started by hand (`gh workflow run release.yml
+--ref <branch>`, or "Run workflow" on the Actions tab). That run is a dry run: it
+skips the tag check, ends in `cargo publish --locked --dry-run` without the registry
+token, and publishes nothing. `scripts/pre-tag-check.sh`, the local imitation of
+the workflow, stays until two releases have gone well with the dry run available;
+only then consider removing it.
 
 The full template (including the `git tag -a vX.Y -F - <<'EOF'` form) lives in
 the `AGENTS.md` Release Process section -- treat that file as the source of
