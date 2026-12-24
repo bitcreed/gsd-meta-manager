@@ -929,3 +929,219 @@ fn every_census_row_names_a_variant_that_still_exists() {
         "a row naming a declared variant with a named judge must not be reported"
     );
 }
+
+// ============================================================================
+// Every host-side git call goes through a hardened builder
+//
+// The spawn allowlist above names FILES. A file on it may hold a hardened builder
+// and, two functions further down, a bare `git` that reads a repository an agent
+// wrote with the repository's own configuration in force. This guard names the
+// FUNCTIONS instead: each one that starts git either carries the hardening flags or
+// is a named exception with its reason.
+//
+// What it does not see (under-detection, silent): a program name that is not the
+// literal `"git"` at the call (a constant, a variable), and a start through a helper
+// whose name does not begin with `run_` or `try_run_`. The allowlist above still
+// bounds both to its files.
+// ============================================================================
+
+/// Why a function may start git.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitStart {
+    /// Its body names the hardening (`git_call(` or `GIT_HARDENING`).
+    Hardened,
+    /// Not hardened, for this reason.
+    Exception(&'static str),
+}
+
+/// One row per git start in production code: file, enclosing function, why.
+const HOST_GIT_STARTS: &[(&str, &str, GitStart)] = &[
+    (
+        "src/launcher/home.rs",
+        "git_config_value",
+        GitStart::Exception(
+            "reads the user's own git configuration, from `/`: no repository is involved",
+        ),
+    ),
+    ("src/launcher/push.rs", "git_with_env", GitStart::Hardened),
+    ("src/launcher/push.rs", "git_capped", GitStart::Hardened),
+    ("src/launcher/push.rs", "git_to_file", GitStart::Hardened),
+    (
+        "src/oneoff/land.rs",
+        "merge_locked",
+        GitStart::Exception(
+            "the user's own `git merge --ff-only` in the user's own project, hooks wanted",
+        ),
+    ),
+    (
+        "src/oneoff/resolve.rs",
+        "fast_forward",
+        GitStart::Exception(
+            "the user's own `git merge --ff-only` in the user's own project, hooks wanted",
+        ),
+    ),
+    (
+        "src/project_creator.rs",
+        "create_project_within",
+        GitStart::Exception("`git init` of a project the user creates; nothing is read"),
+    ),
+    (
+        "src/state_reader/git_ops.rs",
+        "git_read_command",
+        GitStart::Hardened,
+    ),
+];
+
+/// The function `line` declares, if it declares one.
+fn declared_fn(line: &str) -> Option<&str> {
+    let mut rest = line.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("fn ") {
+            let end = after
+                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            return (end > 0).then(|| &after[..end]);
+        }
+        let (word, after) = rest.split_once(' ')?;
+        if !(word.starts_with("pub") || matches!(word, "async" | "const" | "unsafe")) {
+            return None;
+        }
+        rest = after;
+    }
+}
+
+/// The production functions of `file` in order, each with its text (comments dropped,
+/// up to the next function declaration). Code before the first function is `""`.
+fn production_functions(file: &SourceFile) -> Vec<(String, String)> {
+    let boundary = test_region_start(file).unwrap_or(usize::MAX);
+    let mut functions = vec![(String::new(), String::new())];
+    for (number, line) in executable_lines(file) {
+        if *number >= boundary {
+            break;
+        }
+        if let Some(name) = declared_fn(line) {
+            functions.push((name.to_string(), String::new()));
+        }
+        let body = &mut functions.last_mut().expect("never empty").1;
+        body.push_str(line);
+        body.push('\n');
+    }
+    functions
+}
+
+/// How many processes `body` starts whose program is the literal `"git"`. The literal
+/// may sit on the line after the opening parenthesis.
+fn git_starts_in(body: &str) -> usize {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    body.match_indices("\"git\"")
+        .filter(|(at, _)| {
+            let Some(callee) = body[..*at].trim_end().strip_suffix('(') else {
+                return false;
+            };
+            let path = callee.trim_end_matches(is_ident);
+            let name = &callee[path.len()..];
+            (name == "new" && path.ends_with("Command::"))
+                || name == "host_command"
+                || name.starts_with("run_")
+                || name.starts_with("try_run_")
+        })
+        .count()
+}
+
+/// Every git start in production code, as `(file, function, function text)`; a function
+/// with two starts is listed twice.
+fn host_git_starts(files: &[SourceFile]) -> Vec<(String, String, String)> {
+    let mut found = Vec::new();
+    for file in files {
+        for (name, body) in production_functions(file) {
+            for _ in 0..git_starts_in(&body) {
+                found.push((file.0.clone(), name.clone(), body.clone()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn every_host_git_call_goes_through_a_hardened_builder() {
+    let observed = host_git_starts(&source_files());
+
+    let mut undeclared: Vec<String> = Vec::new();
+    let mut unhardened: Vec<String> = Vec::new();
+    let mut unmatched: Vec<&(&str, &str, GitStart)> = HOST_GIT_STARTS.iter().collect();
+    for (path, function, body) in &observed {
+        let Some(at) = unmatched
+            .iter()
+            .position(|(p, f, _)| p == path && f == function)
+        else {
+            undeclared.push(format!("{path}: {function}"));
+            continue;
+        };
+        let (_, _, why) = unmatched.remove(at);
+        if *why == GitStart::Hardened
+            && !(body.contains("git_call(") || body.contains("GIT_HARDENING"))
+        {
+            unhardened.push(format!("{path}: {function}"));
+        }
+    }
+    assert!(
+        undeclared.is_empty(),
+        "a production function starts git without a row in `HOST_GIT_STARTS`. Use the \
+         hardened builders (`launcher::push` for clones and landings, \
+         `state_reader::git_ops::git_read_command` for project reads), or declare the \
+         exception with its reason in the same commit. Undeclared: {undeclared:?}"
+    );
+    assert!(
+        unhardened.is_empty(),
+        "a function declared hardened names neither `git_call(` nor `GIT_HARDENING` in its \
+         body: {unhardened:?}"
+    );
+    assert!(
+        unmatched.is_empty(),
+        "a declared function no longer starts git, so the table is wider than the truth. \
+         Remove the stale row: {unmatched:?}"
+    );
+    for (path, function, why) in HOST_GIT_STARTS {
+        if let GitStart::Exception(reason) = why {
+            assert!(!reason.is_empty(), "{path}: {function} gives no reason");
+        }
+    }
+}
+
+#[test]
+fn the_host_git_scan_sees_one_line_and_split_calls() {
+    let planted = synthetic_file(
+        "src/planted.rs",
+        &[
+            "pub(crate) async fn one_line() {",
+            "    let out = tokio::process::Command::new(\"git\").output();",
+            "}",
+            "fn split() {",
+            "    // run_bounded(\"git\", ..) in a comment is no start",
+            "    match run_bounded_with_stderr(",
+            "        \"git\",",
+            "        &args,",
+            "    ) {}",
+            "}",
+            "fn harmless() {",
+            "    let dirs = config_home.join(\"git\");",
+            "    run_bounded(\"gh\", &args);",
+            "}",
+            "mod tests {",
+            "    fn in_a_test() { Command::new(\"git\"); }",
+            "}",
+        ],
+    );
+    let found: Vec<(String, String)> = host_git_starts(&[planted])
+        .into_iter()
+        .map(|(path, function, _)| (path, function))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("src/planted.rs".to_string(), "one_line".to_string()),
+            ("src/planted.rs".to_string(), "split".to_string()),
+        ]
+    );
+}

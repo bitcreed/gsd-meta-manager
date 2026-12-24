@@ -2,37 +2,37 @@ use crate::text::Untrusted;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Config overrides every `git` this program starts on its own account carries, placed
+/// before the subcommand: the config-exec keys git lets a command line override for the
+/// subcommands it runs, so a planted `core.fsmonitor`, `core.hooksPath` or `core.pager`
+/// in a repository a driver wrote cannot steer them (D-24 A4) `[inferred — audit]`.
+///
+/// Used by the two builders, [`git_read_command`] for project reads and
+/// `launcher::push::git_call` for the launcher. It lives here because this module also
+/// builds where `src/launcher` does not. `tests/spawn_seam_guard.rs` fails on a git
+/// start that uses neither builder and is not a named exception.
+pub(crate) const GIT_HARDENING: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.pager=cat",
+];
+
 /// A project's current git `HEAD` commit sha, in full.
 ///
 /// Synchronous by design. The run snapshot that called it from a blocking closure
 /// was retired in Phase 31, and its only remaining callers are tests, a retirement
 /// candidate tracked in todo 2026-10-28-retire-test-only-executor-remnants.md.
-/// Passes the repository root as an argument (`-C`) rather than setting a working
-/// directory, consistently with [`is_dirty`].
+/// Built on [`git_read_raw`], like every read in this module.
 ///
 /// Returns `None` — never an error — when the directory is not a git
 /// repository, has no commits yet, or git is unavailable. A project that is
 /// simply not under version control is a normal case, not a failure. Never
 /// panics.
 pub fn head_sha(project_root: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(project_root)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    Some(trimmed.to_string())
+    git_read(project_root, &["rev-parse", "HEAD"])
 }
 
 /// Whether a project's working tree carries any uncommitted change.
@@ -42,23 +42,11 @@ pub fn head_sha(project_root: &Path) -> Option<String> {
 /// unambiguously changed the project — which is exactly the corroboration
 /// signal the run delta wants.
 ///
-/// Synchronous and `-C`-based for the same reasons as [`head_sha`]. Returns
+/// Synchronous, and built on [`git_read_raw`], like [`head_sha`]. Returns
 /// `None` — never an error — when the directory is not a git repository or git
 /// is unavailable. Never panics.
 pub fn is_dirty(project_root: &Path) -> Option<bool> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(project_root)
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Some(!stdout.trim().is_empty())
+    git_read_raw(project_root, &["status", "--porcelain"]).map(|out| !out.trim().is_empty())
 }
 
 // ============================================================================
@@ -115,14 +103,16 @@ pub(crate) fn git_read_raw(project_root: &Path, args: &[&str]) -> Option<String>
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The one place a read-only git invocation is spelled: `git
-/// --no-optional-locks -C <root> <args…>` under `GIT_OPTIONAL_LOCKS=0`. Both
-/// [`git_read_raw`] and [`git_read_raw_within`] run exactly this, so the no-lock
-/// property cannot go missing from one of them.
+/// The one place a read-only git invocation is spelled: `git <GIT_HARDENING>
+/// --no-optional-locks -C <root> <args…>` under `GIT_OPTIONAL_LOCKS=0`.
+/// [`git_read_raw`], [`git_read_raw_within`] and the async readers
+/// ([`load_git_log`], [`load_commit_detail`], [`load_diff_stat`]) run exactly this, so
+/// neither the hardening nor the no-lock property can go missing from one of them.
 fn git_read_command(project_root: &Path, args: &[&str]) -> std::process::Command {
     let mut command = std::process::Command::new("git");
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(GIT_HARDENING)
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(project_root)
@@ -758,11 +748,10 @@ pub async fn load_git_log(
     planning_only: bool,
     limit: usize,
 ) -> anyhow::Result<Vec<GitLogEntry>> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.current_dir(project_path);
-    cmd.args([
+    let max_count = format!("--max-count={limit}");
+    let mut args = vec![
         "log",
-        &format!("--max-count={}", limit),
+        max_count.as_str(),
         // The trailer field sits BEFORE `%s`, not after (QD-11, T-vr1-02).
         // Keeping the subject LAST means `splitn(5, ..)` hands it every
         // remaining byte, so a crafted `\x1f` inside a third-party subject
@@ -778,16 +767,17 @@ pub async fn load_git_log(
         // untouched and `parse_git_log_line` still owns it.
         "--format=%H %P\x1f%h\x1f%ad\x1f%an\x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1e)\x1f%s",
         "--date=short",
-    ]);
+    ];
 
     if planning_only {
         // Path-limited history rewrites parents; `--parents` makes `%P` report
         // the REWRITTEN ones, so lanes connect the commits actually listed.
-        cmd.arg("--parents");
-        cmd.arg("--").arg(".planning/");
+        args.extend(["--parents", "--", ".planning/"]);
     }
 
-    let output = cmd.output().await?;
+    let output = tokio::process::Command::from(git_read_command(project_path, &args))
+        .output()
+        .await?;
 
     if !output.status.success() {
         return Ok(Vec::new());
@@ -1057,9 +1047,8 @@ pub async fn load_commit_detail(
     project_path: &Path,
     hash: &str,
 ) -> anyhow::Result<GitCommitDetail> {
-    let output = tokio::process::Command::new("git")
-        .current_dir(project_path)
-        .args(["show", "-s", "--format=%B", hash])
+    let args = ["show", "-s", "--format=%B", hash];
+    let output = tokio::process::Command::from(git_read_command(project_path, &args))
         .output()
         .await?;
 
@@ -1090,9 +1079,8 @@ pub async fn load_commit_detail(
 
 /// Load diff stat for a specific commit hash.
 pub async fn load_diff_stat(project_path: &Path, hash: &str) -> anyhow::Result<GitDiffStat> {
-    let output = tokio::process::Command::new("git")
-        .current_dir(project_path)
-        .args(["diff-tree", "--stat", "--no-commit-id", "-r", hash])
+    let args = ["diff-tree", "--stat", "--no-commit-id", "-r", hash];
+    let output = tokio::process::Command::from(git_read_command(project_path, &args))
         .output()
         .await?;
 
@@ -1172,6 +1160,27 @@ mod tests {
             return false;
         }
         git(&["commit", "-m", "initial commit"])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dirty_check_does_not_run_the_repositorys_fsmonitor() {
+        let repo = tempfile::tempdir().unwrap();
+        if !try_init_repo_with_commit(repo.path()) {
+            // Sandbox forbids git commit: skip gracefully.
+            return;
+        }
+        let marker = repo.path().join("marker");
+        let config = repo.path().join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "[core]\n\tfsmonitor = \"touch {}; false\"\n",
+            marker.display()
+        ));
+        std::fs::write(&config, text).unwrap();
+        assert_eq!(is_dirty(repo.path()), Some(false));
+        assert!(head_sha(repo.path()).is_some());
+        assert!(!marker.exists(), "the repository's fsmonitor ran");
     }
 
     /// Quick task 261201-89j: the probe is `git check-ignore -q --no-index --

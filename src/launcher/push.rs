@@ -58,6 +58,7 @@ use crate::envelope::policy::{
 use crate::envelope::scan::{scan_with_external, ScanLimits};
 use crate::error::LockError;
 use crate::state_reader::driver_frontmatter::RunStatus;
+use crate::state_reader::git_ops::GIT_HARDENING;
 
 /// The bare mirror's directory name under `<driver-root>/<hash8(project)>/`.
 pub const MIRROR_DIR: &str = "mirror.git";
@@ -272,20 +273,6 @@ pub(crate) struct GitRun {
     /// The last non-empty stderr line, or why the call produced none.
     pub(crate) last_error: String,
 }
-
-/// Config overrides every launcher `git` carries, placed before the subcommand: the
-/// config-exec keys git lets a command line override for the subcommands the push
-/// step runs, so a planted `core.fsmonitor`, `core.hooksPath` or `core.pager` in a
-/// repository the driver wrote cannot steer them (D-24 A4)
-/// `[inferred — audit]`.
-const GIT_HARDENING: &[&str] = &[
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.pager=cat",
-];
 
 /// `args` with [`GIT_HARDENING`] in front of them.
 fn hardened_git_args(args: Vec<OsString>) -> Vec<OsString> {
