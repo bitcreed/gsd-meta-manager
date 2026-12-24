@@ -514,7 +514,9 @@ commit that brought the head in, the target's tip when it was found), clears
 cannot read an `already-landed` record in `run.json`.
 `task land merge` blocks until it ends and Ctrl-C stops a resolver; the TUI runs it off
 the render thread. Changed paths under `.claude/`, `.github/`, `.husky/` or named
-`.gitattributes`, `.gitmodules`, `.envrc` are listed as a warning. `push` sends the head
+`.gitattributes`, `.gitmodules`, `.envrc` are listed as a warning; for a merge landing it
+covers everything the merge brings into the branch, the resolver's edits included, and a
+`resolved` landing also prints `review it: git diff <merge>^1 <merge>`. `push` sends the head
 only to `refs/heads/gsd-auto/<alias>/<run-id>` from the launcher's pinned mirror after
 the credential scan; no pull request is opened, and a planted file refuses it too.
 After a push the run's clone is removed when `gsd-oneoff/<run-id>` (or any branch of the

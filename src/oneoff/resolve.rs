@@ -42,8 +42,8 @@ use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
 use super::cancel::{read_request, StopKind};
 use super::land::{
-    clear_tracking_after_landing, git_relevant_planted, record_already_landed, sensitive_warning,
-    tracked_ref, update_target, LandOptions, Target,
+    clear_tracking_after_landing, git_relevant_planted, landed_paths, record_already_landed,
+    sensitive_warning, tracked_ref, update_target, LandOptions, Target,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
 use super::merge::{
@@ -444,11 +444,21 @@ fn landed(
         how == MergeHow::Resolved,
         &conflicted,
     )];
+    if how == MergeHow::Resolved {
+        // The resolver may have edited more than the conflicted files.
+        let short = &merge_sha[..merge_sha.len().min(12)];
+        lines.push(format!("review it: git diff {short}^1 {short}"));
+    }
     if !land.checked_out {
         lines.push(not_checked_out_line(land.target_branch));
     }
     lines.extend(extra_line);
-    lines.extend(sensitive_warning(&record.changed_files));
+    // Everything the merge brought into the branch, the resolver's edits included; the
+    // run's recorded list only when git cannot say.
+    let paths = landed_paths(land.project, tip, merge_sha);
+    lines.extend(sensitive_warning(
+        paths.as_deref().unwrap_or(&record.changed_files),
+    ));
     lines.join("\n")
 }
 
@@ -669,7 +679,8 @@ fn attempt(
     }
 
     // C-15 for both kinds: HEAD is a merge of exactly [target tip, run head], so the
-    // final fast-forward lands only what was reviewed.
+    // final fast-forward brings in no other history. It says nothing about the merge's
+    // content: a resolver may have edited any file, which `landed` reports.
     let parents = push::git_in_clone(
         &work,
         &["rev-list", "--parents", "-n", "1", "HEAD"],

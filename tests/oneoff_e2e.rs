@@ -1413,6 +1413,12 @@ fn a_conflicting_merge_is_resolved_by_the_agent_and_lands() {
     );
     let text = String::from_utf8_lossy(&merged.stdout);
     assert!(text.contains("resolved by agent"), "{text}");
+    let short = &parents[0][..12];
+    assert!(
+        text.contains(&format!("review it: git diff {short}^1 {short}")),
+        "{text}"
+    );
+    assert!(!text.contains("sensitive path"), "{text}");
     // `task status` prints how it landed.
     let human = run(&fx, &["status", ALIAS, "--run-id", &id]);
     let human = String::from_utf8_lossy(&human.stdout);
@@ -1439,6 +1445,26 @@ fn a_conflicting_merge_is_resolved_by_the_agent_and_lands() {
     );
     // A sha that is not one is refused before git runs.
     assert!(gsd_meta_manager::oneoff::land::merge_diff(fx.project(), "HEAD", &[]).is_err());
+}
+
+#[test]
+fn a_sensitive_file_only_the_resolver_changed_is_called_out() {
+    let fx = conflict_fixture();
+    let resolver = format!(
+        "  mkdir -p .github/workflows\n  echo 'on: push' > .github/workflows/x.yml\n  \
+         $G add .github\n{RESOLVES}"
+    );
+    let (id, status, _) = conflicting_run(&fx, &merge_scenario(&resolver));
+    assert_eq!(
+        status["record"]["changed_files"],
+        serde_json::json!(["shared.txt"])
+    );
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    let text = String::from_utf8_lossy(&merged.stdout);
+    assert!(text.contains("review it: git diff "), "{text}");
+    assert!(text.contains("1 sensitive path(s)"), "{text}");
+    assert!(text.contains(".github/workflows/x.yml"), "{text}");
 }
 
 /// Every landing that fails leaves the checkout and the branch as they were and says why.
