@@ -1736,6 +1736,7 @@ fn parse_build_depends_on(text: &str, known_ids: &[String]) -> Vec<String> {
 /// first `**Depends on**:` line with a value is read by the build-phase dependency grammar
 /// (`Build phases 8-13` expands against the ids [`parse_roadmap_phases`] and
 /// this function see). `completed` is always `false` and `description` empty.
+/// Lines inside fenced code are ignored, as in [`parse_roadmap_phases`].
 ///
 /// **Display-only, kept apart from [`parse_roadmap_phases`].** GSD does not
 /// count these headings, so merging them into the GSD phase list would let the
@@ -1748,9 +1749,13 @@ pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> V
     let any_heading = any_heading_re();
 
     let lines: Vec<&str> = content.lines().collect();
+    let fenced = fenced_line_mask(&lines);
     // (phase, its dependency-line text) — resolved once every id is known.
     let mut entries: Vec<(RoadmapPhase, Option<String>)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
+        if fenced[i] {
+            continue;
+        }
         let Some(caps) = heading.captures(line) else {
             continue;
         };
@@ -1768,7 +1773,10 @@ pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> V
             depends_on: Vec::new(),
         };
         let mut depends: Option<String> = None;
-        for l in lines.iter().skip(i + 1) {
+        for (j, l) in lines.iter().enumerate().skip(i + 1) {
+            if fenced[j] {
+                continue;
+            }
             if any_heading.is_match(l) {
                 break;
             }
@@ -5369,6 +5377,18 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert_eq!(plans(bracket, BRACKET.into()), (1, 1));
         let custom = "### Phase AUTH: A\n\n- [x] AUTH-01: a requirement\n";
         assert_eq!(plans(custom, CUSTOM), (0, 0));
+    }
+
+    #[test]
+    fn a_fenced_build_phase_is_an_example() {
+        let roadmap = "```\n#### Build phase 14: Example\n```\n\n\
+            #### Build phase 15: Real\n\n\
+            ```\n# comment\n- [x] 15-09-PLAN.md\n**Depends on**: Build phase 3\n```\n\n\
+            **Depends on**: Build phase 2\n\n- [ ] 15-01-PLAN.md\n";
+        let planned = parse_planned_build_phases(roadmap, PhaseIdConvention::Legacy);
+        assert_eq!(numbers_of(&planned), ["15"]);
+        assert_eq!(planned[0].depends_on, ["2"]);
+        assert_eq!((planned[0].completed_plans, planned[0].total_plans), (0, 1));
     }
 
     #[test]
