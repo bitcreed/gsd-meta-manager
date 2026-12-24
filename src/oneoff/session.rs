@@ -362,6 +362,31 @@ mod supervisor {
         pub spend_usd: f64,
     }
 
+    /// What a request the session did not take is recorded as: the kind, and what the
+    /// user asked for, so nothing typed is lost. A request that could not be read keeps
+    /// its own reason.
+    #[derive(Debug, PartialEq)]
+    pub(super) struct NotTaken {
+        pub kind: InjectionKind,
+        pub text: Option<String>,
+        pub usd: Option<f64>,
+        pub reason: String,
+    }
+
+    pub(super) fn not_taken(request: Result<InboxRequest, String>) -> NotTaken {
+        let (kind, text, usd, reason) = match request {
+            Ok(InboxRequest::Message { text }) => (InjectionKind::Message, Some(text), None, None),
+            Ok(InboxRequest::SoftCap { usd }) => (InjectionKind::SoftCap, None, usd, None),
+            Err(why) => (InjectionKind::Message, None, None, Some(why)),
+        };
+        NotTaken {
+            kind,
+            text,
+            usd,
+            reason: reason.unwrap_or_else(|| "the session ended".to_owned()),
+        }
+    }
+
     /// The daemon's per-tick view of its own session.
     pub struct Supervisor {
         run_dir: PathBuf,
@@ -448,12 +473,19 @@ mod supervisor {
             }
         }
 
-        fn refused(&self, id: &str, kind: InjectionKind, text: Option<String>, reason: &str) {
+        fn refused(
+            &self,
+            id: &str,
+            kind: InjectionKind,
+            text: Option<String>,
+            usd: Option<f64>,
+            reason: &str,
+        ) {
             self.record(Self::record_of(
                 id,
                 kind,
                 text,
-                None,
+                usd,
                 InjectionOutcome::Refused,
                 Some(reason),
             ));
@@ -499,7 +531,7 @@ mod supervisor {
                 Ok(())
             } else {
                 const REASON: &str = "the session is ending";
-                self.refused(&id, kind, Some(text.to_owned()), REASON);
+                self.refused(&id, kind, Some(text.to_owned()), None, REASON);
                 Err(REASON.to_owned())
             }
         }
@@ -507,7 +539,7 @@ mod supervisor {
         fn handle(&mut self, taken: Taken, now: Instant, outcome: &mut TickOutcome) {
             let Taken { id, request } = taken;
             match request {
-                Err(reason) => self.refused(&id, InjectionKind::Message, None, &reason),
+                Err(reason) => self.refused(&id, InjectionKind::Message, None, None, &reason),
                 Ok(InboxRequest::SoftCap { usd }) => {
                     match self.soft_cap.set(usd, self.estimate.peak_usd()) {
                         Ok(()) => {
@@ -521,7 +553,9 @@ mod supervisor {
                             ));
                             outcome.persist = true;
                         }
-                        Err(reason) => self.refused(&id, InjectionKind::SoftCap, None, &reason),
+                        Err(reason) => {
+                            self.refused(&id, InjectionKind::SoftCap, None, usd, &reason)
+                        }
                     }
                 }
                 Ok(InboxRequest::Message { text }) => {
@@ -535,7 +569,7 @@ mod supervisor {
                         None
                     };
                     if let Some(reason) = reason {
-                        self.refused(&id, InjectionKind::Message, Some(text), reason);
+                        self.refused(&id, InjectionKind::Message, Some(text), None, reason);
                         return;
                     }
                     self.injections += 1;
@@ -575,6 +609,7 @@ mod supervisor {
                             &id,
                             InjectionKind::WrapUp,
                             Some(message.to_owned()),
+                            None,
                             "the session is ending",
                         );
                     }
@@ -619,11 +654,13 @@ mod supervisor {
         pub fn finish(mut self) -> SessionEnd {
             self.close_input();
             for taken in inbox::close(&self.run_dir) {
-                let kind = match taken.request {
-                    Ok(InboxRequest::SoftCap { .. }) => InjectionKind::SoftCap,
-                    _ => InjectionKind::Message,
-                };
-                self.refused(&taken.id, kind, None, "the session ended");
+                let NotTaken {
+                    kind,
+                    text,
+                    usd,
+                    reason,
+                } = not_taken(taken.request);
+                self.refused(&taken.id, kind, text, usd, &reason);
             }
             SessionEnd {
                 warnings: self.warnings,
@@ -652,6 +689,35 @@ mod tests {
             queued_turns: 0,
             subagents_outstanding: 0,
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_request_the_session_did_not_take_keeps_what_the_user_asked() {
+        use super::supervisor::{not_taken, NotTaken};
+        use crate::oneoff::inbox::{InboxRequest, InjectionKind};
+
+        let refusal = |kind, text: Option<&str>, usd, reason: &str| NotTaken {
+            kind,
+            text: text.map(str::to_owned),
+            usd,
+            reason: reason.to_owned(),
+        };
+        let ended = "the session ended";
+        assert_eq!(
+            not_taken(Ok(InboxRequest::Message {
+                text: "one more thing".to_owned()
+            })),
+            refusal(InjectionKind::Message, Some("one more thing"), None, ended)
+        );
+        assert_eq!(
+            not_taken(Ok(InboxRequest::SoftCap { usd: Some(2.5) })),
+            refusal(InjectionKind::SoftCap, None, Some(2.5), ended)
+        );
+        assert_eq!(
+            not_taken(Err("not valid JSON".to_owned())),
+            refusal(InjectionKind::Message, None, None, "not valid JSON")
+        );
     }
 
     #[test]
