@@ -383,6 +383,10 @@ fn phase_text(digest: &OwnerDigest, group: &OwnerGroup) -> String {
     match group.kind {
         Kind::Debug => "debug".to_owned(),
         Kind::Handoff => "handoff".to_owned(),
+        Kind::WorkstreamIdle => format!(
+            "workstream {}",
+            shown(group.workstream.as_deref().unwrap_or_default())
+        ),
         _ => format!("ph {}", shown(&display_phase(digest, group))),
     }
 }
@@ -428,6 +432,8 @@ pub(crate) fn row_cells(
     let ws_prefix = group
         .workstream
         .as_deref()
+        // Its phase text names the workstream already.
+        .filter(|_| group.kind != Kind::WorkstreamIdle)
         .map(|ws| format!("ws {} ", shown(ws)))
         .unwrap_or_default();
     let name = match merged.map(inbox::blocked_tally).filter(|t| !t.is_empty()) {
@@ -2383,6 +2389,29 @@ mod tests {
             &block_model("sample", "v2.2", &digest, &OwnerBlockState::default(), 21).header
         )
         .ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn an_idle_workstream_row_names_the_workstream_once() {
+        let mut digest = sample_owner_digest();
+        digest.groups.retain(|g| g.kind == Kind::Handoff);
+        let idle = &mut digest.groups[0];
+        idle.kind = Kind::WorkstreamIdle;
+        idle.workstream = Some("img".to_owned());
+        idle.phase = String::new();
+        idle.phase_name = String::new();
+        idle.counts.checks = 1;
+        let command = "/gsd-new-milestone --ws img";
+        idle.command = Some(command.to_owned());
+        let model = block_model("sample", "v2.2", &digest, &OwnerBlockState::default(), 160);
+        let rows: Vec<String> = model.body.iter().map(text).collect();
+        let row = rows.iter().find(|r| r.contains(command)).expect("the row");
+        let row = row.replace(command, "");
+        assert!(row.contains("workstream img"), "{row}");
+        // The phrase column holds 30 cells.
+        assert!(row.contains("milestone done: start the nex"), "{row}");
+        assert_eq!(row.matches("img").count(), 1, "{row}");
+        assert!(!row.contains("ph ") && !row.contains("1 check"), "{row}");
     }
 
     #[test]
