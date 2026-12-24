@@ -531,8 +531,9 @@ const DASHBOARD_HIGHLIGHT_SYMBOL: &str = "> ";
 /// Widths are display cells from `Line::width`, never `str::len`: the `∙`
 /// separator (U+2219) is three bytes and one cell.
 ///
-/// Cyan while agents run; yellow for the all-stalled form. The meaning is
-/// carried by the text (`13run`, `2 stalled`), never by the colour alone.
+/// Cyan while agents run or work waits to be merged; yellow for every form that names
+/// stalled agents, with or without a suffix, which only a view with nothing running
+/// does. The meaning is carried by the text (`13run`, `2 stalled`), never by the colour alone.
 ///
 /// [`AgentView::summary_forms`]: crate::agents::waves::AgentView::summary_forms
 fn agent_summary_line(view: &crate::agents::waves::AgentView, cells: u16) -> Option<Line<'static>> {
@@ -540,7 +541,7 @@ fn agent_summary_line(view: &crate::agents::waves::AgentView, cells: u16) -> Opt
         .summary_forms()
         .into_iter()
         .find(|form| Line::from(form.as_str()).width() <= usize::from(cells))?;
-    let color = if form.ends_with("stalled") {
+    let color = if form.contains("stalled") {
         Color::Yellow
     } else {
         Color::Cyan
@@ -4416,6 +4417,43 @@ mod tests {
         assert!(
             text_is_colored(row, "2 stalled", Color::Yellow),
             "the all-stalled form is yellow; its text carries the meaning"
+        );
+    }
+
+    #[test]
+    fn stalled_agents_are_yellow_whatever_follows_the_count() {
+        use crate::agents::worktree_phases::{WorktreePhase, WorktreeStage};
+        let drawn = |liveness| {
+            let view = AgentView {
+                agents: vec![agent_row(0, liveness, None), agent_row(1, liveness, None)],
+                worktree_phases: vec![WorktreePhase {
+                    id: "14".to_string(),
+                    name: crate::text::Untrusted::from_untrusted_source("next".to_string()),
+                    stage: WorktreeStage::Planned,
+                    plans_done: 0,
+                    plans_total: 1,
+                    worktree: std::path::PathBuf::from("/wt/a"),
+                    short_ref: crate::text::Untrusted::from_untrusted_source("a".to_string()),
+                    state: crate::agents::unmerged::UnmergedState::AwaitingMerge,
+                }],
+                ..Default::default()
+            };
+            let line = super::agent_summary_line(&view, 60).expect("it fits");
+            (line.to_string(), line.spans[0].style.fg)
+        };
+        assert_eq!(
+            drawn(AgentLiveness::Stalled),
+            (
+                "2 stalled \u{2219} 1 wt phase".to_string(),
+                Some(Color::Yellow)
+            )
+        );
+        assert_eq!(
+            drawn(AgentLiveness::Live),
+            (
+                "2 agents \u{2219} 1 wt phase".to_string(),
+                Some(Color::Cyan)
+            )
         );
     }
 

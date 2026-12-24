@@ -1013,9 +1013,10 @@ impl AgentView {
     /// active ladder: `forms[0] ∙ ∆N unmerged`, then each form `∙ ∆N`, then
     /// the narrowest form bare. An inactive view yields `∆N unmerged`, `∆N`;
     /// with S stalled rows `∆N unmerged ∙ S stalled`, `∆N ∙ S stalled`,
-    /// `S stalled` (the yellow `ends_with("stalled")` rule still holds); with
-    /// only stalled rows `S stalled`; with neither, no forms, and the cell is
-    /// left alone.
+    /// `S stalled`; with only stalled rows `S stalled`; with neither, no forms, and
+    /// the cell is left alone. The word `stalled` is in no form of a running view:
+    /// the dashboard draws every form that contains it in yellow. Phases that only a
+    /// worktree has add a wider form in front, `forms[0] ∙ N wt phases`.
     pub fn summary_forms(&self) -> Vec<String> {
         let mut forms = self.base_summary_forms();
         let w = self.pending_worktree_phases();
