@@ -13,13 +13,16 @@ mod tui;
 /// anchored `exclude` keeps it in the packaged crate.
 const AGENT_SKILL: &str = include_str!("agent_skill.md");
 
+use cli_targets::{canon_or_raw, err_line, out_line};
 use event::EventBus;
 use gsd_meta_manager::app::App;
 use gsd_meta_manager::cli::{Cli, Commands, EnvelopeAction};
 use gsd_meta_manager::config::{load_config, save_config, Config};
 use gsd_meta_manager::input::run_with_terminal_suspended;
+use gsd_meta_manager::launch_target::shell_word;
 use gsd_meta_manager::main_loop::{pump, warn_if_slow, PumpOutcome, Sources};
 use gsd_meta_manager::registry::{add_project, list_projects, remove_project};
+use gsd_meta_manager::text::render_for_terminal;
 
 /// What is logged when `RUST_LOG` does not say: this app's warnings and every error.
 ///
@@ -50,9 +53,15 @@ fn init_tracing() {
     let log_dir = dirs::data_local_dir()
         .map(|d| d.join("gsd-meta-manager"))
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    // The appender looks for old files first, and complains on stderr when there is no
+    // folder yet.
+    if std::fs::create_dir_all(&log_dir).is_err() {
+        return;
+    }
     let Ok(file_appender) = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix("gsd-meta-manager.log")
+        .max_log_files(14)
         .build(&log_dir)
     else {
         return;
@@ -192,6 +201,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     .unwrap_or("unnamed")
                     .to_string()
             });
+            // Folder names come from the file system: escaped in every sentence, and
+            // quoted as well in a command to copy.
+            let shown_path = render_for_terminal(&canonical_path.display().to_string());
+            let path_word = shell_word(&canonical_path.display().to_string());
             // The argv-to-identity conversion, before any function that could
             // create or answer for an identity runs (D-17-2). A derived alias
             // goes through the same judgment as a typed one, which is why the
@@ -199,11 +212,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let alias = match gsd_meta_manager::registry::Alias::new(&alias) {
                 Ok(alias) => alias,
                 Err(refusal) => {
-                    eprintln!("Error: {refusal}");
-                    eprintln!(
-                        "Provide an explicit alias: gsd-meta-manager add {} <alias>",
-                        canonical_path.display()
-                    );
+                    err_line(&format!("Error: {refusal}"));
+                    err_line(&format!(
+                        "Provide an explicit alias: gsd-meta-manager add {path_word} <alias>"
+                    ));
                     std::process::exit(1);
                 }
             };
@@ -216,7 +228,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // entry. The sentence beneath it is READ, so it carries the escaped
             // form. Same value, one line apart, two different answers; that is
             // the whole split the withdrawn `Display` impl forces you to make.
-            if config.projects.contains_key(alias.as_str()) {
+            if let Some(existing) = config.projects.get(alias.as_str()) {
                 // `render_for_terminal`, not `display_identity`: ONE composition
                 // for every CLI echo, so no site decides for itself which half
                 // of the class applies (WR-01, `21-24`). This particular value
@@ -225,11 +237,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 // no-op today — it is here so the answer does not depend on
                 // that remaining true, and so `grep display_identity src/main.rs`
                 // has nothing to find.
-                eprintln!(
-                    "Error: alias '{}' already exists. Provide an explicit alias: gsd-manager add {} <alias>",
-                    gsd_meta_manager::text::render_for_terminal(alias.as_str()),
-                    canonical_path.display()
-                );
+                let shown = render_for_terminal(alias.as_str());
+                err_line(&if canon_or_raw(&existing.path) == canonical_path {
+                    format!("Error: this project is already registered as '{shown}'")
+                } else {
+                    format!(
+                        "Error: alias '{shown}' already exists. Provide an explicit alias: \
+                         gsd-meta-manager add {path_word} <alias>"
+                    )
+                });
                 std::process::exit(1);
             }
             let mut config = config;
@@ -241,19 +257,19 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 if let Some(refusal) =
                     e.downcast_ref::<gsd_meta_manager::registry::LinkedWorktreeRefusal>()
                 {
-                    eprintln!(
+                    err_line(&format!(
                         "Error: {}",
-                        gsd_meta_manager::text::render_for_terminal(&refusal.to_string())
-                    );
-                    eprintln!(
+                        render_for_terminal(&refusal.to_string())
+                    ));
+                    err_line(&format!(
                         "Register the main worktree instead: gsd-meta-manager add {}",
-                        gsd_meta_manager::text::render_for_terminal(
-                            &refusal.main_worktree.display().to_string()
-                        )
-                    );
+                        shell_word(&refusal.main_worktree.display().to_string())
+                    ));
                     std::process::exit(1);
                 }
-                return Err(e);
+                // The other refusals name the path as well.
+                err_line(&format!("Error: {}", render_for_terminal(&e.to_string())));
+                std::process::exit(1);
             }
             save_config(&config, &config_path)?;
             // READ by a human, so escaped. A confirmation that renders a name
@@ -263,11 +279,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // this value passed `Alias::new` so both classes are already
             // impossible, and the call is here so that fact is not what the
             // display honesty depends on.
-            println!(
-                "Added project '{}' at {}",
-                gsd_meta_manager::text::render_for_terminal(alias.as_str()),
-                canonical_path.display()
-            );
+            out_line(&format!(
+                "Added project '{}' at {shown_path}",
+                render_for_terminal(alias.as_str())
+            ));
         }
         // **The ONE deliberately-raw alias consumer (D-17-3), recorded loudly
         // rather than left to be discovered as an oversight.** Removal is a
@@ -303,7 +318,12 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // FAILURE echo, one line up, had never been asked. The lookup is
             // still on the RAW bytes; it now happens inside `remove_project`,
             // where the type is what makes the raw `bail!` unwritable.
-            remove_project(&mut config, &key)?;
+            if let Err(e) = remove_project(&mut config, &key) {
+                err_line(&format!(
+                    "Error: {e} (registered aliases: gsd-meta-manager list)"
+                ));
+                std::process::exit(1);
+            }
             save_config(&config, &config_path)?;
             // ESCAPED — this is read by a person. `escaped_for_display` now
             // delegates to `Untrusted::shown`, i.e. `text::render_for_terminal`:
@@ -319,7 +339,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // planting them. The verbatim compile error for the raw `bail!` is
             // quoted where it belongs — in `registry::remove_project`'s own doc,
             // beside the signature that produces it.
-            println!("Removed project '{}'", key.escaped_for_display());
+            out_line(&format!("Removed project '{}'", key.escaped_for_display()));
         }
         Some(Commands::List) => {
             // Pruning loader (quick 260925-x0v); `remove` deliberately keeps
@@ -329,10 +349,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 gsd_meta_manager::registry::load_config_pruning_worktrees(&config_path)?;
             let projects = list_projects(&config);
             if projects.is_empty() {
-                println!("No projects registered.");
+                out_line("No projects registered. Add one: gsd-meta-manager add <path>");
             } else {
-                println!("{:<20} {:<50} ADDED", "ALIAS", "PATH");
-                println!("{}", "-".repeat(90));
+                out_line(&format!("{:<20} {:<50} ADDED", "ALIAS", "PATH"));
+                out_line(&"-".repeat(90));
                 for (alias, project) in projects {
                     // **Escaped, not raw** (D-19-5). New registrations cannot
                     // carry invisible bytes, but rows an older build accepted
@@ -375,14 +395,31 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     // added `rendered_display_honours_the_format_spec_in_both_directions`
                     // to certify it, so the workaround is gone and the padding
                     // is now the type's own behaviour.
-                    println!(
+                    out_line(&format!(
                         "{:<20} {:<50} {}",
-                        gsd_meta_manager::text::render_for_terminal(alias),
-                        project.path.display(),
+                        render_for_terminal(alias),
+                        render_for_terminal(&project.path.display().to_string()),
                         project.added
-                    );
+                    ));
                 }
             }
+        }
+        // Never reached: `main` runs these before this runtime exists. The arm keeps the
+        // match exhaustive without a wildcard, and returns an error rather than
+        // panicking.
+        Some(
+            Commands::Driverctl { .. }
+            | Commands::Taskctl { .. }
+            | Commands::Bridge { .. }
+            | Commands::Driver { .. }
+            | Commands::Task { .. }
+            | Commands::Next { .. }
+            | Commands::Status { .. }
+            | Commands::Inbox { .. },
+        ) => {
+            return Err(anyhow::anyhow!(
+                "this command is dispatched in `main` before the async runtime exists"
+            ));
         }
         // This arm is BEFORE `tui::init()` by construction, and the position is
         // doing real work. A git hook's stdout and stderr belong to the pushing
@@ -398,59 +435,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         // Each refusal NAMES THE RECOVERY ROUTE, because the first user to meet
         // this meets it as `exit 1` on `git push`, and a refusal a user cannot
         // act on is a bug report rather than an error message.
-        // Never reached: `main` dispatches `driverctl` before this runtime
-        // exists (D-25). The arm exists so the match stays exhaustive, and it
-        // returns an error rather than panicking.
-        Some(Commands::Driverctl { .. }) => {
-            return Err(anyhow::anyhow!(
-                "driverctl is dispatched in `main` before the async runtime exists"
-            ));
-        }
-        // Never reached: `main` dispatches `taskctl` before tracing and this
-        // runtime exist (quick 261103-f5y).
-        Some(Commands::Taskctl { .. }) => {
-            return Err(anyhow::anyhow!(
-                "taskctl is dispatched in `main` before the async runtime exists"
-            ));
-        }
-        // Never reached: `main` dispatches `bridge` before tracing and this
-        // runtime exist (28.1-05).
-        Some(Commands::Bridge { .. }) => {
-            return Err(anyhow::anyhow!(
-                "bridge is dispatched in `main` before the async runtime exists"
-            ));
-        }
-        // Never reached either: `main` runs `driver` synchronously, before this
-        // runtime exists, so the launcher never lives inside an `async fn`.
-        Some(Commands::Driver { .. }) => {
-            return Err(anyhow::anyhow!(
-                "driver is dispatched in `main` before the async runtime exists"
-            ));
-        }
-        // Never reached: `main` runs `task` synchronously, like `driver`.
-        Some(Commands::Task { .. }) => {
-            return Err(anyhow::anyhow!(
-                "task is dispatched in `main` before the async runtime exists"
-            ));
-        }
-        // And `next`, which runs even earlier (before tracing) so it can write nothing.
-        Some(Commands::Next { .. }) => {
-            return Err(anyhow::anyhow!(
-                "next is dispatched in `main` before tracing and the async runtime exist"
-            ));
-        }
-        // And `status`, dispatched at the same early point as `next`.
-        Some(Commands::Status { .. }) => {
-            return Err(anyhow::anyhow!(
-                "status is dispatched in `main` before tracing and the async runtime exist"
-            ));
-        }
-        // And `inbox`, dispatched at the same early point as `status`.
-        Some(Commands::Inbox { .. }) => {
-            return Err(anyhow::anyhow!(
-                "inbox is dispatched in `main` before tracing and the async runtime exist"
-            ));
-        }
         Some(Commands::Envelope { action }) => match action {
             EnvelopeAction::Scan { alias, root } => {
                 // Was a manual `is_plain_path_component` check — a fifth site
@@ -480,8 +464,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 // classes are already impossible and the call is a no-op today.
                 println!(
                     "alias={} root={}",
-                    gsd_meta_manager::text::render_for_terminal(alias.as_str()),
-                    root.display()
+                    render_for_terminal(alias.as_str()),
+                    render_for_terminal(&root.display().to_string())
                 );
                 print!("{}", report.render());
                 // The exit code IS the control (D-25): a finding exits non-zero.
@@ -521,7 +505,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                         Err(err) => {
                             // `Display` escapes the target and path (D-21-3).
                             eprintln!("Error: {err}");
-                            eprintln!("{}", err.suggestion());
+                            eprintln!("{}", err.suggestion(&app.ctx.config));
                             std::process::exit(1);
                         }
                     }
@@ -551,9 +535,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 }
             };
             // Keep the 250ms tick. It drives the 20-tick session poll and the
-            // 3s status-message expiry; `pump`'s 16ms redraw interval is a
-            // separate concern and purely additive. Removing this would
-            // silently break session detection.
+            // 3s status-message expiry, and it is what wakes an idle loop: `pump`'s
+            // redraw timer is only the backstop for when no tick comes. Removing
+            // this would silently break session detection.
             event_bus.spawn_tick(250);
             #[cfg(unix)]
             event_bus.spawn_hang_up_listener();

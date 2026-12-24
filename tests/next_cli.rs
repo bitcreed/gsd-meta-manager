@@ -246,6 +246,31 @@ fn an_unknown_alias_is_refused_with_one_stderr_line() {
 }
 
 #[test]
+fn a_registered_project_whose_folder_is_gone_is_refused_as_in_status() {
+    let scratch = tempfile::tempdir().unwrap();
+    let registry = scratch.path().join("registry.json");
+    let gone = scratch.path().join("was-here");
+    let entry = serde_json::json!({"path": gone, "added": "2026-01-01T00:00:00Z"});
+    let projects = serde_json::json!({"version": 2, "projects": {"moved": entry}});
+    std::fs::write(&registry, projects.to_string()).unwrap();
+    let run = |command: &str| {
+        Command::new(env!("CARGO_BIN_EXE_gsd-meta-manager"))
+            .arg("--config")
+            .arg(&registry)
+            .args([command, "moved", "--json"])
+            .current_dir(scratch.path())
+            .output()
+            .unwrap()
+    };
+    let out = run("next");
+    refused(&out);
+    let status = json(&run("status"));
+    let message = status["projects"][0]["error"]["message"].as_str().unwrap();
+    assert!(message.contains("does not exist"), "{message}");
+    assert_eq!(stderr(&out).trim_end(), format!("next: {message}"));
+}
+
+#[test]
 fn a_traversing_target_phase_is_refused() {
     let dir = project(&[("1", "Alpha")]);
     refused(&next(&[

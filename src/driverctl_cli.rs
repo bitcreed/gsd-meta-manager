@@ -47,6 +47,7 @@
 use std::io::{IsTerminal, Read, Write};
 use std::time::Duration;
 
+use crate::cli_targets::err_line;
 use gsd_meta_manager::cli::{DriverctlAction, DriverctlLog};
 use serde_json::{json, Map, Value};
 
@@ -107,12 +108,6 @@ fn out(text: &str) {
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(text.as_bytes());
     let _ = stdout.flush();
-}
-
-/// Write one line to stderr, ignoring failure, for the reason [`out`] gives.
-fn err_line(text: &str) {
-    let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(stderr, "{text}");
 }
 
 /// Run one `driverctl` verb and return the process exit code.

@@ -172,7 +172,8 @@ httparse = "1"
 # `system` is for `uname()` in `driverctl::store::host_name` (28 WR-05); like the
 # original add it adds no crate, because rustix is already locked.
 # `event` is for `poll()` in `input::look`, which sees a terminal hang up.
-rustix = { version = "1.1", features = ["process", "fs", "system", "event"] }
+# `termios` is for `driver auth setup`, which looks at a terminal's unfinished line.
+rustix = { version = "1.1", features = ["process", "fs", "system", "event", "termios"] }
 
 # A Job Object ends a project-creation hook with everything it started
 # (`src/project_creator.rs`). Following parent links is not enough there: `sh` is

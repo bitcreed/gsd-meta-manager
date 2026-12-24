@@ -289,10 +289,9 @@ different shell *while* the TUI was running, quit (`q`) and relaunch. Live
 filesystem watching covers `.planning/` changes inside registered projects, not
 new registrations.
 
-The `add` command also requires the target path to exist; it is canonicalized
-on registration but does not currently enforce the presence of `.planning/`.
-A project without a `.planning/` directory will show empty state until that
-directory is created.
+The `add` command also requires the target path to exist and to hold a
+`.planning/` directory; otherwise it registers nothing and says why. The path is
+canonicalized on registration.
 
 ### "Error: alias '...' already exists"
 

@@ -113,9 +113,11 @@ A typical update cycle proceeds as follows:
 
 1. **Source emits an event.** Each kind of source has its own channel, created in `event.rs`:
    - The terminal reader (`EventBus::spawn_input_reader`, `input.rs`) is a thread that maps key /
-     mouse / resize events into `Action::RawKey` / `Action::Mouse` / `Action::Resize` and stamps
-     each with the time it was read. When reading fails for good it sends
-     `InputMsg::TerminalLost`.
+     mouse / paste / resize events into `Action::RawKey` / `Action::Mouse` / `Action::Paste` /
+     `Action::Resize` and stamps each with the time it was read. When reading fails for good it
+     sends `InputMsg::TerminalLost`. The terminal marks a paste as such (bracketed paste, on while
+     the TUI owns the screen), so pasted text never acts as keys: it is typed into the open text
+     field as one line, and ignored when there is none.
    - Everything else sends an `Action` into the unbounded action channel. `FileWatcher` (in
      `watcher.rs`) uses `notify_debouncer_full` with a 200ms debounce window; events that change
      nothing (opening, reading and closing a file, attribute changes) are dropped, the rest is
@@ -123,8 +125,8 @@ A typical update cycle proceeds as follows:
    - `EventBus::spawn_tick` fires `Action::Tick` every 250ms (`spawn_tick(250)` in `main.rs`) into
      a channel with one slot, so a stall leaves one tick behind and not one per 250ms.
 2. **Main loop receives the message.** `run_tui_loop` in `main.rs` calls `main_loop::pump`,
-   whose `tokio::select!` is `biased;`: input first, then actions, then the tick, then a 16ms
-   redraw timer (`REDRAW_INTERVAL`). One call applies what is queued, each kind within a time box,
+   whose `tokio::select!` is `biased;`: input first, then actions, then the tick, then a
+   redraw timer (`REDRAW_INTERVAL`, one second), which fires only when no tick comes. One call applies what is queued, each kind within a time box,
    and the loop draws once afterwards. Waiting input ends the batch of actions, so a key never
    queues behind background traffic.
 3. **State is mutated.** `App::update` matches the action variant and either mutates `AppContext`
@@ -152,7 +154,7 @@ A typical update cycle proceeds as follows:
 ## Key Abstractions
 
 - **`Action` enum (`src/action.rs`)** — Tagged union of every event the app can react to. Groups:
-  input and timing (`Tick`, `RawKey`, `Mouse`, `Resize`); project state (`FileChanged`,
+  input and timing (`Tick`, `RawKey`, `Mouse`, `Paste`, `Resize`); project state (`FileChanged`,
   `ProjectSummaryLoaded`, `InitialStateLoaded`, `ProjectStateLoaded`, `ProjectLoadFailed`,
   `CreateProjectResult`, `GitLogLoaded`, `GitCommitDetailLoaded`,
   `SessionsDetected`, `ArchiveMilestonesDiscovered`, `ArchiveLoaded`, `AgentsScanned`);

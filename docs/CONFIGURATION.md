@@ -663,8 +663,8 @@ The defaults declared in source (`src/config.rs`):
 | `preferences.hooks.post_create` | `None` | `HooksConfig::default` |
 | `preferences.gsd_integration` | `false` | `Preferences` derives `Default` (bool default is `false`) |
 | Config path | `dirs::config_dir() + "gsd-meta-manager/config.json"` | `Config::default_path` |
-| Log directory | `dirs::data_local_dir() + "gsd-meta-manager/"` (rotated daily) | `src/main.rs` |
-| Log filename pattern | `gsd-meta-manager.log.<YYYY-MM-DD>` (via `tracing_appender::rolling::daily`) | `src/main.rs` |
+| Log directory | `dirs::data_local_dir() + "gsd-meta-manager/"` (one file per day, at most the newest 14 are kept) | `src/main.rs` |
+| Log filename pattern | `gsd-meta-manager.log.<YYYY-MM-DD>` (only files that begin with `gsd-meta-manager.log` are ever deleted) | `src/main.rs` |
 | Session poll interval (TUI) | ~5s (auto-registration of Claude sessions) | `src/main.rs` |
 | Render tick interval | 250 ms | `event_bus.spawn_tick(250)` in `src/main.rs` |
 | Editor fallback chain | `$VISUAL` → `$EDITOR` → `vi` | `src/main.rs` |

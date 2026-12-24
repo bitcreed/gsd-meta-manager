@@ -39,9 +39,10 @@ use tokio::sync::mpsc;
 
 /// How long [`pump`] waits with nothing to do before returning on its own.
 ///
-/// ~60Hz. This is the arm that lets the loop make progress with no message at
-/// all. Also an untuned starting value (A6).
-pub const REDRAW_INTERVAL: Duration = Duration::from_millis(16);
+/// Longer than the 250 ms tick, which normally wakes the loop first. So an idle app
+/// rests, and this timer is only the backstop that lets the loop make progress when no
+/// tick comes.
+pub const REDRAW_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long one [`pump`] call keeps applying queued messages of one kind before it
 /// returns for a frame. A single slow message can still take longer.
@@ -112,7 +113,7 @@ pub async fn pump(
     clock: &impl Fn() -> Instant,
 ) -> PumpOutcome {
     // What woke the loop: one of the three.
-    let (mut input, mut action, tick) = tokio::select! {
+    let (input, action, tick) = tokio::select! {
         // Arm order IS priority order.
         biased;
 
@@ -133,25 +134,42 @@ pub async fn pump(
         // Pitfall C backstop. See the doc comment above.
         else => return PumpOutcome::Idle,
     };
+    apply_queued(app, sources, input, action, tick, clock)
+}
 
+/// The second half of [`pump`]: apply the `input`, `action` or `tick` that woke the loop,
+/// and what is queued beside it.
+fn apply_queued(
+    app: &mut App,
+    sources: &mut Sources,
+    mut input: Option<InputMsg>,
+    mut action: Option<Action>,
+    tick: bool,
+    clock: &impl Fn() -> Instant,
+) -> PumpOutcome {
     // 1. Input, until the queue is empty or the time box is used up.
     let started = clock();
     let mut now = started;
     while let Some(message) = input.take().or_else(|| sources.input.try_recv().ok()) {
-        let (read_at, action) = match message {
+        let (read_at, event) = match message {
             InputMsg::Event { read_at, action } => (read_at, *action),
             InputMsg::TerminalLost(reason) => return PumpOutcome::TerminalLost(reason),
         };
         let age = now.saturating_duration_since(read_at);
-        let applies = sources.gate.admits(age, &action, app.captures_text());
+        let applies = sources.gate.admits(age, &event, app.captures_text());
         // Before the key is applied, so that its own status line wins.
         if let Some(count) = sources.gate.take_ignored(!sources.input.is_empty()) {
             app.show_status(ignored_input_message(count));
         }
         if applies {
-            now = update(app, action, now, clock);
+            now = update(app, event, now, clock);
         }
         if leaves_the_loop(app) {
+            // The background action that woke the loop is in no queue any more: it is
+            // applied now, or lost.
+            if let Some(held) = action.filter(|_| !app.should_quit) {
+                update(app, held, now, clock);
+            }
             return PumpOutcome::Action;
         }
         if now.saturating_duration_since(started) >= BATCH_TIME {
@@ -409,6 +427,25 @@ mod tests {
         assert_eq!(status(&app), Some("note 2"));
     }
 
+    /// A key asks for the editor while the loop holds a background action it was woken by.
+    #[test]
+    fn a_held_action_is_applied_before_the_editor_opens() {
+        let (tx, mut rx) = channels();
+        let mut app = App::new_for_test();
+        app.pending_editor = Some(("NOTES.md".into(), None));
+        tx.input.send(key(KeyCode::Char('j'))).unwrap();
+        let held = Some(note("held"));
+        apply_queued(&mut app, &mut rx, None, held, false, &Instant::now);
+        assert_eq!(status(&app), Some("held"));
+
+        let mut app = App::new_for_test();
+        tx.input.send(key(KeyCode::Char('q'))).unwrap();
+        let held = Some(note("held"));
+        apply_queued(&mut app, &mut rx, None, held, false, &Instant::now);
+        assert!(app.should_quit);
+        assert_eq!(status(&app), None, "nobody sees it any more");
+    }
+
     fn aged_key(code: KeyCode, age: Duration) -> InputMsg {
         InputMsg::Event {
             read_at: Instant::now() - age,
@@ -433,7 +470,7 @@ mod tests {
         assert!(!app.should_quit, "the stale q was replayed");
         assert_eq!(
             status(&app),
-            Some("Ignored 6 inputs from while the app was busy")
+            Some("Ignored 6 inputs made while the app was busy")
         );
 
         tx.input
@@ -543,7 +580,7 @@ mod tests {
         );
         assert_eq!(
             status(&app),
-            Some("Ignored 1 input from while the app was busy")
+            Some("Ignored 1 input made while the app was busy")
         );
     }
 

@@ -373,6 +373,9 @@ pub(crate) fn detail(group: &OwnerGroup) -> String {
             .map_or_else(String::new, terminal_capped);
         return format!("all checks passed, run {command} to finalize");
     }
+    if group.kind == Kind::WorkstreamIdle {
+        return "milestone done: start the next or close it".to_owned();
+    }
     if group.kind == Kind::Debug {
         return match group.lane {
             Lane::Decide => "awaiting your confirmation".to_owned(),
@@ -494,6 +497,7 @@ fn group_line_ext(
         (Kind::Debug, _) => Some("debug".to_owned()),
         (Kind::Handoff, None) => Some("handoff".to_owned()),
         (Kind::Handoff, Some(ws)) => Some(format!("handoff {}", terminal_capped(ws))),
+        (Kind::WorkstreamIdle, Some(ws)) => Some(format!("workstream {}", terminal_capped(ws))),
         _ => None,
     };
     if let Some(label) = label {
@@ -1365,6 +1369,7 @@ fn phase_cell(convention: PhaseIdConvention, group: &OwnerGroup) -> String {
         (Kind::Debug, _) => "debug".to_owned(),
         (Kind::Handoff, None) => "handoff".to_owned(),
         (Kind::Handoff, Some(ws)) => format!("handoff {}", terminal_capped(ws)),
+        (Kind::WorkstreamIdle, Some(ws)) => format!("workstream {}", terminal_capped(ws)),
         (_, Some(ws)) => format!("ph {}/{}", terminal_capped(ws), terminal_capped(&phase)),
         (_, None) => format!("ph {}", terminal_capped(&phase)),
     };
@@ -1403,7 +1408,12 @@ fn collapsed_of_in(
     if count.is_none()
         || (group.lane == Lane::Fix && (group.counts.failed > 0 || group.counts.unreadable > 0))
     {
-        phrase.push(detail(group));
+        // The command has a cell of its own; in the phrase it would be cut.
+        phrase.push(if group.bookkeeping_only {
+            "all checks passed".to_owned()
+        } else {
+            detail(group)
+        });
     }
     if group.closes_phase && closes_shown {
         phrase.push("\u{2192} closes phase".to_owned());
@@ -1426,14 +1436,10 @@ fn collapsed_of_in(
         age: group.age_days.map_or_else(String::new, |days| {
             format!("{days} d{}", if group.stale { " stale" } else { "" })
         }),
-        command: if group.bookkeeping_only {
-            String::new()
-        } else {
-            group
-                .command
-                .as_deref()
-                .map_or_else(String::new, terminal_capped)
-        },
+        command: group
+            .command
+            .as_deref()
+            .map_or_else(String::new, terminal_capped),
     }
 }
 
@@ -2285,7 +2291,7 @@ mod tests {
         }
         let text = render_digest(&fleet, 90);
         let count = text.lines().count();
-        assert!(count <= 25, "{count} lines\n{text}");
+        assert!(count <= DIGEST_MAX_LINES, "{count} lines\n{text}");
         assert_eq!(
             text.lines()
                 .filter(|l| l.starts_with("Unreadable:"))
@@ -2294,7 +2300,6 @@ mod tests {
         );
         assert!(text.contains("more projects (inbox --all)"), "{text}");
         assert!(text.lines().any(|l| l.starts_with("Stale:")), "{text}");
-        eprintln!("worst-case digest lines: {count}");
     }
 
     #[test]
@@ -2310,6 +2315,58 @@ mod tests {
         assert_eq!(
             entry_checklist("a", PhaseIdConvention::Legacy, &entries[0]),
             group_checklist("a", PhaseIdConvention::Legacy, &g)
+        );
+    }
+
+    /// `group` as the only entry of its project.
+    fn only_entry(group: OwnerGroup) -> TriageEntry {
+        let digest = OwnerDigest {
+            groups: vec![group],
+            ..Default::default()
+        };
+        triage_entries(&digest, 90).remove(0)
+    }
+
+    #[test]
+    fn an_idle_workstream_line_names_the_workstream() {
+        let mut idle = group(Lane::Decide);
+        idle.kind = Kind::WorkstreamIdle;
+        idle.workstream = Some("img".into());
+        idle.phase = String::new();
+        idle.phase_name = String::new();
+        idle.age_days = None;
+        idle.command = Some("/gsd-new-milestone --ws img".into());
+        let entry = only_entry(idle);
+        let says = "milestone done: start the next or close it";
+        assert_eq!(
+            entry_line("a", PhaseIdConvention::Legacy, &entry),
+            format!("a  workstream img  {says}  /gsd-new-milestone --ws img")
+        );
+        let row = collapsed_of("a", PhaseIdConvention::Legacy, &entry);
+        assert_eq!(
+            collapsed_block(&[row]),
+            [format!(
+                "  a  workstream img  /gsd-new-milestone --ws img  {says}"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_collapsed_all_passed_row_keeps_its_command() {
+        let mut passed = fresh(group(Lane::Test), "24", Some(3));
+        passed.bookkeeping_only = true;
+        let entry = only_entry(passed);
+        let alias = "a".repeat(25);
+        let row = collapsed_of(&alias, PhaseIdConvention::Legacy, &entry);
+        let line = collapsed_block(&[row]).remove(0);
+        assert!(
+            line.ends_with("  /gsd-verify-work 24  all checks passed"),
+            "{line}"
+        );
+        let line = entry_line(&alias, PhaseIdConvention::Legacy, &entry);
+        assert!(
+            line.contains("  all checks passed, run /gsd-verify-work 24 to finalize"),
+            "{line}"
         );
     }
 

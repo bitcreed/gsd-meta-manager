@@ -1,11 +1,12 @@
-//! Target resolution shared by the read-only query commands `status` and `inbox`
-//! (Phase 34, D-18).
+//! Target resolution shared by the read-only query commands `status`, `inbox` and
+//! `next` (Phase 34, D-18), and the line writers of every command.
 //!
-//! Both commands take the same positional (`[project...]`: a directory holding
-//! `.planning/`, or a registered alias, or a path inside a registered root), list
-//! every registered project when none is named, and report a project they cannot
-//! read as a per-project error entry instead of failing the run. This module is
-//! that one resolver; each command maps [`Slot::Failed`] to its own error entry.
+//! The commands name a project in the same way: a directory holding `.planning/`, or a
+//! registered alias, or a path inside a registered root. `status` and `inbox` take any
+//! number of them, list every registered project when none is named, and report a
+//! project they cannot read as a per-project error entry instead of failing the run.
+//! `next` takes exactly one and is refused with the same message. This module is that
+//! one resolver; each command maps [`Slot::Failed`] to its own error.
 //! Nothing here writes: the registry is read by plain `config::load_config`.
 
 use std::io::Write;
@@ -39,6 +40,12 @@ pub enum Slot {
 pub fn out_line(text: &str) {
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{text}");
+}
+
+/// Write one line to stderr, ignoring failure.
+pub fn err_line(text: &str) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{text}");
 }
 
 pub fn canon_or_raw(path: &Path) -> PathBuf {

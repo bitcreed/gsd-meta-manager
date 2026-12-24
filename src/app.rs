@@ -3041,6 +3041,7 @@ impl App {
             Action::RawKey(key_event) => {
                 self.handle_key(key_event.code, key_event.modifiers);
             }
+            Action::Paste(text) => self.paste(&text),
             Action::BackgroundDone(done) => {
                 let action = done.apply(&mut self.ctx);
                 self.process_screen_action(action);
@@ -4148,6 +4149,19 @@ impl App {
             self.process_screen_action(action);
         }
         self.ctx.load_selected_first();
+    }
+
+    /// Type a pasted text into the open text field as one line. Without a field it does
+    /// nothing: what is pasted is never a command.
+    fn paste(&mut self, text: &str) {
+        for c in crate::input::pasted_line(text).chars() {
+            // Asked every time: a character could close the field, and the rest must not
+            // reach the screen behind it.
+            if !self.captures_text() {
+                return;
+            }
+            self.handle_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
     }
 
     pub(crate) fn process_screen_action(&mut self, action: ScreenAction) {
