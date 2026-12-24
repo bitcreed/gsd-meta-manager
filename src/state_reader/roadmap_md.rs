@@ -453,6 +453,14 @@ pub(crate) fn is_sentinel_phase(number: &str) -> bool {
 static DEPENDS_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\s*\*{0,2}Depends on\*{0,2}\s*:\s*(.*)$").unwrap());
 
+/// The text of a dependency line, or `None` for any other line and for a
+/// dependency line without a value, which declares nothing either way.
+fn dependency_text(line: &str) -> Option<&str> {
+    let text = DEPENDS_LINE.captures(line)?.get(1)?.as_str();
+    let bare = text.trim().trim_start_matches('*').trim_start();
+    (!bare.is_empty()).then_some(text)
+}
+
 /// A parenthetical group, which every dependency grammar reads as prose.
 static PARENTHETICAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^)]*\)").unwrap());
 
@@ -1057,9 +1065,10 @@ fn recognize_phase_line(
 }
 
 /// The phase entries of one region of a roadmap: every recognized line in
-/// the region opens an entry that runs to the next entry line or the edge of
-/// the region. Inside it, plan-checklist lines are counted and the first
-/// `**Depends on**:` line is read. Plan counts are the per-field max of the
+/// the region opens an entry that runs to the next entry line, the next build
+/// phase heading or the edge of the region. Inside it, plan-checklist lines are
+/// counted and the first `**Depends on**:` line with a value is read, whatever
+/// it says. Plan counts are the per-field max of the
 /// line's tally and the scanned items. A heading is complete only in the
 /// closed region, and only when it lists plans and every one is checked.
 fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<RoadmapPhase> {
@@ -1096,6 +1105,7 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
         // are transparent; the region's edge ends the entry, so a plan item
         // in a closed collapse is never credited to a live phase above it.
         let (mut scanned_total, mut scanned_done) = (0u32, 0u32);
+        let mut depends_seen = false;
         for (j, l) in lines.iter().enumerate().skip(i + 1) {
             if !in_region(j) {
                 break;
@@ -1103,7 +1113,10 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
             if fenced[j] {
                 continue;
             }
+            // A build phase is no GSD phase, but its dependency line and plan
+            // rows are its own ([`parse_planned_build_phases`]).
             if is_entry_line(l, region, convention)
+                || build_heading_re().is_match(l)
                 || custom.as_ref().is_some_and(|c| c.is_entry(l))
             {
                 break;
@@ -1119,13 +1132,15 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
                     scanned_done += 1;
                 }
             }
-            // First dependency line inside the entry wins. Only the
-            // `## Phase Details` copy of a phase carries one; the summary
-            // checklist copy stops at the next header, so its list stays
-            // empty and `merge_duplicate_phases` takes the detail copy's.
-            if phase.depends_on.is_empty() {
-                if let Some(dep_caps) = DEPENDS_LINE.captures(l) {
-                    phase.depends_on = parse_depends_on(&dep_caps[1], &phase.number, convention);
+            // The first dependency line with a value wins, also when it says
+            // Nothing and so leaves the list empty. Only the `## Phase Details`
+            // copy of a phase carries one; the summary checklist copy stops at
+            // the next entry, and `merge_duplicate_phases` takes the detail
+            // copy's list.
+            if !depends_seen {
+                if let Some(text) = dependency_text(l) {
+                    depends_seen = true;
+                    phase.depends_on = parse_depends_on(text, &phase.number, convention);
                 }
             }
         }
@@ -1636,7 +1651,7 @@ fn parse_build_depends_on(text: &str, known_ids: &[String]) -> Vec<String> {
 ///
 /// Each entry runs to the next markdown heading of any level; inside it,
 /// plan-checklist lines count toward `total_plans` / `completed_plans` and the
-/// first `**Depends on**:` line is read by the build-phase dependency grammar
+/// first `**Depends on**:` line with a value is read by the build-phase dependency grammar
 /// (`Build phases 8-13` expands against the ids [`parse_roadmap_phases`] and
 /// this function see). `completed` is always `false` and `description` empty.
 ///
@@ -1682,9 +1697,7 @@ pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> V
                 }
             }
             if depends.is_none() {
-                if let Some(dep_caps) = DEPENDS_LINE.captures(l) {
-                    depends = Some(dep_caps[1].to_string());
-                }
+                depends = dependency_text(l).map(str::to_string);
             }
         }
         entries.push((phase, depends));
@@ -5150,9 +5163,37 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert_eq!(one.total_plans, 1, "{one:?}");
         assert_eq!(one.completed_plans, 0, "{one:?}");
         assert!(
-            !one.depends_on.is_empty(),
-            "the first Depends on line is read"
+            one.depends_on.is_empty(),
+            "the first Depends on line says Nothing, a later one does not count: {one:?}"
         );
+    }
+
+    #[test]
+    fn a_build_phase_below_keeps_its_dependencies_and_plans_to_itself() {
+        let build = "#### Build phase 9: B\n\n**Depends on**: Build phase 7\n\n\
+            - [ ] 09-01-PLAN.md\n";
+        for six in [
+            "### Phase 6: Last\n\n**Depends on**: Nothing\n\n",
+            "- [ ] **Phase 6: Last** - x\n\n",
+        ] {
+            let roadmap = format!("{six}{build}");
+            let phases = parse_roadmap_phases(&roadmap, PhaseIdConvention::Legacy);
+            assert_eq!(numbers_of(&phases), ["6"]);
+            assert!(phases[0].depends_on.is_empty(), "{phases:?}");
+            assert_eq!(phases[0].total_plans, 0, "{phases:?}");
+            let planned = parse_planned_build_phases(&roadmap, PhaseIdConvention::Legacy);
+            assert_eq!(planned[0].depends_on, ["7"]);
+            assert_eq!(planned[0].total_plans, 1);
+        }
+    }
+
+    #[test]
+    fn a_dependency_line_without_a_value_is_not_the_first_one() {
+        for empty in ["**Depends on:**", "**Depends on**:", "Depends on:  "] {
+            let roadmap = format!("### Phase 4: X\n\n{empty}\n\n**Depends on:** Phase 3\n");
+            let phases = parse_roadmap_phases(&roadmap, PhaseIdConvention::Legacy);
+            assert_eq!(phases[0].depends_on, ["3"], "{empty:?}");
+        }
     }
 
     #[test]
