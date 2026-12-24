@@ -638,6 +638,10 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261222-tuc | Owner digest directory listing measured (2.1% of parse plus digest CPU) and left as is | 2026-12-22 | 33861148 | .planning/quick/261222-tuc-owner-digest-listing-reuse-the-owner-digest-reader-lists-the |
 | 261222-tud | Launcher tests wait for observed conditions instead of fixed times | 2026-12-22 | cace86fe | .planning/quick/261222-tud-launcher-tests-fixed-waits-tests-launcher-caps-rs-launcher-r |
 | 261222-tue | cargo update within Rust 1.89, resolver 3, unused chrono serde feature dropped | 2026-12-22 | 07e2353c | .planning/quick/261222-tue-dependencies-run-cargo-update-16-compatible-updates-incl-tok |
+| 261223-oaf | Fix the 16 verified review findings in src (review findings set 07) | 2026-12-23 | fb412c46 | .planning/quick/261223-oaf-fix-the-16-verified-review-findings-in-src-review-findings-s |
+| 261223-oae | Fix the 17 verified review findings in src (review findings set 05) | 2026-12-23 | e3d0f5d3 | .planning/quick/261223-oae-fix-the-17-verified-review-findings-in-src-review-findings-s |
+| 261223-oab | Fix the 11 verified review findings in src/oneoff (review findings set 14) | 2026-12-24 | 338c0f82 | .planning/quick/261223-oab-fix-the-11-verified-review-findings-in-src-oneoff-review-fin |
+| 261223-oad | Fix the 9 verified review findings in src/oneoff (review findings set 13) | 2026-12-24 | 681b187d | .planning/quick/261223-oad-fix-the-9-verified-review-findings-in-src-oneoff-review-find |
 
 ## Deferred Items
 

@@ -5,10 +5,9 @@ phase: quick-261223-oah
 plan: 01
 type: execute
 wave: 3
-depends_on: ["261223-oab", "261223-oac"]
+depends_on: ["261223-oab"]
 files_modified:
   - src/launcher/push/planted.rs
-  - src/state_reader/git_ops.rs
   - src/multiplexer/tmux.rs
   - src/multiplexer/mod.rs
   - src/multiplexer/herdr.rs
@@ -28,7 +27,6 @@ must_haves:
   truths:
     - "F1/F2: config, config.worktree, commondir and hooks of every git directory in the checkout (root, nested repositories, submodules, submodules of worktrees) are compared with the baseline, and a change parks `driver push`."
     - "F2: a run that was in flight during the upgrade keeps its older baseline: unchanged submodules are no finding, and content changes are still found."
-    - "Related gap: a `.git` that appears during a run, or a project folder that becomes laid out as a repository itself, is a git-relevant finding, and the dashboard's git reads do not use the latter."
     - "F4/F9: a directory whose name is not UTF-8 is walked like any other, and a finding line shows no invisible or direction-changing characters."
     - "F3: focusing a session of another tmux session on the same server moves the user's terminal to it. No other terminal is ever moved."
     - "F13: a focus that did not happen is not reported as `Switched to`."
@@ -40,9 +38,6 @@ must_haves:
     - path: src/launcher/push/planted.rs
       provides: "The walk over all git directories, the snapshot format 2 with readable format 1 baselines, collision-free keys"
       contains: "modules"
-    - path: src/state_reader/git_ops.rs
-      provides: "Host git reads that use a bare repository only when it is named explicitly"
-      contains: "safe.bareRepository=explicit"
     - path: src/multiplexer/tmux.rs
       provides: "Focus by pane id with a client switch, one pane parser, new-window without format expansion"
       contains: "switch-client"
@@ -67,7 +62,7 @@ must_haves:
 ---
 
 <objective>
-Fix the 13 verified review findings of review findings set 12 (3 Major, 5 Minor, 5 Nit), and one related gap in the planted-file guard.
+Fix the 13 verified review findings of review findings set 12 (3 Major, 5 Minor, 5 Nit).
 
 | # | Severity | Finding | Task |
 |---|---|---|---|
@@ -116,7 +111,6 @@ Guard:
 3. A submodule's own linked worktrees have a legitimate `commondir` at `modules/<x>/worktrees/<n>/commondir`. A `commondir` directly in a submodule's git directory or in a nested `.git` is never legitimate.
 4. `load_baseline` drops a baseline with another version, and the guard then works in strict mode. Strict mode compares no contents and flags every submodule's `.git` file, so a plain version bump would park runs in flight and check them less. Hence the readable older format in Task 1.
 5. `rel_string` turns names into lossy text. `walk_nested_git` joins that text to the path again, which is why it skips such directories (F4). Two different names can also become the same key.
-6. With a baseline, a `.git` that appears is already a finding, because `git_entries[".git"]` is recorded also when it is absent. No test pins that. A project folder that itself has the layout of a repository (HEAD, objects, refs) is not noticed. With `-c safe.bareRepository=explicit` git does not use such a folder; normal repositories, linked worktrees and an explicit `--git-dir` are not affected, and older git ignores the key.
 
 tmux:
 7. After `select-window` and `select-pane` an attached client stays on its own session. `switch-client -c <tty> -t <pane id>` moves it and selects the pane.
@@ -131,7 +125,6 @@ Inferred, all reversible. Repeat them in the SUMMARY.
 - `Snapshot::VERSION` becomes 2 and baselines of version 1 stay readable (planner finding 4). The review suggested a plain bump. 261223-oab left this decision to this plan.
 - Submodules of linked worktrees are covered as well. `.sample` hooks are skipped outside the root `.git`, because git never runs them.
 - A name that is not UTF-8 gets a key of its lossy text, a NUL and the hex of its bytes. A NUL cannot occur in a path, so keys stay unique and lead back to the path.
-- A registered project whose own folder is a bare repository is no longer read by the dashboard; it shows git's reason instead.
 - The user's tmux client is found by its active pane (planner finding 8). When it cannot be found, no client is moved. A target session that is attached somewhere else then counts as plain success.
 - The tmux window gets its directory through the calling process instead of `-c` (planner finding 10).
 - `FocusPlan` and the `MultiplexerBackend` trait are public in the library and change their signatures. Name this in the SUMMARY for the next release notes.
@@ -141,7 +134,7 @@ Inferred, all reversible. Repeat them in the SUMMARY.
 <executor_constraints>
 - Run unattended. Work in your own worktree with its default target folder.
 - This repository is public. In code, comments, test names, commits and the SUMMARY, describe the guard findings factually and briefly: which files the guard covers. No walkthrough of how one could be used, no private paths or projects. Call the source "review findings".
-- F1, F2, F3 and the related gap: write each test first, run it, see it fail, and put the failing assertion into the SUMMARY. The other tests: first where practical.
+- F1, F2 and F3: write each test first, run it, see it fail, and put the failing assertion into the SUMMARY. The other tests: first where practical.
 - Heavy commands run as `heavy cargo ...` with the 10-minute timeout or in the background. A timeout is not a pass. Only the targeted tests named here; the coordinator runs the full suite.
 - An `rtk` hook filters cargo's `warning:` and `test result:` lines. Use `rtk bypass <cmd>` where you read output, and check that a filter ran more than 0 tests.
 - Tests use temp folders and private tmux sockets only, never the user's real config, registered projects or running tmux and herdr servers. Never kill processes by pattern.
@@ -155,9 +148,9 @@ Inferred, all reversible. Repeat them in the SUMMARY.
 <tasks>
 
 <task type="tracer" tdd="true">
-  <name>Task 1: F1, F2, F4, F9 and the related gap: the guard sees every git directory of the checkout</name>
-  <files>src/launcher/push/planted.rs, src/state_reader/git_ops.rs, tests/launcher_push.rs, docs/DRIVER-SANDBOX.md</files>
-  <precondition>planted.rs already records `.git/commondir` and `.git/config.worktree` (item 261223-oab is merged), and `git_read_command` in src/state_reader/git_ops.rs already carries `log.showSignature=false` (item 261223-oac is merged).</precondition>
+  <name>Task 1: F1, F2, F4, F9: the guard sees every git directory of the checkout</name>
+  <files>src/launcher/push/planted.rs, tests/launcher_push.rs, docs/DRIVER-SANDBOX.md</files>
+  <precondition>planted.rs already records `.git/commondir` and `.git/config.worktree` (item 261223-oab is merged).</precondition>
   <behavior>
     tests/launcher_push.rs, the end-to-end path:
     - `push_refuses_a_changed_submodule_config`: a project with a submodule git directory and a baseline; its config changes; `driver push` parks and names the file. Built with the helpers there (`init_project`, `write_baseline`, `assert_planted_refusal`). Fails today.
@@ -169,32 +162,24 @@ Inferred, all reversible. Repeat them in the SUMMARY.
     - `an_older_baseline_is_still_compared`: a version 1 baseline of a checkout with a submodule. Unchanged: no finding. A root config changed: found. An exec key in the submodule config: found. A `commondir` in it: found.
     - `a_directory_name_that_is_not_utf8_is_walked` (Linux only, other systems refuse such names): a nested repository below it is found with a baseline and in strict mode, and two names with the same lossy text stay two entries.
     - `a_finding_line_shows_no_invisible_characters`: a path and a config key with a direction override and a zero-width character come out spelled as code points.
-    - `a_git_entry_that_appears_during_a_run_is_a_finding`: baseline of a project without `.git`, then a `.git` directory, then a `.git` file. Passes today; it pins planner finding 6.
-    - `a_project_folder_that_becomes_a_repository_is_a_finding`: HEAD, objects and refs directly in the project: git-relevant with a baseline and in strict mode, with the keys of its config. An ordinary project with only one or two of these names gives nothing. Fails today.
-    git_ops.rs:
-    - `a_project_folder_laid_out_as_a_repository_is_not_read`: `head_sha`, `log_subjects` and the log reader give nothing for it, and still work for a normal repository and for a linked worktree of a bare one. Fails today.
   </behavior>
   <action>
-Three commits, in this order.
+Two commits, in this order.
 
 Commit 1, `fix(launcher)`: all git directories of the checkout. Add one helper that records the files of a git directory other than the root one: `config`, `config.worktree` and `commondir` into `git_entries` when present, and the direct, non-`.sample` files of `hooks` into `files`. Use it for each nested `.git` directory in `walk_nested_git`, and for submodules: walk from `.git/modules` and from each `.git/worktrees/<n>/modules`. A directory that holds a non-directory HEAD is a git directory: record it and go on only in its own `modules`. Any other directory: go on in all its real subdirectories, because a name can contain slashes. Never follow symlinks. Every entry counts against the existing budget, and running out sets `truncated` as elsewhere.
 Let `config_paths` and `is_config_path` share one predicate: a `config` or `config.worktree` in any git directory of the checkout, `include:` keys excluded as today. In `entry_change` decide "file of a submodule's git directory" before the `.git/worktrees/` arm. There, every change, removal included, gives the generic finding, and a config that was not removed also goes to `trees`. The removal of a nested `.git` config stays unreported. In `strict_pointers` a `commondir` directly in a nested or submodule git directory is always a finding, and the block 261223-oab added for the config of the directory it names covers these too, in both modes. In the key scan, leave out `core.worktree` of a submodule config when it resolves inside the checkout; say in the comment that git writes it.
-Raise `Snapshot::VERSION` to 2 and let `load_baseline` accept 1 and 2, nothing else. Against a version 1 baseline, a created path of a kind that version did not record (the submodule files, the additional files of a nested `.git`, the root config.worktree and alternates, the project folder's own layout) is not reported as created; its config is scanned for keys as in strict mode instead, and a commondir stays a finding. Put that list of kinds into one function with the reason from planner finding 4.
-The project folder itself: when its root holds a non-directory HEAD and the directories objects and refs, record that under the key `.`. Created or present in strict mode gives a `NestedGit` finding for `.`, and its root config is scanned.
-
+Raise `Snapshot::VERSION` to 2 and let `load_baseline` accept 1 and 2, nothing else. Against a version 1 baseline, a created path of a kind that version did not record (the submodule files, the additional files of a nested `.git`, the root config.worktree and alternates) is not reported as created; its config is scanned for keys as in strict mode instead, and a commondir stays a finding. Put that list of kinds into one function with the reason from planner finding 4.
 Commit 2, `fix(launcher)`: names and rendering. Encode keys in `rel_string` only, component by component, as the decisions say, and add the one function that turns a key back into a path below the project. Use it wherever a key is joined to the project today: the include and tree scans, the gitfile and commondir targets, the display. The walk works with the raw file name and uses the lossy text only to compare with the skip list. Rendering shows the lossy text without the hex part. An unreadable directory is still no truncation. `Finding::render` escapes the path and the config key with `crate::text::render_for_terminal`; delete the file's own text cleaner and move its test expectations over.
 
-Commit 3, `fix(state-reader)`: add `-c safe.bareRepository=explicit` in `git_read_command` next to the signature flag, with a comment that says a project's git data is read only from its `.git`. Do not put it into `GIT_HARDENING`, whose length a push.rs test pins.
-
-docs/DRIVER-SANDBOX.md goes with commit 1: in the "After every launch" paragraph name what is compared now: the config, config.worktree, commondir and hooks of the root, of nested repositories and of submodules, and a project folder that turns into a repository itself. The text on what remains uncovered for nested repositories stays as it is.
+docs/DRIVER-SANDBOX.md goes with commit 1: in the "After every launch" paragraph name what is compared now: the config, config.worktree, commondir and hooks of the root, of nested repositories and of submodules. The text on what remains uncovered for nested repositories stays as it is.
   </action>
   <verify>
-    <automated>heavy cargo test --lib -- launcher::push::planted state_reader::git_ops oneoff::recycle</automated>
+    <automated>heavy cargo test --lib -- launcher::push::planted oneoff::recycle</automated>
     <automated>heavy cargo test --test launcher_push -- planted submodule strict</automated>
     <automated>heavy cargo test --test spawn_seam_guard</automated>
     <automated>test "$(rtk bypass grep -c 'sanitize(' src/launcher/push/planted.rs)" -eq 0 # [HEAD=3 EXPECT==0 @f3e36f3e]</automated>
   </verify>
-  <done>The new tests pass; those for F1, F2 and the project folder were seen failing first. All existing guard tests are green with unchanged meaning. An untouched checkout with submodules, nested repositories and worktrees has no finding against its own baseline, of either version. Three commits.</done>
+  <done>The new tests pass; those for F1 and F2 were seen failing first. All existing guard tests are green with unchanged meaning. An untouched checkout with submodules, nested repositories and worktrees has no finding against its own baseline, of either version. Two commits.</done>
 </task>
 
 <task type="auto" tdd="true">
@@ -286,7 +271,6 @@ F10: rewrite the comment above `CONNECT_TIMEOUT` in herdr.rs to what the code do
 | Threat ID | Category | Component | Severity | Disposition | Mitigation Plan |
 |-----------|----------|-----------|----------|-------------|-----------------|
 | T-oah-01 | E | `planted.rs`, submodule and nested git directories | high | mitigate | config, config.worktree, commondir and hooks of all of them are recorded and compared; a change parks the push (Task 1) |
-| T-oah-02 | E | project folder laid out as a repository | high | mitigate | finding in both guard modes; host reads use `safe.bareRepository=explicit` (Task 1) |
 | T-oah-03 | T | older baselines after an upgrade | medium | mitigate | version 1 stays readable, newly covered configs are scanned for keys, a commondir is always a finding (Task 1) |
 | T-oah-04 | T | names that are not UTF-8 | medium | mitigate | walked with raw names, unique keys that lead back to the path (Task 1) |
 | T-oah-05 | D | very many entries below `.git/modules` | low | mitigate | counted against the walk budget; running out is a truncation finding (Task 1) |
@@ -315,5 +299,5 @@ The coordinator runs the full suite.
 </success_criteria>
 
 <output>
-Create `.planning/quick/261223-oah-fix-the-13-verified-review-findings-in-src-review-findings-s/261223-oah-SUMMARY.md` when done: per finding the commit and test, the failing assertions of F1, F2, F3 and the related gap, the decisions above, and the changed public signatures.
+Create `.planning/quick/261223-oah-fix-the-13-verified-review-findings-in-src-review-findings-s/261223-oah-SUMMARY.md` when done: per finding the commit and test, the failing assertions of F1, F2 and F3, the decisions above, and the changed public signatures.
 </output>
