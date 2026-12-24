@@ -64,7 +64,8 @@ use super::{LAND_DIR, LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, STREAM_FILE, WORK_
 /// The clone of a large repository may take a while.
 const CLONE_BUDGET: Duration = Duration::from_secs(600);
 
-/// The merge itself, and the user's final fast-forward.
+/// The steps that write a working tree: the checkout of the target tip in the land clone,
+/// the merge itself, and the user's final fast-forward.
 const MERGE_BUDGET: Duration = Duration::from_secs(300);
 
 /// The most conflicted files the host will check and the resolver be asked to resolve.
@@ -568,7 +569,7 @@ fn attempt(
     let switch = push::git_in_clone(
         &work,
         &["checkout", "--quiet", "-B", land.target_branch, &tip],
-        push::GIT_QUICK,
+        MERGE_BUDGET,
     );
     if !switch.success {
         return fail(format!(
@@ -636,7 +637,7 @@ fn attempt(
             &subject,
             land.head,
         ],
-        push::GIT_QUICK,
+        MERGE_BUDGET,
     );
     let how;
     let names;
@@ -812,7 +813,7 @@ pub(crate) fn merge_master_into_run(
             &subject,
             job.tip,
         ],
-        push::GIT_QUICK,
+        MERGE_BUDGET,
     );
     let mut attempts = Vec::new();
     let mut conflicted = Vec::new();
