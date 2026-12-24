@@ -879,6 +879,40 @@ fn strict_mode_without_a_baseline_still_refuses() {
     assert_planted_refusal(&fx, &origin, &again);
 }
 
+/// A driver that commits once and changes the configuration of a submodule.
+const CHANGE_SUBMODULE_CONFIG_SCENARIO: &str = r#"
+driverctl log start --mode headless --loop-mode loop
+echo "driver work" > feature.txt
+git add feature.txt
+git commit --quiet -m "driver work"
+printf '[core]\n\tfsmonitor = x\n' >> .git/modules/group/lib/config
+driverctl log end --reason all-done
+printf '%s\n' '{"type":"result","subtype":"success"}'
+"#;
+
+#[test]
+fn push_refuses_a_changed_submodule_config() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let git_dir = fx.project().join(".git/modules/group/lib");
+    fs::create_dir_all(&git_dir).expect("submodule git directory");
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    fs::write(git_dir.join("config"), "[core]\n\tbare = false\n").expect("config");
+    write_baseline(&fx);
+    fx.write_scenario(CHANGE_SUBMODULE_CONFIG_SCENARIO);
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let again = run_push(&fx);
+    assert_planted_refusal(&fx, &origin, &again);
+    assert!(
+        stderr(&again).contains(".git/modules/group/lib/config"),
+        "the changed file is named: {}",
+        stderr(&again)
+    );
+}
+
 /// A driver that commits once and leaves a `.claude/settings.json` change behind.
 const CHANGE_SETTINGS_SCENARIO: &str = r#"
 driverctl log start --mode headless --loop-mode loop

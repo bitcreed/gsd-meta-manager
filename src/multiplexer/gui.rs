@@ -1,9 +1,10 @@
 //! The GUI-terminal fallback chain (D-02, D-10): which emulator to open when no
 //! multiplexer applies or the innermost one failed, and the spawn itself.
 
+use crate::background::spawn_detached;
 use crate::bounded_output::stdout_within;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// How long one probe may take.
@@ -108,10 +109,78 @@ pub fn probe_terminals(fallback_candidates: &[&str]) -> TerminalProbes {
 ///
 /// The working directory travels through [`Command::current_dir`], never as a
 /// `cd` written into a program string (T-W0D-03).
+///
+/// The terminal outlives the TUI and shares nothing with it. Its standard streams are
+/// null, so what it prints does not land on the TUI's screen (the program inside it has
+/// a terminal of its own). Its process group is its own, so neither a Ctrl-C nor the end
+/// of the TUI's terminal reaches it. A detached thread waits for it, so one that ends
+/// while the TUI runs leaves no zombie.
 pub fn spawn_terminal(term: &str, args: &[String], cwd: &Path) -> std::io::Result<()> {
-    Command::new(term)
+    let mut command = Command::new(term);
+    command
         .args(args)
         .current_dir(cwd)
-        .spawn()
-        .map(|_| ())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn()?;
+    // Without a thread the terminal still runs; the failure is in the log.
+    let _ = spawn_detached("terminal", move || match child.wait() {
+        Ok(status) if status.success() => {}
+        Ok(status) => tracing::warn!(%status, "the GUI terminal ended with an error"),
+        Err(e) => tracing::warn!(error = %e, "could not wait for the GUI terminal"),
+    });
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Wait until `answer` is `Some`, for at most 20 s.
+    fn within_limit<T>(what: &str, answer: impl Fn() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(answer) = answer() {
+                return answer;
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_gui_terminal_is_detached_and_reaped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Everything is read before the shell redirects anything of its own.
+        let script = "in=$(readlink /proc/$$/fd/0); out=$(readlink /proc/$$/fd/1); \
+                      err=$(readlink /proc/$$/fd/2); group=$(cut -d ' ' -f 5 /proc/$$/stat); \
+                      printf '%s\\n' $$ \"$in\" \"$out\" \"$err\" \"$group\" > facts.new; \
+                      mv facts.new facts";
+        spawn_terminal("sh", &["-c".to_string(), script.to_string()], dir.path()).expect("sh");
+
+        let facts = within_limit("the program did not run in the directory", || {
+            std::fs::read_to_string(dir.path().join("facts")).ok()
+        });
+        let facts: Vec<&str> = facts.lines().collect();
+        let pid = facts[0];
+        assert_eq!(
+            facts[1..],
+            ["/dev/null", "/dev/null", "/dev/null", pid],
+            "stdin, stdout, stderr and the process group"
+        );
+        let entry = Path::new("/proc").join(pid);
+        within_limit("the ended program was never reaped", || {
+            (!entry.exists()).then_some(())
+        });
+    }
+
+    #[test]
+    fn a_terminal_that_does_not_exist_is_an_error() {
+        let err = spawn_terminal("/nonexistent/terminal", &[], Path::new("/")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
 }

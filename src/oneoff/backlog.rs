@@ -69,18 +69,32 @@ pub fn clean_entry(entry: &str) -> String {
 /// The task for backlog item `number` of `project`, read from the checkout.
 ///
 /// Refuses (with a message that never echoes a malformed number) a number that is not
-/// `999.<digits>`, a number that is no item of the project, and an item with no entry
-/// to dispatch. The number is only compared against the items' numbers, never joined
+/// `999.<digits>`, a number that is no item of the project, a number that several
+/// directories carry (which one is meant cannot be told from it), and an item with no
+/// entry to dispatch. The number is only compared against the items' numbers, never joined
 /// into a path (T-ubn-03).
 pub fn backlog_spec(project: &Path, number: &str) -> Result<TaskSpec, String> {
     if !valid_backlog_number(number) {
         return Err("not a backlog number: expected 999.<digits>".to_owned());
     }
     let planning = project.join(".planning");
-    let item = parse_backlog_items(&planning)
-        .into_iter()
-        .find(|item| item.number.as_raw_for_logic_only() == number)
-        .ok_or_else(|| format!("backlog {number} is not an item of this project"))?;
+    let mut items = parse_backlog_items(&planning);
+    items.retain(|item| item.number.as_raw_for_logic_only() == number);
+    let item = match items.as_slice() {
+        [item] => item,
+        [] => return Err(format!("backlog {number} is not an item of this project")),
+        several => {
+            let mut dirs: Vec<String> = several
+                .iter()
+                .map(|item| item.dir_name.shown().to_string())
+                .collect();
+            dirs.sort();
+            return Err(format!(
+                "backlog {number} is the number of several directories ({}): rename one of them",
+                dirs.join(", ")
+            ));
+        }
+    };
     let entry = backlog_dispatch_entry(&planning, item.dir_name.as_raw_for_logic_only())
         .map(|raw| clean_entry(&raw))
         .filter(|entry| !entry.trim().is_empty())
@@ -220,6 +234,26 @@ mod tests {
         assert!(
             empty.contains("has no ROADMAP.md entry to dispatch"),
             "{empty}"
+        );
+    }
+
+    #[test]
+    fn a_number_two_directories_carry_is_refused() {
+        let (_td, root) = project();
+        let phases = root.join(".planning/phases");
+        std::fs::create_dir_all(phases.join("999.13-foo")).unwrap();
+        std::fs::write(phases.join("999.13-foo/999.13-NOTE.md"), "# Foo\n\nText.\n").unwrap();
+        assert!(backlog_spec(&root, "999.13").is_ok(), "one directory");
+        std::fs::create_dir_all(phases.join("999.13-bar\u{202e}")).unwrap();
+        let refused = backlog_spec(&root, "999.13").unwrap_err();
+        assert_eq!(
+            refused,
+            "backlog 999.13 is the number of several directories \
+             (999.13-barU+202E, 999.13-foo): rename one of them"
+        );
+        assert!(
+            backlog_spec(&root, "999.1").is_ok(),
+            "the others still work"
         );
     }
 

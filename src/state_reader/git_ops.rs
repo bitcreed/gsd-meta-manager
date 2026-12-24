@@ -103,16 +103,23 @@ pub(crate) fn git_read_raw(project_root: &Path, args: &[&str]) -> Option<String>
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The one place a read-only git invocation is spelled: `git <GIT_HARDENING>
-/// --no-optional-locks -C <root> <args…>` under `GIT_OPTIONAL_LOCKS=0`.
+/// The one place a read-only git invocation is spelled: `git <GIT_HARDENING> -c
+/// safe.bareRepository=explicit --no-optional-locks -C <root> <args…>` under
+/// `GIT_OPTIONAL_LOCKS=0`.
 /// [`git_read_raw`], [`git_read_raw_within`] and the async readers
 /// ([`load_git_log`], [`load_commit_detail`], [`load_diff_stat`]) run exactly this, so
 /// neither the hardening nor the no-lock property can go missing from one of them.
+///
+/// `safe.bareRepository=explicit`: a project's git data is read only from its `.git`.
+/// Without it, git also takes a folder that holds a HEAD, `objects` and `refs` for a
+/// repository and applies the config in it. A linked worktree of a bare repository is
+/// read as before; an older git ignores the key.
 fn git_read_command(project_root: &Path, args: &[&str]) -> std::process::Command {
     let mut command = std::process::Command::new("git");
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(GIT_HARDENING)
+        .args(["-c", "safe.bareRepository=explicit"])
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(project_root)
@@ -1181,6 +1188,34 @@ mod tests {
         assert_eq!(is_dirty(repo.path()), Some(false));
         assert!(head_sha(repo.path()).is_some());
         assert!(!marker.exists(), "the repository's fsmonitor ran");
+    }
+
+    /// Only a repository's `.git` is read, not a folder that is laid out like one.
+    #[tokio::test]
+    async fn a_project_folder_laid_out_as_a_repository_is_not_read() {
+        let Some(repo) = repo_with_commit() else {
+            return;
+        };
+        let root = repo.path();
+        let others = tempfile::tempdir().unwrap();
+        let bare = others.path().join("bare");
+        let worktree = others.path().join("worktree");
+        let path = |path: &Path| path.to_str().unwrap().to_string();
+        assert!(git_ok(
+            root,
+            &["clone", "--quiet", "--bare", ".", &path(&bare)]
+        ));
+        assert!(git_ok(
+            &bare,
+            &["worktree", "add", "--quiet", "-b", "wt", &path(&worktree)]
+        ));
+
+        for (dir, read) in [(root, true), (&*worktree, true), (&*bare, false)] {
+            assert_eq!(head_sha(dir).is_some(), read, "{dir:?}");
+            assert_eq!(!log_subjects(dir, "HEAD", 5).is_empty(), read, "{dir:?}");
+            let log = load_git_log(dir, false, 5).await.unwrap();
+            assert_eq!(!log.is_empty(), read, "{dir:?}");
+        }
     }
 
     /// Quick task 261201-89j: the probe is `git check-ignore -q --no-index --
