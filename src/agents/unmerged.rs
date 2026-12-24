@@ -11,7 +11,8 @@
 //! worktree's `.planning/phases/*/` holds its `*-SUMMARY.md` and main's
 //! `.planning/phases/*/` and `.planning/milestones/*-phases/*/` do not. A quick
 //! task is unmerged when a worktree's `.planning/quick/<id>-*/` holds a
-//! `*-SUMMARY.md` and no main quick dir with that id does (I-5). Commit
+//! `*-SUMMARY.md` and no main quick dir with that id does (I-5), neither in
+//! `.planning/quick/` nor in the archive `.planning/milestones/*-quick/`. Commit
 //! ancestry is never consulted: a squash- or rebase-merged branch stays
 //! "ahead" of main forever, while a SUMMARY that reached main — however it got
 //! there — clears the item.
@@ -173,9 +174,19 @@ fn phase_keys(phases_root: &Path, out: &mut BTreeSet<UnmergedKey>, identity: &Id
     }
 }
 
+/// The ids of the quick tasks in `quick_root/<id>-*/` that hold a SUMMARY.
+fn quick_keys(quick_root: &Path, out: &mut BTreeSet<UnmergedKey>) {
+    for (name, dir) in subdirs(quick_root) {
+        if let Some(id) = quick_id(&name).filter(|_| holds_summary(&dir)) {
+            out.insert(UnmergedKey::Quick(id.to_string()));
+        }
+    }
+}
+
 /// Main's done keys: plan SUMMARYs under `phases/*/` and
-/// `milestones/*-phases/*/`, and quick ids whose `quick/<id>-*/` dir holds a
-/// SUMMARY (I-1, I-5, I-6).
+/// `milestones/*-phases/*/`, and quick ids whose dir under `quick/` or
+/// `milestones/*-quick/`, where gsd-core archives them, holds a SUMMARY (I-1, I-5,
+/// I-6).
 pub fn main_done_keys(main_planning: &Path) -> BTreeSet<UnmergedKey> {
     main_done_keys_with(main_planning, &IdentityContext::default())
 }
@@ -190,15 +201,11 @@ pub fn main_done_keys_with(
     for (name, dir) in subdirs(&main_planning.join("milestones")) {
         if name.ends_with("-phases") {
             phase_keys(&dir, &mut keys, identity);
+        } else if name.ends_with("-quick") {
+            quick_keys(&dir, &mut keys);
         }
     }
-    for (name, dir) in subdirs(&main_planning.join("quick")) {
-        if let Some(id) = quick_id(&name) {
-            if holds_summary(&dir) {
-                keys.insert(UnmergedKey::Quick(id.to_string()));
-            }
-        }
-    }
+    quick_keys(&main_planning.join("quick"), &mut keys);
     keys
 }
 
@@ -584,12 +591,17 @@ mod tests {
         touch("main/milestones/v1.0-notes/05-01-SUMMARY.md");
         touch("main/quick/260929-abc-a/260929-abc-SUMMARY.md");
         touch("main/quick/260929-def-b/260929-def-PLAN.md");
+        // Archived quick tasks, one that never got a summary among them.
+        touch("main/milestones/v1.0-quick/260901-aaa-x/260901-aaa-SUMMARY.md");
+        touch("main/milestones/v1.0-quick/260901-bbb-y/260901-bbb-PLAN.md");
         touch("wt/phases/13-x/13-01-SUMMARY.md");
         touch("wt/phases/13-x/13-02-SUMMARY.md");
         touch("wt/phases/13-x/13-REVIEW.md");
         touch("wt/phases/04-y/04-03-SUMMARY.md");
         touch("wt/quick/260929-abc-a/260929-abc-SUMMARY.md");
         touch("wt/quick/260929-def-b/260929-def-SUMMARY.md");
+        touch("wt/quick/260901-aaa-x/260901-aaa-SUMMARY.md");
+        touch("wt/quick/260901-bbb-y/260901-bbb-SUMMARY.md");
         touch("wt/quick-batches/260929-ghi/260929-ghi-SUMMARY.md");
 
         let main = main_done_keys(&tmp.path().join("main"));
@@ -603,6 +615,7 @@ mod tests {
             worktree_done_keys(&tmp.path().join("wt"), &main),
             vec![
                 UnmergedKey::Plan(PlanRef::from_id("13-02").unwrap()),
+                UnmergedKey::Quick("260901-bbb".into()),
                 UnmergedKey::Quick("260929-def".into()),
             ]
         );
