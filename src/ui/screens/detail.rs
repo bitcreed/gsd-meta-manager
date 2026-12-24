@@ -3510,9 +3510,9 @@ fn claude_launch_args() -> Vec<String> {
 /// the program vector directly rather than after an emulator's own options, so
 /// there is nothing here for a separator to protect.
 ///
-/// The working directory does not travel in this vector either: it goes as
-/// `tmux new-window -c <dir>` or herdr's JSON `cwd` field, never as a `cd`
-/// written into a program string (T-W0D-03).
+/// The working directory does not travel in this vector either: it goes as the
+/// directory `tmux new-window` is started in or herdr's JSON `cwd` field, never as
+/// a `cd` written into a program string (T-W0D-03).
 fn mux_resume_argv(
     sid: &Untrusted,
 ) -> Result<crate::multiplexer::ExecArgv, crate::multiplexer::MuxError> {

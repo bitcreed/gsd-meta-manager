@@ -178,6 +178,36 @@ impl TmuxBackend {
         Self { program }
     }
 
+    /// The command that opens `argv` as a new window in `cwd` on the TUI's own server.
+    ///
+    /// tmux reads two things in its arguments itself, so neither may reach it as given:
+    ///
+    /// * The value of `-c` is a format: `#{...}`, `#S` or `#(...)` in the name of a
+    ///   directory would be expanded, and doubling the `#` does not protect every one of
+    ///   them. Without `-c`, the window starts in the working directory of the calling
+    ///   process, so the tmux process itself starts in `cwd`, with `PWD` set to the path
+    ///   as spelled, which keeps a path through a symlink as it is.
+    /// * An argument that ends in `;` ends a tmux command, in every position. tmux takes
+    ///   a final `\;` for a plain `;`.
+    ///
+    /// No `--` before the program vector: the first element is a non-option word, which is
+    /// where tmux's parser already stops. No `-d` either: the user is inside tmux and wants
+    /// to land in the new window.
+    fn new_window_command(&self, cwd: &Path, argv: &ExecArgv) -> Command {
+        let mut command = Command::new(self.program);
+        command.arg("new-window");
+        command.args(
+            argv.as_slice()
+                .iter()
+                .map(|arg| match arg.strip_suffix(';') {
+                    Some(rest) => format!("{rest}\\;"),
+                    None => arg.clone(),
+                }),
+        );
+        command.current_dir(cwd).env("PWD", cwd);
+        command
+    }
+
     /// A focus-side tmux command, addressed to the server named by `env`'s
     /// `$TMUX` when that carries an absolute socket path (`socket_of`).
     fn focus_command(&self, env: &EnvSnapshot) -> Command {
@@ -396,19 +426,11 @@ impl MultiplexerBackend for TmuxBackend {
     ///
     /// The fail-closed direct-exec refusals are on [`ExecArgv`], so by the time
     /// this runs the vector is already known to be exec-direct. The working
-    /// directory travels as the `-c` **argv element** below, never as a `cd`
-    /// written into a program string (T-W0D-03), the tmux-side mirror of the
-    /// GUI path's `current_dir`.
+    /// directory is the one of the tmux process itself, never a `cd` written into a
+    /// program string (T-W0D-03) and never a tmux argument
+    /// ([`TmuxBackend::new_window_command`]), the same as the GUI path's `current_dir`.
     fn open(&self, _env: &EnvSnapshot, cwd: &Path, argv: &ExecArgv) -> Result<(), MuxError> {
-        // No `--` before the program vector: the first element is a non-option
-        // word, which is where tmux's parser already stops. No `-d` either — the
-        // user is inside tmux and wants to land in the new window.
-        let mut command = Command::new("tmux");
-        command
-            .arg("new-window")
-            .arg("-c")
-            .arg(cwd)
-            .args(argv.as_slice());
+        let mut command = self.new_window_command(cwd, argv);
         let output = output_within(&mut command, CLI_LIMIT)
             .map_err(|e| MuxError::Failed(format!("tmux new-window failed: {e}")))?;
 
@@ -822,20 +844,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_new_window_gets_its_directory_from_the_calling_process() {
+        use std::ffi::OsStr;
+        let argv = ["env", "claude", "a;", "b\\;", ";", "a;b", "#{x} %H", ""];
+        let argv = ExecArgv::new(argv.map(str::to_string).to_vec()).unwrap();
+        for dir in [
+            "/work/a#{session_name}b",
+            "/work/#(id)",
+            "/work/%H;",
+            "/work/#[x]",
+        ] {
+            let command = TMUX.new_window_command(Path::new(dir), &argv);
+            assert_eq!(command.get_program(), "tmux");
+            assert_eq!(command.get_current_dir(), Some(Path::new(dir)));
+            assert_eq!(
+                command.get_envs().collect::<Vec<_>>(),
+                [(OsStr::new("PWD"), Some(OsStr::new(dir)))]
+            );
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [
+                    "new-window",
+                    "env",
+                    "claude",
+                    "a\\;",
+                    "b\\\\;",
+                    "\\;",
+                    "a;b",
+                    "#{x} %H",
+                    ""
+                ],
+                "the directory is no argument, and only a final `;` is escaped"
+            );
+        }
+    }
+
     /// **The direct-exec boundary against a LIVE tmux**, on a private socket.
     ///
     /// `#[ignore]`d because CI has no tmux. It exists so the measurement that
     /// D-03 rests on is RE-RUNNABLE rather than a fact recorded once in a plan:
-    /// a two-element vector whose second element carries a `;` and a `$HOME`
-    /// must arrive literally, with no word splitting, no expansion and no
-    /// execution.
+    /// elements that carry a `;` (a final one too), a format and a `$HOME` must
+    /// arrive literally, with no word splitting, no expansion and no execution, and
+    /// the window must open in the directory whatever its name holds.
     ///
     /// Run with: `cargo test --lib multiplexer::tmux -- --ignored --nocapture`
     #[test]
     #[ignore = "requires a live tmux server; CI has none"]
     fn the_tmux_direct_exec_boundary_holds_against_a_live_server() {
         let socket = format!("gsd-mm-probe-{}", std::process::id());
-        let payload = "--resume=--version;whoami $HOME";
+        let payload = "--resume=--version;whoami $HOME #{session_name};";
 
         // Kill the server on EVERY exit path, including a panicking assert.
         struct Server(String);
@@ -868,28 +926,33 @@ mod tests {
         assert!(started.status.success(), "could not start the probe server");
         let _guard = Server(socket.clone());
 
+        let asked = Command::new("tmux")
+            .args(["-L", &socket, "display-message", "-p", "#{socket_path}"])
+            .output()
+            .expect("display-message runs");
+        let server = String::from_utf8_lossy(&asked.stdout).trim().to_string();
+        assert!(socket_of(&server).is_some(), "no socket path: {server:?}");
+
         // The verdict is read off the FILESYSTEM rather than off the pane: a
         // pane whose program has exited is reaped, and capture-pane's timing is
         // not a property this test is trying to measure. `touch` creating a
-        // file whose name IS the payload is a deterministic, race-free witness
-        // that the bytes arrived as one argv element.
-        let probe_dir = std::env::temp_dir().join(format!("gsd-mm-probe-{}", std::process::id()));
+        // file whose name IS the payload, in the directory the window opened in, is
+        // a deterministic, race-free witness for both.
+        let scratch = tempfile::tempdir().expect("scratch");
+        let probe_dir = scratch.path().join("a#{session_name}b #S #(id) %H;");
         std::fs::create_dir_all(&probe_dir).expect("probe dir");
         let expected = probe_dir.join(payload);
 
         // The vector under test: >= 2 elements, head is a literal that does not
         // begin with `-`.
-        let program: Vec<String> = vec![
-            "env".to_string(),
-            "touch".to_string(),
-            "--".to_string(),
-            expected.to_string_lossy().into_owned(),
-        ];
-        let mut cmd = Command::new("tmux");
-        cmd.args(["-L", &socket, "new-window", "-d", "-t", "probe:", "-c"])
-            .arg(&probe_dir)
-            .args(&program);
-        let run = cmd.output().expect("new-window runs");
+        let program = ["env", "touch", "--", payload].map(str::to_string);
+        let program = ExecArgv::new(program.to_vec()).expect("a valid vector");
+        let run = TMUX
+            .new_window_command(&probe_dir, &program)
+            .env("TMUX", format!("{server},0,0"))
+            .env_remove("TMUX_PANE")
+            .output()
+            .expect("new-window runs");
         assert!(
             run.status.success(),
             "new-window failed: {}",
@@ -912,13 +975,12 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&probe_dir);
 
         assert!(
             arrived,
             "the payload did not arrive LITERALLY: no file named {payload:?} \
              was created. tmux either split it on the space, expanded $HOME, or \
-             ran the `;` — all three mean an interpreter got into the path. \
+             ran the `;`, or opened the window elsewhere. \
              What the directory does contain: {siblings:?}"
         );
     }

@@ -53,7 +53,7 @@
 //!
 //! | Tool | detect (env gate; ancestor comm) | focus (join key) | open in cwd with argv | exec-direct? | status |
 //! |---|---|---|---|---|---|
-//! | tmux | `$TMUX` set; comm `tmux: server` \[VERIFIED\] | `list-panes -a -F '#{pane_tty} #{pane_id} ...'`, exact tty, then `select-window` and `select-pane` by pane id, after `switch-client` when the user's terminal (the client in `list-clients` that shows `$TMUX_PANE`) shows another session \[VERIFIED\] | `new-window -c <cwd> <argv...>` | yes with 2 or more args \[CITED: man tmux\] | implemented |
+//! | tmux | `$TMUX` set; comm `tmux: server` \[VERIFIED\] | `list-panes -a -F '#{pane_tty} #{pane_id} ...'`, exact tty, then `select-window` and `select-pane` by pane id, after `switch-client` when the user's terminal (the client in `list-clients` that shows `$TMUX_PANE`) shows another session \[VERIFIED\] | `new-window <argv...>`, started in the directory \[VERIFIED\] | yes with 2 or more args \[CITED: man tmux\] | implemented |
 //! | herdr TUI 0.9.5 | `HERDR_ENV=1` and `HERDR_SOCKET_PATH`; comm `herdr` \[VERIFIED\] | `pane list`, then `agent_session.value`, else pid via `pane process-info`, else a unique same-cwd pane herdr reports running the session's agent (reported as a directory-only match), then `agent focus <pane_id>` with `tab focus` as fallback \[VERIFIED\] | socket `layout.apply` with `{root:{type:pane,cwd,command:[...]}}` \[VERIFIED\] | `layout.apply` yes; `pane run` no, it types into a shell \[VERIFIED\] | implemented |
 //! | herdr-core / `hc` | Unsupported until verified: a separate server, not the TUI's \[CITED: secondary sources\] | `hc ls --json` \[CITED\] | `hc run --json --cwd <dir> -- <cmd>` \[CITED\] | unknown \[ASSUMED: argv after `--`\] | deferred, MUX-F06 |
 //! | Rex | Unsupported until verified: detection unknown, closed-source public beta | `rex` CLI with `--json` \[CITED: secondary sources\] | the CLI creates sessions and runs commands \[CITED: secondary sources\] | unknown | deferred, MUX-F05 |
@@ -236,9 +236,9 @@ impl std::error::Error for MuxError {}
 /// tmux's own option parser would consume it as one of ITS options rather than
 /// treating it as the program.
 ///
-/// The working directory travels outside this vector: as tmux's `-c` **argv
-/// element**, as herdr's JSON `cwd` field, or through the GUI spawn's
-/// `current_dir`; never as a `cd` written into a program string (T-W0D-03).
+/// The working directory travels outside this vector: as the directory the tmux
+/// process or the GUI terminal is started in, or as herdr's JSON `cwd` field;
+/// never as a `cd` written into a program string (T-W0D-03).
 ///
 /// # Why the messages are backend-neutral \[inferred, for audit\]
 ///
