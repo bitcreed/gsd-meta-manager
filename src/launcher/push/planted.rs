@@ -1384,7 +1384,10 @@ mod tests {
             ]
         );
         // Without a baseline the exec keys are listed; alternates alone say nothing.
-        assert_eq!(kinds(&findings(None, &created, dir.path())), [key.clone()]);
+        assert_eq!(
+            kinds(&findings(None, &created, dir.path())),
+            std::slice::from_ref(&key)
+        );
         // What was there at the baseline and did not change is no finding.
         assert!(findings(Some(&created), &snapshot(dir.path()), dir.path()).is_empty());
         write(
