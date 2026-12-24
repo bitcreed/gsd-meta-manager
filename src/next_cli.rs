@@ -27,9 +27,9 @@
 //!    --json` is built by [`hint_for`], the one default-target router hint, so the
 //!    two commands cannot disagree.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::cli_targets::{err_line, out_line};
 use gsd_meta_manager::config::{load_config, Config};
 use gsd_meta_manager::driver::router::{self, Decision};
 use gsd_meta_manager::launch_target::resolve_launch_target;
@@ -48,18 +48,6 @@ const REASON_NO_RULE: &str = "no-rule";
 
 /// The `reason` when there is no phase left to route.
 const REASON_NO_TARGET: &str = "no-target";
-
-/// Write one line to stderr, ignoring failure (a closed pipe must not panic).
-fn err_line(text: &str) {
-    let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(stderr, "{text}");
-}
-
-/// Write one line to stdout, ignoring failure.
-fn out_line(text: &str) {
-    let mut stdout = std::io::stdout().lock();
-    let _ = writeln!(stdout, "{text}");
-}
 
 /// Resolve the project argument to a root that contains `.planning/`.
 ///

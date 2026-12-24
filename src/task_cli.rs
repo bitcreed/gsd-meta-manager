@@ -7,19 +7,11 @@
 //! `stop`, `send` and `budget` take `--run-id` and refuse, listing the live ids, when
 //! none is given and several runs may be live.
 
-use std::io::Write;
-
-/// Write one line to stderr, ignoring failure.
-fn err_line(text: &str) {
-    let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(stderr, "{text}");
-}
-
 /// Run one `task` verb and return the exit code.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn run(action: gsd_meta_manager::cli::TaskAction, config: Option<std::path::PathBuf>) -> i32 {
     let _ = (action, config);
-    err_line("task: one-off runs need Linux or macOS");
+    crate::cli_targets::err_line("task: one-off runs need Linux or macOS");
     1
 }
 
@@ -54,14 +46,8 @@ mod unix {
     use gsd_meta_manager::oneoff::{TaskSpec, STREAM_FILE};
     use gsd_meta_manager::text::render_for_terminal;
 
-    use super::err_line;
+    use crate::cli_targets::{err_line, out_line};
     use crate::driver_cli::resolve_project;
-
-    fn out_line(text: &str) {
-        use std::io::Write;
-        let mut stdout = std::io::stdout().lock();
-        let _ = writeln!(stdout, "{text}");
-    }
 
     /// A launcher refusal, prefixed with the verb.
     fn report(verb: &str, error: &LauncherError) -> i32 {

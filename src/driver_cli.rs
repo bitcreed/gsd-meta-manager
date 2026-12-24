@@ -13,28 +13,17 @@
 //! never run inside an `async fn`. The return value is the process exit code
 //! (`3` for a run that is already launched, `1` for every other refusal).
 
-use std::io::Write;
 use std::path::PathBuf;
 
+use crate::cli_targets::err_line;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::cli_targets::out_line;
 use gsd_meta_manager::cli::{AuthAction, DriverAction, LaunchArgs};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use gsd_meta_manager::config::{load_config, Config};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use gsd_meta_manager::launch_target::resolve_launch_target;
 use gsd_meta_manager::launcher::LauncherError;
-
-/// Write one line to stderr, ignoring failure (a closed pipe must not panic).
-fn err_line(text: &str) {
-    let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(stderr, "{text}");
-}
-
-/// Write one line to stdout, ignoring failure.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn out_line(text: &str) {
-    let mut stdout = std::io::stdout().lock();
-    let _ = writeln!(stdout, "{text}");
-}
 
 /// `text` as one terminal-safe shell word for a command line printed to be copied
 /// (WR-03): control and bidi characters are escaped first, then a word with anything
@@ -96,7 +85,7 @@ fn auth_setup() -> i32 {
         MAX_PASTED_LEN,
     };
     use gsd_meta_manager::launcher::process::run_interactive;
-    use std::io::{BufRead, Read};
+    use std::io::{BufRead, Read, Write};
 
     let Some(path) = token_path() else {
         err_line(

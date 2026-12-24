@@ -41,6 +41,12 @@ pub fn out_line(text: &str) {
     let _ = writeln!(stdout, "{text}");
 }
 
+/// Write one line to stderr, ignoring failure.
+pub fn err_line(text: &str) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{text}");
+}
+
 pub fn canon_or_raw(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
