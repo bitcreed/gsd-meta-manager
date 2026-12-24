@@ -533,7 +533,7 @@ const DASHBOARD_HIGHLIGHT_SYMBOL: &str = "> ";
 ///
 /// Cyan while agents run or work waits to be merged; yellow for every form that names
 /// stalled agents, with or without a suffix, which only a view with nothing running
-/// does. The meaning is carried by the text (`13run`, `2 stalled`), never by the colour alone.
+/// does. The meaning is carried by the text (`13run`, `2 stalled`), never by the color alone.
 ///
 /// [`AgentView::summary_forms`]: crate::agents::waves::AgentView::summary_forms
 fn agent_summary_line(view: &crate::agents::waves::AgentView, cells: u16) -> Option<Line<'static>> {
