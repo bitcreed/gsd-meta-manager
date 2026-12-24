@@ -3,7 +3,7 @@
 //! many of its findings are fixed out of the total.
 //!
 //! **An estimate, never a count of record.** The numerator is the number of
-//! distinct finding ids (`CR-`, `WR-`, `IN-` plus digits) named in `fix(NN): …`
+//! distinct finding ids (`CR-`, `BL-`, `WR-`, `IN-` plus digits) named in `fix(NN): …`
 //! commit subjects — a fixer that fixes two findings in one commit naming only
 //! one, or names an id it did not fix, moves it. Every rendering therefore
 //! carries `~`, and the widest one keeps the word `fixed`
@@ -72,23 +72,25 @@ pub struct FixerEstimate {
     pub total: Option<u32>,
 }
 
-/// `fix(NN): …` or `fix(NN-anything): …`, capturing the phase.
+/// `fix(NN): …` or `fix(NN-anything): …`, capturing the phase, which can have several
+/// decimal parts (`23.1.2`).
 fn fix_subject_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^fix\((\d+(?:\.\d+)?)(?:-[^)]*)?\):").expect("static regex"))
+    RE.get_or_init(|| Regex::new(r"^fix\((\d+(?:\.\d+)*)(?:-[^)]*)?\):").expect("static regex"))
 }
 
-/// A GSD review finding id: `CR-01`, `WR-8`, `IN-003`.
+/// A GSD review finding id: `CR-01`, `WR-8`, `IN-003`. A review may label its
+/// critical findings `BL` instead of `CR`.
 fn finding_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(?:CR|WR|IN)-\d+\b").expect("static regex"))
+    RE.get_or_init(|| Regex::new(r"\b(?:CR|BL|WR|IN)-\d+\b").expect("static regex"))
 }
 
 /// A finding heading of a REVIEW.md: `### WR-03: …`, capturing the kind and
 /// the number.
 fn finding_heading_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?m)^###\s+(CR|WR|IN)-(\d+)\b").expect("static regex"))
+    RE.get_or_init(|| Regex::new(r"(?m)^###\s+(CR|BL|WR|IN)-(\d+)\b").expect("static regex"))
 }
 
 /// A finding id with its number's padding dropped, so `WR-1` and `WR-01` are
@@ -98,10 +100,10 @@ fn id_key(id: &str) -> Option<(String, u32)> {
     Some((kind.to_string(), number.parse().ok()?))
 }
 
-/// `phase 12`, `Phase 07.1`, `FIX PHASE 12` in a fixer's description.
+/// `phase 12`, `Phase 07.1`, `phase 23.1.2`, `FIX PHASE 12` in a fixer's description.
 fn description_phase_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bphase (\d+(?:\.\d+)?)\b").expect("static regex"))
+    RE.get_or_init(|| Regex::new(r"(?i)\bphase (\d+(?:\.\d+)*)\b").expect("static regex"))
 }
 
 /// The distinct finding ids named in `subjects` that are `fix` commits of
@@ -200,7 +202,7 @@ fn review_file(phase_dir: &Path, phase: &PhaseNum) -> Option<PathBuf> {
 struct Review {
     /// `findings.total` from the leading frontmatter.
     total: u32,
-    /// The ids of its `### CR-/WR-/IN-NN` finding headings, padding dropped.
+    /// The ids of its `### CR-/BL-/WR-/IN-NN` finding headings, padding dropped.
     findings: BTreeSet<(String, u32)>,
 }
 
@@ -451,6 +453,35 @@ mod tests {
             BTreeSet::new(),
             "7 is not 7.1"
         );
+    }
+
+    /// A phase inserted into an inserted phase has two decimal parts.
+    #[test]
+    fn a_nested_inserted_phase_is_its_own_phase() {
+        let subjects = strs(&["fix(23.1.2): CR-01 x", "fix(23.1.2-sec): WR-02 y"]);
+        assert_eq!(
+            finding_ids(&subjects, &phase("23.1.2")),
+            ids(&["CR-01", "WR-02"])
+        );
+        assert_eq!(finding_ids(&subjects, &phase("23.1")), BTreeSet::new());
+        assert_eq!(
+            fixer_phase(Some("Fix phase 23.1.2 findings."), &[]),
+            Some(phase("23.1.2"))
+        );
+        assert_eq!(fixer_phase(None, &subjects), Some(phase("23.1.2")));
+    }
+
+    /// A review may label its critical findings BL (blocker) as well as CR.
+    #[test]
+    fn blocker_findings_count_in_subjects_and_headings() {
+        let collected = finding_ids(&strs(&["fix(12): BL-1 and WR-02"]), &phase("12"));
+        assert_eq!(collected, ids(&["BL-1", "WR-02"]));
+        let review = parse_review(
+            "---\nfindings:\n  total: 3\n---\n\n### BL-01: a\n\n### BL-02: b\n\n### WR-02: c\n",
+        )
+        .expect("the total parses");
+        assert_eq!(review.findings.len(), 3);
+        assert_eq!(fixed_count(&collected, &review), 2);
     }
 
     #[test]
