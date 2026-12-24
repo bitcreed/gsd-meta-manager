@@ -29,10 +29,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::cli_targets::{err_line, out_line};
+use crate::cli_targets::{fail, out_line, resolve_target, Slot};
 use gsd_meta_manager::config::{load_config, Config};
 use gsd_meta_manager::driver::router::{self, Decision};
-use gsd_meta_manager::launch_target::resolve_launch_target;
 use gsd_meta_manager::state_reader::{parse_project_state, ProjectState};
 use gsd_meta_manager::text::render_for_terminal;
 use serde_json::{json, Value};
@@ -49,39 +48,25 @@ const REASON_NO_RULE: &str = "no-rule";
 /// The `reason` when there is no phase left to route.
 const REASON_NO_TARGET: &str = "no-target";
 
-/// Resolve the project argument to a root that contains `.planning/`.
+/// Resolve the project argument to a root that contains `.planning/`, as `status` and
+/// `inbox` do ([`resolve_target`]).
 ///
-/// An existing directory with a `.planning/` subdirectory is used as it is: that
-/// is the sandbox case, where there is no registry to consult. Anything else is
-/// looked up as a registered alias (or a path inside a registered root) through
-/// the same read-only resolver the launcher uses. Neither branch creates a file.
+/// The registry is read only for a target that is not such a root itself: the sandbox
+/// has no registry. Neither way creates a file.
 fn resolve_root(target: &str, config: Option<&Path>) -> Result<PathBuf, String> {
-    let shown = || render_for_terminal(target);
-    let path = Path::new(target);
-    if path.join(".planning").is_dir() {
-        return path
-            .canonicalize()
-            .map_err(|e| format!("cannot resolve {}: {e}", shown()));
+    let (registry, cwd) = if Path::new(target).join(".planning").is_dir() {
+        (Config::default(), PathBuf::new())
+    } else {
+        let path = config.map_or_else(Config::default_path, Path::to_path_buf);
+        let registry = load_config(&path).map_err(|e| format!("{e:#}"))?;
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("cannot read the working directory: {e}"))?;
+        (registry, cwd)
+    };
+    match resolve_target(&registry, &cwd, target) {
+        Slot::Project { root, .. } => Ok(root),
+        Slot::Failed { message, .. } => Err(message),
     }
-    let config_path = config.map_or_else(Config::default_path, Path::to_path_buf);
-    let config = load_config(&config_path).map_err(|e| format!("{e:#}"))?;
-    let cwd =
-        std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?;
-    let alias = resolve_launch_target(&config, target, &cwd).map_err(|_| {
-        format!(
-            "{} is neither a directory containing .planning/ nor a registered project",
-            shown()
-        )
-    })?;
-    let root = config
-        .projects
-        .get(&alias)
-        .map(|project| project.path.clone())
-        .ok_or_else(|| format!("project {} is not in the registry", shown()))?;
-    if !root.join(".planning").is_dir() {
-        return Err(format!("{} has no .planning/ directory", shown()));
-    }
-    Ok(root.canonicalize().unwrap_or(root))
 }
 
 /// The first current-milestone roadmap phase whose verification is not goal-met.
@@ -168,21 +153,18 @@ pub fn run(project: &str, target_phase: Option<&str>, config: Option<PathBuf>) -
             // The untrusted value is escaped here, once, before it is quoted: it
             // reaches a terminal (T-29-10, T-29-13).
             let shown = render_for_terminal(target).to_string();
-            err_line(&format!(
-                "next: the target phase {shown:?} is not a single plain path \
+            let message = format!(
+                "the target phase {shown:?} is not a single plain path \
                  component, so it is refused before anything is created. A target \
                  phase is a phase number such as `20`; it may not contain a path \
                  separator, `..`, or a leading `/`"
-            ));
-            return 1;
+            );
+            return fail("next", &message);
         }
     }
     let root = match resolve_root(project, config.as_deref()) {
         Ok(root) => root,
-        Err(message) => {
-            err_line(&format!("next: {message}"));
-            return 1;
-        }
+        Err(message) => return fail("next", &message),
     };
     let state = parse_project_state(&root.join(".planning"));
     let hint = match target_phase {
