@@ -53,9 +53,15 @@ fn init_tracing() {
     let log_dir = dirs::data_local_dir()
         .map(|d| d.join("gsd-meta-manager"))
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    // The appender looks for old files first, and complains on stderr when there is no
+    // folder yet.
+    if std::fs::create_dir_all(&log_dir).is_err() {
+        return;
+    }
     let Ok(file_appender) = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix("gsd-meta-manager.log")
+        .max_log_files(14)
         .build(&log_dir)
     else {
         return;

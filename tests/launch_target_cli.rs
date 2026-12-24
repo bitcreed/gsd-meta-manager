@@ -199,6 +199,7 @@ fn an_empty_list_and_an_unknown_alias_say_how_to_go_on() {
         stdout(&list).trim_end(),
         "No projects registered. Add one: gsd-meta-manager add <path>"
     );
+    assert_eq!(stderr(&list), "", "also not about a missing log folder");
     let remove = run_bin(tmp.path(), &config, &["remove", "nope"]);
     assert_eq!(remove.status.code(), Some(1));
     assert_eq!(
@@ -248,4 +249,25 @@ fn list_survives_a_stdout_that_cannot_be_written() {
         .expect("the binary runs");
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(stderr(&out), "");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn old_log_files_are_deleted() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let logs = tmp.path().join("xdg-data/gsd-meta-manager");
+    std::fs::create_dir_all(&logs).expect("log dir");
+    std::fs::write(logs.join("notes.txt"), "mine").expect("notes");
+    for day in 1..=20 {
+        let name = format!("gsd-meta-manager.log.2026-01-{day:02}");
+        std::fs::write(logs.join(name), "old").expect("log");
+    }
+    let out = run_bin(tmp.path(), &tmp.path().join("config.json"), &["list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let files: Vec<_> = std::fs::read_dir(&logs)
+        .expect("log dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert!(files.contains(&"notes.txt".into()), "{files:?}");
+    assert_eq!(files.len(), 15, "{files:?}");
 }
