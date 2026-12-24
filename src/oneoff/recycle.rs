@@ -11,13 +11,15 @@
 //! is not an ancestor of the run's base must each be contained in a branch of the
 //! project ([`clone_preserved`]). Anything else keeps the clone and says why. `pruned`
 //! is written to `run.json` before anything is deleted (I-03), so a record with it set
-//! always lands from the tracked branch and a later scan finishes an interrupted slim.
+//! always lands from the tracked branch. The judged clone is then renamed to
+//! [`REMOVING_DIR`] in one step before it is deleted, so a clone still named `work` is
+//! always whole and judged again, and a later scan finishes an interrupted slim from
+//! what is left, without judging a half-deleted clone.
 //!
 //! Slimming is an allowlist (I-02): everything not named below is deleted, with
 //! `symlink_metadata` and `remove_dir_all`/`remove_file`, so a symlink is removed as a
 //! link and never followed.
 
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -58,8 +60,9 @@ pub const ATTEMPT_LAUNCH_KEEP_BYTES: u64 = 16 * 1024;
 /// The largest report or SUMMARY copy that is kept (I-13).
 const SMALL_FILE_MAX: u64 = 256 * 1024;
 
-/// The longest a git read in a clone may run.
-const READ_BUDGET: std::time::Duration = push::GIT_QUICK;
+/// The name a clone gets, in the directory it sits in, once it was judged and before it
+/// is deleted. Whatever carries it may go without a second look.
+const REMOVING_DIR: &str = "work.removing";
 
 /// What slimming a run came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,25 +171,21 @@ pub fn tail_cut(path: &Path, keep: u64) -> io::Result<Option<u64>> {
     Ok(Some(dropped))
 }
 
-/// `git -C <clone> <args>` in an agent-written clone: hooks off, the host's global and
-/// system config off (the same hardening `finalize` reads the clone with).
-fn clone_git(clone: &Path, args: &[&str]) -> push::GitRun {
-    let mut full: Vec<OsString> = vec!["-C".into(), clone.as_os_str().to_owned()];
-    full.extend(args.iter().map(OsString::from));
-    push::git_mirror_only(full, READ_BUDGET)
-}
-
 /// Whether deleting `clone` loses nothing (I-04): the planted-file gate is clean, and
 /// the clone's `HEAD` and every `refs/heads/*` tip is either an ancestor of `base` (the
 /// work the run started from) or contained in a branch of `project`. `Err` says what is
 /// not preserved. File reads first, then hardened reads, exactly as `finalize` does.
+///
+/// `baseline_dir` is the directory that holds the planted-file baseline of THIS clone:
+/// the run dir for `<run>/work`, the attempt dir for `<run>/land/<n>/work`. Without a
+/// baseline there the clone is judged in strict mode, which a plain clone passes.
 pub fn clone_preserved(
     project: &Path,
-    run_dir: &Path,
+    baseline_dir: &Path,
     clone: &Path,
     base: Option<&str>,
 ) -> Result<(), String> {
-    let findings = git_relevant_planted(run_dir, clone);
+    let findings = git_relevant_planted(baseline_dir, clone);
     if !findings.is_empty() {
         return Err(format!(
             "{} git-relevant planted finding(s) in the clone; its commits cannot be checked safely",
@@ -194,16 +193,18 @@ pub fn clone_preserved(
         ));
     }
     let mut tips: Vec<String> = Vec::new();
-    let head = clone_git(
+    let head = push::git_in_clone(
         clone,
         &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        push::GIT_QUICK,
     );
     if head.success && push::is_hex_sha(&head.stdout) {
         tips.push(head.stdout);
     }
-    let refs = clone_git(
+    let refs = push::git_in_clone(
         clone,
         &["for-each-ref", "--format=%(objectname)", "refs/heads/"],
+        push::GIT_QUICK,
     );
     if !refs.success {
         return Err(format!(
@@ -219,7 +220,13 @@ pub fn clone_preserved(
     }
     for tip in tips {
         if let Some(base) = base {
-            if clone_git(clone, &["merge-base", "--is-ancestor", &tip, base]).success {
+            if push::git_in_clone(
+                clone,
+                &["merge-base", "--is-ancestor", &tip, base],
+                push::GIT_QUICK,
+            )
+            .success
+            {
                 continue;
             }
         }
@@ -245,14 +252,62 @@ pub fn clone_preserved(
     Ok(())
 }
 
-/// Remove `path` without following a symlink.
-fn remove_entry(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
+/// Remove `path` without following a symlink. A tree with read-only directories in it (a
+/// module cache an agent's build left) is made writable once and removed then.
+pub(crate) fn remove_entry(path: &Path) -> io::Result<()> {
+    if !is_real_dir(path) {
+        return fs::remove_file(path);
     }
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            make_dirs_writable(path)?;
+            fs::remove_dir_all(path)
+        }
+        done => done,
+    }
+}
+
+/// Whether `path` is a directory itself, not a link to one.
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+/// Give every real directory in the tree at `root` u+rwx. Links are not followed.
+fn make_dirs_writable(root: &Path) -> io::Result<()> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let meta = fs::symlink_metadata(&dir)?;
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode | 0o700))?;
+        }
+        stack.extend(fs::read_dir(&dir)?.flatten().map(|e| e.path()));
+    }
+    Ok(())
+}
+
+/// Rename a clone that may go to [`REMOVING_DIR`] beside it, replacing an older leftover
+/// of that name, and return the new path. The caller deletes it.
+fn set_aside(clone: &Path) -> io::Result<PathBuf> {
+    let aside = clone.with_file_name(REMOVING_DIR);
+    if fs::symlink_metadata(&aside).is_ok() {
+        remove_entry(&aside)?;
+    }
+    fs::rename(clone, &aside)?;
+    Ok(aside)
+}
+
+/// Delete the clone `<dir>/work`, if there is one, by way of [`set_aside`]. Only for a
+/// clone that was judged, or whose work landed.
+fn remove_clone_in(dir: &Path) -> io::Result<()> {
+    let clone = dir.join(WORK_DIR);
+    if !is_real_dir(&clone) {
+        return Ok(());
+    }
+    remove_entry(&set_aside(&clone)?)
 }
 
 /// Keep only the regular, small `report.json` of a `report/` directory.
@@ -276,6 +331,7 @@ fn slim_report_dir(dir: &Path) -> io::Result<()> {
 /// Slim one resolver attempt dir: its small files stay (stream tail, launch log tail,
 /// report), everything else (the land clone included) goes.
 fn slim_attempt(dir: &Path) -> io::Result<()> {
+    remove_clone_in(dir)?;
     for entry in fs::read_dir(dir)?.flatten() {
         let path = entry.path();
         let name = entry.file_name();
@@ -343,8 +399,29 @@ pub fn slim_run(project: &Path, run_id: &str, note: &str) -> SlimOutcome {
     outcome
 }
 
+/// Whether slimming keeps the top-level entry `name` of a run dir (I-02).
+fn slim_keeps(run_dir: &Path, name: &str) -> bool {
+    match name {
+        REPORT_SUBDIR | RUN_FILE | LAND_DIR | LAND_LOCK_FILE | RUN_LOCK_FILE => true,
+        INJECTIONS_FILE | KEPT_SUMMARY_FILE | STREAM_FILE | LAUNCH_LOG => {
+            fs::symlink_metadata(run_dir.join(name)).is_ok_and(|m| m.file_type().is_file())
+        }
+        _ => false,
+    }
+}
+
+/// Whether the run dir holds anything a finished slim would have removed.
+fn has_leftovers(run_dir: &Path) -> bool {
+    fs::read_dir(run_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| !slim_keeps(run_dir, &entry.file_name().to_string_lossy()))
+}
+
 /// [`slim_run`]'s work. The caller holds the run's land lock. `require_landing` demands a
-/// recorded merge or push (a landed run); crash recovery passes `false`.
+/// recorded merge or push (a landed run), or a slim that already began (`pruned` is set);
+/// crash recovery passes `false`.
 pub(crate) fn slim_locked(
     project: &Path,
     view: &OneoffView,
@@ -356,7 +433,7 @@ pub(crate) fn slim_locked(
         return SlimOutcome::Skipped("the run may still be live".to_owned());
     }
     let merged = record.landed.iter().any(|l| l.kind.puts_work_on_target());
-    if require_landing && record.landed.is_empty() {
+    if require_landing && record.landed.is_empty() && record.pruned.is_none() {
         return SlimOutcome::Skipped("the run has not landed".to_owned());
     }
     let run_dir = &view.run_dir;
@@ -396,6 +473,16 @@ pub(crate) fn slim_locked(
 
     let mut notes: Vec<String> = Vec::new();
     let failed = |what: &str, e: io::Error| SlimOutcome::Skipped(format!("{what}: {e}"));
+    // From here on `work` is gone in one step: a slim cut short below is finished without
+    // judging a half-deleted clone.
+    let aside = if has_clone {
+        match set_aside(&clone) {
+            Ok(aside) => Some(aside),
+            Err(e) => return failed("set the clone aside", e),
+        }
+    } else {
+        None
+    };
     for (file, keep) in [
         (STREAM_FILE, STREAM_KEEP_BYTES),
         (LAUNCH_LOG, LAUNCH_KEEP_BYTES),
@@ -429,11 +516,11 @@ pub(crate) fn slim_locked(
             } else if named.iter().any(|n| *n == format!("{LAND_DIR}/{name}")) {
                 slim_attempt(&path)
             } else if merged {
-                remove_entry(&path)
+                remove_clone_in(&path).and_then(|()| remove_entry(&path))
             } else {
                 let attempt_clone = path.join(WORK_DIR);
                 let safe = !attempt_clone.exists()
-                    || clone_preserved(project, run_dir, &attempt_clone, updated.head.as_deref())
+                    || clone_preserved(project, &path, &attempt_clone, updated.head.as_deref())
                         .map_err(|why| {
                             notes.push(format!("kept the resolver clone {LAND_DIR}/{name}: {why}"));
                         })
@@ -450,14 +537,14 @@ pub(crate) fn slim_locked(
         }
     }
 
-    // The clone goes before anything else: its planted-file baseline (deleted below)
-    // is what a retried slim would need to judge it.
-    if has_clone {
-        if let Err(e) = remove_entry(&clone) {
+    // Its planted-file baseline goes with the sweep below: a clone that was set aside is
+    // never judged again.
+    if let Some(aside) = &aside {
+        if let Err(e) = remove_entry(aside) {
             return failed("remove the clone", e);
         }
     }
-    // The top level is an allowlist (I-02).
+    // The top level is an allowlist (I-02), an older interrupted slim's leftovers included.
     let entries = match fs::read_dir(run_dir) {
         Ok(entries) => entries,
         Err(e) => return failed("read the run dir", e),
@@ -465,12 +552,12 @@ pub(crate) fn slim_locked(
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let regular = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
-        let result = match name.as_str() {
-            REPORT_SUBDIR => slim_report_dir(&path),
-            RUN_FILE | LAND_DIR | LAND_LOCK_FILE | RUN_LOCK_FILE => Ok(()),
-            INJECTIONS_FILE | KEPT_SUMMARY_FILE | STREAM_FILE | LAUNCH_LOG if regular => Ok(()),
-            _ => remove_entry(&path),
+        let result = if name == REPORT_SUBDIR {
+            slim_report_dir(&path)
+        } else if slim_keeps(run_dir, &name) {
+            Ok(())
+        } else {
+            remove_entry(&path)
         };
         if let Err(e) = result {
             return failed(&format!("remove {name}"), e);
@@ -574,16 +661,24 @@ pub(crate) fn retention_picks(newest_first: &[Aging], days: i64, max: usize) -> 
         .collect()
 }
 
-/// Why a finished run is slimmed now, if it is (pure, D-B): it landed (before this
-/// change, or its slim was cut short). A run that a successor continues is not slimmed
-/// here: it waits for a landing in its chain, which closes it out through
-/// [`contained_candidate`] (quick 261103-qqm, I-03).
+/// Whether retention could remove a record of this age at this rank (0 is the newest
+/// finished one). Only then is it worth asking git about the record's branch.
+pub(crate) fn past_retention(age_days: i64, rank: usize) -> bool {
+    age_days > RETENTION_DAYS || rank >= RETENTION_MAX_FINISHED
+}
+
+/// Why a finished run is slimmed now, if it is (pure, D-B): its slim began (`pruned` is
+/// set) and was cut short, so `leftovers` ([`has_leftovers`]) are still there, or it
+/// landed and was never slimmed. A slim that began is finished with or without a landing: a
+/// crash-recovered run has none. A run that a successor continues is not slimmed here: it
+/// waits for a landing in its chain, which closes it out through [`contained_candidate`]
+/// (quick 261103-qqm, I-03).
 pub(crate) fn leftover_slim_note(
     record: &super::store::RunRecord,
-    clone_present: bool,
+    leftovers: bool,
 ) -> Option<String> {
-    if record.pruned.is_some() && !clone_present {
-        return None;
+    if let Some(pruned) = &record.pruned {
+        return leftovers.then(|| pruned.note.clone());
     }
     let landing = record.landed.last()?;
     Some(match landing.kind {
@@ -619,6 +714,21 @@ pub struct RecycleReport {
 }
 
 impl RecycleReport {
+    /// Record what slimming the run `id` came to.
+    fn note_slim(&mut self, id: &str, outcome: SlimOutcome) {
+        match outcome {
+            SlimOutcome::Slimmed { notes, .. } => {
+                self.slimmed += 1;
+                self.warnings.extend(notes);
+            }
+            SlimOutcome::Kept(why) => {
+                self.kept_clones += 1;
+                self.warnings.push(format!("{id}: kept the clone: {why}"));
+            }
+            SlimOutcome::Skipped(why) => self.warnings.push(format!("{id}: {why}")),
+        }
+    }
+
     /// One line naming what was done, or `None` when nothing was.
     pub fn summary(&self) -> Option<String> {
         let parts: Vec<String> = [
@@ -674,7 +784,11 @@ fn remove_run_dir(project_dir: &Path, id: &str) -> Result<(), String> {
             run_dir.display()
         ));
     }
-    fs::remove_dir_all(&canonical).map_err(|e| format!("remove {}: {e}", canonical.display()))
+    // The callers judged the clone, or there is none: a removal cut short must not leave
+    // half a clone to judge.
+    remove_clone_in(&canonical)
+        .and_then(|()| remove_entry(&canonical))
+        .map_err(|e| format!("remove {}: {e}", canonical.display()))
 }
 
 /// Whether a lock file may be treated as free: absent or not held.
@@ -733,19 +847,9 @@ fn tend_run(project: &Path, project_dir: &Path, view: &OneoffView, report: &mut 
             return;
         }
     }
-    let clone_present = fs::symlink_metadata(run_dir.join(WORK_DIR)).is_ok();
-    if let Some(note) = leftover_slim_note(&view.record, clone_present) {
-        match slim_run(project, &id, &note) {
-            SlimOutcome::Slimmed { notes, .. } => {
-                report.slimmed += 1;
-                report.warnings.extend(notes);
-            }
-            SlimOutcome::Kept(why) => {
-                report.kept_clones += 1;
-                report.warnings.push(format!("{id}: kept the clone: {why}"));
-            }
-            SlimOutcome::Skipped(why) => report.warnings.push(format!("{id}: {why}")),
-        }
+    let leftovers = view.record.pruned.is_some() && has_leftovers(run_dir);
+    if let Some(note) = leftover_slim_note(&view.record, leftovers) {
+        report.note_slim(&id, slim_run(project, &id, &note));
         return;
     }
     tidy_finished(project, view, report);
@@ -899,22 +1003,8 @@ fn tend_contained(
         "{id}: its head is already in {branch}; recorded as landed"
     ));
     if let Some(view) = read_view(project_dir, id) {
-        match slim_locked(
-            project,
-            &view,
-            &format!("removed after landing in {branch}"),
-            true,
-        ) {
-            SlimOutcome::Slimmed { notes, .. } => {
-                report.slimmed += 1;
-                report.warnings.extend(notes);
-            }
-            SlimOutcome::Kept(why) => {
-                report.kept_clones += 1;
-                report.warnings.push(format!("{id}: kept the clone: {why}"));
-            }
-            SlimOutcome::Skipped(why) => report.warnings.push(format!("{id}: {why}")),
-        }
+        let note = format!("removed after landing in {branch}");
+        report.note_slim(id, slim_locked(project, &view, &note, true));
     }
     drop(lock);
     true
@@ -970,10 +1060,18 @@ fn tidy_finished(project: &Path, view: &OneoffView, report: &mut RecycleReport) 
     for entry in fs::read_dir(&land).into_iter().flatten().flatten() {
         let clone = entry.path().join(WORK_DIR);
         let is_attempt = entry.file_name().to_string_lossy().parse::<u32>().is_ok()
-            && fs::symlink_metadata(entry.path()).is_ok_and(|m| m.file_type().is_dir());
-        if is_attempt && fs::symlink_metadata(&clone).is_ok_and(|m| m.file_type().is_dir()) {
-            match clone_preserved(project, run_dir, &clone, view.record.head.as_deref()) {
-                Ok(()) => remove(&clone),
+            && is_real_dir(&entry.path());
+        if is_attempt {
+            // Set aside by a removal that was cut short: judged then, not again.
+            remove(&entry.path().join(REMOVING_DIR));
+        }
+        if is_attempt && is_real_dir(&clone) {
+            match clone_preserved(project, &entry.path(), &clone, view.record.head.as_deref()) {
+                Ok(()) => {
+                    if remove_clone_in(&entry.path()).is_ok() {
+                        removed.set(removed.get() + 1);
+                    }
+                }
                 Err(why) => report.warnings.push(format!(
                     "{id}: kept the resolver clone {}: {why}",
                     entry.file_name().to_string_lossy()
@@ -1047,17 +1145,8 @@ fn recover_dead(project: &Path, project_dir: &Path, id: &str, report: &mut Recyc
     let Some(view) = read_view(project_dir, id) else {
         return;
     };
-    match slim_locked(project, &view, "removed after crash recovery", false) {
-        SlimOutcome::Slimmed { notes, .. } => {
-            report.slimmed += 1;
-            report.warnings.extend(notes);
-        }
-        SlimOutcome::Kept(why) => {
-            report.kept_clones += 1;
-            report.warnings.push(format!("{id}: kept the clone: {why}"));
-        }
-        SlimOutcome::Skipped(why) => report.warnings.push(format!("{id}: {why}")),
-    }
+    let slim = slim_locked(project, &view, "removed after crash recovery", false);
+    report.note_slim(id, slim);
     drop(lock);
 }
 
@@ -1110,7 +1199,7 @@ fn tend_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recycl
             return;
         }
         if clone_preserved(project, &dir, &work, None).is_err() {
-            let tip = clone_git(
+            let tip = push::git_in_clone(
                 &work,
                 &[
                     "rev-parse",
@@ -1118,6 +1207,7 @@ fn tend_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recycl
                     "--quiet",
                     &format!("{}^{{commit}}", tracked_ref(id)),
                 ],
+                push::GIT_QUICK,
             );
             if tip.success && push::is_hex_sha(&tip.stdout) {
                 match track_branch(project, &work, id, &tip.stdout) {
@@ -1153,17 +1243,21 @@ fn age_out(project: &Path, project_dir: &Path, report: &mut RecycleReport) {
     let agings: Vec<Aging> = read_runs_in(project_dir, None)
         .into_iter()
         .filter(|v| v.live == LiveState::Finished)
-        .map(|v| {
+        .enumerate()
+        .map(|(rank, v)| {
             let id = v.record.run_id.clone();
-            let clone = fs::symlink_metadata(v.run_dir.join(WORK_DIR)).is_ok();
-            let branch = ref_commit(project, &tracked_ref(&id)).is_some();
             let stamp = v.record.ended_at.as_deref().unwrap_or(&v.record.started_at);
             let age_days = chrono::DateTime::parse_from_rfc3339(stamp)
                 .map(|t| (now - t.with_timezone(&Utc)).num_days())
                 .unwrap_or(0);
+            // git is asked last, and only about a record that could go.
+            let clean = past_retention(age_days, rank)
+                && !v.landing
+                && fs::symlink_metadata(v.run_dir.join(WORK_DIR)).is_err()
+                && ref_commit(project, &tracked_ref(&id)).is_none();
             Aging {
                 run_id: id,
-                clean: !v.landing && !clone && !branch,
+                clean,
                 age_days,
             }
         })
@@ -1190,6 +1284,7 @@ fn age_out(project: &Path, project_dir: &Path, report: &mut RecycleReport) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Mode, BRANCH_PREFIX};
     use super::*;
     use std::path::PathBuf;
 
@@ -1313,6 +1408,36 @@ mod tests {
     }
 
     #[test]
+    fn settling_a_clone_with_a_finding_records_nothing_from_it() {
+        let (_root, project, run_dir, clone, base) = fixture();
+        let mut record = super::super::store::tests::record();
+        record.base = Some(base);
+        let id = record.run_id.clone();
+        git(
+            &clone,
+            &["switch", "-q", "-c", &format!("{BRANCH_PREFIX}{id}")],
+        );
+        fs::write(clone.join("b.txt"), "b").unwrap();
+        git(&clone, &["add", "-A"]);
+        git(&clone, &["commit", "-qm", "work"]);
+        fs::write(clone.join(".gitattributes"), "* text=auto\n").unwrap();
+        settle_work(&project, &run_dir, &clone, &id, Mode::Quick, &mut record);
+        assert_eq!(record.head, None, "the clone was read");
+        assert_eq!(record.commits, None);
+        assert!(record.changed_files.is_empty(), "{record:?}");
+        assert_eq!(record.tracked_branch, None);
+        assert_eq!(ref_commit(&project, &tracked_ref(&id)), None);
+        let note = record.tracking_note.clone().unwrap_or_default();
+        assert!(note.contains("planted"), "{note}");
+        // The same clone without the finding is read and tracked.
+        fs::remove_file(clone.join(".gitattributes")).unwrap();
+        settle_work(&project, &run_dir, &clone, &id, Mode::Quick, &mut record);
+        assert!(record.head.is_some());
+        assert_eq!(record.commits, Some(1));
+        assert_eq!(record.tracked_branch, Some(tracked_ref(&id)));
+    }
+
+    #[test]
     fn sizes_read_in_kib_and_mib() {
         assert_eq!(human_size(0), "1 KiB");
         assert_eq!(human_size(2048), "2 KiB");
@@ -1388,6 +1513,15 @@ mod tests {
         assert_eq!(retention_picks(&list, 30, 3), ["c", "d", "f"]);
         // A record with a clone or a branch (not clean) is never picked, however old.
         assert!(retention_picks(&[aging("x", false, 400)], 30, 0).is_empty());
+    }
+
+    #[test]
+    fn only_old_or_surplus_records_are_checked_for_a_branch() {
+        assert!(!past_retention(1, 0));
+        assert!(!past_retention(RETENTION_DAYS, 0));
+        assert!(past_retention(RETENTION_DAYS + 1, 0));
+        assert!(!past_retention(1, RETENTION_MAX_FINISHED - 1));
+        assert!(past_retention(1, RETENTION_MAX_FINISHED));
     }
 
     #[test]
@@ -1514,6 +1648,75 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_slim_is_finished_by_a_later_scan() {
+        let (_root, project, run_dir, clone, base) = fixture();
+        let mut view = landed_view(&run_dir, &base);
+        // A crash-recovered run: slimmed without a landing, and cut short after its clone
+        // was renamed and partly deleted.
+        view.record.landed.clear();
+        view.record.pruned = Some(Pruned {
+            at: "t".to_owned(),
+            note: "removed after crash recovery".to_owned(),
+        });
+        fs::rename(&clone, run_dir.join(REMOVING_DIR)).unwrap();
+        fs::remove_dir_all(run_dir.join("work.removing/.git")).unwrap();
+        fs::create_dir(run_dir.join("agent-config")).unwrap();
+        fs::write(run_dir.join("stream.jsonl"), "{}\n").unwrap();
+        assert!(has_leftovers(&run_dir));
+        let note = leftover_slim_note(&view.record, has_leftovers(&run_dir));
+        assert_eq!(note.as_deref(), Some("removed after crash recovery"));
+        let outcome = slim_locked(&project, &view, "removed after crash recovery", true);
+        assert!(
+            matches!(outcome, SlimOutcome::Slimmed { .. }),
+            "{outcome:?}"
+        );
+        let mut names: Vec<String> = fs::read_dir(&run_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["run.json", "stream.jsonl"]);
+        assert_eq!(
+            leftover_slim_note(&view.record, has_leftovers(&run_dir)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_pruned_run_with_an_intact_clone_is_judged_again() {
+        let (_root, project, run_dir, clone, base) = fixture();
+        git(&clone, &["switch", "-q", "-c", "gsd-oneoff/x"]);
+        fs::write(clone.join("b.txt"), "b").unwrap();
+        git(&clone, &["add", "-A"]);
+        git(&clone, &["commit", "-qm", "work"]);
+        let mut view = landed_view(&run_dir, &base);
+        view.record.pruned = Some(Pruned {
+            at: "t".to_owned(),
+            note: "n".to_owned(),
+        });
+        let outcome = slim_locked(&project, &view, "n", true);
+        assert!(matches!(outcome, SlimOutcome::Kept(_)), "{outcome:?}");
+        assert!(clone.join("b.txt").is_file(), "nothing was deleted");
+        assert!(run_dir.join("planted-baseline.json").is_file());
+    }
+
+    #[test]
+    fn an_attempts_half_deleted_clone_goes_without_a_second_look() {
+        let (_root, project, run_dir, _clone, base) = fixture();
+        let mut view = landed_view(&run_dir, &base);
+        view.record.landed.clear();
+        let attempt = run_dir.join("land/1");
+        fs::create_dir_all(attempt.join("work.removing/src")).unwrap();
+        fs::write(attempt.join("launch.log"), "x\n").unwrap();
+        let mut report = RecycleReport::default();
+        tidy_finished(&project, &view, &mut report);
+        assert!(!attempt.join(REMOVING_DIR).exists());
+        assert!(attempt.join("launch.log").is_file());
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    #[test]
     fn a_resolver_clone_of_an_unlanded_run_goes_only_when_its_commits_are_preserved() {
         let (_root, project, run_dir, _clone, base) = fixture();
         let mut view = landed_view(&run_dir, &base);
@@ -1600,6 +1803,73 @@ mod tests {
         assert!(!land_clone.exists(), "the preservation is obsolete");
         assert!(attempt.is_dir(), "the attempt dir stays");
         assert!(second.warnings.is_empty(), "{:?}", second.warnings);
+    }
+
+    #[test]
+    fn a_clone_with_a_read_only_directory_is_removed() {
+        let (root, project, run_dir, clone, base) = fixture();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        // A build cache that is ignored by git, holds a read-only directory and a link to
+        // a read-only directory outside the clone.
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("f"), "x").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o555)).unwrap();
+        let cache = clone.join("cache/mod");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("f"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, cache.join("link")).unwrap();
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o555)).unwrap();
+        let outcome = slim_locked(&project, &landed_view(&run_dir, &base), "n", true);
+        assert!(
+            matches!(outcome, SlimOutcome::Slimmed { .. }),
+            "{outcome:?}"
+        );
+        assert!(!clone.exists());
+        assert_eq!(mode(&outside), 0o555, "a link was followed");
+        assert!(outside.join("f").is_file());
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_resolver_clone_is_judged_against_its_own_baseline() {
+        let (_root, project, run_dir, _clone, base) = fixture();
+        let mut view = landed_view(&run_dir, &base);
+        view.record.landed.clear();
+        // The project moved to another branch after the run's clone was made, so the land
+        // clone's config names another branch than the run's baseline has.
+        git(&project, &["switch", "-q", "-c", "other"]);
+        for (attempt, with_baseline) in [("land/1", false), ("land/2", true)] {
+            let attempt = run_dir.join(attempt);
+            fs::create_dir_all(&attempt).unwrap();
+            let land_clone = attempt.join("work");
+            git(
+                &run_dir,
+                &[
+                    "clone",
+                    "-q",
+                    "--no-hardlinks",
+                    &project.display().to_string(),
+                    &land_clone.display().to_string(),
+                ],
+            );
+            assert_ne!(
+                fs::read(run_dir.join("work/.git/config")).unwrap(),
+                fs::read(land_clone.join(".git/config")).unwrap(),
+                "the two clones' configs differ"
+            );
+            if with_baseline {
+                push::planted::save_baseline_if_absent(
+                    &attempt,
+                    &push::planted::snapshot(&land_clone),
+                )
+                .unwrap();
+            }
+            let mut report = RecycleReport::default();
+            tidy_finished(&project, &view, &mut report);
+            assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+            assert!(!land_clone.exists(), "baseline: {with_baseline}");
+        }
     }
 
     fn chain_record(

@@ -13,6 +13,7 @@ use std::ffi::OsString;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::merge::clean_text;
 use super::stream::{StreamEvent, UsageTokens};
 
 /// The agent CLI a one-off runs.
@@ -276,14 +277,6 @@ const EVENT_LINE_MAX: usize = 200;
 /// The longest tool argument summary (characters).
 const TOOL_SUMMARY_MAX: usize = 100;
 
-/// `text` on one line: control characters become spaces, cut to `max` characters.
-fn one_line(text: &str, max: usize) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(max)
-        .collect()
-}
-
 /// `text` cut to `max` characters, newlines and tabs kept, other control characters
 /// replaced.
 fn bounded_text(text: &str, max: usize) -> String {
@@ -334,7 +327,7 @@ fn summarize_tool(name: &str, input: &Value) -> String {
                 .filter_map(Value::as_str)
                 .find(|s| s.chars().count() <= 200)
         });
-    chosen.map_or_else(String::new, |s| one_line(s, TOOL_SUMMARY_MAX))
+    chosen.map_or_else(String::new, |s| clean_text(s, TOOL_SUMMARY_MAX))
 }
 
 /// The text of a message `content` that is a string or an array of text blocks.
@@ -428,7 +421,7 @@ fn classify_claude_system(value: &Value) -> StreamEvent {
         v.get("task_id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .map(|s| one_line(s, 80))
+            .map(|s| clean_text(s, 80))
     };
     match subtype.as_str() {
         "background_tasks_changed" => match value.get("tasks").and_then(Value::as_array) {
@@ -488,7 +481,7 @@ fn classify_claude(line: &str) -> Vec<StreamEvent> {
                             }
                         }
                         Some("tool_use") => {
-                            let name = one_line(
+                            let name = clean_text(
                                 block.get("name").and_then(Value::as_str).unwrap_or("tool"),
                                 40,
                             );
@@ -514,8 +507,8 @@ fn classify_claude(line: &str) -> Vec<StreamEvent> {
                 let n = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
                 events.push(StreamEvent::Usage {
                     sub,
-                    message_id: one_line(id, 80),
-                    model: one_line(
+                    message_id: clean_text(id, 80),
+                    model: clean_text(
                         message.get("model").and_then(Value::as_str).unwrap_or(""),
                         80,
                     ),
@@ -564,7 +557,7 @@ fn classify_claude(line: &str) -> Vec<StreamEvent> {
                     events.push(StreamEvent::ToolResult {
                         sub,
                         is_error: block.get("is_error").and_then(Value::as_bool) == Some(true),
-                        first_line: one_line(text.lines().next().unwrap_or(""), EVENT_LINE_MAX),
+                        first_line: clean_text(text.lines().next().unwrap_or(""), EVENT_LINE_MAX),
                         lines: text.lines().count(),
                     });
                 }

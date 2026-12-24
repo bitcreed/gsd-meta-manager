@@ -20,6 +20,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::cancel::{StopKind, StopRecord};
+use super::merge::clean_text;
 use super::report::{Report, ReportStatus, MAX_HEADLINE};
 use super::{AgentOutcome, Mode, TaskSpec, RUN_ID_PREFIX};
 
@@ -517,10 +518,7 @@ pub fn valid_oneoff_run_id(id: &str) -> bool {
 
 /// `text` cut to `max` characters, with control characters replaced by spaces.
 fn fit(text: &str, max: usize) -> String {
-    let cleaned: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
+    let cleaned = clean_text(text, usize::MAX);
     if cleaned.chars().count() <= max {
         return cleaned;
     }

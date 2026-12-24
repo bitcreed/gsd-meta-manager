@@ -62,16 +62,16 @@ use super::cancel::{
 };
 use super::inbox::{ensure_inbox, pause_outcome_since, InjectionKind, InjectionOutcome};
 use super::land::{git_relevant_planted, landing_in_progress, track_branch};
-use super::merge::MIN_RESOLVER_BUDGET_USD;
+use super::merge::{clean_text, MIN_RESOLVER_BUDGET_USD};
 use super::report::{read_validated, ReportStatus};
 use super::resolve::{merge_master_into_run, ResumeMergeJob};
 use super::resume::{ResumeFrom, ResumeSpec};
 use super::runtime::{AgentRuntime, HostEnd};
 use super::session::{grace_from_env, idle_settle_from_env, Supervisor};
 use super::store::{
-    live_lock_path, mint_run_id, oneoff_root, project_dir_for, project_dir_in, resolve_run,
-    rfc3339, run_lock_path, summary_path_from, synthesize, valid_oneoff_run_id, write_record,
-    RecordStatus, ReportSource, RunPick, RunRecord, SandboxRecord, MAX_CHANGED_FILES,
+    live_lock_path, mint_run_id, oneoff_root, project_dir_for, project_dir_in, read_record,
+    resolve_run, rfc3339, run_lock_path, summary_path_from, synthesize, valid_oneoff_run_id,
+    write_record, RecordStatus, ReportSource, RunPick, RunRecord, SandboxRecord, MAX_CHANGED_FILES,
 };
 use super::stream::spend_of_file;
 use super::todos::{valid_todo_file_name, PENDING_REL};
@@ -355,13 +355,6 @@ struct Ctx<'a> {
     user_stop: &'a AtomicBool,
 }
 
-/// One hardened `git` in the clone, with the host's global and system config off.
-fn git_read(work: &Path, args: &[&str]) -> push::GitRun {
-    let mut full = vec![OsString::from("-C"), work.as_os_str().to_owned()];
-    full.extend(args.iter().map(OsString::from));
-    push::git_mirror_only(full, READ_BUDGET)
-}
-
 /// Clone, sandbox, spawn, wait and finalize. Errors are recorded by the caller.
 fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherError> {
     let opts = ctx.opts;
@@ -423,7 +416,11 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
         return Err(step("clone the project")(clone.last_error));
     }
     let branch = format!("{BRANCH_PREFIX}{}", ctx.run_id);
-    let switch = git_read(&work, &["switch", "--quiet", "-c", &branch, &base]);
+    let switch = push::git_in_clone(
+        &work,
+        &["switch", "--quiet", "-c", &branch, &base],
+        READ_BUDGET,
+    );
     if !switch.success {
         return Err(step("create the work branch")(switch.last_error));
     }
@@ -468,12 +465,8 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
         }
     }
     // klf I-20: what the resume merge cost comes off the budget the agent session gets.
-    let budget_usd = opts.max_budget_usd - record.spend_usd.unwrap_or(0.0);
-    if budget_usd < MIN_RESOLVER_BUDGET_USD {
-        return Err(LauncherError::InvalidRun {
-            detail: "no budget left after the resume merge".to_owned(),
-        });
-    }
+    let budget_usd = session_budget(opts.max_budget_usd, record.spend_usd.unwrap_or(0.0))
+        .map_err(|detail| LauncherError::InvalidRun { detail })?;
     let prompt = match &old {
         Some(old) => resume_prompt(ctx, record, old, &work),
         None => prompt::build(opts.mode, &opts.task, ctx.run_id),
@@ -547,6 +540,21 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
         pause_end_with_report(session.end, report_status),
     );
     write_record(run_dir, record).map_err(|e| io_error("write run.json", e))
+}
+
+/// The budget of the agent session (pure): all of `max_usd` while the run has spent
+/// nothing, however small it is (`validate` demands more than 0); otherwise what a resume
+/// merge's resolver left, refused when that is too little to work with.
+fn session_budget(max_usd: f64, spent_usd: f64) -> Result<f64, String> {
+    if spent_usd <= 0.0 {
+        return Ok(max_usd);
+    }
+    let left = max_usd - spent_usd;
+    if left >= MIN_RESOLVER_BUDGET_USD {
+        Ok(left)
+    } else {
+        Err("no budget left after the resume merge".to_owned())
+    }
 }
 
 /// A delivered pause ends the run `Paused` only when the agent answered it with a
@@ -653,7 +661,7 @@ fn resume_master(
         Ok(None) => {
             record.warnings.push(format!(
                 "the checkout's tip on {} is already in the run's head; nothing was merged",
-                clean(&branch, 100)
+                clean_text(&branch, 100)
             ));
             Ok(false)
         }
@@ -672,7 +680,7 @@ fn resume_master(
             record.resume_merge = Some(failure);
             Err(invalid(format!(
                 "the merge of {} into the run's branch failed before the session: {why}",
-                clean(&branch, 100)
+                clean_text(&branch, 100)
             )))
         }
     }
@@ -688,7 +696,11 @@ fn resume_prompt(
     let old_record = &old.record;
     let commit_lines: Vec<String> = match (&old_record.base, &old_record.head) {
         (Some(base), Some(head)) => {
-            let log = git_read(work, &["log", "--format=%h %s", &format!("{base}..{head}")]);
+            let log = push::git_in_clone(
+                work,
+                &["log", "--format=%h %s", &format!("{base}..{head}")],
+                READ_BUDGET,
+            );
             if log.success {
                 log.stdout.lines().take(50).map(str::to_owned).collect()
             } else {
@@ -1092,14 +1104,6 @@ fn send_signal(containment: &Containment, signal: &str) {
     }
 }
 
-/// `text` with control characters replaced and cut to `max` characters.
-fn clean(text: &str, max: usize) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(max)
-        .collect()
-}
-
 /// The host-side end of a run (C-13, C-14): the outcome, the re-validated report or
 /// a synthesized one, and the commit range read from the clone with hardened git.
 fn finalize(
@@ -1122,7 +1126,7 @@ fn finalize(
             let reason = if report_dir.join(REPORT_FILE).symlink_metadata().is_err() {
                 "the agent wrote no report".to_owned()
             } else {
-                format!("the agent's report was refused: {}", clean(&why, 200))
+                format!("the agent's report was refused: {}", clean_text(&why, 200))
             };
             record.report = Some(synthesize(&outcome, opts.max_budget_usd, opts.cap_minutes));
             record.report_source = Some(ReportSource::Synthesized { reason });
@@ -1146,11 +1150,13 @@ fn finalize(
 }
 
 /// Derive the work facts of a run from its clone and track its branch in the project:
-/// the planted-file gate (file reads only, before any git touches the clone), then the
-/// tip, the commit count, the changed files and the SUMMARY path read with hardened git,
-/// then `track_branch` for a run with commits and a clean gate. A tracking failure is a
-/// `tracking_note`, never an error. Used by `finalize` and by crash recovery (quick
-/// 261103-o2r, D-B); the caller sets `status` and `ended_at`.
+/// the planted-file gate first (file reads only). With a git-relevant finding nothing
+/// else happens: no git runs in the clone, the head and the commits stay unrecorded and
+/// the `tracking_note` says so. Otherwise the tip, the commit count, the changed files
+/// and the SUMMARY path are read with hardened git, and `track_branch` runs for a run
+/// with commits. A tracking failure is a `tracking_note`, never an error. Used by
+/// `finalize` and by crash recovery (quick 261103-o2r, D-B); the caller sets `status` and
+/// `ended_at`.
 pub(crate) fn settle_work(
     project: &Path,
     run_dir: &Path,
@@ -1159,12 +1165,20 @@ pub(crate) fn settle_work(
     mode: Mode,
     record: &mut RunRecord,
 ) {
-    // C-05: the planted-file gate reads files only, so it runs before any git touches
-    // the clone (the tracking fetch starts `upload-pack` inside the agent's repository).
+    // C-05: the planted-file gate reads files only. It decides whether git may touch the
+    // clone at all, for the reads below and for the tracking fetch (which starts
+    // `upload-pack` inside the agent's repository).
     let planted_findings = git_relevant_planted(run_dir, work).len();
+    if planted_findings > 0 {
+        record.tracking_note = Some(format!(
+            "{planted_findings} git-relevant planted finding(s) in the clone; it was not \
+             read or tracked"
+        ));
+        return;
+    }
     // I-9: only the tip of the work branch is recorded and landed.
     let branch_ref = format!("refs/heads/{BRANCH_PREFIX}{}", run_id);
-    let head = git_read(
+    let head = push::git_in_clone(
         work,
         &[
             "rev-parse",
@@ -1172,16 +1186,18 @@ pub(crate) fn settle_work(
             "--quiet",
             &format!("{branch_ref}^{{commit}}"),
         ],
+        READ_BUDGET,
     );
     if head.success && push::is_hex_sha(&head.stdout) {
         let head = head.stdout;
         if let Some(base) = record.base.clone() {
             let range = format!("{base}..{head}");
-            let count = git_read(work, &["rev-list", "--count", &range]);
+            let count = push::git_in_clone(work, &["rev-list", "--count", &range], READ_BUDGET);
             record.commits = count.stdout.trim().parse().ok().filter(|_| count.success);
-            let diff = git_read(
+            let diff = push::git_in_clone(
                 work,
                 &["diff", "--name-status", "--no-renames", "-z", &base, &head],
+                READ_BUDGET,
             );
             let mut changes: Vec<(char, String)> = Vec::new();
             if diff.success {
@@ -1204,10 +1220,14 @@ pub(crate) fn settle_work(
             record.changed_files = changes
                 .into_iter()
                 .take(MAX_CHANGED_FILES)
-                .map(|(_, path)| clean(&path, 512))
+                .map(|(_, path)| clean_text(&path, 512))
                 .collect();
         }
-        let current = git_read(work, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+        let current = push::git_in_clone(
+            work,
+            &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            READ_BUDGET,
+        );
         if current.success && current.stdout != head {
             record.warnings.push(format!(
                 "the clone's HEAD is not the tip of {BRANCH_PREFIX}{}; only the branch tip is recorded",
@@ -1215,18 +1235,14 @@ pub(crate) fn settle_work(
             ));
         }
         record.head = Some(head.clone());
-        // C-05, C-06: the branch is tracked in the project only for a run with commits
-        // and a clean planted gate. A tracking failure is never a run failure.
-        if planted_findings > 0 {
-            record.tracking_note = Some(format!(
-                "{planted_findings} git-relevant planted finding(s) in the clone; not tracked"
-            ));
-        } else if record.commits.unwrap_or(0) == 0 {
+        // C-05, C-06: the branch is tracked in the project only for a run with commits.
+        // A tracking failure is never a run failure.
+        if record.commits.unwrap_or(0) == 0 {
             record.tracking_note = Some("the run made no commits; no branch tracked".to_owned());
         } else {
             match track_branch(project, work, run_id, &head) {
                 Ok(reference) => record.tracked_branch = Some(reference),
-                Err(note) => record.tracking_note = Some(clean(&note, 400)),
+                Err(note) => record.tracking_note = Some(clean_text(&note, 400)),
             }
         }
     } else {
@@ -1405,11 +1421,17 @@ pub enum StopOutcome {
     /// Nothing is running.
     NotRunning,
     /// The run's landing (its conflict resolver) was asked to `kind` and has ended
-    /// (klf, C-13).
+    /// without landing anything new (klf, C-13).
     LandingStopped { run_id: String, kind: StopKind },
     /// The landing was asked to `kind` and is still running; it acts on the request
-    /// itself.
+    /// itself. It may be past its last check, so this says nothing about the result.
     LandingRequested { run_id: String, kind: StopKind },
+    /// The landing put the run's work on `branch` before the request took effect.
+    LandingFinished {
+        run_id: String,
+        kind: StopKind,
+        branch: String,
+    },
 }
 
 impl StopOutcome {
@@ -1459,15 +1481,33 @@ impl StopOutcome {
             StopOutcome::NotRunning => "that one-off is not running".to_owned(),
             StopOutcome::LandingStopped { run_id, kind } => {
                 format!(
-                    "the landing of {run_id} ended after a {} request; nothing landed",
-                    kind.word()
+                    "the landing of {run_id} ended after a {} request; nothing new landed",
+                    request_word(*kind)
                 )
             }
             StopOutcome::LandingRequested { run_id, kind } => format!(
-                "the landing of {run_id} was asked to {} and is still ending; nothing will land",
-                kind.word()
+                "the landing of {run_id} got a {} request; it ends at its next check",
+                request_word(*kind)
+            ),
+            StopOutcome::LandingFinished {
+                run_id,
+                kind,
+                branch,
+            } => format!(
+                "the landing of {run_id} finished before the {} request took effect; its work \
+                 is on {branch}",
+                request_word(*kind)
             ),
         }
+    }
+}
+
+/// What the user calls a request of this kind.
+fn request_word(kind: StopKind) -> &'static str {
+    match kind {
+        StopKind::Hard => "stop",
+        StopKind::Kill => "kill",
+        StopKind::Pause => "pause",
     }
 }
 
@@ -1671,7 +1711,21 @@ pub fn stop(
     }
 }
 
-/// Ask the run's in-progress landing to stop, be killed or pause (klf, C-13, C-14).
+/// The branch a landing recorded after the first `seen` ones put the work on, read from
+/// the record as it is now. A push is no such landing; an unreadable record has none.
+fn landed_since(run_dir: &Path, seen: usize) -> Option<String> {
+    let record = read_record(run_dir).ok()?;
+    record
+        .landed
+        .iter()
+        .skip(seen)
+        .rfind(|l| l.kind.puts_work_on_target())
+        .map(|l| l.detail.clone())
+}
+
+/// Ask the run's in-progress landing to stop, be killed or pause (klf, C-13, C-14). The
+/// landing may be past its last check, so the record decides what is reported: a landing
+/// that was not in `view` yet has finished.
 fn stop_landing(
     view: &super::store::OneoffView,
     kind: StopKind,
@@ -1702,11 +1756,18 @@ fn stop_landing(
     }
     let deadline = Instant::now() + wait;
     loop {
-        if !landing_in_progress(run_dir) {
-            return Ok(StopOutcome::LandingStopped { run_id, kind });
-        }
-        if Instant::now() >= deadline {
-            return Ok(StopOutcome::LandingRequested { run_id, kind });
+        // Probed first: a landing writes the record before it lets go of the lock.
+        let free = !landing_in_progress(run_dir);
+        if free || Instant::now() >= deadline {
+            return Ok(match landed_since(run_dir, view.record.landed.len()) {
+                Some(branch) => StopOutcome::LandingFinished {
+                    run_id,
+                    kind,
+                    branch,
+                },
+                None if free => StopOutcome::LandingStopped { run_id, kind },
+                None => StopOutcome::LandingRequested { run_id, kind },
+            });
         }
         std::thread::sleep(WAIT_POLL);
     }
@@ -1889,6 +1950,16 @@ mod tests {
     }
 
     #[test]
+    fn a_small_budget_is_refused_only_after_a_resume_merge_spent_some() {
+        assert_eq!(session_budget(0.2, 0.0), Ok(0.2));
+        assert_eq!(session_budget(10.0, 1.5), Ok(8.5));
+        assert_eq!(
+            session_budget(10.0, 9.9),
+            Err("no budget left after the resume merge".to_owned())
+        );
+    }
+
+    #[test]
     fn the_report_decides_whether_a_delivered_pause_is_paused() {
         use ReportStatus::{Blocked, Done, Failed, Partial};
         assert_eq!(
@@ -1913,6 +1984,79 @@ mod tests {
                 assert_eq!(pause_end_with_report(end, report), end);
             }
         }
+    }
+
+    #[test]
+    fn a_stop_that_finds_the_landing_done_says_so() {
+        use super::super::land::take_land_lock;
+        use super::super::store::{Landing, LandingKind, LiveState, OneoffView};
+        let dir = tempfile::TempDir::new().unwrap();
+        let record = super::super::store::tests::record();
+        let id = record.run_id.clone();
+        let view = OneoffView {
+            record,
+            live: LiveState::Finished,
+            run_dir: dir.path().to_path_buf(),
+            landing: true,
+            land_attempts: Vec::new(),
+            summary_file: None,
+        };
+        let stopped = |landed: Option<LandingKind>, hold: bool| {
+            let mut now = view.record.clone();
+            now.landed.extend(
+                landed.map(|kind| Landing::plain(kind, "t".to_owned(), "topic".to_owned())),
+            );
+            write_record(dir.path(), &now).unwrap();
+            let lock = take_land_lock(dir.path(), &id).unwrap();
+            if hold {
+                let outcome = stop_landing(&view, StopKind::Hard, StopBy::Cli, Duration::ZERO);
+                drop(lock);
+                return outcome.unwrap();
+            }
+            // The landing lets go of the lock while the stop waits.
+            let request = dir.path().join(LAND_DIR);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while read_request(&request).ok().flatten().is_none()
+                        && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    drop(lock);
+                });
+                stop_landing(&view, StopKind::Hard, StopBy::Cli, Duration::from_secs(60)).unwrap()
+            })
+        };
+        for kind in [LandingKind::Merged, LandingKind::AlreadyLanded] {
+            for hold in [true, false] {
+                let outcome = stopped(Some(kind), hold);
+                assert_eq!(
+                    outcome,
+                    StopOutcome::LandingFinished {
+                        run_id: id.clone(),
+                        kind: StopKind::Hard,
+                        branch: "topic".to_owned(),
+                    }
+                );
+                assert!(outcome.message().contains("is on topic"), "{outcome:?}");
+            }
+        }
+        // Nothing new, or only a push: the work is on no branch of the project.
+        for landed in [None, Some(LandingKind::Pushed)] {
+            let outcome = stopped(landed, true);
+            assert!(
+                matches!(outcome, StopOutcome::LandingRequested { .. }),
+                "{outcome:?}"
+            );
+            let message = outcome.message();
+            assert!(message.contains("ends at its next check"), "{message}");
+            assert!(!message.contains("land "), "it promises nothing: {message}");
+        }
+        assert!(matches!(
+            stopped(None, false),
+            StopOutcome::LandingStopped { .. }
+        ));
     }
 
     #[test]

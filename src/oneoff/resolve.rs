@@ -42,8 +42,8 @@ use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
 use super::cancel::{read_request, StopKind};
 use super::land::{
-    clear_tracking_after_landing, git_relevant_planted, record_already_landed, sensitive_warning,
-    tracked_ref, update_target, LandOptions, Target,
+    clear_tracking_after_landing, git_relevant_planted, landed_paths, record_already_landed,
+    sensitive_warning, tracked_ref, update_target, LandOptions, Target,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
 use super::merge::{
@@ -64,7 +64,8 @@ use super::{LAND_DIR, LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, STREAM_FILE, WORK_
 /// The clone of a large repository may take a while.
 const CLONE_BUDGET: Duration = Duration::from_secs(600);
 
-/// The merge itself, and the user's final fast-forward.
+/// The steps that write a working tree: the checkout of the target tip in the land clone,
+/// the merge itself, and the user's final fast-forward.
 const MERGE_BUDGET: Duration = Duration::from_secs(300);
 
 /// The most conflicted files the host will check and the resolver be asked to resolve.
@@ -122,13 +123,6 @@ fn stop_reason(kind: StopKind) -> &'static str {
         StopKind::Kill => "killed by user",
         StopKind::Pause => "paused",
     }
-}
-
-/// `git -C <work> <args>` with hooks off and the host's global and system config off.
-fn wgit(work: &Path, args: &[&str]) -> push::GitRun {
-    let mut full = vec![OsString::from("-C"), work.as_os_str().to_owned()];
-    full.extend(args.iter().map(OsString::from));
-    push::git_mirror_only(full, push::GIT_QUICK)
 }
 
 /// `git -C <project> <args>` (hardened, the user's configuration on).
@@ -193,10 +187,26 @@ fn test_command_of(work: &Path) -> Option<String> {
     test_command_from(&String::from_utf8_lossy(&bytes))
 }
 
+/// Why a conflicted file cannot be handled by name: git's output is decoded lossily, so a
+/// name that is not UTF-8 arrives with U+FFFD in it and names no file on disk.
+fn undecodable(names: &[String]) -> Option<String> {
+    names
+        .iter()
+        .any(|name| name.contains(char::REPLACEMENT_CHARACTER))
+        .then(|| "file name is not UTF-8; resolve this merge by hand".to_owned())
+}
+
 /// Why `names` still conflict: the first conflicted file that is not a regular file, is
-/// too large to check or still holds a marker (I-16). A deleted file passes.
+/// too large to check or still holds a marker (I-16), or a clone that cannot be read. A
+/// deleted file passes.
 fn first_unresolved(work: &Path, names: &[String]) -> Option<String> {
-    let canonical_work = fs::canonicalize(work).ok()?;
+    if let Some(why) = undecodable(names) {
+        return Some(why);
+    }
+    let canonical_work = match fs::canonicalize(work) {
+        Ok(path) => path,
+        Err(e) => return Some(format!("the clone cannot be read: {e}")),
+    };
     for name in names {
         let shown = clean_text(name, 200);
         let relative = Path::new(name);
@@ -451,11 +461,21 @@ fn landed(
         how == MergeHow::Resolved,
         &conflicted,
     )];
+    if how == MergeHow::Resolved {
+        // The resolver may have edited more than the conflicted files.
+        let short = &merge_sha[..merge_sha.len().min(12)];
+        lines.push(format!("review it: git diff {short}^1 {short}"));
+    }
     if !land.checked_out {
         lines.push(not_checked_out_line(land.target_branch));
     }
     lines.extend(extra_line);
-    lines.extend(sensitive_warning(&record.changed_files));
+    // Everything the merge brought into the branch, the resolver's edits included; the
+    // run's recorded list only when git cannot say.
+    let paths = landed_paths(land.project, tip, merge_sha);
+    lines.extend(sensitive_warning(
+        paths.as_deref().unwrap_or(&record.changed_files),
+    ));
     lines.join("\n")
 }
 
@@ -546,9 +566,10 @@ fn attempt(
     if !clone.success {
         return fail(format!("could not clone the project: {}", clone.last_error));
     }
-    let switch = wgit(
+    let switch = push::git_in_clone(
         &work,
         &["checkout", "--quiet", "-B", land.target_branch, &tip],
+        MERGE_BUDGET,
     );
     if !switch.success {
         return fail(format!(
@@ -579,7 +600,7 @@ fn attempt(
             fetch.last_error
         ));
     }
-    if rev_of(&wgit(
+    if rev_of(&push::git_in_clone(
         &work,
         &[
             "rev-parse",
@@ -587,6 +608,7 @@ fn attempt(
             "--quiet",
             &format!("{reference}^{{commit}}"),
         ],
+        push::GIT_QUICK,
     ))
     .as_deref()
         != Some(land.head)
@@ -601,7 +623,7 @@ fn attempt(
         .map(|r| r.headline.as_str())
         .unwrap_or_default();
     let subject = merge_message(land.run_id, headline);
-    let merge = wgit(
+    let merge = push::git_in_clone(
         &work,
         &[
             "-c",
@@ -615,13 +637,15 @@ fn attempt(
             &subject,
             land.head,
         ],
+        MERGE_BUDGET,
     );
     let how;
     let names;
     if merge.success {
-        let head_now = rev_of(&wgit(
+        let head_now = rev_of(&push::git_in_clone(
             &work,
             &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            push::GIT_QUICK,
         ));
         if head_now.as_deref() == Some(tip.as_str()) {
             return Step::AlreadyLanded { tip };
@@ -630,7 +654,7 @@ fn attempt(
         names = Vec::new();
         log_line(&dir, "the merge was clean");
     } else {
-        let unmerged = wgit(&work, &["ls-files", "-u", "-z"]);
+        let unmerged = push::git_in_clone(&work, &["ls-files", "-u", "-z"], push::GIT_QUICK);
         let found = if unmerged.success {
             parse_unmerged(&unmerged.stdout)
         } else {
@@ -672,8 +696,13 @@ fn attempt(
     }
 
     // C-15 for both kinds: HEAD is a merge of exactly [target tip, run head], so the
-    // final fast-forward lands only what was reviewed.
-    let parents = wgit(&work, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    // final fast-forward brings in no other history. It says nothing about the merge's
+    // content: a resolver may have edited any file, which `landed` reports.
+    let parents = push::git_in_clone(
+        &work,
+        &["rev-list", "--parents", "-n", "1", "HEAD"],
+        push::GIT_QUICK,
+    );
     if !parents.success || !merge_parents_ok(&parents.stdout, &tip, land.head) {
         return fail(
             "the merge commit does not have exactly the target tip and the run's head as parents"
@@ -755,7 +784,13 @@ pub(crate) fn merge_master_into_run(
     let work = job.work;
     let (name, email) =
         merge_identity(job.project).map_err(|why| failed(why, Vec::new(), Vec::new()))?;
-    if wgit(work, &["merge-base", "--is-ancestor", job.tip, "HEAD"]).success {
+    if push::git_in_clone(
+        work,
+        &["merge-base", "--is-ancestor", job.tip, "HEAD"],
+        push::GIT_QUICK,
+    )
+    .success
+    {
         return Ok(None);
     }
     let subject = format!(
@@ -764,7 +799,7 @@ pub(crate) fn merge_master_into_run(
         job.old_run_id,
         job.run_id
     );
-    let merge = wgit(
+    let merge = push::git_in_clone(
         work,
         &[
             "-c",
@@ -778,6 +813,7 @@ pub(crate) fn merge_master_into_run(
             &subject,
             job.tip,
         ],
+        MERGE_BUDGET,
     );
     let mut attempts = Vec::new();
     let mut conflicted = Vec::new();
@@ -786,7 +822,7 @@ pub(crate) fn merge_master_into_run(
     if merge.success {
         how = MergeHow::Merge;
     } else {
-        let unmerged = wgit(work, &["ls-files", "-u", "-z"]);
+        let unmerged = push::git_in_clone(work, &["ls-files", "-u", "-z"], push::GIT_QUICK);
         let found = if unmerged.success {
             parse_unmerged(&unmerged.stdout)
         } else {
@@ -837,7 +873,11 @@ pub(crate) fn merge_master_into_run(
         how = MergeHow::Resolved;
         names = found;
     }
-    let parents = wgit(work, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    let parents = push::git_in_clone(
+        work,
+        &["rev-list", "--parents", "-n", "1", "HEAD"],
+        push::GIT_QUICK,
+    );
     if !parents.success || !merge_parents_ok(&parents.stdout, job.old_head, job.tip) {
         return Err(failed(
             "the merge commit does not have exactly the run's head and the checkout's tip as parents"
@@ -888,6 +928,10 @@ fn resolve_conflicts(
     names: &[String],
 ) -> Result<(), String> {
     let tip = job.tip;
+    // Such a file cannot be checked afterwards, so no budget is spent on it.
+    if let Some(why) = undecodable(names) {
+        return Err(why);
+    }
     // C-22: the run's remaining budget, folded from a legacy stream when unrecorded.
     let spent = record
         .spend_usd
@@ -1039,7 +1083,11 @@ fn resolve_conflicts(
     if report.verified.is_empty() {
         return Err("the resolver's report has no --verified item".to_owned());
     }
-    let parents = wgit(work, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    let parents = push::git_in_clone(
+        work,
+        &["rev-list", "--parents", "-n", "1", "HEAD"],
+        push::GIT_QUICK,
+    );
     let (first, second) = match job.direction {
         Direction::IntoTarget => (tip, job.head),
         Direction::IntoRun => (job.head, tip),
@@ -1047,7 +1095,11 @@ fn resolve_conflicts(
     if !parents.success || !merge_parents_ok(&parents.stdout, first, second) {
         return Err("the resolver did not commit a merge of the two heads it was given".to_owned());
     }
-    let status = wgit(work, &["status", "--porcelain", "--untracked-files=all"]);
+    let status = push::git_in_clone(
+        work,
+        &["status", "--porcelain", "--untracked-files=all"],
+        push::GIT_QUICK,
+    );
     if !status.success || !status.stdout.is_empty() {
         return Err("the resolver left uncommitted or untracked changes".to_owned());
     }
@@ -1066,7 +1118,7 @@ fn fast_forward(
     merge_sha: &str,
 ) -> Result<Forwarded, String> {
     let project = land.project;
-    let pinned = wgit(work, &["update-ref", MERGE_REF, merge_sha]);
+    let pinned = push::git_in_clone(work, &["update-ref", MERGE_REF, merge_sha], push::GIT_QUICK);
     if !pinned.success {
         return Err(format!(
             "could not pin the merge commit: {}",
@@ -1191,6 +1243,23 @@ mod tests {
         );
         // A deleted file passes.
         assert_eq!(first_unresolved(work, &names(&["gone.txt"])), None);
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_is_never_clean() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let why = first_unresolved(dir.path(), &["caf\u{FFFD}.txt".to_owned()]);
+        assert_eq!(
+            why.as_deref(),
+            Some("file name is not UTF-8; resolve this merge by hand")
+        );
+    }
+
+    #[test]
+    fn an_unreadable_land_clone_is_never_clean() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let why = first_unresolved(&dir.path().join("gone"), &["a.txt".to_owned()]);
+        assert!(why.is_some(), "a missing clone passed as clean");
     }
 
     #[test]

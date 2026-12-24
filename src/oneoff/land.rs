@@ -229,6 +229,17 @@ pub fn merge_decision(facts: &MergeFacts) -> Result<(), String> {
     Ok(())
 }
 
+/// `why`, with the record's `tracking_note` when a finished run has no head: the note
+/// says why nothing was read from its clone.
+fn with_headless_note(why: String, record: &RunRecord) -> String {
+    match &record.tracking_note {
+        Some(note) if record.status == RecordStatus::Finished && record.head.is_none() => {
+            format!("{why} ({note})")
+        }
+        _ => why,
+    }
+}
+
 /// The changed paths the merge confirmation calls out (I-10).
 pub fn sensitive_paths(paths: &[String]) -> Vec<String> {
     paths
@@ -374,9 +385,14 @@ const DIFF_BUDGET: Duration = Duration::from_secs(60);
 const EXPORT_BUDGET: Duration = Duration::from_secs(120);
 
 /// The `git diff` arguments every read of a merge's diff shares, so the shortstat, the
-/// numstat, the hunks and the export agree (klf, I-03): no external driver, no
-/// textconv, no colour, no rename detection, first parent against the merge.
+/// numstat, the hunks and the export agree (klf, I-03): first parent against the merge.
 fn merge_diff_args(project: &Path, flags: &[&str], merge_sha: &str) -> Vec<OsString> {
+    diff_args(project, flags, &format!("{merge_sha}^1"), merge_sha)
+}
+
+/// `git diff <from> <to>` in `project` with no external driver, no textconv, no color and
+/// no rename detection.
+fn diff_args(project: &Path, flags: &[&str], from: &str, to: &str) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["-C".into(), project.as_os_str().to_owned(), "diff".into()];
     args.extend(
         [
@@ -389,9 +405,33 @@ fn merge_diff_args(project: &Path, flags: &[&str], merge_sha: &str) -> Vec<OsStr
         .map(OsString::from),
     );
     args.extend(flags.iter().map(OsString::from));
-    args.push(format!("{merge_sha}^1").into());
-    args.push(merge_sha.into());
+    args.push(from.into());
+    args.push(to.into());
     args
+}
+
+/// The longest path [`landed_paths`] returns, in characters.
+const MAX_LANDED_PATH: usize = 4096;
+
+/// The paths that differ between the commits `from` and `to` of `project`,
+/// control-cleaned: what a landing that moved a branch from one to the other brought in,
+/// a conflict resolver's own edits included. `None` when git cannot say.
+pub(crate) fn landed_paths(project: &Path, from: &str, to: &str) -> Option<Vec<String>> {
+    if !push::is_hex_sha(from) || !push::is_hex_sha(to) {
+        return None;
+    }
+    let listed = push::git(
+        diff_args(project, &["--name-only", "-z"], from, to),
+        DIFF_BUDGET,
+    );
+    listed.success.then(|| {
+        listed
+            .stdout
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(|path| super::merge::clean_text(path, MAX_LANDED_PATH))
+            .collect()
+    })
 }
 
 /// The diff of a landed merge commit against its first parent, for the TUI's `d`
@@ -819,7 +859,7 @@ fn merge_locked(
         branch: Some(String::new()),
         ancestor: true,
     };
-    merge_decision(&facts)?;
+    merge_decision(&facts).map_err(|why| with_headless_note(why, record))?;
     let head = head.unwrap_or_default();
 
     // D-C: where to land, looked up in the project.
@@ -1204,7 +1244,10 @@ pub fn push(
         return Err("the run is still live; stop it or wait for it to finish".to_owned());
     }
     if record.status != RecordStatus::Finished || record.head.is_none() {
-        return Err("the run has no recorded head to push".to_owned());
+        return Err(with_headless_note(
+            "the run has no recorded head to push".to_owned(),
+            record,
+        ));
     }
     if record.commits.unwrap_or(0) == 0 {
         return Err("the run made no commits; there is nothing to push".to_owned());
@@ -1343,7 +1386,8 @@ pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
             }
         }
     }
-    fs::remove_dir_all(&canonical).map_err(|e| format!("remove {}: {e}", canonical.display()))?;
+    super::recycle::remove_entry(&canonical)
+        .map_err(|e| format!("remove {}: {e}", canonical.display()))?;
     lines.insert(0, format!("discarded {run_id}"));
     Ok(lines.join("\n"))
 }
@@ -1669,6 +1713,24 @@ mod tests {
         fs::write(&path, b"").unwrap();
         drop(held);
         assert!(path.exists(), "somebody else's file is not ours to unlink");
+    }
+
+    #[test]
+    fn the_landed_paths_include_what_only_the_merge_commit_changed() {
+        let (_root, repo, head) = two_branch_repo();
+        let tip = commit_file(&repo, "c.txt");
+        tgit(&repo, &["merge", "-q", "--no-ff", "--no-commit", &head]);
+        fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+        fs::write(repo.join(".github/workflows/x.yml"), "on: push\n").unwrap();
+        tgit(&repo, &["add", "-A"]);
+        tgit(&repo, &["commit", "-qm", "merge"]);
+        let merge = tgit(&repo, &["rev-parse", "HEAD"]);
+        let paths = landed_paths(&repo, &tip, &merge).expect("git lists the paths");
+        assert_eq!(paths, [".github/workflows/x.yml", "b.txt"]);
+        let warning = sensitive_warning(&paths).join("\n");
+        assert!(warning.contains(".github/workflows/x.yml"), "{warning}");
+        assert_eq!(landed_paths(&repo, "HEAD", &merge), None, "not a commit id");
+        assert_eq!(landed_paths(&repo, &"0".repeat(40), &merge), None);
     }
 
     #[test]

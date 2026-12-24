@@ -290,7 +290,8 @@ the holder of a TUI landing is the TUI itself. Stop and kill end the resolver an
 pause grace) and then lands NOTHING and starts no further attempt. All three leave the
 run unlanded with its branch, keep the attempt dirs, and record `land_failure` with the
 reason `stopped by user`, `killed by user` or `paused` and `stop` set to `hard`, `kill`
-or `pause`. `task land merge` (or `u` in the TUI) tries again; a stale request is
+or `pause`. A request that arrives after the landing's last check changes nothing: the
+work lands, and `task stop` says so and names the branch (exit 0). `task land merge` (or `u` in the TUI) tries again; a stale request is
 cleared when a landing takes its lock. The two graces are read by the daemon at start
 and can be shortened for tests with `GSDMM_ONEOFF_STOP_GRACE_SECS` and
 `GSDMM_ONEOFF_PAUSE_GRACE_SECS` (integers 1-600).
@@ -317,7 +318,7 @@ to ONE sandboxed resolver attempt under the new run's `land/1/`, whose result th
 re-checks exactly as for a landing. The merge commit is the new `base`, and
 `resume_merge {how, merge_sha, conflicted, attempts, failure}` records it. The resolver's
 spend counts against the new run's budget, the agent session gets the remainder, and
-below $0.25 the run ends `failed`. A failed merge ends the new run `failed` before the
+when that spend leaves less than $0.25 the run ends `failed`. A failed merge ends the new run `failed` before the
 agent starts and never strands the old one: a run whose successor failed its resume merge
 (or whose dir is gone) can be resumed again. The new budget is `--budget`, else what the
 old run had left (refused below $0.25 with "no budget left to resume; pass --budget");
@@ -513,7 +514,9 @@ commit that brought the head in, the target's tip when it was found), clears
 cannot read an `already-landed` record in `run.json`.
 `task land merge` blocks until it ends and Ctrl-C stops a resolver; the TUI runs it off
 the render thread. Changed paths under `.claude/`, `.github/`, `.husky/` or named
-`.gitattributes`, `.gitmodules`, `.envrc` are listed as a warning. `push` sends the head
+`.gitattributes`, `.gitmodules`, `.envrc` are listed as a warning; for a merge landing it
+covers everything the merge brings into the branch, the resolver's edits included, and a
+`resolved` landing also prints `review it: git diff <merge>^1 <merge>`. `push` sends the head
 only to `refs/heads/gsd-auto/<alias>/<run-id>` from the launcher's pinned mirror after
 the credential scan; no pull request is opened, and a planted file refuses it too.
 After a push the run's clone is removed when `gsd-oneoff/<run-id>` (or any branch of the
@@ -578,7 +581,9 @@ checks that it equals the recorded head, and records it as `tracked_branch` in
 `run.json`; `git branch --no-merged` then lists unmerged one-off work. A branch of
 that name that points elsewhere is never overwritten: nothing is fetched and
 `tracking_note` says so. A run with no commits, a planted finding or no head gets no
-branch and a `tracking_note` saying why. A tracking failure never fails the run.
+branch and a `tracking_note` saying why. With a planted finding no git runs in the clone
+at all, so the record has no head, commit count or changed files either, and `discard` is
+the only way on. A tracking failure never fails the run.
 `task status` prints `branch: gsd-oneoff/<run-id> @ <sha12>` while the branch is
 tracked, and `branch: none (<why>)` once a landing or a discard removed it.
 
@@ -595,12 +600,15 @@ run that needs it) and does the following.
   warning). Its commits beyond the base are tracked as `gsd-oneoff/<run-id>` through the
   same planted-file gate and tracking as a normal finish, and only then is its clone
   removed. A planted finding or a refused tracking keeps the clone and records the reason
-  in `tracking_note`. A lock that cannot be probed, a held land lock, an active or
+  in `tracking_note`; after a planted finding nothing is read from the clone, so the run
+  has no recorded head or commit count and only `discard` is left. A lock that cannot be probed, a held land lock, an active or
   unprobeable scope each mean the run is not touched at all. A crashed run can be
   resumed (`task resume`, `u`).
 - *Landed runs from before.* A finished run with a recorded merge or push that still has
-  its clone (a leftover from before the slim existed, or a slim that was cut short) is
-  slimmed. A finished run that nothing landed keeps its clone: that is the unmerged work,
+  its clone (a leftover from before the slim existed) is slimmed. A slim that was cut
+  short is finished by the next scan wherever it stopped, for a recovered crashed run too:
+  the checked clone is renamed to `work.removing` in one step before it is deleted, so a
+  half-deleted clone is never judged again. A finished run that nothing landed keeps its clone: that is the unmerged work,
   and a resumed run is not slimmed before a run in its chain lands. A free `run.lock` of
   every finished run is removed first, whatever else happens to the run. Stale `.tmp*`
   files, stop requests and `inbox/` of finished runs are removed, and the resolver clone of an unlanded run's failed attempt is removed only

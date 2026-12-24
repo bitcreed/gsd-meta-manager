@@ -13,6 +13,7 @@ use crate::launcher::sandbox::MAX_PROMPT_BYTES;
 use crate::text::carries_invisible_formatting;
 
 use super::backlog::{clean_entry, valid_backlog_number};
+use super::merge::clean_text;
 use super::todos::{sanitize_title, valid_todo_file_name, COMPLETED_REL, PENDING_REL};
 use super::{Mode, TaskSpec, BRANCH_PREFIX};
 
@@ -157,39 +158,33 @@ const MAX_RESUME_ITEM: usize = 200;
 /// `--from master`, a note about the merge. Everything agent-written is control-cleaned
 /// and capped; the whole prompt stays within `MAX_PROMPT_BYTES`.
 pub fn build_resume(p: &ResumePrompt<'_>) -> Result<String, String> {
-    let clean = |text: &str, max: usize| -> String {
-        text.chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .take(max)
-            .collect()
-    };
     let mut prompt = build(p.mode, p.task, p.run_id)?;
     prompt.push_str(&format!(
         "\nThis continues one-off {old} (it ended {word}). Its work so far is already committed on your branch; \
          continue from there and do not redo finished work.\n",
-        old = clean(p.old_run_id, 64),
-        word = clean(p.outcome_word, 20),
+        old = clean_text(p.old_run_id, 64),
+        word = clean_text(p.outcome_word, 20),
     ));
     if let Some(headline) = p.headline {
         prompt.push_str(&format!(
             "The previous session's report: \"{}\"\n",
-            clean(headline, 120)
+            clean_text(headline, 120)
         ));
     }
     if !p.followups.is_empty() {
         prompt.push_str("Still to do, as the previous session listed it:\n");
         for item in p.followups.iter().take(MAX_RESUME_FOLLOWUPS) {
-            prompt.push_str(&format!("- {}\n", clean(item, MAX_RESUME_ITEM)));
+            prompt.push_str(&format!("- {}\n", clean_text(item, MAX_RESUME_ITEM)));
         }
     }
     if !p.commit_lines.is_empty() {
         prompt.push_str("Commits already on your branch, newest first:\n");
         for line in p.commit_lines.iter().take(MAX_RESUME_COMMITS) {
-            prompt.push_str(&format!("- {}\n", clean(line, MAX_RESUME_ITEM)));
+            prompt.push_str(&format!("- {}\n", clean_text(line, MAX_RESUME_ITEM)));
         }
     }
     if let Some(note) = p.master_note {
-        prompt.push_str(&format!("{}\n", clean(note, 400)));
+        prompt.push_str(&format!("{}\n", clean_text(note, 400)));
     }
     if prompt.len() > MAX_PROMPT_BYTES {
         return Err(format!(
@@ -230,12 +225,6 @@ fn short(sha: &str) -> &str {
 /// runs in. The resolver commits the merge and reports through the same strict
 /// `taskctl report` call a run uses (D-05, C-14).
 pub fn resolver(p: &ResolverPrompt<'_>) -> Result<String, String> {
-    let clean = |text: &str, max: usize| -> String {
-        text.chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .take(max)
-            .collect()
-    };
     let mut prompt = String::new();
     if p.into_run {
         prompt.push_str(&format!(
@@ -243,9 +232,9 @@ pub fn resolver(p: &ResolverPrompt<'_>) -> Result<String, String> {
              A merge is in progress on the one-off run {run_id}'s branch (\"{headline}\", head {head}): \
              the branch `{target}` (tip {tip}) is being merged INTO it, so the first parent of the merge \
              commit is the run's head.\n",
-            target = clean(p.target_branch, 200),
-            run_id = clean(p.run_id, 64),
-            headline = clean(p.headline, 120),
+            target = clean_text(p.target_branch, 200),
+            run_id = clean_text(p.run_id, 64),
+            headline = clean_text(p.headline, 120),
             head = short(p.run_head),
             tip = short(p.target_tip),
         ));
@@ -254,16 +243,16 @@ pub fn resolver(p: &ResolverPrompt<'_>) -> Result<String, String> {
             "Resolve the merge conflicts in this repository (fixed instructions from the dispatcher).\n\n\
              A merge is in progress on branch `{target}`: the one-off run {run_id} (\"{headline}\", head {head}) \
              is being merged into the branch's tip {tip}.\n",
-            target = clean(p.target_branch, 200),
-            run_id = clean(p.run_id, 64),
-            headline = clean(p.headline, 120),
+            target = clean_text(p.target_branch, 200),
+            run_id = clean_text(p.run_id, 64),
+            headline = clean_text(p.headline, 120),
             head = short(p.run_head),
             tip = short(p.target_tip),
         ));
     }
     prompt.push_str(&format!("\nConflicted files ({}):\n", p.conflicted.len()));
     for name in p.conflicted.iter().take(MAX_PROMPT_FILES) {
-        prompt.push_str(&format!("- {}\n", clean(name, 512)));
+        prompt.push_str(&format!("- {}\n", clean_text(name, 512)));
     }
     if p.conflicted.len() > MAX_PROMPT_FILES {
         prompt.push_str(&format!(
@@ -281,7 +270,7 @@ pub fn resolver(p: &ResolverPrompt<'_>) -> Result<String, String> {
     match p.test_command {
         Some(command) => prompt.push_str(&format!(
             "- When the conflicts are resolved, run the project's tests with `{}` and fix what the merge broke.\n",
-            clean(command, 200)
+            clean_text(command, 200)
         )),
         None => prompt.push_str(
             "- When the conflicts are resolved, find the project's own test command (the project's agent instructions, the README or the build manifest), \

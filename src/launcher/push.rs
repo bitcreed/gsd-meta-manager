@@ -58,6 +58,7 @@ use crate::envelope::policy::{
 use crate::envelope::scan::{scan_with_external, ScanLimits};
 use crate::error::LockError;
 use crate::state_reader::driver_frontmatter::RunStatus;
+use crate::state_reader::git_ops::GIT_HARDENING;
 
 /// The bare mirror's directory name under `<driver-root>/<hash8(project)>/`.
 pub const MIRROR_DIR: &str = "mirror.git";
@@ -273,20 +274,6 @@ pub(crate) struct GitRun {
     pub(crate) last_error: String,
 }
 
-/// Config overrides every launcher `git` carries, placed before the subcommand: the
-/// config-exec keys git lets a command line override for the subcommands the push
-/// step runs, so a planted `core.fsmonitor`, `core.hooksPath` or `core.pager` in a
-/// repository the driver wrote cannot steer them (D-24 A4)
-/// `[inferred — audit]`.
-const GIT_HARDENING: &[&str] = &[
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.pager=cat",
-];
-
 /// `args` with [`GIT_HARDENING`] in front of them.
 fn hardened_git_args(args: Vec<OsString>) -> Vec<OsString> {
     let mut full = os(GIT_HARDENING);
@@ -422,6 +409,30 @@ pub(crate) fn git_in(dir: &Path, args: &[&str], budget: Duration) -> GitRun {
     let mut full = vec![OsString::from("-C"), dir.as_os_str().to_owned()];
     full.extend(os(args));
     git(full, budget)
+}
+
+/// The environment of a read in a clone a sandboxed agent wrote: [`MIRROR_ONLY_ENV`], and
+/// git fetches no missing object on demand.
+const AGENT_CLONE_ENV: &[(&str, &str)] = &[
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+];
+
+/// `git -C <dir> <args...>` in a clone a sandboxed agent wrote: hardened, the host's
+/// global and system configuration off, lazy fetches off ([`AGENT_CLONE_ENV`]). The one
+/// wrapper for such clones.
+///
+/// It is the second line of defense. git older than 2.45 ignores `GIT_NO_LAZY_FETCH`, so
+/// the planted-file gate ([`planted`]) runs before the first call in a clone an agent has
+/// written to, and a clone with a git-relevant finding is not read at all. The variable
+/// is not part of [`git_call`]: that also serves the user's own project, which may be a
+/// partial clone and then needs lazy fetches.
+pub(crate) fn git_in_clone(dir: &Path, args: &[&str], budget: Duration) -> GitRun {
+    let mut full = vec![OsString::from("-C"), dir.as_os_str().to_owned()];
+    full.extend(os(args));
+    git_with_env(full, budget, AGENT_CLONE_ENV)
 }
 
 // ---------------------------------------------------------------- the mirror
@@ -1214,6 +1225,25 @@ mod tests {
                 "a {scope:?} scope reached a mirror-only call: {line}"
             );
         }
+    }
+
+    #[test]
+    fn a_clone_read_never_fetches_lazily_and_a_project_read_still_may() {
+        let repo = tempfile::tempdir().expect("repo");
+        git_ok(repo.path(), &["init", "--quiet"]);
+        let show = [
+            "-c",
+            "alias.show-env=!echo \"lazy=${GIT_NO_LAZY_FETCH-unset}\"",
+            "show-env",
+        ];
+        let clone = git_in_clone(repo.path(), &show, GIT_QUICK);
+        assert!(clone.success, "{}", clone.last_error);
+        assert_eq!(clone.stdout, "lazy=1");
+        let project = git_in(repo.path(), &show, GIT_QUICK);
+        assert!(project.success, "{}", project.last_error);
+        assert_eq!(project.stdout, "lazy=unset");
+        // Everything a mirror-only call switches off is off here too.
+        assert!(MIRROR_ONLY_ENV.iter().all(|v| AGENT_CLONE_ENV.contains(v)));
     }
 
     #[test]
