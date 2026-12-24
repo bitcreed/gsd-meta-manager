@@ -60,12 +60,7 @@ pub enum StreamEvent {
         /// (0 when the line does not say).
         subagents_outstanding: u32,
     },
-    RateLimit {
-        status: String,
-        kind: Option<String>,
-        utilization: Option<f64>,
-        resets_at: Option<i64>,
-    },
+    RateLimit(RateLimitSeen),
     Usage {
         sub: bool,
         message_id: String,
@@ -310,7 +305,7 @@ impl SpendEstimate {
     }
 }
 
-/// The latest rate-limit status the stream reported.
+/// A rate-limit status the stream reported.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RateLimitSeen {
     pub status: String,
@@ -326,6 +321,31 @@ pub struct Meter {
     /// Whether `estimate` is a result's reported total, not a live lower bound.
     pub exact: bool,
     pub rate: Option<RateLimitSeen>,
+}
+
+/// The one fold behind the viewer's header and the whole-file meter: the spend estimate
+/// and the latest rate limit.
+#[derive(Debug, Clone, Default)]
+struct MeterFold {
+    estimate: SpendEstimate,
+    rate: Option<RateLimitSeen>,
+}
+
+impl MeterFold {
+    fn apply(&mut self, event: &StreamEvent) {
+        self.estimate.apply(event);
+        if let StreamEvent::RateLimit(seen) = event {
+            self.rate = Some(seen.clone());
+        }
+    }
+
+    fn meter(&self) -> Meter {
+        Meter {
+            estimate: self.estimate.usd(),
+            exact: self.estimate.is_exact(),
+            rate: self.rate.clone(),
+        }
+    }
 }
 
 /// `resets_at` (unix seconds) as local `HH:MM`.
@@ -521,7 +541,7 @@ impl Renderer {
                 text.push_str(" --");
                 vec![text]
             }
-            StreamEvent::RateLimit { .. }
+            StreamEvent::RateLimit(_)
             | StreamEvent::Usage { .. }
             | StreamEvent::System { .. }
             | StreamEvent::BackgroundTasks { .. }
@@ -566,8 +586,7 @@ pub struct Follower {
     stream: StreamTail,
     injections: StreamTail,
     renderer: Renderer,
-    estimate: SpendEstimate,
-    rate: Option<RateLimitSeen>,
+    fold: MeterFold,
 }
 
 impl Follower {
@@ -576,8 +595,7 @@ impl Follower {
             stream: StreamTail::new(&run_dir.join(super::STREAM_FILE)),
             injections: StreamTail::new(&run_dir.join(super::INJECTIONS_FILE)),
             renderer: Renderer::default(),
-            estimate: SpendEstimate::default(),
-            rate: None,
+            fold: MeterFold::default(),
         }
     }
 
@@ -587,21 +605,7 @@ impl Follower {
         let mut lines = Vec::new();
         for raw in self.stream.poll()? {
             for event in runtime.classify(&raw) {
-                self.estimate.apply(&event);
-                if let StreamEvent::RateLimit {
-                    status,
-                    kind,
-                    utilization,
-                    resets_at,
-                } = &event
-                {
-                    self.rate = Some(RateLimitSeen {
-                        status: status.clone(),
-                        kind: kind.clone(),
-                        utilization: *utilization,
-                        resets_at: *resets_at,
-                    });
-                }
+                self.fold.apply(&event);
                 lines.extend(self.renderer.render(&event));
             }
         }
@@ -612,11 +616,7 @@ impl Follower {
         }
         Ok(FollowBatch {
             lines,
-            meter: Meter {
-                estimate: self.estimate.usd(),
-                exact: self.estimate.is_exact(),
-                rate: self.rate.clone(),
-            },
+            meter: self.fold.meter(),
         })
     }
 }
@@ -635,8 +635,7 @@ pub fn spend_of_file(path: &Path) -> f64 {
 pub fn meter_of_file(path: &Path) -> Meter {
     let runtime = AgentRuntime::default();
     let mut tail = StreamTail::new(path);
-    let mut estimate = SpendEstimate::default();
-    let mut rate = None;
+    let mut fold = MeterFold::default();
     // `poll` reads a bounded batch; keep going until the file is drained.
     while let Ok(lines) = tail.poll() {
         if lines.is_empty() {
@@ -644,29 +643,11 @@ pub fn meter_of_file(path: &Path) -> Meter {
         }
         for line in lines {
             for event in runtime.classify(&line) {
-                estimate.apply(&event);
-                if let StreamEvent::RateLimit {
-                    status,
-                    kind,
-                    utilization,
-                    resets_at,
-                } = &event
-                {
-                    rate = Some(RateLimitSeen {
-                        status: status.clone(),
-                        kind: kind.clone(),
-                        utilization: *utilization,
-                        resets_at: *resets_at,
-                    });
-                }
+                fold.apply(&event);
             }
         }
     }
-    Meter {
-        estimate: estimate.usd(),
-        exact: estimate.is_exact(),
-        rate,
-    }
+    fold.meter()
 }
 
 #[cfg(test)]

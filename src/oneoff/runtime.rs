@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::merge::clean_text;
-use super::stream::{StreamEvent, UsageTokens};
+use super::stream::{RateLimitSeen, StreamEvent, UsageTokens};
 
 /// The agent CLI a one-off runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -610,7 +610,7 @@ fn classify_claude(line: &str) -> Vec<StreamEvent> {
             let info = value.get("rate_limit_info").unwrap_or(&Value::Null);
             let kind = lower_word(info.get("rateLimitType"));
             let (window_kind, window) = rate_window(info, kind.as_deref());
-            vec![StreamEvent::RateLimit {
+            vec![StreamEvent::RateLimit(RateLimitSeen {
                 status: lower_word(info.get("status")).unwrap_or_else(|| "other".to_owned()),
                 kind: kind.or(window_kind),
                 utilization: window
@@ -622,7 +622,7 @@ fn classify_claude(line: &str) -> Vec<StreamEvent> {
                     .and_then(|w| w.get("resetsAt"))
                     .and_then(Value::as_i64)
                     .or_else(|| info.get("resetsAt").and_then(Value::as_i64)),
-            }]
+            })]
         }
         "system" => vec![classify_claude_system(&value)],
         _ => vec![StreamEvent::Other],
@@ -1252,34 +1252,34 @@ mod tests {
         let real = r#"{"type":"rate_limit_event","rate_limit_info":{"isUsingOverage":false,"overageDisabledReason":"out_of_credits","overageStatus":"rejected","rateLimitType":"seven_day","resetsAt":1794326400,"status":"allowed","unifiedWindows":{"seven_day":{"resetsAt":1794326400,"status":"allowed","utilization":0.21}}}}"#;
         assert_eq!(
             classify(real),
-            [StreamEvent::RateLimit {
+            [StreamEvent::RateLimit(RateLimitSeen {
                 status: "allowed".into(),
                 kind: Some("seven_day".into()),
                 utilization: Some(0.21),
                 resets_at: Some(1_794_326_400)
-            }]
+            })]
         );
         // No rateLimitType: the highest window names the kind and gives the reset.
         assert_eq!(
             classify(
                 r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.4,"resetsAt":100},"seven_day":{"utilization":0.7,"resetsAt":200}}}}"#
             ),
-            [StreamEvent::RateLimit {
+            [StreamEvent::RateLimit(RateLimitSeen {
                 status: "allowed".into(),
                 kind: Some("seven_day".into()),
                 utilization: Some(0.7),
                 resets_at: Some(200)
-            }]
+            })]
         );
         // A window name that is not `[a-z_]` is never copied.
-        let [StreamEvent::RateLimit { ref kind, .. }] = classify(
+        let [StreamEvent::RateLimit(RateLimitSeen { ref kind, .. })] = classify(
             r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"\u001b[31mevil":{"utilization":0.7}}}}"#,
         )[..] else {
             panic!("not a rate limit");
         };
         assert_eq!(kind.as_deref(), Some("other"));
         // A rateLimitType without its window falls back to the highest one.
-        let [StreamEvent::RateLimit { utilization, .. }] = classify(
+        let [StreamEvent::RateLimit(RateLimitSeen { utilization, .. })] = classify(
             r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","utilization":0.1,"unifiedWindows":{"seven_day":{"utilization":0.7}}}}"#,
         )[..] else {
             panic!("not a rate limit");
@@ -1318,23 +1318,23 @@ mod tests {
             classify(
                 r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":"five_hour","utilization":0.85,"resetsAt":1800003600}}"#
             ),
-            [StreamEvent::RateLimit {
+            [StreamEvent::RateLimit(RateLimitSeen {
                 status: "allowed_warning".into(),
                 kind: Some("five_hour".into()),
                 utilization: Some(0.85),
                 resets_at: Some(1_800_003_600)
-            }]
+            })]
         );
         assert_eq!(
             classify(
                 r#"{"type":"rate_limit_event","rate_limit_info":{"status":"Evil!","rateLimitType":"x y"}}"#
             ),
-            [StreamEvent::RateLimit {
+            [StreamEvent::RateLimit(RateLimitSeen {
                 status: "other".into(),
                 kind: Some("other".into()),
                 utilization: None,
                 resets_at: None
-            }]
+            })]
         );
         assert_eq!(
             classify(r#"{"type":"system","subtype":"init"}"#),
