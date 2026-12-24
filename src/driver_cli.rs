@@ -22,25 +22,8 @@ use gsd_meta_manager::cli::{AuthAction, DriverAction, LaunchArgs};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use gsd_meta_manager::config::{load_config, Config};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use gsd_meta_manager::launch_target::resolve_launch_target;
+use gsd_meta_manager::launch_target::{resolve_launch_target, shell_word};
 use gsd_meta_manager::launcher::LauncherError;
-
-/// `text` as one terminal-safe shell word for a command line printed to be copied
-/// (WR-03): control and bidi characters are escaped first, then a word with anything
-/// outside the plain path/alias set is single-quoted.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn shell_word(text: &str) -> String {
-    let shown = gsd_meta_manager::text::render_for_terminal(text).to_string();
-    let plain = !shown.is_empty()
-        && shown
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_./:@%+=,-".contains(c));
-    if plain {
-        shown
-    } else {
-        format!("'{}'", shown.replace('\'', "'\\''"))
-    }
-}
 
 /// Run one `driver` verb and return the process exit code.
 pub fn run(action: DriverAction, config: Option<PathBuf>) -> i32 {
@@ -276,7 +259,7 @@ pub(crate) fn resolve_project(
     let cwd =
         std::env::current_dir().map_err(|e| format!("cannot read the working directory: {e}"))?;
     let alias = resolve_launch_target(&config, target, &cwd)
-        .map_err(|e| format!("{e}\n{}", e.suggestion()))?;
+        .map_err(|e| format!("{e}\n{}", e.suggestion(&config)))?;
     let project = config
         .projects
         .get(&alias)
@@ -601,28 +584,4 @@ fn report(verb: &str, error: &LauncherError) -> i32 {
         _ => err_line(&format!("driver {verb}: {error}")),
     }
     error.exit_code()
-}
-
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-mod tests {
-    use super::shell_word;
-
-    #[test]
-    fn a_plain_alias_or_path_is_printed_as_is() {
-        assert_eq!(shell_word("proj-1"), "proj-1");
-        assert_eq!(shell_word("/home/me/proj_a/x.y"), "/home/me/proj_a/x.y");
-    }
-
-    #[test]
-    fn anything_else_is_single_quoted_and_free_of_control_characters() {
-        assert_eq!(shell_word("my proj"), "'my proj'");
-        assert_eq!(shell_word("it's"), "'it'\\''s'");
-        assert_eq!(shell_word(""), "''");
-        let shown = shell_word("a\u{1b}[31m b\u{202e}");
-        assert!(shown.starts_with('\'') && shown.ends_with('\''), "{shown}");
-        assert!(
-            !shown.chars().any(|c| c.is_control() || c == '\u{202e}'),
-            "{shown:?}"
-        );
-    }
 }

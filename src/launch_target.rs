@@ -15,6 +15,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
+use crate::registry;
+use crate::text::render_for_terminal;
 
 /// Why a launch target could not be opened.
 ///
@@ -31,18 +33,76 @@ pub enum LaunchTargetError {
 }
 
 impl LaunchTargetError {
-    /// The one-line hint printed under the error (D-03).
-    pub fn suggestion(&self) -> String {
+    /// The one-line hint printed under the error (D-03): what to do about it with the
+    /// projects in `config`. For an existing folder it reads the folder and can run git.
+    pub fn suggestion(&self, config: &Config) -> String {
         match self {
             LaunchTargetError::NotFound { .. } => "Register the project first: \
                  gsd-meta-manager add <path>   (registered aliases: gsd-meta-manager list)"
                 .to_string(),
-            LaunchTargetError::Unregistered { path, .. } => format!(
-                "Register it first: gsd-meta-manager add {}",
-                crate::text::render_for_terminal(&path.display().to_string())
-            ),
+            LaunchTargetError::Unregistered { path, .. } => unregistered_hint(config, path),
         }
     }
+}
+
+/// `text` as one terminal-safe shell word for a command line printed to be copied
+/// (WR-03): control and bidi characters are escaped first, then a word with anything
+/// outside the plain path/alias set is single-quoted.
+pub fn shell_word(text: &str) -> String {
+    let shown = render_for_terminal(text).to_string();
+    let plain = !shown.is_empty()
+        && shown
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./:@%+=,-".contains(c));
+    if plain {
+        shown
+    } else {
+        format!("'{}'", shown.replace('\'', "'\\''"))
+    }
+}
+
+/// How the folder at `path` gets registered, or why it cannot be. This asks what
+/// [`registry::add_project`] asks, in its order, so the `add` it names is not refused.
+fn unregistered_hint(config: &Config, path: &Path) -> String {
+    let Some(main) = registry::linked_worktree_main(path) else {
+        return add_hint(config, path);
+    };
+    let shown = main.display().to_string();
+    match resolve_launch_target(config, &shown, Path::new("")) {
+        Ok(alias) => format!(
+            "It is a git linked worktree of the project '{0}': use the alias {0}",
+            render_for_terminal(&alias)
+        ),
+        Err(_) => format!(
+            "It is a git linked worktree of {}. {}",
+            render_for_terminal(&shown),
+            add_hint(config, &main)
+        ),
+    }
+}
+
+/// [`unregistered_hint`] for a `path` that is not a linked worktree.
+fn add_hint(config: &Config, path: &Path) -> String {
+    let shown = path.display().to_string();
+    if !path.join(".planning").is_dir() {
+        return format!(
+            "There is no .planning/ directory in {}, so it is not a GSD project",
+            render_for_terminal(&shown)
+        );
+    }
+    let word = shell_word(&shown);
+    let name = path.file_name().and_then(|name| name.to_str());
+    if name.is_some_and(|name| {
+        registry::Alias::new(name).is_ok() && !config.projects.contains_key(name)
+    }) {
+        return format!("Register it first: gsd-meta-manager add {word}");
+    }
+    let alias = registry::unique_alias(config, &registry::derive_alias(path));
+    format!(
+        "Its folder name is taken or not allowed as an alias, so register it under another: \
+         gsd-meta-manager add {word} {}",
+        shell_word(&alias)
+    )
 }
 
 impl std::fmt::Display for LaunchTargetError {
@@ -51,13 +111,13 @@ impl std::fmt::Display for LaunchTargetError {
             LaunchTargetError::NotFound { target } => write!(
                 f,
                 "'{}' is not a registered project alias or an existing path",
-                crate::text::render_for_terminal(target)
+                render_for_terminal(target)
             ),
             LaunchTargetError::Unregistered { target, path } => write!(
                 f,
                 "'{}' ({}) is not inside any registered project",
-                crate::text::render_for_terminal(target),
-                crate::text::render_for_terminal(&path.display().to_string())
+                render_for_terminal(target),
+                render_for_terminal(&path.display().to_string())
             ),
         }
     }
@@ -141,7 +201,8 @@ pub fn resolve_launch_target(
 /// `gsd-meta-manager .` inside a fresh GSD project adds it instead of refusing.
 /// Returns the new alias, or `None` when `path` is not a GSD project root or its
 /// folder name is not an admissible alias — the caller then reports the
-/// original refusal. Unlike session discovery it is not refused under the
+/// original refusal, whose hint names the reason ([`LaunchTargetError::suggestion`]).
+/// Unlike session discovery it is not refused under the
 /// system temp dir, because the user named this folder, the same intent as
 /// `add` (quick 261125-jx7, [inferred]).
 pub fn auto_register(config: &mut Config, path: &Path) -> Option<String> {
@@ -199,9 +260,9 @@ mod tests {
         );
         assert!(err.to_string().contains("no-such-alias"), "{err}");
         assert!(
-            err.suggestion().contains("gsd-meta-manager add"),
+            err.suggestion(&config).contains("gsd-meta-manager add"),
             "{}",
-            err.suggestion()
+            err.suggestion(&config)
         );
     }
 
@@ -286,6 +347,7 @@ mod tests {
     #[test]
     fn ancestry_is_component_wise_so_foo_does_not_claim_foobar() {
         let (_tmp, t, config) = path_fixture();
+        std::fs::create_dir(t.join("foobar/.planning")).unwrap();
         let err = resolve_launch_target(&config, "../foobar", &t.join("foo"))
             .expect_err("T/foo is not an ancestor of T/foobar");
         assert_eq!(
@@ -295,7 +357,7 @@ mod tests {
                 path: t.join("foobar"),
             }
         );
-        let hint = err.suggestion();
+        let hint = err.suggestion(&config);
         assert!(hint.contains("gsd-meta-manager add"), "{hint}");
         assert!(
             hint.contains(&t.join("foobar").display().to_string()),
@@ -393,7 +455,72 @@ mod tests {
             path: PathBuf::from("/tmp/\u{1b}[31m"),
         };
         assert!(!unregistered.to_string().contains('\u{1b}'));
-        assert!(!unregistered.suggestion().contains('\u{1b}'));
+        assert!(!unregistered.suggestion(&config).contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_plain_alias_or_path_is_printed_as_is() {
+        assert_eq!(shell_word("proj-1"), "proj-1");
+        assert_eq!(shell_word("/home/me/proj_a/x.y"), "/home/me/proj_a/x.y");
+    }
+
+    #[test]
+    fn anything_else_is_single_quoted_and_free_of_control_characters() {
+        assert_eq!(shell_word("my proj"), "'my proj'");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+        assert_eq!(shell_word(""), "''");
+        let shown = shell_word("a\u{1b}[31m b\u{202e}");
+        assert!(shown.starts_with('\'') && shown.ends_with('\''), "{shown}");
+        assert!(
+            !shown.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{shown:?}"
+        );
+    }
+
+    /// The hint for a folder that is not registered.
+    fn hint_for(config: &Config, path: &Path) -> String {
+        let error = LaunchTargetError::Unregistered {
+            target: ".".to_string(),
+            path: path.to_path_buf(),
+        };
+        error.suggestion(config)
+    }
+
+    #[test]
+    fn the_hint_for_a_folder_without_planning_names_no_command() {
+        let (_tmp, t, config) = path_fixture();
+        let hint = hint_for(&config, &t.join("foobar"));
+        assert!(hint.contains("not a GSD project"), "{hint}");
+        assert!(!hint.contains("gsd-meta-manager"), "{hint}");
+    }
+
+    #[test]
+    fn the_hint_for_an_unusable_folder_name_brings_its_own_alias() {
+        let (_tmp, t, config) = path_fixture();
+        for (folder, alias) in [("other/alpha", "alpha-2"), ("my app", "my-app")] {
+            let path = t.join(folder);
+            std::fs::create_dir_all(path.join(".planning")).unwrap();
+            let hint = hint_for(&config, &path);
+            let path = shell_word(&path.display().to_string());
+            let command = format!("gsd-meta-manager add {path} {alias}");
+            assert!(hint.ends_with(&command), "{hint}");
+        }
+    }
+
+    #[test]
+    fn the_hint_for_a_linked_worktree_names_its_main_worktree() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (main, worktree) = registry::worktree_fixture::fake_linked_worktree(tmp.path());
+        let hint = hint_for(&Config::new(), &worktree);
+        let command = format!(
+            "gsd-meta-manager add {}",
+            shell_word(&main.display().to_string())
+        );
+        assert!(hint.ends_with(&command), "{hint}");
+
+        let hint = hint_for(&config_with(&[("demo", &main)]), &worktree);
+        assert!(hint.contains("'demo'"), "{hint}");
+        assert!(!hint.contains("gsd-meta-manager"), "{hint}");
     }
 
     #[test]

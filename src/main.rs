@@ -521,7 +521,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                         Err(err) => {
                             // `Display` escapes the target and path (D-21-3).
                             eprintln!("Error: {err}");
-                            eprintln!("{}", err.suggestion());
+                            eprintln!("{}", err.suggestion(&app.ctx.config));
                             std::process::exit(1);
                         }
                     }

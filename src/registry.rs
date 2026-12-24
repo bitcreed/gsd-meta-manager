@@ -1224,7 +1224,7 @@ pub(crate) fn is_in_gsdmm_data_dir(root: &Path, data_root: Option<&Path>) -> boo
 ///
 /// The result still passes through [`Alias::new`] at the call site — this
 /// sanitizer is a convenience, not a second judgment.
-fn derive_alias(path: &Path) -> String {
+pub(crate) fn derive_alias(path: &Path) -> String {
     let sanitized = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1248,7 +1248,7 @@ fn derive_alias(path: &Path) -> String {
 
 /// Pick an alias that doesn't collide with existing keys. If `base` is free,
 /// returns it as-is; otherwise tries `base-2`, `base-3`, … up to `base-999`.
-fn unique_alias(config: &Config, base: &str) -> String {
+pub(crate) fn unique_alias(config: &Config, base: &str) -> String {
     if !config.projects.contains_key(base) {
         return base.to_string();
     }
