@@ -2065,6 +2065,8 @@ mod tests {
                 landed.map(|kind| Landing::plain(kind, "t".to_owned(), "topic".to_owned())),
             );
             write_record(dir.path(), &now).unwrap();
+            // The previous round's request would let go of the lock below too early.
+            super::super::cancel::clear_request(&dir.path().join(LAND_DIR));
             let lock = take_land_lock(dir.path(), &id).unwrap();
             if hold {
                 let outcome = stop_landing(&view, StopKind::Hard, StopBy::Cli, Duration::ZERO);
