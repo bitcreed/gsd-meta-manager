@@ -8,18 +8,17 @@ use std::path::{Path, PathBuf};
 ///
 /// **Registration is closed at the ENTRY, not at the seam** (D-17-2). Before
 /// this type existed, `add_project` carried its own `is_empty` +
-/// `contains(char::is_whitespace)` pair — a **fourth** spelling of "is this a
-/// name?", beside `text::carries_visible_content`,
-/// `journal::is_plain_path_component` and `driver::payload::NonBlank`. Pass 6
-/// measured what that cost: `add_project("demo")` and `add_project("demo\u{200b}")`
+/// `contains(char::is_whitespace)` pair — one more spelling of "is this a
+/// name?", beside `text::carries_visible_content` and
+/// `journal::is_plain_path_component`. Pass 6 measured what that cost:
+/// `add_project("demo")` and `add_project("demo\u{200b}")`
 /// both returned `Ok`, so two aliases that render identically named two
 /// different projects, two opt-ins and two envelope roots.
 ///
 /// The private field plus a single fallible constructor makes an unjudged alias
-/// **unrepresentable** at the registration functions' signatures, the same move
-/// [`crate::driver::payload::NonBlank`] makes at the argv boundary. The
+/// **unrepresentable** at the registration functions' signatures. The
 /// constructor judges nothing itself: every clause delegates, so there is no
-/// fourth spelling left to drift.
+/// spelling of its own left to drift.
 ///
 /// **The invariant, in one sentence: an `Alias` always satisfies
 /// [`crate::journal::is_plain_path_component`]**, so every alias this build
