@@ -1656,7 +1656,9 @@ fn heading_level(line: &str) -> usize {
     line.trim_start().bytes().take_while(|b| *b == b'#').count()
 }
 
-/// A fenced-code-block delimiter line (```` ``` ```` or `~~~`).
+/// Whether text opens with a fence marker (```` ``` ```` or `~~~`). Only for the
+/// text on a goal's label line; which lines are fenced code is
+/// [`fenced_line_mask`]'s answer.
 fn is_fence_line(line: &str) -> bool {
     let trimmed = line.trim_start();
     trimmed.starts_with("```") || trimmed.starts_with("~~~")
@@ -2069,15 +2071,18 @@ fn locate_phase_section(
             .then(|| super::phase_identity::bracket_key(&format!("{active}-{id}")))
             .flatten()
     });
-    let mut in_fence = false;
+    let lines: Vec<&str> = content.lines().collect();
+    let fenced = fenced_line_mask(&lines);
     // (the entry's heading level, its 1-based heading line, its lines) once
     // the entry has opened.
     let mut section: Option<(usize, usize, Vec<&str>)> = None;
-    for (idx, line) in content.lines().enumerate() {
-        if !in_fence {
+    for (idx, line) in lines.iter().copied().enumerate() {
+        if !fenced[idx] {
             if let Some((level, _, _)) = &section {
+                // A real ATX heading only: a `#` line indented by four spaces or
+                // more is a comment in an indented code block.
                 let ends_entry = thematic_break_re().is_match(line)
-                    || (any_heading_re().is_match(line) && heading_level(line) <= *level);
+                    || atx_heading(line).is_some_and(|(own, _)| own <= *level);
                 if ends_entry {
                     break;
                 }
@@ -2109,11 +2114,8 @@ fn locate_phase_section(
                 }
             }
         }
-        if is_fence_line(line) {
-            in_fence = !in_fence;
-        }
-        if let Some((_, _, lines)) = &mut section {
-            lines.push(line);
+        if let Some((_, _, body)) = &mut section {
+            body.push(line);
         }
     }
     let (_, heading_line, mut lines) = section?;
@@ -2206,8 +2208,7 @@ fn atx_heading(line: &str) -> Option<(usize, String)> {
 ///   followed by only whitespace, closes it; every other line is content;
 /// - an unterminated fence runs to the end of the input.
 ///
-/// A separate helper because [`is_fence_line`], used by the goals and phase
-/// section readers, is a looser, naive test that is out of scope here.
+/// Every reader of this file that skips fenced code asks this one mask.
 fn fenced_line_mask(lines: &[&str]) -> Vec<bool> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let delim = RE.get_or_init(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})(.*)$").unwrap());
@@ -5483,6 +5484,28 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
             .find(|m| m.label.as_raw_for_logic_only().starts_with("v1.0"))
             .expect("the real milestone");
         assert_eq!(real.scoped_phases, vec!["1".to_string()]);
+    }
+
+    #[test]
+    fn a_phase_section_ends_at_the_next_item_whatever_its_code_holds() {
+        for code in [
+            "```npm test```",
+            "```\n~~~\n### not a heading\n```",
+            "````\n```\n````",
+        ] {
+            let roadmap = format!(
+                "### Phase 999.1: One\n\nBefore.\n\n{code}\n\nAfter.\n\n\
+                 ### Phase 999.2: Two\n\nOther item.\n"
+            );
+            let section = phase_section(&roadmap, "999.1").expect("the item");
+            assert!(section.ends_with("After."), "{code:?}: {section:?}");
+            assert!(section.contains(code), "{section:?}");
+        }
+
+        let nested = "### Phase 999.1: One\n\n- step\n\n    ```\n    # comment\n    ```\n\n\
+            After.\n\n### Phase 999.2: Two\n";
+        let section = phase_section(nested, "999.1").expect("the item");
+        assert!(section.ends_with("After."), "{section:?}");
     }
 
     #[test]
