@@ -131,7 +131,7 @@ impl From<PhaseIdConvention> for ScanMode {
 /// `declared`, `markers` and the archive fields are filled only for a custom
 /// project; for every other project the context is just its [`IdentityConfig`]
 /// and every method is the numeric rule.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IdentityContext {
     /// The config this context was resolved under.
     pub config: IdentityConfig,
@@ -779,6 +779,12 @@ impl IdentityContext {
     /// Whether ids are read under the bracket convention (ADR-612).
     pub fn is_bracket(&self) -> bool {
         self.config.convention == PhaseIdConvention::Bracket
+    }
+
+    /// Whether ids are read under the milestone-prefixed convention, where `03-01` is
+    /// a whole phase and `03-01-02` its plan 2.
+    pub fn is_milestone_prefixed(&self) -> bool {
+        self.config.convention == PhaseIdConvention::MilestonePrefixed
     }
 
     /// The `[CODE.MM] PP[.SS]` display form of a bracket phase id, rendered from

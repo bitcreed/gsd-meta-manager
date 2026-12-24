@@ -493,6 +493,30 @@ mod tests {
         assert!(main_done_keys_with(empty.path(), &custom).is_empty());
     }
 
+    /// Two plans of one milestone-prefixed phase are two keys.
+    #[test]
+    fn a_milestone_prefixed_summary_does_not_stand_for_its_neighbor() {
+        let (_tmp, prefixed) =
+            identity_of(r#"{"phase_id_convention":"milestone-prefixed"}"#, "", "");
+        let tmp = tempfile::tempdir().unwrap();
+        let touch = |rel: &str| {
+            let path = tmp.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        };
+        touch("main/phases/03-01-alpha/03-01-01-SUMMARY.md");
+        touch("wt/phases/03-01-alpha/03-01-01-SUMMARY.md");
+        touch("wt/phases/03-01-alpha/03-01-02-SUMMARY.md");
+        let main = main_done_keys_with(&tmp.path().join("main"), &prefixed);
+        assert_eq!(
+            worktree_done_keys_with(&tmp.path().join("wt"), &main, &prefixed),
+            vec![UnmergedKey::Plan(PlanRef {
+                phase: crate::agents::waves::PlanPhase::from_id("3-01"),
+                plan: 2,
+            })]
+        );
+    }
+
     fn row(locked: bool, liveness: AgentLiveness) -> AgentRow {
         AgentRow {
             locked,
