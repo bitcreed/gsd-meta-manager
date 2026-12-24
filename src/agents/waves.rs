@@ -18,8 +18,8 @@
 //!
 //! **Agent text is never a path.** A plan id captured from a description,
 //! branch, commit subject or ledger name becomes a join key only after
-//! [`PlanRef::from_id`] accepts it, which admits digits, one optional decimal
-//! tail and one dash — nothing that can walk a directory.
+//! [`PlanRef::from_id`] accepts it, which admits digits, dots between digits and
+//! one dash — nothing that can walk a directory.
 //!
 //! **Transparency over flattery.** A plan whose SUMMARY sits only in its
 //! agent's worktree is [`PlanState::Finished`], never [`PlanState::Done`]: the
@@ -116,12 +116,13 @@ pub struct PlanRef {
     pub plan: u32,
 }
 
-/// `^[0-9]+(\.[0-9]+)?(-[0-9]+)?$` — the only shape a captured id may have
-/// before it becomes a join key (D-C10). [`PlanRef::from_id`] additionally
-/// requires the dash.
+/// `^[0-9]+(\.[0-9]+)*(-[0-9]+)?$` — the only shape a captured id may have
+/// before it becomes a join key (D-C10). A phase can have several decimal parts:
+/// `15.2.1` is inserted into `15.2`. [`PlanRef::from_id`] additionally requires the
+/// dash.
 fn plan_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[0-9]+(\.[0-9]+)?(-[0-9]+)?$").expect("static regex"))
+    RE.get_or_init(|| Regex::new(r"^[0-9]+(\.[0-9]+)*(-[0-9]+)?$").expect("static regex"))
 }
 
 /// Tier 1: GSD's own dispatch template, `Execute plan {plan} of phase {phase}`.
@@ -133,13 +134,13 @@ fn plan_of_phase_re() -> &'static Regex {
 /// Tier 2: `plan 04-06`, `plans 05-02 and 05-03` (the first one wins).
 fn plan_dashed_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bplans? (\d+(?:\.\d+)?-\d+)\b").expect("static regex"))
+    RE.get_or_init(|| Regex::new(r"(?i)\bplans? (\d+(?:\.\d+)*-\d+)\b").expect("static regex"))
 }
 
 /// Tier 4: a conventional-commit scope naming a plan, `feat(13-17): …`.
 fn commit_scope_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[a-z]+\((\d+(?:\.\d+)?-\d+)\):").expect("static regex"))
+    RE.get_or_init(|| Regex::new(r"^[a-z]+\((\d+(?:\.\d+)*-\d+)\):").expect("static regex"))
 }
 
 /// Tier 2 under a custom or bracket project: `plan PRODUCT-BOUNDARY-01`,
@@ -172,7 +173,7 @@ impl PlanRef {
         format!("{}-{:02}", self.phase.padded(), self.plan)
     }
 
-    /// Parse a captured id. Only `^[0-9]+(\.[0-9]+)?-[0-9]+$` is accepted; the
+    /// Parse a captured id. Only `^[0-9]+(\.[0-9]+)*-[0-9]+$` is accepted; the
     /// numbers then go through `disk_status::plan_index`, the same key the
     /// summary pairing uses, so `13-1` equals `13-01`. Anything else — a slug,
     /// a path, a bare plan number, an overflowing number — is `None`.
@@ -1257,6 +1258,32 @@ mod tests {
             "the commit scope outranks the ledger"
         );
         assert_eq!(a(None, None, None, None), None);
+    }
+
+    /// A phase inserted into an inserted phase (`15.2.1`) has two decimal parts.
+    #[test]
+    fn every_tier_reads_a_nested_inserted_phase() {
+        let expected = Some(PlanRef {
+            phase: PlanPhase::from_id("15.2.1"),
+            plan: 1,
+        });
+        let from_description = |d| attribute(Some(d), None, None, None);
+        assert_eq!(
+            from_description("Execute plan 01 of phase 15.2.1"),
+            expected
+        );
+        assert_eq!(from_description("Execute plan 15.2.1-01"), expected);
+        let branch = "agent-p15.2.1-01-1760000000";
+        let branch = crate::agents::worktrees::parse_agent_branch(branch).unwrap();
+        assert_eq!(attribute(None, Some(&branch.plan), None, None), expected);
+        let scope = commit_scope_plan(&strs(&["fix: typo", "feat(15.2.1-01): x"]));
+        assert_eq!(attribute(None, None, scope.as_deref(), None), expected);
+        assert_eq!(attribute(None, None, None, Some("15.2.1-01")), expected);
+        let label = PlanRef::from_id("15.2.1-01").map(|plan| plan.label());
+        assert_eq!(label.as_deref(), Some("15.2.1-01"));
+        for bad in ["15.2.-01", "15..1-01", "15.2.1", "15.2.1-01-slug"] {
+            assert_eq!(PlanRef::from_id(bad), None, "{bad}");
+        }
     }
 
     #[test]
