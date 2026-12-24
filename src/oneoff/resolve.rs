@@ -186,10 +186,26 @@ fn test_command_of(work: &Path) -> Option<String> {
     test_command_from(&String::from_utf8_lossy(&bytes))
 }
 
+/// Why a conflicted file cannot be handled by name: git's output is decoded lossily, so a
+/// name that is not UTF-8 arrives with U+FFFD in it and names no file on disk.
+fn undecodable(names: &[String]) -> Option<String> {
+    names
+        .iter()
+        .any(|name| name.contains(char::REPLACEMENT_CHARACTER))
+        .then(|| "file name is not UTF-8; resolve this merge by hand".to_owned())
+}
+
 /// Why `names` still conflict: the first conflicted file that is not a regular file, is
-/// too large to check or still holds a marker (I-16). A deleted file passes.
+/// too large to check or still holds a marker (I-16), or a clone that cannot be read. A
+/// deleted file passes.
 fn first_unresolved(work: &Path, names: &[String]) -> Option<String> {
-    let canonical_work = fs::canonicalize(work).ok()?;
+    if let Some(why) = undecodable(names) {
+        return Some(why);
+    }
+    let canonical_work = match fs::canonicalize(work) {
+        Ok(path) => path,
+        Err(e) => return Some(format!("the clone cannot be read: {e}")),
+    };
     for name in names {
         let shown = clean_text(name, 200);
         let relative = Path::new(name);
@@ -911,6 +927,10 @@ fn resolve_conflicts(
     names: &[String],
 ) -> Result<(), String> {
     let tip = job.tip;
+    // Such a file cannot be checked afterwards, so no budget is spent on it.
+    if let Some(why) = undecodable(names) {
+        return Err(why);
+    }
     // C-22: the run's remaining budget, folded from a legacy stream when unrecorded.
     let spent = record
         .spend_usd
