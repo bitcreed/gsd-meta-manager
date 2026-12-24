@@ -251,7 +251,9 @@ fn custom_retired_re() -> &'static Regex {
 }
 
 /// The plan-row grammar of a custom phase: `- [x] AUTH-01-PLAN.md`. Groups:
-/// 1=checkbox, 2=the stem before `-NN-PLAN.md`.
+/// 1=checkbox, 2=the stem before `-NN-PLAN.md`. The template form
+/// ([`plan_checklist_re`]) is not read here: `- [x] AUTH-01: ...` is also how
+/// GSD writes a requirement.
 fn custom_plan_row_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^\s*- \[([ xX])\] (\S+?)-\d+-PLAN\.md").unwrap())
@@ -1231,9 +1233,14 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
 /// `\d+[A-Za-z]?(?:\.\d+)*`, so a letter-suffixed phase's `12A-01-PLAN.md` and
 /// `23A.1.2-01-PLAN.md` items count.
 ///
+/// The number may end in a colon instead: `- [x] 01-01: Brief description` is
+/// the row of gsd-core's roadmap template (`templates/roadmap.md`), and
+/// `phase complete` ticks it as well (`src/roadmap.cts`). `- [ ] 10-12 call` is
+/// no plan row.
+///
 /// **Under [`PhaseIdConvention::MilestonePrefixed`]** the phase part may carry
 /// the `M-NN` segment too (`(?:-\d+)?` right after the leading digit run), so
-/// `03-01-01-PLAN.md` counts. The legacy pattern string is byte-identical.
+/// `03-01-01-PLAN.md` counts.
 ///
 /// [inferred] Upstream has no roadmap plan-row counter: its plan counts come
 /// from disk (`roadmap.cts:812`, `init.cts:3152`). It does recognise plan rows
@@ -1245,15 +1252,15 @@ fn plan_checklist_re(convention: PhaseIdConvention) -> &'static Regex {
     per_convention(&RE, convention, |_| {
         match convention {
         PhaseIdConvention::Legacy => {
-            r"^\s*- \[([ xX])\] (?:\d+[A-Za-z]?(?:\.\d+)*-\d+-)?PLAN\.md".to_string()
+            r"^\s*- \[([ xX])\] (?:\d+[A-Za-z]?(?:\.\d+)*-\d+(?::|-PLAN\.md)|PLAN\.md)".to_string()
         }
         PhaseIdConvention::MilestonePrefixed => {
-            r"^\s*- \[([ xX])\] (?:\d+(?:-\d+)?[A-Za-z]?(?:\.\d+)*-\d+-)?PLAN\.md".to_string()
+            r"^\s*- \[([ xX])\] (?:\d+(?:-\d+)?[A-Za-z]?(?:\.\d+)*-\d+(?::|-PLAN\.md)|PLAN\.md)".to_string()
         }
         // Bracket: the legacy row, or the milestone-qualified one
         // (`GSD.02-05-01-PLAN.md`) a bracket project's writers emit.
         PhaseIdConvention::Bracket => {
-            r"^\s*- \[([ xX])\] (?:(?:[A-Za-z][A-Za-z0-9_]*\.[0-9]+-)?\d+[A-Za-z]?(?:\.\d+)*-\d+-)?PLAN\.md"
+            r"^\s*- \[([ xX])\] (?:(?:[A-Za-z][A-Za-z0-9_]*\.[0-9]+-)?\d+[A-Za-z]?(?:\.\d+)*-\d+(?::|-PLAN\.md)|PLAN\.md)"
                 .to_string()
         }
     }
@@ -5333,6 +5340,35 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
             let phases = parse_roadmap_phases(&roadmap, PhaseIdConvention::Legacy);
             assert_eq!(phases[0].depends_on, ["3"], "{empty:?}");
         }
+    }
+
+    #[test]
+    fn plan_rows_in_the_template_form_count() {
+        let shipped = |second: &str| {
+            let roadmap = format!(
+                "<details>\n<summary>v1.0 MVP (Phases 1-1) - SHIPPED 2026-01-01</summary>\n\n\
+                 ### Phase 1: Old\n\nPlans:\n- [x] 01-01: first\n- [{second}] 01-02: second\n\n\
+                 </details>\n"
+            );
+            let phases = parse_shipped_phases(&roadmap, PhaseIdConvention::Legacy);
+            let one = &phases[0];
+            (one.completed, one.completed_plans, one.total_plans)
+        };
+        assert_eq!(shipped("x"), (true, 2, 2));
+        assert_eq!(shipped(" "), (false, 1, 2));
+
+        let plans = |content: &str, mode: ScanMode| {
+            let phases = parse_roadmap_phases(content, mode);
+            (phases[0].completed_plans, phases[0].total_plans)
+        };
+        let legacy = "### Phase 02.1: A\n\n- [x] 02.1-01: a\n- [ ] 10-12 call\n";
+        assert_eq!(plans(legacy, PhaseIdConvention::Legacy.into()), (1, 1));
+        let prefixed = "### Phase 03-01: A\n\n- [x] 03-01-01: a\n";
+        assert_eq!(plans(prefixed, MP.into()), (1, 1));
+        let bracket = "### [GSD.02] 05: A\n\n- [x] GSD.02-05-01: a\n";
+        assert_eq!(plans(bracket, BRACKET.into()), (1, 1));
+        let custom = "### Phase AUTH: A\n\n- [x] AUTH-01: a requirement\n";
+        assert_eq!(plans(custom, CUSTOM), (0, 0));
     }
 
     #[test]
