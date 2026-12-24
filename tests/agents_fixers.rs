@@ -24,6 +24,7 @@ use gsd_meta_manager::agents::adapters::{AdapterReport, AgentAdapter, CoreSnapsh
 use gsd_meta_manager::agents::fixers::{self, FixerEstimate};
 use gsd_meta_manager::agents::waves::derive;
 use gsd_meta_manager::agents::waves::PlanRef;
+use gsd_meta_manager::agents::workstream_scope::ScopeIdentities;
 use gsd_meta_manager::agents::{scan_project_with, AgentLiveness, AgentRow, ProjectAgents};
 use gsd_meta_manager::state_reader::phase_num::PhaseNum;
 use gsd_meta_manager::state_reader::ProjectState;
@@ -462,12 +463,14 @@ fn attributed_or_inactive_fixers_are_not_counted() {
             &gone,
             Some(&gone),
             Some("0123456789abcdef0123456789abcdef01234567"),
-            &rows
+            &rows,
+            &[],
+            &ScopeIdentities::default()
         ),
         None
     );
     assert_eq!(
-        fixers::estimate(&root, None, None, &[]),
+        fixers::estimate(&root, None, None, &[], &[], &ScopeIdentities::default()),
         None,
         "no rows at all"
     );
@@ -536,6 +539,8 @@ fn a_finished_fixer_run_yields_no_estimate() {
             live.main_worktree.as_deref(),
             live.base_sha.as_deref(),
             &rows,
+            &[],
+            &ScopeIdentities::default(),
         )
     };
     assert_eq!(
@@ -567,7 +572,9 @@ fn a_finished_fixer_run_yields_no_estimate() {
             &gone,
             Some(&gone),
             Some("0123456789abcdef0123456789abcdef01234567"),
-            &[row]
+            &[row],
+            &[],
+            &ScopeIdentities::default()
         ),
         None
     );
@@ -621,6 +628,8 @@ fn a_running_fixer_outvotes_finished_orphans_of_another_phase() {
         scanned.main_worktree.as_deref(),
         scanned.base_sha.as_deref(),
         &rows,
+        &[],
+        &ScopeIdentities::default(),
     );
     assert_eq!(
         estimate,
@@ -648,6 +657,8 @@ fn a_running_fixer_outvotes_finished_orphans_of_another_phase() {
             scanned.main_worktree.as_deref(),
             scanned.base_sha.as_deref(),
             &all_finished,
+            &[],
+            &ScopeIdentities::default(),
         ),
         None
     );
@@ -689,5 +700,95 @@ fn the_phase_comes_from_the_fixers_own_commits_when_the_description_has_none() {
             total: Some(48),
         }),
         "the fixer's own fix(12) scope names the phase"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Workstreams
+// ---------------------------------------------------------------------------
+
+/// Commit a review of `phase` with `total` findings under `planning` (relative).
+fn add_review(root: &Path, planning: &str, phase: &str, total: u32) {
+    let rel = format!("{planning}/phases/{phase}-work/{phase}-REVIEW.md");
+    let path = root.join(&rel);
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("fixture dir");
+    let review = format!("---\nfindings:\n  total: {total}\n---\n\n### CR-01: a\n");
+    std::fs::write(&path, review).expect("fixture write");
+    assert!(git(root, &["add", &rel]), "git add {rel}");
+    assert!(git(root, &["commit", "-m", "docs: review", "--quiet"]));
+}
+
+/// The counts of one fixer that says `description` and has fixed CR-01 of `phase`.
+fn one_fix(root: &Path, name: &str, phase: &str, description: &'static str) -> Option<Counts> {
+    let wt = add_agent_worktree(root, name);
+    commit(&wt, &format!("fix({phase}): CR-01 x"));
+    let agents = scan(
+        root,
+        Scripted {
+            description: Some(description),
+            ..Scripted::fixer()
+        },
+    );
+    assert_eq!(
+        agents.fixer_estimate.as_ref().and_then(|e| e.phase.clone()),
+        PhaseNum::parse(phase)
+    );
+    counts(&agents)
+}
+
+type Counts = (u32, Option<u32>, Option<u32>);
+
+const BETA: &str = ".planning/workstreams/v0-13-public-beta";
+
+#[test]
+fn a_phase_only_a_workstream_has_reads_that_workstreams_review() {
+    let Some((_tmp, root)) = review_repo(Some(REVIEW_48)) else {
+        return;
+    };
+    add_review(&root, BETA, "16", 7);
+    assert_eq!(
+        one_fix(&root, FIXER_A, "16", "Fix phase 16 findings"),
+        Some((1, Some(1), Some(7)))
+    );
+}
+
+#[test]
+fn a_phase_in_two_scopes_needs_the_workstreams_name() {
+    let Some((_tmp, root)) = review_repo(Some(REVIEW_48)) else {
+        return;
+    };
+    add_review(&root, BETA, "12", 7);
+    assert_eq!(
+        one_fix(&root, FIXER_A, "12", "Fix phase 12 findings"),
+        Some((1, None, None)),
+        "the project and the workstream both have a phase 12"
+    );
+    assert_eq!(
+        one_fix(
+            &root,
+            FIXER_B,
+            "12",
+            "Fix phase 12 findings in workstream v0-13-public-beta."
+        ),
+        Some((2, Some(1), Some(7)))
+    );
+}
+
+#[test]
+fn a_fixer_branch_can_name_the_workstream() {
+    let Some((_tmp, root)) = review_repo(Some(REVIEW_48)) else {
+        return;
+    };
+    add_review(&root, ".planning/workstreams/beta", "12", 7);
+    let branch = "worktree-agent-a0/beta";
+    let rel = format!(".claude/worktrees/{FIXER_A}");
+    assert!(git(
+        &root,
+        &["worktree", "add", "--quiet", "-b", branch, &rel]
+    ));
+    commit(&root.join(&rel), "fix(12): CR-01 x");
+    assert_eq!(
+        counts(&scan(&root, Scripted::fixer())),
+        Some((1, Some(1), Some(7)))
     );
 }

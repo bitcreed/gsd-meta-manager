@@ -612,6 +612,8 @@ pub fn scan_project_with_probe(
         core.main_worktree.as_deref(),
         core.base_sha.as_deref(),
         &rows,
+        &workstream_names,
+        &scopes,
     );
 
     ProjectAgents {

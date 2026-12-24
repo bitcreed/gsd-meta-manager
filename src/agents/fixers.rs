@@ -14,7 +14,8 @@
 //! * the phase's `NN-REVIEW.md` leading frontmatter, through the existing nested
 //!   reader [`disk_status::leading_frontmatter_nested_value`] (no second YAML
 //!   reader, D-C11), capped at [`REVIEW_READ_CAP`] bytes;
-//! * the entry NAMES of that phase's directory in the main worktree;
+//! * the entry NAMES of that phase's directory in the main worktree, the project's or a
+//!   workstream's;
 //! * commit subjects, through [`git_ops::log_subjects`] only — whose range is
 //!   `HEAD` or `<hex>..HEAD` and is refused otherwise (D-B02).
 //!
@@ -32,8 +33,8 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use super::workstream_scope::{self, ScopeIdentities};
 use super::{AgentLiveness, AgentRow};
-use crate::state_reader::phase_identity::IdentityContext;
 use crate::state_reader::phase_num::{same_phase, PhaseNum};
 use crate::state_reader::{disk_status, git_ops};
 use crate::text::Untrusted;
@@ -54,7 +55,8 @@ pub const REVIEW_READ_CAP: u64 = 256 * 1024;
 /// One project's fix-run estimate, as of one scan.
 ///
 /// `fixed` and `total` are shown only when BOTH are `Some`; either is `None`
-/// when no phase was determined or the phase has no readable `findings.total`.
+/// when no phase was determined, when it is unclear which scope's phase it is, or
+/// when the phase has no readable `findings.total`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FixerEstimate {
     /// Active (`Live`, `Idle` or `Finished`) unattributed fixer agents working
@@ -247,6 +249,43 @@ fn fixed_count(ids: &BTreeSet<String>, review: &Review) -> u32 {
     u32::try_from(counted).unwrap_or(u32::MAX).min(review.total)
 }
 
+/// The directory of `phase` in the scope that `fixers` work in; `None` when no scope
+/// has the phase or when it is unclear which one is meant.
+///
+/// The number is looked up under each scope's identity, so a bracket project
+/// (`GSD.02-05-real-work`) resolves. The regexes above read only the number before a
+/// dash, so the phase of a milestone-prefixed project (`03-01`) does not, and a custom
+/// project's fixer names no numeric phase and never gets here.
+fn phase_dir(
+    planning: &Path,
+    phase: &PhaseNum,
+    fixers: &[&AgentRow],
+    workstreams: &[String],
+    scopes: &ScopeIdentities,
+) -> Option<PathBuf> {
+    let padded = phase.padded();
+    let (found, mut dirs): (Vec<Option<&str>>, Vec<PathBuf>) = std::iter::once(None)
+        .chain(workstreams.iter().map(|name| Some(name.as_str())))
+        .filter_map(|scope| {
+            let planning = workstream_scope::scope_planning(planning, scope);
+            let dir = disk_status::find_phase_dir_with(&planning, &padded, scopes.get(scope))?;
+            Some((scope, dir))
+        })
+        .unzip();
+    let index = if found.len() == 1 {
+        0
+    } else {
+        let texts: Vec<&str> = fixers
+            .iter()
+            .flat_map(|row| row.description.iter().chain(&row.branch))
+            .map(Untrusted::as_raw_for_logic_only)
+            .collect();
+        let named = workstream_scope::named(&found, &texts)?;
+        found.iter().position(|scope| *scope == Some(named))?
+    };
+    Some(dirs.swap_remove(index))
+}
+
 /// The fix-run estimate for one project's scanned rows, or `None` when no
 /// running (`Live` or `Idle`) unattributed `gsd-code-fixer` row exists — in
 /// which case no git call and no file read is made at all.
@@ -266,15 +305,23 @@ fn fixed_count(ids: &BTreeSet<String>, review: &Review) -> u32 {
 ///    finished fixer of another phase — an aborted run's orphan — adds neither
 ///    to `fixers` nor to `fixed` (WR-06, the tiering `waves::derive` gives the
 ///    active phase). With no phase, only the fixer count is returned.
-/// 4. `total` is `findings.total` from the phase directory's `NN-REVIEW.md` —
+/// 4. The phase directory is that of the scope the run works in ([`phase_dir`]): the
+///    project or the workstream in `workstreams` that alone has the phase, else the
+///    one workstream among them that a description or branch of the run names. When
+///    neither says which, only the fixers and the phase are returned: the review of
+///    the wrong scope would give a wrong count.
+/// 5. `total` is `findings.total` from that directory's `NN-REVIEW.md` —
 ///    the code review itself, never `NN-EVAL-REVIEW.md` or `NN-UI-REVIEW.md`
 ///    ([`is_code_review_name`], WR-03). A `*-REVIEW-FIX.md` beside it does not
 ///    matter: the gate in step 1 already says whether the run is over (WR-04).
-/// 5. `fixed` is the size of the union of [`finding_ids`] over every fixer's
+/// 6. `fixed` is the size of the union of [`finding_ids`] over every fixer's
 ///    subjects plus the main worktree's last 300 — an id fixed twice, on two
 ///    worktrees or on a worktree and main, counts once — kept to the findings
 ///    that REVIEW.md lists and clamped to `total` ([`fixed_count`], WR-04).
-/// 6. `fixed` and `total` are `Some` only when the total parsed.
+/// 7. `fixed` and `total` are `Some` only when the total parsed.
+///
+/// `scopes` holds the identity of the project and of each workstream, as the scan
+/// loaded it.
 ///
 /// **Assumption A7 (flagged for audit, not changed).** The denominator is
 /// `findings.total` verbatim (D-C12). It includes the `info` findings fixers
@@ -285,6 +332,8 @@ pub fn estimate(
     main_worktree: Option<&Path>,
     base_sha: Option<&str>,
     rows: &[AgentRow],
+    workstreams: &[String],
+    scopes: &ScopeIdentities,
 ) -> Option<FixerEstimate> {
     let fixers: Vec<&AgentRow> = rows.iter().filter(|r| is_active_fixer(r)).collect();
     // CR-01: a finished fixer counts inside a running run, but never switches
@@ -352,15 +401,8 @@ pub fn estimate(
     };
     estimate.phase = Some(phase.clone());
 
-    // The numeric phase of a fixer is found under the project's identity, so a
-    // milestone-prefixed or bracket project (`GSD.02-05-real-work`) resolves.
-    // A custom project's fixer names no numeric phase, so it reports `phase:
-    // None` above and never reaches here [inferred: `FixerEstimate` is pinned by
-    // tests/agents_fixers.rs literals and gains no field].
     let planning = project_root.join(".planning");
-    let identity = IdentityContext::load(&planning);
-    let Some(phase_dir) = disk_status::find_phase_dir_with(&planning, &phase.padded(), &identity)
-    else {
+    let Some(phase_dir) = phase_dir(&planning, &phase, &fixers, workstreams, scopes) else {
         return Some(estimate);
     };
     let Some(review) = review_file(&phase_dir, &phase)

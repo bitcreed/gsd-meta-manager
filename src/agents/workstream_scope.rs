@@ -108,6 +108,18 @@ fn names_token(text: &str, name: &str) -> bool {
         .any(|token| token == name || token.trim_end_matches('.') == name)
 }
 
+/// The one candidate workstream that `texts` name; `None` when they name none or
+/// several. A name can only choose among the candidates, it never builds a path.
+pub(super) fn named<'a>(candidates: &[Option<&'a str>], texts: &[&str]) -> Option<&'a str> {
+    let mut named = candidates
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|name| texts.iter().any(|text| names_token(text, name)));
+    let only = named.next()?;
+    named.next().is_none().then_some(only)
+}
+
 /// The scope an agent row's plan belongs to: `Some(workstream)` or `None` for
 /// the project (quick 261023-05i, I-2).
 ///
@@ -173,14 +185,8 @@ pub fn resolve_with(
         .collect();
     let owned = |scope: Option<&str>| scope.map(str::to_string);
 
-    let named: Vec<&str> = candidates
-        .iter()
-        .flatten()
-        .copied()
-        .filter(|name| texts.iter().any(|text| names_token(text, name)))
-        .collect();
-    if let [only] = named.as_slice() {
-        return Some((*only).to_string());
+    if let Some(only) = named(&candidates, texts) {
+        return Some(only.to_string());
     }
 
     let with_evidence: Vec<Option<&str>> = candidates
