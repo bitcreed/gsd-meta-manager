@@ -177,6 +177,10 @@ fn push_sends_the_recorded_branch_tip_into_the_namespace() {
         push_lines[0]
     );
     let state = fx.state_json();
+    // Everything was read, so nothing says otherwise.
+    assert!(!stderr(&launched).contains("not scanned"));
+    assert!(!push_lines[0].contains("not_scanned"), "{}", push_lines[0]);
+    assert!(state["push"].get("not_scanned").is_none(), "{state}");
     assert_eq!(state["push"]["outcome"], "pushed");
     assert_eq!(state["push"]["dest"], "refs/heads/gsd-auto/p28/r28");
     assert_eq!(state["push"]["sha"], tip.as_str());
@@ -411,6 +415,99 @@ fn secret_in_the_tip_parks_and_pushes_nothing() {
     ] {
         assert!(!text.contains(KEY_BODY), "{name} holds the key text");
     }
+}
+
+/// A driver that commits a private key, removes it in the next commit and ends the run.
+fn commit_and_remove_a_secret_scenario() -> String {
+    commit_a_secret_scenario().replace(
+        "driverctl log end",
+        "git rm --quiet id_rsa\necho clean > feature.txt\ngit add feature.txt\n\
+         git commit --quiet -m \"remove the key\"\ndriverctl log end",
+    )
+}
+
+#[test]
+fn a_secret_removed_before_the_tip_is_refused() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let start = git(fx.project(), &["rev-parse", "HEAD"]);
+    fx.write_scenario(&commit_and_remove_a_secret_scenario());
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert_eq!(
+        origin.refs(),
+        "",
+        "a push that would send the commit holding the key sends nothing"
+    );
+    let state = fx.state_json();
+    assert_eq!(state["status"], "parked");
+    assert_eq!(state["status_reason"], "push-refused:secret_detected");
+    let log = fx.log();
+    let refusals = lines_of(&log, "push-refused");
+    assert_eq!(refusals.len(), 1, "{log}");
+    assert!(refusals[0].contains("commit_findings=1"), "{log}");
+    assert!(refusals[0].contains("| findings=0"), "{log}");
+
+    let again = run_push(&fx);
+    assert_eq!(again.status.code(), Some(1), "{}", stdout(&again));
+    let adding = git(fx.project(), &["rev-parse", "work~1"]);
+    let label = format!("{}:id_rsa", &adding[..12]);
+    let said = stderr(&again);
+    assert!(said.contains(&label), "commit and path are named: {said}");
+    assert!(said.contains("rewrite"), "the only remedy is named: {said}");
+    for (name, text) in [
+        ("launch stdout", stdout(&launched)),
+        ("launch stderr", stderr(&launched)),
+        ("push stdout", stdout(&again)),
+        ("push stderr", stderr(&again)),
+        ("LOG.md", fx.log()),
+        ("state.json", fx.run_file("state.json")),
+    ] {
+        assert!(!text.contains(KEY_BODY), "{name} holds the key text");
+    }
+
+    // Rewriting the branch without that commit clears it.
+    git(fx.project(), &["reset", "--quiet", "--hard", &start]);
+    fs::write(fx.project().join("feature.txt"), "clean\n").expect("feature.txt");
+    git(fx.project(), &["add", "feature.txt"]);
+    git(fx.project(), &["commit", "--quiet", "-m", "the work"]);
+    let pushed = run_push(&fx);
+    assert!(pushed.status.success(), "{}", stderr(&pushed));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(
+        origin.branch("gsd-auto/p28/r28").as_deref(),
+        Some(tip.as_str())
+    );
+}
+
+#[test]
+fn a_push_says_what_the_scan_did_not_read() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    // A text file over the 1 MiB limit.
+    fx.write_scenario(&COMMIT_AND_END.replace(
+        "git add feature.txt",
+        "head -c 1100000 /dev/zero | tr '\\0' 'a' > big.txt\ngit add feature.txt big.txt",
+    ));
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert!(origin.branch("gsd-auto/p28/r28").is_some(), "pushed");
+    let expected = "in the tip 1 too large; in the commits 1 too large";
+    assert!(
+        stderr(&launched).contains(&format!("not scanned: {expected}")),
+        "{}",
+        stderr(&launched)
+    );
+    assert_eq!(fx.state_json()["push"]["not_scanned"], expected);
+    let log = fx.log();
+    assert!(
+        lines_of(&log, "push")[0].contains(&format!("not_scanned={expected}")),
+        "{log}"
+    );
 }
 
 #[test]

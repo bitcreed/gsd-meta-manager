@@ -1142,7 +1142,9 @@ mod unix {
                 0
             }
             Err(message) => {
-                err_line(&format!("task land {verb}: {}", shown(&message)));
+                for line in message.lines() {
+                    err_line(&format!("task land {verb}: {}", shown(line)));
+                }
                 1
             }
         }

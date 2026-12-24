@@ -279,6 +279,9 @@ pub struct PushRecord {
     pub outcome: String,
     /// The pull request the push step opened for this push, if any.
     pub pr: Option<String>,
+    /// What the credential scans left unread, by count; `None` when they read
+    /// everything.
+    pub not_scanned: Option<String>,
 }
 
 /// The 28.1 posture a launch records right after [`RunStore::begin_launch`] (D-26,
@@ -1595,9 +1598,9 @@ impl RunStore {
         self.commit(next, &[], Regen::HeartbeatOnly)
     }
 
-    /// Record a push (28-08, D-24): `state.json` `push = {at, dest, sha, outcome[, pr]}`
-    /// replaces any earlier record, and `RUN | push | dest=<dest> | sha=<short> |
-    /// outcome=<outcome>` is logged.
+    /// Record a push (28-08, D-24): `state.json` `push = {at, dest, sha, outcome[, pr]
+    /// [, not_scanned]}` replaces any earlier record, and `RUN | push | dest=<dest> |
+    /// sha=<short> | outcome=<outcome>[ | not_scanned=<counts>]` is logged.
     ///
     /// Launcher-side only; no op, event or argument reaches this from the socket.
     pub fn record_push(&mut self, record: &PushRecord) -> Result<(), StoreError> {
@@ -1610,6 +1613,10 @@ impl RunStore {
                 ("dest", Some(header_safe(&record.dest))),
                 ("sha", Some(header_safe(&short))),
                 ("outcome", Some(header_safe(&record.outcome))),
+                (
+                    "not_scanned",
+                    record.not_scanned.as_deref().map(header_safe),
+                ),
             ],
         );
         self.commit(next, &[entry], Regen::Always)
@@ -1676,6 +1683,9 @@ fn push_value(record: &PushRecord) -> Value {
     object.insert("outcome".to_owned(), json!(record.outcome));
     if let Some(pr) = &record.pr {
         object.insert("pr".to_owned(), json!(pr));
+    }
+    if let Some(not_scanned) = &record.not_scanned {
+        object.insert("not_scanned".to_owned(), json!(not_scanned));
     }
     Value::Object(object)
 }

@@ -692,14 +692,15 @@ pub fn run_capped(
 }
 
 /// Run a host command with its stdout going straight into `out` (klf, C-21): the
-/// bytes never pass through this process. Returns the status and the last stderr
-/// line, or `None` when the command could not be started or did not finish in
+/// bytes never pass through this process. `input` is the command's stdin; without it
+/// that is `/dev/null`. Returns the status and the last stderr line, or `None` when the command could not be started or did not finish in
 /// `budget` (it is killed and reaped).
 pub fn run_to_file(
     program: &str,
     args: &[OsString],
     cwd: Option<&Path>,
     extra_env: &[(&str, &str)],
+    input: Option<File>,
     out: File,
     budget: Duration,
 ) -> Option<(ExitStatus, String)> {
@@ -707,7 +708,7 @@ pub fn run_to_file(
     let mut cmd = host_command(program, args, cwd, extra_env);
     let deadline = std::time::Instant::now() + budget;
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(input.map_or_else(Stdio::null, Stdio::from))
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(sink.try_clone().ok()?))
         .spawn()
@@ -1086,6 +1087,7 @@ mod tests {
             &sh("i=0; while [ $i -lt 40000 ]; do echo 0123456789012345678901234567890123456789012345; i=$((i+1)); done"),
             None,
             &[],
+            None,
             file,
             Duration::from_secs(60),
         )

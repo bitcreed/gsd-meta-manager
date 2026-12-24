@@ -17,9 +17,10 @@
 //! 2. **One refspec.** `<tip of the branch recorded at the first launch>:refs/heads/gsd-auto/<alias>/<run-id>`,
 //!    the reserved namespace of Phase 19 ([`DEFAULT_NAMESPACE_ROOT`]). No `--force`,
 //!    no `+`, and the destination is checked with [`classify_push_ref`] first.
-//! 3. **Scanned.** The full tree of the tip is materialized from the mirror and
-//!    passed through the SAFE-03 credential scan; a hit pushes nothing and parks
-//!    the run.
+//! 3. **Scanned.** Two SAFE-03 credential scans run in the mirror: one over the full
+//!    tree of the tip, one over every commit and blob the push adds ([`history`]),
+//!    since a push sends those too. A hit in either pushes nothing and parks the
+//!    run. What a scan left unread is counted, shown and recorded; it does not block.
 //! 4. **Only when the run is finished** (`done`, `parked` or `stopped`) and nobody
 //!    holds its lock. The launcher runs [`push_run`] once at run end while it still
 //!    holds the lock; `driver push` is the same step for a finished run.
@@ -28,6 +29,7 @@
 //! launcher spawn file. Synchronous, like the rest of the launcher: never call it
 //! from an `async fn`.
 
+mod history;
 pub mod planted;
 
 use std::ffi::OsString;
@@ -55,7 +57,7 @@ use crate::envelope::policy::{
     DEFAULT_NAMESPACE_ROOT, DEFAULT_PR_CAP_PER_24H, DEFAULT_PR_CAP_PER_RUN,
     REASON_PUSH_OUTSIDE_NAMESPACE, REASON_SECRET_DETECTED,
 };
-use crate::envelope::scan::{scan_with_external, ScanLimits};
+use crate::envelope::scan::{scan_with_external, ScanLimits, ScanReport, SkipCounts};
 use crate::error::LockError;
 use crate::state_reader::driver_frontmatter::RunStatus;
 
@@ -343,7 +345,8 @@ fn git_with_env(args: Vec<OsString>, budget: Duration, more_env: &[(&str, &str)]
 
 /// The argument vector and environment every launcher `git` carries (the hardening
 /// prefix, `GIT_TERMINAL_PROMPT=0`, the protocol allowlist, plus `more_env`): one
-/// builder, so [`git_with_env`], [`git_capped`] and [`git_to_file`] cannot drift apart.
+/// builder, so [`git_with_env`], [`git_capped`] and the file-bound calls cannot drift
+/// apart.
 #[allow(clippy::type_complexity)]
 fn git_call<'a>(
     args: Vec<OsString>,
@@ -394,9 +397,33 @@ pub(crate) fn git_capped(
 
 /// [`git`] whose stdout goes straight into `out` (C-21); `stdout` of the result is
 /// empty.
-pub(crate) fn git_to_file(args: Vec<OsString>, out: std::fs::File, budget: Duration) -> GitRun {
-    let (args, env) = git_call(args, &[]);
-    match run_to_file("git", &args, None, &env, out, budget) {
+pub(crate) fn git_to_file(args: Vec<OsString>, out: fs::File, budget: Duration) -> GitRun {
+    git_files(args, &[], None, out, budget)
+}
+
+/// `git --git-dir <mirror> <args...>` with the host's git configuration off, its stdin
+/// from `input` and its stdout into `out`.
+fn git_mirror_files(
+    mirror: &Path,
+    args: &[&str],
+    input: Option<fs::File>,
+    out: fs::File,
+    budget: Duration,
+) -> GitRun {
+    let mut full = vec![OsString::from("--git-dir"), mirror.as_os_str().to_owned()];
+    full.extend(os(args));
+    git_files(full, MIRROR_ONLY_ENV, input, out, budget)
+}
+
+fn git_files(
+    args: Vec<OsString>,
+    more_env: &[(&str, &str)],
+    input: Option<fs::File>,
+    out: fs::File,
+    budget: Duration,
+) -> GitRun {
+    let (args, env) = git_call(args, more_env);
+    match run_to_file("git", &args, None, &env, input, out, budget) {
         Some((status, line)) => GitRun {
             success: status.success(),
             stdout: String::new(),
@@ -572,7 +599,8 @@ fn remove_scan_dir(mirror: &Path, scan_dir: &Path) {
 /// The order is the decision; each step refuses before the next one can act:
 /// finished status, recorded branch, mirror and pinned URL, fetch of the tip into a
 /// private mirror ref, "nothing new" / "already sent", destination check, credential
-/// scan of the tip's whole tree, then the push itself, then the record.
+/// scan of the tip's whole tree and of every added commit, then the push itself, then
+/// the record.
 ///
 /// `store` is the run's store, held by the caller together with the run lock.
 pub fn push_run(ctx: &PushContext, store: &mut RunStore) -> PushOutcome {
@@ -704,7 +732,7 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         Some((Some(sha), Some(outcome))) if outcome == "pushed" => Some(sha.clone()),
         _ => None,
     };
-    let tip = match push_tip(&TipPush {
+    let (tip, not_scanned) = match push_tip(&TipPush {
         mirror: &mirror,
         url: &url,
         checkout: &ctx.project,
@@ -712,18 +740,19 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         private_ref: &private_ref,
         dest: &dest,
         start_sha: start_sha.as_deref(),
+        scan_base: start_sha.as_deref(),
         prior_pushed_sha: prior_pushed.as_deref(),
         scan_dir: &scan_dir,
     }) {
-        TipPushed::Pushed { sha } => sha,
+        TipPushed::Pushed { sha, not_scanned } => (sha, not_scanned),
         TipPushed::NothingToPush => return PushOutcome::NothingToPush,
         TipPushed::AlreadyPushed => return PushOutcome::AlreadyPushed,
         TipPushed::FetchFailed { detail } | TipPushed::ScanFailed { detail } => {
             return PushOutcome::Failed { detail }
         }
-        TipPushed::SecretFound { findings, rendered } => {
-            // The report cannot hold a secret (`Finding` has nowhere to put one).
-            eprintln!("{rendered}");
+        TipPushed::SecretFound(found) => {
+            // The reports cannot hold a secret (`Finding` has nowhere to put one).
+            eprintln!("{}", found.rendered);
             if let Err(e) = store.park_after_push(&format!("push-refused:{REASON_SECRET_DETECTED}"))
             {
                 eprintln!("driver push: could not park the run: {e}");
@@ -733,15 +762,16 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
                 "push-refused",
                 vec![
                     ("reason", Some(REASON_SECRET_DETECTED.to_owned())),
-                    ("findings", Some(findings.to_string())),
+                    ("findings", Some(found.in_tip.to_string())),
+                    (
+                        "commit_findings",
+                        (found.in_commits > 0).then(|| found.in_commits.to_string()),
+                    ),
                 ],
             );
             return refused(
                 REASON_SECRET_DETECTED,
-                format!(
-                    "the credential scan found {findings} finding(s) in the tip; nothing was pushed and \
-                     the run is parked"
-                ),
+                format!("{}; the run is parked", found.refusal()),
             );
         }
         TipPushed::PushFailed { detail } => {
@@ -765,7 +795,11 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         sha: tip.clone(),
         outcome: "pushed".to_owned(),
         pr: None,
+        not_scanned: not_scanned.log_value(),
     };
+    if let Some(line) = not_scanned.warning() {
+        eprintln!("driver push: {line}");
+    }
     if let Err(e) = store.record_push(&record) {
         eprintln!("driver push: the push succeeded but could not be recorded: {e}");
     }
@@ -792,6 +826,9 @@ pub(crate) struct TipPush<'a> {
     pub dest: &'a str,
     /// The commit the run started from: a tip equal to it is nothing to push.
     pub start_sha: Option<&'a str>,
+    /// The commit up to which the history is the user's own and is not scanned.
+    /// Without it, every commit reachable from the tip is.
+    pub scan_base: Option<&'a str>,
     /// The sha the last successful push sent, if any.
     pub prior_pushed_sha: Option<&'a str>,
     /// Where the SAFE-03 scan materializes the tip.
@@ -802,25 +839,99 @@ pub(crate) struct TipPush<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TipPushed {
     /// The tip was pushed to the destination.
-    Pushed { sha: String },
+    Pushed {
+        sha: String,
+        not_scanned: NotScanned,
+    },
     /// The tip is the start commit.
     NothingToPush,
     /// The tip is what the last push already sent.
     AlreadyPushed,
-    /// The SAFE-03 scan found credentials; nothing was pushed. `rendered` is the
-    /// scan report (it cannot hold a secret).
-    SecretFound { findings: usize, rendered: String },
+    /// A SAFE-03 scan found credentials; nothing was pushed.
+    SecretFound(SecretFound),
     /// The fetch failed or the fetched tip is not a commit (the full message).
     FetchFailed { detail: String },
-    /// The tip could not be materialized for the scan (the full message).
+    /// The tip or its commits could not be read for the scan (the full message).
     ScanFailed { detail: String },
     /// `git push` failed; `detail` is git's last line with URL userinfo removed.
     PushFailed { detail: String },
 }
 
+/// What the two credential scans of a push left unread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct NotScanned {
+    pub tip: SkipCounts,
+    pub commits: SkipCounts,
+}
+
+impl NotScanned {
+    /// `not scanned: in the tip 2 too large; in the commits 3 over the budget`, naming
+    /// only the parts with something to say. `None` when there is nothing to warn about.
+    pub fn warning(&self) -> Option<String> {
+        Self::text(self.tip.warning(), self.commits.warning())
+            .map(|text| format!("not scanned: {text}"))
+    }
+
+    /// The value for `state.json` and the log line: like the warning, with the binary
+    /// files counted.
+    pub fn log_value(&self) -> Option<String> {
+        Self::text(self.tip.log_value(), self.commits.log_value())
+    }
+
+    fn text(tip: Option<String>, commits: Option<String>) -> Option<String> {
+        let parts: Vec<String> = [("in the tip", tip), ("in the commits", commits)]
+            .into_iter()
+            .filter_map(|(place, counts)| Some(format!("{place} {}", counts?)))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
+/// The findings that stopped a push.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SecretFound {
+    /// Findings in the files of the tip.
+    pub in_tip: usize,
+    /// Findings in the commits and blobs the push would add.
+    pub in_commits: usize,
+    /// Both scan reports (they cannot hold a secret).
+    pub rendered: String,
+}
+
+impl SecretFound {
+    fn of(tip: &ScanReport, commits: &ScanReport) -> SecretFound {
+        SecretFound {
+            in_tip: tip.findings.len(),
+            in_commits: commits.findings.len(),
+            rendered: format!(
+                "{}{}",
+                tip.render(),
+                commits.render_as("commit credential scan", "objects")
+            ),
+        }
+    }
+
+    /// The one line that says why nothing was pushed and what clears it.
+    pub fn refusal(&self) -> String {
+        let mut text = format!(
+            "the credential scan found {} finding(s) in the tip and {} in the commits the \
+             push would send; nothing was pushed",
+            self.in_tip, self.in_commits
+        );
+        if self.in_commits > 0 {
+            text.push_str(
+                "; a later commit that removes them does not clear this, because the push \
+                 sends every commit: rewrite the run's branch without them, then push again",
+            );
+        }
+        text
+    }
+}
+
 /// The store-free core of a push: fetch the tip of `branch` from the checkout into
 /// the mirror's private ref, stop when it is the start commit or what was already
-/// pushed, scan the tip's whole tree (SAFE-03), then push it to `dest` from the
+/// pushed, scan the tip's whole tree and every commit and blob the push adds (SAFE-03),
+/// then push it to `dest` from the
 /// mirror to the pinned URL, one fixed refspec, no force. The planted-file gate and
 /// the destination checks are the caller's and come first.
 pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
@@ -872,7 +983,7 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
         return TipPushed::AlreadyPushed;
     }
 
-    // SAFE-03: the whole tree of the tip, not the diff.
+    // SAFE-03: the whole tree of the tip first, then what leads up to it.
     let mirror = req.mirror;
     let scan_dir = req.scan_dir;
     remove_scan_dir(mirror, scan_dir);
@@ -903,11 +1014,26 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
     }
     let report = scan_with_external(scan_dir, ScanLimits::default());
     remove_scan_dir(mirror, scan_dir);
-    if !report.is_clean() {
-        return TipPushed::SecretFound {
-            findings: report.findings.len(),
-            rendered: report.render(),
+    // Also with findings in the tip, so one refusal names everything there is to fix.
+    let exclude: Vec<&str> = [req.scan_base, req.prior_pushed_sha]
+        .into_iter()
+        .flatten()
+        .collect();
+    let temp_dir = scan_dir.parent().unwrap_or(mirror);
+    let commits =
+        match history::scan_commits(mirror, &tip, &exclude, ScanLimits::default(), temp_dir) {
+            Ok(commits) => commits,
+            Err(detail) => {
+                return TipPushed::ScanFailed {
+                    detail: format!(
+                        "could not scan the added commits for credentials (nothing was pushed): \
+                         {detail}"
+                    ),
+                }
+            }
         };
+    if !report.is_clean() || !commits.is_clean() {
+        return TipPushed::SecretFound(SecretFound::of(&report, &commits));
     }
 
     // The one push: a fixed refspec, no force, from the mirror, to the pinned URL.
@@ -928,7 +1054,13 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
             detail: redact_urls(&pushed.last_error),
         };
     }
-    TipPushed::Pushed { sha: tip }
+    TipPushed::Pushed {
+        sha: tip,
+        not_scanned: NotScanned {
+            tip: report.skip_counts(),
+            commits: commits.skip_counts(),
+        },
+    }
 }
 
 /// The push URL pinned in `mirror`, if it is a usable one.
@@ -1410,6 +1542,43 @@ mod tests {
         ] {
             assert_eq!(pr_url(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_unread_counts_name_only_the_parts_with_something_to_say() {
+        let nothing = NotScanned::default();
+        assert_eq!((nothing.warning(), nothing.log_value()), (None, None));
+        let gaps = NotScanned {
+            tip: SkipCounts {
+                too_large: 2,
+                binary: 1,
+                over_budget: 14,
+                ..SkipCounts::default()
+            },
+            commits: SkipCounts {
+                binary: 3,
+                ..SkipCounts::default()
+            },
+        };
+        assert_eq!(
+            gaps.warning().as_deref(),
+            Some("not scanned: in the tip 2 too large, 14 over the budget")
+        );
+        assert_eq!(
+            gaps.log_value().as_deref(),
+            Some("in the tip 2 too large, 1 binary, 14 over the budget; in the commits 3 binary")
+        );
+    }
+
+    #[test]
+    fn only_findings_in_commits_ask_for_a_rewrite() {
+        let found = |in_tip, in_commits| SecretFound {
+            in_tip,
+            in_commits,
+            rendered: String::new(),
+        };
+        assert!(!found(1, 0).refusal().contains("rewrite"));
+        assert!(found(0, 1).refusal().contains("rewrite the run's branch"));
     }
 
     #[test]

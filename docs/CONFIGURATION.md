@@ -515,7 +515,11 @@ cannot read an `already-landed` record in `run.json`.
 the render thread. Changed paths under `.claude/`, `.github/`, `.husky/` or named
 `.gitattributes`, `.gitmodules`, `.envrc` are listed as a warning. `push` sends the head
 only to `refs/heads/gsd-auto/<alias>/<run-id>` from the launcher's pinned mirror after
-the credential scan; no pull request is opened, and a planted file refuses it too.
+the credential scan; no pull request is opened, and a planted file refuses it too. The
+scan covers the files of the head and every commit since the first run of the resume
+chain started, so a credential that a later commit removed still refuses the push, until
+the run's branch is rewritten. Objects over 1 MiB and what comes after 64 MiB are not
+read; the output then has a `not scanned: ...` line with the counts.
 After a push the run's clone is removed when `gsd-oneoff/<run-id>` (or any branch of the
 project) holds its head, since the commits then live in that branch and on the remote;
 a push-only run with no such branch keeps its clone and the output says so. A slimmed

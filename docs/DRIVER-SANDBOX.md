@@ -202,6 +202,15 @@ The steps that check out the agent's commits (the credential-scan worktree) addi
 your global and system git configuration switched off, so a committed `.gitattributes` cannot
 activate a filter driver you defined there (git-lfs, for example).
 
+**The push step scans for credentials.** Before anything is sent, two scans run in a mirror the
+launcher owns: one over the files of the tip, one over every commit and blob the push adds, commit
+messages included. A push sends every commit, so a credential that a later commit removed again
+still stops it. The refusal names the commit and the path, and only rewriting the run's branch
+without that commit clears it. Each scan reads objects of up to 1 MiB and 64 MiB in all. What it
+leaves unread does not block the push; it is reported as `not scanned: ...` with a count per
+reason, and recorded in `state.json` and in the `push` line of `LOG.md` (where binary files are
+counted too).
+
 **Large checkouts.** The nested-repository walk visits at most 1,000,000 directory entries. A
 checkout that exceeds it is scanned only in part. That is reported as `scan-truncated` and parks
 the push when the walk was complete at launch (the agent made the checkout that large). When the
@@ -242,6 +251,11 @@ keep the driver usable on arbitrary projects. Each is its own entry.
   flags them after the run and push refuses on git-relevant ones. Nested repositories under
   skipped build directories (`target`, `node_modules`, `.venv`, `venv`, `__pycache__`) are not
   scanned.
+- **Commits from before the run are not scanned as history.** What was on the branch when the run
+  started is your own, and a push sends whatever the remote lacks of it. The scan of the tip's files
+  still covers what is left of those commits in the tree.
+- **The credential scan has limits.** An object over 1 MiB, a binary one and whatever comes after the
+  64 MiB budget are not read. The push goes on and says how much was left out.
 - **The inference and CONNECT proxy runs in the launcher, outside the sandbox's cgroup.** Its
   memory, connections and time are bounded by the proxy itself, not by the scope's `MemoryMax` and
   `TasksMax`: at most 64 connections; request bodies in flight share a 512 MiB weighted budget (a
