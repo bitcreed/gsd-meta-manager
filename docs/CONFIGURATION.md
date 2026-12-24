@@ -117,6 +117,7 @@ The binary itself does not require any environment variables to start. It does, 
 | `EDITOR` | Optional | `src/main.rs` (TUI editor launch) | Fallback editor if `$VISUAL` is unset. |
 | `TERMINAL` | Optional | `src/multiplexer/mod.rs` (`plan_launch`), `src/multiplexer/gui.rs` | Preferred GUI terminal emulator for launching Claude sessions. Inside a multiplexer (tmux with `$TMUX` set, or herdr with `$HERDR_ENV=1` and a reachable socket) a new window or tab in the innermost one is tried first; otherwise `$TERMINAL` is used, then `xdg-terminal-exec`, `x-terminal-emulator`, and finally the first installed of `kitty`, `alacritty`, `ptyxis`, `gnome-terminal`, `xterm` (`FALLBACK_TERMINAL_CANDIDATES` in `src/ui/screens/detail.rs`). |
 | `TMUX` | Optional | `src/multiplexer/tmux.rs` | Presence of `$TMUX` indicates the binary is running inside tmux; required for the "switch to existing Claude session" feature under tmux. Absent and no other multiplexer detected → tab-switching returns a clear error. |
+| `TMUX_PANE` | Optional | `src/multiplexer/tmux.rs` | The pane the binary runs in, set by tmux. It tells which terminal is the user's: the one that shows this pane. Switching to a session of another tmux session on the same server moves that terminal there, and no other one. Unset, no terminal is moved. |
 | `HERDR_ENV` | Optional | `src/multiplexer/herdr.rs` | Must equal exactly `1` for the binary to treat itself as running inside herdr. Any other value (including `0` and `true`) is ignored. herdr sets it in every pane. |
 | `HERDR_SOCKET_PATH` | Optional | `src/multiplexer/herdr.rs` | The herdr server socket. Launching opens a tab with one `layout.apply` request on it, and the herdr CLI calls used for focus (`pane list`, `pane process-info`, `agent focus`, `tab focus`) get it passed explicitly. Inside herdr but without it, herdr is reported as not reachable and the launch falls through to a GUI terminal. |
 | `HERDR_WORKSPACE_ID` | Optional | `src/multiplexer/herdr.rs` | The herdr workspace a launched tab opens in. Unset or empty: herdr uses its focused workspace. |
@@ -654,7 +655,7 @@ Settings that are required only for specific features:
 | Setting | Required for |
 |---------|--------------|
 | `preferences.hooks.pre_create` / `post_create` | Running custom commands around `gsd-meta-manager`'s "create new project" flow (TUI `c` key). |
-| `$TMUX` | Switching to an existing Claude session pane (tab-switching) and opening a launched session in a tmux window. |
+| `$TMUX` | Switching to an existing Claude session pane (tab-switching) and opening a launched session in a tmux window. With `$TMUX_PANE`, switching also moves the user's own terminal to another tmux session of the same server. |
 | `$HERDR_ENV` (equal to `1`) with `$HERDR_SOCKET_PATH` | Switching to an existing Claude session pane inside herdr, and opening a launched session in a herdr tab. |
 | `$TERMINAL` or one of `kitty`/`alacritty`/`gnome-terminal`/`xterm` on `$PATH` | Launching a new terminal window for a Claude session from the TUI. |
 | `$VISUAL` or `$EDITOR` or `vi` on `$PATH` | Opening files in an external editor from the TUI. |

@@ -284,6 +284,7 @@ mod tests {
         fn focus(
             &self,
             _env: &EnvSnapshot,
+            _viewer: &EnvSnapshot,
             _session: &ClaudeSession,
         ) -> Result<FocusOutcome, MuxError> {
             self.acts.lock().unwrap().push("focus");
@@ -301,6 +302,7 @@ mod tests {
         fn focus_tty(
             &self,
             _env: &EnvSnapshot,
+            _viewer: &EnvSnapshot,
             _ttys: &[String],
         ) -> Result<FocusOutcome, MuxError> {
             self.acts.lock().unwrap().push("focus_tty");

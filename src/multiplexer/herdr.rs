@@ -235,7 +235,12 @@ impl MultiplexerBackend for HerdrBackend {
     /// Focus the herdr pane running `session`: join it (`join_session`), then
     /// `agent focus` the match with `tab focus` as the fallback. See the module
     /// docs for why each step.
-    fn focus(&self, env: &EnvSnapshot, session: &ClaudeSession) -> Result<FocusOutcome, MuxError> {
+    fn focus(
+        &self,
+        env: &EnvSnapshot,
+        _viewer: &EnvSnapshot,
+        session: &ClaudeSession,
+    ) -> Result<FocusOutcome, MuxError> {
         let (panes, index, by) = self.join_session(env, session)?;
         let pane = &panes[index];
 
@@ -1711,7 +1716,7 @@ mod tests {
             session: &ClaudeSession,
         ) -> (Result<FocusOutcome, MuxError>, Vec<String>) {
             with_fixture(panes, process_info, agent_focus, |backend, env| {
-                backend.focus(env, session)
+                backend.focus(env, &EnvSnapshot::default(), session)
             })
         }
 
@@ -1974,6 +1979,7 @@ mod tests {
             let (result, log) = with_fixture("{}", "{}", AGENT_FOCUS_OK, |backend, _| {
                 backend.focus(
                     &EnvSnapshot::from_pairs(&[("HERDR_ENV", "1")]),
+                    &EnvSnapshot::default(),
                     &session(1, None, "/w"),
                 )
             });
@@ -1986,7 +1992,9 @@ mod tests {
             let backend = HerdrBackend {
                 program: "/nonexistent/gsdmm/herdr",
             };
-            let err = backend.focus(&env(), &session(1, None, "/w")).unwrap_err();
+            let err = backend
+                .focus(&env(), &EnvSnapshot::default(), &session(1, None, "/w"))
+                .unwrap_err();
             assert!(
                 matches!(&err, MuxError::Failed(m) if m.contains("pane list failed")),
                 "{err:?}"

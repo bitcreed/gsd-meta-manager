@@ -53,7 +53,7 @@
 //!
 //! | Tool | detect (env gate; ancestor comm) | focus (join key) | open in cwd with argv | exec-direct? | status |
 //! |---|---|---|---|---|---|
-//! | tmux | `$TMUX` set; comm `tmux: server` \[VERIFIED\] | `list-panes -a -F '#{pane_tty} ...'`, exact tty, then `select-window` and `select-pane` \[VERIFIED\] | `new-window -c <cwd> <argv...>` | yes with 2 or more args \[CITED: man tmux\] | implemented |
+//! | tmux | `$TMUX` set; comm `tmux: server` \[VERIFIED\] | `list-panes -a -F '#{pane_tty} #{pane_id} ...'`, exact tty, then `select-window` and `select-pane` by pane id, after `switch-client` when the user's terminal (the client in `list-clients` that shows `$TMUX_PANE`) shows another session \[VERIFIED\] | `new-window -c <cwd> <argv...>` | yes with 2 or more args \[CITED: man tmux\] | implemented |
 //! | herdr TUI 0.9.5 | `HERDR_ENV=1` and `HERDR_SOCKET_PATH`; comm `herdr` \[VERIFIED\] | `pane list`, then `agent_session.value`, else pid via `pane process-info`, else a unique same-cwd pane herdr reports running the session's agent (reported as a directory-only match), then `agent focus <pane_id>` with `tab focus` as fallback \[VERIFIED\] | socket `layout.apply` with `{root:{type:pane,cwd,command:[...]}}` \[VERIFIED\] | `layout.apply` yes; `pane run` no, it types into a shell \[VERIFIED\] | implemented |
 //! | herdr-core / `hc` | Unsupported until verified: a separate server, not the TUI's \[CITED: secondary sources\] | `hc ls --json` \[CITED\] | `hc run --json --cwd <dir> -- <cmd>` \[CITED\] | unknown \[ASSUMED: argv after `--`\] | deferred, MUX-F06 |
 //! | Rex | Unsupported until verified: detection unknown, closed-source public beta | `rex` CLI with `--json` \[CITED: secondary sources\] | the CLI creates sessions and runs commands \[CITED: secondary sources\] | unknown | deferred, MUX-F05 |
@@ -284,6 +284,7 @@ impl ExecArgv {
 /// complete record of what the decisions below depend on.
 pub const ENV_KEYS: &[&str] = &[
     "TMUX",
+    "TMUX_PANE",
     "HERDR_ENV",
     "HERDR_SOCKET_PATH",
     "HERDR_WORKSPACE_ID",
@@ -376,11 +377,13 @@ impl EnvSnapshot {
 /// so it must be an absolute path: a relative one would resolve against this
 /// process's working directory instead of the session's. `TMUX` is
 /// `<socket>,<server pid>,<session index>` and its socket is the part before the
-/// first comma ([`tmux::socket_of`]). Every other key is only a marker.
+/// first comma ([`tmux::socket_of`]). `TMUX_PANE` names the user's own pane and so
+/// comes from the TUI's environment only. Every other key is only a marker.
 fn accept_session_value(key: &str, value: &str) -> bool {
     match key {
         "HERDR_SOCKET_PATH" => Path::new(value).is_absolute(),
         "TMUX" => tmux::socket_of(value).is_some(),
+        "TMUX_PANE" => false,
         _ => true,
     }
 }
@@ -463,10 +466,12 @@ pub trait MultiplexerBackend: Sync {
     /// `Some` when this backend has anything to say about `env`.
     fn detect(&self, env: &EnvSnapshot) -> Option<Detection>;
 
-    /// Focus the pane or tab running `session`.
+    /// Focus the pane or tab running `session` on the server `env` names. `viewer`
+    /// is the TUI's own environment: it tells which terminal the user looks at.
     fn focus(
         &self,
         _env: &EnvSnapshot,
+        _viewer: &EnvSnapshot,
         _session: &ClaudeSession,
     ) -> Result<FocusOutcome, MuxError> {
         Err(MuxError::Unsupported(format!(
@@ -531,9 +536,15 @@ pub trait MultiplexerBackend: Sync {
     }
 
     /// Bring forward the pane that shows one of `ttys`. **Reveal step, part 2**,
-    /// run on a backend OTHER than the one that focused the session. The
-    /// default is [`MuxError::Unsupported`]; tmux overrides it.
-    fn focus_tty(&self, _env: &EnvSnapshot, _ttys: &[String]) -> Result<FocusOutcome, MuxError> {
+    /// run on a backend OTHER than the one that focused the session. `viewer` is the
+    /// TUI's own environment, as in [`MultiplexerBackend::focus`]. The default is
+    /// [`MuxError::Unsupported`]; tmux overrides it.
+    fn focus_tty(
+        &self,
+        _env: &EnvSnapshot,
+        _viewer: &EnvSnapshot,
+        _ttys: &[String],
+    ) -> Result<FocusOutcome, MuxError> {
         Err(MuxError::Unsupported(format!(
             "{} cannot reveal a client terminal",
             self.name()
@@ -839,6 +850,8 @@ pub struct FocusPlan {
     /// The environment the backends act on: the TUI's, overlaid with the
     /// session's own markers (the session wins).
     pub env: EnvSnapshot,
+    /// The TUI's own environment, without the overlay: where the user is looking.
+    pub viewer: EnvSnapshot,
     /// The backends to try, in order.
     pub backends: Vec<Detected>,
 }
@@ -884,6 +897,7 @@ pub fn plan_focus(
     }
     FocusPlan {
         env: tui_env.overlaid_with(&session.env),
+        viewer: tui_env.clone(),
         backends,
     }
 }
@@ -1043,8 +1057,8 @@ pub fn launch(
 pub const FOCUS_OK_PREFIX: &str = "Switched to";
 
 /// Focus the pane or tab running `session` and report what happened (D-09).
-/// **Pure over `backends`**: tests pass fakes. Reads `/proc` only for the reveal
-/// step (`reveal_client`).
+/// **Pure over the plan's backends**: tests pass fakes. Reads `/proc` only for the
+/// reveal step (`reveal_client`).
 ///
 /// * With no backend detected: `"Tab-switching requires running inside <names>
 ///   (none detected)"`, where `<names>` is the [`REGISTRY`] names joined with
@@ -1058,30 +1072,23 @@ pub const FOCUS_OK_PREFIX: &str = "Switched to";
 ///   backends (`reveal_client`). The reveal is best effort and can only add a
 ///   note, never turn the success into an error.
 /// * On success: `"Switched to <label>"`, or `"Switched to <label> (<note>)"`
-///   when the focus landed short of the exact pane. The matched identity goes to
-///   the log only, which keeps the success text byte-identical to the tmux-only
-///   days.
+///   when the focus landed short of the exact pane or of the user's screen. The
+///   matched identity goes to the log only.
 /// * When all fail: a single tried backend gives its reason verbatim (so tmux
 ///   failures are byte-identical); several give `"<name>: <reason>"` joined with
 ///   `"; "`, in the order tried.
-pub fn focus_with(
-    backends: &[Detected],
-    env: &EnvSnapshot,
-    session: &ClaudeSession,
-    label: &str,
-) -> String {
-    focus_with_procs(backends, env, session, label, &ProcFs::system())
+pub fn focus_with(plan: &FocusPlan, session: &ClaudeSession, label: &str) -> String {
+    focus_with_procs(plan, session, label, &ProcFs::system())
 }
 
 /// [`focus_with`] over an explicit `/proc`.
 pub(crate) fn focus_with_procs(
-    backends: &[Detected],
-    env: &EnvSnapshot,
+    plan: &FocusPlan,
     session: &ClaudeSession,
     label: &str,
     procfs: &ProcFs,
 ) -> String {
-    if backends.is_empty() {
+    if plan.backends.is_empty() {
         let names: Vec<&str> = REGISTRY.iter().map(|b| b.name()).collect();
         return format!(
             "Tab-switching requires running inside {} (none detected)",
@@ -1090,16 +1097,16 @@ pub(crate) fn focus_with_procs(
     }
 
     let mut failures: Vec<(&'static str, String)> = Vec::new();
-    for detected in backends {
+    for detected in &plan.backends {
         let name = detected.backend.name();
         if let Err(why) = &detected.detection.reachable {
             failures.push((name, why.clone()));
             continue;
         }
-        match detected.backend.focus(env, session) {
+        match detected.backend.focus(&plan.env, &plan.viewer, session) {
             Ok(outcome) => {
                 tracing::debug!(backend = name, matched_by = ?outcome.by, "focused session");
-                let outcome = reveal_client(detected, backends, env, procfs, outcome);
+                let outcome = reveal_client(detected, plan, procfs, outcome);
                 return match outcome.partial {
                     Some(note) => format!("{FOCUS_OK_PREFIX} {label} ({note})"),
                     None => format!("{FOCUS_OK_PREFIX} {label}"),
@@ -1156,8 +1163,9 @@ fn reveal_targets<'a>(
 /// * Nothing to reveal into (the winner is the only backend), or a winner with
 ///   no client concept (tmux): nothing happens, no `/proc` walk, no note.
 /// * The winner has clients and one is shown in a pane of another backend: that
-///   pane is selected, no note. With several clients the other backend picks
-///   deterministically (the first match in its own listing order); it can only
+///   pane is selected, with no note but the other backend's own, if it has one (that
+///   the pane is still on no screen, say). With several clients the other backend
+///   picks deterministically (the first match in its own listing order); it can only
 ///   choose which already-correct view to show, never route input elsewhere,
 ///   because the winner's focus was exact.
 /// * No client attached, a client in a terminal no other backend manages, or a
@@ -1165,13 +1173,12 @@ fn reveal_targets<'a>(
 ///   backend's own "not found" error, because the session WAS focused.
 fn reveal_client(
     winner: &Detected,
-    backends: &[Detected],
-    env: &EnvSnapshot,
+    plan: &FocusPlan,
     procfs: &ProcFs,
     mut outcome: FocusOutcome,
 ) -> FocusOutcome {
     let winner_name = winner.backend.name();
-    let Some((others, ttys)) = reveal_targets(winner, backends, procfs) else {
+    let Some((others, ttys)) = reveal_targets(winner, &plan.backends, procfs) else {
         return outcome;
     };
 
@@ -1186,11 +1193,11 @@ fn reveal_client(
         ))
     } else {
         let mut failed = false;
-        let mut revealed = false;
+        let mut revealed = None;
         for other in &others {
-            match other.backend.focus_tty(env, &ttys) {
-                Ok(_) => {
-                    revealed = true;
+            match other.backend.focus_tty(&plan.env, &plan.viewer, &ttys) {
+                Ok(outcome) => {
+                    revealed = Some(outcome);
                     break;
                 }
                 Err(MuxError::Unsupported(_) | MuxError::NotFound(_)) => {}
@@ -1205,11 +1212,13 @@ fn reveal_client(
             }
         }
         match (revealed, failed) {
-            (true, _) => None,
-            (false, true) => Some(format!(
+            (Some(outcome), _) => outcome
+                .partial
+                .map(|note| format!("focused in {winner_name}; {note}")),
+            (None, true) => Some(format!(
                 "focused in {winner_name}; could not reveal its {winner_name} client in {names}"
             )),
-            (false, false) => Some(format!(
+            (None, false) => Some(format!(
                 "focused in {winner_name}; its {winner_name} client is not in a {names} pane"
             )),
         }
@@ -1257,7 +1266,7 @@ pub(crate) fn focus_message_in(
     let tui_ancestry = procfs.chain(tui_pid);
     let context = procfs.session_context(session.pid);
     let plan = plan_focus(registry, tui_env, &tui_ancestry, &context);
-    focus_with_procs(&plan.backends, &plan.env, session, label, procfs)
+    focus_with_procs(&plan, session, label, procfs)
 }
 
 /// Accept one connection on `listener`, giving up after `limit`. For the test
@@ -1356,6 +1365,7 @@ mod tests {
         fn focus(
             &self,
             _env: &EnvSnapshot,
+            _viewer: &EnvSnapshot,
             _session: &ClaudeSession,
         ) -> Result<FocusOutcome, MuxError> {
             self.log
@@ -2064,8 +2074,17 @@ mod tests {
         }
     }
 
+    /// A plan over `backends` with nothing in either environment.
+    fn focus_plan(backends: &[Detected]) -> FocusPlan {
+        FocusPlan {
+            env: EnvSnapshot::default(),
+            viewer: EnvSnapshot::default(),
+            backends: backends.to_vec(),
+        }
+    }
+
     fn run_focus(backends: &[Detected]) -> String {
-        focus_with(backends, &EnvSnapshot::default(), &session(), "alpha")
+        focus_with(&focus_plan(backends), &session(), "alpha")
     }
 
     #[test]
@@ -2284,6 +2303,7 @@ mod tests {
         fn focus(
             &self,
             env: &EnvSnapshot,
+            _viewer: &EnvSnapshot,
             _session: &ClaudeSession,
         ) -> Result<FocusOutcome, MuxError> {
             self.log.lock().unwrap().push(format!(
@@ -2368,7 +2388,7 @@ mod tests {
 
         let (tui_env, tui_ancestry) = tui_in_tmux();
         let plan = plan_focus(&registry, &tui_env, &tui_ancestry, &session_in_herdr());
-        let message = focus_with(&plan.backends, &plan.env, &session(), "sentriq");
+        let message = focus_with(&plan, &session(), "sentriq");
 
         assert!(
             !message.contains("not found in any tmux pane"),
@@ -2873,7 +2893,12 @@ mod tests {
                 reachable: Ok(()),
             })
         }
-        fn focus(&self, _: &EnvSnapshot, _: &ClaudeSession) -> Result<FocusOutcome, MuxError> {
+        fn focus(
+            &self,
+            _: &EnvSnapshot,
+            _: &EnvSnapshot,
+            _: &ClaudeSession,
+        ) -> Result<FocusOutcome, MuxError> {
             self.log
                 .lock()
                 .unwrap()
@@ -2887,7 +2912,12 @@ mod tests {
                 .push(format!("client_ttys:{}", self.name));
             self.clients.clone()
         }
-        fn focus_tty(&self, _: &EnvSnapshot, ttys: &[String]) -> Result<FocusOutcome, MuxError> {
+        fn focus_tty(
+            &self,
+            _: &EnvSnapshot,
+            _: &EnvSnapshot,
+            ttys: &[String],
+        ) -> Result<FocusOutcome, MuxError> {
             self.log
                 .lock()
                 .unwrap()
@@ -2904,13 +2934,7 @@ mod tests {
     }
 
     fn run_reveal(backends: &[Detected]) -> String {
-        focus_with_procs(
-            backends,
-            &EnvSnapshot::default(),
-            &session(),
-            "alpha",
-            &ProcFs::none(),
-        )
+        focus_with_procs(&focus_plan(backends), &session(), "alpha", &ProcFs::none())
     }
 
     /// The reveal tests must never read the real `/proc`: the fakes ignore the
@@ -3098,8 +3122,12 @@ mod tests {
             }
         }
         assert_eq!(
-            Bare.focus_tty(&EnvSnapshot::default(), &["pts/1".to_string()])
-                .unwrap_err(),
+            Bare.focus_tty(
+                &EnvSnapshot::default(),
+                &EnvSnapshot::default(),
+                &["pts/1".to_string()]
+            )
+            .unwrap_err(),
             MuxError::Unsupported("bare cannot reveal a client terminal".into())
         );
         assert_eq!(
@@ -3125,8 +3153,8 @@ mod tests {
     mod entry {
         use super::*;
         use crate::multiplexer::fixtures::{
-            claude, pane_list_json, tmux_call, FakeProc, World, HERDR_SOCKET, LIST_PANES_ARGS,
-            TMUX_SOCKET,
+            claude, pane_list_json, tmux_call, FakeProc, World, HERDR_SOCKET, LIST_CLIENTS_ARGS,
+            LIST_PANES_ARGS, TMUX_SOCKET,
         };
 
         // The fake processes' cmdline carries no `--resume <id>`: the session id
@@ -3916,6 +3944,209 @@ mod tests {
                 "Tab-switching requires running inside tmux or herdr (none detected)"
             );
             assert!(calls.is_empty());
+        }
+
+        // ---- which terminal a tmux focus moves, and what it reports -----------
+
+        /// The TUI in pane `%1` of session `main`, the target in pane `%2` of `my proj`.
+        const TWO_SESSIONS: &str = "/dev/pts/8 main:0.1\n/dev/pts/21 my proj:1.2\n";
+        /// Somebody else's terminal, and the user's on the TUI's pane.
+        const TWO_CLIENTS: &str = "100 %5 $3 /dev/pts/40\n90 %1 $0 /dev/pts/2\n";
+
+        /// The TUI's environment on the measured tmux server, in `pane`.
+        fn tmux_tui_env_in(pane: &str) -> EnvSnapshot {
+            EnvSnapshot::from_pairs(&[("TMUX", TMUX_VALUE), ("TMUX_PANE", pane)])
+        }
+
+        /// Focus the Claude session on pts/21 of [`tmux_session_topology`].
+        fn focus_the_tmux_session(world: &World, tui_env: &EnvSnapshot) -> (String, Vec<String>) {
+            let proc = tmux_session_topology();
+            world.run(|| {
+                focus_message_in(
+                    &proc.procfs(),
+                    &world.registry(),
+                    tui_env,
+                    TUI_PID_IN_TMUX,
+                    &claude(3700001, None, Some("pts/21")),
+                    "alpha",
+                )
+            })
+        }
+
+        /// Focus the herdr session of [`measured_topology`].
+        fn focus_the_herdr_session(world: &World, tui_env: &EnvSnapshot) -> (String, Vec<String>) {
+            let proc = measured_topology();
+            world.run(|| {
+                focus_message_in(
+                    &proc.procfs(),
+                    &world.registry(),
+                    tui_env,
+                    TUI_PID_IN_TMUX,
+                    &claude(672012, Some(SID_P1), Some("pts/3")),
+                    "sentriq",
+                )
+            })
+        }
+
+        fn switches(calls: &[String]) -> Vec<&String> {
+            calls
+                .iter()
+                .filter(|call| call.contains("switch-client"))
+                .collect()
+        }
+
+        #[test]
+        fn focus_moves_the_users_client_to_the_other_session() {
+            let world = World::new("", TWO_SESSIONS);
+            world.clients(TWO_CLIENTS);
+            let (message, calls) = focus_the_tmux_session(&world, &tmux_tui_env_in("%1"));
+            assert_eq!(message, "Switched to alpha");
+            assert_eq!(
+                calls,
+                [
+                    LIST_PANES_ARGS,
+                    LIST_CLIENTS_ARGS,
+                    "switch-client -c /dev/pts/2 -t %2",
+                    "select-window -t %2",
+                    "select-pane -t %2",
+                ]
+                .map(|rest| tmux_call(Some(TMUX_SOCKET), rest)),
+                "the terminal that shows the TUI moves, and no other"
+            );
+        }
+
+        #[test]
+        fn the_reveal_moves_the_users_client_too() {
+            let world = World::new(
+                &herdr_panes(),
+                "/dev/pts/13 other:0.0\n/dev/pts/8 main:0.1\n",
+            );
+            world.clients("100 %1 $0 /dev/pts/40\n90 %2 $1 /dev/pts/2\n");
+            let (message, calls) = focus_the_herdr_session(&world, &tmux_tui_env_in("%2"));
+            assert_eq!(message, "Switched to sentriq");
+            assert_eq!(
+                switches(&calls),
+                [&tmux_call(
+                    Some(TMUX_SOCKET),
+                    "switch-client -c /dev/pts/2 -t %1"
+                )]
+            );
+        }
+
+        #[test]
+        fn focus_never_moves_a_client_it_cannot_attribute() {
+            let elsewhere = EnvSnapshot::from_pairs(&[
+                ("TMUX", "/tmp/tmux-1000/work,4000001,0"),
+                ("TMUX_PANE", "%1"),
+            ]);
+            let rows = [
+                ("another server", elsewhere, TWO_CLIENTS),
+                ("no $TMUX_PANE", tmux_tui_env(), TWO_CLIENTS),
+                ("an empty one", tmux_tui_env_in(""), "90  $0 /dev/pts/2\n"),
+                (
+                    "one that is no id",
+                    tmux_tui_env_in("1"),
+                    "90 1 $0 /dev/pts/2\n",
+                ),
+                ("a pane no client shows", tmux_tui_env_in("%4"), TWO_CLIENTS),
+                (
+                    "a client without a tty",
+                    tmux_tui_env_in("%1"),
+                    "90 %1 $0 \n",
+                ),
+            ];
+            for (label, tui_env, clients) in rows {
+                let world = World::new("", TWO_SESSIONS);
+                world.clients(clients);
+                let (message, calls) = focus_the_tmux_session(&world, &tui_env);
+                assert_eq!(message, "Switched to alpha", "{label}");
+                assert!(switches(&calls).is_empty(), "{label}: {calls:?}");
+            }
+        }
+
+        /// The session's own `$TMUX_PANE` says nothing about the user's terminal.
+        #[test]
+        fn a_sessions_tmux_pane_is_never_taken_over() {
+            let block = b"TMUX=/tmp/tmux-1000/default,1,0\0TMUX_PANE=%1\0";
+            let env = EnvSnapshot::from_environ_block(block);
+            assert!(env.get("TMUX").is_some());
+            assert_eq!(env.get("TMUX_PANE"), None);
+        }
+
+        #[test]
+        fn focus_within_the_same_session_switches_no_client() {
+            let world = World::new("", "/dev/pts/8 main:0.1\n/dev/pts/21 main:1.2\n");
+            world.clients(TWO_CLIENTS);
+            let (message, calls) = focus_the_tmux_session(&world, &tmux_tui_env_in("%1"));
+            assert_eq!(message, "Switched to alpha");
+            assert!(switches(&calls).is_empty(), "{calls:?}");
+            assert!(calls.contains(&tmux_call(Some(TMUX_SOCKET), "select-window -t %2")));
+        }
+
+        #[test]
+        fn focus_of_a_session_no_terminal_shows_says_so() {
+            for (name, shown) in [("my proj", "my proj"), ("a\u{202e}b", "aU+202Eb")] {
+                let listing = format!("/dev/pts/8 main:0.1\n/dev/pts/21 {name}:1.2\n");
+                let world = World::new("", &listing);
+                world.detach(name);
+                let (message, _) = focus_the_tmux_session(&world, &tmux_tui_env());
+                assert_eq!(
+                    message,
+                    format!("Switched to alpha (the tmux session {shown} is shown in no terminal)")
+                );
+            }
+        }
+
+        #[test]
+        fn a_failed_window_selection_is_a_failed_focus() {
+            let world = World::new("", TWO_SESSIONS);
+            world.fail("select-window");
+            let (message, calls) = focus_the_tmux_session(&world, &tmux_tui_env());
+            assert_eq!(
+                message,
+                "tmux select-window exited exit status: 1: select-window refused"
+            );
+            assert!(!message.starts_with(FOCUS_OK_PREFIX));
+            assert!(
+                !calls.iter().any(|call| call.contains("select-pane")),
+                "{calls:?}"
+            );
+        }
+
+        #[test]
+        fn a_failed_pane_selection_or_client_switch_is_noted() {
+            for (verb, note) in [
+                ("select-pane", "window selected, not the pane"),
+                (
+                    "switch-client",
+                    "could not move this terminal to the tmux session my proj",
+                ),
+                (
+                    "list-clients",
+                    "could not check whether this terminal shows the tmux session my proj",
+                ),
+            ] {
+                let world = World::new("", TWO_SESSIONS);
+                world.clients(TWO_CLIENTS);
+                world.fail(verb);
+                let (message, _) = focus_the_tmux_session(&world, &tmux_tui_env_in("%1"));
+                assert_eq!(message, format!("Switched to alpha ({note})"));
+            }
+        }
+
+        #[test]
+        fn a_note_of_the_reveal_reaches_the_message() {
+            let world = World::new(
+                &herdr_panes(),
+                "/dev/pts/13 other:0.0\n/dev/pts/8 main:0.1\n",
+            );
+            world.detach("other");
+            let (message, _) = focus_the_herdr_session(&world, &tmux_tui_env());
+            assert_eq!(
+                message,
+                "Switched to sentriq \
+                 (focused in herdr; the tmux session other is shown in no terminal)"
+            );
         }
     }
 }

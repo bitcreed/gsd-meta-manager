@@ -5,7 +5,19 @@
 //! Focus is modeled on `claudectl`'s tmux switcher: list every pane on the
 //! running tmux server, find the one whose `#{pane_tty}`, with its leading
 //! "/dev/" stripped, EQUALS the session's TTY (exact equality, never a
-//! substring match), then `select-window` + `select-pane` onto that target.
+//! substring match), then `select-window` + `select-pane` onto that pane.
+//!
+//! # Which terminal shows it
+//!
+//! Selecting a pane changes what its tmux session shows, not which session a
+//! terminal shows. So when the pane is in another session than the user's
+//! terminal, `switch-client` moves that terminal there first. The user's terminal
+//! is the client whose active pane is the pane the TUI itself runs in: the TUI's
+//! own `$TMUX_PANE`, looked up in `list-clients` of the TUI's own server.
+//! `display-message -p '#{client_tty}'` is no substitute, because it answers with
+//! a client of some other session when the pane's session has none. When no client
+//! can be attributed this way, none is moved, and a pane whose session is attached
+//! to no terminal at all is reported as such.
 //!
 //! # Which tmux server (debug session `herdr-session-focus-from-tmux`)
 //!
@@ -29,7 +41,7 @@ use super::{
 };
 use crate::bounded_output::output_within;
 use crate::session_detector::ClaudeSession;
-use crate::text::Untrusted;
+use crate::text::{render_for_terminal, Rendered, Untrusted};
 use std::path::Path;
 use std::process::Command;
 
@@ -83,8 +95,20 @@ struct Pane {
     /// `%<n>`. Every tmux command is addressed with it: a target built from names is
     /// ambiguous, because a session name can contain `:` and `.`.
     id: String,
+    /// The id of its session, `$<n>`.
+    session: String,
+    /// Whether some terminal shows its session.
+    attached: bool,
     /// `session:window.pane`, for the reader only.
     target: String,
+}
+
+impl Pane {
+    /// The name of its session as shown to the user.
+    fn session_name(&self) -> Rendered {
+        let name = self.target.rsplit_once(':');
+        render_for_terminal(name.map_or(self.target.as_str(), |(name, _)| name))
+    }
 }
 
 /// The first pane of the listing, in tmux's own order, whose tty matches ANY of
@@ -95,14 +119,44 @@ fn find_pane_target(listing: &str, ttys: &[String]) -> Option<Pane> {
     listing.lines().find_map(|line| {
         let mut fields = line.splitn(5, ' ');
         let (tty, id) = (fields.next()?, fields.next()?);
-        let (_session, _attached) = (fields.next()?, fields.next()?);
+        let (session, attached) = (fields.next()?, fields.next()?);
         let target = fields.next()?;
         let found = is_pane_id(id) && ttys.iter().any(|wanted| pane_tty_matches(tty, wanted));
         found.then(|| Pane {
             id: id.to_string(),
+            session: session.to_string(),
+            attached: attached != "0",
             target: target.to_string(),
         })
     })
+}
+
+/// What `list-clients` is asked for: when the client was last used, the active pane
+/// and the id of the session it shows, and its terminal.
+const CLIENT_FORMAT: &str = "#{client_activity} #{pane_id} #{session_id} #{client_tty}";
+
+/// One client of a [`CLIENT_FORMAT`] listing: a terminal that shows a tmux session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Client {
+    tty: String,
+    /// The id of the session it shows, `$<n>`.
+    session: String,
+}
+
+/// The client whose active pane is `pane`, the most recently used one of several.
+/// Lines without all the fields or without a terminal are skipped.
+fn find_client(listing: &str, pane: &str) -> Option<Client> {
+    let client = |line: &str| {
+        let mut fields = line.splitn(4, ' ');
+        let activity: u64 = fields.next()?.parse().ok()?;
+        let (shown, session, tty) = (fields.next()?, fields.next()?, fields.next()?);
+        (shown == pane && !tty.is_empty()).then(|| {
+            let (tty, session) = (tty.to_string(), session.to_string());
+            (activity, Client { tty, session })
+        })
+    };
+    let clients = listing.lines().filter_map(client);
+    clients.max_by_key(|(at, _)| *at).map(|(_, client)| client)
 }
 
 /// The tmux backend.
@@ -134,21 +188,28 @@ impl TmuxBackend {
         command
     }
 
-    /// `tmux list-panes -a` as [`PANE_FORMAT`] lines.
-    fn list_panes(&self, env: &EnvSnapshot) -> Result<String, MuxError> {
+    /// Run one focus-side tmux command within [`CLI_LIMIT`] and return its stdout. An
+    /// error, a time-out included, is a [`MuxError::Failed`] that names the verb.
+    fn run(&self, env: &EnvSnapshot, args: &[&str]) -> Result<String, MuxError> {
+        let verb = args.first().copied().unwrap_or_default();
         let mut command = self.focus_command(env);
-        command.args(["list-panes", "-a", "-F", PANE_FORMAT]);
+        command.args(args);
         let output = output_within(&mut command, CLI_LIMIT)
-            .map_err(|e| MuxError::Failed(format!("tmux list-panes failed: {e}")))?;
+            .map_err(|e| MuxError::Failed(format!("tmux {verb} failed: {e}")))?;
 
         if !output.status.success() {
             return Err(MuxError::Failed(format!(
-                "tmux list-panes exited {}: {}",
+                "tmux {verb} exited {}: {}",
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// `tmux list-panes -a` as [`PANE_FORMAT`] lines.
+    fn list_panes(&self, env: &EnvSnapshot) -> Result<String, MuxError> {
+        self.run(env, &["list-panes", "-a", "-F", PANE_FORMAT])
     }
 
     /// Find the pane whose tty is the session's. Every reason string is byte-identical
@@ -173,13 +234,72 @@ impl TmuxBackend {
             .ok_or_else(|| MuxError::NotFound("no tmux pane shows that terminal".to_string()))
     }
 
-    /// Select the window, then the pane, of `pane`. Best-effort: even if
-    /// select-pane errors, select-window is the primary effect the user notices.
-    fn select(&self, env: &EnvSnapshot, pane: &Pane) {
-        for verb in ["select-window", "select-pane"] {
-            let mut command = self.focus_command(env);
-            let _ = output_within(command.args([verb, "-t", &pane.id]), CLI_LIMIT);
+    /// The client that is the user's own terminal: the one that shows the pane the TUI
+    /// runs in, if that is a pane of the server `env` names. `viewer` is the TUI's own
+    /// environment. Its `$TMUX_PANE` is only compared, never passed to tmux. An error
+    /// means that tmux could not be asked.
+    fn viewers_client(
+        &self,
+        env: &EnvSnapshot,
+        viewer: &EnvSnapshot,
+    ) -> Result<Option<Client>, MuxError> {
+        let pane = viewer.get("TMUX_PANE").filter(|id| is_pane_id(id));
+        let server = viewer.get("TMUX").and_then(socket_of);
+        let (Some(pane), Some(server)) = (pane, server) else {
+            return Ok(None);
+        };
+        if env.get("TMUX").and_then(socket_of) != Some(server) {
+            return Ok(None);
         }
+        let listing = self.run(env, &["list-clients", "-F", CLIENT_FORMAT])?;
+        Ok(find_client(&listing, pane))
+    }
+
+    /// Show `pane` to the user: move the user's terminal to its session when it shows
+    /// another one, then select the window and the pane (see the module docs).
+    ///
+    /// A window that cannot be selected is an error, because nothing was focused then.
+    /// Everything else that falls short is the note of a success.
+    fn show(
+        &self,
+        env: &EnvSnapshot,
+        viewer: &EnvSnapshot,
+        pane: &Pane,
+    ) -> Result<FocusOutcome, MuxError> {
+        let mut notes: Vec<String> = Vec::new();
+        match self.viewers_client(env, viewer) {
+            Ok(Some(client)) if client.session != pane.session => {
+                let switch = ["switch-client", "-c", &client.tty, "-t", &pane.id];
+                if let Err(e) = self.run(env, &switch) {
+                    tracing::warn!(reason = %e, "could not move the user's tmux client");
+                    notes.push(format!(
+                        "could not move this terminal to the tmux session {}",
+                        pane.session_name()
+                    ));
+                }
+            }
+            Ok(None) if !pane.attached => notes.push(format!(
+                "the tmux session {} is shown in no terminal",
+                pane.session_name()
+            )),
+            Err(e) => {
+                tracing::warn!(reason = %e, "could not list the tmux clients");
+                notes.push(format!(
+                    "could not check whether this terminal shows the tmux session {}",
+                    pane.session_name()
+                ));
+            }
+            _ => {}
+        }
+        self.run(env, &["select-window", "-t", &pane.id])?;
+        if let Err(e) = self.run(env, &["select-pane", "-t", &pane.id]) {
+            tracing::warn!(reason = %e, "could not select the tmux pane");
+            notes.push("window selected, not the pane".to_string());
+        }
+        Ok(FocusOutcome {
+            by: MatchedBy::Tty,
+            partial: (!notes.is_empty()).then(|| notes.join("; ")),
+        })
     }
 }
 
@@ -221,15 +341,16 @@ impl MultiplexerBackend for TmuxBackend {
         })
     }
 
-    /// Switch the focused tmux pane to the given Claude session: locate it, then
-    /// select. Detection already gated on `$TMUX`, so there is no `in_tmux`
-    /// check here.
-    fn focus(&self, env: &EnvSnapshot, session: &ClaudeSession) -> Result<FocusOutcome, MuxError> {
-        self.select(env, &self.session_pane(env, session)?);
-        Ok(FocusOutcome {
-            by: MatchedBy::Tty,
-            partial: None,
-        })
+    /// Show the pane of the given Claude session to the user: locate it, then
+    /// [`TmuxBackend::show`] it. Detection already gated on `$TMUX`, so there is no
+    /// `in_tmux` check here.
+    fn focus(
+        &self,
+        env: &EnvSnapshot,
+        viewer: &EnvSnapshot,
+        session: &ClaudeSession,
+    ) -> Result<FocusOutcome, MuxError> {
+        self.show(env, viewer, &self.session_pane(env, session)?)
     }
 
     /// Find the pane that shows one of `ttys` and select nothing: the lookup
@@ -240,14 +361,15 @@ impl MultiplexerBackend for TmuxBackend {
         Ok(Untrusted::from_untrusted_source(pane.target))
     }
 
-    /// Select the pane that shows one of `ttys`: the reveal of a client that
+    /// Show the pane that shows one of `ttys`: the reveal of a client that
     /// another multiplexer's server is displayed through.
-    fn focus_tty(&self, env: &EnvSnapshot, ttys: &[String]) -> Result<FocusOutcome, MuxError> {
-        self.select(env, &self.tty_pane(env, ttys)?);
-        Ok(FocusOutcome {
-            by: MatchedBy::Tty,
-            partial: None,
-        })
+    fn focus_tty(
+        &self,
+        env: &EnvSnapshot,
+        viewer: &EnvSnapshot,
+        ttys: &[String],
+    ) -> Result<FocusOutcome, MuxError> {
+        self.show(env, viewer, &self.tty_pane(env, ttys)?)
     }
 
     /// Open `argv` as a new window on the running tmux server, in `cwd`.
@@ -317,6 +439,8 @@ mod tests {
             find_pane_target(listing, &["pts/1".to_string()]),
             Some(Pane {
                 id: "%7".to_string(),
+                session: "$0".to_string(),
+                attached: true,
                 target: "main:0.0".to_string(),
             }),
             "with /dev/pts/12 listed before /dev/pts/1, the session on pts/1 must \
@@ -474,6 +598,52 @@ mod tests {
         assert_eq!(target_of("", &["pts/13"]), None);
     }
 
+    #[test]
+    fn one_client_listing_line_is_parsed_or_skipped() {
+        let rows = [
+            (
+                "the one",
+                "7 %1 $0 /dev/pts/2\n",
+                Some(("/dev/pts/2", "$0")),
+            ),
+            ("another pane", "7 %11 $0 /dev/pts/2\n", None),
+            (
+                "two on one pane, the most recently used wins",
+                "7 %1 $0 /dev/pts/2\n9 %1 $1 /dev/pts/3\n8 %1 $0 /dev/pts/4\n",
+                Some(("/dev/pts/3", "$1")),
+            ),
+            (
+                "short lines and an unreadable time are skipped",
+                "7\n7 %1\n7 %1 $0\nx %1 $0 /dev/pts/5\n7 %1 $0 /dev/pts/2\n",
+                Some(("/dev/pts/2", "$0")),
+            ),
+            (
+                "an empty terminal is skipped, however recent",
+                "9 %1 $0 \n7 %1 $0 /dev/pts/2\n",
+                Some(("/dev/pts/2", "$0")),
+            ),
+            ("nothing", "", None),
+        ];
+        for (label, listing, expected) in rows {
+            let found = find_client(listing, "%1");
+            let found = found.as_ref().map(|c| (c.tty.as_str(), c.session.as_str()));
+            assert_eq!(found, expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn the_session_of_a_pane_is_read_with_any_name() {
+        for (line, session, attached, name) in [
+            ("pts/1 %1 $4 0 a: b.c:0.1", "$4", false, "a: b.c"),
+            ("pts/1 %1 $5 2 main:10.0", "$5", true, "main"),
+        ] {
+            let pane = find_pane_target(line, &["pts/1".to_string()]).expect(line);
+            assert_eq!(pane.session, session);
+            assert_eq!(pane.attached, attached);
+            assert_eq!(pane.session_name().to_string(), name);
+        }
+    }
+
     #[cfg(unix)]
     mod cli {
         use super::*;
@@ -494,6 +664,7 @@ mod tests {
                 .tmux
                 .focus(
                     &tmux_env("/tmp/tmux-1000/work,4000001,0"),
+                    &EnvSnapshot::default(),
                     &claude(1, None, Some("pts/13")),
                 )
                 .unwrap();
@@ -515,7 +686,11 @@ mod tests {
                 let world = World::new("", LISTING);
                 world
                     .tmux
-                    .focus(&tmux_env(value), &claude(1, None, Some("pts/13")))
+                    .focus(
+                        &tmux_env(value),
+                        &EnvSnapshot::default(),
+                        &claude(1, None, Some("pts/13")),
+                    )
                     .unwrap();
                 assert_eq!(
                     world.calls()[0],
@@ -526,7 +701,11 @@ mod tests {
             let world = World::new("", LISTING);
             world
                 .tmux
-                .focus(&EnvSnapshot::default(), &claude(1, None, Some("pts/13")))
+                .focus(
+                    &EnvSnapshot::default(),
+                    &EnvSnapshot::default(),
+                    &claude(1, None, Some("pts/13")),
+                )
                 .unwrap();
             assert_eq!(world.calls()[0], tmux_call(None, LIST_PANES_ARGS));
         }
@@ -539,6 +718,7 @@ mod tests {
                 .tmux
                 .focus(
                     &tmux_env(&format!("{TMUX_SOCKET},1,0")),
+                    &EnvSnapshot::default(),
                     &claude(1, None, Some("pts/3")),
                 )
                 .unwrap_err();
@@ -557,7 +737,11 @@ mod tests {
 
             let no_tty = world
                 .tmux
-                .focus(&EnvSnapshot::default(), &claude(1, None, None))
+                .focus(
+                    &EnvSnapshot::default(),
+                    &EnvSnapshot::default(),
+                    &claude(1, None, None),
+                )
                 .unwrap_err();
             assert_eq!(
                 no_tty,
@@ -570,7 +754,11 @@ mod tests {
         fn a_missing_tmux_program_is_a_failed_not_a_panic() {
             let backend = TmuxBackend::with_program("/nonexistent/tmux");
             let err = backend
-                .focus(&EnvSnapshot::default(), &claude(1, None, Some("pts/3")))
+                .focus(
+                    &EnvSnapshot::default(),
+                    &EnvSnapshot::default(),
+                    &claude(1, None, Some("pts/3")),
+                )
                 .unwrap_err();
             assert!(
                 matches!(&err, MuxError::Failed(m) if m.starts_with("tmux list-panes failed: ")),
@@ -583,7 +771,10 @@ mod tests {
             let world = World::new("", LISTING);
             let env = tmux_env(&format!("{TMUX_SOCKET},3628116,0"));
             let ttys = vec!["pts/20".to_string(), "pts/13".to_string()];
-            let outcome = world.tmux.focus_tty(&env, &ttys).unwrap();
+            let outcome = world
+                .tmux
+                .focus_tty(&env, &EnvSnapshot::default(), &ttys)
+                .unwrap();
             assert_eq!(outcome.by, MatchedBy::Tty);
             assert_eq!(
                 world.calls(),
@@ -600,7 +791,11 @@ mod tests {
             let world = World::new("", LISTING);
             let err = world
                 .tmux
-                .focus_tty(&EnvSnapshot::default(), &["pts/99".to_string()])
+                .focus_tty(
+                    &EnvSnapshot::default(),
+                    &EnvSnapshot::default(),
+                    &["pts/99".to_string()],
+                )
                 .unwrap_err();
             assert!(matches!(err, MuxError::NotFound(_)), "{err:?}");
             assert_eq!(world.calls().len(), 1, "{:?}", world.calls());

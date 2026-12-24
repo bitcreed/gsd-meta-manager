@@ -167,6 +167,7 @@ impl World {
             list_panes_output(list_panes),
         )
         .expect("list-panes");
+        std::fs::write(dir.path().join("list_clients.txt"), "").expect("list-clients");
 
         let herdr_script = format!(
             "#!/bin/sh\n\
@@ -183,9 +184,11 @@ impl World {
             "#!/bin/sh\n\
              echo \"tmux $*\" >> \"{log}\"\n\
              if [ \"$1\" = \"-S\" ]; then shift 2; fi\n\
+             if [ -e \"{dir}/fail-$1\" ]; then echo \"$1 refused\" >&2; exit 1; fi\n\
              case \"$1\" in\n\
              list-panes) cat \"{dir}/list_panes.txt\" ;;\n\
-             select-window|select-pane) ;;\n\
+             list-clients) cat \"{dir}/list_clients.txt\" ;;\n\
+             switch-client|select-window|select-pane) ;;\n\
              *) echo \"unexpected: $*\" >&2; exit 2 ;;\n\
              esac\n",
             log = log.display(),
@@ -210,6 +213,26 @@ impl World {
             tmux,
             herdr,
         }
+    }
+
+    /// What `tmux list-clients` prints: `<activity> <pane id> <session id> <tty>` lines.
+    pub(crate) fn clients(&self, lines: &str) {
+        std::fs::write(self.dir.path().join("list_clients.txt"), lines).expect("list-clients");
+    }
+
+    /// Show the tmux session `name` in no terminal.
+    pub(crate) fn detach(&self, name: &str) {
+        let path = self.dir.path().join("list_panes.txt");
+        let listing = std::fs::read_to_string(&path).expect("list-panes");
+        let attached = format!(" 1 {name}:");
+        assert!(listing.contains(&attached), "no session {name}: {listing}");
+        let listing = listing.replace(&attached, &format!(" 0 {name}:"));
+        std::fs::write(&path, listing).expect("list-panes");
+    }
+
+    /// Make every `tmux <verb>` call fail from now on.
+    pub(crate) fn fail(&self, verb: &str) {
+        std::fs::write(self.dir.path().join(format!("fail-{verb}")), "").expect("fail");
     }
 
     /// The registry the focus path sees: tmux, then herdr, as the real one.
@@ -258,6 +281,10 @@ pub(crate) fn tmux_call(socket: Option<&str>, rest: &str) -> String {
 pub(crate) const LIST_PANES_ARGS: &str =
     "list-panes -a -F #{pane_tty} #{pane_id} #{session_id} #{session_attached} \
      #{session_name}:#{window_index}.#{pane_index}";
+
+/// The `list-clients` call the tmux backend makes, pinned like [`LIST_PANES_ARGS`].
+pub(crate) const LIST_CLIENTS_ARGS: &str =
+    "list-clients -F #{client_activity} #{pane_id} #{session_id} #{client_tty}";
 
 /// The `list-panes` output for short `<tty> <session:window.pane>` lines. The pane
 /// ids are made up: `%1` for the first line, `%2` for the second and so on. So are
