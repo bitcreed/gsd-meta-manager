@@ -2828,9 +2828,11 @@ pub fn roadmap_milestones_in(
     let mut in_ms_section = false;
     // The open heading scope: (heading level, index into `raw`).
     let mut scope: Option<(usize, usize)> = None;
-    // Under bracket: the id (`GSD.02`) of the open name-only milestone scope, and
-    // every such milestone as (index into `raw`, its `MM` as written).
-    let mut scope_bracket: Option<String> = None;
+    // Under bracket: the open name-only milestone as (its id `GSD.02`, heading
+    // level, index into `raw`), and every such milestone as (index into `raw`,
+    // its `MM` as written). It stays open while a version heading nested in it
+    // holds `scope`, and takes `scope` back when that one ends.
+    let mut scope_bracket: Option<(String, usize, usize)> = None;
     let mut bracket_milestones: Vec<(usize, String)> = Vec::new();
     static BRACKET_LEAD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^\[([A-Z][A-Z0-9_]*)\.([1-9][0-9]{2,}|[0-9]{2})\]").unwrap()
@@ -2871,16 +2873,22 @@ pub fn roadmap_milestones_in(
                     )
                 });
             // A heading naming the open bracket milestone's own id continues it.
-            if let (Some((id, _)), Some(open_id), Some(_)) =
-                (&bracket_heading, &scope_bracket, scope)
-            {
+            if let (Some((id, _)), Some((open_id, open, at))) = (&bracket_heading, &scope_bracket) {
                 if id == open_id {
+                    scope = Some((*open, *at));
                     continue;
                 }
             }
+            if scope.is_some_and(|(open, _)| level <= open) {
+                // A nested version milestone gives way to its bracket milestone.
+                scope = scope_bracket.as_ref().map(|(_, open, at)| (*open, *at));
+            }
             // A bracket phase heading never ends a bracket milestone's section.
-            let keeps_scope = scope_bracket.is_some() && phase_heading.is_match(line);
-            if !keeps_scope && scope.is_some_and(|(open, _)| level <= open) {
+            if scope_bracket
+                .as_ref()
+                .is_some_and(|(_, open, _)| level <= *open)
+                && !phase_heading.is_match(line)
+            {
                 scope = None;
                 scope_bracket = None;
             }
@@ -2914,7 +2922,7 @@ pub fn roadmap_milestones_in(
                         let at = push(label, line, false);
                         bracket_milestones.push((at, milestone));
                         scope = Some((level, at));
-                        scope_bracket = Some(id);
+                        scope_bracket = Some((id, level, at));
                     }
                     continue;
                 }
@@ -6314,6 +6322,53 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         let ms = roadmap_milestones_in(roadmap, BRACKET, "v2.0");
         assert_eq!(ms[0].scoped_phases, ["GSD.02-01", "GSD.02-05.03"]);
         assert_eq!(ms[1].scoped_phases, ["GSD.03-01"]);
+    }
+
+    #[test]
+    fn a_version_heading_inside_a_bracket_milestone_gives_the_phases_back() {
+        let facts = |roadmap: &str| -> Vec<(String, Vec<String>)> {
+            roadmap_milestones_in(roadmap, BRACKET, "v2.0")
+                .into_iter()
+                .map(|m| (m.label.as_raw_for_logic_only().to_string(), m.scoped_phases))
+                .collect()
+        };
+        let entry = |label: &str, phases: &[&str]| {
+            (
+                label.to_string(),
+                phases.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        // The bracket milestone's own id continues it.
+        assert_eq!(
+            facts(
+                "## [GSD.02] Foundation\n\n### v2.1 Hotfix\n\n\
+                 ## [GSD.02] Foundation (Phase Details)\n\n\
+                 ### [GSD.02] 05: A\n\n### [GSD.02] 06: B\n"
+            ),
+            [
+                entry("v2.0 Foundation", &["GSD.02-05", "GSD.02-06"]),
+                entry("v2.1 Hotfix", &[])
+            ]
+        );
+        // So does an ordinary heading that ends the nested version heading.
+        assert_eq!(
+            facts(
+                "## [GSD.02] Foundation\n\n### v2.1 Hotfix\n\n#### [GSD.02] 07: Fix\n\n\
+                 ### Notes\n\n### [GSD.02] 05: A\n"
+            ),
+            [
+                entry("v2.0 Foundation", &["GSD.02-05"]),
+                entry("v2.1 Hotfix", &["GSD.02-07"])
+            ]
+        );
+        // A heading of the bracket milestone's own level ends both.
+        assert_eq!(
+            facts(
+                "## [GSD.02] Foundation\n\n### v2.1 Hotfix\n\n## Notes\n\n\
+                 ### [GSD.02] 05: A\n"
+            ),
+            [entry("v2.0 Foundation", &[]), entry("v2.1 Hotfix", &[])]
+        );
     }
 
     #[test]
