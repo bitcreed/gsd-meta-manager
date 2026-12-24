@@ -207,13 +207,27 @@ mod tests {
     }
 
     #[test]
+    fn the_title_is_the_roadmap_heading_when_the_slug_differs() {
+        let (_td, root) = project();
+        std::fs::write(
+            root.join(".planning/ROADMAP.md"),
+            "## Backlog\n\n### Phase 999.1: Renamed since (BACKLOG)\n\nBODY\n",
+        )
+        .unwrap();
+        match backlog_spec(&root, "999.1").unwrap() {
+            TaskSpec::Backlog { title, .. } => assert_eq!(title, "Renamed since"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn the_title_falls_back_to_the_number_when_blank() {
         let (_td, root) = project();
         // A directory with an empty slug has a blank label.
         std::fs::create_dir_all(root.join(".planning/phases/999.5-")).unwrap();
         std::fs::write(
             root.join(".planning/ROADMAP.md"),
-            "## Backlog\n\n### Phase 999.5: Whatever (BACKLOG)\n\nBODY\n",
+            "## Backlog\n\n### Phase 999.5: (BACKLOG)\n\nBODY\n",
         )
         .unwrap();
         match backlog_spec(&root, "999.5").unwrap() {

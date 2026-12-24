@@ -222,7 +222,9 @@ has none.
 content pane open, starts a `/gsd-quick` one-off at once: no picker, no typing, no
 confirm popup, and another run starts even while others are live. It uses the confirm
 popup's default model and the default spend ceiling and wall clock. The task's first
-line is `Implement backlog item 999.N: <title>`; then comes the item's ROADMAP.md
+line is `Implement backlog item 999.N: <title>`, with the title the tab lists: that of the
+item's ROADMAP.md heading without `(BACKLOG)`, else the first `# ` heading of the item
+directory's first `.md` file, else the directory name. Then comes the item's ROADMAP.md
 section (its `### Phase 999.N:` heading down to the next same-or-higher heading or
 thematic break), or the item directory's `.md` files when ROADMAP.md has no section for
 it (only regular files of at most 1 MiB are read, never links), inlined as data between BEGIN/END markers, with control and invisible formatting
