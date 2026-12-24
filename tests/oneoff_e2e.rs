@@ -3255,15 +3255,22 @@ fn recycle_an_orphan_run_dir_is_preserved_then_removed() {
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-qm", "orphan work"]);
     let tip = git_text(&work, &["rev-parse", "HEAD"]);
+    // A run whose record is damaged is not an orphan, however old it is.
+    let damaged = "oneoff-20200101-000002";
+    let damaged_dir = projects.join(damaged);
+    fs::create_dir(&damaged_dir).unwrap();
+    fs::write(damaged_dir.join("run.json"), "{\"schema\": 1,").unwrap();
     // A young orphan dir and a directory that is no run id at all are left alone.
     fs::create_dir(projects.join(young)).unwrap();
     fs::create_dir(projects.join("notes")).unwrap();
-    // The orphan is older than an hour (the directory last: its entries change it).
+    // Both are older than an hour (the directory last: its entries change it).
     let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
-    fs::File::open(&dir)
-        .unwrap()
-        .set_modified(two_hours_ago)
-        .unwrap();
+    for old in [&dir, &damaged_dir] {
+        fs::File::open(old)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+    }
 
     let list = run(&fx, &["list", ALIAS]);
     assert_eq!(list.status.code(), Some(0), "{list:?}");
@@ -3277,6 +3284,16 @@ fn recycle_an_orphan_run_dir_is_preserved_then_removed() {
     assert!(projects.join("notes").is_dir());
     let err = String::from_utf8_lossy(&list.stderr);
     assert!(err.contains("orphan"), "{err}");
+    assert!(damaged_dir.join("run.json").is_file(), "{list:?}");
+    assert!(
+        err.lines()
+            .any(|l| l.contains(damaged) && l.contains("run.json")),
+        "{err}"
+    );
+    let status = run(&fx, &["status", ALIAS, "--run-id", damaged]);
+    assert_eq!(status.status.code(), Some(1), "{status:?}");
+    let err = String::from_utf8_lossy(&status.stderr);
+    assert!(err.contains("cannot be read"), "{err}");
 }
 
 #[test]

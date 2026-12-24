@@ -653,10 +653,13 @@ run that needs it) and does the following.
   detached or legacy target, a target branch that is gone or no commits is left alone, and
   so are a paused run that no landed successor continues and a run whose successors have
   not landed (discarded, failed or only pushed).
-- *Orphans.* A directory named like a run id with no valid `run.json`, with no lock held
+- *Orphans.* A directory named like a run id with no `run.json`, with no lock held
   and untouched for more than an hour (the daemon creates its directory before its lock)
   has its clone's work preserved as `gsd-oneoff/<dirname>` first (same gate; a finding
-  keeps the directory and warns) and is then removed. Other entries are never touched.
+  keeps the directory and warns) and is then removed. A directory whose `run.json` is
+  there but cannot be read (damaged, or written by a newer version) is not an orphan: it
+  stays until you delete it, with a warning that names the file. Other entries are never
+  touched.
 - *Retention.* Finished records age out after 30 days or beyond the newest 50 per
   project, and only when they are terminal and clean: no clone and no
   `gsd-oneoff/<run-id>` branch. The limits are constants; the config file has no one-off

@@ -47,7 +47,7 @@ use crate::launcher::push::{
 
 use super::runtime::AgentRuntime;
 use super::store::{
-    project_dir_for, read_view, resume_predecessors, rfc3339, write_record, LandTarget, Landing,
+    load_view, project_dir_for, resume_predecessors, rfc3339, write_record, LandTarget, Landing,
     LandingKind, MergeHow, OneoffView, RecordStatus, RunRecord, MAX_CHANGED_FILES,
     MAX_RESUME_CHAIN, NOTE_ALREADY_GONE, NOTE_DELETED_AFTER_LANDING, NOTE_DELETED_BY_DISCARD,
 };
@@ -380,8 +380,7 @@ fn view_of(project: &Path, run_id: &str) -> Result<(PathBuf, OneoffView), String
     }
     let project_dir = project_dir_for(project)
         .ok_or_else(|| "no one-off directory for this project".to_owned())?;
-    let view = read_view(&project_dir, run_id)
-        .ok_or_else(|| format!("no one-off run {run_id} for this project"))?;
+    let view = load_view(&project_dir, run_id).map_err(|pick| pick.detail())?;
     Ok((project_dir, view))
 }
 

@@ -727,6 +727,8 @@ pub enum RunPick {
     NoRuns,
     /// The id is not a run of this project (or is not a run id).
     NotFound(String),
+    /// The run's directory is there, but its record cannot be read: the id and why.
+    Unreadable(String, String),
     /// Several runs may be live and no id was given: the live ids, newest first.
     SeveralLive(Vec<String>),
 }
@@ -738,6 +740,9 @@ impl RunPick {
         match self {
             RunPick::NoRuns => "this project has no one-off runs".to_owned(),
             RunPick::NotFound(id) => format!("no one-off run {id:?} for this project"),
+            RunPick::Unreadable(id, why) => {
+                format!("the record of one-off run {id} cannot be read: {why}")
+            }
             RunPick::SeveralLive(ids) => format!(
                 "several one-offs may be live; pass --run-id: {}",
                 ids.join(", ")
@@ -907,13 +912,21 @@ mod fs_store {
             .map(|_| path)
     }
 
-    /// The view of one run.
-    pub fn read_view(project_dir: &Path, run_id: &str) -> Option<OneoffView> {
+    /// The view of one run, or why there is none: [`RunPick::NotFound`] for an invalid id
+    /// or a missing directory, [`RunPick::Unreadable`] for a directory whose record cannot
+    /// be read.
+    pub fn load_view(project_dir: &Path, run_id: &str) -> Result<OneoffView, RunPick> {
         if !valid_oneoff_run_id(run_id) {
-            return None;
+            return Err(RunPick::NotFound(run_id.to_owned()));
         }
         let run_dir = project_dir.join(run_id);
-        let record = read_record(&run_dir).ok()?;
+        let record = read_record(&run_dir).map_err(|why| {
+            if fs::symlink_metadata(&run_dir).is_ok() {
+                RunPick::Unreadable(run_id.to_owned(), why)
+            } else {
+                RunPick::NotFound(run_id.to_owned())
+            }
+        })?;
         let live = derive_live(&record, &live_seen(project_dir, &run_dir));
         let summary_file = record
             .summary_path
@@ -921,7 +934,7 @@ mod fs_store {
             .and_then(|rel| verified_summary(&run_dir, rel));
         let landing = landing_held(&run_dir);
         let land_attempts = land_attempts_of(&run_dir);
-        Some(OneoffView {
+        Ok(OneoffView {
             record,
             live,
             run_dir,
@@ -929,6 +942,11 @@ mod fs_store {
             land_attempts,
             summary_file,
         })
+    }
+
+    /// [`load_view`] for a caller that does not need the reason.
+    pub fn read_view(project_dir: &Path, run_id: &str) -> Option<OneoffView> {
+        load_view(project_dir, run_id).ok()
     }
 
     /// How many links a walk over a resume chain follows at most (quick 261103-qqm, I-07).
@@ -1047,7 +1065,7 @@ mod fs_store {
     }
 
     /// The run a verb acts on (quick 261103-hx7, I-03). `Some(id)` is that run, or
-    /// `NotFound`. `None` is the newest run, except when `refuse_several_live` is set:
+    /// `NotFound` or `Unreadable`. `None` is the newest run, except when `refuse_several_live` is set:
     /// then exactly one live run is that run (even when a newer one has finished), and
     /// more than one run that may be live is `SeveralLive` (newest first), never a
     /// guess `[inferred — audit]`.
@@ -1057,7 +1075,7 @@ mod fs_store {
         refuse_several_live: bool,
     ) -> Result<OneoffView, RunPick> {
         if let Some(id) = run_id {
-            return read_view(project_dir, id).ok_or_else(|| RunPick::NotFound(id.to_owned()));
+            return load_view(project_dir, id);
         }
         let views = read_runs_in(project_dir, None);
         if refuse_several_live {
@@ -1096,6 +1114,40 @@ mod fs_store {
                 latest_run_id(root.path()).as_deref(),
                 Some("oneoff-20261103-100000-10")
             );
+        }
+
+        #[test]
+        fn an_unreadable_run_is_named_with_its_reason() {
+            let root = TempDir::new().unwrap();
+            let id = "oneoff-20261103-100000";
+            let dir = root.path().join(id);
+            fs::create_dir(&dir).unwrap();
+            // Damaged, then a landing kind of a newer build.
+            let mut record =
+                serde_json::to_value(crate::ui::screens::oneoff::tests::finished_view(id).record)
+                    .unwrap();
+            record["landed"] = serde_json::json!([
+                {"kind": "teleported", "at": "2026-11-03T10:00:00Z", "detail": "main"}
+            ]);
+            for (text, reason) in [
+                ("{\"schema\": 1,".to_owned(), "EOF"),
+                (record.to_string(), "teleported"),
+            ] {
+                fs::write(dir.join(RUN_FILE), text).unwrap();
+                let pick = resolve_run(root.path(), Some(id), true).unwrap_err();
+                let RunPick::Unreadable(named, why) = &pick else {
+                    panic!("{pick:?}");
+                };
+                assert_eq!(named, id);
+                assert!(why.contains(reason), "{why}");
+                assert!(pick.detail().contains("cannot be read"), "{pick:?}");
+            }
+            for unknown in ["oneoff-20261103-100001", "../x"] {
+                assert_eq!(
+                    resolve_run(root.path(), Some(unknown), true),
+                    Err(RunPick::NotFound(unknown.to_owned()))
+                );
+            }
         }
 
         #[test]

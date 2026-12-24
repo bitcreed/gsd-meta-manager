@@ -40,9 +40,9 @@ use super::land::{
 use super::launch::settle_work;
 use super::report::read_validated;
 use super::store::{
-    project_dir_for, read_runs_in, read_view, resume_predecessors, resume_successors, rfc3339,
-    run_ids_newest_first, synthesize, verified_summary, write_record, LandingKind, LiveState,
-    OneoffView, Pruned, RecordStatus, ReportSource,
+    project_dir_for, read_record, read_runs_in, read_view, resume_predecessors, resume_successors,
+    rfc3339, run_ids_newest_first, synthesize, verified_summary, write_record, LandingKind,
+    LiveState, OneoffView, Pruned, RecordStatus, ReportSource,
 };
 use super::stream::spend_of_file;
 use super::{
@@ -1170,13 +1170,27 @@ fn newest_mtime(paths: &[PathBuf]) -> Option<SystemTime> {
         .max()
 }
 
-/// A run-id-named directory without a valid `run.json` (I-10): left alone while any lock
-/// in it is held or it is younger than an hour; otherwise its work is preserved as
+/// A run-id-named directory without a `run.json` (I-10): left alone while any lock in it
+/// is held or it is younger than an hour; otherwise its work is preserved as
 /// `gsd-oneoff/<dirname>` (behind the planted-file gate) and the directory removed. A
-/// directory whose work cannot be preserved is kept and a warning says why.
+/// directory whose work cannot be preserved is kept and a warning says why. A directory
+/// that has a `run.json` this build cannot read is a run, not an orphan: nothing in it is
+/// touched, and a warning names the file.
 fn tend_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut RecycleReport) {
     let dir = project_dir.join(id);
     if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    if !matches!(
+        fs::symlink_metadata(dir.join(RUN_FILE)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+    ) {
+        // Readable by now: the run was starting when the scan first looked.
+        if let Err(why) = read_record(&dir) {
+            report.warnings.push(format!(
+                "{id}: kept the run dir: its record cannot be read: {why}"
+            ));
+        }
         return;
     }
     let locks = [
