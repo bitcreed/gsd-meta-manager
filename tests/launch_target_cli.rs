@@ -1,4 +1,5 @@
-//! Binary-level checks for the positional launch target (quick 260930-vvk).
+//! Binary-level checks for the positional launch target (quick 260930-vvk), and for
+//! what `add`, `remove` and `list` print.
 //!
 //! A refused target must exit 1 BEFORE any terminal setup (D-03). The exit
 //! code is itself evidence of that: a run that reached `tui::init()` with no
@@ -19,15 +20,22 @@ fn canon(p: &Path) -> PathBuf {
 /// the tempdir so the developer's real config and log dir are never touched,
 /// and stdin from /dev/null so a run that wrongly reached the TUI cannot hang.
 fn run_bin(tmp: &Path, config: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_gsd-meta-manager"))
+    command(tmp, config, args)
+        .output()
+        .expect("the binary runs")
+}
+
+/// What [`run_bin`] runs.
+fn command(tmp: &Path, config: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gsd-meta-manager"));
+    command
         .env("XDG_DATA_HOME", tmp.join("xdg-data"))
         .env("XDG_CONFIG_HOME", tmp.join("xdg-config"))
         .arg("--config")
         .arg(config)
         .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .expect("the binary runs")
+        .stdin(Stdio::null());
+    command
 }
 
 fn assert_refused_before_the_tui(out: &std::process::Output, needle: &str, hint: &str) {
@@ -151,4 +159,93 @@ fn the_add_command_suggested_for_a_taken_folder_name_works() {
     assert!(added.status.success(), "{}", stderr(&added));
     let list = stdout(&run_bin(&root, &config, &["list"]));
     assert!(list.contains("demo-2") && list.contains(&second), "{list}");
+}
+
+#[test]
+fn a_taken_alias_is_refused_with_a_command_that_exists() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let root = canon(tmp.path());
+    let config = root.join("config.json");
+    run_bin(&root, &config, &["add", &project(&root, "demo")]);
+    let other = project(&root, "my work/demo");
+    let out = run_bin(&root, &config, &["add", &other]);
+    assert_eq!(out.status.code(), Some(1));
+    let hint = format!("gsd-meta-manager add '{other}' <alias>");
+    assert!(stderr(&out).contains(&hint), "{}", stderr(&out));
+}
+
+#[test]
+fn adding_a_project_twice_says_that_it_is_registered() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let root = canon(tmp.path());
+    let config = root.join("config.json");
+    let path = project(&root, "demo");
+    run_bin(&root, &config, &["add", &path]);
+    let out = run_bin(&root, &config, &["add", &path]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out).trim_end(),
+        "Error: this project is already registered as 'demo'"
+    );
+}
+
+#[test]
+fn an_empty_list_and_an_unknown_alias_say_how_to_go_on() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let config = tmp.path().join("config.json");
+    let list = run_bin(tmp.path(), &config, &["list"]);
+    assert_eq!(list.status.code(), Some(0));
+    assert_eq!(
+        stdout(&list).trim_end(),
+        "No projects registered. Add one: gsd-meta-manager add <path>"
+    );
+    let remove = run_bin(tmp.path(), &config, &["remove", "nope"]);
+    assert_eq!(remove.status.code(), Some(1));
+    assert_eq!(
+        stderr(&remove).trim_end(),
+        "Error: Project not found: nope (registered aliases: gsd-meta-manager list)"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn control_characters_in_a_path_do_not_reach_the_terminal() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let root = canon(tmp.path());
+    let config = root.join("config.json");
+    let path = project(&root, "ev\u{1b}[31mil/demo");
+    let other = project(&root, "also\u{1b}[31m/demo");
+    let bare = root.join("no\u{1b}[31m/project");
+    std::fs::create_dir_all(&bare).expect("dir");
+    for (args, code) in [
+        (vec!["add", &path], 0),
+        (vec!["list"], 0),
+        (vec!["add", &other], 1),
+        (vec!["add", bare.to_str().unwrap()], 1),
+    ] {
+        let out = run_bin(&root, &config, &args);
+        let shown = stdout(&out) + &stderr(&out);
+        assert_eq!(out.status.code(), Some(code), "{shown:?}");
+        assert!(shown.contains("[31m"), "the path is missing: {shown:?}");
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn list_survives_a_stdout_that_cannot_be_written() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let root = canon(tmp.path());
+    let config = root.join("config.json");
+    run_bin(&root, &config, &["add", &project(&root, "demo")]);
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("/dev/full");
+    let out = command(&root, &config, &["list"])
+        .stdout(full)
+        .output()
+        .expect("the binary runs");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stderr(&out), "");
 }
