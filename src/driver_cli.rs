@@ -152,7 +152,7 @@ fn auth_setup() -> i32 {
     }
     if more_input_pending(&stdin) {
         err_line(
-            "driver auth setup: more than one line was pasted; paste only the token; \
+            "driver auth setup: more than one line was pasted; paste the token as one line; \
              nothing was stored",
         );
         return 1;
@@ -186,11 +186,42 @@ fn auth_setup() -> i32 {
 ///
 /// A multi-line paste arrives as several lines, and `read_line` takes only the
 /// first; storing that first line silently would store half of whatever was
-/// pasted. The check must not block (a terminal has nothing more to give until
-/// the user types), so stdin goes non-blocking for the one `fill_buf` and its
-/// flags are restored on every path.
+/// pasted.
+///
+/// A terminal reads line by line (canonical mode), and a line without its newline is
+/// not readable yet. So the end of a paste that lacks the final newline is seen only
+/// with that mode off. What was pasted beyond the first line is thrown away, or the
+/// shell would get it, and the terminal's modes are put back on every path.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn more_input_pending(stdin: &std::io::Stdin) -> bool {
+    use rustix::termios::{
+        tcflush, tcgetattr, tcsetattr, LocalModes, OptionalActions, QueueSelector,
+    };
+    use std::io::IsTerminal;
+
+    if !stdin.is_terminal() {
+        return holds_more(stdin);
+    }
+    // The rest of the paste may still be on its way.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let Ok(saved) = tcgetattr(stdin) else {
+        return holds_more(stdin);
+    };
+    let mut modes = saved.clone();
+    modes.local_modes.remove(LocalModes::ICANON);
+    // `Now`: `Flush` would throw the paste away before it is looked at.
+    let _ = tcsetattr(stdin, OptionalActions::Now, &modes);
+    let pending = holds_more(stdin);
+    let _ = tcflush(stdin, QueueSelector::IFlush);
+    let _ = tcsetattr(stdin, OptionalActions::Now, &saved);
+    pending
+}
+
+/// Whether more than whitespace can be read from stdin right now. This must not block
+/// (a terminal has nothing more to give until the user types), so stdin goes
+/// non-blocking for the one `fill_buf` and its flags are restored on every path.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn holds_more(stdin: &std::io::Stdin) -> bool {
     use std::io::BufRead;
 
     let Ok(flags) = rustix::fs::fcntl_getfl(stdin) else {

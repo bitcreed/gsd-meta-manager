@@ -13,14 +13,19 @@
 #[path = "launcher_support/mod.rs"]
 mod launcher_support;
 
+use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use gsd_meta_manager::launcher::sandbox::DUMMY_OAUTH_TOKEN;
 use launcher_support::{write_executable, Fixture, RUN_ID, TOKEN, WELL_MANNERED_SCENARIO};
+use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
 use sha2::{Digest, Sha256};
 
 /// What a real `claude setup-token` prints: a long-lived token.
@@ -98,6 +103,54 @@ fn run_with_stdin(mut cmd: Command, stdin: &str) -> Output {
         .write_all(stdin.as_bytes())
         .unwrap();
     child.wait_with_output().unwrap()
+}
+
+/// Run `cmd` with `pasted` waiting on a terminal that is its standard input. Returns the
+/// output and that terminal, still open so that its state can be looked at.
+fn run_with_paste(mut cmd: Command, pasted: &str) -> (Output, Terminal) {
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let name = ptsname(&master, Vec::new()).unwrap();
+    let side = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(OFlags::NOCTTY.bits() as i32)
+        .open(OsStr::from_bytes(name.as_bytes()))
+        .unwrap();
+    let mut master = fs::File::from(master);
+    master.write_all(pasted.as_bytes()).unwrap();
+    let out = cmd
+        .stdin(side.try_clone().unwrap())
+        .output()
+        .expect("the binary is built and spawnable");
+    let terminal = Terminal {
+        side,
+        _master: master,
+    };
+    (out, terminal)
+}
+
+struct Terminal {
+    side: fs::File,
+    /// Closing it would hang up.
+    _master: fs::File,
+}
+
+impl Terminal {
+    /// The modes are the usual ones again, and nothing is left for the shell to read.
+    fn assert_clean(mut self) {
+        let mut modes = tcgetattr(&self.side).unwrap();
+        assert!(modes.local_modes.contains(LocalModes::ICANON));
+        let flags = fcntl_getfl(&self.side).unwrap();
+        assert!(!flags.contains(OFlags::NONBLOCK));
+
+        modes.local_modes.remove(LocalModes::ICANON);
+        tcsetattr(&self.side, OptionalActions::Now, &modes).unwrap();
+        fcntl_setfl(&self.side, flags | OFlags::NONBLOCK).unwrap();
+        let left = self.side.read(&mut [0; 64]).unwrap_err();
+        assert_eq!(left.kind(), std::io::ErrorKind::WouldBlock);
+    }
 }
 
 fn text(out: &Output) -> String {
@@ -204,6 +257,37 @@ fn setup_refuses_an_unusable_paste_and_stores_nothing() {
             text(&out)
         );
     }
+}
+
+/// The end of the paste is a line without a newline, which a terminal does not hand over
+/// by itself.
+#[test]
+fn a_wrapped_token_pasted_on_a_terminal_is_refused() {
+    let fx = Fixture::new();
+    install_setup_shim(&fx, 0);
+    forget_token_dir(&fx);
+
+    let (first, rest) = PASTED.split_at(24);
+    let (out, terminal) = run_with_paste(auth(&fx, "setup"), &format!("{first}\n{rest}"));
+    let shown = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{shown}");
+    assert!(shown.contains("more than one line"), "{shown}");
+    assert!(!fx.token_path().exists(), "half a token was stored");
+    assert!(!shown.contains(first) && !shown.contains(rest), "{shown}");
+    terminal.assert_clean();
+}
+
+#[test]
+fn a_token_pasted_on_a_terminal_is_stored() {
+    let fx = Fixture::new();
+    install_setup_shim(&fx, 0);
+    forget_token_dir(&fx);
+
+    let (out, terminal) = run_with_paste(auth(&fx, "setup"), &format!("{PASTED}\n"));
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!text(&out).contains(PASTED));
+    assert_eq!(fs::read_to_string(fx.token_path()).unwrap().trim(), PASTED);
+    terminal.assert_clean();
 }
 
 #[test]
