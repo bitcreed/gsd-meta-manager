@@ -977,6 +977,9 @@ pub struct GitDiffStat {
 
 /// Load git log entries for a project.
 /// If `planning_only` is true, only shows commits touching `.planning/` files.
+///
+/// A repository without commits and a folder without a repository are an empty log. Every
+/// other failure is an error that carries git's own reason ([`log_failure`]).
 pub async fn load_git_log(
     project_path: &Path,
     planning_only: bool,
@@ -1009,12 +1012,17 @@ pub async fn load_git_log(
         args.extend(["--parents", "--", ".planning/"]);
     }
 
+    // Untranslated messages, because `log_failure` tells two of them apart.
     let output = tokio::process::Command::from(git_project_command(project_path, &args)?)
+        .env("LC_ALL", "C")
         .output()
         .await?;
 
     if !output.status.success() {
-        return Ok(Vec::new());
+        return match log_failure(&String::from_utf8_lossy(&output.stderr)) {
+            Some(reason) => Err(anyhow::anyhow!(reason)),
+            None => Ok(Vec::new()),
+        };
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1038,6 +1046,29 @@ pub async fn load_git_log(
     }
 
     Ok(entries)
+}
+
+/// Why a `git log` that printed `stderr` failed, or `None` when there is only nothing to
+/// list: no commit yet, or no repository.
+///
+/// All of git's lines are kept, joined with spaces: it states the cause and the command
+/// that fixes it on different ones. At most 500 characters of them.
+fn log_failure(stderr: &str) -> Option<String> {
+    const REASON_CAP: usize = 500;
+    if stderr.contains("does not have any commits yet")
+        || stderr.contains("not a git repository (or any")
+    {
+        return None;
+    }
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Some("git gave no reason".to_owned());
+    }
+    Some(lines.join(" ").chars().take(REASON_CAP).collect())
 }
 
 /// Lane glyphs, in the rounded style of `git-graph`. One cell per lane.
@@ -2376,7 +2407,7 @@ mod tests {
     }
 
     // ========================================================================
-    // The diff stat of the Git tab
+    // The diff stat and the failures of the Git tab
     // ========================================================================
 
     #[tokio::test]
@@ -2425,6 +2456,38 @@ mod tests {
         );
         assert_eq!(stat.file_stats.len(), 1, "{stat:?}");
         assert!(format!("{stat:?}").contains("file.txt"), "{stat:?}");
+    }
+
+    #[tokio::test]
+    async fn a_log_failure_carries_gits_reason() {
+        let Some(repo) = repo_with_commit() else {
+            return;
+        };
+        let root = repo.path();
+        let branch = current_branch(root).expect("a fresh repo with a commit is on a branch");
+        std::fs::write(root.join(".git/refs/heads").join(branch), "no hash\n").unwrap();
+        let error = load_git_log(root, false, 10).await.unwrap_err().to_string();
+        assert!(error.contains("broken"), "{error}");
+
+        let redirected = repo_with_commit().expect("git worked a moment ago");
+        std::fs::write(redirected.path().join(".git/commondir"), ".\n").unwrap();
+        let error = load_git_log(redirected.path(), false, 10)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("commondir"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn no_commits_and_no_repository_are_an_empty_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = load_git_log(dir.path(), false, 10).await;
+        assert!(log.expect("no repository").is_empty());
+
+        if git_ok(dir.path(), &["init"]) {
+            let log = load_git_log(dir.path(), false, 10).await;
+            assert!(log.expect("an unborn branch").is_empty());
+        }
     }
 
     fn c(id: &str, parents: &[&str]) -> (String, Vec<String>) {

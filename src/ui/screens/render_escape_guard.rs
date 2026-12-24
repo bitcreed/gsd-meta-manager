@@ -1754,6 +1754,11 @@ const DETAIL_TAB_ARRIVAL: &[(&str, bool, &str)] = &[
          `the_files_pane_of_the_commit_detail_draws_the_identity`.",
     ),
     (
+        "GitHistory tab, log failure",
+        true,
+        "With no entries and a `git_error`, the tab draws git's reason and nothing else.",
+    ),
+    (
         "Phases tab with an Owner block",
         true,
         "The Phases tab drawn with `hostile_owner_digest` under the probed alias \
@@ -2059,8 +2064,9 @@ type SubStateArrange = fn(&str, &mut AppContext);
 ///   list and a split pane whose `Block::title` draws `item.dir_name` and whose
 ///   `Paragraph` draws `item.content`. Neither of those two values is drawn at
 ///   all in the collapsed state.
-/// * **GitHistory, commit pane** — `git_commit_detail` opens the message and Files panes
-///   below the log.
+/// * **GitHistory, commit pane / log failure** — `git_commit_detail` opens the message
+///   and Files panes below the log, and `git_error` replaces the whole tab with git's
+///   reason.
 /// * **Archive, phase list / file list** — `archive_depth` selects between
 ///   three different renders of three different names:
 ///   `archive_milestones` (MilestoneList), `top_level_files[..].name` plus
@@ -2156,8 +2162,8 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
                 .owner_block = view;
         },
     ),
-    // Takes the log entries as its sign of a populated context: `chrome_ctx` has none, so
-    // its baseline does not draw the pane.
+    // Both take the log entries as their sign of a populated context: `chrome_ctx` has
+    // none, so its baseline draws neither the pane nor the reason.
     ("GitHistory tab, commit pane", |identity, ctx| {
         use crate::state_reader::git_ops::{GitCommitDetail, GitDiffStat};
         ctx.detail_sub_view_per_project
@@ -2177,6 +2183,18 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
                 file_stats: vec![hostile()],
             },
         });
+    }),
+    ("GitHistory tab, log failure", |identity, ctx| {
+        ctx.detail_sub_view_per_project
+            .insert(identity.to_string(), crate::app::DetailSubView::GitHistory);
+        let cache = ctx.view_cache.entry(identity.to_string()).or_default();
+        if cache.git_entries.is_empty() {
+            return;
+        }
+        cache.git_entries.clear();
+        cache.git_error = Some(crate::text::Untrusted::from_untrusted_source(
+            identity.to_string(),
+        ));
     }),
     ("Backlog tab, expanded", |identity, ctx| {
         ctx.detail_sub_view_per_project

@@ -93,9 +93,10 @@ pub enum Action {
     InstallDetected {
         global: crate::state_reader::gsd_install::GsdInstallStatus,
     },
+    /// The Git tab's log arrived, or the reason it could not be read.
     GitLogLoaded {
         alias: String,
-        entries: Vec<GitLogEntry>,
+        log: Result<Vec<GitLogEntry>, crate::text::Untrusted>,
         planning_only: bool,
     },
     /// The answer of the Config tab's gitignore probe for one project: is
