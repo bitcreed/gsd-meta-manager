@@ -37,6 +37,22 @@ pub const TRACKED_FILES: &[&str] = &[
     ".mcp.json",
 ];
 
+/// The root `.git`'s worktree config, read by git only with `extensions.worktreeConfig`.
+const ROOT_CONFIG_WORKTREE: &str = ".git/config.worktree";
+
+/// The pointer that makes git take the shared part of a repository, its config included,
+/// from another directory. Only a linked worktree's own directory has one, never the
+/// root `.git` of a main checkout.
+const ROOT_COMMONDIR: &str = ".git/commondir";
+
+/// Files directly in the root `.git` that point git at other configuration or objects,
+/// recorded when they are present.
+const ROOT_POINTER_FILES: &[&str] = &[
+    ROOT_COMMONDIR,
+    ROOT_CONFIG_WORKTREE,
+    ".git/objects/info/alternates",
+];
+
 /// Directories whose regular files are each hashed (D-21).
 pub const TRACKED_DIRS: &[&str] = &[
     ".git/hooks",
@@ -384,13 +400,20 @@ fn walk_nested_git(project: &Path, budget: &mut Budget, snap: &mut Snapshot) {
     }
 }
 
-/// The root `.git` and the pointer files of its worktrees.
+/// The root `.git`, its own pointer files ([`ROOT_POINTER_FILES`]) and those of its
+/// worktrees.
 fn record_root_git(project: &Path, snap: &mut Snapshot) {
     let root = entry_of(&project.join(".git"));
     let is_dir = root == Entry::Dir;
     snap.git_entries.insert(".git".to_owned(), root);
     if !is_dir {
         return;
+    }
+    for rel in ROOT_POINTER_FILES {
+        let entry = entry_of(&project.join(rel));
+        if entry != Entry::Absent {
+            snap.git_entries.insert((*rel).to_owned(), entry);
+        }
     }
     let Ok(entries) = fs::read_dir(project.join(".git/worktrees")) else {
         return;
@@ -416,12 +439,7 @@ fn config_paths(snap: &Snapshot) -> Vec<String> {
     paths.extend(
         snap.git_entries
             .iter()
-            .filter(|(path, entry)| {
-                **entry != Entry::Absent
-                    && (path.ends_with("/.git/config")
-                        || (path.starts_with(".git/worktrees/")
-                            && path.ends_with("/config.worktree")))
-            })
+            .filter(|(path, entry)| **entry != Entry::Absent && is_config_path(path))
             .map(|(path, _)| path.clone()),
     );
     paths
@@ -683,6 +701,7 @@ fn read_config(path: &Path) -> Option<Result<String, FindingKind>> {
 /// Whether `rel` names a git config file.
 fn is_config_path(rel: &str) -> bool {
     rel == ".git/config"
+        || rel == ROOT_CONFIG_WORKTREE
         || rel.ends_with("/.git/config")
         || (rel.starts_with(".git/worktrees/") && rel.ends_with("/config.worktree"))
 }
@@ -797,7 +816,8 @@ fn read_pointer(file: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&fs::read(file).ok()?).into_owned())
 }
 
-/// Where `.git/worktrees/<n>/commondir` points, resolved.
+/// Where a `commondir` file (`.git/commondir`, `.git/worktrees/<n>/commondir`) points,
+/// resolved.
 fn commondir_target(project: &Path, rel: &str) -> Option<PathBuf> {
     let file = project.join(rel);
     let text = read_pointer(&file)?;
@@ -875,6 +895,13 @@ fn entry_change(
         }
         return;
     }
+    if ROOT_POINTER_FILES.contains(&path) {
+        out.push(generic(path, change));
+        if path == ROOT_CONFIG_WORKTREE && change != Change::Removed {
+            trees.push(path.to_owned());
+        }
+        return;
+    }
     if path.starts_with(".git/worktrees/") {
         match name {
             "commondir" => {
@@ -905,7 +932,7 @@ fn entry_change(
 }
 
 /// Strict mode: with nothing to compare against, a pointer that leaves the
-/// checkout is a finding wherever it is.
+/// checkout is a finding wherever it is, and a root `commondir` is one whatever it names.
 fn strict_pointers(project: &Path, now: &Snapshot, out: &mut Vec<Finding>) {
     for (path, entry) in &now.git_entries {
         let name = base_name(path);
@@ -921,6 +948,8 @@ fn strict_pointers(project: &Path, now: &Snapshot, out: &mut Vec<Finding>) {
             if matches!(entry, Entry::File(_)) {
                 flag = !gitfile_is_own(project, path);
             }
+        } else if path == ROOT_COMMONDIR {
+            flag = true;
         } else if path.starts_with(".git/worktrees/") && name == "commondir" {
             flag = commondir_is_foreign(project, path);
         }
@@ -974,15 +1003,16 @@ pub fn findings(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> 
             strict_pointers(project, now, &mut out);
         }
     }
-    // A worktree whose commondir leaves the checkout lends git that repository's
-    // config: read it, in either mode.
+    // A commondir at the root, or a worktree's that leaves the checkout, lends git the
+    // config of the directory it names: read it, in either mode.
     for path in now.git_entries.keys() {
-        if path.starts_with(".git/worktrees/")
-            && base_name(path) == "commondir"
-            && commondir_is_foreign(project, path)
-        {
+        let lends_a_config = path == ROOT_COMMONDIR
+            || (path.starts_with(".git/worktrees/")
+                && base_name(path) == "commondir"
+                && commondir_is_foreign(project, path));
+        if lends_a_config {
             if let Some(target) = commondir_target(project, path) {
-                trees.push(target.join("config").to_string_lossy().into_owned());
+                trees.push(display_rel(project, &target.join("config")));
             }
         }
     }
@@ -1295,6 +1325,82 @@ mod tests {
             "{found:?}"
         );
         assert!(found.iter().all(Finding::is_git_relevant));
+    }
+
+    #[test]
+    fn a_root_commondir_is_a_finding_with_and_without_a_baseline() {
+        // A main checkout never has this file, whatever directory it names.
+        let dir = fixture();
+        let base = snapshot(dir.path());
+        write(dir.path(), ".git/commondir", "common\n");
+        write(
+            dir.path(),
+            ".git/common/config",
+            "[core]\n\tfsmonitor = x\n",
+        );
+        let now = snapshot(dir.path());
+        for (baseline, own_line) in [
+            (Some(&base), "created .git/commondir"),
+            (None, "worktree-pointer .git/commondir"),
+        ] {
+            let found = findings(baseline, &now, dir.path());
+            let lines = kinds(&found);
+            assert!(lines.contains(&own_line.to_owned()), "{lines:?}");
+            assert!(
+                lines.contains(&"git-config-key:core.fsmonitor .git/common/config".to_owned()),
+                "{lines:?}"
+            );
+            assert!(found.iter().all(Finding::is_git_relevant), "{found:?}");
+        }
+        // One that names the checkout's own `.git`, and one that cannot be read as a
+        // pointer, are findings all the same.
+        write(dir.path(), ".git/commondir", ".\n");
+        let lines = kinds(&findings(None, &snapshot(dir.path()), dir.path()));
+        assert_eq!(lines, ["worktree-pointer .git/commondir"]);
+        fs::remove_file(dir.path().join(".git/commondir")).expect("remove");
+        std::os::unix::fs::symlink("common", dir.path().join(".git/commondir")).expect("link");
+        let lines = kinds(&findings(None, &snapshot(dir.path()), dir.path()));
+        assert_eq!(lines, ["worktree-pointer .git/commondir"]);
+    }
+
+    #[test]
+    fn a_root_worktree_config_and_alternates_are_compared_with_the_baseline() {
+        const CONFIG: &str = ".git/config.worktree";
+        const ALTERNATES: &str = ".git/objects/info/alternates";
+        let dir = fixture();
+        let base = snapshot(dir.path());
+        write(dir.path(), CONFIG, "[core]\n\tfsmonitor = x\n");
+        write(dir.path(), ALTERNATES, "/elsewhere/objects\n");
+        let created = snapshot(dir.path());
+        let found = findings(Some(&base), &created, dir.path());
+        assert!(found.iter().all(Finding::is_git_relevant), "{found:?}");
+        let key = format!("git-config-key:core.fsmonitor {CONFIG}");
+        assert_eq!(
+            kinds(&found),
+            [
+                format!("created {CONFIG}"),
+                key.clone(),
+                format!("created {ALTERNATES}"),
+            ]
+        );
+        // Without a baseline the exec keys are listed; alternates alone say nothing.
+        assert_eq!(kinds(&findings(None, &created, dir.path())), [key.clone()]);
+        // What was there at the baseline and did not change is no finding.
+        assert!(findings(Some(&created), &snapshot(dir.path()), dir.path()).is_empty());
+        write(
+            dir.path(),
+            CONFIG,
+            "[core]\n\tfsmonitor = x\n\tbare = false\n",
+        );
+        write(dir.path(), ALTERNATES, "/other/objects\n");
+        assert_eq!(
+            kinds(&findings(Some(&created), &snapshot(dir.path()), dir.path())),
+            [
+                format!("changed {CONFIG}"),
+                key,
+                format!("changed {ALTERNATES}"),
+            ]
+        );
     }
 
     #[test]

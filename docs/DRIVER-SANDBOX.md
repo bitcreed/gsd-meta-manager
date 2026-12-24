@@ -180,7 +180,9 @@ its parent so it cannot be renamed away): `.git/config`, `.git/hooks/`, `.claude
 during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
 
 **After every launch**, the launcher compares hashes taken before the launch, and re-scans for new
-or changed nested `.git` entries and worktree pointers outside the known worktrees, and greps every
+or changed nested `.git` entries and worktree pointers outside the known worktrees, for new or changed
+`.git/commondir`, `.git/config.worktree` and `.git/objects/info/alternates` files (a `.git/commondir`
+is a finding even without earlier hashes to compare with), and greps every
 git config it finds for keys that execute programs (`fsmonitor`, `hooksPath`, `sshCommand`, `pager`,
 `editor`, `alias`, `filter.`, `textconv`, `credential`, `include`). It never runs a repository's own
 git configuration to do so. Findings are recorded on the run as `planted`, logged, and shown on the
