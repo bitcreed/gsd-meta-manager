@@ -366,6 +366,7 @@ fn local_time(unix: i64) -> Option<String> {
 }
 
 /// The rate-limit status as one phrase: `allowed_warning five_hour 85% resets 14:05`.
+/// The utilization is a fraction, above 1 when the window ran past its limit.
 pub fn rate_text(rate: &RateLimitSeen) -> String {
     let mut text = rate.status.clone();
     if let Some(kind) = &rate.kind {
@@ -373,8 +374,7 @@ pub fn rate_text(rate: &RateLimitSeen) -> String {
         text.push_str(kind);
     }
     if let Some(u) = rate.utilization {
-        let percent = if u <= 1.0 { u * 100.0 } else { u };
-        text.push_str(&format!(" {percent:.0}%"));
+        text.push_str(&format!(" {:.0}%", u * 100.0));
     }
     if let Some(at) = rate.resets_at.and_then(local_time) {
         text.push_str(&format!(" resets {at}"));
@@ -836,6 +836,18 @@ mod tests {
         let capped = meter_text(&meter, 10.0, Some(5.0), Some("2026-11-03T10:00:00Z"), true);
         assert!(capped.contains("soft $5.00 (hit "), "{capped}");
         assert!(!meter_text(&meter, 10.0, Some(5.0), None, true).contains("(hit"));
+    }
+
+    #[test]
+    fn the_utilization_is_a_fraction_also_above_the_limit() {
+        for (utilization, shown) in [(1.02, " 102%"), (1.0, " 100%"), (0.21, " 21%")] {
+            let text = rate_text(&RateLimitSeen {
+                status: "rejected".into(),
+                utilization: Some(utilization),
+                ..RateLimitSeen::default()
+            });
+            assert!(text.contains(shown), "{utilization}: {text}");
+        }
     }
 
     fn rendered(events: &[StreamEvent]) -> Vec<String> {
