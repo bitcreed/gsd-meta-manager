@@ -224,9 +224,10 @@ pub enum Commands {
     },
     // One GSD config value for many projects. The projects are named `projects`, not
     // `alias`, for the `tests/spawn_seam_guard.rs` reason given at `Status`.
-    /// Change one GSD setting in the .planning/config.json of the named projects
+    /// Set or unset one GSD setting in every registered project, or the named ones
     ///
-    /// gsd-tools makes the change in each project. Nothing is committed.
+    /// `gsd-tools config-set` changes each project's .planning/config.json. Nothing is
+    /// committed.
     Config {
         #[command(subcommand)]
         action: ConfigAction,
@@ -294,16 +295,36 @@ pub enum Commands {
 /// What `config` does with one key.
 #[derive(Subcommand)]
 pub enum ConfigAction {
-    /// Set a key, e.g. `config set workflow.auto_prune_state true my-project`
+    /// Set a key, e.g. `config set workflow.auto_prune_state true --all`
     Set {
         /// Dotted key, as in `gsd-tools config-set`
         key: String,
         /// The value, read as `gsd-tools config-set` reads it: true, 12, [1,2] or text
         value: String,
-        /// Aliases of registered projects, or paths to directories containing .planning/
-        #[arg(required = true)]
-        projects: Vec<String>,
+        #[command(flatten)]
+        scope: ConfigScope,
     },
+    /// Remove a key, so that GSD's default applies
+    Unset {
+        /// Dotted key, as in `gsd-tools config-set`
+        key: String,
+        #[command(flatten)]
+        scope: ConfigScope,
+    },
+}
+
+/// Which projects `config` changes, and whether it does.
+#[derive(clap::Args)]
+pub struct ConfigScope {
+    /// Aliases of registered projects, or paths to directories containing .planning/
+    #[arg(required_unless_present = "all", conflicts_with = "all")]
+    pub projects: Vec<String>,
+    /// Every registered project
+    #[arg(long)]
+    pub all: bool,
+    /// Say what would change, and change nothing
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// The lanes `inbox --lane` accepts.

@@ -296,6 +296,75 @@ fn config_set_saves_every_edit_kind_exactly() {
     });
 }
 
+/// `gsd-meta-manager config set|unset` in two projects, with the installed gsd-tools.
+#[test]
+fn the_config_command_sets_and_unsets_through_the_installed_gsd_tools() {
+    const KEY: &str = "workflow.auto_prune_state";
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    let (_one, one) = temp_project();
+    let (_two, two) = temp_project();
+    let run = |args: &[&str]| {
+        let home = oracle.home.path();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gsd-meta-manager"));
+        command
+            .env("HOME", home)
+            .env("GSD_HOME", home)
+            .env("CODEX_HOME", home.join("codex"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            // `<Claude home>/gsd-core/bin/gsd-tools.cjs`, or none and then the PATH.
+            .env(
+                "CLAUDE_CONFIG_DIR",
+                oracle
+                    .script
+                    .as_deref()
+                    .and_then(|script| script.ancestors().nth(3))
+                    .unwrap_or(&home.join("claude")),
+            )
+            .arg("--config")
+            .arg(home.join("registry.json"))
+            .arg("config")
+            .args(args)
+            .args([&one, &two]);
+        let output = command.output().expect("the binary runs");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        stdout
+    };
+    let stored = |root: &Path| {
+        on_disk(root)
+            .workflow
+            .and_then(|workflow| workflow.auto_prune_state)
+    };
+    for (args, summary, value) in [
+        (
+            &["set", KEY, "true"][..],
+            "2 changed, 0 already set, 0 failed",
+            Some(true),
+        ),
+        (
+            &["set", KEY, "true"],
+            "0 changed, 2 already set, 0 failed",
+            Some(true),
+        ),
+        (
+            &["unset", KEY],
+            "2 changed, 0 already unset, 0 failed",
+            None,
+        ),
+    ] {
+        let stdout = run(args);
+        assert_eq!(stdout.lines().last(), Some(summary), "{stdout}");
+        assert_eq!((stored(&one), stored(&two)), (value, value));
+        assert_eq!(on_disk(&one).mode, "interactive");
+    }
+}
+
 /// The lanes of `review-lane plan --selected`: the ten first-party prompt-fed
 /// ones this build replicates plus `coderabbit`, which has no prompt channel.
 const REVIEW_LANES: &str =

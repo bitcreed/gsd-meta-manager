@@ -222,3 +222,168 @@ fn a_value_of_the_wrong_type_is_refused_before_any_project_is_touched() {
         assert_eq!(argv_log(&project), None);
     }
 }
+
+const FIVE: [&str; 5] = ["a-good", "b-has", "c-gone", "d-broken", "e-refused"];
+
+/// One project to change among one that has the value and three that fail.
+fn five_projects(before: &str, after: &str) -> Fixture {
+    let fixture = Fixture::new();
+    let good = fixture.make("a-good", Some(before));
+    std::fs::write(good.join("after.json"), after).unwrap();
+    fixture.make("b-has", Some(after));
+    fixture.make("d-broken", Some("{"));
+    let refused = fixture.make("e-refused", Some(before));
+    std::fs::write(refused.join("fail"), "Error: read-only\n").unwrap();
+    fixture.register(&FIVE);
+    fixture
+}
+
+impl Fixture {
+    /// The `config.json` of each project, as bytes.
+    fn configs(&self) -> Vec<Option<Vec<u8>>> {
+        FIVE.iter()
+            .map(|alias| std::fs::read(config_file(&self.project(alias))).ok())
+            .collect()
+    }
+}
+
+fn labels(ran: &Ran) -> Vec<&str> {
+    let lines = ran.stdout.lines().count();
+    ran.stdout
+        .lines()
+        .take(lines - 1)
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect()
+}
+
+#[test]
+fn all_changes_what_it_can_and_counts_the_rest() {
+    let fixture = five_projects("{}", ON);
+    let ran = fixture.run(&["set", KEY, "true", "--all"]);
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(labels(&ran), FIVE);
+    assert!(ran.line("a-good").ends_with("  changed"));
+    assert!(ran.line("b-has").ends_with("  already set"));
+    assert!(ran.line("c-gone").contains("unknown -> true  failed: "));
+    assert!(ran.line("d-broken").contains("unknown -> true  failed: "));
+    assert!(ran.line("e-refused").contains("failed: Error: read-only"));
+    assert_eq!(
+        ran.stdout.lines().last(),
+        Some("1 changed, 1 already set, 3 failed")
+    );
+    assert_eq!(text(&config_file(&fixture.project("a-good"))), ON);
+    assert!(!fixture.project("c-gone").exists());
+}
+
+#[test]
+fn unset_sends_null_and_leaves_a_project_without_the_key_alone() {
+    let fixture = five_projects(ON, "{}");
+    let ran = fixture.run(&["unset", KEY, "--all"]);
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    let changed = ran.line("a-good");
+    assert!(changed.ends_with("true -> (unset)  changed"), "{changed}");
+    assert_eq!(
+        argv_log(&fixture.project("a-good")).as_deref(),
+        Some("config-set workflow.auto_prune_state null\n")
+    );
+    assert!(ran.line("b-has").ends_with("  already unset"));
+    assert_eq!(argv_log(&fixture.project("b-has")), None);
+    assert_eq!(
+        ran.stdout.lines().last(),
+        Some("1 changed, 1 already unset, 3 failed")
+    );
+}
+
+#[test]
+fn a_dry_run_runs_nothing_and_changes_no_file() {
+    let fixture = five_projects("{}", ON);
+    let before = fixture.configs();
+    let ran = fixture.run(&["set", KEY, "true", "--all", "--dry-run"]);
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert_eq!(labels(&ran), FIVE);
+    assert!(ran
+        .line("a-good")
+        .ends_with("(unset) -> true  would change"));
+    // A gsd-tools that would refuse is not known without running it.
+    assert_eq!(
+        ran.stdout.lines().last(),
+        Some("Dry run: 2 would change, 1 already set, 2 failed")
+    );
+    assert_eq!(fixture.configs(), before);
+    for alias in FIVE {
+        assert_eq!(argv_log(&fixture.project(alias)), None, "{alias}");
+    }
+
+    let ran = fixture.run(&["set", KEY, "true", "a-good", "b-has", "--dry-run"]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stdout);
+}
+
+#[test]
+fn the_projects_are_named_or_all() {
+    let fixture = five_projects("{}", ON);
+    for args in [
+        &["set", KEY, "true"][..],
+        &["unset", KEY],
+        &["set", KEY, "true", "--all", "a-good"],
+        &["unset", KEY, "a-good", "--all"],
+    ] {
+        let ran = fixture.run(args);
+        assert_eq!(ran.code, Some(2), "{args:?}");
+        assert_eq!(ran.stdout, "", "{args:?}");
+    }
+    assert_eq!(argv_log(&fixture.project("a-good")), None);
+}
+
+#[test]
+fn all_without_a_registered_project_is_an_error() {
+    let fixture = Fixture::new();
+    let ran = fixture.run(&["set", KEY, "true", "--all"]);
+    assert_eq!(ran.code, Some(1));
+    assert_eq!(ran.stdout, "");
+    assert!(
+        ran.stderr.contains("no project is registered"),
+        "{}",
+        ran.stderr
+    );
+}
+
+const API_KEY: &str = "sk-canary-0123";
+
+#[test]
+fn an_api_key_is_never_changed_in_more_than_one_project() {
+    let fixture = five_projects("{}", ON);
+    for args in [
+        &["set", "brave_search", API_KEY, "--all"][..],
+        &["set", "brave_search", API_KEY, "a-good", "b-has"],
+        &["unset", "brave_search", "--all"],
+    ] {
+        let ran = fixture.run(args);
+        assert_eq!(ran.code, Some(1), "{args:?}");
+        assert_eq!(ran.stdout, "", "{args:?}");
+        assert!(ran.stderr.contains("brave_search"), "{}", ran.stderr);
+        assert!(!ran.stderr.contains(API_KEY), "{}", ran.stderr);
+    }
+    for alias in FIVE {
+        assert_eq!(argv_log(&fixture.project(alias)), None, "{alias}");
+    }
+}
+
+#[test]
+fn an_api_key_set_in_one_project_is_not_shown() {
+    let fixture = Fixture::new();
+    let good = fixture.make("good", Some("{}"));
+    let stored = format!(r#"{{"brave_search":"{API_KEY}"}}"#);
+    std::fs::write(good.join("after.json"), &stored).unwrap();
+    let refused = fixture.make("refused", Some("{}"));
+    std::fs::write(refused.join("fail"), format!("Error: bad {API_KEY}\n")).unwrap();
+    fixture.register(&["good", "refused"]);
+    for (alias, code) in [("good", 0), ("refused", 1)] {
+        let ran = fixture.run(&["set", "brave_search", API_KEY, alias]);
+        assert_eq!(ran.code, Some(code), "{alias}: {}", ran.stdout);
+        assert!(!ran.stdout.contains(API_KEY), "{}", ran.stdout);
+        assert!(!ran.stderr.contains(API_KEY), "{}", ran.stderr);
+        // It did reach gsd-tools.
+        assert!(argv_log(&fixture.project(alias)).unwrap().contains(API_KEY));
+    }
+    assert_eq!(text(&config_file(&good)), stored);
+}
