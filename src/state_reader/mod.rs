@@ -1248,43 +1248,25 @@ pub fn parse_project_state_with(
     for phase in &state.phases {
         let inference =
             disk_status::infer_phase_status_in(&listings, &phase.number, &state.identity);
-        // Track the first phase whose IMPLEMENTATION is not finished as the
-        // current phase status.
-        //
-        // **`< Executed`, and the threshold is a decision rather than an
-        // inheritance (WR-04).** This condition read `!= Complete` until Phase
-        // 20 made `Complete` a conjunction (implementation AND verification
-        // passed) and inserted `Executed` beneath it. That silently moved the
-        // threshold: every phase awaiting verification now reads `Executed`, so
-        // the loop stopped at the first *unverified* phase instead of the first
-        // *unexecuted* one, and this repository's own dashboard cell moved from
-        // phase 20 to phase 19.
-        //
-        // The frontier is implementation, and the reason is what this value
-        // feeds: the dashboard row's compact D-R-P-E-V cell
-        // (`ui/screens/normal.rs`) sits beside a phase LABEL taken from
-        // STATE.md's `current_phase`, which GSD advances on execution. A cell
-        // describing a different phase from the one its own row names is worse
-        // than a cell that omits something. The verification gate is not lost by
-        // this choice — it surfaces through the needs-human badge (D-24) and,
-        // for the driver, through the DRIVE-05 gate set, both of which read the
-        // per-phase inference directly rather than this summary.
-        //
-        // Written against the `Ord` Phase 20 added, so the next variant inserted
-        // below `Executed` is included automatically and one inserted above it
-        // is not — which is the behaviour a threshold wants and the reason this
-        // is a comparison rather than a list of variants.
-        if current_phase_inference.is_none()
-            && inference.status < disk_status::DiskStatus::Executed
-            && in_frontier_scope(&state.identity, &phase.number)
-        {
-            current_phase_inference = Some(inference.clone());
-            current_phase_number = frontier_number(&state.identity, &phase.number);
-            current_phase_id = frontier_id(&state.identity, &phase.number);
-        }
         state
             .phase_disk_statuses
             .insert(phase.number.clone(), inference);
+        // The current phase is the first one whose IMPLEMENTATION is not finished. The
+        // threshold and the ROADMAP checkbox that stands in for a missing directory live
+        // in `phase_is_done`.
+        //
+        // Implementation, not verification: the dashboard draws this phase's D-R-P-E-V
+        // cell beside STATE.md's `current_phase`, which GSD advances on execution. The
+        // needs-human badge and the driver's gates read the verification from the
+        // per-phase inference.
+        if current_phase_inference.is_none()
+            && in_frontier_scope(&state.identity, &phase.number)
+            && !phase_is_done(&phase.number, phase.completed, &state.phase_disk_statuses)
+        {
+            current_phase_inference = state.phase_disk_statuses.get(&phase.number).cloned();
+            current_phase_number = frontier_number(&state.identity, &phase.number);
+            current_phase_id = frontier_id(&state.identity, &phase.number);
+        }
     }
     // If every phase is implemented, use the last phase's status — including
     // when some of them are still awaiting verification, which is the same
@@ -2485,7 +2467,7 @@ mod tests {
             shipped,
             ["1", "2", "2.1", "3", "4", "5", "6", "07", "08", "9", "10", "11"]
         );
-        assert_eq!(state.current_phase_number, phase_num::PhaseNum::parse("12"));
+        assert_eq!(state.current_phase_number, phase_num::PhaseNum::parse("13"));
         for p in &state.shipped_phases {
             assert!(
                 !state.phase_disk_statuses.contains_key(&p.number),
@@ -2494,6 +2476,24 @@ mod tests {
             );
         }
         assert_eq!(state.phase_progress().total, 5);
+    }
+
+    #[test]
+    fn a_ticked_phase_without_a_directory_is_not_the_frontier() {
+        let td = make_planning(&[
+            ("STATE.md", "---\nstatus: executing\n---\n"),
+            (
+                "ROADMAP.md",
+                "# Roadmap\n\n- [x] **Phase 1: Alpha** - skipped\n- [ ] **Phase 2: Beta** - open\n",
+            ),
+            ("phases/02-beta/02-01-PLAN.md", "# Plan\n"),
+        ]);
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert_eq!(state.current_phase_number, phase_num::PhaseNum::parse("2"));
+        assert_eq!(
+            Some(state.active_phase_number()),
+            phase_num::PhaseNum::parse("2")
+        );
     }
 
     /// quick 260926-fi9 (T-fi9-03): after GSD's `--reset-phase-numbers`, an
@@ -2840,6 +2840,8 @@ mod tests {
         ]);
         let state = parse_project_state(&td.path().join(".planning"));
         assert_eq!(state.phase_id_convention, LEGACY);
+        assert!(state.stale_handoff.is_some());
+        assert!(!state.paused);
     }
 
     #[test]
