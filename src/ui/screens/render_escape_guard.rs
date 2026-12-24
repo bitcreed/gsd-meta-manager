@@ -3026,10 +3026,13 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             use crossterm::event::{KeyCode, KeyModifiers};
             let seed = |identity: &str, ctx: &mut AppContext| {
                 let cache = ctx.view_cache.entry(identity.to_string()).or_default();
-                cache.oneoff_todos = Some(Ok(vec![crate::oneoff::todos::PendingTodo {
-                    file_name: format!("{identity}.md"),
-                    title: identity.to_string(),
-                }]));
+                cache.oneoff_todos = Some(Ok(crate::oneoff::todos::PendingTodos {
+                    todos: vec![crate::oneoff::todos::PendingTodo {
+                        file_name: format!("{identity}.md"),
+                        title: identity.to_string(),
+                    }],
+                    older: 1,
+                }));
                 // A finished run an agent resolved a merge for, with the hostile
                 // identity in every run-derived field: its id, the conflicted file
                 // names and the land-failure reason; and a second, live one.

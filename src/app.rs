@@ -11017,10 +11017,13 @@ mod tests {
     fn one_off_results_fill_the_view_cache_and_are_inert_with_the_flag_off() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _rx) = app_on_the_driver_tab(dir.path());
-        let todos = vec![crate::oneoff::todos::PendingTodo {
-            file_name: "a.md".to_owned(),
-            title: "A".to_owned(),
-        }];
+        let todos = crate::oneoff::todos::PendingTodos {
+            todos: vec![crate::oneoff::todos::PendingTodo {
+                file_name: "a.md".to_owned(),
+                title: "A".to_owned(),
+            }],
+            older: 0,
+        };
         app.ctx.experimental = false;
         app.update(Action::OneoffTodosListed {
             alias: OBS_ALIAS.to_string(),

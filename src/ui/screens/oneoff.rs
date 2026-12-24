@@ -287,7 +287,7 @@ impl OneoffScreen {
             .get(&self.alias)
             .and_then(|c| c.oneoff_todos.as_ref())
         {
-            Some(Ok(todos)) => todos,
+            Some(Ok(listed)) => &listed.todos,
             _ => &[],
         }
     }
@@ -809,7 +809,12 @@ impl OneoffScreen {
                         "The pending todos could not be listed: {}",
                         shown(why)
                     ))),
-                    Some(Ok(list)) if list.is_empty() => lines.push(hint("No pending todos.")),
+                    Some(Ok(listed)) if listed.todos.is_empty() => {
+                        lines.push(hint("No pending todos."));
+                    }
+                    Some(Ok(listed)) if listed.older > 0 => {
+                        lines.push(hint(&format!("{} older not listed", listed.older)));
+                    }
                     Some(Ok(_)) => {}
                 }
                 let rows = todos.len() + 1;
@@ -1415,9 +1420,13 @@ pub(crate) mod tests {
     use super::*;
     use crate::oneoff::report::{Report, ReportStatus};
     use crate::oneoff::store::{RecordStatus, RunRecord};
-    use crate::oneoff::todos::PendingTodo;
+    use crate::oneoff::todos::{PendingTodo, PendingTodos};
     use crate::ui::screens::driver_confirm::tests::{ctx_with_project, ALIAS};
     use std::path::PathBuf;
+
+    fn listed(todos: Vec<PendingTodo>, older: usize) -> Option<Result<PendingTodos, String>> {
+        Some(Ok(PendingTodos { todos, older }))
+    }
 
     fn todo(name: &str, title: &str) -> PendingTodo {
         PendingTodo {
@@ -2284,7 +2293,7 @@ pub(crate) mod tests {
         ctx.view_cache
             .entry(ALIAS.to_owned())
             .or_default()
-            .oneoff_todos = Some(Ok(vec![todo("a.md", "A"), todo("b.md", "B")]));
+            .oneoff_todos = listed(vec![todo("a.md", "A"), todo("b.md", "B")], 0);
         let mut screen = OneoffScreen::picker(ALIAS.to_owned());
         key(&mut screen, &mut ctx, KeyCode::Char('j'));
         key(&mut screen, &mut ctx, KeyCode::Char('q'));
@@ -2302,13 +2311,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_picker_says_how_many_older_todos_are_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
+        let screen = OneoffScreen::picker(ALIAS.to_owned());
+        for (older, shown) in [(5, true), (0, false)] {
+            ctx.view_cache
+                .entry(ALIAS.to_owned())
+                .or_default()
+                .oneoff_todos = listed(vec![todo("a.md", "A")], older);
+            let text = render_text(&screen, &ctx);
+            assert_eq!(text.contains("5 older not listed"), shown, "{text}");
+            assert_eq!(text.contains("not listed"), shown, "{text}");
+        }
+    }
+
+    #[test]
     fn the_type_row_opens_an_input_that_refuses_an_empty_task() {
         let dir = tempfile::tempdir().unwrap();
         let (mut ctx, _rx) = ctx_with_project(dir.path());
         ctx.view_cache
             .entry(ALIAS.to_owned())
             .or_default()
-            .oneoff_todos = Some(Ok(vec![todo("a.md", "A")]));
+            .oneoff_todos = listed(vec![todo("a.md", "A")], 0);
         let mut screen = OneoffScreen::picker(ALIAS.to_owned());
         key(&mut screen, &mut ctx, KeyCode::Char('j'));
         key(&mut screen, &mut ctx, KeyCode::Char('f'));
