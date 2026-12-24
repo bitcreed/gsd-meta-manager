@@ -48,6 +48,9 @@ pub const NO_RUN_COPY: &str = "No one-off task has run here yet; press t";
 /// The picker row that opens the task input.
 const TYPE_ROW: &str = "type a task...";
 
+/// The width of a todo's title in a picker row; longer titles are cut.
+const PICKER_TITLE_CHARS: usize = 90;
+
 /// The headline's width in a run list row; longer headlines are cut.
 const ROW_HEADLINE_CHARS: usize = 36;
 
@@ -819,10 +822,17 @@ impl OneoffScreen {
                 }
                 let rows = todos.len() + 1;
                 let selected = (*selected).min(rows - 1);
-                for (i, todo) in todos.iter().enumerate() {
-                    lines.push(row_line(i == selected, &shown(&todo.title)));
+                // Windowed around the selection: the popup shows no more than `avail` rows,
+                // of which the heading, the hints and the blank lines take up to six.
+                let window = avail.saturating_sub(6).max(1).min(rows);
+                let top = selected.saturating_sub(window / 2).min(rows - window);
+                for i in top..top + window {
+                    let text = todos.get(i).map_or_else(
+                        || TYPE_ROW.to_owned(),
+                        |todo| shown_to(&todo.title, PICKER_TITLE_CHARS),
+                    );
+                    lines.push(row_line(i == selected, &text));
                 }
-                lines.push(row_line(selected == todos.len(), TYPE_ROW));
                 lines.push(Line::from(""));
                 lines.push(hint("q /gsd-quick   f /gsd-fast   j/k move   Esc cancel"));
                 (format!(" One-off task: {alias} "), lines)
@@ -2324,6 +2334,29 @@ pub(crate) mod tests {
             assert_eq!(text.contains("5 older not listed"), shown, "{text}");
             assert_eq!(text.contains("not listed"), shown, "{text}");
         }
+    }
+
+    #[test]
+    fn a_long_picker_keeps_the_selected_row_in_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
+        let todos = (0..200)
+            .map(|n| todo(&format!("t{n:03}.md"), &format!("Todo {n:03}")))
+            .collect();
+        ctx.view_cache
+            .entry(ALIAS.to_owned())
+            .or_default()
+            .oneoff_todos = listed(todos, 30);
+        let mut screen = OneoffScreen::picker(ALIAS.to_owned());
+        assert!(render_text(&screen, &ctx).contains("> Todo 000"));
+        for n in 1..200 {
+            key(&mut screen, &mut ctx, KeyCode::Char('j'));
+            let text = render_text(&screen, &ctx);
+            assert!(text.contains(&format!("> Todo {n:03}")), "{text}");
+        }
+        assert!(render_text(&screen, &ctx).contains("30 older not listed"));
+        key(&mut screen, &mut ctx, KeyCode::Char('j'));
+        assert!(render_text(&screen, &ctx).contains(&format!("> {TYPE_ROW}")));
     }
 
     #[test]
