@@ -4,7 +4,7 @@
   "created_at": "2026-12-23T22:29:08.065Z",
   "options": {},
   "base_revision": "f3e36f3e1f0b0460e313bbb658d2136bf49ea9f2",
-  "head_revision": "681b187d05f61f42d8d3c807a1bd5f0e0b6f50a7",
+  "head_revision": "86478c9c839cc4cea80987a337002bf91b8c734a",
   "items": [
     {
       "quick_id": "261223-oab",
@@ -211,7 +211,7 @@
       "quick_id": "261223-oag",
       "client_id": null,
       "description": "Fix the 13 verified review findings in src/launcher (review findings set 10)",
-      "status": "pending",
+      "status": "complete",
       "depends_on": [],
       "planned_files": [
         "src/envelope/scan.rs",
@@ -242,7 +242,7 @@
       "dispatched_branch": null,
       "dispatched_base": null,
       "wave": 3,
-      "commit": null,
+      "commit": "86478c9c",
       "failure_reason": null,
       "planned": true,
       "merged": false,
