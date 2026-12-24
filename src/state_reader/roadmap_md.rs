@@ -1824,6 +1824,11 @@ pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> V
 /// for a key wins, so `### Phase 07:` and a later `### Phase 7:` do not
 /// overwrite each other.
 ///
+/// **A renumbered phase never shows the goal of its shipped namesake.** The goal
+/// of an entry in a shipped collapse ([`closed_milestone_lines`]) counts only
+/// when no live phase, build phases included, holds its key. One map is enough,
+/// because the Roadmap draws no shipped row whose key a live entry holds.
+///
 /// **Hard-wrapped goals are read in full** — a port of gsd-core 1.15.0's
 /// `extractPhaseFieldMultiline` (`src/roadmap-parser.cts:2294`, #4731 / #4837).
 /// Following lines are joined with single spaces, each trimmed, until the first
@@ -1860,35 +1865,46 @@ pub fn parse_phase_goals(
     let build_heading = build_heading_re();
     let any_heading = any_heading_re();
 
+    // The goals of live entries, and those of entries in a shipped collapse.
     let mut goals: HashMap<String, crate::text::Untrusted> = HashMap::new();
-    let finalise = |pending: Option<(String, Vec<String>)>,
-                    goals: &mut HashMap<String, crate::text::Untrusted>| {
-        let Some((key, parts)) = pending else {
+    let mut shipped: HashMap<String, crate::text::Untrusted> = HashMap::new();
+    let mut finalise = |pending: Option<((String, bool), Vec<String>)>| {
+        let Some(((key, is_shipped), parts)) = pending else {
             return;
         };
         let text = parts.join(" ").trim().to_string();
         if !text.is_empty() {
-            goals
-                .entry(key)
+            let map = if is_shipped { &mut shipped } else { &mut goals };
+            map.entry(key)
                 .or_insert_with(|| crate::text::Untrusted::from_untrusted_source(text));
         }
     };
 
-    let mut open: Option<String> = None;
-    // (key, parts) of a goal whose continuation lines are still being read.
-    let mut pending: Option<(String, Vec<String>)> = None;
+    // (key, whether it lies in a shipped collapse) of the open entry.
+    let mut open: Option<(String, bool)> = None;
+    // (entry, parts) of a goal whose continuation lines are still being read.
+    let mut pending: Option<((String, bool), Vec<String>)> = None;
+    let mut live_build_keys: HashSet<String> = HashSet::new();
     let lines: Vec<&str> = content.lines().collect();
+    let closed = closed_milestone_lines(&lines);
     let fenced = fenced_line_mask(&lines);
     let custom = mode.custom.then(|| CustomScan::new(&lines, &fenced));
     for (idx, line) in lines.iter().copied().enumerate() {
-        if let Some((_, parts)) = &mut pending {
-            if !ends_field_continuation(line) {
+        if let Some(((_, is_shipped), parts)) = &mut pending {
+            if *is_shipped == closed[idx] && !ends_field_continuation(line) {
                 parts.push(line.trim().to_string());
                 continue;
             }
             // The boundary line still goes through the loop below, so a
             // heading keeps opening / closing entries.
-            finalise(pending.take(), &mut goals);
+            finalise(pending.take());
+        }
+        // An entry ends at the edge of its region.
+        if open
+            .as_ref()
+            .is_some_and(|(_, is_shipped)| *is_shipped != closed[idx])
+        {
+            open = None;
         }
         // A fenced example neither opens an entry nor supplies a goal
         // (gsd-core #5880).
@@ -1911,23 +1927,42 @@ pub fn parse_phase_goals(
                         .as_ref()
                         .and_then(|c| c.declared_id(line))
                         .map(|id| phase_key(&id))
-                });
+                })
+                .map(|key| (key, closed[idx]));
+            if let Some((key, false)) = &open {
+                if build_heading.is_match(line) {
+                    live_build_keys.insert(key.clone());
+                }
+            }
             continue;
         }
-        let Some(key) = &open else {
+        let Some(entry) = &open else {
             continue;
         };
         if let Some(caps) = goal.captures(line) {
             let first = caps[1].trim();
             // A fence on the label line: upstream returns null, so no goal.
             if !is_fence_line(first) {
-                pending = Some((key.clone(), vec![first.to_string()]));
+                pending = Some((entry.clone(), vec![first.to_string()]));
             }
             // The first Goal line inside the entry wins, empty or not.
             open = None;
         }
     }
-    finalise(pending.take(), &mut goals);
+    finalise(pending.take());
+    // The second parse is spent only on a roadmap that has shipped goals.
+    if !shipped.is_empty() {
+        let live: HashSet<String> = parse_roadmap_phases(content, mode)
+            .iter()
+            .map(|p| phase_key(&p.number))
+            .chain(live_build_keys)
+            .collect();
+        for (key, text) in shipped {
+            if !live.contains(&key) {
+                goals.entry(key).or_insert(text);
+            }
+        }
+    }
     goals
 }
 
@@ -5389,6 +5424,38 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert_eq!(numbers_of(&planned), ["15"]);
         assert_eq!(planned[0].depends_on, ["2"]);
         assert_eq!((planned[0].completed_plans, planned[0].total_plans), (0, 1));
+    }
+
+    #[test]
+    fn a_renumbered_phase_never_shows_the_goal_of_its_shipped_namesake() {
+        let shipped = "# Roadmap\n\n<details>\n\
+            <summary>v1.0 Old (Phases 1-3) - SHIPPED 2026-01-01</summary>\n\n\
+            ### Phase 1: Old\n\n**Goal**: old goal\n\n\
+            ### Phase 2: Kept\n\n**Goal**: kept goal\n\n\
+            #### Build phase 3: Built\n\n**Goal**: built goal\n\n</details>\n\n";
+        let goal = |live: &str, key: &str| {
+            parse_phase_goals(&format!("{shipped}{live}"), PhaseIdConvention::Legacy)
+                .get(key)
+                .map(|g| g.as_raw_for_logic_only().to_string())
+        };
+        let new = "### Phase 1: New\n\n**Goal**: new goal\n";
+        assert_eq!(goal(new, "1").as_deref(), Some("new goal"));
+        for live in [
+            new,
+            "### Phase 1: New\n\nNo goal yet.\n",
+            "#### Build phase 1: New\n",
+            "- [ ] **Phase 1: New** - fresh\n",
+            "- [ ] **Phase 1: New** - fresh\n\n**Goal**: of nobody\n",
+        ] {
+            assert_ne!(goal(live, "1").as_deref(), Some("old goal"), "{live:?}");
+            assert_eq!(goal(live, "2").as_deref(), Some("kept goal"), "{live:?}");
+            assert_eq!(goal(live, "3").as_deref(), Some("built goal"), "{live:?}");
+            if live != new {
+                assert_eq!(goal(live, "1"), None, "{live:?}");
+            }
+        }
+        // With no live phase 1 the shipped one keeps its goal.
+        assert_eq!(goal("", "1").as_deref(), Some("old goal"));
     }
 
     #[test]
