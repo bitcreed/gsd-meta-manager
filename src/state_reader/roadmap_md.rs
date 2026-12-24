@@ -1,7 +1,8 @@
+use super::owner_items::markdown::split_table_row;
 use super::phase_identity::{custom_fold, is_clean_id, is_custom_shaped, ScanMode};
 use super::phase_num::{phase_key, PhaseIdConvention, PhaseNum};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -236,8 +237,24 @@ fn custom_checklist_re() -> &'static Regex {
     })
 }
 
+/// [`retired_id`] for a custom token. Group 1 is the token, which ends at
+/// emphasis or strike marks as well.
+fn custom_retired_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(&format!(
+            r"{open}~~[ \t]*(?:{bold})?Phase\s+([^ \t:\n*~]+).*?~~",
+            open = phase_entry_open("[-*]", false),
+            bold = PHASE_ENTRY_BOLD_OPEN,
+        ))
+        .unwrap()
+    })
+}
+
 /// The plan-row grammar of a custom phase: `- [x] AUTH-01-PLAN.md`. Groups:
-/// 1=checkbox, 2=the stem before `-NN-PLAN.md`.
+/// 1=checkbox, 2=the stem before `-NN-PLAN.md`. The template form
+/// ([`plan_checklist_re`]) is not read here: `- [x] AUTH-01: ...` is also how
+/// GSD writes a requirement.
 fn custom_plan_row_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^\s*- \[([ xX])\] (\S+?)-\d+-PLAN\.md").unwrap())
@@ -267,9 +284,8 @@ impl CustomScan {
     /// A custom heading as a phase entry, or `None`.
     fn heading(&self, line: &str) -> Option<RecognizedLine> {
         let (number, name) = custom_heading(line, false)?;
-        let retired = line.contains("~~");
         Some(RecognizedLine {
-            phase: (!retired).then(|| RoadmapPhase {
+            phase: Some(RoadmapPhase {
                 number,
                 name,
                 description: String::new(),
@@ -290,11 +306,17 @@ impl CustomScan {
         self.declared.get(&custom_fold(&id)).cloned()
     }
 
+    /// The declared custom id a struck checklist bullet retires.
+    fn retired_id(&self, line: &str) -> Option<String> {
+        let caps = custom_retired_re().captures(line)?;
+        self.declared.get(&custom_fold(&caps[1])).cloned()
+    }
+
     /// A checklist bullet naming a declared custom id: its status only.
     fn checklist(&self, line: &str) -> Option<RecognizedLine> {
         let caps = custom_checklist_re().captures(line)?;
         let number = self.declared.get(&custom_fold(&caps[3]))?.clone();
-        let retired = caps.get(2).is_some() || line.contains("~~");
+        let retired = self.retired_id(line).is_some();
         Some(RecognizedLine {
             phase: (!retired).then(|| RoadmapPhase {
                 number,
@@ -447,6 +469,32 @@ pub(crate) fn is_sentinel_phase(number: &str) -> bool {
     }
 }
 
+/// A `**Depends on**: …` line, the emphasis markers optional. Group 1 is the
+/// text after the colon (for `**Depends on:** x` it starts with the closing
+/// `**`).
+static DEPENDS_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\s*\*{0,2}Depends on\*{0,2}\s*:\s*(.*)$").unwrap());
+
+/// The text of a dependency line, or `None` for any other line and for a
+/// dependency line without a value, which declares nothing either way.
+fn dependency_text(line: &str) -> Option<&str> {
+    let text = DEPENDS_LINE.captures(line)?.get(1)?.as_str();
+    let bare = text.trim().trim_start_matches('*').trim_start();
+    (!bare.is_empty()).then_some(text)
+}
+
+/// A parenthetical group, which every dependency grammar reads as prose.
+static PARENTHETICAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^)]*\)").unwrap());
+
+/// Whether a dependency line's text leads with Nothing or None and so declares
+/// no dependencies (gsd-core #6507, `isNegatedDependencyLead`): blanks and a
+/// leading `*` are skipped, then the word is matched case-insensitively and
+/// whole, so `Nonesuch Phase 3` is no such lead.
+fn is_negated_dependency_lead(text: &str) -> bool {
+    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:nothing|none)\b").unwrap());
+    RE.is_match(text.trim().trim_start_matches('*').trim_start())
+}
+
 /// Extract the phase identifiers declared by a `**Depends on**:` line's text,
 /// for the entry whose own recognised number is `own_number`.
 ///
@@ -515,16 +563,11 @@ fn parse_depends_on(text: &str, own_number: &str, convention: PhaseIdConvention)
     if convention == PhaseIdConvention::Bracket {
         return parse_bracket_depends_on(text, own_number);
     }
-    static QUALIFIER: OnceLock<Regex> = OnceLock::new();
     static REFERENCE: OnceLock<Regex> = OnceLock::new();
     static TOKEN: OnceLock<Regex> = OnceLock::new();
-    static NEGATED_LEAD: OnceLock<Regex> = OnceLock::new();
-    let negated_lead = NEGATED_LEAD.get_or_init(|| Regex::new(r"(?i)^(?:nothing|none)\b").unwrap());
-    // gsd-core #6507 (v1.24.0): a Nothing/None lead declares no dependencies.
-    if negated_lead.is_match(text.trim().trim_start_matches('*').trim_start()) {
+    if is_negated_dependency_lead(text) {
         return Vec::new();
     }
-    let qualifier = QUALIFIER.get_or_init(|| Regex::new(r"\([^)]*\)").unwrap());
     let reference = REFERENCE.get_or_init(|| {
         Regex::new(&format!(
             r"(?i)\bphases?\s+({id}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*|\s+(?:to|through)\s+|\s*-\s*){id})*)",
@@ -534,7 +577,7 @@ fn parse_depends_on(text: &str, own_number: &str, convention: PhaseIdConvention)
     });
     let token = TOKEN.get_or_init(|| Regex::new(PHASE_ID).unwrap());
 
-    let without_qualifiers = qualifier.replace_all(text, " ");
+    let without_qualifiers = PARENTHETICAL.replace_all(text, " ");
     let own = dep_ref_key(own_number);
     let mut seen: Vec<String> = Vec::new();
     let mut out: Vec<String> = Vec::new();
@@ -621,8 +664,6 @@ fn parse_bracket_depends_on(text: &str, own_number: &str) -> Vec<String> {
     use super::phase_identity::{bracket_key, canonical_pad, qualified_key, split_canonical};
 
     const TOKEN: &str = r"[0-9]+[A-Za-z]?(?:\.[0-9]+)*";
-    static NEGATED_LEAD: OnceLock<Regex> = OnceLock::new();
-    static QUALIFIER: OnceLock<Regex> = OnceLock::new();
     static LEGACY_REF: OnceLock<Regex> = OnceLock::new();
     static DISPLAY_REF: OnceLock<Regex> = OnceLock::new();
     static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
@@ -637,15 +678,13 @@ fn parse_bracket_depends_on(text: &str, own_number: &str) -> Vec<String> {
         Key(Option<String>),
     }
 
-    let negated_lead = NEGATED_LEAD.get_or_init(|| Regex::new(r"(?i)^(?:nothing|none)\b").unwrap());
-    if negated_lead.is_match(text.trim().trim_start_matches('*').trim_start()) {
+    if is_negated_dependency_lead(text) {
         return Vec::new();
     }
     let list = format!(
         r"{t}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*|\s+(?:to|through)\s+|\s*-\s*){t})*",
         t = TOKEN
     );
-    let qualifier = QUALIFIER.get_or_init(|| Regex::new(r"\([^)]*\)").unwrap());
     let legacy_ref =
         LEGACY_REF.get_or_init(|| Regex::new(&format!(r"(?i)\bphases?\s+({list})")).unwrap());
     let display_ref = DISPLAY_REF.get_or_init(|| {
@@ -663,7 +702,7 @@ fn parse_bracket_depends_on(text: &str, own_number: &str) -> Vec<String> {
     });
     let bare = BARE.get_or_init(|| Regex::new(&format!(r"^{TOKEN}$")).unwrap());
 
-    let input = qualifier.replace_all(text, " ").into_owned();
+    let input = PARENTHETICAL.replace_all(text, " ").into_owned();
     let mut found: Vec<(usize, Found)> = Vec::new();
     let mut qualified_spans: Vec<(usize, usize)> = Vec::new();
 
@@ -783,6 +822,8 @@ fn parse_bracket_depends_on(text: &str, own_number: &str) -> Vec<String> {
 ///   are still counted — but **every line of a closed-milestone collapse is
 ///   skipped** ([`closed_milestone_lines`], GSD's own rule): those phases are
 ///   shipped history and go to [`parse_shipped_phases`] instead.
+/// - a struck checklist line (`- [x] ~~**Phase 4: Title**~~`) retires its phase:
+///   neither the line nor the phase's detail heading is listed ([`retired_id`])
 /// - lines inside fenced code are ignored: a fenced example neither opens an
 ///   entry nor ends one nor counts as a plan item (gsd-core #5880, v1.22.0).
 ///
@@ -816,7 +857,7 @@ enum EntryShape {
     Bare,
 }
 
-/// A recognized phase line. `phase` is `None` for a retired (`~~`) or
+/// A recognized phase line. `phase` is `None` for a retired ([`retired_id`]) or
 /// sentinel entry: it is not returned, yet it still ends the entry above.
 struct RecognizedLine {
     phase: Option<RoadmapPhase>,
@@ -849,6 +890,32 @@ fn phase_entry_open(markers: &str, capture_box: bool) -> String {
 /// The bold wrapper's opening token and the gap after it: `**` or `__`, then
 /// spaces/tabs (`- [ ] ** Phase 6: X**` is an entry).
 const PHASE_ENTRY_BOLD_OPEN: &str = r"(?:\*\*|__)[ \t]*";
+
+/// The id of the phase a checklist line retires: the struck text starts with the
+/// phase reference (`- [x] ~~**Phase 04: Delta**~~ - folded`, `- [x] ~~Phase
+/// 04~~`), with an optional bold opening before it. `None` for every other line.
+///
+/// gsd-core's rule (`extractRetiredPhaseNumbers`, `src/state.cts`): only a struck
+/// phase reference retires a phase. Struck prose in a name or a description, and a
+/// struck reference to another phase later on the line, retire nothing.
+fn retired_id(line: &str, convention: PhaseIdConvention) -> Option<String> {
+    static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    if !line.contains("~~") {
+        return None;
+    }
+    let re = per_convention(&RE, convention, |id| {
+        format!(
+            r"{open}~~[ \t]*(?:{bold})?{intro}({id}).*?~~",
+            open = phase_entry_open("[-*]", false),
+            bold = PHASE_ENTRY_BOLD_OPEN,
+            intro = phase_intro(convention),
+            id = id
+        )
+    });
+    let caps = re.captures(line)?;
+    let number = bracket_number(convention, line, &caps, 1)?;
+    Some(number.trim_end_matches(['.', ',']).to_string())
+}
 
 /// R1, the original bold checklist grammar. Groups: 1=checkbox,
 /// 2=strike-open (`~~`), 3=id, 4=name, 5=strike-close (`~~`), 6=description.
@@ -959,8 +1026,7 @@ fn recognize_phase_line(
     };
 
     if let Some(caps) = checklist_re(convention).captures(line) {
-        // Strikethrough (`~~...~~`) marks a retired phase → exclude entirely.
-        let retired = caps.get(2).is_some() || caps.get(5).is_some() || line.contains("~~");
+        let retired = retired_id(line, convention).is_some();
         let Some(number) = bracket_number(convention, line, &caps, 3) else {
             return Some(dropped(EntryShape::Checklist));
         };
@@ -975,7 +1041,7 @@ fn recognize_phase_line(
         ));
     }
     if let Some(caps) = bold_checkbox_re(convention).captures(line) {
-        let retired = caps.get(2).is_some() || caps.get(5).is_some() || line.contains("~~");
+        let retired = retired_id(line, convention).is_some();
         let (tags, description, tally) = split_bold_tail(&caps[6]);
         let mut name = caps[4].trim().to_string();
         for tag in tags {
@@ -996,7 +1062,7 @@ fn recognize_phase_line(
         ));
     }
     if let Some(caps) = plain_checkbox_re(convention).captures(line) {
-        let retired = caps.get(2).is_some() || line.contains("~~");
+        let retired = retired_id(line, convention).is_some();
         let (name, description, tally) = split_summary_rest(&caps[4]);
         let Some(number) = bracket_number(convention, line, &caps, 3) else {
             return Some(dropped(EntryShape::Checklist));
@@ -1021,7 +1087,7 @@ fn recognize_phase_line(
             caps[2].trim().to_string(),
             String::new(),
             false,
-            line.contains("~~"),
+            false,
             None,
             EntryShape::Heading,
         ));
@@ -1038,7 +1104,7 @@ fn recognize_phase_line(
                 name,
                 description,
                 completed,
-                line.contains("~~"),
+                false,
                 tally,
                 EntryShape::Bare,
             ));
@@ -1048,28 +1114,27 @@ fn recognize_phase_line(
 }
 
 /// The phase entries of one region of a roadmap: every recognized line in
-/// the region opens an entry that runs to the next entry line or the edge of
-/// the region. Inside it, plan-checklist lines are counted and the first
-/// `**Depends on**:` line is read. Plan counts are the per-field max of the
+/// the region opens an entry that runs to the next entry line, the next build
+/// phase heading or the edge of the region. Inside it, plan-checklist lines are
+/// counted and the first `**Depends on**:` line with a value is read, whatever
+/// it says. Plan counts are the per-field max of the
 /// line's tally and the scanned items. A heading is complete only in the
 /// closed region, and only when it lists plans and every one is checked.
 fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<RoadmapPhase> {
-    static DEPENDS: OnceLock<Regex> = OnceLock::new();
     let convention = mode.convention;
     // The phase part of a plan filename may be decimal: an inserted phase's
     // plans are `07.1-01-PLAN.md`, and `\d+-` alone never counted them. It
     // may carry a letter too (`12A-01-PLAN.md`, `23A.1.2-01-PLAN.md`), the
     // same token [`PHASE_ID`] recognises in the phase line itself.
     let plan_re = plan_checklist_re(convention);
-    // `**Depends on**: …`, with the emphasis markers optional.
-    let depends_re = DEPENDS
-        .get_or_init(|| Regex::new(r"(?i)^\s*\*{0,2}Depends on\*{0,2}\s*:\s*(.*)$").unwrap());
 
     let lines: Vec<&str> = content.lines().collect();
     let closed = closed_milestone_lines(&lines);
     let fenced = fenced_line_mask(&lines);
     let in_region = |i: usize| closed[i] == (region == Region::Closed);
     let mut phases: Vec<RoadmapPhase> = Vec::new();
+    // The phases with a checklist line that is not struck.
+    let mut listed: HashSet<String> = HashSet::new();
     // Custom naming adds a pass beside the numeric recognizers (never instead).
     let custom = mode.custom.then(|| CustomScan::new(&lines, &fenced));
 
@@ -1085,12 +1150,16 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
         let Some(mut phase) = recognized.phase else {
             continue;
         };
+        if recognized.shape == EntryShape::Checklist {
+            listed.insert(merge_key(&phase.number, mode.custom));
+        }
 
         // Scan subsequent lines for plan items. `<details>`/`</details>`/
         // `<summary>` lines match no recognizer, so inside one region they
         // are transparent; the region's edge ends the entry, so a plan item
         // in a closed collapse is never credited to a live phase above it.
         let (mut scanned_total, mut scanned_done) = (0u32, 0u32);
+        let mut depends_seen = false;
         for (j, l) in lines.iter().enumerate().skip(i + 1) {
             if !in_region(j) {
                 break;
@@ -1098,7 +1167,10 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
             if fenced[j] {
                 continue;
             }
+            // A build phase is no GSD phase, but its dependency line and plan
+            // rows are its own ([`parse_planned_build_phases`]).
             if is_entry_line(l, region, convention)
+                || build_heading_re().is_match(l)
                 || custom.as_ref().is_some_and(|c| c.is_entry(l))
             {
                 break;
@@ -1114,13 +1186,15 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
                     scanned_done += 1;
                 }
             }
-            // First dependency line inside the entry wins. Only the
-            // `## Phase Details` copy of a phase carries one; the summary
-            // checklist copy stops at the next header, so its list stays
-            // empty and `merge_duplicate_phases` takes the detail copy's.
-            if phase.depends_on.is_empty() {
-                if let Some(dep_caps) = depends_re.captures(l) {
-                    phase.depends_on = parse_depends_on(&dep_caps[1], &phase.number, convention);
+            // The first dependency line with a value wins, also when it says
+            // Nothing and so leaves the list empty. Only the `## Phase Details`
+            // copy of a phase carries one; the summary checklist copy stops at
+            // the next entry, and `merge_duplicate_phases` takes the detail
+            // copy's list.
+            if !depends_seen {
+                if let Some(text) = dependency_text(l) {
+                    depends_seen = true;
+                    phase.depends_on = parse_depends_on(text, &phase.number, convention);
                 }
             }
         }
@@ -1133,7 +1207,26 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
         phases.push(phase);
     }
 
-    merge_duplicate_phases(phases, mode.custom)
+    let mut merged = merge_duplicate_phases(phases, mode.custom);
+    if region == Region::Current {
+        // Retiring a phase strikes its checklist line and leaves its detail
+        // heading as it was; gsd-core leaves such a phase out of its totals. A
+        // phase that also has a checklist line of its own is live: its number
+        // was used again.
+        let retired: HashSet<String> = lines
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| in_region(*i) && !fenced[*i])
+            .filter_map(|(_, line)| {
+                retired_id(line, convention)
+                    .or_else(|| custom.as_ref().and_then(|c| c.retired_id(line)))
+            })
+            .map(|id| merge_key(&id, mode.custom))
+            .filter(|key| !listed.contains(key))
+            .collect();
+        merged.retain(|p| !retired.contains(&merge_key(&p.number, mode.custom)));
+    }
+    merged
 }
 
 /// A plan-checklist item, `- [x] 07.1-01-PLAN.md …` or a bare `- [ ] PLAN.md`.
@@ -1141,9 +1234,14 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
 /// `\d+[A-Za-z]?(?:\.\d+)*`, so a letter-suffixed phase's `12A-01-PLAN.md` and
 /// `23A.1.2-01-PLAN.md` items count.
 ///
+/// The number may end in a colon instead: `- [x] 01-01: Brief description` is
+/// the row of gsd-core's roadmap template (`templates/roadmap.md`), and
+/// `phase complete` ticks it as well (`src/roadmap.cts`). `- [ ] 10-12 call` is
+/// no plan row.
+///
 /// **Under [`PhaseIdConvention::MilestonePrefixed`]** the phase part may carry
 /// the `M-NN` segment too (`(?:-\d+)?` right after the leading digit run), so
-/// `03-01-01-PLAN.md` counts. The legacy pattern string is byte-identical.
+/// `03-01-01-PLAN.md` counts.
 ///
 /// [inferred] Upstream has no roadmap plan-row counter: its plan counts come
 /// from disk (`roadmap.cts:812`, `init.cts:3152`). It does recognise plan rows
@@ -1155,19 +1253,28 @@ fn plan_checklist_re(convention: PhaseIdConvention) -> &'static Regex {
     per_convention(&RE, convention, |_| {
         match convention {
         PhaseIdConvention::Legacy => {
-            r"^\s*- \[([ xX])\] (?:\d+[A-Za-z]?(?:\.\d+)*-\d+-)?PLAN\.md".to_string()
+            r"^\s*- \[([ xX])\] (?:\d+[A-Za-z]?(?:\.\d+)*-\d+(?::|-PLAN\.md)|PLAN\.md)".to_string()
         }
         PhaseIdConvention::MilestonePrefixed => {
-            r"^\s*- \[([ xX])\] (?:\d+(?:-\d+)?[A-Za-z]?(?:\.\d+)*-\d+-)?PLAN\.md".to_string()
+            r"^\s*- \[([ xX])\] (?:\d+(?:-\d+)?[A-Za-z]?(?:\.\d+)*-\d+(?::|-PLAN\.md)|PLAN\.md)".to_string()
         }
         // Bracket: the legacy row, or the milestone-qualified one
         // (`GSD.02-05-01-PLAN.md`) a bracket project's writers emit.
         PhaseIdConvention::Bracket => {
-            r"^\s*- \[([ xX])\] (?:(?:[A-Za-z][A-Za-z0-9_]*\.[0-9]+-)?\d+[A-Za-z]?(?:\.\d+)*-\d+-)?PLAN\.md"
+            r"^\s*- \[([ xX])\] (?:(?:[A-Za-z][A-Za-z0-9_]*\.[0-9]+-)?\d+[A-Za-z]?(?:\.\d+)*-\d+(?::|-PLAN\.md)|PLAN\.md)"
                 .to_string()
         }
     }
     })
+}
+
+/// The key two spellings of one phase share, see [`merge_duplicate_phases`].
+fn merge_key(number: &str, custom: bool) -> String {
+    if custom && is_custom_shaped(number) {
+        custom_fold(number)
+    } else {
+        phase_key(number)
+    }
 }
 
 /// Collapse repeated sightings of the same phase number into one entry.
@@ -1214,11 +1321,7 @@ fn merge_duplicate_phases(phases: Vec<RoadmapPhase>, custom: bool) -> Vec<Roadma
     let mut index: HashMap<String, usize> = HashMap::new();
 
     for phase in phases {
-        let key = if custom && is_custom_shaped(&phase.number) {
-            custom_fold(&phase.number)
-        } else {
-            super::phase_num::phase_key(&phase.number)
-        };
+        let key = merge_key(&phase.number, custom);
         match index.get(&key) {
             Some(&at) => {
                 let existing = &mut merged[at];
@@ -1471,7 +1574,7 @@ fn split_bold_tail(tail: &str) -> (Vec<String>, String, Option<PlanTally>) {
 /// `completed` comes from the checkbox; a bare line is complete iff its tally
 /// says so, a heading iff it lists plans and all are checked. Plan counts are
 /// the per-field max of the line's tally and the plan items listed below it.
-/// Retired (`~~`) and sentinel ids are excluded. Duplicates merge as in
+/// Retired ([`retired_id`]) and sentinel ids are excluded. Duplicates merge as in
 /// [`parse_roadmap_phases`].
 pub fn parse_shipped_phases(content: &str, mode: impl Into<ScanMode>) -> Vec<RoadmapPhase> {
     parse_phases_in_region(content, Region::Closed, mode.into())
@@ -1554,7 +1657,9 @@ fn heading_level(line: &str) -> usize {
     line.trim_start().bytes().take_while(|b| *b == b'#').count()
 }
 
-/// A fenced-code-block delimiter line (```` ``` ```` or `~~~`).
+/// Whether text opens with a fence marker (```` ``` ```` or `~~~`). Only for the
+/// text on a goal's label line; which lines are fenced code is
+/// [`fenced_line_mask`]'s answer.
 fn is_fence_line(line: &str) -> bool {
     let trimmed = line.trim_start();
     trimmed.starts_with("```") || trimmed.starts_with("~~~")
@@ -1595,8 +1700,7 @@ fn parse_build_depends_on(text: &str, known_ids: &[String]) -> Vec<String> {
     });
     let single = SINGLE.get_or_init(|| Regex::new(&format!(r"^({id})$", id = PHASE_ID)).unwrap());
 
-    static QUALIFIER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^)]*\)").unwrap());
-    let without_qualifiers = QUALIFIER.replace_all(text, " ");
+    let without_qualifiers = PARENTHETICAL.replace_all(text, " ");
     let mut out: Vec<String> = Vec::new();
     fn push(id: String, out: &mut Vec<String>) {
         if !id.is_empty() && !out.iter().any(|seen| phase_key(seen) == phase_key(&id)) {
@@ -1632,9 +1736,10 @@ fn parse_build_depends_on(text: &str, known_ids: &[String]) -> Vec<String> {
 ///
 /// Each entry runs to the next markdown heading of any level; inside it,
 /// plan-checklist lines count toward `total_plans` / `completed_plans` and the
-/// first `**Depends on**:` line is read by the build-phase dependency grammar
+/// first `**Depends on**:` line with a value is read by the build-phase dependency grammar
 /// (`Build phases 8-13` expands against the ids [`parse_roadmap_phases`] and
 /// this function see). `completed` is always `false` and `description` empty.
+/// Lines inside fenced code are ignored, as in [`parse_roadmap_phases`].
 ///
 /// **Display-only, kept apart from [`parse_roadmap_phases`].** GSD does not
 /// count these headings, so merging them into the GSD phase list would let the
@@ -1643,20 +1748,22 @@ pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> V
     let mode = mode.into();
     let convention = mode.convention;
     let plan_re = plan_checklist_re(convention);
-    static DEPENDS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^\s*\*{0,2}Depends on\*{0,2}\s*:\s*(.*)$").unwrap());
     let heading = build_heading_re();
     let any_heading = any_heading_re();
 
     let lines: Vec<&str> = content.lines().collect();
+    let fenced = fenced_line_mask(&lines);
     // (phase, its dependency-line text) — resolved once every id is known.
     let mut entries: Vec<(RoadmapPhase, Option<String>)> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
+        if fenced[i] {
+            continue;
+        }
         let Some(caps) = heading.captures(line) else {
             continue;
         };
         let number = caps[1].trim_end_matches(['.', ',']).to_string();
-        if line.contains("~~") || is_sentinel_phase(&number) {
+        if is_sentinel_phase(&number) {
             continue;
         }
         let mut phase = RoadmapPhase {
@@ -1669,7 +1776,10 @@ pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> V
             depends_on: Vec::new(),
         };
         let mut depends: Option<String> = None;
-        for l in lines.iter().skip(i + 1) {
+        for (j, l) in lines.iter().enumerate().skip(i + 1) {
+            if fenced[j] {
+                continue;
+            }
             if any_heading.is_match(l) {
                 break;
             }
@@ -1680,9 +1790,7 @@ pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> V
                 }
             }
             if depends.is_none() {
-                if let Some(dep_caps) = DEPENDS.captures(l) {
-                    depends = Some(dep_caps[1].to_string());
-                }
+                depends = dependency_text(l).map(str::to_string);
             }
         }
         entries.push((phase, depends));
@@ -1718,6 +1826,11 @@ pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> V
 /// case-insensitive) opens the goal. An empty goal is skipped; the first entry
 /// for a key wins, so `### Phase 07:` and a later `### Phase 7:` do not
 /// overwrite each other.
+///
+/// **A renumbered phase never shows the goal of its shipped namesake.** The goal
+/// of an entry in a shipped collapse ([`closed_milestone_lines`]) counts only
+/// when no live phase, build phases included, holds its key. One map is enough,
+/// because the Roadmap draws no shipped row whose key a live entry holds.
 ///
 /// **Hard-wrapped goals are read in full** — a port of gsd-core 1.15.0's
 /// `extractPhaseFieldMultiline` (`src/roadmap-parser.cts:2294`, #4731 / #4837).
@@ -1755,35 +1868,46 @@ pub fn parse_phase_goals(
     let build_heading = build_heading_re();
     let any_heading = any_heading_re();
 
+    // The goals of live entries, and those of entries in a shipped collapse.
     let mut goals: HashMap<String, crate::text::Untrusted> = HashMap::new();
-    let finalise = |pending: Option<(String, Vec<String>)>,
-                    goals: &mut HashMap<String, crate::text::Untrusted>| {
-        let Some((key, parts)) = pending else {
+    let mut shipped: HashMap<String, crate::text::Untrusted> = HashMap::new();
+    let mut finalise = |pending: Option<((String, bool), Vec<String>)>| {
+        let Some(((key, is_shipped), parts)) = pending else {
             return;
         };
         let text = parts.join(" ").trim().to_string();
         if !text.is_empty() {
-            goals
-                .entry(key)
+            let map = if is_shipped { &mut shipped } else { &mut goals };
+            map.entry(key)
                 .or_insert_with(|| crate::text::Untrusted::from_untrusted_source(text));
         }
     };
 
-    let mut open: Option<String> = None;
-    // (key, parts) of a goal whose continuation lines are still being read.
-    let mut pending: Option<(String, Vec<String>)> = None;
+    // (key, whether it lies in a shipped collapse) of the open entry.
+    let mut open: Option<(String, bool)> = None;
+    // (entry, parts) of a goal whose continuation lines are still being read.
+    let mut pending: Option<((String, bool), Vec<String>)> = None;
+    let mut live_build_keys: HashSet<String> = HashSet::new();
     let lines: Vec<&str> = content.lines().collect();
+    let closed = closed_milestone_lines(&lines);
     let fenced = fenced_line_mask(&lines);
     let custom = mode.custom.then(|| CustomScan::new(&lines, &fenced));
     for (idx, line) in lines.iter().copied().enumerate() {
-        if let Some((_, parts)) = &mut pending {
-            if !ends_field_continuation(line) {
+        if let Some(((_, is_shipped), parts)) = &mut pending {
+            if *is_shipped == closed[idx] && !ends_field_continuation(line) {
                 parts.push(line.trim().to_string());
                 continue;
             }
             // The boundary line still goes through the loop below, so a
             // heading keeps opening / closing entries.
-            finalise(pending.take(), &mut goals);
+            finalise(pending.take());
+        }
+        // An entry ends at the edge of its region.
+        if open
+            .as_ref()
+            .is_some_and(|(_, is_shipped)| *is_shipped != closed[idx])
+        {
+            open = None;
         }
         // A fenced example neither opens an entry nor supplies a goal
         // (gsd-core #5880).
@@ -1806,23 +1930,42 @@ pub fn parse_phase_goals(
                         .as_ref()
                         .and_then(|c| c.declared_id(line))
                         .map(|id| phase_key(&id))
-                });
+                })
+                .map(|key| (key, closed[idx]));
+            if let Some((key, false)) = &open {
+                if build_heading.is_match(line) {
+                    live_build_keys.insert(key.clone());
+                }
+            }
             continue;
         }
-        let Some(key) = &open else {
+        let Some(entry) = &open else {
             continue;
         };
         if let Some(caps) = goal.captures(line) {
             let first = caps[1].trim();
             // A fence on the label line: upstream returns null, so no goal.
             if !is_fence_line(first) {
-                pending = Some((key.clone(), vec![first.to_string()]));
+                pending = Some((entry.clone(), vec![first.to_string()]));
             }
             // The first Goal line inside the entry wins, empty or not.
             open = None;
         }
     }
-    finalise(pending.take(), &mut goals);
+    finalise(pending.take());
+    // The second parse is spent only on a roadmap that has shipped goals.
+    if !shipped.is_empty() {
+        let live: HashSet<String> = parse_roadmap_phases(content, mode)
+            .iter()
+            .map(|p| phase_key(&p.number))
+            .chain(live_build_keys)
+            .collect();
+        for (key, text) in shipped {
+            if !live.contains(&key) {
+                goals.entry(key).or_insert(text);
+            }
+        }
+    }
     goals
 }
 
@@ -1929,15 +2072,18 @@ fn locate_phase_section(
             .then(|| super::phase_identity::bracket_key(&format!("{active}-{id}")))
             .flatten()
     });
-    let mut in_fence = false;
+    let lines: Vec<&str> = content.lines().collect();
+    let fenced = fenced_line_mask(&lines);
     // (the entry's heading level, its 1-based heading line, its lines) once
     // the entry has opened.
     let mut section: Option<(usize, usize, Vec<&str>)> = None;
-    for (idx, line) in content.lines().enumerate() {
-        if !in_fence {
+    for (idx, line) in lines.iter().copied().enumerate() {
+        if !fenced[idx] {
             if let Some((level, _, _)) = &section {
+                // A real ATX heading only: a `#` line indented by four spaces or
+                // more is a comment in an indented code block.
                 let ends_entry = thematic_break_re().is_match(line)
-                    || (any_heading_re().is_match(line) && heading_level(line) <= *level);
+                    || atx_heading(line).is_some_and(|(own, _)| own <= *level);
                 if ends_entry {
                     break;
                 }
@@ -1969,11 +2115,8 @@ fn locate_phase_section(
                 }
             }
         }
-        if is_fence_line(line) {
-            in_fence = !in_fence;
-        }
-        if let Some((_, _, lines)) = &mut section {
-            lines.push(line);
+        if let Some((_, _, body)) = &mut section {
+            body.push(line);
         }
     }
     let (_, heading_line, mut lines) = section?;
@@ -2023,15 +2166,6 @@ fn is_progress_sentinel(phase_cell: &str, convention: PhaseIdConvention) -> bool
     is_sentinel_under(convention, token)
 }
 
-/// Split a markdown table row into trimmed cells, dropping the outer pipes.
-fn split_table_row(line: &str) -> Vec<String> {
-    line.trim()
-        .trim_matches('|')
-        .split('|')
-        .map(|c| c.trim().to_string())
-        .collect()
-}
-
 /// An ATX heading line as gsd-core's `tokenizeHeadings` reads it
 /// (`src/markdown-sectionizer.cts`): up to 3 leading spaces, 1-6 `#`, then
 /// end of line or a space/tab and the title. Returns `(level, title)`. The
@@ -2066,8 +2200,7 @@ fn atx_heading(line: &str) -> Option<(usize, String)> {
 ///   followed by only whitespace, closes it; every other line is content;
 /// - an unterminated fence runs to the end of the input.
 ///
-/// A separate helper because [`is_fence_line`], used by the goals and phase
-/// section readers, is a looser, naive test that is out of scope here.
+/// Every reader of this file that skips fenced code asks this one mask.
 fn fenced_line_mask(lines: &[&str]) -> Vec<bool> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let delim = RE.get_or_init(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})(.*)$").unwrap());
@@ -2120,6 +2253,7 @@ fn is_progress_heading_title(title: &str) -> bool {
 ///
 /// Deliberately not built on [`same_milestone`] / `split_milestone_label`:
 /// those need a `v`/`M` short id and so would not match `1.1` to `v1.1`.
+/// [`label_names_milestone`] combines the two for STATE.md's `milestone:`.
 fn normalize_milestone_token(value: &str) -> String {
     static LINK: OnceLock<Regex> = OnceLock::new();
     let link = LINK.get_or_init(|| Regex::new(r"\[([^\]]*)\]\([^)]*\)").unwrap());
@@ -2447,19 +2581,59 @@ pub fn milestone_index_of(ms: &[RoadmapMilestone], phase_id: &str) -> Option<usi
         })
 }
 
-/// The active milestone: the one STATE.md names (full label, or its first
-/// token such as `v2.0`), else the first in-progress one, else `None`.
+/// The index of the milestone a LIVE phase (one the roadmap still lists outside
+/// its shipped collapses) belongs to, with `active` the active milestone.
+///
+/// A live phase needs its own lookup because GSD's `--reset-phase-numbers`
+/// gives milestones overlapping ranges, and the shipped one is listed first:
+/// [`milestone_index_of`] would put the open phase 1 of `v2.0 Phases 1-3` into
+/// `v1.0 Phases 1-4`. So the active milestone is asked first, then the active
+/// and the later ones (roadmaps list in order), then all of them.
+///
+/// The active milestone is asked for its exact range or its heading scope, not
+/// with [`RoadmapMilestone::contains`]: the inserted-decimal rule there would
+/// take phase 7.1 from a following milestone that declares `Phases 7.1-12`.
+pub(crate) fn live_milestone_index_of(
+    ms: &[RoadmapMilestone],
+    active: Option<usize>,
+    phase_id: &str,
+) -> Option<usize> {
+    let from_active = active.and_then(|at| {
+        let own = ms.get(at)?;
+        if own.strict_range_contains(phase_id) || own.scoped_phases.contains(&phase_key(phase_id)) {
+            return Some(at);
+        }
+        milestone_index_of(&ms[at..], phase_id).map(|i| at + i)
+    });
+    from_active.or_else(|| milestone_index_of(ms, phase_id))
+}
+
+/// Whether the milestone labelled `label` is the one STATE.md's `milestone:`
+/// value `wanted` names: by the rule that merges two labels of one milestone
+/// ([`same_milestone`]), or, for a value of one word, by the label's first token
+/// ([`normalize_milestone_token`], so `v2.0`, `2.0` and `v2.0:` are one).
+///
+/// A value of several words is never compared by its first token: that token of
+/// `Milestone 2: B` is `Milestone`, which `Milestone 1: A` shares.
+fn label_names_milestone(label: &str, wanted: &str) -> bool {
+    if same_milestone(label, wanted) {
+        return true;
+    }
+    let token = normalize_milestone_token(wanted);
+    wanted.split_whitespace().nth(1).is_none()
+        && !token.is_empty()
+        && normalize_milestone_token(label) == token
+}
+
+/// The active milestone: the one STATE.md names (its label, or a short form such
+/// as `v2.0` or `Milestone 2`, see [`label_names_milestone`]), else the first
+/// in-progress one, else `None`.
 pub fn active_milestone_index(ms: &[RoadmapMilestone], state_milestone: &str) -> Option<usize> {
     let wanted = state_milestone.trim();
     if !wanted.is_empty() {
-        let hit = ms.iter().position(|m| {
-            let label = m.label.as_raw_for_logic_only().trim();
-            label.eq_ignore_ascii_case(wanted)
-                || label
-                    .split_whitespace()
-                    .next()
-                    .is_some_and(|tok| tok.eq_ignore_ascii_case(wanted))
-        });
+        let hit = ms
+            .iter()
+            .position(|m| label_names_milestone(m.label.as_raw_for_logic_only(), wanted));
         if hit.is_some() {
             return hit;
         }
@@ -2468,20 +2642,22 @@ pub fn active_milestone_index(ms: &[RoadmapMilestone], state_milestone: &str) ->
 }
 
 /// Split a milestone label into a short id and a name: `Milestone 1: Foo` →
-/// (`M1`, `Foo`), `v7.0 — Foundation` → (`v7.0`, `Foundation`). Pure text:
+/// (`M1`, `Foo`), `v7.0 — Foundation` → (`v7.0`, `Foundation`). Punctuation
+/// that ends the short id (`v7.0: Foundation`) belongs to neither. Pure text:
 /// the reader uses it on raw text for logic, the graph on ESCAPED text.
 pub fn split_milestone_label(label: &str) -> (String, String) {
     static NUMBERED: OnceLock<Regex> = OnceLock::new();
     let numbered = NUMBERED.get_or_init(|| Regex::new(r"(?i)^Milestone\s+(\d+)").unwrap());
     let t = label.trim();
+    let short_id = |token: &str| token.trim_end_matches([':', ',', ';']).to_string();
     let (short, rest) = match numbered.captures(t) {
         Some(caps) => {
             let end = caps.get(0).map_or(0, |m| m.end());
             (format!("M{}", &caps[1]), &t[end..])
         }
         None => match t.split_once(char::is_whitespace) {
-            Some((head, tail)) => (head.to_string(), tail),
-            None => (t.to_string(), ""),
+            Some((head, tail)) => (short_id(head), tail),
+            None => (short_id(t), ""),
         },
     };
     let rest = rest
@@ -2785,9 +2961,11 @@ pub fn roadmap_milestones_in(
     let mut in_ms_section = false;
     // The open heading scope: (heading level, index into `raw`).
     let mut scope: Option<(usize, usize)> = None;
-    // Under bracket: the id (`GSD.02`) of the open name-only milestone scope, and
-    // every such milestone as (index into `raw`, its `MM` as written).
-    let mut scope_bracket: Option<String> = None;
+    // Under bracket: the open name-only milestone as (its id `GSD.02`, heading
+    // level, index into `raw`), and every such milestone as (index into `raw`,
+    // its `MM` as written). It stays open while a version heading nested in it
+    // holds `scope`, and takes `scope` back when that one ends.
+    let mut scope_bracket: Option<(String, usize, usize)> = None;
     let mut bracket_milestones: Vec<(usize, String)> = Vec::new();
     static BRACKET_LEAD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^\[([A-Z][A-Z0-9_]*)\.([1-9][0-9]{2,}|[0-9]{2})\]").unwrap()
@@ -2828,16 +3006,22 @@ pub fn roadmap_milestones_in(
                     )
                 });
             // A heading naming the open bracket milestone's own id continues it.
-            if let (Some((id, _)), Some(open_id), Some(_)) =
-                (&bracket_heading, &scope_bracket, scope)
-            {
+            if let (Some((id, _)), Some((open_id, open, at))) = (&bracket_heading, &scope_bracket) {
                 if id == open_id {
+                    scope = Some((*open, *at));
                     continue;
                 }
             }
+            if scope.is_some_and(|(open, _)| level <= open) {
+                // A nested version milestone gives way to its bracket milestone.
+                scope = scope_bracket.as_ref().map(|(_, open, at)| (*open, *at));
+            }
             // A bracket phase heading never ends a bracket milestone's section.
-            let keeps_scope = scope_bracket.is_some() && phase_heading.is_match(line);
-            if !keeps_scope && scope.is_some_and(|(open, _)| level <= open) {
+            if scope_bracket
+                .as_ref()
+                .is_some_and(|(_, open, _)| level <= *open)
+                && !phase_heading.is_match(line)
+            {
                 scope = None;
                 scope_bracket = None;
             }
@@ -2871,7 +3055,7 @@ pub fn roadmap_milestones_in(
                         let at = push(label, line, false);
                         bracket_milestones.push((at, milestone));
                         scope = Some((level, at));
-                        scope_bracket = Some(id);
+                        scope_bracket = Some((id, level, at));
                     }
                     continue;
                 }
@@ -2927,13 +3111,9 @@ pub fn roadmap_milestones_in(
     // active one (`bracketFallbackHeadingMatches`).
     if convention == PhaseIdConvention::Bracket {
         let wanted = state_milestone.trim();
-        let named = raw.iter().any(|(label, _)| {
-            label.trim().eq_ignore_ascii_case(wanted)
-                || label
-                    .split_whitespace()
-                    .next()
-                    .is_some_and(|tok| tok.eq_ignore_ascii_case(wanted))
-        });
+        let named = raw
+            .iter()
+            .any(|(label, _)| label_names_milestone(label, wanted));
         let after_v = wanted.strip_prefix(['v', 'V']).unwrap_or(wanted);
         let major: String = after_v.chars().take_while(char::is_ascii_digit).collect();
         if !wanted.is_empty() && !named && !major.is_empty() {
@@ -3682,6 +3862,70 @@ Plans:
     }
 
     #[test]
+    fn struck_words_on_a_phase_line_retire_nothing() {
+        let roadmap = "- [ ] **Phase 5: New One** - ~~fast~~ fresh\n\
+            - [ ] Phase 6: Plain ~~old~~ name\n\
+            - [ ] **Phase 8: X** - replaces ~~Phase 4~~\n\
+            - [ ] ~~**Phase 9: Old idea**~~ - abandoned\n\
+            - [ ] ~~Phase 15: Retired~~\n\
+            - [x] ~~Phase 16~~ - folded into Phase 5\n\n\
+            ### Phase 7: Name ~~old~~\n\n\
+            #### Build phase 14: A ~~b~~ c\n";
+        let phases = parse_roadmap_phases(roadmap, PhaseIdConvention::Legacy);
+        assert_eq!(numbers_of(&phases), ["5", "6", "8", "7"]);
+        assert_eq!(phases[0].description, "~~fast~~ fresh");
+        assert_eq!(phases[1].name, "Plain ~~old~~ name");
+        assert_eq!(phases[2].description, "replaces ~~Phase 4~~");
+        assert_eq!(phases[3].name, "Name ~~old~~");
+        let planned = parse_planned_build_phases(roadmap, PhaseIdConvention::Legacy);
+        assert_eq!(numbers_of(&planned), ["14"]);
+        assert_eq!(planned[0].name, "A ~~b~~ c");
+
+        let custom = "### Phase AUTH: Login ~~soon~~\n";
+        assert_eq!(numbers_of(&parse_roadmap_phases(custom, CUSTOM)), ["AUTH"]);
+    }
+
+    #[test]
+    fn a_struck_checklist_line_retires_the_phase_of_an_intact_detail_heading() {
+        // gsd-core 1.24.0 `state json`: total_phases 2 for the first shape.
+        for struck in [
+            "- [x] ~~**Phase 2: Two**~~ - folded into Phase 1",
+            "- [x] ~~Phase 02~~ - folded into Phase 1",
+        ] {
+            let roadmap = format!(
+                "## Phases\n\n- [ ] **Phase 1: One** - a\n{struck}\n\
+                 - [ ] **Phase 3: Three** - c\n\n## Phase Details\n\n\
+                 ### Phase 1: One\n\n### Phase 2: Two\n\n### Phase 3: Three\n"
+            );
+            let phases = parse_roadmap_phases(&roadmap, PhaseIdConvention::Legacy);
+            assert_eq!(numbers_of(&phases), ["1", "3"], "{struck}");
+        }
+
+        // The number of a retired phase that is used again is a live phase.
+        let reused = "- [x] ~~**Phase 2: Old**~~ - dropped\n- [ ] **Phase 2: New** - n\n\n\
+            ### Phase 2: New\n";
+        let phases = parse_roadmap_phases(reused, PhaseIdConvention::Legacy);
+        assert_eq!(numbers_of(&phases), ["2"]);
+        assert_eq!(phases[0].name, "New");
+
+        // A fenced example retires nothing.
+        let fenced = "```\n- [x] ~~**Phase 2: Two**~~\n```\n\n### Phase 2: Two\n";
+        let phases = parse_roadmap_phases(fenced, PhaseIdConvention::Legacy);
+        assert_eq!(numbers_of(&phases), ["2"]);
+
+        let custom = "- [x] ~~**Phase AUTH: Login**~~\n\n### Phase AUTH: Login\n\n\
+            ### Phase API: Calls\n";
+        assert_eq!(numbers_of(&parse_roadmap_phases(custom, CUSTOM)), ["API"]);
+
+        let bracket = "- [x] ~~**[GSD.02] 05: Five**~~\n\n### [GSD.02] 05: Five\n\n\
+            ### [GSD.02] 06: Six\n";
+        assert_eq!(
+            numbers_of(&parse_roadmap_phases(bracket, BRACKET)),
+            ["GSD.02-06"]
+        );
+    }
+
+    #[test]
     fn test_parse_roadmap_excludes_backlog_sentinels() {
         // Phase 0 and Phase 999 / 999.x sentinels are excluded; real phases stay.
         let content = r#"- [ ] **Phase 0: Backlog** - pre-milestone
@@ -4119,6 +4363,23 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
     }
 
     #[test]
+    fn progress_rows_with_an_escaped_pipe_or_an_empty_last_cell_count() {
+        let content = "## Progress\n\n\
+            | Phase | Plans Complete | Status | Completed |\n|---|---|---|---|\n\
+            | 3. Parse a \\| b | 2/2 | Complete | 2026-01-01 |\n\
+            | 4. Next | 0/1 | Not started||\n";
+        assert_eq!(
+            roadmap_progress(content, ""),
+            Some(RoadmapProgress {
+                total_phases: 2,
+                completed_phases: 1,
+                total_plans: 3,
+                completed_plans: 2,
+            })
+        );
+    }
+
+    #[test]
     fn progress_5761_atx_heading_and_fence_mask_edge_cases() {
         assert_eq!(atx_heading("## Progress"), Some((2, "Progress".into())));
         assert_eq!(atx_heading("## Progress ##"), Some((2, "Progress".into())));
@@ -4361,6 +4622,37 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
     }
 
     #[test]
+    fn a_live_phase_is_looked_up_from_the_active_milestone_on() {
+        let content = "## Milestones\n\n\
+            - ✅ **v1.0 Base** - Phases 1-4 (shipped)\n\
+            - 🚧 **v2.0 Next** - Phases 1-3 (in progress)\n\
+            - 📋 **v3.0 Later** - Phases 4-6 (planned)\n";
+        let ms = roadmap_milestones(content, PhaseIdConvention::Legacy);
+        for (id, want) in [
+            ("1", Some(1)),
+            ("3", Some(1)),
+            ("3.1", Some(1)),
+            ("4", Some(2)),
+            ("7", None),
+        ] {
+            assert_eq!(live_milestone_index_of(&ms, Some(1), id), want, "{id}");
+            assert_eq!(
+                live_milestone_index_of(&ms, None, id),
+                milestone_index_of(&ms, id),
+                "{id}"
+            );
+        }
+
+        let content = "## Milestones\n\n\
+            - 🚧 **v1.0 Base** - Phases 1-7 (in progress)\n\
+            - 📋 **v2.0 Next** - Phases 7.1-12 (planned)\n";
+        let ms = roadmap_milestones(content, PhaseIdConvention::Legacy);
+        assert_eq!(live_milestone_index_of(&ms, Some(0), "7.1"), Some(1));
+        // A phase of an earlier milestone that was never collapsed keeps it.
+        assert_eq!(live_milestone_index_of(&ms, Some(1), "3"), Some(0));
+    }
+
+    #[test]
     fn roadmap_milestones_singular_phase_only_on_milestone_bullets() {
         let ms = roadmap_milestones(
             "## Milestones\n\n- 📋 **M5 web** - Phase 18 (planned)\n",
@@ -4392,6 +4684,7 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         );
         assert_eq!(s("v7.0 — Foundation"), ("v7.0".into(), "Foundation".into()));
         assert_eq!(s("v8.1"), ("v8.1".into(), String::new()));
+        assert_eq!(s("v2.0: Name"), ("v2.0".into(), "Name".into()));
         assert_eq!(s("M3 live booking"), ("M3".into(), "live booking".into()));
     }
 
@@ -4407,6 +4700,35 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
             PhaseIdConvention::Legacy,
         );
         assert_eq!(active_milestone_index(&shipped, ""), None);
+    }
+
+    #[test]
+    fn a_colon_after_a_milestones_version_changes_nothing() {
+        let headed = "## v1.0: Old\n\n### Phase 4: A\n\n\
+            ## v2.0: New\n\n### Phase 5: B\n\n### Phase 6: C\n";
+        let ms = roadmap_milestones(headed, PhaseIdConvention::Legacy);
+        assert_eq!(labels(&ms), ["v1.0: Old", "v2.0: New"]);
+        for wanted in ["v2.0", "2.0", "v2.0: New", "v2.0 New"] {
+            assert_eq!(active_milestone_index(&ms, wanted), Some(1), "{wanted}");
+        }
+
+        let listed = format!("## Milestones\n\n- **v2.0 New** - Phases 5-6\n\n{headed}");
+        let ms = roadmap_milestones(&listed, PhaseIdConvention::Legacy);
+        assert_eq!(labels(&ms), ["v2.0 New", "v1.0: Old"]);
+        assert_eq!(ms[0].first, PhaseNum::parse("5"));
+        assert_eq!(ms[0].scoped_phases, ["5", "6"]);
+    }
+
+    #[test]
+    fn a_numbered_milestone_is_not_found_by_its_first_word() {
+        let ms = roadmap_milestones(
+            "## Milestones\n\n- **Milestone 1: A** - Phases 1-2\n\
+             - **Milestone 2: B** - Phases 3-4\n",
+            PhaseIdConvention::Legacy,
+        );
+        assert_eq!(active_milestone_index(&ms, "Milestone 2: B"), Some(1));
+        assert_eq!(active_milestone_index(&ms, "Milestone 2"), Some(1));
+        assert_eq!(active_milestone_index(&ms, "Milestone 3"), None);
     }
 
     #[test]
@@ -5040,9 +5362,110 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         assert_eq!(one.total_plans, 1, "{one:?}");
         assert_eq!(one.completed_plans, 0, "{one:?}");
         assert!(
-            !one.depends_on.is_empty(),
-            "the first Depends on line is read"
+            one.depends_on.is_empty(),
+            "the first Depends on line says Nothing, a later one does not count: {one:?}"
         );
+    }
+
+    #[test]
+    fn a_build_phase_below_keeps_its_dependencies_and_plans_to_itself() {
+        let build = "#### Build phase 9: B\n\n**Depends on**: Build phase 7\n\n\
+            - [ ] 09-01-PLAN.md\n";
+        for six in [
+            "### Phase 6: Last\n\n**Depends on**: Nothing\n\n",
+            "- [ ] **Phase 6: Last** - x\n\n",
+        ] {
+            let roadmap = format!("{six}{build}");
+            let phases = parse_roadmap_phases(&roadmap, PhaseIdConvention::Legacy);
+            assert_eq!(numbers_of(&phases), ["6"]);
+            assert!(phases[0].depends_on.is_empty(), "{phases:?}");
+            assert_eq!(phases[0].total_plans, 0, "{phases:?}");
+            let planned = parse_planned_build_phases(&roadmap, PhaseIdConvention::Legacy);
+            assert_eq!(planned[0].depends_on, ["7"]);
+            assert_eq!(planned[0].total_plans, 1);
+        }
+    }
+
+    #[test]
+    fn a_dependency_line_without_a_value_is_not_the_first_one() {
+        for empty in ["**Depends on:**", "**Depends on**:", "Depends on:  "] {
+            let roadmap = format!("### Phase 4: X\n\n{empty}\n\n**Depends on:** Phase 3\n");
+            let phases = parse_roadmap_phases(&roadmap, PhaseIdConvention::Legacy);
+            assert_eq!(phases[0].depends_on, ["3"], "{empty:?}");
+        }
+    }
+
+    #[test]
+    fn plan_rows_in_the_template_form_count() {
+        let shipped = |second: &str| {
+            let roadmap = format!(
+                "<details>\n<summary>v1.0 MVP (Phases 1-1) - SHIPPED 2026-01-01</summary>\n\n\
+                 ### Phase 1: Old\n\nPlans:\n- [x] 01-01: first\n- [{second}] 01-02: second\n\n\
+                 </details>\n"
+            );
+            let phases = parse_shipped_phases(&roadmap, PhaseIdConvention::Legacy);
+            let one = &phases[0];
+            (one.completed, one.completed_plans, one.total_plans)
+        };
+        assert_eq!(shipped("x"), (true, 2, 2));
+        assert_eq!(shipped(" "), (false, 1, 2));
+
+        let plans = |content: &str, mode: ScanMode| {
+            let phases = parse_roadmap_phases(content, mode);
+            (phases[0].completed_plans, phases[0].total_plans)
+        };
+        let legacy = "### Phase 02.1: A\n\n- [x] 02.1-01: a\n- [ ] 10-12 call\n";
+        assert_eq!(plans(legacy, PhaseIdConvention::Legacy.into()), (1, 1));
+        let prefixed = "### Phase 03-01: A\n\n- [x] 03-01-01: a\n";
+        assert_eq!(plans(prefixed, MP.into()), (1, 1));
+        let bracket = "### [GSD.02] 05: A\n\n- [x] GSD.02-05-01: a\n";
+        assert_eq!(plans(bracket, BRACKET.into()), (1, 1));
+        let custom = "### Phase AUTH: A\n\n- [x] AUTH-01: a requirement\n";
+        assert_eq!(plans(custom, CUSTOM), (0, 0));
+    }
+
+    #[test]
+    fn a_fenced_build_phase_is_an_example() {
+        let roadmap = "```\n#### Build phase 14: Example\n```\n\n\
+            #### Build phase 15: Real\n\n\
+            ```\n# comment\n- [x] 15-09-PLAN.md\n**Depends on**: Build phase 3\n```\n\n\
+            **Depends on**: Build phase 2\n\n- [ ] 15-01-PLAN.md\n";
+        let planned = parse_planned_build_phases(roadmap, PhaseIdConvention::Legacy);
+        assert_eq!(numbers_of(&planned), ["15"]);
+        assert_eq!(planned[0].depends_on, ["2"]);
+        assert_eq!((planned[0].completed_plans, planned[0].total_plans), (0, 1));
+    }
+
+    #[test]
+    fn a_renumbered_phase_never_shows_the_goal_of_its_shipped_namesake() {
+        let shipped = "# Roadmap\n\n<details>\n\
+            <summary>v1.0 Old (Phases 1-3) - SHIPPED 2026-01-01</summary>\n\n\
+            ### Phase 1: Old\n\n**Goal**: old goal\n\n\
+            ### Phase 2: Kept\n\n**Goal**: kept goal\n\n\
+            #### Build phase 3: Built\n\n**Goal**: built goal\n\n</details>\n\n";
+        let goal = |live: &str, key: &str| {
+            parse_phase_goals(&format!("{shipped}{live}"), PhaseIdConvention::Legacy)
+                .get(key)
+                .map(|g| g.as_raw_for_logic_only().to_string())
+        };
+        let new = "### Phase 1: New\n\n**Goal**: new goal\n";
+        assert_eq!(goal(new, "1").as_deref(), Some("new goal"));
+        for live in [
+            new,
+            "### Phase 1: New\n\nNo goal yet.\n",
+            "#### Build phase 1: New\n",
+            "- [ ] **Phase 1: New** - fresh\n",
+            "- [ ] **Phase 1: New** - fresh\n\n**Goal**: of nobody\n",
+        ] {
+            assert_ne!(goal(live, "1").as_deref(), Some("old goal"), "{live:?}");
+            assert_eq!(goal(live, "2").as_deref(), Some("kept goal"), "{live:?}");
+            assert_eq!(goal(live, "3").as_deref(), Some("built goal"), "{live:?}");
+            if live != new {
+                assert_eq!(goal(live, "1"), None, "{live:?}");
+            }
+        }
+        // With no live phase 1 the shipped one keeps its goal.
+        assert_eq!(goal("", "1").as_deref(), Some("old goal"));
     }
 
     #[test]
@@ -5070,6 +5493,28 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
             .find(|m| m.label.as_raw_for_logic_only().starts_with("v1.0"))
             .expect("the real milestone");
         assert_eq!(real.scoped_phases, vec!["1".to_string()]);
+    }
+
+    #[test]
+    fn a_phase_section_ends_at_the_next_item_whatever_its_code_holds() {
+        for code in [
+            "```npm test```",
+            "```\n~~~\n### not a heading\n```",
+            "````\n```\n````",
+        ] {
+            let roadmap = format!(
+                "### Phase 999.1: One\n\nBefore.\n\n{code}\n\nAfter.\n\n\
+                 ### Phase 999.2: Two\n\nOther item.\n"
+            );
+            let section = phase_section(&roadmap, "999.1").expect("the item");
+            assert!(section.ends_with("After."), "{code:?}: {section:?}");
+            assert!(section.contains(code), "{section:?}");
+        }
+
+        let nested = "### Phase 999.1: One\n\n- step\n\n    ```\n    # comment\n    ```\n\n\
+            After.\n\n### Phase 999.2: Two\n";
+        let section = phase_section(nested, "999.1").expect("the item");
+        assert!(section.ends_with("After."), "{section:?}");
     }
 
     #[test]
@@ -6214,6 +6659,53 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         let ms = roadmap_milestones_in(roadmap, BRACKET, "v2.0");
         assert_eq!(ms[0].scoped_phases, ["GSD.02-01", "GSD.02-05.03"]);
         assert_eq!(ms[1].scoped_phases, ["GSD.03-01"]);
+    }
+
+    #[test]
+    fn a_version_heading_inside_a_bracket_milestone_gives_the_phases_back() {
+        let facts = |roadmap: &str| -> Vec<(String, Vec<String>)> {
+            roadmap_milestones_in(roadmap, BRACKET, "v2.0")
+                .into_iter()
+                .map(|m| (m.label.as_raw_for_logic_only().to_string(), m.scoped_phases))
+                .collect()
+        };
+        let entry = |label: &str, phases: &[&str]| {
+            (
+                label.to_string(),
+                phases.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        // The bracket milestone's own id continues it.
+        assert_eq!(
+            facts(
+                "## [GSD.02] Foundation\n\n### v2.1 Hotfix\n\n\
+                 ## [GSD.02] Foundation (Phase Details)\n\n\
+                 ### [GSD.02] 05: A\n\n### [GSD.02] 06: B\n"
+            ),
+            [
+                entry("v2.0 Foundation", &["GSD.02-05", "GSD.02-06"]),
+                entry("v2.1 Hotfix", &[])
+            ]
+        );
+        // So does an ordinary heading that ends the nested version heading.
+        assert_eq!(
+            facts(
+                "## [GSD.02] Foundation\n\n### v2.1 Hotfix\n\n#### [GSD.02] 07: Fix\n\n\
+                 ### Notes\n\n### [GSD.02] 05: A\n"
+            ),
+            [
+                entry("v2.0 Foundation", &["GSD.02-05"]),
+                entry("v2.1 Hotfix", &["GSD.02-07"])
+            ]
+        );
+        // A heading of the bracket milestone's own level ends both.
+        assert_eq!(
+            facts(
+                "## [GSD.02] Foundation\n\n### v2.1 Hotfix\n\n## Notes\n\n\
+                 ### [GSD.02] 05: A\n"
+            ),
+            [entry("v2.0 Foundation", &[]), entry("v2.1 Hotfix", &[])]
+        );
     }
 
     #[test]

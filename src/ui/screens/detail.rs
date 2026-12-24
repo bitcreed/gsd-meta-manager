@@ -3782,6 +3782,8 @@ fn disk_suffix_spans(
 ///   AND no roadmap milestone is active — a synthetic band named from STATE.md
 ///   (`{milestone} {milestone_name}`, sentriq's `v0.12 Actuation Routines`).
 ///   A phase no milestone holds joins the active milestone when there is one.
+///   A live or planned entry is looked up from the active milestone on
+///   (`live_milestone_index_of`), a shipped one over all of them.
 /// * **Per phase:** the marker from [`state_reader::ProjectState::phase_marker`]
 ///   (D-B12, the single source of done/current), plan counts from
 ///   `phase_plan_counts`, the goal from `phase_goals`, and the `[stage]` badge
@@ -3861,14 +3863,17 @@ pub(crate) fn roadmap_model_at(
     let entries = state.roadmap_entries();
 
     let active = roadmap_md::active_milestone_index(&state.milestones, &state.milestone);
-    let own_band =
-        |p: &roadmap_md::RoadmapPhase| roadmap_md::milestone_index_of(&state.milestones, &p.number);
+    // Live and planned entries are looked up from the active milestone on: after
+    // `--reset-phase-numbers` the shipped milestone's range holds them too.
+    let live_band = |p: &roadmap_md::RoadmapPhase| {
+        roadmap_md::live_milestone_index_of(&state.milestones, active, &p.number)
+    };
     let milestone = state.milestone.trim();
     // [INFERRED — audit] No active milestone and no STATE.md milestone either:
     // an orphan phase stays band-less rather than joining an unnamed band.
     let synthetic = (active.is_none()
         && !milestone.is_empty()
-        && entries.iter().any(|(p, _)| own_band(p).is_none()))
+        && entries.iter().any(|(p, _)| live_band(p).is_none()))
     .then(|| {
         let label = match &state.milestone_name {
             Some(name) => format!("{} {}", milestone, name.as_raw_for_logic_only().trim()),
@@ -3897,7 +3902,7 @@ pub(crate) fn roadmap_model_at(
         .iter()
         .filter(|p| !held.contains(&phase_key(&p.number)))
         .filter_map(|p| {
-            let band = own_band(p)?;
+            let band = roadmap_md::milestone_index_of(&state.milestones, &p.number)?;
             Some(roadmap_graph::ListNode {
                 id: &p.number,
                 name: &p.name,
@@ -3978,7 +3983,7 @@ pub(crate) fn roadmap_model_at(
                 id: &p.number,
                 name: &p.name,
                 deps: &p.depends_on,
-                band: own_band(p).or(active).or(synthetic),
+                band: live_band(p).or(active).or(synthetic),
                 marker: state.phase_marker(p),
                 done: state_reader::phase_is_done(
                     &p.number,
@@ -31924,6 +31929,8 @@ mod tests {
         assert_eq!(ones.len(), 1, "{:?}", model.phases);
         assert_eq!(ones[0].name, "New One");
         assert_ne!(ones[0].status, roadmap_graph::PhaseStatus::Done);
+        let band = &model.bands[ones[0].band.expect("phase 1 has a band")];
+        assert_eq!((band.short.as_str(), band.shipped), ("v2.0", false));
         assert_eq!(phase_row_ids(&model), ["1"]);
     }
 
