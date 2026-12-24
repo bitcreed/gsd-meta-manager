@@ -253,23 +253,21 @@ fn plan_matches_stem(p: &PlanRef, stem: &str) -> bool {
             if let Some(number) = crate::state_reader::disk_status::plan_pair_key(stem, id) {
                 return number == p.plan;
             }
-            // A bracket key: the qualified stem (`GSD.02-05-01-x`), or the
-            // unqualified one (`05-01-x`) when its phase token is the key's.
-            let Some((_, token)) = phase_identity::split_canonical(id) else {
-                return false;
-            };
-            if let Some(rest) = stem.strip_prefix(&format!("{id}-")) {
-                return rest
-                    .split('-')
-                    .next()
-                    .and_then(|n| n.parse::<u32>().ok())
-                    .is_some_and(|n| n == p.plan);
-            }
-            plan_index(stem).is_some_and(|(phase, plan)| {
-                plan == p.plan && PhaseNum::parse(&token).is_some_and(|t| t == phase)
-            })
+            plan_of_bracket_stem(id, stem) == Some(p.plan)
         }
     }
+}
+
+/// The plan of the bracket phase `key` (`GSD.02-05`) that `stem` names: the qualified
+/// stem (`GSD.02-05-01-x`), or the unqualified one (`05-01-x`) when its phase token is
+/// the key's.
+pub(super) fn plan_of_bracket_stem(key: &str, stem: &str) -> Option<u32> {
+    let (_, token) = phase_identity::split_canonical(key)?;
+    if let Some(rest) = stem.strip_prefix(&format!("{key}-")) {
+        return rest.split('-').next()?.parse().ok();
+    }
+    let (phase, plan) = plan_index(stem)?;
+    (PhaseNum::parse(&token)? == phase).then_some(plan)
 }
 
 /// The `(phase, plan)` index of a milestone-qualified bracket label
