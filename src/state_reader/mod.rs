@@ -181,8 +181,9 @@ pub struct ProjectState {
     /// by the owner inbox's legacy handoff record (quick task 261201-89h,
     /// I-89h-7).
     pub legacy_handoff_stale: bool,
-    /// True when `.planning/async-jobs/` holds at least one `*.json` manifest —
-    /// the phase is legitimately waiting on an external job (not stuck).
+    /// True when `.planning/async-jobs/` holds at least one `*.json` manifest whose plan
+    /// has no SUMMARY yet — the phase is legitimately waiting on an external job (not
+    /// stuck).
     pub external_job_waiting: bool,
     /// Filesystem root of the project (the directory containing `.planning/`).
     pub project_root: PathBuf,
@@ -1379,7 +1380,7 @@ pub fn parse_project_state_with(
 
     // Detect async external jobs (a phase waiting on an external job is
     // legitimately blocked, not stuck).
-    state.external_job_waiting = detect_async_jobs(planning_dir);
+    state.external_job_waiting = detect_async_jobs(planning_dir, &listings);
 
     // Load parallel workstreams (GSD 1.8.0). Recursion guard: skip when this
     // planning dir is itself a workstream (immediate parent named `workstreams`),
@@ -1397,19 +1398,34 @@ pub fn parse_project_state_with(
     state
 }
 
-/// Returns true when `.planning/async-jobs/` contains at least one `*.json`
-/// manifest. GSD 1.8.0 writes `.planning/async-jobs/<job>.json` for a phase
-/// waiting on an external (long-running) job.
-fn detect_async_jobs(planning_dir: &Path) -> bool {
-    let dir = planning_dir.join("async-jobs");
-    std::fs::read_dir(&dir)
-        .map(|entries| {
-            entries.filter_map(|e| e.ok()).any(|e| {
-                e.file_type().map(|t| t.is_file()).unwrap_or(false)
-                    && e.path().extension().and_then(|x| x.to_str()) == Some("json")
-            })
-        })
-        .unwrap_or(false)
+/// Whether `.planning/async-jobs/` holds a `*.json` manifest of a job that a phase still
+/// waits for. GSD writes one `<job>.json` per external (long-running) job, closes the plan
+/// with its SUMMARY and leaves the manifest in place, so a manifest whose plan has a
+/// SUMMARY no longer counts. Every other one does, an unreadable one included.
+fn detect_async_jobs(planning_dir: &Path, listings: &disk_status::PhaseListings) -> bool {
+    let Ok(entries) = std::fs::read_dir(planning_dir.join("async-jobs")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        entry.file_type().is_ok_and(|kind| kind.is_file())
+            && path.extension().is_some_and(|ext| ext == "json")
+            && !job_plan_is_closed(&path, listings)
+    })
+}
+
+/// Whether the plan named by the job manifest at `path` has its SUMMARY in a phase
+/// directory. `plan_id` is compared exactly, as gsd-core does. One that could name a file
+/// elsewhere is not looked up.
+fn job_plan_is_closed(path: &Path, listings: &disk_status::PhaseListings) -> bool {
+    let manifest = disk_status::read_text_file(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    manifest
+        .as_ref()
+        .and_then(|manifest| manifest.get("plan_id")?.as_str())
+        .filter(|id| !id.is_empty() && !id.contains(['/', '\\']))
+        .is_some_and(|id| listings.any_dir_holds(&format!("{id}-SUMMARY.md")))
 }
 
 /// Count the backlog items in `.planning/phases/`.
@@ -2635,6 +2651,43 @@ mod tests {
         ]);
         let state = parse_project_state(&td.path().join(".planning"));
         assert!(state.external_job_waiting);
+    }
+
+    #[test]
+    fn a_job_whose_plan_has_its_summary_is_not_waited_for() {
+        const SUMMARY: &str = "phases/02-build/02-01-SUMMARY.md";
+        const ARCHIVED: &str = "milestones/v1.0-phases/02-build/02-01-SUMMARY.md";
+        const FINISHED: &str = r#"{"plan_id":"02-01","status":"done"}"#;
+        const OPEN: &str = r#"{"plan_id":"02-02"}"#;
+        let waiting = |summary: &str, manifests: &[&str]| {
+            let names: Vec<String> = (0..manifests.len())
+                .map(|i| format!("async-jobs/{i}.json"))
+                .collect();
+            let mut files = vec![
+                ("STATE.md", "---\nstatus: executing\n---\n"),
+                (summary, "# Summary\n"),
+            ];
+            files.extend(
+                names
+                    .iter()
+                    .map(String::as_str)
+                    .zip(manifests.iter().copied()),
+            );
+            let td = make_planning(&files);
+            parse_project_state(&td.path().join(".planning")).external_job_waiting
+        };
+
+        assert!(!waiting(SUMMARY, &[FINISHED]), "an active phase");
+        assert!(!waiting(ARCHIVED, &[FINISHED]), "an archived phase");
+        assert!(waiting(SUMMARY, &[OPEN]), "no SUMMARY of its plan");
+        assert!(waiting(SUMMARY, &[FINISHED, OPEN]), "one of two is open");
+        assert!(waiting(SUMMARY, &["not json"]), "not JSON");
+        assert!(waiting(SUMMARY, &["{}"]), "no plan_id");
+        assert!(waiting(SUMMARY, &[r#"{"plan_id":""}"#]), "an empty plan_id");
+        assert!(
+            waiting(SUMMARY, &[r#"{"plan_id":"../02-build/02-01"}"#]),
+            "a path separator"
+        );
     }
 
     #[test]

@@ -2484,6 +2484,22 @@ impl<'a> PhaseListings<'a> {
         })
     }
 
+    /// Whether any phase directory, active or archived, holds a regular file `name`.
+    pub(super) fn any_dir_holds(&self, name: &str) -> bool {
+        let phases = self.planning_dir.join("phases");
+        let holds = |parent: &Path, dirs: &[String]| {
+            dirs.iter().any(|dir| {
+                std::fs::symlink_metadata(parent.join(dir).join(name))
+                    .is_ok_and(|meta| meta.is_file())
+            })
+        };
+        holds(&phases, self.live())
+            || self
+                .archived()
+                .iter()
+                .any(|(milestone, dirs)| holds(milestone, dirs))
+    }
+
     /// Where the phase lives: `phases/` first, then each archived milestone. An
     /// ambiguous listing ends the search, as findPhaseInternal's does
     /// (`phase-locator.cts:703`). `select` picks from one listing; it gets the
