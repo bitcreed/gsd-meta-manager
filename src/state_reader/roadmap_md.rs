@@ -2447,6 +2447,33 @@ pub fn milestone_index_of(ms: &[RoadmapMilestone], phase_id: &str) -> Option<usi
         })
 }
 
+/// The index of the milestone a LIVE phase (one the roadmap still lists outside
+/// its shipped collapses) belongs to, with `active` the active milestone.
+///
+/// A live phase needs its own lookup because GSD's `--reset-phase-numbers`
+/// gives milestones overlapping ranges, and the shipped one is listed first:
+/// [`milestone_index_of`] would put the open phase 1 of `v2.0 Phases 1-3` into
+/// `v1.0 Phases 1-4`. So the active milestone is asked first, then the active
+/// and the later ones (roadmaps list in order), then all of them.
+///
+/// The active milestone is asked for its exact range or its heading scope, not
+/// with [`RoadmapMilestone::contains`]: the inserted-decimal rule there would
+/// take phase 7.1 from a following milestone that declares `Phases 7.1-12`.
+pub(crate) fn live_milestone_index_of(
+    ms: &[RoadmapMilestone],
+    active: Option<usize>,
+    phase_id: &str,
+) -> Option<usize> {
+    let from_active = active.and_then(|at| {
+        let own = ms.get(at)?;
+        if own.strict_range_contains(phase_id) || own.scoped_phases.contains(&phase_key(phase_id)) {
+            return Some(at);
+        }
+        milestone_index_of(&ms[at..], phase_id).map(|i| at + i)
+    });
+    from_active.or_else(|| milestone_index_of(ms, phase_id))
+}
+
 /// The active milestone: the one STATE.md names (full label, or its first
 /// token such as `v2.0`), else the first in-progress one, else `None`.
 pub fn active_milestone_index(ms: &[RoadmapMilestone], state_milestone: &str) -> Option<usize> {
@@ -4358,6 +4385,37 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
             "decimal rule still applies"
         );
         assert_eq!(milestone_index_of(&ms, "13"), None);
+    }
+
+    #[test]
+    fn a_live_phase_is_looked_up_from_the_active_milestone_on() {
+        let content = "## Milestones\n\n\
+            - ✅ **v1.0 Base** - Phases 1-4 (shipped)\n\
+            - 🚧 **v2.0 Next** - Phases 1-3 (in progress)\n\
+            - 📋 **v3.0 Later** - Phases 4-6 (planned)\n";
+        let ms = roadmap_milestones(content, PhaseIdConvention::Legacy);
+        for (id, want) in [
+            ("1", Some(1)),
+            ("3", Some(1)),
+            ("3.1", Some(1)),
+            ("4", Some(2)),
+            ("7", None),
+        ] {
+            assert_eq!(live_milestone_index_of(&ms, Some(1), id), want, "{id}");
+            assert_eq!(
+                live_milestone_index_of(&ms, None, id),
+                milestone_index_of(&ms, id),
+                "{id}"
+            );
+        }
+
+        let content = "## Milestones\n\n\
+            - 🚧 **v1.0 Base** - Phases 1-7 (in progress)\n\
+            - 📋 **v2.0 Next** - Phases 7.1-12 (planned)\n";
+        let ms = roadmap_milestones(content, PhaseIdConvention::Legacy);
+        assert_eq!(live_milestone_index_of(&ms, Some(0), "7.1"), Some(1));
+        // A phase of an earlier milestone that was never collapsed keeps it.
+        assert_eq!(live_milestone_index_of(&ms, Some(1), "3"), Some(0));
     }
 
     #[test]

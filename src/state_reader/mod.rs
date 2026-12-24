@@ -519,9 +519,13 @@ impl ProjectState {
     /// band rule: with an active roadmap milestone, a phase in it or in no
     /// milestone at all; with none, a phase in no milestone (the synthetic /
     /// unbanded phases — every phase, in a roadmap without milestones).
+    ///
+    /// Asked about live phases, so the milestone is looked up from the active
+    /// one on ([`roadmap_md::live_milestone_index_of`]).
     pub fn in_current_milestone(&self, phase_id: &str) -> bool {
-        let own = roadmap_md::milestone_index_of(&self.milestones, phase_id);
-        match roadmap_md::active_milestone_index(&self.milestones, &self.milestone) {
+        let active = roadmap_md::active_milestone_index(&self.milestones, &self.milestone);
+        let own = roadmap_md::live_milestone_index_of(&self.milestones, active, phase_id);
+        match active {
             Some(active) => own.is_none() || own == Some(active),
             None => own.is_none(),
         }
@@ -2444,6 +2448,9 @@ mod tests {
         assert_eq!(state.shipped_phases.len(), 1);
         assert_eq!(state.shipped_phases[0].name, "Old One");
         assert!(state.shipped_phases[0].completed);
+        // Both milestones declare phase 1; the open one is the current one's.
+        assert!(state.in_current_milestone("1"));
+        assert_eq!(state.phase_progress(), PhaseProgress { done: 0, total: 1 });
     }
 
     /// A roadmap renumbered by GSD's `--reset-phase-numbers`: the shipped
