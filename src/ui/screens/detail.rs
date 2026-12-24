@@ -1,3 +1,5 @@
+mod config_unset;
+
 use super::driver_confirm::{DriverAction, DriverConfirmScreen};
 use super::enqueue::EnqueueScreen;
 use super::file_views;
@@ -6057,7 +6059,7 @@ impl Screen for DetailScreen {
                                         ctx,
                                         &self.alias,
                                         move |c| set_config_value(c, entry.key.as_ref(), &value),
-                                        |_| None,
+                                        |_, _| None,
                                     );
                                 }
                             }
@@ -6104,7 +6106,7 @@ impl Screen for DetailScreen {
                                         move |c| {
                                             mutate_config_entry(c, entry.key.as_ref(), &entry.kind)
                                         },
-                                        |_| None,
+                                        |_, _| None,
                                     );
                                 }
                             }
@@ -6216,46 +6218,39 @@ impl Screen for DetailScreen {
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
-            // 'x' key: clear (unset) the value of the selected config row
+            // 'x' key: unset the selected config row, so that GSD's default applies
             KeyCode::Char('x') if current_view == DetailSubView::Defaults => {
                 let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                // Never clear a row the filter hides (T-HDI-04).
+                // Never unset a row the filter hides (T-HDI-04).
                 if cache.defaults_editing.is_none() && defaults_selection_visible(cache) {
                     let entries = entries_for_cache(cache);
                     let selected = cache.defaults_selected;
                     if let Some(entry) = entries.get(selected).cloned() {
                         let key = entry.key;
-                        // The status message interleaves the key with a
-                        // sentence this build wrote, so there is no field to
-                        // give a carrier and the escape happens at the
-                        // `format!` (the WR-03 shape). A pass-through key
-                        // reaches the `cannot be cleared` arm by construction,
-                        // which is exactly the arm an unescaped key would leak
-                        // through.
-                        let key_shown = shown(key.as_ref());
-                        // A `Not modelled` row is never cleared (quick task
-                        // 261212-fpx, I-fpx-10): its dotted key can collide
-                        // with a TYPED row's key (a top-level flat
+                        // A `Not modelled` row is never unset: its dotted key can
+                        // collide with a TYPED row's key (a top-level flat
                         // `"autopause.enabled"` beside the nested block), and
-                        // `clear_config_value` would clear the typed member
-                        // while the flat key stayed.
+                        // `clear_config_value` would unset the typed member
+                        // while the flat key stayed. Its key is text from the
+                        // project's file, so it is escaped here.
                         if entry.category == PASSTHROUGH_CATEGORY {
                             ctx.status_message = Some((
-                                format!("{} cannot be cleared", key_shown),
+                                format!(
+                                    "{} stays set: this build does not model it; unset it with gsd-tools config-set or in the file",
+                                    shown(key.as_ref())
+                                ),
                                 std::time::Instant::now(),
                             ));
                         } else if active_config_mut(cache).is_some() {
                             return persist_active_config(
                                 ctx,
                                 &self.alias,
-                                move |c| clear_config_value(c, key.as_ref()),
-                                move |outcome| match outcome {
-                                    PersistOutcome::Applied => Some(format!("Cleared {key_shown}")),
-                                    PersistOutcome::NotApplied => {
-                                        Some(format!("{key_shown} cannot be cleared"))
-                                    }
-                                    // The error status stands.
-                                    PersistOutcome::Failed => None,
+                                {
+                                    let key = key.clone();
+                                    move |c| clear_config_value(c, key.as_ref())
+                                },
+                                move |outcome, cache| {
+                                    config_unset::status(outcome, cache, key.as_ref())
                                 },
                             );
                         }
@@ -7693,7 +7688,7 @@ impl DetailScreen {
                                 ctx,
                                 &self.alias,
                                 move |c| set_secret_value(c, key.as_ref(), &buffer),
-                                |_| None,
+                                |_, _| None,
                             );
                         }
                     } else {
@@ -7707,7 +7702,7 @@ impl DetailScreen {
                                     set_string_value(c, key.as_ref(), &buffer)
                                 }
                             },
-                            |_| None,
+                            |_, _| None,
                         );
                     }
                 }
@@ -12661,7 +12656,7 @@ fn footer_spans(
             spans.push(Span::styled("[Enter]", b));
             spans.push(Span::raw("edit  "));
             spans.push(Span::styled("[x]", b));
-            spans.push(Span::raw(" clear  "));
+            spans.push(Span::raw(" unset  "));
             // The Config scope switch (quick 260927-t3s, I-11). Its `d`
             // alias is documented in the help popup only (I-2).
             spans.push(Span::styled("[g]", b));
@@ -13774,14 +13769,23 @@ fn build_defaults_entries(
 
     // ── Model & Pipeline ──────────────────────────────────────
     let cat = "Model & Pipeline";
-    push(cat, "mode", config.mode.clone(), ConfigValueKind::Enum(&["interactive", "yolo"]), true, ConfigHelp::with_choices(
+    // These three are plain text whose empty value is an absent key.
+    let (v, k) = opt_enum(
+        Some(config.mode.as_str()).filter(|m| !m.is_empty()),
+        &["interactive", "yolo"],
+    );
+    push(cat, "mode", v, k, true, ConfigHelp::with_choices(
         "Whether GSD stops at gates and confirmations, or runs the whole workflow on its own judgement.",
         &[
             ("interactive", "stops at gates and asks you"),
             ("yolo", "runs autonomously, recording what it inferred"),
         ],
     ));
-    push(cat, "granularity", config.granularity.clone(), ConfigValueKind::Enum(&["coarse", "standard", "fine"]), false, ConfigHelp::with_choices(
+    let (v, k) = opt_enum(
+        Some(config.granularity.as_str()).filter(|g| !g.is_empty()),
+        &["coarse", "standard", "fine"],
+    );
+    push(cat, "granularity", v, k, false, ConfigHelp::with_choices(
         "How finely a phase is cut into plans, trading fewer big plans against more small ones.",
         &[
             ("coarse", "few large plans, least orchestration overhead"),
@@ -13789,11 +13793,15 @@ fn build_defaults_entries(
             ("fine", "many small plans, easiest to resume mid-phase"),
         ],
     ));
+    let (v, k) = opt_enum(
+        Some(config.model_profile.as_str()).filter(|p| !p.is_empty()),
+        &["quality", "balanced", "budget", "adaptive", "inherit"],
+    );
     push(
         cat,
         "model_profile",
-        config.model_profile.clone(),
-        ConfigValueKind::Enum(&["quality", "balanced", "budget", "adaptive", "inherit"]),
+        v,
+        k,
         false,
         ConfigHelp::with_choices(
             "Which model each GSD agent gets, trading answer quality against token cost.",
@@ -14398,8 +14406,7 @@ fn build_defaults_entries(
     append_passthrough_entries(&mut entries, config);
 
     for e in &mut entries {
-        // `mode`, `granularity` and `model_profile` are plain `String`s that
-        // read as "" when the file omits them, so empty counts as unset too.
+        // An empty text value (`"base_branch": ""`) counts as unset too.
         if matches!(e.kind, ConfigValueKind::Unset(_)) || e.value.is_empty() {
             e.builtin_default = builtin_default_for_key(e.key.as_ref());
         }
@@ -15715,6 +15722,8 @@ fn config_write_path(
 enum PersistOutcome {
     /// The edit was applied (and written, when the scope has a file).
     Applied,
+    /// gsd-tools reported success, but the file could not be read back.
+    Unverified,
     /// The key was not recognised or the edit changed nothing; nothing written.
     NotApplied,
     /// The save was refused or failed, and the status line says why.
@@ -15772,7 +15781,8 @@ const SAVING: &str = "Saving";
 /// made, each on top of the file as the one before left it. The tab shows the new value
 /// once it is on disk; a failed save leaves it equal to disk.
 ///
-/// `report` may replace the status line of the outcome.
+/// `report` may replace the status line of the outcome. It reads the tab as the re-read file
+/// left it, and is not asked once the tab shows the other scope.
 ///
 /// The destination comes from [`config_write_path`]; the global path is the
 /// one resolved into the cache, never re-read from `$HOME` here (I-7). With no
@@ -15781,7 +15791,7 @@ fn persist_active_config(
     ctx: &mut AppContext,
     alias: &str,
     mutate: impl FnOnce(&mut crate::state_reader::config_json::GsdConfig) -> bool + Send + 'static,
-    report: impl FnOnce(PersistOutcome) -> Option<String> + Send + 'static,
+    report: impl FnOnce(PersistOutcome, &super::ProjectViewCache) -> Option<String> + Send + 'static,
 ) -> ScreenAction {
     let project_path = ctx.config.projects.get(alias).map(|p| p.path.clone());
     let cache = ctx.view_cache.entry(alias.to_string()).or_default();
@@ -15810,7 +15820,12 @@ fn persist_active_config(
                     super::DefaultsEditTarget::Global => cache.defaults_user_config = Some(fresh),
                 });
             }
-            ctx.status_message = match report(outcome).or(status) {
+            let reported = ctx
+                .view_cache
+                .get(&alias)
+                .filter(|cache| cache.defaults_edit_target == target)
+                .and_then(|cache| report(outcome, cache));
+            ctx.status_message = match reported.or(status) {
                 Some(text) => Some((text, std::time::Instant::now())),
                 None => ctx.status_message.take().filter(|(text, _)| text != SAVING),
             };
@@ -15841,7 +15856,12 @@ fn save_to_project(
             } else {
                 "Config unchanged"
             };
-            (PersistOutcome::Applied, fresh, Some(label.to_string()))
+            let outcome = if changed && fresh.is_none() {
+                PersistOutcome::Unverified
+            } else {
+                PersistOutcome::Applied
+            };
+            (outcome, fresh, Some(label.to_string()))
         }
         ProjectSave::NotApplied => (PersistOutcome::NotApplied, None, None),
         ProjectSave::Failed { status, fresh } => (PersistOutcome::Failed, fresh, Some(status)),
@@ -17030,16 +17050,12 @@ fn set_secret_value(
     true
 }
 
-/// Clear (set to None / unset) the config field identified by `key`.
-/// Required scalar fields (`mode`, `granularity`, `model_profile`) are NOT
-/// clearable — those rows ignore the clear shortcut.
+/// Unset the config field identified by `key`. Keys without an arm here are tried in
+/// [`config_unset::unset_row`]; `false` means neither knows the key.
 fn clear_config_value(config: &mut crate::state_reader::config_json::GsdConfig, key: &str) -> bool {
     use crate::state_reader::config_json::*;
 
     match key {
-        // Required (non-Option) fields — refuse to clear.
-        "mode" | "granularity" | "model_profile" => false,
-
         // Top-level Options
         "commit_docs" => {
             config.commit_docs = None;
@@ -18096,7 +18112,7 @@ fn clear_config_value(config: &mut crate::state_reader::config_json::GsdConfig, 
             true
         }
 
-        _ => false,
+        _ => config_unset::unset_row(config, key),
     }
 }
 
@@ -21846,7 +21862,7 @@ mod tests {
 
             assert!(
                 clear_config_value(&mut config, key),
-                "{key} cannot be cleared back to (unset)"
+                "{key} does not go back to (unset)"
             );
         }
     }
@@ -22144,7 +22160,7 @@ mod tests {
         );
         assert_eq!(
             footer_text(&DetailSubView::Defaults),
-            "  [↑]scope  [←/→]tabs  [1-8/D]jump  [j/k]move  [Enter]edit  [x] clear  \
+            "  [↑]scope  [←/→]tabs  [1-8/D]jump  [j/k]move  [Enter]edit  [x] unset  \
              [g] project/global  [r]eload  [/]filter  [?]help"
         );
     }
@@ -23905,7 +23921,7 @@ mod tests {
     // and the Up/PageUp handlers never called it. The tests below drive the
     // real `handle_key` through a constructed `AppContext`.
 
-    const TEST_ALIAS: &str = "proj";
+    pub(super) const TEST_ALIAS: &str = "proj";
 
     /// A minimal `AppContext`, mirroring the single production construction
     /// site in `app.rs`. The repository had no such fixture before 14-04.
@@ -24018,7 +24034,7 @@ mod tests {
         ctx.view_cache[TEST_ALIAS].archive_scroll_offset
     }
 
-    fn press(screen: &mut DetailScreen, ctx: &mut AppContext, code: KeyCode) {
+    pub(super) fn press(screen: &mut DetailScreen, ctx: &mut AppContext, code: KeyCode) {
         screen.handle_key(code, KeyModifiers::NONE, ctx);
     }
 
@@ -29110,7 +29126,7 @@ mod tests {
     /// `.planning/config.json` (`{"mode":"yolo","commit_docs":true}`), parked
     /// on the `commit_docs` row, plus a global defaults path inside a second
     /// TempDir. Returns `(ctx, screen, project_dir, home_dir)`.
-    fn config_save_fixture() -> (
+    pub(super) fn config_save_fixture() -> (
         AppContext,
         DetailScreen,
         tempfile::TempDir,
@@ -29159,7 +29175,7 @@ mod tests {
         press(screen, ctx, KeyCode::Enter);
     }
 
-    fn status_text(ctx: &AppContext) -> String {
+    pub(super) fn status_text(ctx: &AppContext) -> String {
         ctx.status_message
             .as_ref()
             .map(|(m, _)| m.clone())
@@ -29219,7 +29235,7 @@ mod tests {
     /// A fake gsd-tools: `sh -c <script> gsd-tools <args>`, forced as this
     /// thread's launcher. No test runs this machine's gsd-core (I-kft-11).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn force_fake_gsd_tools(script: &str) {
+    pub(super) fn force_fake_gsd_tools(script: &str) {
         owner_actions::force_launcher(Some(crate::state_reader::queue_md::GsdToolsCmd {
             program: "sh".to_string(),
             prefix_args: vec![
@@ -29232,7 +29248,7 @@ mod tests {
 
     /// The `argv.log` a fake gsd-tools wrote in the project root, if any.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn argv_log(root: &std::path::Path) -> Option<String> {
+    pub(super) fn argv_log(root: &std::path::Path) -> Option<String> {
         std::fs::read_to_string(root.join("argv.log")).ok()
     }
 
@@ -29353,7 +29369,7 @@ mod tests {
             true
         };
         force_fake_gsd_tools(r#"echo "$*" >> argv.log; echo "{\"value\":\"$3\"}""#);
-        persist_active_config(&mut ctx, TEST_ALIAS, set, |outcome| {
+        persist_active_config(&mut ctx, TEST_ALIAS, set, |outcome, _| {
             assert_eq!(outcome, PersistOutcome::Applied);
             None
         });
@@ -38052,7 +38068,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("no {key} row"))
         };
         let mp = row("model_profile");
-        assert_eq!(mp.value, "", "the row's own value stays unset");
+        assert_eq!(mp.value, "(unset)", "the row's own value stays unset");
         assert_eq!(mp.inherited.as_deref(), Some("quality"));
         assert_eq!(row("research").inherited.as_deref(), Some("false"));
         assert_eq!(
@@ -38567,8 +38583,8 @@ mod tests {
         assert_eq!(row.derived_default, None);
     }
 
-    /// Quick task 261212-fpx (I-fpx-10): `x` on a `Not modelled` row never
-    /// clears anything, even when its dotted key is also a typed row's key.
+    /// `x` on a `Not modelled` row never unsets anything, even when its dotted
+    /// key is also a typed row's key.
     #[test]
     fn x_never_clears_a_pass_through_row_even_when_its_key_is_typed() {
         use crate::state_reader::config_json::serialize_gsd_config;
@@ -38599,7 +38615,7 @@ mod tests {
         assert!(
             status
                 .as_deref()
-                .is_some_and(|m| m.contains("cannot be cleared")),
+                .is_some_and(|m| m.starts_with("autopause.enabled stays set: ")),
             "{status:?}"
         );
         let config = ctx.view_cache[TEST_ALIAS].defaults_config.as_ref().unwrap();
