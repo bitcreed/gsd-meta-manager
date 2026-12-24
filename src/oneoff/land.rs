@@ -579,10 +579,10 @@ pub(crate) fn parse_worktrees(text: &str) -> Vec<Worktree> {
     found
 }
 
-/// The path of a worktree other than the project's own that has `branch` checked out
-/// (I-06). A listing that cannot be read refuses: moving a branch another worktree has
-/// checked out would desync that worktree's index.
-fn checked_out_elsewhere(project: &Path, branch: &str) -> Result<Option<PathBuf>, String> {
+/// The paths of all worktrees of `project`, its own included, that have `branch` checked
+/// out (I-06). A listing that cannot be read is an error, never "none": moving or deleting
+/// a branch a worktree has checked out would desync that worktree.
+fn checked_out_at(project: &Path, branch: &str) -> Result<Vec<PathBuf>, String> {
     let mut listed = git_in(project, &["worktree", "list", "--porcelain", "-z"]);
     if !listed.success {
         listed = git_in(project, &["worktree", "list", "--porcelain"]);
@@ -594,12 +594,20 @@ fn checked_out_elsewhere(project: &Path, branch: &str) -> Result<Option<PathBuf>
         ));
     }
     let wanted = format!("refs/heads/{branch}");
-    let own = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
     Ok(parse_worktrees(&listed.stdout)
         .into_iter()
         .filter(|w| w.branch.as_deref() == Some(wanted.as_str()))
-        .find(|w| fs::canonicalize(&w.path).unwrap_or_else(|_| w.path.clone()) != own)
-        .map(|w| w.path))
+        .map(|w| w.path)
+        .collect())
+}
+
+/// The path of a worktree other than the project's own that has `branch` checked out
+/// ([`checked_out_at`]).
+fn checked_out_elsewhere(project: &Path, branch: &str) -> Result<Option<PathBuf>, String> {
+    let own = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+    Ok(checked_out_at(project, branch)?
+        .into_iter()
+        .find(|path| fs::canonicalize(path).unwrap_or_else(|_| path.clone()) != own))
 }
 
 /// A branch name `--into` or a record names, checked before it reaches any git argv.
@@ -1323,6 +1331,16 @@ pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
     if let Some(head) = &view.record.head {
         let reference = tracked_ref(run_id);
         if ref_commit(project, &reference).is_some() {
+            // `update-ref -d` has none of `git branch -D`'s protection: deleting the
+            // branch HEAD names would leave that checkout on an unborn branch.
+            let branch = format!("{BRANCH_PREFIX}{run_id}");
+            if let Some(path) = checked_out_at(project, &branch)?.first() {
+                return Err(format!(
+                    "the run's branch {branch} is checked out in {}; check out another branch \
+                     there first; nothing was discarded",
+                    path.display()
+                ));
+            }
             let deleted = git_in(project, &["update-ref", "-d", &reference, head]);
             // klf I-07: record the branch's fate BEFORE the directory goes, so a removal
             // that fails half-way leaves no stale ref in run.json.

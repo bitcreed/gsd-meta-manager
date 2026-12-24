@@ -525,7 +525,9 @@ the project once it points at the recorded head, with no planted-file gate (it r
 before that branch was made). A `push` of a run that a merge landing already slimmed is
 refused with "the run's clone was removed after it landed in <branch>; its work is in
 <branch>". `discard` deletes the run dir once the run is not live, and the run's tracked branch
-(see below) while it still points at the run's recorded head. A landing that succeeds
+(see below) while it still points at the run's recorded head. While that branch is checked
+out in the project or in a linked worktree, `discard` refuses, names the path and changes
+nothing: check out another branch there first. A landing that succeeds
 deletes the tracked branch with a safe `git branch -d`, because the work is then
 reachable from the branch you merged into.
 

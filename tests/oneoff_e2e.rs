@@ -611,6 +611,46 @@ fn a_finished_run_is_tracked_as_a_branch_and_discard_deletes_it() {
 }
 
 #[test]
+fn discard_refuses_while_the_run_branch_is_checked_out() {
+    let fx = fixture();
+    let (id, status) = quick_run(&fx);
+    let head = status["record"]["head"].as_str().unwrap().to_owned();
+    let branch = format!("gsd-oneoff/{id}");
+    let project = fs::canonicalize(fx.project()).unwrap();
+
+    // In the project itself, then in a linked worktree: refused, naming the path.
+    let refused_at = |path: &Path| {
+        let out = run(&fx, &["land", "discard", ALIAS, &id]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(&branch), "{out:?}");
+        assert!(stderr.contains(path.to_str().unwrap()), "{out:?}");
+        assert!(stderr.contains("nothing was discarded"), "{out:?}");
+        assert_eq!(branch_head(&project, &id).as_deref(), Some(head.as_str()));
+        assert!(run_dir(&fx, &id).is_dir());
+    };
+    git(&project, &["switch", "-q", &branch]);
+    refused_at(&project);
+    assert_eq!(git_text(&project, &["rev-parse", "HEAD"]), head);
+
+    git(&project, &["switch", "-q", "main"]);
+    let linked = fx.scratch.path().join("linked-worktree");
+    git(
+        &project,
+        &["worktree", "add", "-q", linked.to_str().unwrap(), &branch],
+    );
+    let linked = fs::canonicalize(&linked).unwrap();
+    refused_at(&linked);
+    assert_eq!(git_text(&linked, &["rev-parse", "HEAD"]), head);
+
+    git(&project, &["worktree", "remove", linked.to_str().unwrap()]);
+    let out = run(&fx, &["land", "discard", ALIAS, &id]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(branch_head(&project, &id), None);
+    assert!(!run_dir(&fx, &id).exists());
+}
+
+#[test]
 fn a_run_without_commits_has_no_branch_and_says_why() {
     let fx = fixture();
     fx.write_scenario("printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\"}'\n");
