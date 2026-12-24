@@ -2291,7 +2291,7 @@ mod tests {
         }
         let text = render_digest(&fleet, 90);
         let count = text.lines().count();
-        assert!(count <= 25, "{count} lines\n{text}");
+        assert!(count <= DIGEST_MAX_LINES, "{count} lines\n{text}");
         assert_eq!(
             text.lines()
                 .filter(|l| l.starts_with("Unreadable:"))
@@ -2300,7 +2300,6 @@ mod tests {
         );
         assert!(text.contains("more projects (inbox --all)"), "{text}");
         assert!(text.lines().any(|l| l.starts_with("Stale:")), "{text}");
-        eprintln!("worst-case digest lines: {count}");
     }
 
     #[test]
