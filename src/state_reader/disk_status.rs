@@ -1,3 +1,4 @@
+use super::owner_items::markdown::split_table_row;
 use super::phase_identity::{
     bracket_dir_token, bracket_key, custom_fold, is_custom_shaped, IdentityContext,
 };
@@ -429,7 +430,7 @@ fn parse_review_disposition(content: &str) -> Option<ReviewDisposition> {
         if in_fence || !line.starts_with('|') {
             continue;
         }
-        let cells = split_markdown_row(line);
+        let cells = split_table_row(line);
         let Some(id) = cells.first().map(|c| c.trim()) else {
             continue;
         };
@@ -1294,15 +1295,6 @@ fn normalize_cell(cell: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Split a markdown table row into cells, dropping the outer pipes.
-fn split_markdown_row(line: &str) -> Vec<String> {
-    line.trim()
-        .trim_matches('|')
-        .split('|')
-        .map(|c| c.trim().to_string())
-        .collect()
-}
-
 /// True when every cell of a table row is a `---` / `:--:` alignment marker.
 fn is_alignment_row(cells: &[String]) -> bool {
     !cells.is_empty()
@@ -1334,7 +1326,7 @@ fn continue_here_has_blocking_row(content: &str) -> bool {
         let trimmed = line.trim();
 
         if trimmed.starts_with('|') {
-            let cells = split_markdown_row(trimmed);
+            let cells = split_table_row(trimmed);
             if is_alignment_row(&cells) {
                 continue;
             }
@@ -3683,6 +3675,17 @@ mod tests {
             dir.path().join(".continue-here.md"),
             "## Anti-Patterns\n\n| Pattern | Severity |\n|---|---|\n| Something | advisory |\n| \
              Something else | blocking |\n",
+        )
+        .unwrap();
+        assert!(infer_disk_status(dir.path()).continue_here_blocking);
+    }
+
+    #[test]
+    fn a_continue_here_row_with_an_escaped_pipe_is_read_by_column() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join(".continue-here.md"),
+            "| Pattern | Severity |\n|---|---|\n| a \\| b | blocking |\n",
         )
         .unwrap();
         assert!(infer_disk_status(dir.path()).continue_here_blocking);

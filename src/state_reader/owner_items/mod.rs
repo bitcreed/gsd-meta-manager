@@ -29,7 +29,7 @@ mod frontmatter;
 mod gate;
 mod handoff;
 mod labels;
-mod markdown;
+pub(super) mod markdown;
 mod rules;
 mod scan;
 mod todos;

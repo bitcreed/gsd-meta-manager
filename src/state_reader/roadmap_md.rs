@@ -1,3 +1,4 @@
+use super::owner_items::markdown::split_table_row;
 use super::phase_identity::{custom_fold, is_clean_id, is_custom_shaped, ScanMode};
 use super::phase_num::{phase_key, PhaseIdConvention, PhaseNum};
 use regex::Regex;
@@ -2163,15 +2164,6 @@ fn is_progress_sentinel(phase_cell: &str, convention: PhaseIdConvention) -> bool
         .unwrap_or("")
         .trim_end_matches('.');
     is_sentinel_under(convention, token)
-}
-
-/// Split a markdown table row into trimmed cells, dropping the outer pipes.
-fn split_table_row(line: &str) -> Vec<String> {
-    line.trim()
-        .trim_matches('|')
-        .split('|')
-        .map(|c| c.trim().to_string())
-        .collect()
 }
 
 /// An ATX heading line as gsd-core's `tokenizeHeadings` reads it
@@ -4368,6 +4360,23 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         // Upstream scans a headingless document whole; this app returns None so
         // the STATE.md counts stand (inferred, I-1).
         assert_eq!(roadmap_progress(TABLE_5761, ""), None);
+    }
+
+    #[test]
+    fn progress_rows_with_an_escaped_pipe_or_an_empty_last_cell_count() {
+        let content = "## Progress\n\n\
+            | Phase | Plans Complete | Status | Completed |\n|---|---|---|---|\n\
+            | 3. Parse a \\| b | 2/2 | Complete | 2026-01-01 |\n\
+            | 4. Next | 0/1 | Not started||\n";
+        assert_eq!(
+            roadmap_progress(content, ""),
+            Some(RoadmapProgress {
+                total_phases: 2,
+                completed_phases: 1,
+                total_plans: 3,
+                completed_plans: 2,
+            })
+        );
     }
 
     #[test]
