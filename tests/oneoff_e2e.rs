@@ -1718,6 +1718,12 @@ fn a_second_landing_of_the_same_run_is_refused_while_one_is_in_progress() {
         String::from_utf8_lossy(&second.stderr).contains("already in progress"),
         "{second:?}"
     );
+    let push = run(&fx, &["land", "push", ALIAS, &id]);
+    assert_eq!(push.status.code(), Some(1), "{push:?}");
+    assert!(
+        String::from_utf8_lossy(&push.stderr).contains("already in progress"),
+        "{push:?}"
+    );
     let discard = run(&fx, &["land", "discard", ALIAS, &id]);
     assert_eq!(discard.status.code(), Some(1), "{discard:?}");
     assert!(

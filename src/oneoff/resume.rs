@@ -85,7 +85,7 @@ pub fn resume_refusal(view: &OneoffView, successor_blocks: bool) -> Result<(), S
         return Err("the run is still live; stop or pause it first".to_owned());
     }
     if view.landing {
-        return Err("a landing of this run is in progress; wait for it to end".to_owned());
+        return Err("a landing or push of this run is in progress; wait for it to end".to_owned());
     }
     if record.landed.iter().any(|l| l.kind.puts_work_on_target()) {
         return Err("the run was already merged; there is nothing to resume".to_owned());

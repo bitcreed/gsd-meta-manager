@@ -291,7 +291,8 @@ pause grace) and then lands NOTHING and starts no further attempt. All three lea
 run unlanded with its branch, keep the attempt dirs, and record `land_failure` with the
 reason `stopped by user`, `killed by user` or `paused` and `stop` set to `hard`, `kill`
 or `pause`. `task land merge` (or `u` in the TUI) tries again; a stale request is
-cleared when a landing takes its lock. The two graces are read by the daemon at start
+cleared when a landing takes its lock. A push holds the same lock but cannot be stopped: a
+stop, kill or pause aimed at it is refused, says so and writes no request. The two graces are read by the daemon at start
 and can be shortened for tests with `GSDMM_ONEOFF_STOP_GRACE_SECS` and
 `GSDMM_ONEOFF_PAUSE_GRACE_SECS` (integers 1-600).
 
@@ -502,8 +503,10 @@ moving". A dirty checkout at the last step refuses and keeps the resolved merge 
 attempt dir. On any failure nothing lands, the tracked branch stays, every attempt dir
 is kept, and `run.json` `land_failure` (reason, conflicted files, attempts) says why; a
 later success clears it. A landing is never a rebase. One landing of a run runs at a
-time (`<run-dir>/land.lock`): a second `merge`, and `discard`, refuse while it runs.
-`land.lock` exists only while a landing, a slim or a scan holds it: the holder unlinks it
+time (`<run-dir>/land.lock`), and a push or a `discard` takes the same lock: while one of them
+runs, any other, a slim and a resume of that run refuse. A push holds it until the push is
+recorded, a `discard` until the run dir is gone.
+`land.lock` exists only while a landing, a push, a discard, a slim or a scan holds it: the holder unlinks it
 when it releases it, and a probe never creates it. A `merge` of a run whose head is
 already in the target branch (you merged or fast-forwarded it yourself) changes nothing in
 your checkout: it records a landing of kind `already-landed` (the target branch, the

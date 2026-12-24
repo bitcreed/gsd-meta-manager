@@ -11,9 +11,11 @@
 //!   run at a time (I-13).
 //! * **push** sends the head only to `refs/heads/gsd-auto/<alias>/<run-id>`, from
 //!   the launcher's mirror whose URL was pinned before any sandbox, after the SAFE-03
-//!   scan, through the store-free core the driver's push uses. No pull request (I-11).
+//!   scan, through the store-free core the driver's push uses. No pull request (I-11). It
+//!   holds the land lock until the push is recorded, and it cannot be stopped.
 //! * **discard** deletes the run dir once the run is not live, and the run's tracked
-//!   branch `gsd-oneoff/<run-id>` while it still points at the recorded head.
+//!   branch `gsd-oneoff/<run-id>` while it still points at the recorded head. It holds the
+//!   land lock through the removal and refuses while a worktree has that branch checked out.
 //!
 //! Quick 261103-hx7: the daemon tracks every finished run that made commits as
 //! `refs/heads/gsd-oneoff/<run-id>` in the project ([`track_branch`], after the same
@@ -30,7 +32,9 @@ use std::time::Duration;
 
 use chrono::Utc;
 
-use crate::driver::lock::{acquire_at, acquire_at_with_retry, probe_at, LockProbe, RunLock};
+use crate::driver::lock::{
+    acquire_at, acquire_at_with_retry, probe_at, read_holder_at, LockProbe, RunLock,
+};
 use crate::error::LockError;
 use crate::launcher::process::run_bounded_with_stderr;
 use crate::launcher::push::{
@@ -96,12 +100,24 @@ pub(crate) fn land_lock_path(run_dir: &Path) -> PathBuf {
     run_dir.join(LAND_LOCK_FILE)
 }
 
-/// Whether a landing of the run in `run_dir` is in progress right now.
+/// Whether a landing or push of the run in `run_dir` (or anything else that takes its land
+/// lock) is in progress right now.
 pub fn landing_in_progress(run_dir: &Path) -> bool {
     matches!(
         probe_at(&land_lock_path(run_dir)),
         LockProbe::Held | LockProbe::Unknown(_)
     )
+}
+
+/// What the holder record of a push's land lock starts with, before the run id.
+const PUSH_HOLDER_PREFIX: &str = "push:";
+
+/// Whether a push of the run in `run_dir` holds its land lock right now. The holder record
+/// only words a refusal; the lock itself is what excludes.
+pub(crate) fn push_in_progress(run_dir: &Path) -> bool {
+    let path = land_lock_path(run_dir);
+    probe_at(&path) == LockProbe::Held
+        && read_holder_at(&path).is_some_and(|h| h.run_id.starts_with(PUSH_HOLDER_PREFIX))
 }
 
 /// The held land lock of a run. Dropping it releases the lock and removes the lock file
@@ -140,9 +156,18 @@ const LAND_LOCK_REOPENS: usize = 16;
 
 /// Take the land lock of the run, or say why not.
 pub(crate) fn take_land_lock(run_dir: &Path, run_id: &str) -> Result<LandLock, String> {
+    take_lock_as(run_dir, run_id)
+}
+
+/// [`take_land_lock`] for a push, whose holder record says so ([`push_in_progress`]).
+pub(crate) fn take_push_lock(run_dir: &Path, run_id: &str) -> Result<LandLock, String> {
+    take_lock_as(run_dir, &format!("{PUSH_HOLDER_PREFIX}{run_id}"))
+}
+
+fn take_lock_as(run_dir: &Path, holder: &str) -> Result<LandLock, String> {
     let path = land_lock_path(run_dir);
     for _ in 0..LAND_LOCK_REOPENS {
-        let lock = acquire_at_with_retry(&path, run_id, std::process::id(), LAND_LOCK_WAIT)
+        let lock = acquire_at_with_retry(&path, holder, std::process::id(), LAND_LOCK_WAIT)
             .map_err(land_lock_refusal)?;
         if lock.is_at(&path) {
             return Ok(LandLock { path, lock });
@@ -169,7 +194,7 @@ pub(crate) fn try_land_lock(run_dir: &Path, run_id: &str) -> Option<LandLock> {
 fn land_lock_refusal(e: LockError) -> String {
     match e {
         LockError::HeldBy { .. } | LockError::HeldByUnknownRun => {
-            "a landing of this run is already in progress".to_owned()
+            "a landing or push of this run is already in progress".to_owned()
         }
         LockError::Unavailable { detail } => format!("land lock: {detail}"),
     }
@@ -1198,7 +1223,8 @@ pub(crate) fn clear_tracking_after_landing(
     }
 }
 
-/// Push the run's recorded head to `refs/heads/gsd-auto/<alias>/<run-id>`.
+/// Push the run's recorded head to `refs/heads/gsd-auto/<alias>/<run-id>`. Once the head is
+/// there the run's clone is removed when the preservation rule agrees (o2r, D-A).
 pub fn push(
     project: &Path,
     alias: &str,
@@ -1206,7 +1232,29 @@ pub fn push(
     driver_root: &Path,
 ) -> Result<String, String> {
     let project = fs::canonicalize(project).map_err(|e| format!("project: {e}"))?;
-    let (_, view) = view_of(&project, run_id)?;
+    // The land lock is released when `push_locked` returns; the slim takes it again.
+    let (message, dest) = push_locked(&project, alias, run_id, driver_root)?;
+    let Some(dest) = dest else {
+        return Ok(message);
+    };
+    // o2r D-A: the work is on the remote and in `gsd-oneoff/<id>`; the clone goes when the
+    // preservation rule agrees, otherwise it stays and the line says why.
+    let slim = super::recycle::slim_run(&project, run_id, &format!("removed after push to {dest}"));
+    Ok(format!("{message}\n{}", slim.line()))
+}
+
+/// [`push`] under the run's land lock, up to the record of the push. Returns the output,
+/// and the remote ref when it has the run's head.
+fn push_locked(
+    project: &Path,
+    alias: &str,
+    run_id: &str,
+    driver_root: &Path,
+) -> Result<(String, Option<String>), String> {
+    let (_, first_view) = view_of(project, run_id)?;
+    // The record is read again under the lock, so nothing a landing wrote is overwritten.
+    let _land_lock = take_push_lock(&first_view.run_dir, run_id)?;
+    let (_, view) = view_of(project, run_id)?;
     let record = &view.record;
     if view.live.may_be_live() {
         return Err("the run is still live; stop it or wait for it to finish".to_owned());
@@ -1217,7 +1265,7 @@ pub fn push(
     if record.commits.unwrap_or(0) == 0 {
         return Err("the run made no commits; there is nothing to push".to_owned());
     }
-    let mirror = mirror_path(driver_root, &project);
+    let mirror = mirror_path(driver_root, project);
     let url = pinned_push_url(&mirror).ok_or_else(|| {
         "no push remote was pinned when the mirror was created (the project had no \
          remote.origin.url when the run started)"
@@ -1235,7 +1283,7 @@ pub fn push(
     // o2r D-A: the run's clone, or, once it was removed, the project's tracked branch
     // (the same branch name; the work was gated before that branch was made).
     let head = record.head.clone().unwrap_or_default();
-    let source = run_source(&project, &view, &head)?;
+    let source = run_source(project, &view, &head)?;
     let work = match &source {
         RunSource::Clone(path) => {
             let planted = planted_count(&view);
@@ -1246,7 +1294,7 @@ pub fn push(
             }
             path.clone()
         }
-        RunSource::Tracked => project.clone(),
+        RunSource::Tracked => project.to_path_buf(),
     };
     let branch = format!("{BRANCH_PREFIX}{run_id}");
     let prior = record.last_pushed_sha();
@@ -1265,11 +1313,6 @@ pub fn push(
         prior_pushed_sha: prior.as_deref(),
         scan_dir: &scan_dir,
     });
-    let slim = |dest: &str| {
-        // o2r D-A: the work is on the remote and in `gsd-oneoff/<id>`; the clone goes
-        // when the preservation rule agrees, otherwise it stays and the line says why.
-        super::recycle::slim_run(&project, run_id, &format!("removed after push to {dest}")).line()
-    };
     match pushed {
         TipPushed::Pushed { sha } => {
             record_landing(
@@ -1280,17 +1323,17 @@ pub fn push(
                     format!("{dest} {sha}"),
                 ),
             );
-            Ok(format!(
-                "pushed {} to {dest}\n{}",
-                &sha[..sha.len().min(12)],
-                slim(&dest)
-            ))
+            let message = format!("pushed {} to {dest}", &sha[..sha.len().min(12)]);
+            Ok((message, Some(dest)))
         }
-        TipPushed::AlreadyPushed => Ok(format!(
-            "already pushed: {dest} has this run's head\n{}",
-            slim(&dest)
+        TipPushed::AlreadyPushed => Ok((
+            format!("already pushed: {dest} has this run's head"),
+            Some(dest),
         )),
-        TipPushed::NothingToPush => Ok("nothing to push: the branch is at its start".to_owned()),
+        TipPushed::NothingToPush => Ok((
+            "nothing to push: the branch is at its start".to_owned(),
+            None,
+        )),
         TipPushed::SecretFound { findings, rendered } => {
             eprintln!("{rendered}");
             Err(format!(
@@ -1305,25 +1348,13 @@ pub fn push(
 
 /// Delete the run's directory, clone included, once the run is not live.
 pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
-    let (project_dir, view) = view_of(project, run_id)?;
+    let (project_dir, first_view) = view_of(project, run_id)?;
+    let canonical = super::recycle::checked_run_dir(&project_dir, run_id)?;
+    // Held through the removal; its drop copes with the vanished file.
+    let _land_lock = take_land_lock(&first_view.run_dir, run_id)?;
+    let (_, view) = view_of(project, run_id)?;
     if view.live.may_be_live() {
         return Err("the run is still live; stop it first".to_owned());
-    }
-    if landing_in_progress(&view.run_dir) {
-        return Err("a landing of this run is in progress; wait for it to end".to_owned());
-    }
-    let run_dir = project_dir.join(run_id);
-    let meta = fs::symlink_metadata(&run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
-    if !meta.file_type().is_dir() {
-        return Err(format!("{} is not a directory", run_dir.display()));
-    }
-    let canonical = fs::canonicalize(&run_dir).map_err(|e| e.to_string())?;
-    let parent = fs::canonicalize(&project_dir).map_err(|e| e.to_string())?;
-    if canonical.parent() != Some(parent.as_path()) {
-        return Err(format!(
-            "{} does not sit directly under the project's one-off directory",
-            run_dir.display()
-        ));
     }
     // C-08, I-09: the tracked branch goes first, by an atomic compare-and-delete that
     // only succeeds while it still points at the recorded head.

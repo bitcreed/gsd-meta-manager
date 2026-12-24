@@ -655,14 +655,15 @@ impl RecycleReport {
     }
 }
 
-/// Remove the run dir `<project_dir>/<id>`: a real directory (never a symlink) whose
-/// canonical parent is the project's one-off directory (T-o2r-03), as `discard` checks.
-fn remove_run_dir(project_dir: &Path, id: &str) -> Result<(), String> {
+/// The canonical path of the run dir `<project_dir>/<id>`, checked for a recursive delete:
+/// a real directory (never a symlink) whose canonical parent is the project's one-off
+/// directory (T-o2r-03). The one check in front of the cleanup's delete and `discard`'s.
+pub(crate) fn checked_run_dir(project_dir: &Path, id: &str) -> Result<PathBuf, String> {
     if !super::store::valid_oneoff_run_id(id) {
         return Err(format!("{id:?} is not a one-off run id"));
     }
     let run_dir = project_dir.join(id);
-    let meta = fs::symlink_metadata(&run_dir).map_err(|e| e.to_string())?;
+    let meta = fs::symlink_metadata(&run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
     if !meta.file_type().is_dir() {
         return Err(format!("{} is not a directory", run_dir.display()));
     }
@@ -674,6 +675,12 @@ fn remove_run_dir(project_dir: &Path, id: &str) -> Result<(), String> {
             run_dir.display()
         ));
     }
+    Ok(canonical)
+}
+
+/// Remove the run dir `<project_dir>/<id>` once [`checked_run_dir`] accepts it.
+fn remove_run_dir(project_dir: &Path, id: &str) -> Result<(), String> {
+    let canonical = checked_run_dir(project_dir, id)?;
     fs::remove_dir_all(&canonical).map_err(|e| format!("remove {}: {e}", canonical.display()))
 }
 

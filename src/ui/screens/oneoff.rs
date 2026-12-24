@@ -508,7 +508,10 @@ impl OneoffScreen {
             },
             KeyCode::Char('m') => {
                 if view.landing {
-                    return message(ctx, format!("A landing of {id} is already in progress"));
+                    return message(
+                        ctx,
+                        format!("A landing or push of {id} is already in progress"),
+                    );
                 }
                 let question = match merge_question(&view, &id) {
                     Ok(question) => question,
@@ -1276,7 +1279,7 @@ pub fn result_lines(view: &OneoffView) -> Vec<Line<'static>> {
     }
     if view.landing {
         lines.push(Line::from(Span::styled(
-            "Landing:   a merge landing of this run is in progress",
+            "Landing:   a landing or push of this run is in progress",
             Style::default().fg(Color::Yellow),
         )));
     }

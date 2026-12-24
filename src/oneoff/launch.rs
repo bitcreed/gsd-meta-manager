@@ -61,7 +61,7 @@ use super::cancel::{
     write_request, Cancel, CancelStep, CutEnd, StopBy, StopKind, StopRecord, StopRequest,
 };
 use super::inbox::{ensure_inbox, pause_outcome_since, InjectionKind, InjectionOutcome};
-use super::land::{git_relevant_planted, landing_in_progress, track_branch};
+use super::land::{git_relevant_planted, landing_in_progress, push_in_progress, track_branch};
 use super::merge::MIN_RESOLVER_BUDGET_USD;
 use super::report::{read_validated, ReportStatus};
 use super::resolve::{merge_master_into_run, ResumeMergeJob};
@@ -1685,6 +1685,14 @@ fn stop_landing(
             detail: "no landing of this run is in progress".to_owned(),
         });
     }
+    // A push reads no stop request; one written now would only wait for a later landing.
+    if push_in_progress(run_dir) {
+        return Err(LauncherError::InvalidRun {
+            detail: "a push of this run is in progress; a push cannot be stopped and ends by \
+                     itself"
+                .to_owned(),
+        });
+    }
     write_request(&run_dir.join(LAND_DIR), request_now(kind, by))
         .map_err(|e| io_error("could not write the landing's stop request", e))?;
     // X on a resolver kills its scope directly (C-13). The unit name is rebuilt from the
@@ -1730,6 +1738,38 @@ mod tests {
             egress_allow: Vec::new(),
             resume: None,
         }
+    }
+
+    #[test]
+    fn stopping_a_push_is_refused_and_writes_no_request() {
+        use super::super::land::take_push_lock;
+        use super::super::store::{LiveState, OneoffView};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut record = super::super::store::tests::record();
+        record.status = RecordStatus::Finished;
+        let view = OneoffView {
+            run_dir: dir.path().to_path_buf(),
+            live: LiveState::Finished,
+            landing: true,
+            land_attempts: Vec::new(),
+            summary_file: None,
+            record,
+        };
+        let land = dir.path().join(LAND_DIR);
+        std::fs::create_dir(&land).unwrap();
+        let held = take_push_lock(dir.path(), &view.record.run_id).unwrap();
+        for kind in [StopKind::Hard, StopKind::Kill, StopKind::Pause] {
+            let refused = stop_landing(&view, kind, StopBy::Cli, Duration::ZERO).unwrap_err();
+            assert!(
+                refused.to_string().contains("a push cannot be stopped"),
+                "{refused}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(&land).unwrap().count(), 0);
+        drop(held);
+        let idle = stop_landing(&view, StopKind::Hard, StopBy::Cli, Duration::ZERO).unwrap_err();
+        assert!(idle.to_string().contains("no landing"), "{idle}");
     }
 
     fn strings(argv: &[OsString]) -> Vec<String> {
