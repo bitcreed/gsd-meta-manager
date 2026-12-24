@@ -101,10 +101,11 @@ fn plan_entries(dir: &Path, plan: &PlanRef, identity: &IdentityContext) -> Vec<S
 }
 
 /// Whether `text` has a token (a run of identity characters,
-/// [`crate::text::is_identity_char`]: `[A-Za-z0-9._-]`) equal to `name`.
+/// [`crate::text::is_identity_char`]: `[A-Za-z0-9._-]`) equal to `name`, as it is or
+/// without the dots that end a sentence.
 fn names_token(text: &str, name: &str) -> bool {
     text.split(|c: char| !crate::text::is_identity_char(c))
-        .any(|token| token == name)
+        .any(|token| token == name || token.trim_end_matches('.') == name)
 }
 
 /// The scope an agent row's plan belongs to: `Some(workstream)` or `None` for
@@ -384,6 +385,18 @@ mod tests {
 
     fn resolve_in(main: &Path, wt: &Path, id: &str) -> Option<String> {
         resolve(&pr(id), &[], wt, main, &ws_names())
+    }
+
+    #[test]
+    fn a_workstream_named_at_the_end_of_a_sentence_is_recognized() {
+        assert!(names_token(
+            "Execute plan 01 of phase 16 in workstream v0-13-public-beta.",
+            WS13
+        ));
+        assert!(names_token("in v0-13-public-beta...", WS13));
+        assert!(!names_token("in v0-13-public-beta-2.", WS13));
+        assert!(!names_token("in v0-13-public-beta.2", WS13));
+        assert!(names_token("in beta.", "beta."), "a name may end in a dot");
     }
 
     #[test]
