@@ -1246,6 +1246,23 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_is_not_utf8_is_never_clean() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let why = first_unresolved(dir.path(), &["caf\u{FFFD}.txt".to_owned()]);
+        assert_eq!(
+            why.as_deref(),
+            Some("file name is not UTF-8; resolve this merge by hand")
+        );
+    }
+
+    #[test]
+    fn an_unreadable_land_clone_is_never_clean() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let why = first_unresolved(&dir.path().join("gone"), &["a.txt".to_owned()]);
+        assert!(why.is_some(), "a missing clone passed as clean");
+    }
+
+    #[test]
     fn a_symlink_a_directory_and_an_escape_fail() {
         let dir = tempfile::TempDir::new().unwrap();
         let work = dir.path().join("w");
