@@ -1,4 +1,5 @@
 mod cli_targets;
+mod config_cli;
 mod driver_cli;
 mod driverctl_cli;
 mod event;
@@ -166,6 +167,10 @@ fn main() -> anyhow::Result<()> {
         // synchronous for the reason `driver` is.
         Some(Commands::Task { action }) => {
             std::process::exit(task_cli::run(action, cli.config.clone()))
+        }
+        // `config` waits for gsd-tools, one project after the other: synchronous too.
+        Some(Commands::Config { action }) => {
+            std::process::exit(config_cli::run(&action, cli.config.clone()))
         }
         other => cli.command = other,
     }
@@ -413,6 +418,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             | Commands::Bridge { .. }
             | Commands::Driver { .. }
             | Commands::Task { .. }
+            | Commands::Config { .. }
             | Commands::Next { .. }
             | Commands::Status { .. }
             | Commands::Inbox { .. },

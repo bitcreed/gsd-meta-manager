@@ -222,6 +222,16 @@ pub enum Commands {
         #[command(subcommand)]
         action: TaskAction,
     },
+    // One GSD config value for many projects. The projects are named `projects`, not
+    // `alias`, for the `tests/spawn_seam_guard.rs` reason given at `Status`.
+    /// Set or unset one GSD setting in every registered project, or the named ones
+    ///
+    /// `gsd-tools config-set` changes each project's .planning/config.json. Nothing is
+    /// committed.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     // The read-only half of the master prompt's "what next" citation (Phase 29,
     // D-20, D-21). The Phase 20 router answers from the state reader and nothing
     // else, so the hint needs no registry write, no lock, no journal and no log
@@ -280,6 +290,41 @@ pub enum Commands {
         #[arg(long, value_delimiter = ',')]
         include: Vec<InboxInclude>,
     },
+}
+
+/// What `config` does with one key.
+#[derive(Subcommand)]
+pub enum ConfigAction {
+    /// Set a key, e.g. `config set workflow.auto_prune_state true --all`
+    Set {
+        /// Dotted key, as in `gsd-tools config-set`
+        key: String,
+        /// The value, read as `gsd-tools config-set` reads it: true, 12, [1,2] or text
+        value: String,
+        #[command(flatten)]
+        scope: ConfigScope,
+    },
+    /// Remove a key, so that GSD's default applies
+    Unset {
+        /// Dotted key, as in `gsd-tools config-set`
+        key: String,
+        #[command(flatten)]
+        scope: ConfigScope,
+    },
+}
+
+/// Which projects `config` changes, and whether it does.
+#[derive(clap::Args)]
+pub struct ConfigScope {
+    /// Aliases of registered projects, or paths to directories containing .planning/
+    #[arg(required_unless_present = "all", conflicts_with = "all")]
+    pub projects: Vec<String>,
+    /// Every registered project
+    #[arg(long)]
+    pub all: bool,
+    /// Say what would change, and change nothing
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// The lanes `inbox --lane` accepts.

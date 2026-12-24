@@ -364,6 +364,10 @@ const SCREEN_IDENTITY_DISPOSITIONS: &[FixtureRow] = &[
     ("AckConfirmScreen", "src/ui/screens/ack_confirm.rs"),
     ("AddProjectScreen", "src/ui/screens/add_project.rs"),
     ("AnswerScreen", "src/ui/screens/driver_steer.rs"),
+    (
+        "ConfigApplyScreen",
+        "src/ui/screens/config_apply_confirm.rs",
+    ),
     ("ControlChooserScreen", "src/ui/screens/driver_steer.rs"),
     ("CreateProjectScreen", "src/ui/screens/create_project.rs"),
     ("DeleteConfirmScreen", "src/ui/screens/delete_confirm.rs"),
@@ -2859,6 +2863,27 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                     identity.to_string(),
                     0,
                     identity.to_string(),
+                ))
+            })
+        }),
+
+        // The popup draws the value and the alias of a project that cannot be changed;
+        // the reason is only for the status line.
+        "ConfigApplyScreen" => Some(|identity| {
+            states_over_sub_views(identity, &|identity, _ctx| {
+                use crate::config_apply::{ConfigEdit, Outcome, Report, Target};
+                let target = |label: &str| Target {
+                    label: label.to_string(),
+                    root: std::path::PathBuf::from("/nonexistent").join(identity),
+                };
+                let mut change = Report::failed("other", "");
+                change.outcome = Outcome::WouldChange;
+                Box::new(super::config_apply_confirm::ConfigApplyScreen::new(
+                    identity.to_string(),
+                    ConfigEdit::set("response_language", identity)
+                        .expect("an alias is a text value"),
+                    vec![target("other"), target(identity)],
+                    &[change, Report::failed(identity, identity)],
                 ))
             })
         }),

@@ -399,6 +399,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         // since quick 260926-1t1 it is an alias of the arrows and `[` / `]`,
         // documented here only (the strip and footer no longer show it).
         row("m", "Docs / Sessions tab: switch sub-tab (alias of Left / Right) (detail view)"),
+        row("a", "Config tab: apply the selected value, or its unset state, to every registered project; asks first (detail view)"),
         // Quick 260927-t3s (D-01): `g` switches the Config tab's editing
         // scope. `d`, the old key, is a working alias documented here only
         // (I-2), as `m` is.
@@ -2343,6 +2344,23 @@ mod tests {
     /// Agents) — since quick 260926-1t1 as an alias of the arrows. One shared
     /// row documents both, as a WHOLE row, exactly once, with the flag on and
     /// off (it is not a driver key).
+    /// One whole row, exactly once, with the flag on and off.
+    #[test]
+    fn the_a_key_of_the_config_tab_is_documented() {
+        let expected = row(
+            "a",
+            "Config tab: apply the selected value, or its unset state, to every registered project; asks first (detail view)",
+        )
+        .spans[0]
+            .content
+            .to_string();
+        for experimental in [true, false] {
+            let text = body_with(experimental);
+            let rows = text.lines().filter(|line| *line == expected).count();
+            assert_eq!(rows, 1, "experimental={experimental}: {expected:?}");
+        }
+    }
+
     /// Quick 260927-t3s (D-01, I-2): `g` switches the Config tab between
     /// project and global settings; `d` is its alias, named only here. One
     /// WHOLE row, exactly once, with the flag on and off.
