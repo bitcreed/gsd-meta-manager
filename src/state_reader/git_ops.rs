@@ -961,12 +961,18 @@ pub struct GitCommitDetail {
     pub stat: GitDiffStat,
 }
 
+/// What a commit changed against its first parent.
+///
+/// **Public-API note.** `file_stats` holds file names of a third-party repository, so its
+/// lines are [`crate::text::Untrusted`], as the fields of [`GitLogEntry`] are. The field is
+/// `pub` on a crate published to crates.io: its type is semver-relevant.
 #[derive(Debug, Clone, Default)]
 pub struct GitDiffStat {
     pub files_changed: u32,
     pub insertions: u32,
     pub deletions: u32,
-    pub file_stats: Vec<String>,
+    /// git's `<file> | <count> <bar>` lines, one per file.
+    pub file_stats: Vec<crate::text::Untrusted>,
 }
 
 /// Load git log entries for a project.
@@ -1053,8 +1059,9 @@ const MAX_GRAPH_LANES: usize = 8;
 /// `commits` is `(full id, parent ids)` newest first, children before parents.
 /// Returns one string per commit, all padded to the same width. A lane holds the
 /// id it is waiting for; a commit takes the first lane waiting for it (extra
-/// lanes waiting for it draw `/` and close), hands its lane to its first parent,
-/// and opens a new lane (`\`) for every further parent not already awaited.
+/// lanes waiting for it draw [`GRAPH_JOIN`] and close), hands its lane to its first
+/// parent, and opens a new lane ([`GRAPH_OPEN_RIGHT`] or [`GRAPH_OPEN_LEFT`]) for every
+/// further parent not already awaited.
 ///
 /// Returns all-empty strings when no row needs more than one lane (a linear
 /// history carries no information, and drawing it would only shift the
@@ -1305,9 +1312,22 @@ pub async fn load_commit_detail(
     })
 }
 
-/// Load diff stat for a specific commit hash.
+/// Load the diff stat of one commit against its first parent. The root commit is compared
+/// with an empty tree.
+///
+/// `git show` and not `git diff-tree`: with `-m --first-parent` the latter still prints one
+/// stat per parent of a merge, and its `--diff-merges=first-parent` needs git 2.31.
 pub async fn load_diff_stat(project_path: &Path, hash: &str) -> anyhow::Result<GitDiffStat> {
-    let args = ["diff-tree", "--stat", "--no-commit-id", "-r", hash];
+    let args = [
+        "show",
+        "--root",
+        "-m",
+        "--first-parent",
+        "--stat",
+        "--format=",
+        "--no-color",
+        hash,
+    ];
     let output = tokio::process::Command::from(git_project_command(project_path, &args)?)
         .output()
         .await?;
@@ -1330,7 +1350,7 @@ pub async fn load_diff_stat(project_path: &Path, hash: &str) -> anyhow::Result<G
     let last_line = lines[lines.len() - 1];
     stat.file_stats = lines[..lines.len().saturating_sub(1)]
         .iter()
-        .map(|s| s.to_string())
+        .map(|s| Untrusted::from_untrusted_source(s.to_string()))
         .collect();
 
     // Parse summary line
@@ -2353,6 +2373,58 @@ mod tests {
             3,
             "HEAD reaches the initial commit too"
         );
+    }
+
+    // ========================================================================
+    // The diff stat of the Git tab
+    // ========================================================================
+
+    #[tokio::test]
+    async fn the_diff_stat_of_a_merge_is_against_its_first_parent() {
+        let Some(repo) = repo_with_commit() else {
+            return;
+        };
+        let root = repo.path();
+        let main = current_branch(root).expect("a fresh repo with a commit is on a branch");
+        let commit = |name: &str, body: &str| {
+            std::fs::write(root.join(name), body).unwrap();
+            assert!(git_ok(root, &["add", name]));
+            assert!(git_ok(root, &["commit", "-m", name, "--quiet"]));
+        };
+        assert!(git_ok(root, &["checkout", "--quiet", "-b", "side"]));
+        commit("side.txt", "one line\n");
+        assert!(git_ok(root, &["checkout", "--quiet", &main]));
+        commit("main.txt", "a line\nand another\n");
+        assert!(git_ok(
+            root,
+            &["merge", "--quiet", "--no-ff", "-m", "merge", "side"]
+        ));
+
+        let head = head_sha(root).expect("HEAD is the merge");
+        let stat = load_diff_stat(root, &head).await.expect("git show");
+        assert_eq!(
+            (stat.files_changed, stat.insertions, stat.deletions),
+            (1, 1, 0),
+            "{stat:?}"
+        );
+        assert_eq!(stat.file_stats.len(), 1, "{stat:?}");
+        assert!(format!("{stat:?}").contains("side.txt"), "{stat:?}");
+    }
+
+    #[tokio::test]
+    async fn the_diff_stat_of_the_root_commit_lists_its_files() {
+        let Some(repo) = repo_with_commit() else {
+            return;
+        };
+        let head = head_sha(repo.path()).expect("a repo with one commit has a HEAD");
+        let stat = load_diff_stat(repo.path(), &head).await.expect("git show");
+        assert_eq!(
+            (stat.files_changed, stat.insertions, stat.deletions),
+            (1, 1, 0),
+            "{stat:?}"
+        );
+        assert_eq!(stat.file_stats.len(), 1, "{stat:?}");
+        assert!(format!("{stat:?}").contains("file.txt"), "{stat:?}");
     }
 
     fn c(id: &str, parents: &[&str]) -> (String, Vec<String>) {

@@ -8292,7 +8292,7 @@ impl DetailScreen {
                     let mut diff_lines: Vec<Line> = stat
                         .file_stats
                         .iter()
-                        .map(|s| Line::from(format!("  {}", s)))
+                        .map(|s| Line::from(format!("  {}", s.shown())))
                         .collect();
 
                     // Summary line with colored insertions/deletions
@@ -24279,7 +24279,7 @@ mod tests {
                 files_changed: 1,
                 insertions: 2,
                 deletions: 1,
-                file_stats: vec![" src/probe_file.rs | 3 ++-".to_string()],
+                file_stats: vec![field(" src/probe_file.rs | 3 ++-")],
             },
         });
         cache.git_commit_scroll = scroll;
@@ -37709,7 +37709,7 @@ mod tests {
                     files_changed: 1,
                     insertions: 2,
                     deletions: 1,
-                    file_stats: vec![" src/probe_file.rs | 3 ++-".to_string()],
+                    file_stats: vec![field(" src/probe_file.rs | 3 ++-")],
                 },
             });
         }
