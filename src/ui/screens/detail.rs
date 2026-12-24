@@ -6226,22 +6226,13 @@ impl Screen for DetailScreen {
                     let entries = entries_for_cache(cache);
                     let selected = cache.defaults_selected;
                     if let Some(entry) = entries.get(selected).cloned() {
-                        let key = entry.key;
-                        // A `Not modelled` row is never unset: its dotted key can
-                        // collide with a TYPED row's key (a top-level flat
-                        // `"autopause.enabled"` beside the nested block), and
-                        // `clear_config_value` would unset the typed member
-                        // while the flat key stayed. Its key is text from the
-                        // project's file, so it is escaped here.
-                        if entry.category == PASSTHROUGH_CATEGORY {
-                            ctx.status_message = Some((
-                                format!(
-                                    "{} stays set: this build does not model it; unset it with gsd-tools config-set or in the file",
-                                    shown(key.as_ref())
-                                ),
-                                std::time::Instant::now(),
-                            ));
-                        } else if active_config_mut(cache).is_some() {
+                        let target = cache.defaults_edit_target;
+                        let refused = active_config_mut(cache)
+                            .and_then(|config| config_unset::refused(&entry, config, target));
+                        if let Some(text) = refused {
+                            ctx.status_message = Some((text, std::time::Instant::now()));
+                        } else {
+                            let key = entry.key;
                             return persist_active_config(
                                 ctx,
                                 &self.alias,
@@ -14407,7 +14398,8 @@ fn build_defaults_entries(
 
     for e in &mut entries {
         // An empty text value (`"base_branch": ""`) counts as unset too.
-        if matches!(e.kind, ConfigValueKind::Unset(_)) || e.value.is_empty() {
+        if matches!(e.kind, ConfigValueKind::Unset(_) | ConfigValueKind::Null) || e.value.is_empty()
+        {
             e.builtin_default = builtin_default_for_key(e.key.as_ref());
         }
         // The derived prompt-cap default (quick task 261201-89m, I-89m-3): only
@@ -18987,7 +18979,7 @@ mod tests {
     /// fixture is also a check that this build's serde shape still reads a
     /// config written in GSD's own spelling — `_auto_chain_active`, the
     /// shape-varying `security_asvs_level`, and the rest.
-    fn populated_gsd_config() -> crate::state_reader::config_json::GsdConfig {
+    pub(super) fn populated_gsd_config() -> crate::state_reader::config_json::GsdConfig {
         let raw = r#"{
             "mode": "yolo",
             "granularity": "coarse",
@@ -21029,9 +21021,7 @@ mod tests {
                 "readonly" => {
                     assert!(!set_string_value(&mut config, key, "x"));
                     assert!(!set_config_value(&mut config, key, "true"));
-                    assert!(!clear_config_value(&mut config, key));
                     assert!(!mutate_config_entry(&mut config, key, &entry.kind));
-                    continue;
                 }
                 other => panic!("unknown kind {other:?}"),
             }
@@ -30737,8 +30727,8 @@ mod tests {
             let leaf = key.trim_start_matches("review.");
             assert!(!text.contains(leaf), "{key} still serialized: {text}");
         }
-        // The list row has no arm at all.
-        assert!(!clear_config_value(&mut config, "review.default_reviewers"));
+        // The list row can be unset, not set.
+        assert!(clear_config_value(&mut config, "review.default_reviewers"));
         assert!(!set_string_value(
             &mut config,
             "review.default_reviewers",

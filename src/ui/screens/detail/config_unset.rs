@@ -3,10 +3,11 @@
 
 use super::{
     entries_for_cache, shown, ConfigEntry, ConfigValueKind, InheritedFrom, PersistOutcome,
-    PASSTHROUGH_CATEGORY,
+    AUTOPAUSE_COMMAND_KEYS, PASSTHROUGH_CATEGORY,
 };
-use crate::state_reader::config_json::GsdConfig;
-use crate::ui::screens::ProjectViewCache;
+use crate::state_reader::config_json::{GsdConfig, ParallelizationSetting};
+use crate::state_reader::config_secrets::UNSET_LABEL;
+use crate::ui::screens::{DefaultsEditTarget, ProjectViewCache};
 
 /// Does the config behind `entry` leave the key to GSD?
 pub(super) fn is_unset(entry: &ConfigEntry) -> bool {
@@ -14,6 +15,98 @@ pub(super) fn is_unset(entry: &ConfigEntry) -> bool {
         entry.kind,
         ConfigValueKind::Unset(_) | ConfigValueKind::Null
     ) || entry.value.is_empty()
+        || match entry.key.as_ref() {
+            // What gsd-tools leaves behind; GSD reads it like an absent key.
+            "agent_skills" => entry.value == "{}",
+            // GSD reads a stored `null` like an absent key.
+            "capabilities.strict_known_registries" => entry.value == "null",
+            // Read-only in the Project view also when unset. A project value has a prefix
+            // there, so the label alone means there is none.
+            key => {
+                AUTOPAUSE_COMMAND_KEYS.contains(&key)
+                    && matches!(entry.kind, ConfigValueKind::ReadOnly)
+                    && entry.value == UNSET_LABEL
+            }
+        }
+}
+
+/// Why `x` leaves this set row alone; `None` when it can be unset, or is. Static text, so
+/// that no value from the file can get into it.
+fn refusal(
+    entry: &ConfigEntry,
+    config: &GsdConfig,
+    target: DefaultsEditTarget,
+) -> Option<&'static str> {
+    // Before anything that goes by the key: it can be spelled like a typed row's.
+    if entry.category == PASSTHROUGH_CATEGORY {
+        return Some(
+            "this build does not model it; unset it with gsd-tools config-set or in the file",
+        );
+    }
+    if is_unset(entry) {
+        return None;
+    }
+    // Only a project save goes through gsd-tools; the global file is written here.
+    let project = target == DefaultsEditTarget::Project;
+    match entry.key.as_ref() {
+        "capabilities.strict_known_registries" => Some(
+            "unsetting it would let capabilities install from any source; use gsd-tools config-set to lift it",
+        ),
+        "sub_repos" if project => Some(
+            "gsd-tools config-set does not accept this key; GSD moves it to planning.sub_repos on its next run, unset it there",
+        ),
+        "review.reviewer_instances" if project => Some(
+            "gsd-tools can only remove an instance's fields, and /gsd-review rejects the empty instance that leaves; delete it in .planning/config.json",
+        ),
+        "agent_skills" if project && !gsd_tools_can_address_skills(config) => Some(
+            "it holds an entry gsd-tools config-set cannot address; edit .planning/config.json",
+        ),
+        key if key.starts_with("parallelization.")
+            && matches!(
+                config.parallelization,
+                Some(ParallelizationSetting::Malformed(_))
+            ) =>
+        {
+            Some("the parallelization value is malformed; unset the parallelization row instead")
+        }
+        _ => None,
+    }
+}
+
+/// gsd-core accepts `agent_skills.<type>` for a type of `[A-Za-z0-9_-]+` only, and a
+/// leading `-` would be read as a flag.
+fn gsd_tools_can_address_skills(config: &GsdConfig) -> bool {
+    let Some(skills) = config.agent_skills.as_ref() else {
+        return true;
+    };
+    skills.as_object().is_some_and(|types| {
+        types.keys().all(|name| {
+            !name.is_empty()
+                && !name.starts_with('-')
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+    })
+}
+
+/// The status line of an `x` that must not run, or `None` when it may.
+pub(super) fn refused(
+    entry: &ConfigEntry,
+    config: &GsdConfig,
+    target: DefaultsEditTarget,
+) -> Option<String> {
+    let reason = refusal(entry, config, target)?;
+    let key = shown(&entry.key);
+    // A `Not modelled` row that only the global file carries: the project sets nothing.
+    let global_only = entry.category == PASSTHROUGH_CATEGORY
+        && entry.inherited.is_some()
+        && entry.inherited_from == InheritedFrom::GlobalFile;
+    Some(if global_only {
+        format!("{key} is unset{}", applies(entry))
+    } else {
+        format!("{key} stays set: {reason}")
+    })
 }
 
 /// Unset the rows `clear_config_value` has no arm of its own for. `false` for a key that
@@ -24,6 +117,46 @@ pub(super) fn unset_row(config: &mut GsdConfig, key: &str) -> bool {
         "mode" => config.mode.clear(),
         "granularity" => config.granularity.clear(),
         "model_profile" => config.model_profile.clear(),
+        "agent_skills" => config.agent_skills = None,
+        "sub_repos" => config.sub_repos = None,
+        "git.protected_branches" => {
+            if let Some(git) = config.git.as_mut() {
+                git.protected_branches = None;
+            }
+        }
+        "hooks.secret_read_exempt" => {
+            if let Some(hooks) = config.hooks.as_mut() {
+                hooks.secret_read_exempt = None;
+            }
+        }
+        "planning.sub_repos" => {
+            if let Some(planning) = config.planning.as_mut() {
+                planning.sub_repos = None;
+            }
+        }
+        "review.default_reviewers"
+        | "review.max_prompt_tokens_per_reviewer"
+        | "review.reviewer_instances" => {
+            if let Some(review) = config.review.as_mut() {
+                match key {
+                    "review.default_reviewers" => review.default_reviewers = None,
+                    "review.reviewer_instances" => review.reviewer_instances = None,
+                    _ => review.max_prompt_tokens_per_reviewer = None,
+                }
+            }
+        }
+        "workflow.code_review_depth_overrides"
+        | "workflow.security_asvs_level"
+        | "workflow.security_block_on" => {
+            if let Some(workflow) = config.workflow.as_mut() {
+                match key {
+                    "workflow.security_asvs_level" => workflow.security_asvs_level = None,
+                    "workflow.security_block_on" => workflow.security_block_on = None,
+                    _ => workflow.code_review_depth_overrides = None,
+                }
+            }
+        }
+        // `capabilities.strict_known_registries` has no arm on purpose: see [`refusal`].
         _ => return false,
     }
     true
@@ -80,6 +213,8 @@ fn not_confirmed(key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::clear_config_value;
+    use super::super::tests::populated_gsd_config;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use super::super::tests::{
         argv_log, config_save_fixture, force_fake_gsd_tools, press, status_text, TEST_ALIAS,
@@ -90,6 +225,7 @@ mod tests {
     use crate::state_reader::config_json::parse_gsd_config;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use crate::ui::screens::AppContext;
+    use crate::ui::screens::DefaultsEditTarget;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use crossterm::event::KeyCode;
 
@@ -296,5 +432,196 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains(['\u{1b}', '\u{202e}']), "{text:?}");
+    }
+
+    fn cache_of(config: GsdConfig, target: DefaultsEditTarget) -> ProjectViewCache {
+        let mut cache = ProjectViewCache {
+            defaults_edit_target: target,
+            ..Default::default()
+        };
+        match target {
+            DefaultsEditTarget::Project => cache.defaults_config = Some(config),
+            DefaultsEditTarget::Global => cache.defaults_user_config = Some(config),
+        }
+        cache
+    }
+
+    /// Every row this build models either unsets or says why not, in both scopes.
+    #[test]
+    fn every_typed_row_unsets_or_names_its_reason() {
+        for (target, stay_set) in [
+            (
+                DefaultsEditTarget::Project,
+                vec![
+                    "capabilities.strict_known_registries",
+                    "review.reviewer_instances",
+                    "sub_repos",
+                ],
+            ),
+            (
+                DefaultsEditTarget::Global,
+                vec!["capabilities.strict_known_registries"],
+            ),
+        ] {
+            let mut config = populated_gsd_config();
+            config.agent_skills = Some(serde_json::json!({"gsd-planner": ["skills/x"]}));
+            let entries = entries_for_cache(&cache_of(config.clone(), target));
+            let mut refused = Vec::new();
+            for entry in entries
+                .iter()
+                .filter(|e| e.category != PASSTHROUGH_CATEGORY)
+            {
+                let key = entry.key.as_ref();
+                assert!(!is_unset(entry), "{key} is set in the fixture");
+                if refusal(entry, &config, target).is_some() {
+                    refused.push(key);
+                    continue;
+                }
+                let mut edited = config.clone();
+                assert!(clear_config_value(&mut edited, key), "{key}");
+                assert!(
+                    is_unset(&typed_row(&cache_of(edited, target), key)),
+                    "{key} still shows a value"
+                );
+            }
+            refused.sort_unstable();
+            assert_eq!(refused, stay_set, "{target:?}");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_refused_row_says_why_and_runs_nothing() {
+        for (key, project, reason) in [
+            (
+                "capabilities.strict_known_registries",
+                r#"{"capabilities":{"strict_known_registries":[]}}"#,
+                "install from any source",
+            ),
+            (
+                "sub_repos",
+                r#"{"sub_repos":["marker"]}"#,
+                "planning.sub_repos",
+            ),
+            (
+                "review.reviewer_instances",
+                r#"{"review":{"reviewer_instances":{"marker":{"cli":"codex"}}}}"#,
+                "delete it in .planning/config.json",
+            ),
+            (
+                "agent_skills",
+                r#"{"agent_skills":{"gsd-planner":["marker"],"a b":[]}}"#,
+                "cannot address",
+            ),
+            (
+                "agent_skills",
+                r#"{"agent_skills":{"-marker":[]}}"#,
+                "cannot address",
+            ),
+            (
+                "agent_skills",
+                r#"{"agent_skills":["marker"]}"#,
+                "cannot address",
+            ),
+            (
+                "parallelization.enabled",
+                r#"{"parallelization":{"enabled":"marker"}}"#,
+                "unset the parallelization row instead",
+            ),
+        ] {
+            let mut tab = Tab::open(project, None);
+            gsd_tools_writing("{}");
+            let status = tab.unset(key);
+            assert!(
+                status.starts_with(&format!("{key} stays set: ")),
+                "{project}: {status}"
+            );
+            assert!(status.contains(reason), "{project}: {status}");
+            assert!(!status.contains("marker"), "{project}: {status}");
+            assert_eq!(tab.calls(), None, "{project}");
+            assert_eq!(tab.on_disk(), project);
+        }
+    }
+
+    /// The global file is written by this app, which can remove any key.
+    #[test]
+    fn the_global_scope_refuses_only_the_install_lockdown() {
+        let config = parse_gsd_config(
+            r#"{"sub_repos":["a"],"agent_skills":["x"],"review":{"reviewer_instances":{"a":{}}},
+                "capabilities":{"strict_known_registries":[]}}"#,
+        )
+        .unwrap();
+        let target = DefaultsEditTarget::Global;
+        let cache = cache_of(config.clone(), target);
+        let refused = |key: &str| refusal(&typed_row(&cache, key), &config, target).is_some();
+        assert!(refused("capabilities.strict_known_registries"));
+        for key in ["sub_repos", "agent_skills", "review.reviewer_instances"] {
+            assert!(!refused(key), "{key}");
+        }
+    }
+
+    /// gsd-core reads these leftovers like an absent key.
+    #[test]
+    fn an_empty_skill_map_and_a_null_allowlist_count_as_unset() {
+        let cache =
+            |text: &str| cache_of(parse_gsd_config(text).unwrap(), DefaultsEditTarget::Project);
+        let registries = "capabilities.strict_known_registries";
+        assert!(is_unset(&typed_row(
+            &cache(r#"{"agent_skills":{}}"#),
+            "agent_skills"
+        )));
+        assert!(is_unset(&typed_row(
+            &cache(r#"{"capabilities":{"strict_known_registries":null}}"#),
+            registries
+        )));
+        assert!(!is_unset(&typed_row(
+            &cache(r#"{"capabilities":{"strict_known_registries":[]}}"#),
+            registries
+        )));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_security_rows_name_their_defaults() {
+        for (key, default) in [
+            ("workflow.security_asvs_level", "1"),
+            ("workflow.security_block_on", "high"),
+        ] {
+            let mut tab = Tab::open(
+                r#"{"workflow":{"security_asvs_level":3,"security_block_on":"low"}}"#,
+                None,
+            );
+            gsd_tools_writing(r#"{"workflow":{}}"#);
+            assert_eq!(
+                tab.unset(key),
+                format!("{key} is unset; GSD default applies: {default}")
+            );
+            assert_eq!(tab.calls(), Some(format!("config-set {key} null\n")));
+        }
+    }
+
+    /// A family only the global file sets has a read-only row here, but nothing of it is
+    /// set in the project.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_row_only_the_global_file_sets_is_not_called_set() {
+        let mut tab = Tab::open("{}", Some(r#"{"model_overrides":{"gsd-planner":"opus"}}"#));
+        gsd_tools_writing("{}");
+        let at = entries_for_cache(tab.cache())
+            .iter()
+            .position(|e| e.key == "model_overrides")
+            .expect("the inherited row");
+        tab.ctx
+            .view_cache
+            .get_mut(TEST_ALIAS)
+            .unwrap()
+            .defaults_selected = at;
+        press(&mut tab.screen, &mut tab.ctx, KeyCode::Char('x'));
+        let status = status_text(&tab.ctx);
+        assert!(
+            status.starts_with("model_overrides is unset; global value applies: "),
+            "{status}"
+        );
+        assert_eq!(tab.calls(), None);
     }
 }

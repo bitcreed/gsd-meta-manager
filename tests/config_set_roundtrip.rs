@@ -554,3 +554,93 @@ fn config_set_saves_parallelization_members_through_the_whole_value() {
         Some(&serde_json::json!({"enabled": false, "task_level": true}))
     );
 }
+
+/// Every key the Config tab unsets only because gsd-core works without it.
+const UNSETTABLE: &str = r#"{"mode":"yolo","granularity":"fine","model_profile":"quality",
+"agent_skills":{"gsd-planner":["skills/x"],"gsd-executor":[]},
+"git":{"protected_branches":["release"]},
+"hooks":{"secret_read_exempt":["fixtures/.env"]},
+"planning":{"sub_repos":["api"]},
+"review":{"default_reviewers":["codex"],"max_prompt_tokens_per_reviewer":{"claude":1000,"nope":2}},
+"workflow":{"code_review_depth_overrides":[{"paths":["src/auth"],"depth":"deep"}],
+"security_asvs_level":2,"security_block_on":"low"}}"#;
+
+fn holds_null(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(items) => items.iter().any(holds_null),
+        Value::Object(members) => members.values().any(holds_null),
+        _ => false,
+    }
+}
+
+/// gsd-core deletes each key: a stored `null` would not read like an absent one.
+#[test]
+fn config_set_unsets_every_key_gsd_core_works_without() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    type Edit = fn(&mut GsdConfig);
+    let keys: [(&str, Edit); 12] = [
+        ("mode", |c| c.mode.clear()),
+        ("granularity", |c| c.granularity.clear()),
+        ("model_profile", |c| c.model_profile.clear()),
+        ("agent_skills", |c| c.agent_skills = None),
+        ("git.protected_branches", |c| {
+            c.git.as_mut().unwrap().protected_branches = None
+        }),
+        ("hooks.secret_read_exempt", |c| {
+            c.hooks.as_mut().unwrap().secret_read_exempt = None
+        }),
+        ("planning.sub_repos", |c| {
+            c.planning.as_mut().unwrap().sub_repos = None
+        }),
+        ("review.default_reviewers", |c| {
+            c.review.as_mut().unwrap().default_reviewers = None
+        }),
+        ("review.max_prompt_tokens_per_reviewer", |c| {
+            c.review.as_mut().unwrap().max_prompt_tokens_per_reviewer = None
+        }),
+        ("workflow.code_review_depth_overrides", |c| {
+            c.workflow.as_mut().unwrap().code_review_depth_overrides = None
+        }),
+        ("workflow.security_asvs_level", |c| {
+            c.workflow.as_mut().unwrap().security_asvs_level = None
+        }),
+        ("workflow.security_block_on", |c| {
+            c.workflow.as_mut().unwrap().security_block_on = None
+        }),
+    ];
+    let before: Value = serde_json::from_str(UNSETTABLE).unwrap();
+    for (key, edit) in keys {
+        let pointer = format!("/{}", key.replace('.', "/"));
+        assert!(
+            before.pointer(&pointer).is_some(),
+            "{key} is in the fixture"
+        );
+        let (_, saved) = apply_on(&oracle, UNSETTABLE, edit);
+        let left = saved.pointer(&pointer);
+        let empty_map = Value::Object(Default::default());
+        assert!(
+            left.is_none() || (key == "agent_skills" && left == Some(&empty_map)),
+            "{key} is still on disk: {saved}"
+        );
+        assert!(!holds_null(&saved), "{key}: {saved}");
+    }
+}
+
+/// The Config tab refuses to unset these two in a project because gsd-core does. When this
+/// fails, gsd-core accepts one of them: lift its refusal in `config_unset.rs`.
+#[test]
+fn config_set_still_refuses_to_unset_two_keys() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    let fixture = r#"{"sub_repos":["api"],"review":{"reviewer_instances":{"a":{"cli":"codex"}}}}"#;
+    for key in ["sub_repos", "review.reviewer_instances"] {
+        let (_dir, root) = temp_project_with(fixture);
+        let args = ["config-set", key, "null"].map(str::to_owned);
+        let (ok, stdout, _stderr) = oracle.run(&root, &args);
+        assert!(!ok, "gsd-core now unsets {key}: {stdout}");
+    }
+}
