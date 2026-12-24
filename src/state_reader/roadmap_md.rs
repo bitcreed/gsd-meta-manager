@@ -2120,6 +2120,7 @@ fn is_progress_heading_title(title: &str) -> bool {
 ///
 /// Deliberately not built on [`same_milestone`] / `split_milestone_label`:
 /// those need a `v`/`M` short id and so would not match `1.1` to `v1.1`.
+/// [`label_names_milestone`] combines the two for STATE.md's `milestone:`.
 fn normalize_milestone_token(value: &str) -> String {
     static LINK: OnceLock<Regex> = OnceLock::new();
     let link = LINK.get_or_init(|| Regex::new(r"\[([^\]]*)\]\([^)]*\)").unwrap());
@@ -2474,19 +2475,32 @@ pub(crate) fn live_milestone_index_of(
     from_active.or_else(|| milestone_index_of(ms, phase_id))
 }
 
-/// The active milestone: the one STATE.md names (full label, or its first
-/// token such as `v2.0`), else the first in-progress one, else `None`.
+/// Whether the milestone labelled `label` is the one STATE.md's `milestone:`
+/// value `wanted` names: by the rule that merges two labels of one milestone
+/// ([`same_milestone`]), or, for a value of one word, by the label's first token
+/// ([`normalize_milestone_token`], so `v2.0`, `2.0` and `v2.0:` are one).
+///
+/// A value of several words is never compared by its first token: that token of
+/// `Milestone 2: B` is `Milestone`, which `Milestone 1: A` shares.
+fn label_names_milestone(label: &str, wanted: &str) -> bool {
+    if same_milestone(label, wanted) {
+        return true;
+    }
+    let token = normalize_milestone_token(wanted);
+    wanted.split_whitespace().nth(1).is_none()
+        && !token.is_empty()
+        && normalize_milestone_token(label) == token
+}
+
+/// The active milestone: the one STATE.md names (its label, or a short form such
+/// as `v2.0` or `Milestone 2`, see [`label_names_milestone`]), else the first
+/// in-progress one, else `None`.
 pub fn active_milestone_index(ms: &[RoadmapMilestone], state_milestone: &str) -> Option<usize> {
     let wanted = state_milestone.trim();
     if !wanted.is_empty() {
-        let hit = ms.iter().position(|m| {
-            let label = m.label.as_raw_for_logic_only().trim();
-            label.eq_ignore_ascii_case(wanted)
-                || label
-                    .split_whitespace()
-                    .next()
-                    .is_some_and(|tok| tok.eq_ignore_ascii_case(wanted))
-        });
+        let hit = ms
+            .iter()
+            .position(|m| label_names_milestone(m.label.as_raw_for_logic_only(), wanted));
         if hit.is_some() {
             return hit;
         }
@@ -2495,20 +2509,22 @@ pub fn active_milestone_index(ms: &[RoadmapMilestone], state_milestone: &str) ->
 }
 
 /// Split a milestone label into a short id and a name: `Milestone 1: Foo` →
-/// (`M1`, `Foo`), `v7.0 — Foundation` → (`v7.0`, `Foundation`). Pure text:
+/// (`M1`, `Foo`), `v7.0 — Foundation` → (`v7.0`, `Foundation`). Punctuation
+/// that ends the short id (`v7.0: Foundation`) belongs to neither. Pure text:
 /// the reader uses it on raw text for logic, the graph on ESCAPED text.
 pub fn split_milestone_label(label: &str) -> (String, String) {
     static NUMBERED: OnceLock<Regex> = OnceLock::new();
     let numbered = NUMBERED.get_or_init(|| Regex::new(r"(?i)^Milestone\s+(\d+)").unwrap());
     let t = label.trim();
+    let short_id = |token: &str| token.trim_end_matches([':', ',', ';']).to_string();
     let (short, rest) = match numbered.captures(t) {
         Some(caps) => {
             let end = caps.get(0).map_or(0, |m| m.end());
             (format!("M{}", &caps[1]), &t[end..])
         }
         None => match t.split_once(char::is_whitespace) {
-            Some((head, tail)) => (head.to_string(), tail),
-            None => (t.to_string(), ""),
+            Some((head, tail)) => (short_id(head), tail),
+            None => (short_id(t), ""),
         },
     };
     let rest = rest
@@ -2954,13 +2970,9 @@ pub fn roadmap_milestones_in(
     // active one (`bracketFallbackHeadingMatches`).
     if convention == PhaseIdConvention::Bracket {
         let wanted = state_milestone.trim();
-        let named = raw.iter().any(|(label, _)| {
-            label.trim().eq_ignore_ascii_case(wanted)
-                || label
-                    .split_whitespace()
-                    .next()
-                    .is_some_and(|tok| tok.eq_ignore_ascii_case(wanted))
-        });
+        let named = raw
+            .iter()
+            .any(|(label, _)| label_names_milestone(label, wanted));
         let after_v = wanted.strip_prefix(['v', 'V']).unwrap_or(wanted);
         let major: String = after_v.chars().take_while(char::is_ascii_digit).collect();
         if !wanted.is_empty() && !named && !major.is_empty() {
@@ -4450,6 +4462,7 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
         );
         assert_eq!(s("v7.0 — Foundation"), ("v7.0".into(), "Foundation".into()));
         assert_eq!(s("v8.1"), ("v8.1".into(), String::new()));
+        assert_eq!(s("v2.0: Name"), ("v2.0".into(), "Name".into()));
         assert_eq!(s("M3 live booking"), ("M3".into(), "live booking".into()));
     }
 
@@ -4465,6 +4478,35 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
             PhaseIdConvention::Legacy,
         );
         assert_eq!(active_milestone_index(&shipped, ""), None);
+    }
+
+    #[test]
+    fn a_colon_after_a_milestones_version_changes_nothing() {
+        let headed = "## v1.0: Old\n\n### Phase 4: A\n\n\
+            ## v2.0: New\n\n### Phase 5: B\n\n### Phase 6: C\n";
+        let ms = roadmap_milestones(headed, PhaseIdConvention::Legacy);
+        assert_eq!(labels(&ms), ["v1.0: Old", "v2.0: New"]);
+        for wanted in ["v2.0", "2.0", "v2.0: New", "v2.0 New"] {
+            assert_eq!(active_milestone_index(&ms, wanted), Some(1), "{wanted}");
+        }
+
+        let listed = format!("## Milestones\n\n- **v2.0 New** - Phases 5-6\n\n{headed}");
+        let ms = roadmap_milestones(&listed, PhaseIdConvention::Legacy);
+        assert_eq!(labels(&ms), ["v2.0 New", "v1.0: Old"]);
+        assert_eq!(ms[0].first, PhaseNum::parse("5"));
+        assert_eq!(ms[0].scoped_phases, ["5", "6"]);
+    }
+
+    #[test]
+    fn a_numbered_milestone_is_not_found_by_its_first_word() {
+        let ms = roadmap_milestones(
+            "## Milestones\n\n- **Milestone 1: A** - Phases 1-2\n\
+             - **Milestone 2: B** - Phases 3-4\n",
+            PhaseIdConvention::Legacy,
+        );
+        assert_eq!(active_milestone_index(&ms, "Milestone 2: B"), Some(1));
+        assert_eq!(active_milestone_index(&ms, "Milestone 2"), Some(1));
+        assert_eq!(active_milestone_index(&ms, "Milestone 3"), None);
     }
 
     #[test]
