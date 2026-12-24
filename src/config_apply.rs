@@ -30,6 +30,9 @@ use crate::ui::screens::detail::{read_project_config, run_config_calls};
 /// longer on a loaded machine.
 const PROJECT_BUDGET: Duration = Duration::from_secs(15);
 
+/// Unset allows every source; a list, even an empty one, allows only what it names.
+const STRICT_REGISTRIES: &str = "capabilities.strict_known_registries";
+
 const PARALLELIZATION: &str = "parallelization";
 /// gsd-tools stores `parallelization` without a check, so a misspelled member is caught
 /// here.
@@ -92,6 +95,48 @@ impl ConfigEdit {
     /// Remove `key`, so that GSD's default applies.
     pub fn unset(key: &str) -> Result<Self, String> {
         Self::checked(key.to_owned(), None)
+    }
+
+    /// What the row `key` of the Config tab shows of `config`: `shown` is its value as
+    /// drawn, `modelled` is false for a row this build has no field for. The value comes
+    /// from `config`, never from the drawn text. The error says why the row cannot be
+    /// applied elsewhere.
+    pub fn from_row(
+        config: &GsdConfig,
+        key: &str,
+        modelled: bool,
+        shown: &str,
+    ) -> Result<Self, String> {
+        let is_object = matches!(
+            config.parallelization,
+            Some(ParallelizationSetting::Block(_))
+        );
+        let path = match key {
+            // On an object this row shows and edits `enabled` alone.
+            PARALLELIZATION if modelled && is_object => "parallelization.enabled".to_owned(),
+            _ if modelled => row_path(key),
+            _ => key.to_owned(),
+        };
+        let value = value_at(config, &path);
+        // A row without a field is `name` or `section.name`. More dots, or a top-level
+        // name with one, are part of a name, and the path would lead to another key.
+        let has_a_dotted_name = !modelled
+            && (key.matches('.').count() > 1
+                || (key.contains('.') && config.extra.contains_key(key)));
+        let looks_unset = ["", "null", UNSET_LABEL].contains(&shown);
+        if has_a_dotted_name || (value.is_none() && !looks_unset) {
+            return Err(format!(
+                "{} cannot be applied to other projects: gsd-tools has no path to it",
+                terminal_capped(key)
+            ));
+        }
+        if value.is_none() && path == STRICT_REGISTRIES {
+            return Err(format!(
+                "{path} is not unset with one key, because that allows capabilities from any \
+                 source in every project: use `gsd-meta-manager config unset {path} --all`"
+            ));
+        }
+        Self::checked(path, value)
     }
 
     /// The guards of a Config-tab save, and more for the value:
@@ -248,6 +293,44 @@ fn refusal_text(refusal: ConfigSetRefusal) -> String {
         terminal_capped(&refusal.key),
         refusal.reason_text()
     )
+}
+
+/// The config path of a Config-tab row. Some rows have a short key.
+pub(crate) fn row_path(key: &str) -> String {
+    match key {
+        "auto_chain_active" => "workflow._auto_chain_active".to_owned(),
+        "research"
+        | "plan_check"
+        | "pattern_mapper"
+        | "nyquist_validation"
+        | "ui_phase"
+        | "ui_safety_gate"
+        | "ai_integration_phase"
+        | "subagent_timeout"
+        | "verifier"
+        | "tdd_mode"
+        | "code_review"
+        | "code_review_depth"
+        | "ui_review"
+        | "node_repair"
+        | "node_repair_budget"
+        | "auto_advance"
+        | "skip_discuss"
+        | "use_worktrees"
+        | "text_mode"
+        | "research_before_questions"
+        | "discuss_mode" => format!("workflow.{key}"),
+        "branching_strategy"
+        | "base_branch"
+        | "phase_branch_template"
+        | "milestone_branch_template"
+        | "quick_branch_template" => format!("git.{key}"),
+        "intel_enabled" => "intel.enabled".to_owned(),
+        "graphify_enabled" => "graphify.enabled".to_owned(),
+        "graphify_build_timeout" => "graphify.build_timeout".to_owned(),
+        "context_warnings" => "hooks.context_warnings".to_owned(),
+        _ => key.to_owned(),
+    }
 }
 
 /// `task_level` for `parallelization.task_level`.
@@ -716,6 +799,71 @@ mod tests {
         assert!(secret.refusal_for_many().is_some());
         assert!(unset("brave_search").refusal_for_many().is_some());
         assert!(set("commit_docs", "true").refusal_for_many().is_none());
+    }
+
+    #[test]
+    fn a_row_gives_the_value_in_the_config_not_the_text_on_screen() {
+        let config = parse_gsd_config(
+            r#"{"workflow":{"research":true,"brand_new":[1]},
+                "parallelization":{"enabled":false,"task_level":true},
+                "autopause":{"enabled":true},"autopause.enabled":false,
+                "git":{"a.b":1,"a":{"b":2}},
+                "models":{"api_key":"canary"}}"#,
+        )
+        .unwrap();
+        let row = |key: &str, modelled, shown: &str| {
+            ConfigEdit::from_row(&config, key, modelled, shown).map(|edit| (edit.key, edit.value))
+        };
+        let gives = |path: &str, value: Option<Value>| Ok((path.to_owned(), value));
+        let yes = || Some(Value::Bool(true));
+        assert_eq!(
+            row("research", true, "on screen"),
+            gives("workflow.research", yes())
+        );
+        assert_eq!(
+            row("plan_check", true, UNSET_LABEL),
+            gives("workflow.plan_check", None)
+        );
+        assert_eq!(
+            row(PARALLELIZATION, true, "false"),
+            gives("parallelization.enabled", Some(Value::Bool(false)))
+        );
+        assert_eq!(
+            row("autopause.enabled", true, "true"),
+            gives("autopause.enabled", yes())
+        );
+        assert_eq!(
+            row("workflow.brand_new", false, "[1]"),
+            gives("workflow.brand_new", Some(serde_json::json!([1])))
+        );
+        for (key, shown) in [
+            ("autopause.enabled", "false"),
+            ("git.a.b", "1"),
+            ("not_there", "1"),
+            ("models", "{}"),
+        ] {
+            let refusal = row(key, false, shown).expect_err(key);
+            assert!(refusal.contains(key), "{refusal}");
+            assert!(!refusal.contains("canary"), "{refusal}");
+        }
+    }
+
+    /// `a` must not lift an allowlist everywhere; the command, where the key is typed out,
+    /// can.
+    #[test]
+    fn an_unset_allowlist_row_is_refused() {
+        for config in ["{}", r#"{"capabilities":{"strict_known_registries":null}}"#] {
+            let config = parse_gsd_config(config).unwrap();
+            for shown in [UNSET_LABEL, "null"] {
+                let refusal = ConfigEdit::from_row(&config, STRICT_REGISTRIES, true, shown);
+                let refusal = refusal.unwrap_err();
+                assert!(refusal.contains("config unset"), "{refusal}");
+            }
+        }
+        let config = r#"{"capabilities":{"strict_known_registries":[]}}"#;
+        let config = parse_gsd_config(config).unwrap();
+        assert!(ConfigEdit::from_row(&config, STRICT_REGISTRIES, true, "[]").is_ok());
+        assert!(ConfigEdit::unset(STRICT_REGISTRIES).is_ok());
     }
 
     #[test]

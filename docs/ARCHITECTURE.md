@@ -182,7 +182,7 @@ A typical update cycle proceeds as follows:
 - **`Screen` trait (`src/ui/screens/mod.rs`)** — `handle_key`, `render`, `name`, and
   `handle_mouse`. Implementations live in `src/ui/screens/` (`normal`, `detail`, `help`,
   `add_project`, `create_project`, `delete_confirm`, `enqueue`, `queue_delete_confirm`,
-  `preferences`, `confirm_popup`, `driver*`, `oneoff`, `oneoff_viewer`). Screens return
+  `config_apply_confirm`, `preferences`, `confirm_popup`, `driver*`, `oneoff`, `oneoff_viewer`). Screens return
   `ScreenAction` values (`None`, `Push`, `Replace`, `Pop`, `Quit`, `SetStatusMessage`,
   `SuspendAndEdit`, `DispatchAction`, `ToggleMouseCapture`) to signal navigation and side
   effects without owning the screen stack.
@@ -351,9 +351,9 @@ src/
 ├── main.rs                  binary entry: sync dispatch of driver/task/next/driverctl/taskctl/envelope,
 │                            then tokio runtime, TUI loop
 ├── lib.rs                   re-exports every non-binary module for tests
-├── cli.rs                   clap definitions: add / remove / list / driver / task / next and internal
-│                            envelope / driverctl / taskctl / bridge
-├── driver_cli.rs, task_cli.rs, next_cli.rs, driverctl_cli.rs, taskctl_cli.rs
+├── cli.rs                   clap definitions: add / remove / list / config / driver / task / next and
+│                            internal envelope / driverctl / taskctl / bridge
+├── config_cli.rs, driver_cli.rs, task_cli.rs, next_cli.rs, driverctl_cli.rs, taskctl_cli.rs
 │                            command bodies behind the non-TUI subcommands (binary-side)
 ├── event.rs                 EventBus: the channels, the tick task, the hang-up listener
 ├── input.rs                 terminal reader thread, and which late keys are dropped
@@ -365,6 +365,7 @@ src/
 ├── action.rs                Action enum (all message variants)
 ├── app.rs                   App struct, App::update dispatcher, DetailSubView, filter logic
 ├── config.rs                Config / RegisteredProject / Preferences serde types + I/O
+├── config_apply.rs          one GSD config value for many projects (`config` command, `a` on the Config tab)
 ├── registry.rs              add/remove project validation, auto-register from sessions
 ├── launch_target.rs         resolve the CLI's positional <alias|path> target
 ├── watcher.rs               FileWatcher: a thread around notify-debouncer-full
@@ -421,7 +422,7 @@ src/
         ├── driver*.rs       Driver tab: run list, launch, confirm, steer
         ├── oneoff.rs, oneoff_viewer.rs   one-off popup and live viewer
         ├── add_project.rs, create_project.rs, delete_confirm.rs, enqueue.rs,
-        │   queue_delete_confirm.rs, confirm_popup.rs, preferences.rs
+        │   queue_delete_confirm.rs, config_apply_confirm.rs, confirm_popup.rs, preferences.rs
         ├── render_escape_guard.rs   tests that untrusted text is escaped on every screen
         └── help.rs          Key-binding help overlay
 tests/                       Integration tests (assert_fs against synthetic .planning/ trees,

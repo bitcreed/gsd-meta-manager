@@ -104,6 +104,8 @@ CLI flag definitions live in `src/cli.rs`.
 | `add <path> [alias]` | `path` required, `alias` optional | Canonicalize the path, derive an alias from the directory basename if not provided, and write the entry into `projects`. Fails (exit 1) if the alias already exists. |
 | `remove <alias>` | `alias` required | Remove a registered project by alias. |
 | `list` | (none) | Print the registered projects table to stdout. |
+| `config set <key> <value>` | `--all` or one or more aliases or paths; `--dry-run` | Set one GSD setting in the `.planning/config.json` of each project, through your gsd-tools. One line per project: the current value, the new one and the outcome (`changed`, `already set`, `failed: <reason>`), then the counts. A failing project does not stop the others. `--dry-run` says `would change` and changes nothing. Exit code 0, 1 when a project failed (or would) or the command was refused, 2 for a usage error, such as neither `--all` nor a project. See "One value for every project" below. |
+| `config unset <key>` | the same | Remove the key, so that GSD's default applies. |
 | `task ...` | See "One-off tasks" below | Run, inspect, stop, resume and land one-off agent sessions. |
 | _(no subcommand)_ `[target]` | optional alias or path of a registered project | Launch the TUI, opening the given project directly. A target cannot be combined with a subcommand; to open a project whose alias is a subcommand name (for example `list`), pass its path (`./list`). |
 
@@ -733,12 +735,22 @@ A project save hands the key to `gsd-tools config-set` as a command-line argumen
 
 **How a project save works.** The Config tab never writes `.planning/config.json` itself. It applies your edit to a fresh read of the file, diffs the two, and runs your own gsd-tools (`${CLAUDE_CONFIG_DIR:-~/.claude}/gsd-core`, then `${CODEX_HOME:-~/.codex}/gsd-core`, then an absolute `PATH` entry; never one the project ships) once per changed key: `config-set <key.path> <value>`, `config-set <key.path> null` for a clear, `config-set-model-profile <profile>` for `model_profile`. The children run in the project root with the GSD workstream/session variables removed, under one 3 s budget per edit; afterwards the tab re-reads the file. A save is refused before anything runs when no gsd-tools is installed, `node` is not on `PATH`, `.planning/active-workstream` names a workstream, a value would be retyped (above), or the file no longer parses. A gsd-tools error is shown as `Config NOT saved: <its last stderr line>`, or `Config partly saved (k of n changes): …` when earlier keys already landed. Keys gsd-core does not know (at 1.21.0, for example `context_profile`) fail this way. Global (`d`/`g`) saves still write `$GSD_HOME/.gsd/defaults.json` directly, because gsd-core has no command for that file.
 
+**One value for every project.** `gsd-meta-manager config set <key> <value> --all`, `config unset <key> --all` and `a` on the Config tab give every registered project the same value, or remove the key. `a` takes the selected row as the tab shows it, in the project or the global scope; it first asks, with the number of projects that will change, then works in the background and reports how many changed, had the value and failed. Both use the same code, and each change is the `config-set` call of a normal save, with 15 s per project.
+
+- A project counts as changed only after gsd-tools succeeded and the file, read again, holds the value. A missing or unreadable folder or `config.json` is a failure; the file is never created.
+- The value is read as gsd-tools reads it, and it is refused before any project is touched when the key takes another type (`workflow.auto_prune_state yes`).
+- API keys are refused for more than one project, for setting and for unsetting.
+- Nothing is committed in the projects.
+- `parallelization` is saved as a whole, so its other members are kept. `agent_skills` is unset one agent type after the other. gsd-core refuses whole sections (`workflow`) and families such as `effort`: set their members one by one.
+- `a` does not unset `capabilities.strict_known_registries`, because that would allow capabilities from any source in every project. The command does.
+
 **Logs.** When a `config.json` fails to parse, the log line names only the error category and its line and column, never the offending value.
 
 ## Related files in the repository
 
 - `src/config.rs` — `Config`, `RegisteredProject`, `Preferences`, `HooksConfig` types; `default_path`, `load_config`, `save_config`, `update_config`.
-- `src/cli.rs` — `clap` definitions for `--config`, `add`, `remove`, `list`.
+- `src/cli.rs` — `clap` definitions for `--config`, `add`, `remove`, `list`, `config`.
+- `src/config_apply.rs` — one GSD config value for many projects, behind `config set`, `config unset` and `a` on the Config tab.
 - `src/main.rs` — log directory setup, editor launch, TUI bootstrap.
 - `src/project_creator.rs` — `pre_create` / `post_create` hook execution and `GSD_PROJECT_*` env vars.
 - `src/state_reader/config_json.rs` — separate concern: parses each registered project's own `.planning/config.json` (GSD project config), not the meta-manager's config. `$GSD_HOME/.gsd/defaults.json` is also read here.

@@ -1,5 +1,6 @@
 pub mod ack_confirm;
 pub mod add_project;
+pub mod config_apply_confirm;
 pub mod confirm_popup;
 pub mod create_project;
 pub mod delete_confirm;
