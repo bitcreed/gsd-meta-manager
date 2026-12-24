@@ -518,8 +518,8 @@ impl Renderer {
                 )]
             }
             StreamEvent::UserReplay { text } => {
-                let launcher = AgentRuntime::default().wrap_up_message();
-                if text.trim() == launcher {
+                let runtime = AgentRuntime::default();
+                if [runtime.wrap_up_message(), runtime.pause_message()].contains(&text.trim()) {
                     return Self::block("", "launcher: ", text, "");
                 }
                 self.replays_seen += 1;
