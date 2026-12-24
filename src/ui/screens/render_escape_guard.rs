@@ -1746,6 +1746,19 @@ const DETAIL_TAB_ARRIVAL: &[(&str, bool, &str)] = &[
         "Draws all four `GitLogEntry` fields — populated by 21-23.",
     ),
     (
+        "GitHistory tab, commit pane",
+        true,
+        "The open commit pane: the message pane draws `GitCommitDetail::body` and the \
+         Files pane draws `GitDiffStat::file_stats`. That the identity reaches the Files \
+         pane itself is asserted by \
+         `the_files_pane_of_the_commit_detail_draws_the_identity`.",
+    ),
+    (
+        "GitHistory tab, log failure",
+        true,
+        "With no entries and a `git_error`, the tab draws git's reason and nothing else.",
+    ),
+    (
         "Phases tab with an Owner block",
         true,
         "The Phases tab drawn with `hostile_owner_digest` under the probed alias \
@@ -2051,6 +2064,9 @@ type SubStateArrange = fn(&str, &mut AppContext);
 ///   list and a split pane whose `Block::title` draws `item.dir_name` and whose
 ///   `Paragraph` draws `item.content`. Neither of those two values is drawn at
 ///   all in the collapsed state.
+/// * **GitHistory, commit pane / log failure** — `git_commit_detail` opens the message
+///   and Files panes below the log, and `git_error` replaces the whole tab with git's
+///   reason.
 /// * **Archive, phase list / file list** — `archive_depth` selects between
 ///   three different renders of three different names:
 ///   `archive_milestones` (MilestoneList), `top_level_files[..].name` plus
@@ -2146,6 +2162,40 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
                 .owner_block = view;
         },
     ),
+    // Both take the log entries as their sign of a populated context: `chrome_ctx` has
+    // none, so its baseline draws neither the pane nor the reason.
+    ("GitHistory tab, commit pane", |identity, ctx| {
+        use crate::state_reader::git_ops::{GitCommitDetail, GitDiffStat};
+        ctx.detail_sub_view_per_project
+            .insert(identity.to_string(), crate::app::DetailSubView::GitHistory);
+        let hostile = || crate::text::Untrusted::from_untrusted_source(identity.to_string());
+        let cache = ctx.view_cache.entry(identity.to_string()).or_default();
+        if cache.git_entries.is_empty() {
+            return;
+        }
+        cache.open_git_commit_detail(GitCommitDetail {
+            hash: hostile(),
+            body: vec![hostile()],
+            stat: GitDiffStat {
+                files_changed: 1,
+                insertions: 1,
+                deletions: 0,
+                file_stats: vec![hostile()],
+            },
+        });
+    }),
+    ("GitHistory tab, log failure", |identity, ctx| {
+        ctx.detail_sub_view_per_project
+            .insert(identity.to_string(), crate::app::DetailSubView::GitHistory);
+        let cache = ctx.view_cache.entry(identity.to_string()).or_default();
+        if cache.git_entries.is_empty() {
+            return;
+        }
+        cache.git_entries.clear();
+        cache.git_error = Some(crate::text::Untrusted::from_untrusted_source(
+            identity.to_string(),
+        ));
+    }),
     ("Backlog tab, expanded", |identity, ctx| {
         ctx.detail_sub_view_per_project
             .insert(identity.to_string(), crate::app::DetailSubView::Backlog);
@@ -4629,6 +4679,27 @@ mod tests {
             !without.contains(STATUS_BRANCH_TOKEN),
             "the token is drawn without a status message, so it proves nothing"
         );
+    }
+
+    /// The log rows and the message pane also draw the identity, so the state's arrival
+    /// alone says nothing about the Files pane.
+    #[test]
+    fn the_files_pane_of_the_commit_detail_draws_the_identity() {
+        let clean = clean_identity();
+        let arrange = DETAIL_SUB_STATES
+            .iter()
+            .find(|(label, _)| *label == "GitHistory tab, commit pane")
+            .map(|(_, arrange)| *arrange)
+            .expect("the state is in DETAIL_SUB_STATES");
+        let mut ctx = probe_ctx(&clean);
+        arrange(&clean, &mut ctx);
+        let screen = crate::ui::screens::detail::DetailScreen::new(clean.clone());
+        let text = render_to_text(&screen, &ctx);
+        let (_, files) = text
+            .split_once(" Files ")
+            .unwrap_or_else(|| panic!("no Files pane:\n{text}"));
+        let first_row = files.lines().nth(1).unwrap_or_default();
+        assert!(first_row.contains(&clean), "{first_row:?}\n{text}");
     }
 
     /// **The selected-run view's sites are REACHED** (30-02, T-30-05).

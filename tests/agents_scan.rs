@@ -254,6 +254,33 @@ fn a_worktree_deleted_from_disk_keeps_its_row_with_unknown_counts() {
 }
 
 #[test]
+fn a_worktree_that_left_the_project_keeps_its_row_with_unknown_counts() {
+    let Some((_tmp, root)) = agents_fixture() else {
+        return;
+    };
+    let wt = agent_worktree(&root);
+    let scan = scan_bare(&root);
+    assert_eq!(scan.rows.len(), 1, "{:?}", scan.rows);
+    assert_eq!(scan.rows[0].commits_ahead, Some(0));
+    assert_eq!(scan.rows[0].dirty, Some(0));
+
+    // The worktree's folder becomes a repository of its own, holding the project's
+    // history, so git itself has no reason to fail there.
+    std::fs::remove_file(wt.join(".git")).unwrap();
+    assert!(git(&wt, &["init", "--quiet"]));
+    let source = root.join(".git");
+    let source = source.to_str().expect("a UTF-8 temp path");
+    assert!(git(&wt, &["fetch", "--quiet", source, "HEAD"]));
+    assert!(git(&wt, &["reset", "--hard", "--quiet", "FETCH_HEAD"]));
+
+    let scan = scan_bare(&root);
+    assert_eq!(scan.rows.len(), 1, "the row stays: {:?}", scan.rows);
+    assert_eq!(scan.rows[0].path, wt);
+    assert_eq!(scan.rows[0].commits_ahead, None, "not read");
+    assert_eq!(scan.rows[0].dirty, None, "not read");
+}
+
+#[test]
 fn a_ledger_file_confirms_the_plan() {
     let Some((_tmp, root)) = agents_fixture() else {
         return;

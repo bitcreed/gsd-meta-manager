@@ -222,6 +222,11 @@ leaves unread does not block the push; it is reported as `not scanned: ...` with
 reason, and recorded in `state.json` and in the `push` line of `LOG.md` (where binary files are
 counted too).
 
+The dashboard reads an agent worktree only when the worktree's `.git` file leads into the project's
+own git directory and the worktree has no git configuration of its own (`config.worktree`, which git
+reads only in a repository that sets `extensions.worktreeConfig`). Otherwise its commit and change
+counts show `?`.
+
 **Large checkouts.** The nested-repository walk visits at most 1,000,000 directory entries. A
 checkout that exceeds it is scanned only in part. That is reported as `scan-truncated` and parks
 the push when the walk was complete at launch (the agent made the checkout that large). When the

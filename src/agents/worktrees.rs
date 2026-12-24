@@ -5,9 +5,9 @@
 //! **Read-only, and every git call goes through `git_ops`.** This file builds
 //! no git command of its own; it asks [`git_ops::worktree_list_porcelain`],
 //! [`git_ops::commits_ahead`], [`git_ops::dirty_count`] and
-//! [`git_ops::log_subjects`], which all route
-//! through `git_read_raw` and therefore carry `--no-optional-locks` plus
-//! `GIT_OPTIONAL_LOCKS=0` (D-B02). A live agent owns these worktrees; a read
+//! [`git_ops::worktree_log_subjects`]. All of them carry `--no-optional-locks` plus
+//! `GIT_OPTIONAL_LOCKS=0` (D-B02), and the last three read only a worktree that belongs
+//! to the project's own repository (`git_ops::git_worktree_command`). A live agent owns these worktrees; a read
 //! that refreshed one of their indexes would be the observer perturbing the run
 //! it observes.
 //!
@@ -513,17 +513,20 @@ pub fn scan_worktrees(project_root: &Path) -> CoreScan {
 /// Commits ahead of `base_sha` and the dirty-file count for one worktree.
 ///
 /// Both `None` for a `prunable` worktree, whose directory git already says is
-/// gone — the helpers are not called for it (D-C16). A git failure for one
-/// worktree affects only that worktree's counts.
+/// gone — the helpers are not called for it (D-C16) — and for a worktree that is not
+/// `project_root`'s own, which git is never run in. A git failure for one worktree
+/// affects only that worktree's counts.
 pub(crate) fn worktree_counts(
+    project_root: &Path,
     worktree: &CoreWorktree,
     base_sha: Option<&str>,
 ) -> (Option<u32>, Option<u32>) {
     if worktree.prunable {
         return (None, None);
     }
-    let ahead = base_sha.and_then(|base| git_ops::commits_ahead(&worktree.path, base));
-    let dirty = git_ops::dirty_count(&worktree.path);
+    let ahead =
+        base_sha.and_then(|base| git_ops::commits_ahead(project_root, &worktree.path, base));
+    let dirty = git_ops::dirty_count(project_root, &worktree.path);
     (ahead, dirty)
 }
 
@@ -535,13 +538,19 @@ const COMMIT_SCOPE_SUBJECTS: u32 = 50;
 /// (`waves::commit_scope_plan`).
 ///
 /// Empty for a `prunable` worktree (its directory is gone), and whenever
-/// `git_ops::log_subjects` refuses the range (a base that is not a full hex
-/// sha never reaches argv) or git fails.
-pub(crate) fn commit_subjects(worktree: &CoreWorktree, base_sha: &str) -> Vec<String> {
+/// `git_ops::worktree_log_subjects` refuses the worktree (it is not `project_root`'s
+/// own) or the range (a base that is not a full hex sha never reaches argv), or git
+/// fails.
+pub(crate) fn commit_subjects(
+    project_root: &Path,
+    worktree: &CoreWorktree,
+    base_sha: &str,
+) -> Vec<String> {
     if worktree.prunable {
         return Vec::new();
     }
-    git_ops::log_subjects(
+    git_ops::worktree_log_subjects(
+        project_root,
         &worktree.path,
         &format!("{base_sha}..HEAD"),
         COMMIT_SCOPE_SUBJECTS,

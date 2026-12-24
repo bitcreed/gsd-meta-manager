@@ -451,9 +451,16 @@ fn parse_review_disposition(content: &str) -> Option<ReviewDisposition> {
 /// else: the open never blocks (a FIFO named like an artifact cannot park the
 /// reader) and anything but a regular file is an error, as a directory already was.
 /// At most [`READ_TEXT_CAP`] bytes are read: a larger file is an error, so a hostile
-/// project cannot make the reader allocate without bound (WR-03). Symlinks are
-/// followed, as before.
+/// project cannot make the reader allocate without bound. Symlinks are followed.
+///
+/// For documents that grow with a project use [`read_document`].
 pub(crate) fn read_text_file(path: impl AsRef<Path>) -> std::io::Result<String> {
+    read_text_file_capped(path, READ_TEXT_CAP)
+}
+
+/// [`read_text_file`] with a cap of the caller's choice: exactly `cap` bytes are read,
+/// one byte more is an error.
+pub(crate) fn read_text_file_capped(path: impl AsRef<Path>, cap: u64) -> std::io::Result<String> {
     use std::io::Read;
     let path = path.as_ref();
     #[cfg(unix)]
@@ -478,15 +485,15 @@ pub(crate) fn read_text_file(path: impl AsRef<Path>) -> std::io::Result<String> 
     let too_large =
         || std::io::Error::new(std::io::ErrorKind::InvalidInput, "larger than the read cap");
     let len = file.metadata()?.len();
-    if len > READ_TEXT_CAP {
+    if len > cap {
         return Err(too_large());
     }
     // The length can grow after the check: bound the read itself too. Sized up
     // front, because `Take` gives `read_to_string` no hint and growing the buffer
     // cost more than reading the file (quick 261222-ih3).
     let mut text = String::with_capacity(len as usize + 1);
-    file.take(READ_TEXT_CAP + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > READ_TEXT_CAP {
+    file.take(cap + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > cap {
         return Err(too_large());
     }
     Ok(text)
@@ -494,6 +501,17 @@ pub(crate) fn read_text_file(path: impl AsRef<Path>) -> std::io::Result<String> 
 
 /// The most [`read_text_file`] reads: 1 MiB, the cap of the owner-items reader.
 const READ_TEXT_CAP: u64 = 1 << 20;
+
+/// [`read_text_file`] for the documents that grow with a project, under
+/// [`DOCUMENT_READ_CAP`].
+pub(crate) fn read_document(path: impl AsRef<Path>) -> std::io::Result<String> {
+    read_text_file_capped(path, DOCUMENT_READ_CAP)
+}
+
+/// The most [`read_document`] reads of STATE.md, ROADMAP.md, a queue file or a backlog
+/// item: 16 MiB, out of reach of a real one. Real STATE.md files come close to 1 MiB, and
+/// a queue that reads as empty is overwritten by the next save.
+pub(crate) const DOCUMENT_READ_CAP: u64 = 16 << 20;
 
 /// The sorted-first ledger in `names`, read through the cap and counted.
 /// Every failure mode — none, unreadable, no rows — is `None`.
@@ -2458,6 +2476,22 @@ impl<'a> PhaseListings<'a> {
         })
     }
 
+    /// Whether any phase directory, active or archived, holds a regular file `name`.
+    pub(super) fn any_dir_holds(&self, name: &str) -> bool {
+        let phases = self.planning_dir.join("phases");
+        let holds = |parent: &Path, dirs: &[String]| {
+            dirs.iter().any(|dir| {
+                std::fs::symlink_metadata(parent.join(dir).join(name))
+                    .is_ok_and(|meta| meta.is_file())
+            })
+        };
+        holds(&phases, self.live())
+            || self
+                .archived()
+                .iter()
+                .any(|(milestone, dirs)| holds(milestone, dirs))
+    }
+
     /// Where the phase lives: `phases/` first, then each archived milestone. An
     /// ambiguous listing ends the search, as findPhaseInternal's does
     /// (`phase-locator.cts:703`). `select` picks from one listing; it gets the
@@ -2749,6 +2783,12 @@ mod tests {
             read_text_file(&sparse).is_err(),
             "a sparse giant is refused"
         );
+
+        // The same edge at a cap of the caller's choice.
+        let small = dir.path().join("small.md");
+        fs::write(&small, "x".repeat(10)).unwrap();
+        assert_eq!(read_text_file_capped(&small, 10).unwrap().len(), 10);
+        assert!(read_text_file_capped(&small, 9).is_err());
     }
 
     #[test]

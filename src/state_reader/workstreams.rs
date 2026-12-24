@@ -12,10 +12,9 @@
 //! recursion guard (added in plan 8 task 2) that skips workstream loading when the
 //! dir is already inside a `workstreams/` parent, bounding depth to one level.
 
-use super::disk_status::DiskStatus;
+use super::disk_status::{read_text_file, read_text_file_capped, DiskStatus};
 use super::phase_num::PhaseNum;
 use chrono::{DateTime, Duration, Utc};
-use std::io::Read;
 use std::path::Path;
 
 /// How long a [`MilestoneClaim`] stays live without a heartbeat: GSD's own
@@ -76,12 +75,8 @@ fn read_milestone_claim_with(
     planning_dir: &Path,
     identity: &super::phase_identity::IdentityContext,
 ) -> Option<MilestoneClaim> {
-    let mut text = String::new();
-    std::fs::File::open(planning_dir.join("milestone.lock"))
-        .ok()?
-        .take(MILESTONE_LOCK_READ_CAP)
-        .read_to_string(&mut text)
-        .ok()?;
+    let lock = planning_dir.join("milestone.lock");
+    let text = read_text_file_capped(lock, MILESTONE_LOCK_READ_CAP).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let object = value.as_object()?;
     // The workstream's own convention: an M-NN claim (`"3-02"`) names that
@@ -365,7 +360,7 @@ impl ScopedPhase<'_> {
 pub fn load_workstreams(planning_dir: &Path) -> Vec<WorkstreamState> {
     let ws_root = planning_dir.join("workstreams");
 
-    let active_name = std::fs::read_to_string(planning_dir.join("active-workstream"))
+    let active_name = read_text_file(planning_dir.join("active-workstream"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());

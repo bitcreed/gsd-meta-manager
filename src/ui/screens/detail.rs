@@ -4620,31 +4620,7 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
     if new_view == DetailSubView::GitHistory {
         let cache = ctx.view_cache.entry(alias.to_string()).or_default();
         if cache.git_entries.is_empty() && !cache.loading_git {
-            cache.loading_git = true;
-            if let (Some(project), Some(tx)) = (ctx.config.projects.get(alias), &ctx.event_tx) {
-                let tx = tx.clone();
-                let project_path = project.path.clone();
-                let alias_owned = alias.to_string();
-                let planning_only = cache.git_planning_only;
-                tokio::spawn(async move {
-                    match git_ops::load_git_log(&project_path, planning_only, 50).await {
-                        Ok(entries) => {
-                            let _ = tx.send(Action::GitLogLoaded {
-                                alias: alias_owned,
-                                entries,
-                                planning_only,
-                            });
-                        }
-                        Err(_) => {
-                            let _ = tx.send(Action::GitLogLoaded {
-                                alias: alias_owned,
-                                entries: Vec::new(),
-                                planning_only,
-                            });
-                        }
-                    }
-                });
-            }
+            load_git_log(ctx, alias);
         }
     }
 
@@ -4719,6 +4695,36 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
     }
 
     ScreenAction::None
+}
+
+/// Load the Git tab's log in the background. The one place that does: the tab shows its
+/// loading state until [`Action::GitLogLoaded`] brings the commits or the reason of the
+/// failure, which also goes to the log file.
+fn load_git_log(ctx: &mut AppContext, alias: &str) {
+    let cache = ctx.view_cache.entry(alias.to_string()).or_default();
+    cache.loading_git = true;
+    cache.git_error = None;
+    let (Some(project), Some(tx)) = (ctx.config.projects.get(alias), &ctx.event_tx) else {
+        return;
+    };
+    let tx = tx.clone();
+    let project_path = project.path.clone();
+    let alias = alias.to_string();
+    let planning_only = cache.git_planning_only;
+    tokio::spawn(async move {
+        let log = git_ops::load_git_log(&project_path, planning_only, 50)
+            .await
+            .map_err(|error| {
+                let reason = Untrusted::from_untrusted_source(error.to_string());
+                tracing::warn!("git log failed for {}: {}", shown(&alias), reason.shown());
+                reason
+            });
+        let _ = tx.send(Action::GitLogLoaded {
+            alias,
+            log,
+            planning_only,
+        });
+    });
 }
 
 /// The Docs tab was opened before the project's state arrived (quick 261222-ih3):
@@ -6359,33 +6365,7 @@ impl Screen for DetailScreen {
                 cache.git_entries.clear();
                 cache.close_git_commit_detail();
                 cache.git_selected = 0;
-                cache.loading_git = true;
-                if let (Some(project), Some(tx)) =
-                    (ctx.config.projects.get(&self.alias), &ctx.event_tx)
-                {
-                    let tx = tx.clone();
-                    let project_path = project.path.clone();
-                    let alias = self.alias.clone();
-                    let planning_only = cache.git_planning_only;
-                    tokio::spawn(async move {
-                        match git_ops::load_git_log(&project_path, planning_only, 50).await {
-                            Ok(entries) => {
-                                let _ = tx.send(Action::GitLogLoaded {
-                                    alias,
-                                    entries,
-                                    planning_only,
-                                });
-                            }
-                            Err(_) => {
-                                let _ = tx.send(Action::GitLogLoaded {
-                                    alias,
-                                    entries: Vec::new(),
-                                    planning_only,
-                                });
-                            }
-                        }
-                    });
-                }
+                load_git_log(ctx, &self.alias);
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
@@ -8077,6 +8057,13 @@ impl DetailScreen {
             return;
         }
 
+        if let Some(reason) = &cache.git_error {
+            let msg = Paragraph::new(format!("git log failed: {}", reason.shown()))
+                .wrap(Wrap { trim: true });
+            frame.render_widget(msg, inner);
+            return;
+        }
+
         if cache.git_entries.is_empty() {
             let msg = Paragraph::new("  No commits found (or not a git repository)");
             frame.render_widget(msg, inner);
@@ -8297,7 +8284,7 @@ impl DetailScreen {
                     let mut diff_lines: Vec<Line> = stat
                         .file_stats
                         .iter()
-                        .map(|s| Line::from(format!("  {}", s)))
+                        .map(|s| Line::from(format!("  {}", s.shown())))
                         .collect();
 
                     // Summary line with colored insertions/deletions
@@ -24284,7 +24271,7 @@ mod tests {
                 files_changed: 1,
                 insertions: 2,
                 deletions: 1,
-                file_stats: vec![" src/probe_file.rs | 3 ++-".to_string()],
+                file_stats: vec![field(" src/probe_file.rs | 3 ++-")],
             },
         });
         cache.git_commit_scroll = scroll;
@@ -24388,6 +24375,25 @@ mod tests {
             !row.contains("Claude Opus 5"),
             "the co-author column is dropped rather than clipped mid-name: {row:?}"
         );
+    }
+
+    #[test]
+    fn a_failed_git_log_shows_its_reason() {
+        let (screen, mut ctx) = git_rows_fixture(&[]);
+        let drawn = render_detail_sized(&screen, &ctx, 120, 30);
+        assert!(drawn.contains("No commits found"), "{drawn}");
+
+        // Longer than the pane is wide: its end must be readable too.
+        let reason = format!("fatal: {}the end", "a damaged ref, ".repeat(10));
+        ctx.view_cache.get_mut(TEST_ALIAS).unwrap().git_error =
+            Some(Untrusted::from_untrusted_source(reason));
+        let drawn = render_detail_sized(&screen, &ctx, 120, 30);
+        assert!(
+            drawn.contains("git log failed: fatal: a damaged"),
+            "{drawn}"
+        );
+        assert!(drawn.contains("the end"), "{drawn}");
+        assert!(!drawn.contains("No commits found"), "{drawn}");
     }
 
     #[test]
@@ -37716,7 +37722,7 @@ mod tests {
                     files_changed: 1,
                     insertions: 2,
                     deletions: 1,
-                    file_stats: vec![" src/probe_file.rs | 3 ++-".to_string()],
+                    file_stats: vec![field(" src/probe_file.rs | 3 ++-")],
                 },
             });
         }

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use super::disk_status::read_document;
 use crate::text::Untrusted;
 
 /// One `999.*` directory under a project's `.planning/phases/`.
@@ -260,7 +261,7 @@ pub fn load_backlog_content(planning_dir: &Path, dir_name: &str) -> Option<Strin
     let mut parts: Vec<String> = Vec::new();
 
     let roadmap_entry = parse_backlog_dir_name(dir_name).and_then(|(number, _)| {
-        let roadmap = std::fs::read_to_string(planning_dir.join("ROADMAP.md")).ok()?;
+        let roadmap = read_document(planning_dir.join("ROADMAP.md")).ok()?;
         super::roadmap_md::phase_section(&roadmap, &number)
     });
     parts.extend(roadmap_entry);
@@ -282,7 +283,7 @@ fn dir_md_parts(planning_dir: &Path, dir_name: &str) -> Vec<String> {
     md_files(&item_dir)
         .into_iter()
         .filter_map(|md_path| {
-            let body = std::fs::read_to_string(&md_path).ok()?;
+            let body = read_document(&md_path).ok()?;
             let name = md_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -305,7 +306,7 @@ fn dir_md_parts(planning_dir: &Path, dir_name: &str) -> Vec<String> {
 /// cleans and bounds it.
 pub fn backlog_dispatch_entry(planning_dir: &Path, dir_name: &str) -> Option<String> {
     let section = parse_backlog_dir_name(dir_name).and_then(|(number, _)| {
-        let roadmap = std::fs::read_to_string(planning_dir.join("ROADMAP.md")).ok()?;
+        let roadmap = read_document(planning_dir.join("ROADMAP.md")).ok()?;
         super::roadmap_md::phase_section(&roadmap, &number)
     });
     if section.is_some() {
@@ -338,7 +339,7 @@ pub fn backlog_edit_target(
 ) -> Option<(PathBuf, Option<usize>)> {
     let roadmap_path = planning_dir.join("ROADMAP.md");
     let roadmap_line = parse_backlog_dir_name(dir_name).and_then(|(number, _)| {
-        let roadmap = std::fs::read_to_string(&roadmap_path).ok()?;
+        let roadmap = read_document(&roadmap_path).ok()?;
         super::roadmap_md::phase_section_line(&roadmap, &number)
     });
     match roadmap_line {
@@ -350,7 +351,7 @@ pub fn backlog_edit_target(
 /// Find the first .md file in a directory and extract its first `# heading`.
 fn find_first_heading(dir: &Path) -> Option<String> {
     let md_path = find_first_md_file(dir)?;
-    let content = std::fs::read_to_string(md_path).ok()?;
+    let content = read_document(md_path).ok()?;
     for line in content.lines() {
         let trimmed = line.trim();
         if let Some(heading) = trimmed.strip_prefix("# ") {

@@ -1025,6 +1025,9 @@ pub struct ProjectViewCache {
     /// metrics the last render recorded.
     pub backlog_scroll: u16,
     pub git_entries: Vec<GitLogEntry>,
+    /// Why the last load of the log failed. `None` after a load that succeeded and while
+    /// one runs.
+    pub git_error: Option<crate::text::Untrusted>,
     pub git_selected: usize,
     pub git_planning_only: bool,
     /// The selected commit's message AND file stat — **and its presence IS
