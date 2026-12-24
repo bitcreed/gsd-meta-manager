@@ -2199,8 +2199,11 @@ mod tests {
     /// the first assertion green while certifying nothing.
     #[test]
     fn the_interpreter_census_does_not_report_the_module_that_builds_its_needle() {
-        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sites = interpreter_program_sites(&base.join("src").join("text.rs"));
+        let own = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/text.rs");
+        let text = std::fs::read_to_string(&own).expect("this module's own source");
+        let lines: Vec<(usize, String)> = (1..).zip(text.lines().map(str::to_string)).collect();
+        assert!(!lines.is_empty(), "nothing to scan in {own:?}");
+        let sites = interpreter_sites_in("src/text.rs", &lines);
         assert!(
             sites.is_empty(),
             "the census reported its own module at {sites:?}. The needle must \
