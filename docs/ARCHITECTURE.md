@@ -125,8 +125,8 @@ A typical update cycle proceeds as follows:
    - `EventBus::spawn_tick` fires `Action::Tick` every 250ms (`spawn_tick(250)` in `main.rs`) into
      a channel with one slot, so a stall leaves one tick behind and not one per 250ms.
 2. **Main loop receives the message.** `run_tui_loop` in `main.rs` calls `main_loop::pump`,
-   whose `tokio::select!` is `biased;`: input first, then actions, then the tick, then a 16ms
-   redraw timer (`REDRAW_INTERVAL`). One call applies what is queued, each kind within a time box,
+   whose `tokio::select!` is `biased;`: input first, then actions, then the tick, then a
+   redraw timer (`REDRAW_INTERVAL`, one second), which fires only when no tick comes. One call applies what is queued, each kind within a time box,
    and the loop draws once afterwards. Waiting input ends the batch of actions, so a key never
    queues behind background traffic.
 3. **State is mutated.** `App::update` matches the action variant and either mutates `AppContext`

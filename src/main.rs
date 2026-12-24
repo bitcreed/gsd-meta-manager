@@ -535,9 +535,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 }
             };
             // Keep the 250ms tick. It drives the 20-tick session poll and the
-            // 3s status-message expiry; `pump`'s 16ms redraw interval is a
-            // separate concern and purely additive. Removing this would
-            // silently break session detection.
+            // 3s status-message expiry, and it is what wakes an idle loop: `pump`'s
+            // redraw timer is only the backstop for when no tick comes. Removing
+            // this would silently break session detection.
             event_bus.spawn_tick(250);
             #[cfg(unix)]
             event_bus.spawn_hang_up_listener();

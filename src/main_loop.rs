@@ -39,9 +39,10 @@ use tokio::sync::mpsc;
 
 /// How long [`pump`] waits with nothing to do before returning on its own.
 ///
-/// ~60Hz. This is the arm that lets the loop make progress with no message at
-/// all. Also an untuned starting value (A6).
-pub const REDRAW_INTERVAL: Duration = Duration::from_millis(16);
+/// Longer than the 250 ms tick, which normally wakes the loop first. So an idle app
+/// rests, and this timer is only the backstop that lets the loop make progress when no
+/// tick comes.
+pub const REDRAW_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long one [`pump`] call keeps applying queued messages of one kind before it
 /// returns for a frame. A single slow message can still take longer.
