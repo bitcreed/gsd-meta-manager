@@ -1,7 +1,7 @@
 use super::phase_identity::{custom_fold, is_clean_id, is_custom_shaped, ScanMode};
 use super::phase_num::{phase_key, PhaseIdConvention, PhaseNum};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -819,6 +819,8 @@ fn parse_bracket_depends_on(text: &str, own_number: &str) -> Vec<String> {
 ///   are still counted — but **every line of a closed-milestone collapse is
 ///   skipped** ([`closed_milestone_lines`], GSD's own rule): those phases are
 ///   shipped history and go to [`parse_shipped_phases`] instead.
+/// - a struck checklist line (`- [x] ~~**Phase 4: Title**~~`) retires its phase:
+///   neither the line nor the phase's detail heading is listed ([`retired_id`])
 /// - lines inside fenced code are ignored: a fenced example neither opens an
 ///   entry nor ends one nor counts as a plan item (gsd-core #5880, v1.22.0).
 ///
@@ -1128,6 +1130,8 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
     let fenced = fenced_line_mask(&lines);
     let in_region = |i: usize| closed[i] == (region == Region::Closed);
     let mut phases: Vec<RoadmapPhase> = Vec::new();
+    // The phases with a checklist line that is not struck.
+    let mut listed: HashSet<String> = HashSet::new();
     // Custom naming adds a pass beside the numeric recognizers (never instead).
     let custom = mode.custom.then(|| CustomScan::new(&lines, &fenced));
 
@@ -1143,6 +1147,9 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
         let Some(mut phase) = recognized.phase else {
             continue;
         };
+        if recognized.shape == EntryShape::Checklist {
+            listed.insert(merge_key(&phase.number, mode.custom));
+        }
 
         // Scan subsequent lines for plan items. `<details>`/`</details>`/
         // `<summary>` lines match no recognizer, so inside one region they
@@ -1197,7 +1204,26 @@ fn parse_phases_in_region(content: &str, region: Region, mode: ScanMode) -> Vec<
         phases.push(phase);
     }
 
-    merge_duplicate_phases(phases, mode.custom)
+    let mut merged = merge_duplicate_phases(phases, mode.custom);
+    if region == Region::Current {
+        // Retiring a phase strikes its checklist line and leaves its detail
+        // heading as it was; gsd-core leaves such a phase out of its totals. A
+        // phase that also has a checklist line of its own is live: its number
+        // was used again.
+        let retired: HashSet<String> = lines
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| in_region(*i) && !fenced[*i])
+            .filter_map(|(_, line)| {
+                retired_id(line, convention)
+                    .or_else(|| custom.as_ref().and_then(|c| c.retired_id(line)))
+            })
+            .map(|id| merge_key(&id, mode.custom))
+            .filter(|key| !listed.contains(key))
+            .collect();
+        merged.retain(|p| !retired.contains(&merge_key(&p.number, mode.custom)));
+    }
+    merged
 }
 
 /// A plan-checklist item, `- [x] 07.1-01-PLAN.md …` or a bare `- [ ] PLAN.md`.
@@ -1232,6 +1258,15 @@ fn plan_checklist_re(convention: PhaseIdConvention) -> &'static Regex {
         }
     }
     })
+}
+
+/// The key two spellings of one phase share, see [`merge_duplicate_phases`].
+fn merge_key(number: &str, custom: bool) -> String {
+    if custom && is_custom_shaped(number) {
+        custom_fold(number)
+    } else {
+        phase_key(number)
+    }
 }
 
 /// Collapse repeated sightings of the same phase number into one entry.
@@ -1278,11 +1313,7 @@ fn merge_duplicate_phases(phases: Vec<RoadmapPhase>, custom: bool) -> Vec<Roadma
     let mut index: HashMap<String, usize> = HashMap::new();
 
     for phase in phases {
-        let key = if custom && is_custom_shaped(&phase.number) {
-            custom_fold(&phase.number)
-        } else {
-            super::phase_num::phase_key(&phase.number)
-        };
+        let key = merge_key(&phase.number, custom);
         match index.get(&key) {
             Some(&at) => {
                 let existing = &mut merged[at];
@@ -3809,6 +3840,46 @@ Plans:
 
         let custom = "### Phase AUTH: Login ~~soon~~\n";
         assert_eq!(numbers_of(&parse_roadmap_phases(custom, CUSTOM)), ["AUTH"]);
+    }
+
+    #[test]
+    fn a_struck_checklist_line_retires_the_phase_of_an_intact_detail_heading() {
+        // gsd-core 1.24.0 `state json`: total_phases 2 for the first shape.
+        for struck in [
+            "- [x] ~~**Phase 2: Two**~~ - folded into Phase 1",
+            "- [x] ~~Phase 02~~ - folded into Phase 1",
+        ] {
+            let roadmap = format!(
+                "## Phases\n\n- [ ] **Phase 1: One** - a\n{struck}\n\
+                 - [ ] **Phase 3: Three** - c\n\n## Phase Details\n\n\
+                 ### Phase 1: One\n\n### Phase 2: Two\n\n### Phase 3: Three\n"
+            );
+            let phases = parse_roadmap_phases(&roadmap, PhaseIdConvention::Legacy);
+            assert_eq!(numbers_of(&phases), ["1", "3"], "{struck}");
+        }
+
+        // The number of a retired phase that is used again is a live phase.
+        let reused = "- [x] ~~**Phase 2: Old**~~ - dropped\n- [ ] **Phase 2: New** - n\n\n\
+            ### Phase 2: New\n";
+        let phases = parse_roadmap_phases(reused, PhaseIdConvention::Legacy);
+        assert_eq!(numbers_of(&phases), ["2"]);
+        assert_eq!(phases[0].name, "New");
+
+        // A fenced example retires nothing.
+        let fenced = "```\n- [x] ~~**Phase 2: Two**~~\n```\n\n### Phase 2: Two\n";
+        let phases = parse_roadmap_phases(fenced, PhaseIdConvention::Legacy);
+        assert_eq!(numbers_of(&phases), ["2"]);
+
+        let custom = "- [x] ~~**Phase AUTH: Login**~~\n\n### Phase AUTH: Login\n\n\
+            ### Phase API: Calls\n";
+        assert_eq!(numbers_of(&parse_roadmap_phases(custom, CUSTOM)), ["API"]);
+
+        let bracket = "- [x] ~~**[GSD.02] 05: Five**~~\n\n### [GSD.02] 05: Five\n\n\
+            ### [GSD.02] 06: Six\n";
+        assert_eq!(
+            numbers_of(&parse_roadmap_phases(bracket, BRACKET)),
+            ["GSD.02-06"]
+        );
     }
 
     #[test]
