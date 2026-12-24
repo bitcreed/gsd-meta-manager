@@ -236,6 +236,20 @@ fn custom_checklist_re() -> &'static Regex {
     })
 }
 
+/// [`retired_id`] for a custom token. Group 1 is the token, which ends at
+/// emphasis or strike marks as well.
+fn custom_retired_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(&format!(
+            r"{open}~~[ \t]*(?:{bold})?Phase\s+([^ \t:\n*~]+).*?~~",
+            open = phase_entry_open("[-*]", false),
+            bold = PHASE_ENTRY_BOLD_OPEN,
+        ))
+        .unwrap()
+    })
+}
+
 /// The plan-row grammar of a custom phase: `- [x] AUTH-01-PLAN.md`. Groups:
 /// 1=checkbox, 2=the stem before `-NN-PLAN.md`.
 fn custom_plan_row_re() -> &'static Regex {
@@ -267,9 +281,8 @@ impl CustomScan {
     /// A custom heading as a phase entry, or `None`.
     fn heading(&self, line: &str) -> Option<RecognizedLine> {
         let (number, name) = custom_heading(line, false)?;
-        let retired = line.contains("~~");
         Some(RecognizedLine {
-            phase: (!retired).then(|| RoadmapPhase {
+            phase: Some(RoadmapPhase {
                 number,
                 name,
                 description: String::new(),
@@ -290,11 +303,17 @@ impl CustomScan {
         self.declared.get(&custom_fold(&id)).cloned()
     }
 
+    /// The declared custom id a struck checklist bullet retires.
+    fn retired_id(&self, line: &str) -> Option<String> {
+        let caps = custom_retired_re().captures(line)?;
+        self.declared.get(&custom_fold(&caps[1])).cloned()
+    }
+
     /// A checklist bullet naming a declared custom id: its status only.
     fn checklist(&self, line: &str) -> Option<RecognizedLine> {
         let caps = custom_checklist_re().captures(line)?;
         let number = self.declared.get(&custom_fold(&caps[3]))?.clone();
-        let retired = caps.get(2).is_some() || line.contains("~~");
+        let retired = self.retired_id(line).is_some();
         Some(RecognizedLine {
             phase: (!retired).then(|| RoadmapPhase {
                 number,
@@ -833,7 +852,7 @@ enum EntryShape {
     Bare,
 }
 
-/// A recognized phase line. `phase` is `None` for a retired (`~~`) or
+/// A recognized phase line. `phase` is `None` for a retired ([`retired_id`]) or
 /// sentinel entry: it is not returned, yet it still ends the entry above.
 struct RecognizedLine {
     phase: Option<RoadmapPhase>,
@@ -866,6 +885,32 @@ fn phase_entry_open(markers: &str, capture_box: bool) -> String {
 /// The bold wrapper's opening token and the gap after it: `**` or `__`, then
 /// spaces/tabs (`- [ ] ** Phase 6: X**` is an entry).
 const PHASE_ENTRY_BOLD_OPEN: &str = r"(?:\*\*|__)[ \t]*";
+
+/// The id of the phase a checklist line retires: the struck text starts with the
+/// phase reference (`- [x] ~~**Phase 04: Delta**~~ - folded`, `- [x] ~~Phase
+/// 04~~`), with an optional bold opening before it. `None` for every other line.
+///
+/// gsd-core's rule (`extractRetiredPhaseNumbers`, `src/state.cts`): only a struck
+/// phase reference retires a phase. Struck prose in a name or a description, and a
+/// struck reference to another phase later on the line, retire nothing.
+fn retired_id(line: &str, convention: PhaseIdConvention) -> Option<String> {
+    static RE: [OnceLock<Regex>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    if !line.contains("~~") {
+        return None;
+    }
+    let re = per_convention(&RE, convention, |id| {
+        format!(
+            r"{open}~~[ \t]*(?:{bold})?{intro}({id}).*?~~",
+            open = phase_entry_open("[-*]", false),
+            bold = PHASE_ENTRY_BOLD_OPEN,
+            intro = phase_intro(convention),
+            id = id
+        )
+    });
+    let caps = re.captures(line)?;
+    let number = bracket_number(convention, line, &caps, 1)?;
+    Some(number.trim_end_matches(['.', ',']).to_string())
+}
 
 /// R1, the original bold checklist grammar. Groups: 1=checkbox,
 /// 2=strike-open (`~~`), 3=id, 4=name, 5=strike-close (`~~`), 6=description.
@@ -976,8 +1021,7 @@ fn recognize_phase_line(
     };
 
     if let Some(caps) = checklist_re(convention).captures(line) {
-        // Strikethrough (`~~...~~`) marks a retired phase → exclude entirely.
-        let retired = caps.get(2).is_some() || caps.get(5).is_some() || line.contains("~~");
+        let retired = retired_id(line, convention).is_some();
         let Some(number) = bracket_number(convention, line, &caps, 3) else {
             return Some(dropped(EntryShape::Checklist));
         };
@@ -992,7 +1036,7 @@ fn recognize_phase_line(
         ));
     }
     if let Some(caps) = bold_checkbox_re(convention).captures(line) {
-        let retired = caps.get(2).is_some() || caps.get(5).is_some() || line.contains("~~");
+        let retired = retired_id(line, convention).is_some();
         let (tags, description, tally) = split_bold_tail(&caps[6]);
         let mut name = caps[4].trim().to_string();
         for tag in tags {
@@ -1013,7 +1057,7 @@ fn recognize_phase_line(
         ));
     }
     if let Some(caps) = plain_checkbox_re(convention).captures(line) {
-        let retired = caps.get(2).is_some() || line.contains("~~");
+        let retired = retired_id(line, convention).is_some();
         let (name, description, tally) = split_summary_rest(&caps[4]);
         let Some(number) = bracket_number(convention, line, &caps, 3) else {
             return Some(dropped(EntryShape::Checklist));
@@ -1038,7 +1082,7 @@ fn recognize_phase_line(
             caps[2].trim().to_string(),
             String::new(),
             false,
-            line.contains("~~"),
+            false,
             None,
             EntryShape::Heading,
         ));
@@ -1055,7 +1099,7 @@ fn recognize_phase_line(
                 name,
                 description,
                 completed,
-                line.contains("~~"),
+                false,
                 tally,
                 EntryShape::Bare,
             ));
@@ -1491,7 +1535,7 @@ fn split_bold_tail(tail: &str) -> (Vec<String>, String, Option<PlanTally>) {
 /// `completed` comes from the checkbox; a bare line is complete iff its tally
 /// says so, a heading iff it lists plans and all are checked. Plan counts are
 /// the per-field max of the line's tally and the plan items listed below it.
-/// Retired (`~~`) and sentinel ids are excluded. Duplicates merge as in
+/// Retired ([`retired_id`]) and sentinel ids are excluded. Duplicates merge as in
 /// [`parse_roadmap_phases`].
 pub fn parse_shipped_phases(content: &str, mode: impl Into<ScanMode>) -> Vec<RoadmapPhase> {
     parse_phases_in_region(content, Region::Closed, mode.into())
@@ -1673,7 +1717,7 @@ pub fn parse_planned_build_phases(content: &str, mode: impl Into<ScanMode>) -> V
             continue;
         };
         let number = caps[1].trim_end_matches(['.', ',']).to_string();
-        if line.contains("~~") || is_sentinel_phase(&number) {
+        if is_sentinel_phase(&number) {
             continue;
         }
         let mut phase = RoadmapPhase {
@@ -3741,6 +3785,30 @@ Plans:
         assert_eq!(phases[0].number, "1");
         assert_eq!(phases[1].number, "2");
         assert!(phases.iter().all(|p| p.number != "7" && p.number != "8"));
+    }
+
+    #[test]
+    fn struck_words_on_a_phase_line_retire_nothing() {
+        let roadmap = "- [ ] **Phase 5: New One** - ~~fast~~ fresh\n\
+            - [ ] Phase 6: Plain ~~old~~ name\n\
+            - [ ] **Phase 8: X** - replaces ~~Phase 4~~\n\
+            - [ ] ~~**Phase 9: Old idea**~~ - abandoned\n\
+            - [ ] ~~Phase 15: Retired~~\n\
+            - [x] ~~Phase 16~~ - folded into Phase 5\n\n\
+            ### Phase 7: Name ~~old~~\n\n\
+            #### Build phase 14: A ~~b~~ c\n";
+        let phases = parse_roadmap_phases(roadmap, PhaseIdConvention::Legacy);
+        assert_eq!(numbers_of(&phases), ["5", "6", "8", "7"]);
+        assert_eq!(phases[0].description, "~~fast~~ fresh");
+        assert_eq!(phases[1].name, "Plain ~~old~~ name");
+        assert_eq!(phases[2].description, "replaces ~~Phase 4~~");
+        assert_eq!(phases[3].name, "Name ~~old~~");
+        let planned = parse_planned_build_phases(roadmap, PhaseIdConvention::Legacy);
+        assert_eq!(numbers_of(&planned), ["14"]);
+        assert_eq!(planned[0].name, "A ~~b~~ c");
+
+        let custom = "### Phase AUTH: Login ~~soon~~\n";
+        assert_eq!(numbers_of(&parse_roadmap_phases(custom, CUSTOM)), ["AUTH"]);
     }
 
     #[test]
