@@ -1189,7 +1189,8 @@ fn merge_locked(
         ..Landing::plain(LandingKind::Merged, rfc3339(Utc::now()), branch.clone())
     });
     updated.land_failure = None;
-    if let Some(line) = clear_tracking_after_landing(project, run_id, &head, &mut updated) {
+    if let Some(line) = clear_tracking_after_landing(project, run_id, &head, &branch, &mut updated)
+    {
         lines.push(line);
     }
     lines.extend(write_or_say(&view.run_dir, &updated, LANDING_NOT_RECORDED));
@@ -1285,7 +1286,7 @@ pub(crate) fn record_already_landed(
         "the run's head is already in {branch} ({}); recorded as landed",
         &merge_sha[..merge_sha.len().min(7)]
     )];
-    if let Some(line) = clear_tracking_after_landing(project, &run_id, &head, record) {
+    if let Some(line) = clear_tracking_after_landing(project, &run_id, &head, branch, record) {
         lines.push(line);
     }
     lines.extend(write_or_say(
@@ -1323,7 +1324,7 @@ pub(crate) fn landed_message(
 /// What deleting the tracked branch after a landing came to (klf, I-06).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TrackedDelete {
-    /// `git branch -d` removed it.
+    /// `git branch -D` removed it.
     Deleted,
     /// There was no such branch, or it points elsewhere (nothing of ours to delete).
     Absent,
@@ -1331,40 +1332,49 @@ pub(crate) enum TrackedDelete {
     Left(String),
 }
 
-/// After a landing the tracked branch is merged and stays reachable from the target, so
-/// a safe `git branch -d` removes it (C-07). Only a branch that points at `head` is
-/// touched; a failure is one line, never an error.
+/// After a landing the tracked branch's work is reachable from `target`, the branch the
+/// run landed in, so the branch goes (C-07). Only a branch that points at `head` is
+/// touched, and only while `target` contains `head`: that is checked here, because the
+/// check of `git branch -d` compares with the checked-out branch, which need not be the
+/// target. `-D` still refuses a branch that a worktree has checked out. A failure is one
+/// line, never an error.
 pub(crate) fn delete_tracked_branch_after_landing(
     project: &Path,
     run_id: &str,
     head: &str,
+    target: &str,
 ) -> TrackedDelete {
     let reference = tracked_ref(run_id);
     if ref_commit(project, &reference).as_deref() != Some(head) {
         return TrackedDelete::Absent;
     }
+    let left =
+        |why: &str| TrackedDelete::Left(format!("the tracked branch was not deleted: {why}"));
+    let target_ref = format!("refs/heads/{target}");
+    if !git_in(project, &["merge-base", "--is-ancestor", head, &target_ref]).success {
+        return left(&format!("the run's head is not in {target}"));
+    }
     let name = format!("{BRANCH_PREFIX}{run_id}");
-    let deleted = git_in(project, &["branch", "--delete", "--quiet", &name]);
+    let deleted = git_in(project, &["branch", "-D", "--quiet", &name]);
     if deleted.success {
         TrackedDelete::Deleted
     } else {
-        TrackedDelete::Left(format!(
-            "the tracked branch was not deleted: {}",
-            push::redact_urls(&deleted.last_error)
-        ))
+        left(&push::redact_urls(&deleted.last_error))
     }
 }
 
 /// Delete the tracked branch after a landing and bring `record`'s branch fields in line
-/// with what happened (klf, C-15, I-06). The caller writes the record once afterwards.
-/// Returns the one line to print when the branch was left in place.
+/// with what happened (klf, C-15, I-06). `target` is the branch the run landed in. The
+/// caller writes the record once afterwards. Returns the one line to print when the branch
+/// was left in place; the record keeps it as the note, and a later scan tries again.
 pub(crate) fn clear_tracking_after_landing(
     project: &Path,
     run_id: &str,
     head: &str,
+    target: &str,
     record: &mut RunRecord,
 ) -> Option<String> {
-    match delete_tracked_branch_after_landing(project, run_id, head) {
+    match delete_tracked_branch_after_landing(project, run_id, head, target) {
         TrackedDelete::Deleted => {
             record.tracked_branch = None;
             record.tracking_note = Some(NOTE_DELETED_AFTER_LANDING.to_owned());
@@ -1377,7 +1387,10 @@ pub(crate) fn clear_tracking_after_landing(
             }
             None
         }
-        TrackedDelete::Left(line) => Some(line),
+        TrackedDelete::Left(line) => {
+            record.tracking_note = Some(line.clone());
+            Some(line)
+        }
     }
 }
 

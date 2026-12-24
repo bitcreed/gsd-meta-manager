@@ -2699,6 +2699,13 @@ fn texts(out: &Output) -> String {
     )
 }
 
+/// The run landed and nothing of `gsd-oneoff/<id>` is left, in git or on record.
+fn assert_tracked_branch_deleted(fx: &Fixture, id: &str, record: &Value) {
+    assert_eq!(branch_head(fx.project(), id), None, "{record}");
+    assert!(record["tracked_branch"].is_null(), "{record}");
+    assert_eq!(record["tracking_note"], "deleted after landing", "{record}");
+}
+
 #[test]
 fn a_run_lands_into_the_dispatch_branch_and_its_clone_is_slimmed() {
     let fx = fixture();
@@ -2745,6 +2752,7 @@ fn a_run_lands_into_the_dispatch_branch_and_its_clone_is_slimmed() {
             .contains("after landing"),
         "{record}"
     );
+    assert_tracked_branch_deleted(&fx, &id, record);
     let dir = run_dir(&fx, &id);
     assert!(!dir.join("work").exists(), "the clone is gone");
     assert!(dir.join("run.json").is_file());
@@ -2804,6 +2812,49 @@ fn a_merge_commit_lands_into_a_dispatch_branch_that_is_not_checked_out() {
     let after = status_of_run(&fx, &id);
     assert_eq!(after["record"]["landed"][0]["how"], "merge", "{after}");
     assert_eq!(after["record"]["landed"][0]["detail"], "main", "{after}");
+    assert_tracked_branch_deleted(&fx, &id, &after["record"]);
+}
+
+#[test]
+fn a_tracked_branch_that_cannot_be_deleted_is_shown_and_deleted_later() {
+    let fx = fixture();
+    let (id, status) = quick_run(&fx);
+    let head = status["record"]["head"].as_str().unwrap().to_owned();
+    let other = fx.scratch.path().join("run-wt").display().to_string();
+    let branch = format!("gsd-oneoff/{id}");
+    git(
+        fx.project(),
+        &["worktree", "add", "-q", other.as_str(), branch.as_str()],
+    );
+    let status_text = || texts(&run(&fx, &["status", ALIAS, "--run-id", &id]));
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    let reason = "the tracked branch was not deleted";
+    assert!(texts(&merged).contains(reason), "{merged:?}");
+    assert_eq!(branch_head(fx.project(), &id), Some(head));
+    let shown = status_text();
+    let line = shown.lines().find(|l| l.starts_with("branch:")).unwrap();
+    assert!(line.contains(&branch) && line.contains(reason), "{line}");
+
+    // The branch is free again, and the record is one an older version left: no reason.
+    git(fx.project(), &["worktree", "remove", other.as_str()]);
+    let path = run_dir(&fx, &id).join("run.json");
+    let mut record: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    record["tracking_note"] = Value::Null;
+    fs::write(&path, record.to_string()).unwrap();
+    let list = run(&fx, &["list", ALIAS]);
+    assert_eq!(list.status.code(), Some(0), "{list:?}");
+    assert!(
+        texts(&list).contains(&format!("{id}: deleted its tracked branch")),
+        "{list:?}"
+    );
+    assert_tracked_branch_deleted(&fx, &id, &status_of_run(&fx, &id)["record"]);
+    let shown = status_text();
+    assert!(
+        shown.contains("branch:    none (deleted after landing)"),
+        "{shown}"
+    );
 }
 
 #[test]

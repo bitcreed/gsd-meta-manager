@@ -1252,13 +1252,18 @@ pub fn result_lines(view: &OneoffView) -> Vec<Line<'static>> {
     // klf C-17, C-18: only what the record normalises to; an old record whose merge
     // landing deleted the branch reads as gone.
     match record.branch_state() {
-        BranchState::Tracked { name, head } => {
+        BranchState::Tracked { name, head, note } => {
             let at = head
                 .as_deref()
                 .map(|h| format!(" @ {}", shown(&h.chars().take(12).collect::<String>())))
                 .unwrap_or_default();
+            // A landed run's branch is merged; what matters is why it is still there.
+            let why = note.map_or_else(
+                || "git branch --no-merged lists it".to_owned(),
+                |note| shown(&note),
+            );
             lines.push(Line::from(format!(
-                "Branch:    {}{at} (git branch --no-merged lists it)",
+                "Branch:    {}{at} ({why})",
                 shown(&name)
             )));
         }

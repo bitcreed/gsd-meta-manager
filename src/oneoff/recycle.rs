@@ -34,15 +34,15 @@ use crate::launcher::process::run_bounded;
 use crate::launcher::push;
 
 use super::land::{
-    git_relevant_planted, land_lock_path, record_already_landed, recorded_branch, ref_commit,
-    take_land_lock, track_branch, tracked_ref, try_land_lock,
+    clear_tracking_after_landing, git_relevant_planted, land_lock_path, record_already_landed,
+    recorded_branch, ref_commit, take_land_lock, track_branch, tracked_ref, try_land_lock,
 };
 use super::launch::settle_work;
 use super::report::read_validated;
 use super::store::{
     project_dir_for, read_record, read_runs_in, read_view, resume_predecessors, resume_successors,
     rfc3339, run_ids_newest_first, synthesize, verified_summary, write_record, LandingKind,
-    LiveState, OneoffView, Pruned, RecordStatus, ReportSource,
+    LiveState, OneoffView, Pruned, RecordStatus, ReportSource, NOTE_DELETED_AFTER_LANDING,
 };
 use super::stream::spend_of_file;
 use super::{
@@ -1031,14 +1031,51 @@ fn clear_stale_run_lock(run_dir: &Path, report: &mut RecycleReport) {
     }
 }
 
-/// Stale small files of a finished run that keeps its clone, and the resolver clones
-/// of its failed attempts whose commits are all preserved (I-11). Under the land lock.
+/// Delete the tracked branch a landing left behind: it was checked out somewhere, or an
+/// older version could not delete it. The record is read again, because the caller holds
+/// the land lock now. A run without such a branch starts no git process.
+fn clear_leftover_branch(project: &Path, view: &OneoffView, report: &mut RecycleReport) {
+    let id = &view.record.run_id;
+    let Ok(before) = read_record(&view.run_dir) else {
+        return;
+    };
+    let landing = before
+        .landed
+        .iter()
+        .rev()
+        .find(|l| l.kind.puts_work_on_target());
+    let (Some(landing), Some(head), Some(_)) = (landing, &before.head, &before.tracked_branch)
+    else {
+        return;
+    };
+    let target = recorded_branch(project, &landing.detail);
+    let mut record = before.clone();
+    let left = clear_tracking_after_landing(project, id, head, &target, &mut record);
+    if record == before {
+        return;
+    }
+    if let Err(e) = write_record(&view.run_dir, &record) {
+        report.warnings.push(format!(
+            "{id}: could not record what became of its tracked branch: {e}"
+        ));
+    } else if left.is_none() && record.tracking_note.as_deref() == Some(NOTE_DELETED_AFTER_LANDING)
+    {
+        report
+            .warnings
+            .push(format!("{id}: deleted its tracked branch"));
+    }
+}
+
+/// Stale small files of a finished run that keeps its clone, the resolver clones of its
+/// failed attempts whose commits are all preserved (I-11), and the tracked branch a
+/// landing left behind. Under the land lock.
 fn tidy_finished(project: &Path, view: &OneoffView, report: &mut RecycleReport) {
     let run_dir = &view.run_dir;
     let id = &view.record.run_id;
     let Ok(_lock) = take_land_lock(run_dir, id) else {
         return;
     };
+    clear_leftover_branch(project, view, report);
     let removed = std::cell::Cell::new(0_usize);
     let remove = |path: &Path| {
         if fs::symlink_metadata(path).is_ok() && remove_entry(path).is_ok() {

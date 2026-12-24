@@ -114,8 +114,13 @@ const BRANCH_GONE_NOTES: &[&str] = &[
 /// A run's tracked branch as it is displayed (quick 261103-klf, C-17, I-05).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchState {
-    /// `gsd-oneoff/<id>` (no `refs/heads/`) at the run's head.
-    Tracked { name: String, head: Option<String> },
+    /// `gsd-oneoff/<id>` (no `refs/heads/`) at the run's head. `note` says why the branch
+    /// is still there although the run landed; `None` for a run that has not landed.
+    Tracked {
+        name: String,
+        head: Option<String>,
+        note: Option<String>,
+    },
     /// The branch existed and a landing or a discard removed it.
     Gone { why: String },
     /// Never tracked; `note` is the host's reason, if it kept one.
@@ -295,7 +300,7 @@ pub struct RunRecord {
     /// (quick 261103-hx7, C-05, C-06).
     #[serde(default)]
     pub tracked_branch: Option<String>,
-    /// Why there is no tracked branch, or why it was refused.
+    /// Why there is no tracked branch, why it was refused, or why it outlived a landing.
     #[serde(default)]
     pub tracking_note: Option<String>,
     /// The run's spend in notional dollars: the session's estimate at finish plus every
@@ -430,11 +435,13 @@ impl RunRecord {
     /// What the record says about the run's tracked branch, normalised for display
     /// (quick 261103-klf, C-17, I-05). An old record whose merge landing deleted the
     /// branch still carries the ref; that reads as gone here, so no migration rewrite
-    /// is needed. Every display uses this, never the raw field.
+    /// is needed. A landing that could not delete the branch leaves the ref with a note
+    /// that says why, and that reads as tracked. Every display uses this, never the raw
+    /// field.
     pub fn branch_state(&self) -> BranchState {
         let landed = self.landed.iter().any(|l| l.kind.puts_work_on_target());
         match &self.tracked_branch {
-            Some(_) if landed => BranchState::Gone {
+            Some(_) if landed && self.tracking_note.is_none() => BranchState::Gone {
                 why: "deleted after landing".to_owned(),
             },
             Some(reference) => BranchState::Tracked {
@@ -443,6 +450,7 @@ impl RunRecord {
                     .unwrap_or(reference)
                     .to_owned(),
                 head: self.head.clone(),
+                note: self.tracking_note.clone().filter(|_| landed),
             },
             None => match self.tracking_note.as_deref() {
                 Some(note) if BRANCH_GONE_NOTES.contains(&note) => BranchState::Gone {
@@ -1894,6 +1902,24 @@ pub(crate) mod tests {
             BranchState::Tracked {
                 name: format!("gsd-oneoff/{}", r.run_id),
                 head: Some("a".repeat(40)),
+                note: None,
+            }
+        );
+        // Landed: gone without a note, still there with one.
+        let mut landed = r.clone();
+        landed.landed.push(Landing::plain(
+            LandingKind::Merged,
+            "t".to_owned(),
+            "main".to_owned(),
+        ));
+        assert!(matches!(landed.branch_state(), BranchState::Gone { .. }));
+        landed.tracking_note = Some("the tracked branch was not deleted: why".to_owned());
+        assert_eq!(
+            landed.branch_state(),
+            BranchState::Tracked {
+                name: format!("gsd-oneoff/{}", r.run_id),
+                head: Some("a".repeat(40)),
+                note: Some("the tracked branch was not deleted: why".to_owned()),
             }
         );
         r.tracked_branch = None;

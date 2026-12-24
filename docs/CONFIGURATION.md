@@ -559,15 +559,17 @@ refused with "the run's clone was removed after it landed in <branch>; its work 
 (see below) while it still points at the run's recorded head. While that branch is checked
 out in the project or in a linked worktree, `discard` refuses, names the path and changes
 nothing: check out another branch there first. A landing that succeeds
-deletes the tracked branch with a safe `git branch -d`, because the work is then
-reachable from the branch you merged into.
+deletes the tracked branch, whatever is checked out, once it has checked that the branch
+the run landed in contains the run's head: the work is then reachable from there. A branch
+that a worktree has checked out stays.
 
 Every landing records the git range it advanced your branch over, as `range` in
 `run.json`: `<your HEAD before>..<head>` for `ff` (with `merge_sha` equal to the head)
 and `<your branch's tip>..<merge commit>` for `merge` and `resolved`. Once the landing
 has deleted `gsd-oneoff/<run-id>`, `tracked_branch` is cleared and `tracking_note` reads
-`deleted after landing`; a `discard` that deletes the branch does the same before it
-removes the run dir (`deleted by discard`), so a removal that fails half-way never
+`deleted after landing`. When the branch could not be deleted, `tracked_branch` stays,
+`tracking_note` says why, and a later scan tries again. A `discard` that deletes the
+branch clears the field too, before it removes the run dir (`deleted by discard`), so a removal that fails half-way never
 leaves `run.json` naming a branch that is gone. A `run.json` written before this (a
 merged landing with `tracked_branch` still set, no `range`) is still read: every
 display shows it as landed with no live branch. `task status` prints the landed range
@@ -615,7 +617,8 @@ branch and a `tracking_note` saying why. With a planted finding no git runs in t
 at all, so the record has no head, commit count or changed files either, and `discard` is
 the only way on. A tracking failure never fails the run.
 `task status` prints `branch: gsd-oneoff/<run-id> @ <sha12>` while the branch is
-tracked, and `branch: none (<why>)` once a landing or a discard removed it.
+tracked, with the reason behind it when a landing could not delete it, and `branch: none
+(<why>)` once a landing, a later scan or a discard removed it.
 
 **Cleanup and recovery.** A scan puts a project's run directories in order: on TUI start
 (experimental flag on, off the render thread, one status line when it did something),
@@ -642,7 +645,8 @@ run that needs it) and does the following.
   and a resumed run is not slimmed before a run in its chain lands. A free `run.lock` of
   every finished run is removed first, whatever else happens to the run. Stale `.tmp*`
   files, stop requests and `inbox/` of finished runs are removed, and the resolver clone of an unlanded run's failed attempt is removed only
-  when everything in it is already in a branch of the project.
+  when everything in it is already in a branch of the project. The tracked branch of a
+  landed run that is still there is deleted under the same conditions as after a landing.
 - *Runs already in their target.* A finished, not-paused run that made commits, whose
   recorded dispatch branch still exists and has the run's head among its ancestors (a
   manual merge or fast-forward), is recorded as `already-landed`, its tracked branch is

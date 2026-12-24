@@ -422,14 +422,12 @@ mod unix {
             ));
         }
         lines.push(match record.branch_state() {
-            BranchState::Tracked { name, head } => match head {
-                Some(head) => format!(
-                    "branch:    {} @ {}",
-                    shown(&name),
-                    shown(&head[..head.len().min(12)])
-                ),
-                None => format!("branch:    {}", shown(&name)),
-            },
+            BranchState::Tracked { name, head, note } => format!(
+                "branch:    {}{}{}",
+                shown(&name),
+                head.map_or_else(String::new, |h| format!(" @ {}", shown(&sha12(&h)))),
+                note.map_or_else(String::new, |n| format!(" ({})", shown(&n)))
+            ),
             BranchState::Gone { why } => format!("branch:    none ({})", shown(&why)),
             BranchState::Untracked { note } if note.is_empty() => "branch:    none".to_owned(),
             BranchState::Untracked { note } => format!("branch:    none ({})", shown(&note)),

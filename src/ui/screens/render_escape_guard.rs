@@ -3043,6 +3043,9 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                     note: identity.to_string(),
                 });
                 view.land_attempts = vec![1];
+                // A tracked branch that outlived the landing, with git's reason.
+                view.record.tracked_branch = Some(format!("refs/heads/gsd-oneoff/{identity}"));
+                view.record.tracking_note = Some(identity.to_string());
                 // pd7: an already-landed record, every field run-derived.
                 view.record.landed.push(crate::oneoff::store::Landing {
                     merge_sha: Some(identity.to_string()),
