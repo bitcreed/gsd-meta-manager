@@ -42,7 +42,7 @@ use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
 use super::cancel::{read_request, StopKind};
 use super::land::{
-    clear_tracking_after_landing, git_relevant_planted, record_already_landed, sensitive_warning,
+    clear_tracking_after_landing, git_relevant_planted, landed_warning, record_already_landed,
     tracked_ref, update_target, write_or_say, LandOptions, Target,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
@@ -454,7 +454,7 @@ fn landed(
     }
     lines.extend(extra_line);
     lines.extend(unrecorded);
-    lines.extend(sensitive_warning(&record.changed_files));
+    lines.extend(landed_warning(land.project, record, tip, merge_sha));
     lines.join("\n")
 }
 

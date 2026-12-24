@@ -516,7 +516,11 @@ commit that brought the head in, the target's tip when it was found), clears
 cannot read an `already-landed` record in `run.json`.
 `task land merge` blocks until it ends and Ctrl-C stops a resolver; the TUI runs it off
 the render thread. Changed paths under `.claude/`, `.github/`, `.husky/` or named
-`.gitattributes`, `.gitmodules`, `.envrc` are listed as a warning. `push` sends the head
+`.gitattributes`, `.gitmodules`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, `AGENTS.md`
+or `CLAUDE.md` (in any directory) are listed as a warning. After a landing the warning
+covers everything the landing changed on the target branch, the runs a resumed run
+continues and a resolver's edits included; the TUI's merge question covers the recorded
+files of the run and of the runs it continues. `push` sends the head
 only to `refs/heads/gsd-auto/<alias>/<run-id>` from the launcher's pinned mirror after
 the credential scan; no pull request is opened, and a planted file refuses it too.
 After a push the run's clone is removed when `gsd-oneoff/<run-id>` (or any branch of the

@@ -47,18 +47,26 @@ use crate::launcher::push::{
 
 use super::runtime::AgentRuntime;
 use super::store::{
-    project_dir_for, read_view, rfc3339, write_record, LandTarget, Landing, LandingKind, MergeHow,
-    OneoffView, RecordStatus, RunRecord, NOTE_ALREADY_GONE, NOTE_DELETED_AFTER_LANDING,
-    NOTE_DELETED_BY_DISCARD,
+    project_dir_for, read_view, resume_predecessors, rfc3339, write_record, LandTarget, Landing,
+    LandingKind, MergeHow, OneoffView, RecordStatus, RunRecord, MAX_CHANGED_FILES,
+    MAX_RESUME_CHAIN, NOTE_ALREADY_GONE, NOTE_DELETED_AFTER_LANDING, NOTE_DELETED_BY_DISCARD,
 };
 use super::BRANCH_PREFIX;
 use super::LAND_LOCK_FILE;
 use super::WORK_DIR;
 
-/// The paths whose change the merge confirmation calls out (I-10), besides the
-/// agent's own project config dir ([`AgentRuntime::project_config_dir`]).
+/// The paths whose change the merge confirmation calls out (I-10), besides the agent's
+/// own project config dir and instruction file ([`AgentRuntime::project_config_dir`],
+/// [`AgentRuntime::project_instruction_file`]). The files count in any directory.
 const SENSITIVE_DIRS: &[&str] = &[".github/", ".husky/"];
-const SENSITIVE_FILES: &[&str] = &[".gitattributes", ".gitmodules", ".envrc"];
+const SENSITIVE_FILES: &[&str] = &[
+    ".gitattributes",
+    ".gitmodules",
+    ".envrc",
+    ".mcp.json",
+    ".vscode/tasks.json",
+    "AGENTS.md",
+];
 
 /// The plain `git merge --ff-only` budget.
 const MERGE_BUDGET: Duration = Duration::from_secs(300);
@@ -261,30 +269,109 @@ pub fn merge_decision(facts: &MergeFacts) -> Result<(), String> {
 
 /// The changed paths the merge confirmation calls out (I-10).
 pub fn sensitive_paths(paths: &[String]) -> Vec<String> {
+    let runtime = AgentRuntime::default();
+    let is_file = |p: &str, f: &str| p == f || p.ends_with(&format!("/{f}"));
     paths
         .iter()
         .filter(|p| {
-            p.starts_with(AgentRuntime::default().project_config_dir())
+            p.starts_with(runtime.project_config_dir())
                 || SENSITIVE_DIRS.iter().any(|d| p.starts_with(d))
-                || SENSITIVE_FILES
-                    .iter()
-                    .any(|f| p.as_str() == *f || p.ends_with(&format!("/{f}")))
+                || SENSITIVE_FILES.iter().any(|f| is_file(p, f))
+                || is_file(p, runtime.project_instruction_file())
         })
         .cloned()
         .collect()
 }
 
-/// The warning lines for `paths`.
+/// The warning lines for `paths`, at most [`MAX_CHANGED_FILES`] of them named.
 pub fn sensitive_warning(paths: &[String]) -> Vec<String> {
     let found = sensitive_paths(paths);
     if found.is_empty() {
         return Vec::new();
     }
     let mut lines = vec![format!(
-        "warning: the run changed {} sensitive path(s); review them before you rely on them:",
+        "warning: this landing changes {} sensitive path(s); review them before you rely on them:",
         found.len()
     )];
-    lines.extend(found.into_iter().map(|p| format!("  {p}")));
+    let more = found.len().saturating_sub(MAX_CHANGED_FILES);
+    lines.extend(
+        found
+            .into_iter()
+            .take(MAX_CHANGED_FILES)
+            .map(|p| format!("  {p}")),
+    );
+    if more > 0 {
+        lines.push(format!("  +{more} more"));
+    }
+    lines
+}
+
+/// The recorded changed files of `record` and of the runs it continues, without
+/// duplicates (pure). The runs come from `runs`, by the rule of [`resume_predecessors`]:
+/// each link confirmed from both sides, at most [`MAX_RESUME_CHAIN`] of them.
+pub fn chain_changed_files(record: &RunRecord, runs: &[OneoffView]) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    let mut listed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut seen: Vec<&str> = Vec::new();
+    let mut next = Some(record);
+    while let Some(run) = next {
+        for file in &run.changed_files {
+            if listed.insert(file) {
+                files.push(file.clone());
+            }
+        }
+        seen.push(&run.run_id);
+        next = run
+            .resumed_from
+            .as_deref()
+            .filter(|id| seen.len() <= MAX_RESUME_CHAIN && !seen.contains(id))
+            .and_then(|id| runs.iter().map(|v| &v.record).find(|r| r.run_id == id))
+            .filter(|before| before.resumed_by.as_deref() == Some(&run.run_id));
+    }
+    files
+}
+
+/// The sensitive-path warning of a landing that moved its target from `old_tip` to
+/// `new_tip`: git lists what that changed, so the runs a resumed run continues and a
+/// conflict resolver's edits count, and what only the target branch had changed does not.
+/// When git cannot list it all, the recorded files of the chain fill in and a line says so.
+pub(crate) fn landed_warning(
+    project: &Path,
+    record: &RunRecord,
+    old_tip: &str,
+    new_tip: &str,
+) -> Vec<String> {
+    let diff = push::git_capped(
+        diff_args(project, &["--name-only", "-z"], old_tip, new_tip),
+        super::merge::NUMSTAT_MAX_BYTES,
+        usize::MAX,
+        DIFF_BUDGET,
+    );
+    let complete = diff.success && !diff.truncated;
+    // Every path ends with a NUL; what follows the last one was cut.
+    let listed = diff.stdout.rsplit_once('\0').map_or("", |(all, _)| all);
+    let mut paths: Vec<String> = listed
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !complete {
+        let predecessors = project_dir_for(project)
+            .map(|dir| resume_predecessors(&dir, record))
+            .unwrap_or_default();
+        for file in chain_changed_files(record, &predecessors) {
+            if !paths.contains(&file) {
+                paths.push(file);
+            }
+        }
+    }
+    let mut lines = sensitive_warning(&paths);
+    if !complete {
+        lines.push(format!(
+            "warning: the list of changed paths is incomplete; see all of them with \
+             `git diff --name-only {old_tip} {new_tip}`"
+        ));
+    }
     lines
 }
 
@@ -422,9 +509,15 @@ const DIFF_BUDGET: Duration = Duration::from_secs(60);
 const EXPORT_BUDGET: Duration = Duration::from_secs(120);
 
 /// The `git diff` arguments every read of a merge's diff shares, so the shortstat, the
-/// numstat, the hunks and the export agree (klf, I-03): no external driver, no
-/// textconv, no colour, no rename detection, first parent against the merge.
+/// numstat, the hunks and the export agree (klf, I-03): [`diff_args`], first parent
+/// against the merge.
 fn merge_diff_args(project: &Path, flags: &[&str], merge_sha: &str) -> Vec<OsString> {
+    diff_args(project, flags, &format!("{merge_sha}^1"), merge_sha)
+}
+
+/// `git diff <flags> <from> <to>` in `project`: no external driver, no textconv, no
+/// color, no rename detection.
+fn diff_args(project: &Path, flags: &[&str], from: &str, to: &str) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["-C".into(), project.as_os_str().to_owned(), "diff".into()];
     args.extend(
         [
@@ -437,8 +530,8 @@ fn merge_diff_args(project: &Path, flags: &[&str], merge_sha: &str) -> Vec<OsStr
         .map(OsString::from),
     );
     args.extend(flags.iter().map(OsString::from));
-    args.push(format!("{merge_sha}^1").into());
-    args.push(merge_sha.into());
+    args.push(from.into());
+    args.push(to.into());
     args
 }
 
@@ -1076,7 +1169,7 @@ fn merge_locked(
         lines.push(line);
     }
     lines.extend(write_or_say(&view.run_dir, &updated, LANDING_NOT_RECORDED));
-    lines.extend(sensitive_warning(&record.changed_files));
+    lines.extend(landed_warning(project, record, &tip, &head));
     Ok((lines.join("\n"), branch))
 }
 
@@ -1100,7 +1193,7 @@ fn chain_agent_commits(project: &Path, record: &RunRecord, old_tip: &str) -> u32
         out.stdout.trim().parse::<u32>().unwrap_or(recorded)
     };
     let predecessors = super::store::project_dir_for(project)
-        .map(|dir| super::store::resume_predecessors(&dir, record))
+        .map(|dir| resume_predecessors(&dir, record))
         .unwrap_or_default();
     predecessors
         .iter()
@@ -1806,6 +1899,8 @@ mod tests {
             "{}settings.json",
             AgentRuntime::default().project_config_dir()
         );
+        let instructions = AgentRuntime::default().project_instruction_file();
+        let nested_instructions = format!("sub/{instructions}");
         let paths: Vec<String> = [
             agent_settings.as_str(),
             ".github/workflows/x.yml",
@@ -1814,12 +1909,123 @@ mod tests {
             "src/a.rs",
             ".husky/pre-commit",
             "sub/.gitmodules",
+            ".mcp.json",
+            "sub/.vscode/tasks.json",
+            "AGENTS.md",
+            "sub/AGENTS.md",
+            "docs/MY-AGENTS.md",
+            instructions,
+            nested_instructions.as_str(),
         ]
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
         let found = sensitive_paths(&paths);
         assert!(!found.contains(&"src/a.rs".to_owned()));
-        assert_eq!(found.len(), 6, "{found:?}");
+        assert!(!found.contains(&"docs/MY-AGENTS.md".to_owned()));
+        assert_eq!(found.len(), 12, "{found:?}");
+    }
+
+    #[test]
+    fn a_long_sensitive_list_is_cut_and_counted() {
+        let paths: Vec<String> = (0..MAX_CHANGED_FILES + 3)
+            .map(|n| format!(".github/{n}.yml"))
+            .collect();
+        let lines = sensitive_warning(&paths);
+        assert_eq!(lines.len(), 1 + MAX_CHANGED_FILES + 1);
+        assert_eq!(lines.last().map(String::as_str), Some("  +3 more"));
+    }
+
+    const WORKFLOW: &str = ".github/workflows/ci.yml";
+
+    /// A record whose own file list names `src.txt` only.
+    fn record_of_the_last_run() -> RunRecord {
+        let mut record = super::super::store::tests::record();
+        record.changed_files = vec!["src.txt".to_owned()];
+        record
+    }
+
+    #[test]
+    fn a_fast_forward_warns_about_the_files_of_every_commit_it_lands() {
+        let (_root, repo, _) = two_branch_repo();
+        let old = tgit(&repo, &["rev-parse", "HEAD"]);
+        fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+        commit_file(&repo, WORKFLOW);
+        let new = commit_file(&repo, "src.txt");
+        let lines = landed_warning(&repo, &record_of_the_last_run(), &old, &new);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("this landing changes 1 sensitive"));
+        assert_eq!(lines[1].trim(), WORKFLOW);
+    }
+
+    #[test]
+    fn a_merge_does_not_warn_about_what_only_the_target_changed() {
+        let (_root, repo, _) = two_branch_repo();
+        tgit(&repo, &["switch", "-q", "run"]);
+        fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+        commit_file(&repo, WORKFLOW);
+        tgit(&repo, &["switch", "-q", "main"]);
+        let tip = commit_file(&repo, ".envrc");
+        tgit(&repo, &["merge", "--no-ff", "-q", "-m", "m", "run"]);
+        let merge = tgit(&repo, &["rev-parse", "HEAD"]);
+        let lines = landed_warning(&repo, &record_of_the_last_run(), &tip, &merge);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[1].trim(), WORKFLOW);
+    }
+
+    #[test]
+    fn a_landing_git_cannot_list_falls_back_to_the_record_and_says_so() {
+        let (_root, repo, head) = two_branch_repo();
+        let mut record = record_of_the_last_run();
+        record.changed_files.push(WORKFLOW.to_owned());
+        let unknown = "f".repeat(40);
+        let lines = landed_warning(&repo, &record, &unknown, &head);
+        assert_eq!(lines[1].trim(), WORKFLOW, "{lines:?}");
+        let last = lines.last().unwrap();
+        assert!(
+            last.contains("incomplete")
+                && last.contains(&format!("git diff --name-only {unknown} {head}")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_changed_files_of_a_chain_follow_confirmed_links_only() {
+        let view = |id: &str, from: Option<&str>, by: Option<&str>, file: &str| {
+            let mut record = super::super::store::tests::record();
+            record.run_id = id.to_owned();
+            record.resumed_from = from.map(str::to_owned);
+            record.resumed_by = by.map(str::to_owned);
+            record.changed_files = vec![file.to_owned(), "shared".to_owned()];
+            OneoffView {
+                record,
+                live: super::super::store::LiveState::Finished,
+                run_dir: PathBuf::from("/r"),
+                landing: false,
+                land_attempts: Vec::new(),
+                summary_file: None,
+            }
+        };
+        let last = view("c", Some("b"), None, "c.txt");
+        let runs = [
+            view("b", Some("a"), Some("c"), "b.txt"),
+            view("a", None, Some("b"), "a.txt"),
+        ];
+        assert_eq!(
+            chain_changed_files(&last.record, &runs),
+            ["c.txt", "shared", "b.txt", "a.txt"]
+        );
+        // A predecessor another run continues is not part of this chain.
+        let elsewhere = [view("b", None, Some("other"), "b.txt")];
+        assert_eq!(
+            chain_changed_files(&last.record, &elsewhere),
+            ["c.txt", "shared"]
+        );
+        // A loop ends.
+        let looped = [view("b", Some("c"), Some("c"), "b.txt")];
+        assert_eq!(
+            chain_changed_files(&last.record, &looped),
+            ["c.txt", "shared", "b.txt"]
+        );
     }
 }
