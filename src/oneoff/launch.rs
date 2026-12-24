@@ -62,7 +62,7 @@ use super::cancel::{
 };
 use super::inbox::{ensure_inbox, pause_outcome_since, InjectionKind, InjectionOutcome};
 use super::land::{git_relevant_planted, landing_in_progress, track_branch};
-use super::merge::MIN_RESOLVER_BUDGET_USD;
+use super::merge::{clean_text, MIN_RESOLVER_BUDGET_USD};
 use super::report::{read_validated, ReportStatus};
 use super::resolve::{merge_master_into_run, ResumeMergeJob};
 use super::resume::{ResumeFrom, ResumeSpec};
@@ -661,7 +661,7 @@ fn resume_master(
         Ok(None) => {
             record.warnings.push(format!(
                 "the checkout's tip on {} is already in the run's head; nothing was merged",
-                clean(&branch, 100)
+                clean_text(&branch, 100)
             ));
             Ok(false)
         }
@@ -680,7 +680,7 @@ fn resume_master(
             record.resume_merge = Some(failure);
             Err(invalid(format!(
                 "the merge of {} into the run's branch failed before the session: {why}",
-                clean(&branch, 100)
+                clean_text(&branch, 100)
             )))
         }
     }
@@ -1104,14 +1104,6 @@ fn send_signal(containment: &Containment, signal: &str) {
     }
 }
 
-/// `text` with control characters replaced and cut to `max` characters.
-fn clean(text: &str, max: usize) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(max)
-        .collect()
-}
-
 /// The host-side end of a run (C-13, C-14): the outcome, the re-validated report or
 /// a synthesized one, and the commit range read from the clone with hardened git.
 fn finalize(
@@ -1134,7 +1126,7 @@ fn finalize(
             let reason = if report_dir.join(REPORT_FILE).symlink_metadata().is_err() {
                 "the agent wrote no report".to_owned()
             } else {
-                format!("the agent's report was refused: {}", clean(&why, 200))
+                format!("the agent's report was refused: {}", clean_text(&why, 200))
             };
             record.report = Some(synthesize(&outcome, opts.max_budget_usd, opts.cap_minutes));
             record.report_source = Some(ReportSource::Synthesized { reason });
@@ -1228,7 +1220,7 @@ pub(crate) fn settle_work(
             record.changed_files = changes
                 .into_iter()
                 .take(MAX_CHANGED_FILES)
-                .map(|(_, path)| clean(&path, 512))
+                .map(|(_, path)| clean_text(&path, 512))
                 .collect();
         }
         let current = push::git_in_clone(
@@ -1250,7 +1242,7 @@ pub(crate) fn settle_work(
         } else {
             match track_branch(project, work, run_id, &head) {
                 Ok(reference) => record.tracked_branch = Some(reference),
-                Err(note) => record.tracking_note = Some(clean(&note, 400)),
+                Err(note) => record.tracking_note = Some(clean_text(&note, 400)),
             }
         }
     } else {
