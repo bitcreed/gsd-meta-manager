@@ -880,14 +880,18 @@ mod unix {
                 out_line("task stop: no one-off is running on this project");
                 0
             }
-            Ok(
-                outcome @ (StopOutcome::LandingStopped { .. }
-                | StopOutcome::LandingRequested { .. }),
-            ) => {
+            Ok(outcome @ StopOutcome::LandingStopped { .. }) => {
                 out_line(&format!(
                     "task stop: stopped the landing ({word}): {}",
                     outcome.message()
                 ));
+                0
+            }
+            Ok(
+                outcome @ (StopOutcome::LandingRequested { .. }
+                | StopOutcome::LandingFinished { .. }),
+            ) => {
+                out_line(&format!("task stop: {}", shown(&outcome.message())));
                 0
             }
             Err(e) => report("stop", &e),

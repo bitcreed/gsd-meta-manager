@@ -69,9 +69,9 @@ use super::resume::{ResumeFrom, ResumeSpec};
 use super::runtime::{AgentRuntime, HostEnd};
 use super::session::{grace_from_env, idle_settle_from_env, Supervisor};
 use super::store::{
-    live_lock_path, mint_run_id, oneoff_root, project_dir_for, project_dir_in, resolve_run,
-    rfc3339, run_lock_path, summary_path_from, synthesize, valid_oneoff_run_id, write_record,
-    RecordStatus, ReportSource, RunPick, RunRecord, SandboxRecord, MAX_CHANGED_FILES,
+    live_lock_path, mint_run_id, oneoff_root, project_dir_for, project_dir_in, read_record,
+    resolve_run, rfc3339, run_lock_path, summary_path_from, synthesize, valid_oneoff_run_id,
+    write_record, RecordStatus, ReportSource, RunPick, RunRecord, SandboxRecord, MAX_CHANGED_FILES,
 };
 use super::stream::spend_of_file;
 use super::todos::{valid_todo_file_name, PENDING_REL};
@@ -1429,11 +1429,17 @@ pub enum StopOutcome {
     /// Nothing is running.
     NotRunning,
     /// The run's landing (its conflict resolver) was asked to `kind` and has ended
-    /// (klf, C-13).
+    /// without landing anything new (klf, C-13).
     LandingStopped { run_id: String, kind: StopKind },
     /// The landing was asked to `kind` and is still running; it acts on the request
-    /// itself.
+    /// itself. It may be past its last check, so this says nothing about the result.
     LandingRequested { run_id: String, kind: StopKind },
+    /// The landing put the run's work on `branch` before the request took effect.
+    LandingFinished {
+        run_id: String,
+        kind: StopKind,
+        branch: String,
+    },
 }
 
 impl StopOutcome {
@@ -1483,15 +1489,33 @@ impl StopOutcome {
             StopOutcome::NotRunning => "that one-off is not running".to_owned(),
             StopOutcome::LandingStopped { run_id, kind } => {
                 format!(
-                    "the landing of {run_id} ended after a {} request; nothing landed",
-                    kind.word()
+                    "the landing of {run_id} ended after a {} request; nothing new landed",
+                    request_word(*kind)
                 )
             }
             StopOutcome::LandingRequested { run_id, kind } => format!(
-                "the landing of {run_id} was asked to {} and is still ending; nothing will land",
-                kind.word()
+                "the landing of {run_id} got a {} request; it ends at its next check",
+                request_word(*kind)
+            ),
+            StopOutcome::LandingFinished {
+                run_id,
+                kind,
+                branch,
+            } => format!(
+                "the landing of {run_id} finished before the {} request took effect; its work \
+                 is on {branch}",
+                request_word(*kind)
             ),
         }
+    }
+}
+
+/// What the user calls a request of this kind.
+fn request_word(kind: StopKind) -> &'static str {
+    match kind {
+        StopKind::Hard => "stop",
+        StopKind::Kill => "kill",
+        StopKind::Pause => "pause",
     }
 }
 
@@ -1695,7 +1719,21 @@ pub fn stop(
     }
 }
 
-/// Ask the run's in-progress landing to stop, be killed or pause (klf, C-13, C-14).
+/// The branch a landing recorded after the first `seen` ones put the work on, read from
+/// the record as it is now. A push is no such landing; an unreadable record has none.
+fn landed_since(run_dir: &Path, seen: usize) -> Option<String> {
+    let record = read_record(run_dir).ok()?;
+    record
+        .landed
+        .iter()
+        .skip(seen)
+        .rfind(|l| l.kind.puts_work_on_target())
+        .map(|l| l.detail.clone())
+}
+
+/// Ask the run's in-progress landing to stop, be killed or pause (klf, C-13, C-14). The
+/// landing may be past its last check, so the record decides what is reported: a landing
+/// that was not in `view` yet has finished.
 fn stop_landing(
     view: &super::store::OneoffView,
     kind: StopKind,
@@ -1726,11 +1764,18 @@ fn stop_landing(
     }
     let deadline = Instant::now() + wait;
     loop {
-        if !landing_in_progress(run_dir) {
-            return Ok(StopOutcome::LandingStopped { run_id, kind });
-        }
-        if Instant::now() >= deadline {
-            return Ok(StopOutcome::LandingRequested { run_id, kind });
+        // Probed first: a landing writes the record before it lets go of the lock.
+        let free = !landing_in_progress(run_dir);
+        if free || Instant::now() >= deadline {
+            return Ok(match landed_since(run_dir, view.record.landed.len()) {
+                Some(branch) => StopOutcome::LandingFinished {
+                    run_id,
+                    kind,
+                    branch,
+                },
+                None if free => StopOutcome::LandingStopped { run_id, kind },
+                None => StopOutcome::LandingRequested { run_id, kind },
+            });
         }
         std::thread::sleep(WAIT_POLL);
     }
@@ -1947,6 +1992,79 @@ mod tests {
                 assert_eq!(pause_end_with_report(end, report), end);
             }
         }
+    }
+
+    #[test]
+    fn a_stop_that_finds_the_landing_done_says_so() {
+        use super::super::land::take_land_lock;
+        use super::super::store::{Landing, LandingKind, LiveState, OneoffView};
+        let dir = tempfile::TempDir::new().unwrap();
+        let record = super::super::store::tests::record();
+        let id = record.run_id.clone();
+        let view = OneoffView {
+            record,
+            live: LiveState::Finished,
+            run_dir: dir.path().to_path_buf(),
+            landing: true,
+            land_attempts: Vec::new(),
+            summary_file: None,
+        };
+        let stopped = |landed: Option<LandingKind>, hold: bool| {
+            let mut now = view.record.clone();
+            now.landed.extend(
+                landed.map(|kind| Landing::plain(kind, "t".to_owned(), "topic".to_owned())),
+            );
+            write_record(dir.path(), &now).unwrap();
+            let lock = take_land_lock(dir.path(), &id).unwrap();
+            if hold {
+                let outcome = stop_landing(&view, StopKind::Hard, StopBy::Cli, Duration::ZERO);
+                drop(lock);
+                return outcome.unwrap();
+            }
+            // The landing lets go of the lock while the stop waits.
+            let request = dir.path().join(LAND_DIR);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while read_request(&request).ok().flatten().is_none()
+                        && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    drop(lock);
+                });
+                stop_landing(&view, StopKind::Hard, StopBy::Cli, Duration::from_secs(60)).unwrap()
+            })
+        };
+        for kind in [LandingKind::Merged, LandingKind::AlreadyLanded] {
+            for hold in [true, false] {
+                let outcome = stopped(Some(kind), hold);
+                assert_eq!(
+                    outcome,
+                    StopOutcome::LandingFinished {
+                        run_id: id.clone(),
+                        kind: StopKind::Hard,
+                        branch: "topic".to_owned(),
+                    }
+                );
+                assert!(outcome.message().contains("is on topic"), "{outcome:?}");
+            }
+        }
+        // Nothing new, or only a push: the work is on no branch of the project.
+        for landed in [None, Some(LandingKind::Pushed)] {
+            let outcome = stopped(landed, true);
+            assert!(
+                matches!(outcome, StopOutcome::LandingRequested { .. }),
+                "{outcome:?}"
+            );
+            let message = outcome.message();
+            assert!(message.contains("ends at its next check"), "{message}");
+            assert!(!message.contains("land "), "it promises nothing: {message}");
+        }
+        assert!(matches!(
+            stopped(None, false),
+            StopOutcome::LandingStopped { .. }
+        ));
     }
 
     #[test]

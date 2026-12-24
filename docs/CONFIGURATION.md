@@ -290,7 +290,8 @@ the holder of a TUI landing is the TUI itself. Stop and kill end the resolver an
 pause grace) and then lands NOTHING and starts no further attempt. All three leave the
 run unlanded with its branch, keep the attempt dirs, and record `land_failure` with the
 reason `stopped by user`, `killed by user` or `paused` and `stop` set to `hard`, `kill`
-or `pause`. `task land merge` (or `u` in the TUI) tries again; a stale request is
+or `pause`. A request that arrives after the landing's last check changes nothing: the
+work lands, and `task stop` says so and names the branch (exit 0). `task land merge` (or `u` in the TUI) tries again; a stale request is
 cleared when a landing takes its lock. The two graces are read by the daemon at start
 and can be shortened for tests with `GSDMM_ONEOFF_STOP_GRACE_SECS` and
 `GSDMM_ONEOFF_PAUSE_GRACE_SECS` (integers 1-600).
