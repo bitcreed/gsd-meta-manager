@@ -450,8 +450,9 @@ fn parse_review_disposition(content: &str) -> Option<ReviewDisposition> {
 /// else: the open never blocks (a FIFO named like an artifact cannot park the
 /// reader) and anything but a regular file is an error, as a directory already was.
 /// At most [`READ_TEXT_CAP`] bytes are read: a larger file is an error, so a hostile
-/// project cannot make the reader allocate without bound (WR-03). Symlinks are
-/// followed, as before.
+/// project cannot make the reader allocate without bound. Symlinks are followed.
+///
+/// For documents that grow with a project use [`read_document`].
 pub(crate) fn read_text_file(path: impl AsRef<Path>) -> std::io::Result<String> {
     read_text_file_capped(path, READ_TEXT_CAP)
 }
@@ -499,6 +500,17 @@ pub(crate) fn read_text_file_capped(path: impl AsRef<Path>, cap: u64) -> std::io
 
 /// The most [`read_text_file`] reads: 1 MiB, the cap of the owner-items reader.
 const READ_TEXT_CAP: u64 = 1 << 20;
+
+/// [`read_text_file`] for the documents that grow with a project, under
+/// [`DOCUMENT_READ_CAP`].
+pub(crate) fn read_document(path: impl AsRef<Path>) -> std::io::Result<String> {
+    read_text_file_capped(path, DOCUMENT_READ_CAP)
+}
+
+/// The most [`read_document`] reads of STATE.md, ROADMAP.md, a queue file or a backlog
+/// item: 16 MiB, out of reach of a real one. Real STATE.md files come close to 1 MiB, and
+/// a queue that reads as empty is overwritten by the next save.
+pub(crate) const DOCUMENT_READ_CAP: u64 = 16 << 20;
 
 /// The sorted-first ledger in `names`, read through the cap and counted.
 /// Every failure mode — none, unreadable, no rows — is `None`.

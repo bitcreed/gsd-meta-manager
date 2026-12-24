@@ -956,7 +956,7 @@ fn detect_handoff(
 
     // Try HANDOFF.md
     let md_path = planning_dir.join("HANDOFF.md");
-    if let Ok(content) = std::fs::read_to_string(&md_path) {
+    if let Ok(content) = disk_status::read_text_file(&md_path) {
         if !content.trim().is_empty() {
             // Extract first non-empty line after any # heading line, or first
             // non-empty line. A file of only headings has no context.
@@ -1080,7 +1080,7 @@ pub(crate) fn phase_id_convention(planning_dir: &Path) -> phase_num::PhaseIdConv
 /// Logs nothing: a config value can be a secret (T-jnf-03).
 pub(crate) fn phase_identity_config(planning_dir: &Path) -> phase_identity::IdentityConfig {
     fn read(dir: &Path) -> Option<serde_json::Value> {
-        let raw = std::fs::read_to_string(dir.join("config.json")).ok()?;
+        let raw = disk_status::read_text_file(dir.join("config.json")).ok()?;
         serde_json::from_str(&raw).ok()
     }
     fn string(config: &Option<serde_json::Value>, key: &str) -> Option<String> {
@@ -1170,9 +1170,10 @@ pub fn parse_project_state_with(
 
     // G10: a non-empty project-root continue-here marker. Content check, not
     // existence check, on `detect_handoff`'s precedent.
-    state.continue_here_present = std::fs::read_to_string(planning_dir.join(".continue-here.md"))
-        .map(|content| !content.trim().is_empty())
-        .unwrap_or(false);
+    state.continue_here_present =
+        disk_status::read_text_file(planning_dir.join(".continue-here.md"))
+            .map(|content| !content.trim().is_empty())
+            .unwrap_or(false);
 
     // G0: a pause the launched session would own (gsd-core #6431, narrowed to
     // the caller's own handoff by #6797 in v1.24.0). STATE.md's `paused_at` was
@@ -1181,8 +1182,6 @@ pub fn parse_project_state_with(
     // keyed `HANDOFF.<session_id>.json` / `HANDOFF.latest.<role_id>.json` belong
     // to other sessions and are not read here (the dashboard's `paused` reads
     // them since quick task 261201-89h; `pause_recorded` stays the router's).
-    // Read through the hardened reader: a FIFO or oversized file must not park or
-    // balloon the `inbox`/`status` parse of a project the user does not own (WR-02).
     if disk_status::read_text_file(planning_dir.join("HANDOFF.json"))
         .is_ok_and(|content| legacy_handoff_is_a_new_sessions_pause(&content))
     {
@@ -1950,6 +1949,77 @@ mod tests {
         let state = within_5s(move || parse_project_state(&planning));
         assert!(!state.pause_recorded);
         assert!(!state.paused);
+    }
+
+    /// The parse reads projects that belong to somebody else, so no file name in one may
+    /// park it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_under_any_name_the_parse_reads_does_not_block_it() {
+        use crate::state_reader::driver_frontmatter::fifo_test_support::{mkfifo, within_5s};
+        const STATE: (&str, &str) = ("STATE.md", "---\nstatus: executing\n---\n");
+        const ROADMAP: (&str, &str) = ("ROADMAP.md", "# Roadmap\n\n- [ ] **Phase 1: Alpha** - x\n");
+        const ITEM: &str = "999.1-idea";
+        for name in [
+            "STATE.md",
+            "ROADMAP.md",
+            "HANDOFF.md",
+            ".continue-here.md",
+            "config.json",
+            "QUEUE.md",
+            "meta-manager/QUEUE.md",
+            "active-workstream",
+            "workstreams/alpha/milestone.lock",
+            "phases/999.1-idea/notes.md",
+            "async-jobs/job.json",
+        ] {
+            println!("{name}");
+            let mut files = vec![STATE, ROADMAP, ("workstreams/alpha/STATE.md", STATE.1)];
+            files.retain(|(file, _)| *file != name);
+            let td = make_planning(&files);
+            let planning = td.path().join(".planning");
+            fs::create_dir_all(planning.join(name).parent().unwrap()).unwrap();
+            mkfifo(&planning.join(name));
+            within_5s(move || {
+                parse_project_state(&planning);
+                queue_md::load_queue(&planning);
+                backlog::parse_backlog_items(&planning);
+                backlog::load_backlog_content(&planning, ITEM);
+                backlog::backlog_dispatch_entry(&planning, ITEM);
+                backlog::backlog_edit_target(&planning, ITEM, None);
+            });
+        }
+
+        // A custom-naming project reads both documents for its identity too.
+        for name in ["STATE.md", "ROADMAP.md"] {
+            println!("custom naming, {name}");
+            let td = make_planning(&[("config.json", r#"{"phase_naming":"custom"}"#)]);
+            let planning = td.path().join(".planning");
+            mkfifo(&planning.join(name));
+            assert!(within_5s(move || {
+                phase_identity::IdentityContext::load(&planning).is_custom()
+            }));
+        }
+
+        println!("the defaults file");
+        let td = TempDir::new().unwrap();
+        let defaults = td.path().join("defaults.json");
+        mkfifo(&defaults);
+        assert!(within_5s(move || config_json::load_user_defaults_from(&defaults)).is_none());
+    }
+
+    #[test]
+    fn a_state_md_above_one_mib_still_loads() {
+        let state_md = format!("---\nstatus: executing\n---\n{}", "x".repeat((1 << 20) + 1));
+        let td = make_planning(&[("STATE.md", &state_md), (".continue-here.md", "resume\n")]);
+        let planning = td.path().join(".planning");
+        let state = parse_project_state(&planning);
+        assert_eq!(state.status, "executing");
+        assert!(state.continue_here_present);
+
+        let marker = fs::File::create(planning.join(".continue-here.md")).unwrap();
+        marker.set_len((1 << 20) + 1).unwrap();
+        assert!(!parse_project_state(&planning).continue_here_present);
     }
 
     #[test]

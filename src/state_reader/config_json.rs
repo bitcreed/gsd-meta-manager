@@ -1454,7 +1454,7 @@ pub fn load_user_defaults() -> Option<GsdConfig> {
 /// through here, so the file it reads is the file it writes (quick
 /// 260927-t3s, I-7).
 pub fn load_user_defaults_from(path: &std::path::Path) -> Option<GsdConfig> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = super::disk_status::read_text_file(path).ok()?;
     parse_gsd_config(&content)
 }
 

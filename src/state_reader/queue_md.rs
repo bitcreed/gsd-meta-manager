@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use super::disk_status::read_document;
 use super::gsd_install::{install_candidates, InstallRoots};
 use std::process::Command;
 
@@ -309,10 +310,10 @@ fn queue_paths(planning_dir: &Path) -> (PathBuf, PathBuf) {
 /// can't be read.
 pub fn load_queue(planning_dir: &Path) -> Vec<QueuedAction> {
     let (canonical, legacy) = queue_paths(planning_dir);
-    if let Ok(content) = std::fs::read_to_string(&canonical) {
+    if let Ok(content) = read_document(&canonical) {
         return parse_queue_md(&content);
     }
-    match std::fs::read_to_string(&legacy) {
+    match read_document(&legacy) {
         Ok(content) => parse_queue_md(&content),
         Err(_) => Vec::new(),
     }
