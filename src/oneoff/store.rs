@@ -651,6 +651,9 @@ pub struct OneoffView {
     /// checked off the render thread to be a regular file whose canonical path sits
     /// under the clone. `None` when there is no such file.
     pub summary_file: Option<PathBuf>,
+    /// The run named by `resumed_by` still stands for this one, so this one is not resumed
+    /// again. Judged by the loader, off the render thread.
+    pub successor_blocks: bool,
 }
 
 /// The most runs the Driver tab reads and lists (quick 261103-hx7, I-21).
@@ -770,8 +773,8 @@ mod fs_store {
     use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
     use super::{
-        derive_live, summary_path_from, valid_oneoff_run_id, LockSeen, OneoffView, RunPick,
-        RunRecord,
+        derive_live, summary_path_from, valid_oneoff_run_id, LockSeen, OneoffView, RecordStatus,
+        RunPick, RunRecord,
     };
     use crate::oneoff::{
         KEPT_SUMMARY_FILE, LAND_DIR, LAND_LOCK_FILE, LOCK_FILE, RUN_FILE, RUN_LOCK_FILE, WORK_DIR,
@@ -934,6 +937,7 @@ mod fs_store {
             .and_then(|rel| verified_summary(&run_dir, rel));
         let landing = landing_held(&run_dir);
         let land_attempts = land_attempts_of(&run_dir);
+        let successor_blocks = successor_blocks(project_dir, &record);
         Ok(OneoffView {
             record,
             live,
@@ -941,7 +945,42 @@ mod fs_store {
             landing,
             land_attempts,
             summary_file,
+            successor_blocks,
         })
+    }
+
+    /// Whether the run that `old` was resumed as still stands for it, so that `old` cannot
+    /// be resumed again (I-18). It does while it starts, runs or holds work. It does not
+    /// once it is gone, failed its resume merge or finished without a recorded head: such
+    /// a run can be neither landed nor resumed, and must not strand its predecessor.
+    ///
+    /// A successor whose record cannot be read blocks as long as its directory exists,
+    /// because a new run claims its directory before it writes the record. That ends by
+    /// itself: a start that fails clears `resumed_by`, and the scan removes the directory
+    /// a killed starter left behind.
+    ///
+    /// Reads the one record only, never a view, so a chain or a cycle of resumed runs is
+    /// not followed.
+    fn successor_blocks(project_dir: &Path, old: &RunRecord) -> bool {
+        let Some(id) = old
+            .resumed_by
+            .as_deref()
+            .filter(|id| valid_oneoff_run_id(id))
+        else {
+            return false;
+        };
+        let run_dir = project_dir.join(id);
+        match read_record(&run_dir) {
+            Ok(next) => {
+                let merge_failed = next
+                    .resume_merge
+                    .as_ref()
+                    .is_some_and(|m| m.failure.is_some());
+                let ended_empty = next.status == RecordStatus::Finished && next.head.is_none();
+                !merge_failed && !ended_empty
+            }
+            Err(_) => fs::symlink_metadata(&run_dir).is_ok(),
+        }
     }
 
     /// [`load_view`] for a caller that does not need the reason.
@@ -1735,6 +1774,7 @@ pub(crate) mod tests {
             landing,
             land_attempts: Vec::new(),
             summary_file: None,
+            successor_blocks: false,
         }
     }
 

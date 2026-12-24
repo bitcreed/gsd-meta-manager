@@ -1621,6 +1621,7 @@ mod tests {
             landing: false,
             land_attempts: Vec::new(),
             summary_file: None,
+            successor_blocks: false,
         }
     }
 

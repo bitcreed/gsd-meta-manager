@@ -1831,6 +1831,7 @@ mod tests {
             landing: true,
             land_attempts: Vec::new(),
             summary_file: None,
+            successor_blocks: false,
             record,
         };
         let land = dir.path().join(LAND_DIR);
@@ -2056,6 +2057,7 @@ mod tests {
             landing: true,
             land_attempts: Vec::new(),
             summary_file: None,
+            successor_blocks: false,
         };
         let stopped = |landed: Option<LandingKind>, hold: bool| {
             let mut now = view.record.clone();

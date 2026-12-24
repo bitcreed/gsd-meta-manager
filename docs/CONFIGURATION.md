@@ -322,7 +322,9 @@ re-checks exactly as for a landing. The merge commit is the new `base`, and
 spend counts against the new run's budget, the agent session gets the remainder, and
 when that spend leaves less than $0.25 the run ends `failed`. A failed merge ends the new run `failed` before the
 agent starts and never strands the old one: a run whose successor failed its resume merge
-(or whose dir is gone) can be resumed again. The new budget is `--budget`, else what the
+(or whose dir is gone) can be resumed again. A successor that ended without a recorded
+head, for example because the clone failed or no budget was left, does not block either; one
+that is still starting does. The new budget is `--budget`, else what the
 old run had left (refused below $0.25 with "no budget left to resume; pass --budget");
 mode, model, task and wall clock are the old run's, and `--unsandboxed` is never
 inherited. `task resume` stays in the terminal unless `--detach`; the TUI always detaches.

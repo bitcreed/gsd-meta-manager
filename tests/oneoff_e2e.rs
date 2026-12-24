@@ -2639,6 +2639,42 @@ fn a_failing_resume_merge_ends_the_run_failed_and_never_strands_its_predecessor(
     assert_eq!(again.status.code(), Some(0), "{again:?}");
 }
 
+#[test]
+fn a_resume_that_fails_before_its_session_does_not_strand_the_old_run() {
+    let fx = conflict_fixture();
+    let old = paused_conflicting_run(&fx);
+    fx.write_scenario(&resumed_scenario(RESOLVES));
+    fs::write(fx.rec_dir().join("release"), "").unwrap();
+    // The resolver reports $0.50, which leaves too little for the agent session.
+    let out = run(
+        &fx,
+        &[
+            "resume", ALIAS, "--run-id", &old, "--from", "master", "--budget", "0.6", "--detach",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let new = resumed_id(&out);
+    let done = wait_run_finished(&fx, &new);
+    let record = &done["record"];
+    assert_eq!(record["outcome"]["kind"], "failed", "{done}");
+    assert!(
+        record["outcome"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("no budget left after the resume merge"),
+        "{done}"
+    );
+    assert!(record["head"].is_null(), "{done}");
+    assert!(record["resume_merge"]["failure"].is_null(), "{done}");
+    let again = run(
+        &fx,
+        &[
+            "resume", ALIAS, "--run-id", &old, "--from", "branch", "--detach",
+        ],
+    );
+    assert_eq!(again.status.code(), Some(0), "{again:?}");
+}
+
 // ---------------------------------------------------------------- o2r: land target, slim
 
 /// The total size in bytes of everything under `dir`, symlinks counted as links.
