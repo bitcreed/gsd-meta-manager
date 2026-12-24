@@ -404,6 +404,23 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 }
             }
         }
+        // Never reached: `main` runs these before this runtime exists. The arm keeps the
+        // match exhaustive without a wildcard, and returns an error rather than
+        // panicking.
+        Some(
+            Commands::Driverctl { .. }
+            | Commands::Taskctl { .. }
+            | Commands::Bridge { .. }
+            | Commands::Driver { .. }
+            | Commands::Task { .. }
+            | Commands::Next { .. }
+            | Commands::Status { .. }
+            | Commands::Inbox { .. },
+        ) => {
+            return Err(anyhow::anyhow!(
+                "this command is dispatched in `main` before the async runtime exists"
+            ));
+        }
         // This arm is BEFORE `tui::init()` by construction, and the position is
         // doing real work. A git hook's stdout and stderr belong to the pushing
         // git process; a terminal put into raw mode by ratatui on the way past
@@ -418,59 +435,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         // Each refusal NAMES THE RECOVERY ROUTE, because the first user to meet
         // this meets it as `exit 1` on `git push`, and a refusal a user cannot
         // act on is a bug report rather than an error message.
-        // Never reached: `main` dispatches `driverctl` before this runtime
-        // exists (D-25). The arm exists so the match stays exhaustive, and it
-        // returns an error rather than panicking.
-        Some(Commands::Driverctl { .. }) => {
-            return Err(anyhow::anyhow!(
-                "driverctl is dispatched in `main` before the async runtime exists"
-            ));
-        }
-        // Never reached: `main` dispatches `taskctl` before tracing and this
-        // runtime exist (quick 261103-f5y).
-        Some(Commands::Taskctl { .. }) => {
-            return Err(anyhow::anyhow!(
-                "taskctl is dispatched in `main` before the async runtime exists"
-            ));
-        }
-        // Never reached: `main` dispatches `bridge` before tracing and this
-        // runtime exist (28.1-05).
-        Some(Commands::Bridge { .. }) => {
-            return Err(anyhow::anyhow!(
-                "bridge is dispatched in `main` before the async runtime exists"
-            ));
-        }
-        // Never reached either: `main` runs `driver` synchronously, before this
-        // runtime exists, so the launcher never lives inside an `async fn`.
-        Some(Commands::Driver { .. }) => {
-            return Err(anyhow::anyhow!(
-                "driver is dispatched in `main` before the async runtime exists"
-            ));
-        }
-        // Never reached: `main` runs `task` synchronously, like `driver`.
-        Some(Commands::Task { .. }) => {
-            return Err(anyhow::anyhow!(
-                "task is dispatched in `main` before the async runtime exists"
-            ));
-        }
-        // And `next`, which runs even earlier (before tracing) so it can write nothing.
-        Some(Commands::Next { .. }) => {
-            return Err(anyhow::anyhow!(
-                "next is dispatched in `main` before tracing and the async runtime exist"
-            ));
-        }
-        // And `status`, dispatched at the same early point as `next`.
-        Some(Commands::Status { .. }) => {
-            return Err(anyhow::anyhow!(
-                "status is dispatched in `main` before tracing and the async runtime exist"
-            ));
-        }
-        // And `inbox`, dispatched at the same early point as `status`.
-        Some(Commands::Inbox { .. }) => {
-            return Err(anyhow::anyhow!(
-                "inbox is dispatched in `main` before tracing and the async runtime exist"
-            ));
-        }
         Some(Commands::Envelope { action }) => match action {
             EnvelopeAction::Scan { alias, root } => {
                 // Was a manual `is_plain_path_component` check — a fifth site
