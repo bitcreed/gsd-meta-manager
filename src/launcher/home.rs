@@ -53,6 +53,7 @@
 //! reaches the driver (T-28.1-33).
 
 use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use super::host_dirs::{placement, HostDirs, Placement};
@@ -143,6 +144,9 @@ pub enum HomeBind {
     Overlay(PathBuf),
     /// `--size <size> --tmpfs p`: an empty, size-capped tmpfs.
     Tmpfs { path: PathBuf, size: u64 },
+    /// `--symlink target path`: a tool that is a symlink on the host stays one, so it
+    /// still finds the files beside its target. The target is visible by other means.
+    Symlink { target: PathBuf, path: PathBuf },
 }
 
 impl HomeBind {
@@ -150,13 +154,14 @@ impl HomeBind {
     pub fn path(&self) -> &Path {
         match self {
             HomeBind::Ro(path) | HomeBind::Overlay(path) => path,
-            HomeBind::Tmpfs { path, .. } => path,
+            HomeBind::Tmpfs { path, .. } | HomeBind::Symlink { path, .. } => path,
         }
     }
 
-    /// True for the entries that show host content (everything but a tmpfs).
+    /// True for the entries that show host content: not a tmpfs, and not a symlink,
+    /// whose target another entry shows.
     fn shows_host(&self) -> bool {
-        !matches!(self, HomeBind::Tmpfs { .. })
+        matches!(self, HomeBind::Ro(_) | HomeBind::Overlay(_))
     }
 }
 
@@ -168,6 +173,9 @@ pub struct ToolHit {
     pub hit: PathBuf,
     /// Its fully resolved path.
     pub real: PathBuf,
+    /// The directory of `hit`, fully resolved. Not the directory of `real`: npm resolves
+    /// to a script in its package.
+    pub dir: PathBuf,
 }
 
 /// The host facts [`home_allowlist`] derives from.
@@ -378,12 +386,70 @@ fn candidates(facts: &HostFacts, overlay: bool) -> Vec<HomeBind> {
     out
 }
 
+/// True when one of the sandbox's own tmpfs mounts hides the host path: it lies below
+/// the runtime directory, or outside `$HOME` below `/run` or `/tmp`.
+fn hidden(path: &Path, facts: &HostFacts) -> bool {
+    let below_runtime = facts
+        .dirs
+        .runtime_dir
+        .as_ref()
+        .is_some_and(|dir| path.starts_with(dir));
+    below_runtime
+        || (!path.starts_with(&facts.home)
+            && ["/run", "/var/run", "/tmp"]
+                .iter()
+                .any(|dir| path.starts_with(dir)))
+}
+
+/// True when the sandbox shows the host path: an entry of `kept` with host content
+/// covers it, or it lies outside `$HOME` where nothing hides it.
+fn visible(path: &Path, kept: &[HomeBind], facts: &HostFacts) -> bool {
+    if hidden(path, facts) || touches_mask_dir(path, facts) {
+        return false;
+    }
+    let covered = |by_host: bool| {
+        kept.iter()
+            .filter(|bind| bind.shows_host() == by_host)
+            .any(|bind| path.starts_with(bind.path()))
+    };
+    covered(true) || (!path.starts_with(&facts.home) && !covered(false))
+}
+
+/// The tools found on `PATH` in a place the sandbox hides ([`hidden`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HiddenTools {
+    /// The hidden `PATH` entry and the directory it resolves to, where the sandbox
+    /// shows that directory.
+    pub reachable: Vec<(PathBuf, PathBuf)>,
+    /// The names of the others.
+    pub lost: Vec<String>,
+}
+
+/// Sort the tools that `PATH` finds in a hidden place by whether `binds` shows their
+/// real directory.
+pub fn hidden_tools(facts: &HostFacts, binds: &[HomeBind]) -> HiddenTools {
+    let mut out = HiddenTools::default();
+    for tool in facts.tools.iter().filter(|tool| hidden(&tool.hit, facts)) {
+        match tool.hit.parent() {
+            Some(entry) if visible(&tool.dir, binds, facts) => {
+                let pair = (entry.to_owned(), tool.dir.clone());
+                if !out.reachable.contains(&pair) {
+                    out.reachable.push(pair);
+                }
+            }
+            _ => out.lost.push(tool.name.clone()),
+        }
+    }
+    out
+}
+
 /// The `$HOME` entries of the sandbox, derived from `facts`.
 ///
 /// Only paths in `facts.existing` are named (a bind of a missing path aborts bwrap);
 /// a tmpfs under `$HOME` is always present, one elsewhere only when its path exists.
 /// Parents come before children (by depth, then name), an entry nested in another
-/// read-only or overlay entry is dropped, and a tool or tree outside `$HOME` is skipped:
+/// read-only or overlay entry is dropped, a tool that is a symlink stays one when the
+/// sandbox shows its target, and a tool or tree outside `$HOME` is skipped:
 /// it is visible through the read-only `/`. The exceptions are a Claude root outside both
 /// `$HOME` and `/tmp`, which is an empty tmpfs with its GSD entries re-bound (I-5), and
 /// the `.gsd` and `.gsd-capabilities.json` of an absolute `$GSD_HOME` outside `$HOME`,
@@ -411,6 +477,22 @@ pub fn home_allowlist(facts: &HostFacts, overlay: bool) -> Vec<HomeBind> {
         if !shadowed {
             kept.push(bind);
         }
+    }
+    let links: Vec<(usize, PathBuf)> = kept
+        .iter()
+        .enumerate()
+        .filter_map(|(at, bind)| {
+            let HomeBind::Ro(path) = bind else {
+                return None;
+            };
+            let tool = facts.tools.iter().find(|tool| &tool.hit == path)?;
+            (tool.real != tool.hit && visible(&tool.real, &kept, facts))
+                .then(|| (at, tool.real.clone()))
+        })
+        .collect();
+    for (at, target) in links {
+        let path = kept[at].path().to_owned();
+        kept[at] = HomeBind::Symlink { target, path };
     }
     kept
 }
@@ -527,14 +609,54 @@ pub struct HomeSetup {
     pub binds: Vec<HomeBind>,
     /// The per-run gitconfig, bound at `~/.gitconfig`.
     pub gitconfig: Option<PathBuf>,
-    /// The read-only and overlay entries: the roots a kept user hook may name
-    /// (D-19).
+    /// The entries that are not a tmpfs: the roots a kept user hook may name (D-19).
     pub keep_roots: Vec<PathBuf>,
     /// The symlinks that dangle inside (D-18).
     pub dangling: Vec<PathBuf>,
+    /// The tools `PATH` finds where the sandbox shows nothing.
+    pub hidden: HiddenTools,
 }
 
 impl HomeSetup {
+    /// The `PATH` of the sandboxed agent: `bin`, then the host's `PATH` with the real
+    /// directory of each reachable hidden tool right after the entry that hides it, so
+    /// the host's order of precedence stays.
+    pub fn child_path(&self, bin: &Path, host_path: Option<&OsStr>) -> OsString {
+        let mut path = bin.as_os_str().to_owned();
+        let Some(host_path) = host_path else {
+            return path;
+        };
+        if self.hidden.reachable.is_empty() {
+            path.push(":");
+            path.push(host_path);
+            return path;
+        }
+        let mut added: BTreeSet<&Path> = BTreeSet::new();
+        for entry in std::env::split_paths(host_path) {
+            path.push(":");
+            path.push(&entry);
+            for (hidden, dir) in &self.hidden.reachable {
+                if *hidden == entry && added.insert(dir.as_path()) {
+                    path.push(":");
+                    path.push(dir);
+                }
+            }
+        }
+        path
+    }
+
+    /// What a launch says about the tools that are not available inside. `None` when
+    /// there are none.
+    pub fn hidden_notice(&self) -> Option<String> {
+        (!self.hidden.lost.is_empty()).then(|| {
+            format!(
+                "not available inside the sandbox, because PATH finds them below /run, /tmp \
+                 or the runtime directory: {}",
+                self.hidden.lost.join(", ")
+            )
+        })
+    }
+
     /// The line printed once at launch for the dangling links (D-18): the count and
     /// at most ten names, relative to `home`. `None` when nothing dangles.
     pub fn dangling_notice(&self, home: &Path) -> Option<String> {
@@ -573,8 +695,8 @@ mod imp {
     use std::time::Duration;
 
     use super::{
-        candidates, dangling_within, home_allowlist, render_gitconfig, HomeBind, HomeSetup,
-        HostFacts, ToolHit, GITCONFIG_FILE, HOME_TOOLS,
+        candidates, dangling_within, hidden_tools, home_allowlist, render_gitconfig, HomeBind,
+        HomeSetup, HostFacts, ToolHit, GITCONFIG_FILE, HOME_TOOLS,
     };
     use crate::launcher::config_dir::write_atomic;
     use crate::launcher::host_dirs::HostDirs;
@@ -627,10 +749,12 @@ mod imp {
                 .filter_map(|name| {
                     let hit = which(name)?;
                     let real = rebase(std::fs::canonicalize(&hit).ok()?);
+                    let dir = rebase(std::fs::canonicalize(hit.parent()?).ok()?);
                     Some(ToolHit {
                         name: (*name).to_owned(),
                         hit,
                         real,
+                        dir,
                     })
                 })
                 .collect();
@@ -704,11 +828,13 @@ mod imp {
                 .map(|bind| bind.path().to_owned())
                 .collect();
             let dangling = dangling_within(&binds, Some(home), &dirs.claude_roots());
+            let hidden = hidden_tools(&facts, &binds);
             Ok(HomeSetup {
                 binds,
                 gitconfig: Some(gitconfig),
                 keep_roots,
                 dangling,
+                hidden,
             })
         }
     }
@@ -855,13 +981,29 @@ mod host_tests {
 mod tests {
     use super::*;
 
-    /// A host like the one the plan describes, every candidate existing.
-    fn facts() -> HostFacts {
-        let tool = |name: &str, hit: &str, real: &str| ToolHit {
+    /// A tool whose `PATH` entry is a real directory.
+    fn tool(name: &str, hit: &str, real: &str) -> ToolHit {
+        ToolHit {
             name: name.to_owned(),
             hit: PathBuf::from(hit),
             real: PathBuf::from(real),
-        };
+            dir: Path::new(hit).parent().expect("a directory").to_owned(),
+        }
+    }
+
+    /// [`facts`] with these tools, every candidate existing.
+    fn facts_with(tools: Vec<ToolHit>) -> HostFacts {
+        let mut f = facts();
+        f.tools = tools;
+        f.existing = candidates(&f, true)
+            .iter()
+            .map(|bind| bind.path().to_owned())
+            .collect();
+        f
+    }
+
+    /// A host like the one the plan describes, every candidate existing.
+    fn facts() -> HostFacts {
         let node = "/home/u/.nvm/versions/node/v24";
         let mut facts = HostFacts {
             home: PathBuf::from("/home/u"),
@@ -910,6 +1052,7 @@ mod tests {
                     HomeBind::Ro(_) => "ro",
                     HomeBind::Overlay(_) => "overlay",
                     HomeBind::Tmpfs { .. } => "tmpfs",
+                    HomeBind::Symlink { .. } => "symlink",
                 };
                 format!("{tag} {}", bind.path().display())
             })
@@ -941,7 +1084,7 @@ mod tests {
             "ro /home/u/.claude/scripts",
             "ro /home/u/.claude/skills",
             "ro /home/u/.config/rtk",
-            "ro /home/u/.local/bin/claude",
+            "symlink /home/u/.local/bin/claude",
             "ro /home/u/.local/bin/rtk",
             "ro /home/u/.local/share/claude",
             "tmpfs /home/u/.local/share/rtk",
@@ -952,6 +1095,137 @@ mod tests {
         assert!(!got.iter().any(|e| e == "ro /home/u/.cargo"));
         assert!(!got.iter().any(|e| e == "ro /home/u/.local"));
         assert!(!got.iter().any(|e| e.contains("/usr/bin")));
+    }
+
+    #[test]
+    fn a_symlinked_tool_stays_a_symlink_when_its_target_is_shown() {
+        let npm = "/home/u/.npm-global/lib/node_modules/npm/bin/npm-cli.js";
+        let f = facts_with(vec![
+            tool("npm", "/home/u/.npm-global/bin/npm", npm),
+            tool("git", "/home/u/links/git", "/usr/bin/git"),
+            // No link, a target nothing shows, a target a tmpfs hides, one in a
+            // credential directory: the file itself is bound.
+            tool("rtk", "/home/u/.local/bin/rtk", "/home/u/.local/bin/rtk"),
+            tool("node", "/home/u/links/node", "/home/u/src/node/out/node"),
+            tool("claude", "/home/u/links/claude", "/tmp/claude/claude"),
+            tool("cargo", "/home/u/links/cargo", "/home/u/.ssh/cargo"),
+        ]);
+        let got = home_allowlist(&f, true);
+        for (hit, target) in [
+            ("/home/u/.npm-global/bin/npm", npm),
+            ("/home/u/links/git", "/usr/bin/git"),
+        ] {
+            assert!(
+                got.contains(&HomeBind::Symlink {
+                    target: PathBuf::from(target),
+                    path: PathBuf::from(hit),
+                }),
+                "{hit}: {got:?}"
+            );
+        }
+        for hit in [
+            "/home/u/.local/bin/rtk",
+            "/home/u/links/node",
+            "/home/u/links/claude",
+            "/home/u/links/cargo",
+        ] {
+            assert!(
+                got.contains(&HomeBind::Ro(PathBuf::from(hit))),
+                "{hit}: {got:?}"
+            );
+        }
+        assert!(got.contains(&HomeBind::Ro(PathBuf::from(
+            "/home/u/.npm-global/lib/node_modules/npm"
+        ))));
+    }
+
+    /// A tool found through a per-shell directory below the runtime directory, which is
+    /// a link to `installation`.
+    fn per_shell(name: &str, real: &str, dir: &str) -> ToolHit {
+        ToolHit {
+            dir: PathBuf::from(dir),
+            ..tool(name, &format!("/run/user/1000/shells/1/bin/{name}"), real)
+        }
+    }
+
+    fn setup_for(f: &HostFacts) -> HomeSetup {
+        HomeSetup {
+            hidden: hidden_tools(f, &home_allowlist(f, true)),
+            ..HomeSetup::default()
+        }
+    }
+
+    #[test]
+    fn child_path_adds_the_real_directory_of_a_hidden_tool_once() {
+        let root = "/home/u/.local/share/fnm/v24/installation";
+        let bin = format!("{root}/bin");
+        let f = facts_with(vec![
+            per_shell("node", &format!("{bin}/node"), &bin),
+            per_shell(
+                "npm",
+                &format!("{root}/lib/node_modules/npm/bin/npm-cli.js"),
+                &bin,
+            ),
+            tool("git", "/usr/bin/git", "/usr/bin/git"),
+        ]);
+        let setup = setup_for(&f);
+        assert_eq!(setup.hidden_notice(), None, "{:?}", setup.hidden);
+        assert_eq!(
+            setup.child_path(
+                Path::new("/cfg/bin"),
+                Some(OsStr::new("/a:/run/user/1000/shells/1/bin:/usr/bin"))
+            ),
+            OsString::from(format!(
+                "/cfg/bin:/a:/run/user/1000/shells/1/bin:{bin}:/usr/bin"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_hidden_tool_whose_directory_is_not_shown_is_named() {
+        let mut f = facts_with(vec![
+            tool("rtk", "/tmp/tools/rtk", "/tmp/tools/rtk"),
+            per_shell("node", "/home/u/src/node/node", "/home/u/src/node"),
+            per_shell("git", "/usr/bin/git", "/usr/bin"),
+        ]);
+        let setup = setup_for(&f);
+        assert_eq!(setup.hidden.lost, ["rtk", "node"]);
+        assert_eq!(
+            setup.hidden.reachable,
+            [(
+                PathBuf::from("/run/user/1000/shells/1/bin"),
+                PathBuf::from("/usr/bin")
+            )]
+        );
+        assert!(setup
+            .hidden_notice()
+            .is_some_and(|line| line.ends_with(": rtk, node")));
+        // A runtime directory elsewhere hides what is below it too.
+        f.dirs.runtime_dir = Some(PathBuf::from("/srv/rt"));
+        f.tools = vec![tool("rtk", "/srv/rt/bin/rtk", "/srv/rt/bin/rtk")];
+        assert_eq!(setup_for(&f).hidden.lost, ["rtk"]);
+    }
+
+    #[test]
+    fn child_path_is_the_plain_host_path_without_hidden_tools() {
+        let setup = setup_for(&facts());
+        assert_eq!(setup.hidden, HiddenTools::default());
+        let bin = Path::new("/cfg/bin");
+        assert_eq!(
+            setup.child_path(bin, Some(OsStr::new("/a::/b/:/a"))),
+            "/cfg/bin:/a::/b/:/a"
+        );
+        assert_eq!(setup.child_path(bin, None), "/cfg/bin");
+    }
+
+    #[test]
+    fn a_symlink_entry_is_no_root_for_the_dangling_check() {
+        let link = HomeBind::Symlink {
+            target: PathBuf::from("/usr/bin/git"),
+            path: PathBuf::from("/home/u/bin/git"),
+        };
+        assert!(!link.shows_host());
+        assert_eq!(link.path(), Path::new("/home/u/bin/git"));
     }
 
     #[test]
@@ -987,11 +1261,11 @@ mod tests {
     fn a_binary_in_an_arbitrary_directory_binds_only_the_file() {
         // WR-04: `~/Downloads/node` must not expose the rest of `~/Downloads`.
         let mut f = facts();
-        f.tools = vec![ToolHit {
-            name: "node".to_owned(),
-            hit: PathBuf::from("/home/u/Downloads/node"),
-            real: PathBuf::from("/home/u/Downloads/node"),
-        }];
+        f.tools = vec![tool(
+            "node",
+            "/home/u/Downloads/node",
+            "/home/u/Downloads/node",
+        )];
         f.exe = PathBuf::from("/home/u/tools/x/gsd-meta-manager");
         f.existing = candidates(&f, true)
             .iter()
@@ -1028,21 +1302,21 @@ mod tests {
     #[test]
     fn no_allowlist_entry_overlaps_a_mask_dir() {
         let hostile_tools = |mut hostile: HostFacts| {
-            hostile.tools.push(ToolHit {
-                name: "evil".to_owned(),
-                hit: PathBuf::from("/home/u/.ssh/bin/evil"),
-                real: PathBuf::from("/home/u/.ssh/bin/evil"),
-            });
-            hostile.tools.push(ToolHit {
-                name: "gh".to_owned(),
-                hit: PathBuf::from("/home/u/.config/gh/bin/gh"),
-                real: PathBuf::from("/home/u/.config/gh/bin/gh"),
-            });
-            hostile.tools.push(ToolHit {
-                name: "gh2".to_owned(),
-                hit: PathBuf::from("/home/u/cfg/gh/bin/gh"),
-                real: PathBuf::from("/home/u/cfg/gh/bin/gh"),
-            });
+            hostile.tools.push(tool(
+                "evil",
+                "/home/u/.ssh/bin/evil",
+                "/home/u/.ssh/bin/evil",
+            ));
+            hostile.tools.push(tool(
+                "gh",
+                "/home/u/.config/gh/bin/gh",
+                "/home/u/.config/gh/bin/gh",
+            ));
+            hostile.tools.push(tool(
+                "gh2",
+                "/home/u/cfg/gh/bin/gh",
+                "/home/u/cfg/gh/bin/gh",
+            ));
             hostile.exe = PathBuf::from("/home/u/.aws/gsd-meta-manager");
             hostile.existing = candidates(&hostile, true)
                 .iter()
@@ -1178,11 +1452,7 @@ mod tests {
     #[test]
     fn a_relocated_gsd_home_is_never_an_install_root() {
         let mut f = relocated_facts(&[("GSD_HOME", "/home/u/gsd")]);
-        f.tools = vec![ToolHit {
-            name: "x".to_owned(),
-            hit: PathBuf::from("/home/u/gsd/bin/x"),
-            real: PathBuf::from("/home/u/gsd/bin/x"),
-        }];
+        f.tools = vec![tool("x", "/home/u/gsd/bin/x", "/home/u/gsd/bin/x")];
         f.existing = candidates(&f, true)
             .iter()
             .map(|bind| bind.path().to_owned())
@@ -1196,11 +1466,11 @@ mod tests {
     #[test]
     fn a_relocated_claude_root_is_never_an_install_root() {
         let mut f = relocated_facts(&[("CLAUDE_CONFIG_DIR", "/home/u/profiles/work")]);
-        f.tools = vec![ToolHit {
-            name: "x".to_owned(),
-            hit: PathBuf::from("/home/u/profiles/work/bin/x"),
-            real: PathBuf::from("/home/u/profiles/work/bin/x"),
-        }];
+        f.tools = vec![tool(
+            "x",
+            "/home/u/profiles/work/bin/x",
+            "/home/u/profiles/work/bin/x",
+        )];
         f.existing = candidates(&f, true)
             .iter()
             .map(|bind| bind.path().to_owned())
@@ -1326,11 +1596,7 @@ mod tests {
     #[test]
     fn a_tool_outside_home_adds_no_entry() {
         let mut f = facts();
-        f.tools = vec![ToolHit {
-            name: "git".to_owned(),
-            hit: PathBuf::from("/usr/bin/git"),
-            real: PathBuf::from("/usr/bin/git"),
-        }];
+        f.tools = vec![tool("git", "/usr/bin/git", "/usr/bin/git")];
         f.exe = PathBuf::from("/usr/local/bin/gsd-meta-manager");
         f.existing = candidates(&f, true)
             .iter()

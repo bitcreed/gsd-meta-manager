@@ -25,8 +25,12 @@ A sandboxed launch (`bwrap` inside a `systemd-run --user --scope` unit) gives th
   read-only allowlist re-bound on top of it (the `claude` install, `node`, the Rust toolchain, the
   GSD and rtk files, the `gsd-meta-manager` binary); everything else in your home directory,
   including dotfile credential stores, is simply absent. A symlink in an allowlisted directory that
-  points out of the allowlist is not followed and dangles inside. A per-run `~/.gitconfig` carries
-  only your `user.name` and `user.email`.
+  points out of the allowlist is not followed and dangles inside. A tool that is itself a symlink
+  (an `npm` upgraded into a user prefix, for example) stays one when its target is visible inside.
+  A tool that `PATH` finds below `/run`, `/tmp` or the runtime directory (the per-shell directories
+  of `fnm`) is reached through its real directory, which the launch adds to the agent's `PATH` when
+  the sandbox shows it; otherwise the launch prints the tool's name. A per-run `~/.gitconfig`
+  carries only your `user.name` and `user.email`.
 - **Gate policy it cannot turn off.** The gate hooks and the deny rules for the agent-to-agent
   tools (`Cron*`, `RemoteTrigger`, `SendMessage`, `ListAgents`, `ScheduleWakeup`, `DesignSync`,
   `mcp__claude_ai_*`) live in a managed settings file bound read-only at `/etc/claude-code`, so a

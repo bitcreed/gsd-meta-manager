@@ -740,6 +740,9 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
         if let Some(notice) = home_setup.dangling_notice(&home) {
             eprintln!("{notice}");
         }
+        if let Some(notice) = home_setup.hidden_notice() {
+            eprintln!("driver launch: {notice}");
+        }
     }
     let seeded = seed(&SeedSpec {
         config_dir: config_dir.clone(),
@@ -1611,11 +1614,13 @@ fn supervise(
         Posture::Degraded { .. } => driver_argv,
     };
 
-    let mut path = ctx.config_dir.join("bin").into_os_string();
-    if let Some(host_path) = std::env::var_os("PATH") {
-        path.push(":");
-        path.push(host_path);
+    let host_path = std::env::var_os("PATH");
+    let path = match ctx.posture {
+        Posture::BwrapScope => ctx.home_setup.clone(),
+        // Nothing is hidden from a degraded driver.
+        Posture::Degraded { .. } => HomeSetup::default(),
     }
+    .child_path(&ctx.config_dir.join("bin"), host_path.as_deref());
     let mut sets: Vec<(&str, std::ffi::OsString)> = vec![
         ("CLAUDE_CONFIG_DIR", ctx.config_dir.clone().into_os_string()),
         ("DRIVERCTL_SOCK", ctx.sock.clone().into_os_string()),
