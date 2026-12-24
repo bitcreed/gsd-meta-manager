@@ -258,6 +258,22 @@ set and 155 against v1.25.0's (the ten new keys are rows here; 163 unique
   60000` stored, `0`, `1.5` and `3600001` refused; `autopause.threshold_used_pct
   1.5` and `500` stored (no range check); `autopause.guard_command true`
   refused; `autopause.clear_command <text>` stored; `<key> null` deletes.
+- `config-set <key> null` in detail, for the Config tab's `x` (probed in a temp
+  project against 1.25.0): `cmdConfigSet` checks the key name, then deletes the
+  leaf before any typed value check. It leaves the parent object in place and
+  never stores a JSON `null`. So these 12 rows can be unset: `mode`,
+  `granularity`, `model_profile`, `agent_skills` (one call per
+  `agent_skills.<type>`, because the bare key is refused; `{}` stays),
+  `git.protected_branches`, `hooks.secret_read_exempt`, `planning.sub_repos`,
+  `review.default_reviewers`, `review.max_prompt_tokens_per_reviewer` (one call
+  for the whole key, because an unknown lane slug below it is refused),
+  `workflow.code_review_depth_overrides`, `workflow.security_asvs_level` and
+  `workflow.security_block_on`. gsd-core refuses `sub_repos null` and
+  `review.reviewer_instances null`, so `x` refuses both rows in a project;
+  `tests/config_set_roundtrip.rs` fails when a later gsd-core accepts one, and
+  the refusal can then go. `capabilities.strict_known_registries null` is
+  accepted, but `x` refuses it by choice: without the key every source is
+  allowed.
 
 ### 3. `.planning` formats (261212-fpy, commits `e674c9a4`, `1203a0ef`)
 

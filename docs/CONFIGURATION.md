@@ -697,6 +697,30 @@ There is no first-class notion of development/staging/production environments in
 - **Per-platform paths**: the defaults adapt automatically because they are derived from the `dirs` crate (`config_dir` and `data_local_dir`), so the same binary picks `XDG`-style paths on Linux, `Application Support` on macOS, and `%APPDATA%` / `%LOCALAPPDATA%` on Windows without configuration.
 - **Atomic writes**: `save_config` uses `tempfile::NamedTempFile` plus `persist` (rename) to update the config file atomically, so a partial write cannot corrupt the registry. Every registry write re-reads `config.json` and applies only its own change, so an entry another process added or removed is kept: the TUI does it through `update_config`, and the CLI `add` and `remove` load the file immediately before they save. The TUI also adopts edits other processes make, within one session poll (about 5 seconds). Writers are not locked against each other, so two writes landing within the same few milliseconds can still lose one. A `config.json` that does not parse is never overwritten.
 
+## Unsetting a value (Config tab)
+
+`x` unsets the selected row: it removes the key from `.planning/config.json`, or from `$GSD_HOME/.gsd/defaults.json` in the global scope. Leave a key unset when you want it to follow GSD: the project then uses GSD's default, also after a GSD update changes that default. For the keys GSD merges from `$GSD_HOME/.gsd/defaults.json` (such as `model_profile` and `granularity`), the project uses that file's value when it has one.
+
+The status line then names what applies, where the row knows it:
+
+| Status | Meaning |
+|---|---|
+| `mode is unset; GSD default applies: interactive` | GSD's built-in or derived default |
+| `model_profile is unset; global value applies: budget` | the value of `$GSD_HOME/.gsd/defaults.json` |
+| `commit_docs is unset; .planning/ is gitignored, so GSD uses: false` | GSD's rule for a gitignored `.planning/` |
+| `<key> is not confirmed unset: …` | gsd-tools reported success, but the file still shows a value or could not be read again; press `r` |
+
+Some rows refuse, change nothing and say `<key> stays set: <reason>`:
+
+| Row | Scope | Reason |
+|---|---|---|
+| `capabilities.strict_known_registries` | both | Without it, capabilities install from any source, so one keypress must not lift it. Use `gsd-tools config-set`. |
+| `sub_repos` | project | `gsd-tools config-set` does not accept the key. GSD moves it to `planning.sub_repos` on its next run; unset it there. |
+| `review.reviewer_instances` | project | gsd-tools can only remove an instance's fields, and `/gsd-review` rejects the empty instance that leaves. Delete it in `.planning/config.json`. |
+| `agent_skills` | project | Only when it is not an object, or an agent type is not made of ASCII letters, digits, `_` and `-` (or starts with `-`): gsd-tools cannot address such an entry. Edit `.planning/config.json`. |
+| `parallelization.<member>` | both | Only when the `parallelization` value is malformed. Unset the `parallelization` row instead. |
+| `Not modelled` rows | both | This build does not know the key. Use `gsd-tools config-set` or edit the file. |
+
 ## Secret values in GSD project config (Config tab)
 
 A GSD project's `.planning/config.json` (and `$GSD_HOME/.gsd/defaults.json`) can hold API keys. The Config tab (`7:Cfg`) never draws one — not in a row, not in the edit prompt, not in a status message, and not in the log file. Assume anything the TUI draws ends up in a screenshot or a screen share.
@@ -724,14 +748,14 @@ The mask is always exactly eight bullets. Unlike gsd-core's own `****<last-4>`, 
 - `Enter` opens an EMPTY prompt — the stored key is never pre-filled. Each typed character is shown as one `•`.
 - `Enter` again stores what you typed (surrounding whitespace is trimmed). Typing exactly `true` or `false` stores that override as a boolean; anything else is stored as the key.
 - An empty `Enter` keeps the current value and says `<key> unchanged`. It never clears a key.
-- `x` clears the value back to `(unset)`, as on any other row.
+- `x` unsets the value, as on any other row.
 - A project save refuses, naming the key and never the value, a key gsd-tools would store as another type: all digits (a number), `null`, a leading `[`/`{` that is valid JSON, or a leading `-` (gsd-tools would read it as a flag). `true`/`false` stay the override, as above.
 
 **Storage.** The key is still written in plaintext to `.planning/config.json` (or `$GSD_HOME/.gsd/defaults.json` in the `d` view) — masking is a display rule. As gsd-core itself states, that file is the security boundary, so its permissions are yours to set.
 
 A project save hands the key to `gsd-tools config-set` as a command-line argument, because gsd-tools has no stdin form. While that child runs (about 150 ms), other local processes of any user can read it from `/proc/<pid>/cmdline` on Linux unless `/proc` is mounted with `hidepid`. GSD's own /gsd-settings flow passes keys the same way. gsd-tools' output, which echoes some keys in plaintext, is redacted before it reaches the status line or the log.
 
-**How a project save works.** The Config tab never writes `.planning/config.json` itself. It applies your edit to a fresh read of the file, diffs the two, and runs your own gsd-tools (`${CLAUDE_CONFIG_DIR:-~/.claude}/gsd-core`, then `${CODEX_HOME:-~/.codex}/gsd-core`, then an absolute `PATH` entry; never one the project ships) once per changed key: `config-set <key.path> <value>`, `config-set <key.path> null` for a clear, `config-set-model-profile <profile>` for `model_profile`. The children run in the project root with the GSD workstream/session variables removed, under one 3 s budget per edit; afterwards the tab re-reads the file. A save is refused before anything runs when no gsd-tools is installed, `node` is not on `PATH`, `.planning/active-workstream` names a workstream, a value would be retyped (above), or the file no longer parses. A gsd-tools error is shown as `Config NOT saved: <its last stderr line>`, or `Config partly saved (k of n changes): …` when earlier keys already landed. Keys gsd-core does not know (at 1.21.0, for example `context_profile`) fail this way. Global (`d`/`g`) saves still write `$GSD_HOME/.gsd/defaults.json` directly, because gsd-core has no command for that file.
+**How a project save works.** The Config tab never writes `.planning/config.json` itself. It applies your edit to a fresh read of the file, diffs the two, and runs your own gsd-tools (`${CLAUDE_CONFIG_DIR:-~/.claude}/gsd-core`, then `${CODEX_HOME:-~/.codex}/gsd-core`, then an absolute `PATH` entry; never one the project ships) once per changed key: `config-set <key.path> <value>`, `config-set <key.path> null` to unset it (`agent_skills` takes one such call per agent type), `config-set-model-profile <profile>` for `model_profile`. The children run in the project root with the GSD workstream/session variables removed, under one 3 s budget per edit; afterwards the tab re-reads the file. A save is refused before anything runs when no gsd-tools is installed, `node` is not on `PATH`, `.planning/active-workstream` names a workstream, a value would be retyped (above), or the file no longer parses. A gsd-tools error is shown as `Config NOT saved: <its last stderr line>`, or `Config partly saved (k of n changes): …` when earlier keys already landed. Keys gsd-core does not know (at 1.21.0, for example `context_profile`) fail this way. Global (`d`/`g`) saves still write `$GSD_HOME/.gsd/defaults.json` directly, because gsd-core has no command for that file.
 
 **Logs.** When a `config.json` fails to parse, the log line names only the error category and its line and column, never the offending value.
 
