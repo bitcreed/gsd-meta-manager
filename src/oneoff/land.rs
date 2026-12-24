@@ -22,6 +22,9 @@
 //! planted-file gate), and a landing deletes that branch with a safe `git branch -d`.
 //!
 //! Every refusal changes nothing in the checkout.
+//!
+//! Nothing here or in [`super::resolve`] prints: the TUI runs both in its own process,
+//! where stderr is the screen. What the user must know is a line of the returned message.
 
 use std::ffi::OsString;
 use std::fs;
@@ -68,8 +71,9 @@ const LAND_LOCK_WAIT: Duration = Duration::from_millis(250);
 pub struct LandOptions {
     /// The project's `driver.egress` CONNECT allowlist, for a conflict resolver session.
     pub egress_allow: Vec<String>,
-    /// Set by the caller to stop a resolver session (the CLI's signal handlers). The TUI
-    /// passes a flag that is never set: if it exits, the resolver dies with it.
+    /// Set by the caller to stop a resolver session: by the CLI's signal handlers, and by
+    /// the TUI for a hard stop or a kill, through the flag it keeps per landing in
+    /// `App::oneoff_landings`. If the TUI exits, the resolver dies with it.
     pub user_stop: Arc<AtomicBool>,
     /// `--into <branch>`: land into this existing local branch instead of the run's
     /// recorded dispatch branch (quick 261103-o2r, D-C).
@@ -77,7 +81,8 @@ pub struct LandOptions {
 }
 
 impl LandOptions {
-    /// Options with a never-set stop flag.
+    /// Options with a fresh stop flag, which nothing sets until the caller replaces it with
+    /// one it keeps.
     pub fn new(egress_allow: Vec<String>) -> Self {
         LandOptions {
             egress_allow,
@@ -308,14 +313,32 @@ pub(crate) fn git_relevant_planted(run_dir: &Path, work: &Path) -> Vec<planted::
 
 /// Git-relevant planted findings in the clone against its launch baseline (strict
 /// without one). File reads only.
-fn planted_count(view: &OneoffView) -> usize {
-    let work = view.run_dir.join(WORK_DIR);
-    let found = git_relevant_planted(&view.run_dir, &work);
-    for line in planted::render_bounded(&found) {
-        eprintln!("task land: planted: {line}");
-    }
-    found.len()
+fn planted_in_clone(view: &OneoffView) -> Vec<planted::Finding> {
+    git_relevant_planted(&view.run_dir, &view.run_dir.join(WORK_DIR))
 }
+
+/// `reason` followed by the planted findings behind it, a bounded number of lines.
+fn with_planted(reason: String, found: &[planted::Finding]) -> String {
+    let mut lines = vec![reason];
+    lines.extend(
+        planted::render_bounded(found)
+            .iter()
+            .map(|line| format!("planted: {line}")),
+    );
+    lines.join("\n")
+}
+
+/// Write the record, or log why it could not be written and return that as a line for the
+/// message: `what` and the error. The outcome the record describes stands either way.
+pub(crate) fn write_or_say(run_dir: &Path, record: &RunRecord, what: &str) -> Option<String> {
+    let error = write_record(run_dir, record).err()?;
+    let line = format!("{what}: {error}");
+    tracing::warn!(run_dir = %run_dir.display(), "{line}");
+    Some(line)
+}
+
+/// What is said of a landing whose record could not be written.
+const LANDING_NOT_RECORDED: &str = "the landing succeeded but could not be recorded";
 
 /// The full ref a run's work is tracked under in the user's project.
 pub(crate) fn tracked_ref(run_id: &str) -> String {
@@ -526,15 +549,13 @@ pub fn export_merge_diff(
     }
 }
 
-/// Record a landing on the run.
-fn record_landing(view: &OneoffView, landing: Landing) {
+/// Record a landing on the run. Returns the line that says it could not be recorded.
+fn record_landing(view: &OneoffView, landing: Landing) -> Option<String> {
     let mut record = view.record.clone();
     record.landed.push(landing);
     // A later success clears the latest failure (I-19).
     record.land_failure = None;
-    if let Err(e) = write_record(&view.run_dir, &record) {
-        eprintln!("task land: the landing succeeded but could not be recorded: {e}");
-    }
+    write_or_say(&view.run_dir, &record, LANDING_NOT_RECORDED)
 }
 
 /// The branch a landing moves, and whether the project's checkout has it checked out.
@@ -916,9 +937,11 @@ fn merge_locked(
     // D-A: the run's clone, or, once it was removed, the tracked branch.
     let source = run_source(project, &view, &head)?;
     // I-4: the planted gate reads files only, and runs before any git touches the clone.
-    if matches!(source, RunSource::Clone(_)) {
-        facts.planted = planted_count(&view);
-    }
+    let planted_found = match source {
+        RunSource::Clone(_) => planted_in_clone(&view),
+        RunSource::Tracked => Vec::new(),
+    };
+    facts.planted = planted_found.len();
     if target.checked_out {
         let status = git_in(project, &["status", "--porcelain"]);
         if !status.success {
@@ -926,7 +949,7 @@ fn merge_locked(
         }
         facts.dirty = !status.stdout.is_empty();
     }
-    merge_decision(&facts)?;
+    merge_decision(&facts).map_err(|reason| with_planted(reason, &planted_found))?;
 
     let source_path = match &source {
         RunSource::Clone(path) => path.clone(),
@@ -1052,9 +1075,7 @@ fn merge_locked(
     if let Some(line) = clear_tracking_after_landing(project, run_id, &head, &mut updated) {
         lines.push(line);
     }
-    if let Err(e) = write_record(&view.run_dir, &updated) {
-        eprintln!("task land: the landing succeeded but could not be recorded: {e}");
-    }
+    lines.extend(write_or_say(&view.run_dir, &updated, LANDING_NOT_RECORDED));
     lines.extend(sensitive_warning(&record.changed_files));
     Ok((lines.join("\n"), branch))
 }
@@ -1150,9 +1171,11 @@ pub(crate) fn record_already_landed(
     if let Some(line) = clear_tracking_after_landing(project, &run_id, &head, record) {
         lines.push(line);
     }
-    if let Err(e) = write_record(run_dir, record) {
-        eprintln!("task land: the landing was found but could not be recorded: {e}");
-    }
+    lines.extend(write_or_say(
+        run_dir,
+        record,
+        "the landing was found but could not be recorded",
+    ));
     Ok(lines.join("\n"))
 }
 
@@ -1304,11 +1327,14 @@ fn push_locked(
     let source = run_source(project, &view, &head)?;
     let work = match &source {
         RunSource::Clone(path) => {
-            let planted = planted_count(&view);
-            if planted > 0 {
-                return Err(format!(
-                    "{planted} git-relevant planted finding(s) in the run's clone; nothing was pushed (discard it)"
-                ));
+            let found = planted_in_clone(&view);
+            if !found.is_empty() {
+                let reason = format!(
+                    "{} git-relevant planted finding(s) in the run's clone; nothing was pushed \
+                     (discard it)",
+                    found.len()
+                );
+                return Err(with_planted(reason, &found));
             }
             path.clone()
         }
@@ -1333,7 +1359,7 @@ fn push_locked(
     });
     match pushed {
         TipPushed::Pushed { sha } => {
-            record_landing(
+            let unrecorded = record_landing(
                 &view,
                 Landing::plain(
                     LandingKind::Pushed,
@@ -1341,8 +1367,9 @@ fn push_locked(
                     format!("{dest} {sha}"),
                 ),
             );
-            let message = format!("pushed {} to {dest}", &sha[..sha.len().min(12)]);
-            Ok((message, Some(dest)))
+            let mut lines = vec![format!("pushed {} to {dest}", &sha[..sha.len().min(12)])];
+            lines.extend(unrecorded);
+            Ok((lines.join("\n"), Some(dest)))
         }
         TipPushed::AlreadyPushed => Ok((
             format!("already pushed: {dest} has this run's head"),
@@ -1352,12 +1379,11 @@ fn push_locked(
             "nothing to push: the branch is at its start".to_owned(),
             None,
         )),
-        TipPushed::SecretFound { findings, rendered } => {
-            eprintln!("{rendered}");
-            Err(format!(
-                "the credential scan found {findings} finding(s) in the tip; nothing was pushed"
-            ))
-        }
+        // The report names file, line and rule, never the secret.
+        TipPushed::SecretFound { findings, rendered } => Err(format!(
+            "the credential scan found {findings} finding(s) in the tip; nothing was pushed\n{}",
+            rendered.trim_end()
+        )),
         TipPushed::FetchFailed { detail }
         | TipPushed::ScanFailed { detail }
         | TipPushed::PushFailed { detail } => Err(detail),
@@ -1405,9 +1431,11 @@ pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
                     "left branch {BRANCH_PREFIX}{run_id}: it no longer points at the run's head"
                 ));
             }
-            if let Err(e) = write_record(&view.run_dir, &updated) {
-                eprintln!("task land: could not record the branch's fate: {e}");
-            }
+            lines.extend(write_or_say(
+                &view.run_dir,
+                &updated,
+                "could not record the branch's fate",
+            ));
         }
     }
     fs::remove_dir_all(&canonical).map_err(|e| format!("remove {}: {e}", canonical.display()))?;

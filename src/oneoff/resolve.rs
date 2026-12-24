@@ -43,7 +43,7 @@ use crate::state_reader::driver_frontmatter::read_run_file_capped;
 use super::cancel::{read_request, StopKind};
 use super::land::{
     clear_tracking_after_landing, git_relevant_planted, record_already_landed, sensitive_warning,
-    tracked_ref, update_target, LandOptions, Target,
+    tracked_ref, update_target, write_or_say, LandOptions, Target,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
 use super::merge::{
@@ -55,8 +55,7 @@ use super::prompt::{resolver, ResolverPrompt};
 use super::report::{read_validated, ReportStatus};
 use super::runtime::{AgentRuntime, HostEnd};
 use super::store::{
-    rfc3339, write_record, LandFailure, Landing, LandingKind, MergeHow, OneoffView, ResumeMerge,
-    RunRecord,
+    rfc3339, LandFailure, Landing, LandingKind, MergeHow, OneoffView, ResumeMerge, RunRecord,
 };
 use super::stream::spend_of_file;
 use super::{LAND_DIR, LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, STREAM_FILE, WORK_DIR};
@@ -239,11 +238,10 @@ fn first_unresolved(work: &Path, names: &[String]) -> Option<String> {
     None
 }
 
-/// Write the record, noting a failure to stderr (the landing outcome stands either way).
-fn persist(run_dir: &Path, record: &RunRecord) {
-    if let Err(e) = write_record(run_dir, record) {
-        eprintln!("task land: could not update run.json: {e}");
-    }
+/// Write the record. A failure is logged and returned as a line for the message (the
+/// landing outcome stands either way).
+fn persist(run_dir: &Path, record: &RunRecord) -> Option<String> {
+    write_or_say(run_dir, record, "could not update run.json")
 }
 
 /// How the final step ended when it did not fail.
@@ -397,16 +395,16 @@ pub(crate) fn land_by_merge(
         attempts: attempts.clone(),
         stop,
     });
-    persist(land.run_dir, &record);
+    let unrecorded = persist(land.run_dir, &record);
     let kept = if attempts.is_empty() {
         String::new()
     } else {
         format!(" ({} kept under land/)", attempts.join(", "))
     };
-    if stop.is_some() {
-        return Err(format!("{failure}{kept}"));
-    }
-    Err(format!("{reason}{kept}"))
+    let said = if stop.is_some() { failure } else { reason };
+    let mut lines = vec![format!("{said}{kept}")];
+    lines.extend(unrecorded);
+    Err(lines.join("\n"))
 }
 
 /// Record the landing and render the success lines.
@@ -443,7 +441,7 @@ fn landed(
     if let Some(line) = clear_tracking_after_landing(land.project, land.run_id, land.head, record) {
         extra_line = Some(line);
     }
-    persist(land.run_dir, record);
+    let unrecorded = persist(land.run_dir, record);
     let mut lines = vec![landed_line(
         land.run_id,
         land.target_branch,
@@ -455,6 +453,7 @@ fn landed(
         lines.push(not_checked_out_line(land.target_branch));
     }
     lines.extend(extra_line);
+    lines.extend(unrecorded);
     lines.extend(sensitive_warning(&record.changed_files));
     lines.join("\n")
 }
@@ -980,7 +979,8 @@ fn resolve_conflicts(
         Err(_) => spend_of_file(&dir.join(STREAM_FILE)),
     };
     record.spend_usd = Some(spent + session_spend);
-    persist(job.run_dir, record);
+    // No message to join here; the end of the attempt writes the record again.
+    let _ = persist(job.run_dir, record);
     let session = session.map_err(|e| format!("the resolver session could not run: {e}"))?;
     log_line(
         dir,

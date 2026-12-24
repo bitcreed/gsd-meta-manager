@@ -651,6 +651,26 @@ fn discard_refuses_while_the_run_branch_is_checked_out() {
 }
 
 #[test]
+fn a_refused_landing_names_the_planted_files() {
+    let fx = fixture();
+    let (id, _) = quick_run(&fx);
+    fs::write(
+        run_dir(&fx, &id).join("work/.gitattributes"),
+        "* filter=planted\n",
+    )
+    .unwrap();
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(1), "{merged:?}");
+    let stderr = String::from_utf8_lossy(&merged.stderr);
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l.starts_with("task land merge:") && l.contains(".gitattributes")),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_run_without_commits_has_no_branch_and_says_why() {
     let fx = fixture();
     fx.write_scenario("printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\"}'\n");
