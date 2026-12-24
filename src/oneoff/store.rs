@@ -846,17 +846,6 @@ mod fs_store {
         serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// The greatest valid run id under `project_dir` (ids sort by time).
-    pub fn latest_run_id(project_dir: &Path) -> Option<String> {
-        fs::read_dir(project_dir)
-            .ok()?
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| valid_oneoff_run_id(name))
-            .max_by(|a, b| run_id_order(a).cmp(&run_id_order(b)))
-    }
-
     /// Sort key: the timestamp, then the numeric collision suffix.
     fn run_id_order(id: &str) -> (String, u32) {
         let base: String = id.chars().take("oneoff-YYYYMMDD-HHMMSS".len()).collect();
@@ -1138,7 +1127,7 @@ mod fs_store {
         use tempfile::TempDir;
 
         #[test]
-        fn the_latest_run_id_honours_the_collision_suffix() {
+        fn the_newest_run_id_honors_the_collision_suffix() {
             let root = TempDir::new().unwrap();
             for id in [
                 "oneoff-20261103-100000",
@@ -1150,8 +1139,13 @@ mod fs_store {
                 fs::create_dir(root.path().join(id)).unwrap();
             }
             assert_eq!(
-                latest_run_id(root.path()).as_deref(),
-                Some("oneoff-20261103-100000-10")
+                run_ids_newest_first(root.path()),
+                [
+                    "oneoff-20261103-100000-10",
+                    "oneoff-20261103-100000-2",
+                    "oneoff-20261103-100000",
+                    "oneoff-20261102-235959",
+                ]
             );
         }
 
