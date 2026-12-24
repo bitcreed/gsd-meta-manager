@@ -185,8 +185,8 @@ pub fn detect(
 }
 
 /// [`detect`] over one scope's planning directory: `planning_rel` is joined
-/// onto the main root and onto each worktree path (`.planning` is the project,
-/// `.planning/workstreams/<name>` one workstream; quick 261023-05i).
+/// onto the project's folder in the main root and in each worktree (`.planning` is
+/// the project, `.planning/workstreams/<name>` one workstream; quick 261023-05i).
 pub fn detect_in(
     core: &worktrees::CoreScan,
     rows: &[AgentRow],
@@ -205,8 +205,9 @@ pub fn detect_in(
     live.sort_by(|a, b| a.path.cmp(&b.path));
     // One identity read per scan (T-40-11), the main project's: a worktree-only
     // custom phase is owned through a declared id or its own marker.
-    let identity = IdentityContext::load(&main_root.join(planning_rel));
-    let main = main_keys_with(&main_root.join(planning_rel), &identity);
+    let main_planning = core.in_checkout(main_root, planning_rel);
+    let identity = IdentityContext::load(&main_planning);
+    let main = main_keys_with(&main_planning, &identity);
     let agent_ids: Vec<&str> = core
         .worktrees
         .iter()
@@ -215,7 +216,7 @@ pub fn detect_in(
 
     let mut found: Vec<WorktreePhase> = Vec::new();
     for wt in live {
-        for (dir_name, dir) in subdirs(&wt.path.join(planning_rel).join("phases")) {
+        for (dir_name, dir) in subdirs(&core.in_checkout(&wt.path, planning_rel).join("phases")) {
             let Some((id, slug)) = split_dir_marked(&dir_name, &dir, &identity) else {
                 continue;
             };
@@ -362,6 +363,7 @@ mod tests {
                     ledger_plan: None,
                 })
                 .collect(),
+            project_rel: PathBuf::new(),
         }
     }
 

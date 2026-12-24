@@ -305,7 +305,8 @@ pub fn detect(
 }
 
 /// [`detect`] over one scope's planning directory: `planning_rel` is joined
-/// onto the main root and onto each worktree path, so `.planning` is the
+/// onto the project's folder in the main root and in each worktree
+/// ([`worktrees::CoreScan::in_checkout`]), so `.planning` is the
 /// project and `.planning/workstreams/<name>` one workstream (quick
 /// 261023-05i). The same rules apply inside a workstream's planning directory.
 pub fn detect_in(
@@ -322,8 +323,9 @@ pub fn detect_in(
     live.sort_by(|a, b| a.path.cmp(&b.path));
     let main_root = core.main_worktree.as_deref().unwrap_or(project_root);
     // One identity read per scan (T-40-11), the main project's.
-    let identity = IdentityContext::load(&main_root.join(planning_rel));
-    let main = main_done_keys_with(&main_root.join(planning_rel), &identity);
+    let main_planning = core.in_checkout(main_root, planning_rel);
+    let identity = IdentityContext::load(&main_planning);
+    let main = main_done_keys_with(&main_planning, &identity);
     let agent_ids: Vec<&str> = core
         .worktrees
         .iter()
@@ -332,7 +334,8 @@ pub fn detect_in(
 
     let mut items: Vec<UnmergedItem> = Vec::new();
     for wt in live {
-        let keys = worktree_done_keys_with(&wt.path.join(planning_rel), &main, &identity);
+        let keys =
+            worktree_done_keys_with(&core.in_checkout(&wt.path, planning_rel), &main, &identity);
         if keys.is_empty() {
             continue;
         }

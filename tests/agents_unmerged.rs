@@ -333,3 +333,68 @@ fn a_project_without_worktrees_has_no_unmerged_work() {
     put(&root, PLAN_13_01, "plan\n", true);
     assert!(scan(&root).unmerged.is_empty());
 }
+
+/// What a scan of `root` finds in the worktrees: unmerged plans, phases that only a
+/// worktree has, and phases that only a worktree has plans for.
+fn found(root: &Path) -> (Vec<UnmergedKey>, Vec<String>, Vec<String>) {
+    let scan = scan(root);
+    (
+        scan.unmerged.iter().map(|i| i.key.clone()).collect(),
+        scan.worktree_phases.iter().map(|p| p.id.clone()).collect(),
+        scan.worktree_plans.iter().map(|p| p.key.clone()).collect(),
+    )
+}
+
+/// One repository, a project at its root and one in `app/`.
+#[test]
+fn a_project_in_a_subdirectory_sees_its_own_worktree_work_only() {
+    let Some((_tmp, root)) = plain_repo() else {
+        return;
+    };
+    let app = root.join("app");
+    put(&root, PLAN_13_01, "plan\n", true);
+    put(
+        &app,
+        ".planning/phases/21-app/21-01-PLAN.md",
+        "plan\n",
+        true,
+    );
+    let rel = ".claude/worktrees/one";
+    add_worktree(&root, "agent-p21-01-1760000000", rel);
+    let wt = root.join(rel);
+    for file in [
+        ".planning/phases/13-demo/13-01-SUMMARY.md",
+        ".planning/phases/14-next/14-01-PLAN.md",
+        "app/.planning/phases/21-app/21-01-SUMMARY.md",
+        "app/.planning/phases/22-more/22-01-PLAN.md",
+    ] {
+        put(&wt, file, "---\nwave: 1\n---\n", false);
+    }
+    let one = |id: &str| vec![id.to_string()];
+    assert_eq!(found(&app), (vec![plan_key("21-01")], one("22"), one("22")));
+    assert_eq!(
+        found(&root),
+        (vec![plan_key("13-01")], one("14"), one("14"))
+    );
+
+    let rows = scan(&app).rows;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].plan, PlanRef::from_id("21-01"));
+    assert!(rows[0].summary_in_worktree, "read in the worktree's app/");
+    assert_eq!(rows[0].path, wt, "rows are named by the worktree's root");
+}
+
+/// A linked worktree below the main checkout is a checkout of its own, not a
+/// subdirectory of the main one.
+#[test]
+fn a_project_that_is_a_linked_worktree_finds_what_its_main_checkout_finds() {
+    let Some((_tmp, root, wt)) = phase_13_with_agent() else {
+        return;
+    };
+    put(&wt, SUMMARY_13_01, "summary\n", true);
+    put(&wt, ".planning/phases/14-next/14-01-PLAN.md", "x\n", true);
+    let from_main = found(&root);
+    assert_eq!(from_main.0, [plan_key("13-01")]);
+    assert_eq!(from_main.1, ["14"]);
+    assert_eq!(found(&wt), from_main);
+}

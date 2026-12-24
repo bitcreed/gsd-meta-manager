@@ -96,6 +96,30 @@ pub struct CoreScan {
     pub base_sha: Option<String>,
     /// Every non-main worktree, agent or not, in git's order.
     pub worktrees: Vec<CoreWorktree>,
+    /// The project's folder inside its checkout: empty when it is the checkout, `app`
+    /// for a project in that subdirectory of the repository. Always relative.
+    pub project_rel: PathBuf,
+}
+
+impl CoreScan {
+    /// The directory `rel` of this project (`.planning`) in `checkout`, the main
+    /// worktree or a linked one.
+    pub fn in_checkout(&self, checkout: &Path, rel: &Path) -> PathBuf {
+        checkout.join(&self.project_rel).join(rel)
+    }
+}
+
+/// `project`'s path inside the deepest of `checkouts` that contains it; empty when none
+/// does. The deepest, because a linked worktree often lies below the main one and is a
+/// checkout of its own. Both sides are made canonical: the registered path may go
+/// through a symlink.
+fn path_in_checkout<'a>(project: &Path, checkouts: impl Iterator<Item = &'a Path>) -> PathBuf {
+    let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let project = canonical(project);
+    checkouts
+        .filter_map(|checkout| Some(project.strip_prefix(canonical(checkout)).ok()?.to_owned()))
+        .min_by_key(|rel| rel.components().count())
+        .unwrap_or_default()
 }
 
 /// Apply one porcelain record to the block being built.
@@ -432,6 +456,7 @@ pub fn scan_worktrees(project_root: &Path) -> CoreScan {
             main_worktree: Some(project_root.to_path_buf()),
             base_sha: None,
             worktrees: Vec::new(),
+            project_rel: PathBuf::new(),
         };
     }
     let Some(listing) = git_ops::worktree_list_porcelain(project_root) else {
@@ -456,7 +481,7 @@ pub fn scan_worktrees(project_root: &Path) -> CoreScan {
     let main_path = main.path.clone();
     let roots: [&Path; 2] = [project_root, main_path.as_path()];
 
-    let worktrees = blocks
+    let worktrees: Vec<CoreWorktree> = blocks
         .map(|raw| {
             let agent_pattern = roots.iter().any(|root| is_agent_worktree(root, &raw));
             CoreWorktree {
@@ -474,11 +499,14 @@ pub fn scan_worktrees(project_root: &Path) -> CoreScan {
             }
         })
         .collect();
+    let linked = worktrees.iter().map(|wt| wt.path.as_path());
+    let project_rel = path_in_checkout(project_root, linked.chain([main_path.as_path()]));
 
     CoreScan {
         main_worktree: Some(main_path),
         base_sha,
         worktrees,
+        project_rel,
     }
 }
 
