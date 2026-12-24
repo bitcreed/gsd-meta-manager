@@ -44,8 +44,9 @@ use super::store::{
 };
 use super::stream::spend_of_file;
 use super::{
-    AgentOutcome, INBOX_DIR, INJECTIONS_FILE, KEPT_SUMMARY_FILE, LAND_DIR, LAND_LOCK_FILE,
-    LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, RUN_FILE, RUN_LOCK_FILE, STREAM_FILE, WORK_DIR,
+    AgentOutcome, INBOX_CLOSED_DIR, INBOX_DIR, INJECTIONS_FILE, KEPT_SUMMARY_FILE, LAND_DIR,
+    LAND_LOCK_FILE, LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, RUN_FILE, RUN_LOCK_FILE, STREAM_FILE,
+    WORK_DIR,
 };
 
 /// How much of `stream.jsonl` a slimmed run keeps (D-A).
@@ -961,6 +962,8 @@ fn tidy_finished(project: &Path, view: &OneoffView, report: &mut RecycleReport) 
         }
     }
     remove(&run_dir.join(INBOX_DIR));
+    // Left by a launcher that died while it closed the inbox.
+    remove(&run_dir.join(INBOX_CLOSED_DIR));
     // A stop request left in a finished run's dir is stale: nothing is left to stop.
     if super::cancel::read_request(run_dir)
         .ok()

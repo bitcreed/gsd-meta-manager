@@ -357,7 +357,9 @@ the soft-cap grace stop and a stop or kill still end a session at any time.
 `gsd-meta-manager task send <project> <text> [--wait-secs 10]` does the same from
 the CLI and exits non-zero when the run is not live. A message is 1 to 4000
 characters, at most 200 per run, and is put in `<run-dir>/inbox/` (0700, host-only,
-never mounted into the sandbox: only you can inject, never the agent).
+never mounted into the sandbox: only you can inject, never the agent). The inbox is removed
+when the session ends, so a message sent while the run is still being finalized is refused
+at once, and one that was still queued is recorded as refused.
 `<run-dir>/injections.jsonl` (0600) records every message, delivered or refused,
 BEFORE it is written to the agent.
 

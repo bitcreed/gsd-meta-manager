@@ -7,6 +7,9 @@
 //! run dir and the inbox are 0700: only the local operator can inject, never the
 //! agent. No socket: the driverctl socket is bound INTO the sandbox, so reusing it
 //! would hand the agent the same lever.
+//!
+//! The inbox goes away with the session ([`close`]), before the launcher settles the
+//! run's work under the run lock: a request sent then fails instead of being lost.
 
 use serde::{Deserialize, Serialize};
 
@@ -117,11 +120,15 @@ mod fs_inbox {
     };
     use crate::oneoff::store::{live_seen, LockSeen};
     use crate::oneoff::stream::StreamTail;
-    use crate::oneoff::{INBOX_DIR, INJECTIONS_FILE};
+    use crate::oneoff::{INBOX_CLOSED_DIR, INBOX_DIR, INJECTIONS_FILE};
     use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
     /// The most request files one [`take`] reads.
     const TAKE_MAX: usize = 64;
+
+    /// The most times [`close`] calls [`take`]: a file that cannot be deleted would come
+    /// back forever.
+    const CLOSE_TAKES: usize = 64;
 
     /// Why a client could not put a request in the inbox.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,13 +246,13 @@ mod fs_inbox {
         pub request: Result<InboxRequest, String>,
     }
 
-    /// Take the pending requests, in name order, deleting each file. A symlink, a
+    /// Take the pending requests in the directory `dir`, in name order, deleting each file.
+    /// A missing directory holds none. A symlink, a
     /// non-regular file, a file of another uid, a file over [`MAX_REQUEST_BYTES`] and a
     /// malformed or invalid request come back refused. Names that are not request names
     /// (and `.tmp-` files, which are half-written) are left alone.
-    pub fn take(run_dir: &Path) -> Vec<Taken> {
-        let dir = run_dir.join(INBOX_DIR);
-        let Ok(entries) = fs::read_dir(&dir) else {
+    pub fn take(dir: &Path) -> Vec<Taken> {
+        let Ok(entries) = fs::read_dir(dir) else {
             return Vec::new();
         };
         let mut names: Vec<String> = entries
@@ -285,6 +292,30 @@ mod fs_inbox {
             taken.push(Taken { id, request });
         }
         taken
+    }
+
+    /// End the inbox of `run_dir` and hand back what was still queued. The directory is
+    /// renamed first: a request that is half-way through [`put`] then fails in the sender's
+    /// hands, and none can slip in between the last [`take`] and the removal. A run dir
+    /// without an inbox (a resolver session) has nothing queued.
+    pub fn close(run_dir: &Path) -> Vec<Taken> {
+        let open = run_dir.join(INBOX_DIR);
+        let closed = run_dir.join(INBOX_CLOSED_DIR);
+        let dir = match fs::rename(&open, &closed) {
+            Ok(()) => closed,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(_) => open,
+        };
+        let mut queued = Vec::new();
+        for _ in 0..CLOSE_TAKES {
+            let taken = take(&dir);
+            if taken.is_empty() {
+                break;
+            }
+            queued.extend(taken);
+        }
+        let _ = fs::remove_dir_all(&dir);
+        queued
     }
 
     /// Append one record to `injections.jsonl` (0600, one line, flushed).
@@ -367,7 +398,7 @@ mod fs_inbox {
             write(&dir, "3-1.json", r#"{"kind":"soft_cap","usd":null}"#);
             write(&dir, ".tmp-4-1", "half");
             write(&dir, "junk.txt", "x");
-            let taken = take(dir.path());
+            let taken = take(&dir.path().join(INBOX_DIR));
             let ids: Vec<&str> = taken.iter().map(|t| t.id.as_str()).collect();
             assert_eq!(ids, ["1-1", "2-1", "3-1"]);
             assert_eq!(
@@ -396,7 +427,7 @@ mod fs_inbox {
                 "6-1.json",
                 r#"{"kind":"message","text":"\u001b[31m"}"#,
             );
-            let taken = take(dir.path());
+            let taken = take(&dir.path().join(INBOX_DIR));
             assert_eq!(taken.len(), 6);
             for t in &taken {
                 assert!(t.request.is_err(), "{t:?}");
@@ -410,6 +441,45 @@ mod fs_inbox {
             let dir = run_dir();
             assert_eq!(send_message(dir.path(), "hello"), Err(InboxError::NotLive));
             assert_eq!(fs::read_dir(dir.path().join(INBOX_DIR)).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn a_closed_inbox_hands_back_what_was_queued_and_refuses_the_next_request() {
+            let project_dir = TempDir::new().unwrap();
+            let run_id = "oneoff-20261103-142233";
+            let run_dir = project_dir.path().join(run_id);
+            fs::create_dir(&run_dir).unwrap();
+            assert!(close(&run_dir).is_empty(), "no inbox, nothing queued");
+            ensure_inbox(&run_dir).unwrap();
+            let _live = crate::driver::lock::acquire_at(
+                &run_dir.join(crate::oneoff::RUN_LOCK_FILE),
+                run_id,
+                std::process::id(),
+            )
+            .unwrap();
+
+            let id = send_message(&run_dir, "hello").unwrap();
+            // More than one take reads at a time.
+            let inbox = run_dir.join(INBOX_DIR);
+            for n in 0..TAKE_MAX {
+                fs::write(inbox.join(format!("{n}-1.json")), "x").unwrap();
+            }
+            fs::write(inbox.join(".tmp-9-1"), "half").unwrap();
+            let queued = close(&run_dir);
+            assert_eq!(queued.len(), TAKE_MAX + 1);
+            assert!(
+                queued.iter().any(|t| t.id == id && t.request.is_ok()),
+                "{queued:?}"
+            );
+            assert!(!inbox.exists() && !run_dir.join(INBOX_CLOSED_DIR).exists());
+
+            // The lock is still held: the run finalizes.
+            let late = send_message(&run_dir, "too late").unwrap_err();
+            assert!(
+                late.to_string().contains("the run's inbox is not ready"),
+                "{late}"
+            );
+            assert!(close(&run_dir).is_empty());
         }
 
         #[test]

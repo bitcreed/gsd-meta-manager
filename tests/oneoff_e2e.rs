@@ -978,6 +978,12 @@ fn task_send_is_delivered_recorded_replayed_and_refused_once_the_run_is_over() {
     let id = live["record"]["run_id"].as_str().unwrap().to_owned();
     let dir = run_dir(&fx, &id);
 
+    // Checked before the message ends the session, which takes the inbox with it.
+    assert_eq!(
+        fs::metadata(dir.join("inbox")).unwrap().mode() & 0o777,
+        0o700
+    );
+
     let sent = run(&fx, &["send", ALIAS, "hello there"]);
     assert_eq!(sent.status.code(), Some(0), "{sent:?}");
     assert!(
@@ -995,10 +1001,6 @@ fn task_send_is_delivered_recorded_replayed_and_refused_once_the_run_is_over() {
         fs::metadata(dir.join("injections.jsonl")).unwrap().mode() & 0o777,
         0o600
     );
-    assert_eq!(
-        fs::metadata(dir.join("inbox")).unwrap().mode() & 0o777,
-        0o700
-    );
 
     let done = wait_finished(&fx);
     assert_eq!(done["record"]["outcome"]["kind"], "finished", "{done}");
@@ -1011,6 +1013,10 @@ fn task_send_is_delivered_recorded_replayed_and_refused_once_the_run_is_over() {
     );
     assert!(fx.rec_dir().join("eof").exists());
 
+    assert!(
+        !dir.join("inbox").exists(),
+        "the inbox outlived its session"
+    );
     let late = run(&fx, &["send", ALIAS, "too late"]);
     assert_ne!(late.status.code(), Some(0), "{late:?}");
     assert!(

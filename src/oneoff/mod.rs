@@ -89,6 +89,8 @@ pub const LAND_DIR: &str = "land";
 pub const BRANCH_PREFIX: &str = "gsd-oneoff/";
 /// The host-only directory operator requests are put in (never mounted).
 pub const INBOX_DIR: &str = "inbox";
+/// What [`INBOX_DIR`] is renamed to when the session has ended, until it is emptied.
+pub const INBOX_CLOSED_DIR: &str = "inbox.closed";
 /// The host's record of every injection, delivered or refused.
 pub const INJECTIONS_FILE: &str = "injections.jsonl";
 /// The most injections the launcher accepts per run.
