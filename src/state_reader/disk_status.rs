@@ -2009,7 +2009,9 @@ fn plan_id_order(a: &str, b: &str) -> std::cmp::Ordering {
 /// `phase_number` — always the raw string, plus (for all-digit numbers) the
 /// zero-padded-to-2 and leading-zeros-stripped forms. A directory matches a
 /// candidate `C` when it equals `C` or starts with `C-`; the trailing `-` is
-/// the boundary guard against longer-number collisions.
+/// the boundary guard against longer-number collisions. A project-code prefix
+/// (`CK-01-foundation`) is not looked through here: [`select_phase_dir`] does that
+/// in a second pass, because it may only count when no name matches as written.
 ///
 /// **[`PhaseIdConvention::MilestonePrefixed`]**, for a `phase_number` that
 /// parses as a [`PhaseNum`]: this is gsd-core's `phaseTokenMatches`
@@ -2358,8 +2360,12 @@ enum DirSelection {
 ///
 /// [`PhaseIdConvention::Legacy`], or milestone-prefixed with a phase that does
 /// not parse: the first name in the given order for which [`phase_dir_matches`]
-/// holds. That is the original behaviour verbatim and never yields
-/// [`DirSelection::Ambiguous`].
+/// holds. When there is none, the first name whose project-code-stripped form
+/// ([`strip_project_code_prefix`]) matches: a `project_code` names the directory
+/// `CK-01-foundation` while the ROADMAP still says `Phase 1`. That pass comes
+/// second so that an unprefixed directory wins, and a query that carries a prefix
+/// itself (`AB-29`) skips it, because there the prefix is part of the name. Never
+/// yields [`DirSelection::Ambiguous`].
 ///
 /// Milestone-prefixed with a parseable phase follows `matchPhaseDirs`
 /// (`phase-id.cts:2021-2093`) as `findPhaseInternal` drives it. The query
@@ -2381,10 +2387,19 @@ fn select_phase_dir(
     let m_nn = convention == PhaseIdConvention::MilestonePrefixed
         && PhaseNum::parse(phase_number).is_some();
     if !m_nn {
-        return names
+        let as_written = names
             .iter()
-            .find(|n| phase_dir_matches(n, phase_number, convention))
-            .map_or(DirSelection::Missing, |n| DirSelection::One(n.clone()));
+            .find(|n| phase_dir_matches(n, phase_number, convention));
+        let found = as_written.or_else(|| {
+            if strip_project_code_prefix(phase_number) != phase_number {
+                return None;
+            }
+            names.iter().find(|n| {
+                let stripped = strip_project_code_prefix(n);
+                stripped != n.as_str() && phase_dir_matches(stripped, phase_number, convention)
+            })
+        });
+        return found.map_or(DirSelection::Missing, |n| DirSelection::One(n.clone()));
     }
     let pick = |hits: Vec<&String>| match hits.as_slice() {
         [] => DirSelection::Missing,
@@ -2706,9 +2721,17 @@ fn select_custom_dir(
                 });
         }
     }
+    // `AUTH-2-login` looks like phase `2` behind a project code, but it belongs to
+    // the phase `AUTH-2`: the numeric fallback must not hand it to phase `2`.
+    let another_phases = |name: &str| {
+        strip_project_code_prefix(name) != name
+            && identity
+                .dir_owner_marked(name, None)
+                .is_some_and(|owner| custom_fold(&owner) != want)
+    };
     let unmarked: Vec<String> = names
         .iter()
-        .filter(|name| !markers.contains_key(name.as_str()))
+        .filter(|name| !markers.contains_key(name.as_str()) && !another_phases(name))
         .cloned()
         .collect();
     select_phase_dir(&unmarked, phase_number, convention)
@@ -4650,6 +4673,50 @@ mod tests {
         assert_eq!(found.unwrap(), phase_dir);
     }
 
+    #[test]
+    fn a_project_code_prefix_is_ignored_for_a_plain_number() {
+        let dir = tempdir().unwrap();
+        let planning = dir.path();
+        let make = |rel: &str| fs::create_dir_all(planning.join(rel)).unwrap();
+        make("phases/CK-01-foundation");
+        make("phases/CK-07.1-inserted");
+        make("phases/CK-14-later");
+        make("milestones/v1.0-phases/CK-03-shipped");
+        fs::write(planning.join("phases/CK-01-foundation/01-01-PLAN.md"), "").unwrap();
+        let found = |id: &str| dir_name(find_phase_dir(planning, id));
+        let status = |id: &str| infer_phase_status(planning, id, PhaseIdConvention::Legacy).status;
+        for id in ["1", "01"] {
+            assert_eq!(found(id).as_deref(), Some("CK-01-foundation"), "{id}");
+            assert_eq!(status(id), DiskStatus::Planned, "{id}");
+        }
+        assert_eq!(found("7.1").as_deref(), Some("CK-07.1-inserted"));
+        assert_eq!(found("7"), None, "7.1 is another phase");
+        assert_eq!(found("3").as_deref(), Some("CK-03-shipped"));
+        assert_eq!(status("3"), DiskStatus::Complete);
+        // Without its own directory, phase 1 does not take phase 14's.
+        fs::remove_dir_all(planning.join("phases/CK-01-foundation")).unwrap();
+        assert_eq!(found("1"), None);
+        assert_eq!(status("1"), DiskStatus::NoDirectory);
+
+        // An unprefixed directory wins, whatever the listing order.
+        let select = |names: &[&str], id: &str| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            select_phase_dir(&names, id, PhaseIdConvention::Legacy)
+        };
+        let one = |name: &str| DirSelection::One(name.to_string());
+        assert_eq!(select(&["CK-01-a", "01-b"], "1"), one("01-b"));
+        assert_eq!(select(&["01-b", "CK-01-a"], "1"), one("01-b"));
+        // A prefix in the query is part of the phase's name.
+        assert_eq!(
+            select(&["29-slug", "AB-29-slug"], "AB-29"),
+            one("AB-29-slug")
+        );
+        assert_eq!(
+            select(&["29-slug", "CK-29-slug"], "AB-29"),
+            DirSelection::Missing
+        );
+    }
+
     // ── Task 3: COVERAGE / WINDOWS / deferred-items / SKELETON artifacts ──
 
     #[test]
@@ -5561,6 +5628,34 @@ actuals:
             dir_name(find_phase_dir_with(&planning, "2", &identity)).as_deref(),
             Some("02-plain")
         );
+    }
+
+    #[test]
+    fn a_plain_number_does_not_take_a_custom_phases_directory() {
+        let roadmap = "### Phase AUTH-2: A\n\n### Phase 2: Two\n";
+        let (_td, planning, identity) = custom_tree(
+            roadmap,
+            None,
+            &[("phases/AUTH-2-login/AUTH-2-01-PLAN.md", "")],
+        );
+        assert_eq!(find_phase_dir_with(&planning, "2", &identity), None);
+        assert_eq!(
+            dir_name(find_phase_dir_with(&planning, "AUTH-2", &identity)).as_deref(),
+            Some("AUTH-2-login")
+        );
+        // A project code in front of the number is no phase of its own.
+        let (_td, planning, identity) = custom_tree(
+            roadmap,
+            Some("CCM"),
+            &[("phases/CCM-02-setup/02-01-PLAN.md", "")],
+        );
+        for id in ["2", "02"] {
+            assert_eq!(
+                dir_name(find_phase_dir_with(&planning, id, &identity)).as_deref(),
+                Some("CCM-02-setup"),
+                "{id}"
+            );
+        }
     }
 
     #[test]
