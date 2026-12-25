@@ -101,7 +101,7 @@ CLI flag definitions live in `src/cli.rs`.
 
 | Subcommand | Arguments | Behavior |
 |------------|-----------|----------|
-| `add <path> [alias]` | `path` required, `alias` optional | Canonicalize the path, derive an alias from the directory basename if not provided, and write the entry into `projects`. Fails (exit 1) if the alias already exists. |
+| `add <path> [alias]` | `path` required, `alias` optional | Canonicalize the path, derive an alias from the directory basename if not provided, and write the entry into `projects`. Fails (exit 1) if the alias already exists or the folder is already registered, also under another alias. |
 | `remove <alias>` | `alias` required | Remove a registered project by alias. |
 | `list` | (none) | Print the registered projects table to stdout. |
 | `config set <key> <value>` | `--all` or one or more aliases or paths; `--dry-run` | Set one GSD setting in the `.planning/config.json` of each project, through your gsd-tools. One line per project: the current value, the new one and the outcome (`changed`, `already set`, `failed: <reason>`), then the counts. A failing project does not stop the others. `--dry-run` says `would change` and changes nothing. Exit code 0, 1 when a project failed (or would) or the command was refused, 2 for a usage error, such as neither `--all` nor a project. See "One value for every project" below. |

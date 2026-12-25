@@ -68,6 +68,7 @@ const HELPERS: &[&str] = &[
     "active_workstream_is_set(",
     "add_project(",
     "add_project_unchecked(",
+    "alias_of_root(",
     "apply_to_project(",
     "backlog_dirs(",
     "backlog_edit_target(",

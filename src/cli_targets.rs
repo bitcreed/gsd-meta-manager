@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use gsd_meta_manager::config::Config;
 use gsd_meta_manager::launch_target::resolve_launch_target;
-use gsd_meta_manager::registry::list_projects;
+use gsd_meta_manager::registry::{alias_of_root, list_projects};
 use gsd_meta_manager::text::{render_for_terminal, terminal_capped};
 
 /// What one requested project resolved to, before its state is read.
@@ -80,17 +80,6 @@ pub fn checked_slot(target: Option<&str>, alias: Option<&str>, root: PathBuf) ->
         alias: alias.map(str::to_owned),
         root,
     }
-}
-
-/// The registry alias whose canonical root is `root`; ties go to the
-/// lexicographically smallest alias, because `projects` is a `HashMap`.
-pub fn alias_of_root(config: &Config, root: &Path) -> Option<String> {
-    config
-        .projects
-        .iter()
-        .filter(|(_, project)| canon_or_raw(&project.path) == root)
-        .map(|(alias, _)| alias.clone())
-        .min()
 }
 
 /// Resolve one argv target (D2, D3): a directory holding `.planning/`, else a

@@ -602,6 +602,29 @@ fn refuse_linked_worktree(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The alias whose canonical root is `root`; ties go to the smallest alias, because
+/// `projects` is a `HashMap`.
+pub fn alias_of_root(config: &Config, root: &Path) -> Option<String> {
+    config
+        .projects
+        .iter()
+        .filter(|(_, project)| canon_or_raw(&project.path) == root)
+        .map(|(alias, _)| alias.clone())
+        .min()
+}
+
+/// Refuse a folder that already has an alias: only one of two would be kept up to date.
+/// A config that holds two for one folder stays as it is.
+pub(crate) fn refuse_registered_folder(config: &Config, path: &Path) -> Result<()> {
+    if let Some(alias) = alias_of_root(config, &canon_or_raw(path)) {
+        bail!(
+            "this project is already registered as '{}'",
+            crate::text::render_for_terminal(&alias)
+        );
+    }
+    Ok(())
+}
+
 /// Add a project to the registry with the given alias and path.
 /// Validates that:
 /// - alias is unique in the config (the alias itself was judged by
@@ -609,6 +632,7 @@ fn refuse_linked_worktree(path: &Path) -> Result<()> {
 /// - path exists on disk
 /// - path is not a git linked worktree ([`LinkedWorktreeRefusal`], naming the
 ///   main worktree to register instead)
+/// - the folder has no other alias yet, also when it is reached through a symlink
 /// - path contains a `.planning/` directory
 pub fn add_project(config: &mut Config, alias: &Alias, path: &Path) -> Result<()> {
     let alias = alias.as_str();
@@ -624,6 +648,7 @@ pub fn add_project(config: &mut Config, alias: &Alias, path: &Path) -> Result<()
     // Before the `.planning` check: a refusal naming the main worktree is more
     // useful than "No .planning/".
     refuse_linked_worktree(path)?;
+    refuse_registered_folder(config, path)?;
 
     let planning_dir = path.join(".planning");
     if !planning_dir.is_dir() {
@@ -660,7 +685,7 @@ pub fn add_project(config: &mut Config, alias: &Alias, path: &Path) -> Result<()
 /// Used for freshly created projects that don't yet have a `.planning/` folder.
 /// "Unchecked" refers to the `.planning/` directory only: the alias is judged by
 /// [`Alias::new`] before it can reach this signature, and a git linked worktree
-/// is still refused ([`LinkedWorktreeRefusal`]).
+/// ([`LinkedWorktreeRefusal`]) and a folder that has an alias are still refused.
 pub fn add_project_unchecked(config: &mut Config, alias: &Alias, path: &Path) -> Result<()> {
     let alias = alias.as_str();
 
@@ -669,6 +694,7 @@ pub fn add_project_unchecked(config: &mut Config, alias: &Alias, path: &Path) ->
     }
 
     refuse_linked_worktree(path)?;
+    refuse_registered_folder(config, path)?;
 
     let now = chrono::Utc::now().to_rfc3339();
     config.projects.insert(
@@ -1762,6 +1788,43 @@ mod linked_worktree_tests {
         let mut cfg = Config::new();
         add_project(&mut cfg, &alias("sub"), &sub).expect("a submodule registers");
         assert_eq!(cfg.projects.len(), 1);
+    }
+
+    type Add = fn(&mut Config, &Alias, &Path) -> Result<()>;
+    const BOTH: [Add; 2] = [add_project, add_project_unchecked];
+
+    #[cfg(unix)]
+    #[test]
+    fn a_registered_folder_gets_no_second_alias() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let folder = root.join("demo");
+        make_gsd_project(&folder);
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        for add in BOTH {
+            for (first, second) in [(&folder, &folder), (&folder, &link), (&link, &folder)] {
+                let mut cfg = Config::new();
+                add(&mut cfg, &alias("demo"), first).unwrap();
+                let err = add(&mut cfg, &alias("other"), second).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "this project is already registered as 'demo'"
+                );
+                assert_eq!(cfg.projects.keys().collect::<Vec<_>>(), ["demo"]);
+            }
+            // An alias from an older build may hold anything.
+            let mut cfg = Config::new();
+            cfg.projects
+                .insert("de\u{1b}[31mmo".to_string(), entry(folder.clone()));
+            let err = add(&mut cfg, &alias("other"), &folder)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("[31mmo'") && !err.contains('\u{1b}'),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]
