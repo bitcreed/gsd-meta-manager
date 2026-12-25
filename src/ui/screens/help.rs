@@ -15,19 +15,19 @@
 //! it scrolls with the **UIFIX-04 clamp ordering**, and its bottom border says
 //! `more` while content extends below the viewport.
 //!
-//! ## Why the rows are wrapped here
-//!
-//! [`help_lines`] is the authored body, one line per row. [`wrap_body`] fits it to
-//! the popup's text width, so every row can be read to its last word on a narrow
-//! terminal too. Drawing, finding and scrolling count lines of the same wrapped
-//! body ([`HelpScreen::body`]); a second width would scroll to the wrong row.
-//!
 //! **One copy of the clamp formula, not three.** [`clamp_scroll`] and
 //! [`ViewportMetrics`] are imported from [`super::detail`], which is where the
 //! Driver output pane and the markdown file views already clamp. A third
 //! hand-rolled `total - visible` expression here is exactly how UIFIX-04 came
 //! back the first time, so there is deliberately no arithmetic of that shape in
 //! this file.
+//!
+//! ## Why the rows are wrapped here
+//!
+//! [`help_lines`] is the authored body, one line per row. [`wrap_body`] fits it to
+//! the popup's text width, so every row can be read to its last word on a narrow
+//! terminal too. Drawing, finding and scrolling count lines of the same wrapped
+//! body ([`HelpScreen::body`]); a second width would scroll to the wrong row.
 //!
 //! ## Why the legends are built from constants
 //!
