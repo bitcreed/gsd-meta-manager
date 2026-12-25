@@ -23,6 +23,7 @@ use crate::change_tracker::ChangeTracker;
 use crate::config_apply::ConfigEdit;
 use crate::state_reader::disk_status::{DiskInference, DiskStatus, VerificationStatus};
 use crate::state_reader::git_ops;
+use crate::state_reader::owner_items::OwnerDigest;
 use crate::state_reader::{self, backlog};
 use crate::text::Untrusted;
 use crate::ui::mouse::MouseInput;
@@ -2480,27 +2481,21 @@ impl DetailScreen {
         {
             return None;
         }
-        let digest = ctx.owner_digest(&self.alias)?;
-        let view = ctx
-            .view_cache
-            .get(&self.alias)
-            .map(|cache| &cache.owner_block)?;
-        let sk = owner_block::skeleton(digest, view);
-        let at = owner_block::resolve_cursor(view, &sk.stops)?;
-        let owner_block::Stop::Row(key) = &sk.stops[at] else {
+        let (digest, view, stop) = self.owner_stop(ctx)?;
+        let owner_block::Stop::Row(key) = stop else {
             return None;
         };
-        if *key != menu.key || view.sub_stop().is_some() {
+        if key != menu.key || view.sub_stop().is_some() {
             return None;
         }
-        let src = owner_block::row_src_for(digest, key)?;
+        let src = owner_block::row_src_for(digest, &key)?;
         Some(owner_row_actions::row_actions(
             ctx,
             owner_row_actions::Host::OwnerBlock,
             &self.alias,
             &src,
             None,
-            view.expanded.contains(key),
+            view.expanded.contains(&key),
         ))
     }
 
@@ -2549,6 +2544,24 @@ impl DetailScreen {
         ctx.needs_redraw = true;
     }
 
+    /// The digest behind the Owner block, the block's view, and the stop its cursor rests
+    /// on. `None` without a digest or a stop.
+    fn owner_stop<'a>(
+        &self,
+        ctx: &'a AppContext,
+    ) -> Option<(
+        &'a OwnerDigest,
+        owner_block::OwnerBlockState,
+        owner_block::Stop,
+    )> {
+        let digest = ctx.owner_digest(&self.alias)?;
+        let cache = ctx.view_cache.get(&self.alias);
+        let view = cache.map(|c| c.owner_block.clone()).unwrap_or_default();
+        let mut stops = owner_block::skeleton(digest, &view).stops;
+        let at = owner_block::resolve_cursor(&view, &stops)?;
+        Some((digest, view, stops.swap_remove(at)))
+    }
+
     /// `x` on the Owner block (39-02, D-03, D-04, D-05): the settle chooser for the
     /// one check under the item sub-cursor, or for the whole phase entry of the
     /// row under the cursor, through [`owner_settle::settle_open`], the function
@@ -2556,19 +2569,10 @@ impl DetailScreen {
     /// to select; every other refusal comes from the target builder.
     fn owner_settle(&mut self, ctx: &mut AppContext) -> ScreenAction {
         let outcome: Result<owner_actions::KeyJob, String> = {
-            let Some(digest) = ctx.owner_digest(&self.alias) else {
+            let Some((digest, view, stop)) = self.owner_stop(ctx) else {
                 return ScreenAction::None;
             };
-            let view = ctx
-                .view_cache
-                .get(&self.alias)
-                .map(|cache| cache.owner_block.clone())
-                .unwrap_or_default();
-            let sk = owner_block::skeleton(digest, &view);
-            let Some(at) = owner_block::resolve_cursor(&view, &sk.stops) else {
-                return ScreenAction::None;
-            };
-            match &sk.stops[at] {
+            match &stop {
                 owner_block::Stop::FoldLine => {
                     Err(super::owner_row_actions::SETTLE_FOLD_LINE_REFUSAL.to_owned())
                 }
@@ -2605,14 +2609,7 @@ impl DetailScreen {
                 }
             }
         };
-        ctx.needs_redraw = true;
-        match outcome {
-            Ok(job) => job(ctx),
-            Err(message) => {
-                ctx.status_message = Some((message, std::time::Instant::now()));
-                ScreenAction::None
-            }
-        }
+        finish(ctx, outcome)
     }
 
     /// `y` on the Owner block (37-07, D-09, D-21): copy the group under the cursor
@@ -2626,22 +2623,11 @@ impl DetailScreen {
             Text(Result<(String, usize), String>),
         }
         let pick = {
-            let Some(digest) = ctx.owner_digest(&self.alias) else {
+            let Some((digest, view, stop)) = self.owner_stop(ctx) else {
                 return ScreenAction::None;
             };
-            let view = ctx
-                .view_cache
-                .get(&self.alias)
-                .map(|cache| cache.owner_block.clone())
-                .unwrap_or_default();
-            let sk = owner_block::skeleton(digest, &view);
-            let Some(at) = owner_block::resolve_cursor(&view, &sk.stops) else {
-                return ScreenAction::None;
-            };
-            match &sk.stops[at] {
-                owner_block::Stop::FoldLine => {
-                    Pick::Fold(owner_block::resolved_fold(&view, &sk.folds))
-                }
+            match &stop {
+                owner_block::Stop::FoldLine => Pick::Fold(owner_fold(digest, &view)),
                 owner_block::Stop::Row(key) => {
                     let groups = owner_block::groups_for_copy(digest, key);
                     Pick::Text(if groups.is_empty() {
@@ -2659,13 +2645,10 @@ impl DetailScreen {
             Pick::Fold(fold) => owner_actions::fold_copy(ctx, fold, Some(&self.alias)),
             Pick::Text(text) => text.map(|(text, lines)| owner_actions::copy(ctx, text, lines)),
         };
-        match outcome {
-            Ok(action) => action,
-            Err(message) => {
-                ctx.status_message = Some((message, std::time::Instant::now()));
-                ScreenAction::None
-            }
-        }
+        finish(
+            ctx,
+            outcome.map(|action| Box::new(move |_: &mut _| action) as _),
+        )
     }
 
     /// `A` on the Owner block (37-06, D-21): the confirm popup for the file of the
@@ -2674,19 +2657,10 @@ impl DetailScreen {
     /// popup, same copy; the fold line says what to select.
     fn owner_ack(&mut self, ctx: &mut AppContext) -> ScreenAction {
         let outcome = {
-            let Some(digest) = ctx.owner_digest(&self.alias) else {
+            let Some((digest, _, stop)) = self.owner_stop(ctx) else {
                 return ScreenAction::None;
             };
-            let view = ctx
-                .view_cache
-                .get(&self.alias)
-                .map(|cache| cache.owner_block.clone())
-                .unwrap_or_default();
-            let sk = owner_block::skeleton(digest, &view);
-            let Some(at) = owner_block::resolve_cursor(&view, &sk.stops) else {
-                return ScreenAction::None;
-            };
-            match &sk.stops[at] {
+            match &stop {
                 owner_block::Stop::FoldLine => {
                     Err("Select a group row to acknowledge it".to_owned())
                 }
@@ -2705,14 +2679,7 @@ impl DetailScreen {
                 },
             }
         };
-        ctx.needs_redraw = true;
-        match outcome {
-            Ok(job) => job(ctx),
-            Err(message) => {
-                ctx.status_message = Some((message, std::time::Instant::now()));
-                ScreenAction::None
-            }
-        }
+        finish(ctx, outcome)
     }
 
     /// `o` on the Owner block (37-05, D-21): the group under the cursor's source
@@ -2720,19 +2687,10 @@ impl DetailScreen {
     /// function the inbox's `o` calls. The fold line says what to select.
     fn owner_open(&mut self, ctx: &mut AppContext) -> ScreenAction {
         let outcome = {
-            let Some(digest) = ctx.owner_digest(&self.alias) else {
+            let Some((digest, _, stop)) = self.owner_stop(ctx) else {
                 return ScreenAction::None;
             };
-            let view = ctx
-                .view_cache
-                .get(&self.alias)
-                .map(|cache| cache.owner_block.clone())
-                .unwrap_or_default();
-            let sk = owner_block::skeleton(digest, &view);
-            let Some(at) = owner_block::resolve_cursor(&view, &sk.stops) else {
-                return ScreenAction::None;
-            };
-            match &sk.stops[at] {
+            match &stop {
                 owner_block::Stop::FoldLine => {
                     Err("Select a group row to open its file".to_owned())
                 }
@@ -2742,14 +2700,7 @@ impl DetailScreen {
                 }
             }
         };
-        ctx.needs_redraw = true;
-        match outcome {
-            Ok(job) => job(ctx),
-            Err(message) => {
-                ctx.status_message = Some((message, std::time::Instant::now()));
-                ScreenAction::None
-            }
-        }
+        finish(ctx, outcome)
     }
 
     /// Enter on a check or `file PATH` line of the Owner block (quick 261118-u4e,
@@ -2759,19 +2710,10 @@ impl DetailScreen {
     /// `o`. Opens the in-app viewer only, never an editor (T-37-16).
     fn owner_open_sub(&mut self, ctx: &mut AppContext) -> ScreenAction {
         let outcome = {
-            let Some(digest) = ctx.owner_digest(&self.alias) else {
+            let Some((digest, view, stop)) = self.owner_stop(ctx) else {
                 return ScreenAction::None;
             };
-            let view = ctx
-                .view_cache
-                .get(&self.alias)
-                .map(|cache| cache.owner_block.clone())
-                .unwrap_or_default();
-            let sk = owner_block::skeleton(digest, &view);
-            let Some(at) = owner_block::resolve_cursor(&view, &sk.stops) else {
-                return ScreenAction::None;
-            };
-            let resolved = match (&sk.stops[at], view.sub_stop()) {
+            let resolved = match (&stop, view.sub_stop()) {
                 (owner_block::Stop::Row(key), Some(stop)) => owner_block::row_src_for(digest, key)
                     .and_then(|src| match stop {
                         owner_block::SubStop::Item(id) => {
@@ -2802,14 +2744,7 @@ impl DetailScreen {
                 None => return self.owner_open(ctx),
             }
         };
-        ctx.needs_redraw = true;
-        match outcome {
-            Ok(job) => job(ctx),
-            Err(message) => {
-                ctx.status_message = Some((message, std::time::Instant::now()));
-                ScreenAction::None
-            }
-        }
+        finish(ctx, outcome)
     }
 
     /// `v` on the Owner block (37-03, D-21): run the group under the cursor through
@@ -2822,19 +2757,10 @@ impl DetailScreen {
         launch: &mut dyn FnMut(&owner_actions::RunPlan) -> String,
     ) -> ScreenAction {
         let message = {
-            let Some(digest) = ctx.owner_digest(&self.alias) else {
+            let Some((digest, _, stop)) = self.owner_stop(ctx) else {
                 return ScreenAction::None;
             };
-            let view = ctx
-                .view_cache
-                .get(&self.alias)
-                .map(|cache| cache.owner_block.clone())
-                .unwrap_or_default();
-            let sk = owner_block::skeleton(digest, &view);
-            let Some(at) = owner_block::resolve_cursor(&view, &sk.stops) else {
-                return ScreenAction::None;
-            };
-            match &sk.stops[at] {
+            match &stop {
                 owner_block::Stop::FoldLine => "Select a group row to run its command".to_owned(),
                 owner_block::Stop::Row(key) => match owner_block::group_for(digest, key) {
                     Some(group) => owner_actions::run_group(ctx, &self.alias, &group, launch),
@@ -2864,21 +2790,12 @@ impl DetailScreen {
         let bare = |chrome| {
             row_actions::footer_spans(Host::OwnerBlock, &[], Enter::Nothing, false, chrome, width)
         };
-        let Some(digest) = ctx.owner_digest(&self.alias) else {
+        let Some((digest, view, stop)) = self.owner_stop(ctx) else {
             return bare(chrome);
         };
-        let view = ctx
-            .view_cache
-            .get(&self.alias)
-            .map(|cache| cache.owner_block.clone())
-            .unwrap_or_default();
-        let sk = owner_block::skeleton(digest, &view);
-        let Some(at) = owner_block::resolve_cursor(&view, &sk.stops) else {
-            return bare(chrome);
-        };
-        match &sk.stops[at] {
+        match &stop {
             owner_block::Stop::FoldLine => {
-                let fold = owner_block::resolved_fold(&view, &sk.folds);
+                let fold = owner_fold(digest, &view);
                 let open = fold.is_some_and(|fold| view.open_folds.contains(&fold));
                 let enter = if fold.is_none() {
                     Enter::Nothing
@@ -3188,6 +3105,26 @@ impl DetailScreen {
             // The launcher rows, newest first (30-01, D-01): the top is the first
             // position of that order.
             DetailSubView::Driver => super::driver_run::selection_position(cache) == 0,
+        }
+    }
+}
+
+/// The fold the Owner block's fold line stands for.
+fn owner_fold(
+    digest: &OwnerDigest,
+    view: &owner_block::OwnerBlockState,
+) -> Option<owner_block::Fold> {
+    owner_block::resolved_fold(view, &owner_block::skeleton(digest, view).folds)
+}
+
+/// Do what an Owner block key asked for, or say why it was refused.
+fn finish(ctx: &mut AppContext, outcome: Result<owner_actions::KeyJob, String>) -> ScreenAction {
+    ctx.needs_redraw = true;
+    match outcome {
+        Ok(job) => job(ctx),
+        Err(message) => {
+            ctx.status_message = Some((message, std::time::Instant::now()));
+            ScreenAction::None
         }
     }
 }
