@@ -1589,6 +1589,12 @@ pub(crate) fn infer_disk_status_owned(
             has_eval_review = true;
             continue;
         }
+        // PLAN-REVIEW artifacts are review notes on a plan (#2349), neither a plan
+        // nor a code review: skipped before the REVIEW and PLAN matches, whose
+        // suffixes they share.
+        if name == "PLAN-REVIEW.md" || name.ends_with("-PLAN-REVIEW.md") {
+            continue;
+        }
         if name == "REVIEW.md" || name.ends_with("-REVIEW.md") {
             has_review = true;
             continue;
@@ -1615,11 +1621,6 @@ pub(crate) fn infer_disk_status_owned(
         }
         if name == "PLAN-CHECK.md" || name.ends_with("-PLAN-CHECK.md") {
             has_plan_check = true;
-            continue;
-        }
-        // PLAN-REVIEW artifacts are review notes, not plans (#2349): skip before
-        // the PLAN match so they never count toward plan_count or set has_plans.
-        if name == "PLAN-REVIEW.md" || name.ends_with("-PLAN-REVIEW.md") {
             continue;
         }
         if name == "VALIDATION.md" || name.ends_with("-VALIDATION.md") {
@@ -4425,6 +4426,11 @@ mod tests {
             "PLAN-REVIEW.md must not be counted as a plan"
         );
         assert_eq!(result.status, DiskStatus::Planned);
+        assert!(!result.has_review, "a plan review is not a code review");
+        fs::write(dir.path().join("PLAN-REVIEW.md"), "review").unwrap();
+        assert!(!infer_disk_status(dir.path()).has_review);
+        fs::write(dir.path().join("05-REVIEW.md"), "review").unwrap();
+        assert!(infer_disk_status(dir.path()).has_review);
     }
 
     #[test]
