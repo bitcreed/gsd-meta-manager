@@ -200,15 +200,10 @@ mod unix {
             }
         };
         // I-8: the project's `driver.egress` allowlist, resolved as `driver launch` does.
-        let egress_allow = match registry
-            .projects
-            .get(&alias)
-            .map(gsd_meta_manager::config::RegisteredProject::driver_egress_allowlist)
-            .transpose()
-        {
-            Ok(hosts) => hosts.unwrap_or_default(),
+        let egress_allow = match registry.egress_allowlist_for(&alias) {
+            Ok(hosts) => hosts,
             Err(e) => {
-                err_line(&format!("task run: projects.{alias}.{e}"));
+                err_line(&format!("task run: {}", shown(&e)));
                 return 1;
             }
         };
@@ -722,15 +717,10 @@ mod unix {
                 return 1;
             }
         };
-        let egress_allow = match registry
-            .projects
-            .get(&alias)
-            .map(gsd_meta_manager::config::RegisteredProject::driver_egress_allowlist)
-            .transpose()
-        {
-            Ok(hosts) => hosts.unwrap_or_default(),
+        let egress_allow = match registry.egress_allowlist_for(&alias) {
+            Ok(hosts) => hosts,
             Err(e) => {
-                err_line(&format!("task resume: projects.{alias}.{e}"));
+                err_line(&format!("task resume: {}", shown(&e)));
                 return 1;
             }
         };
@@ -1095,15 +1085,10 @@ mod unix {
             LandAction::Merge { ref into, .. } => {
                 // I-8: the project's `driver.egress` allowlist, for a conflict resolver
                 // session, resolved as `task run` does.
-                let egress_allow = match registry
-                    .projects
-                    .get(&alias)
-                    .map(gsd_meta_manager::config::RegisteredProject::driver_egress_allowlist)
-                    .transpose()
-                {
-                    Ok(hosts) => hosts.unwrap_or_default(),
+                let egress_allow = match registry.egress_allowlist_for(&alias) {
+                    Ok(hosts) => hosts,
                     Err(e) => {
-                        err_line(&format!("task land merge: projects.{alias}.{e}"));
+                        err_line(&format!("task land merge: {}", shown(&e)));
                         return 1;
                     }
                 };

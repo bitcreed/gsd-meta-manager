@@ -592,6 +592,18 @@ impl Config {
             preferences: Preferences::default(),
         }
     }
+
+    /// [`RegisteredProject::driver_egress_allowlist`] of the project `alias`; an alias that
+    /// is not registered has no egress. The error names the place in the config, and it is
+    /// not escaped for a terminal.
+    pub fn egress_allowlist_for(&self, alias: &str) -> Result<Vec<String>, String> {
+        let Some(project) = self.projects.get(alias) else {
+            return Ok(Vec::new());
+        };
+        project
+            .driver_egress_allowlist()
+            .map_err(|error| format!("projects.{alias}.{error}"))
+    }
 }
 
 /// Bring a freshly parsed config up to [`CONFIG_SCHEMA_VERSION`] **in memory**.
@@ -1053,6 +1065,31 @@ mod tests {
 
     fn allow(driver: serde_json::Value) -> Result<Vec<String>, EgressConfigError> {
         egress_project(driver).driver_egress_allowlist()
+    }
+
+    #[test]
+    fn the_egress_of_an_alias_names_the_place_of_a_mistake() {
+        let mut config = Config::new();
+        for (alias, driver) in [
+            (
+                "good",
+                serde_json::json!({"egress": {"hosts": ["example.org"]}}),
+            ),
+            ("bad", serde_json::json!({"egress": []})),
+        ] {
+            let project = egress_project(driver);
+            config.projects.insert(alias.to_owned(), project);
+        }
+        let good = vec!["example.org".to_owned()];
+        assert_eq!(config.egress_allowlist_for("good"), Ok(good));
+        assert_eq!(config.egress_allowlist_for("unknown"), Ok(Vec::new()));
+        let reason = config.projects["bad"]
+            .driver_egress_allowlist()
+            .unwrap_err();
+        assert_eq!(
+            config.egress_allowlist_for("bad"),
+            Err(format!("projects.bad.{reason}"))
+        );
     }
 
     #[test]
