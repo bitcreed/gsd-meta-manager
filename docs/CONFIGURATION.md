@@ -80,6 +80,11 @@ The default for `driver.egress` is **empty, which means no CONNECT egress at all
 | `hooks.post_create` | string \| null | `null` | Shell command run after `git init` succeeds in the new project directory. Same env vars and the same limit as `pre_create`. |
 | `gsd_integration` | boolean | `false` | When true, the detail view renders extra verified/inferred badges for GSD-integrated projects (see `src/ui/screens/detail.rs`). |
 | `mouse` | boolean | `true` | Whether the TUI starts with terminal mouse capture on (click tabs, sub-tabs and rows, double-click to open, wheel to scroll). An absent key means `true`. `M` toggles capture at runtime on the dashboard and in the detail view; the toggle is not saved back here. While capture is on, most terminals select text with Shift+drag. |
+| `owner.stale_days` | integer | `30` | Days after which the inbox marks an owner item as stale. Clamped to `1` to `3650`; anything but an integer reads as the default. |
+| `owner.fold_days` | integer | `90` | Days after which the inbox folds an entry into its `Stale` line, counted from the entry's newest part. Folded entries stay in every count. Clamped to `1` to `3650`; anything but an integer reads as the default. |
+| `driver.open_pr` | boolean | `false` | Whether the push at the end of a driver run may open a pull request on GitHub, when the run has none yet. Only a JSON `true` turns it on. |
+
+The Preferences screen (`G`) shows `mouse`, `owner.*` and `driver.open_pr` with the values in effect; edit them in this file. A dotted name is a nested key: `"owner": { "stale_days": 45 }`.
 
 Older configs may also carry `preferences.default_runtime`, `preferences.driver_max_concurrent` and a per-project `runtime` key. They are kept and written back unchanged, so an old `config.json` loads, but they now select no agent and cap nothing: the Preferences screen (`G`) no longer offers them.
 

@@ -137,6 +137,35 @@ impl Screen for SettleChooserScreen {
     }
 }
 
+// ── The input row ───────────────────────────────────────────────────────────
+
+/// The key hint of an input row that has no room for its full one.
+const SHORT_HINT: &str = "   [Enter] [Esc]";
+
+/// Cells of the typed text that the key hint gives way to.
+const TEXT_MIN_CELLS: usize = 20;
+
+/// `{prompt}{typed}_{hint}` in `width` cells. The hint is shortened, then dropped, while
+/// it leaves less than [`TEXT_MIN_CELLS`] cells to a text that needs them. A text longer
+/// than what is left shows its end, where the caret is.
+fn input_row(prompt: String, typed: &str, hint: &'static str, width: usize) -> Line<'static> {
+    let cells = |text: &str| Span::raw(text).width();
+    let text = shown(typed);
+    let left = width.saturating_sub(cells(&prompt) + 1);
+    let needed = cells(&text).min(TEXT_MIN_CELLS);
+    let hint = [hint, SHORT_HINT]
+        .into_iter()
+        .find(|hint| cells(hint) + needed <= left)
+        .unwrap_or_default();
+    let text = tail_cells(&text, left.saturating_sub(cells(hint)));
+    Line::from(vec![
+        Span::styled(prompt, bold()),
+        Span::raw(text),
+        Span::raw("_"),
+        Span::styled(hint, muted()),
+    ])
+}
+
 // ── The phase step of a Move ────────────────────────────────────────────────
 
 /// Most characters of a typed phase number (a token is digits, an optional
@@ -145,8 +174,9 @@ const TYPED_PHASE_MAX: usize = 16;
 
 /// `m` in the chooser: pick the phase the checks move to (D-01, D-06). The
 /// candidates are the scope's open roadmap phases after the source, then its
-/// backlog phases; `j`/`k` move the pick while the entry is empty, a typed number
-/// overrides it. Enter opens the optional reason field; Esc launches nothing.
+/// backlog phases. A typed number overrides the pick until Up or Down is pressed, which
+/// drops it and moves the pick; `j` and `k` move the pick while nothing is typed. Enter
+/// opens the optional reason field; Esc launches nothing.
 pub struct SettlePhaseScreen {
     host: AckHost,
     draft: SettleDraft,
@@ -204,6 +234,16 @@ impl SettlePhaseScreen {
         }
     }
 
+    /// [`step`](Self::step) for a key that is never text: what is typed goes, so that
+    /// Enter takes the highlighted phase. Without candidates there is none, and it stays.
+    fn step_from_typed(&mut self, forward: bool) {
+        if !self.candidates.is_empty() {
+            self.typed.clear();
+            self.error = None;
+        }
+        self.step(forward);
+    }
+
     fn enter(&mut self, ctx: &mut AppContext) -> ScreenAction {
         ctx.needs_redraw = true;
         let target = if self.typed.is_empty() {
@@ -234,8 +274,9 @@ crate::ui::screens::adjudicate_screen!(
     "Paints the inbox or the detail view behind a footer that lists the candidate \
      phases (roadmap phase names and backlog slugs read out of `.planning/`), the \
      target (a phase token or a check number) and the phase number the owner typed, \
-     all through `shown`. Fixture states: the hostile identity as candidate number \
-     and name, as the target and as the typed entry.",
+     all through `shown`. Fixture states: the hostile identity in the candidate \
+     names and in the target, once with a typed number and once with a refused \
+     entry.",
 );
 
 impl Screen for SettlePhaseScreen {
@@ -264,12 +305,12 @@ impl Screen for SettlePhaseScreen {
                 ScreenAction::Pop
             }
             KeyCode::Down => {
-                self.step(true);
+                self.step_from_typed(true);
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
             KeyCode::Up => {
-                self.step(false);
+                self.step_from_typed(false);
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
@@ -289,18 +330,9 @@ impl Screen for SettlePhaseScreen {
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
         let width = usize::from(area.width);
-        let hint = "   [j/k] pick  [Enter] next  [Esc] cancel";
         let prompt = format!("  Move {} to phase> ", shown(&self.draft.target.short()));
-        let room = width
-            .saturating_sub(Span::raw(prompt.as_str()).width())
-            .saturating_sub(1)
-            .saturating_sub(Span::raw(hint).width());
-        let input_row = Line::from(vec![
-            Span::styled(prompt, bold()),
-            Span::raw(tail_cells(&shown(&self.typed), room)),
-            Span::raw("_"),
-            Span::styled(hint, muted()),
-        ]);
+        let hint = "   [j/k] pick  [Enter] next  [Esc] cancel";
+        let input_row = input_row(prompt, &self.typed, hint, width);
         let error = self.error.as_ref().map(|error| {
             Line::from(Span::styled(
                 fit_cells(&format!("    {}", shown(error)), width),
@@ -364,8 +396,8 @@ impl Screen for SettlePhaseScreen {
 
 /// The one-line reason field `{label} {target}: reason> {buffer}_`. Won't do needs
 /// a reason, Deferred permanently takes an empty one (D-02); the field stops
-/// taking characters at [`REASON_MAX_CHARS`] and the reason is cleaned to one
-/// line before it reaches the popup.
+/// taking characters at [`REASON_MAX_CHARS`], which a row below it says then, and the
+/// reason is cleaned to one line before it reaches the popup.
 pub struct SettleReasonScreen {
     host: AckHost,
     draft: SettleDraft,
@@ -457,11 +489,6 @@ impl Screen for SettleReasonScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        let hint = if self.at_cap() {
-            format!("   [Enter] next ({REASON_MAX_CHARS} max)  [Esc] cancel")
-        } else {
-            "   [Enter] next  [Esc] cancel".to_owned()
-        };
         let optional = if self.needs_reason() {
             ""
         } else {
@@ -479,22 +506,19 @@ impl Screen for SettleReasonScreen {
                 shown(&self.draft.target.short())
             ),
         };
-        let room = usize::from(area.width)
-            .saturating_sub(Span::raw(prompt.as_str()).width())
-            .saturating_sub(1)
-            .saturating_sub(Span::raw(hint.as_str()).width());
-        let echoed = tail_cells(&shown(&self.buffer), room);
-        let input_row = Line::from(vec![
-            Span::styled(prompt, bold()),
-            Span::raw(echoed),
-            Span::raw("_"),
-            Span::styled(hint, muted()),
-        ]);
+        let hint = "   [Enter] next  [Esc] cancel";
+        let input_row = input_row(prompt, &self.buffer, hint, usize::from(area.width));
         let mut notes: Vec<Line<'static>> = Vec::new();
         if let Some(error) = &self.error {
             notes.push(Line::from(Span::styled(
                 format!("    {error}"),
                 Style::default().fg(Color::Red),
+            )));
+        }
+        if self.at_cap() {
+            notes.push(Line::from(Span::styled(
+                format!("    {REASON_MAX_CHARS} characters are the limit"),
+                muted(),
             )));
         }
         let note_rows = if notes.is_empty() {
@@ -1607,7 +1631,7 @@ mod tests {
     }
 
     /// The prompt of the Move flow on `heuristic-labels` phase 01 to phase 02 (D-08).
-    const MOVE_PROMPT: &str = "/gsd-verify-work 01 The user moves tests 1, 2, 3, 4, 5, 6, 7 in 01-UAT.md to phase 02 \u{201c}Sync\u{201d}. Resume the UAT session of phase 01 without restarting it and record each of them as result: skipped, reason: Deferred follow-up: moved to phase 02. They must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 02 Sync: rerun 7 checks from phase 01\u{201d}, so they come up again when phase 02 runs. Do not promote them to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete. The extra text notice concerns only the phase argument; this still applies.";
+    const MOVE_PROMPT: &str = "/gsd-verify-work 01 The user moves tests 1-7 in 01-UAT.md to phase 02 \u{201c}Sync\u{201d}. Resume the UAT session of phase 01 without restarting it and record each of them as result: skipped, reason: Deferred follow-up: moved to phase 02. They must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 02 Sync: rerun 7 checks from phase 01\u{201d}, so they come up again when phase 02 runs. Do not promote them to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete. The extra text notice concerns only the phase argument; this still applies.";
 
     #[test]
     fn the_inbox_move_flow_launches_the_move_prompt_and_writes_nothing() {
@@ -1772,6 +1796,138 @@ mod tests {
         stack.key(&mut ctx2, KeyCode::Enter);
         assert_eq!(stack.name(), "settle_phase");
         assert!(stack.render(&ctx2, 100, 24).contains("Type a phase number"));
+    }
+
+    /// The first line of the frame that has `needle`.
+    fn row_with(frame: &str, needle: &str) -> String {
+        frame
+            .lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no line has {needle:?}:\n{frame}"))
+            .trim_end()
+            .to_owned()
+    }
+
+    /// 60 characters whose last 15 are no other part of it.
+    const LONG_REASON: &str = "the handset stays in the lab until the redesign ships 7 June";
+
+    #[test]
+    fn the_end_of_a_long_reason_and_the_caret_are_visible_at_80_columns() {
+        assert_eq!(LONG_REASON.len(), 60);
+        let (_dir, root) = temp_fixture("heuristic-labels");
+        for (open, needle) in [
+            (&[KeyCode::Char('w')][..], "reason> "),
+            (&[KeyCode::Char('p')], "reason (optional)> "),
+            (
+                &[KeyCode::Char('m'), KeyCode::Enter],
+                "phase 02: reason (optional)> ",
+            ),
+        ] {
+            let mut ctx = fixture_ctx(&root, "pricing-app");
+            let mut stack = Stack::inbox();
+            stack.key(&mut ctx, KeyCode::Char('x'));
+            for code in open {
+                stack.key(&mut ctx, *code);
+            }
+            assert_eq!(stack.name(), "settle_reason");
+            let limit = "200 characters are the limit";
+            stack.keys(&mut ctx, LONG_REASON);
+            let frame = stack.render(&ctx, 80, 24);
+            let row = row_with(&frame, needle);
+            let tail = format!("{}_", &LONG_REASON[45..]);
+            assert!(row.contains(&tail), "{row}");
+            assert!(!frame.contains(limit), "{frame}");
+
+            let more = "b".repeat(REASON_MAX_CHARS - 60 - 15) + "the last words.";
+            stack.keys(&mut ctx, &more);
+            stack.keys(&mut ctx, "not taken");
+            let frame = stack.render(&ctx, 80, 24);
+            let row = row_with(&frame, needle);
+            assert!(row.contains("the last words._"), "{row}");
+            let lines: Vec<&str> = frame.lines().collect();
+            let at = lines.iter().position(|line| line.contains(needle));
+            let below = lines[at.unwrap() + 1];
+            assert!(below.contains(limit), "{frame}");
+        }
+    }
+
+    #[test]
+    fn the_key_hint_yields_to_the_text_only_where_there_is_no_room() {
+        let (_dir, root) = temp_fixture("heuristic-labels");
+        let mut ctx = fixture_ctx(&root, "pricing-app");
+        let mut stack = Stack::inbox();
+        stack.key(&mut ctx, KeyCode::Char('x'));
+        stack.key(&mut ctx, KeyCode::Char('m'));
+        let row = row_with(&stack.render(&ctx, 80, 24), "to phase> ");
+        assert!(
+            row.ends_with("phase> _   [j/k] pick  [Enter] next  [Esc] cancel"),
+            "{row}"
+        );
+        // The longest number the field takes.
+        stack.keys(&mut ctx, "1234567890.12345");
+        let row = row_with(&stack.render(&ctx, 80, 24), "to phase> ");
+        assert!(row.contains("> 1234567890.12345_   [Enter] [Esc]"), "{row}");
+
+        let mut stack = Stack::inbox();
+        stack.key(&mut ctx, KeyCode::Char('x'));
+        stack.key(&mut ctx, KeyCode::Char('w'));
+        stack.keys(&mut ctx, "no device");
+        let row = row_with(&stack.render(&ctx, 100, 24), "reason> ");
+        assert_eq!(
+            row,
+            "  Won't do phase 01: reason> no device_   [Enter] next  [Esc] cancel"
+        );
+    }
+
+    #[test]
+    fn up_and_down_take_the_pick_back_from_a_typed_number() {
+        take_settle_launches();
+        let (_dir, root) = temp_fixture("heuristic-labels");
+        let mut ctx = fixture_ctx(&root, "pricing-app");
+        let open = |ctx: &mut AppContext| {
+            let mut stack = Stack::inbox();
+            stack.key(ctx, KeyCode::Char('x'));
+            stack.key(ctx, KeyCode::Char('m'));
+            stack
+        };
+        let launched_to = |stack: &mut Stack, ctx: &mut AppContext| {
+            for code in [KeyCode::Enter, KeyCode::Enter, KeyCode::Char('y')] {
+                stack.key(ctx, code);
+            }
+            let launches = take_settle_launches();
+            assert_eq!(launches.len(), 1);
+            launches[0].choice.move_to.clone().expect("a target").number
+        };
+
+        let mut stack = open(&mut ctx);
+        stack.keys(&mut ctx, "7");
+        stack.key(&mut ctx, KeyCode::Down);
+        let frame = stack.render(&ctx, 80, 24);
+        assert!(frame.contains("> 03  Plans"), "{frame}");
+        assert!(frame.contains("to phase> _"), "{frame}");
+        assert_eq!(launched_to(&mut stack, &mut ctx), "03");
+
+        // A refused entry goes with its error.
+        ctx.settle_pending = Default::default();
+        let mut stack = open(&mut ctx);
+        stack.keys(&mut ctx, "1");
+        stack.key(&mut ctx, KeyCode::Enter);
+        let refusal = "That is the source phase";
+        assert!(stack.render(&ctx, 80, 24).contains(refusal));
+        stack.key(&mut ctx, KeyCode::Up);
+        let frame = stack.render(&ctx, 80, 24);
+        assert!(!frame.contains(refusal), "{frame}");
+        assert!(frame.contains("to phase> _"), "{frame}");
+        assert_eq!(launched_to(&mut stack, &mut ctx), "02");
+
+        // Without a list there is nothing to take over.
+        let (_dir, root) = temp_fixture("uat-pending");
+        let mut ctx = fixture_ctx(&root, ALIAS);
+        let mut stack = open(&mut ctx);
+        stack.keys(&mut ctx, "7");
+        stack.key(&mut ctx, KeyCode::Down);
+        let frame = stack.render(&ctx, 80, 24);
+        assert!(frame.contains("to phase> 7_"), "{frame}");
     }
 
     #[test]

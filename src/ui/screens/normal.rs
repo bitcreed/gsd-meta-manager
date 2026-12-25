@@ -702,8 +702,8 @@ crate::ui::screens::adjudicate_screen!(
      `format!`, so there is no field a carrier could type. The argument, its \
      residual and what would remove it are written at \
      `src/ui/screens/normal.rs`'s status branch. `row_badge`'s lookup keys \
-     off the RAW alias while the cell beside it is escaped — the worked \
-     example of the split. Fixture states: the dashboard, the dashboard with \
+     off the RAW alias while the cell beside it goes through \
+     `render_for_terminal` — the worked example of the split. Fixture states: the dashboard, the dashboard with \
      a status message, the dashboard with an error, the dashboard with the filter \
      footer active, and the \
      dashboard with owner work (a hostile digest behind the hostile alias).",

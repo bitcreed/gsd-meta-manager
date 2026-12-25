@@ -3,14 +3,11 @@
 //!
 //! Two kinds of "global" exist and they are kept visibly apart:
 //!
-//! * **Manager preferences** (`config.json`, shown here): **none are editable.**
-//!   The screen used to edit `default_runtime` and the run-concurrency cap, but
-//!   both configured the legacy `drive` subcommand (which agent it ran, how many
-//!   runs it allowed at once), and Phase 31 retired that subcommand. Offering a
-//!   stepper for a setting that selects or caps nothing would be a control that
-//!   lies. `[inferred — audit]`. The fields still parse (`config::Preferences`),
-//!   so an old `config.json` that carries them loads and is rewritten with them
-//!   intact; only the editing surface went.
+//! * **Manager preferences** (`config.json`): the live keys are shown with the
+//!   values in effect and are edited in the file only. Hooks and
+//!   `gsd_integration` are named without a value, because a hook command can hold
+//!   a secret. Keys of older configs that select nothing still load and are
+//!   written back, but are left out here: a row for them would promise an effect.
 //! * **GSD global template** (`$GSD_HOME/.gsd/defaults.json`; `GSD_HOME`
 //!   defaults to the home directory): reached with `g` from
 //!   here; it seeds NEW projects, and since gsd-core v1.23.0 it also fills the
@@ -75,6 +72,14 @@ impl Screen for PreferencesScreen {
         let path =
             crate::text::render_for_terminal(&ctx.config_path.display().to_string()).to_string();
         let dim = Style::default().fg(Color::DarkGray);
+        let preferences = &ctx.config.preferences;
+        // The value as the user writes it in the JSON file.
+        let live = |key: &'static str, value: String, note: &'static str| {
+            Line::from(vec![
+                Span::raw(format!("  {key:<18}{value:<7}")),
+                Span::styled(note, dim),
+            ])
+        };
         let lines = vec![
             Line::from(Span::styled(
                 " MANAGER PREFERENCES: apply to this manager, for every project",
@@ -84,11 +89,30 @@ impl Screen for PreferencesScreen {
             )),
             Line::from(Span::styled(format!(" File: {path}"), dim)),
             Line::from(""),
+            live(
+                "mouse",
+                preferences.mouse.to_string(),
+                "applies at the next start",
+            ),
+            live(
+                "owner.stale_days",
+                preferences.owner_stale_days().to_string(),
+                "",
+            ),
+            live(
+                "owner.fold_days",
+                preferences.owner_fold_days().to_string(),
+                "",
+            ),
+            live(
+                "driver.open_pr",
+                preferences.driver_open_pr().to_string(),
+                "",
+            ),
             Line::from(Span::styled(
-                "  (none: the runtime and concurrency settings configured the",
+                "  Edit them in the file above; hooks and gsd_integration are set there too.",
                 dim,
             )),
-            Line::from(Span::styled("   legacy driver, removed in Phase 31)", dim)),
             Line::from(""),
             Line::from(Span::styled(
                 " GSD GLOBAL TEMPLATE ($GSD_HOME/.gsd/defaults.json; GSD_HOME defaults to ~)",
@@ -97,13 +121,10 @@ impl Screen for PreferencesScreen {
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                "  Seeds NEW projects only. Existing projects ignore it once they",
+                "  Seeds new projects; existing ones inherit the model and gate keys they",
                 dim,
             )),
-            Line::from(Span::styled(
-                "  have their own .planning/config.json.  g = open editor",
-                dim,
-            )),
+            Line::from(Span::styled("  leave unset.  g = open editor", dim)),
             Line::from(""),
             Line::from(Span::styled(" g template   Esc back", dim)),
         ];
@@ -130,10 +151,10 @@ mod tests {
     use super::super::tests::drawn;
     use super::*;
 
-    /// Render the screen into a 100x14 buffer and return its text.
+    /// Render the screen into a 100x16 buffer and return its text.
     fn rendered() -> String {
         let ctx = super::super::tests::ctx_with_aliases(&["a"]);
-        let backend = ratatui::backend::TestBackend::new(100, 14);
+        let backend = ratatui::backend::TestBackend::new(100, 16);
         let mut term = ratatui::Terminal::new(backend).unwrap();
         term.draw(|f| PreferencesScreen::new().render(f, f.area(), &ctx))
             .unwrap();
@@ -226,13 +247,10 @@ mod tests {
     fn render_labels_both_scopes_and_offers_no_dead_rows() {
         let text = rendered();
         assert!(text.contains("MANAGER PREFERENCES"));
-        assert!(text.contains("NEW projects only"));
+        assert!(text.contains("Seeds new projects"));
+        assert!(text.contains("leave unset"));
         assert!(text.contains("GSD GLOBAL TEMPLATE"));
         assert!(text.contains("$GSD_HOME/.gsd/defaults.json"));
-        assert!(
-            text.contains("(none:"),
-            "the manager section must say plainly that nothing is editable: {text}"
-        );
         // The second name is assembled so this file's own text does not name the
         // retired knob (the plan's acceptance grep counts it at zero).
         let retired_cap = ["driver_max", "_concurrent"].concat();
@@ -241,6 +259,51 @@ mod tests {
                 !text.contains(dead),
                 "{dead:?} names a control that no longer exists: {text}"
             );
+        }
+    }
+
+    #[test]
+    fn the_live_preferences_are_shown_with_their_values() {
+        let mut ctx = super::super::tests::ctx_with_aliases(&["a"]);
+        let changed = serde_json::json!({
+            "mouse": false,
+            "owner": { "stale_days": 45, "fold_days": 200 },
+            "driver": { "open_pr": true },
+        });
+        for (config, values) in [
+            (serde_json::json!({}), ["true", "30", "90", "false"]),
+            (changed, ["false", "45", "200", "true"]),
+        ] {
+            ctx.config.preferences = serde_json::from_value(config).unwrap();
+            let (rows, _) = drawn(&PreferencesScreen::new(), &ctx);
+            let keys = [
+                "mouse",
+                "owner.stale_days",
+                "owner.fold_days",
+                "driver.open_pr",
+            ];
+            for (key, value) in keys.into_iter().zip(values) {
+                let words = |row: &String| -> Vec<String> {
+                    row.split_whitespace().map(str::to_owned).collect()
+                };
+                let row = rows
+                    .iter()
+                    .map(words)
+                    .find(|row| row[1..].starts_with(&[key.into()]));
+                let row = row.unwrap_or_else(|| panic!("no row for {key}: {rows:#?}"));
+                assert_eq!(row[2], value, "{key}: {rows:#?}");
+            }
+            // Whole at 80 columns, so nothing is cut at the frame.
+            for whole in [
+                "applies at the next start",
+                "Edit them in the file above; hooks and gsd_integration are set there too.",
+                "Seeds new projects; existing ones inherit the model and gate keys they",
+                "leave unset.  g = open editor",
+                "g template   Esc back",
+            ] {
+                let shown = rows.iter().any(|row| row.contains(whole));
+                assert!(shown, "{whole:?} in {rows:#?}");
+            }
         }
     }
 
