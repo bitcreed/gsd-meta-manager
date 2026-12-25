@@ -20,7 +20,7 @@
 
 use super::{AppContext, Screen, ScreenAction};
 use crossterm::event::{KeyCode, KeyModifiers};
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
@@ -37,9 +37,11 @@ impl PreferencesScreen {
 
 crate::ui::screens::adjudicate_screen!(
     PreferencesScreen,
-    crate::ui::screens::RENDERS_NO_ATTACKER_INFLUENCED_IDENTITY,
-    "Draws authored labels and the config file path through \
-     `render_for_terminal`. No project identity or project state.",
+    crate::ui::screens::RENDERS_ATTACKER_INFLUENCED_IDENTITY,
+    "Draws authored labels, the config file path through \
+     `render_for_terminal`, and below its frame `ctx.status_message`, which \
+     can hold an alias or a run id. Fixture states: without and with a \
+     status message.",
 );
 
 impl Screen for PreferencesScreen {
@@ -108,7 +110,14 @@ impl Screen for PreferencesScreen {
         let block = Block::default()
             .borders(Borders::ALL)
             .title(" Preferences (global to the manager) ");
-        frame.render_widget(Paragraph::new(lines).block(block), area);
+        let mut above = area;
+        if let Some((note, rows)) = super::text_prompt::status_note(ctx, area) {
+            let below;
+            [above, below] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(rows)]).areas(area);
+            frame.render_widget(note, below);
+        }
+        frame.render_widget(Paragraph::new(lines).block(block), above);
     }
 
     fn name(&self) -> &str {
@@ -118,6 +127,7 @@ impl Screen for PreferencesScreen {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::drawn;
     use super::*;
 
     /// Render the screen into a 100x14 buffer and return its text.
@@ -139,9 +149,29 @@ mod tests {
     fn g_without_a_selected_project_says_why_and_stays() {
         let mut ctx = super::super::tests::ctx_with_aliases(&[]);
         let mut s = PreferencesScreen::new();
+        let (before, _) = drawn(&s, &ctx);
+        assert!(before[23].starts_with('\u{2514}'), "{before:?}");
+        let hint = |rows: &[String]| rows.iter().any(|row| row.contains("Esc back"));
+        assert!(hint(&before));
+
         let act = s.handle_key(KeyCode::Char('g'), KeyModifiers::NONE, &mut ctx);
         assert!(matches!(act, ScreenAction::None));
-        assert!(ctx.status_message.is_some());
+        let (rows, _) = drawn(&s, &ctx);
+        assert!(rows[23].starts_with("Register a project first"), "{rows:?}");
+        assert!(rows[22].starts_with('\u{2514}'), "{rows:?}");
+        assert!(hint(&rows));
+
+        // 150 characters: two rows at 80 cells.
+        let long = format!("Refused: {}the end.", "a word ".repeat(19));
+        assert_eq!(long.len(), 150);
+        ctx.status_message = Some((long.clone(), std::time::Instant::now()));
+        let (rows, _) = drawn(&s, &ctx);
+        let text = rows[22..].join(" ");
+        assert_eq!(text.split_whitespace().collect::<Vec<_>>().join(" "), long);
+        assert!(hint(&rows));
+
+        ctx.status_message = None;
+        assert_eq!(drawn(&s, &ctx).0, before);
     }
 
     #[test]
