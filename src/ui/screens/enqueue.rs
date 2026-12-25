@@ -1,3 +1,4 @@
+use super::driver_steer::tail_cells;
 use super::queue_edit::{self, QueueEdit};
 use super::text_prompt::edit_text;
 use super::{AppContext, Screen, ScreenAction};
@@ -20,6 +21,14 @@ impl EnqueueScreen {
         Self { alias }
     }
 }
+
+const PROMPT: &str = "  Enqueue> ";
+const HINT: &str = "  [Tab] suggestions  [Enter] queue  [Esc] cancel";
+
+/// Below this many cells beside the key hint, the text gets the hint's place as well:
+/// less does not show enough of a command to type on, and 20 are what is left at 80
+/// columns.
+const MIN_TEXT_CELLS: usize = 20;
 
 const SUGGEST: Job = Job::read("suggest commands").one_at_a_time("Still looking for suggestions");
 
@@ -125,15 +134,14 @@ impl Screen for EnqueueScreen {
         // We delegate the main area to the detail screen's render but override the footer.
         // For simplicity, we render the detail view content + our enqueue footer.
 
-        let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
-        let footer_area = chunks[1];
+        let [main_area, footer_area] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
 
         // Render the detail view content in main area
         // We reuse the detail screen rendering by creating a temporary one
         let detail = super::detail::DetailScreen::new(self.alias.clone());
         // Render detail main area only (we handle footer)
-        let main_chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
-        detail.render_main_only(frame, main_chunks[0], ctx);
+        detail.render_main_only(frame, main_area, ctx);
 
         // Enqueue input footer.
         //
@@ -146,15 +154,21 @@ impl Screen for EnqueueScreen {
         //
         // Both halves, through the ONE composition (WR-05). See
         // `crate::ui::tests` for the census that keeps this true.
-        let footer = Paragraph::new(Line::from(vec![
-            Span::styled("  Enqueue> ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(crate::text::render_for_terminal(&ctx.input_buffer)),
-            Span::styled(
-                "  [Tab] suggestions  [Enter] queue  [Esc] cancel",
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]));
-        frame.render_widget(footer, footer_area);
+        let prompt = Span::styled(PROMPT, Style::default().add_modifier(Modifier::BOLD));
+        let hint = Span::styled(HINT, Style::default().fg(Color::DarkGray));
+        let caret = Span::raw("_");
+        let room = usize::from(footer_area.width).saturating_sub(prompt.width() + caret.width());
+        let beside_hint = room.saturating_sub(hint.width());
+        let (room, hint) = if beside_hint < MIN_TEXT_CELLS {
+            (room, None)
+        } else {
+            (beside_hint, Some(hint))
+        };
+        let typed = String::from(crate::text::render_for_terminal(&ctx.input_buffer));
+        // The end of a long command, because that is where the typing goes on.
+        let mut spans = vec![prompt, Span::raw(tail_cells(&typed, room)), caret];
+        spans.extend(hint);
+        frame.render_widget(Paragraph::new(Line::from(spans)), footer_area);
     }
 
     fn captures_text(&self, _ctx: &AppContext) -> bool {
@@ -283,5 +297,39 @@ mod tests {
         assert_eq!(commands, ["/gsd-progress"]);
         let status = &ctx.status_message.as_ref().unwrap().0;
         assert_eq!(status, "Queued: /gsd-progress");
+    }
+
+    /// The bottom row of the screen, `width` columns wide.
+    fn footer(ctx: &AppContext, width: u16) -> String {
+        use ratatui::{backend::TestBackend, Terminal};
+        let screen = EnqueueScreen::new(ALIAS.to_string());
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        terminal
+            .draw(|frame| screen.render(frame, frame.area(), ctx))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..width).map(|x| buffer[(x, 23)].symbol()).collect()
+    }
+
+    #[test]
+    fn the_end_of_a_long_command_and_the_caret_stay_on_screen() {
+        let mut ctx = ctx();
+        for part in ["x", "\u{4e16}"] {
+            for (width, hint) in [(80, true), (60, false), (40, false)] {
+                ctx.input_buffer = part.repeat(117) + "END";
+                let row = footer(&ctx, width);
+                assert!(row.contains("END_"), "{width}: {row}");
+                for key in ["[Enter] queue", "[Esc] cancel"] {
+                    assert_eq!(row.contains(key), hint, "{width}: {row}");
+                }
+                let mut screen = EnqueueScreen::new(ALIAS.to_string());
+                screen.handle_key(KeyCode::Backspace, KeyModifiers::NONE, &mut ctx);
+                let row = footer(&ctx, width);
+                assert!(row.contains("EN_"), "{width}: {row}");
+            }
+        }
+        ctx.input_buffer = "/gsd-progress".to_owned();
+        let row = "  Enqueue> /gsd-progress_  [Tab] suggestions  [Enter] queue  [Esc] cancel";
+        assert_eq!(footer(&ctx, 120).trim_end(), row);
     }
 }
