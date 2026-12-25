@@ -73,8 +73,8 @@
 # `set -u` only, on purpose:
 #   - no `set -e`: gates 2-7 must ALL run and report, so the operator gets the
 #     whole picture from one invocation rather than one failure at a time.
-#   - no `pipefail`: the constant-extraction pipelines end in `head -1`, whose
-#     SIGPIPE would be misread as a pipeline failure.
+#   - no `pipefail`: the MSRV toolchain lookup ends in `head -1`, whose SIGPIPE
+#     would be misread as a pipeline failure.
 set -u
 
 PROG="${0##*/}"
@@ -730,8 +730,8 @@ fi
 	# changes Cargo.lock through it: they all run with --locked and fail on a
 	# stale one, as the publish job does.
 	#
-	# CARGO_INCREMENTAL=0 mirrors CI: release.yml installs its toolchains with
-	# dtolnay/rust-toolchain (lines 25, 84, 108), which exports it into the job.
+	# CARGO_INCREMENTAL=0 mirrors CI: the rust-toolchain step of each job in
+	# release.yml exports it into that job.
 	# It also stops debug/incremental (3.5 GB measured) from regrowing.
 	"$RUNTIME" run --rm \
 		-u "$(id -u):$(id -g)" \
@@ -1002,11 +1002,10 @@ fi
 #
 # Its output (the .crate and the unpacked tree) lands under the target dir's
 # package/ subtree: target/ in bare mode, /cargo-target/ in container mode,
-# inside the capped cache volume. The script does not delete it: release.yml
-# drops target/package only for the rust-cache cleaner, which never runs here;
-# cargo overwrites it on the next run; and the .crate is useful evidence.
+# inside the capped cache volume. The script does not delete it: cargo overwrites
+# it on the next run, and the .crate is useful evidence.
 #
-# WHY --allow-dirty, ALWAYS. AGENTS.md Release Process step 3 runs BEFORE the
+# WHY --allow-dirty, ALWAYS. Step 3 of docs/RELEASE.md runs BEFORE the
 # step-5 release commit, so the step-1 version bump and the step-2 `cargo update`
 # are uncommitted BY DESIGN. Without the flag this gate would fail on every
 # correctly run release. The container dispatch bind-mounts the same working

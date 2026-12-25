@@ -38,7 +38,7 @@
 # is present-but-broken the operator is told, and fixes it themselves.
 #
 # `set -euo pipefail`, UNLIKE ITS SIBLING scripts/pre-tag-check.sh. That
-# script runs `set -u` only because it owes the operator all five gate results
+# script runs `set -u` only because it owes the operator the result of every gate
 # from one invocation, so it must survive a failure to keep reporting. This
 # script owes nothing of the kind: every step is a precondition for the next,
 # so the first failure is the whole story and an early hard stop is the
@@ -122,11 +122,9 @@ hard_error() {
 # ---------------------------------------------------------------------------
 # CONSTANT EXTRACTION
 #
-# The GSD version is READ OUT OF THE SOURCE at runtime, mirroring the block at
-# scripts/pre-tag-check.sh lines 155-202. Its reasoning applies here verbatim:
-# a version literal spelled in this script would go stale silently, and the
-# publish job would then install a GSD that has nothing to do with the one this
-# build was synced against.
+# The GSD version is READ OUT OF THE SOURCE at runtime: a version literal spelled
+# in this script would go stale silently, and the publish job would then install
+# a GSD that has nothing to do with the one this build was synced against.
 #
 # Match the DECLARATION line only. The constant is also named in the doc
 # comments above it and in GSD_CORE_SYNCED_COMMIT's doc comment, any of which
