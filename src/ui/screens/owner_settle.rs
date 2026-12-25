@@ -1231,6 +1231,29 @@ mod tests {
         )
     }
 
+    /// Old debt and acknowledged BLOCKED rows are refused as what they are, also while
+    /// their phase has current BLOCKED checks.
+    #[test]
+    fn a_blocked_row_in_a_fold_is_refused_and_never_settles_the_current_phase() {
+        let (digest, folded) = crate::ui::screens::owner_block::blocked_fold_digest();
+        for group in &folded {
+            let key = GroupKey::of(group);
+            assert_eq!(
+                groups_behind(&digest, &key, 90),
+                std::slice::from_ref(group)
+            );
+            let state = ProjectState::default();
+            let refusal = settle_target_for(ALIAS, &state, &digest, &key, None, 90, false)
+                .expect_err("nothing to settle");
+            let want = if group.acknowledged {
+                ACKNOWLEDGED_REFUSAL
+            } else {
+                "Cannot settle old debt: an archived phase is not reachable by /gsd-verify-work"
+            };
+            assert_eq!(refusal, want, "{key:?}");
+        }
+    }
+
     fn choice(outcome: Outcome, reason: &str) -> SettleChoice {
         SettleChoice {
             outcome,

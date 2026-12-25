@@ -24,11 +24,11 @@
 //! with the workstream and session selectors removed from the environment.
 
 use crate::background::Job;
-use crate::session_detector::ClaudeSession;
+use crate::session_detector::{ClaudeSession, SessionKind};
 use crate::state_reader::owner_items::{
     dir_token, handoff_no_command_reason, is_command_token, is_phase_argument, is_workstream_name,
-    scope_state, Kind, Lane, OwnerDigest, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
-    CONTINUE_HERE_RESULT,
+    scope_state, subdirectories, Kind, Lane, OwnerDigest, OwnerGroup, OwnerItem, RunCommand,
+    RunVerb, Scope, CONTINUE_HERE_RESULT,
 };
 use crate::state_reader::phase_num::{PhaseIdConvention, PhaseNum};
 use crate::state_reader::queue_md::GsdToolsCmd;
@@ -53,6 +53,22 @@ pub(crate) struct RunPlan {
     pub live_session: Option<ClaudeSession>,
 }
 
+impl RunPlan {
+    /// The command as the owner types it into the session to focus: Codex spells a GSD
+    /// command with `$` where Claude has `/`.
+    pub(crate) fn typed_command(&self) -> String {
+        let command = self.command.to_string();
+        let codex = self
+            .live_session
+            .as_ref()
+            .is_some_and(|session| session.kind == SessionKind::Codex);
+        match command.strip_prefix('/') {
+            Some(rest) if codex => format!("${rest}"),
+            _ => command,
+        }
+    }
+}
+
 /// Whether `verb` spells a phase in its command.
 fn takes_phase(verb: RunVerb) -> bool {
     matches!(verb, RunVerb::VerifyWork | RunVerb::PlanPhaseGaps)
@@ -68,12 +84,14 @@ pub(crate) fn run_plan(
     if group.lane == Lane::Blocked {
         return Err("No command for BLOCKED work: unblock it first".to_owned());
     }
-    if group.counts.unreadable > 0 {
-        return Err("No command: the source file is unreadable".to_owned());
-    }
     let no_command = || "No command for this row".to_owned();
+    // The command the reader gave the row comes first: a row can count a file as not
+    // understood and still name what to run (a failed verification that lists no gap).
     let command = match group.run.clone() {
         Some(command) => command,
+        None if group.counts.unreadable > 0 => {
+            return Err("No command: the source file is unreadable".to_owned())
+        }
         None => {
             return Err(handoff_no_command_reason(group)
                 .map_or_else(no_command, |reason| format!("No command: {reason}")))
@@ -106,10 +124,15 @@ pub(crate) fn run_plan(
     let project = ctx.config.projects.get(alias).ok_or_else(no_command)?;
     // Exact path equality (T-37-06): a sibling directory that merely shares the
     // project path as a string prefix is a different project.
-    let live_session = ctx
-        .active_sessions
-        .iter()
-        .find(|session| session.working_dir == project.path)
+    let live_in_project = |kind: SessionKind| {
+        ctx.active_sessions
+            .iter()
+            .find(|session| session.kind == kind && session.working_dir == project.path)
+    };
+    // The command is a Claude one, so a Claude session comes before a Codex one,
+    // whichever is listed first.
+    let live_session = live_in_project(SessionKind::Claude)
+        .or_else(|| live_in_project(SessionKind::Codex))
         .cloned();
     Ok(RunPlan {
         alias: alias.to_owned(),
@@ -119,12 +142,12 @@ pub(crate) fn run_plan(
     })
 }
 
-/// The status line after a live session was focused: the focus message, and the
-/// command to type when the focus worked (`Switched to ...`). Any other text (a
-/// failure, a missing multiplexer) passes through unchanged.
-pub(crate) fn focus_status(focus_message: String, command: &RunCommand) -> String {
+/// The status line after a live session was focused: the focus message, and what to
+/// type there ([`RunPlan::typed_command`]) when the focus worked (`Switched to ...`).
+/// Any other text (a failure, a missing multiplexer) passes through unchanged.
+pub(crate) fn focus_status(focus_message: String, typed: &str) -> String {
     if focus_message.starts_with(crate::multiplexer::FOCUS_OK_PREFIX) {
-        format!("{focus_message} \u{b7} type {command}")
+        format!("{focus_message} \u{b7} type {typed}")
     } else {
         focus_message
     }
@@ -142,7 +165,7 @@ fn launch_real(plan: &RunPlan) -> String {
         match &plan.live_session {
             Some(_) => focus_status(
                 format!("{} {}", crate::multiplexer::FOCUS_OK_PREFIX, plan.alias),
-                &plan.command,
+                &plan.typed_command(),
             ),
             None => format!("Launched {} in {}", plan.command, plan.alias),
         }
@@ -176,7 +199,7 @@ fn launch_run_real(plan: &RunPlan) -> String {
     use super::detail::{owner_mux_argv, owner_terminal_argv, resolve_launch_plan};
     if let Some(session) = &plan.live_session {
         let message = crate::multiplexer::focus_message(session, &plan.alias);
-        return focus_status(message, &plan.command);
+        return focus_status(message, &plan.typed_command());
     }
     let launch_plan = resolve_launch_plan();
     crate::multiplexer::launch(
@@ -240,12 +263,10 @@ pub(crate) fn read_owner_file(project_root: &Path, rel: &str) -> Option<String> 
     if !target.starts_with(&planning) {
         return None;
     }
-    // One handle for the check and the read: a file swapped or grown after the
-    // size check cannot be read past the cap (WR-06, T-37-14).
-    let file = std::fs::File::open(&target).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    // The open never blocks: a FIFO would hold the one open job for good, and with it
+    // every later `o`. One handle for the type check and the read, so a file swapped or
+    // grown in between cannot be read past the cap.
+    let file = crate::state_reader::disk_status::open_regular_file(&target).ok()?;
     let bytes = read_capped(file, MAX_VIEW_BYTES)?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -696,7 +717,8 @@ pub fn ack_target_for(
 /// keeps its token, a milestone-prefixed `03-01-alpha` is `03`, a custom
 /// `CCM-AUTH-login` and a bracket `GSD.02-05-real-work` are their directory names;
 /// `AUTH` and `GSD.02-05` find no directory. Re-validated with
-/// [`is_phase_argument`]; `Err` carries the value to name in the refusal.
+/// [`is_phase_argument`]; `Err` carries the value to name in the refusal. Two
+/// directories can share a token, which [`phase_dir_is_unique`] refuses.
 fn ack_phase_token(state: &ProjectState, group: &OwnerGroup) -> Result<String, String> {
     if !is_phase_argument(&group.phase) {
         return Err(group.phase.clone());
@@ -714,6 +736,32 @@ fn ack_phase_token(state: &ProjectState, group: &OwnerGroup) -> Result<String, S
         Ok(token)
     } else {
         Err(group.phase.clone())
+    }
+}
+
+/// Refuse `target` when another directory beside its phase directory has the same
+/// leading number: gsd-core finds the directory by that number alone and takes the
+/// first one it lists, which may not hold the file the popup names. A target without a
+/// phase (a debug session) is found by its name. Reads the disk.
+fn phase_dir_is_unique(root: &Path, target: &AckTarget) -> Result<(), String> {
+    if target.phase.is_none() {
+        return Ok(());
+    }
+    // `<root>/<tree>/<dir>/<file>`: the tree is `phases`, an archive or a workstream's.
+    let mut parts = target.rel_file.rsplitn(3, '/');
+    let (Some(file), Some(dir), Some(tree)) = (parts.next(), parts.next(), parts.next()) else {
+        return Ok(());
+    };
+    let token = dir_token(dir);
+    match subdirectories(&root.join(tree))
+        .into_iter()
+        .find(|other| other != dir && dir_token(other) == token)
+    {
+        Some(other) => Err(format!(
+            "Cannot acknowledge {file}: {dir} and {other} share the number {token}, and \
+             gsd-core tells phases apart by it alone"
+        )),
+        None => Ok(()),
     }
 }
 
@@ -812,8 +860,28 @@ pub(crate) fn copy_text(
         .iter()
         .flat_map(|group| crate::inbox::group_checklist(alias, convention, group))
         .collect();
-    finish_copy_text(lines)
+    finish_copy_text(lines, &list_command(groups))
 }
+
+/// The command that prints `groups` in a terminal: `inbox --all` lists every lane, and
+/// archived or acknowledged work only when it is asked for.
+fn list_command(groups: &[OwnerGroup]) -> String {
+    let archived = groups
+        .iter()
+        .any(|group| matches!(group.scope, Scope::Archived { .. }));
+    let acknowledged = groups.iter().any(|group| group.acknowledged);
+    let include: Vec<&str> = [(archived, "archived"), (acknowledged, "acknowledged")]
+        .into_iter()
+        .filter_map(|(any, word)| any.then_some(word))
+        .collect();
+    if include.is_empty() {
+        LIST_ALL.to_owned()
+    } else {
+        format!("{LIST_ALL} --include {}", include.join(","))
+    }
+}
+
+const LIST_ALL: &str = "gsd-meta-manager inbox --all";
 
 /// The text `y` copies for one inbox entry (38, D-08): the lines `inbox ALIAS`
 /// prints for it (`inbox::entry_checklist`), so a merged row copies every file's
@@ -823,7 +891,10 @@ pub(crate) fn copy_entry_text(
     convention: PhaseIdConvention,
     entry: &crate::state_reader::owner_items::TriageEntry,
 ) -> Result<(String, usize), String> {
-    finish_copy_text(crate::inbox::entry_checklist(alias, convention, entry))
+    finish_copy_text(
+        crate::inbox::entry_checklist(alias, convention, entry),
+        &list_command(&entry.parts),
+    )
 }
 
 /// The Old debt checklist: the `OLD DEBT` heading and every archived group of
@@ -853,10 +924,12 @@ pub(crate) fn old_debt_text(
     if lines.is_empty() {
         return Err("Nothing to copy: no old debt is listed".to_owned());
     }
-    finish_copy_text(lines)
+    finish_copy_text(lines, &format!("{LIST_ALL} --include archived"))
 }
 
-fn finish_copy_text(lines: Vec<String>) -> Result<(String, usize), String> {
+/// `lines` as the text to copy, or the refusal over 64 KiB, which names `command`: what
+/// lists the same in a terminal.
+fn finish_copy_text(lines: Vec<String>, command: &str) -> Result<(String, usize), String> {
     if lines.is_empty() {
         return Err("Nothing to copy: the group is no longer listed".to_owned());
     }
@@ -864,7 +937,7 @@ fn finish_copy_text(lines: Vec<String>) -> Result<(String, usize), String> {
     text.push('\n');
     if text.len() > crate::clipboard::MAX_COPY_BYTES {
         return Err(format!(
-            "Too large to copy ({} KiB): narrow the lane with 1-4",
+            "Too large to copy ({} KiB): run {command} in a terminal",
             text.len().div_ceil(1024)
         ));
     }
@@ -1030,6 +1103,11 @@ pub(crate) fn test_launcher() -> GsdToolsCmd {
     }
 }
 
+/// What a missing [`resolve_launcher`] is reported as. It searches the user's own install
+/// only, so the advice is a global one.
+pub(crate) const GSD_TOOLS_NOT_FOUND: &str = "gsd-tools not found in your user install (a \
+     project's own copy is not used). Install: npx -y @opengsd/gsd-core@latest --claude --global";
+
 /// The launcher the acknowledge writer runs: the user's own gsd-core install
 /// only, never one the registered project ships (WR-05: the project is untrusted
 /// input, and the child runs with the TUI's environment). The Config tab's
@@ -1082,7 +1160,8 @@ pub(crate) fn ack_refusal(ctx: &AppContext, alias: &str, group: &OwnerGroup) -> 
 
 /// Everything `A` needs before it may open the popup, or the status line that
 /// says why not (D-14, D-15). What the digest and the state decide is decided here; the
-/// answer reads the pointer file and looks for gsd-tools, so it runs in the background.
+/// answer reads the pointer file and the names beside the phase directory and looks for
+/// gsd-tools, so it runs in the background.
 pub(crate) fn ack_request(
     ctx: &AppContext,
     alias: &str,
@@ -1101,10 +1180,8 @@ pub(crate) fn ack_request(
         if active_workstream_is_set(&cwd) {
             with_workstream_set?;
         }
-        let launcher = resolve_launcher().ok_or_else(|| {
-            "gsd-tools.cjs not found. Install: npx -y @opengsd/gsd-core@latest --claude --local"
-                .to_owned()
-        })?;
+        phase_dir_is_unique(&cwd, &target)?;
+        let launcher = resolve_launcher().ok_or_else(|| GSD_TOOLS_NOT_FOUND.to_owned())?;
         if launcher.program == "node" && !on_path(std::env::var_os("PATH").as_deref(), "node") {
             return Err("Cannot acknowledge: node not found on PATH".to_owned());
         }
@@ -1158,8 +1235,8 @@ pub(crate) fn ack_open(
 /// state and active-workstream pointer. Only the item count may differ, because a
 /// refresh while the popup is open can change it without changing the file.
 ///
-/// The answer reads the pointer file. It belongs in the job that runs the command, so
-/// that nothing comes in between.
+/// The answer reads the pointer file and the names beside the phase directory. It
+/// belongs in the job that runs the command, so that nothing comes in between.
 pub(crate) fn ack_recheck(
     ctx: &AppContext,
     req: &AckRequest,
@@ -1179,11 +1256,12 @@ pub(crate) fn ack_recheck(
         return Err("The file changed since the popup opened; nothing acknowledged".to_owned());
     }
     let root = project.path.clone();
+    let target = req.target.clone();
     Ok(move || {
         if active_workstream_is_set(&root) {
             with_workstream_set?;
         }
-        Ok(())
+        phase_dir_is_unique(&root, &target)
     })
 }
 
@@ -1372,7 +1450,7 @@ mod tests {
     #[test]
     fn run_plan_refusals() {
         let ctx = ctx_with_aliases(&["alder-api"]);
-        let mut unreadable = group(Lane::Fix, Some(verify(Some("24"), None)));
+        let mut unreadable = group(Lane::Fix, None);
         unreadable.counts.unreadable = 1;
         let mut debt = group(Lane::Test, None);
         debt.scope = Scope::Archived {
@@ -1531,10 +1609,31 @@ mod tests {
         }
     }
 
+    /// A VERIFICATION that failed and lists no gap was read, but holds nothing: the
+    /// reader counts it unreadable and still gives it the planning command.
+    #[test]
+    fn an_empty_gaps_found_row_runs_its_command() {
+        let ctx = ctx_with_aliases(&["alder-api"]);
+        let mut g = group(
+            Lane::Fix,
+            Some(RunCommand {
+                verb: RunVerb::PlanPhaseGaps,
+                phase: Some("16".to_owned()),
+                workstream: None,
+                role: None,
+            }),
+        );
+        g.kind = Kind::Verification;
+        g.counts.unreadable = 1;
+        assert!(g.items.is_empty());
+        let got = run_group(&ctx, "alder-api", &g, &mut |plan| plan.command.to_string());
+        assert_eq!(got, "/gsd-plan-phase 16 --gaps");
+    }
+
     fn session_in(dir: &str) -> ClaudeSession {
         ClaudeSession {
             pid: 4242,
-            kind: crate::session_detector::SessionKind::Claude,
+            kind: SessionKind::Claude,
             session_id: None,
             working_dir: PathBuf::from(dir),
             start_time: Some(1),
@@ -1563,6 +1662,40 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_session_is_focused_before_a_codex_one() {
+        let mut ctx = ctx_with_aliases(&["alder-api"]);
+        let project = ctx.config.projects["alder-api"].path.clone();
+        let claude = session_in(&project.to_string_lossy());
+        let codex = ClaudeSession {
+            pid: 77,
+            kind: SessionKind::Codex,
+            ..claude.clone()
+        };
+        let g = group(Lane::Test, Some(verify(Some("24"), Some("v14"))));
+        let status =
+            |plan: &RunPlan| focus_status("Switched to pane".to_owned(), &plan.typed_command());
+        for sessions in [
+            vec![codex.clone(), claude.clone()],
+            vec![claude.clone(), codex.clone()],
+        ] {
+            ctx.active_sessions = sessions;
+            let plan = run_plan(&ctx, "alder-api", &g).expect("a plan");
+            assert_eq!(plan.live_session.as_ref().map(|s| s.pid), Some(claude.pid));
+            assert_eq!(
+                status(&plan),
+                "Switched to pane \u{b7} type /gsd-verify-work 24 --ws v14"
+            );
+        }
+        ctx.active_sessions = vec![codex.clone()];
+        let plan = run_plan(&ctx, "alder-api", &g).expect("a plan");
+        assert_eq!(plan.live_session.as_ref().map(|s| s.pid), Some(codex.pid));
+        assert_eq!(
+            status(&plan),
+            "Switched to pane \u{b7} type $gsd-verify-work 24 --ws v14"
+        );
+    }
+
+    #[test]
     fn fullwidth_digits_are_not_a_phase_token() {
         assert!(is_command_token("24"));
         assert!(!is_command_token("\u{ff12}\u{ff14}"));
@@ -1576,14 +1709,14 @@ mod tests {
 
     #[test]
     fn the_focus_status_shows_the_command_only_after_a_switch() {
-        let cmd = verify(Some("24"), None);
+        let cmd = "/gsd-verify-work 24";
         assert_eq!(
-            focus_status("Switched to tmux pane %3".to_owned(), &cmd),
+            focus_status("Switched to tmux pane %3".to_owned(), cmd),
             "Switched to tmux pane %3 \u{b7} type /gsd-verify-work 24"
         );
         // A failure passes through unchanged.
         let failed = "Tab-switching requires running inside tmux or herdr (none detected)";
-        assert_eq!(focus_status(failed.to_owned(), &cmd), failed);
+        assert_eq!(focus_status(failed.to_owned(), cmd), failed);
     }
 
     // --- `o`: the contained read (37-05) -----------------------------------
@@ -1642,6 +1775,24 @@ mod tests {
         assert_eq!(read_capped(&b""[..], 0), Some(Vec::new()));
         // A source with no end is refused after cap + 1 bytes, not read forever.
         assert_eq!(read_capped(std::io::repeat(b'a'), 1024), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_is_not_readable_and_does_not_block() {
+        use crate::state_reader::driver_frontmatter::fifo_test_support::{mkfifo, within_5s};
+        let (dir, _ctx) = project_with_uat("alder-api");
+        let planning = dir.path().join(".planning");
+        mkfifo(&planning.join("pipe.md"));
+        std::os::unix::fs::symlink(planning.join("pipe.md"), planning.join("link.md")).unwrap();
+        for rel in [".planning/pipe.md", ".planning/link.md"] {
+            let root = dir.path().to_path_buf();
+            assert_eq!(
+                within_5s(move || read_owner_file(&root, rel)),
+                None,
+                "{rel}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -2270,7 +2421,7 @@ mod tests {
         force_launcher(None);
         assert_eq!(
             ack_request_now(&ctx, "alder-api", &g).err().as_deref(),
-            Some("gsd-tools.cjs not found. Install: npx -y @opengsd/gsd-core@latest --claude --local")
+            Some(GSD_TOOLS_NOT_FOUND)
         );
         assert_eq!(
             ack_request_now(&ctx, "nobody", &g).err().as_deref(),
@@ -2281,6 +2432,108 @@ mod tests {
         assert_eq!(request.program, "gsd-tools");
         assert_eq!(request.cwd, ctx.config.projects["alder-api"].path);
         assert_eq!(request.argv[..2], expect_args(&[])[..]);
+    }
+
+    /// A project on disk whose digest lists one UAT group per `(phase, file)`.
+    fn ack_project(files: &[(&str, &str)]) -> (tempfile::TempDir, AppContext, Vec<OwnerGroup>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctx = ctx_with_aliases(&["alder-api"]);
+        ctx.config.projects.get_mut("alder-api").unwrap().path = dir.path().to_path_buf();
+        ctx.project_states
+            .insert("alder-api".to_owned(), ack_state("v2.0"));
+        let groups: Vec<OwnerGroup> = files
+            .iter()
+            .map(|(phase, file)| {
+                let path = dir.path().join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "x").unwrap();
+                let mut g = ack_group(Kind::Uat, phase, file);
+                if file.starts_with(".planning/milestones/") {
+                    g.scope = Scope::Archived {
+                        label: "v1.0".to_owned(),
+                        rank: 0,
+                    };
+                }
+                if file.starts_with(".planning/workstreams/") {
+                    g.workstream = Some("ws1".to_owned());
+                }
+                g
+            })
+            .collect();
+        ctx.owner_digests.insert(
+            "alder-api".to_owned(),
+            OwnerDigest {
+                groups: groups.clone(),
+                ..OwnerDigest::default()
+            },
+        );
+        force_launcher(Some(test_launcher()));
+        (dir, ctx, groups)
+    }
+
+    /// gsd-core finds the directory by its leading number, so two that share it could
+    /// be mistaken for each other in every tree it searches.
+    #[test]
+    fn an_acknowledge_that_could_hit_another_phase_is_refused() {
+        for tree in [
+            ".planning/phases",
+            ".planning/milestones/v1.0-phases",
+            ".planning/workstreams/ws1/phases",
+        ] {
+            for (phases, dirs) in [
+                (["03-01", "03-02"], ["03-01-alpha", "03-02-beta"]),
+                (["05", "05"], ["05-a", "05-b"]),
+            ] {
+                let files = dirs.map(|dir| format!("{tree}/{dir}/HUMAN-UAT.md"));
+                let (_dir, ctx, groups) =
+                    ack_project(&[(phases[0], &files[0]), (phases[1], &files[1])]);
+                for g in &groups {
+                    let refusal = ack_request_now(&ctx, "alder-api", g)
+                        .expect_err("two directories, one number");
+                    assert!(
+                        refusal.contains(dirs[0]) && refusal.contains(dirs[1]),
+                        "{refusal}"
+                    );
+                    assert!(refusal.contains("HUMAN-UAT.md"), "{refusal}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_acknowledge_goes_through_where_one_directory_has_the_number() {
+        let current = ".planning/phases/03-alpha/HUMAN-UAT.md";
+        let archived = ".planning/milestones/v1.0-phases/03-old/HUMAN-UAT.md";
+        let (dir, mut ctx, groups) = ack_project(&[("03", current), ("03", archived)]);
+        let phases = dir.path().join(".planning/phases");
+        std::fs::create_dir_all(phases.join("03.1-x")).unwrap();
+        std::fs::write(phases.join("03-02-file"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(phases.join("03.1-x"), phases.join("03-02-link")).unwrap();
+        for g in &groups {
+            let request = ack_request_now(&ctx, "alder-api", g).expect("one directory");
+            assert_eq!(request.target.phase.as_deref(), Some("03"));
+        }
+        // A debug session has no phase, whatever lies beside its folder.
+        let debug = ack_group(Kind::Debug, "", ".planning/debug/slow-start.md");
+        ctx.owner_digests
+            .get_mut("alder-api")
+            .unwrap()
+            .groups
+            .push(debug.clone());
+        assert!(ack_request_now(&ctx, "alder-api", &debug).is_ok());
+    }
+
+    #[test]
+    fn yes_is_refused_when_a_second_directory_appeared_under_the_popup() {
+        let file = ".planning/phases/03-01-alpha/HUMAN-UAT.md";
+        let (dir, ctx, groups) = ack_project(&[("03-01", file)]);
+        let request = ack_request_now(&ctx, "alder-api", &groups[0]).expect("a popup");
+        let recheck = || ack_recheck(&ctx, &request, &groups[0]).expect("still listed")();
+        assert_eq!(recheck(), Ok(()));
+        std::fs::create_dir_all(dir.path().join(".planning/phases/03-02-beta")).unwrap();
+        let refusal = recheck().expect_err("two directories now");
+        assert!(refusal.contains("03-02-beta"), "{refusal}");
     }
 
     #[test]
@@ -2511,17 +2764,51 @@ mod tests {
         g.items = (0..2000)
             .map(|i| item(&format!("check number {i:04} {}", "x".repeat(60))))
             .collect();
-        let message = copy_text("p", PhaseIdConvention::Legacy, &[g]).expect_err("over 64 KiB");
-        assert!(
-            message.starts_with("Too large to copy (")
-                && message.ends_with(" KiB): narrow the lane with 1-4"),
-            "{message}"
+        let refusal = |g: &OwnerGroup| {
+            copy_text("p", PhaseIdConvention::Legacy, std::slice::from_ref(g))
+                .expect_err("over 64 KiB")
+        };
+        let ends = |message: String, end: &str| {
+            assert!(
+                message.starts_with("Too large to copy (") && message.ends_with(end),
+                "{message}"
+            );
+        };
+        ends(
+            refusal(&g),
+            " KiB): run gsd-meta-manager inbox --all in a terminal",
+        );
+        // What `inbox` lists only on request is asked for.
+        let mut acknowledged = g.clone();
+        acknowledged.acknowledged = true;
+        ends(
+            refusal(&acknowledged),
+            "inbox --all --include acknowledged in a terminal",
+        );
+        g.scope = Scope::Archived {
+            label: "v1.0".to_owned(),
+            rank: 0,
+        };
+        let archived = "inbox --all --include archived in a terminal";
+        ends(refusal(&g), archived);
+        let mut ctx = ctx_with_aliases(&["alder-api"]);
+        ctx.owner_digests.insert(
+            "alder-api".to_owned(),
+            OwnerDigest {
+                groups: vec![g],
+                ..OwnerDigest::default()
+            },
+        );
+        ends(
+            old_debt_text(&ctx, None).expect_err("over 64 KiB"),
+            archived,
         );
         // IN-05: one byte over the limit never prints as the limit itself.
-        let just_over = finish_copy_text(vec!["x".repeat(crate::clipboard::MAX_COPY_BYTES)]);
+        let just_over =
+            finish_copy_text(vec!["x".repeat(crate::clipboard::MAX_COPY_BYTES)], "this");
         assert_eq!(
             just_over,
-            Err("Too large to copy (65 KiB): narrow the lane with 1-4".to_owned())
+            Err("Too large to copy (65 KiB): run this in a terminal".to_owned())
         );
         force_clipboard(None);
         assert!(seam_ran().is_empty(), "nothing was sent");

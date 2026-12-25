@@ -1222,10 +1222,11 @@ fn fold_lines(
     let sum =
         |count: fn(&OwnerDigest) -> usize| read.iter().map(|e| count(&e.digest)).sum::<usize>();
     let mut folds = Vec::new();
-    let old_debt =
-        |d: &OwnerDigest| d.archived.test + d.archived.blocked + d.archived.fix + d.archived.decide;
-    let old_total: usize = read.iter().map(|e| old_debt(&e.digest)).sum();
-    let old_projects = read.iter().filter(|e| old_debt(&e.digest) > 0).count();
+    let old_total = sum(|d| d.archived.total());
+    let old_projects = read
+        .iter()
+        .filter(|e| e.digest.archived.total() > 0)
+        .count();
     if !filters.archived && old_total > 0 {
         // Archived open questions are not checks: the fold says "items" once any are
         // in the total, and keeps the "checks" wording of a checks-only total.

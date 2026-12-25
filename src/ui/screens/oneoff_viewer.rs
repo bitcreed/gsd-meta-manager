@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::oneoff::{CutKey, OneoffScreen};
+use super::detail::fit_cells;
+use super::oneoff::{merge_prompt, CutKey, OneoffScreen};
+use super::owner_file_view::wrap_line;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::oneoff::inbox::{validate_message, InboxRequest};
@@ -102,12 +104,23 @@ impl OneoffStream {
     }
 }
 
+/// A drawn row: the absolute index of its line, and the row inside that line once it
+/// is wrapped at the drawn width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+struct RowPos {
+    line: u64,
+    row: usize,
+}
+
+/// The most footer rows a message takes.
+const MAX_MESSAGE_ROWS: usize = 3;
+
 /// The viewer of one project's run.
 pub struct OneoffViewerScreen {
     alias: String,
     epoch: u64,
-    /// The absolute index of the top visible line while not following.
-    top: u64,
+    /// The top visible row while not following.
+    top: RowPos,
     follow: bool,
     composer: Option<String>,
     /// The soft-cap USD input (`b`), and what is wrong with what was typed.
@@ -116,6 +129,8 @@ pub struct OneoffViewerScreen {
     notice: Option<String>,
     /// The body's height as last drawn, for paging and for the follow anchor.
     height: Cell<usize>,
+    /// The width the lines were last wrapped at.
+    width: Cell<usize>,
     /// Set on drop: the tail loop stops.
     cancel: Arc<AtomicBool>,
 }
@@ -125,13 +140,14 @@ impl OneoffViewerScreen {
         Self {
             alias,
             epoch,
-            top: 0,
+            top: RowPos::default(),
             follow: true,
             composer: None,
             soft_input: None,
             soft_error: None,
             notice: None,
             height: Cell::new(20),
+            width: Cell::new(80),
             cancel,
         }
     }
@@ -143,32 +159,98 @@ impl OneoffViewerScreen {
             .filter(|s| s.epoch == self.epoch)
     }
 
-    /// The absolute index of the first line drawn.
-    fn effective_top(&self, stream: &OneoffStream) -> u64 {
-        let bottom_top = stream.end().saturating_sub(self.height.get() as u64);
-        let first = stream.dropped.saturating_sub(1).min(bottom_top);
-        if self.follow {
-            bottom_top
-        } else {
-            self.top.clamp(first, bottom_top)
+    /// The drawn rows of the line at the absolute index `abs`, at least one: the line
+    /// escaped and wrapped, or the notice that stands for the dropped lines.
+    fn rows_of(&self, stream: &OneoffStream, abs: u64) -> Vec<Line<'static>> {
+        let line = match abs.checked_sub(stream.dropped) {
+            Some(at) => usize::try_from(at)
+                .ok()
+                .and_then(|at| stream.lines.get(at))
+                .map_or_else(Line::default, |line| Line::from(shown(line))),
+            None => Line::from(Span::styled(
+                format!("… {} earlier lines dropped", stream.dropped),
+                Style::default().fg(Color::DarkGray),
+            )),
+        };
+        wrap_line(&line, self.width.get())
+    }
+
+    /// The highest row the view can start at: the notice about dropped lines, else the
+    /// first line.
+    fn first(stream: &OneoffStream) -> RowPos {
+        RowPos {
+            line: stream.dropped.saturating_sub(1),
+            row: 0,
         }
     }
 
-    fn scroll_up(&mut self, stream: &OneoffStream, by: u64) {
-        let top = self.effective_top(stream);
-        self.top = top.saturating_sub(by);
+    /// `by` rows up from `pos`, at most to the first row. Wraps only the lines it passes.
+    fn back(&self, stream: &OneoffStream, mut pos: RowPos, mut by: usize) -> RowPos {
+        let first = Self::first(stream);
+        while by > pos.row {
+            if pos.line <= first.line {
+                return first;
+            }
+            by -= pos.row + 1;
+            pos.line -= 1;
+            pos.row = self.rows_of(stream, pos.line).len() - 1;
+        }
+        pos.row -= by;
+        pos
+    }
+
+    /// `by` rows down from `pos`, at most to the end of the stream. Wraps only the lines
+    /// it passes.
+    fn forward(&self, stream: &OneoffStream, mut pos: RowPos, mut by: usize) -> RowPos {
+        while pos.line < stream.end() {
+            let below = self.rows_of(stream, pos.line).len() - 1 - pos.row;
+            if by <= below {
+                pos.row += by;
+                return pos;
+            }
+            by -= below + 1;
+            pos = RowPos {
+                line: pos.line + 1,
+                row: 0,
+            };
+        }
+        pos
+    }
+
+    /// The top row that puts the last row of the newest line on the last body row.
+    fn bottom(&self, stream: &OneoffStream) -> RowPos {
+        let end = RowPos {
+            line: stream.end(),
+            row: 0,
+        };
+        self.back(stream, end, self.height.get())
+    }
+
+    /// The first row drawn.
+    fn effective_top(&self, stream: &OneoffStream) -> RowPos {
+        let bottom = self.bottom(stream);
+        if self.follow {
+            return bottom;
+        }
+        let mut top = self.top.max(Self::first(stream)).min(bottom);
+        // A wider terminal gives the line fewer rows than the remembered one.
+        top.row = top.row.min(self.rows_of(stream, top.line).len() - 1);
+        top
+    }
+
+    fn scroll_up(&mut self, stream: &OneoffStream, by: usize) {
+        self.top = self.back(stream, self.effective_top(stream), by);
         self.follow = false;
     }
 
-    fn scroll_down(&mut self, stream: &OneoffStream, by: u64) {
-        let top = self.effective_top(stream);
-        self.top = top.saturating_add(by);
-        self.follow = false;
-    }
-
-    fn live(&self, ctx: &AppContext) -> bool {
-        self.stream(ctx)
-            .is_some_and(|s| s.info.live == LiveState::Running)
+    /// Down, at most to the end. Following is already there, and only `f` and `G` turn
+    /// it on.
+    fn scroll_down(&mut self, stream: &OneoffStream, by: usize) {
+        if self.follow {
+            return;
+        }
+        let down = self.forward(stream, self.effective_top(stream), by);
+        self.top = down.min(self.bottom(stream));
     }
 
     fn soft_key(&mut self, code: KeyCode, ctx: &mut AppContext) -> ScreenAction {
@@ -265,6 +347,47 @@ impl OneoffViewerScreen {
     }
 }
 
+impl OneoffViewerScreen {
+    /// The footer: an open input, else what the last key could not do, else what became
+    /// of a request (`ctx.status_message`), else the keys. The two messages wrap to at
+    /// most `max` rows; an input and the keys take one.
+    fn footer(&self, stream: &OneoffStream, ctx: &AppContext, max: usize) -> Vec<Line<'static>> {
+        let dim = Style::default().fg(Color::DarkGray);
+        let asks = Style::default().fg(Color::Yellow);
+        if let Some(typed) = &self.soft_input {
+            let after = self.soft_error.as_deref().map_or_else(
+                || "   Enter set   Esc cancel".to_owned(),
+                |e| format!("   {}", shown(e)),
+            );
+            return vec![Line::from(vec![
+                Span::styled("soft cap USD (empty clears)> ", asks),
+                Span::raw(shown(typed)),
+                Span::raw("_"),
+                Span::styled(after, dim),
+            ])];
+        }
+        if let Some(typed) = &self.composer {
+            return vec![Line::from(vec![
+                Span::styled("message> ", asks),
+                Span::raw(shown(typed)),
+                Span::raw("_"),
+                Span::styled("   Enter send   Esc cancel", dim),
+            ])];
+        }
+        let status = ctx.status_message.as_ref().map(|(message, _)| message);
+        if let Some(message) = self.notice.as_ref().or(status) {
+            return message_rows(message, self.width.get(), max);
+        }
+        let follow = if self.follow { "[following] " } else { "" };
+        let keys = if stream.attempt.is_some() {
+            "PgUp/PgDn j/k scroll · f follow · G end · x stop · X kill · z pause · u resume · Esc close"
+        } else {
+            "PgUp/PgDn j/k scroll · f follow · G end · i message · b soft cap · x stop · X kill · z pause · u resume · Esc close"
+        };
+        vec![Line::from(Span::styled(format!("{follow}{keys}"), dim))]
+    }
+}
+
 impl Drop for OneoffViewerScreen {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
@@ -274,13 +397,38 @@ impl Drop for OneoffViewerScreen {
 crate::ui::screens::adjudicate_screen!(
     OneoffViewerScreen,
     crate::ui::screens::RENDERS_ATTACKER_INFLUENCED_IDENTITY,
-    "Draws the run id, the registry key, the rate-limit words and every rendered stream \
-     line (agent-written text), all through render_for_terminal. Fixture states: a hostile \
-     run id and hostile stream lines, and the composer holding a hostile typed message.",
+    "Draws the run id, the registry key, the rate-limit words, the status message and every \
+     rendered stream line (agent-written text), all through render_for_terminal. Fixture \
+     states: a hostile run id and hostile stream lines, the composer holding a hostile \
+     typed message, and a hostile status message in the footer.",
 );
 
 /// What `i` and `b` say on a conflict-resolver stream (quick 261103-hx7, I-18).
 pub const RESOLVER_NOTICE: &str = "not available for a resolver session";
+
+/// Why the run takes no message and no soft cap right now, or `None` when it does.
+fn input_refusal(live: LiveState) -> Option<&'static str> {
+    match live {
+        LiveState::Running => None,
+        LiveState::Preparing => Some("the run is still starting"),
+        LiveState::Finished | LiveState::Crashed | LiveState::Unknown => Some("run is not live"),
+    }
+}
+
+/// `text` escaped and wrapped at `width` in at most `max` rows; the last one ends in an
+/// ellipsis when text is left.
+fn message_rows(text: &str, width: usize, max: usize) -> Vec<Line<'static>> {
+    let style = Style::default().fg(Color::Yellow);
+    let mut rows = wrap_line(&Line::from(Span::styled(shown(text), style)), width);
+    let max = max.max(1);
+    if rows.len() > max {
+        rows.truncate(max);
+        if let Some(last) = rows.last_mut() {
+            *last = Line::from(Span::styled(fit_cells(&format!("{last}…"), width), style));
+        }
+    }
+    rows
+}
 
 /// `text` escaped, on one line.
 fn shown(text: &str) -> String {
@@ -319,8 +467,8 @@ impl Screen for OneoffViewerScreen {
             return self.soft_key(code, ctx);
         }
         self.notice = None;
-        let page = self.height.get().max(2) as u64 - 1;
-        let Some(stream) = self.stream(ctx).cloned() else {
+        let page = self.height.get().max(2) - 1;
+        let Some(stream) = self.stream(ctx) else {
             return match code {
                 KeyCode::Esc | KeyCode::Char('q') => ScreenAction::Pop,
                 _ => ScreenAction::None,
@@ -328,13 +476,13 @@ impl Screen for OneoffViewerScreen {
         };
         match code {
             KeyCode::Esc | KeyCode::Char('q') => return ScreenAction::Pop,
-            KeyCode::PageUp => self.scroll_up(&stream, page),
-            KeyCode::PageDown => self.scroll_down(&stream, page),
-            KeyCode::Char('k') | KeyCode::Up => self.scroll_up(&stream, 1),
-            KeyCode::Char('j') | KeyCode::Down => self.scroll_down(&stream, 1),
+            KeyCode::PageUp => self.scroll_up(stream, page),
+            KeyCode::PageDown => self.scroll_down(stream, page),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_up(stream, 1),
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_down(stream, 1),
             KeyCode::Char('f') => {
                 if self.follow {
-                    self.top = self.effective_top(&stream);
+                    self.top = self.effective_top(stream);
                     self.follow = false;
                 } else {
                     self.follow = true;
@@ -371,60 +519,48 @@ impl Screen for OneoffViewerScreen {
             // klf C-01, I-16: `u` resumes a paused, stopped or killed run, or retries its
             // paused landing; the same question the run list asks.
             KeyCode::Char('u') => {
-                let view = ctx
+                let runs = ctx
                     .view_cache
                     .get(&self.alias)
-                    .and_then(|c| {
-                        c.oneoff_runs
-                            .iter()
-                            .find(|v| v.record.run_id == stream.run_id)
-                    })
-                    .cloned();
-                match view.as_ref().map(resume::key_plan) {
-                    Some(KeyPlan::Resume) => {
+                    .map_or(&[][..], |c| &c.oneoff_runs);
+                let Some(view) = runs.iter().find(|v| v.record.run_id == stream.run_id) else {
+                    self.notice = Some("this run is not in the run list".to_owned());
+                    return ScreenAction::None;
+                };
+                match resume::key_plan(view) {
+                    KeyPlan::Resume => {
                         return ScreenAction::Push(Box::new(OneoffScreen::resume_ask_for(
                             self.alias.clone(),
                             stream.run_id.clone(),
                         )));
                     }
-                    Some(KeyPlan::RetryLanding) => {
-                        let (command, prompt) = (
-                            OneoffCommand::Merge,
-                            vec![format!(
-                                "Retry the paused landing of {}? Merge it into your checkout.",
-                                render_for_terminal(&stream.run_id)
-                            )],
-                        );
-                        return ScreenAction::Push(Box::new(OneoffScreen::ask_for(
-                            self.alias.clone(),
-                            stream.run_id.clone(),
-                            command,
-                            prompt,
-                        )));
-                    }
-                    Some(KeyPlan::Refused(why)) => {
+                    KeyPlan::RetryLanding => match merge_prompt(view, runs) {
+                        Ok(prompt) => {
+                            return ScreenAction::Push(Box::new(OneoffScreen::ask_for(
+                                self.alias.clone(),
+                                stream.run_id.clone(),
+                                OneoffCommand::Merge,
+                                prompt,
+                            )));
+                        }
+                        Err(refusal) => self.notice = Some(refusal),
+                    },
+                    KeyPlan::Refused(why) => {
                         self.notice = Some(format!("cannot be resumed: {why}"));
                     }
-                    None => self.notice = Some("this run is not in the run list".to_owned()),
                 }
             }
             KeyCode::Char('i' | 'b') if stream.attempt.is_some() => {
                 self.notice = Some(RESOLVER_NOTICE.to_owned());
             }
-            KeyCode::Char('i') => {
-                if self.live(ctx) {
-                    self.composer = Some(String::new());
-                } else {
-                    self.notice = Some("run is not live".to_owned());
-                }
-            }
-            KeyCode::Char('b') => {
-                if self.live(ctx) {
-                    self.soft_input = Some(String::new());
-                } else {
-                    self.notice = Some("run is not live".to_owned());
-                }
-            }
+            KeyCode::Char('i') => match input_refusal(stream.info.live) {
+                None => self.composer = Some(String::new()),
+                Some(why) => self.notice = Some(why.to_owned()),
+            },
+            KeyCode::Char('b') => match input_refusal(stream.info.live) {
+                None => self.soft_input = Some(String::new()),
+                Some(why) => self.notice = Some(why.to_owned()),
+            },
             _ => {}
         }
         ScreenAction::None
@@ -436,17 +572,14 @@ impl Screen for OneoffViewerScreen {
         let block = Block::default().borders(Borders::ALL).title(title);
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let dim = Style::default().fg(Color::DarkGray);
         let Some(stream) = self.stream(ctx) else {
             frame.render_widget(Paragraph::new("Loading the run's stream..."), inner);
             return;
         };
 
         let state = match stream.info.live {
-            LiveState::Running | LiveState::Preparing => "live",
-            LiveState::Finished => "finished",
-            LiveState::Crashed => "crashed",
-            LiveState::Unknown => "unknown",
+            LiveState::Running => "live",
+            other => other.as_str(),
         };
         let (kind, elapsed) = match stream.attempt {
             Some(n) => (
@@ -476,69 +609,24 @@ impl Screen for OneoffViewerScreen {
                 stream.info.live.may_be_live() || !stream.meter.exact,
             )))),
         ];
-        let footer_rows = 1_u16;
+        self.width.set(usize::from(inner.width).max(1));
         let head_rows = header.len() as u16;
+        // A message may take the body's rows, but never the last one.
+        let spare = usize::from(inner.height.saturating_sub(head_rows + 1));
+        let footer = self.footer(stream, ctx, spare.min(MAX_MESSAGE_ROWS));
+        let footer_rows = footer.len() as u16;
         let body_rows = inner.height.saturating_sub(head_rows + footer_rows);
         self.height.set(usize::from(body_rows).max(1));
 
-        let top = self.effective_top(stream);
+        let RowPos { mut line, row } = self.effective_top(stream);
+        let mut skip = row;
         let mut body: Vec<Line> = Vec::new();
-        let first_virtual = stream.dropped.saturating_sub(1);
-        for abs in top..top.saturating_add(u64::from(body_rows)) {
-            if abs >= stream.end() {
-                break;
-            }
-            if abs < stream.dropped {
-                if abs >= first_virtual && stream.dropped > 0 {
-                    body.push(Line::from(Span::styled(
-                        format!("… {} earlier lines dropped", stream.dropped),
-                        dim,
-                    )));
-                }
-                continue;
-            }
-            let idx = usize::try_from(abs - stream.dropped).unwrap_or(usize::MAX);
-            if let Some(line) = stream.lines.get(idx) {
-                body.push(Line::from(shown(line)));
-            }
+        while body.len() < usize::from(body_rows) && line < stream.end() {
+            body.extend(self.rows_of(stream, line).into_iter().skip(skip));
+            skip = 0;
+            line += 1;
         }
-
-        let hint = match (&self.composer, &self.notice) {
-            _ if self.soft_input.is_some() => Line::from(vec![
-                Span::styled(
-                    "soft cap USD (empty clears)> ",
-                    Style::default().fg(Color::Yellow),
-                ),
-                Span::raw(shown(self.soft_input.as_deref().unwrap_or(""))),
-                Span::raw("_"),
-                Span::styled(
-                    self.soft_error.as_deref().map_or_else(
-                        || "   Enter set   Esc cancel".to_owned(),
-                        |e| format!("   {}", shown(e)),
-                    ),
-                    dim,
-                ),
-            ]),
-            (Some(buffer), _) => Line::from(vec![
-                Span::styled("message> ", Style::default().fg(Color::Yellow)),
-                Span::raw(shown(buffer)),
-                Span::raw("_"),
-                Span::styled("   Enter send   Esc cancel", dim),
-            ]),
-            (None, Some(notice)) => Line::from(Span::styled(
-                shown(notice),
-                Style::default().fg(Color::Yellow),
-            )),
-            (None, None) => {
-                let follow = if self.follow { "[following] " } else { "" };
-                let keys = if stream.attempt.is_some() {
-                    "PgUp/PgDn j/k scroll · f follow · G end · x stop · X kill · z pause · u resume · Esc close"
-                } else {
-                    "PgUp/PgDn j/k scroll · f follow · G end · i message · b soft cap · x stop · X kill · z pause · u resume · Esc close"
-                };
-                Line::from(Span::styled(format!("{follow}{keys}"), dim))
-            }
-        };
+        body.truncate(usize::from(body_rows));
 
         let mut rows: Vec<Line> = header.to_vec();
         rows.extend(body);
@@ -550,7 +638,7 @@ impl Screen for OneoffViewerScreen {
             },
         );
         frame.render_widget(
-            Paragraph::new(hint),
+            Paragraph::new(footer),
             Rect {
                 y: inner.y + inner.height.saturating_sub(footer_rows),
                 height: footer_rows.min(inner.height),
@@ -672,7 +760,10 @@ pub(crate) mod tests {
         key(&mut screen, &mut ctx, KeyCode::Char('k'));
         assert_eq!(
             screen.effective_top(screen.stream(&ctx).unwrap()),
-            before - 1
+            RowPos {
+                line: before.line - 1,
+                row: 0
+            }
         );
         key(&mut screen, &mut ctx, KeyCode::Char('j'));
         assert_eq!(screen.effective_top(screen.stream(&ctx).unwrap()), before);
@@ -1054,5 +1145,269 @@ pub(crate) mod tests {
             drawn.contains("not in the run list") || drawn.contains("cannot be resumed"),
             "{drawn}"
         );
+    }
+
+    /// Line `i`: `words` numbered words of seven cells and a space each.
+    fn long_line(i: usize, words: usize) -> String {
+        (0..words)
+            .map(|w| format!("L{i:02}w{w:03}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn long_lines(n: usize, words: usize) -> Vec<String> {
+        (0..n).map(|i| long_line(i, words)).collect()
+    }
+
+    fn stream_mut(ctx: &mut AppContext) -> &mut OneoffStream {
+        ctx.view_cache
+            .get_mut(ALIAS)
+            .and_then(|c| c.oneoff_stream.as_mut())
+            .unwrap()
+    }
+
+    /// The body rows of a drawn frame: without the borders, the two header rows and a
+    /// one-row footer.
+    fn body_of(drawn: &str) -> Vec<String> {
+        let rows: Vec<&str> = drawn.lines().collect();
+        rows[3..rows.len() - 2]
+            .iter()
+            .map(|r| r.trim_matches('│').trim_end().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_long_line_is_readable_to_its_end() {
+        let (ctx, screen) = viewer_over("oneoff-x", long_lines(1, 38), LiveState::Running);
+        let drawn = text(&screen, &ctx, 100, 20);
+        for word in long_line(0, 38).split(' ') {
+            assert!(drawn.contains(word), "{word} is missing:\n{drawn}");
+        }
+    }
+
+    #[test]
+    fn following_keeps_the_end_of_the_newest_line_on_screen() {
+        let (mut ctx, screen) = viewer_over("oneoff-x", long_lines(50, 38), LiveState::Running);
+        let last = |drawn: &str| body_of(drawn).pop().unwrap_or_default();
+        let drawn = text(&screen, &ctx, 60, 20);
+        assert!(last(&drawn).ends_with("L49w037"), "{drawn}");
+        stream_mut(&mut ctx).push(vec![long_line(50, 38), long_line(51, 38)]);
+        let drawn = text(&screen, &ctx, 60, 20);
+        assert!(last(&drawn).ends_with("L51w037"), "{drawn}");
+        for (width, height) in [(43, 12), (100, 30)] {
+            let drawn = text(&screen, &ctx, width, height);
+            assert!(last(&drawn).ends_with("L51w037"), "{drawn}");
+        }
+    }
+
+    #[test]
+    fn paging_shows_every_row() {
+        let (mut ctx, mut screen) =
+            viewer_over("oneoff-x", long_lines(30, 38), LiveState::Finished);
+        stream_mut(&mut ctx).info.started_at.clear();
+        let words: Vec<String> = long_lines(30, 38)
+            .iter()
+            .flat_map(|l| l.split(' ').map(str::to_owned).collect::<Vec<_>>())
+            .collect();
+        text(&screen, &ctx, 40, 12);
+        // To the top, one row at a time, then down and up again by pages.
+        for _ in 0..1000 {
+            key(&mut screen, &mut ctx, KeyCode::Char('k'));
+        }
+        for code in [KeyCode::PageDown, KeyCode::PageUp] {
+            let mut seen = String::new();
+            let mut frame = text(&screen, &ctx, 40, 12);
+            loop {
+                seen.push_str(&frame);
+                key(&mut screen, &mut ctx, code);
+                let next = text(&screen, &ctx, 40, 12);
+                if next == frame {
+                    break;
+                }
+                frame = next;
+            }
+            let missing: Vec<&String> = words.iter().filter(|w| !seen.contains(*w)).collect();
+            assert!(missing.is_empty(), "{code:?} jumped over {missing:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_taller_than_the_body_is_read_to_its_end_row_by_row() {
+        let (mut ctx, mut screen) =
+            viewer_over("oneoff-x", long_lines(1, 100), LiveState::Finished);
+        text(&screen, &ctx, 40, 10);
+        for _ in 0..100 {
+            key(&mut screen, &mut ctx, KeyCode::Char('k'));
+        }
+        assert!(text(&screen, &ctx, 40, 10).contains("L00w000"));
+        let mut seen = String::new();
+        for _ in 0..100 {
+            seen.push_str(&text(&screen, &ctx, 40, 10));
+            key(&mut screen, &mut ctx, KeyCode::Char('j'));
+        }
+        for word in long_line(0, 100).split(' ') {
+            assert!(seen.contains(word), "{word} was never drawn");
+        }
+    }
+
+    #[test]
+    fn a_scrolled_view_over_wrapped_lines_keeps_its_place() {
+        let (mut ctx, mut screen) = viewer_over("oneoff-x", long_lines(50, 38), LiveState::Running);
+        stream_mut(&mut ctx).info.started_at.clear();
+        text(&screen, &ctx, 60, 20);
+        for _ in 0..4 {
+            key(&mut screen, &mut ctx, KeyCode::PageUp);
+        }
+        let before = text(&screen, &ctx, 60, 20);
+        stream_mut(&mut ctx).push(long_lines(5, 38));
+        assert_eq!(text(&screen, &ctx, 60, 20), before, "lines arrived");
+        // The first row still shows the line it showed, whatever the width.
+        let line = |drawn: &str| body_of(drawn)[0][..3].to_owned();
+        let at = line(&before);
+        for width in [100, 30, 60] {
+            assert_eq!(line(&text(&screen, &ctx, width, 20)), at, "{width}");
+        }
+        assert_eq!(text(&screen, &ctx, 60, 20), before, "back at the old width");
+    }
+
+    #[test]
+    fn scrolling_down_while_following_keeps_following() {
+        let (mut ctx, mut screen) = viewer_over("oneoff-x", long_lines(50, 38), LiveState::Running);
+        stream_mut(&mut ctx).info.started_at.clear();
+        let following = text(&screen, &ctx, 100, 20);
+        for code in [KeyCode::PageDown, KeyCode::Char('j')] {
+            key(&mut screen, &mut ctx, code);
+            assert_eq!(text(&screen, &ctx, 100, 20), following, "{code:?}");
+        }
+        assert!(following.contains("[following]"), "{following}");
+        // Scrolled up, too many pages down stop at the end and follow nothing.
+        key(&mut screen, &mut ctx, KeyCode::PageUp);
+        for _ in 0..5 {
+            key(&mut screen, &mut ctx, KeyCode::PageDown);
+        }
+        let end = text(&screen, &ctx, 100, 20);
+        assert!(!end.contains("[following]"), "{end}");
+        assert_eq!(body_of(&end), body_of(&following));
+        key(&mut screen, &mut ctx, KeyCode::Char('k'));
+        let up = body_of(&text(&screen, &ctx, 100, 20));
+        assert_eq!(up[1..], body_of(&end)[..up.len() - 1], "one row up");
+    }
+
+    fn say(ctx: &mut AppContext, message: &str) {
+        ctx.status_message = Some((message.to_owned(), std::time::Instant::now()));
+    }
+
+    #[test]
+    fn a_status_message_is_drawn_in_the_footer() {
+        let (mut ctx, mut screen) = viewer_over("oneoff-x", numbered(60), LiveState::Running);
+        let sent = "Not sent to demo: the run has ended";
+        say(&mut ctx, sent);
+        let drawn = text(&screen, &ctx, 100, 20);
+        assert!(drawn.contains(sent), "{drawn}");
+        assert!(drawn.contains("line 59"), "the newest line stays: {drawn}");
+        // An open input and a notice of the screen itself come first.
+        key(&mut screen, &mut ctx, KeyCode::Char('i'));
+        let drawn = text(&screen, &ctx, 100, 20);
+        assert!(
+            drawn.contains("message> ") && !drawn.contains(sent),
+            "{drawn}"
+        );
+        key(&mut screen, &mut ctx, KeyCode::Esc);
+        key(&mut screen, &mut ctx, KeyCode::Char('u'));
+        let drawn = text(&screen, &ctx, 100, 20);
+        assert!(
+            drawn.contains("not in the run list") && !drawn.contains(sent),
+            "{drawn}"
+        );
+        // Without a message the keys come back.
+        ctx.status_message = None;
+        key(&mut screen, &mut ctx, KeyCode::Char('j'));
+        assert!(text(&screen, &ctx, 100, 20).contains("f follow"));
+    }
+
+    #[test]
+    fn a_long_status_message_wraps_and_a_hostile_one_is_escaped() {
+        let (mut ctx, screen) = viewer_over("oneoff-x", numbered(60), LiveState::Running);
+        let message = format!("{} the-end", "word ".repeat(28).trim_end());
+        assert!(message.len() >= 145, "{}", message.len());
+        say(&mut ctx, &message);
+        let drawn = text(&screen, &ctx, 80, 20);
+        assert!(drawn.contains("the-end"), "{drawn}");
+        assert!(drawn.contains("line 59"), "{drawn}");
+        // More than three rows end in an ellipsis, and the body keeps a row.
+        say(&mut ctx, &"word ".repeat(200));
+        for height in [20, 6] {
+            let drawn = text(&screen, &ctx, 80, height);
+            assert!(drawn.contains('…'), "{drawn}");
+            assert!(drawn.contains("line 59"), "{drawn}");
+        }
+        assert_eq!(
+            text(&screen, &ctx, 80, 20).matches("word word").count(),
+            3 * 7
+        );
+        say(&mut ctx, "evil\u{1b}[31m\u{202e}txt");
+        let drawn = text(&screen, &ctx, 80, 20);
+        assert!(!drawn.contains(['\u{1b}', '\u{202e}']), "{drawn:?}");
+    }
+
+    #[test]
+    fn a_preparing_run_says_so() {
+        let (mut ctx, mut screen) = viewer_over("oneoff-x", numbered(3), LiveState::Preparing);
+        assert!(text(&screen, &ctx, 100, 20).contains("oneoff-x  preparing"));
+        for k in ['i', 'b'] {
+            key(&mut screen, &mut ctx, KeyCode::Char(k));
+            assert!(screen.composer.is_none() && screen.soft_input.is_none());
+            let drawn = text(&screen, &ctx, 100, 20);
+            assert!(drawn.contains("the run is still starting"), "{k}: {drawn}");
+        }
+    }
+
+    #[test]
+    fn u_on_a_paused_landing_asks_what_the_run_list_asks() {
+        use crate::oneoff::cancel::StopKind;
+        let id = "oneoff-20261103-100000";
+        let mut view = crate::ui::screens::oneoff::tests::finished_view("x");
+        view.record.run_id = id.to_owned();
+        view.record.dispatch_tip = Some("a".repeat(40));
+        view.record.dispatch_branch = Some("release".to_owned());
+        view.record.changed_files = vec![".github/workflows/ci.yml".to_owned()];
+        view.record.land_failure = Some(crate::oneoff::store::LandFailure {
+            at: "2026-11-03T11:00:00Z".to_owned(),
+            reason: "paused".to_owned(),
+            conflicted: Vec::new(),
+            attempts: Vec::new(),
+            stop: Some(StopKind::Pause),
+        });
+        let (mut ctx, mut screen) = viewer_over(id, numbered(3), LiveState::Finished);
+        let set = |ctx: &mut AppContext, view: &crate::oneoff::store::OneoffView| {
+            ctx.view_cache.get_mut(ALIAS).unwrap().oneoff_runs = vec![view.clone()];
+        };
+        set(&mut ctx, &view);
+        let ScreenAction::Push(ask) = key(&mut screen, &mut ctx, KeyCode::Char('u')) else {
+            panic!("the question is pushed");
+        };
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        t.draw(|f| ask.render(f, f.area(), &ctx)).unwrap();
+        let drawn: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(drawn.contains("into release"), "{drawn}");
+        assert!(drawn.contains(".github/workflows/ci.yml"), "{drawn}");
+
+        // Dispatched on a detached HEAD: nothing is asked, and the notice says what to run.
+        view.record.dispatch_branch = None;
+        view.record.dispatch_detached = true;
+        set(&mut ctx, &view);
+        assert!(matches!(
+            key(&mut screen, &mut ctx, KeyCode::Char('u')),
+            ScreenAction::None
+        ));
+        let drawn = text(&screen, &ctx, 80, 20);
+        assert!(drawn.contains("--into"), "{drawn}");
+        assert!(drawn.contains("<branch>`"), "to its end: {drawn}");
     }
 }

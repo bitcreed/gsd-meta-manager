@@ -73,7 +73,9 @@ the oldest; Decide and Fix list the oldest first. The header totals match
 (`/gsd-verify-work N`, `/gsd-plan-phase N --gaps`, `/gsd-debug`, `/gsd-resume-work`,
 `--ws NAME` for workstream groups, `--role ROLE` for a per-session role handoff) and
 runs it in the project through your multiplexer, or switches to the project's live
-session and shows the command to type. A session or claimed handoff has no command, and
+session and shows the command to type. A live Claude session is preferred to a Codex
+one; with only a Codex session, the command is shown as Codex spells it
+(`$gsd-verify-work N`). A session or claimed handoff has no command, and
 its row and `v` say why: `only the pausing session resumes it` (gsd-core 1.24.0 reads
 `HANDOFF.<session_id>.json` only in the session that wrote it) or `claimed by another
 session` (it never reads another session's claim). A role handoff
@@ -101,7 +103,9 @@ then `${CODEX_HOME:-~/.codex}/gsd-core`, then an absolute `PATH` entry named
 `gsd-tools`); a `gsd-tools.cjs` the project ships is never run. gsd-core writes
 `audit_acknowledged` into that file's frontmatter and does not commit. The marker is
 file-level (it hides every item of the file in every lane) and lapses by itself when
-the file changes.
+the file changes. gsd-core finds the phase directory by its leading number, so `A`
+refuses when two directories of one folder share it (`05-a` and `05-b`, or
+`03-01-alpha` and `03-02-beta`): the marker could end up in the other phase's file.
 
 **`x` settle.** On a TEST or BLOCKED group it settles the whole phase; on one expanded
 check, that check. You pick an outcome (won't do, deferred permanently, or move to

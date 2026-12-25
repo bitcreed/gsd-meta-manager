@@ -1482,10 +1482,7 @@ fn fold_totals(ctx: &AppContext) -> FoldTotals {
         let Some(digest) = ctx.owner_digest(alias) else {
             continue;
         };
-        let old = digest.archived.test
-            + digest.archived.blocked
-            + digest.archived.fix
-            + digest.archived.decide;
+        let old = digest.archived.total();
         totals.old_debt += old;
         totals.old_projects += usize::from(old > 0);
         totals.old_unit_items |= digest.archived.decide > 0;
@@ -4308,7 +4305,7 @@ mod tests {
         screen.run_key(&mut ctx, &mut |run| {
             assert!(run.live_session.is_some(), "the live session is carried");
             seen.push((run.alias.clone(), run.command.to_string()));
-            owner_actions::focus_status("Switched to tmux pane %3".to_owned(), &run.command)
+            owner_actions::focus_status("Switched to tmux pane %3".to_owned(), &run.typed_command())
         });
         assert_eq!(
             seen,
@@ -6593,11 +6590,38 @@ mod tests {
         );
     }
 
+    /// `y` on an acknowledged BLOCKED row copies that row, also while its phase has a
+    /// current BLOCKED file.
+    #[test]
+    fn y_on_an_acknowledged_blocked_row_copies_its_own_checklist() {
+        let (digest, folded) = owner_block::blocked_fold_digest();
+        let mut ctx = actions_ctx();
+        ctx.owner_digests.insert(fixture::ALIAS.to_owned(), digest);
+        for group in folded.iter().filter(|g| g.acknowledged) {
+            let row = stop_rows(&ctx)
+                .into_iter()
+                .find(|row| row.src.key == GroupKey::of(group))
+                .expect("listed in the open fold");
+            park(&mut ctx, &row, false, None);
+            owner_actions::force_clipboard(Some(wayland_probes()));
+            press_key(&mut ctx, KeyCode::Char('y'));
+            let copied = owner_actions::seam_ran();
+            owner_actions::force_clipboard(None);
+            assert_eq!(copied.len(), 1);
+            let (_, text, _) = &copied[0];
+            assert!(text.contains(&group.items[0].name), "{text}");
+            assert!(!text.contains("phases/23/"), "{text}");
+        }
+    }
+
     /// Every blocked cell the fixture produces: the hotkey prints exactly the
     /// reason the model carries, and pushes nothing.
     #[test]
     fn a_blocked_reason_is_what_the_hotkey_prints() {
         let mut ctx = actions_ctx();
+        let mut broken = ctx.owner_digest(fixture::ALIAS).expect("digest").clone();
+        fixture::break_token(&mut broken);
+        ctx.owner_digests.insert(fixture::ALIAS.to_owned(), broken);
         let by_phase = |ctx: &AppContext, phase: &str, merged: bool, lane: Option<Lane>| {
             stop_rows(ctx)
                 .into_iter()
@@ -6610,7 +6634,11 @@ mod tests {
                 .expect("fixture row")
         };
         let cases = [
-            (by_phase(&ctx, "28", false, None), ActionId::Run, 'v'),
+            (
+                by_phase(&ctx, "24", false, Some(Lane::Test)),
+                ActionId::Run,
+                'v',
+            ),
             (by_phase(&ctx, "28", false, None), ActionId::Settle, 'x'),
             (
                 by_phase(&ctx, "23", false, Some(Lane::Blocked)),

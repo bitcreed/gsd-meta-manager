@@ -485,7 +485,7 @@ pub(crate) fn read_text_file_capped(path: impl AsRef<Path>, cap: u64) -> std::io
 /// Open a file inside a project for reading without ever blocking, and refuse anything
 /// but a regular file: a FIFO with no writer would otherwise park the reader. The type
 /// is checked on the open handle. Symlinks are followed.
-fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;

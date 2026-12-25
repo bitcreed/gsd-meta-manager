@@ -16143,11 +16143,7 @@ pub(crate) fn run_config_calls(
     use crate::bounded_output::BoundedFailure as F;
     use crate::state_reader::config_secrets::is_secret_key;
     let Some(launcher) = owner_actions::resolve_launcher() else {
-        return Err((
-            0,
-            "gsd-tools.cjs not found. Install: npx -y @opengsd/gsd-core@latest --claude --local"
-                .to_string(),
-        ));
+        return Err((0, owner_actions::GSD_TOOLS_NOT_FOUND.to_string()));
     };
     if launcher.program == "node"
         && !owner_actions::on_path(std::env::var_os("PATH").as_deref(), "node")
@@ -29454,10 +29450,9 @@ mod tests {
         let before = std::fs::read(root.join(".planning/config.json")).unwrap();
         owner_actions::force_launcher(None);
         flip_commit_docs(&mut screen, &mut ctx);
-        let status = status_text(&ctx);
-        assert!(
-            status.starts_with("Config NOT saved: gsd-tools.cjs not found"),
-            "{status}"
+        assert_eq!(
+            status_text(&ctx),
+            format!("Config NOT saved: {}", owner_actions::GSD_TOOLS_NOT_FOUND)
         );
         assert_eq!(
             std::fs::read(root.join(".planning/config.json")).unwrap(),
@@ -44821,6 +44816,7 @@ mod tests {
     #[test]
     fn an_owner_blocked_reason_is_what_the_hotkey_prints() {
         let (mut screen, mut ctx) = actions_ctx();
+        break_token_24(&mut ctx);
         let rows = row_keys(&ctx);
         let find = |phase: &str, lane: Option<crate::state_reader::owner_items::Lane>| {
             rows.iter()
@@ -44833,8 +44829,9 @@ mod tests {
                 .clone()
         };
         let blocked_lane = Some(crate::state_reader::owner_items::Lane::Blocked);
+        let test_lane = crate::state_reader::owner_items::Lane::Test;
         let cases = [
-            (find("28", None), ActionId::Run, 'v'),
+            (find("24", Some(test_lane)), ActionId::Run, 'v'),
             (find("28", None), ActionId::Settle, 'x'),
             (find("23", blocked_lane), ActionId::Open, 'o'),
         ];
@@ -44858,6 +44855,74 @@ mod tests {
                 "{id:?} on {key:?}"
             );
         }
+        // A row without a command does not list `v`; the key still says why.
+        park_owner(&mut ctx, &find("28", None).0, false, None);
+        key_plain(&mut screen, &mut ctx, KeyCode::Char('v'));
+        assert_eq!(
+            ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
+            Some("No command: the source file is unreadable")
+        );
+    }
+
+    /// A BLOCKED row in an open fold is itself for every key: its own checklist is
+    /// copied, and the rest refuses it for what it is.
+    #[test]
+    fn the_keys_on_a_blocked_row_in_a_fold_are_about_that_row() {
+        let (digest, folded) = owner_block::blocked_fold_digest();
+        let (mut screen, mut ctx) = actions_ctx();
+        ctx.owner_digests.insert(TEST_ALIAS.to_string(), digest);
+        for group in &folded {
+            let row = GroupKey::of(group);
+            park_owner(&mut ctx, &row, false, None);
+            let footer = owner_footer(&screen, &ctx, 250);
+            assert!(!footer.contains("[x]"), "{row:?}: {footer}");
+
+            owner_actions::force_clipboard(Some(crate::clipboard::ClipboardProbes {
+                os: "linux",
+                wayland_display: true,
+                display: true,
+                on_path: vec!["wl-copy"],
+            }));
+            key(&mut screen, &mut ctx, KeyCode::Char('y'));
+            let (want, lines) = owner_actions::copy_text(
+                TEST_ALIAS,
+                crate::state_reader::phase_num::PhaseIdConvention::Legacy,
+                std::slice::from_ref(group),
+            )
+            .expect("text");
+            assert_eq!(
+                owner_actions::seam_ran(),
+                [(crate::clipboard::Tool::WlCopy, want, lines)],
+                "{row:?}"
+            );
+            owner_actions::force_clipboard(None);
+
+            let settle = owner_settle::settle_group_refusal(group).unwrap_err();
+            for (letter, want) in [
+                ('x', settle.message),
+                ('v', "No command for BLOCKED work: unblock it first"),
+                (
+                    'A',
+                    "Cannot acknowledge a BLOCKED row: gsd-core has no category for it",
+                ),
+            ] {
+                ctx.status_message = None;
+                let action = key(&mut screen, &mut ctx, KeyCode::Char(letter));
+                assert!(matches!(action, ScreenAction::None), "{letter} {row:?}");
+                assert_eq!(
+                    ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
+                    Some(want),
+                    "{letter} on {row:?}"
+                );
+            }
+        }
+    }
+
+    /// Block `v` on phase 24 with an unsafe phase token.
+    fn break_token_24(ctx: &mut AppContext) {
+        let mut digest = ctx.owner_digest(TEST_ALIAS).expect("digest").clone();
+        fixture::break_token(&mut digest);
+        ctx.owner_digests.insert(TEST_ALIAS.to_string(), digest);
     }
 
     fn key_plain(screen: &mut DetailScreen, ctx: &mut AppContext, code: KeyCode) -> ScreenAction {
@@ -45093,30 +45158,24 @@ mod tests {
     #[test]
     fn owner_blocked_menu_entry_prints_the_reason_the_menu_drew() {
         let (mut screen, mut ctx) = actions_ctx();
-        let (key28, _) = row_keys(&ctx)
-            .into_iter()
-            .find(|(key, _)| key.phase == "28")
-            .expect("the unreadable row");
-        park_owner(&mut ctx, &key28, false, None);
+        break_token_24(&mut ctx);
+        park_owner(&mut ctx, &key_24(), false, None);
         owner_draw(&screen, &ctx);
         key(&mut screen, &mut ctx, KeyCode::Enter);
         let drawn = render_detail_to_text_at(&screen, &ctx, 80, 24);
-        assert!(
-            drawn.contains("(No command: the source file is unreadable)"),
-            "{drawn}"
-        );
-        // v and x are blocked: the menu preselects `o`, and k stays there.
+        assert!(drawn.contains("(Refused: 24; rm -rf is not"), "{drawn}");
+        // v is blocked: the menu preselects `x`, and k stays there.
         let selected =
             |screen: &DetailScreen| screen.menu.borrow().as_ref().map(ActionMenu::selected);
-        assert_eq!(selected(&screen), Some(ActionId::Open));
+        assert_eq!(selected(&screen), Some(ActionId::Settle));
         key(&mut screen, &mut ctx, KeyCode::Char('k'));
-        assert_eq!(selected(&screen), Some(ActionId::Open));
+        assert_eq!(selected(&screen), Some(ActionId::Settle));
         let action = key(&mut screen, &mut ctx, KeyCode::Char('v'));
         assert!(matches!(action, ScreenAction::None));
         assert!(screen.menu.borrow().is_none());
         assert_eq!(
             ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
-            Some("No command: the source file is unreadable")
+            Some(fixture::UNSAFE_TOKEN_REFUSAL)
         );
     }
 

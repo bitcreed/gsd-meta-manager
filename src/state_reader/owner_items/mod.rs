@@ -53,7 +53,7 @@ pub(crate) use rules::{
     command_phase, command_token, is_command_token, is_phase_argument, is_workstream_name,
     scope_state,
 };
-pub(crate) use scan::dir_token;
+pub(crate) use scan::{dir_token, subdirectories};
 
 /// The `result` of an item that names a role handoff's continue-here file: the item's
 /// name is that file's path, not a check (quick task 261201-nhe, I-nhe-6).
@@ -640,6 +640,13 @@ pub struct ArchivedCounts {
     pub blocked: usize,
     pub fix: usize,
     pub decide: usize,
+}
+
+impl ArchivedCounts {
+    /// Every archived item, in all four lanes: what `Old debt` counts.
+    pub fn total(&self) -> usize {
+        self.test + self.blocked + self.fix + self.decide
+    }
 }
 
 /// The phases that hold each lane's counted work (the §3.2 header lists them; they are
