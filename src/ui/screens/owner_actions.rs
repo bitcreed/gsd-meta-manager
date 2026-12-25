@@ -263,12 +263,10 @@ pub(crate) fn read_owner_file(project_root: &Path, rel: &str) -> Option<String> 
     if !target.starts_with(&planning) {
         return None;
     }
-    // One handle for the check and the read: a file swapped or grown after the
-    // size check cannot be read past the cap (WR-06, T-37-14).
-    let file = std::fs::File::open(&target).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    // The open never blocks: a FIFO would hold the one open job for good, and with it
+    // every later `o`. One handle for the type check and the read, so a file swapped or
+    // grown in between cannot be read past the cap.
+    let file = crate::state_reader::disk_status::open_regular_file(&target).ok()?;
     let bytes = read_capped(file, MAX_VIEW_BYTES)?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -1777,6 +1775,24 @@ mod tests {
         assert_eq!(read_capped(&b""[..], 0), Some(Vec::new()));
         // A source with no end is refused after cap + 1 bytes, not read forever.
         assert_eq!(read_capped(std::io::repeat(b'a'), 1024), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_is_not_readable_and_does_not_block() {
+        use crate::state_reader::driver_frontmatter::fifo_test_support::{mkfifo, within_5s};
+        let (dir, _ctx) = project_with_uat("alder-api");
+        let planning = dir.path().join(".planning");
+        mkfifo(&planning.join("pipe.md"));
+        std::os::unix::fs::symlink(planning.join("pipe.md"), planning.join("link.md")).unwrap();
+        for rel in [".planning/pipe.md", ".planning/link.md"] {
+            let root = dir.path().to_path_buf();
+            assert_eq!(
+                within_5s(move || read_owner_file(&root, rel)),
+                None,
+                "{rel}"
+            );
+        }
     }
 
     #[cfg(unix)]
