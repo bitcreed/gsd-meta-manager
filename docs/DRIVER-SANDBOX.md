@@ -146,7 +146,8 @@ the run as `egress_allow` and the Driver tab shows its size (`egress <n> hosts`)
 How the CONNECT proxy decides:
 
 - Port 443 only, and only hosts on the run's list.
-- A name that resolves to a loopback, link-local or private address is refused (DNS rebinding).
+- A name that resolves to a loopback, link-local, private or reserved address is refused (DNS
+  rebinding).
 - `api.anthropic.com` is **never** reachable through CONNECT, whatever the list says. All inference
   goes through the inference proxy, which is the one place the token is added.
 - Every request is logged; headers are not. The log (`egress.log`) is capped at 8 MiB and rotated
