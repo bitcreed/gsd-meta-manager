@@ -61,6 +61,9 @@ pub const MAX_CONNECTIONS: usize = 64;
 /// How long [`EgressServer::start`] waits for the listener to be live.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a stopping server waits for a blocking call in flight.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// How long a response to the client may take to write. A client that does not
 /// read its error does not hold a permit forever.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -209,6 +212,9 @@ impl EgressServer {
                             thread_counters,
                             ready_tx,
                         ));
+                        // Dropping the runtime instead would wait without a limit for a
+                        // name lookup or file read that has already started.
+                        runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e.to_string()));
@@ -239,7 +245,8 @@ impl EgressHandle {
     /// Stop the server and return its counters.
     ///
     /// Open connections are cut: no request outlives the handle. Returns once
-    /// the server thread has ended.
+    /// the server thread has ended. A name lookup or file read that had started may
+    /// still run on for a moment, but nothing uses its result.
     pub fn stop(mut self) -> EgressStats {
         self.shutdown();
         self.counters.snapshot()
