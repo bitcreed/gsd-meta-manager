@@ -203,7 +203,8 @@ follows the run, not the row, when the list refreshes) and every action key acts
 the SELECTED run: Enter shows its summary (status, headline, changed items,
 verifications, follow-ups, the SUMMARY path, spend and tracked branch, labelled
 agent-reported versus host facts; Esc goes back to the list, and Esc in the list
-closes it), `e` opens its SUMMARY.md from the clone in `$EDITOR`, `m` merges it, `p`
+closes it; `j`/`k` and PgUp/PgDn scroll a summary or a question that is taller than
+the popup), `e` opens its SUMMARY.md from the clone in `$EDITOR`, `m` merges it, `p`
 pushes it, `D` discards it (a capital D: `d` is the merge diff now), `x` stops it
 (SIGTERM, then SIGKILL after 10 s), `X` kills it at once and `z` pauses it (a live run);
 each of those asks first, and a merge is refused while a landing of the same run is

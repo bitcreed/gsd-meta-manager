@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::detail::fit_cells;
+use super::driver_steer::tail_cells;
 use super::oneoff::{merge_prompt, CutKey, OneoffScreen};
 use super::owner_file_view::wrap_line;
 use super::{AppContext, Screen, ScreenAction};
@@ -367,12 +368,15 @@ impl OneoffViewerScreen {
             ])];
         }
         if let Some(typed) = &self.composer {
-            return vec![Line::from(vec![
-                Span::styled("message> ", asks),
-                Span::raw(shown(typed)),
-                Span::raw("_"),
-                Span::styled("   Enter send   Esc cancel", dim),
-            ])];
+            let label = "message> ";
+            let keys = "   Enter send   Esc cancel";
+            let width = self.width.get();
+            let typed = tail_cells(&shown(typed), width.saturating_sub(label.len() + 1));
+            let mut row = vec![Span::styled(label, asks), Span::raw(typed), Span::raw("_")];
+            if row.iter().map(Span::width).sum::<usize>() + keys.len() <= width {
+                row.push(Span::styled(keys, dim));
+            }
+            return vec![Line::from(row)];
         }
         let status = ctx.status_message.as_ref().map(|(message, _)| message);
         if let Some(message) = self.notice.as_ref().or(status) {
@@ -833,6 +837,26 @@ pub(crate) mod tests {
         key(&mut screen, &mut ctx, KeyCode::Char('i'));
         key(&mut screen, &mut ctx, KeyCode::Esc);
         assert!(screen.composer.is_none(), "Esc cancels, it does not pop");
+    }
+
+    #[test]
+    fn the_composer_shows_the_end_of_a_long_message_on_one_row() {
+        let (ctx, mut screen) = viewer_over("oneoff-x", numbered(3), LiveState::Running);
+        for typed in [
+            "x".repeat(296),
+            "漢字".repeat(148),
+            "a\u{1b}[2J\u{202e}".repeat(50),
+        ] {
+            screen.composer = Some(format!("{typed} END"));
+            let drawn = text(&screen, &ctx, 100, 20);
+            let rows: Vec<&str> = drawn.lines().collect();
+            assert!(rows[18].contains("message> "), "{drawn}");
+            assert!(rows[18].contains(" END_"), "{drawn}");
+            assert!(!drawn.contains('\u{1b}') && !drawn.contains('\u{202e}'));
+        }
+        // The keys are named while there is room for them.
+        screen.composer = Some("short".to_owned());
+        assert!(text(&screen, &ctx, 100, 20).contains("short_   Enter send   Esc cancel"));
     }
 
     #[test]

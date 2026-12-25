@@ -17,7 +17,9 @@
 
 use std::cell::Cell;
 
+use super::confirm_popup::wrapped_rows;
 use super::detail::fit_cells;
+use super::driver_steer::tail_cells;
 use super::text_prompt::edit_text;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
@@ -50,11 +52,18 @@ pub const NO_RUN_COPY: &str = "No one-off task has run here yet; press t";
 /// The picker row that opens the task input.
 const TYPE_ROW: &str = "type a task...";
 
-/// The width of a todo's title in a picker row; longer titles are cut.
-const PICKER_TITLE_CHARS: usize = 90;
+/// What the key hint starts with while the content is taller than its rows.
+const SCROLL_HINT: &str = "j/k PgUp/PgDn scroll";
 
-/// The headline's width in a run list row; longer headlines are cut.
-const ROW_HEADLINE_CHARS: usize = 36;
+/// The keys of the run list.
+const LIST_HINT: &str =
+    "j/k select   Enter details   m merge   p push   D discard   x stop   X kill now   \
+     z pause   u resume   e SUMMARY   v view   r resolver   d merge diff   Esc close";
+
+/// The keys of a run's summary.
+const RESULT_HINT: &str =
+    "e SUMMARY   v live view   r resolver view   d merge diff   m merge   p push   \
+     D discard   x stop   X kill now   z pause   u resume   Esc back";
 
 /// The model a one-off starts with when none is chosen: the runtime's first model,
 /// else `opus`. The confirm popup and the Backlog tab's one-key dispatch (quick
@@ -68,9 +77,14 @@ pub(crate) fn default_model() -> String {
         .to_owned()
 }
 
+/// `value` escaped, whole.
+fn escaped(value: &str) -> String {
+    render_for_terminal(value).to_string()
+}
+
 /// `value` escaped and capped for one line.
 fn shown(value: &str) -> String {
-    let rendered = render_for_terminal(value).to_string();
+    let rendered = escaped(value);
     if rendered.chars().count() <= MAX_SHOWN {
         rendered
     } else {
@@ -234,6 +248,43 @@ pub struct OneoffScreen {
     run_id: Option<String>,
     /// The diff body's height as last drawn, for paging.
     diff_height: Cell<usize>,
+    /// The first row drawn of a summary, a question or the task confirmation.
+    scroll: Cell<u16>,
+    /// The content of those as last drawn: the highest `scroll`, and the visible rows.
+    scroll_room: Cell<(u16, u16)>,
+}
+
+/// A popup's text. The content scrolls or is already cut to its rows; the hint has its
+/// own rows below it.
+struct Body {
+    title: String,
+    content: Vec<Line<'static>>,
+    /// The keys; empty for none.
+    hint: &'static str,
+}
+
+/// The rows below the content: a blank one and the keys, preceded by the scroll keys
+/// while there is something to scroll.
+fn hint_lines(hint: &str, scrolls: bool) -> Vec<Line<'static>> {
+    if hint.is_empty() {
+        return Vec::new();
+    }
+    let keys = if scrolls {
+        format!("{SCROLL_HINT}   {hint}")
+    } else {
+        hint.to_owned()
+    };
+    vec![
+        Line::from(""),
+        Line::from(Span::styled(keys, Style::default().fg(Color::DarkGray))),
+    ]
+}
+
+/// The `rows` entries around the selected one, of `total`.
+fn window(selected: usize, total: usize, rows: usize) -> std::ops::Range<usize> {
+    let rows = rows.max(1).min(total);
+    let top = selected.saturating_sub(rows / 2).min(total - rows);
+    top..top + rows
 }
 
 impl OneoffScreen {
@@ -243,6 +294,8 @@ impl OneoffScreen {
             mode,
             run_id: None,
             diff_height: Cell::new(20),
+            scroll: Cell::new(0),
+            scroll_room: Cell::new((0, 1)),
         }
     }
 
@@ -679,6 +732,33 @@ impl OneoffScreen {
         }
     }
 
+    /// Whether the mode's content scrolls when it is taller than the popup.
+    fn scrolls(&self) -> bool {
+        matches!(
+            self.mode,
+            OneoffMode::Confirm { .. }
+                | OneoffMode::Result
+                | OneoffMode::Ask { .. }
+                | OneoffMode::ResumeAsk { .. }
+        )
+    }
+
+    /// Move the content of a mode that [`Self::scrolls`]; whether `code` is such a key.
+    fn scroll_key(&mut self, code: KeyCode) -> bool {
+        let (most, visible) = self.scroll_room.get();
+        let page = visible.saturating_sub(1).max(1);
+        let at = self.scroll.get();
+        let next = match code {
+            KeyCode::Char('j') | KeyCode::Down => at.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => at.saturating_sub(1),
+            KeyCode::PageDown => at.saturating_add(page),
+            KeyCode::PageUp => at.saturating_sub(page),
+            _ => return false,
+        };
+        self.scroll.set(next.min(most));
+        true
+    }
+
     /// The diff lines of the selected run, when they have loaded and are its own.
     fn diff_lines<'a>(&self, ctx: &'a AppContext) -> Option<&'a Result<Vec<String>, String>> {
         let id = self.selected(ctx).map(|v| v.record.run_id.as_str())?;
@@ -774,19 +854,15 @@ impl OneoffScreen {
         }
     }
 
-    /// The popup's title and body for the current mode; `avail` is the rows the popup
-    /// can show at most.
-    fn body(&self, ctx: &AppContext, avail: usize) -> (String, Vec<Line<'static>>) {
+    /// The popup's text for the current mode, for `avail` rows of `width` cells.
+    fn body(&self, ctx: &AppContext, width: u16, avail: usize) -> Body {
         let alias = shown(&self.alias);
-        let hint = |text: &str| {
-            Line::from(Span::styled(
-                text.to_owned(),
-                Style::default().fg(Color::DarkGray),
-            ))
-        };
+        let dim =
+            |text: String| Line::from(Span::styled(text, Style::default().fg(Color::DarkGray)));
+        let cells = usize::from(width);
         match &self.mode {
             OneoffMode::Picker { selected } => {
-                let mut lines = vec![
+                let mut content = vec![
                     Line::from(format!("Run one sandboxed task on {alias}:")),
                     Line::from(""),
                 ];
@@ -796,110 +872,123 @@ impl OneoffScreen {
                     .and_then(|c| c.oneoff_todos.as_ref());
                 let todos = self.todos(ctx);
                 match listing {
-                    None => lines.push(hint("Loading the pending todos...")),
-                    Some(Err(why)) => lines.push(Line::from(format!(
+                    None => content.push(dim("Loading the pending todos...".to_owned())),
+                    Some(Err(why)) => content.push(Line::from(format!(
                         "The pending todos could not be listed: {}",
                         shown(why)
                     ))),
                     Some(Ok(listed)) if listed.todos.is_empty() => {
-                        lines.push(hint("No pending todos."));
+                        content.push(dim("No pending todos.".to_owned()));
                     }
                     Some(Ok(listed)) if listed.older > 0 => {
-                        lines.push(hint(&format!("{} older not listed", listed.older)));
+                        content.push(dim(format!("{} older not listed", listed.older)));
                     }
                     Some(Ok(_)) => {}
                 }
-                let rows = todos.len() + 1;
-                let selected = (*selected).min(rows - 1);
-                // Windowed around the selection: the popup shows no more than `avail` rows,
-                // of which the heading, the hints and the blank lines take up to six.
-                let window = avail.saturating_sub(6).max(1).min(rows);
-                let top = selected.saturating_sub(window / 2).min(rows - window);
-                for i in top..top + window {
-                    let text = todos.get(i).map_or_else(
-                        || TYPE_ROW.to_owned(),
-                        |todo| shown_to(&todo.title, PICKER_TITLE_CHARS),
-                    );
-                    lines.push(row_line(i == selected, &text));
+                let hint = "q /gsd-quick   f /gsd-fast   j/k move   Esc cancel";
+                let selected = (*selected).min(todos.len());
+                // The type row below the todos is always drawn.
+                let left = avail
+                    .saturating_sub(rows_of(&content, width))
+                    .saturating_sub(rows_of(&hint_lines(hint, false), width) + 1);
+                for i in window(selected, todos.len(), left) {
+                    content.push(row_line(i == selected, &shown(&todos[i].title), cells));
                 }
-                lines.push(Line::from(""));
-                lines.push(hint("q /gsd-quick   f /gsd-fast   j/k move   Esc cancel"));
-                (format!(" One-off task: {alias} "), lines)
+                content.push(row_line(selected == todos.len(), TYPE_ROW, cells));
+                Body {
+                    title: format!(" One-off task: {alias} "),
+                    content,
+                    hint,
+                }
             }
             OneoffMode::Input {
                 mode,
                 buffer,
                 error,
             } => {
-                let mut lines = vec![
+                // The prompt and the cursor take three cells.
+                let typed = tail_cells(&escaped(buffer), cells.saturating_sub(3));
+                let mut content = vec![
                     Line::from(format!("{} task for {alias}:", mode.command())),
-                    Line::from(format!("> {}_", shown(buffer))),
+                    Line::from(format!("> {typed}_")),
                 ];
                 if let Some(error) = error {
-                    lines.push(Line::from(Span::styled(
+                    content.push(Line::from(Span::styled(
                         shown(error),
                         Style::default().fg(Color::Red),
                     )));
                 }
-                lines.push(Line::from(""));
-                lines.push(hint("Enter continue   Esc back"));
-                (format!(" One-off task: {alias} "), lines)
+                Body {
+                    title: format!(" One-off task: {alias} "),
+                    content,
+                    hint: "Enter continue   Esc back",
+                }
             }
             OneoffMode::Confirm { mode, task, model } => {
                 let defaults = crate::cli::task_run_defaults();
+                // Whole: this is the text that is launched, and the popup scrolls.
                 let task_text = match task {
                     TaskSpec::Todo { file_name, title } => {
-                        format!("{} ({})", shown(title), shown(file_name))
+                        format!("{} ({})", escaped(title), escaped(file_name))
                     }
-                    TaskSpec::Text(text) => shown(text),
+                    TaskSpec::Text(text) => escaped(text),
                     TaskSpec::Backlog { number, title, .. } => {
-                        format!("backlog {}: {}", shown(number), shown(title))
+                        format!("backlog {}: {}", escaped(number), escaped(title))
                     }
                 };
-                let lines = vec![
-                    Line::from(format!("Command:       {}", mode.command())),
-                    Line::from(format!("Task:          {task_text}")),
-                    Line::from(format!("Model:         {} (m to change)", shown(model))),
-                    Line::from(format!("Spend ceiling: ${:.2}", defaults.max_budget_usd)),
-                    Line::from(format!("Wall clock:    {} min", defaults.cap_minutes)),
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        UNCOMMITTED_COPY,
-                        Style::default().fg(Color::Yellow),
-                    )),
-                    Line::from(""),
-                    hint("Enter launch   m model   Esc cancel"),
-                ];
-                (format!(" Start a one-off on {alias} "), lines)
+                Body {
+                    title: format!(" Start a one-off on {alias} "),
+                    content: vec![
+                        Line::from(format!("Command:       {}", mode.command())),
+                        Line::from(format!("Task:          {task_text}")),
+                        Line::from(format!("Model:         {} (m to change)", shown(model))),
+                        Line::from(format!("Spend ceiling: ${:.2}", defaults.max_budget_usd)),
+                        Line::from(format!("Wall clock:    {} min", defaults.cap_minutes)),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            UNCOMMITTED_COPY,
+                            Style::default().fg(Color::Yellow),
+                        )),
+                    ],
+                    hint: "Enter launch   m model   Esc cancel",
+                }
             }
             OneoffMode::List => {
                 let runs = self.runs(ctx);
-                let lines = if runs.is_empty() {
-                    vec![Line::from(NO_RUN_COPY)]
+                let (content, hint) = if runs.is_empty() {
+                    (vec![Line::from(NO_RUN_COPY)], "")
                 } else {
-                    list_lines(runs, self.selected_index(runs), avail)
+                    let left = avail.saturating_sub(rows_of(&hint_lines(LIST_HINT, false), width));
+                    let selected = self.selected_index(runs);
+                    (list_lines(runs, selected, cells, left), LIST_HINT)
                 };
-                (format!(" One-offs: {alias} "), lines)
+                Body {
+                    title: format!(" One-offs: {alias} "),
+                    content,
+                    hint,
+                }
             }
             OneoffMode::Result => {
-                let lines = match self.selected(ctx) {
-                    None => vec![Line::from(NO_RUN_COPY)],
-                    Some(view) => result_lines(view),
+                let (content, hint) = match self.selected(ctx) {
+                    None => (vec![Line::from(NO_RUN_COPY)], ""),
+                    Some(view) => (result_lines(view), RESULT_HINT),
                 };
-                (format!(" One-off: {alias} "), lines)
+                Body {
+                    title: format!(" One-off: {alias} "),
+                    content,
+                    hint,
+                }
             }
-            OneoffMode::Ask { prompt, .. } => {
-                let mut lines: Vec<Line<'static>> =
-                    prompt.iter().map(|l| Line::from(l.clone())).collect();
-                lines.push(Line::from(""));
-                lines.push(hint("y yes   n no"));
-                (format!(" One-off: {alias} "), lines)
-            }
+            OneoffMode::Ask { prompt, .. } => Body {
+                title: format!(" One-off: {alias} "),
+                content: prompt.iter().map(|l| Line::from(l.clone())).collect(),
+                hint: "y yes   n no",
+            },
             OneoffMode::ResumeAsk { run_id, .. } => {
                 let id = shown(run_id);
-                (
-                    format!(" One-off: {alias} "),
-                    vec![
+                Body {
+                    title: format!(" One-off: {alias} "),
+                    content: vec![
                         Line::from(format!(
                             "Resume {id} as a new run? It starts a fresh session primed with the \
                              task, the report and the commits so far."
@@ -908,25 +997,38 @@ impl OneoffScreen {
                             "b from its branch   M merge the checkout's branch into it first \
                              (conflicts are resolved by a sandboxed agent)",
                         ),
-                        Line::from(""),
-                        hint("b branch   M merge master first   Esc cancel"),
                     ],
-                )
+                    hint: "b branch   M merge master first   Esc cancel",
+                }
             }
-            OneoffMode::Diff { scroll } => self.diff_body(ctx, *scroll, avail),
+            OneoffMode::Diff { scroll } => {
+                let (title, content) = self.diff_body(ctx, *scroll, avail);
+                Body {
+                    title,
+                    content,
+                    hint: "",
+                }
+            }
         }
     }
 }
 
-fn row_line(selected: bool, text: &str) -> Line<'static> {
-    if selected {
-        Line::from(Span::styled(
-            format!("> {text}"),
-            Style::default().add_modifier(Modifier::BOLD),
-        ))
+/// The rows `lines` take once wrapped to `width` cells.
+fn rows_of(lines: &[Line<'_>], width: u16) -> usize {
+    usize::from(wrapped_rows(lines, width))
+}
+
+/// One row of a list, cut to `cells`; `text` is already escaped.
+fn row_line(selected: bool, text: &str, cells: usize) -> Line<'static> {
+    let (marker, style) = if selected {
+        ("> ", Style::default().add_modifier(Modifier::BOLD))
     } else {
-        Line::from(format!("  {text}"))
-    }
+        ("  ", Style::default())
+    };
+    Line::from(Span::styled(
+        fit_cells(&format!("{marker}{text}"), cells),
+        style,
+    ))
 }
 
 /// One diff line, coloured by its first characters; escaped like everything drawn.
@@ -968,27 +1070,26 @@ fn landing_label(view: &OneoffView) -> String {
     }
 }
 
-/// The run list: a header row, one row per run (id, state, mode, outcome or report
-/// status, landing, headline) with the selected one marked, and the keys. At most
-/// `avail` rows are drawn, windowed around the selection.
-fn list_lines(runs: &[OneoffView], selected: usize, avail: usize) -> Vec<Line<'static>> {
-    let hint = Line::from(Span::styled(
-        "j/k select   Enter details   m merge   p push   D discard   x stop   X kill now   \
-         z pause   u resume   e SUMMARY   v view   r resolver   d merge diff   Esc close",
-        Style::default().fg(Color::DarkGray),
-    ));
-    // The title row, a blank line and the hint (which may wrap onto a second row).
-    let fixed = 5;
-    let window = avail.saturating_sub(fixed).max(1).min(runs.len());
-    let top = selected.saturating_sub(window / 2).min(runs.len() - window);
+/// The run list in `avail` rows of `cells` cells: a header row, then one row per run
+/// (id, state, mode, outcome or report status, landing, headline), windowed around the
+/// selected one, which is marked.
+fn list_lines(
+    runs: &[OneoffView],
+    selected: usize,
+    cells: usize,
+    avail: usize,
+) -> Vec<Line<'static>> {
+    let shown_runs = window(selected, runs.len(), avail.saturating_sub(1));
+    let header = format!(
+        "  {:<24} {:<9} {:<5} {:<11} {:<11} headline",
+        "run", "state", "mode", "outcome", "landing"
+    );
     let mut lines = vec![Line::from(Span::styled(
-        format!(
-            "  {:<24} {:<9} {:<5} {:<11} {:<11} headline",
-            "run", "state", "mode", "outcome", "landing"
-        ),
+        fit_cells(&header, cells),
         Style::default().fg(Color::DarkGray),
     ))];
-    for (at, view) in runs.iter().enumerate().skip(top).take(window) {
+    for at in shown_runs {
+        let view = &runs[at];
         let record = &view.record;
         let outcome = match (&record.report, &record.outcome) {
             (Some(report), _) => report.status.as_str().to_owned(),
@@ -998,7 +1099,7 @@ fn list_lines(runs: &[OneoffView], selected: usize, avail: usize) -> Vec<Line<'s
         let headline = record
             .report
             .as_ref()
-            .map_or_else(String::new, |r| shown_to(&r.headline, ROW_HEADLINE_CHARS));
+            .map_or_else(String::new, |r| shown(&r.headline));
         let mode = record.mode.command().trim_start_matches("/gsd-");
         let row = format!(
             "{:<24} {:<9} {:<5} {:<11} {:<11} {}",
@@ -1009,10 +1110,8 @@ fn list_lines(runs: &[OneoffView], selected: usize, avail: usize) -> Vec<Line<'s
             shown_to(&landing_label(view), 11),
             headline
         );
-        lines.push(row_line(at == selected, row.trim_end()));
+        lines.push(row_line(at == selected, row.trim_end(), cells));
     }
-    lines.push(Line::from(""));
-    lines.push(hint);
     lines
 }
 
@@ -1137,7 +1236,7 @@ pub(crate) fn merge_question(view: &OneoffView, id: &str) -> Result<String, Stri
     }
 }
 
-/// The ~6 lines of a run's summary (C-25), the agent's report and the host's facts
+/// The lines of a run's summary (C-25), the agent's report and the host's facts
 /// labelled apart (I-18), then how it landed or why it did not.
 pub fn result_lines(view: &OneoffView) -> Vec<Line<'static>> {
     let record = &view.record;
@@ -1326,12 +1425,6 @@ pub fn result_lines(view: &OneoffView) -> Vec<Line<'static>> {
             )));
         }
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "e SUMMARY   v live view   r resolver view   d merge diff   m merge   p push   \
-         D discard   x stop   X kill now   z pause   u resume   Esc back",
-        Style::default().fg(Color::DarkGray),
-    )));
     lines
 }
 
@@ -1365,7 +1458,12 @@ impl Screen for OneoffScreen {
         ctx: &mut AppContext,
     ) -> ScreenAction {
         ctx.needs_redraw = true;
-        match self.mode {
+        // Before the keys that start, stop or answer something.
+        if self.scrolls() && self.scroll_key(code) {
+            return ScreenAction::None;
+        }
+        let before = std::mem::discriminant(&self.mode);
+        let action = match self.mode {
             OneoffMode::Picker { .. } => self.picker_key(code, ctx),
             OneoffMode::Input { .. } => self.input_key(code, modifiers),
             OneoffMode::Confirm { .. } => self.confirm_key(code, ctx),
@@ -1374,7 +1472,12 @@ impl Screen for OneoffScreen {
             OneoffMode::Ask { .. } => self.ask_key(code, ctx),
             OneoffMode::ResumeAsk { .. } => self.resume_ask_key(code, ctx),
             OneoffMode::Diff { .. } => self.diff_key(code, ctx),
+        };
+        // Another part of the flow starts at its top.
+        if std::mem::discriminant(&self.mode) != before {
+            self.scroll.set(0);
         }
+        action
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
@@ -1390,7 +1493,8 @@ impl Screen for OneoffScreen {
             };
             let rows = usize::from(popup.height.saturating_sub(2)).max(1);
             self.diff_height.set(rows);
-            let (title, body) = self.body(ctx, rows);
+            let inner = popup.width.saturating_sub(2);
+            let Body { title, content, .. } = self.body(ctx, inner, rows);
             frame.render_widget(Clear, popup);
             let mut block = Block::default().borders(Borders::ALL).title(title);
             if let Some((message, _)) = &ctx.status_message {
@@ -1399,15 +1503,34 @@ impl Screen for OneoffScreen {
                 let width = usize::from(popup.width.saturating_sub(2));
                 block = block.title_bottom(fit_cells(&format!(" {} ", shown(message)), width));
             }
-            frame.render_widget(Paragraph::new(body).block(block), popup);
+            frame.render_widget(Paragraph::new(content).block(block), popup);
             return;
         }
         let width = area.width.saturating_sub(4).min(100);
         let inner_width = width.saturating_sub(2).max(1);
-        let avail = usize::from(area.height.saturating_sub(2)).max(1);
-        let (title, body) = self.body(ctx, avail);
-        let rows = super::confirm_popup::wrapped_rows(&body, inner_width);
-        let height = rows.saturating_add(2).min(area.height);
+        let avail = area.height.saturating_sub(2).max(1);
+        let Body {
+            title,
+            content,
+            hint,
+        } = self.body(ctx, inner_width, usize::from(avail));
+        let rows = wrapped_rows(&content, inner_width);
+        let mut keys = hint_lines(hint, false);
+        let mut key_rows = wrapped_rows(&keys, inner_width);
+        if self.scrolls() {
+            if rows.saturating_add(key_rows) > avail {
+                keys = hint_lines(hint, true);
+                key_rows = wrapped_rows(&keys, inner_width);
+            }
+            let visible = avail.saturating_sub(key_rows).max(1);
+            let most = rows.saturating_sub(visible);
+            self.scroll_room.set((most, visible));
+            self.scroll.set(self.scroll.get().min(most));
+        }
+        let height = rows
+            .saturating_add(key_rows)
+            .saturating_add(2)
+            .min(area.height);
         let popup = Rect {
             x: area.x + (area.width.saturating_sub(width)) / 2,
             y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -1415,11 +1538,28 @@ impl Screen for OneoffScreen {
             height,
         };
         frame.render_widget(Clear, popup);
+        let block = Block::default().borders(Borders::ALL).title(title);
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+        let key_rows = key_rows.min(inner.height);
+        let content_area = Rect {
+            height: inner.height - key_rows,
+            ..inner
+        };
+        let scroll = if self.scrolls() { self.scroll.get() } else { 0 };
         frame.render_widget(
-            Paragraph::new(body)
+            Paragraph::new(content)
                 .wrap(Wrap { trim: false })
-                .block(Block::default().borders(Borders::ALL).title(title)),
-            popup,
+                .scroll((scroll, 0)),
+            content_area,
+        );
+        frame.render_widget(
+            Paragraph::new(keys).wrap(Wrap { trim: false }),
+            Rect {
+                y: content_area.bottom(),
+                height: key_rows,
+                ..inner
+            },
         );
     }
 
@@ -1546,19 +1686,294 @@ pub(crate) mod tests {
     }
 
     fn render_text(screen: &OneoffScreen, ctx: &AppContext) -> String {
+        render_at(screen, ctx, (120, 40)).join("\n")
+    }
+
+    /// The sizes every popup must be usable at.
+    const SIZES: [(u16, u16); 2] = [(80, 24), (100, 30)];
+
+    fn render_at(screen: &OneoffScreen, ctx: &AppContext, (w, h): (u16, u16)) -> Vec<String> {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
-        let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| screen.render(f, f.area(), ctx)).unwrap();
         let buf = t.backend().buffer();
-        (0..40u16)
-            .map(|y| {
-                (0..120u16)
-                    .map(|x| buf[(x, y)].symbol())
-                    .collect::<String>()
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect()
+    }
+
+    fn rows_with(rows: &[String], text: &str) -> usize {
+        rows.iter().filter(|row| row.contains(text)).count()
+    }
+
+    /// Whether the words of `text` are drawn in order in the popup, wherever its rows
+    /// break.
+    fn shows(rows: &[String], text: &str) -> bool {
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let inner: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                let cells = row.chars().count();
+                let popup = (cells - 4).min(100);
+                let left = (cells - popup) / 2 + 1;
+                row.chars().skip(left).take(popup - 2).collect()
             })
-            .collect::<Vec<_>>()
-            .join("\n")
+            .collect();
+        words(&inner.join(" ")).contains(&words(text))
+    }
+
+    #[test]
+    fn every_todo_takes_one_row_and_the_selected_one_is_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
+        let todos = (0..30)
+            .map(|n| {
+                todo(
+                    "t.md",
+                    &format!("T{n:02} {}", "word ".repeat(40).trim_end()),
+                )
+            })
+            .collect();
+        ctx.view_cache
+            .entry(ALIAS.to_owned())
+            .or_default()
+            .oneoff_todos = listed(todos, 4);
+        for size in SIZES {
+            let mut screen = OneoffScreen::picker(ALIAS.to_owned());
+            for n in 0..=30 {
+                let rows = render_at(&screen, &ctx, size);
+                let marked = if n < 30 {
+                    format!("> T{n:02} ")
+                } else {
+                    format!("> {TYPE_ROW}")
+                };
+                assert_eq!(rows_with(&rows, &marked), 1, "{size:?} {n}: {rows:#?}");
+                assert_eq!(rows_with(&rows, "word"), rows_with(&rows, " word word"));
+                assert_eq!(
+                    rows_with(&rows, "word"),
+                    (0..30)
+                        .map(|n| rows_with(&rows, &format!(" T{n:02} ")))
+                        .sum::<usize>(),
+                    "one row each: {rows:#?}"
+                );
+                assert!(rows_with(&rows, "word") > 5, "{rows:#?}");
+                assert_eq!(rows_with(&rows, TYPE_ROW), 1, "{size:?} {n}: {rows:#?}");
+                assert!(shows(&rows, "q /gsd-quick f /gsd-fast"), "{rows:#?}");
+                assert!(shows(&rows, "Esc cancel"), "{rows:#?}");
+                key(&mut screen, &mut ctx, KeyCode::Char('j'));
+            }
+        }
+    }
+
+    #[test]
+    fn every_run_takes_one_row_and_the_selected_one_is_on_screen() {
+        for count in [12, 20] {
+            let runs: Vec<OneoffView> = (0..count)
+                .map(|n| {
+                    let mut view = finished_view("");
+                    view.record.run_id = format!("oneoff-20261103-1000{n:02}");
+                    let word = if n % 2 == 0 {
+                        "long headline "
+                    } else {
+                        "long 漢字漢字 "
+                    };
+                    view.record.report.as_mut().unwrap().headline = word.repeat(12);
+                    view
+                })
+                .collect();
+            let (mut ctx, _) = list_over(runs);
+            for size in SIZES {
+                let mut screen = OneoffScreen::list(ALIAS.to_owned());
+                for n in 0..count {
+                    let rows = render_at(&screen, &ctx, size);
+                    let marked = format!("> oneoff-20261103-1000{n:02} ");
+                    assert_eq!(rows_with(&rows, &marked), 1, "{size:?} {n}: {rows:#?}");
+                    assert_eq!(
+                        rows_with(&rows, " oneoff-20261103"),
+                        rows_with(&rows, "long"),
+                        "{rows:#?}"
+                    );
+                    assert_eq!(rows_with(&rows, " outcome "), 1, "{rows:#?}");
+                    assert!(shows(&rows, LIST_HINT), "{size:?} {n}: {rows:#?}");
+                    key(&mut screen, &mut ctx, KeyCode::Char('j'));
+                }
+            }
+        }
+    }
+
+    /// A finished run whose summary is taller than a small popup.
+    fn long_report() -> OneoffView {
+        let mut view = finished_view("x");
+        let items = |what: &str| {
+            (0..5)
+                .map(|n| format!("{what}-{n} {}", "y".repeat(150)))
+                .collect()
+        };
+        let report = view.record.report.as_mut().unwrap();
+        report.changed = items("changed");
+        report.verified = items("verified");
+        report.followups = items("follow");
+        view.record.land_failure = Some(crate::oneoff::store::LandFailure {
+            at: "2026-11-03T11:00:00Z".to_owned(),
+            reason: "the target moved".to_owned(),
+            conflicted: Vec::new(),
+            attempts: Vec::new(),
+            stop: None,
+        });
+        view
+    }
+
+    #[test]
+    fn a_long_summary_scrolls_to_its_end_with_the_keys_in_view() {
+        let (mut ctx, _) = list_over(vec![long_report()]);
+        for size in SIZES {
+            let mut screen = OneoffScreen::list(ALIAS.to_owned());
+            key(&mut screen, &mut ctx, KeyCode::Enter);
+            let top = render_at(&screen, &ctx, size);
+            assert!(shows(&top, "Run oneoff-20261103-142233"), "{top:#?}");
+            assert!(shows(&top, SCROLL_HINT), "{size:?}: {top:#?}");
+            assert!(shows(&top, "Esc back"), "{size:?}: {top:#?}");
+            assert!(!shows(&top, "land failed"), "{size:?}: {top:#?}");
+            for _ in 0..8 {
+                key(&mut screen, &mut ctx, KeyCode::PageDown);
+                render_at(&screen, &ctx, size);
+            }
+            let end = render_at(&screen, &ctx, size);
+            assert!(shows(&end, "land failed: the target moved"), "{end:#?}");
+            assert!(shows(&end, "Esc back"), "{end:#?}");
+            key(&mut screen, &mut ctx, KeyCode::PageDown);
+            key(&mut screen, &mut ctx, KeyCode::Down);
+            assert_eq!(render_at(&screen, &ctx, size), end, "nothing below the end");
+            key(&mut screen, &mut ctx, KeyCode::Char('k'));
+            assert_ne!(render_at(&screen, &ctx, size), end, "one key moves up");
+            assert_eq!(screen.mode, OneoffMode::Result);
+
+            // Opened again, it starts at the top.
+            key(&mut screen, &mut ctx, KeyCode::Esc);
+            key(&mut screen, &mut ctx, KeyCode::Enter);
+            assert_eq!(render_at(&screen, &ctx, size), top);
+        }
+    }
+
+    #[test]
+    fn a_summary_that_fits_has_no_scroll_hint() {
+        let (mut ctx, mut screen) = list_over(vec![finished_view("x")]);
+        key(&mut screen, &mut ctx, KeyCode::Enter);
+        let rows = render_at(&screen, &ctx, (100, 30));
+        assert!(!shows(&rows, SCROLL_HINT), "{rows:#?}");
+        key(&mut screen, &mut ctx, KeyCode::PageDown);
+        key(&mut screen, &mut ctx, KeyCode::Char('j'));
+        assert_eq!(render_at(&screen, &ctx, (100, 30)), rows);
+    }
+
+    #[test]
+    fn a_merge_question_with_many_paths_can_be_read_and_answered_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, mut rx) = ctx_with_project(dir.path());
+        let mut view = finished_view("x");
+        view.record.changed_files = (0..30)
+            .map(|n| format!(".github/workflows/w{n:02}.yml"))
+            .collect();
+        set_runs(&mut ctx, vec![view]);
+        for size in SIZES {
+            for answer in ['y', 'n'] {
+                let mut screen = OneoffScreen::list(ALIAS.to_owned());
+                key(&mut screen, &mut ctx, KeyCode::Char('m'));
+                let top = render_at(&screen, &ctx, size);
+                assert!(shows(&top, "Merge oneoff-20261103-142233"), "{top:#?}");
+                assert!(shows(&top, "y yes n no"), "{size:?}: {top:#?}");
+                assert!(shows(&top, SCROLL_HINT), "{size:?}: {top:#?}");
+                assert!(!shows(&top, "w29.yml"), "{size:?}: {top:#?}");
+                for code in [KeyCode::Down, KeyCode::Up, KeyCode::Char('j')] {
+                    key(&mut screen, &mut ctx, code);
+                }
+                for _ in 0..8 {
+                    key(&mut screen, &mut ctx, KeyCode::PageDown);
+                    render_at(&screen, &ctx, size);
+                }
+                let end = render_at(&screen, &ctx, size);
+                assert!(shows(&end, "w29.yml"), "{size:?}: {end:#?}");
+                assert!(shows(&end, "y yes n no"), "{size:?}: {end:#?}");
+                assert!(rx.try_recv().is_err(), "scrolling answers nothing");
+                let action = key(&mut screen, &mut ctx, KeyCode::Char(answer));
+                match answer {
+                    'y' => {
+                        assert!(matches!(action, ScreenAction::Pop));
+                        assert!(matches!(
+                            rx.try_recv(),
+                            Ok(Action::OneoffCommandRequested {
+                                command: OneoffCommand::Merge,
+                                ..
+                            })
+                        ));
+                    }
+                    _ => {
+                        assert_eq!(screen.mode, OneoffMode::List);
+                        assert!(rx.try_recv().is_err());
+                        key(&mut screen, &mut ctx, KeyCode::Char('m'));
+                        assert_eq!(render_at(&screen, &ctx, size), top, "a new question");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_long_typed_task_is_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
+        for size in SIZES {
+            let mut screen = OneoffScreen::picker(ALIAS.to_owned());
+            key(&mut screen, &mut ctx, KeyCode::Char('q'));
+            for c in format!("{}漢tail5", "x ".repeat(122)).chars() {
+                key(&mut screen, &mut ctx, KeyCode::Char(c));
+            }
+            let rows = render_at(&screen, &ctx, size);
+            assert_eq!(rows_with(&rows, "tail5_"), 1, "{size:?}: {rows:#?}");
+            assert_eq!(rows_with(&rows, "x x x"), 1, "one row: {rows:#?}");
+            key(&mut screen, &mut ctx, KeyCode::Backspace);
+            let rows = render_at(&screen, &ctx, size);
+            assert_eq!(rows_with(&rows, "tail_"), 1, "{size:?}: {rows:#?}");
+        }
+    }
+
+    #[test]
+    fn a_long_task_can_be_read_to_its_end_before_it_is_launched() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, mut rx) = ctx_with_project(dir.path());
+        let task: String = (0..200).map(|n| format!("w{n:03} ")).collect();
+        for size in SIZES {
+            let mode = OneoffScreen::confirm(Mode::Quick, TaskSpec::Text(task.clone()));
+            let mut screen = OneoffScreen::in_mode(ALIAS.to_owned(), mode);
+            let mut seen = Vec::new();
+            for _ in 0..40 {
+                let rows = render_at(&screen, &ctx, size);
+                assert!(shows(&rows, "Enter launch"), "{size:?}: {rows:#?}");
+                seen.extend(rows);
+                key(&mut screen, &mut ctx, KeyCode::Char('j'));
+            }
+            for n in 0..200 {
+                assert!(
+                    rows_with(&seen, &format!("w{n:03}")) > 0,
+                    "{size:?} w{n:03}"
+                );
+            }
+            assert!(shows(&render_at(&screen, &ctx, size), "Wall clock:"));
+            // The model changes in place.
+            let before = render_at(&screen, &ctx, size);
+            key(&mut screen, &mut ctx, KeyCode::Char('m'));
+            assert!(shows(&before, "opus") && shows(&render_at(&screen, &ctx, size), "sonnet"));
+            assert!(rx.try_recv().is_err(), "scrolling launches nothing");
+            assert!(matches!(
+                key(&mut screen, &mut ctx, KeyCode::Enter),
+                ScreenAction::Pop
+            ));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Action::OneoffRunRequested { .. })
+            ));
+        }
     }
 
     fn key(screen: &mut OneoffScreen, ctx: &mut AppContext, code: KeyCode) -> ScreenAction {
