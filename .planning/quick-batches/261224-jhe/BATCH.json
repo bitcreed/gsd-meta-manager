@@ -4,7 +4,7 @@
   "created_at": "2026-12-24T19:01:41.862Z",
   "options": {},
   "base_revision": "dcded044e2a83003ec0017846b2ee0210400ded3",
-  "head_revision": "b9eec7d9302539b2873c20f1106723f07d9181b2",
+  "head_revision": "1d012b586d4445039dbd79fafe716ddbd50465b7",
   "items": [
     {
       "quick_id": "261224-jhf",
@@ -30,7 +30,7 @@
       "quick_id": "261224-jhg",
       "client_id": null,
       "description": "Fix the 5 verified review findings in several folders (review findings set 02)",
-      "status": "pending",
+      "status": "complete",
       "depends_on": [],
       "planned_files": [],
       "directory": null,
@@ -39,7 +39,7 @@
       "dispatched_branch": null,
       "dispatched_base": null,
       "wave": 0,
-      "commit": null,
+      "commit": "1d012b58",
       "failure_reason": null,
       "planned": false,
       "merged": false,
