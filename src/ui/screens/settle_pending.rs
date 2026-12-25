@@ -5,7 +5,8 @@
 //! module keeps the in-memory half of that sign: one [`PendingSettle`] per Yes, the
 //! `settling…` badge it draws on the row, and the stage it steps through as the
 //! source file changes on disk (`launched` -> `recorded` -> a `✓` line for about
-//! two seconds -> gone).
+//! two seconds -> gone). A check that comes back in another open lane, as an issue or as
+//! blocked, was not settled: the badge goes without the `✓` line.
 //!
 //! **The state is memory only.** It survives refreshes, screen switches and the
 //! inbox's `i` reset, is pruned with removed projects and is gone after a restart.
@@ -26,7 +27,7 @@ use super::owner::OWNER_SEP;
 use super::owner_block::{blanks, cells, scope_label, GroupKey, RowSrc};
 use super::{AppContext, ScreenAction};
 use crate::background::Job;
-use crate::state_reader::owner_items::OwnerDigest;
+use crate::state_reader::owner_items::{Lane, OwnerDigest};
 use crate::ui::glyphs;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -41,7 +42,7 @@ pub(crate) enum Stage {
     Launched,
     /// A source file changed: GSD wrote.
     Recorded,
-    /// The settled checks are gone from the digest; the `✓` line shows from `since`.
+    /// The settled checks are no longer open; the `✓` line shows from `since`.
     Done { since: Instant },
 }
 
@@ -122,11 +123,11 @@ impl PendingSettle {
         self.block_rows = block;
     }
 
-    /// Whether `digest` still lists one of the settled `(id, name)` checks in a group
-    /// of this settle's lane, scope, workstream and phase.
-    fn still_listed(&self, digest: &OwnerDigest) -> bool {
+    /// Whether `digest` lists one of the settled `(id, name)` checks in a group of this
+    /// settle's scope, workstream and phase, in one of the lanes `in_lane` takes.
+    fn listed_in(&self, digest: &OwnerDigest, in_lane: impl Fn(Lane) -> bool) -> bool {
         digest.groups.iter().any(|group| {
-            group.lane.as_str() == self.lane
+            in_lane(group.lane)
                 && scope_label(&group.scope) == self.scope_label
                 && group.workstream == self.workstream
                 && group.phase == self.phase
@@ -135,6 +136,20 @@ impl PendingSettle {
                         .iter()
                         .any(|(id, name)| *id == item.id && *name == item.name)
                 })
+        })
+    }
+
+    /// Whether `digest` still lists one of the settled checks where it was settled.
+    fn still_listed(&self, digest: &OwnerDigest) -> bool {
+        self.listed_in(digest, |lane| lane.as_str() == self.lane)
+    }
+
+    /// Whether one of the settled checks is open in `digest`, in whatever lane. The
+    /// deferred lane is not open: a recorded follow-up can be there.
+    fn still_open(&self, digest: &OwnerDigest) -> bool {
+        self.listed_in(digest, |lane| match lane {
+            Lane::Test | Lane::Decide | Lane::Fix | Lane::Blocked => true,
+            Lane::Deferred => false,
         })
     }
 
@@ -217,9 +232,10 @@ impl PendingSettles {
     /// alias that is not done: `Launched` becomes `Recorded` when a source file's
     /// fingerprint differs from the one taken before the launch (a file that was
     /// readable and no longer is counts as changed); when the settled `(id, name)`
-    /// checks are no longer listed, a `Recorded` settle becomes `Done` and one that
-    /// never saw a file change is dropped without claiming anything. Returns whether
-    /// anything changed.
+    /// checks are no longer listed in their lane, a `Recorded` settle becomes `Done`.
+    /// One that never saw a file change is dropped without claiming anything, and so is
+    /// one with a check that is open in another lane, because GSD recorded something else
+    /// than the settle. Returns whether anything changed.
     ///
     /// `seen` holds what the source files of the `Launched` settles looked like at `now`.
     /// A settle that is newer than that is left for the next reparse.
@@ -243,7 +259,7 @@ impl PendingSettles {
                 return true;
             }
             changed = true;
-            if entry.stage == Stage::Recorded {
+            if entry.stage == Stage::Recorded && !entry.still_open(digest) {
                 entry.stage = Stage::Done { since: now };
                 true
             } else {
@@ -528,20 +544,23 @@ mod tests {
     /// Record `tests` (by number) of the fixture's UAT file as skipped, the way
     /// GSD writes a Deferred follow-up.
     fn record(root: &Path, tests: &[&str]) {
+        for test in tests {
+            let skipped = "result: skipped\nreason: Deferred follow-up: will not do.\n";
+            record_as(root, test, skipped);
+        }
+    }
+
+    /// Replace the result line of one test of the fixture's UAT file.
+    fn record_as(root: &Path, test: &str, result: &str) {
         let path = root.join(UAT);
         let mut text = std::fs::read_to_string(&path).unwrap();
-        for test in tests {
-            let (head, old) = match *test {
-                "2" => ("### 2. Saving a note\n", "result: pending\n"),
-                _ => ("### 3. Deleting a note\n", "result: [pending]\n"),
-            };
-            let at = text.find(head).unwrap();
-            let rel = text[at..].find(old).unwrap();
-            text.replace_range(
-                at + rel..at + rel + old.len(),
-                "result: skipped\nreason: Deferred follow-up: will not do.\n",
-            );
-        }
+        let (head, old) = match test {
+            "2" => ("### 2. Saving a note\n", "result: pending\n"),
+            _ => ("### 3. Deleting a note\n", "result: [pending]\n"),
+        };
+        let at = text.find(head).unwrap();
+        let rel = text[at..].find(old).unwrap();
+        text.replace_range(at + rel..at + rel + old.len(), result);
         std::fs::write(&path, text).unwrap();
     }
 
@@ -924,6 +943,25 @@ mod tests {
         assert!(ctx.settle_pending.expire(since + LINGER));
         assert!(ctx.settle_pending.is_empty());
         assert!(!stack.text(&ctx, 100).contains("\u{2713}"));
+    }
+
+    #[test]
+    fn a_check_that_moved_to_another_lane_claims_nothing() {
+        for (result, lane) in [("issue", Lane::Fix), ("blocked", Lane::Blocked)] {
+            let (_dir, root) = temp_fixture("uat-pending");
+            let (mut ctx, stack) = settled_in_inbox(&root);
+            record(&root, &["2"]);
+            record_as(&root, "3", &format!("result: {result}\n"));
+            reread(&mut ctx, &root);
+            let moved = ctx.owner_digest(ALIAS).unwrap().groups.iter().any(|group| {
+                group.lane == lane && group.items.iter().any(|item| item.id == "01-UAT.md#3")
+            });
+            assert!(moved, "{result}: the check is open in the {lane:?} lane");
+            assert!(refresh_at(&mut ctx, ALIAS, 9), "{result}");
+            assert!(ctx.settle_pending.is_empty(), "{result}: the badge goes");
+            let text = stack.text(&ctx, 100);
+            assert!(!text.contains('\u{2713}'), "{result}:\n{text}");
+        }
     }
 
     #[test]
