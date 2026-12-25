@@ -13417,15 +13417,10 @@ fn build_defaults_entries(
     push(cat, "milestone_branch_template", v, k, false, ConfigHelp::new(
         "Name pattern for a milestone branch, with {milestone} and {slug} substituted, e.g. gsd/{milestone}-{slug}.",
     ));
-    let qbt_proj = pgit
-        .and_then(|g| g.quick_branch_template.as_ref())
-        .map(|v| v.to_string());
-    let (qbt_val, qbt_kind) = match qbt_proj {
-        Some(s) => (s, ConfigValueKind::String),
-        None => (
-            "(unset)".to_string(),
-            ConfigValueKind::Unset(Box::new(ConfigValueKind::String)),
-        ),
+    let (qbt_val, qbt_kind) = match pgit.and_then(|g| g.quick_branch_template.as_ref()) {
+        // An edit starts from this text and would store any other shape as text.
+        Some(v) if !v.is_string() => opt_json_readonly("git.quick_branch_template", Some(v)),
+        template => opt_str(template.and_then(|v| v.as_str())),
     };
     push(cat, "quick_branch_template", qbt_val, qbt_kind, false, ConfigHelp::new(
         "Optional name pattern, with {slug} substituted, for a quick task's branch; unset keeps quick work here.",
@@ -28187,6 +28182,31 @@ mod tests {
         cache.defaults_config = Some(config);
         cache.defaults_selected = idx;
         (ctx, idx)
+    }
+
+    #[test]
+    fn an_unchanged_edit_of_the_branch_template_changes_nothing() {
+        const KEY: &str = "quick_branch_template";
+        let text = r#"{"git":{"quick_branch_template":"gsd/quick-{slug}"}}"#;
+        let config = crate::state_reader::config_json::parse_gsd_config(text).unwrap();
+        let (mut ctx, idx) = ctx_on_config_row(config, KEY);
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        assert_eq!(ctx.view_cache[TEST_ALIAS].defaults_editing, Some(idx));
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        let cache = &ctx.view_cache[TEST_ALIAS];
+        assert_eq!(cache.defaults_editing, None);
+        assert_eq!(
+            serde_json::to_value(cache.defaults_config.as_ref().unwrap()).unwrap(),
+            serde_json::from_str::<serde_json::Value>(text).unwrap()
+        );
+
+        let text = r#"{"git":{"quick_branch_template":["a","b"]}}"#;
+        let config = crate::state_reader::config_json::parse_gsd_config(text).unwrap();
+        let entry = &build_defaults_entries(&config)[idx];
+        assert_eq!(entry.key, KEY);
+        assert!(matches!(entry.kind, ConfigValueKind::ReadOnly));
+        assert_eq!(entry.value, r#"["a","b"]"#);
     }
 
     /// GSD takes only these values, so a typed one could be refused or do nothing.
