@@ -8,7 +8,7 @@
 mod common;
 
 use common::pty::{App, Fifo, Setup};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Far less than the blocked work takes, which is forever, and enough for a busy machine.
 const SOON: Duration = Duration::from_secs(20);
@@ -32,15 +32,21 @@ fn a_file_view_that_is_still_reading_does_not_hold_the_app() {
     quits_cleanly(&mut app);
 }
 
+/// Project files are read without blocking, so a pipe in the place of one is no work that
+/// hangs.
 #[test]
-fn a_project_that_is_still_loading_does_not_hold_the_app() {
+fn a_state_file_that_is_a_pipe_does_not_hold_the_app() {
     let mut setup = Setup::new();
     let state = setup.project("a").join("STATE.md");
     std::fs::remove_file(&state).unwrap();
     let file = Fifo::new(&state);
     let mut app = setup.start(&[]);
-    let _blocked = app.type_until(&[], "reading STATE.md", || file.reader_is_blocked());
+    app.wait_until_it_runs();
     quits_cleanly(&mut app);
+    assert!(
+        file.reader_is_blocked().is_none(),
+        "somebody still reads it"
+    );
 }
 
 #[test]
@@ -117,9 +123,11 @@ fn ctrl_c_after_quitting_stops_a_hanging_hook() {
     let app_pid = pid(app.child.id() as i32);
     rustix::process::kill_process(app_pid, rustix::process::Signal::INT).unwrap();
     assert_eq!(app.exit().code(), Some(130), "{}", app.log());
-    assert!(
-        rustix::process::test_kill_process_group(pid(hook)).is_err(),
-        "the hook is still running"
-    );
+    // A killed process is there until its new parent has collected it.
+    let deadline = Instant::now() + SOON;
+    while rustix::process::test_kill_process_group(pid(hook)).is_ok() {
+        assert!(Instant::now() < deadline, "the hook is still running");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert!(!new.exists());
 }
