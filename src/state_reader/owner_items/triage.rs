@@ -15,7 +15,7 @@
 //!   next: those that close a phase first, then the fewest checks, then the newest.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{gate, Kind, Lane, OwnerDigest, OwnerGroup, Scope};
 use crate::state_reader::phase_num::{phase_key, same_phase};
@@ -145,23 +145,42 @@ pub fn triage_entries(digest: &OwnerDigest, fold_days: u32) -> Vec<TriageEntry> 
 /// What the folded entries hold.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StaleTotals {
+    /// Phases with stale UAT or VERIFICATION work, each once over its lanes, plus
+    /// every other entry.
     pub entries: usize,
+    /// The work items of the entries; a file that cannot be read is one.
     pub items: usize,
     /// A folded entry is not a UAT or VERIFICATION one, so its count is not checks.
     pub non_check: bool,
 }
 
-/// The totals of the folded entries among `entries`.
+/// The totals of the folded entries among `entries`, which belong to **one project**:
+/// two projects can both have a phase 3, so several projects are summed.
 pub fn stale_totals<'a>(entries: impl IntoIterator<Item = &'a TriageEntry>) -> StaleTotals {
     let mut totals = StaleTotals::default();
+    let mut phases: HashSet<(Option<&str>, String)> = HashSet::new();
     for entry in entries.into_iter().filter(|entry| entry.folded) {
-        totals.entries += 1;
-        totals.items += entry.group.counts.checks;
-        if !matches!(entry.group.kind, Kind::Uat | Kind::Verification) {
+        let group = &entry.group;
+        totals.items += gate::lane_items(group);
+        if matches!(group.kind, Kind::Uat | Kind::Verification) {
+            phases.insert((group.workstream.as_deref(), phase_key(&group.phase)));
+        } else {
+            totals.entries += 1;
             totals.non_check = true;
         }
     }
+    totals.entries += phases.len();
     totals
+}
+
+impl std::iter::Sum for StaleTotals {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::default(), |sum, one| Self {
+            entries: sum.entries + one.entries,
+            items: sum.items + one.items,
+            non_check: sum.non_check || one.non_check,
+        })
+    }
 }
 
 /// Whether the entry ranks among the ones that close a phase.
@@ -476,6 +495,37 @@ mod tests {
             Some(200),
         )]);
         assert!(stale_totals(&triage_entries(&d, 90)).non_check);
+    }
+
+    #[test]
+    fn a_stale_phase_counts_once_over_its_lanes() {
+        let old = |lane, kind, ws, phase| aged(group(lane, kind, ws, phase, 1), Some(200));
+        let entries = |groups| stale_totals(&triage_entries(&digest(groups), 90)).entries;
+        let mut groups = vec![
+            old(Lane::Test, Kind::Uat, None, "7"),
+            old(Lane::Fix, Kind::Verification, None, "07"),
+        ];
+        assert_eq!(entries(groups.clone()), 1);
+        groups.push(old(Lane::Test, Kind::Uat, Some("market"), "7"));
+        assert_eq!(
+            entries(groups.clone()),
+            2,
+            "a workstream has its own phases"
+        );
+        groups.push(old(Lane::Decide, Kind::Debug, None, ""));
+        groups.push(old(Lane::Decide, Kind::Debug, None, ""));
+        assert_eq!(entries(groups), 4, "each debug session is one");
+    }
+
+    #[test]
+    fn a_stale_file_that_cannot_be_read_counts_as_one_check() {
+        let mut broken = aged(
+            group(Lane::Fix, Kind::Verification, None, "1", 0),
+            Some(200),
+        );
+        broken.counts.unreadable = 1;
+        let totals = stale_totals(&triage_entries(&digest(vec![broken]), 90));
+        assert_eq!((totals.items, totals.entries), (1, 1));
     }
 
     fn actions(projects: &[(&str, Vec<OwnerGroup>)], limit: usize) -> Vec<(String, String)> {

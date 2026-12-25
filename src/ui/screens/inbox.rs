@@ -31,9 +31,7 @@ use super::settle_pending;
 use super::settle_popup::SettleStopScreen;
 use super::{AppContext, Screen, ScreenAction};
 use crate::inbox::phase_key;
-use crate::state_reader::owner_items::{
-    is_owner_row, stale_totals, triage_entries, Lane, StaleTotals,
-};
+use crate::state_reader::owner_items::{stale_totals, triage_entries, Lane, StaleTotals};
 use crate::ui::glyphs;
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -1527,6 +1525,7 @@ struct FoldTotals {
 fn fold_totals(ctx: &AppContext) -> FoldTotals {
     let fold_days = ctx.config.preferences.owner_fold_days();
     let mut totals = FoldTotals::default();
+    let mut stale = Vec::new();
     for alias in ctx.config.projects.keys() {
         let Some(digest) = ctx.owner_digest(alias) else {
             continue;
@@ -1535,19 +1534,13 @@ fn fold_totals(ctx: &AppContext) -> FoldTotals {
         totals.old_debt += old;
         totals.old_projects += usize::from(old > 0);
         totals.old_unit_items |= digest.archived.decide > 0;
-        let stale = stale_totals(
-            triage_entries(digest, fold_days)
-                .iter()
-                .filter(|entry| is_owner_row(&entry.group)),
-        );
-        totals.stale.entries += stale.entries;
-        totals.stale.items += stale.items;
-        totals.stale.non_check |= stale.non_check;
+        stale.push(stale_totals(&triage_entries(digest, fold_days)));
         totals.acknowledged += owner_block::acknowledged_files(digest);
         totals.todos += digest.hidden.todos;
         totals.todo_projects += usize::from(digest.hidden.todos > 0);
         totals.todos_unreadable += usize::from(digest.hidden.todos_unreadable);
     }
+    totals.stale = stale.into_iter().sum();
     totals
 }
 

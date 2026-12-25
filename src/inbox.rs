@@ -283,7 +283,7 @@ pub fn build_document(entries: &[ProjectEntry], filters: &Filters, fold_days: u3
             })
         })
         .collect();
-    let stale = stale_totals(triaged.iter().flatten());
+    let stale: StaleTotals = triaged.iter().map(stale_totals).sum();
     let read = || entries.iter().filter(|entry| entry.error.is_none());
     let sum =
         |count: fn(&OwnerDigest) -> usize| read().map(|entry| count(&entry.digest)).sum::<usize>();
@@ -1020,22 +1020,21 @@ pub fn render_lanes(entries: &[ProjectEntry], filters: &Filters, fold_days: u32)
     let mut out = vec![totals_line(entries)];
 
     let mut rows: Vec<LaneRow> = Vec::new();
-    let mut folded: Vec<TriageEntry> = Vec::new();
+    let mut stale: Vec<StaleTotals> = Vec::new();
     for project in &read {
-        for entry in triage_entries(&project.digest, fold_days) {
-            if !is_owner_row(&entry.group) || !filters.lists_group(&entry.group) {
-                continue;
-            }
-            if entry.folded {
-                folded.push(entry);
-            } else {
-                rows.push(LaneRow {
+        let mut listed = triage_entries(&project.digest, fold_days);
+        listed.retain(|entry| is_owner_row(&entry.group) && filters.lists_group(&entry.group));
+        stale.push(stale_totals(&listed));
+        rows.extend(
+            listed
+                .into_iter()
+                .filter(|entry| !entry.folded)
+                .map(|entry| LaneRow {
                     project,
                     alias: alias_of(project),
                     entry,
-                });
-            }
-        }
+                }),
+        );
     }
     let location = |a: &LaneRow, b: &LaneRow| {
         (
@@ -1157,7 +1156,7 @@ pub fn render_lanes(entries: &[ProjectEntry], filters: &Filters, fold_days: u32)
         }
     }
 
-    let stale = stale_totals(folded.iter());
+    let stale: StaleTotals = stale.into_iter().sum();
     let folds = fold_lines(&read, filters, Some((&stale, fold_days)));
     if !folds.is_empty() {
         out.push(String::new());
@@ -1734,7 +1733,7 @@ pub fn render_digest(entries: &[ProjectEntry], fold_days: u32) -> String {
         block.extend(collapsed_block(&rows));
         block
     };
-    let stale = stale_totals(triaged.iter().flat_map(|(_, list)| list.iter()));
+    let stale: StaleTotals = triaged.iter().map(|(_, list)| stale_totals(list)).sum();
     let mut folds = fold_lines(&read, &Filters::default(), Some((&stale, fold_days)));
     let failed: Vec<String> = entries
         .iter()
@@ -2230,6 +2229,21 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("test 1"), "{text}");
+    }
+
+    #[test]
+    fn the_same_stale_phase_in_two_projects_is_two_phases() {
+        let old = || vec![fresh(group(Lane::Test), "3", Some(200))];
+        let fleet = [named("alpha", old()), named("beta", old())];
+        let filters = Filters::default();
+        for text in [
+            render_digest(&fleet, 90),
+            render_lanes(&fleet, &filters, 90),
+        ] {
+            assert!(text.contains("in 2 phases older than 90 d"), "{text}");
+        }
+        let document = build_document(&fleet, &filters, 90);
+        assert_eq!(document["summary"]["stale_folded"]["entries"], 2);
     }
 
     #[test]

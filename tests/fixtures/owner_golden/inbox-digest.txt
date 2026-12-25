@@ -15,7 +15,7 @@ NEXT
   labels      test  ph 01         Pricing       7 checks  4 d  /gsd-verify-work 01  4 decision?
 
 Old debt: 16 checks in 2 projects (archived milestones)
-Stale: 33 checks in 14 phases older than 90 d
+Stale: 33 checks in 11 phases older than 90 d
 Acknowledged: 1 file
 Deferred: 200 items
 
