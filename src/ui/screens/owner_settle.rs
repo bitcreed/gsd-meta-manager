@@ -83,8 +83,6 @@ pub const PARSE_NOTICE_SENTENCE: &str =
     " The extra text notice concerns only the phase argument; this still applies.";
 /// The most characters of a check name or file name in the instruction (D-08).
 pub const NAME_MAX_CHARS: usize = 80;
-/// The most check numbers of one file listed before `all N open tests` (D-08).
-pub const LIST_MAX_NUMBERS: usize = 20;
 
 /// What the owner decides about the checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,8 +428,37 @@ pub fn settle_target_for(
     })
 }
 
+/// The check numbers of one file as a list, in their order, with every run of three or
+/// more consecutive ones as a range: `1-3, 5, 7a, 8-10`. Only a number written the way it
+/// counts can be in a range: `07` and `7a` stay as the file has them.
+fn number_list(numbers: &[&str]) -> String {
+    let counted = |text: &str| -> Option<u64> {
+        let number: u64 = text.parse().ok()?;
+        (number.to_string() == text).then_some(number)
+    };
+    let follows = |pair: &[&str]| {
+        counted(pair[0])
+            .and_then(|number| number.checked_add(1))
+            .is_some_and(|next| counted(pair[1]) == Some(next))
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut rest = numbers;
+    while let Some(first) = rest.first() {
+        let run = 1 + rest.windows(2).take_while(|pair| follows(pair)).count();
+        if run >= 3 {
+            parts.push(format!("{first}-{}", rest[run - 1]));
+        } else {
+            parts.extend(rest[..run].iter().map(|&number| number.to_owned()));
+        }
+        rest = &rest[run..];
+    }
+    parts.join(", ")
+}
+
 /// How the instruction names the checks (`R`): one check as `test 2 (\u{201c}name\u{201d})
-/// in FILE`, a phase as its files in row order, each with its numbers.
+/// in FILE`, a phase as its files in row order, each with its numbers. Every number is
+/// named, however many there are: the file can hold open checks of other lanes, which a
+/// count or `all open tests` would cover too.
 pub fn target_text(target: &SettleTarget) -> String {
     if let (SettleScope::Check(_), Some(check)) = (&target.scope, target.checks.first()) {
         let name = if check.name.is_empty() {
@@ -453,12 +480,8 @@ pub fn target_text(target: &SettleTarget) -> String {
         .iter()
         .map(|(file, noun, numbers)| {
             let plural = if *noun == "test" { "tests" } else { "items" };
-            if numbers.len() > LIST_MAX_NUMBERS {
-                format!("all {} open {plural} in {file}", numbers.len())
-            } else {
-                let noun = if numbers.len() == 1 { noun } else { plural };
-                format!("{noun} {} in {file}", numbers.join(", "))
-            }
+            let noun = if numbers.len() == 1 { noun } else { plural };
+            format!("{noun} {} in {file}", number_list(numbers))
         })
         .collect::<Vec<_>>()
         .join(" and ")
@@ -1700,29 +1723,77 @@ mod tests {
                 .count(),
             200
         );
+    }
 
-        // 20 numbers are listed, 21 become `all 21 open tests`.
-        for (n, want) in [(20usize, false), (21, true)] {
-            let mut group = base();
-            group.items = (0..n)
-                .map(|i| {
-                    let mut item = base().items[0].clone();
-                    item.id = format!("id{i}");
-                    item.test = Some((i + 1).to_string());
-                    item
-                })
-                .collect();
-            let t = lone(&group, None, false).unwrap();
-            let text = target_text(&t);
-            if want {
-                assert_eq!(text, "all 21 open tests in 24-UAT.md");
-            } else {
-                assert!(
-                    text.starts_with("tests 1, 2, 3") && text.contains(", 20 in 24-UAT.md"),
-                    "{text}"
-                );
-            }
+    /// `base` with one check per number, in this order.
+    fn group_of(numbers: &[&str]) -> OwnerGroup {
+        let mut group = base();
+        let model = group.items[0].clone();
+        group.items = numbers
+            .iter()
+            .enumerate()
+            .map(|(at, number)| {
+                let mut item = model.clone();
+                item.id = format!("id{at}");
+                item.test = Some((*number).to_owned());
+                item
+            })
+            .collect();
+        group
+    }
+
+    #[test]
+    fn a_phase_target_names_every_number_as_a_list_with_ranges() {
+        let up_to = |n: usize| (1..=n).map(|i| i.to_string()).collect::<Vec<_>>();
+        let (twenty, more) = (up_to(20), up_to(21));
+        let borrowed = |numbers: &[String]| -> String {
+            let numbers: Vec<&str> = numbers.iter().map(String::as_str).collect();
+            target_text(&lone(&group_of(&numbers), None, false).unwrap())
+        };
+        assert_eq!(borrowed(&twenty), "tests 1-20 in 24-UAT.md");
+        assert_eq!(borrowed(&more), "tests 1-21 in 24-UAT.md");
+        let cases: [(&[&str], &str); 6] = [
+            (&["2", "3"], "tests 2, 3"),
+            (
+                &["1", "2", "3", "5", "7a", "8", "9", "10"],
+                "tests 1-3, 5, 7a, 8-10",
+            ),
+            // Not written the way they count, so they stay as the file has them.
+            (&["07", "08", "09"], "tests 07, 08, 09"),
+            // The order of the row is kept.
+            (&["4", "5", "6", "1", "2"], "tests 4-6, 1, 2"),
+            (&["3", "2", "1"], "tests 3, 2, 1"),
+            (&["4"], "test 4"),
+        ];
+        for (numbers, want) in cases {
+            let target = lone(&group_of(numbers), None, false).unwrap();
+            assert_eq!(target_text(&target), format!("{want} in 24-UAT.md"));
         }
+    }
+
+    /// The file has open checks in two lanes: the instruction names those of the row only.
+    #[test]
+    fn a_blocked_check_between_the_chosen_ones_is_not_named() {
+        let numbers: Vec<String> = (1..=22).map(|i| i.to_string()).collect();
+        let numbers: Vec<&str> = numbers.iter().map(String::as_str).collect();
+        let mut test = group_of(&numbers);
+        let mut blocked = test.clone();
+        blocked.lane = Lane::Blocked;
+        blocked.items = vec![test.items.remove(12)];
+        let digest = OwnerDigest {
+            groups: vec![test.clone(), blocked],
+            ..OwnerDigest::default()
+        };
+        let state = ProjectState::default();
+        let key = GroupKey::of(&test);
+        let target = settle_target_for(ALIAS, &state, &digest, &key, None, 90, false).unwrap();
+        let want = "tests 1-12, 14-22 in 24-UAT.md";
+        assert_eq!(target_text(&target), want);
+        let prompt = prompt(&target, &choice(Outcome::WontDo, "no device"));
+        assert!(
+            prompt.contains(&format!("The user will not perform {want}. ")),
+            "{prompt}"
+        );
     }
 
     #[test]
@@ -1770,10 +1841,7 @@ mod tests {
                 order[0] == 0,
                 "files follow the row's part order: {text}"
             );
-            assert!(
-                text.contains("tests 1, 2, 3, 4, 5, 6 in 24-UAT.md"),
-                "{text}"
-            );
+            assert!(text.contains("tests 1-6 in 24-UAT.md"), "{text}");
             assert!(text.contains("item 1 in 24-VERIFICATION.md"), "{text}");
             assert_eq!(
                 text.matches(" and ").count(),
@@ -2103,7 +2171,7 @@ mod tests {
         assert_eq!(phase.checks.len(), 7);
         assert_eq!(
             prompt(&phase, &move_choice("", sync())),
-            "/gsd-verify-work 01 The user moves tests 1, 2, 3, 4, 5, 6, 7 in 01-UAT.md to phase 02 \u{201c}Sync\u{201d}. Resume the UAT session of phase 01 without restarting it and record each of them as result: skipped, reason: Deferred follow-up: moved to phase 02. They must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 02 Sync: rerun 7 checks from phase 01\u{201d}, so they come up again when phase 02 runs. Do not promote them to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete. The extra text notice concerns only the phase argument; this still applies."
+            "/gsd-verify-work 01 The user moves tests 1-7 in 01-UAT.md to phase 02 \u{201c}Sync\u{201d}. Resume the UAT session of phase 01 without restarting it and record each of them as result: skipped, reason: Deferred follow-up: moved to phase 02. They must not block phase 01. Then add one todo as /gsd-capture does, titled \u{201c}Phase 02 Sync: rerun 7 checks from phase 01\u{201d}, so they come up again when phase 02 runs. Do not promote them to the 999.x backlog. Stop after uat.complete-session once the UAT file and any todo are committed. Do not dispatch the verify:post hooks, do not regenerate or edit the verification report, and do not run the phase transition or mark phase 01 complete. The extra text notice concerns only the phase argument; this still applies."
         );
         let id = ctx.owner_digest(ALIAS).unwrap().groups[0].items[3]
             .id
