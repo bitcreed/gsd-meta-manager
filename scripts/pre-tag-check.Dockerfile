@@ -39,11 +39,10 @@ RUN apt-get update -qq \
  && rm -rf /var/lib/apt/lists/*
 
 # Rust. `stable` with clippy covers gates 3-5 and 7 (gate 7's foreign rustup
-# targets are added in the LAST layer below); the 1.89.0 pin is here so gate 2
-# — the MSRV gate — can actually run in the container instead of SKIPPING.
-# 1.89.0 MIRRORS THE `toolchain` INPUT of release.yml's msrv job. If the
-# manifest's rust-version floor moves, BOTH move: this line and that input. Gate 2 derives the floor from cargo metadata, so it will report the
-# mismatch as a SKIP rather than silently certifying the wrong floor.
+# targets are added in the LAST layer below); the 1.89.0 pin is for gate 2, the
+# MSRV gate. It MIRRORS THE `toolchain` INPUT of release.yml's msrv job. If the
+# manifest's rust-version floor moves, BOTH move: this pin and that input. Gate 2
+# derives the floor from cargo metadata and fails when either was forgotten.
 #
 # RUSTUP_HOME/CARGO_HOME live under /usr/local and are world-writable because
 # the gate run passes the INVOKING user's uid through (see below), which is not

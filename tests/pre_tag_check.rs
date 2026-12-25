@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
-//! `scripts/pre-tag-check.sh` on a fake container runtime: how a container run is
-//! stopped, what it leaves behind and when it is refused. Nothing here builds an image,
-//! starts a container or compiles.
+//! `scripts/pre-tag-check.sh` on a fake container runtime and fake Rust tools: how a
+//! container run is stopped, what it leaves behind, when it is refused, and which
+//! toolchains it accepts. Nothing here builds an image, starts a container or compiles.
 //!
 //! Each test runs a copy of the script beside copies of its Dockerfile and release.yml,
 //! because the script finds both from its own location.
@@ -74,6 +74,30 @@ rm -f "$state/running"
 exit 137
 "#;
 
+/// The floor that the fake `cargo metadata` reports.
+const FLOOR: &str = "1.89";
+
+const FAKE_CARGO: &str = r#"#!/usr/bin/env bash
+case "$*" in
+metadata*) echo '{"packages":[{"version":"1.2.3","rust_version":"1.89"}]}' ;;
+"clippy --version") echo "clippy 0.1.97 (fake)" ;;
+esac
+"#;
+
+const FAKE_RUSTC: &str = "#!/bin/sh\necho 'rustc 1.97.0 (fake)'\n";
+
+const FAKE_RUSTUP: &str = r#"#!/usr/bin/env bash
+case "$*" in
+"toolchain list")
+	echo "stable-x86_64-unknown-linux-gnu (default)"
+	[ -e "$FAKE_STATE/no-floor" ] || echo "1.89.0-x86_64-unknown-linux-gnu"
+	;;
+"target list --installed")
+	sed -n 's/^ *- target: //p' .github/workflows/release.yml
+	;;
+esac
+"#;
+
 struct Bench {
     dir: TempDir,
 }
@@ -104,6 +128,31 @@ impl Bench {
         }
         bench.tool("fake-runtime", FAKE_RUNTIME);
         bench
+    }
+
+    /// Run the gates themselves on fake tools, as the inner run of the container does or
+    /// as a bare run. `None` where `jq` is missing, except on CI.
+    fn run_gates(&self, in_container: bool) -> Option<Finished> {
+        if Command::new("jq").arg("--version").output().is_err() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "jq is not runnable on a CI host; the gates cannot run"
+            );
+            println!("SKIP: jq is not runnable here");
+            return None;
+        }
+        self.tool("cargo", FAKE_CARGO);
+        self.tool("rustc", FAKE_RUSTC);
+        self.tool("rustup", FAKE_RUSTUP);
+        let mut command = self.command(&[]);
+        if in_container {
+            let logs = self.path("logs");
+            fs::create_dir_all(&logs).unwrap();
+            command
+                .env("PRE_TAG_CHECK_IN_CONTAINER", "1")
+                .env("PRE_TAG_LOG_DIR", logs);
+        }
+        Some(self.start_command(command).finish())
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -167,10 +216,13 @@ impl Bench {
     }
 
     fn start(&self, args: &[&str]) -> Run<'_> {
+        self.start_command(self.command(args))
+    }
+
+    fn start_command(&self, mut command: Command) -> Run<'_> {
         let out = File::create(self.path("out")).unwrap();
         let err = out.try_clone().unwrap();
-        let child = self
-            .command(args)
+        let child = command
             .stdout(out)
             .stderr(err)
             .spawn()
@@ -433,6 +485,15 @@ fn the_gate_logs_of_a_container_run_are_on_the_host() {
     assert_eq!(silent.log_folders(), Vec::<PathBuf>::new());
 }
 
+/// The line of gate 2 in the summary.
+fn gate_2(ended: &Finished) -> &str {
+    ended
+        .text
+        .lines()
+        .find(|line| line.starts_with("  gate 2 "))
+        .unwrap_or_else(|| panic!("no gate 2 in:\n{}", ended.text))
+}
+
 #[test]
 fn the_stable_toolchain_of_the_image_is_at_most_a_day_old() {
     let bench = Bench::new();
@@ -465,4 +526,96 @@ fn the_stable_toolchain_of_the_image_is_at_most_a_day_old() {
         .expect("the image installs stable");
     assert_eq!(instructions[install - 1], "ARG RUST_STABLE_STAMP");
     assert!(instructions[install].contains("${RUST_STABLE_STAMP"));
+}
+
+#[test]
+fn a_missing_floor_toolchain_fails_inside_the_container_and_is_skipped_outside() {
+    for (floor_installed, in_container, status, code) in [
+        (false, true, "FAILED", 1),
+        (false, false, "SKIPPED", 0),
+        (true, true, "PASS", 0),
+        (true, false, "PASS", 0),
+    ] {
+        let bench = Bench::new();
+        if !floor_installed {
+            bench.switch("no-floor");
+        }
+        let Some(ended) = bench.run_gates(in_container) else {
+            return;
+        };
+        let context = format!("container: {in_container}\n{}", ended.text);
+        assert!(gate_2(&ended).contains(status), "{context}");
+        assert_eq!(ended.status.code(), Some(code), "{context}");
+        assert!(ended.text.contains("rustc 1.97.0 (fake)"), "{context}");
+        assert!(ended.text.contains("clippy 0.1.97 (fake)"), "{context}");
+        // The logs go where the dispatch asked for them.
+        let log = bench.path("logs/gate4-test.log");
+        assert_eq!(log.is_file(), in_container, "{context}");
+    }
+}
+
+#[test]
+fn a_msrv_job_on_another_toolchain_fails_gate_2() {
+    const SHA: &str = "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master";
+    let step = |uses: &str, with: &str| {
+        format!("      - name: Install the toolchain\n        uses: {uses}\n{with}\n")
+    };
+    let input = |line: &str| format!("        with:\n          {line}\n");
+    // The steps of the job, and what gate 2 names when it fails.
+    let cases = [
+        (step(SHA, &input("toolchain: 1.89.0")), None),
+        (step(SHA, &input("toolchain: \"1.89\" # the floor")), None),
+        (step("dtolnay/rust-toolchain@1.89.0", ""), None),
+        (step("dtolnay/rust-toolchain@1.88.0", ""), Some("1.88.0")),
+        (step(SHA, &input("toolchain: 1.88.0")), Some("1.88.0")),
+        // The input wins over the ref.
+        (
+            step("dtolnay/rust-toolchain@1.89.0", &input("toolchain: '1.90'")),
+            Some("1.90"),
+        ),
+        // 1.8 is not 1.89.
+        (step(SHA, &input("toolchain: 1.8")), Some("1.8")),
+        (step(SHA, &input("components: clippy")), Some("none")),
+        (step(SHA, &input("# toolchain: 1.89.0")), Some("none")),
+        // An input of another step is not the toolchain.
+        (
+            step(SHA, "") + &step("other/action@v1", &input("toolchain: 1.89.0")),
+            Some("none"),
+        ),
+        (step("actions/checkout@v7", ""), Some("none")),
+    ];
+    let as_it_is = [(None, None)];
+    let changed = cases.map(|(steps, wrong)| (Some(steps), wrong));
+    for (steps, wrong) in as_it_is.into_iter().chain(changed) {
+        let bench = Bench::new();
+        if let Some(steps) = &steps {
+            let path = bench.path("repo/.github/workflows/release.yml");
+            let yml = fs::read_to_string(&path).unwrap();
+            let (before, job) = yml.split_once("  msrv:\n").unwrap();
+            let (_, after) = job.split_once("  cross-target-check:\n").unwrap();
+            let job = format!("    runs-on: ubuntu-24.04\n    steps:\n{steps}");
+            fs::write(
+                &path,
+                format!("{before}  msrv:\n{job}\n  cross-target-check:\n{after}"),
+            )
+            .unwrap();
+        }
+        let Some(ended) = bench.run_gates(false) else {
+            return;
+        };
+        let context = format!("{steps:?}\n{}", ended.text);
+        let gate = gate_2(&ended);
+        match wrong {
+            None => {
+                assert!(gate.contains("PASS"), "{context}");
+                assert_eq!(ended.status.code(), Some(0), "{context}");
+            }
+            Some(found) => {
+                assert!(gate.contains("FAILED"), "{context}");
+                let reason = format!("msrv job installs {found}, the floor is {FLOOR}");
+                assert!(gate.contains(&reason), "{context}");
+                assert_eq!(ended.status.code(), Some(1), "{context}");
+            }
+        }
+    }
 }

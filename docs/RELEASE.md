@@ -55,7 +55,7 @@ be taken back. Do all of the following before creating the tag, in this order.
 | Gate | What it runs |
 |---|---|
 | 1 | the tag matches the version in `Cargo.toml` |
-| 2 | `cargo check --all-targets --locked` on the declared `rust-version` |
+| 2 | `cargo check --all-targets --locked` on the declared `rust-version`, which must also be the toolchain of the `msrv` job. When the floor moves, change that job and the pin in `scripts/pre-tag-check.Dockerfile` with it |
 | 3 | `cargo build --release --locked` |
 | 4 | `cargo test --locked --no-fail-fast` |
 | 5 | `cargo clippy --locked --all-targets -- -D warnings` |

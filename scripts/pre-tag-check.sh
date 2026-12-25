@@ -97,7 +97,10 @@ Runs, locally, the gates that .github/workflows/release.yml runs on a tag push.
 
 Gates (run order):
   1  tag / Cargo.toml version   hard-stops on disagreement
-  2  MSRV check                 cargo check on the declared rust-version floor
+  2  MSRV check                 cargo check on the declared rust-version floor, and
+                                release.yml's msrv job must install that floor. A
+                                bare run without the floor's toolchain is SKIPPED;
+                                inside --container that is FAILED.
   3  cargo build --release --locked
   4  cargo test --locked --no-fail-fast
   5  cargo clippy --locked --all-targets -- -D warnings
@@ -374,6 +377,49 @@ xt_load() {
 		return 1
 	fi
 	return 0
+}
+
+# Prints the toolchain that release.yml's msrv job installs, for gate 2: of its last
+# dtolnay/rust-toolchain step the `toolchain` input, else the ref when that names a
+# version or a channel (a commit does not). Prints nothing when there is none, or
+# when `with:` is not written as a block. Comments are skipped, as above.
+msrv_job_toolchain() {
+	awk '
+function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+function val(s, q) {
+	sub(/[ \t]#.*$/, "", s); s = trim(s); q = substr(s, 1, 1)
+	if (length(s) >= 2 && (q == "\"" || q == "\047") && substr(s, length(s), 1) == q) s = substr(s, 2, length(s) - 2)
+	return s
+}
+function end_step() {
+	if (ref != "") {
+		if (input != "") found = input
+		else if (flow || (length(ref) == 40 && ref !~ /[^0-9a-f]/)) found = ""
+		else found = ref
+	}
+	ref = ""; input = ""; flow = 0; withind = -1
+}
+BEGIN { injob = 0; stepind = -1; withind = -1; found = ""; ref = ""; input = ""; flow = 0 }
+{
+	t = trim($0)
+	if (t == "" || substr(t, 1, 1) == "#") next
+	match($0, /^ */); ind = RLENGTH
+	if (ind <= 2) { injob = ($0 ~ /^  msrv:[ \t\r]*$/); next }
+	if (!injob) next
+	if (substr(t, 1, 2) == "- " && (stepind < 0 || ind == stepind)) {
+		end_step(); stepind = ind
+		t = substr(t, 3); match(t, /^ */); ind += 2 + RLENGTH; t = trim(t)
+	}
+	c = index(t, ":")
+	if (c == 0) next
+	k = substr(t, 1, c - 1); v = val(substr(t, c + 1))
+	if (withind >= 0 && ind <= withind) withind = -1
+	if (withind >= 0) { if (k == "toolchain") input = v }
+	else if (k == "uses" && index(v, "dtolnay/rust-toolchain@") == 1) ref = substr(v, 24)
+	else if (k == "with") { withind = ind; flow = (v != "") }
+}
+END { end_step(); print found }
+' "$1"
 }
 
 # ===========================================================================
@@ -1012,6 +1058,12 @@ fi
 # Mirrors the `msrv` job. The floor is DERIVED from cargo metadata's
 # rust_version — the same field that job reads — so it cannot go stale when the
 # floor moves.
+#
+# Inside the container a missing floor toolchain is FAILED, as a missing target is in
+# gate 7: the image pins that toolchain, so the pin is stale and a green run would
+# certify nothing about the msrv job. That job fails on its own stale toolchain
+# only after the tag is pushed, so this gate compares it with the floor too, in both
+# modes and whatever the compile check said.
 # ---------------------------------------------------------------------------
 section "GATE 2 — MSRV (declared floor compiles)"
 MANIFEST_MSRV=$(printf '%s' "$CARGO_META" | jq -r '.packages[0].rust_version' 2>/dev/null)
@@ -1023,7 +1075,7 @@ if [ -z "$MANIFEST_MSRV" ] || [ "$MANIFEST_MSRV" = "null" ]; then
 	G2_NOTE="Cargo.toml declares no rust-version"
 	echo "FAILED: Cargo.toml declares no [package] rust-version; there is no floor"
 	echo "        to certify. The msrv job in release.yml errors out on this too."
-elif ! command -v rustup >/dev/null 2>&1; then
+elif ! command -v rustup >/dev/null 2>&1 && [ -z "${PRE_TAG_CHECK_IN_CONTAINER:-}" ]; then
 	G2_STATUS="SKIPPED"
 	G2_NOTE="rustup not on PATH"
 	echo "Declared floor: $MANIFEST_MSRV"
@@ -1043,7 +1095,13 @@ else
 	# Detection here is read-only: `rustup toolchain list` and nothing else.
 	FLOOR_ESCAPED=$(printf '%s' "$MANIFEST_MSRV" | sed -E 's/\./\\./g')
 	MSRV_TOOLCHAIN=$(rustup toolchain list 2>/dev/null | awk '{print $1}' | grep -E "^${FLOOR_ESCAPED}([.-]|$)" | head -1)
-	if [ -z "$MSRV_TOOLCHAIN" ]; then
+	if [ -z "$MSRV_TOOLCHAIN" ] && [ -n "${PRE_TAG_CHECK_IN_CONTAINER:-}" ]; then
+		G2_STATUS="FAILED"
+		G2_NOTE="the image has no toolchain for floor $MANIFEST_MSRV"
+		echo "FAILED: this image has no toolchain for the declared floor $MANIFEST_MSRV. When the"
+		echo "        floor moves, change the pin in scripts/pre-tag-check.Dockerfile and the"
+		echo "        \`toolchain\` input of the msrv job in release.yml with it."
+	elif [ -z "$MSRV_TOOLCHAIN" ]; then
 		G2_STATUS="SKIPPED"
 		G2_NOTE="no installed toolchain for floor $MANIFEST_MSRV"
 		echo
@@ -1060,6 +1118,20 @@ else
 			G2_STATUS="FAILED"
 			G2_NOTE="cargo +$MSRV_TOOLCHAIN check failed"
 		fi
+	fi
+fi
+
+if [ -n "$MANIFEST_MSRV" ] && [ "$MANIFEST_MSRV" != "null" ]; then
+	MSRV_JOB_TOOLCHAIN=$(msrv_job_toolchain "$XT_WORKFLOW")
+	# Major and minor, as the msrv job itself compares them.
+	if [ "$(printf '%s' "$MSRV_JOB_TOOLCHAIN" | cut -d. -f1,2)" = "$(printf '%s' "$MANIFEST_MSRV" | cut -d. -f1,2)" ]; then
+		echo "release.yml's msrv job installs $MSRV_JOB_TOOLCHAIN, which is the declared floor."
+	else
+		G2_STATUS="FAILED"
+		G2_NOTE="${G2_NOTE:+$G2_NOTE; }msrv job installs ${MSRV_JOB_TOOLCHAIN:-none}, the floor is $MANIFEST_MSRV"
+		echo "FAILED: the declared floor is $MANIFEST_MSRV, but the toolchain that the msrv job in"
+		echo "        release.yml installs is: ${MSRV_JOB_TOOLCHAIN:-none that this gate can read}."
+		echo "        That job would fail after the tag is pushed. Correct its \`toolchain\` input."
 	fi
 fi
 
