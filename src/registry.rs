@@ -61,43 +61,9 @@ pub enum AliasRefusal {
     },
 }
 
-/// **The ONE producer, so no consumer has to be named** (D-21-3, CR-01).
-///
-/// Every variant that embeds the refused candidate routes it through
-/// [`crate::text::display_identity`] first. That closes `src/main.rs:91` and
-/// `src/main.rs:359` — and every refusal echo added after this one — without
-/// this file, or that one, naming any of them. One producer beats three
-/// consumers, and beats a list of three consumers that will be four next round.
-///
-/// # The measurement that made this different from what the plan predicted
-///
-/// The plan expected these echoes to be emitting RAW invisible bytes. Measured
-/// with a scratch program against this toolchain, they were not:
-///
-/// ```text
-/// U+202E Cf                                  -> "demo\u{202e}"   survivors: []
-/// U+00AD Cf                                  -> "demo\u{ad}"     survivors: []
-/// U+E0041 Cf (tag)                           -> "demo\u{e0041}"  survivors: []
-/// U+180E Cf                                  -> "demo\u{180e}"   survivors: []
-/// U+FE0F Mn + Default_Ignorable              -> "demo\u{fe0f}"   survivors: []
-/// U+034F Mn + Default_Ignorable              -> "demo\u{34f}"    survivors: []
-/// U+E0100 Mn + Default_Ignorable (VS17)      -> "demo\u{e0100}"  survivors: []
-/// ```
-///
-/// `{alias:?}` — `str`'s `Debug` — already escaped every member of the class it
-/// was handed. So the harm here was never "an invisible character reaches the
-/// terminal through a refusal". It was subtler and is worth naming, because it
-/// is this phase's own recurring shape one level down: **the guarantee rested on
-/// `core::char::is_printable`, a standard-library table that no test in this
-/// tree pins, no doc in this tree names, that can move with a toolchain
-/// upgrade, and that is a SECOND spelling of a class this project already
-/// derives for itself in [`crate::text`].** Two spellings of one judgment is
-/// exactly the defect D-19-2 removed from `Alias::new`.
-///
-/// Escaping here replaces that accident with the project's own derived class, in
-/// the project's own notation (`U+202E`, not `\u{202e}`), and `{:?}` then adds
-/// nothing because the escaped form is ASCII. What a reader gets is one
-/// notation, produced by one predicate, certified by one test.
+/// Every variant that embeds the refused candidate escapes it through
+/// [`crate::text::display_identity`], so no caller has to. The `{:?}` around it only adds
+/// the quotes: what `str`'s own `Debug` escapes is up to the standard library.
 impl std::fmt::Display for AliasRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Bound once, above the match, so a variant added tomorrow cannot embed
@@ -157,138 +123,32 @@ impl std::fmt::Display for AliasRefusal {
     }
 }
 
-/// A registry key an OLDER build accepted, on its way to being removed.
+/// A registry key an older build accepted, on its way to being removed.
 ///
-/// **This type judges NOTHING, and that is its entire content** (D-17-3). It
-/// must accept exactly what an older build registered — invisible bytes,
-/// look-alike scripts, anything — because removal is the documented recovery
-/// route for precisely those entries and a removal that could not name them
-/// would make a bad entry permanent. [`Alias`] is the type for a value being
-/// CREATED; this is the type for a value being LOOKED UP and thrown away.
-///
-/// **What it buys is that ACCEPTING and ECHOING become two different questions
-/// the compiler asks separately** (21-21, T-21-21-03). Before it, the `Remove`
-/// arm bound a bare `String` and `println!("Removed project '{}'", alias)`
-/// compiled without anyone deciding anything; a bidi spoof through that line was
-/// measured by verification pass 8. The type has:
-///
-/// * **no `Display`** — so it cannot be interpolated at all,
-/// * **no `Into<Cow<str>>`, no `Deref`, no `AsRef<str>`** — so it cannot be
-///   coerced into one either,
-/// * exactly two accessors, each named after the question it answers:
-///   [`as_raw_for_lookup_only`](Self::as_raw_for_lookup_only) and
-///   [`escaped_for_display`](Self::escaped_for_display).
-///
-/// The raw accessor is deliberately unattractive to type. Reaching for it is a
-/// choice a reviewer can see in a diff, which is what a bare `String` never was.
-///
-/// # CORRECTION, 2026-08-27 (`21-23`, WR-04) — `{:?}` is a route the claim above does not close
-///
-/// **The sentence this corrects, quoted verbatim from the list above:**
-///
-/// > * **no `Display`** — so it cannot be interpolated at all,
-///
-/// That is true of [`std::fmt::Display`] and **false as written**, because
-/// `#[derive(Debug)]` sits immediately below it. `{key:?}` interpolates, and the
-/// derived `Debug` prints the RAW bytes — so a bidi override or a tag character
-/// in a legacy key reaches any log line, panic message, `anyhow` chain or
-/// derived `Debug` of a containing struct, which is the same Trojan Source route
-/// the `Display` absence was written to close. "Cannot be interpolated at all"
-/// should read "cannot be interpolated through `Display`".
-///
-/// **Two further things this type claimed that it could not certify, both now
-/// fixed elsewhere rather than here.** Its absent-trait list had no control that
-/// could go red — the only evidence was a compile error quoted in a comment at
-/// `src/main.rs`, and a comment cannot fail. [`crate::text::Untrusted`] is the
-/// general form of this shape, and
-/// `text::tests::an_untrusted_carrier_implements_none_of_the_string_conversions`
-/// asserts the three absences at RUNTIME, in both directions, observed red by
-/// planting the impls.
-///
-/// **The derive is deliberately NOT removed in this commit.** Removing it
-/// belongs with the promote — plan `21-24` demotes this type onto
-/// [`crate::text::Untrusted`], whose `Debug` is hand-written and prints the
-/// escaped form, and its two purpose-named accessors delegate. One change per
-/// commit, each with its own control: this commit corrects the CLAIM, `21-24`'s
-/// closes the ROUTE.
-///
-/// # CORRECTION, 2026-08-27 (`21-24`) — the route is closed and the promote has landed
-///
-/// **The sentence this corrects, quoted verbatim from the paragraph
-/// immediately above:**
-///
-/// > **The derive is deliberately NOT removed in this commit.**
-///
-/// It is removed in `21-24`'s. `#[derive(Debug)]` is gone, and the inner value
-/// is now a [`crate::text::Untrusted`] rather than a `String`, so `{key:?}` no
-/// longer resolves at all — and if a `Debug` were ever derived again it would
-/// print the CARRIER's hand-written impl, which is
-/// [`shown`](crate::text::Untrusted::shown). Measured before it was removed:
-/// `grep -rn "LegacyRegistryKey" src/ tests/` names 14 lines, of which the only
-/// non-doc ones are this definition, `from_argv` at `src/main.rs:158` and
-/// `remove_project`'s signature. **There was no `{:?}` consumer anywhere in
-/// `src/` or `tests/`**, so the cheapest correct answer is to let the field
-/// carry the property rather than to restate it in a hand-written impl.
-///
-/// **The trait list above is likewise no longer this doc's claim to make.** The
-/// withheld conversions — no `Display`, no `AsRef<str>`, no `Deref`, no
-/// `Borrow<str>`, no `Into<Cow<'_, str>>`, no `serde` — belong to
-/// [`crate::text::Untrusted`], the general carrier this type is now the
-/// argv-lookup variant of, and they are certified by
-/// `text::tests::an_untrusted_carrier_implements_none_of_the_string_conversions`
-/// — a runtime control observed RED by planting the impls. A doc comment cannot
-/// fail; that control can. This type inherits the certificate through the
-/// wrapper rather than asserting anything of its own.
-///
-/// **Why the type survives the promote rather than being deleted.** Its two
-/// accessor names carry the D-17-3 argument at the call sites in `main.rs`, and
-/// `as_raw_for_lookup_only` says something `as_raw_for_logic_only` does not:
-/// that this particular raw use is a REGISTRY LOOKUP, keyed by exactly these
-/// bytes. Deleting it would cost the reader that (D-21-16).
+/// It judges nothing: removal is the way out for entries that [`Alias`] would refuse, so
+/// it must accept whatever is in the file. Accepting and echoing are separate accessors,
+/// and like [`crate::text::Untrusted`] the type has no `Display`, so a raw key cannot be
+/// printed by accident.
 pub struct LegacyRegistryKey(crate::text::Untrusted);
 
 impl LegacyRegistryKey {
-    /// Wrap an argv string. **No judgment is applied and none may be added** —
-    /// see the type's own doc for why (D-17-3).
+    /// Wrap an argv string, without any judgment.
     pub fn from_argv(raw: String) -> Self {
         Self(crate::text::Untrusted::from_untrusted_source(raw))
     }
 
-    /// The raw bytes, for the membership check and the removal ONLY.
-    ///
-    /// `config.projects` is keyed by exactly these bytes. An escaped key would
-    /// miss every legacy entry, which is the regression this accessor's name
-    /// exists to make visible at the call site.
-    ///
-    /// Delegates to [`crate::text::Untrusted::as_raw_for_logic_only`]. The name
-    /// differs on purpose: the general accessor says *not for display*, this
-    /// one says *and the reason is that a registry is keyed by these bytes*.
+    /// The raw bytes, for the lookup and the removal only: `config.projects` is keyed by
+    /// exactly these.
     pub fn as_raw_for_lookup_only(&self) -> &str {
         self.0.as_raw_for_logic_only()
     }
 
-    /// The form a human READS.
-    ///
-    /// **Both classes, since `21-24` (WR-01).** This used to be
-    /// [`crate::text::display_identity`] alone, which answers only the
-    /// invisible-formatting half — `Cf` ∪ `Default_Ignorable`. `ESC` is `Cc`
-    /// and in neither, so a legacy key carrying `\u{1b}[31m` printed a live
-    /// ANSI colour sequence through `Removed project '…'`; measured at the
-    /// built binary before this change. It now delegates to
-    /// [`crate::text::Untrusted::shown`], which is
-    /// [`crate::text::render_for_terminal`] — the ONE composition of the
-    /// control class and the invisible-formatting class, so this call site does
-    /// not get to decide that question for itself.
+    /// The form a human reads, without control or invisible characters.
     pub fn escaped_for_display(&self) -> crate::text::Rendered {
         self.0.shown()
     }
 
-    /// The carrier itself, for handing to a producer that escapes.
-    ///
-    /// Exists for exactly one caller — [`project_not_found`] — and that is the
-    /// point: the not-found sentence has ONE producer, and the producer takes
-    /// the carrier rather than a string, so no call site can reach it with a
-    /// value it escaped (or forgot to escape) itself.
+    /// The carrier itself, for [`project_not_found`], which escapes it.
     pub fn as_untrusted(&self) -> &crate::text::Untrusted {
         &self.0
     }
@@ -1059,58 +919,12 @@ pub fn is_opted_in(config: &Config, alias: &str) -> bool {
 
 /// Remove a project from the registry by alias.
 ///
-/// **It deliberately touches no UI-side map, and the omission is structural
-/// rather than an oversight** (D-27): this module is free functions over a
-/// `&mut Config` and has no access to `AppContext`, where the per-alias maps live.
-/// They are cleaned in exactly two places, and this sentence exists so the next
-/// reader finds them instead of concluding the leak is still open:
+/// It touches no UI-side map, because this module has no access to `AppContext`:
+/// `ui::screens::delete_confirm::do_remove_project` and `App::prune_driver_maps` clean
+/// those.
 ///
-/// * `ui::screens::delete_confirm::do_remove_project` — the interactive path,
-///   which drops them in the same block as `project_states` and `last_refresh`.
-/// * `App::prune_driver_maps` — the backstop, on the existing 20-tick block, for
-///   every removal that does not go through that screen.
-/// # The parameter type IS the fix, and the compiler said so (`21-24`, CR-01)
-///
-/// This took `alias: &str` and bailed `bail!("Project not found: {}", alias)`,
-/// one line below the arm in `src/main.rs` that had already been made to ask
-/// whether to escape. `remove`'s SUCCESS echo was asked; its FAILURE echo, one
-/// line above, was never asked about — and the failure path is the one with no
-/// config prerequisite at all, reachable by any operator typing any argv.
-/// Measured at the built binary before the change:
-///
-/// ```text
-/// Error: Project not found: ab^[[31msentM-bM-^@M-.x
-/// ```
-///
-/// — a live ANSI introducer AND a raw `U+202E`, straight from argv to the
-/// terminal.
-///
-/// With the parameter typed, that `bail!` is not merely discouraged but
-/// **unwritable**. It was written deliberately against this signature and
-/// compiled, and this is the error verbatim — an error this plan saw, replacing
-/// the one `src/main.rs:162-173` quoted from memory:
-///
-/// ```text
-/// error[E0277]: `LegacyRegistryKey` doesn't implement `std::fmt::Display`
-///    --> src/registry.rs:650:40
-///     |
-/// 650 |         bail!("Project not found: {}", key);
-///     |                                   --   ^^^ `LegacyRegistryKey` cannot be formatted with the default formatter
-///     |                                   |
-///     |                                   required by this formatting parameter
-///     |
-/// help: the trait `std::fmt::Display` is not implemented for `LegacyRegistryKey`
-///    --> src/registry.rs:216:1
-///     |
-/// 216 | pub struct LegacyRegistryKey(String);
-///     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-/// ```
-///
-/// **D-17-3's accept half is untouched and is measured, not assumed.** The
-/// lookup and the removal still run on `as_raw_for_lookup_only()` — byte-for-
-/// byte what an older build registered — because removal is the documented
-/// recovery route for exactly those rows and a removal that could not name them
-/// would make a bad entry permanent.
+/// The key is a [`LegacyRegistryKey`], so an entry of an older build can be named, and a
+/// message about it cannot print it raw.
 pub fn remove_project(config: &mut Config, key: &LegacyRegistryKey) -> Result<()> {
     // RAW: this is the lookup and the removal. `config.projects` is keyed by
     // exactly these bytes.
@@ -2961,16 +2775,11 @@ mod tests {
         }
 
         assert!(
-            // Four since quick 261029-1dp (five since Phase 31, nine before
-            // 31-07): `UnrecognizedRuntime` went with the dead `AgentRuntime`
-            // key, and the four `OptInError` subjects with the retired
-            // in-process executor. Re-measured, not relaxed.
             subjects_seen == corpus.len() * 4,
             "only {subjects_seen} subject/value pairs were checked across \
-             {} corpus members. Each member must reach all FIVE subjects — \
-             `UnrecognizedRuntime`, both halves of `remove`, and the two \
-             opt-in functions — or a subject has silently dropped out of the \
-             list this control checks",
+             {} corpus members. Each member must reach all four subjects — \
+             both halves of `remove`, and the two opt-in functions — or a \
+             subject has silently dropped out of the list this control checks",
             corpus.len()
         );
     }

@@ -344,9 +344,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // certified by a control that can FAIL, not by this comment:
             // `text::tests::an_untrusted_carrier_implements_none_of_the_string_conversions`
             // asserts the absent conversions at runtime and was observed red by
-            // planting them. The verbatim compile error for the raw `bail!` is
-            // quoted where it belongs — in `registry::remove_project`'s own doc,
-            // beside the signature that produces it.
+            // planting them.
             out_line(&format!("Removed project '{}'", key.escaped_for_display()));
         }
         Some(Commands::List) => {
