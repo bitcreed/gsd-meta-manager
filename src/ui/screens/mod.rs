@@ -1739,6 +1739,17 @@ pub fn attention_rank(needs_human: bool, has_owner_work: bool, driven_and_live: 
 }
 
 impl AppContext {
+    /// The active sessions that run in the folder of project `alias`, in detection order.
+    pub(crate) fn sessions_of(&self, alias: &str) -> Vec<&crate::session_detector::ClaudeSession> {
+        let Some(project) = self.config.projects.get(alias) else {
+            return Vec::new();
+        };
+        self.active_sessions
+            .iter()
+            .filter(|session| session.working_dir == project.path)
+            .collect()
+    }
+
     /// The same context with [`AppContext::experimental`] set to `on`.
     ///
     /// Every test fixture in the tree builds its context with the flag ON, so

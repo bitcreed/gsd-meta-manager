@@ -368,12 +368,12 @@ pub(super) fn clamp_scroll(offset: u16, total_lines: u16, visible_height: u16) -
     offset.min(total_lines.saturating_sub(visible_height))
 }
 
-/// Move the Backlog content pane's scroll by `delta` rows (quick-260924-drx).
+/// The scroll `offset` of a text moved by `delta` rows.
 ///
 /// The UIFIX-04 order in one place: down ADDS then clamps; up CLAMPS FIRST then
 /// subtracts, so a stale-high offset from a taller pane cannot swallow the
 /// first upward press.
-fn backlog_scroll_by(offset: u16, delta: i32, vp: ViewportMetrics) -> u16 {
+fn scroll_by(offset: u16, delta: i32, vp: ViewportMetrics) -> u16 {
     let step = delta.unsigned_abs().min(u16::MAX as u32) as u16;
     if delta >= 0 {
         clamp_scroll(
@@ -1919,10 +1919,9 @@ impl DetailScreen {
     fn selected_waves(&self, ctx: &AppContext) -> Option<(WavesModel, Vec<WavesRow>)> {
         let state = ctx.project_states.get(&self.alias)?;
         let entries = state.scoped_phases();
-        let last = entries.len().checked_sub(1)?;
         let cache = ctx.view_cache.get(&self.alias);
-        let selected = cache.map_or(0, |c| c.pipeline_selected.min(last));
-        let entry = &entries[selected];
+        let selected = selected_row(&DetailSubView::Pipeline, &self.alias, ctx);
+        let entry = entries.get(selected)?;
         let phase = entry.phase;
         let view = agent_view_of(entry, ctx, &self.alias);
         let (inf, worktree) = browsed_inference(entry.owner, view, &phase.number)?;
@@ -2083,11 +2082,7 @@ impl DetailScreen {
     /// sets a status message and stays. Navigation only (T-2l4-04).
     fn agents_enter(&mut self, ctx: &mut AppContext) -> ScreenAction {
         let plan = ctx.agent_views.get(&self.alias).and_then(|view| {
-            let last = agent_list_len(view).checked_sub(1)?;
-            let line = ctx
-                .view_cache
-                .get(&self.alias)
-                .map_or(0, |c| c.agents_selected.min(last));
+            let line = selected_row(&DetailSubView::Agents, &self.alias, ctx);
             agent_row_for_line(view, line).and_then(|index| {
                 let row = &view.agents[index];
                 Some((row.plan.clone()?, row.workstream.clone()))
@@ -2133,12 +2128,10 @@ impl DetailScreen {
                 plan.label()
             ));
         };
-        {
-            let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-            cache.pipeline_selected = index;
-            cache.waves_cursor = None;
-            share_pipeline_selection(cache, ctx.project_states.get(&self.alias));
-        }
+        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
+        cache.pipeline_selected = index;
+        cache.waves_cursor = None;
+        share_pipeline_selection(ctx, &self.alias);
         let action = switch_to_tab(&self.alias, tab_index(&DetailSubView::Pipeline), ctx);
         let identity = ctx.project_states.get(&self.alias).map(|state| {
             crate::state_reader::owner_items::scope_state(state, workstream)
@@ -3029,6 +3022,100 @@ impl DetailScreen {
         }
     }
 
+    /// `j`/`k` and the arrows on `view`: one row or line by `delta`.
+    fn step(&self, view: &DetailSubView, delta: i32, ctx: &mut AppContext) {
+        if *view == DetailSubView::Defaults {
+            let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
+            if let Some(editing) = cache.defaults_editing {
+                let entries = entries_for_cache(cache);
+                let options = entries
+                    .get(editing)
+                    .map_or_else(Vec::new, |entry| dropdown_options(&entry.kind));
+                if let Some(last) = options.len().checked_sub(1) {
+                    let chosen = &mut cache.defaults_dropdown_selected;
+                    *chosen = chosen.saturating_add_signed(delta as isize).min(last);
+                }
+                ctx.needs_redraw = true;
+                return;
+            }
+        }
+        self.move_selection(view, delta, ctx);
+    }
+
+    /// PageDown / PageUp on `view`. Where a list and a text are on screen together, the
+    /// page keys scroll the text: the Driver's output, or an open commit pane.
+    fn page(&self, view: &DetailSubView, down: bool, ctx: &mut AppContext) {
+        let lines = i32::from(PAGE_SCROLL_LINES);
+        let lines = if down { lines } else { -lines };
+        let cache = ctx.view_cache.get(&self.alias);
+        let commit_open = cache.is_some_and(|c| c.git_commit_detail.is_some());
+        match view {
+            DetailSubView::Driver => self.scroll_driver_output(ctx, lines),
+            DetailSubView::GitHistory if commit_open => self.scroll_git_commit(ctx, lines),
+            DetailSubView::RoadmapViz => {
+                self.roadmap_nav(ctx, RoadmapNav::Page(down));
+            }
+            _ => self.move_selection(view, lines, ctx),
+        }
+    }
+
+    /// Move the selection of `view` by `delta` rows, or scroll the text that is open in
+    /// place of its list by as many lines.
+    fn move_selection(&self, view: &DetailSubView, delta: i32, ctx: &mut AppContext) {
+        use crate::archive::ArchiveDepth;
+        use crate::browser::BrowserDepth;
+        ctx.needs_redraw = true;
+        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
+        let (offset, viewport) = match view {
+            DetailSubView::Driver => return self.move_driver_selection(ctx, delta as isize),
+            DetailSubView::RoadmapViz => {
+                self.roadmap_nav(ctx, RoadmapNav::Step(delta as isize));
+                return;
+            }
+            DetailSubView::Defaults => {
+                // An open chooser edits the row under the cursor, so that stays.
+                if cache.defaults_editing.is_none() {
+                    move_defaults_selection(cache, delta as isize);
+                }
+                return;
+            }
+            DetailSubView::Backlog if cache.backlog_expanded => {
+                (&mut cache.backlog_scroll, &self.backlog_viewport)
+            }
+            DetailSubView::Archive
+                if matches!(cache.archive_depth, ArchiveDepth::FileView { .. }) =>
+            {
+                (&mut cache.archive_scroll_offset, &self.archive_viewport)
+            }
+            DetailSubView::Browse if cache.browser_depth == BrowserDepth::View => {
+                (&mut cache.browser_scroll_offset, &self.browser_viewport)
+            }
+            _ => return self.move_row(view, delta as isize, ctx),
+        };
+        *offset = scroll_by(*offset, delta, viewport.get());
+    }
+
+    /// [`Self::move_selection`] on a list of rows.
+    fn move_row(&self, view: &DetailSubView, delta: isize, ctx: &mut AppContext) {
+        let Some(last) = list_len(view, &self.alias, ctx).checked_sub(1) else {
+            return;
+        };
+        let row = selected_row(view, &self.alias, ctx);
+        let row = row.saturating_add_signed(delta).min(last);
+        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
+        if let Some(stored) = stored_row(view, cache) {
+            *stored = row;
+        }
+        match view {
+            DetailSubView::GitHistory => cache.close_git_commit_detail(),
+            DetailSubView::Pipeline => {
+                cache.waves_cursor = None;
+                share_pipeline_selection(ctx, &self.alias);
+            }
+            _ => {}
+        }
+    }
+
     /// Whether `↑`/`k` on `view` has nothing above it to move to — the test
     /// that sends focus up one level: to the tab bar, or on the Config tab to
     /// its scope strip (quick 260926-1t1, D-01; quick 260929-g9u).
@@ -3048,48 +3135,37 @@ impl DetailScreen {
     /// read of in-memory state, except the Roadmap list, which reuses
     /// [`Self::roadmap_model_and_cursor`] as its key arms already do (T-1t1-05).
     fn content_at_first_row(&self, view: &DetailSubView, ctx: &AppContext) -> bool {
+        use crate::archive::ArchiveDepth;
+        use crate::browser::BrowserDepth;
         let cache = ctx.view_cache.get(&self.alias);
+        let first_row = || selected_row(view, &self.alias, ctx) == 0;
+        let at_top = |offset, viewport: &Cell<ViewportMetrics>| {
+            let vp = viewport.get();
+            clamp_scroll(offset, vp.total_lines, vp.visible_height) == 0
+        };
         match view {
             DetailSubView::RoadmapViz => match self.roadmap_model_and_cursor(ctx) {
                 None => true,
                 Some((model, cursor)) => model.first_target().is_none_or(|first| first == cursor),
             },
-            DetailSubView::Pipeline => cache.is_none_or(|c| c.pipeline_selected == 0),
-            DetailSubView::Backlog => {
-                cache.is_none_or(|c| !c.backlog_expanded && c.backlog_selected == 0)
-            }
-            DetailSubView::GitHistory => {
-                cache.is_none_or(|c| c.git_selected == 0 || c.git_entries.is_empty())
-            }
-            DetailSubView::Queue => cache.is_none_or(|c| c.queue_selected == 0),
-            DetailSubView::Sessions => cache.is_none_or(|c| c.sessions_selected == 0),
-            DetailSubView::Agents => {
-                cache.is_none_or(|c| c.agents_selected.min(agents_list_max(ctx, &self.alias)) == 0)
-            }
-            DetailSubView::Archive => cache.is_none_or(|c| {
-                use crate::archive::ArchiveDepth;
-                match &c.archive_depth {
-                    ArchiveDepth::MilestoneList => c.archive_selected[0] == 0,
-                    ArchiveDepth::PhaseList { .. } => c.archive_selected[1] == 0,
-                    ArchiveDepth::FileList { .. } => c.archive_selected[2] == 0,
-                    ArchiveDepth::FileView { .. } => {
-                        let vp = self.archive_viewport.get();
-                        clamp_scroll(c.archive_scroll_offset, vp.total_lines, vp.visible_height)
-                            == 0
-                    }
+            DetailSubView::Pipeline
+            | DetailSubView::GitHistory
+            | DetailSubView::Queue
+            | DetailSubView::Sessions
+            | DetailSubView::Agents => first_row(),
+            DetailSubView::Backlog => !cache.is_some_and(|c| c.backlog_expanded) && first_row(),
+            DetailSubView::Archive => match cache {
+                Some(c) if matches!(c.archive_depth, ArchiveDepth::FileView { .. }) => {
+                    at_top(c.archive_scroll_offset, &self.archive_viewport)
                 }
-            }),
-            DetailSubView::Browse => cache.is_none_or(|c| {
-                use crate::browser::BrowserDepth;
-                match c.browser_depth {
-                    BrowserDepth::List => c.browser_selected == 0,
-                    BrowserDepth::View => {
-                        let vp = self.browser_viewport.get();
-                        clamp_scroll(c.browser_scroll_offset, vp.total_lines, vp.visible_height)
-                            == 0
-                    }
+                _ => first_row(),
+            },
+            DetailSubView::Browse => match cache {
+                Some(c) if c.browser_depth == BrowserDepth::View => {
+                    at_top(c.browser_scroll_offset, &self.browser_viewport)
                 }
-            }),
+                _ => first_row(),
+            },
             DetailSubView::Defaults => cache.is_none_or(|c| {
                 if c.defaults_editing.is_some() {
                     return false;
@@ -4574,22 +4650,100 @@ fn roadmap_summary_lines(
 
 /// Point the Roadmap cursor at the Phases tab's selected phase (D-B03): the
 /// two tabs share one selected phase, so moving it on Phases moves it on the
-/// Roadmap too. `pipeline_selected` is clamped here the same way
-/// `render_pipeline_tab` clamps it, so a stale index still names a phase.
-fn share_pipeline_selection(
-    cache: &mut super::ProjectViewCache,
-    state: Option<&state_reader::ProjectState>,
-) {
-    let Some(state) = state else { return };
-    let entries = state.scoped_phases();
-    let Some(last) = entries.len().checked_sub(1) else {
-        return;
-    };
+/// Roadmap too.
+fn share_pipeline_selection(ctx: &mut AppContext, alias: &str) {
+    let row = selected_row(&DetailSubView::Pipeline, alias, ctx);
+    let state = ctx.project_states.get(alias);
     // The scoped key: a workstream's phase is a different cursor target from
     // the project's same-numbered one.
-    cache.roadmap_cursor = Some(roadmap_graph::CursorTarget::Phase(
-        entries[cache.pipeline_selected.min(last)].key(),
-    ));
+    let key = state.and_then(|state| Some(state.scoped_phases().get(row)?.key()));
+    if let Some(key) = key {
+        let cache = ctx.view_cache.entry(alias.to_string()).or_default();
+        cache.roadmap_cursor = Some(roadmap_graph::CursorTarget::Phase(key));
+    }
+}
+
+/// How many rows the list on `view` has now. 0 while a text is open in place of the list,
+/// and for the tabs that keep a cursor of their own (Roadmap, Config, Driver).
+fn list_len(view: &DetailSubView, alias: &str, ctx: &AppContext) -> usize {
+    use crate::archive::ArchiveDepth;
+    use crate::browser::BrowserDepth;
+    let state = ctx.project_states.get(alias);
+    let cache = ctx.view_cache.get(alias);
+    let milestone = |key: &str| ctx.archive_cache.get(alias, key);
+    match view {
+        DetailSubView::RoadmapViz | DetailSubView::Defaults | DetailSubView::Driver => 0,
+        DetailSubView::Pipeline => state.map_or(0, |s| s.scoped_phase_count()),
+        DetailSubView::Queue => state.map_or(0, |s| s.queued_actions.len()),
+        DetailSubView::Sessions => ctx.sessions_of(alias).len(),
+        DetailSubView::Agents => ctx.agent_views.get(alias).map_or(0, agent_list_len),
+        DetailSubView::Backlog => cache.map_or(0, |c| c.backlog_items.len()),
+        DetailSubView::GitHistory => cache.map_or(0, |c| c.git_entries.len()),
+        DetailSubView::Browse => cache.map_or(0, |c| match c.browser_depth {
+            BrowserDepth::List => c.browser_entries.len(),
+            BrowserDepth::View => 0,
+        }),
+        DetailSubView::Archive => cache.map_or(0, |c| match &c.archive_depth {
+            ArchiveDepth::MilestoneList => c.archive_milestones.len(),
+            ArchiveDepth::PhaseList { milestone: key } => {
+                milestone(key).map_or(0, |m| m.top_level_files.len() + m.phases.len())
+            }
+            ArchiveDepth::FileList {
+                milestone: key,
+                phase_idx,
+            } => milestone(key)
+                .and_then(|m| m.phases.get(*phase_idx))
+                .map_or(0, |phase| phase.files.len()),
+            ArchiveDepth::FileView { .. } => 0,
+        }),
+    }
+}
+
+/// The selected row of the list on `view`, clamped to the rows it has now: the list may
+/// have shrunk since the last key. The render and every key read the row here.
+pub(super) fn selected_row(view: &DetailSubView, alias: &str, ctx: &AppContext) -> usize {
+    use crate::archive::ArchiveDepth;
+    let stored = ctx.view_cache.get(alias).map_or(0, |c| match view {
+        DetailSubView::RoadmapViz | DetailSubView::Defaults | DetailSubView::Driver => 0,
+        DetailSubView::Pipeline => c.pipeline_selected,
+        DetailSubView::Queue => c.queue_selected,
+        DetailSubView::Sessions => c.sessions_selected,
+        DetailSubView::Agents => c.agents_selected,
+        DetailSubView::Backlog => c.backlog_selected,
+        DetailSubView::GitHistory => c.git_selected,
+        DetailSubView::Browse => c.browser_selected,
+        DetailSubView::Archive => match c.archive_depth {
+            ArchiveDepth::MilestoneList => c.archive_selected[0],
+            ArchiveDepth::PhaseList { .. } => c.archive_selected[1],
+            ArchiveDepth::FileList { .. } => c.archive_selected[2],
+            ArchiveDepth::FileView { .. } => 0,
+        },
+    });
+    stored.min(list_len(view, alias, ctx).saturating_sub(1))
+}
+
+/// Where the cache keeps the selected row of the list on `view`, if it has one.
+fn stored_row<'a>(
+    view: &DetailSubView,
+    cache: &'a mut super::ProjectViewCache,
+) -> Option<&'a mut usize> {
+    use crate::archive::ArchiveDepth;
+    Some(match view {
+        DetailSubView::RoadmapViz | DetailSubView::Defaults | DetailSubView::Driver => return None,
+        DetailSubView::Pipeline => &mut cache.pipeline_selected,
+        DetailSubView::Queue => &mut cache.queue_selected,
+        DetailSubView::Sessions => &mut cache.sessions_selected,
+        DetailSubView::Agents => &mut cache.agents_selected,
+        DetailSubView::Backlog => &mut cache.backlog_selected,
+        DetailSubView::GitHistory => &mut cache.git_selected,
+        DetailSubView::Browse => &mut cache.browser_selected,
+        DetailSubView::Archive => match cache.archive_depth {
+            ArchiveDepth::MilestoneList => &mut cache.archive_selected[0],
+            ArchiveDepth::PhaseList { .. } => &mut cache.archive_selected[1],
+            ArchiveDepth::FileList { .. } => &mut cache.archive_selected[2],
+            ArchiveDepth::FileView { .. } => return None,
+        },
+    })
 }
 
 /// Switch to the tab at `new_index` — a thin adapter over
@@ -5151,172 +5305,7 @@ impl Screen for DetailScreen {
                 ScreenAction::None
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                match current_view {
-                    DetailSubView::GitHistory => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if !cache.git_entries.is_empty() {
-                            let max = cache.git_entries.len().saturating_sub(1);
-                            cache.git_selected = (cache.git_selected + 1).min(max);
-                            cache.close_git_commit_detail();
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Backlog => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if cache.backlog_expanded {
-                            // Focused pane: scroll it — add, then clamp.
-                            cache.backlog_scroll = backlog_scroll_by(
-                                cache.backlog_scroll,
-                                1,
-                                self.backlog_viewport.get(),
-                            );
-                        } else if !cache.backlog_items.is_empty() {
-                            let max = cache.backlog_items.len().saturating_sub(1);
-                            cache.backlog_selected = (cache.backlog_selected + 1).min(max);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Pipeline => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if let Some(state) = ctx.project_states.get(&self.alias) {
-                            // Every listed phase, a workstream's included.
-                            let listed = state.scoped_phase_count();
-                            if listed > 0 {
-                                let max = listed.saturating_sub(1);
-                                cache.pipeline_selected = (cache.pipeline_selected + 1).min(max);
-                            }
-                        }
-                        cache.waves_cursor = None;
-                        share_pipeline_selection(cache, ctx.project_states.get(&self.alias));
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Queue => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if let Some(state) = ctx.project_states.get(&self.alias) {
-                            if !state.queued_actions.is_empty() {
-                                let max = state.queued_actions.len().saturating_sub(1);
-                                cache.queue_selected = (cache.queue_selected + 1).min(max);
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Sessions => {
-                        let session_count = ctx
-                            .config
-                            .projects
-                            .get(&self.alias)
-                            .map(|proj| {
-                                ctx.active_sessions
-                                    .iter()
-                                    .filter(|s| s.working_dir == proj.path)
-                                    .count()
-                            })
-                            .unwrap_or(0);
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if session_count > 0 {
-                            let max = session_count.saturating_sub(1);
-                            cache.sessions_selected = (cache.sessions_selected + 1).min(max);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Agents => {
-                        let max = agents_list_max(ctx, &self.alias);
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.agents_selected = (cache.agents_selected + 1).min(max);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Archive => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::archive::ArchiveDepth;
-                        match &cache.archive_depth {
-                            ArchiveDepth::MilestoneList => {
-                                let max = cache.archive_milestones.len().saturating_sub(1);
-                                cache.archive_selected[0] =
-                                    (cache.archive_selected[0] + 1).min(max);
-                            }
-                            ArchiveDepth::PhaseList { milestone } => {
-                                if let Some(data) = ctx.archive_cache.get(&self.alias, milestone) {
-                                    let total = data.top_level_files.len() + data.phases.len();
-                                    let max = total.saturating_sub(1);
-                                    cache.archive_selected[1] =
-                                        (cache.archive_selected[1] + 1).min(max);
-                                }
-                            }
-                            ArchiveDepth::FileList {
-                                milestone,
-                                phase_idx,
-                            } => {
-                                if let Some(data) = ctx.archive_cache.get(&self.alias, milestone) {
-                                    if let Some(phase) = data.phases.get(*phase_idx) {
-                                        let max = phase.files.len().saturating_sub(1);
-                                        cache.archive_selected[2] =
-                                            (cache.archive_selected[2] + 1).min(max);
-                                    }
-                                }
-                            }
-                            ArchiveDepth::FileView { .. } => {
-                                let vp = self.archive_viewport.get();
-                                cache.archive_scroll_offset = clamp_scroll(
-                                    cache.archive_scroll_offset.saturating_add(1),
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                );
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Defaults => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if let Some(editing_idx) = cache.defaults_editing {
-                            // Move dropdown cursor down
-                            let entries = entries_for_cache(cache);
-                            if let Some(entry) = entries.get(editing_idx) {
-                                let options = dropdown_options(&entry.kind);
-                                if !options.is_empty() {
-                                    let max = options.len() - 1;
-                                    cache.defaults_dropdown_selected =
-                                        (cache.defaults_dropdown_selected + 1).min(max);
-                                }
-                            }
-                        } else {
-                            move_defaults_selection(cache, 1);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Browse => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::browser::BrowserDepth;
-                        match cache.browser_depth {
-                            BrowserDepth::List => {
-                                if !cache.browser_entries.is_empty() {
-                                    let max = cache.browser_entries.len().saturating_sub(1);
-                                    cache.browser_selected = (cache.browser_selected + 1).min(max);
-                                }
-                            }
-                            BrowserDepth::View => {
-                                let vp = self.browser_viewport.get();
-                                cache.browser_scroll_offset = clamp_scroll(
-                                    cache.browser_scroll_offset.saturating_add(1),
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                );
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    // `j`/Down move the **run selection**, matching the Pipeline
-                    // tab exactly. The output pane is scrolled with
-                    // PageUp/PageDown and there is deliberately no pane-focus
-                    // mode: the pane's default is to follow its tail, so
-                    // scrolling is the exception rather than a second mode the
-                    // user has to track.
-                    DetailSubView::Driver => {
-                        self.move_driver_selection(ctx, 1);
-                    }
-                    DetailSubView::RoadmapViz => {
-                        self.roadmap_nav(ctx, RoadmapNav::Step(1));
-                    }
-                }
+                self.step(&current_view, 1, ctx);
                 ScreenAction::None
             }
             KeyCode::Char('k') | KeyCode::Up => {
@@ -5338,449 +5327,15 @@ impl Screen for DetailScreen {
                     ctx.needs_redraw = true;
                     return ScreenAction::None;
                 }
-                match current_view {
-                    DetailSubView::GitHistory => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if !cache.git_entries.is_empty() {
-                            cache.git_selected = cache.git_selected.saturating_sub(1);
-                            cache.close_git_commit_detail();
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Backlog => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if cache.backlog_expanded {
-                            cache.backlog_scroll = backlog_scroll_by(
-                                cache.backlog_scroll,
-                                -1,
-                                self.backlog_viewport.get(),
-                            );
-                        } else {
-                            cache.backlog_selected = cache.backlog_selected.saturating_sub(1);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Pipeline => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.pipeline_selected = cache.pipeline_selected.saturating_sub(1);
-                        cache.waves_cursor = None;
-                        share_pipeline_selection(cache, ctx.project_states.get(&self.alias));
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Queue => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.queue_selected = cache.queue_selected.saturating_sub(1);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Sessions => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.sessions_selected = cache.sessions_selected.saturating_sub(1);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Agents => {
-                        let max = agents_list_max(ctx, &self.alias);
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.agents_selected = cache.agents_selected.min(max).saturating_sub(1);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Archive => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::archive::ArchiveDepth;
-                        match &cache.archive_depth {
-                            ArchiveDepth::MilestoneList => {
-                                cache.archive_selected[0] =
-                                    cache.archive_selected[0].saturating_sub(1);
-                            }
-                            ArchiveDepth::PhaseList { .. } => {
-                                cache.archive_selected[1] =
-                                    cache.archive_selected[1].saturating_sub(1);
-                            }
-                            ArchiveDepth::FileList { .. } => {
-                                cache.archive_selected[2] =
-                                    cache.archive_selected[2].saturating_sub(1);
-                            }
-                            ArchiveDepth::FileView { .. } => {
-                                // Clamp FIRST, subtract second. The reverse order lands a
-                                // stale-high offset exactly on max_scroll — the value the
-                                // renderer was already displaying — so the first press would
-                                // not visibly move the viewport (UIFIX-04 / WR-02).
-                                let vp = self.archive_viewport.get();
-                                cache.archive_scroll_offset = clamp_scroll(
-                                    cache.archive_scroll_offset,
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                )
-                                .saturating_sub(1);
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Defaults => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if cache.defaults_editing.is_some() {
-                            cache.defaults_dropdown_selected =
-                                cache.defaults_dropdown_selected.saturating_sub(1);
-                        } else {
-                            move_defaults_selection(cache, -1);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Browse => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::browser::BrowserDepth;
-                        match cache.browser_depth {
-                            BrowserDepth::List => {
-                                cache.browser_selected = cache.browser_selected.saturating_sub(1);
-                            }
-                            BrowserDepth::View => {
-                                // Clamp FIRST, subtract second — see the Archive sibling.
-                                let vp = self.browser_viewport.get();
-                                cache.browser_scroll_offset = clamp_scroll(
-                                    cache.browser_scroll_offset,
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                )
-                                .saturating_sub(1);
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    // The run selection again — see the `j`/Down sibling.
-                    DetailSubView::Driver => {
-                        self.move_driver_selection(ctx, -1);
-                    }
-                    DetailSubView::RoadmapViz => {
-                        self.roadmap_nav(ctx, RoadmapNav::Step(-1));
-                    }
-                }
+                self.step(&current_view, -1, ctx);
                 ScreenAction::None
             }
             KeyCode::PageDown => {
-                match current_view {
-                    DetailSubView::GitHistory => {
-                        // QD-06: the Driver tab's posture, reused. While the
-                        // commit pane is open PageDown scrolls THAT — paging
-                        // the selection instead would close the very pane the
-                        // key was aimed at. With it closed, the key keeps its
-                        // old job of paging the log.
-                        let pane_open = ctx
-                            .view_cache
-                            .get(&self.alias)
-                            .is_some_and(|c| c.git_commit_detail.is_some());
-                        if pane_open {
-                            self.scroll_git_commit(ctx, i32::from(PAGE_SCROLL_LINES));
-                        } else {
-                            let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                            if !cache.git_entries.is_empty() {
-                                let max = cache.git_entries.len().saturating_sub(1);
-                                cache.git_selected =
-                                    (cache.git_selected + PAGE_SCROLL_LINES as usize).min(max);
-                                cache.close_git_commit_detail();
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Backlog => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if cache.backlog_expanded {
-                            cache.backlog_scroll = backlog_scroll_by(
-                                cache.backlog_scroll,
-                                PAGE_SCROLL_LINES as i32,
-                                self.backlog_viewport.get(),
-                            );
-                        } else if !cache.backlog_items.is_empty() {
-                            let max = cache.backlog_items.len().saturating_sub(1);
-                            cache.backlog_selected =
-                                (cache.backlog_selected + PAGE_SCROLL_LINES as usize).min(max);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Pipeline => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if let Some(state) = ctx.project_states.get(&self.alias) {
-                            let listed = state.scoped_phase_count();
-                            if listed > 0 {
-                                let max = listed.saturating_sub(1);
-                                cache.pipeline_selected =
-                                    (cache.pipeline_selected + PAGE_SCROLL_LINES as usize).min(max);
-                            }
-                        }
-                        cache.waves_cursor = None;
-                        share_pipeline_selection(cache, ctx.project_states.get(&self.alias));
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Queue => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if let Some(state) = ctx.project_states.get(&self.alias) {
-                            if !state.queued_actions.is_empty() {
-                                let max = state.queued_actions.len().saturating_sub(1);
-                                cache.queue_selected =
-                                    (cache.queue_selected + PAGE_SCROLL_LINES as usize).min(max);
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Sessions => {
-                        let session_count = ctx
-                            .config
-                            .projects
-                            .get(&self.alias)
-                            .map(|proj| {
-                                ctx.active_sessions
-                                    .iter()
-                                    .filter(|s| s.working_dir == proj.path)
-                                    .count()
-                            })
-                            .unwrap_or(0);
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if session_count > 0 {
-                            let max = session_count.saturating_sub(1);
-                            cache.sessions_selected =
-                                (cache.sessions_selected + PAGE_SCROLL_LINES as usize).min(max);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Agents => {
-                        let max = agents_list_max(ctx, &self.alias);
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.agents_selected =
-                            (cache.agents_selected + PAGE_SCROLL_LINES as usize).min(max);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Archive => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::archive::ArchiveDepth;
-                        match &cache.archive_depth {
-                            ArchiveDepth::MilestoneList => {
-                                let max = cache.archive_milestones.len().saturating_sub(1);
-                                cache.archive_selected[0] = (cache.archive_selected[0]
-                                    + PAGE_SCROLL_LINES as usize)
-                                    .min(max);
-                            }
-                            ArchiveDepth::PhaseList { milestone } => {
-                                if let Some(data) = ctx.archive_cache.get(&self.alias, milestone) {
-                                    let total = data.top_level_files.len() + data.phases.len();
-                                    let max = total.saturating_sub(1);
-                                    cache.archive_selected[1] = (cache.archive_selected[1]
-                                        + PAGE_SCROLL_LINES as usize)
-                                        .min(max);
-                                }
-                            }
-                            ArchiveDepth::FileList {
-                                milestone,
-                                phase_idx,
-                            } => {
-                                if let Some(data) = ctx.archive_cache.get(&self.alias, milestone) {
-                                    if let Some(phase) = data.phases.get(*phase_idx) {
-                                        let max = phase.files.len().saturating_sub(1);
-                                        cache.archive_selected[2] = (cache.archive_selected[2]
-                                            + PAGE_SCROLL_LINES as usize)
-                                            .min(max);
-                                    }
-                                }
-                            }
-                            ArchiveDepth::FileView { .. } => {
-                                let vp = self.archive_viewport.get();
-                                cache.archive_scroll_offset = clamp_scroll(
-                                    cache
-                                        .archive_scroll_offset
-                                        .saturating_add(PAGE_SCROLL_LINES),
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                );
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Defaults => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        move_defaults_selection(cache, PAGE_SCROLL_LINES as isize);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Browse => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::browser::BrowserDepth;
-                        match cache.browser_depth {
-                            BrowserDepth::List => {
-                                if !cache.browser_entries.is_empty() {
-                                    let max = cache.browser_entries.len().saturating_sub(1);
-                                    cache.browser_selected = (cache.browser_selected
-                                        + PAGE_SCROLL_LINES as usize)
-                                        .min(max);
-                                }
-                            }
-                            BrowserDepth::View => {
-                                let vp = self.browser_viewport.get();
-                                cache.browser_scroll_offset = clamp_scroll(
-                                    cache
-                                        .browser_scroll_offset
-                                        .saturating_add(PAGE_SCROLL_LINES),
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                );
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    // The Driver output pane: **add the page step, THEN clamp**
-                    // — the same order as every sibling above, and it was a
-                    // shipped bug in the other direction (UIFIX-04).
-                    //
-                    // Reaching the bottom re-arms the follow bit, because
-                    // reaching the bottom *is* the request to follow (D-19).
-                    DetailSubView::Driver => {
-                        self.scroll_driver_output(ctx, i32::from(PAGE_SCROLL_LINES));
-                    }
-                    DetailSubView::RoadmapViz => {
-                        self.roadmap_nav(ctx, RoadmapNav::Page(true));
-                    }
-                }
+                self.page(&current_view, true, ctx);
                 ScreenAction::None
             }
             KeyCode::PageUp => {
-                match current_view {
-                    DetailSubView::GitHistory => {
-                        // The QD-06 branch again, and the up direction clamps
-                        // FIRST so a stale offset cannot survive a viewport
-                        // that shrank — the UIFIX-04 lesson, through the one
-                        // shared `clamp_scroll` rather than a second copy
-                        // (inside `scroll_git_commit`).
-                        let pane_open = ctx
-                            .view_cache
-                            .get(&self.alias)
-                            .is_some_and(|c| c.git_commit_detail.is_some());
-                        if pane_open {
-                            self.scroll_git_commit(ctx, -i32::from(PAGE_SCROLL_LINES));
-                        } else {
-                            let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                            if !cache.git_entries.is_empty() {
-                                cache.git_selected = cache
-                                    .git_selected
-                                    .saturating_sub(PAGE_SCROLL_LINES as usize);
-                                cache.close_git_commit_detail();
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Backlog => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if cache.backlog_expanded {
-                            cache.backlog_scroll = backlog_scroll_by(
-                                cache.backlog_scroll,
-                                -(PAGE_SCROLL_LINES as i32),
-                                self.backlog_viewport.get(),
-                            );
-                        } else {
-                            cache.backlog_selected = cache
-                                .backlog_selected
-                                .saturating_sub(PAGE_SCROLL_LINES as usize);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Pipeline => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.pipeline_selected = cache
-                            .pipeline_selected
-                            .saturating_sub(PAGE_SCROLL_LINES as usize);
-                        cache.waves_cursor = None;
-                        share_pipeline_selection(cache, ctx.project_states.get(&self.alias));
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Queue => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.queue_selected = cache
-                            .queue_selected
-                            .saturating_sub(PAGE_SCROLL_LINES as usize);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Sessions => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.sessions_selected = cache
-                            .sessions_selected
-                            .saturating_sub(PAGE_SCROLL_LINES as usize);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Agents => {
-                        let max = agents_list_max(ctx, &self.alias);
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.agents_selected = cache
-                            .agents_selected
-                            .min(max)
-                            .saturating_sub(PAGE_SCROLL_LINES as usize);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Archive => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::archive::ArchiveDepth;
-                        match &cache.archive_depth {
-                            ArchiveDepth::MilestoneList => {
-                                cache.archive_selected[0] = cache.archive_selected[0]
-                                    .saturating_sub(PAGE_SCROLL_LINES as usize);
-                            }
-                            ArchiveDepth::PhaseList { .. } => {
-                                cache.archive_selected[1] = cache.archive_selected[1]
-                                    .saturating_sub(PAGE_SCROLL_LINES as usize);
-                            }
-                            ArchiveDepth::FileList { .. } => {
-                                cache.archive_selected[2] = cache.archive_selected[2]
-                                    .saturating_sub(PAGE_SCROLL_LINES as usize);
-                            }
-                            ArchiveDepth::FileView { .. } => {
-                                // Clamp FIRST, subtract second — see the `k`/Up sibling.
-                                let vp = self.archive_viewport.get();
-                                cache.archive_scroll_offset = clamp_scroll(
-                                    cache.archive_scroll_offset,
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                )
-                                .saturating_sub(PAGE_SCROLL_LINES);
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Defaults => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        move_defaults_selection(cache, -(PAGE_SCROLL_LINES as isize));
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Browse => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::browser::BrowserDepth;
-                        match cache.browser_depth {
-                            BrowserDepth::List => {
-                                cache.browser_selected = cache
-                                    .browser_selected
-                                    .saturating_sub(PAGE_SCROLL_LINES as usize);
-                            }
-                            BrowserDepth::View => {
-                                // Clamp FIRST, subtract second — see the `k`/Up sibling.
-                                let vp = self.browser_viewport.get();
-                                cache.browser_scroll_offset = clamp_scroll(
-                                    cache.browser_scroll_offset,
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                )
-                                .saturating_sub(PAGE_SCROLL_LINES);
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    // The Driver output pane: **clamp FIRST, subtract second.**
-                    // The reverse order lands a stale-high offset exactly on
-                    // `max_scroll` — the value the renderer was already
-                    // displaying — so the first press would not visibly move the
-                    // viewport (UIFIX-04 / WR-02). `driver_offset_now` performs
-                    // the clamp for both the following and the scrolled case.
-                    //
-                    // **Any upward scroll clears the follow bit**, automatically
-                    // and without a key of its own (D-19).
-                    DetailSubView::Driver => {
-                        self.scroll_driver_output(ctx, -i32::from(PAGE_SCROLL_LINES));
-                    }
-                    DetailSubView::RoadmapViz => {
-                        self.roadmap_nav(ctx, RoadmapNav::Page(false));
-                    }
-                }
+                self.page(&current_view, false, ctx);
                 ScreenAction::None
             }
             // Tab switching via number keys: `1`-`8` → indices 0-7 (D-B10),
@@ -5933,20 +5488,8 @@ impl Screen for DetailScreen {
                     DetailSubView::Agents => self.agents_enter(ctx),
                     DetailSubView::Sessions => {
                         // Resume selected session in a new terminal
-                        let filtered_sessions: Vec<_> = ctx
-                            .config
-                            .projects
-                            .get(&self.alias)
-                            .map(|proj| {
-                                ctx.active_sessions
-                                    .iter()
-                                    .filter(|s| s.working_dir == proj.path)
-                                    .cloned()
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if let Some(session) = filtered_sessions.get(cache.sessions_selected) {
+                        let row = selected_row(&current_view, &self.alias, ctx);
+                        if let Some(&session) = ctx.sessions_of(&self.alias).get(row) {
                             // The resume gate runs BEFORE resolve_launch_plan,
                             // so a Codex row reaches neither tmux nor a
                             // terminal spawn (260923-lr9, T-lr9-01).
@@ -6329,28 +5872,12 @@ impl Screen for DetailScreen {
             // From the Sessions tab, jump to the highlighted session.
             // From any other tab, jump to the first session matching the project's path.
             KeyCode::Tab => {
-                let project_path = ctx.config.projects.get(&self.alias).map(|p| p.path.clone());
-                let session = if current_view == DetailSubView::Sessions {
-                    let filtered: Vec<_> = project_path
-                        .as_ref()
-                        .map(|path| {
-                            ctx.active_sessions
-                                .iter()
-                                .filter(|s| s.working_dir == *path)
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                    filtered.get(cache.sessions_selected).cloned()
+                let row = if current_view == DetailSubView::Sessions {
+                    selected_row(&current_view, &self.alias, ctx)
                 } else {
-                    project_path.and_then(|path| {
-                        ctx.active_sessions
-                            .iter()
-                            .find(|s| s.working_dir == path)
-                            .cloned()
-                    })
+                    0
                 };
+                let session = ctx.sessions_of(&self.alias).get(row).copied().cloned();
                 super::session_open::focus_session(ctx, session, &self.alias)
             }
             // `g`: switch the Config tab between editing the project's
@@ -7235,17 +6762,7 @@ impl DetailScreen {
         if cache.git_commit_detail.is_none() {
             return;
         }
-        let step = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
-        cache.git_commit_scroll = if delta >= 0 {
-            clamp_scroll(
-                cache.git_commit_scroll.saturating_add(step),
-                vp.total_lines,
-                vp.visible_height,
-            )
-        } else {
-            clamp_scroll(cache.git_commit_scroll, vp.total_lines, vp.visible_height)
-                .saturating_sub(step)
-        };
+        cache.git_commit_scroll = scroll_by(cache.git_commit_scroll, delta, vp);
         ctx.needs_redraw = true;
     }
 
@@ -7443,11 +6960,11 @@ impl DetailScreen {
             _ => {
                 let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                 match current_view {
-                    // The j/k arm's triple.
+                    // What `move_row` does.
                     DetailSubView::Pipeline => {
                         cache.pipeline_selected = index;
                         cache.waves_cursor = None;
-                        share_pipeline_selection(cache, ctx.project_states.get(&self.alias));
+                        share_pipeline_selection(ctx, &self.alias);
                     }
                     DetailSubView::Sessions => cache.sessions_selected = index,
                     DetailSubView::Agents => cache.agents_selected = index,
@@ -8394,7 +7911,6 @@ impl DetailScreen {
     fn render_phases_body(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
         let alias = &self.alias;
         let state = ctx.project_states.get(alias);
-        let cache = ctx.view_cache.get(alias);
 
         let state = match state {
             Some(s) => s,
@@ -8434,9 +7950,7 @@ impl DetailScreen {
             return;
         }
 
-        let selected_index = cache
-            .map(|c| c.pipeline_selected.min(entries.len().saturating_sub(1)))
-            .unwrap_or(0);
+        let selected_index = selected_row(&DetailSubView::Pipeline, &self.alias, ctx);
         // Below the side-by-side width a FOCUSED Waves pane takes the whole
         // tab under a one-row breadcrumb (quick 260926-2l4, D-06); unfocused,
         // the 40/60 split stays.
@@ -8773,7 +8287,6 @@ impl DetailScreen {
     fn render_queue_tab(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
         let alias = &self.alias;
         let state = ctx.project_states.get(alias);
-        let cache = ctx.view_cache.get(alias);
 
         let block = Block::default().borders(Borders::ALL);
         let inner = block.inner(area);
@@ -8804,7 +8317,7 @@ impl DetailScreen {
                 frame.render_widget(msg, inner);
             }
             Some(actions) => {
-                let selected = cache.map(|c| c.queue_selected).unwrap_or(0);
+                let selected = selected_row(&DetailSubView::Queue, &self.alias, ctx);
 
                 let items: Vec<ListItem> = actions
                     .iter()
@@ -8850,25 +8363,14 @@ impl DetailScreen {
 
         let area = self.sub_tab_row(frame, area, &DetailSubView::Sessions);
 
-        // Filter sessions by project path
-        let filtered_sessions: Vec<_> = ctx
-            .config
-            .projects
-            .get(alias)
-            .map(|proj| {
-                ctx.active_sessions
-                    .iter()
-                    .filter(|s| s.working_dir == proj.path)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let sessions = ctx.sessions_of(alias);
 
         // ONE border, titled with the count — the empty state included
         // ([inferred I-16]). An outer frame around the titled list block drew
         // `│┌ Sessions (1) ──┐│` (quick 260926-1t1, D-08).
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" Sessions ({}) ", filtered_sessions.len()));
+            .title(format!(" Sessions ({}) ", sessions.len()));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -8876,7 +8378,7 @@ impl DetailScreen {
             return;
         }
 
-        if filtered_sessions.is_empty() {
+        if sessions.is_empty() {
             let lines = vec![
                 Line::from(""),
                 Line::from("  No active Claude or Codex sessions"),
@@ -8891,17 +8393,10 @@ impl DetailScreen {
             return;
         }
 
-        let selected = ctx
-            .view_cache
-            .get(alias)
-            .map(|c| {
-                c.sessions_selected
-                    .min(filtered_sessions.len().saturating_sub(1))
-            })
-            .unwrap_or(0);
+        let selected = selected_row(&DetailSubView::Sessions, alias, ctx);
 
         use crate::session_detector::SessionKind;
-        let items: Vec<ListItem> = filtered_sessions
+        let items: Vec<ListItem> = sessions
             .iter()
             .map(|session| {
                 // READ BY A HUMAN, so escaped — and shortened by CHARACTERS,
@@ -8912,13 +8407,9 @@ impl DetailScreen {
                     // A Codex session cannot be resumed or "new" from here.
                     (None, SessionKind::Codex) => "unknown".to_string(),
                 };
-                let time_display = session
-                    .start_time
-                    .map(|_| "active".to_string())
-                    .unwrap_or_else(|| "active".to_string());
                 // The location cell is the LAST cell: it is the only
-                // variable-length one, so a narrow pane truncates it and not
-                // the status word. It READS the PID-keyed cache; resolution
+                // variable-length one, so a narrow pane truncates it and
+                // nothing else. It READS the PID-keyed cache; resolution
                 // runs on a blocking task, never here. The label's targets are
                 // tool output and are already escaped (`Untrusted::shown`).
                 let location_display = match ctx.session_locations.lookup(session) {
@@ -8929,11 +8420,10 @@ impl DetailScreen {
                     crate::multiplexer::LocationLookup::At(location) => location.label(),
                 };
                 ListItem::new(Line::from(format!(
-                    "  PID {} | {} | Session: {} | {} | {}",
+                    "  PID {} | {} | Session: {} | {}",
                     session.pid,
                     session.kind.label(),
                     sid_display,
-                    time_display,
                     location_display
                 )))
             })
@@ -8955,7 +8445,7 @@ impl DetailScreen {
         self.record_list(crate::ui::mouse::ListRegion {
             rect: inner,
             offset: list_state.offset(),
-            len: filtered_sessions.len(),
+            len: sessions.len(),
         });
     }
 
@@ -9031,11 +8521,7 @@ impl DetailScreen {
             .map(ListItem::new)
             .collect();
         let len = agent_list_len(view);
-        let selected = ctx
-            .view_cache
-            .get(&self.alias)
-            .map(|c| c.agents_selected.min(len.saturating_sub(1)))
-            .unwrap_or(0);
+        let selected = selected_row(&DetailSubView::Agents, &self.alias, ctx);
         let list = List::new(items)
             .highlight_style(
                 Style::default()
@@ -12159,17 +11645,6 @@ pub(crate) fn agent_list_len(view: &AgentView) -> usize {
         1 + view.worktreeless.len()
     };
     rows + worktreeless
-}
-
-/// The last selectable line of `alias`'s Agents list: [`agent_list_len`] less
-/// one, with a missing view counting as zero lines. The scroll keys clamp
-/// against it, and the render clamps against the same count.
-fn agents_list_max(ctx: &AppContext, alias: &str) -> usize {
-    ctx.agent_views
-        .get(alias)
-        .map(agent_list_len)
-        .unwrap_or(0)
-        .saturating_sub(1)
 }
 
 /// `+{n}` / `~{n}`, or `?` in place of a count git could not produce.
@@ -26132,7 +25607,7 @@ mod tests {
                 .expect("the row renders")
                 .to_string()
         };
-        let pending = format!("| active | {}", crate::ui::glyphs::MIDLINE_ELLIPSIS);
+        let pending = format!("| {}", crate::ui::glyphs::MIDLINE_ELLIPSIS);
 
         let (screen, mut ctx) = sessions_fixture("abc12345");
         let row = row_of(&screen, &ctx);
@@ -26146,10 +25621,7 @@ mod tests {
             },
         );
         let row = row_of(&screen, &ctx);
-        assert!(
-            row.contains("| active | \u{2014}"),
-            "absent is a dash: {row}"
-        );
+        assert!(row.contains("| \u{2014}"), "absent is a dash: {row}");
 
         ctx.session_locations.entries.insert(
             4242,
@@ -26166,7 +25638,7 @@ mod tests {
             },
         );
         let row = row_of(&screen, &ctx);
-        assert!(row.contains("| active | tmux 0:1.2"), "{row}");
+        assert!(row.contains("| tmux 0:1.2"), "{row}");
 
         ctx.session_locations
             .entries
@@ -37410,6 +36882,295 @@ mod tests {
         assert_eq!(ctx.view_cache[TEST_ALIAS].archive_selected[0], list.offset);
         render_detail_to_text_at(&screen, &ctx, 100, 20);
         assert_eq!(mouse_list(&screen).offset, list.offset);
+    }
+
+    /// `n` sessions of the project, all Codex, so Enter answers with a message and starts
+    /// nothing.
+    fn codex_sessions_ctx(n: u32) -> (DetailScreen, AppContext) {
+        let (screen, mut ctx) = mouse_codex_sessions();
+        let session = ctx.active_sessions[0].clone();
+        ctx.active_sessions = (0..n)
+            .map(|i| crate::session_detector::ClaudeSession {
+                pid: 1000 + i,
+                ..session.clone()
+            })
+            .collect();
+        (screen, ctx)
+    }
+
+    /// The Milestones tab at `depth`, with 45 rows at each depth.
+    fn long_archive_ctx(depth: crate::archive::ArchiveDepth) -> (DetailScreen, AppContext) {
+        let (screen, mut ctx) = mouse_archive_ctx(45);
+        let data = ctx.archive_cache.get(TEST_ALIAS, "v1.1").expect("loaded");
+        let mut data = data.clone();
+        let file = data.phases[0].files[0].clone();
+        data.phases[0].files = vec![file; 45];
+        data.phases = vec![data.phases[0].clone(); 44];
+        ctx.archive_cache
+            .insert(TEST_ALIAS.to_string(), "v1.1".to_string(), data);
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.archive_depth = depth;
+        (screen, ctx)
+    }
+
+    #[test]
+    fn the_four_navigation_keys_on_every_tab() {
+        use crate::archive::ArchiveDepth;
+        type Row = fn(&mut super::super::ProjectViewCache) -> &mut usize;
+        let milestone = || "v1.1".to_string();
+        let (queue_screen, queue_ctx, _queue_dir) = mouse_queue_ctx(45);
+        let (docs_screen, docs_ctx, _docs_dir) = mouse_docs_files_ctx(43);
+        let new = || DetailScreen::new(TEST_ALIAS.to_string());
+        let (agents_screen, agents_ctx) = on_agents(Some(view_with_list_lines(45)));
+        let (config_ctx, _) = ctx_on_config_row(sparse_gsd_config(), "mode");
+        let config_rows = entries_for_cache(&config_ctx.view_cache[TEST_ALIAS]).len();
+        let lists: [(&str, (DetailScreen, AppContext), Row, usize); 11] = [
+            (
+                "Phases",
+                (new(), mouse_phases_ctx(45)),
+                |c| &mut c.pipeline_selected,
+                45,
+            ),
+            (
+                "Backlog",
+                mouse_backlog_ctx(45, 1),
+                |c| &mut c.backlog_selected,
+                45,
+            ),
+            ("Git", mouse_git_ctx(45, None), |c| &mut c.git_selected, 45),
+            (
+                "Queue",
+                (queue_screen, queue_ctx),
+                |c| &mut c.queue_selected,
+                45,
+            ),
+            (
+                "Sessions",
+                codex_sessions_ctx(45),
+                |c| &mut c.sessions_selected,
+                45,
+            ),
+            (
+                "Agents",
+                (agents_screen, agents_ctx),
+                |c| &mut c.agents_selected,
+                45,
+            ),
+            (
+                "Config",
+                (new(), config_ctx),
+                |c| &mut c.defaults_selected,
+                config_rows,
+            ),
+            (
+                "Files",
+                (docs_screen, docs_ctx),
+                |c| &mut c.browser_selected,
+                45,
+            ),
+            (
+                "Milestones",
+                long_archive_ctx(ArchiveDepth::MilestoneList),
+                |c| &mut c.archive_selected[0],
+                45,
+            ),
+            (
+                "Milestones, phases",
+                long_archive_ctx(ArchiveDepth::PhaseList {
+                    milestone: milestone(),
+                }),
+                |c| &mut c.archive_selected[1],
+                45,
+            ),
+            (
+                "Milestones, files",
+                long_archive_ctx(ArchiveDepth::FileList {
+                    milestone: milestone(),
+                    phase_idx: 0,
+                }),
+                |c| &mut c.archive_selected[2],
+                45,
+            ),
+        ];
+        let page = isize::try_from(PAGE_SCROLL_LINES).unwrap();
+        let keys = [
+            (KeyCode::Char('j'), 1),
+            (KeyCode::Down, 1),
+            (KeyCode::Char('k'), -1),
+            (KeyCode::Up, -1),
+            (KeyCode::PageDown, page),
+            (KeyCode::PageUp, -page),
+        ];
+        for (tab, (mut screen, mut ctx), row, len) in lists {
+            for from in [0, 22, len - 1] {
+                for (key, delta) in keys {
+                    let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+                    *row(cache) = from;
+                    cache.waves_cursor = Some(crate::ui::screens::WavesCursor::Wave(None));
+                    screen.focus = DetailFocus::Content;
+                    press(&mut screen, &mut ctx, key);
+                    let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+                    let to = from.saturating_add_signed(delta).min(len - 1);
+                    assert_eq!(*row(cache), to, "{tab}: {key:?} from row {from}");
+                    let leaves = from == 0 && delta == -1;
+                    let stays = screen.focus == DetailFocus::Content;
+                    assert_eq!(stays, !leaves, "{tab}: {key:?} from row {from}");
+                    if tab == "Phases" && !leaves {
+                        assert!(cache.waves_cursor.is_none(), "{key:?}");
+                        let cursor = roadmap_graph::CursorTarget::Phase((to + 1).to_string());
+                        assert_eq!(cache.roadmap_cursor, Some(cursor), "the shared phase");
+                    }
+                }
+            }
+        }
+
+        // An open text: every key scrolls it, 100 rows in a pane of 10.
+        type Offset = fn(&mut super::super::ProjectViewCache) -> &mut u16;
+        let backlog = || {
+            let (screen, mut ctx) = mouse_backlog_ctx(3, 100);
+            screen.backlog_viewport.set(ViewportMetrics {
+                total_lines: 100,
+                visible_height: 10,
+            });
+            let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+            cache.backlog_expanded = true;
+            (screen, ctx)
+        };
+        let texts: [(&str, (DetailScreen, AppContext), Offset); 4] = [
+            ("Backlog pane", backlog(), |c| &mut c.backlog_scroll),
+            ("Milestones file", archive_fixture(100, 10, 0), |c| {
+                &mut c.archive_scroll_offset
+            }),
+            ("Files file", browse_fixture(100, 10, 0), |c| {
+                &mut c.browser_scroll_offset
+            }),
+            ("Commit pane", git_fixture(45, 7, Some(100), 0), |c| {
+                &mut c.git_commit_scroll
+            }),
+        ];
+        for (pane, (mut screen, mut ctx), offset) in texts {
+            // A stored offset below the end counts as the end.
+            for (from, shown) in [(0, 0), (45, 45), (90, 90), (200, 90)] {
+                for (key, delta) in keys {
+                    let pages = delta.abs() > 1;
+                    if pane == "Commit pane" && !pages {
+                        continue;
+                    }
+                    *offset(ctx.view_cache.get_mut(TEST_ALIAS).unwrap()) = from;
+                    screen.focus = DetailFocus::Content;
+                    press(&mut screen, &mut ctx, key);
+                    let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+                    let to = (shown + i32::try_from(delta).unwrap()).clamp(0, 90);
+                    let now = i32::from(*offset(cache));
+                    assert_eq!(now, to, "{pane}: {key:?} from {from}");
+                }
+            }
+        }
+
+        // The line keys go on to another commit, and its pane with the old one closes.
+        for (key, row) in [(KeyCode::Char('j'), 8), (KeyCode::Char('k'), 6)] {
+            let (mut screen, mut ctx) = git_fixture(45, 7, Some(100), 3);
+            press(&mut screen, &mut ctx, key);
+            let cache = &ctx.view_cache[TEST_ALIAS];
+            assert_eq!(cache.git_selected, row);
+            assert!(cache.git_commit_detail.is_none(), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn after_a_list_shrank_every_key_acts_on_the_highlighted_row() {
+        type Shrink = fn(&mut AppContext, usize);
+        let (queue_screen, queue_ctx, _dir) = mouse_queue_ctx(5);
+        let lists: [(&str, (DetailScreen, AppContext), Shrink); 3] = [
+            (
+                "Phases",
+                (
+                    DetailScreen::new(TEST_ALIAS.to_string()),
+                    mouse_phases_ctx(5),
+                ),
+                |ctx, n| {
+                    ctx.project_states = mouse_phases_ctx(n).project_states;
+                    ctx.view_cache
+                        .get_mut(TEST_ALIAS)
+                        .unwrap()
+                        .pipeline_selected = 4;
+                },
+            ),
+            ("Queue", (queue_screen, queue_ctx), |ctx, n| {
+                let state = ctx.project_states.get_mut(TEST_ALIAS).unwrap();
+                state.queued_actions.truncate(n);
+                ctx.view_cache.get_mut(TEST_ALIAS).unwrap().queue_selected = 4;
+            }),
+            ("Sessions", codex_sessions_ctx(5), |ctx, n| {
+                ctx.active_sessions.truncate(n);
+                ctx.view_cache
+                    .get_mut(TEST_ALIAS)
+                    .unwrap()
+                    .sessions_selected = 4;
+            }),
+        ];
+        for (tab, (mut screen, mut ctx), shrink) in lists {
+            ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+            let marked = |screen: &DetailScreen, ctx: &AppContext| {
+                let drawn = render_detail_to_text(screen, ctx);
+                let row = drawn.lines().find(|line| line.contains("> "));
+                row.unwrap_or_else(|| panic!("{tab}: no highlight:\n{drawn}"))
+                    .to_string()
+            };
+            for key in [KeyCode::Up, KeyCode::PageUp] {
+                shrink(&mut ctx, 2);
+                screen.focus = DetailFocus::Content;
+                let before = marked(&screen, &ctx);
+                press(&mut screen, &mut ctx, key);
+                assert_ne!(marked(&screen, &ctx), before, "{tab}: {key:?} moves");
+                assert_eq!(screen.focus, DetailFocus::Content, "{tab}");
+            }
+
+            shrink(&mut ctx, 1);
+            if tab == "Queue" {
+                let delete = press_for_action(&mut screen, &mut ctx, KeyCode::Char('d'));
+                assert!(matches!(delete, ScreenAction::Push(_)), "`d` finds the row");
+            }
+            if tab == "Sessions" {
+                let resume = press_for_action(&mut screen, &mut ctx, KeyCode::Enter);
+                assert!(matches!(resume, ScreenAction::SetStatusMessage(_)));
+                press(&mut screen, &mut ctx, KeyCode::Tab);
+                let said = ctx.status_message.take().map(|(text, _)| text);
+                let none = crate::ui::screens::normal::no_active_session_status(TEST_ALIAS);
+                assert_ne!(said, Some(none), "Tab finds the row");
+            }
+            press(&mut screen, &mut ctx, KeyCode::Up);
+            assert_eq!(screen.focus, DetailFocus::TabBar, "{tab}: one row left");
+        }
+    }
+
+    fn press_for_action(
+        screen: &mut DetailScreen,
+        ctx: &mut AppContext,
+        key: KeyCode,
+    ) -> ScreenAction {
+        screen.handle_key(key, KeyModifiers::NONE, ctx)
+    }
+
+    #[test]
+    fn paging_does_nothing_while_a_chooser_is_open() {
+        let (mut ctx, row) = ctx_on_config_row(sparse_gsd_config(), "mode");
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        press(&mut screen, &mut ctx, KeyCode::Down);
+        let place = |ctx: &AppContext| {
+            let cache = &ctx.view_cache[TEST_ALIAS];
+            let chosen = cache.defaults_dropdown_selected;
+            (cache.defaults_selected, cache.defaults_editing, chosen)
+        };
+        let open = place(&ctx);
+        assert_eq!((open.0, open.1), (row, Some(row)));
+        for key in [KeyCode::PageDown, KeyCode::PageUp] {
+            press(&mut screen, &mut ctx, key);
+            assert_eq!(place(&ctx), open, "{key:?}");
+        }
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        assert_eq!(ctx.view_cache[TEST_ALIAS].defaults_selected, row);
     }
 
     /// A file open in the Milestones viewer (`archive`) or in the Files viewer.

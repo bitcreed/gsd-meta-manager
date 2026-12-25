@@ -6,6 +6,7 @@
 //! would lose an entry he never looked at.
 
 use super::{AppContext, ScreenAction};
+use crate::app::DetailSubView;
 use crate::background::Job;
 use crate::state_reader::queue_md::{self, QueuedAction};
 use std::time::Instant;
@@ -56,10 +57,7 @@ impl QueueEdit {
 
 /// The entry of `alias`'s queue under the cursor.
 pub(super) fn selected(ctx: &AppContext, alias: &str) -> Option<(usize, String)> {
-    let index = ctx
-        .view_cache
-        .get(alias)
-        .map_or(0, |cache| cache.queue_selected);
+    let index = super::detail::selected_row(&DetailSubView::Queue, alias, ctx);
     let action = ctx.project_states.get(alias)?.queued_actions.get(index)?;
     Some((index, action.command.clone()))
 }
