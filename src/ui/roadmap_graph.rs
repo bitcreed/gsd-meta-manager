@@ -341,7 +341,8 @@ pub struct ListNode<'a> {
     /// this rather than the marker, because a phase that is both finished and
     /// current draws `*` yet still counts as done — which is what keeps the
     /// active band's count equal to the Roadmap header's
-    /// (`ProjectState::phase_progress`).
+    /// (`ProjectState::phase_progress`). It also satisfies the phases that
+    /// depend on this one, so they are ready while it is still current.
     pub done: bool,
     /// Plans done / total, when known.
     pub plans: Option<(u32, u32)>,
@@ -945,16 +946,15 @@ pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> Ro
     let layer = longest_path_layers(&parents);
     let (reduced, implied) = transitive_reduction(&parents, &layer);
 
-    // Status (D-B12): an external dependency counts as satisfied (A12).
+    // An external dependency counts as satisfied, and so does a finished
+    // phase that is still the current one.
+    let satisfied = |p: usize| nodes[p].done || nodes[p].marker == PhaseMarker::Done;
     let status: Vec<PhaseStatus> = (0..n)
         .map(|u| match nodes[u].marker {
             PhaseMarker::Done => PhaseStatus::Done,
             PhaseMarker::Current => PhaseStatus::Active,
             PhaseMarker::Future => {
-                if parents[u]
-                    .iter()
-                    .all(|&p| nodes[p].marker == PhaseMarker::Done)
-                {
+                if parents[u].iter().all(|&p| satisfied(p)) {
                     PhaseStatus::Ready
                 } else {
                     PhaseStatus::Blocked
@@ -1634,6 +1634,39 @@ mod tests {
                 .collect(),
         };
         layout_list(&input, toggles)
+    }
+
+    #[test]
+    fn a_finished_current_phase_does_not_block() {
+        let model = |done: bool| {
+            let deps = ["1".to_string()];
+            let node = |id, deps, marker, done| ListNode {
+                id,
+                name: "",
+                deps,
+                band: None,
+                marker,
+                done,
+                plans: None,
+                goal: None,
+                planned: false,
+                badge: None,
+                scope: None,
+            };
+            let input = ListInput {
+                nodes: vec![node("1", &[], C, done), node("2", &deps, F, false)],
+                bands: Vec::new(),
+            };
+            layout_list(&input, &HashSet::new())
+        };
+        let finished = model(true);
+        assert_eq!(facts(&finished, "1").status, PhaseStatus::Active);
+        assert_eq!(facts(&finished, "2").status, PhaseStatus::Ready);
+        assert_eq!(ids(&finished, &finished.start_now), vec!["1", "2"]);
+
+        let running = model(false);
+        assert_eq!(facts(&running, "2").status, PhaseStatus::Blocked);
+        assert_eq!(ids(&running, &running.start_now), vec!["1"]);
     }
 
     fn plain(spec: LSpec<'_>) -> RoadmapModel {
