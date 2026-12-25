@@ -297,7 +297,9 @@ pause grace) and then lands NOTHING and starts no further attempt. All three lea
 run unlanded with its branch, keep the attempt dirs, and record `land_failure` with the
 reason `stopped by user`, `killed by user` or `paused` and `stop` set to `hard`, `kill`
 or `pause`. A request that arrives after the landing's last check changes nothing: the
-work lands, and `task stop` says so and names the branch (exit 0). `task land merge` (or
+work lands, and `task stop` says so and names the branch (exit 0). When the landing has not
+ended within `--wait-secs`, stop and kill exit 1; a pause exits 0, because it only leaves
+the request. `task land merge` (or
 `u` in the TUI) tries again; a stale request is cleared when a landing takes its lock. A
 push holds the same lock but cannot be stopped: a stop, kill or pause aimed at it is
 refused, says so and writes no request. The two graces are read by the daemon at start
@@ -365,7 +367,7 @@ cap's wrap-up are delivered during background work; a message you send mid-turn 
 read when that turn ends and starts another. The wall-clock limit, `--max-budget-usd`,
 the soft-cap grace stop and a stop or kill still end a session at any time.
 `gsd-meta-manager task send <project> <text> [--wait-secs 10]` does the same from
-the CLI and exits non-zero when the run is not live. A message is 1 to 4000
+the CLI and exits non-zero when the run is not live, or still being prepared. A message is 1 to 4000
 characters, at most 200 per run, and is put in `<run-dir>/inbox/` (0700, host-only,
 never mounted into the sandbox: only you can inject, never the agent). The inbox is removed
 when the session ends, so a message sent while the run is still being finalized is refused

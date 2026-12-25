@@ -24,6 +24,7 @@ mod unix {
     use std::time::Duration;
 
     use gsd_meta_manager::cli::{LandAction, TaskAction, TaskRunArgs};
+    use gsd_meta_manager::launch_target::shell_word;
     use gsd_meta_manager::launcher::LauncherError;
     use gsd_meta_manager::oneoff::cancel::{StopBy, StopKind};
     use gsd_meta_manager::oneoff::inbox::{
@@ -373,7 +374,7 @@ mod unix {
                 (None, Some(sha)) => format!(
                     "resume:    merged {} as {}{}",
                     shown(&merge.branch),
-                    shown(&sha[..sha.len().min(12)]),
+                    shown(&sha12(sha)),
                     if merge.conflicted.is_empty() {
                         String::new()
                     } else {
@@ -495,19 +496,19 @@ mod unix {
                 lines.push(format!("           range {}", shown(range)));
             }
             if let Some(sha) = &landing.merge_sha {
-                lines.push(format!(
-                    "           merge commit {}",
-                    shown(&sha[..sha.len().min(12)])
-                ));
-                let project = shown(&record.project.display().to_string());
+                lines.push(format!("           merge commit {}", shown(&sha12(sha))));
+                // To be pasted into a shell, and nothing in the record is trusted.
+                let project = shell_word(&record.project.display().to_string());
                 match (landing.how, &landing.range) {
                     (Some(MergeHow::Merge | MergeHow::Resolved), _) => lines.push(format!(
-                        "diff:      git -C {project} diff {}^1 {}",
-                        shown(sha),
-                        shown(sha)
+                        "diff:      git -C {project} diff {0}^1 {0}",
+                        shell_word(sha)
                     )),
                     (Some(MergeHow::Ff), Some(range)) => {
-                        lines.push(format!("diff:      git -C {project} diff {}", shown(range)));
+                        lines.push(format!(
+                            "diff:      git -C {project} diff {}",
+                            shell_word(range)
+                        ));
                     }
                     _ => {}
                 }
@@ -812,7 +813,6 @@ mod unix {
                  acting on the landing (--resolver)"
             ));
         }
-        let word = kind.word();
         match stop(
             &project,
             Some(&run_id),
@@ -821,56 +821,59 @@ mod unix {
             which,
             Duration::from_secs(wait_secs),
         ) {
-            Ok(StopOutcome::Stopped { run_id, pid }) => {
-                out_line(&format!("task stop: {run_id} stopped (pid {pid})"));
-                0
-            }
-            Ok(StopOutcome::StillRunning { run_id, pid }) => {
-                err_line(&format!(
-                    "task stop: {run_id} (pid {pid}) was signalled but is still running after {wait_secs}s"
-                ));
-                1
-            }
-            Ok(outcome @ StopOutcome::PauseDelivered { .. }) => {
-                out_line(&format!("task stop: {}", shown(&outcome.message())));
-                0
-            }
-            Ok(outcome @ StopOutcome::PauseRefused { .. }) => {
-                err_line(&format!("task stop: {}", shown(&outcome.message())));
-                1
-            }
-            Ok(outcome @ StopOutcome::PauseUnconfirmed { .. }) => {
-                err_line(&format!(
-                    "task stop: {} (after {wait_secs}s)",
-                    shown(&outcome.message())
-                ));
-                1
-            }
-            Ok(StopOutcome::OrphanScopeStopped { unit }) => {
-                out_line(&format!(
-                    "task stop: no live one-off launcher; stopped the leftover scope {unit}"
-                ));
-                0
-            }
-            Ok(StopOutcome::NotRunning) => {
-                out_line("task stop: no one-off is running on this project");
-                0
-            }
-            Ok(outcome @ StopOutcome::LandingStopped { .. }) => {
-                out_line(&format!(
-                    "task stop: stopped the landing ({word}): {}",
-                    outcome.message()
-                ));
-                0
-            }
-            Ok(
-                outcome @ (StopOutcome::LandingRequested { .. }
-                | StopOutcome::LandingFinished { .. }),
-            ) => {
-                out_line(&format!("task stop: {}", shown(&outcome.message())));
-                0
-            }
+            Ok(outcome) => match stop_answer(&outcome, kind.word(), wait_secs) {
+                Ok(done) => {
+                    out_line(&format!("task stop: {done}"));
+                    0
+                }
+                Err(failed) => {
+                    err_line(&format!("task stop: {failed}"));
+                    1
+                }
+            },
             Err(e) => report("stop", &e),
+        }
+    }
+
+    /// What `task stop` prints for `outcome`: `Ok` with exit 0, or `Err` with exit 1 when
+    /// what was asked for has not happened within the wait. A paused landing finishes its
+    /// attempt first, so for a pause it is enough that the request is there.
+    fn stop_answer(outcome: &StopOutcome, word: &str, wait_secs: u64) -> Result<String, String> {
+        let message = shown(&outcome.message());
+        match outcome {
+            StopOutcome::PauseDelivered { .. }
+            | StopOutcome::OrphanScopeStopped { .. }
+            | StopOutcome::LandingRequested {
+                kind: StopKind::Pause,
+                ..
+            }
+            | StopOutcome::LandingFinished { .. } => Ok(message),
+            StopOutcome::Stopped { run_id, pid } => Ok(format!("{run_id} stopped (pid {pid})")),
+            StopOutcome::StillRunning { run_id, pid } => Err(format!(
+                "{run_id} (pid {pid}) was signalled but is still running after {wait_secs}s"
+            )),
+            StopOutcome::PauseRefused { .. } => Err(message),
+            StopOutcome::PauseUnconfirmed { .. } | StopOutcome::LandingRequested { .. } => {
+                Err(format!("{message} (after {wait_secs}s)"))
+            }
+            StopOutcome::NotRunning => Ok("no one-off is running on this project".to_owned()),
+            StopOutcome::LandingStopped { .. } => {
+                Ok(format!("stopped the landing ({word}): {message}"))
+            }
+        }
+    }
+
+    /// Why a run in the state `live` takes no message and no budget.
+    fn not_running_text(alias: &str, live: LiveState) -> String {
+        let alias = shown(alias);
+        match live {
+            LiveState::Preparing => {
+                format!("{alias}'s one-off is still being prepared; try again when it runs")
+            }
+            LiveState::Unknown => format!("the state of {alias}'s one-off could not be read"),
+            LiveState::Running | LiveState::Finished | LiveState::Crashed => {
+                format!("{alias}'s one-off is not live")
+            }
         }
     }
 
@@ -909,11 +912,8 @@ mod unix {
                 return 1;
             }
         };
-        let not_live = || {
-            err_line(&format!(
-                "task send: {}'s one-off is not live",
-                shown(&alias)
-            ));
+        let refuse = |live| {
+            err_line(&format!("task send: {}", not_running_text(&alias, live)));
             1
         };
         let view = match pick("send", &project, run_id, true) {
@@ -921,11 +921,11 @@ mod unix {
             Err(code) => return code,
         };
         if view.live != LiveState::Running {
-            return not_live();
+            return refuse(view.live);
         }
         match send_message(&view.run_dir, text) {
             Ok(id) => report_request("send", &view.run_dir, &id, wait_secs),
-            Err(InboxError::NotLive) => not_live(),
+            Err(InboxError::NotLive) => refuse(LiveState::Finished),
             Err(e) => {
                 err_line(&format!("task send: {}", shown(&e.to_string())));
                 1
@@ -947,11 +947,8 @@ mod unix {
                 return 1;
             }
         };
-        let not_live = || {
-            err_line(&format!(
-                "task budget: {}'s one-off is not live",
-                shown(&alias)
-            ));
+        let refuse = |live| {
+            err_line(&format!("task budget: {}", not_running_text(&alias, live)));
             1
         };
         let view = match pick("budget", &project, run_id, true) {
@@ -959,7 +956,7 @@ mod unix {
             Err(code) => return code,
         };
         if view.live != LiveState::Running {
-            return not_live();
+            return refuse(view.live);
         }
         if let Err(why) = validate_soft_cap(soft, view.record.max_budget_usd) {
             err_line(&format!("task budget: {why}"));
@@ -967,7 +964,7 @@ mod unix {
         }
         match set_soft_cap(&view.run_dir, soft) {
             Ok(id) => report_request("budget", &view.run_dir, &id, wait_secs),
-            Err(InboxError::NotLive) => not_live(),
+            Err(InboxError::NotLive) => refuse(LiveState::Finished),
             Err(e) => {
                 err_line(&format!("task budget: {}", shown(&e.to_string())));
                 1
@@ -1121,6 +1118,191 @@ mod unix {
                     err_line(&format!("task land {verb}: {}", shown(line)));
                 }
                 1
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn stopped(outcome: &StopOutcome) -> Result<String, String> {
+            stop_answer(outcome, "hard", 10)
+        }
+
+        fn id() -> String {
+            "20261224-101010-abcdef".to_owned()
+        }
+
+        #[test]
+        fn a_landing_that_goes_on_is_not_stopped() {
+            for kind in [StopKind::Hard, StopKind::Kill] {
+                let outcome = StopOutcome::LandingRequested { run_id: id(), kind };
+                let text = format!("{} (after 10s)", outcome.message());
+                assert_eq!(stopped(&outcome), Err(text));
+            }
+            let kind = StopKind::Pause;
+            let outcome = StopOutcome::LandingRequested { run_id: id(), kind };
+            assert_eq!(stopped(&outcome), Ok(outcome.message()));
+        }
+
+        #[test]
+        fn the_other_answers_to_a_stop() {
+            let kind = StopKind::Hard;
+            let landed = StopOutcome::LandingFinished {
+                run_id: id(),
+                kind,
+                branch: "main".to_owned(),
+            };
+            let ended = StopOutcome::LandingStopped { run_id: id(), kind };
+            let refused = StopOutcome::PauseRefused {
+                run_id: id(),
+                reason: "it is ending".to_owned(),
+                ended: false,
+            };
+            let delivered = StopOutcome::PauseDelivered {
+                run_id: id(),
+                pid: 7,
+            };
+            let open = StopOutcome::PauseUnconfirmed {
+                run_id: id(),
+                pid: 7,
+            };
+            let orphan = StopOutcome::OrphanScopeStopped {
+                unit: "x.scope".to_owned(),
+            };
+            let id = id();
+            for (outcome, answer) in [
+                (
+                    StopOutcome::Stopped {
+                        run_id: id.clone(),
+                        pid: 7,
+                    },
+                    Ok(format!("{id} stopped (pid 7)")),
+                ),
+                (
+                    StopOutcome::StillRunning {
+                        run_id: id.clone(),
+                        pid: 7,
+                    },
+                    Err(format!(
+                        "{id} (pid 7) was signalled but is still running after 10s"
+                    )),
+                ),
+                (landed.clone(), Ok(landed.message())),
+                (
+                    ended.clone(),
+                    Ok(format!("stopped the landing (hard): {}", ended.message())),
+                ),
+                (refused.clone(), Err(refused.message())),
+                (delivered.clone(), Ok(delivered.message())),
+                (open.clone(), Err(format!("{} (after 10s)", open.message()))),
+                (
+                    orphan,
+                    Ok("no live one-off launcher; stopped the leftover scope x.scope".to_owned()),
+                ),
+                (
+                    StopOutcome::NotRunning,
+                    Ok("no one-off is running on this project".to_owned()),
+                ),
+            ] {
+                assert_eq!(stopped(&outcome), answer);
+            }
+        }
+
+        #[test]
+        fn a_run_that_takes_no_message_is_named_by_its_state() {
+            let text = |live| not_running_text("demo", live);
+            assert_eq!(
+                text(LiveState::Preparing),
+                "demo's one-off is still being prepared; try again when it runs"
+            );
+            assert_eq!(
+                text(LiveState::Unknown),
+                "the state of demo's one-off could not be read"
+            );
+            for live in [LiveState::Running, LiveState::Finished, LiveState::Crashed] {
+                assert_eq!(text(live), "demo's one-off is not live");
+            }
+        }
+
+        /// The summary of a run in the project at `path` whose record has `extra` fields.
+        fn summary(path: &str, extra: serde_json::Value) -> Vec<String> {
+            let mut record = serde_json::json!({
+                "schema": 1,
+                "run_id": id(),
+                "alias": "demo",
+                "project": path,
+                "mode": "quick",
+                "task": { "kind": "text", "spec": "do it" },
+                "runtime": "claude",
+                "model": "opus",
+                "max_budget_usd": 5.0,
+                "cap_minutes": 60.0,
+                "branch": "gsd-oneoff/x",
+                "started_at": "2026-12-24T10:10:10Z",
+                "status": "finished"
+            });
+            for (key, value) in extra.as_object().expect("an object") {
+                record[key] = value.clone();
+            }
+            let view = OneoffView {
+                record: serde_json::from_value(record).expect("a record"),
+                live: LiveState::Finished,
+                run_dir: PathBuf::from("/runs/x"),
+                landing: false,
+                land_attempts: Vec::new(),
+                summary_file: None,
+                successor_blocks: false,
+            };
+            summary_lines(&view, None)
+        }
+
+        fn landing(how: &str, sha: &str) -> serde_json::Value {
+            serde_json::json!({ "landed": [{
+                "kind": "merged",
+                "at": "2026-12-24T11:00:00Z",
+                "detail": "into main",
+                "how": how,
+                "merge_sha": sha,
+                "range": "abc..def"
+            }] })
+        }
+
+        /// Byte 12 is inside the character.
+        const ODD_SHA: &str = "0123456789a\u{e9}cdef";
+
+        fn assert_line(lines: &[String], line: &str) {
+            assert!(lines.iter().any(|l| l == line), "{line:?} in {lines:#?}");
+        }
+
+        #[test]
+        fn a_sha_is_cut_between_characters() {
+            let cut = "0123456789a\u{e9}";
+            let resumed = serde_json::json!({
+                "resume_merge": { "branch": "main", "merge_sha": ODD_SHA }
+            });
+            let lines = summary("/p", resumed);
+            assert_line(&lines, &format!("resume:    merged main as {cut}"));
+
+            let tracked = serde_json::json!({
+                "head": ODD_SHA,
+                "tracked_branch": "refs/heads/gsd-oneoff/x"
+            });
+            let lines = summary("/p", tracked);
+            assert_line(&lines, &format!("branch:    gsd-oneoff/x @ {cut}"));
+
+            let lines = summary("/p", landing("merge", ODD_SHA));
+            assert_line(&lines, &format!("           merge commit {cut}"));
+        }
+
+        #[test]
+        fn the_diff_command_can_be_pasted() {
+            for (path, word) in [("/srv/app", "/srv/app"), ("/srv/My App", "'/srv/My App'")] {
+                let lines = summary(path, landing("merge", "abc"));
+                assert_line(&lines, &format!("diff:      git -C {word} diff abc^1 abc"));
+                let lines = summary(path, landing("ff", "def"));
+                assert_line(&lines, &format!("diff:      git -C {word} diff abc..def"));
             }
         }
     }
