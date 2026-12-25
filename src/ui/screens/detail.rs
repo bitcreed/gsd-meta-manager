@@ -10788,12 +10788,13 @@ fn waves_cursor_index(
     }
 }
 
-/// `1 plan` or `N parallel` — the wave size in the header's words.
-fn wave_size_words(n: usize) -> String {
-    if n == 1 {
-        "1 plan".to_string()
-    } else {
-        format!("{n} parallel")
+/// The wave size in the header's words: `1 plan`, `N parallel`, or `N plans` for plans
+/// that name no wave, of which nobody knows what runs together.
+fn wave_size_words(wave: Option<u32>, n: usize) -> String {
+    match (wave, n) {
+        (_, 1) => "1 plan".to_string(),
+        (Some(_), n) => format!("{n} parallel"),
+        (None, n) => format!("{n} plans"),
     }
 }
 
@@ -10875,7 +10876,8 @@ fn waves_row_line(
             let title = p.title.as_ref().map(|t| t.shown().to_string());
             let label_w = Span::raw(&*label).width();
             let base = 2 + indent.len() + 1 + 1 + label_w;
-            let tokens_w = tokens.as_ref().map_or(0, |t| 2 + t.len());
+            let text_w = tokens.as_ref().map_or(0, |t| Span::raw(t.as_str()).width());
+            let tokens_w = tokens.as_ref().map_or(0, |_| 2 + text_w);
             let min_title = if title.is_some() {
                 WAVES_MIN_TITLE_CELLS
             } else {
@@ -10931,7 +10933,7 @@ fn waves_row_line(
                 }
             }
             if let (true, Some(tokens)) = (show_tokens, tokens) {
-                let pad = cells.saturating_sub(used + tokens.len()).max(2);
+                let pad = cells.saturating_sub(used + text_w).max(2);
                 spans.push(Span::raw(" ".repeat(pad)));
                 spans.push(Span::styled(tokens, Style::default().fg(Color::DarkGray)));
             }
@@ -10944,7 +10946,7 @@ fn waves_row_line(
                 format!(
                     "{}  {} \u{b7} done \u{2713}",
                     shown(&waves[0].label),
-                    wave_size_words(plans)
+                    wave_size_words(waves[0].wave, plans)
                 )
             } else {
                 format!(
@@ -10967,7 +10969,7 @@ fn waves_row_line(
             let mut text = format!(
                 "{}  {} \u{b7} {}",
                 shown(&w.label),
-                wave_size_words(w.plans.len()),
+                wave_size_words(w.wave, w.plans.len()),
                 wave_state_words(w)
             );
             if w.files > 0 {
@@ -33610,6 +33612,57 @@ mod tests {
             line.contains("w1  3 parallel \u{b7} done \u{2713}"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn plans_without_a_wave_are_not_called_parallel() {
+        let plans = [
+            ("19-01", None, Some(1)),
+            ("19-02", None, Some(1)),
+            ("19-03", None, None),
+            ("19-04", None, None),
+            ("19-05", None, None),
+        ];
+        let header = |inf: &DiskInference, label: &str| {
+            let model = waves_model("19", inf, None, false);
+            waves_rows(&model, &std::collections::HashSet::new())
+                .iter()
+                .map(|row| line_text(&waves_row_line(&model, row, false, 60)))
+                .find(|line| line.contains(label))
+                .unwrap_or_else(|| panic!("no {label} row"))
+        };
+        let inf = waves_inference(&plans, &[]);
+        assert!(header(&inf, "w1 ").contains("2 parallel"));
+        assert!(header(&inf, "w? ").contains("3 plans"));
+        // Also when all of them are done and the wave is one folded row.
+        let inf = waves_inference(&plans, &["19-03", "19-04", "19-05"]);
+        assert!(header(&inf, "w? ").contains("3 plans"));
+    }
+
+    #[test]
+    fn the_token_column_lines_up_when_one_side_is_missing() {
+        let inf = DiskInference {
+            plan_count: 3,
+            plan_tokens: vec![
+                token_row("07-01", Some(10_000), Some(12_000)),
+                token_row("07-02", None, Some(12_000)),
+                token_row("07-03", Some(10_000), None),
+            ],
+            ..DiskInference::default()
+        };
+        let model = waves_model("7", &inf, None, false);
+        let rows = waves_rows(&model, &std::collections::HashSet::new());
+        let lines: Vec<Line> = rows
+            .iter()
+            .map(|row| waves_row_line(&model, row, false, 60))
+            .filter(|line| line_text(line).contains("07-0"))
+            .collect();
+        assert_eq!(lines.len(), 3);
+        for line in &lines {
+            let text = line_text(line);
+            assert_eq!(line.width(), 60, "{text:?}");
+            assert!(text.ends_with(['k', '\u{2013}']), "{text:?}");
+        }
     }
 
     /// Phase 13 of 13 waves / 35 plans: waves 1-10 done (28 plans), wave 11
