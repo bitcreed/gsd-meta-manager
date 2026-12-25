@@ -1,319 +1,103 @@
-//! The TUI's render surface, closed by **derivation** rather than by a list.
+//! The TUI's render surface, checked by **derivation** rather than by a list.
 //!
-//! Seven rounds of this phase each closed one enumeration level by naming the
-//! next set of sites by hand, and each time the set that was named turned out to
-//! be a subset of the set that existed. CR-01 is that failure one more time and
-//! at its most embarrassing: the escaping mechanism ([`crate::text::display_identity`])
-//! was correct, but the single UI call to it lived in `src/ui/project_list.rs` —
-//! a file the module tree did not contain and the build never compiled, orphaned
-//! since `c297631` and deleted in 21-21 — and that dead call convinced both a
-//! reviewer and a verifier that the TUI was escaped.
+//! Untrusted text (registry keys, everything read from a project's `.planning/`, session
+//! and tool output) must reach a terminal cell through
+//! [`crate::text::render_for_terminal`] or [`display_identity`]. A list of render sites
+//! kept by hand is always a subset of the sites that exist, so this module answers one
+//! question: **what performs the enumeration?**
 //!
-//! So this module answers exactly one question: **what performs the
-//! enumeration?**
+//! # The mechanisms, and the job of each
 //!
-//! # CORRECTED 2026-08-27 (21-26): the adjudication is a COMPILE-TIME obligation now
+//! * **The compiler makes adjudication mandatory.**
+//!   [`RenderAdjudicated`](super::RenderAdjudicated) is a sealed supertrait of
+//!   [`Screen`](super::Screen), so a screen that does not declare what it draws is
+//!   `error[E0277]`. This is a property of the type, so no source spelling escapes it.
+//! * **The walk finds adjudicated screens without a probe fixture.**
+//!   [`screen_implementors_from_source`] derives the implementors from `src/`, and
+//!   `the_screen_census_matches_the_tree` compares them with the fixture map
+//!   [`SCREEN_IDENTITY_DISPOSITIONS`] in both directions: a member without a row has no
+//!   fixture, a row without a member is stale. It reads source text, so it is weaker than
+//!   the compiler; LIMIT 6 says where.
+//! * **The probe checks each disposition.** `the_screen_renders_identity_escaped` renders
+//!   every screen through the real [`Screen::render`](super::Screen::render) into a
+//!   ratatui `Buffer` and inspects the cells. It reads the disposition off the constructed
+//!   instance, so what it checks and what the screen declares cannot drift apart.
 //!
-//! **The sentence this doc used to carry, verbatim, and it was measured false:**
-//! *"[`screen_implementors_from_source`] walks `src/` recursively with
-//! `std::fs::read_dir` and collects every implementation of the
-//! [`Screen`](super::Screen) trait. It is a **filesystem walk, never a path
-//! list**: a twelfth screen added tomorrow in a file this module has never heard
-//! of is discovered without anybody editing anything here."*
+//! **The probe looks at cells, not at source text, on purpose.** A new render site in an
+//! existing screen is caught whether it is written `Span::raw`, `Line::from`,
+//! `Paragraph::new`, `.title(format!(…))` or with a constructor nobody has invented yet. A
+//! scan of the source would have to judge every sink call under `src/ui/`, and each one is
+//! a place to be one spelling short.
 //!
-//! CR-05 measured that claim short in TWO source spellings at once. A
-//! `macro_rules!`-generated implementor has no `impl` line whose type name any
-//! line-oriented scan can extract, and an `impl` header wrapped across two
-//! physical lines is not one line to match. With both in the tree the walk
-//! reported ELEVEN implementors while thirteen existed, and reported it green.
-//! A scan's completeness is bounded by source FORMATTING — one level below where
-//! anybody was looking, and neither spelling appeared in the LIMITS block below.
+//! # LIMITS: what this module does NOT bound, each with its failure direction
 //!
-//! **What is true now, and what each mechanism's job is:**
-//!
-//! * [`RenderAdjudicated`](super::RenderAdjudicated) is a **sealed supertrait of
-//!   [`Screen`](super::Screen)**, so an `impl Screen for X` where `X` carries no
-//!   adjudication is `error[E0277]` and does not build. That is what makes
-//!   adjudication mandatory, it is blind to formatting entirely because it is a
-//!   property of the TYPE rather than of the text, and there is no spelling for
-//!   it to be short of. The E0277 is quoted verbatim in that trait's doc,
-//!   observed by planting an unadjudicated implementor in
-//!   `src/driver/liveness.rs`.
-//! * [`screen_implementors_from_source`] is a **second, weaker mechanism with a
-//!   narrowed job**: it walks `src/` and derives the implementors it can name, so
-//!   that an adjudicated screen with **no probe fixture** is reported. It no
-//!   longer makes adjudication mandatory — the compiler does — and it no longer
-//!   records what a screen draws — the screen does. Its own residual is stated in
-//!   LIMIT 6.
-//! * [`SCREEN_IDENTITY_DISPOSITIONS`] is now a **`(type name, path)` fixture
-//!   map** and nothing more. Its disposition and reason columns are gone; those
-//!   moved onto the screens, beside the `render` they describe.
-//!   `the_screen_census_matches_the_tree` asserts the derived set and this map
-//!   equal in BOTH directions, so a derived member with no row is a screen with
-//!   no fixture and a row with no derived member is a stale row.
-//! * `the_screen_renders_identity_escaped` then CHECKS each disposition rather
-//!   than trusting it, by rendering the screen through the real
-//!   [`Screen::render`](super::Screen::render) into a ratatui `Buffer` and
-//!   inspecting the resulting cells. It reads the disposition off the
-//!   CONSTRUCTED INSTANCE — `screen.disposition()` through `&dyn Screen` — so
-//!   the disposition it checks and the disposition the screen declares cannot
-//!   drift. The both-ways set equality could only ever catch that for
-//!   *membership*; content was never checked until the disposition became one
-//!   statement instead of two.
-//!
-//! **The probe is behavioural on purpose.** It inspects what was rendered, not
-//! what the source says, so it is blind to no sink spelling: a new render site
-//! added tomorrow inside an existing screen is caught whether it is written
-//! `Span::raw`, `Span::styled`, `Line::from`, `Paragraph::new`,
-//! `.title(format!(…))` or a constructor nobody has invented yet. The
-//! alternative — a syntactic scan — would have to judge every sink call under
-//! `src/ui/`, and every one of them is a place for a scan to be one spelling
-//! short.
-//!
-//! # The census was observed catching a real twelfth screen, not argued to
-//!
-//! A throwaway twelfth implementor of the trait was added to
-//! `src/driver/liveness.rs` — a file two directory levels down, with nothing to
-//! do with the UI, and one this plan does not otherwise touch — and the census
-//! reported it with nobody editing anything:
-//!
-//! (The sentence above deliberately avoids spelling the implementation header
-//! literally. The walk already drops comment lines, so a doc naming the trait
-//! cannot forge a member — but a naive `grep -rn` over the tree does NOT drop
-//! them, and a reader cross-checking the census's count against such a grep
-//! would otherwise get 12 where the census reports 11 and have to work out why.)
-//!
-//! ```text
-//! thread 'ui::screens::render_escape_guard::tests::the_screen_census_matches_the_tree' (1531855) panicked at src/ui/screens/render_escape_guard.rs:863:9:
-//! the derived render surface and the disposition table disagree:
-//!
-//! UNADJUDICATED IMPLEMENTOR: `TwelfthScreenNobodyAdjudicated` (in src/driver/liveness.rs) implements the trait but no row adjudicates whether it renders identity. A screen nobody adjudicated is a screen nobody escaped. Add a row to SCREEN_IDENTITY_DISPOSITIONS stating which values it draws and where they come from.
-//! ```
-//!
-//! The implementor was then removed and the tree confirmed clean
-//! (`git status --porcelain` does not name `src/driver/liveness.rs`).
-//!
-//! # LIMITS — what this module does NOT bound, each with its failure direction
-//!
-//! Stated here because the failure this phase keeps repeating is a guard whose
-//! doc claims a bound no committed control goes red for. Every bound claimed
-//! below names the control that certifies it; every residual names the
-//! direction it fails in.
+//! Every bound names the control that certifies it; every residual names the direction it
+//! fails in.
 //!
 //! 1. **The probe sees only what a screen renders under the states its fixture
-//!    constructs.** A render path reachable only under state the fixture does
-//!    not build is invisible to it. **Under-detection, and silent.**
+//!    constructs.** A render path that needs another state is invisible to it.
+//!    **Under-detection, and silent.**
 //!
-//!    **REWRITTEN 2026-08-27 (21-25), and the wording it replaces is quoted so
-//!    the narrowing is checkable rather than asserted.** This limit used to
-//!    read, after the sentence above: *"Not bounded at all within a state: the
-//!    Backlog, Sessions, Archive, Browse and Defaults tabs, and the Driver
-//!    tab's run list and run detail, draw from `view_cache` / `archive_cache` /
-//!    `active_sessions` entries that `probe_ctx` leaves at their defaults, so
-//!    those tabs render their empty branch and their populated branches are
-//!    **not** exercised by any committed control. That residual is disclosed,
-//!    not closed."*
+//!    What is bounded: [`probe_ctx`] fills every cache the detail tabs read, so each tab
+//!    renders a populated branch, and further states select the other branches of a tab.
+//!    [`DETAIL_TAB_ARRIVAL`] records per state whether the identity arrives, measured
+//!    against the chrome that [`chrome_ctx`] renders and asserted as a set equality in
+//!    both directions, so a filled cache that no render reads is reported by name.
 //!
-//!    Every one of those caches is now populated by [`probe_ctx`], so every
-//!    tab renders a POPULATED branch on every run, and three of them are
-//!    additionally probed in the second state their own dispatch field selects
-//!    (`backlog_expanded`, `archive_depth` at two further depths,
-//!    `browser_depth`). Populating them was not bookkeeping: it produced four
-//!    live leaks that no reader had found in nine rounds — the Defaults tab's
-//!    `entry.value`, the Browse tab's breadcrumb path, four half-escaped sites
-//!    on the Driver tab (control class applied, invisible class not), and the
-//!    markdown body both file viewers draw.
+//!    What remains: states no fixture builds. One is the **dropdown** of the Defaults tab,
+//!    open when `defaults_editing` is at a row with `dropdown_options` (booleans and
+//!    enum-valued keys); `detail::first_string_entry` skips those rows. It draws
+//!    `entry.key` in its title. Its options are strings this build wrote.
 //!
-//!    **What is bounded now, and by what.** Arrival is recorded PER STATE by
-//!    [`DETAIL_TAB_ARRIVAL`] and asserted as a set equality in both directions,
-//!    measured against the chrome baseline [`chrome_ctx`] renders rather than
-//!    by containment — so a populated cache whose render the tab never reads is
-//!    reported by name instead of counted as coverage. That check was observed
-//!    red by planting in both directions (an emptied `backlog_items`; a row
-//!    flipped to `false`).
-//!
-//!    **REWRITTEN AGAIN 2026-08-27 (21-28), strictly narrower, with the wording
-//!    it replaces quoted verbatim so the narrowing is checkable.** The
-//!    "What REMAINS" paragraph used to read:
-//!
-//!    > *"The residual is now `states no fixture constructs` rather than `tabs
-//!    > no fixture populates`. Concretely: the Defaults tab's string-EDIT
-//!    > overlay — `defaults_editing = Some(idx)` on a `ConfigValueKind::String`
-//!    > entry — draws `defaults_text_buffer` and `entry.key` into a `Clear`ed
-//!    > popup through a code path no probe state reaches, and the Driver tab's
-//!    > `driver_dry_run` preview is another. Both are reachable only by driving
-//!    > the key handler into a mode, which is the shape `DriverStartScreen`'s
-//!    > "goal step" fixture uses and which is not done for these.
-//!    > **Under-detection, silent.**"*
-//!
-//!    That wording named `driver_dry_run` as an unprobed STATE and named NEITHER
-//!    the output pane, the journal nor the inbox as unescaped SITES — which is
-//!    why round 9 read as green over the Driver tab's largest render surface.
-//!    `driver_dry_run` became a probed state (`Driver tab, dry-run preview`), and
-//!    `probe_ctx` populated `ctx.driver_output` and `cache.driver_journal` (**all of
-//!    those fixtures, and the legacy-run states, went with the legacy Driver
-//!    renderer in Phase 31, D-03; the inbox fixture went with the injection screen**).
-//!    So the Defaults string-EDIT overlay remains the residual STATE, and the
-//!    sentence below replaces the rest of it.
-//!
-//!    **What REMAINS after 21-28, and it is a different kind of residual.** The
-//!    Driver-tab sites were all composed, but they were NOT all held the same
-//!    way. What is left of that table after Phase 31 and 31-08:
-//!
-//!    | Site | Value | Held by |
-//!    |---|---|---|
-//!    | output pane | `DriverOutputLine::text` | **the TYPE** — `crate::text::Untrusted`; a new render is a compile error |
-//!
-//!    The output pane is the one site left on this path, and it is held by the
-//!    type. (The grant popup's file list, which drew `PromptInput::path` and `digest`
-//!    through a call held only by this probe, was deleted in 31-08 with the
-//!    renderer; those two bare `String` carriers have no render site now.)
-//!    **A NEW render of any bare-`String` value still fails silently**: it
-//!    compiles, draws, and is caught only if a probe state happens to reach it.
-//!
-//!    **What would force the promote to a type:** a render of either value, or
-//!    any change to `src/journal/inbox.rs` or `src/app.rs` already open for
-//!    another reason — at which point retyping the carrier costs almost nothing.
-//!
-//!    Two smaller residuals, named rather than left implicit. The injection
-//!    fixture leaves its message in the `Queued` state, so the `Delivered`,
-//!    `ActedOn` and `Missed` transitions are not probed — the `message.text` row
-//!    is drawn in every state, so the escaped SITE is covered, but the elapsed
-//!    counter and the missed-reason gloss are not. And the dry-run fixture sets
-//!    `report: Some(..)`, so the `None` loading branch is unprobed; it draws an
-//!    authored constant and no identity. **Under-detection, silent**, both.
-//!
-//!    **REWRITTEN AGAIN 2026-08-27 (21-30 T1), strictly narrower, with the
-//!    wording it replaces quoted verbatim so the narrowing is checkable.** The
-//!    sentence above closing the 21-28 rewrite used to read:
-//!
-//!    > *"So the Defaults string-EDIT overlay remains the residual STATE, and
-//!    > the sentence below replaces the rest of it."*
-//!
-//!    and the 21-25 wording it inherited framed that overlay purely as a
-//!    COVERAGE gap — a state "reachable only by driving the key handler into a
-//!    mode". **It was also a CORRECTNESS gap, and naming it only as coverage is
-//!    what let it stand for two more rounds.** The overlay drew
-//!    `defaults_text_buffer` raw: a plain `String` copy of the same
-//!    `entry.value` the list one render above already escaped, laundering the
-//!    escape through an untyped round trip on the surface where the operator
-//!    decides what to write to disk.
-//!
-//!    **Of that wording's two concrete residual examples, BOTH are now closed
-//!    and by what:** `driver_dry_run` by **21-28** (the `Driver tab, dry-run
-//!    preview` state), and the Defaults string-EDIT overlay by **21-30** — a
-//!    `Defaults tab, string edit` state whose index and seed are derived from
-//!    the populated `defaults_config`, plus `ProjectViewCache::defaults_text_buffer`
-//!    retyped to [`super::EditBuffer`] so the popup's `Span` is a compile error
-//!    until it goes through `shown()`.
-//!
-//!    **A residual with no example is a residual nobody can check, so here is a
-//!    NEW concrete one.** `DetailScreen`'s Defaults tab has a THIRD overlay this
-//!    fixture still does not construct: the **dropdown** branch, taken when
-//!    `defaults_editing` is `Some(idx)` at a row whose `dropdown_options` are
-//!    non-empty (`ConfigValueKind::Bool` and the enum-valued keys). It draws
-//!    `entry.key` in its title and its option strings in the list.
-//!    `first_string_entry` deliberately skips those rows, so no probe state
-//!    reaches that branch. **Under-detection, silent** — though narrower than
-//!    the overlay it replaces: the dropdown's options come from
-//!    `dropdown_options`, which returns authored `&'static str` variants rather
-//!    than anything read off disk, so what is unprobed there is the KEY in the
-//!    title, which the tab already draws escaped one render below.
-//! 2. **The probe judges the invisible class, not homoglyphs.** A Cyrillic `а`
-//!    renders like a Latin `a` and is accepted here, exactly as
+//!    A value held by a type is safe also where no state reaches it: a field of type
+//!    [`crate::text::Untrusted`] or [`super::EditBuffer`] does not compile into a `Span`
+//!    until it goes through `shown()`. A new render of a bare `String` compiles, and is
+//!    caught only when a probe state draws it.
+//! 2. **The probe judges the invisible class, not homoglyphs.** A Cyrillic `а` renders
+//!    like a Latin `a` and is accepted here, exactly as
 //!    [`crate::text::carries_invisible_formatting`] records for its own class.
-//!    **Under-detection, and by design** — Unicode TR39 confusables are a
-//!    separate roadmap item, and at identity SEAMS the harm is already closed
-//!    by the finite alphabet ([`crate::text::is_identity_char`]), which admits
-//!    no Cyrillic at all. Disclosed, not bounded here.
-//! 3. **A render surface not reached through `Screen::render` is invisible to
-//!    the probe** — a widget drawn from somewhere else, or a future second
-//!    entry point beside `ui::render`. **Under-detection, silent.** What bounds
-//!    how that residual can GROW is the census rather than the probe: a new
-//!    entry point that is a `Screen` is reported by
-//!    `the_screen_census_matches_the_tree`, which is the control observed red
-//!    above. A new entry point that is NOT a `Screen` is reported by nothing
-//!    here.
-//! 4. **The raw-absence assertion is PRESENT, and its power is per widget
-//!    family.** This limit used to read: *"The probe cannot assert that the RAW
-//!    form is absent. ratatui 0.30 deletes zero-width graphemes before a cell
-//!    exists, so that assertion is true of an unescaped site too and would pass
-//!    vacuously forever."* That was measured against a `Paragraph` and
-//!    generalised to the whole rendering stack, and the generalisation is FALSE
-//!    — re-derived per widget family in a scratch crate outside this tree
-//!    against ratatui 0.30.2 (the table is quoted in
-//!    `the_screen_renders_identity_escaped`'s doc and in `deferred-items.md`):
-//!    `Paragraph` and `Paragraph`-in-`Block` drop `U+202E`, `U+200B`, `U+00AD`,
-//!    `U+2062`, `U+2065` and `U+FEFF`; `Block::title` and `ListItem` PRESERVE
-//!    every one of them. Those two families are exactly where this tree's live
-//!    leaks were, so the assertion is NOT vacuous — it is assertion 4, gated on
-//!    arrival exactly as assertion 2 is, and it was observed RED for
-//!    `DetailScreen [GitHistory tab]` against a tree where only the git-history
-//!    `shown()` was reverted.
+//!    **Under-detection, and by design**: Unicode TR39 confusables are a separate topic,
+//!    and at identity seams the finite alphabet ([`crate::text::is_identity_char`]) admits
+//!    no Cyrillic at all.
+//! 3. **A render surface not reached through `Screen::render` is invisible to the
+//!    probe**: a widget drawn from somewhere else, or a second entry point beside
+//!    `ui::render`. **Under-detection, silent.** A new entry point that is a `Screen` is
+//!    reported by `the_screen_census_matches_the_tree`; one that is not is reported by
+//!    nothing here.
+//! 4. **The raw-absence assertion (assertion 4) has power per widget family.** ratatui
+//!    0.30 drops zero-width graphemes before a cell exists in a `Paragraph`, also inside a
+//!    `Block`; `Block::title` and `ListItem` preserve them. The table is in the doc of
+//!    `the_screen_renders_identity_escaped`. For the two preserving families the assertion
+//!    is a bound, gated on arrival like assertion 2.
 //!
-//!    **Where it still has no power, with its direction.** At a `Paragraph`
-//!    site the raw zero-width form never reaches a cell whether or not the site
-//!    escapes, so assertion 4 passes there for a reason unrelated to the code.
-//!    **Under-detection at `Paragraph` sites, silent.** What bounds THAT is
-//!    assertion 2 (the escaped form must be present) and assertion 3 (no
-//!    invisible-class character may reach a cell, which the tag block triggers
-//!    through every family). The three assertions have different blind spots by
-//!    construction, which is why all three are kept.
-//! 5. **Assertion 3's teeth are a property of the FIXTURE, and that property is
-//!    now checked rather than assumed.** `TAG_PAIR: usize = 4` is a hand-
-//!    maintained index into `LOOK_ALIKE_PAIRS`, and a reorder that put a
-//!    dropped-before-a-cell pair at that index would leave assertion 3 green
-//!    and empty. Assertion 0 renders `hostile_identity()` through a `ListItem`
-//!    and requires that at least one invisible-class character arrives, so the
-//!    probe REFUSES TO RUN when the teeth are gone and names the fixture rather
-//!    than a screen. The index itself is deliberately NOT pinned (D-21-12): an
-//!    equality on `TAG_PAIR` would be red on a harmless reorder and green on a
-//!    harmful content change, which is wrong in both directions. The
-//!    precondition's own `false` direction is certified by
-//!    `the_teeth_precondition_answers_false_when_the_class_cannot_reach_a_cell`,
-//!    which drives the same helper with an all-ASCII identity and with one whose
-//!    class members a `Paragraph` drops.
+//!    At a `Paragraph` site it passes whether or not the site escapes.
+//!    **Under-detection there, silent.** What bounds that is assertion 2 (the escaped form
+//!    is present) and assertion 3 (no invisible-class character reaches a cell, which the
+//!    tag block triggers through every family). The three have different blind spots, which
+//!    is why all three are kept.
+//! 5. **Assertion 3's teeth are a property of the FIXTURE, and that property is checked.**
+//!    `TAG_PAIR` is a hand-maintained index into `LOOK_ALIKE_PAIRS`; a reorder that puts a
+//!    pair there whose characters are dropped before a cell exists would leave assertion 3
+//!    green and empty. Assertion 0 renders `hostile_identity()` through a `ListItem` and
+//!    requires an invisible-class character to arrive, so the probe refuses to run without
+//!    teeth and names the fixture. The index is deliberately not pinned: an equality on it
+//!    is red on a harmless reorder and green on a harmful change of the content. The
+//!    `false` direction is certified by
+//!    `the_teeth_precondition_answers_false_when_the_class_cannot_reach_a_cell`.
+//! 6. **The walk answers only for screens it can NAME**, because it reads source text:
 //!
-//! 6. **The WALK's residual, now that its job is only fixture coverage
-//!    (21-26).** What makes adjudication mandatory is the sealed supertrait, and
-//!    that has no residual of this shape at all — it is a property of the type.
-//!    What the walk still answers is "is this adjudicated screen rendered by any
-//!    committed control", and THAT answer is still bounded by source text: a
-//!    screen the walk cannot NAME is a screen whose fixture coverage nobody
-//!    checked. Three of that residual's known shapes are closed or made loud,
-//!    each against a planted defect:
-//!
-//!    * A **wrapped `impl` header** is no longer a residual: physical lines are
-//!      joined into logical ones by [`join_logical_impl_header`] before the
-//!      needle is looked for. Controlled by
-//!      `a_wrapped_impl_header_is_one_logical_unit`, which drives the same
-//!      helper with the header split at each of the three places it can wrap and
-//!      also pins the join's bound.
-//!    * An **`impl` whose type name the scan cannot extract** — macro-generated,
-//!      or generic — is now an `UNNAMEABLE IMPLEMENTATION` offence naming file
-//!      and line, where it used to be a silent `continue`. It fails the same
-//!      assertion the other offences do.
-//!    * **Two same-named implementors in two files** no longer collapse: the
-//!      derived set and the table are both sets of `(type name, path)` PAIRS
-//!      (IN-01). Controlled by the fourth synthetic direction in
+//!    * A **wrapped `impl` header** is one unit: [`join_logical_impl_header`] joins the
+//!      physical lines first. Control: `a_wrapped_impl_header_is_one_logical_unit`.
+//!    * An **`impl` whose type name cannot be extracted** (macro-generated or generic) is
+//!      an `UNNAMEABLE IMPLEMENTATION` offence with file and line.
+//!    * **Two implementors of one name in two files** stay apart, because the derived set
+//!      and the map hold `(type name, path)` pairs. Control:
 //!      `the_census_reports_an_unadjudicated_screen_and_a_stale_row`.
 //!
-//!    **What REMAINS, with its direction.** An implementation whose source
-//!    carries no `impl` token the walk recognises at all — one emitted entirely
-//!    by a procedural macro, say — is still invisible to this walk, and so is one
-//!    whose header wraps across more than [`IMPL_HEADER_JOIN_LINES`] physical
-//!    lines. Such a screen still **cannot ship unadjudicated** (the supertrait),
-//!    and if any fixture renders it the probe's assertions still apply — but
-//!    nothing here reports that it HAS no fixture. **Under-detection, silent**,
-//!    and one step narrower than CR-05 found it.
-//!
-//! **Every bound claimed above names a committed control; every residual names
-//! its direction.** Limits 1, 2, 3 and the `Paragraph` half of 4 are residuals
-//! and are marked under-detection. Limits 4 (for the preserving families) and 5
-//! are bounds, and the controls are `the_screen_renders_identity_escaped`'s
-//! assertions 0 and 4 plus
-//! `the_teeth_precondition_answers_false_when_the_class_cannot_reach_a_cell`,
-//! each observed red before it was observed green.
+//!    What remains: an implementation without any `impl` token in the source, such as one
+//!    emitted by a procedural macro, and a header wrapped across more than
+//!    [`IMPL_HEADER_JOIN_LINES`] lines. Such a screen still cannot ship unadjudicated, but
+//!    nothing here reports that it has no fixture. **Under-detection, silent.**
 
 use super::{
     AppContext, RenderDisposition, Screen, RENDERS_ATTACKER_INFLUENCED_IDENTITY,
@@ -327,37 +111,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
-// The fixture map — NARROWED 2026-08-27 (21-26)
+// The fixture map
 // ---------------------------------------------------------------------------
 
-/// `(type name, file relative to the crate root)`.
+/// `(type name, file relative to the crate root)` of an adjudicated screen that has a probe
+/// fixture.
 ///
-/// # This table's job is NARROWED, and the wording it replaces is quoted
-///
-/// **What this type's doc used to say, verbatim:** *"`(type name, file relative
-/// to the crate root, disposition, reason)`. The reason column is the
-/// adjudication, and a future reader inherits it: it states **which values the
-/// screen draws and where they come from**, never 'escaped' or 'safe'. Rows are
-/// added here because the walk found an implementor, never the other way
-/// round."*
-///
-/// Two of those four columns are gone, and neither vanished — both were
-/// PROMOTED onto the screen itself by the sealed
-/// [`RenderAdjudicated`](super::RenderAdjudicated) supertrait:
-///
-/// * The **disposition** is now [`RenderAdjudicated::disposition`], read off the
-///   constructed instance by the probe. Two authoritative statements of one fact
-///   is the drift the probe exists to detect, one level up.
-/// * The **reason** is now [`RenderAdjudicated::adjudication_reason`], carried
-///   verbatim beside the `Screen::render` it describes rather than in this file.
-///
-/// **What this table still answers, and it is a different question from what
-/// makes adjudication mandatory:** WHICH ADJUDICATED SCREENS HAVE A PROBE
-/// FIXTURE. The compiler makes adjudication mandatory; the walk plus this table
-/// catch a screen that compiles, is adjudicated, and yet is never rendered by
-/// any committed control. Deleting it once the compiler took over the first job
-/// would have traded a bounded residual for an unbounded one, so it is kept with
-/// its job stated (prohibition 4 of 21-26).
+/// What a screen draws and why is declared on the screen itself
+/// ([`RenderAdjudicated`](super::RenderAdjudicated)), beside the `render` it describes. This
+/// map answers a different question: a screen that compiles and is adjudicated, but has no
+/// row here, is rendered by no committed control.
 type FixtureRow = (&'static str, &'static str);
 
 const SCREEN_IDENTITY_DISPOSITIONS: &[FixtureRow] = &[
@@ -530,30 +293,6 @@ fn collect(dir: &Path, base: &Path, out: &mut Vec<SourceFile>) {
     }
 }
 
-/// Every type under `src/` that implements the [`Screen`](super::Screen) trait,
-/// mapped to the file it lives in.
-///
-/// **NARROWED 2026-08-27 (21-26). This is NO LONGER what makes adjudication
-/// mandatory** — the sealed [`RenderAdjudicated`](super::RenderAdjudicated)
-/// supertrait is, and it is blind to source formatting because it is a property
-/// of the type. What this walk answers is the different question the compiler
-/// does not: which adjudicated screens have a probe FIXTURE.
-///
-/// The recursive shape follows `tests/spawn_seam_guard.rs:227-294`: an
-/// unreadable entry is skipped rather than panicked on, paths are relative to
-/// `CARGO_MANIFEST_DIR`, and lines whose trimmed form opens a line comment are
-/// dropped so a doc comment naming the trait cannot forge a member.
-///
-/// Its floor was raised in the same commit that narrowed its job, because a
-/// narrowed job can still miss: physical lines are joined by
-/// [`join_logical_impl_header`] so a wrapped header is one unit, and an `impl`
-/// whose type name cannot be extracted is carried out in
-/// [`SourceCensus::unnameable`] and REPORTED rather than skipped. LIMIT 6 of the
-/// module doc states what still gets past it and in which direction.
-///
-/// It asserts that it found production source at all — the non-vacuity floor
-/// `source_files` already carries — so a walk that looked at nothing cannot
-/// report clean.
 /// Every Rust source file under `src/`, numbered, sorted, with the non-vacuity
 /// floor asserted.
 ///
@@ -613,6 +352,21 @@ fn adjudication_impl_offences(files: &[SourceFile]) -> Vec<String> {
     out
 }
 
+/// Every type under `src/` that implements the [`Screen`](super::Screen) trait, with the
+/// file it lives in. The compiler makes adjudication mandatory; this walk finds the
+/// adjudicated screens that have no probe FIXTURE.
+///
+/// The recursive shape follows `tests/spawn_seam_guard.rs`: an unreadable entry is skipped
+/// rather than panicked on, paths are relative to `CARGO_MANIFEST_DIR`, and a line that
+/// opens a comment is dropped, so a doc comment naming the trait cannot forge a member.
+///
+/// Physical lines are joined by [`join_logical_impl_header`], so a wrapped header is one
+/// unit, and an `impl` whose type name cannot be extracted goes into
+/// [`SourceCensus::unnameable`] and is REPORTED. LIMIT 6 of the module doc states what
+/// still gets past it and in which direction.
+///
+/// It asserts that it found an implementor at all, and [`walked_source_files`] that it
+/// found source at all, so a walk that looked at nothing cannot report clean.
 fn screen_implementors_from_source() -> SourceCensus {
     let files = walked_source_files();
 
@@ -835,6 +589,10 @@ struct ProbeState {
 /// Build every render state for one implementor.
 type Fixture = fn(&str) -> Vec<ProbeState>;
 
+/// The id of `hostile_project_state`'s one planned build phase — an id no GSD
+/// phase in that fixture uses. Not third-party text: the fixture authored it.
+const PROBE_PLANNED_PHASE_ID: &str = "90";
+
 /// A `ProjectState` whose every `.planning/`-read field carries `identity`.
 ///
 /// **This is what widens the probe past aliases.** SAFE-07's trust boundary is
@@ -843,10 +601,6 @@ type Fixture = fn(&str) -> Vec<ProbeState>;
 /// in exactly the way a registry key is. Putting the identity in all of them at
 /// once means the probe's invisible-class assertion goes red for whichever one a
 /// screen renders raw, without the probe having to know which.
-/// The id of `hostile_project_state`'s one planned build phase — an id no GSD
-/// phase in that fixture uses. Not third-party text: the fixture authored it.
-const PROBE_PLANNED_PHASE_ID: &str = "90";
-
 fn hostile_project_state(identity: &str) -> crate::state_reader::ProjectState {
     use crate::state_reader::disk_status::{DiskInference, DiskStatus, PlanMeta, PlanTokens};
     use crate::state_reader::plan_waves::PlanWave;
@@ -864,23 +618,13 @@ fn hostile_project_state(identity: &str) -> crate::state_reader::ProjectState {
         depends_on: vec![identity.to_string()],
     }];
 
-    // The Pipeline tab's fixture hole, closed here (LIMIT 1, again).
+    // Filled for the right pane of the Pipeline tab, which looks its inference up by the
+    // selected phase's `number` and draws a plan identifier out of a project's
+    // `.planning/` filename. With an empty map it draws only `No disk data`, and the
+    // arrival check would not tell: the phase list on the left also draws the identity.
     //
-    // `phase_disk_statuses` used to arrive at `..Default::default()`, i.e.
-    // EMPTY, and `DetailScreen::render_pipeline_tab` looks its inference up by
-    // the selected phase's `number` — so the lookup missed on every run and the
-    // right pane returned at the `None => "  No disk data"` arm. The tab was
-    // enumerated by `detail_tabs_expected_to_arrive` and drawn by the probe, and
-    // its `Some(inf)` branch — which now draws a PLAN IDENTIFIER read out of a
-    // third-party project's `.planning/` filename — was never rendered by any
-    // committed control. `DETAIL_TAB_ARRIVAL`'s `true` for this tab was
-    // satisfied by the LEFT pane's phase list alone, so nothing went red to say
-    // the right pane was dark.
-    //
-    // The key is DERIVED from the fixture's own phase entry rather than
-    // respelling `"1"` a second time, for the reason `probe_ctx` derives
-    // `project_path` from the registered project rather than rebuilding it: two
-    // spellings of one key are two things that can drift apart.
+    // The key is DERIVED from the fixture's own phase entry rather than respelling `"1"`:
+    // two spellings of one key can drift apart.
     let phase_disk_statuses = phases
         .iter()
         .map(|phase| {
@@ -1142,81 +886,23 @@ fn hostile_settle_draft(identity: &str) -> super::owner_settle::SettleDraft {
 /// full-field `AppContext` literal is a second thing to keep in step with the
 /// struct.
 ///
-/// # The `git_entries` fixture hole, and why closing it makes CR-04 stop being
-/// intermittent
+/// # Every cache is filled
 ///
-/// This function used to reach `git_entries` only through
-/// `view_cache.entry(..).or_default()`, so the vector was always EMPTY and
-/// `DetailScreen::render_git_tab` returned at its `if cache.git_entries.is_empty()`
-/// branch after painting the authored string `"  No commits found (or not a git
-/// repository)"`. The `List`/`ListItem` build below that branch — which draws a
-/// third-party repository's commit hash, date, author and subject — was never
-/// exercised by any committed control, and LIMIT 1 of this module's doc named
-/// exactly that class of hole without naming this instance of it.
+/// `ctx_with_aliases` does no I/O and `view_cache.entry(..).or_default()` leaves every
+/// vector empty, so a tab would return at its empty-state text and no render site below
+/// that branch would be probed (LIMIT 1). So this fills each cache a tab reads with the
+/// identity. A filled cache that no render reads is no coverage: [`DETAIL_TAB_ARRIVAL`]
+/// records per state whether the identity arrives.
 ///
-/// Verification pass 9 reported `the_screen_renders_identity_escaped` panicking
-/// ONCE for `DetailScreen [GitHistory tab]` with
-/// `['\u{e0041}', '\u{ad}', '\u{e0041}', '\u{ad}']`, and offered "the commit
-/// cache happened to be populated" as a reconciliation. That reconciliation does
-/// not survive reading this function: `ctx_with_aliases` performs no I/O and
-/// `or_default()` cannot fill a vector. So the MECHANISM of that one sighting is
-/// still unexplained and plan 21-23 does not pretend otherwise. What it does
-/// instead is decisive — populate the cache here and the defect fires on EVERY
-/// run rather than on one run in eighty.
-///
-/// **The RED, verbatim, before any escape landed** (`cargo test --lib --
-/// ui::screens::render_escape_guard::tests::the_screen_renders_identity_escaped
-/// --exact --nocapture`, against this fixture with `GitLogEntry`'s fields still
-/// bare `String` and the `List` render still raw):
+/// The probe was observed red with the git log filled and its `List` row drawn raw:
 ///
 /// ```text
-/// thread 'ui::screens::render_escape_guard::tests::the_screen_renders_identity_escaped' (333264) panicked at src/ui/screens/render_escape_guard.rs:1157:17:
 /// DetailScreen (src/ui/screens/detail.rs) [GitHistory tab] rendered ['\u{e0041}', '\u{ad}', '\u{e0041}', '\u{ad}', '\u{e0041}', '\u{ad}', '\u{e0041}', '\u{ad}'] into the terminal buffer. Those characters render as nothing, so what the operator reads is not what the value is.
 /// ```
 ///
-/// Note `\u{ad}` in that list. `U+00AD` reaching a cell is IMPOSSIBLE through a
-/// `Paragraph` and routine through a `ListItem` — measured per widget family, see
-/// [`the_screen_renders_identity_escaped`](tests::the_screen_renders_identity_escaped)'s
-/// doc — so the character list is itself independent evidence that the leak was a
-/// `List` row, arriving from the opposite direction to the measurement.
-///
-/// **Where this red does NOT match pass 9's sighting, said rather than
-/// smoothed.** Pass 9 reported four characters
-/// (`['\u{e0041}', '\u{ad}', '\u{e0041}', '\u{ad}']`); this fixture reports
-/// EIGHT, which is one hostile pair per `GitLogEntry` field and is what a render
-/// of all four fields must produce. Four is two fields' worth. So this fixture
-/// reproduces the CLASS of defect pass 9 saw and does not reproduce its exact
-/// count, and the mechanism of that one sighting therefore remains unexplained.
-/// Reading (a) of pass 9's dichotomy — a real leak in this tab — is settled here
-/// by construction; the count mismatch is not evidence for or against reading (b)
-/// and is recorded as an open discrepancy rather than absorbed.
-///
-/// Reproduction rate with this fixture and the escape NOT applied: **20 failures
-/// in 20 runs** of the compiled lib test binary. A defect that fires 20 out of 20
-/// is not a flake.
-/// # The rest of the fixture hole, closed in 21-25 rather than re-disclosed
-///
-/// 21-23 closed `git_entries`. The same hole was still open for five more of
-/// `DetailScreen`'s tabs (eleven at the time), and LIMIT 1 named them by name:
-/// **Backlog, Sessions, Archive, Browse and Defaults** all reached their caches only
-/// through `view_cache.entry(..).or_default()`, so each rendered its EMPTY
-/// branch under probe and every render site below that branch was exercised by
-/// no committed control. The Driver tab was in the same position through
-/// `driver_runs`.
-///
-/// Everything below populates those caches with the identity the probe handed
-/// in, so each tab takes its POPULATED branch on every run. The measured
-/// consequence, recorded rather than promised: with these caches populated and
-/// the escapes of this plan's Task 1 NOT applied, the probe goes red naming the
-/// specific tab. Four such reds are quoted in
-/// `21-25-SUMMARY.md`, one per newly covered tab, each produced by reverting
-/// exactly one `shown()` and restoring it immediately.
-///
-/// **What this does NOT do**, said here because a populated cache the render
-/// path never reads makes every new assertion pass by silence. Arrival is
-/// RECORDED PER TAB by [`DETAIL_TAB_ARRIVAL`] and asserted as a set equality,
-/// so a tab whose cache is populated but whose identity does not reach the
-/// buffer is reported by name instead of counted as coverage.
+/// `U+00AD` cannot reach a cell through a `Paragraph` and does through a `ListItem` (see
+/// [`the_screen_renders_identity_escaped`](tests::the_screen_renders_identity_escaped)),
+/// so the character list itself says that the leak was a `List` row.
 fn probe_ctx(identity: &str) -> AppContext {
     use crate::browser::{BrowserDepth, BrowserEntry};
     use crate::state_reader::backlog::BacklogItem;
@@ -1518,15 +1204,12 @@ fn hostile_agent_view(
 /// silence until somebody noticed.
 const STATUS_BRANCH_TOKEN: &str = "Driving ";
 
-/// A status message shaped like the ones `src/app.rs` actually builds.
+/// A status message with the untrusted value INSIDE a sentence.
 ///
-/// **The whole point of WR-03 is visible in this one line**: the untrusted
-/// value is INSIDE a `format!`, interleaved with a sentence this build wrote,
-/// so there is no field to give a carrier. Measured at HEAD, six
-/// `status_message = Some(..)` sites exist in `src/app.rs`; four of them
-/// interpolate a registry key or a run id exactly like this, one is a literal,
-/// and the sixth forwards whatever any screen handed to
-/// `ScreenAction::SetStatusMessage`.
+/// Any screen can set the message, through `ctx.status_message` or
+/// `ScreenAction::SetStatusMessage`, and it arrives as one composed `String`. So there is
+/// no field to give a type that would force the escape, and the render site is what is
+/// probed. The wording is the fixture's own.
 fn status_message_like_app_builds_it(identity: &str) -> String {
     format!("{STATUS_BRANCH_TOKEN}{identity} \u{2014} run {identity}")
 }
@@ -1633,10 +1316,8 @@ fn hostile_gsd_config(identity: &str) -> crate::state_reader::config_json::GsdCo
 /// into the same `ListItem`. A fixture that put the identity in only one of
 /// them would leave the others' render unasserted while looking like coverage.
 ///
-/// `co_authors` was added by 260916-vr1 for exactly that reason: the field
-/// arrived with a new render site, and a fixture that did not carry it would
-/// have left that site in the LIMIT-1 fixture-hole class this module's own doc
-/// names — a render the probe never reaches, passing by silence.
+/// `co_authors` is filled for the same reason: left empty, its render site would be one the
+/// probe never reaches (LIMIT 1).
 fn hostile_git_entry(identity: &str) -> crate::state_reader::git_ops::GitLogEntry {
     use crate::state_reader::git_ops::GitLogEntry;
     use crate::text::Untrusted;
@@ -2237,19 +1918,14 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
         cache.browser_depth = crate::browser::BrowserDepth::View;
         cache.browser_file_content = Some(format!("# {identity}\n"));
     }),
-    // The DEFAULTS STRING-EDIT OVERLAY (21-30 T1). LIMIT 1 named this state as
-    // the residual no fixture reached, and framed it purely as a coverage gap.
-    // It was also a CORRECTNESS gap: `render_defaults_tab` dispatches on
-    // `defaults_editing` being `Some(idx)` at a `ConfigValueKind::String` row
-    // and draws `defaults_text_buffer` — a raw copy of the very `entry.value`
-    // the list one render above already escapes — into a `Clear`ed
-    // `Paragraph` popup. That is the LAUNDERING this task closes at the type.
+    // The string-edit overlay of the Defaults tab: `render_defaults_tab` draws it when
+    // `defaults_editing` is at a `ConfigValueKind::String` row. `defaults_text_buffer` is a
+    // copy of the `entry.value` that the list draws, so it needs the same escape.
     //
-    // **Both the index and the seed are DERIVED from the config the fixture
-    // populated, never spelled from `identity`** — see `detail::first_string_entry`
-    // and 21-28's measured near-miss. `chrome_ctx` has no `defaults_config`, so
-    // the helper returns `None` there, the arrange returns early, and the
-    // baseline draws chrome only.
+    // **Both the index and the seed are DERIVED from the config the fixture populated,
+    // never spelled from `identity`** (see `detail::first_string_entry`). `chrome_ctx` has
+    // no `defaults_config`, so the helper returns `None` there and the baseline draws
+    // chrome only.
     ("Defaults tab, string edit", |identity, ctx| {
         ctx.detail_sub_view_per_project
             .insert(identity.to_string(), crate::app::DetailSubView::Defaults);
@@ -3094,9 +2770,6 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             states
         }),
 
-        // The new-run slug input (30-05): the hostile identity is the typed buffer (typed
-        // through the real key handler, so the state is one the keyboard can produce) and,
-        // in a second set of states, the id the App says already exists.
         // The one-off popup (quick 261103-f5y): the picker with hostile todo titles and
         // file names, the input with the identity typed, the confirm popup with a hostile
         // todo, the run list, the result with a hostile agent report and an agent-resolved
@@ -3333,6 +3006,9 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             ]
         }),
 
+        // The new-run slug input: the hostile identity is the typed buffer (typed
+        // through the real key handler, so the state is one the keyboard can produce) and,
+        // in a second set of states, the id the App says already exists.
         "SlugInputScreen" => Some(|identity| {
             use super::driver_launch::{NewRunStatus, SlugInputScreen};
             use crossterm::event::{KeyCode, KeyModifiers};
@@ -3594,8 +3270,7 @@ fn invisible_chars(text: &str) -> Vec<char> {
 enum ProbeSink {
     /// The family the live leak used, and the one that preserves most.
     ListItem,
-    /// The family whose behaviour was wrongly generalised to the whole
-    /// rendering stack for three rounds.
+    /// The family that drops zero-width graphemes before a cell exists.
     Paragraph,
 }
 
@@ -3878,7 +3553,7 @@ mod tests {
     ///    of `LOOK_ALIKE_PAIRS` toward all-clean pairs would produce.
     ///    [`clean_identity`] is all-ASCII, so nothing can arrive.
     /// 2. **The fixture's class members are DROPPED by the family under
-    ///    measurement** — the shape the original LIMIT 4 was written about.
+    ///    measurement** — the case LIMIT 4 describes for a `Paragraph`.
     ///    [`zero_width_only_identity`] answers `false` through
     ///    [`ProbeSink::Paragraph`] and `true` through [`ProbeSink::ListItem`],
     ///    which is one value giving two answers and is the strongest available
@@ -4212,8 +3887,7 @@ mod tests {
     /// CONTAINS CLEAN  : false
     /// ```
     ///
-    /// Two facts, both load-bearing, and both contradicting what round 7's
-    /// review and verification pass 8 each asserted without measuring:
+    /// Two facts, both load-bearing:
     ///
     /// 1. **A `Paragraph` drops zero-width graphemes before a cell exists.**
     ///    `U+00AD` is simply gone from the rendered row above. So at a
@@ -4224,23 +3898,11 @@ mod tests {
     ///    carrier — reached a terminal cell intact. That is the one class that
     ///    arrives whole through every family, and it is what assertion 3 catches.
     ///
-    /// # CORRECTED 2026-08-27 (21-23): fact 1 is a `Paragraph` property, NOT a `Buffer` property
+    /// # Fact 1 is a property of the `Paragraph` family, NOT of every `Buffer`
     ///
-    /// **The sentence this doc used to carry, verbatim:** *"ratatui 0.30's
-    /// `Buffer` DROPS zero-width graphemes before a cell exists."* That is a
-    /// generalisation of one sink's behaviour to the whole rendering stack, and
-    /// it is false. The drop happens on the `Paragraph` path; `Block::title`
-    /// and `ListItem` reach a cell by a different
-    /// route and PRESERVE the class. Three artefacts in this phase asserted the
-    /// general form without measuring it — `21-21`'s SUMMARY, the round-8
-    /// review, and verification pass 9's Judgment 3, which re-derived only the
-    /// `Paragraph` column — and each time it hid the two families where this
-    /// tree's live leaks were.
-    ///
-    /// Re-derived for `21-23` in a throwaway crate OUTSIDE this repository
-    /// depending only on `ratatui = "0.30"` (resolved 0.30.2, matching this
-    /// tree's `Cargo.lock`), rendering `a<CP>b` through four sinks into a
-    /// `TestBackend` buffer. Verbatim:
+    /// `Block::title` and `ListItem` reach a cell by a different route and PRESERVE the
+    /// class. Measured with ratatui 0.30.2 in a crate outside this repository, rendering
+    /// `a<CP>b` through four sinks into a `TestBackend` buffer. Verbatim:
     ///
     /// ```text
     /// cp          width | Paragraph   Block::title  ListItem    Paragraph-in-Block
@@ -4253,9 +3915,8 @@ mod tests {
     /// U+E0041    2 | SURVIVES    SURVIVES      SURVIVES    SURVIVES
     /// ```
     ///
-    /// What this costs the probe is stated in LIMIT 4 of the module doc, and
-    /// what it BUYS is the raw-absence assertion LIMIT 4 declined: non-vacuous
-    /// for the two preserving families, and present below as assertion 4.
+    /// So the raw-absence assertion (assertion 4 below) has power for the two preserving
+    /// families and none for a `Paragraph`; LIMIT 4 of the module doc says what bounds that.
     ///
     /// # The RED assertion 4 was observed at, verbatim
     ///
@@ -4423,20 +4084,14 @@ mod tests {
                                  (adjudication_reason): {screen_reason}"
                             );
 
-                            // 4. THE ASSERTION LIMIT 4 DECLINED, reinstated
-                            //    (D-21-11). It was declined on the premise that
-                            //    ratatui deletes zero-width graphemes before a
-                            //    cell exists, which is TRUE of `Paragraph` and
-                            //    FALSE of `Block::title` and `ListItem` — the
-                            //    two families this tree's live leaks used. Gated
+                            // 4. The raw form is ABSENT. This has power for
+                            //    `Block::title` and `ListItem`, which preserve
+                            //    zero-width graphemes. At a `Paragraph` site it
+                            //    passes whether or not the site escapes, and
+                            //    assertions 2 and 3 bound that (LIMIT 4). Gated
                             //    on `arrived` exactly as assertion 2 is, so a
                             //    state that draws no identity cannot pass by
                             //    silence.
-                            //
-                            //    Its power is per family and LIMIT 4 says so: at
-                            //    a `Paragraph` site it passes for a reason
-                            //    unrelated to the code, and assertions 2 and 3
-                            //    are what bound that.
                             assert!(
                                 !hostile_text.contains(hostile.as_str()),
                                 "{where_} rendered the RAW hostile identity \
@@ -4982,7 +4637,7 @@ mod tests {
     /// Roadmap boxes widget's phase name, `queue_delete_confirm.rs`'s queued command). `21-29`
     /// self-disclosed that as not met; `21-30` deferred it. The subject here is
     /// [`EnqueueScreen`](crate::ui::screens::enqueue::EnqueueScreen), whose
-    /// footer at `src/ui/screens/enqueue.rs:126-133` echoes `ctx.input_buffer`
+    /// echo is the footer of `EnqueueScreen::render`. It draws `ctx.input_buffer`
     /// — the characters the operator pressed, arriving through no file at all.
     ///
     /// # The widget family, NAMED — and why it decides the fixture
@@ -5015,7 +4670,7 @@ mod tests {
     /// Captured by `21-33`'s executor by temporarily reverting the escape at
     /// the echo — `Span::raw(ctx.input_buffer.clone())` in place of
     /// `Span::raw(crate::text::render_for_terminal(&ctx.input_buffer))` at
-    /// `src/ui/screens/enqueue.rs:128` — then restoring it, with
+    /// the footer of `EnqueueScreen::render` — then restoring it, with
     /// `git status --porcelain` clean afterwards:
     ///
     /// ```text
@@ -5082,8 +4737,8 @@ mod tests {
             survivors.is_empty(),
             "EnqueueScreen rendered {} invisible-formatting character(s) into \
              the buffer: {survivors:?}. What the operator typed reached a \
-             terminal cell unescaped, through the Paragraph footer at \
-             src/ui/screens/enqueue.rs:126-133.",
+             terminal cell unescaped, through the footer of \
+             EnqueueScreen::render.",
             survivors.len()
         );
 
