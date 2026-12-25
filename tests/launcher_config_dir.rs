@@ -933,6 +933,66 @@ fn host_managed_policy_is_merged_not_hidden() {
 }
 
 #[test]
+fn host_drop_ins_merge_as_claude_code_merges_them() {
+    let main = json!({
+        "env": {"A": "1"},
+        "deniedMcpServers": ["x"],
+        "sandbox": {"network": {"allowLocalBinding": true, "ports": [1]}},
+        "model": "first",
+        "permissions": {"defaultMode": "default", "deny": ["Edit"]},
+        "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "audit"}]}]},
+        "fallbackModel": ["a", "b"],
+        "modelPicker": {"a": 1},
+        "extraKnownMarketplaces": {
+            "same": {"source": "one", "ref": "r"},
+            "main": {"source": "m"}
+        },
+        "managedMcpServers": {"same": {"command": "one", "args": ["r"]}, "main": {"command": "m"}}
+    });
+    let dropin = json!({
+        "env": {"B": "2"},
+        "deniedMcpServers": ["x", "y"],
+        "sandbox": {"network": {"ports": [2]}},
+        "model": "second",
+        "permissions": {"defaultMode": "plan"},
+        "fallbackModel": ["c"],
+        "modelPicker": {"b": 2},
+        "extraKnownMarketplaces": {"same": {"source": "two"}, "drop": {"source": "d"}},
+        "managedMcpServers": {"same": {"command": "two"}, "drop": {"command": "d"}}
+    });
+    // Neither value is an object, so this file must take nothing away.
+    let malformed = json!({"hooks": "x", "permissions": 7});
+    let out = managed_settings(&gate(), &[main, dropin, malformed]);
+
+    assert_eq!(out["env"], json!({"A": "1", "B": "2"}));
+    assert_eq!(out["deniedMcpServers"], json!(["x", "y"]));
+    assert_eq!(
+        out["sandbox"],
+        json!({"network": {"allowLocalBinding": true, "ports": [1, 2]}})
+    );
+    assert_eq!(out["model"], "second");
+    assert_eq!(out["permissions"]["defaultMode"], "plan");
+    assert_eq!(
+        out["permissions"]["deny"].as_array().unwrap().last(),
+        Some(&json!("Edit"))
+    );
+    assert_eq!(
+        hooks_of(&out, "Stop").last().map(String::as_str),
+        Some("audit")
+    );
+    assert_eq!(out["fallbackModel"], json!(["c"]));
+    assert_eq!(out["modelPicker"], json!({"b": 2}));
+    assert_eq!(
+        out["extraKnownMarketplaces"],
+        json!({"same": {"source": "two"}, "main": {"source": "m"}, "drop": {"source": "d"}})
+    );
+    assert_eq!(
+        out["managedMcpServers"],
+        json!({"same": {"command": "two"}, "main": {"command": "m"}, "drop": {"command": "d"}})
+    );
+}
+
+#[test]
 fn read_host_managed_reads_the_file_then_the_dropins_in_name_order() {
     let root = TempDir::new().unwrap();
     let dir = root.path().join("etc-claude-code");
@@ -942,13 +1002,27 @@ fn read_host_managed_reads_the_file_then_the_dropins_in_name_order() {
     fs::write(dir.join("managed-settings.d/20-b.json"), r#"{"c": 3}"#).unwrap();
     fs::write(dir.join("managed-settings.d/10-a.json"), r#"{"b": 2}"#).unwrap();
     fs::write(dir.join("managed-settings.d/README"), "not json").unwrap();
+    // A hidden file is not one either, and an empty file holds no setting.
+    fs::write(dir.join("managed-settings.d/.90-x.json"), "not json").unwrap();
+    fs::write(dir.join("managed-settings.d/30-empty.json"), " \n").unwrap();
     let docs = read_host_managed(&dir).unwrap();
-    assert_eq!(docs, [json!({"a": 1}), json!({"b": 2}), json!({"c": 3})]);
+    assert_eq!(
+        docs,
+        [json!({"a": 1}), json!({"b": 2}), json!({"c": 3}), json!({})]
+    );
 
     assert_eq!(
         read_host_managed(&root.path().join("absent")).unwrap(),
         Vec::<Value>::new()
     );
+
+    // A drop-in folder that cannot be listed is no absent policy.
+    let looping = root.path().join("looping");
+    fs::create_dir_all(&looping).unwrap();
+    let dropins = looping.join("managed-settings.d");
+    std::os::unix::fs::symlink(&dropins, &dropins).unwrap();
+    let err = read_host_managed(&looping).unwrap_err();
+    assert!(err.to_string().contains("managed-settings.d"), "{err}");
 }
 
 #[test]

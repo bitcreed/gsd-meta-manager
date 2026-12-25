@@ -749,17 +749,23 @@ pub fn settings_transform_in(
 /// agent-tool deny list and the five locks, then the host administrator's policy
 /// merged in (`host`, in precedence order: the file, then the drop-ins).
 ///
-/// Merge rule `[inferred — audit]` (RESEARCH Pattern 6): `hooks.<event>` and
-/// `permissions.<list>` arrays are appended AFTER the launcher's entries, exact
-/// duplicates dropped; the five lock keys keep the launcher's value (already the
-/// strictest of each); a host `hooks` or `permissions` that is not a JSON object is
-/// ignored, never copied (WR-08), and inside an object only the well-formed part is
-/// merged: [`well_formed_hooks`] keeps array-valued events and their well-formed
-/// matcher entries, [`well_formed_permissions`] keeps string items of the four rule
-/// lists plus string and bool settings such as `defaultMode` and
-/// `disableBypassPermissionsMode` (WR-13); every other host key is copied as written, so a
-/// host `allowManagedHooksOnly` stays in force. `allowManagedHooksOnly` is never set by
-/// the launcher: it would unload the GSD/rtk user hooks (D-16).
+/// Merge rule `[inferred — audit]` (RESEARCH Pattern 6): the host documents are first
+/// merged into one as Claude Code merges them ([`merge_host_policy`]), each reduced
+/// to its well-formed part before that, so a malformed value in a drop-in takes
+/// nothing away from an earlier file. That one document then goes over the launcher's
+/// block:
+///
+/// * `hooks.<event>` and `permissions.<list>` arrays are appended AFTER the
+///   launcher's entries, exact duplicates dropped;
+/// * the five lock keys keep the launcher's value (already the strictest of each);
+/// * every other value is set as the host has it, so a host `allowManagedHooksOnly`
+///   stays in force. `allowManagedHooksOnly` is never set by the launcher: it would
+///   unload the GSD/rtk user hooks (D-16).
+///
+/// Well-formed means: a `hooks` or `permissions` that is a JSON object (WR-08), of
+/// which [`well_formed_hooks`] keeps array-valued events and their well-formed matcher
+/// entries, and [`well_formed_permissions`] string items of the four rule lists plus
+/// string and bool settings such as `defaultMode` (WR-13).
 pub fn managed_settings(gate: &GateCommands, host: &[Value]) -> Value {
     let mut hooks = Map::new();
     insert_gate_hooks(&mut hooks, gate);
@@ -783,62 +789,107 @@ fn managed_settings_with(hooks: Map<String, Value>, host: &[Value]) -> Value {
     settings.insert("disableRemoteControl".to_owned(), json!(true));
     settings.insert("crossSessionInbound".to_owned(), json!("refuse"));
 
+    let mut policy = Map::new();
     for doc in host {
-        let Value::Object(doc) = doc else { continue };
-        for (key, value) in doc {
-            if LOCK_KEYS.contains(&key.as_str()) {
-                continue;
+        if let Value::Object(doc) = doc {
+            merge_host_policy(&mut policy, well_formed_policy(doc));
+        }
+    }
+    for (key, value) in policy {
+        if LOCK_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        match (key.as_str(), value) {
+            ("hooks" | "permissions", Value::Object(theirs)) => {
+                let Some(Value::Object(ours)) = settings.get_mut(&key) else {
+                    continue;
+                };
+                for (name, value) in theirs {
+                    match value {
+                        Value::Array(items) => append_unique(ours, &name, &items),
+                        // A permission setting: the launcher has only `deny`, a list,
+                        // so this displaces nothing of its own.
+                        setting => {
+                            ours.insert(name, setting);
+                        }
+                    }
+                }
             }
-            match (key.as_str(), value) {
-                ("hooks", Value::Object(events)) => {
-                    let Some(Value::Object(ours)) = settings.get_mut("hooks") else {
-                        continue;
-                    };
-                    // WR-13: only well-formed events reach `append_unique`; every
-                    // value is a non-empty array, so nothing is coerced.
-                    for (event, entries) in well_formed_hooks(events) {
-                        if let Value::Array(entries) = entries {
-                            append_unique(ours, &event, &entries);
-                        }
-                    }
-                }
-                ("permissions", Value::Object(lists)) => {
-                    let Some(Value::Object(ours)) = settings.get_mut("permissions") else {
-                        continue;
-                    };
-                    // IN-03, WR-13: a host list that is not an array never reaches the
-                    // managed file at all, and neither does a non-string rule; the
-                    // safety tier must not depend on Claude Code refusing such a file.
-                    for (key, value) in well_formed_permissions(lists) {
-                        match value {
-                            Value::Array(items) => append_unique(ours, &key, &items),
-                            // A string or bool setting: the first doc that sets it
-                            // wins (I-6). It can never touch `deny`, which only
-                            // arrives as an array.
-                            other => {
-                                ours.entry(key).or_insert(other);
-                            }
-                        }
-                    }
-                }
-                // 28-REVIEW WR-08 / 29-REVIEW WR-02: a host `hooks` or `permissions`
-                // that is not a JSON object (string, array, null, number, bool) is
-                // ignored. It never reaches the catch-all, so it can never replace
-                // the gate hooks or the deny list; the safety tier must not depend on
-                // Claude Code refusing such a file (the top-level counterpart of IN-03).
-                ("hooks" | "permissions", _) => {}
-                _ => {
-                    settings.insert(key.clone(), value.clone());
-                }
+            (_, value) => {
+                settings.insert(key, value);
             }
         }
     }
     Value::Object(settings)
 }
 
+/// One host document without the values that must not take part in the merge: `hooks`
+/// and `permissions` are reduced to their well-formed part, or left out when they are
+/// no JSON object. The safety tier must not depend on Claude Code refusing such a file.
+fn well_formed_policy(doc: &Map<String, Value>) -> Map<String, Value> {
+    let mut kept = doc.clone();
+    for (key, reduce) in [
+        (
+            "hooks",
+            well_formed_hooks as fn(&Map<String, Value>) -> Map<String, Value>,
+        ),
+        ("permissions", well_formed_permissions),
+    ] {
+        match doc.get(key) {
+            Some(Value::Object(value)) => {
+                kept.insert(key.to_owned(), Value::Object(reduce(value)));
+            }
+            Some(_) => {
+                kept.remove(key);
+            }
+            None => {}
+        }
+    }
+    kept
+}
+
+/// Merge the host document `from` over `into` the way Claude Code merges
+/// `managed-settings.d`: objects key by key, lists joined without exact duplicates,
+/// anything else replaced by the later value.
+///
+/// Claude Code replaces some values whole, because a mix of two of them means nothing:
+/// `fallbackModel`, `modelPicker`, and each named entry of `extraKnownMarketplaces`
+/// and `managedMcpServers`.
+fn merge_host_policy(into: &mut Map<String, Value>, from: Map<String, Value>) {
+    for (key, value) in from {
+        match (key.as_str(), into.get_mut(&key), value) {
+            (
+                "extraKnownMarketplaces" | "managedMcpServers",
+                Some(Value::Object(ours)),
+                Value::Object(theirs),
+            ) => ours.extend(theirs),
+            ("fallbackModel" | "modelPicker", _, value) => {
+                into.insert(key, value);
+            }
+            (_, _, value) => merge_value(into, key, value),
+        }
+    }
+}
+
+/// Merge one `value` into `into[key]`, at any depth ([`merge_host_policy`]).
+fn merge_value(into: &mut Map<String, Value>, key: String, value: Value) {
+    match (into.get_mut(&key), value) {
+        (Some(Value::Object(ours)), Value::Object(theirs)) => {
+            for (key, value) in theirs {
+                merge_value(ours, key, value);
+            }
+        }
+        (Some(Value::Array(_)), Value::Array(items)) => append_unique(into, &key, &items),
+        (_, value) => {
+            into.insert(key, value);
+        }
+    }
+}
+
 /// The host administrator's managed settings under `dir`: `managed-settings.json`
-/// first, then `managed-settings.d/*.json` sorted by file name. An absent `dir` (or
-/// an absent file) is no policy, `Ok(vec![])`.
+/// first, then `managed-settings.d/*.json` sorted by file name, without hidden files.
+/// An absent `dir` (or an absent file) is no policy, `Ok(vec![])`; an empty file is an
+/// empty object. A folder that cannot be listed is an error, not an absent policy.
 ///
 /// A file that is not a JSON object is `InvalidData` naming the file: Claude Code
 /// itself refuses to start on such a file, so the launch is refused here, before any
@@ -850,18 +901,40 @@ pub fn read_host_managed(dir: &Path) -> io::Result<Vec<Value>> {
     if main.is_file() {
         files.push(main);
     }
-    if let Ok(entries) = fs::read_dir(dir.join(MANAGED_DROPIN_DIR)) {
-        let mut dropins: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.extension() == Some(OsStr::new("json")) && path.is_file())
-            .collect();
-        dropins.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-        files.extend(dropins);
+    let dropin_dir = dir.join(MANAGED_DROPIN_DIR);
+    match fs::read_dir(&dropin_dir) {
+        Ok(entries) => {
+            let mut dropins: Vec<PathBuf> = entries
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<io::Result<_>>()?;
+            dropins.retain(|path| {
+                let hidden = path
+                    .file_name()
+                    .is_some_and(|name| name.as_bytes().starts_with(b"."));
+                !hidden && path.extension() == Some(OsStr::new("json")) && path.is_file()
+            });
+            dropins.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+            files.extend(dropins);
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) => {}
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("host managed settings {}: {e}", dropin_dir.display()),
+            ))
+        }
     }
     let mut docs = Vec::new();
     for path in files {
         let bytes = fs::read(&path)?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            docs.push(json!({}));
+            continue;
+        }
         let invalid = |why: &str| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
