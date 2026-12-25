@@ -360,6 +360,7 @@ pub fn error_response(status: u16, message: &str) -> Vec<u8> {
         431 => ("Request Header Fields Too Large", "invalid_request_error"),
         502 => ("Bad Gateway", "api_error"),
         503 => ("Service Unavailable", "overloaded_error"),
+        504 => ("Gateway Timeout", "timeout_error"),
         _ => ("Error", "api_error"),
     };
     let body = serde_json::json!({
@@ -487,6 +488,16 @@ mod tests {
         for token in ["", "a b", "a\r\nX: y", "tok\u{7f}", "tök"] {
             assert!(request_bytes("POST", "/v1/messages", &[], token, b"").is_none());
         }
+    }
+
+    #[test]
+    fn a_gateway_timeout_has_its_phrase_and_error_type() {
+        let wire = String::from_utf8(error_response(504, "too slow")).expect("utf8");
+        assert!(
+            wire.starts_with("HTTP/1.1 504 Gateway Timeout\r\n"),
+            "{wire}"
+        );
+        assert!(wire.contains(r#""type":"timeout_error""#), "{wire}");
     }
 
     #[test]

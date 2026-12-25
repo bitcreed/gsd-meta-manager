@@ -588,16 +588,37 @@ async fn inference(
                 .await
         }
     };
-    if up.write_all(&request).await.is_err() || up.flush().await.is_err() {
-        return ctx
-            .deny_inference(client, &req, 502, "the upstream refused the request")
-            .await;
+    if let Err((status, reason)) = send_request(&mut up, &request, http1::BODY_TIMEOUT).await {
+        return ctx.deny_inference(client, &req, status, reason).await;
     }
     // The request is on the wire: its memory is free for the next body while the
     // response, which can take minutes, is relayed.
     drop(request);
     drop(reservation);
     relay_response(&mut up, client, ctx, &req).await;
+}
+
+/// Write the request to the upstream within `limit`, or say with which status and reason
+/// to refuse it. Until it is written it holds a connection slot and its share of
+/// [`BODY_MEMORY_BUDGET`].
+async fn send_request<W>(
+    up: &mut W,
+    request: &[u8],
+    limit: Duration,
+) -> Result<(), (u16, &'static str)>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let written = tokio::time::timeout(limit, async {
+        up.write_all(request).await?;
+        up.flush().await
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err((502, "the upstream refused the request")),
+        Err(_) => Err((504, "the upstream did not take the request in time")),
+    }
 }
 
 /// What a body reserves of [`BODY_MEMORY_BUDGET`] before it is read: its announced
@@ -962,6 +983,31 @@ mod tests {
         assert!(rest.is_empty());
         drop(up_far);
         pump.await.expect("join").expect("a clean close");
+    }
+
+    #[tokio::test]
+    async fn a_request_the_upstream_does_not_take_is_refused_in_time() {
+        let request = [b'x'; 256];
+        let limit = Duration::from_millis(50);
+
+        let (mut up, _unread) = duplex(64);
+        let refused = send_request(&mut up, &request, limit).await;
+        assert_eq!(refused.map_err(|(status, _)| status), Err(504));
+
+        let (mut up, far) = duplex(64);
+        drop(far);
+        let refused = send_request(&mut up, &request, limit).await;
+        assert_eq!(refused.map_err(|(status, _)| status), Err(502));
+
+        let (mut up, mut far) = duplex(64);
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            far.read_to_end(&mut got).await.map(|_| got)
+        });
+        let sent = send_request(&mut up, &request, Duration::from_secs(60)).await;
+        drop(up);
+        assert_eq!(sent, Ok(()));
+        assert_eq!(reader.await.expect("join").expect("read"), request);
     }
 
     #[test]
