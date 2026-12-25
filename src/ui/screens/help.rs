@@ -359,7 +359,8 @@ fn row(key: &str, description: &str) -> Line<'static> {
 /// dashboard does not paint then. With the flag on, the Driver
 /// section's heading carries the EXPERIMENTAL marker (D3).
 pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = vec![
+    let mut lines: Vec<Line<'static>> =
+        vec![
         heading("Keybindings"),
         Line::from(""),
         row("j / Down", "Move down"),
@@ -370,7 +371,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         // to any other row in this body: the whole-row assertions below cannot
         // tell two identical rows apart, which the `o` rows' comment records.
         row("b", "Open project detail on the backlog tab"),
-        row("/", "Filter projects"),
+        row("/", "Filter projects: Enter keeps the filter, Esc clears it"),
         row("s", SORT_ROW),
         row(
             "i",

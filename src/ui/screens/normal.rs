@@ -879,6 +879,13 @@ impl Screen for NormalScreen {
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
+            // A filter that was kept with Enter.
+            KeyCode::Esc if !ctx.filter_text.is_empty() => {
+                ctx.filter_text.clear();
+                ctx.recompute_filtered_aliases();
+                ctx.needs_redraw = true;
+                ScreenAction::None
+            }
             KeyCode::Char('G') => {
                 ctx.needs_redraw = true;
                 ScreenAction::Push(Box::new(super::preferences::PreferencesScreen::new()))
@@ -1022,12 +1029,8 @@ impl NormalScreen {
             KeyCode::Esc => {
                 self.searching = false;
                 ctx.filter_text.clear();
+                // Keeps the cursor on the selected project.
                 ctx.recompute_filtered_aliases();
-                if !ctx.filtered_aliases.is_empty() {
-                    ctx.table_state.select(Some(0));
-                } else {
-                    ctx.table_state.select(None);
-                }
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
@@ -1378,6 +1381,9 @@ impl NormalScreen {
                 len: ctx.filtered_aliases.len(),
             }));
             self.table_area.set(Some(area));
+            if ctx.filtered_aliases.is_empty() && !ctx.config.projects.is_empty() {
+                render_no_match(frame, body, ctx);
+            }
         }
     }
 
@@ -1448,6 +1454,19 @@ impl NormalScreen {
     }
 }
 
+/// Say in the table's `body` that the filter matches nothing.
+fn render_no_match(frame: &mut Frame, body: Rect, ctx: &AppContext) {
+    const LEAD: &str = "No project matches ";
+    let filter = crate::text::render_for_terminal(&ctx.filter_text).to_string();
+    let room = usize::from(body.width).saturating_sub(LEAD.len());
+    let lines = vec![
+        Line::from(""),
+        Line::from(format!("{LEAD}{}", super::detail::fit_cells(&filter, room))),
+        Line::from("Press [Esc] to clear the filter"),
+    ];
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), body);
+}
+
 /// What a cell shows while the project state that fills it is still loading.
 const PENDING_GLYPH: &str = crate::ui::glyphs::MIDLINE_ELLIPSIS;
 
@@ -1456,7 +1475,7 @@ const PENDING_GLYPH: &str = crate::ui::glyphs::MIDLINE_ELLIPSIS;
 /// There is deliberately no constant for the default mode: it renders nothing.
 const SORT_INDICATOR: &str = "sort: attention";
 
-/// Build the left half of the footer: the sort indicator, then the
+/// Build the left half of the footer: a kept filter, the sort indicator, then the
 /// counts, so that what changes the list is the last thing a narrow row loses.
 ///
 /// Split out of [`render_normal_footer`] so the sort indicator is assertable on
@@ -1522,6 +1541,19 @@ fn summary_spans(ctx: &AppContext) -> Vec<Span<'static>> {
 
     let accent = Style::default().fg(Color::Cyan);
     let mut spans: Vec<Span> = Vec::new();
+    if !ctx.filter_text.is_empty() {
+        // Escaped before it is measured, so the cut counts what is drawn.
+        let shown = crate::text::render_for_terminal(&ctx.filter_text).to_string();
+        spans.push(Span::styled(
+            format!(
+                "filter: {} ({} of {all_count})",
+                super::detail::fit_cells(&shown, FILTER_CELLS),
+                ctx.filtered_aliases.len()
+            ),
+            accent,
+        ));
+        spans.push(Span::raw("  "));
+    }
     if ctx.sort_mode == SortMode::AttentionFirst {
         spans.push(Span::styled(SORT_INDICATOR, accent));
         spans.push(Span::raw("  "));
@@ -1546,6 +1578,9 @@ fn summary_spans(ctx: &AppContext) -> Vec<Span<'static>> {
     }
     spans
 }
+
+/// The cells of the filter text in the footer.
+const FILTER_CELLS: usize = 20;
 
 /// The dashboard's key hints in drawing order. When the row is too narrow the hint with
 /// the lowest number goes first; `None` always stays.
@@ -4818,9 +4853,97 @@ mod tests {
         assert_eq!(ctx.table_state.selected(), Some(0));
     }
 
+    fn type_text(screen: &mut NormalScreen, ctx: &mut AppContext, text: &str) {
+        for c in text.chars() {
+            press(screen, ctx, KeyCode::Char(c));
+        }
+    }
+
     /// The drawn rows as text, borders included.
     fn drawn_at(ctx: &AppContext, width: u16, height: u16) -> Vec<String> {
         rendered_text(&render_dashboard_cells(ctx, width, height))
+    }
+
+    #[test]
+    fn esc_in_the_search_keeps_the_selected_project() {
+        let mut ctx = ctx_with_aliases(&["alpha", "bravo", "charlie"]);
+        let mut screen = NormalScreen::new();
+        ctx.table_state.select(Some(2));
+        press(&mut screen, &mut ctx, KeyCode::Char('/'));
+        press(&mut screen, &mut ctx, KeyCode::Esc);
+        assert!(!screen.searching);
+        assert_eq!(ctx.selected_alias().as_deref(), Some("charlie"));
+
+        press(&mut screen, &mut ctx, KeyCode::Char('/'));
+        type_text(&mut screen, &mut ctx, "brav");
+        assert_eq!(ctx.selected_alias().as_deref(), Some("bravo"));
+        press(&mut screen, &mut ctx, KeyCode::Esc);
+        assert_eq!(ctx.filtered_aliases.len(), 3);
+        assert_eq!(ctx.selected_alias().as_deref(), Some("bravo"));
+    }
+
+    #[test]
+    fn a_kept_filter_is_named_in_the_footer_and_esc_clears_it() {
+        let mut ctx = ctx_with_aliases(&["alpha", "bravo", "charlie"]);
+        let mut screen = NormalScreen::new();
+        search(&mut screen, &mut ctx, "charl");
+        let rows = drawn_at(&ctx, 80, 12);
+        assert!(rows[11].starts_with("filter: charl (1 of 3)"), "{rows:#?}");
+        assert!(!rows.join("").contains("No project matches"), "{rows:#?}");
+
+        press(&mut screen, &mut ctx, KeyCode::Esc);
+        assert_eq!(ctx.filter_text, "");
+        assert_eq!(ctx.filtered_aliases.len(), 3);
+        assert_eq!(ctx.selected_alias().as_deref(), Some("charlie"));
+        assert!(!drawn_at(&ctx, 80, 12)[11].contains("filter"));
+
+        // Without a filter Esc does nothing.
+        ctx.needs_redraw = false;
+        let action = screen.handle_key(KeyCode::Esc, KeyModifiers::NONE, &mut ctx);
+        assert!(matches!(action, ScreenAction::None));
+        assert!(!ctx.needs_redraw);
+    }
+
+    #[test]
+    fn a_filter_without_a_match_says_so() {
+        let mut ctx = ctx_with_aliases(&["alpha", "bravo"]);
+        let mut screen = NormalScreen::new();
+        press(&mut screen, &mut ctx, KeyCode::Char('/'));
+        type_text(&mut screen, &mut ctx, "zz");
+        let typing = mouse_render(&screen, &ctx, 80, 12).join("\n");
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        let kept = mouse_render(&screen, &ctx, 80, 12).join("\n");
+        for text in [&typing, &kept] {
+            assert!(text.contains("No project matches zz"), "{text}");
+            assert!(text.contains("[Esc]"), "{text}");
+        }
+        assert!(kept.contains("filter: zz (0 of 2)"), "{kept}");
+        press(&mut screen, &mut ctx, KeyCode::Esc);
+        assert_eq!(ctx.filtered_aliases.len(), 2);
+        assert!(ctx.selected_alias().is_some());
+
+        // Nothing registered is not a filter that matches nothing.
+        let mut empty = ctx_with_aliases(&[]);
+        press(&mut screen, &mut empty, KeyCode::Char('/'));
+        type_text(&mut screen, &mut empty, "zz");
+        let text = mouse_render(&screen, &empty, 80, 12).join("\n");
+        assert!(!text.contains("No project matches"), "{text}");
+    }
+
+    #[test]
+    fn a_long_or_hostile_filter_is_escaped_and_cut_in_the_footer() {
+        let mut ctx = ctx_with_aliases(&["alpha"]);
+        ctx.filter_text = format!("\u{1b}[31m\u{202e}{}", "x".repeat(60));
+        ctx.recompute_filtered_aliases();
+        let rows = drawn_at(&ctx, 100, 12);
+        let text = rows.join("\n");
+        assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'));
+        let shown = rows[11]
+            .strip_prefix("filter: ")
+            .and_then(|rest| rest.split(" (0 of 1)").next())
+            .expect("the filter");
+        assert_eq!(Span::raw(shown).width(), 20, "{shown:?}");
+        assert!(shown.ends_with('\u{2026}'), "{shown:?}");
     }
 
     /// 15 projects: 5 active, 3 blocked, 2 idle and 5 done.
@@ -4844,7 +4967,7 @@ mod tests {
         let mut ctx = footer_fleet();
         ctx.sort_mode = SortMode::AttentionFirst;
         let footer = |ctx: &AppContext, width| drawn_at(ctx, width, 24).pop().unwrap();
-        for filter in [""] {
+        for filter in ["", "proj"] {
             ctx.filter_text = filter.to_string();
             ctx.recompute_filtered_aliases();
             for width in [80, 100, 160] {
