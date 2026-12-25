@@ -15,8 +15,8 @@ use chrono::Utc;
 use gsd_meta_manager::launcher::auth::{resolve_launch_token_in, TokenSource};
 use gsd_meta_manager::launcher::config_dir::{
     hook_command, hook_is_kept, managed_settings, read_host_managed, run_state_dir_in, seed,
-    settings_transform, GateCommands, SeedSpec, DENY_TOOLS, DROPPED_SETTINGS_KEYS, LINK_FROM_HOST,
-    MANAGED_FILE, MANAGED_SUBDIR,
+    seed_oneoff, settings_transform, GateCommands, OneoffSeedSpec, SeedSpec, DENY_TOOLS,
+    DROPPED_SETTINGS_KEYS, LINK_FROM_HOST, MANAGED_FILE, MANAGED_SUBDIR,
 };
 use gsd_meta_manager::launcher::sandbox::child_env;
 use serde_json::{json, Value};
@@ -235,6 +235,35 @@ fn hooks_of(out: &Value, event: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// A user's `disableAllHooks` is about his own hooks: it takes them along and never
+/// reaches the run, where it would switch off the dispatch gate as well.
+#[test]
+fn disabled_user_hooks_stay_off_and_the_gate_stays_on() {
+    let gate = gate();
+    let host = |disabled: bool| {
+        json!({
+            "disableAllHooks": disabled,
+            "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "/home/u/.claude/hooks/gsd-guard.sh"}
+            ]}]}
+        })
+    };
+    for gate in [Some(&gate), None] {
+        let off = transform(host(true), gate);
+        assert!(off.get("disableAllHooks").is_none(), "{off}");
+        assert_eq!(off.get("hooks"), transform(json!({}), gate).get("hooks"));
+
+        let on = transform(host(false), gate);
+        assert!(on.get("disableAllHooks").is_none(), "{on}");
+        assert!(
+            hooks_of(&on, "PreToolUse")
+                .iter()
+                .any(|command| command.ends_with("gsd-guard.sh")),
+            "{on}"
+        );
+    }
 }
 
 #[test]
@@ -904,6 +933,66 @@ fn host_managed_policy_is_merged_not_hidden() {
 }
 
 #[test]
+fn host_drop_ins_merge_as_claude_code_merges_them() {
+    let main = json!({
+        "env": {"A": "1"},
+        "deniedMcpServers": ["x"],
+        "sandbox": {"network": {"allowLocalBinding": true, "ports": [1]}},
+        "model": "first",
+        "permissions": {"defaultMode": "default", "deny": ["Edit"]},
+        "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "audit"}]}]},
+        "fallbackModel": ["a", "b"],
+        "modelPicker": {"a": 1},
+        "extraKnownMarketplaces": {
+            "same": {"source": "one", "ref": "r"},
+            "main": {"source": "m"}
+        },
+        "managedMcpServers": {"same": {"command": "one", "args": ["r"]}, "main": {"command": "m"}}
+    });
+    let dropin = json!({
+        "env": {"B": "2"},
+        "deniedMcpServers": ["x", "y"],
+        "sandbox": {"network": {"ports": [2]}},
+        "model": "second",
+        "permissions": {"defaultMode": "plan"},
+        "fallbackModel": ["c"],
+        "modelPicker": {"b": 2},
+        "extraKnownMarketplaces": {"same": {"source": "two"}, "drop": {"source": "d"}},
+        "managedMcpServers": {"same": {"command": "two"}, "drop": {"command": "d"}}
+    });
+    // Neither value is an object, so this file must take nothing away.
+    let malformed = json!({"hooks": "x", "permissions": 7});
+    let out = managed_settings(&gate(), &[main, dropin, malformed]);
+
+    assert_eq!(out["env"], json!({"A": "1", "B": "2"}));
+    assert_eq!(out["deniedMcpServers"], json!(["x", "y"]));
+    assert_eq!(
+        out["sandbox"],
+        json!({"network": {"allowLocalBinding": true, "ports": [1, 2]}})
+    );
+    assert_eq!(out["model"], "second");
+    assert_eq!(out["permissions"]["defaultMode"], "plan");
+    assert_eq!(
+        out["permissions"]["deny"].as_array().unwrap().last(),
+        Some(&json!("Edit"))
+    );
+    assert_eq!(
+        hooks_of(&out, "Stop").last().map(String::as_str),
+        Some("audit")
+    );
+    assert_eq!(out["fallbackModel"], json!(["c"]));
+    assert_eq!(out["modelPicker"], json!({"b": 2}));
+    assert_eq!(
+        out["extraKnownMarketplaces"],
+        json!({"same": {"source": "two"}, "main": {"source": "m"}, "drop": {"source": "d"}})
+    );
+    assert_eq!(
+        out["managedMcpServers"],
+        json!({"same": {"command": "two"}, "main": {"command": "m"}, "drop": {"command": "d"}})
+    );
+}
+
+#[test]
 fn read_host_managed_reads_the_file_then_the_dropins_in_name_order() {
     let root = TempDir::new().unwrap();
     let dir = root.path().join("etc-claude-code");
@@ -913,13 +1002,27 @@ fn read_host_managed_reads_the_file_then_the_dropins_in_name_order() {
     fs::write(dir.join("managed-settings.d/20-b.json"), r#"{"c": 3}"#).unwrap();
     fs::write(dir.join("managed-settings.d/10-a.json"), r#"{"b": 2}"#).unwrap();
     fs::write(dir.join("managed-settings.d/README"), "not json").unwrap();
+    // A hidden file is not one either, and an empty file holds no setting.
+    fs::write(dir.join("managed-settings.d/.90-x.json"), "not json").unwrap();
+    fs::write(dir.join("managed-settings.d/30-empty.json"), " \n").unwrap();
     let docs = read_host_managed(&dir).unwrap();
-    assert_eq!(docs, [json!({"a": 1}), json!({"b": 2}), json!({"c": 3})]);
+    assert_eq!(
+        docs,
+        [json!({"a": 1}), json!({"b": 2}), json!({"c": 3}), json!({})]
+    );
 
     assert_eq!(
         read_host_managed(&root.path().join("absent")).unwrap(),
         Vec::<Value>::new()
     );
+
+    // A drop-in folder that cannot be listed is no absent policy.
+    let looping = root.path().join("looping");
+    fs::create_dir_all(&looping).unwrap();
+    let dropins = looping.join("managed-settings.d");
+    std::os::unix::fs::symlink(&dropins, &dropins).unwrap();
+    let err = read_host_managed(&looping).unwrap_err();
+    assert!(err.to_string().contains("managed-settings.d"), "{err}");
 }
 
 #[test]
@@ -955,6 +1058,124 @@ fn an_unparseable_host_managed_file_refuses() {
     fs::write(host_dir.join("managed-settings.d/10-bad.json"), "[]").unwrap();
     let err = read_host_managed(&host_dir).unwrap_err();
     assert!(err.to_string().contains("10-bad.json"), "{err}");
+
+    // So is the MCP file, and an empty one holds no restriction to copy.
+    for body in ["[]", "{", ""] {
+        let root = TempDir::new().unwrap();
+        let host_dir = root.path().join("etc-claude-code");
+        fs::create_dir_all(&host_dir).unwrap();
+        let file = host_dir.join("managed-mcp.json");
+        fs::write(&file, body).unwrap();
+        for (cfg, seed_run) in both_seeders(root.path(), &host_dir, true) {
+            let err = seed_run().unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{body:?}");
+            assert!(
+                err.to_string().contains(&file.display().to_string()),
+                "{err}"
+            );
+            assert!(!cfg.exists(), "{body:?}: a refused launch writes nothing");
+        }
+    }
+}
+
+/// A driver run and a one-off run as `(config dir, seed)`, over the same host folder.
+type Seeder = Box<dyn Fn() -> std::io::Result<()>>;
+fn both_seeders(root: &Path, host_managed: &Path, managed: bool) -> [(PathBuf, Seeder); 2] {
+    let mut driver = spec_in(root);
+    driver.managed = managed;
+    driver.host_managed_dir = host_managed.to_path_buf();
+    let oneoff = OneoffSeedSpec {
+        config_dir: root.join("oneoff-cfg"),
+        host_claude_dir: driver.host_claude_dir.clone(),
+        host_home: driver.host_home.clone(),
+        binary: driver.binary.clone(),
+        report_dir: root.join("report"),
+        managed,
+        host_managed_dir: host_managed.to_path_buf(),
+        keep_roots: Vec::new(),
+    };
+    [
+        (
+            driver.config_dir.clone(),
+            Box::new(move || seed(&driver)) as Seeder,
+        ),
+        (
+            oneoff.config_dir.clone(),
+            Box::new(move || seed_oneoff(&oneoff)) as Seeder,
+        ),
+    ]
+}
+
+#[test]
+fn the_hosts_managed_instructions_and_mcp_file_reach_the_sandbox() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const TOKEN: &str = "fake-mcp-token-0123";
+    let root = TempDir::new().unwrap();
+    let host = root.path().join("etc-claude-code");
+    fs::create_dir_all(&host).unwrap();
+    let instructions = "# House rules\n\nNo force pushes.\n";
+    let write_host_files = || {
+        fs::write(host.join("CLAUDE.md"), instructions).unwrap();
+        fs::write(
+            host.join("managed-mcp.json"),
+            json!({"mcpServers": {
+                "local": {"command": "srv", "args": ["-v"], "env": {"KEY": TOKEN}},
+                "remote": {"type": "http", "url": "https://mcp.example", "headers": {"Authorization": TOKEN}}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(host.join("notes.txt"), "not policy").unwrap();
+    };
+
+    for (cfg, seed_run) in both_seeders(root.path(), &host, true) {
+        write_host_files();
+        seed_run().unwrap();
+        let managed = cfg.join(MANAGED_SUBDIR);
+        assert_eq!(
+            fs::read_to_string(managed.join("CLAUDE.md")).unwrap(),
+            instructions
+        );
+        assert_eq!(
+            read_json(&managed.join("managed-mcp.json")),
+            json!({"mcpServers": {
+                "local": {"command": "srv", "args": ["-v"]},
+                "remote": {"type": "http", "url": "https://mcp.example"}
+            }})
+        );
+        for name in ["CLAUDE.md", "managed-mcp.json"] {
+            let mode = fs::metadata(managed.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+        assert!(!managed.join("notes.txt").exists());
+        let mut files = Vec::new();
+        regular_files(&cfg, &mut files);
+        assert!(!files.is_empty());
+        for file in files {
+            let text = String::from_utf8_lossy(&fs::read(&file).unwrap()).into_owned();
+            assert!(!text.contains(TOKEN), "{}", file.display());
+        }
+
+        // What the administrator removed is gone after the next launch.
+        fs::remove_file(host.join("CLAUDE.md")).unwrap();
+        fs::remove_file(host.join("managed-mcp.json")).unwrap();
+        seed_run().unwrap();
+        assert!(managed.join(MANAGED_FILE).exists());
+        assert!(!managed.join("CLAUDE.md").exists());
+        assert!(!managed.join("managed-mcp.json").exists());
+    }
+
+    // A run without a sandbox reads the host's own folder.
+    write_host_files();
+    let plain = root.path().join("plain");
+    for (cfg, seed_run) in both_seeders(&plain, &host, false) {
+        seed_run().unwrap();
+        assert!(!cfg.join(MANAGED_SUBDIR).exists());
+    }
 }
 
 #[test]

@@ -8,6 +8,7 @@
 //! `driverctl.py` (`append_log`, `summary`, `one_line`) and `parse_log` from
 //! `dup_check.py` (`EV_RE`), extended to capture detail lines.
 
+use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::LazyLock;
@@ -86,8 +87,11 @@ pub fn format_line(
     out
 }
 
-/// Append `data` with a single `write_all` on an append-mode handle, so a
-/// reader never observes a torn event. Creates the file (mode 0644 on Unix).
+/// Append `data` and either write all of it or leave the file as it was. Creates
+/// the file (mode 0644 on Unix).
+///
+/// Once the call has returned, a reader finds no torn event; while it runs, a long
+/// write can be seen in part.
 pub fn append(path: &Path, data: &str) -> io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.append(true).create(true);
@@ -97,7 +101,27 @@ pub fn append(path: &Path, data: &str) -> io::Result<()> {
         opts.mode(0o644);
     }
     let mut f = opts.open(path)?;
-    f.write_all(data.as_bytes())
+    append_with(&mut f, data.as_bytes(), |f, bytes| f.write_all(bytes))
+}
+
+/// [`append`] with the write itself passed in, so a torn write can be tested.
+///
+/// A failed write is cut off again: half a header can still parse as an event with a
+/// cut value, and the next event would land on the same line. `RunStore` is the only
+/// writer, so nothing else can have been appended after the length was read.
+fn append_with(
+    file: &mut File,
+    bytes: &[u8],
+    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let before = file.metadata()?.len();
+    write(file, bytes).map_err(|e| match file.set_len(before) {
+        Ok(()) => e,
+        Err(cut) => io::Error::new(
+            e.kind(),
+            format!("{e}; the partial line could not be removed: {cut}"),
+        ),
+    })
 }
 
 /// The `last_event.summary`: `k=v` for each `Some` value joined by a space,
@@ -336,5 +360,36 @@ mod tests {
         append(&p, &b).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), format!("{a}{b}"));
         assert_eq!(parse_log(&format!("{a}{b}")).len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_append_leaves_the_log_as_it_was() {
+        let td = tempfile::TempDir::new().unwrap();
+        let p = td.path().join("LOG.md");
+        let first = format_line("2026-10-18T02:07:06Z", "RUN", "start", &[], &[]);
+        let next = format_line(
+            "2026-10-18T02:07:07Z",
+            "I-01",
+            "report",
+            &[("status", s("done"))],
+            &[],
+        );
+        append(&p, &first).unwrap();
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        let err = append_with(&mut f, next.as_bytes(), |f, bytes| {
+            f.write_all(&bytes[..bytes.len() / 2])?;
+            Err(io::Error::other("disk full"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "disk full");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), first);
+
+        append(&p, &next).unwrap();
+        let events = parse_log(&std::fs::read_to_string(&p).unwrap());
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].event, "report");
+        assert_eq!(events[1].get("status"), Some("done"));
     }
 }

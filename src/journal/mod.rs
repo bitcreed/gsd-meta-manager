@@ -12,10 +12,10 @@
 //!   ids and phase tokens are interpolated into filesystem paths through it);
 //! - [`classify_change`] and [`ChangeKind`]: the change classifier the watcher
 //!   uses;
-//! - [`sha256_digest`] and [`argv_digest`]: the digests the opt-in
-//!   re-confirmation and the launcher use;
-//! - [`redact`]: the SAFE-04 capture-path redactor the launcher's push step
-//!   routes child output through;
+//! - [`sha256_digest`]: the digest of the files the opt-in records;
+//! - [`redact`]: the SAFE-04 capture-path redactor. The launcher passes a run's
+//!   live output through it (`launcher::process`), and the push step the child
+//!   output it captured;
 //! - [`reader::tail_file`] and [`reader::TailCursor`]: the byte-offset tail the
 //!   Driver tab uses to follow a launcher run's `LOG.md`.
 //!
@@ -31,18 +31,9 @@ pub mod redact;
 
 use std::path::{Component, Path};
 
-/// Upper bound on any single string leaf the redactor will pass through (D-31).
-///
-/// 8 KiB. Phase 15's `tests/fixtures/transcripts/README.md` records base64
-/// thinking-block signatures at **4-8 KB**, so this admits one full signature and
-/// truncates a pathological one. A defensible starting value with **no tuning
-/// data behind it**; it is a named constant so tuning is a one-line change.
-/// [`redact`] is its one consumer.
-pub const MAX_EVENT_PAYLOAD_BYTES: usize = 8 * 1024;
-
 /// Upper bound on the bytes one tail read will consume (D-13).
 ///
-/// 4 MiB, a wide margin above [`MAX_EVENT_PAYLOAD_BYTES`] because a single tail
+/// 4 MiB, far above any single line of a run's log, because one tail
 /// legitimately batches many lines;
 /// the branch that handles it is pure defence against a corrupted file, and
 /// without it a line that can never complete would stall the cursor forever and
@@ -204,54 +195,19 @@ pub fn is_plain_path_component(value: &str) -> bool {
     name == std::ffi::OsStr::new(value)
 }
 
-/// A non-cryptographic identity digest of a spawned command line.
-///
-/// FNV-1a 64 over `argv` joined by the ASCII unit separator, rendered as
-/// `fnv1a64:` plus 16 lowercase hex digits. Two facts about it are deliberate:
-///
-/// - **It is not a security control.** It exists so two runs can be compared for
-///   "same command line" in a `run.json`, nothing more. Nothing authenticates,
-///   authorises or trusts anything on the strength of this value.
-/// - **It stays inline even though a hashing crate is now present.** Phase 21
-///   added `sha2` to `Cargo.toml` for the driver opt-in's re-confirmation
-///   digest, so the second half of this bullet's original claim — that no
-///   hashing crate existed and none was warranted — stopped being true. This
-///   function deliberately does **not** switch: a command-line identity
-///   fingerprint has no adversary, and rewriting it would churn every
-///   `fnv1a64:` value already sitting in a `run.json` for no gain. The function
-///   that does need collision resistance is [`sha256_digest`], and it is a
-///   sibling rather than a replacement so the two cannot be confused.
-pub fn argv_digest(argv: &[String]) -> String {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-
-    let joined = argv.join("\u{1f}");
-    let mut hash = OFFSET_BASIS;
-    for byte in joined.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    format!("fnv1a64:{hash:016x}")
-}
-
 /// A collision-resistant digest of arbitrary bytes, rendered as `sha256:` plus
 /// 64 lowercase hex digits.
 ///
-/// **A sibling of [`argv_digest`], never a replacement.** The two exist for
-/// opposite reasons and the prefixes are what keep them apart on disk:
-///
-/// - `argv_digest` answers "same command line?" for a human reading a
-///   `run.json`. It has no adversary and says so.
-/// - This one backs the driver opt-in's re-confirmation prompt, which **is** a
-///   security affordance. The tool drives other people's cloned repositories,
-///   whose `CLAUDE.md` can change under a `git pull` the user never read, so
-///   the question "did these bytes change?" has to survive someone who wants
-///   the answer to be no.
+/// It backs the prompt files the driver opt-in records, which is a security
+/// affordance: the tool drives other people's cloned repositories, whose
+/// `CLAUDE.md` can change under a `git pull` the user never read, so the question
+/// "did these bytes change?" has to survive someone who wants the answer to be no.
 ///
 /// The prefix is not decoration. A recorded digest is compared as a whole
-/// string, so a legacy `fnv1a64:` value can never accidentally compare equal to
+/// string, so a `fnv1a64:` value of an old version can never compare equal to
 /// a freshly computed `sha256:` one — the upgrade cannot be defeated by leaving
 /// an old record in place, and no user's `config.json` needs a migration.
+///
 /// The hex rendering is written out by hand rather than through a `hex` crate:
 /// `sha2` 0.11 returns a `hybrid_array::Array`, which — unlike 0.10's
 /// `GenericArray` — does not implement `LowerHex`, and one `write!` per byte is
@@ -542,27 +498,6 @@ mod tests {
     }
 
     #[test]
-    fn argv_digest_is_stable_and_separator_safe() {
-        let a = vec!["claude".to_string(), "-p".to_string(), "hello".to_string()];
-        assert_eq!(argv_digest(&a), argv_digest(&a));
-        assert!(argv_digest(&a).starts_with("fnv1a64:"));
-        assert_eq!(argv_digest(&a).len(), "fnv1a64:".len() + 16);
-
-        // The unit separator means an argv split cannot collide with an argv
-        // that merely contains the joined text.
-        let b = vec!["claude".to_string(), "-p hello".to_string()];
-        assert_ne!(argv_digest(&a), argv_digest(&b));
-    }
-
-    // ========================================================================
-    // The approval binding: the plan AND the bytes, together
-    // ========================================================================
-
-    // -----------------------------------------------------------------------
-    // The approval TOKEN: one copy-pasteable value carrying both halves
-    // -----------------------------------------------------------------------
-
-    #[test]
     fn sha256_digest_is_prefixed_and_is_sixty_four_lowercase_hex_digits() {
         // A known vector, so this fails if the function ever stops being
         // SHA-256 rather than merely stops being stable against itself.
@@ -593,25 +528,6 @@ mod tests {
         assert_ne!(
             sha256_digest(b"CLAUDE.md v1"),
             sha256_digest(b"CLAUDE.md v2")
-        );
-    }
-
-    #[test]
-    fn the_two_digest_functions_cannot_be_confused_for_the_same_input() {
-        // Same logical input through both functions. If a caller ever reaches
-        // for the wrong one, the prefix is what makes it visible on disk rather
-        // than a silent downgrade to a non-security hash.
-        let argv = vec!["abc".to_string()];
-        let weak = argv_digest(&argv);
-        let strong = sha256_digest(b"abc");
-
-        assert_ne!(weak, strong);
-        assert!(weak.starts_with("fnv1a64:"));
-        assert!(strong.starts_with("sha256:"));
-        assert!(
-            !weak.starts_with("sha256:"),
-            "a value that is not collision resistant must never wear the prefix \
-             the re-confirmation gate treats as trustworthy"
         );
     }
 

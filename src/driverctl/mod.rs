@@ -4,9 +4,9 @@
 //! against, each with the decision that settled it:
 //!
 //! 1. **driverctl is the single writer of a run's `state.json`, `LOG.md` and
-//!    `DIRECTION.md` frontmatter (DCTL-01).** The store that enforces this
-//!    arrives in a later plan; the LOG grammar it writes with ([`log`]) and the
-//!    counters it consults ([`counters`]) land first so they can be proven alone.
+//!    `DIRECTION.md` frontmatter (DCTL-01).** `RunStore` in [`store`] enforces
+//!    this. The LOG grammar it writes with ([`log`]) and the counters it consults
+//!    ([`counters`]) are modules of their own, so they can be proven alone.
 //! 2. **Every counting rule is a pure function over recorded evidence, replay-
 //!    tested offline (D-18).** A rule is ported from the spike-003 Python tools
 //!    (`gapcount.py`, `exitclass.py`) and pinned by committed copies of the

@@ -1448,6 +1448,71 @@ fn wr02_set_terminal_after_a_fresh_exit_records_the_stop() {
     );
 }
 
+/// The three fields that say how a run ended.
+fn how_it_ended(fx: &Fixture) -> [serde_json::Value; 3] {
+    let state = fx.state_json();
+    ["status", "status_reason", "ended_by_driver"].map(|key| state[key].clone())
+}
+
+#[test]
+fn a_cap_trip_keeps_an_end_the_driver_recorded() {
+    const LINE: &str = "RUN | cap-tripped | cap=wall_clock_min | used=61 | limit=60";
+    for (reason, status) in [("all-done", "done"), ("pause", "paused")] {
+        let fx = Fixture::new();
+        let mut store = fx.open();
+        store.begin_launch(with_driver()).unwrap();
+        log_ok(&mut store, "end", &[("reason", reason)]);
+
+        store.trip_cap("wall_clock_min", "61", "60").unwrap();
+
+        assert_eq!(
+            how_it_ended(&fx),
+            [
+                serde_json::json!(status),
+                serde_json::json!(format!("driver:{reason}")),
+                serde_json::json!(true)
+            ]
+        );
+        let events = log_events(&fx.log());
+        assert!(events.last().unwrap().starts_with(LINE), "{events:?}");
+    }
+
+    // `fresh-exit` ends only the context: the run still runs, so the cap stops it.
+    let fx = Fixture::new();
+    let mut store = fx.open();
+    store.begin_launch(with_driver()).unwrap();
+    log_ok(&mut store, "end", &[("reason", "fresh-exit")]);
+    store.trip_cap("wall_clock_min", "61", "60").unwrap();
+    let [status, reason, _] = how_it_ended(&fx);
+    assert_eq!(status, "stopped");
+    assert_eq!(reason, "launcher-cap:wall_clock_min");
+}
+
+#[test]
+fn an_end_after_a_cap_trip_is_logged_and_changes_nothing() {
+    let fx = Fixture::new();
+    let mut store = fx.open();
+    store.begin_launch(with_driver()).unwrap();
+    store.trip_cap("gap_rounds", "3", "3").unwrap();
+    let tripped = how_it_ended(&fx);
+    assert_eq!(tripped[0], "stopped");
+    assert_eq!(tripped[1], "launcher-cap:gap_rounds");
+
+    for reason in ["fresh-exit", "all-done"] {
+        log_ok(&mut store, "end", &[("reason", reason)]);
+        assert_eq!(how_it_ended(&fx), tripped, "after end {reason}");
+        assert_eq!(
+            log_events(&fx.log()).last().unwrap(),
+            &format!("RUN | end | reason={reason}")
+        );
+    }
+
+    // The trip binds only the launch it stopped.
+    store.begin_launch(with_driver()).unwrap();
+    log_ok(&mut store, "end", &[("reason", "all-done")]);
+    assert_eq!(how_it_ended(&fx)[0], "done");
+}
+
 #[test]
 fn wr03_a_failed_state_save_appends_nothing_to_the_log() {
     let fx = Fixture::new();

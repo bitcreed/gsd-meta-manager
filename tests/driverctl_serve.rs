@@ -310,6 +310,32 @@ fn serve_log_show_and_reader_end_to_end() {
     );
 }
 
+#[test]
+fn a_paused_run_stays_paused_when_the_server_is_stopped() {
+    let fx = Fixture::new();
+    let sock = fx.sock("serve.sock");
+    let mut served = spawn_serve(&fx, &sock, "paused");
+
+    let end = client(&sock, &["log", "end", "--reason", "pause"], None);
+    assert_eq!(end.status.code(), Some(0), "log end: {}", stderr(&end));
+
+    served.signal(rustix::process::Signal::TERM);
+    let status = served.wait_exit(Duration::from_secs(10));
+    assert_eq!(status.code(), Some(0), "stderr: {}", served.stderr_text());
+
+    let view = read_driver_run(&fx.run_dir).expect("reader parses the paused run");
+    assert_eq!(view.derived, DerivedStatus::AsWritten(RunStatus::Paused));
+    assert_eq!(
+        view.frontmatter.status_reason.as_deref(),
+        Some("driver:pause")
+    );
+    let log = fx.log();
+    assert!(
+        log.contains("RUN | launch-end | status=paused"),
+        "LOG.md: {log}"
+    );
+}
+
 // ---------------------------------------------------------------- helpers (task 2)
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};

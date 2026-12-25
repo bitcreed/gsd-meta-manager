@@ -405,7 +405,6 @@ src/
 ├── driver_templates/        `driver new` templates and the DIRECTION lint
 ├── envelope/                push branch policy, PR ledger, credential-shape scan
 ├── journal/                 identity-path predicate, change classifier, digests, redactor, log tail
-├── executor/                stream-json wire parser (test-only today)
 ├── oneoff/                  one-off runs: launch, session, inbox, stream, cancel, resume,
 │                            land, resolve, merge, store, report, runtime, prompt, todos
 └── ui/

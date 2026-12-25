@@ -22,34 +22,25 @@
 //!
 //! ```text
 //! BufReader::lines  -> ["{\"a\":1}", "{\"b\":2}", "{\"c\":tor"]   <-- yields the TORN line
-//! tail_lines        -> ["{\"a\":1}", "{\"b\":2}"]                 <-- leaves it for next read
+//! tail_file         -> ["{\"a\":1}", "{\"b\":2}"]                 <-- leaves it for next read
 //! ```
 //!
 //! So the tail reads bytes, stops at the last `\n`, and leaves any trailing
 //! partial line unconsumed to be re-read once the writer finishes it.
 //!
-//! ## Why rotation is detected by length and never by inode identity
+//! ## What the tail notices about the file, and what the caller must
 //!
-//! `MetadataExt::ino()` would be a more precise rotation signal than "the file
-//! is shorter than the cursor", and it is deliberately **not** used. It is
-//! `cfg(unix)`-only, so it would put a platform split through the one function
-//! every driver read goes through — and it buys nothing here, because the cursor
-//! is keyed by run and **each run owns its own immutable directory** (D-01,
-//! D-13). No journal is ever rotated, renamed or replaced underneath a live
-//! cursor, so `len < offset` is the only reachable signal that anything moved.
-//! A more precise detector for a condition that cannot occur is cost without
-//! coverage (RESEARCH §2.4).
-//!
-//! Nothing in this file logs event content (D-28): the diagnostics it surfaces
-//! are flags and counts.
+//! [`tail_file`] detects **truncation only**: a file shorter than the cursor. It
+//! works on a handle and cannot tell that the path now names another file. The
+//! caller owns that check, as `read_log_delta` does by comparing `(dev, ino)`:
+//! without it, a longer file put in place of the log would be read from the middle.
 
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::io::{self, Read, Seek, SeekFrom};
 
 use super::MAX_TAIL_BYTES;
 
-/// How far into a journal a reader has already consumed.
+/// How far into a log a reader has already consumed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TailCursor {
     /// Byte offset of the first unconsumed byte.
@@ -63,16 +54,8 @@ pub struct TailRead {
     pub lines: Vec<String>,
     /// Advance the caller's stored cursor to this.
     pub cursor: TailCursor,
-    /// The file shrank under us and the cursor was reset to 0.
-    ///
-    /// **Surface this, do not swallow it.** Under D-31/D-32 a journal is never
-    /// truncated in place and a run directory is never pruned while active, so
-    /// under this phase's own invariants a `true` here **can only mean an
-    /// invariant broke**. That is precisely why it must reach a human: it is not
-    /// a routine condition the reader absorbed, it is evidence that something
-    /// upstream did a thing the design says is impossible. A call site should
-    /// `tracing::warn!` on it and journal it as a `Diagnostic` — never fail the
-    /// read, which is the same treatment D-30 gives a `seq` gap.
+    /// The file is shorter than the cursor, so it was read from the start: whatever
+    /// the caller gathered before is stale, and it starts its ring over.
     pub restarted: bool,
     /// A line exceeded [`MAX_TAIL_BYTES`] and was stepped over. Diagnostic.
     ///
@@ -89,37 +72,19 @@ pub struct TailRead {
     pub skipped_oversize: bool,
 }
 
-/// Read every complete line after `cursor`, leaving a torn tail unconsumed.
+/// Read every complete line of `f` after `cursor`, leaving a torn tail unconsumed.
 ///
-/// Four edge cases are handled deliberately, each marked at its branch:
-/// a missing file, a file shorter than the cursor, a file growing during the
-/// read, and a non-UTF-8 fragment.
-pub fn tail_lines(path: &Path, cursor: TailCursor) -> io::Result<TailRead> {
-    // (a) The file may not exist yet: the run directory is created before the
-    //     first append, so a watcher can fire on the directory first.
-    let mut f = match File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok(TailRead {
-                cursor,
-                ..Default::default()
-            })
-        }
-        Err(e) => return Err(e),
-    };
-    tail_file(&mut f, cursor)
-}
-
-/// [`tail_lines`] over a file the caller already opened.
+/// Three edge cases are handled deliberately, each marked at its branch: a file
+/// shorter than the cursor, a file growing during the read, and a non-UTF-8 fragment.
 ///
-/// Everything [`tail_lines`] does after its open: the same four edge cases, the same
-/// cursor rules. A caller that must vet the handle itself (type, `(dev, ino)`) opens
-/// the file once, checks it, and tails that handle, so no check is separated from the
-/// read by a second open of the path (T-30-24). The handle's position is moved.
+/// It takes a file the caller already opened: one that must vet the handle itself
+/// (type, `(dev, ino)`) opens the file once, checks it, and tails that handle, so no
+/// check is separated from the read by a second open of the path (T-30-24). The
+/// handle's position is moved.
 pub fn tail_file(f: &mut File, mut cursor: TailCursor) -> io::Result<TailRead> {
     let len = f.metadata()?.len();
 
-    // (b) Truncation or rotation: the file is shorter than where we left off.
+    // (a) Truncation: the file is shorter than where we left off.
     let mut restarted = false;
     if len < cursor.offset {
         cursor.offset = 0;
@@ -135,7 +100,7 @@ pub fn tail_file(f: &mut File, mut cursor: TailCursor) -> io::Result<TailRead> {
 
     f.seek(SeekFrom::Start(cursor.offset))?;
 
-    // (c) Another process may be appending RIGHT NOW. Reading to end rather than
+    // (b) Another process may be appending RIGHT NOW. Reading to end rather than
     //     reading exactly `len - offset` bytes is what tolerates the file having
     //     grown since the metadata call, and cannot fail if it shrank. `.take()`
     //     bounds the read.
@@ -147,7 +112,7 @@ pub fn tail_file(f: &mut File, mut cursor: TailCursor) -> io::Result<TailRead> {
             let lines = buf[..=idx]
                 .split(|&b| b == b'\n')
                 .filter(|s| !s.is_empty())
-                // (d) A non-UTF-8 fragment is skipped, never lossily mangled: a
+                // (c) A non-UTF-8 fragment is skipped, never lossily mangled: a
                 //     lossy conversion would silently inject U+FFFD into a
                 //     payload and the corruption would be indistinguishable from
                 //     content.
@@ -188,6 +153,7 @@ pub fn tail_file(f: &mut File, mut cursor: TailCursor) -> io::Result<TailRead> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::path::Path;
 
     // Every tail test below runs against a **real file** in a real temporary
     // directory, never an in-memory buffer. The property under test is about
@@ -208,6 +174,11 @@ mod tests {
         f.write_all(bytes).expect("write");
     }
 
+    /// One tail read of the file at `path`, over a handle of its own.
+    fn tail(path: &Path, cursor: TailCursor) -> TailRead {
+        tail_file(&mut File::open(path).expect("open"), cursor).expect("tail")
+    }
+
     #[test]
     fn tail_file_reads_from_an_open_handle() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -216,10 +187,7 @@ mod tests {
 
         let mut file = File::open(&journal).expect("open");
         let by_handle = tail_file(&mut file, TailCursor::default()).expect("tail");
-        let by_path = tail_lines(&journal, TailCursor::default()).expect("tail");
         assert_eq!(by_handle.lines, vec!["{\"seq\":1}", "{\"seq\":2}"]);
-        assert_eq!(by_handle.lines, by_path.lines);
-        assert_eq!(by_handle.cursor.offset, by_path.cursor.offset);
         assert_eq!(
             by_handle.cursor.offset, 20,
             "the torn tail is left unconsumed"
@@ -240,23 +208,12 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_journal_reads_as_empty_without_an_error() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let read = tail_lines(&dir.path().join("nope.jsonl"), TailCursor::default())
-            .expect("a missing file is not an error");
-        assert!(read.lines.is_empty());
-        assert_eq!(read.cursor.offset, 0);
-        assert!(!read.restarted);
-        assert!(!read.skipped_oversize);
-    }
-
-    #[test]
     fn two_whole_lines_are_returned_and_the_cursor_lands_past_the_last_newline() {
         let dir = tempfile::tempdir().expect("temp dir");
         let journal = dir.path().join("journal.jsonl");
         append(&journal, "{\"seq\":1}\n{\"seq\":2}\n");
 
-        let read = tail_lines(&journal, TailCursor::default()).expect("tail");
+        let read = tail(&journal, TailCursor::default());
         assert_eq!(read.lines, vec!["{\"seq\":1}", "{\"seq\":2}"]);
         // Two 10-byte lines: the next unconsumed byte is byte 20, one past the
         // final newline — and exactly the file's length, since nothing is torn.
@@ -281,12 +238,12 @@ mod tests {
         let journal = dir.path().join("journal.jsonl");
 
         append(&journal, "{\"seq\":1}\n{\"seq\":2}\n");
-        let first = tail_lines(&journal, TailCursor::default()).expect("tail");
+        let first = tail(&journal, TailCursor::default());
         let cursor_before = first.cursor;
 
         // A torn write lands: no trailing newline yet.
         append(&journal, "{\"seq\":3,\"partial\":tr");
-        let second = tail_lines(&journal, cursor_before).expect("tail");
+        let second = tail(&journal, cursor_before);
         assert!(
             second.lines.is_empty(),
             "a torn trailing line must not be yielded: {:?}",
@@ -299,13 +256,13 @@ mod tests {
 
         // The writer finishes it; the whole line arrives exactly once.
         append(&journal, "ue}\n");
-        let third = tail_lines(&journal, second.cursor).expect("tail");
+        let third = tail(&journal, second.cursor);
         assert_eq!(third.lines, vec!["{\"seq\":3,\"partial\":true}"]);
         assert_eq!(third.lines.len(), 1, "the completed line must arrive once");
         assert_eq!(third.cursor.offset, journal.metadata().expect("stat").len());
 
         // And a fourth read yields nothing: the line is not re-delivered.
-        let fourth = tail_lines(&journal, third.cursor).expect("tail");
+        let fourth = tail(&journal, third.cursor);
         assert!(fourth.lines.is_empty());
     }
 
@@ -316,7 +273,7 @@ mod tests {
         append(&journal, "{\"seq\":1}\n{\"seq\":2}\n");
 
         let stale = TailCursor { offset: 999 };
-        let read = tail_lines(&journal, stale).expect("tail");
+        let read = tail(&journal, stale);
         assert!(read.restarted, "a shorter file must report a restart");
         assert_eq!(
             read.lines,
@@ -332,14 +289,14 @@ mod tests {
         let journal = dir.path().join("journal.jsonl");
 
         // A region that fills the whole tail bound with no newline anywhere. No
-        // line this writer produces can reach this size (D-31 caps the payload),
+        // line a run's log legitimately holds can reach this size,
         // so this only happens to a corrupted file — and the cursor MUST still
         // move, or every later event in the run is invisible forever.
         let oversize = vec![b'x'; MAX_TAIL_BYTES as usize];
         append_bytes(&journal, &oversize);
 
         let start = TailCursor::default();
-        let read = tail_lines(&journal, start).expect("tail");
+        let read = tail(&journal, start);
         assert!(read.lines.is_empty());
         assert!(read.skipped_oversize, "stepping over must be reported");
         assert!(
@@ -352,7 +309,7 @@ mod tests {
 
         // Having stepped over it, the reader makes progress again.
         append_bytes(&journal, b"\n{\"seq\":1}\n");
-        let next = tail_lines(&journal, read.cursor).expect("tail");
+        let next = tail(&journal, read.cursor);
         assert_eq!(next.lines, vec!["{\"seq\":1}"]);
     }
 
@@ -367,7 +324,7 @@ mod tests {
         append_bytes(&journal, &[0x80, 0xff, 0xc3, b'\n']);
         append(&journal, "{\"seq\":2}\n");
 
-        let read = tail_lines(&journal, TailCursor::default()).expect("tail");
+        let read = tail(&journal, TailCursor::default());
         assert_eq!(
             read.lines,
             vec!["{\"seq\":1}", "{\"seq\":2}"],

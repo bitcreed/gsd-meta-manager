@@ -57,9 +57,8 @@ pub enum DiskStatus {
 /// GSD version can put any of them on disk — and 1.15.0 accepts a literal
 /// `status: unparseable` as a table key.
 ///
-/// **Matched as a string with an explicit fallback that keeps the value**, in
-/// the tolerant-wire-enum posture `executor::stream_json` already
-/// uses: a typed parse that discarded an unrecognised value would lose the
+/// **Matched as a string with an explicit fallback that keeps the value**: a
+/// typed parse that discarded an unrecognised value would lose the
 /// one fact a human needs to see when GSD ships a seventh status.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum VerificationStatus {

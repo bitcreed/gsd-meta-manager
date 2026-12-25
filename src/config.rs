@@ -294,10 +294,8 @@ pub struct DriverOptIn {
     /// matches the file on disk, and an entry for a file that has appeared or
     /// vanished since opt-in **all mean the same thing: re-confirm** (the retired
     /// executor gate only; no gate on the launcher path acts on it). That is
-    /// deliberately the same register as
-    /// [`DriverOptIn::branch_namespace`]'s "an absent value and a rejected value
-    /// therefore mean the same thing, which is the safe thing" — a gate with one
-    /// answer for every unclear state has no unclear state left to get wrong.
+    /// deliberate: a gate with one answer for every unclear state has no unclear
+    /// state left to get wrong.
     ///
     /// `#[serde(default)]` so every pre-Phase-21 `config.json` loads unchanged,
     /// coming back with an empty list — which re-confirmed (the retired executor gate only), which was correct: a
@@ -327,23 +325,9 @@ pub struct DriverOptIn {
     /// because "annoying" is not a reason to leave a user-owned file lossy.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
-    /// A configured push namespace, or `None` for the default
-    /// `refs/heads/gsd-auto/<alias>/` (D-30). **The launcher's push step does not
-    /// consult it** (WR-02): its destination is always the run's own branch under
-    /// the default namespace (`launcher::push::dest_ref`). The field stays so a
-    /// user's config round-trips.
-    ///
-    /// The value is still read and validated
-    /// (`envelope::policy::validate_namespace`), and
-    /// `envelope::policy::EnvelopePolicy::resolve` degrades an invalid one to the
-    /// default.
-    ///
-    /// **Never trusted raw.** `envelope::policy::validate_namespace` refuses
-    /// every shape that would disable the control — a bare `refs/heads/`, a
-    /// single segment, `main`/`master`/`HEAD` — and
-    /// `envelope::policy::EnvelopePolicy::resolve` degrades an invalid value to
-    /// the default rather than widening the boundary. An absent value and a
-    /// rejected value therefore mean the same thing, which is the safe thing.
+    /// Legacy: a push namespace of an older version. Kept so that an old config loads
+    /// and round-trips; nothing reads it. Every run pushes to its own branch under
+    /// `refs/heads/gsd-auto/<alias>/` (`launcher::push::dest_ref`).
     #[serde(default)]
     pub branch_namespace: Option<String>,
     /// Where this project's driven runs get their git credential (D-18).
@@ -780,8 +764,8 @@ mod tests {
 }"#;
 
     /// A real pre-Phase-21 `config.json`, byte for byte: an opt-in carrying the
-    /// legacy `claude_md_digest` with the `fnv1a64:` prefix `journal::argv_digest`
-    /// actually emits, and **no** `prompt_inputs` key at all.
+    /// legacy `claude_md_digest` with the `fnv1a64:` prefix that version wrote, and
+    /// **no** `prompt_inputs` key at all.
     ///
     /// **A byte literal, never a serialised `Config`.** The same distinction
     /// [`PRE_PHASE_17_CONFIG`] and [`PRE_PHASE_19_CONFIG`] record: round-tripping

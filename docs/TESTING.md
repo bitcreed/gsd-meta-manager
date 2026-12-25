@@ -295,7 +295,7 @@ All of the following are committed under `tests/fixtures/`:
 
 | Directory | Contents |
 |-----------|----------|
-| `transcripts/` | `01`–`08` `*.ndjson` are redacted captures of real `claude` 2.1.220 runs; `09-rate-limit-rejected.ndjson` is the one synthesised file (labelled in the directory README). Loaded with `include_str!`; they drive `src/executor/stream_json.rs` and `src/driver/rate_limit.rs`. Do not edit them to make a test pass; capture a new one instead. |
+| `transcripts/` | `01`–`08` `*.ndjson` are redacted captures of real `claude` 2.1.220 runs; `09-rate-limit-rejected.ndjson` is the one synthesised file (labelled in the directory README). Loaded with `include_str!`; `01`, `08` and `09` drive the tests of `src/driver/rate_limit.rs`, the others are kept as a record of the wire. Do not edit them to make a test pass; capture a new one instead. |
 | `roadmaps/` | Sanitised excerpts of real `ROADMAP.md` / `STATE.md` / `HANDOFF.json` files used by the state reader and Roadmap tab tests. The README in the directory lists each file's source and the shape it pins. |
 | `roadmap-shapes/` | Further roadmap layouts for the parser. |
 | `prompt/` | The master prompt and its generated `no-gap-rules` variant (goldens for `driver_prompt.rs`). |

@@ -33,17 +33,14 @@ const ALIAS: &str = "alpha";
 /// file.
 const LEDGER_SOURCE: &str = include_str!("../src/envelope/ledger.rs");
 
-/// The policy a fixture wants: only the two caps vary.
+/// The policy a fixture wants.
 ///
 /// Built as a literal rather than resolved from a registry file, because the caps
-/// are what the ledger is handed. The namespace is the real default so the
-/// fixture does not invent a shape.
+/// are what the ledger is handed.
 fn policy_with_caps(cap_24h: u32, cap_run: u32) -> policy::EnvelopePolicy {
     policy::EnvelopePolicy {
-        namespace: policy::default_namespace(ALIAS),
         pr_cap_per_24h: cap_24h,
         pr_cap_per_run: cap_run,
-        credential: None,
     }
 }
 
@@ -339,25 +336,5 @@ fn the_link_non_following_stat_variant_is_absent_from_ledger_rs_production_half(
          `T-19-120`'s KIND bound would become a LINK BAN.\n\n\
          **THE CORRECT RESPONSE IS TO DELETE THE CALL FROM `src/`, NEVER TO DELETE THIS \
          ASSERTION.**"
-    );
-    println!(
-        "  the `ledger.rs` production slice is {} bytes and contains `{forbidden}` zero times; \
-         the literal is written HERE, below the sentinel and outside the slice. **That is what \
-         a whole-file grep cannot do, and it is why `ledger.rs:354-361`'s stated reason is \
-         INVERTED — `19-33`'s to correct.**",
-        production.len()
-    );
-    println!(
-        "RECORDED (not asserted) [`T-19-126`(i), the INVERTED reason]\n  \
-         `ledger.rs:354-361` says the API name is left unspelled because *a verify step greps \
-         this file for that literal and asserts it appears zero times, so writing it here to \
-         forbid it would make the gate pass vacuously*. **Writing it would turn a \
-         zero-occurrence gate RED, not make it pass.** The comment is {} in the production \
-         source at this run. **`19-33`'s to correct.**",
-        if production.contains("pass\n    // vacuously") || production.contains("vacuously") {
-            "PRESENT"
-        } else {
-            "ABSENT (repaired)"
-        }
     );
 }

@@ -4,7 +4,8 @@
 //! launch. First match wins:
 //!
 //! 1. the user asked to stop -> `stopped`, `stop:user`;
-//! 2. a cap tripped -> keep (the trip already recorded `stopped`);
+//! 2. a cap tripped -> keep (the trip recorded `stopped`, unless the driver had
+//!    ended or paused the run before);
 //! 3. the driver ended the run itself with a terminal or `pause` `RUN end` -> keep;
 //! 4. the driver ended only its context (`fresh-exit`: still `running`) -> relaunch;
 //! 5. the launch's result is an authentication failure (D-23) -> relaunch with the

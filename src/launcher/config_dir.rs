@@ -29,12 +29,14 @@
 //!   another config dir, `--settings` or `--setting-sources` cannot shed them. The
 //!   per-run `settings.json` then carries no driverctl entry (no hook fires twice).
 //!   A degraded run has no `/etc` to bind, so it keeps the gate in `settings.json`
-//!   with the deny list and writes no managed file. The host administrator's own
-//!   `/etc/claude-code` policy is merged in, never hidden ([`read_host_managed`]),
-//!   except that a host `hooks` or `permissions` value of the wrong shape is dropped
-//!   (a non-object block, or a nested event, matcher entry, permission list or
-//!   permission setting of the wrong shape; 28 WR-08, 30 WR-13), so it cannot
-//!   displace the gate;
+//!   with the deny list and writes no managed file. The managed folder replaces the
+//!   host's own `/etc/claude-code`, so the administrator's policy is carried over:
+//!   his managed settings are merged in ([`read_host_managed`]), except that a host
+//!   `hooks` or `permissions` value of the wrong shape is dropped (a non-object
+//!   block, or a nested event, matcher entry, permission list or permission setting
+//!   of the wrong shape; 28 WR-08, 30 WR-13), so it cannot displace the gate; his
+//!   `CLAUDE.md` and `managed-mcp.json` are copied, the latter without the `env` and
+//!   `headers` of its servers. Any other file there does not reach the sandbox;
 //! * a minimal `.claude.json` (`hasCompletedOnboarding`), only when absent;
 //! * a `bin/driverctl` shim that sets `DRIVERCTL_SOCK` to the run's socket and execs
 //!   this binary (hand-off 8), so the master prompt's `driverctl log ...` runs
@@ -88,6 +90,11 @@ pub const MANAGED_SUBDIR: &str = "managed";
 /// The managed settings file inside [`MANAGED_SUBDIR`].
 pub const MANAGED_FILE: &str = "managed-settings.json";
 
+/// The administrator's instructions and MCP servers beside [`MANAGED_FILE`]. A
+/// managed-mcp.json also restricts the project's own servers.
+const MANAGED_INSTRUCTIONS: &str = "CLAUDE.md";
+const MANAGED_MCP_FILE: &str = "managed-mcp.json";
+
 /// Where Claude Code reads managed settings on Linux, on the host and inside the sandbox.
 pub const HOST_MANAGED_DIR: &str = "/etc/claude-code";
 
@@ -116,7 +123,8 @@ const PERMISSION_LISTS: &[&str] = &["allow", "ask", "deny", "additionalDirectori
 /// is a lock whose launcher value is already the strictest one.
 ///
 /// `disableAllHooks` is deliberately NOT here (IN-03): a host administrator's value for
-/// it stays in force, as every other host managed key does, and is never hidden. A host
+/// it stays in force, as every other host managed key does, and is never hidden (the
+/// user's own value never reaches a run, see [`settings_transform`]). A host
 /// that sets it to `true` therefore switches the gate hooks off for driver runs too; the
 /// launcher's own caps (wall clock, gap rounds, the scope limits) do not depend on them.
 const LOCK_KEYS: &[&str] = &[
@@ -211,7 +219,7 @@ pub struct SeedSpec {
     /// `/etc/claude-code`) instead of `settings.json`.
     pub managed: bool,
     /// The host's managed-settings directory ([`HOST_MANAGED_DIR`] in production),
-    /// merged into the per-run managed file.
+    /// merged and copied into the per-run managed folder.
     pub host_managed_dir: PathBuf,
     /// The `$HOME` entries the sandbox re-binds (`HomeSetup::keep_roots`): a user hook
     /// survives into the per-run settings only when every `$HOME` path it names lies
@@ -389,6 +397,21 @@ fn append_unique(map: &mut Map<String, Value>, key: &str, items: &[Value]) {
     }
 }
 
+/// Append [`DENY_TOOLS`] to the `permissions.deny` of a run without a managed tier to
+/// carry them. A `permissions` value that is not an object is replaced.
+fn add_deny_list(settings: &mut Map<String, Value>) {
+    let permissions = settings
+        .entry("permissions".to_owned())
+        .or_insert_with(|| json!({}));
+    if !permissions.is_object() {
+        *permissions = json!({});
+    }
+    if let Value::Object(permissions) = permissions {
+        let deny: Vec<Value> = DENY_TOOLS.iter().map(|t| json!(t)).collect();
+        append_unique(permissions, "deny", &deny);
+    }
+}
+
 /// True when `entry` is a well-formed hook matcher entry (30-REVIEW WR-13): an object
 /// whose `matcher` is absent or a string, whose `hooks` is an array, and whose every
 /// hook item is an object with a string `type`.
@@ -521,6 +544,15 @@ fn without_probe_lists(text: &str) -> String {
     out
 }
 
+/// `command` with `$HOME` and `${HOME}` expanded and quotes removed.
+fn expand_home(command: &str, home: &Path) -> String {
+    let home = home.to_string_lossy();
+    command
+        .replace("${HOME}", &home)
+        .replace("$HOME", &home)
+        .replace(['"', '\''], "")
+}
+
 /// The words of `command` that are absolute paths under `home`, after `~`, `$HOME`
 /// and `${HOME}` are expanded and quotes removed.
 ///
@@ -529,12 +561,7 @@ fn without_probe_lists(text: &str) -> String {
 /// scanner, not a shell parser `[inferred — audit]`: a variable other than `$HOME`
 /// is not expanded.
 fn home_paths_named(command: &str, home: &Path) -> Vec<PathBuf> {
-    let home_text = home.to_string_lossy();
-    let expanded = command
-        .replace("${HOME}", &home_text)
-        .replace("$HOME", &home_text)
-        .replace(['"', '\''], "");
-    without_probe_lists(&expanded)
+    without_probe_lists(&expand_home(command, home))
         .split(|c: char| c.is_whitespace() || ";|&<>()`=,{}".contains(c))
         .filter_map(|word| {
             let path = if word == "~" {
@@ -578,11 +605,7 @@ pub fn hook_is_kept_in(
     if LOCAL_HOSTS.iter().any(|host| command.contains(host)) {
         return false;
     }
-    let home_text = home.to_string_lossy();
-    let expanded = command
-        .replace("${HOME}", &home_text)
-        .replace("$HOME", &home_text)
-        .replace(['"', '\''], "");
+    let expanded = expand_home(command, home);
     let names_gsd = GSD_HOOK_MARKERS
         .iter()
         .any(|marker| expanded.contains(marker))
@@ -646,6 +669,8 @@ fn filter_user_hooks(
 ///   `sandbox::is_stripped_env` (the settings `env` block
 ///   would otherwise re-inject what the process environment scrub removed
 ///   `[inferred — audit]`);
+/// * `disableAllHooks` is removed, and when it was `true` the user's `hooks` go with
+///   it: he switched off his own hooks, and the key would switch off the gate too;
 /// * `skipWebFetchPreflight` and `disableClaudeAiConnectors` are always `true`
 ///   (D-09a: the preflight and the connector fetch would otherwise reach hosts the
 ///   egress proxy refuses);
@@ -686,6 +711,11 @@ pub fn settings_transform_in(
     for key in DROPPED_SETTINGS_KEYS {
         settings.remove(*key);
     }
+    // Not in `DROPPED_SETTINGS_KEYS`: dropping the key alone would switch the hooks the
+    // user turned off back on.
+    if settings.remove("disableAllHooks") == Some(json!(true)) {
+        settings.remove("hooks");
+    }
     if let Some(Value::Object(env)) = settings.get_mut("env") {
         env.retain(|name, _| !is_stripped_env(std::ffi::OsStr::new(name)));
     }
@@ -717,16 +747,7 @@ pub fn settings_transform_in(
         if let Value::Object(hooks) = hooks {
             insert_gate_hooks(hooks, gate);
         }
-        let permissions = settings
-            .entry("permissions".to_owned())
-            .or_insert_with(|| json!({}));
-        if !permissions.is_object() {
-            *permissions = json!({});
-        }
-        if let Value::Object(permissions) = permissions {
-            let deny: Vec<Value> = DENY_TOOLS.iter().map(|t| json!(t)).collect();
-            append_unique(permissions, "deny", &deny);
-        }
+        add_deny_list(&mut settings);
     }
     Value::Object(settings)
 }
@@ -735,17 +756,23 @@ pub fn settings_transform_in(
 /// agent-tool deny list and the five locks, then the host administrator's policy
 /// merged in (`host`, in precedence order: the file, then the drop-ins).
 ///
-/// Merge rule `[inferred — audit]` (RESEARCH Pattern 6): `hooks.<event>` and
-/// `permissions.<list>` arrays are appended AFTER the launcher's entries, exact
-/// duplicates dropped; the five lock keys keep the launcher's value (already the
-/// strictest of each); a host `hooks` or `permissions` that is not a JSON object is
-/// ignored, never copied (WR-08), and inside an object only the well-formed part is
-/// merged: [`well_formed_hooks`] keeps array-valued events and their well-formed
-/// matcher entries, [`well_formed_permissions`] keeps string items of the four rule
-/// lists plus string and bool settings such as `defaultMode` and
-/// `disableBypassPermissionsMode` (WR-13); every other host key is copied as written, so a
-/// host `allowManagedHooksOnly` stays in force. `allowManagedHooksOnly` is never set by
-/// the launcher: it would unload the GSD/rtk user hooks (D-16).
+/// Merge rule `[inferred — audit]` (RESEARCH Pattern 6): the host documents are first
+/// merged into one as Claude Code merges them ([`merge_host_policy`]), each reduced
+/// to its well-formed part before that, so a malformed value in a drop-in takes
+/// nothing away from an earlier file. That one document then goes over the launcher's
+/// block:
+///
+/// * `hooks.<event>` and `permissions.<list>` arrays are appended AFTER the
+///   launcher's entries, exact duplicates dropped;
+/// * the five lock keys keep the launcher's value (already the strictest of each);
+/// * every other value is set as the host has it, so a host `allowManagedHooksOnly`
+///   stays in force. `allowManagedHooksOnly` is never set by the launcher: it would
+///   unload the GSD/rtk user hooks (D-16).
+///
+/// Well-formed means: a `hooks` or `permissions` that is a JSON object (WR-08), of
+/// which [`well_formed_hooks`] keeps array-valued events and their well-formed matcher
+/// entries, and [`well_formed_permissions`] string items of the four rule lists plus
+/// string and bool settings such as `defaultMode` (WR-13).
 pub fn managed_settings(gate: &GateCommands, host: &[Value]) -> Value {
     let mut hooks = Map::new();
     insert_gate_hooks(&mut hooks, gate);
@@ -769,62 +796,107 @@ fn managed_settings_with(hooks: Map<String, Value>, host: &[Value]) -> Value {
     settings.insert("disableRemoteControl".to_owned(), json!(true));
     settings.insert("crossSessionInbound".to_owned(), json!("refuse"));
 
+    let mut policy = Map::new();
     for doc in host {
-        let Value::Object(doc) = doc else { continue };
-        for (key, value) in doc {
-            if LOCK_KEYS.contains(&key.as_str()) {
-                continue;
+        if let Value::Object(doc) = doc {
+            merge_host_policy(&mut policy, well_formed_policy(doc));
+        }
+    }
+    for (key, value) in policy {
+        if LOCK_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        match (key.as_str(), value) {
+            ("hooks" | "permissions", Value::Object(theirs)) => {
+                let Some(Value::Object(ours)) = settings.get_mut(&key) else {
+                    continue;
+                };
+                for (name, value) in theirs {
+                    match value {
+                        Value::Array(items) => append_unique(ours, &name, &items),
+                        // A permission setting: the launcher has only `deny`, a list,
+                        // so this displaces nothing of its own.
+                        setting => {
+                            ours.insert(name, setting);
+                        }
+                    }
+                }
             }
-            match (key.as_str(), value) {
-                ("hooks", Value::Object(events)) => {
-                    let Some(Value::Object(ours)) = settings.get_mut("hooks") else {
-                        continue;
-                    };
-                    // WR-13: only well-formed events reach `append_unique`; every
-                    // value is a non-empty array, so nothing is coerced.
-                    for (event, entries) in well_formed_hooks(events) {
-                        if let Value::Array(entries) = entries {
-                            append_unique(ours, &event, &entries);
-                        }
-                    }
-                }
-                ("permissions", Value::Object(lists)) => {
-                    let Some(Value::Object(ours)) = settings.get_mut("permissions") else {
-                        continue;
-                    };
-                    // IN-03, WR-13: a host list that is not an array never reaches the
-                    // managed file at all, and neither does a non-string rule; the
-                    // safety tier must not depend on Claude Code refusing such a file.
-                    for (key, value) in well_formed_permissions(lists) {
-                        match value {
-                            Value::Array(items) => append_unique(ours, &key, &items),
-                            // A string or bool setting: the first doc that sets it
-                            // wins (I-6). It can never touch `deny`, which only
-                            // arrives as an array.
-                            other => {
-                                ours.entry(key).or_insert(other);
-                            }
-                        }
-                    }
-                }
-                // 28-REVIEW WR-08 / 29-REVIEW WR-02: a host `hooks` or `permissions`
-                // that is not a JSON object (string, array, null, number, bool) is
-                // ignored. It never reaches the catch-all, so it can never replace
-                // the gate hooks or the deny list; the safety tier must not depend on
-                // Claude Code refusing such a file (the top-level counterpart of IN-03).
-                ("hooks" | "permissions", _) => {}
-                _ => {
-                    settings.insert(key.clone(), value.clone());
-                }
+            (_, value) => {
+                settings.insert(key, value);
             }
         }
     }
     Value::Object(settings)
 }
 
+/// One host document without the values that must not take part in the merge: `hooks`
+/// and `permissions` are reduced to their well-formed part, or left out when they are
+/// no JSON object. The safety tier must not depend on Claude Code refusing such a file.
+fn well_formed_policy(doc: &Map<String, Value>) -> Map<String, Value> {
+    let mut kept = doc.clone();
+    for (key, reduce) in [
+        (
+            "hooks",
+            well_formed_hooks as fn(&Map<String, Value>) -> Map<String, Value>,
+        ),
+        ("permissions", well_formed_permissions),
+    ] {
+        match doc.get(key) {
+            Some(Value::Object(value)) => {
+                kept.insert(key.to_owned(), Value::Object(reduce(value)));
+            }
+            Some(_) => {
+                kept.remove(key);
+            }
+            None => {}
+        }
+    }
+    kept
+}
+
+/// Merge the host document `from` over `into` the way Claude Code merges
+/// `managed-settings.d`: objects key by key, lists joined without exact duplicates,
+/// anything else replaced by the later value.
+///
+/// Claude Code replaces some values whole, because a mix of two of them means nothing:
+/// `fallbackModel`, `modelPicker`, and each named entry of `extraKnownMarketplaces`
+/// and `managedMcpServers`.
+fn merge_host_policy(into: &mut Map<String, Value>, from: Map<String, Value>) {
+    for (key, value) in from {
+        match (key.as_str(), into.get_mut(&key), value) {
+            (
+                "extraKnownMarketplaces" | "managedMcpServers",
+                Some(Value::Object(ours)),
+                Value::Object(theirs),
+            ) => ours.extend(theirs),
+            ("fallbackModel" | "modelPicker", _, value) => {
+                into.insert(key, value);
+            }
+            (_, _, value) => merge_value(into, key, value),
+        }
+    }
+}
+
+/// Merge one `value` into `into[key]`, at any depth ([`merge_host_policy`]).
+fn merge_value(into: &mut Map<String, Value>, key: String, value: Value) {
+    match (into.get_mut(&key), value) {
+        (Some(Value::Object(ours)), Value::Object(theirs)) => {
+            for (key, value) in theirs {
+                merge_value(ours, key, value);
+            }
+        }
+        (Some(Value::Array(_)), Value::Array(items)) => append_unique(into, &key, &items),
+        (_, value) => {
+            into.insert(key, value);
+        }
+    }
+}
+
 /// The host administrator's managed settings under `dir`: `managed-settings.json`
-/// first, then `managed-settings.d/*.json` sorted by file name. An absent `dir` (or
-/// an absent file) is no policy, `Ok(vec![])`.
+/// first, then `managed-settings.d/*.json` sorted by file name, without hidden files.
+/// An absent `dir` (or an absent file) is no policy, `Ok(vec![])`; an empty file is an
+/// empty object. A folder that cannot be listed is an error, not an absent policy.
 ///
 /// A file that is not a JSON object is `InvalidData` naming the file: Claude Code
 /// itself refuses to start on such a file, so the launch is refused here, before any
@@ -836,18 +908,40 @@ pub fn read_host_managed(dir: &Path) -> io::Result<Vec<Value>> {
     if main.is_file() {
         files.push(main);
     }
-    if let Ok(entries) = fs::read_dir(dir.join(MANAGED_DROPIN_DIR)) {
-        let mut dropins: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.extension() == Some(OsStr::new("json")) && path.is_file())
-            .collect();
-        dropins.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-        files.extend(dropins);
+    let dropin_dir = dir.join(MANAGED_DROPIN_DIR);
+    match fs::read_dir(&dropin_dir) {
+        Ok(entries) => {
+            let mut dropins: Vec<PathBuf> = entries
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<io::Result<_>>()?;
+            dropins.retain(|path| {
+                let hidden = path
+                    .file_name()
+                    .is_some_and(|name| name.as_bytes().starts_with(b"."));
+                !hidden && path.extension() == Some(OsStr::new("json")) && path.is_file()
+            });
+            dropins.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+            files.extend(dropins);
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) => {}
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("host managed settings {}: {e}", dropin_dir.display()),
+            ))
+        }
     }
     let mut docs = Vec::new();
     for path in files {
         let bytes = fs::read(&path)?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            docs.push(json!({}));
+            continue;
+        }
         let invalid = |why: &str| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -866,29 +960,167 @@ pub fn read_host_managed(dir: &Path) -> io::Result<Vec<Value>> {
     Ok(docs)
 }
 
-/// Create and fill the per-run config directory. Idempotent: `settings.json` and
-/// the shim are rewritten on every launch, the links and `.claude.json` only when
-/// absent.
-pub fn seed(spec: &SeedSpec) -> io::Result<()> {
-    // The host policy is read first: an unparseable file refuses the launch before
-    // anything is created.
-    let host_managed = if spec.managed {
-        read_host_managed(&spec.host_managed_dir)?
-    } else {
-        Vec::new()
-    };
+/// A file of the host's managed folder that a sandboxed run gets a copy of: its name
+/// and its content, `None` when the host has none.
+type ManagedCopy = (&'static str, Option<Vec<u8>>);
 
-    let bin = spec.config_dir.join("bin");
-    create_private_dir(&bin)?;
+/// The host's [`MANAGED_INSTRUCTIONS`] and [`MANAGED_MCP_FILE`] under `dir`, read by
+/// name: any other file there stays outside, because nobody checked what it holds.
+///
+/// Only a file that does not exist counts as none. Any other fault, and an MCP file
+/// that is not a JSON object, is an error naming the file: the run would otherwise
+/// start without the administrator's policy.
+fn read_host_managed_files(dir: &Path) -> io::Result<[ManagedCopy; 2]> {
+    let read = |name: &str| match fs::read(dir.join(name)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("host managed file {}: {e}", dir.join(name).display()),
+        )),
+    };
+    let mcp = read(MANAGED_MCP_FILE)?
+        .map(|bytes| {
+            mcp_file_for_sandbox(&bytes).map_err(|why| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "host managed MCP file {} is not a JSON object ({why}); a run would \
+                         miss its restrictions, so the launch is refused",
+                        dir.join(MANAGED_MCP_FILE).display()
+                    ),
+                )
+            })
+        })
+        .transpose()?;
+    Ok([
+        (MANAGED_INSTRUCTIONS, read(MANAGED_INSTRUCTIONS)?),
+        (MANAGED_MCP_FILE, mcp),
+    ])
+}
+
+/// The host's managed-mcp.json without the `env` and `headers` of its servers: both
+/// can hold credentials, and the driver can read the copy. The list of servers, which
+/// is the restriction, stays. An `mcpServers` that is no object names no server and
+/// is emptied, so it cannot carry such a value in either.
+fn mcp_file_for_sandbox(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut doc = match serde_json::from_slice::<Value>(bytes) {
+        Ok(Value::Object(doc)) => doc,
+        Ok(_) => return Err("another JSON value".to_owned()),
+        Err(e) => return Err(e.to_string()),
+    };
+    match doc.get_mut("mcpServers") {
+        Some(Value::Object(servers)) => {
+            for server in servers.values_mut() {
+                if let Value::Object(server) = server {
+                    server.remove("env");
+                    server.remove("headers");
+                }
+            }
+        }
+        Some(other) => *other = json!({}),
+        None => {}
+    }
+    serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())
+}
+
+/// What the managed tier of a bwrap-scope run holds: the rendered settings and the
+/// copies of the host's other policy files.
+struct ManagedTier {
+    settings: Value,
+    copies: [ManagedCopy; 2],
+}
+
+impl ManagedTier {
+    /// Read the host's policy under `dir`; `settings` renders its documents. Writes
+    /// nothing, so an unusable file refuses the launch before anything is created.
+    fn read(dir: &Path, settings: impl FnOnce(&[Value]) -> Value) -> io::Result<Self> {
+        Ok(ManagedTier {
+            settings: settings(&read_host_managed(dir)?),
+            copies: read_host_managed_files(dir)?,
+        })
+    }
+
+    /// Write the tier into `dir`, and remove a copy whose original is gone.
+    fn write(&self, dir: &Path) -> io::Result<()> {
+        create_private_dir(dir)?;
+        write_json(&dir.join(MANAGED_FILE), &self.settings)?;
+        for (name, content) in &self.copies {
+            let path = dir.join(name);
+            match content {
+                Some(content) => write_atomic(&path, content, 0o600)?,
+                None => match fs::remove_file(&path) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The per-run settings from the host's `settings.json` ([`settings_transform_in`]).
+///
+/// `home` is given on its own: `host_claude_dir` may be `$CLAUDE_CONFIG_DIR`, so it
+/// says nothing about the `$HOME` the keep roots are relative to.
+fn run_settings(
+    host_claude_dir: &Path,
+    home: &Path,
+    gate: Option<&GateCommands>,
+    keep_roots: &[PathBuf],
+) -> Value {
+    settings_transform_in(
+        Value::Object(read_host_settings(host_claude_dir)),
+        gate,
+        home,
+        &claude_roots_of(host_claude_dir, home),
+        keep_roots,
+    )
+}
+
+/// Write `value` to `path` as indented JSON, mode 0600.
+fn write_json(path: &Path, value: &Value) -> io::Result<()> {
+    let rendered = serde_json::to_vec_pretty(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_atomic(path, &rendered, 0o600)
+}
+
+/// What a driver run and a one-off run have in common: the private directories, the
+/// host links, the managed tier (`managed`, for a bwrap-scope run), `settings.json`
+/// and the onboarding file. The callers add only their own shims.
+fn seed_common(
+    config_dir: &Path,
+    host_claude_dir: &Path,
+    managed: Option<&ManagedTier>,
+    settings: &Value,
+) -> io::Result<()> {
+    create_private_dir(&config_dir.join("bin"))?;
 
     for name in LINK_FROM_HOST {
-        let src = spec.host_claude_dir.join(name);
-        let dst = spec.config_dir.join(name);
+        let src = host_claude_dir.join(name);
+        let dst = config_dir.join(name);
         if src.exists() && fs::symlink_metadata(&dst).is_err() {
             std::os::unix::fs::symlink(&src, &dst)?;
         }
     }
 
+    if let Some(managed) = managed {
+        managed.write(&config_dir.join(MANAGED_SUBDIR))?;
+    }
+    write_json(&config_dir.join("settings.json"), settings)?;
+
+    let onboarding = config_dir.join(".claude.json");
+    if fs::symlink_metadata(&onboarding).is_err() {
+        write_atomic(&onboarding, br#"{"hasCompletedOnboarding": true}"#, 0o600)?;
+    }
+    Ok(())
+}
+
+/// Create and fill the per-run config directory. Idempotent: `settings.json` and
+/// the shim are rewritten on every launch, the links and `.claude.json` only when
+/// absent.
+pub fn seed(spec: &SeedSpec) -> io::Result<()> {
+    let bin = spec.config_dir.join("bin");
     let shim = bin.join("driverctl");
     let gate = GateCommands {
         hook: hook_command(&shim, "hook"),
@@ -900,37 +1132,25 @@ pub fn seed(spec: &SeedSpec) -> io::Result<()> {
             ),
         ),
     };
-
-    let host_settings = Value::Object(read_host_settings(&spec.host_claude_dir));
-    // The host `$HOME` the keep roots are relative to; `host_claude_dir` may be
-    // `$CLAUDE_CONFIG_DIR`, so it says nothing about it (quick 261113-dck, I-3).
-    let home = spec.host_home.as_path();
-    let claude_roots = claude_roots_of(&spec.host_claude_dir, home);
-    let settings = if spec.managed {
-        let managed_dir = spec.config_dir.join(MANAGED_SUBDIR);
-        create_private_dir(&managed_dir)?;
-        let managed = managed_settings(&gate, &host_managed);
-        let rendered = serde_json::to_vec_pretty(&managed)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        write_atomic(&managed_dir.join(MANAGED_FILE), &rendered, 0o600)?;
-        settings_transform_in(host_settings, None, home, &claude_roots, &spec.keep_roots)
+    let managed = if spec.managed {
+        Some(ManagedTier::read(&spec.host_managed_dir, |host| {
+            managed_settings(&gate, host)
+        })?)
     } else {
-        settings_transform_in(
-            host_settings,
-            Some(&gate),
-            home,
-            &claude_roots,
-            &spec.keep_roots,
-        )
+        None
     };
-    let rendered = serde_json::to_vec_pretty(&settings)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    write_atomic(&spec.config_dir.join("settings.json"), &rendered, 0o600)?;
-
-    let onboarding = spec.config_dir.join(".claude.json");
-    if fs::symlink_metadata(&onboarding).is_err() {
-        write_atomic(&onboarding, br#"{"hasCompletedOnboarding": true}"#, 0o600)?;
-    }
+    let settings = run_settings(
+        &spec.host_claude_dir,
+        &spec.host_home,
+        (!spec.managed).then_some(&gate),
+        &spec.keep_roots,
+    );
+    seed_common(
+        &spec.config_dir,
+        &spec.host_claude_dir,
+        managed.as_ref(),
+        &settings,
+    )?;
 
     // The socket is pinned here, in the read-only shim: a driver that unsets or
     // rewrites `DRIVERCTL_SOCK` cannot detach a hook or a `driverctl` call from the
@@ -976,7 +1196,7 @@ pub struct OneoffSeedSpec {
     pub report_dir: PathBuf,
     /// True for a bwrap-scope run: the deny list goes to `<cfg>/managed`.
     pub managed: bool,
-    /// The host's managed-settings directory, merged into the per-run managed file.
+    /// The host's managed-settings directory; see [`SeedSpec::host_managed_dir`].
     pub host_managed_dir: PathBuf,
     /// The `$HOME` entries the sandbox re-binds; empty keeps no user hook.
     pub keep_roots: Vec<PathBuf>,
@@ -991,60 +1211,33 @@ const ONEOFF_REPORT_DIR_ENV: &str = "GSDMM_ONEOFF_REPORT_DIR";
 /// `bin/driverctl`**, and a `bin/gsd-meta-manager` shim that runs only `taskctl`,
 /// with the report directory pinned.
 pub fn seed_oneoff(spec: &OneoffSeedSpec) -> io::Result<()> {
-    let host_managed = if spec.managed {
-        read_host_managed(&spec.host_managed_dir)?
+    let mut settings = run_settings(
+        &spec.host_claude_dir,
+        &spec.host_home,
+        None,
+        &spec.keep_roots,
+    );
+    let managed = if spec.managed {
+        Some(ManagedTier::read(
+            &spec.host_managed_dir,
+            managed_settings_without_gate,
+        )?)
     } else {
-        Vec::new()
+        if let Value::Object(settings) = &mut settings {
+            add_deny_list(settings);
+        }
+        None
     };
-
-    let bin = spec.config_dir.join("bin");
-    create_private_dir(&bin)?;
-
-    for name in LINK_FROM_HOST {
-        let src = spec.host_claude_dir.join(name);
-        let dst = spec.config_dir.join(name);
-        if src.exists() && fs::symlink_metadata(&dst).is_err() {
-            std::os::unix::fs::symlink(&src, &dst)?;
-        }
-    }
-
-    let host_settings = Value::Object(read_host_settings(&spec.host_claude_dir));
-    let home = spec.host_home.as_path();
-    let claude_roots = claude_roots_of(&spec.host_claude_dir, home);
-    let mut settings =
-        settings_transform_in(host_settings, None, home, &claude_roots, &spec.keep_roots);
-    if spec.managed {
-        let managed_dir = spec.config_dir.join(MANAGED_SUBDIR);
-        create_private_dir(&managed_dir)?;
-        let managed = managed_settings_without_gate(&host_managed);
-        let rendered = serde_json::to_vec_pretty(&managed)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        write_atomic(&managed_dir.join(MANAGED_FILE), &rendered, 0o600)?;
-    } else if let Value::Object(map) = &mut settings {
-        // Degraded: no managed tier exists to carry the deny list.
-        let permissions = map
-            .entry("permissions".to_owned())
-            .or_insert_with(|| json!({}));
-        if !permissions.is_object() {
-            *permissions = json!({});
-        }
-        if let Value::Object(permissions) = permissions {
-            let deny: Vec<Value> = DENY_TOOLS.iter().map(|t| json!(t)).collect();
-            append_unique(permissions, "deny", &deny);
-        }
-    }
-    let rendered = serde_json::to_vec_pretty(&settings)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    write_atomic(&spec.config_dir.join("settings.json"), &rendered, 0o600)?;
-
-    let onboarding = spec.config_dir.join(".claude.json");
-    if fs::symlink_metadata(&onboarding).is_err() {
-        write_atomic(&onboarding, br#"{"hasCompletedOnboarding": true}"#, 0o600)?;
-    }
+    seed_common(
+        &spec.config_dir,
+        &spec.host_claude_dir,
+        managed.as_ref(),
+        &settings,
+    )?;
 
     // The report dir is pinned in the read-only shim; like the driver's `next` shim it
     // is a convenience, not a boundary (the sandbox's writable binds are).
-    let shim = bin.join("gsd-meta-manager");
+    let shim = spec.config_dir.join("bin/gsd-meta-manager");
     let script = format!(
         "#!/bin/sh\ncase \"$1\" in\n  taskctl) {ONEOFF_REPORT_DIR_ENV}={}; export {ONEOFF_REPORT_DIR_ENV}; exec {} \"$@\" ;;\n  *) echo \"gsd-meta-manager: only 'taskctl' is available inside the one-off sandbox\" >&2; exit 2 ;;\nesac\n",
         shell_quote(spec.report_dir.as_os_str()),

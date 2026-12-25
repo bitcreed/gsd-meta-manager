@@ -31,15 +31,22 @@ A sandboxed launch (`bwrap` inside a `systemd-run --user --scope` unit) gives th
   of `fnm`) is reached through its real directory, which the launch adds to the agent's `PATH` when
   the sandbox shows it; otherwise the launch prints the tool's name. A per-run `~/.gitconfig`
   carries only your `user.name` and `user.email`.
-- **Gate policy it cannot turn off.** The gate hooks and the deny rules for the agent-to-agent
-  tools (`Cron*`, `RemoteTrigger`, `SendMessage`, `ListAgents`, `ScheduleWakeup`, `DesignSync`,
+- **Gate policy it cannot turn off.** The gate hooks and the deny rules for the agent-to-agent tools
+  (`Cron*`, `RemoteTrigger`, `SendMessage`, `ListAgents`, `ScheduleWakeup`, `DesignSync`,
   `mcp__claude_ai_*`) live in a managed settings file bound read-only at `/etc/claude-code`, so a
-  nested `claude` with another config directory still fires them. Host policy already in
-  `/etc/claude-code` is merged in, never hidden; the one exception is a host `hooks` or
-  `permissions` value of the wrong shape (a value that is not an object, a hook event that is not
-  a list, a malformed matcher entry, a permission list that is not a list of strings, or a
-  permission setting that is neither a string nor a boolean), which is dropped so it can never
-  displace the gate hooks or the deny rules; well-formed entries beside it still merge.
+  nested `claude` with another config directory still fires them. The run's folder takes the place
+  of the host's own `/etc/claude-code`, whose policy is carried over. `managed-settings.json` and
+  the files in `managed-settings.d` are merged as Claude Code merges them; the one exception is a
+  host `hooks` or `permissions` value of the wrong shape (a value that is not an object, a hook
+  event that is not a list, a malformed matcher entry, a permission list that is not a list of
+  strings, or a permission setting that is neither a string nor a boolean), which is dropped so it
+  can never displace the gate hooks or the deny rules; well-formed entries beside it still merge.
+  `CLAUDE.md` and `managed-mcp.json` are copied, so a restriction on MCP servers holds inside as
+  well. The copy leaves out the `env` and `headers` of every server, because they can hold
+  credentials the agent could read; a server that needs them does not work inside. Every other field
+  is copied as written, so a credential in `args` or in a URL is readable inside. Any other file in
+  the host's folder does not reach the sandbox. When your own settings set `disableAllHooks`, your
+  hooks stay off in a run and the gate stays on.
 - **Read-only planted-file paths** inside the project (see [Planted-file guard](#planted-file-guard)).
 
 A launch on a host that cannot do this is refused unless you pick **Launch UNSANDBOXED** (or pass

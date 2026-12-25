@@ -3,9 +3,10 @@
 This directory holds **eight real captures and one synthesised file**. Files `01`–`08` are
 real captures from the local `claude` 2.1.220 binary, taken during the Phase 15 transport
 spikes — not hand-written guesses. File `09` is the one exception and is labelled below.
-They exist so the entire `stream-json` parsing layer, the capability gate, the `--bare`
-regression guard, the tolerant-parsing behaviour and the outcome-derivation matrix can be
-tested with **zero subscription, network or quota dependency** (D-24).
+Files `01`, `08` and `09` drive the tests of `src/driver/rate_limit.rs`, with **zero
+subscription, network or quota dependency** (D-24). The others are kept as a record of the
+wire: the parser and the capability gate they were taken for are gone, and the table below
+still says what each one showed.
 
 Each file is NDJSON: one JSON object per line, one trailing newline, no blank lines.
 

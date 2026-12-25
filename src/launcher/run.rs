@@ -1198,7 +1198,9 @@ fn auth_relaunch(
         Err(e) => {
             let reason = match e {
                 AuthError::Expiring { .. } => {
-                    "auth: host token expires within 5 minutes; refresh the host login".to_owned()
+                    "auth: host token has expired or expires within 5 minutes; refresh the \
+                     host login"
+                        .to_owned()
                 }
                 other => format!("auth: {other}"),
             };
@@ -2149,7 +2151,7 @@ mod tests {
             },
             unsandboxed: false,
             open_pr: false,
-            pr_policy: crate::launcher::push::policy_for("p", None),
+            pr_policy: crate::launcher::push::policy_for(None),
             egress_allow: Vec::new(),
         }
     }

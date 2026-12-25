@@ -267,6 +267,9 @@ const RUN_STATE_FIELDS: [&str; 18] = [
 /// The `state.json` key holding the last push of the run (28-08, D-24).
 pub const EXTRA_PUSH: &str = "push";
 
+/// How the status reason of a run starts that a cap stopped.
+const CAP_REASON_PREFIX: &str = "launcher-cap:";
+
 /// How the status reason of a run starts that a push refusal parked.
 pub const PUSH_REFUSED_PREFIX: &str = "push-refused:";
 
@@ -458,6 +461,19 @@ fn header_safe(value: &str) -> String {
     cleaned.trim().to_owned()
 }
 
+/// A status reason that fits one LOG header: as it is when it is valid, else cleaned
+/// with [`header_safe`], and never empty.
+fn clean_reason(reason: &str) -> String {
+    log::one_line("reason", Some(reason), 200).unwrap_or_else(|_| {
+        let cleaned = header_safe(reason);
+        if cleaned.is_empty() {
+            "unspecified".to_owned()
+        } else {
+            cleaned
+        }
+    })
+}
+
 /// A string array out of `state.extra`, for the frontmatter projection. A value that
 /// is not an array is treated as absent; non-string items are skipped.
 fn extra_string_list(state: &RunState, key: &str) -> Option<Vec<String>> {
@@ -601,16 +617,7 @@ pub fn frontmatter_for(state: &RunState, direction: &DirectionInfo) -> DriverFro
             .get(EXTRA_SANDBOX)
             .and_then(Value::as_str)
             .map(str::to_owned),
-        sandbox_missing: state
-            .extra
-            .get(EXTRA_SANDBOX_MISSING)
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_owned))
-                    .collect()
-            }),
+        sandbox_missing: extra_string_list(state, EXTRA_SANDBOX_MISSING),
         prompt_version: state
             .extra
             .get(EXTRA_PROMPT_VERSION)
@@ -1141,6 +1148,12 @@ impl RunStore {
         }
     }
 
+    /// A `log` request: validate it, apply it to a clone of the state and commit both.
+    ///
+    /// An `end` in a launch that a cap has stopped is logged and changes nothing else:
+    /// the trip is on record before the scope dies, so the driver can still get an
+    /// `end` in, and taking it would show a run the launcher stopped as running or
+    /// done.
     fn handle_log(&mut self, event: &str, args: &LogArgs) -> Response {
         let read = self.direction_read();
         // Fail closed (WR-02): with DIRECTION.md unreadable the human's pause/stop is
@@ -1185,7 +1198,14 @@ impl RunStore {
                 next.recovered_this_launch.push(item.clone());
             }
         }
+        let end_is_late =
+            matches!(validated, ValidatedEvent::End { .. }) && stopped_by_cap(&self.state);
         let entry = apply_event(&mut next, validated, &now, budget, base);
+        if end_is_late {
+            next.status = self.state.status.clone();
+            next.status_reason = self.state.status_reason.clone();
+            next.ended_by_driver = self.state.ended_by_driver;
+        }
         match self.commit(next, &[entry], Regen::Always) {
             Ok(()) => Response::ok(),
             Err(e) => Response::rejected(format!("internal: {e}")),
@@ -1405,14 +1425,7 @@ impl RunStore {
         if self.state.ended_by_driver && self.state.status.is_terminal() {
             return Ok(TerminalOutcome::KeptDriverEnd);
         }
-        let reason = log::one_line("reason", Some(reason), 200).unwrap_or_else(|_| {
-            let cleaned = header_safe(reason);
-            if cleaned.is_empty() {
-                "unspecified".to_owned()
-            } else {
-                cleaned
-            }
-        });
+        let reason = clean_reason(reason);
         let mut next = self.state.clone();
         next.status = status.run_status();
         next.status_reason = Some(reason.clone());
@@ -1470,6 +1483,11 @@ impl RunStore {
     /// action=kill-scope` and sets the status to `stopped` with reason
     /// `launcher-cap:<cap>`.
     ///
+    /// **A run the driver has already ended or paused keeps its status, reason and
+    /// `ended_by_driver`**; only the line is logged, because the cap then stops a
+    /// process that lingers, not the work. `fresh-exit` leaves the run `running`, so
+    /// a cap still stops that one.
+    ///
     /// **Launcher-side only; no op, event or argument reaches this from the
     /// socket**, so the driver cannot stop itself with a forged cap, and the line
     /// is committed *before* the launcher stops the scope. `used` and `limit` are
@@ -1478,8 +1496,12 @@ impl RunStore {
     pub fn trip_cap(&mut self, cap: &str, used: &str, limit: &str) -> Result<(), StoreError> {
         let cap = header_safe(cap);
         let mut next = self.state.clone();
-        next.status = RunStatus::Stopped;
-        next.status_reason = Some(format!("launcher-cap:{cap}"));
+        let ended =
+            next.ended_by_driver && (next.status.is_terminal() || next.status == RunStatus::Paused);
+        if !ended {
+            next.status = RunStatus::Stopped;
+            next.status_reason = Some(format!("{CAP_REASON_PREFIX}{cap}"));
+        }
         let entry = LogEntry::run(
             "cap-tripped",
             vec![
@@ -1497,9 +1519,9 @@ impl RunStore {
     ///
     /// Launcher-side only. A name that is a typed [`RunState`] field is refused
     /// with [`StoreError::Io`], so this cannot be used to write `status`, `caps`,
-    /// `launches` or any other state the store owns through its own methods. The
-    /// frontmatter does not depend on `extra`, so it is regenerated on the
-    /// heartbeat schedule only.
+    /// `launches` or any other state the store owns through its own methods. A key
+    /// the frontmatter shows, such as `planted` or `inference_requests`, appears there
+    /// at the next regeneration, because this write follows the heartbeat schedule.
     pub fn set_launcher_key(&mut self, key: &'static str, value: Value) -> Result<(), StoreError> {
         if RUN_STATE_FIELDS.contains(&key) {
             return Err(StoreError::Io {
@@ -1668,14 +1690,7 @@ impl RunStore {
     /// Writes no LOG line (the caller logs the refusal with its own fields).
     /// Launcher-side only.
     pub fn park_after_push(&mut self, reason: &str) -> Result<(), StoreError> {
-        let reason = log::one_line("reason", Some(reason), 200).unwrap_or_else(|_| {
-            let cleaned = header_safe(reason);
-            if cleaned.is_empty() {
-                "unspecified".to_owned()
-            } else {
-                cleaned
-            }
-        });
+        let reason = clean_reason(reason);
         let mut next = self.state.clone();
         if !parked_by_push(&next) {
             next.extra.insert(
@@ -1712,6 +1727,16 @@ impl RunStore {
         (!hash.is_empty() && hash.len() <= 40 && hash.chars().all(|c| c.is_ascii_hexdigit()))
             .then(|| hash.to_owned())
     }
+}
+
+/// Whether a cap stopped the current launch. The driver cannot fake the prefix (its
+/// own reasons are stored as `driver:<reason>`), and `begin_launch` clears the reason.
+fn stopped_by_cap(state: &RunState) -> bool {
+    state.status == RunStatus::Stopped
+        && state
+            .status_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with(CAP_REASON_PREFIX))
 }
 
 /// Whether a push refusal parked the run.

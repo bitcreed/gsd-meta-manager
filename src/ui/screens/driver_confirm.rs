@@ -12,8 +12,8 @@
 //!
 //! **What the opt-in record does now.** The launcher's push step reads its PR caps
 //! from it (`launcher::push::policy_for`) and falls back to the defaults when
-//! there is none. A configured `branch_namespace` is parsed and validated but
-//! not consulted: every run pushes to its own `refs/heads/gsd-auto/<alias>/<run-id>`
+//! there is none. A configured `branch_namespace` is kept in the config but not
+//! consulted: every run pushes to its own `refs/heads/gsd-auto/<alias>/<run-id>`
 //! (`launcher::push::dest_ref`). The prompts say the PR caps and nothing more: no
 //! safety claim the code does not back (T-17-48, WR-02).
 //!

@@ -811,10 +811,9 @@ pub struct LauncherLogTail {
 /// This function itself still answers exactly one class; the uncapped
 /// composition of both is [`crate::text::render_for_terminal`].
 ///
-/// This is built **beside** [`crate::journal::redact::RedactedLine`] rather than
-/// on top of it: that type caps payload bytes and redacts secrets for what is
-/// written to disk, which is a different job from making bytes already on disk
-/// safe to paint.
+/// This is built **beside** [`crate::journal::redact`] rather than on top of it:
+/// that module redacts secrets in what is written to disk, which is a different job
+/// from making bytes already on disk safe to paint.
 ///
 /// Pure, which is what makes it testable at all.
 pub fn sanitize_render_line(raw: &str) -> String {
