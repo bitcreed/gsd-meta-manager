@@ -1344,6 +1344,71 @@ impl ProjectViewCache {
         self.browser_file_content.is_some() && self.browser_file_path.as_deref() == Some(path)
     }
 
+    /// Milestone `milestone` was read again: move the open phase and file from its `old`
+    /// listing to their places in the `new` one. A phase that is gone leaves the phase list,
+    /// a file that is gone the file list of its phase.
+    pub(crate) fn follow_archive_listing(
+        &mut self,
+        milestone: &str,
+        old: Option<&crate::archive::MilestoneArchive>,
+        new: &crate::archive::MilestoneArchive,
+    ) {
+        use crate::archive::{ArchiveDepth, ArchiveFile};
+        let (open, phase_idx, viewing) = match &self.archive_depth {
+            ArchiveDepth::MilestoneList => return,
+            ArchiveDepth::PhaseList { milestone } => (milestone, None, false),
+            ArchiveDepth::FileList {
+                milestone,
+                phase_idx,
+            } => (milestone, Some(*phase_idx), false),
+            ArchiveDepth::FileView {
+                milestone,
+                phase_idx,
+                ..
+            } => (milestone, *phase_idx, true),
+        };
+        if open != milestone {
+            return;
+        }
+        let milestone = open.clone();
+        let shown = self.archive_file_path.as_deref().filter(|_| viewing);
+        let place = |files: &[ArchiveFile]| files.iter().position(|f| Some(&*f.path) == shown);
+        let top = new.top_level_files.len();
+        let phase = phase_idx.and_then(|idx| {
+            let name = &old?.phases.get(idx)?.display_name;
+            new.phases.iter().position(|p| p.display_name == *name)
+        });
+        let file = match phase {
+            Some(phase) => place(&new.phases[phase].files),
+            None if phase_idx.is_none() => place(&new.top_level_files),
+            None => None,
+        };
+        if let Some(row) = phase.map(|phase| top + phase).or(file) {
+            self.archive_selected[1] = row;
+        }
+        if let (Some(file), true) = (file, phase.is_some()) {
+            self.archive_selected[2] = file;
+        }
+        let last_row = (top + new.phases.len()).saturating_sub(1);
+        self.archive_selected[1] = self.archive_selected[1].min(last_row);
+        if let Some(phase) = phase {
+            let last_file = new.phases[phase].files.len().saturating_sub(1);
+            self.archive_selected[2] = self.archive_selected[2].min(last_file);
+        }
+        self.archive_depth = match (phase, file) {
+            (phase_idx, Some(file_idx)) => ArchiveDepth::FileView {
+                milestone,
+                phase_idx,
+                file_idx,
+            },
+            (Some(phase_idx), None) => ArchiveDepth::FileList {
+                milestone,
+                phase_idx,
+            },
+            (None, None) => ArchiveDepth::PhaseList { milestone },
+        };
+    }
+
     fn archive_shows(&self, path: &std::path::Path) -> bool {
         self.archive_file_content.is_some() && self.archive_file_path.as_deref() == Some(path)
     }

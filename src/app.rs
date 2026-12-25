@@ -3426,26 +3426,8 @@ impl App {
                 data,
             } => {
                 let cache = self.ctx.view_cache.entry(alias.clone()).or_default();
-                // Same clamp as the milestone list above, for the listing this
-                // archive feeds if it is the one on screen.
-                match &cache.archive_depth {
-                    crate::archive::ArchiveDepth::PhaseList { milestone: open }
-                        if *open == milestone =>
-                    {
-                        let rows = data.top_level_files.len() + data.phases.len();
-                        cache.archive_selected[1] =
-                            cache.archive_selected[1].min(rows.saturating_sub(1));
-                    }
-                    crate::archive::ArchiveDepth::FileList {
-                        milestone: open,
-                        phase_idx,
-                    } if *open == milestone => {
-                        let rows = data.phases.get(*phase_idx).map_or(0, |p| p.files.len());
-                        cache.archive_selected[2] =
-                            cache.archive_selected[2].min(rows.saturating_sub(1));
-                    }
-                    _ => {}
-                }
+                let old = self.ctx.archive_cache.get(&alias, &milestone);
+                cache.follow_archive_listing(&milestone, old, &data);
                 cache.archive_loading = false;
                 self.ctx.archive_cache.insert(alias, milestone, data);
                 self.needs_redraw = true;
@@ -8001,6 +7983,107 @@ mod tests {
         assert!(after.contains("Phase 02: Late Addition"), "{after}");
         assert!(after.contains("Phase 01: Core Flow"), "{after}");
         assert!(!after.contains("Loading..."), "{after}");
+    }
+
+    /// The listing of a milestone is replaced while one of its files, or its phase's file
+    /// list, is on screen: the tab stays on that phase and file.
+    #[test]
+    fn a_reloaded_archive_keeps_the_open_phase_and_file() {
+        use crate::archive::{ArchiveDepth, ArchiveFile, MilestoneArchive, PhaseArchive};
+        let file = |path: &str| {
+            let path = std::path::PathBuf::from(path);
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            ArchiveFile {
+                name: crate::text::Untrusted::from_untrusted_source(name),
+                path,
+            }
+        };
+        let listing = |top: &[&str], phases: &[(&str, &[&str])]| MilestoneArchive {
+            version: "v1".into(),
+            top_level_files: top.iter().map(|f| file(f)).collect(),
+            phases: phases
+                .iter()
+                .map(|(number, files)| PhaseArchive {
+                    number: crate::state_reader::phase_num::PhaseNum::parse(number).unwrap(),
+                    name: crate::text::Untrusted::from_untrusted_source(format!("p{number}")),
+                    display_name: crate::text::Untrusted::from_untrusted_source(format!(
+                        "Phase {number}: P"
+                    )),
+                    files: files.iter().map(|f| file(f)).collect(),
+                })
+                .collect(),
+        };
+        let plan = "/p/26/26-02-PLAN.md";
+        let phases = |phase_idx| ArchiveDepth::FileList {
+            milestone: "v1".into(),
+            phase_idx,
+        };
+        let view = |phase_idx, file_idx| ArchiveDepth::FileView {
+            milestone: "v1".into(),
+            phase_idx,
+            file_idx,
+        };
+        let list = ArchiveDepth::PhaseList {
+            milestone: "v1".into(),
+        };
+        // (depth, listing rows) after `new` replaced the first listing under `open`.
+        let reload = |open: &ArchiveDepth, path: &str, new: MilestoneArchive| {
+            let mut app = App::new_for_test();
+            app.ctx.archive_cache.insert(
+                "p".into(),
+                "v1".into(),
+                listing(&["/p/R.md"], &[("26", &["/p/26/26-01-PLAN.md", plan])]),
+            );
+            let cache = app.ctx.view_cache.entry("p".into()).or_default();
+            cache.archive_depth = open.clone();
+            cache.archive_selected = [0, 1, 1, 0];
+            cache.archive_file_path = Some(path.into());
+            app.update(Action::ArchiveLoaded {
+                alias: "p".into(),
+                milestone: "v1".into(),
+                data: new,
+            });
+            let cache = &app.ctx.view_cache["p"];
+            (cache.archive_depth.clone(), cache.archive_selected)
+        };
+        let grown = || {
+            let old: &[&str] = &["/p/26/26-01-PLAN.md", "/p/26/26-01-SUMMARY.md", plan];
+            listing(
+                &["/p/A.md", "/p/R.md"],
+                &[("25.1", &["/p/25.1/a.md"]), ("26", old)],
+            )
+        };
+        let without_file = || {
+            listing(
+                &["/p/R.md"],
+                &[("25", &[]), ("26", &["/p/26/26-01-PLAN.md"])],
+            )
+        };
+        let without_phase = || listing(&["/p/R.md"], &[("25", &["/p/25/x.md"])]);
+
+        assert_eq!(
+            reload(&view(Some(0), 1), plan, grown()),
+            (view(Some(1), 2), [0, 3, 2, 0])
+        );
+        assert_eq!(reload(&phases(0), plan, grown()).0, phases(1));
+        assert_eq!(reload(&phases(0), plan, grown()).1[1], 3, "Esc lands on it");
+        assert_eq!(
+            reload(&view(None, 0), "/p/R.md", grown()),
+            (view(None, 1), [0, 1, 1, 0])
+        );
+
+        assert_eq!(
+            reload(&view(Some(0), 1), plan, without_file()),
+            (phases(1), [0, 2, 0, 0])
+        );
+        for open in [view(Some(0), 1), phases(0)] {
+            assert_eq!(reload(&open, plan, without_phase()).0, list);
+        }
+        let empty = || listing(&[], &[]);
+        assert_eq!(
+            reload(&view(None, 0), "/p/R.md", empty()),
+            (list, [0, 0, 1, 0])
+        );
     }
 
     /// The milestone list (the Archive tab's top level) reloads in place too:

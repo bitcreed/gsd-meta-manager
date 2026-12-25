@@ -6886,39 +6886,18 @@ impl Screen for DetailScreen {
                 if current_view == DetailSubView::Archive {
                     let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                     use crate::archive::ArchiveDepth;
-                    if let ArchiveDepth::FileView {
-                        milestone,
-                        phase_idx,
-                        file_idx,
-                    } = &cache.archive_depth
-                    {
-                        // Resolve the file path from archive cache
-                        let archive = ctx.archive_cache.get(&self.alias, milestone);
-                        let file_path = archive.and_then(|data| {
-                            match phase_idx {
-                                None => {
-                                    // Top-level file (entered from PhaseList)
-                                    data.top_level_files.get(*file_idx).map(|f| f.path.clone())
-                                }
-                                Some(idx) => data
-                                    .phases
-                                    .get(*idx)
-                                    .and_then(|p| p.files.get(*file_idx))
-                                    .map(|f| f.path.clone()),
-                            }
-                        });
-
-                        if let Some(path) = file_path {
-                            // Check if file is under milestones/ (archived = read-only)
-                            let path_str = path.to_string_lossy();
-                            if path_str.contains("/milestones/") {
-                                ctx.needs_redraw = true;
-                                return ScreenAction::SetStatusMessage(
-                                    "Archived files are read-only".to_string(),
-                                );
-                            }
+                    if matches!(cache.archive_depth, ArchiveDepth::FileView { .. }) {
+                        // The file on screen, never one looked up in a listing that may
+                        // have changed since.
+                        if let Some(path) = cache.archive_file_path.clone() {
                             ctx.needs_redraw = true;
-                            return ScreenAction::SuspendAndEdit(path, None);
+                            return if is_archived_planning_file(&path) {
+                                ScreenAction::SetStatusMessage(
+                                    "Archived files are read-only".to_string(),
+                                )
+                            } else {
+                                ScreenAction::SuspendAndEdit(path, None)
+                            };
                         }
                     }
                     // Not in FileView depth -- no-op for 'e'
@@ -37565,6 +37544,28 @@ mod tests {
                 assert_eq!(edited(archive, archived), None, "{archived} ({archive})");
             }
         }
+    }
+
+    #[test]
+    fn e_opens_the_milestone_file_on_screen() {
+        let (_, mut ctx) = mouse_archive_ctx(2);
+        // What is shown was opened from a listing in which it stood second; a new file
+        // that sorts before it has come since.
+        let shown = PathBuf::from("/p/.planning/phases/26-a/26-02-PLAN.md");
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.archive_depth = crate::archive::ArchiveDepth::FileView {
+            milestone: "v1.1".to_string(),
+            phase_idx: Some(0),
+            file_idx: 1,
+        };
+        cache.archive_file_path = Some(shown.clone());
+        cache.archive_file_content = Some("text".to_string());
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        let action = screen.handle_key(KeyCode::Char('e'), KeyModifiers::NONE, &mut ctx);
+        assert!(
+            matches!(&action, ScreenAction::SuspendAndEdit(path, None) if *path == shown),
+            "the editor gets the file on screen"
+        );
     }
 
     #[test]
