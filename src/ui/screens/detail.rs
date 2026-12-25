@@ -18119,27 +18119,9 @@ mod tests {
         build_defaults_entries(&populated_gsd_config())
     }
 
-    /// The number of `push` call sites in `build_defaults_entries`, MEASURED at
-    /// the time the help was authored and RE-measured at each gsd-core re-sync:
-    /// 73 -> 130 at the 1.14.0 re-sync (quick task 260916-vqw) and 130 -> 132
-    /// at the release-1.15.0 re-sync (quick task 260926-gtk), and 132 -> 139 at
-    /// quick task 260926-jnf (7 top-level keys; kg_backend is a value, not a
-    /// key), and 139 -> 135 at quick task 261012-jqb (gsd-core v1.16.0:
-    /// +gates.confirm_milestone_scope, +audit.enabled, -6 gates.* keys), and
-    /// 135 -> 136 at quick task 261027-184 (gsd-core v1.19.0:
-    /// +git.repo_tagging), and 136 -> 138 at quick task 261103-f5i (gsd-core
-    /// v1.20.0: +planner.stall_threshold_minutes,
-    /// +planner.stall_detect_interval_minutes, promoted from pass-through), then
-    /// 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at
-    /// 261124-fox, 142 -> 144 at 261130-mh5 and 144 -> 150 at quick task
-    /// 261201-89l (the six `parallelization.*` members promoted from
-    /// pass-through) and 150 -> 163 at quick task 261201-89m
-    /// (the flat `review.*` keys, `refactor.*`, `security.injection_blocking`
-    /// and `hooks.community` promoted from pass-through; 152 and 157 after its
-    /// first two commits), and 163 -> 173 at quick task 261212-fpx (gsd-core
-    /// v1.25.0: +git.commit_timeout_ms, +webrouter_search, +8 autopause.*). It is
-    /// asserted rather than trusted so a 139th option cannot slip past the
-    /// coverage assertions below by being added to a list nobody counted.
+    /// The number of `push` call sites in `build_defaults_entries`. Asserted
+    /// rather than trusted, so that an option nobody counted cannot slip past the
+    /// coverage assertions below. A gsd-core re-sync measures it again.
     ///
     /// **It counts STATIC rows only.** `append_passthrough_entries` emits one
     /// row per unmodelled key found in the config it is handed, so a fixture
@@ -23636,12 +23618,7 @@ mod tests {
         assert_eq!(browse_offset(&ctx), 0);
     }
 
-    // ── The Driver tab's three action keys (STEER-01, OBS-05) ──────────────
-    //
-    // All three are tab-scoped and all three go through the screens 18-07
-    // landed rather than doing anything themselves. The `i` pair is the one
-    // that matters most: its refusal has to be visible **and** silent on the
-    // wire, and only an assertion on the receiver can see the second half.
+    // ── The fixture the tests of the Driver tab's action keys share ─────────
 
     /// The Driver tab with an event channel and no launcher run.
     fn driver_action_fixture() -> (
@@ -24043,7 +24020,7 @@ mod tests {
 
     /// Give launcher run `index` a cached detail whose body says `control`.
     ///
-    /// Linux-only, like every caller: the steering tests need `write_body`.
+    /// Linux and macOS only, like every caller: the steering tests need `write_body`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn give_control(ctx: &mut AppContext, index: usize, control: Option<&str>) {
         give_items(ctx, index);
@@ -24321,7 +24298,7 @@ mod tests {
             .0
             .contains("could not be read"));
 
-        // On another tab `e` keeps its shipped meaning (here: the Queue tab's edit).
+        // On another tab `e` keeps its shipped meaning (here: the Phases tab's).
         let (mut screen, mut ctx, mut rx3) = launcher_fixture(1);
         ctx.detail_sub_view_per_project
             .insert(TEST_ALIAS.to_string(), DetailSubView::Pipeline);
@@ -24760,7 +24737,7 @@ mod tests {
     /// every `DriverAction`, so a name assertion cannot tell a `Stop` from a
     /// `ToggleOptIn`. The effect has to be observed.
     #[test]
-    fn opting_in_from_the_driver_tab_flips_the_spawn_seam() {
+    fn opting_in_from_the_driver_tab_writes_the_opt_in_record() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut screen, mut ctx, _rx) = driver_optin_fixture(dir.path());
 
@@ -25756,8 +25733,8 @@ mod tests {
     // ======================================================================
     // THE GENERATED CERTIFICATE — the SHAPE of the corpus is what changed
     //
-    // The two controls above are real and they stay. What they cannot be is
-    // the thing that CERTIFIES the round-trip claim, because they consume an
+    // The enumerated control above is real and it stays. What it cannot be is
+    // the thing that CERTIFIES the round-trip claim, because it consumes an
     // ENUMERATION. An enumeration can only ever fail on a class somebody
     // thought to enumerate, and this phase has now watched that mechanism run
     // three times: round 10 certified a CWE-88 fix with a corpus containing no
@@ -30706,8 +30683,9 @@ mod tests {
             "arrival kept the input focus"
         );
 
-        // `d` keeps the filter and the cursor on a VISIBLE row. Nothing
-        // mutating follows: Global persists to the real ~/.gsd/defaults.json.
+        // `d` keeps the filter and the cursor on a VISIBLE row. The path of the
+        // global file comes from the cache alone and the fixture leaves it unset,
+        // so an edit would stay in memory.
         let (mut ctx, _) = ctx_on_config_row(sparse_gsd_config(), "mode");
         let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
         type_config_filter(&mut screen, &mut ctx, "drift");
@@ -42469,7 +42447,8 @@ mod tests {
                 .join("\n")
                 .contains("Owner"));
         }
-        // Only acknowledged, archived-zero and Deferred groups with no todos: nothing.
+        // Only Deferred groups without todos, and nothing archived or hidden: nothing.
+        // An acknowledged group would draw its fold.
         let mut quiet = sample();
         quiet.groups.retain(|g| {
             g.acknowledged || g.lane == crate::state_reader::owner_items::Lane::Deferred
@@ -43184,7 +43163,8 @@ mod tests {
 
     /// D-21 (37-07): `y` on a group row copies that group the way the inbox does
     /// (the CLI's checklist lines); a BLOCKED aggregate copies every group of the
-    /// phase; the fold line says what to select. `e` and `x` stay swallowed.
+    /// phase; the fold line copies the old debt, or says that acknowledged items are
+    /// hidden.
     #[test]
     fn owner_block_y_copies_the_selected_group() {
         use crate::ui::screens::owner_actions::{force_clipboard, seam_ran};
