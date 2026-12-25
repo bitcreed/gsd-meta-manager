@@ -942,10 +942,18 @@ fn resolver_live(
 
 impl App {
     /// Called when `$EDITOR` returns: re-read any cached browser or archive file that
-    /// was just edited so the viewer does not show pre-edit text.
+    /// was just edited, and the Backlog of its project, so that no pre-edit text is shown.
     pub fn refresh_after_editor(&mut self, edited: &std::path::Path) {
         const REREAD: Job = Job::read("reread edited file");
         self.needs_redraw = true;
+        let projects = self.ctx.config.projects.iter();
+        let edited_in: Vec<String> = projects
+            .filter(|(_, project)| edited.starts_with(project.path.join(".planning")))
+            .map(|(alias, _)| alias.clone())
+            .collect();
+        for alias in edited_in {
+            self.ctx.schedule_backlog_refresh(&alias);
+        }
         let caches = &self.ctx.view_cache;
         if !caches.values().any(|cache| cache.shows_file(edited)) {
             return;
@@ -3177,6 +3185,8 @@ impl App {
                             // it does not need the throttle `parse_project_state`
                             // does.
                             self.ctx.schedule_archive_refresh(&alias, &project_path);
+                            // For the same reasons; only for an opened Backlog tab.
+                            self.ctx.schedule_backlog_refresh(&alias);
 
                             // Dedup: skip if last refresh was less than 500ms ago,
                             // but remember the skipped write: the tick re-parses
@@ -4344,6 +4354,85 @@ mod tests {
             Some("new")
         );
         assert!(app.needs_redraw);
+    }
+
+    /// Apply what arrives until `done`.
+    async fn update_until(
+        app: &mut App,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
+        done: impl Fn(&App) -> bool,
+    ) {
+        while !done(app) {
+            let action = next_action(rx).await.expect("the answer never arrived");
+            app.update(action);
+        }
+    }
+
+    fn backlog_len(app: &App) -> usize {
+        app.ctx.view_cache[OBS_ALIAS].backlog_items.len()
+    }
+
+    #[tokio::test]
+    async fn a_planning_change_reloads_a_loaded_backlog() {
+        let dir = tempfile::tempdir().unwrap();
+        let phases = dir.path().join(".planning/phases");
+        let add = |name: &str| std::fs::create_dir_all(phases.join(name)).unwrap();
+        let changed = || Action::FileChanged {
+            project_path: dir.path().to_path_buf(),
+            changed_path: dir.path().join(".planning/ROADMAP.md"),
+        };
+        add("999.1-one");
+        let (mut app, mut rx) = app_on_the_driver_tab(dir.path());
+        app.update(changed());
+        let cache = app.ctx.view_cache.get(OBS_ALIAS);
+        assert!(
+            cache.is_none_or(|cache| !cache.loading_backlog),
+            "nobody has opened it"
+        );
+
+        app.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
+        update_until(&mut app, &mut rx, |app| backlog_len(app) == 1).await;
+        // The first change was just now, so these fall into the window of the re-parse.
+        for (name, len) in [("999.2-two", 2), ("999.3-three", 3)] {
+            add(name);
+            app.update(changed());
+            assert!(app.reparse_pending.contains(OBS_ALIAS));
+            update_until(&mut app, &mut rx, |app| backlog_len(app) == len).await;
+        }
+        // Also when the last item goes, and one comes to an empty list.
+        std::fs::remove_dir_all(&phases).unwrap();
+        app.update(changed());
+        update_until(&mut app, &mut rx, |app| backlog_len(app) == 0).await;
+        add("999.4-four");
+        app.update(changed());
+        update_until(&mut app, &mut rx, |app| backlog_len(app) == 1).await;
+    }
+
+    #[tokio::test]
+    async fn an_item_edited_from_the_backlog_pane_shows_its_new_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let planning = dir.path().join(".planning");
+        std::fs::create_dir_all(planning.join("phases/999.1-one")).unwrap();
+        let roadmap = planning.join("ROADMAP.md");
+        let write = |goal: &str| {
+            let text = format!("## Backlog\n\n### Phase 999.1: One (BACKLOG)\n\n{goal}\n");
+            std::fs::write(&roadmap, text).unwrap();
+        };
+        write("the old goal");
+        let shows = |app: &App, goal: &str| {
+            let item = app.ctx.view_cache[OBS_ALIAS].backlog_items.first();
+            item.and_then(|item| item.content.as_ref())
+                .is_some_and(|text| text.as_raw_for_logic_only().contains(goal))
+        };
+        let (mut app, mut rx) = app_on_the_driver_tab(dir.path());
+        app.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
+        update_until(&mut app, &mut rx, |app| backlog_len(app) == 1).await;
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        update_until(&mut app, &mut rx, |app| shows(app, "the old goal")).await;
+
+        write("the new goal");
+        app.refresh_after_editor(&roadmap);
+        update_until(&mut app, &mut rx, |app| shows(app, "the new goal")).await;
     }
 
     /// After `$EDITOR` exits the archive viewer re-reads the edited file; a

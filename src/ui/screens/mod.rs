@@ -1074,6 +1074,13 @@ pub struct ProjectViewCache {
     /// than inheriting the previous commit's offset.
     pub git_commit_scroll: u16,
     pub loading_backlog: bool,
+    /// Something changed while the Backlog was being read, so it is read once more.
+    pub reload_backlog: bool,
+    /// The Backlog tab was opened, so changes of the project have to reach its list.
+    pub backlog_opened: bool,
+    /// How many reads of a backlog item's text were started; an answer of any but the
+    /// last one is dropped.
+    pub backlog_text_reads: u64,
     pub loading_git: bool,
     pub loading_commit_detail: bool,
     pub pipeline_selected: usize,
@@ -1713,6 +1720,12 @@ impl AppContext {
                 });
             }
         });
+    }
+
+    /// Read `alias`'s Backlog again after a change under its `.planning/`, if its tab has
+    /// been opened. The present list stays on screen until the new one is there.
+    pub fn schedule_backlog_refresh(&mut self, alias: &str) {
+        file_views::reload_backlog(self, alias);
     }
 
     /// Ask git, off the UI thread, whether `.planning` is ignored in
