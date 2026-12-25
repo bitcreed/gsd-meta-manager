@@ -794,7 +794,7 @@ impl Screen for NormalScreen {
             // dashboard whose row order changes under the cursor while a run
             // progresses is a usability regression a demo will not catch, so
             // the alternative ordering is opt-in, announced in the status
-            // message, and shown in the summary row for as long as it is on.
+            // message, and shown first in the footer for as long as it is on.
             //
             // The recompute is what applies the new order, and it is also what
             // re-pins the selection to the previously selected **alias** — so
@@ -1456,11 +1456,15 @@ const PENDING_GLYPH: &str = crate::ui::glyphs::MIDLINE_ELLIPSIS;
 /// There is deliberately no constant for the default mode: it renders nothing.
 const SORT_INDICATOR: &str = "sort: attention";
 
-/// Build the dashboard summary row — the left half of the footer.
+/// Build the left half of the footer: the sort indicator, then the
+/// counts, so that what changes the list is the last thing a narrow row loses.
 ///
 /// Split out of [`render_normal_footer`] so the sort indicator is assertable on
 /// the spans themselves rather than only through a rendered buffer, where a
 /// missing indicator and a clipped one look identical.
+///
+/// Every count has the color of the rows it counts. The categories, the failed projects
+/// and the loading ones without a summary add up to the total.
 ///
 /// **Nothing here is derived from an agent's prose (D-13).** Every count comes
 /// from `project_status_category` over `ProjectState` (the aggregate of the root
@@ -1477,10 +1481,8 @@ const SORT_INDICATOR: &str = "sort: attention";
 /// assume (UI-SPEC Surface 7, mitigation 2). Do not add an `else` branch here.
 fn summary_spans(ctx: &AppContext) -> Vec<Span<'static>> {
     let all_count = ctx.config.projects.len();
-    let mut active = 0u32;
-    let mut blocked = 0u32;
-    let mut idle = 0u32;
-    let mut complete = 0u32;
+    let (mut active, mut blocked, mut idle, mut complete, mut unknown) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
 
     // A project without a full state counts as loading, and in the category of its
     // summary's status once that is there (quick 261222-ih3).
@@ -1507,81 +1509,122 @@ fn summary_spans(ctx: &AppContext) -> Vec<Span<'static>> {
             StatusCategory::Blocked => blocked += 1,
             StatusCategory::Idle => idle += 1,
             StatusCategory::Complete => complete += 1,
-            StatusCategory::Unknown => {}
+            StatusCategory::Unknown => unknown += 1,
         }
     }
 
-    let mut left_spans: Vec<Span> = vec![Span::raw(format!("{} projects ", all_count))];
-    if active > 0 {
-        left_spans.push(Span::styled(
-            format!("{} active ", active),
-            Style::default().fg(Color::Green),
-        ));
-    }
-    if blocked > 0 {
-        left_spans.push(Span::styled(
-            format!("{} blocked ", blocked),
-            Style::default().fg(Color::Red),
-        ));
-    }
-    if idle > 0 {
-        left_spans.push(Span::styled(
-            format!("{} idle ", idle),
-            Style::default().fg(Color::DarkGray),
-        ));
-    }
-    if complete > 0 {
-        left_spans.push(Span::styled(
-            format!("{} done ", complete),
-            Style::default().fg(Color::Cyan),
-        ));
-    }
-    if loading > 0 {
-        left_spans.push(Span::styled(
-            format!("{} loading ", loading),
-            Style::default().fg(Color::DarkGray),
-        ));
-    }
-    if ctx.sort_mode == SortMode::AttentionFirst {
-        left_spans.push(Span::styled(
-            SORT_INDICATOR,
-            Style::default().fg(Color::Cyan),
-        ));
-    }
+    let failed = ctx
+        .config
+        .projects
+        .keys()
+        .filter(|alias| ctx.load_phase(alias) == LoadPhase::Failed)
+        .count();
 
-    left_spans
+    let accent = Style::default().fg(Color::Cyan);
+    let mut spans: Vec<Span> = Vec::new();
+    if ctx.sort_mode == SortMode::AttentionFirst {
+        spans.push(Span::styled(SORT_INDICATOR, accent));
+        spans.push(Span::raw("  "));
+    }
+    spans.push(Span::raw(format!("{all_count} projects ")));
+    let of = |category| category_color(&category);
+    for (count, word, color) in [
+        (active, "active", of(StatusCategory::Active)),
+        (blocked, "blocked", of(StatusCategory::Blocked)),
+        (idle, "idle", of(StatusCategory::Idle)),
+        (complete, "done", of(StatusCategory::Complete)),
+        (unknown, "unknown", of(StatusCategory::Unknown)),
+        (failed, "failed", Color::Red),
+        (loading, "loading", Color::DarkGray),
+    ] {
+        if count > 0 {
+            spans.push(Span::styled(
+                format!("{count} {word} "),
+                Style::default().fg(color),
+            ));
+        }
+    }
+    spans
 }
 
-fn render_normal_footer(frame: &mut Frame, area: Rect, ctx: &AppContext) {
-    let left_spans = summary_spans(ctx);
+/// The dashboard's key hints in drawing order. When the row is too narrow the hint with
+/// the lowest number goes first; `None` always stays.
+const KEY_HINTS: [(&str, &str, Option<u8>); 7] = [
+    ("[/]", "search", Some(4)),
+    ("[Tab]", "session", Some(3)),
+    ("[?]", "help", None),
+    ("[a]", "dd", Some(2)),
+    ("[c]", "reate", Some(1)),
+    ("[d]", "el", Some(0)),
+    ("[q]", "uit", None),
+];
 
+/// The hints left after the `dropped` least needed ones.
+fn key_hint_spans(dropped: u8) -> Vec<Span<'static>> {
     let bold = Style::default().add_modifier(Modifier::BOLD);
-    let right_spans = vec![
-        Span::styled("[/]", bold),
-        Span::raw("search  "),
-        Span::styled("[Tab]", bold),
-        Span::raw("session  "),
-        Span::styled("[?]", bold),
-        Span::raw("help  "),
-        Span::styled("[a]", bold),
-        Span::raw("dd  "),
-        Span::styled("[c]", bold),
-        Span::raw("reate  "),
-        Span::styled("[d]", bold),
-        Span::raw("el  "),
-        Span::styled("[q]", bold),
-        Span::raw("uit"),
-    ];
-    let right_len: u16 = right_spans.iter().map(|s| s.width() as u16).sum();
+    let mut spans = Vec::new();
+    for (key, rest, rank) in KEY_HINTS {
+        if rank.is_some_and(|rank| rank < dropped) {
+            continue;
+        }
+        if !spans.is_empty() {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(key, bold));
+        spans.push(Span::raw(rest));
+    }
+    spans
+}
 
-    let footer_chunks =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(right_len + 1)]).split(area);
+fn cells(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(Span::width).sum()
+}
 
-    let left = Paragraph::new(Line::from(left_spans));
-    let right = Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right);
+/// `spans` in at most `room` cells: whole spans leave from the end, with `…` in their
+/// place. A first span that is wider than the room is cut instead.
+fn fit_spans(mut spans: Vec<Span<'static>>, room: usize) -> Vec<Span<'static>> {
+    if cells(&spans) <= room {
+        return spans;
+    }
+    while spans.len() > 1 && cells(&spans) >= room {
+        spans.pop();
+    }
+    if cells(&spans) >= room {
+        if let Some(first) = spans.first_mut() {
+            *first = Span::styled(super::detail::fit_cells(&first.content, room), first.style);
+        }
+    } else {
+        spans.push(Span::raw("\u{2026}"));
+    }
+    spans
+}
 
-    frame.render_widget(left, footer_chunks[0]);
-    frame.render_widget(right, footer_chunks[1]);
+/// The footer without a message: the summary gets its width first and the key hints the
+/// rest.
+fn render_normal_footer(frame: &mut Frame, area: Rect, ctx: &AppContext) {
+    let width = usize::from(area.width);
+    let left = summary_spans(ctx);
+    let needed = cells(&left) + 1;
+    let most = KEY_HINTS
+        .iter()
+        .filter(|(_, _, rank)| rank.is_some())
+        .count() as u8;
+    let right = (0..most)
+        .map(key_hint_spans)
+        .find(|hints| needed + cells(hints) <= width)
+        .unwrap_or_else(|| key_hint_spans(most));
+    let left = fit_spans(left, width.saturating_sub(cells(&right) + 1));
+
+    frame.render_widget(Paragraph::new(Line::from(left)), area);
+    let hints = u16::try_from(cells(&right))
+        .unwrap_or(u16::MAX)
+        .min(area.width);
+    let right_area = Rect {
+        x: area.right() - hints,
+        width: hints,
+        ..area
+    };
+    frame.render_widget(Paragraph::new(Line::from(right)), right_area);
 }
 
 fn render_search_footer(frame: &mut Frame, area: Rect, ctx: &AppContext) {
@@ -4773,6 +4816,108 @@ mod tests {
         assert_eq!(ctx.filter_text, "");
         assert_eq!(ctx.filtered_aliases, ["alpha", "beta"]);
         assert_eq!(ctx.table_state.selected(), Some(0));
+    }
+
+    /// The drawn rows as text, borders included.
+    fn drawn_at(ctx: &AppContext, width: u16, height: u16) -> Vec<String> {
+        rendered_text(&render_dashboard_cells(ctx, width, height))
+    }
+
+    /// 15 projects: 5 active, 3 blocked, 2 idle and 5 done.
+    fn footer_fleet() -> AppContext {
+        let names: Vec<String> = (0..15).map(|n| format!("proj-{n:02}")).collect();
+        let mut ctx = ctx_with_aliases(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        for (n, name) in names.iter().enumerate() {
+            ctx.project_states.get_mut(name).unwrap().status = match n {
+                0..5 => "executing",
+                5..8 => "blocked",
+                8..10 => "ready to plan",
+                _ => "complete",
+            }
+            .to_string();
+        }
+        ctx
+    }
+
+    #[test]
+    fn the_footer_shows_the_sort_the_filter_and_the_help_at_every_width() {
+        let mut ctx = footer_fleet();
+        ctx.sort_mode = SortMode::AttentionFirst;
+        let footer = |ctx: &AppContext, width| drawn_at(ctx, width, 24).pop().unwrap();
+        for filter in [""] {
+            ctx.filter_text = filter.to_string();
+            ctx.recompute_filtered_aliases();
+            for width in [80, 100, 160] {
+                let row = footer(&ctx, width);
+                for part in ["sort: attention", "[?]help", "[q]uit"] {
+                    assert!(row.contains(part), "{width} {filter:?}: {row}");
+                }
+                assert_eq!(
+                    row.starts_with("filter: proj (15 of 15)"),
+                    !filter.is_empty(),
+                    "{width}: {row}"
+                );
+            }
+        }
+        ctx.filter_text.clear();
+        ctx.recompute_filtered_aliases();
+        let row = footer(&ctx, 100);
+        for part in ["15 projects", "5 active", "3 blocked", "2 idle", "5 done"] {
+            assert!(row.contains(part), "{row}");
+        }
+        assert!(
+            footer(&ctx, 160)
+                .ends_with("[/]search  [Tab]session  [?]help  [a]dd  [c]reate  [d]el  [q]uit"),
+            "a wide terminal keeps every key"
+        );
+        // The keys go one by one, the least needed first.
+        assert!(
+            footer(&ctx, 115).contains("[a]dd  [q]uit"),
+            "{}",
+            footer(&ctx, 115)
+        );
+        // What does not fit even then is left out whole, with a mark.
+        let narrow = footer(&ctx, 50);
+        assert!(
+            narrow.starts_with("sort: attention  15 projects \u{2026}"),
+            "{narrow}"
+        );
+        assert!(narrow.ends_with("[?]help  [q]uit"), "{narrow}");
+    }
+
+    #[test]
+    fn the_footer_counts_have_the_colors_of_their_rows_and_add_up() {
+        let mut ctx = footer_fleet();
+        for alias in ["proj-03", "proj-04"] {
+            ctx.project_states.get_mut(alias).unwrap().status = "whatever".to_string();
+        }
+        ctx.project_states.remove("proj-00");
+        ctx.loads.failed.insert("proj-00".to_string());
+        for alias in ["proj-01", "proj-02"] {
+            ctx.project_states.remove(alias);
+            ctx.loads.pending.insert(alias.to_string());
+        }
+        ctx.project_states.get_mut("proj-05").unwrap().status = "executing".to_string();
+        let spans = summary_spans(&ctx);
+        let mut sum = 0;
+        for (word, number, color) in [
+            ("active", 1, category_color(&StatusCategory::Active)),
+            ("blocked", 2, category_color(&StatusCategory::Blocked)),
+            ("idle", 2, category_color(&StatusCategory::Idle)),
+            ("done", 5, category_color(&StatusCategory::Complete)),
+            ("unknown", 2, category_color(&StatusCategory::Unknown)),
+            ("failed", 1, Color::Red),
+            ("loading", 2, Color::DarkGray),
+        ] {
+            let span = spans
+                .iter()
+                .find(|span| span.content.contains(word))
+                .unwrap_or_else(|| panic!("no {word}: {:?}", spans_text(&spans)));
+            assert_eq!(span.content.trim(), format!("{number} {word}"));
+            assert_eq!(span.style.fg, Some(color), "{word}");
+            sum += number;
+        }
+        assert_eq!(sum, ctx.config.projects.len());
     }
 
     #[test]
