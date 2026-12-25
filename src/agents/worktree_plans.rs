@@ -67,7 +67,7 @@ pub struct WorktreePlans {
 }
 
 /// `PLAN.md` or `<anything>-PLAN.md`.
-fn is_plan_name(name: &str) -> bool {
+pub(super) fn is_plan_name(name: &str) -> bool {
     name == "PLAN.md" || name.ends_with("-PLAN.md")
 }
 
@@ -283,7 +283,7 @@ mod tests {
                     agent_pattern: false,
                     agent_id: None,
                     branch_plan: None,
-                    ledger_plan: None,
+                    ledger_plans: Vec::new(),
                 })
                 .collect(),
             project_rel: PathBuf::new(),

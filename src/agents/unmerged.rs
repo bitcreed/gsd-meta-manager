@@ -100,7 +100,7 @@ pub(super) fn subdirs(dir: &Path) -> Vec<(String, PathBuf)> {
 
 /// The stem of a SUMMARY file name that can complete a plan. FIX and GAPCLOSURE
 /// summaries are never plan partners — `worktree_holds_summary`'s exclusion.
-fn summary_stem(name: &str) -> Option<&str> {
+pub(super) fn summary_stem(name: &str) -> Option<&str> {
     if name.contains("-FIX-") || name.ends_with("-GAPCLOSURE-SUMMARY.md") {
         return None;
     }
@@ -117,7 +117,7 @@ fn summary_plan(name: &str) -> Option<PlanRef> {
 /// [`summary_plan`] under the project's identity: a custom `PRODUCT-BOUNDARY-01`
 /// summary is plan 1 of `PRODUCT-BOUNDARY`, a bracket `05-01` one of the active
 /// milestone's `05` (D-16); a numeric project reads the stem exactly as before.
-fn summary_plan_with(name: &str, identity: &IdentityContext) -> Option<PlanRef> {
+pub(super) fn summary_plan_with(name: &str, identity: &IdentityContext) -> Option<PlanRef> {
     plan_ref_of_stem(identity, summary_stem(name)?)
 }
 
