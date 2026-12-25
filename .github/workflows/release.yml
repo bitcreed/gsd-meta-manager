@@ -171,14 +171,13 @@ jobs:
       # BINARY and hides every later suite behind it — which is exactly how
       # this crate burned three tags discovering one environment-dependent
       # failure at a time. A future breakage now surfaces as a complete list in
-      # one run. It is also what makes this job and scripts/pre-tag-check.sh
-      # gate 4 finally agree; that script's gate 4 comment records the
-      # divergence this line closes.
+      # one run. scripts/pre-tag-check.sh gates 3 to 5 run the same commands as the
+      # Build, Test and Clippy steps here; change them together.
       - name: Test
         run: cargo test --locked --no-fail-fast
 
       - name: Clippy
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       # scripts/pre-tag-check.sh gate 6 runs `cargo package --locked`, this step's
       # pre-upload build-and-verify, before the tag exists. v1.15.0 died here at

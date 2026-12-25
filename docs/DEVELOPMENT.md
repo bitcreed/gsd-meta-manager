@@ -73,11 +73,10 @@ is created on first run; see `docs/CONFIGURATION.md` for details.
 | `cargo run -- --config /tmp/test.json`                   | Run against an isolated config file (handy for testing registry changes).   |
 | `cargo install --path .`                                 | Install the binary into `~/.cargo/bin/` as `gsd-meta-manager`.              |
 | `cargo test`                                             | Run the full test suite (unit + integration tests under `tests/`).          |
-| `cargo test --no-fail-fast`                              | What the release workflow runs: report every failing test binary, not just the first. |
+| `cargo test --locked --no-fail-fast`                     | What the release workflow runs: report every failing test binary, not just the first. |
 | `cargo check --all-targets --locked`                     | Compile every target against `Cargo.lock` (the CI `msrv` job's check).      |
 | `cargo nextest run`                                      | Same suite with parallel execution -- prefer this if `cargo-nextest` is installed. |
-| `cargo clippy -- -D warnings`                            | Lint with all warnings treated as errors (matches the release verify step). |
-| `cargo clippy --all-targets -- -D warnings`              | Same, including tests; CI runs this per cross-target (macOS, Windows).      |
+| `cargo clippy --locked --all-targets -- -D warnings`     | Lint everything, tests included, with warnings as errors. The release workflow runs this on Linux and with `--target` for macOS and Windows. |
 | `cargo fmt`                                              | Format the codebase with rustfmt defaults.                                  |
 | `cargo watch -x check -x test`                           | Re-run `check` then `test` on every file change.                            |
 | `bacon`                                                  | Background `cargo check` loop, surfaces errors without rebuilding.          |
@@ -307,13 +306,15 @@ per-PR CI jobs, so verification before a PR is on you. Practical guidelines:
   the `.planning/` audit trail clean.
 - Run the release-grade verification locally before opening a PR:
   ```bash
-  cargo build && cargo test && cargo clippy -- -D warnings
+  cargo build --release --locked
+  cargo test --locked --no-fail-fast
+  cargo clippy --locked --all-targets -- -D warnings
   ```
   `cargo test` includes `tests/driver_router_conformance.rs`, which fails by design
   unless GSD's router is available as an oracle; run
   `./scripts/install-conformance-oracle.sh` first on a machine without GSD.
 - Code that is Linux-only must be cfg-gated: the release workflow checks macOS and
-  Windows targets with `cargo clippy --all-targets -- -D warnings`, and
+  Windows targets with `cargo clippy --locked --all-targets -- -D warnings`, and
   `./scripts/pre-tag-check.sh` gate 7 runs the same per-target check locally. A
   test-only helper whose callers are cfg-gated must carry exactly its callers' cfg;
   never silence the lint with a blanket `allow(dead_code)`.

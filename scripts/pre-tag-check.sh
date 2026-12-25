@@ -88,9 +88,9 @@ Runs, locally, the gates that .github/workflows/release.yml runs on a tag push.
 Gates (run order):
   1  tag / Cargo.toml version   hard-stops on disagreement
   2  MSRV check                 cargo check on the declared rust-version floor
-  3  cargo build --release
-  4  cargo test --no-fail-fast
-  5  cargo clippy -- -D warnings
+  3  cargo build --release --locked
+  4  cargo test --locked --no-fail-fast
+  5  cargo clippy --locked --all-targets -- -D warnings
   6  cargo package --locked     builds and verifies the packaged .crate the way
                                 the publish job's `cargo publish --locked` does
                                 before uploading. It never publishes and needs no
@@ -726,10 +726,9 @@ fi
 	# thrash the developer's build cache between two different environments,
 	# with every subsequent local build paying for this run.
 	#
-	# The /work bind mount is READ-WRITE, so gates 3-5 can touch Cargo.lock if
-	# it is stale. That surfaces in `git status`, and it is arguably what you
-	# want to find out before tagging — CI would fail on it too. Read-only
-	# would simply break the three gates that legitimately compile.
+	# The /work bind mount is READ-WRITE, like the checkout in CI. No cargo gate
+	# changes Cargo.lock through it: they all run with --locked and fail on a
+	# stale one, as the publish job does.
 	#
 	# CARGO_INCREMENTAL=0 mirrors CI: release.yml installs its toolchains with
 	# dtolnay/rust-toolchain (lines 25, 84, 108), which exports it into the job.
@@ -812,9 +811,9 @@ print_summary() {
 	echo "$THIN"
 	gate_line 1 "tag / Cargo.toml version" "$G1_STATUS" "$G1_NOTE"
 	gate_line 2 "MSRV check" "$G2_STATUS" "$G2_NOTE"
-	gate_line 3 "cargo build --release" "$G3_STATUS" "$G3_NOTE"
-	gate_line 4 "cargo test" "$G4_STATUS" "$G4_NOTE"
-	gate_line 5 "cargo clippy -D warnings" "$G5_STATUS" "$G5_NOTE"
+	gate_line 3 "cargo build --locked" "$G3_STATUS" "$G3_NOTE"
+	gate_line 4 "cargo test --locked" "$G4_STATUS" "$G4_NOTE"
+	gate_line 5 "cargo clippy --all-targets" "$G5_STATUS" "$G5_NOTE"
 	gate_line 6 "cargo package --locked" "$G6_STATUS" "$G6_NOTE"
 	gate_line 7 "cross-target check+clippy" "$G7_STATUS" "$G7_NOTE"
 	echo "$THIN"
@@ -950,8 +949,8 @@ fi
 # ---------------------------------------------------------------------------
 # GATE 3 — release build (publish job's "Build" step)
 # ---------------------------------------------------------------------------
-section "GATE 3 — cargo build --release"
-if run_gate "gate3-build.log" cargo build --release; then
+section "GATE 3 — cargo build --release --locked"
+if run_gate "gate3-build.log" cargo build --release --locked; then
 	G3_STATUS="PASS"
 else
 	G3_STATUS="FAILED"
@@ -961,17 +960,12 @@ fi
 # ---------------------------------------------------------------------------
 # GATE 4 — tests (publish job's "Test" step)
 #
-# `--no-fail-fast`, and CI NOW AGREES. Fail-fast stops at the first failing
-# test BINARY and hides every later suite behind it — which is exactly how the
-# v1.7.0 breakage stayed invisible locally, and how this crate went on to burn
-# three tags discovering one environment-dependent failure at a time. This gate
-# diverged from CI on that point for as long as CI ran a plain `cargo test`;
-# quick task 260917-r4c moved the publish job's Test step to `--no-fail-fast`
-# too, so the divergence is closed and this line now mirrors the workflow
-# rather than deliberately departing from it.
+# `--no-fail-fast`, as in CI. Fail-fast stops at the first failing test BINARY
+# and hides every later suite behind it, so a release would find its
+# environment-dependent failures one tag at a time.
 # ---------------------------------------------------------------------------
-section "GATE 4 — cargo test --no-fail-fast"
-if run_gate "gate4-test.log" cargo test --no-fail-fast; then
+section "GATE 4 — cargo test --locked --no-fail-fast"
+if run_gate "gate4-test.log" cargo test --locked --no-fail-fast; then
 	G4_STATUS="PASS"
 else
 	G4_STATUS="FAILED"
@@ -980,9 +974,12 @@ fi
 
 # ---------------------------------------------------------------------------
 # GATE 5 — clippy (publish job's "Clippy" step)
+#
+# `--all-targets` because the tests gated to Linux compile in neither of gate 7's
+# foreign targets: this is the only gate that lints them.
 # ---------------------------------------------------------------------------
-section "GATE 5 — cargo clippy -- -D warnings"
-if run_gate "gate5-clippy.log" cargo clippy -- -D warnings; then
+section "GATE 5 — cargo clippy --locked --all-targets -- -D warnings"
+if run_gate "gate5-clippy.log" cargo clippy --locked --all-targets -- -D warnings; then
 	G5_STATUS="PASS"
 else
 	G5_STATUS="FAILED"

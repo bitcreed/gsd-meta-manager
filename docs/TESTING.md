@@ -322,15 +322,15 @@ The release process documented in `AGENTS.md` requires the following to pass cle
 tagging a milestone. Treat these as the de-facto pre-merge checks even outside release time:
 
 ```bash
-cargo build                    # must succeed without warnings
-cargo test                     # full test suite must pass
-cargo clippy -- -D warnings    # lints promoted to errors; any clippy warning fails the gate
+cargo build --release --locked                         # must succeed without warnings
+cargo test --locked --no-fail-fast                     # full test suite must pass
+cargo clippy --locked --all-targets -- -D warnings     # any clippy warning fails the gate, in tests too
 ```
 
 A typical local pre-commit loop:
 
 ```bash
-cargo build && cargo test && cargo clippy -- -D warnings
+cargo build && cargo test && cargo clippy --all-targets -- -D warnings
 ```
 
 To rehearse the whole release pipeline before tagging, use the local dry run:
@@ -351,11 +351,12 @@ hand as a dry run that publishes nothing (the tag check is skipped and the last 
 pin `ubuntu-24.04`:
 
 1. `msrv` — installs the declared `rust-version` toolchain and runs `cargo check --all-targets --locked`.
-2. `cross-target-check` — `cargo check` and `cargo clippy --all-targets -- -D warnings` for non-Linux
-   targets (compile only; tests are not run on them).
+2. `cross-target-check` — `cargo check` and `cargo clippy --locked --all-targets -- -D warnings` for
+   non-Linux targets (compile only; tests are not run on them).
 3. `publish` — provisions the conformance oracle (`./scripts/install-conformance-oracle.sh`), checks
-   the tag against the `Cargo.toml` version, then runs `cargo build --release`, `cargo test --no-fail-fast`,
-   `cargo clippy -- -D warnings` and `cargo publish --locked`.
+   the tag against the `Cargo.toml` version, then runs `cargo build --release --locked`,
+   `cargo test --locked --no-fail-fast`, `cargo clippy --locked --all-targets -- -D warnings` and
+   `cargo publish --locked`. It restores no build cache.
 
 There is no workflow that runs tests on pull requests or ordinary pushes; run the gates above
 locally before opening a PR.
