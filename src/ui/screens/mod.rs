@@ -3108,12 +3108,6 @@ mod tests {
         assert_eq!(empty.take_raw_for_persistence(), String::new());
     }
 
-    /// An `AppContext` with `aliases` registered and nothing else set.
-    ///
-    /// The fifth full-field `AppContext` construction in the tree, and it lives
-    /// here on purpose: the sort and filter behaviour under test is this
-    /// module's, so its fixture belongs beside it rather than being borrowed
-    /// from a screen's test module.
     /// What the app does with a message that `action` carries: it goes to the status
     /// line.
     pub(super) fn said(ctx: &mut AppContext, action: ScreenAction) -> ScreenAction {
@@ -3126,9 +3120,9 @@ mod tests {
         }
     }
 
-    /// `pub(super)` so the render-escape guard's probe fixtures reuse THIS
-    /// fixture rather than growing a sixth full-field `AppContext` literal
-    /// beside it.
+    /// An `AppContext` with `aliases` registered, default state, nothing driven: the
+    /// one full literal for the tests of the screens, which take what they do not set
+    /// from here with struct update syntax.
     pub(super) fn ctx_with_aliases(aliases: &[&str]) -> AppContext {
         use crate::config::{Config, RegisteredProject};
         use ratatui::widgets::TableState;

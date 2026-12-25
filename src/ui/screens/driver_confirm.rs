@@ -368,15 +368,8 @@ pub(crate) mod tests {
     /// write re-reads and rewrites a real file.
     ///
     /// `pub(crate)` so the sibling driver screens assert against the **same**
-    /// `Action` receiver rather than each standing up its own full-field
-    /// `AppContext` fixture.
-    /// Every field of `AppContext` is named here, so this is one of the sites
-    /// that breaks on any addition to it; concentrating that cost is the point.
+    /// `Action` receiver.
     pub(crate) fn ctx_with_project(root: &Path) -> (AppContext, UnboundedReceiver<Action>) {
-        use crate::change_tracker::ChangeTracker;
-        use ratatui::widgets::TableState;
-        use std::collections::HashMap;
-
         let mut config = Config::new();
         config.projects.insert(
             ALIAS.to_string(),
@@ -393,41 +386,8 @@ pub(crate) mod tests {
         let ctx = AppContext {
             config,
             config_path: root.join("config.json"),
-            project_states: HashMap::new(),
-            table_state: TableState::default(),
-            filtered_aliases: Vec::new(),
-            filter_text: String::new(),
-            change_tracker: ChangeTracker::new(),
-            detail_sub_view_per_project: HashMap::new(),
-            view_cache: HashMap::new(),
-            status_message: None,
-            error_message: None,
             event_tx: Some(tx),
-            reparse_dispatches: 0,
-            owner_digests: HashMap::new(),
-            owner_digest_failed: Default::default(),
-            owner_ack_busy: Default::default(),
-            owner_copy_busy: false,
-            inbox_view: Default::default(),
-            settle_pending: Default::default(),
-            agent_views: HashMap::new(),
-            agents_scan_in_flight: false,
-            sort_mode: crate::ui::screens::SortMode::default(),
-            watcher: None,
-            last_refresh: HashMap::new(),
-            loads: Default::default(),
-            detail_scroll_offset: 0,
-            suggestion_index: 0,
-            input_buffer: String::new(),
-            needs_redraw: false,
-            active_sessions: Vec::new(),
-            session_locations: Default::default(),
-            archive_cache: crate::archive::ArchiveCache::default(),
-            // Fixtures default the experimental flag ON, so every driver test
-            // written before 260917-fko keeps asserting what it always did;
-            // the flag-off tests call `with_experimental(false)`.
-            experimental: true,
-            background: Default::default(),
+            ..crate::ui::screens::tests::ctx_with_aliases(&[])
         };
         // Memory mirrors disk, as in production: a toggle re-reads `config.json`.
         crate::config::save_config(&ctx.config, &ctx.config_path).expect("seed config.json");

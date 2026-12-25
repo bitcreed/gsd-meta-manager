@@ -22858,52 +22858,11 @@ mod tests {
 
     pub(super) const TEST_ALIAS: &str = "proj";
 
-    /// A minimal `AppContext`, mirroring the single production construction
-    /// site in `app.rs`. The repository had no such fixture before 14-04.
+    /// An `AppContext` with nothing registered.
     fn test_ctx() -> AppContext {
-        use crate::config::Config;
-        use ratatui::widgets::TableState;
-        use std::collections::HashMap;
-        use std::path::PathBuf;
-
         AppContext {
-            config: Config::new(),
-            config_path: PathBuf::from("gsd-meta-manager-test-config.json"),
-            project_states: HashMap::new(),
-            table_state: TableState::default(),
-            filtered_aliases: Vec::new(),
-            filter_text: String::new(),
-            change_tracker: ChangeTracker::new(),
-            detail_sub_view_per_project: HashMap::new(),
-            view_cache: HashMap::new(),
-            status_message: None,
-            error_message: None,
-            event_tx: None,
-            reparse_dispatches: 0,
-            owner_digests: HashMap::new(),
-            owner_digest_failed: Default::default(),
-            owner_ack_busy: Default::default(),
-            owner_copy_busy: false,
-            inbox_view: Default::default(),
-            settle_pending: Default::default(),
-            agent_views: HashMap::new(),
-            agents_scan_in_flight: false,
-            sort_mode: crate::ui::screens::SortMode::default(),
-            watcher: None,
-            last_refresh: HashMap::new(),
-            loads: Default::default(),
-            detail_scroll_offset: 0,
-            suggestion_index: 0,
-            input_buffer: String::new(),
-            needs_redraw: false,
-            active_sessions: Vec::new(),
-            session_locations: Default::default(),
-            archive_cache: crate::archive::ArchiveCache::default(),
-            // Fixtures default the experimental flag ON, so every driver test
-            // written before 260917-fko keeps asserting what it always did;
-            // the flag-off tests call `with_experimental(false)`.
-            experimental: true,
-            background: Default::default(),
+            config_path: std::path::PathBuf::from("gsd-meta-manager-test-config.json"),
+            ..crate::ui::screens::tests::ctx_with_aliases(&[])
         }
     }
 

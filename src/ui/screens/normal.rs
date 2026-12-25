@@ -1669,7 +1669,7 @@ mod tests {
     use crate::state_reader::owner_items::OwnerDigest;
     use crate::state_reader::{parse_project_state, ProjectState};
     use crate::ui::screens::driver_run::LauncherMarker;
-    use std::collections::HashMap;
+    use crate::ui::screens::tests::ctx_with_aliases;
     use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
@@ -1797,77 +1797,6 @@ mod tests {
         modifier: Modifier::empty(),
     };
     const LAUNCHER_BADGES: [AliasBadge; 3] = [CRASHED_BADGE, STALE_BADGE, UNKNOWN_BADGE];
-
-    /// An `AppContext` with `aliases` registered, default state, nothing driven.
-    ///
-    /// The sixth full-field `AppContext` construction in the tree. It lives here
-    /// rather than being borrowed from `screens::tests` because that module is a
-    /// sibling of this one, not an ancestor, so its private fixture is
-    /// unreachable — and because the behaviour under test (badges, the `s`
-    /// toggle, the dashboard's filter wiring) is this screen's.
-    fn ctx_with_aliases(aliases: &[&str]) -> AppContext {
-        use crate::change_tracker::ChangeTracker;
-        use crate::config::{Config, RegisteredProject};
-        use ratatui::widgets::TableState;
-
-        let mut config = Config::new();
-        for alias in aliases {
-            config.projects.insert(
-                (*alias).to_string(),
-                RegisteredProject {
-                    path: PathBuf::from("/nonexistent").join(alias),
-                    added: "2026-07-29".to_string(),
-                    driver_opt_in: None,
-                    extra: Default::default(),
-                },
-            );
-        }
-
-        let mut ctx = AppContext {
-            config,
-            config_path: PathBuf::from("/nonexistent/config.json"),
-            project_states: aliases
-                .iter()
-                .map(|a| ((*a).to_string(), ProjectState::default()))
-                .collect(),
-            table_state: TableState::default(),
-            filtered_aliases: Vec::new(),
-            filter_text: String::new(),
-            change_tracker: ChangeTracker::new(),
-            detail_sub_view_per_project: HashMap::new(),
-            view_cache: HashMap::new(),
-            status_message: None,
-            error_message: None,
-            event_tx: None,
-            reparse_dispatches: 0,
-            owner_digests: HashMap::new(),
-            owner_digest_failed: Default::default(),
-            owner_ack_busy: Default::default(),
-            owner_copy_busy: false,
-            inbox_view: Default::default(),
-            settle_pending: Default::default(),
-            agent_views: HashMap::new(),
-            agents_scan_in_flight: false,
-            sort_mode: crate::ui::screens::SortMode::default(),
-            watcher: None,
-            last_refresh: HashMap::new(),
-            loads: Default::default(),
-            detail_scroll_offset: 0,
-            suggestion_index: 0,
-            input_buffer: String::new(),
-            needs_redraw: false,
-            active_sessions: Vec::new(),
-            session_locations: Default::default(),
-            archive_cache: crate::archive::ArchiveCache::default(),
-            // Fixtures default the experimental flag ON, so every driver test
-            // written before 260917-fko keeps asserting what it always did;
-            // the flag-off tests call `with_experimental(false)`.
-            experimental: true,
-            background: Default::default(),
-        };
-        ctx.recompute_filtered_aliases();
-        ctx
-    }
 
     /// Mark `alias` as being driven right now by a live launcher run: its dashboard
     /// marker is `Driven` and holds the run lock.
