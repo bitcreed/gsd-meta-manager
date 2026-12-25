@@ -50,20 +50,23 @@ impl Drop for App {
 
 impl Setup {
     pub fn new() -> Setup {
-        let setup = Setup {
+        Setup {
             home: assert_fs::TempDir::new().unwrap(),
             projects: Vec::new(),
             pre_create: None,
-        };
-        // The app looks for running sessions with `pgrep`; a real one must not show up.
-        setup.program("pgrep", "exit 1");
-        setup
+        }
     }
 
     fn dir(&self, name: &str) -> PathBuf {
         let path = self.home.path().join(name);
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    /// Where the app looks for the running programs. It is empty, because a real session
+    /// must not show up.
+    pub fn processes(&self) -> PathBuf {
+        self.dir("proc")
     }
 
     /// A shell script that the app runs instead of the real `name`.
@@ -143,6 +146,7 @@ impl Setup {
             .env("XDG_CONFIG_HOME", self.dir("xdg-config"))
             .env("XDG_STATE_HOME", self.dir("state"))
             .env("XDG_CACHE_HOME", self.dir("cache"))
+            .env("GSDMM_PROC_DIR", self.processes())
             .stdin(terminal())
             .stdout(terminal())
             .stderr(terminal())

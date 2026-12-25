@@ -1,4 +1,7 @@
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
+#[cfg(not(target_os = "linux"))]
 use std::process::Command;
 
 use crate::text::Untrusted;
@@ -60,12 +63,12 @@ pub struct ClaudeSession {
 /// Detect active interactive agent sessions — Claude Code and OpenAI Codex CLI —
 /// by inspecting the Linux /proc filesystem.
 ///
-/// Uses `pgrep -x claude` and `pgrep -x codex` to find PIDs, then reads /proc
-/// entries for each. Claude sessions come first, then Codex sessions. Codex
-/// processes that are not interactive TUIs (see [`build_codex_session`]) are
-/// dropped. Silently skips any PID where reads fail (stale/exited processes),
-/// and a missing `pgrep` yields no sessions of that kind.
-/// Uses std::process::Command (not tokio) — called on a background thread.
+/// Finds the PIDs of both programs in one pass over the process list
+/// ([`pids_of`]), then reads /proc entries for each. Claude sessions come first,
+/// then Codex sessions. Codex processes that are not interactive TUIs (see
+/// [`build_codex_session`]) are dropped. Silently skips any PID where reads fail
+/// (stale/exited processes), and an unreadable process list yields no sessions.
+/// Blocking — called on a background thread.
 ///
 /// The running-agents view reads the process table through a separate,
 /// narrower seam: [`process_probe`] is the ONE cfg-selected swap point for its
@@ -74,21 +77,16 @@ pub struct ClaudeSession {
 /// everything. A future cross-platform backend (e.g. the `sysinfo` crate)
 /// replaces only that constructor's body.
 pub fn detect_sessions() -> Vec<ClaudeSession> {
-    let claude = pgrep_exact(CLAUDE_PROGRAM)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(build_session);
-    let codex = pgrep_exact(CODEX_PROGRAM)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(build_codex_session);
+    let [claude, codex] = pids_of([CLAUDE_PROGRAM, CODEX_PROGRAM]).unwrap_or_default();
+    let claude = claude.into_iter().filter_map(build_session);
+    let codex = codex.into_iter().filter_map(build_codex_session);
     claude.chain(codex).collect()
 }
 
-/// The process name `pgrep -x` matches for a Claude Code session.
+/// The process name of a Claude Code session.
 const CLAUDE_PROGRAM: &str = "claude";
 
-/// The process name `pgrep -x` matches for a Codex CLI session, and the exact
+/// The process name of a Codex CLI session, and the exact
 /// argv[0] basename [`codex_cmdline_is_interactive`] requires.
 const CODEX_PROGRAM: &str = "codex";
 
@@ -117,16 +115,63 @@ const CODEX_FD_SCAN_LIMIT: usize = 4096;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const CODEX_PROCESS_SCAN_LIMIT: usize = 1024;
 
+/// The PIDs of the processes named exactly like each of `names`, ascending, or `None`
+/// when the processes could not be listed.
+///
+/// `GSDMM_PROC_DIR` names a folder to list instead of `/proc`, so a test does not see the
+/// programs of its user. What is known about a PID still comes from `/proc`.
+#[cfg(target_os = "linux")]
+fn pids_of<const N: usize>(names: [&str; N]) -> Option<[Vec<u32>; N]> {
+    let proc_dir = std::env::var_os("GSDMM_PROC_DIR").filter(|dir| !dir.is_empty());
+    pids_named(
+        Path::new(proc_dir.as_deref().unwrap_or("/proc".as_ref())),
+        names,
+    )
+}
+
+/// [`pids_of`] in a folder laid out like `/proc`, which is read once for all names. No PID
+/// at all is `None` as well: a real listing always holds this process.
+#[cfg(target_os = "linux")]
+fn pids_named<const N: usize>(proc_dir: &Path, names: [&str; N]) -> Option<[Vec<u32>; N]> {
+    let mut found: [Vec<u32>; N] = std::array::from_fn(|_| Vec::new());
+    let mut any = false;
+    for entry in std::fs::read_dir(proc_dir).ok()?.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse().ok()) else {
+            continue;
+        };
+        any = true;
+        // The process may have ended in the meantime.
+        let Ok(comm) = std::fs::read(entry.path().join("comm")) else {
+            continue;
+        };
+        let comm = comm.strip_suffix(b"\n").unwrap_or(&comm);
+        if let Some(at) = names.iter().position(|name| name.as_bytes() == comm) {
+            found[at].push(pid);
+        }
+    }
+    found.iter_mut().for_each(|pids| pids.sort_unstable());
+    any.then_some(found)
+}
+
+/// The PIDs of the processes named exactly like each of `names`. There is no `/proc`
+/// here, so `pgrep` is asked; a name it cannot answer for has none.
+#[cfg(not(target_os = "linux"))]
+fn pids_of<const N: usize>(names: [&str; N]) -> Option<[Vec<u32>; N]> {
+    Some(names.map(|name| pgrep_exact(name).unwrap_or_default()))
+}
+
 /// How long one `pgrep` may take before it is killed and read as "could not be
-/// run" (Phase 25 review WR-02). `pgrep` walks `/proc` and answers in
-/// milliseconds; two seconds only ever trips on a wedged process table, and
-/// then it keeps the session poll and the agents scan — both of which wait for
-/// this answer on a blocking task — from hanging with it [inferred budget].
+/// run". It answers in milliseconds; two seconds only ever trips on a wedged
+/// process table, and then it keeps the session poll, which waits for this answer
+/// on a blocking task, from hanging with it [inferred budget].
+#[cfg(not(target_os = "linux"))]
 const PGREP_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// PIDs of processes whose name is exactly `name`. `None` when `pgrep` could
 /// not be run or did not answer within [`PGREP_BUDGET`]; an empty list when it
 /// ran and matched nothing.
+#[cfg(not(target_os = "linux"))]
 fn pgrep_exact(name: &str) -> Option<Vec<u32>> {
     let output = crate::bounded_output::stdout_within(
         Command::new("pgrep").args(["-x", name]),
@@ -1075,21 +1120,21 @@ impl ProcessProbe for ProcfsProbe {
         observation
     }
 
-    /// The cwd of every process `pgrep -x codex` matches, taken at most once
+    /// The cwd of every process named exactly `codex`, taken at most once
     /// per probe instance (one poll) and only when first asked — which the
     /// agents core does only for an agent row, so a fleet with no agent
-    /// worktree never runs this `pgrep`.
+    /// worktree never reads the process list for it.
     ///
     /// Every match counts, not only interactive TUIs: the GSD Codex executor
     /// runs `codex exec`, which [`detect_sessions`] deliberately drops. The
     /// sandbox helper that shares the comm only ever runs as a child of a live
     /// codex, so counting it is harmless. At most
     /// [`CODEX_PROCESS_SCAN_LIMIT`] pids are read; only absolute cwds are kept.
-    /// `pgrep` that cannot run is `None`, never an empty list.
+    /// An unreadable process list is `None`, never an empty list.
     fn codex_cwds(&self) -> Option<&[PathBuf]> {
         self.codex
             .get_or_init(|| {
-                pgrep_exact(CODEX_PROGRAM).map(|pids| {
+                pids_of([CODEX_PROGRAM]).map(|[pids]| {
                     pids.into_iter()
                         .take(CODEX_PROCESS_SCAN_LIMIT)
                         .filter_map(read_cwd)
@@ -1240,8 +1285,39 @@ mod tests {
             assert_eq!(
                 probe.codex_cwds(),
                 probe.codex_cwds(),
-                "one pgrep per probe instance"
+                "one listing per probe instance"
             );
+        }
+
+        #[test]
+        fn one_pass_finds_the_pids_of_all_names() {
+            let dir = tempfile::tempdir().unwrap();
+            let names = ["claude", "codex"];
+            assert_eq!(pids_named(&dir.path().join("missing"), names), None);
+            assert_eq!(pids_named(dir.path(), names), None, "no pid at all");
+
+            std::fs::create_dir(dir.path().join("5")).unwrap();
+            assert_eq!(pids_named(dir.path(), names), Some([vec![], vec![]]));
+
+            for (entry, comm) in [
+                ("30", "claude\n"),
+                ("12", "claude\n"),
+                ("7", "codex\n"),
+                ("8", "claude-helper\n"),
+                ("9", "xclaude\n"),
+                ("self", "claude\n"),
+            ] {
+                std::fs::create_dir(dir.path().join(entry)).unwrap();
+                std::fs::write(dir.path().join(entry).join("comm"), comm).unwrap();
+            }
+            assert_eq!(pids_named(dir.path(), names), Some([vec![12, 30], vec![7]]));
+        }
+
+        #[test]
+        fn the_real_listing_holds_this_process() {
+            let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+            let [pids] = pids_named(Path::new("/proc"), [comm.trim_end()]).expect("a listing");
+            assert!(pids.contains(&std::process::id()), "{pids:?}");
         }
 
         #[test]

@@ -49,8 +49,8 @@ const SPAWN_ALLOWLIST: &[&str] = &[
     // `git init` and the project-creation hook shell-out, and `ps` to find what one of
     // them started when it has to be stopped. No agent.
     "src/project_creator.rs",
-    // `pgrep -x claude` / `pgrep -x codex` for session detection. Reads only,
-    // spawns no agent.
+    // `pgrep -x claude` / `pgrep -x codex` for session detection on systems without
+    // `/proc`; on Linux it starts nothing. Reads only, spawns no agent.
     "src/session_detector.rs",
     // Git reads that back project state. No agent.
     "src/state_reader/git_ops.rs",
