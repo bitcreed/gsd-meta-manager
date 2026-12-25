@@ -979,7 +979,7 @@ const HOST_GIT_STARTS: &[(&str, &str, GitStart)] = &[
     (
         "src/project_creator.rs",
         "create_project_within",
-        GitStart::Exception("`git init` of a project the user creates; nothing is read"),
+        GitStart::Exception("`git init` of a project the user creates; only its last error line is read, for the message"),
     ),
     (
         "src/state_reader/git_ops.rs",

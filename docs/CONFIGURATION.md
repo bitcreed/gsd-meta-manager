@@ -83,7 +83,7 @@ The default for `driver.egress` is **empty, which means no CONNECT egress at all
 
 Older configs may also carry `preferences.default_runtime`, `preferences.driver_max_concurrent` and a per-project `runtime` key. They are kept and written back unchanged, so an old `config.json` loads, but they now select no agent and cap nothing: the Preferences screen (`G`) no longer offers them.
 
-A creation goes on only when a hook exits `0`. Otherwise it ends there, the project is not registered, and the dashboard shows which step failed, why, and the hook.
+A creation goes on only when a hook exits `0`. Otherwise it ends there, the project is not registered, and the dashboard shows which step failed, why, and the hook. When `git init` fails, it shows the last line git wrote; the output of a hook is never shown, because it may hold a secret. A folder that is already registered is refused before the first hook.
 
 A hook has 120 s (`git init` has 30 s). If it runs longer, it is killed with everything it started, and the creation has failed. `q` waits for a running creation, so it also waits no longer than these limits. Ctrl-C in the terminal ends that wait at once and stops the running step the same way. A process that a hook leaves in the background (`command &`) when it ends in time keeps running and nothing waits for it, so longer work can go there. On Linux and macOS, a process that detached itself completely (its own session, and its parent has ended) is not found and keeps running after the limit too.
 

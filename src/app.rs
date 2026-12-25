@@ -3349,19 +3349,8 @@ impl App {
                 success,
                 error,
             } => {
+                let name = alias.as_str().to_string();
                 if success {
-                    // Register the new project — through the same alias
-                    // judgment as every other registration route (D-17-2).
-                    let judged = match registry::Alias::new(&alias) {
-                        Ok(judged) => judged,
-                        Err(refusal) => {
-                            self.ctx.status_message = lasting_status(format!(
-                                "Created \"{alias}\", but failed to register it: {refusal}"
-                            ));
-                            self.needs_redraw = true;
-                            return;
-                        }
-                    };
                     self.ctx.error_message = None;
                     // Applied to `config.json` as it is on disk now, then adopted
                     // (quick 261125-kfc): an `add` or `remove` another process made
@@ -3371,16 +3360,16 @@ impl App {
                     let action = self.ctx.update_registry(
                         REGISTER,
                         move |config| {
-                            registry::add_project_unchecked(config, &judged, &path)
+                            registry::add_project_unchecked(config, &alias, &path)
                                 .map_err(|e| anyhow::anyhow!("Failed to register: {e:#}"))
                         },
                         move |ctx, ()| {
                             ctx.status_message = Some((
-                                format!("Created project \"{alias}\""),
+                                format!("Created project \"{name}\""),
                                 std::time::Instant::now(),
                             ));
                             ctx.recompute_filtered_aliases();
-                            if let Some(pos) = ctx.filtered_aliases.iter().position(|a| *a == alias)
+                            if let Some(pos) = ctx.filtered_aliases.iter().position(|a| *a == name)
                             {
                                 ctx.table_state.select(Some(pos));
                             }
@@ -3394,7 +3383,7 @@ impl App {
                     // buffer by now belongs to another one.
                     let error = error.as_deref().unwrap_or("unknown error");
                     self.ctx.status_message =
-                        lasting_status(format!("Could not create \"{alias}\": {error}"));
+                        lasting_status(format!("Could not create \"{name}\": {error}"));
                     self.needs_redraw = true;
                 }
             }
@@ -7425,7 +7414,7 @@ mod tests {
         let mut app = App::new_for_test();
         app.ctx.input_buffer = "typed meanwhile".to_string();
         app.update(Action::CreateProjectResult {
-            alias: "demo".to_string(),
+            alias: registry::Alias::new("demo").unwrap(),
             path: PathBuf::from("/tmp/demo"),
             success: false,
             error: Some("Pre-create hook failed: exit status: 3: exit 3".to_string()),
@@ -7439,23 +7428,6 @@ mod tests {
         app.update(Action::Tick);
         assert!(render_top_screen(&app).contains(line));
         assert_eq!(app.ctx.input_buffer, "typed meanwhile");
-    }
-
-    /// The other result of the same work: created, but its name is no valid alias.
-    #[test]
-    fn a_create_project_result_that_cannot_be_registered_is_shown() {
-        let mut app = App::new_for_test();
-        app.update(Action::CreateProjectResult {
-            alias: "a/../b".to_string(),
-            path: PathBuf::from("/tmp/demo"),
-            success: true,
-            error: None,
-        });
-        let screen = render_top_screen(&app);
-        assert!(
-            screen.contains("Created \"a/../b\", but failed to register it: "),
-            "{screen}"
-        );
     }
 
     /// 37-07 D-09: `WriteOsc52` is held for the main loop (never written here) and
