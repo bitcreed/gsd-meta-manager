@@ -274,22 +274,24 @@ STATE
 #
 # A developer's GSD install legitimately runs AHEAD of the
 # synced constant, and hard-failing there would paint this script red on a good
-# tree and train the operator to ignore it. Absence is expected too — the npm
-# package's gsd-core/ directory carries no VERSION file — so "unknown" is a
-# normal answer and not a fault.
+# tree and train the operator to ignore it. An installed gsd-core folder has a
+# VERSION file. The npm package's inner gsd-core/ folder has none; there the
+# package.json one folder up names the version. "unknown" is an answer, not a
+# fault.
 # ---------------------------------------------------------------------------
 version_advisory() {
 	local resolved found="" candidate
 	resolved=$(cd -- "$ORACLE_DIR" 2>/dev/null && pwd -P) || return 0
+	found=$(tr -d '[:space:]' 2>/dev/null <"$resolved/VERSION" || true)
 	for candidate in "$resolved/package.json" "$resolved/../package.json"; do
+		[ -z "$found" ] || break
 		if [ -f "$candidate" ]; then
 			found=$(node -e 'try{process.stdout.write(String(require(process.argv[1]).version||""))}catch(e){}' "$candidate" 2>/dev/null || true)
-			[ -n "$found" ] && break
 		fi
 	done
 
 	if [ -z "$found" ]; then
-		echo "  installed version: unknown (no adjacent package.json carrying a version)"
+		echo "  installed version: unknown (neither a VERSION file nor a package.json names one)"
 		return 0
 	fi
 
