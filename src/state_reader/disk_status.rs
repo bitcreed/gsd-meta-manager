@@ -1,9 +1,10 @@
 use super::owner_items::markdown::split_table_row;
 use super::phase_identity::{
-    bracket_dir_token, bracket_key, custom_fold, is_custom_shaped, IdentityContext,
+    bracket_dir_token, bracket_key, custom_fold, is_custom_shaped, IdentityConfig, IdentityContext,
 };
 use super::phase_num::{PhaseIdConvention, PhaseNum};
 use super::plan_waves;
+use super::roadmap_md::{parse_roadmap_phases, parse_shipped_phases, RoadmapPhase};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -105,10 +106,11 @@ pub enum VerificationStatus {
 }
 
 impl VerificationStatus {
-    /// Classify a raw frontmatter value. Case-insensitive on the known arms;
-    /// anything else is carried verbatim by [`VerificationStatus::Unknown`].
+    /// Classify a raw frontmatter value, read by [`frontmatter_scalar`].
+    /// Case-insensitive on the known arms; any other scalar is carried verbatim by
+    /// [`VerificationStatus::Unknown`].
     pub fn from_raw(raw: &str) -> Self {
-        let trimmed = strip_one_quote_pair(raw.trim());
+        let trimmed = frontmatter_scalar(raw);
         match trimmed.to_ascii_lowercase().as_str() {
             "passed" => VerificationStatus::Passed,
             "gaps_found" => VerificationStatus::GapsFound,
@@ -175,9 +177,10 @@ pub enum UatStatus {
 }
 
 impl UatStatus {
-    /// Classify a raw frontmatter value. Case-insensitive on the known arms.
+    /// Classify a raw frontmatter value, read by [`frontmatter_scalar`].
+    /// Case-insensitive on the known arms.
     pub fn from_raw(raw: &str) -> Self {
-        let trimmed = strip_one_quote_pair(raw.trim());
+        let trimmed = frontmatter_scalar(raw);
         match trimmed.to_ascii_lowercase().as_str() {
             "partial" => UatStatus::Partial,
             "diagnosed" => UatStatus::Diagnosed,
@@ -462,7 +465,28 @@ pub(crate) fn read_text_file(path: impl AsRef<Path>) -> std::io::Result<String> 
 /// one byte more is an error.
 pub(crate) fn read_text_file_capped(path: impl AsRef<Path>, cap: u64) -> std::io::Result<String> {
     use std::io::Read;
-    let path = path.as_ref();
+    let file = open_regular_file(path.as_ref())?;
+    let too_large =
+        || std::io::Error::new(std::io::ErrorKind::InvalidInput, "larger than the read cap");
+    let len = file.metadata()?.len();
+    if len > cap {
+        return Err(too_large());
+    }
+    // The length can grow after the check: bound the read itself too. Sized up
+    // front, because `Take` gives `read_to_string` no hint and growing the buffer
+    // cost more than reading the file (quick 261222-ih3).
+    let mut text = String::with_capacity(len as usize + 1);
+    file.take(cap + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > cap {
+        return Err(too_large());
+    }
+    Ok(text)
+}
+
+/// Open a file inside a project for reading without ever blocking, and refuse anything
+/// but a regular file: a FIFO with no writer would otherwise park the reader. The type
+/// is checked on the open handle. Symlinks are followed.
+fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -482,21 +506,7 @@ pub(crate) fn read_text_file_capped(path: impl AsRef<Path>, cap: u64) -> std::io
             "not a regular file",
         ));
     }
-    let too_large =
-        || std::io::Error::new(std::io::ErrorKind::InvalidInput, "larger than the read cap");
-    let len = file.metadata()?.len();
-    if len > cap {
-        return Err(too_large());
-    }
-    // The length can grow after the check: bound the read itself too. Sized up
-    // front, because `Take` gives `read_to_string` no hint and growing the buffer
-    // cost more than reading the file (quick 261222-ih3).
-    let mut text = String::with_capacity(len as usize + 1);
-    file.take(cap + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > cap {
-        return Err(too_large());
-    }
-    Ok(text)
+    Ok(file)
 }
 
 /// The most [`read_text_file`] reads: 1 MiB, the cap of the owner-items reader.
@@ -518,7 +528,7 @@ pub(crate) const DOCUMENT_READ_CAP: u64 = 16 << 20;
 fn read_review_disposition(phase_dir: &Path, mut names: Vec<String>) -> Option<ReviewDisposition> {
     use std::io::Read;
     names.sort();
-    let file = std::fs::File::open(phase_dir.join(names.first()?)).ok()?;
+    let file = open_regular_file(&phase_dir.join(names.first()?)).ok()?;
     let mut bytes = Vec::new();
     file.take(REVIEW_DISPOSITION_READ_CAP)
         .read_to_end(&mut bytes)
@@ -678,6 +688,10 @@ pub struct DiskInference {
 /// value. Absence of a leading block, or of the key inside it, yields `None` —
 /// fail-safe, never an error.
 ///
+/// The value is **raw**: a trailing comment and quotes are still in it, because
+/// [`plan_title`] reads free text through this function. A reader that compares or
+/// parses the value uses [`leading_frontmatter_scalar`].
+///
 /// **The byte-zero anchor is load-bearing, not stylistic.** The block must open
 /// on the very first line with a bare `---`, and the scan stops at the closing
 /// `---`. GSD's own verification library records the defect this prevents
@@ -809,14 +823,6 @@ pub(crate) fn plan_pair_key(stem: &str, owner: &str) -> Option<u32> {
     })
 }
 
-/// Detect whether a plan file's YAML frontmatter declares `status: superseded`.
-///
-/// GSD 1.8.0 (#2349): a plan marked `status: superseded` was deliberately
-/// reassigned or never executed — its work moved to a later plan, so it can
-/// never gain a matching `*-SUMMARY.md`. Such a plan is excluded from BOTH the
-/// plan and summary counts. A plan without the marker is counted exactly as
-/// before. Fail-safe: a file with no frontmatter, or a closed block with no
-/// `status: superseded`, is treated as a normal plan.
 /// Read a scalar key nested ONE LEVEL inside a block of the **leading** YAML
 /// frontmatter — `parent:` at column zero, `key:` as its direct child.
 ///
@@ -900,9 +906,10 @@ pub(crate) fn leading_frontmatter_nested_value(
 /// The `tokens` count of a nested frontmatter block, as a number.
 ///
 /// `parent` is `"estimate"` for a `*-PLAN.md` and `"actuals"` for its
-/// `*-SUMMARY.md`. The value is truncated at the first whitespace-preceded `#`
-/// (GSD's plan template writes `tokens: 60000   # calibrated projection`),
-/// stripped of surrounding quotes, and parsed as a `u64`. Anything that does not
+/// `*-SUMMARY.md`. The value loses its trailing comment
+/// ([`strip_trailing_yaml_comment`]; GSD's plan template writes
+/// `tokens: 60000   # calibrated projection`) and surrounding quotes, and is
+/// parsed as a `u64`. Anything that does not
 /// parse is `None` — fail-safe, exactly as the rest of this file behaves on a
 /// malformed input, because a guessed number is worse than an absent one.
 ///
@@ -912,16 +919,7 @@ pub(crate) fn leading_frontmatter_nested_value(
 /// reported as the calibrated one.
 fn frontmatter_token_count(content: &str, parent: &str) -> Option<u64> {
     let raw = leading_frontmatter_nested_value(content, parent, "tokens")?;
-    let mut value = raw.as_str();
-    let mut prev_was_space = false;
-    for (index, ch) in raw.char_indices() {
-        if ch == '#' && prev_was_space {
-            value = &raw[..index];
-            break;
-        }
-        prev_was_space = ch.is_whitespace();
-    }
-    value
+    strip_trailing_yaml_comment(&raw)
         .trim()
         .trim_matches(|c| c == '"' || c == '\'')
         .trim()
@@ -929,33 +927,62 @@ fn frontmatter_token_count(content: &str, parent: &str) -> Option<u64> {
         .ok()
 }
 
+/// Detect whether a plan file's YAML frontmatter declares `status: superseded`.
+///
+/// GSD 1.8.0 (#2349): a plan marked `status: superseded` was deliberately
+/// reassigned or never executed — its work moved to a later plan, so it can
+/// never gain a matching `*-SUMMARY.md`. Such a plan is excluded from BOTH the
+/// plan and summary counts. A plan without the marker is counted exactly as
+/// before. Fail-safe: a file with no frontmatter, or a closed block with no
+/// `status: superseded`, is treated as a normal plan.
 fn plan_frontmatter_superseded(content: &str) -> bool {
-    leading_frontmatter_value(content, "status")
+    leading_frontmatter_scalar(content, "status")
         .is_some_and(|value| value.eq_ignore_ascii_case("superseded"))
 }
 
-/// Cut an unquoted trailing YAML comment (a run of whitespace, then `#` and the
-/// rest of the line). A `#` with no whitespace before it is not a comment start
-/// in YAML, so `halted#nospace` keeps its `#` (upstream `isHaltedStatus`,
-/// `plan-dependency-graph.cts`, #2830 review defect 2).
+/// Cut a trailing YAML comment off a trimmed value. A `#` starts a comment at the
+/// beginning of the value or after whitespace, so `halted#nospace` keeps its `#`
+/// (upstream `isHaltedStatus`, `plan-dependency-graph.cts`, #2830 review defect 2).
+///
+/// In a value that begins with a quote, a `#` inside the quotes is text: when only
+/// blanks or a comment follow the closing quote, the value ends there (`"a # b"`,
+/// `"passed"# x`).
 fn strip_trailing_yaml_comment(raw: &str) -> &str {
-    let mut prev_was_space = false;
+    if let Some(quote) = raw.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        if let Some(inner_len) = raw[1..].find(quote) {
+            let (quoted, rest) = raw.split_at(inner_len + 2);
+            let rest = rest.trim_start();
+            if rest.is_empty() || rest.starts_with('#') {
+                return quoted;
+            }
+        }
+    }
+    let mut at_comment_start = true;
     for (index, ch) in raw.char_indices() {
-        if ch == '#' && prev_was_space {
+        if ch == '#' && at_comment_start {
             return raw[..index].trim_end();
         }
-        prev_was_space = ch.is_whitespace();
+        at_comment_start = ch.is_whitespace();
     }
     raw
 }
 
-/// A SUMMARY's frontmatter `status`, normalized the way gsd-core reads a halt or
-/// a block: leading-block, column-zero key; an unquoted trailing comment cut;
-/// trimmed; one quote pair removed; lowercased.
+/// The scalar a raw frontmatter value stands for: trimmed, without its trailing
+/// comment and without one quote pair.
+fn frontmatter_scalar(raw: &str) -> &str {
+    strip_one_quote_pair(strip_trailing_yaml_comment(raw.trim()))
+}
+
+/// [`leading_frontmatter_value`] as a scalar ([`frontmatter_scalar`]): `2 # c`, `"2"`
+/// and `2` all read as `2`. A value that is only a comment is empty.
+pub(crate) fn leading_frontmatter_scalar(content: &str, key: &str) -> Option<String> {
+    leading_frontmatter_value(content, key).map(|raw| frontmatter_scalar(&raw).to_string())
+}
+
+/// A SUMMARY's frontmatter `status` ([`leading_frontmatter_scalar`]), lowercased, the
+/// way gsd-core reads a halt or a block.
 fn summary_status(content: &str) -> Option<String> {
-    let raw = leading_frontmatter_value(content, "status")?;
-    let value = strip_trailing_yaml_comment(&raw).trim();
-    Some(strip_one_quote_pair(value).trim().to_ascii_lowercase())
+    leading_frontmatter_scalar(content, "status").map(|value| value.to_ascii_lowercase())
 }
 
 /// `status: halted` (upstream `isHaltedStatus`, #2830): a designed stop. The
@@ -977,9 +1004,11 @@ const MAX_DEPENDS_ON_TOKENS: usize = 256;
 /// (upstream `depends_on:` as `computeDependencyLevels` reads it).
 ///
 /// A line scan, no YAML parser: the column-zero `depends_on:` key inside the
-/// leading `---` block; an inline flow list `[a, b]`; an empty value followed by
-/// indented `- item` lines; or a bare scalar (one token). Each token loses a
-/// trailing comment and one quote pair; empties are dropped; at most
+/// leading `---` block; an inline flow list `[a, b]`; an empty value (or only a
+/// comment) followed by `- item` lines, indented or at column zero; or a bare scalar
+/// (one token). Blank and comment lines between the items are skipped; the list ends
+/// at the closing `---` or the next column-zero line that is no item. Each token loses
+/// a trailing comment and one quote pair; empties are dropped; at most
 /// [`MAX_DEPENDS_ON_TOKENS`] are kept. A flow list that spans lines is not read
 /// (the first line's items only). A `depends_on` that is indented, sits below
 /// the closing `---`, or has no leading block reads as no dependencies.
@@ -989,7 +1018,7 @@ fn plan_depends_on(content: &str) -> Vec<String> {
         return Vec::new();
     }
     let clean = |raw: &str| -> Option<String> {
-        let token = strip_one_quote_pair(strip_trailing_yaml_comment(raw.trim()).trim()).trim();
+        let token = frontmatter_scalar(raw);
         (!token.is_empty()).then(|| token.to_string())
     };
     let mut tokens: Vec<String> = Vec::new();
@@ -1012,17 +1041,16 @@ fn plan_depends_on(content: &str) -> Vec<String> {
             tokens.extend(inner.split(',').filter_map(clean));
         } else if value.is_empty() {
             for item in lines.by_ref() {
-                if item.trim() == "---" || !item.starts_with(char::is_whitespace) {
-                    if item.trim().is_empty() {
-                        continue;
-                    }
-                    break;
-                }
-                let item = item.trim_start();
-                if item == "-" {
+                let indented = item.starts_with(char::is_whitespace);
+                let item = item.trim();
+                if item.is_empty() || item.starts_with('#') || item == "-" {
                     continue;
                 }
-                if let Some(rest) = item.strip_prefix("- ") {
+                let entry = item.strip_prefix("- ");
+                if item == "---" || (!indented && entry.is_none()) {
+                    break;
+                }
+                if let Some(rest) = entry {
                     tokens.extend(clean(rest));
                     if tokens.len() >= MAX_DEPENDS_ON_TOKENS {
                         break;
@@ -1562,6 +1590,12 @@ pub(crate) fn infer_disk_status_owned(
             has_eval_review = true;
             continue;
         }
+        // PLAN-REVIEW artifacts are review notes on a plan (#2349), neither a plan
+        // nor a code review: skipped before the REVIEW and PLAN matches, whose
+        // suffixes they share.
+        if name == "PLAN-REVIEW.md" || name.ends_with("-PLAN-REVIEW.md") {
+            continue;
+        }
         if name == "REVIEW.md" || name.ends_with("-REVIEW.md") {
             has_review = true;
             continue;
@@ -1588,11 +1622,6 @@ pub(crate) fn infer_disk_status_owned(
         }
         if name == "PLAN-CHECK.md" || name.ends_with("-PLAN-CHECK.md") {
             has_plan_check = true;
-            continue;
-        }
-        // PLAN-REVIEW artifacts are review notes, not plans (#2349): skip before
-        // the PLAN match so they never count toward plan_count or set has_plans.
-        if name == "PLAN-REVIEW.md" || name.ends_with("-PLAN-REVIEW.md") {
             continue;
         }
         if name == "VALIDATION.md" || name.ends_with("-VALIDATION.md") {
@@ -2009,7 +2038,9 @@ fn plan_id_order(a: &str, b: &str) -> std::cmp::Ordering {
 /// `phase_number` — always the raw string, plus (for all-digit numbers) the
 /// zero-padded-to-2 and leading-zeros-stripped forms. A directory matches a
 /// candidate `C` when it equals `C` or starts with `C-`; the trailing `-` is
-/// the boundary guard against longer-number collisions.
+/// the boundary guard against longer-number collisions. A project-code prefix
+/// (`CK-01-foundation`) is not looked through here: [`select_phase_dir`] does that
+/// in a second pass, because it may only count when no name matches as written.
 ///
 /// **[`PhaseIdConvention::MilestonePrefixed`]**, for a `phase_number` that
 /// parses as a [`PhaseNum`]: this is gsd-core's `phaseTokenMatches`
@@ -2304,9 +2335,7 @@ fn matches_phase_token_candidates(file: &str, raw_candidates: &[String]) -> bool
         }
         let normalized = upstream_normalize_phase_name(raw);
         let depadded = if raw.chars().all(|c| c.is_ascii_digit()) {
-            let keep = raw.len().saturating_sub(1);
-            let zeros = raw.bytes().take(keep).take_while(|b| *b == b'0').count();
-            raw[zeros..].to_string()
+            unpad(raw).to_string()
         } else {
             raw.clone()
         };
@@ -2358,8 +2387,12 @@ enum DirSelection {
 ///
 /// [`PhaseIdConvention::Legacy`], or milestone-prefixed with a phase that does
 /// not parse: the first name in the given order for which [`phase_dir_matches`]
-/// holds. That is the original behaviour verbatim and never yields
-/// [`DirSelection::Ambiguous`].
+/// holds. When there is none, the first name whose project-code-stripped form
+/// ([`strip_project_code_prefix`]) matches: a `project_code` names the directory
+/// `CK-01-foundation` while the ROADMAP still says `Phase 1`. That pass comes
+/// second so that an unprefixed directory wins, and a query that carries a prefix
+/// itself (`AB-29`) skips it, because there the prefix is part of the name. Never
+/// yields [`DirSelection::Ambiguous`].
 ///
 /// Milestone-prefixed with a parseable phase follows `matchPhaseDirs`
 /// (`phase-id.cts:2021-2093`) as `findPhaseInternal` drives it. The query
@@ -2381,10 +2414,19 @@ fn select_phase_dir(
     let m_nn = convention == PhaseIdConvention::MilestonePrefixed
         && PhaseNum::parse(phase_number).is_some();
     if !m_nn {
-        return names
+        let as_written = names
             .iter()
-            .find(|n| phase_dir_matches(n, phase_number, convention))
-            .map_or(DirSelection::Missing, |n| DirSelection::One(n.clone()));
+            .find(|n| phase_dir_matches(n, phase_number, convention));
+        let found = as_written.or_else(|| {
+            if strip_project_code_prefix(phase_number) != phase_number {
+                return None;
+            }
+            names.iter().find(|n| {
+                let stripped = strip_project_code_prefix(n);
+                stripped != n.as_str() && phase_dir_matches(stripped, phase_number, convention)
+            })
+        });
+        return found.map_or(DirSelection::Missing, |n| DirSelection::One(n.clone()));
     }
     let pick = |hits: Vec<&String>| match hits.as_slice() {
         [] => DirSelection::Missing,
@@ -2435,11 +2477,31 @@ fn subdir_names(dir: &Path) -> Vec<String> {
 /// One parse looks up every roadmap phase in them. Listing them again per phase was
 /// a tenth of the whole parse (quick 261222-ih3), so
 /// [`super::parse_project_state_with`] makes one of these and passes it to each
-/// lookup. It is a snapshot: never keep one across parses.
+/// lookup. It is a snapshot: never keep one across parses, and ask it under one
+/// identity only.
+///
+/// Status and directory come from one lookup ([`Self::locate`]), so they cannot
+/// disagree: `phases/` is asked first, an archive only when it has no match.
 pub struct PhaseListings<'a> {
     planning_dir: &'a Path,
     live: OnceCell<Vec<String>>,
     archived: OnceCell<Vec<(PathBuf, Vec<String>)>>,
+    roadmap: OnceCell<RoadmapNumbers>,
+}
+
+/// The phase numbers ROADMAP.md lists as shipped and as live. `live` is left empty
+/// when nothing is shipped: no number can then have been reused.
+#[derive(Default)]
+struct RoadmapNumbers {
+    shipped: Vec<String>,
+    live: Vec<String>,
+}
+
+/// The directory [`PhaseListings::locate`] found for a phase.
+struct LocatedDir {
+    path: PathBuf,
+    name: String,
+    archived: bool,
 }
 
 impl<'a> PhaseListings<'a> {
@@ -2448,6 +2510,7 @@ impl<'a> PhaseListings<'a> {
             planning_dir,
             live: OnceCell::new(),
             archived: OnceCell::new(),
+            roadmap: OnceCell::new(),
         }
     }
 
@@ -2492,21 +2555,57 @@ impl<'a> PhaseListings<'a> {
                 .any(|(milestone, dirs)| holds(milestone, dirs))
     }
 
-    /// Where the phase lives: `phases/` first, then each archived milestone. An
+    /// Whether the roadmap gives `phase_number` to a shipped phase and to a live one.
+    ///
+    /// `/gsd-new-milestone --reset-phase-numbers` restarts at 1 and archives the old
+    /// directories, so an archived `01-old` then belongs to the shipped phase 1 and
+    /// not to the live one. Both lists are needed: a flat roadmap lists as live old
+    /// phases whose only directory is an archive, and a lookup may ask for a shipped
+    /// phase. A missing or unreadable roadmap means that nothing was reused.
+    fn number_was_reused(&self, phase_number: &str, identity: &IdentityContext) -> bool {
+        let numbers = self.roadmap.get_or_init(|| {
+            let Ok(content) = read_document(self.planning_dir.join("ROADMAP.md")) else {
+                return RoadmapNumbers::default();
+            };
+            let mode = identity.config.scan_mode();
+            let ids = |phases: Vec<RoadmapPhase>| phases.into_iter().map(|p| p.number).collect();
+            let shipped: Vec<String> = ids(parse_shipped_phases(&content, mode));
+            let live = if shipped.is_empty() {
+                Vec::new()
+            } else {
+                ids(parse_roadmap_phases(&content, mode))
+            };
+            RoadmapNumbers { shipped, live }
+        });
+        let lists = |ids: &[String]| ids.iter().any(|id| identity.same(id, phase_number));
+        lists(&numbers.shipped) && lists(&numbers.live)
+    }
+
+    /// The phase's directory: `phases/` first, then each archived milestone. An
     /// ambiguous listing ends the search, as findPhaseInternal's does
-    /// (`phase-locator.cts:703`). `select` picks from one listing; it gets the
-    /// milestone directory of an archived one, `None` for `phases/`.
-    fn find(&self, select: impl Fn(&[String], Option<&Path>) -> DirSelection) -> Option<PathBuf> {
-        match select(self.live(), None) {
+    /// (`phase-locator.cts:703`). An archived directory counts only when its number
+    /// was not reused ([`Self::number_was_reused`]).
+    fn locate(&self, phase_number: &str, identity: &IdentityContext) -> Option<LocatedDir> {
+        match select_dir(self.live(), None, phase_number, identity) {
             DirSelection::One(name) => {
-                return Some(self.planning_dir.join("phases").join(name));
+                return Some(LocatedDir {
+                    path: self.planning_dir.join("phases").join(&name),
+                    name,
+                    archived: false,
+                });
             }
             DirSelection::Ambiguous => return None,
             DirSelection::Missing => {}
         }
         for (dir, names) in self.archived() {
-            match select(names, Some(dir)) {
-                DirSelection::One(name) => return Some(dir.join(name)),
+            match select_dir(names, Some(dir), phase_number, identity) {
+                DirSelection::One(name) => {
+                    return (!self.number_was_reused(phase_number, identity)).then(|| LocatedDir {
+                        path: dir.join(&name),
+                        name,
+                        archived: true,
+                    });
+                }
                 DirSelection::Ambiguous => return None,
                 DirSelection::Missing => {}
             }
@@ -2514,35 +2613,30 @@ impl<'a> PhaseListings<'a> {
         None
     }
 
-    /// The phase's status, `select` as for [`Self::find`].
+    /// Where the phase lives, by [`Self::locate`].
+    fn find(&self, phase_number: &str, identity: &IdentityContext) -> Option<PathBuf> {
+        self.locate(phase_number, identity).map(|dir| dir.path)
+    }
+
+    /// The phase's status, read from the directory [`Self::locate`] finds.
     ///
-    /// **Archived is always Complete** (Pitfall 4), and it is asked first.
-    /// Deliberately NOT re-derived through the verification conjunct: a phase
-    /// archived into a milestone shipped, and the milestone archive is the
-    /// corroboration. Its `verification_status` stays `Missing` because nothing was
-    /// read, which is the honest value, not a claim it passed.
-    fn infer(
-        &self,
-        select: impl Fn(&[String], Option<&Path>) -> DirSelection,
-        convention: PhaseIdConvention,
-        owner: impl FnOnce(&str) -> Option<String>,
-    ) -> DiskInference {
-        let archived = self
-            .archived()
-            .iter()
-            .any(|(dir, names)| matches!(select(names, Some(dir)), DirSelection::One(_)));
-        if archived {
-            return DiskInference {
+    /// **An archived directory is Complete without a scan.** Deliberately NOT
+    /// re-derived through the verification conjunct: a phase archived into a
+    /// milestone shipped, and the milestone archive is the corroboration. Its
+    /// `verification_status` stays `Missing` because nothing was read, which is the
+    /// honest value, not a claim it passed.
+    fn infer(&self, phase_number: &str, identity: &IdentityContext) -> DiskInference {
+        match self.locate(phase_number, identity) {
+            Some(dir) if dir.archived => DiskInference {
                 status: DiskStatus::Complete,
                 ..Default::default()
-            };
-        }
-        match select(self.live(), None) {
-            DirSelection::One(name) => {
-                let dir = self.planning_dir.join("phases").join(&name);
-                infer_disk_status_owned(&dir, convention, owner(&name).as_deref())
-            }
-            DirSelection::Ambiguous | DirSelection::Missing => DiskInference {
+            },
+            Some(dir) => infer_disk_status_owned(
+                &dir.path,
+                identity.config.convention,
+                identity.dir_owner(&dir.name).as_deref(),
+            ),
+            None => DiskInference {
                 status: DiskStatus::NoDirectory,
                 ..Default::default()
             },
@@ -2577,7 +2671,9 @@ fn select_dir(
 ///
 /// Search order:
 /// 1. planning_dir/phases/ for directories starting with zero-padded phase number (e.g., "05-")
-/// 2. planning_dir/milestones/*/ for archived phases
+/// 2. planning_dir/milestones/*/ for archived phases, unless the roadmap gives the
+///    number to a shipped phase and to a live one: `--reset-phase-numbers` reuses
+///    numbers, and the archived directory is then the shipped phase's
 ///
 /// Resolves the project's phase identity itself
 /// ([`super::phase_identity::IdentityContext::load`]), so every caller reads
@@ -2592,8 +2688,8 @@ pub fn find_phase_dir(planning_dir: &Path, phase_number: &str) -> Option<PathBuf
 }
 
 /// [`find_phase_dir`] under an already-resolved identity context (the
-/// snapshot's, `ProjectState::identity`): no config, ROADMAP or marker is read
-/// again.
+/// snapshot's, `ProjectState::identity`): no config or marker is read again, and
+/// ROADMAP.md only when an archived directory matched.
 ///
 /// Outside custom naming this is exactly the convention-only search. Under
 /// custom naming (D-10, `matchPhaseDirs` at `phase-id.cts:2038-2110`, v1.24.0) a
@@ -2607,8 +2703,7 @@ pub fn find_phase_dir_with(
     phase_number: &str,
     identity: &IdentityContext,
 ) -> Option<PathBuf> {
-    PhaseListings::new(planning_dir)
-        .find(|names, archive| select_dir(names, archive, phase_number, identity))
+    PhaseListings::new(planning_dir).find(phase_number, identity)
 }
 
 /// Resolve `phase_number` against the directory names of ONE listing under the
@@ -2706,9 +2801,17 @@ fn select_custom_dir(
                 });
         }
     }
+    // `AUTH-2-login` looks like phase `2` behind a project code, but it belongs to
+    // the phase `AUTH-2`: the numeric fallback must not hand it to phase `2`.
+    let another_phases = |name: &str| {
+        strip_project_code_prefix(name) != name
+            && identity
+                .dir_owner_marked(name, None)
+                .is_some_and(|owner| custom_fold(&owner) != want)
+    };
     let unmarked: Vec<String> = names
         .iter()
-        .filter(|name| !markers.contains_key(name.as_str()))
+        .filter(|name| !markers.contains_key(name.as_str()) && !another_phases(name))
         .cloned()
         .collect();
     select_phase_dir(&unmarked, phase_number, convention)
@@ -2731,30 +2834,26 @@ pub fn infer_phase_status_in(
     phase_number: &str,
     identity: &IdentityContext,
 ) -> DiskInference {
-    listings.infer(
-        |names, archive| select_dir(names, archive, phase_number, identity),
-        identity.config.convention,
-        |name| {
-            identity
-                .is_custom()
-                .then(|| identity.dir_owner(name))
-                .flatten()
-        },
-    )
+    listings.infer(phase_number, identity)
 }
 
 /// Infer a phase's status by locating its directory and scanning artifacts.
-/// Archived phases (in milestones/) are always Complete per Pitfall 4.
+/// A phase whose directory is in an archive (`milestones/`) is Complete, unless its
+/// number was reused for a live phase. [`infer_phase_status_with`] under an identity
+/// that carries the convention only.
 pub fn infer_phase_status(
     planning_dir: &Path,
     phase_number: &str,
     convention: PhaseIdConvention,
 ) -> DiskInference {
-    PhaseListings::new(planning_dir).infer(
-        |names, _| select_phase_dir(names, phase_number, convention),
-        convention,
-        |_| None,
-    )
+    let identity = IdentityContext {
+        config: IdentityConfig {
+            convention,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    infer_phase_status_with(planning_dir, phase_number, &identity)
 }
 
 #[cfg(test)]
@@ -3700,6 +3799,40 @@ mod tests {
     }
 
     #[test]
+    fn a_commented_or_quoted_status_reads_like_a_bare_one() {
+        for raw in [
+            "passed",
+            "passed # ok",
+            "\"passed\" # ok",
+            "\"passed\"# x",
+            "'passed'",
+        ] {
+            assert_eq!(
+                VerificationStatus::from_raw(raw),
+                VerificationStatus::Passed,
+                "{raw}"
+            );
+        }
+        assert_eq!(UatStatus::from_raw("pending # x"), UatStatus::Pending);
+        // No comment: a `#` with no space before it, and one inside the quotes.
+        for (raw, text) in [("passed#ok", "passed#ok"), ("\"a # b\"", "a # b")] {
+            assert_eq!(
+                VerificationStatus::from_raw(raw),
+                VerificationStatus::Unknown(text.to_string())
+            );
+            assert_eq!(UatStatus::from_raw(raw), UatStatus::Other(text.to_string()));
+        }
+
+        let dir = implementation_complete_dir();
+        fs::write(
+            dir.path().join("05-VERIFICATION.md"),
+            "---\nstatus: passed # ok\n---\n",
+        )
+        .unwrap();
+        assert_eq!(infer_disk_status(dir.path()).status, DiskStatus::Complete);
+    }
+
+    #[test]
     fn test_absent_uat_artifact_yields_the_missing_status() {
         let dir = tempdir().unwrap();
         let result = infer_disk_status(dir.path());
@@ -3851,6 +3984,98 @@ mod tests {
 
         let result = infer_phase_status(dir.path(), "05", PhaseIdConvention::Legacy);
         assert_eq!(result.status, DiskStatus::Complete);
+    }
+
+    /// A roadmap renumbered by `--reset-phase-numbers`: the closed v1.0 and the open
+    /// v2.0 both have the phases 1 and 2.
+    const RENUMBERED_ROADMAP: &str = "# Roadmap\n\n## Milestones\n\n\
+        - \u{2705} **v1.0 Old** - Phases 1-2 (shipped 2026-01-01)\n\
+        - \u{1F6A7} **v2.0 New** - Phases 1-2 (in progress)\n\n\
+        ## Phases\n\n<details>\n\
+        <summary>\u{2705} v1.0 Old (Phases 1-2) - SHIPPED 2026-01-01</summary>\n\n\
+        - [x] Phase 1: Old One (1/1 plans) \u{2014} completed 2026-01-01\n\
+        - [x] Phase 2: Old Two (1/1 plans) \u{2014} completed 2026-01-01\n\n</details>\n\n\
+        - [ ] **Phase 1: New One** - fresh\n\
+        - [ ] **Phase 2: New Two** - fresh\n";
+
+    /// A project with [`RENUMBERED_ROADMAP`] and the archived directories of v1.0.
+    fn renumbered_project() -> (tempfile::TempDir, PathBuf) {
+        let td = tempdir().unwrap();
+        let planning = td.path().join(".planning");
+        for old in ["01-old", "02-old"] {
+            fs::create_dir_all(planning.join("milestones/v1.0-phases").join(old)).unwrap();
+        }
+        fs::write(planning.join("ROADMAP.md"), RENUMBERED_ROADMAP).unwrap();
+        fs::write(
+            planning.join("STATE.md"),
+            "---\nmilestone: v2.0\nstatus: executing\n---\n# Project State\n",
+        )
+        .unwrap();
+        (td, planning)
+    }
+
+    fn parsed(planning: &Path) -> super::super::ProjectState {
+        super::super::parse_project_state_with(planning, &Default::default())
+    }
+
+    #[test]
+    fn a_renumbered_phase_reads_its_own_directory() {
+        let (_td, planning) = renumbered_project();
+        let new_one = planning.join("phases/01-new");
+        fs::create_dir_all(&new_one).unwrap();
+        fs::write(new_one.join("01-01-PLAN.md"), "plan").unwrap();
+
+        let state = parsed(&planning);
+        let one = &state.phase_disk_statuses["1"];
+        assert_eq!((one.status, one.plan_count), (DiskStatus::Planned, 1));
+        assert_eq!(
+            state.phase_disk_statuses["2"].status,
+            DiskStatus::NoDirectory,
+            "a new phase without a directory is not the old one"
+        );
+        assert_eq!(state.phase_progress().done, 0);
+        assert_eq!(
+            crate::browser::resolve_active_phase_dir(&planning, &state),
+            new_one
+        );
+    }
+
+    #[test]
+    fn a_renumbered_phase_without_a_directory_does_not_open_the_old_one() {
+        let (_td, planning) = renumbered_project();
+        for id in ["1", "01", "2"] {
+            assert_eq!(find_phase_dir(&planning, id), None, "{id}");
+        }
+        assert_eq!(
+            crate::browser::resolve_active_phase_dir(&planning, &parsed(&planning)),
+            planning
+        );
+    }
+
+    #[test]
+    fn an_archive_counts_when_its_number_was_not_reused() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("milestones/v1.0-phases/01-old");
+        fs::create_dir_all(&old).unwrap();
+        let flat = "# Roadmap\n\n- [x] **Phase 1: Old One** - done\n- [ ] **Phase 3: New** - x\n";
+        let continued = RENUMBERED_ROADMAP
+            .replace("**Phase 1: New One**", "**Phase 3: New One**")
+            .replace("**Phase 2: New Two**", "**Phase 4: New Two**");
+        for roadmap in [None, Some(flat), Some(continued.as_str())] {
+            if let Some(text) = roadmap {
+                fs::write(dir.path().join("ROADMAP.md"), text).unwrap();
+            }
+            assert_eq!(
+                infer_phase_status(dir.path(), "1", PhaseIdConvention::Legacy).status,
+                DiskStatus::Complete,
+                "{roadmap:?}"
+            );
+            assert_eq!(
+                find_phase_dir(dir.path(), "1").as_ref(),
+                Some(&old),
+                "{roadmap:?}"
+            );
+        }
     }
 
     /// One parse lists each phase root once and shares it between its lookups
@@ -4101,6 +4326,17 @@ mod tests {
         assert!(!result.has_review);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_named_like_a_ledger_does_not_block_the_scan() {
+        use crate::state_reader::driver_frontmatter::fifo_test_support::{mkfifo, within_5s};
+        let dir = tempdir().unwrap();
+        mkfifo(&dir.path().join("05-REVIEW-DISPOSITION.md"));
+        let path = dir.path().to_path_buf();
+        let result = within_5s(move || infer_disk_status(&path));
+        assert_eq!(result.review_disposition, None);
+    }
+
     #[test]
     fn test_review_disposition_read_is_capped() {
         let dir = tempdir().unwrap();
@@ -4191,6 +4427,11 @@ mod tests {
             "PLAN-REVIEW.md must not be counted as a plan"
         );
         assert_eq!(result.status, DiskStatus::Planned);
+        assert!(!result.has_review, "a plan review is not a code review");
+        fs::write(dir.path().join("PLAN-REVIEW.md"), "review").unwrap();
+        assert!(!infer_disk_status(dir.path()).has_review);
+        fs::write(dir.path().join("05-REVIEW.md"), "review").unwrap();
+        assert!(infer_disk_status(dir.path()).has_review);
     }
 
     #[test]
@@ -4216,6 +4457,18 @@ mod tests {
             "summary of a superseded plan must not be counted"
         );
         assert_eq!(result.status, DiskStatus::Executed);
+        // A comment or quotes around the status change nothing.
+        for (plan, status) in [
+            ("05-03-PLAN.md", "superseded # moved to 05"),
+            ("05-04-PLAN.md", "\"superseded\""),
+        ] {
+            fs::write(
+                dir.path().join(plan),
+                format!("---\nstatus: {status}\n---\nbody"),
+            )
+            .unwrap();
+            assert_eq!(infer_disk_status(dir.path()).plan_count, 1, "{status}");
+        }
     }
 
     #[test]
@@ -4648,6 +4901,50 @@ mod tests {
         let found = find_phase_dir(dir.path(), "0.3");
         assert!(found.is_some());
         assert_eq!(found.unwrap(), phase_dir);
+    }
+
+    #[test]
+    fn a_project_code_prefix_is_ignored_for_a_plain_number() {
+        let dir = tempdir().unwrap();
+        let planning = dir.path();
+        let make = |rel: &str| fs::create_dir_all(planning.join(rel)).unwrap();
+        make("phases/CK-01-foundation");
+        make("phases/CK-07.1-inserted");
+        make("phases/CK-14-later");
+        make("milestones/v1.0-phases/CK-03-shipped");
+        fs::write(planning.join("phases/CK-01-foundation/01-01-PLAN.md"), "").unwrap();
+        let found = |id: &str| dir_name(find_phase_dir(planning, id));
+        let status = |id: &str| infer_phase_status(planning, id, PhaseIdConvention::Legacy).status;
+        for id in ["1", "01"] {
+            assert_eq!(found(id).as_deref(), Some("CK-01-foundation"), "{id}");
+            assert_eq!(status(id), DiskStatus::Planned, "{id}");
+        }
+        assert_eq!(found("7.1").as_deref(), Some("CK-07.1-inserted"));
+        assert_eq!(found("7"), None, "7.1 is another phase");
+        assert_eq!(found("3").as_deref(), Some("CK-03-shipped"));
+        assert_eq!(status("3"), DiskStatus::Complete);
+        // Without its own directory, phase 1 does not take phase 14's.
+        fs::remove_dir_all(planning.join("phases/CK-01-foundation")).unwrap();
+        assert_eq!(found("1"), None);
+        assert_eq!(status("1"), DiskStatus::NoDirectory);
+
+        // An unprefixed directory wins, whatever the listing order.
+        let select = |names: &[&str], id: &str| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            select_phase_dir(&names, id, PhaseIdConvention::Legacy)
+        };
+        let one = |name: &str| DirSelection::One(name.to_string());
+        assert_eq!(select(&["CK-01-a", "01-b"], "1"), one("01-b"));
+        assert_eq!(select(&["01-b", "CK-01-a"], "1"), one("01-b"));
+        // A prefix in the query is part of the phase's name.
+        assert_eq!(
+            select(&["29-slug", "AB-29-slug"], "AB-29"),
+            one("AB-29-slug")
+        );
+        assert_eq!(
+            select(&["29-slug", "CK-29-slug"], "AB-29"),
+            DirSelection::Missing
+        );
     }
 
     // ── Task 3: COVERAGE / WINDOWS / deferred-items / SKELETON artifacts ──
@@ -5463,7 +5760,7 @@ actuals:
 
     // ---- custom naming: directory ownership, pairing, fail-safe --------------
 
-    use super::super::phase_identity::{IdentityConfig, PhaseNaming};
+    use super::super::phase_identity::PhaseNaming;
 
     /// A custom project's planning dir with `files` (relative to
     /// `.planning/`) written, and the context a snapshot would build for it.
@@ -5561,6 +5858,34 @@ actuals:
             dir_name(find_phase_dir_with(&planning, "2", &identity)).as_deref(),
             Some("02-plain")
         );
+    }
+
+    #[test]
+    fn a_plain_number_does_not_take_a_custom_phases_directory() {
+        let roadmap = "### Phase AUTH-2: A\n\n### Phase 2: Two\n";
+        let (_td, planning, identity) = custom_tree(
+            roadmap,
+            None,
+            &[("phases/AUTH-2-login/AUTH-2-01-PLAN.md", "")],
+        );
+        assert_eq!(find_phase_dir_with(&planning, "2", &identity), None);
+        assert_eq!(
+            dir_name(find_phase_dir_with(&planning, "AUTH-2", &identity)).as_deref(),
+            Some("AUTH-2-login")
+        );
+        // A project code in front of the number is no phase of its own.
+        let (_td, planning, identity) = custom_tree(
+            roadmap,
+            Some("CCM"),
+            &[("phases/CCM-02-setup/02-01-PLAN.md", "")],
+        );
+        for id in ["2", "02"] {
+            assert_eq!(
+                dir_name(find_phase_dir_with(&planning, id, &identity)).as_deref(),
+                Some("CCM-02-setup"),
+                "{id}"
+            );
+        }
     }
 
     #[test]
@@ -6002,6 +6327,16 @@ actuals:
         // The block stops at the next column-zero key.
         let stops = "---\ndepends_on:\n  - 16-03\nfiles_modified:\n  - src/a.rs\n---\n";
         assert_eq!(plan_depends_on(stops), ["16-03"]);
+        // Items at column zero, with a blank and a comment line between them.
+        let unindented = "---\ndepends_on:\n- 16-03\n\n# note\n- \"16-04\" # c\n---\n- 16-05\n";
+        assert_eq!(plan_depends_on(unindented), ["16-03", "16-04"]);
+        let unindented_stops = "---\ndepends_on:\n- 16-03\nfiles_modified:\n- src/a.rs\n---\n";
+        assert_eq!(plan_depends_on(unindented_stops), ["16-03"]);
+        // A comment on the key's line opens the list like an empty value.
+        for item in ["  - 16-03", "- 16-03"] {
+            let commented = format!("---\ndepends_on: # x\n{item}\nwave: 2\n---\n");
+            assert_eq!(plan_depends_on(&commented), ["16-03"], "{item:?}");
+        }
     }
 
     #[test]
@@ -6113,6 +6448,20 @@ actuals:
         );
         assert_eq!(blocked_of(&inf, "16-01"), None);
         assert_eq!(blocked_of(&inf, "16-02-halting"), None);
+    }
+
+    #[test]
+    fn a_halted_dependency_in_an_unindented_list_blocks_its_plan() {
+        let dir = tempdir().unwrap();
+        write_plan(dir.path(), "01-01", "[]");
+        fs::write(
+            dir.path().join("01-02-PLAN.md"),
+            "---\nphase: 1\ndepends_on:\n- 01-01\n---\n",
+        )
+        .unwrap();
+        write_summary(dir.path(), "01-01", "halted");
+        let inf = infer_disk_status(dir.path());
+        assert_eq!(blocked_of(&inf, "01-02"), Some(&["01-01".to_string()][..]));
     }
 
     #[test]

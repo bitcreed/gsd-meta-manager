@@ -487,7 +487,7 @@ pub fn sweep_stale_temps(run_dir: &Path, older_than: Duration) -> std::io::Resul
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod imp {
     use std::fs::{File, OpenOptions};
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -500,7 +500,7 @@ mod imp {
         DIRECTION_FILE, SPLICE_TRIES, TEMP_PREFIX,
     };
     use crate::error::LockError;
-    use crate::state_reader::driver_frontmatter::DIRECTION_READ_MAX_BYTES;
+    use crate::state_reader::driver_frontmatter::{read_run_file_capped, DIRECTION_READ_MAX_BYTES};
 
     /// Test-only seam: a per-thread callback fired at the instants of the
     /// exchange-verify loop where a human save can race the splice, so a unit
@@ -576,7 +576,7 @@ mod imp {
         Ok(Seen {
             dev: meta.dev(),
             ino: meta.ino(),
-            bytes: read_run_file(path).ok(),
+            bytes: read_run_file_capped(path).ok(),
         })
     }
 
@@ -596,29 +596,6 @@ mod imp {
         DirectionError::Io {
             detail: format!("{context}: {err}"),
         }
-    }
-
-    /// Read a whole run-directory file through the guarded open, bounded to
-    /// [`DIRECTION_READ_MAX_BYTES`] (the cap the display reader enforces): no
-    /// symlink is followed, a FIFO opens non-blocking and is refused as not a
-    /// regular file, and a file over the cap is `InvalidData` "larger than 1 MiB"
-    /// (checked on the open handle, then again on a `take(CAP + 1)` read in case it
-    /// grew), so a planted entry can neither park the caller under the lock nor
-    /// make it allocate without bound (T-30-04, 30-REVIEW WR-09).
-    fn read_run_file(path: &Path) -> std::io::Result<Vec<u8>> {
-        let too_big =
-            || std::io::Error::new(std::io::ErrorKind::InvalidData, "file is larger than 1 MiB");
-        let file = crate::state_reader::driver_frontmatter::open_run_file(path)?;
-        if file.metadata()?.len() > DIRECTION_READ_MAX_BYTES {
-            return Err(too_big());
-        }
-        let mut bytes = Vec::new();
-        file.take(DIRECTION_READ_MAX_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > DIRECTION_READ_MAX_BYTES {
-            return Err(too_big());
-        }
-        Ok(bytes)
     }
 
     pub(super) fn splice(run_dir: &Path, fm: &str) -> Result<SpliceReport, DirectionError> {
@@ -862,7 +839,10 @@ mod imp {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(5 * u64::from(attempt)));
             }
-            let bytes = match read_run_file(&target) {
+            // Guarded and capped: a planted entry (a link, a FIFO, an oversized file)
+            // can neither park this loop under the lock nor make it allocate without
+            // bound.
+            let bytes = match read_run_file_capped(&target) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Ok(SpliceOutcome::NoDirection)
