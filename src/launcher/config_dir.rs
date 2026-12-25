@@ -29,12 +29,14 @@
 //!   another config dir, `--settings` or `--setting-sources` cannot shed them. The
 //!   per-run `settings.json` then carries no driverctl entry (no hook fires twice).
 //!   A degraded run has no `/etc` to bind, so it keeps the gate in `settings.json`
-//!   with the deny list and writes no managed file. The host administrator's own
-//!   `/etc/claude-code` policy is merged in, never hidden ([`read_host_managed`]),
-//!   except that a host `hooks` or `permissions` value of the wrong shape is dropped
-//!   (a non-object block, or a nested event, matcher entry, permission list or
-//!   permission setting of the wrong shape; 28 WR-08, 30 WR-13), so it cannot
-//!   displace the gate;
+//!   with the deny list and writes no managed file. The managed folder replaces the
+//!   host's own `/etc/claude-code`, so the administrator's policy is carried over:
+//!   his managed settings are merged in ([`read_host_managed`]), except that a host
+//!   `hooks` or `permissions` value of the wrong shape is dropped (a non-object
+//!   block, or a nested event, matcher entry, permission list or permission setting
+//!   of the wrong shape; 28 WR-08, 30 WR-13), so it cannot displace the gate; his
+//!   `CLAUDE.md` and `managed-mcp.json` are copied, the latter without the `env` and
+//!   `headers` of its servers. Any other file there does not reach the sandbox;
 //! * a minimal `.claude.json` (`hasCompletedOnboarding`), only when absent;
 //! * a `bin/driverctl` shim that sets `DRIVERCTL_SOCK` to the run's socket and execs
 //!   this binary (hand-off 8), so the master prompt's `driverctl log ...` runs
@@ -87,6 +89,11 @@ pub const MANAGED_SUBDIR: &str = "managed";
 
 /// The managed settings file inside [`MANAGED_SUBDIR`].
 pub const MANAGED_FILE: &str = "managed-settings.json";
+
+/// The administrator's instructions and MCP servers beside [`MANAGED_FILE`]. A
+/// managed-mcp.json also restricts the project's own servers.
+const MANAGED_INSTRUCTIONS: &str = "CLAUDE.md";
+const MANAGED_MCP_FILE: &str = "managed-mcp.json";
 
 /// Where Claude Code reads managed settings on Linux, on the host and inside the sandbox.
 pub const HOST_MANAGED_DIR: &str = "/etc/claude-code";
@@ -212,7 +219,7 @@ pub struct SeedSpec {
     /// `/etc/claude-code`) instead of `settings.json`.
     pub managed: bool,
     /// The host's managed-settings directory ([`HOST_MANAGED_DIR`] in production),
-    /// merged into the per-run managed file.
+    /// merged and copied into the per-run managed folder.
     pub host_managed_dir: PathBuf,
     /// The `$HOME` entries the sandbox re-binds (`HomeSetup::keep_roots`): a user hook
     /// survives into the per-run settings only when every `$HOME` path it names lies
@@ -953,6 +960,105 @@ pub fn read_host_managed(dir: &Path) -> io::Result<Vec<Value>> {
     Ok(docs)
 }
 
+/// A file of the host's managed folder that a sandboxed run gets a copy of: its name
+/// and its content, `None` when the host has none.
+type ManagedCopy = (&'static str, Option<Vec<u8>>);
+
+/// The host's [`MANAGED_INSTRUCTIONS`] and [`MANAGED_MCP_FILE`] under `dir`, read by
+/// name: any other file there stays outside, because nobody checked what it holds.
+///
+/// Only a file that does not exist counts as none. Any other fault, and an MCP file
+/// that is not a JSON object, is an error naming the file: the run would otherwise
+/// start without the administrator's policy.
+fn read_host_managed_files(dir: &Path) -> io::Result<[ManagedCopy; 2]> {
+    let read = |name: &str| match fs::read(dir.join(name)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("host managed file {}: {e}", dir.join(name).display()),
+        )),
+    };
+    let mcp = read(MANAGED_MCP_FILE)?
+        .map(|bytes| {
+            mcp_file_for_sandbox(&bytes).map_err(|why| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "host managed MCP file {} is not a JSON object ({why}); a run would \
+                         miss its restrictions, so the launch is refused",
+                        dir.join(MANAGED_MCP_FILE).display()
+                    ),
+                )
+            })
+        })
+        .transpose()?;
+    Ok([
+        (MANAGED_INSTRUCTIONS, read(MANAGED_INSTRUCTIONS)?),
+        (MANAGED_MCP_FILE, mcp),
+    ])
+}
+
+/// The host's managed-mcp.json without the `env` and `headers` of its servers: both
+/// can hold credentials, and the driver can read the copy. The list of servers, which
+/// is the restriction, stays. An `mcpServers` that is no object names no server and
+/// is emptied, so it cannot carry such a value in either.
+fn mcp_file_for_sandbox(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut doc = match serde_json::from_slice::<Value>(bytes) {
+        Ok(Value::Object(doc)) => doc,
+        Ok(_) => return Err("another JSON value".to_owned()),
+        Err(e) => return Err(e.to_string()),
+    };
+    match doc.get_mut("mcpServers") {
+        Some(Value::Object(servers)) => {
+            for server in servers.values_mut() {
+                if let Value::Object(server) = server {
+                    server.remove("env");
+                    server.remove("headers");
+                }
+            }
+        }
+        Some(other) => *other = json!({}),
+        None => {}
+    }
+    serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())
+}
+
+/// What the managed tier of a bwrap-scope run holds: the rendered settings and the
+/// copies of the host's other policy files.
+struct ManagedTier {
+    settings: Value,
+    copies: [ManagedCopy; 2],
+}
+
+impl ManagedTier {
+    /// Read the host's policy under `dir`; `settings` renders its documents. Writes
+    /// nothing, so an unusable file refuses the launch before anything is created.
+    fn read(dir: &Path, settings: impl FnOnce(&[Value]) -> Value) -> io::Result<Self> {
+        Ok(ManagedTier {
+            settings: settings(&read_host_managed(dir)?),
+            copies: read_host_managed_files(dir)?,
+        })
+    }
+
+    /// Write the tier into `dir`, and remove a copy whose original is gone.
+    fn write(&self, dir: &Path) -> io::Result<()> {
+        create_private_dir(dir)?;
+        write_json(&dir.join(MANAGED_FILE), &self.settings)?;
+        for (name, content) in &self.copies {
+            let path = dir.join(name);
+            match content {
+                Some(content) => write_atomic(&path, content, 0o600)?,
+                None => match fs::remove_file(&path) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The per-run settings from the host's `settings.json` ([`settings_transform_in`]).
 ///
 /// `home` is given on its own: `host_claude_dir` may be `$CLAUDE_CONFIG_DIR`, so it
@@ -980,12 +1086,12 @@ fn write_json(path: &Path, value: &Value) -> io::Result<()> {
 }
 
 /// What a driver run and a one-off run have in common: the private directories, the
-/// host links, the managed file (`managed`, for a bwrap-scope run), `settings.json`
+/// host links, the managed tier (`managed`, for a bwrap-scope run), `settings.json`
 /// and the onboarding file. The callers add only their own shims.
 fn seed_common(
     config_dir: &Path,
     host_claude_dir: &Path,
-    managed: Option<&Value>,
+    managed: Option<&ManagedTier>,
     settings: &Value,
 ) -> io::Result<()> {
     create_private_dir(&config_dir.join("bin"))?;
@@ -999,9 +1105,7 @@ fn seed_common(
     }
 
     if let Some(managed) = managed {
-        let dir = config_dir.join(MANAGED_SUBDIR);
-        create_private_dir(&dir)?;
-        write_json(&dir.join(MANAGED_FILE), managed)?;
+        managed.write(&config_dir.join(MANAGED_SUBDIR))?;
     }
     write_json(&config_dir.join("settings.json"), settings)?;
 
@@ -1028,11 +1132,10 @@ pub fn seed(spec: &SeedSpec) -> io::Result<()> {
             ),
         ),
     };
-    // The host policy is read first: an unparseable file refuses the launch before
-    // anything is created.
     let managed = if spec.managed {
-        let host = read_host_managed(&spec.host_managed_dir)?;
-        Some(managed_settings(&gate, &host))
+        Some(ManagedTier::read(&spec.host_managed_dir, |host| {
+            managed_settings(&gate, host)
+        })?)
     } else {
         None
     };
@@ -1093,7 +1196,7 @@ pub struct OneoffSeedSpec {
     pub report_dir: PathBuf,
     /// True for a bwrap-scope run: the deny list goes to `<cfg>/managed`.
     pub managed: bool,
-    /// The host's managed-settings directory, merged into the per-run managed file.
+    /// The host's managed-settings directory; see [`SeedSpec::host_managed_dir`].
     pub host_managed_dir: PathBuf,
     /// The `$HOME` entries the sandbox re-binds; empty keeps no user hook.
     pub keep_roots: Vec<PathBuf>,
@@ -1115,8 +1218,10 @@ pub fn seed_oneoff(spec: &OneoffSeedSpec) -> io::Result<()> {
         &spec.keep_roots,
     );
     let managed = if spec.managed {
-        let host = read_host_managed(&spec.host_managed_dir)?;
-        Some(managed_settings_without_gate(&host))
+        Some(ManagedTier::read(
+            &spec.host_managed_dir,
+            managed_settings_without_gate,
+        )?)
     } else {
         if let Value::Object(settings) = &mut settings {
             add_deny_list(settings);

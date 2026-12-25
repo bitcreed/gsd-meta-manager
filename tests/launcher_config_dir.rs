@@ -15,8 +15,8 @@ use chrono::Utc;
 use gsd_meta_manager::launcher::auth::{resolve_launch_token_in, TokenSource};
 use gsd_meta_manager::launcher::config_dir::{
     hook_command, hook_is_kept, managed_settings, read_host_managed, run_state_dir_in, seed,
-    settings_transform, GateCommands, SeedSpec, DENY_TOOLS, DROPPED_SETTINGS_KEYS, LINK_FROM_HOST,
-    MANAGED_FILE, MANAGED_SUBDIR,
+    seed_oneoff, settings_transform, GateCommands, OneoffSeedSpec, SeedSpec, DENY_TOOLS,
+    DROPPED_SETTINGS_KEYS, LINK_FROM_HOST, MANAGED_FILE, MANAGED_SUBDIR,
 };
 use gsd_meta_manager::launcher::sandbox::child_env;
 use serde_json::{json, Value};
@@ -1058,6 +1058,124 @@ fn an_unparseable_host_managed_file_refuses() {
     fs::write(host_dir.join("managed-settings.d/10-bad.json"), "[]").unwrap();
     let err = read_host_managed(&host_dir).unwrap_err();
     assert!(err.to_string().contains("10-bad.json"), "{err}");
+
+    // So is the MCP file, and an empty one holds no restriction to copy.
+    for body in ["[]", "{", ""] {
+        let root = TempDir::new().unwrap();
+        let host_dir = root.path().join("etc-claude-code");
+        fs::create_dir_all(&host_dir).unwrap();
+        let file = host_dir.join("managed-mcp.json");
+        fs::write(&file, body).unwrap();
+        for (cfg, seed_run) in both_seeders(root.path(), &host_dir, true) {
+            let err = seed_run().unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{body:?}");
+            assert!(
+                err.to_string().contains(&file.display().to_string()),
+                "{err}"
+            );
+            assert!(!cfg.exists(), "{body:?}: a refused launch writes nothing");
+        }
+    }
+}
+
+/// A driver run and a one-off run as `(config dir, seed)`, over the same host folder.
+type Seeder = Box<dyn Fn() -> std::io::Result<()>>;
+fn both_seeders(root: &Path, host_managed: &Path, managed: bool) -> [(PathBuf, Seeder); 2] {
+    let mut driver = spec_in(root);
+    driver.managed = managed;
+    driver.host_managed_dir = host_managed.to_path_buf();
+    let oneoff = OneoffSeedSpec {
+        config_dir: root.join("oneoff-cfg"),
+        host_claude_dir: driver.host_claude_dir.clone(),
+        host_home: driver.host_home.clone(),
+        binary: driver.binary.clone(),
+        report_dir: root.join("report"),
+        managed,
+        host_managed_dir: host_managed.to_path_buf(),
+        keep_roots: Vec::new(),
+    };
+    [
+        (
+            driver.config_dir.clone(),
+            Box::new(move || seed(&driver)) as Seeder,
+        ),
+        (
+            oneoff.config_dir.clone(),
+            Box::new(move || seed_oneoff(&oneoff)) as Seeder,
+        ),
+    ]
+}
+
+#[test]
+fn the_hosts_managed_instructions_and_mcp_file_reach_the_sandbox() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const TOKEN: &str = "fake-mcp-token-0123";
+    let root = TempDir::new().unwrap();
+    let host = root.path().join("etc-claude-code");
+    fs::create_dir_all(&host).unwrap();
+    let instructions = "# House rules\n\nNo force pushes.\n";
+    let write_host_files = || {
+        fs::write(host.join("CLAUDE.md"), instructions).unwrap();
+        fs::write(
+            host.join("managed-mcp.json"),
+            json!({"mcpServers": {
+                "local": {"command": "srv", "args": ["-v"], "env": {"KEY": TOKEN}},
+                "remote": {"type": "http", "url": "https://mcp.example", "headers": {"Authorization": TOKEN}}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(host.join("notes.txt"), "not policy").unwrap();
+    };
+
+    for (cfg, seed_run) in both_seeders(root.path(), &host, true) {
+        write_host_files();
+        seed_run().unwrap();
+        let managed = cfg.join(MANAGED_SUBDIR);
+        assert_eq!(
+            fs::read_to_string(managed.join("CLAUDE.md")).unwrap(),
+            instructions
+        );
+        assert_eq!(
+            read_json(&managed.join("managed-mcp.json")),
+            json!({"mcpServers": {
+                "local": {"command": "srv", "args": ["-v"]},
+                "remote": {"type": "http", "url": "https://mcp.example"}
+            }})
+        );
+        for name in ["CLAUDE.md", "managed-mcp.json"] {
+            let mode = fs::metadata(managed.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+        assert!(!managed.join("notes.txt").exists());
+        let mut files = Vec::new();
+        regular_files(&cfg, &mut files);
+        assert!(!files.is_empty());
+        for file in files {
+            let text = String::from_utf8_lossy(&fs::read(&file).unwrap()).into_owned();
+            assert!(!text.contains(TOKEN), "{}", file.display());
+        }
+
+        // What the administrator removed is gone after the next launch.
+        fs::remove_file(host.join("CLAUDE.md")).unwrap();
+        fs::remove_file(host.join("managed-mcp.json")).unwrap();
+        seed_run().unwrap();
+        assert!(managed.join(MANAGED_FILE).exists());
+        assert!(!managed.join("CLAUDE.md").exists());
+        assert!(!managed.join("managed-mcp.json").exists());
+    }
+
+    // A run without a sandbox reads the host's own folder.
+    write_host_files();
+    let plain = root.path().join("plain");
+    for (cfg, seed_run) in both_seeders(&plain, &host, false) {
+        seed_run().unwrap();
+        assert!(!cfg.join(MANAGED_SUBDIR).exists());
+    }
 }
 
 #[test]
