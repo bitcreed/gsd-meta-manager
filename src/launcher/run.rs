@@ -72,7 +72,7 @@ use super::egress::{
 };
 use super::gate::{new_tripped, trip, tripped_cap, CapGate, Tripped};
 use super::home::HomeSetup;
-use super::host::{decide, detect, protections_absent, Posture};
+use super::host::{decide, detect, protections_absent, Posture, DETECT_BUDGET};
 use super::host_dirs::HostDirs;
 use super::outcome::{self, LaunchEnd, StreamAccumulator, StreamSummary, Verdict};
 use super::process::{
@@ -128,9 +128,12 @@ const CHILD_EXIT_WAIT: Duration = Duration::from_secs(5);
 const CHILD_POLL: Duration = Duration::from_millis(100);
 
 /// How long [`launch_detached`] waits for the daemon to hold the run lock. The daemon
-/// probes the host first, so this is longer than its slowest probe may take.
-pub(crate) const DETACH_BUDGET: Duration = Duration::from_secs(30);
-const _: () = assert!(DETACH_BUDGET.as_secs() > super::host::CLAUDE_BUDGET.as_secs());
+/// probes the host first and retries the lock, so this is longer than both can take
+/// together. A daemon that exits is reported at once: only one that hangs waits this long.
+pub(crate) const DETACH_BUDGET: Duration = Duration::from_secs(60);
+const _: () = assert!(
+    DETACH_BUDGET.as_millis() > DETECT_BUDGET.as_millis() + ACQUIRE_RETRY_BUDGET.as_millis()
+);
 
 /// How often [`launch_detached`] looks at the daemon while it waits.
 pub(crate) const DETACH_POLL: Duration = Duration::from_millis(100);

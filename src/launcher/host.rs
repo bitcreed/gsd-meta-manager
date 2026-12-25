@@ -52,6 +52,12 @@ const PROBE_BUDGET: Duration = Duration::from_secs(5);
 /// the other probes, and without an answer nothing launches.
 pub(crate) const CLAUDE_BUDGET: Duration = Duration::from_secs(20);
 
+/// The longest [`detect`] can take: `bwrap`, `bwrap --version`, the overlay probe,
+/// `systemd-run` and `systemctl` at [`PROBE_BUDGET`] each, one after another, and then
+/// `claude --version`.
+pub(crate) const DETECT_BUDGET: Duration =
+    PROBE_BUDGET.saturating_mul(5).saturating_add(CLAUDE_BUDGET);
+
 /// The names [`HostCaps::missing`] uses.
 pub const MISSING_BWRAP: &str = "bwrap";
 pub const MISSING_SYSTEMD_RUN: &str = "systemd-run";
