@@ -651,6 +651,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261223-oak | Fix the 11 verified review findings in src/state_reader (review findings set 17) | 2026-12-24 | b44b1ae8 | .planning/quick/261223-oak-fix-the-11-verified-review-findings-in-src-state-reader-revi |
 | 261224-098 | Fix the 9 verified review findings in src/state_reader (review findings set 19) | 2026-12-24 | 17894022 | .planning/quick/261224-098-fix-the-9-verified-review-findings-in-src-state-reader-revie |
 | 261224-jhf | Fix the 13 verified review findings in several folders (review findings set 01) | 2026-12-24 | 48f0cdfd | .planning/quick/261224-jhf-fix-the-13-verified-review-findings-in-several-folders-revie |
+| 261224-jhm | Fix the 12 verified review findings in src/launcher (review findings set 11) | 2026-12-24 | 558d0e3b | .planning/quick/261224-jhm-fix-the-12-verified-review-findings-in-src-launcher-review-f |
 
 ## Deferred Items
 

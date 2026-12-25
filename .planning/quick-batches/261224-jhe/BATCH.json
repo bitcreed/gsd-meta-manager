@@ -4,7 +4,7 @@
   "created_at": "2026-12-24T19:01:41.862Z",
   "options": {},
   "base_revision": "dcded044e2a83003ec0017846b2ee0210400ded3",
-  "head_revision": "48f0cdfdc66616deb7755d130c79de4ae27db05c",
+  "head_revision": "558d0e3b69fd29cc7ae617c9aef73b0432a43a7a",
   "items": [
     {
       "quick_id": "261224-jhf",
@@ -150,7 +150,7 @@
       "quick_id": "261224-jhm",
       "client_id": null,
       "description": "Fix the 12 verified review findings in src/launcher (review findings set 11)",
-      "status": "pending",
+      "status": "complete",
       "depends_on": [],
       "planned_files": [],
       "directory": null,
@@ -159,7 +159,7 @@
       "dispatched_branch": null,
       "dispatched_base": null,
       "wave": 0,
-      "commit": null,
+      "commit": "558d0e3b",
       "failure_reason": null,
       "planned": false,
       "merged": false,
