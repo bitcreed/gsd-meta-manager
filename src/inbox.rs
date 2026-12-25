@@ -2223,7 +2223,12 @@ mod tests {
 
     #[test]
     fn the_same_stale_phase_in_two_projects_is_two_phases() {
-        let old = || vec![fresh(group(Lane::Test), "3", Some(200))];
+        // Work in two lanes, so that neither the entries (4) nor the phase numbers (1)
+        // give the right count.
+        let old = || {
+            let stale = |lane| fresh(group(lane), "3", Some(200));
+            vec![stale(Lane::Test), stale(Lane::Fix)]
+        };
         let fleet = [named("alpha", old()), named("beta", old())];
         let filters = Filters::default();
         for text in [

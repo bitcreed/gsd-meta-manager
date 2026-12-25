@@ -1675,20 +1675,16 @@ mod tests {
         acknowledged.acknowledged = true;
         let mut two = empty("gaps_found");
         two.items = vec![human("1"), human("2")];
-        for (f, fix) in [
-            (unreadable, 1),
-            (empty("gaps_found"), 1),
-            (two, 2),
-            (acknowledged, 0),
-        ] {
-            let d = digest(vec![f.clone()]);
-            assert_eq!(d.groups.len(), 1, "{f:?}");
-            assert_eq!(d.archived.fix, fix, "{f:?}");
-            assert_eq!(d.archived.total(), fix, "{f:?}");
-        }
+        let fix = [unreadable, empty("gaps_found"), two, acknowledged].map(|f| {
+            let d = digest(vec![f]);
+            assert_eq!(d.groups.len(), 1);
+            assert_eq!(d.archived.total(), d.archived.fix);
+            d.archived.fix
+        });
         let mut context = context_file(CONTEXT, old, &[]);
         context.unreadable = Some(Unreadable::Io);
-        assert_eq!(digest_of_context(vec![context]).archived.decide, 1);
+        let decide = digest_of_context(vec![context]).archived.decide;
+        assert_eq!((fix, decide), ([1, 1, 2, 0], 1));
     }
 
     #[test]
