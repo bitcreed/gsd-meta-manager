@@ -2047,9 +2047,10 @@ mod tests {
     fn launcher_launch_every_numeric_field_is_judged_by_the_launch_parser() {
         // field index, bad text, good text, check
         let (mut screen, mut ctx, _rx) = form_screen(LaunchKind::Launch, LaunchForm::fresh());
-        let cases: [(usize, &str, &str); 4] = [
+        let cases: [(usize, &str, &str); 5] = [
             (2, "-1", "7"),
-            (3, "ten", "12"),
+            (3, "ten", "11"),
+            (3, "0", "12"),
             (4, "nan", "45"),
             (5, "1.5", "3"),
         ];

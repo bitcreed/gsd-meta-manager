@@ -228,25 +228,17 @@ printf '%s\n' '{"type":"result","subtype":"success"}'
 }
 
 #[test]
-fn limit_zero_denies_the_first_dispatch() {
+fn a_zero_dispatch_cap_is_a_usage_error() {
     let fx = Fixture::new();
-    fx.write_scenario(
-        r#"
-driverctl log start --mode headless --loop-mode loop
-printf '%s' '{"hook_event_name":"PreToolUse","tool_name":"Task","session_id":"s1","tool_input":{"prompt":"x"}}' | driverctl hook > "$FAKE_CLAUDE_DIR/hook_1.txt"
-driverctl log end --reason stop
-printf '%s\n' '{"type":"result","subtype":"success"}'
-"#,
-    );
+    fx.write_scenario(WELL_MANNERED_SCENARIO);
     let out = fx.launch(&["--cap-dispatches", "0"]);
-    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(
-        fx.recorded("hook_1.txt")
-            .contains("LAUNCHER CAP: dispatch cap reached (0/0)"),
+        stderr(&out).contains("--cap-dispatches"),
         "{}",
-        fx.recorded("hook_1.txt")
+        stderr(&out)
     );
-    assert_eq!(fx.state_json()["hook_dispatches"], 0);
+    assert!(!run_lock_path(&fx.run_dir).exists());
 }
 
 #[test]
