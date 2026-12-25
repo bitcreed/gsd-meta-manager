@@ -2604,7 +2604,9 @@ impl App {
             }
             other => {
                 self.edit_sessions.remove(&temp);
-                if let Some((text, is_error)) = edit_done_message(other, &temp) {
+                if let Some((text, is_error)) =
+                    edit_done_message(other, &temp, self.run_is_live(alias, run_id))
+                {
                     if is_error {
                         self.ctx.error_message = Some(text);
                     } else {
@@ -2625,6 +2627,16 @@ impl App {
         self.needs_redraw = true;
     }
 
+    /// Whether a driver runs `run_id`, as far as the last listing knows. A run that is
+    /// not listed or could not be read counts as not running.
+    fn run_is_live(&self, alias: &str, run_id: &str) -> bool {
+        let cache = self.ctx.view_cache.get(alias);
+        cache
+            .and_then(|cache| cache.launcher_runs.iter().find(|(id, _)| id == run_id))
+            .and_then(|(_, entry)| entry.as_ref().ok())
+            .is_some_and(|view| crate::ui::screens::driver_run::is_live(&view.derived))
+    }
+
     /// Show a finished steering write and schedule the re-read that makes the header
     /// show it (30-04, D-05, D-28).
     ///
@@ -2639,21 +2651,7 @@ impl App {
         outcome: &crate::driver::steer::SteerOutcome,
     ) {
         use crate::driver::steer::SteerOp;
-        let live = self
-            .ctx
-            .view_cache
-            .get(alias)
-            .and_then(|cache| {
-                cache
-                    .launcher_runs
-                    .iter()
-                    .find(|(listed, _)| listed == run_id)
-            })
-            .is_some_and(|(_, entry)| {
-                entry
-                    .as_ref()
-                    .is_ok_and(|view| crate::ui::screens::driver_run::is_live(&view.derived))
-            });
+        let live = self.run_is_live(alias, run_id);
         // The rule the LOG recorded for an answered item, valid only while the cached
         // tail is for this very run (D-16).
         let park_rule = match op {
@@ -9646,7 +9644,7 @@ mod tests {
         app.update(steered);
         assert_eq!(
             app.ctx.status_message.clone().expect("a status message").0,
-            "I-03: hold set to false. The driver re-reads it before its next dispatch."
+            "I-03 off hold. It applies at the next launch ([R])."
         );
         let text = std::fs::read_to_string(run_dir.join("DIRECTION.md")).unwrap();
         let items =
@@ -9735,9 +9733,39 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn launcher_edit_e_hands_the_body_only_temp_to_the_editor_and_applies_a_clean_save() {
+        clean_save(
+            false,
+            "DIRECTION.md updated. It applies at the next launch ([R]).",
+        )
+        .await;
+        clean_save(
+            true,
+            "DIRECTION.md updated. The driver re-reads it before its next dispatch.",
+        )
+        .await;
+    }
+
+    /// Edit and save a clean body, `live` with the run lock held, and expect `status`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn clean_save(live: bool, status: &str) {
+        use crate::driver::lock::{acquire_at, run_lock_path};
+        use crate::state_reader::driver_frontmatter::{parse_driver_frontmatter, RunStatus};
         let dir = tempfile::tempdir().expect("temp dir");
-        let (mut app, mut rx, run_dir, block) = edit_fixture(dir.path()).await;
+        let (mut app, mut rx, run_dir, mut block) = edit_fixture(dir.path()).await;
         let clean = crate::driver::steer::tests::clean_body();
+        let _lock = live.then(|| {
+            let mut frontmatter = parse_driver_frontmatter(&block).expect("the block parses");
+            frontmatter.status = RunStatus::Running;
+            block = frontmatter.emit();
+            let text = format!("{block}{clean}");
+            std::fs::write(run_dir.join("DIRECTION.md"), text).expect("DIRECTION.md");
+            acquire_at(&run_lock_path(&run_dir), LAUNCHER_RUN, std::process::id())
+                .expect("the test takes the run lock")
+        });
+        if live {
+            app.update(run_file_change(dir.path(), "DIRECTION.md"));
+            deliver_launcher_refresh(&mut app, &mut rx).await;
+        }
 
         let temp = open_the_editor(&mut app, &mut rx).await;
         assert_eq!(temp, edit_temp(dir.path()));
@@ -9753,10 +9781,7 @@ mod tests {
         let done = next_matching(&mut rx, |a| matches!(a, Action::DriverEditDone { .. })).await;
         app.update(done);
 
-        assert_eq!(
-            app.ctx.status_message.clone().expect("status").0,
-            "DIRECTION.md updated. The driver re-reads it before its next dispatch."
-        );
+        assert_eq!(app.ctx.status_message.clone().expect("status").0, status);
         let text = std::fs::read_to_string(run_dir.join("DIRECTION.md")).unwrap();
         let (fm, body) = crate::driver::direction::split_frontmatter(&text);
         assert_eq!(fm, Some(block.as_str()), "the tool block is byte-identical");
