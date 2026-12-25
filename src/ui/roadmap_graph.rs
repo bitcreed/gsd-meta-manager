@@ -337,8 +337,8 @@ pub struct ListNode<'a> {
     /// The caller's done/current decision (D-B12).
     pub marker: PhaseMarker,
     /// Implementation finished, independent of the current marker; from
-    /// `state_reader::phase_is_done`. The band and model `done` counts read
-    /// this rather than the marker, because a phase that is both finished and
+    /// `state_reader::phase_is_done`. The band's `done` count reads this
+    /// rather than the marker, because a phase that is both finished and
     /// current draws `*` yet still counts as done — which is what keeps the
     /// active band's count equal to the Roadmap header's
     /// (`ProjectState::phase_progress`). It also satisfies the phases that
@@ -558,12 +558,6 @@ pub struct RoadmapModel {
     pub bands: Vec<BandFacts>,
     /// Active and ready phases, list order (D-A06).
     pub start_now: Vec<usize>,
-    /// The last wave of ANY roadmap in the model. A model that holds a
-    /// workstream's phases too has one wave count per roadmap: use
-    /// [`RoadmapModel::max_wave_of`] for the "of M" of a phase's own.
-    pub max_wave: usize,
-    pub done: usize,
-    pub total: usize,
     /// At most one bounded cycle line (WR-01).
     pub notes: Vec<String>,
     /// The ids are custom or bracket ids as the project writes them (phase 40
@@ -649,8 +643,8 @@ enum LaneKind {
     Band(usize),
     /// The placeholder row under an empty workstream band.
     NoPhases(usize),
-    /// A fork or merge belonging to this node's row.
-    Connector(usize),
+    /// A fork or merge between lanes.
+    Connector,
     /// A node on a lane.
     Phase(usize, usize),
 }
@@ -862,7 +856,7 @@ fn assign_lanes(seq: &[Slot], reduced: &ParentLists, glyphs: &[&str]) -> Vec<Lan
                 if !rest.is_empty() {
                     let (lanes, links) = connector_row(&active, first, rest, false);
                     out.push(LaneRow {
-                        kind: LaneKind::Connector(u),
+                        kind: LaneKind::Connector,
                         lanes,
                         links,
                     });
@@ -908,7 +902,7 @@ fn assign_lanes(seq: &[Slot], reduced: &ParentLists, glyphs: &[&str]) -> Vec<Lan
                 if !forked.is_empty() {
                     let (lanes, links) = connector_row(&active, lane, &forked, true);
                     out.push(LaneRow {
-                        kind: LaneKind::Connector(u),
+                        kind: LaneKind::Connector,
                         lanes,
                         links,
                     });
@@ -1136,7 +1130,7 @@ pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> Ro
                 lanes: row.lanes,
                 links: row.links,
             },
-            LaneKind::Connector(_) => ListRow::Connector {
+            LaneKind::Connector => ListRow::Connector {
                 lanes: row.lanes,
                 links: row.links,
             },
@@ -1156,9 +1150,6 @@ pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> Ro
             .copied()
             .filter(|&u| matches!(status[u], PhaseStatus::Active | PhaseStatus::Ready))
             .collect(),
-        max_wave: layer.iter().map(|l| l + 1).max().unwrap_or(0),
-        done: nodes.iter().filter(|node| node.done).count(),
-        total: n,
         notes: cycle_note(&cycles).into_iter().collect(),
         phases,
         bands,
@@ -1448,8 +1439,8 @@ impl RoadmapModel {
     }
 
     /// The last wave of the roadmap `facts` belongs to — the `M` of "wave N of
-    /// M". [`Self::max_wave`] spans every roadmap in the model, which is the
-    /// wrong denominator for a workstream's phase.
+    /// M". A model can hold the phases of several workstreams, and each of
+    /// their roadmaps counts its own waves.
     pub fn max_wave_of(&self, facts: &PhaseFacts) -> usize {
         self.phases
             .iter()
@@ -1777,7 +1768,7 @@ mod tests {
         let model = plain(DAILY_VOW);
         let waves: Vec<usize> = model.phases.iter().map(|p| p.wave).collect();
         assert_eq!(waves, vec![1, 2, 3, 4, 5, 5]);
-        assert_eq!(model.max_wave, 5);
+        assert_eq!(model.max_wave_of(&model.phases[0]), 5);
 
         let model = plain(SENTRIQ);
         let waves: Vec<usize> = model.phases.iter().map(|p| p.wave).collect();
@@ -1859,7 +1850,11 @@ mod tests {
         // The external 17 counts as satisfied; 18 is done anyway.
         assert_eq!(facts(&model, "18").external, vec!["17".to_string()]);
         assert_eq!(ids(&model, &model.start_now), vec!["23"]);
-        assert_eq!((model.done, model.total), (5, 6));
+        let done = model
+            .phases
+            .iter()
+            .filter(|p| p.status == PhaseStatus::Done);
+        assert_eq!((done.count(), model.phases.len()), (5, 6));
     }
 
     #[test]
@@ -2671,7 +2666,7 @@ mod tests {
         let model = generated(300, true);
         assert_eq!(model.rows.len(), 300);
         assert!(phase_lanes(&model).iter().all(|&l| l == 0));
-        assert_eq!(model.max_wave, 300);
+        assert_eq!(model.max_wave_of(&model.phases[0]), 300);
         assert_each_phase_once(&model);
     }
 
@@ -3207,7 +3202,6 @@ mod tests {
             model.wave_step(&CursorTarget::Phase("ws-a/1".into()), true),
             None
         );
-        assert_eq!(model.max_wave, 2);
         assert_eq!(model.max_wave_of(&model.phases[0]), 2);
         assert_eq!(model.max_wave_of(&model.phases[3]), 1);
     }
