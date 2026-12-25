@@ -892,9 +892,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_with(dir.path(), &["bad", "good"]);
         app.prepare_first_frame(None);
-        let reader: Reader = Arc::new(|job: &Job| {
-            let first = matches!(job.kind, JobKind::Full { initial: true });
-            assert!(job.alias != "bad" || !first, "a synthetic panic");
+        // Every full parse of `bad` panics until the file change below: the
+        // watcher can report the fixture's own writes and turn the first parse
+        // into a later one.
+        let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reader_broken = broken.clone();
+        let reader: Reader = Arc::new(move |job: &Job| {
+            let full = matches!(job.kind, JobKind::Full { .. });
+            let panics = reader_broken.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(job.alias != "bad" || !full || !panics, "a synthetic panic");
             crate::loader::read_job(job)
         });
         let mut rx = connect(&mut app, reader);
@@ -907,6 +913,9 @@ mod tests {
         assert!(row(&screen, "bad").contains("load failed"), "{screen}");
         assert!(!screen.contains("loading"), "{screen}");
 
+        broken.store(false, std::sync::atomic::Ordering::SeqCst);
+        // Such a report also opens the window that would defer this change to a tick.
+        app.ctx.last_refresh.clear();
         app.update(Action::FileChanged {
             project_path: dir.path().join("bad"),
             changed_path: dir.path().join("bad/.planning/STATE.md"),
