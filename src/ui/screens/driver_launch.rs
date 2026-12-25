@@ -24,6 +24,7 @@ use super::confirm_popup::{
     ConfirmOutcome, ConfirmPopup,
 };
 use super::driver_confirm::dispatch;
+use super::text_prompt::edit_text;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::cli::{launch_defaults, parse_launch_field, DriverLoopMode, LaunchArgs};
@@ -766,9 +767,21 @@ impl LaunchFormScreen {
         ScreenAction::Pop
     }
 
-    fn handle_edit_key(&mut self, code: KeyCode, ctx: &mut AppContext) -> ScreenAction {
+    fn handle_edit_key(
+        &mut self,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        ctx: &mut AppContext,
+    ) -> ScreenAction {
         ctx.needs_redraw = true;
         let field = self.field();
+        let below_cap = |typed: &str, _| typed.chars().count() < 100;
+        if let Some(buffer) = &mut self.editing {
+            if edit_text(buffer, code, modifiers, below_cap) {
+                self.error = None;
+                return ScreenAction::None;
+            }
+        }
         match code {
             KeyCode::Esc => {
                 self.editing = None;
@@ -783,20 +796,6 @@ impl LaunchFormScreen {
                     }
                     Err(copy) => self.error = Some(copy.to_string()),
                 }
-            }
-            KeyCode::Backspace => {
-                if let Some(buffer) = &mut self.editing {
-                    buffer.pop();
-                }
-                self.error = None;
-            }
-            KeyCode::Char(c) => {
-                if let Some(buffer) = &mut self.editing {
-                    if buffer.chars().count() < 100 {
-                        buffer.push(c);
-                    }
-                }
-                self.error = None;
             }
             _ => {}
         }
@@ -1021,13 +1020,13 @@ impl Screen for LaunchFormScreen {
     fn handle_key(
         &mut self,
         code: KeyCode,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
         // While a field is being typed, every key is text or an edit key: `y` and `n`
         // are letters here, never a confirmation (the Defaults-tab input rule).
         if self.editing.is_some() {
-            return self.handle_edit_key(code, ctx);
+            return self.handle_edit_key(code, modifiers, ctx);
         }
         self.refusal = None;
         match code {
@@ -1353,7 +1352,7 @@ impl Screen for SlugInputScreen {
     fn handle_key(
         &mut self,
         code: KeyCode,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
         // The App answered a request with "exists": the input is open again.
@@ -1364,29 +1363,19 @@ impl Screen for SlugInputScreen {
         {
             self.pending = false;
         }
-        let edited = |this: &mut Self, ctx: &mut AppContext| {
-            this.pending = false;
-            if let Some(cache) = ctx.view_cache.get_mut(&this.alias) {
+        let below_cap = |typed: &str, _| typed.chars().count() < SLUG_INPUT_MAX_CHARS;
+        if edit_text(&mut self.buffer, code, modifiers, below_cap) {
+            self.pending = false;
+            if let Some(cache) = ctx.view_cache.get_mut(&self.alias) {
                 cache.new_run_status = None;
             }
             ctx.needs_redraw = true;
-        };
+            return ScreenAction::None;
+        }
         match code {
             KeyCode::Esc => {
                 ctx.needs_redraw = true;
                 ScreenAction::Pop
-            }
-            KeyCode::Backspace => {
-                self.buffer.pop();
-                edited(self, ctx);
-                ScreenAction::None
-            }
-            KeyCode::Char(c) => {
-                if self.buffer.chars().count() < SLUG_INPUT_MAX_CHARS {
-                    self.buffer.push(c);
-                    edited(self, ctx);
-                }
-                ScreenAction::None
             }
             KeyCode::Enter => {
                 // An id that exists is final until the slug changes: the row under the
@@ -3198,6 +3187,23 @@ mod tests {
     fn type_slug(screen: &mut SlugInputScreen, ctx: &mut AppContext, text: &str) {
         for c in text.chars() {
             screen.handle_key(KeyCode::Char(c), KeyModifiers::NONE, ctx);
+        }
+    }
+
+    #[test]
+    fn ctrl_u_empties_the_slug_and_a_form_field_and_another_chord_types_nothing() {
+        let (mut slug, mut ctx, _rx) = slug_screen();
+        type_slug(&mut slug, &mut ctx, "tab");
+        for (chord, left) in [('x', "tab"), ('u', "")] {
+            slug.handle_key(KeyCode::Char(chord), KeyModifiers::CONTROL, &mut ctx);
+            assert_eq!(slug.buffer, left);
+        }
+
+        let (mut form, mut ctx, _rx) = form_screen(LaunchKind::Launch, LaunchForm::fresh());
+        form.editing = Some("sonnet".to_string());
+        for (chord, left) in [('x', "sonnet"), ('u', "")] {
+            form.handle_key(KeyCode::Char(chord), KeyModifiers::CONTROL, &mut ctx);
+            assert_eq!(form.editing.as_deref(), Some(left));
         }
     }
 

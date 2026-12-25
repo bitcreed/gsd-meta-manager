@@ -7,6 +7,7 @@ use super::owner_block;
 use super::owner_row_actions;
 use super::queue_delete_confirm::QueueDeleteConfirmScreen;
 use super::queue_edit::{self, QueueEdit};
+use super::text_prompt::edit_text;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::agents::adapters::ChildAgent;
@@ -4871,14 +4872,14 @@ impl Screen for DetailScreen {
         // ('q', 'x', 'r', etc.) don't trigger their global shortcuts.
         if current_view == DetailSubView::Defaults {
             if let Some(editing_idx) = self.config_text_edit_index(ctx) {
-                return self.handle_text_input_key(code, ctx, editing_idx);
+                return self.handle_text_input_key(code, modifiers, ctx, editing_idx);
             }
             // Filter-input intercept (quick 260922-hdi): while the `/` line
             // has focus every key belongs to it, so a query containing x / d /
             // r / q / a digit never clears a value, flips the edit target,
             // switches the tab or pops the screen (T-HDI-01).
             if self.config_filter_typing(ctx) {
-                return self.handle_config_filter_key(code, ctx);
+                return self.handle_config_filter_key(code, modifiers, ctx);
             }
         }
 
@@ -7575,17 +7576,19 @@ impl DetailScreen {
     /// returns `ScreenAction::None`, and `_` swallows the rest, which is what
     /// keeps x / d / r / q / digits / ? / Left / Right / Tab from reaching
     /// their global arms while the operator types.
-    fn handle_config_filter_key(&self, code: KeyCode, ctx: &mut AppContext) -> ScreenAction {
+    fn handle_config_filter_key(
+        &self,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        ctx: &mut AppContext,
+    ) -> ScreenAction {
         let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
+        if edit_text(&mut cache.defaults_filter, code, modifiers, |_, _| true) {
+            select_first_visible(cache);
+            ctx.needs_redraw = true;
+            return ScreenAction::None;
+        }
         match code {
-            KeyCode::Char(c) => {
-                cache.defaults_filter.push(c);
-                select_first_visible(cache);
-            }
-            KeyCode::Backspace => {
-                cache.defaults_filter.pop();
-                select_first_visible(cache);
-            }
             // Clear and leave; the cursor is an underlying index, so it stays
             // on the row it was on.
             KeyCode::Esc => {
@@ -7632,23 +7635,16 @@ impl DetailScreen {
     fn handle_text_input_key(
         &self,
         code: KeyCode,
+        modifiers: KeyModifiers,
         ctx: &mut AppContext,
         editing_idx: usize,
     ) -> ScreenAction {
+        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
+        if cache.defaults_text_buffer.edit(code, modifiers) {
+            ctx.needs_redraw = true;
+            return ScreenAction::None;
+        }
         match code {
-            KeyCode::Char(c) => {
-                let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                // A CHARACTER the operator typed, never a byte.
-                cache.defaults_text_buffer.push_char(c);
-                ctx.needs_redraw = true;
-            }
-            KeyCode::Backspace => {
-                let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                // Backspace removes a whole CHARACTER — a byte-indexed pop is
-                // the `&sid[..8]` panic family one file over.
-                cache.defaults_text_buffer.pop_char();
-                ctx.needs_redraw = true;
-            }
             KeyCode::Esc => {
                 let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                 cache.defaults_editing = None;
@@ -30485,6 +30481,47 @@ mod tests {
         for leak in ["SECRET-", "Q7Z9", "A1B2", "C3D4", "E5F6", "G7H8", "I9J0"] {
             assert!(!text.contains(leak), "the render leaked {leak:?}:\n{text}");
         }
+    }
+
+    #[test]
+    fn chords_edit_the_config_prompts_and_type_nothing() {
+        use crate::state_reader::config_json::ApiKeySetting;
+        let control = KeyModifiers::CONTROL;
+        let (mut ctx, _) = ctx_on_config_row(sparse_gsd_config(), "mode");
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        type_config_filter(&mut screen, &mut ctx, "work flow");
+        for (chord, left) in [('x', "work flow"), ('w', "work "), ('u', "")] {
+            screen.handle_key(KeyCode::Char(chord), control, &mut ctx);
+            assert_eq!(ctx.view_cache[TEST_ALIAS].defaults_filter, left);
+        }
+
+        let mut config = populated_gsd_config();
+        config.project_code = Some("GMM".to_string());
+        let (mut ctx, idx) = ctx_on_config_row(config, "project_code");
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        assert_eq!(ctx.view_cache[TEST_ALIAS].defaults_editing, Some(idx));
+        for (chord, left) in [('x', "GMM"), ('u', "")] {
+            screen.handle_key(KeyCode::Char(chord), control, &mut ctx);
+            let shown = String::from(ctx.view_cache[TEST_ALIAS].defaults_text_buffer.shown());
+            assert_eq!(shown, left);
+        }
+
+        let mut config = populated_gsd_config();
+        let key = Some(ApiKeySetting::Key("OLD-KEY".to_string()));
+        config.brave_search = key.clone();
+        let (mut ctx, idx) = ctx_on_config_row(config, "brave_search");
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        assert_eq!(ctx.view_cache[TEST_ALIAS].defaults_editing, Some(idx));
+        screen.handle_key(KeyCode::Char('x'), control, &mut ctx);
+        assert_eq!(
+            ctx.view_cache[TEST_ALIAS].defaults_text_buffer.char_count(),
+            0
+        );
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        let config = ctx.view_cache[TEST_ALIAS].defaults_config.as_ref();
+        assert_eq!(config.unwrap().brave_search, key);
     }
 
     /// T-jnf-02 / T-jnf-06, through the REAL `handle_key`: the secret prompt

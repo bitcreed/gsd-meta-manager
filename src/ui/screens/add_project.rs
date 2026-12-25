@@ -1,3 +1,4 @@
+use super::text_prompt;
 use super::{AppContext, Screen, ScreenAction};
 use crate::background::Job;
 use crate::registry;
@@ -42,9 +43,14 @@ impl Screen for AddProjectScreen {
     fn handle_key(
         &mut self,
         code: KeyCode,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
+        if text_prompt::edit_text(&mut ctx.input_buffer, code, modifiers, |_, _| true) {
+            ctx.error_message = None;
+            ctx.needs_redraw = true;
+            return ScreenAction::None;
+        }
         match &self.phase {
             AddPhase::Alias => self.handle_alias_key(code, ctx),
             AddPhase::Path { alias } => {
@@ -100,17 +106,6 @@ impl Screen for AddProjectScreen {
 impl AddProjectScreen {
     fn handle_alias_key(&mut self, code: KeyCode, ctx: &mut AppContext) -> ScreenAction {
         match code {
-            KeyCode::Char(c) => {
-                ctx.input_buffer.push(c);
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
-            KeyCode::Backspace => {
-                ctx.input_buffer.pop();
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
             KeyCode::Enter => {
                 let alias = ctx.input_buffer.trim().to_string();
                 if alias.is_empty() {
@@ -154,17 +149,6 @@ impl AddProjectScreen {
         alias: &str,
     ) -> ScreenAction {
         match code {
-            KeyCode::Char(c) => {
-                ctx.input_buffer.push(c);
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
-            KeyCode::Backspace => {
-                ctx.input_buffer.pop();
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
             KeyCode::Enter => {
                 let path = PathBuf::from(ctx.input_buffer.trim());
                 // The answer is a line on the dashboard this returns to.

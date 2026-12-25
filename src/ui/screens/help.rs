@@ -407,6 +407,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         // documented in the navigation block below.
         row("q / Esc", "Quit / Back"),
         row("Ctrl+C", "Force quit"),
+        row("Ctrl+U/Ctrl+W", "In a text field: clear it / delete the last word"),
         Line::from(""),
         // ── The detail view's navigation model (quick 260926-1t1, D-07): a
         // tab-bar level above each tab's content. Every description is unique

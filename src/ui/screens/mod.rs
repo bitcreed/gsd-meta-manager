@@ -28,6 +28,7 @@ mod queue_edit;
 pub mod session_open;
 pub mod settle_pending;
 pub mod settle_popup;
+mod text_prompt;
 
 /// The render-surface census and its behavioural probe (CR-01).
 ///
@@ -942,10 +943,9 @@ pub fn sanitize_record_lines(raw: &str) -> (Vec<String>, bool) {
 ///
 /// # Character operations, not byte operations
 ///
-/// [`push_char`](Self::push_char) and [`pop_char`](Self::pop_char) are the
-/// `char` family, not the byte family. A byte-indexed edit buffer is the same
-/// shape as the `&sid[..8]` panic round 9 replaced one file over, and it is
-/// asserted over a multibyte edit by
+/// [`edit`](Self::edit) adds and removes whole characters, never bytes. A
+/// byte-indexed edit buffer is the same shape as the `&sid[..8]` panic round 9
+/// replaced one file over, and it is asserted over a multibyte edit by
 /// `tests::the_edit_buffer_pushes_and_pops_whole_characters` rather than assumed
 /// from `String::pop`'s documentation.
 ///
@@ -974,20 +974,14 @@ impl EditBuffer {
         Self(crate::text::Untrusted::from_untrusted_source(raw))
     }
 
-    /// Append one CHARACTER the operator typed.
-    pub fn push_char(&mut self, c: char) {
+    /// Apply a key the operator pressed, by the rules of every text prompt
+    /// ([`text_prompt::edit_text`]). Returns whether it was an editing key, never what
+    /// it changed.
+    pub fn edit(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
         let mut raw = self.0.as_raw_for_logic_only().to_string();
-        raw.push(c);
+        let edited = text_prompt::edit_text(&mut raw, code, modifiers, |_, _| true);
         self.0 = crate::text::Untrusted::from_untrusted_source(raw);
-    }
-
-    /// Remove the last CHARACTER — never the last byte. Returns what was
-    /// removed, or `None` for an empty buffer.
-    pub fn pop_char(&mut self) -> Option<char> {
-        let mut raw = self.0.as_raw_for_logic_only().to_string();
-        let popped = raw.pop();
-        self.0 = crate::text::Untrusted::from_untrusted_source(raw);
-        popped
+        edited
     }
 
     /// Discard the edit (Esc).
@@ -2855,9 +2849,9 @@ mod tests {
 
             // The edit sequence: type two characters, take one back.
             let mut buffer = EditBuffer::seed_from_untrusted_source(hostile.to_string());
-            buffer.push_char('a');
-            buffer.push_char('b');
-            buffer.pop_char();
+            type_char(&mut buffer, 'a');
+            type_char(&mut buffer, 'b');
+            assert!(buffer.edit(KeyCode::Backspace, KeyModifiers::NONE));
             let persisted = buffer.take_raw_for_persistence();
 
             // THE ORACLE: the same edit on the plain `String` the field used to
@@ -2947,6 +2941,10 @@ mod tests {
         );
     }
 
+    fn type_char(buffer: &mut EditBuffer, c: char) {
+        assert!(buffer.edit(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
     /// **Push and pop are CHARACTER operations** (21-30 T1, T-21-30-03).
     ///
     /// A byte-indexed edit buffer is the same family as the `&sid[..8]` panic
@@ -2968,12 +2966,9 @@ mod tests {
             // Round trip: push then pop returns the buffer to where it was.
             let seed = "\u{4e16}\u{754c}cfg";
             let mut buffer = EditBuffer::seed_from_untrusted_source(seed.to_string());
-            buffer.push_char(c);
-            assert_eq!(
-                buffer.pop_char(),
-                Some(c),
-                "popping after pushing {c:?} did not return that character"
-            );
+            type_char(&mut buffer, c);
+            assert_eq!(buffer.char_count(), 6);
+            assert!(buffer.edit(KeyCode::Backspace, KeyModifiers::NONE));
             assert_eq!(
                 buffer.take_raw_for_persistence(),
                 seed,
@@ -2985,13 +2980,13 @@ mod tests {
             // Popping a buffer whose LAST character is multibyte must not
             // panic and must remove the whole character.
             let mut trailing = EditBuffer::seed_from_untrusted_source(format!("cfg{c}"));
-            assert_eq!(trailing.pop_char(), Some(c));
+            trailing.edit(KeyCode::Backspace, KeyModifiers::NONE);
             assert_eq!(trailing.take_raw_for_persistence(), "cfg");
         }
 
-        // An empty buffer pops to `None` rather than panicking.
+        // Nothing to remove is not a panic.
         let mut empty = EditBuffer::default();
-        assert_eq!(empty.pop_char(), None);
+        empty.edit(KeyCode::Backspace, KeyModifiers::NONE);
         assert_eq!(empty.take_raw_for_persistence(), String::new());
     }
 

@@ -4,6 +4,7 @@ use super::delete_confirm::DeleteConfirmScreen;
 use super::detail::DetailScreen;
 use super::driver_run::MarkerClass;
 use super::help::HelpScreen;
+use super::text_prompt::edit_text;
 use super::{AppContext, Screen, ScreenAction, SortMode};
 use crate::app::{
     classify_status, format_workstream_display, project_status_category, DetailSubView,
@@ -732,11 +733,16 @@ impl Screen for NormalScreen {
     fn handle_key(
         &mut self,
         code: KeyCode,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
         if self.searching {
-            return self.handle_search_key(code, ctx);
+            return self.handle_search_key(code, modifiers, ctx);
+        }
+        // No action here has a chord, so Ctrl+D is not `d`.
+        if matches!(code, KeyCode::Char(_)) && !super::owner_actions::is_plain_action_key(modifiers)
+        {
+            return ScreenAction::None;
         }
 
         match code {
@@ -993,30 +999,23 @@ impl Screen for NormalScreen {
 }
 
 impl NormalScreen {
-    fn handle_search_key(&mut self, code: KeyCode, ctx: &mut AppContext) -> ScreenAction {
+    fn handle_search_key(
+        &mut self,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        ctx: &mut AppContext,
+    ) -> ScreenAction {
+        if edit_text(&mut ctx.filter_text, code, modifiers, |_, _| true) {
+            ctx.recompute_filtered_aliases();
+            if !ctx.filtered_aliases.is_empty() {
+                ctx.table_state.select(Some(0));
+            } else {
+                ctx.table_state.select(None);
+            }
+            ctx.needs_redraw = true;
+            return ScreenAction::None;
+        }
         match code {
-            KeyCode::Char(c) => {
-                ctx.filter_text.push(c);
-                ctx.recompute_filtered_aliases();
-                if !ctx.filtered_aliases.is_empty() {
-                    ctx.table_state.select(Some(0));
-                } else {
-                    ctx.table_state.select(None);
-                }
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
-            KeyCode::Backspace => {
-                ctx.filter_text.pop();
-                ctx.recompute_filtered_aliases();
-                if !ctx.filtered_aliases.is_empty() {
-                    ctx.table_state.select(Some(0));
-                } else {
-                    ctx.table_state.select(None);
-                }
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
             KeyCode::Esc => {
                 self.searching = false;
                 ctx.filter_text.clear();
@@ -4680,6 +4679,51 @@ mod tests {
             3,
             "three bytes, one cell: never measure with len"
         );
+    }
+
+    #[test]
+    fn a_chord_on_the_dashboard_runs_no_letter_key() {
+        let mut ctx = ctx_with_aliases(&["alpha", "beta"]);
+        ctx.table_state.select(Some(0));
+        let mut screen = NormalScreen::new();
+        for (key, modifiers) in [
+            ('d', KeyModifiers::CONTROL),
+            ('a', KeyModifiers::CONTROL),
+            ('q', KeyModifiers::CONTROL),
+            ('c', KeyModifiers::ALT),
+        ] {
+            let action = screen.handle_key(KeyCode::Char(key), modifiers, &mut ctx);
+            assert!(matches!(action, ScreenAction::None), "{modifiers:?} {key}");
+        }
+        let action = screen.handle_key(KeyCode::Char('d'), KeyModifiers::NONE, &mut ctx);
+        assert!(matches!(action, ScreenAction::Push(_)));
+    }
+
+    #[test]
+    fn ctrl_u_and_ctrl_w_edit_the_search() {
+        let mut ctx = ctx_with_aliases(&["alpha", "beta"]);
+        let mut screen = NormalScreen::new();
+        screen.searching = true;
+        for key in "beta x".chars() {
+            screen.handle_key(KeyCode::Char(key), KeyModifiers::NONE, &mut ctx);
+        }
+        assert!(ctx.filtered_aliases.is_empty());
+        for (key, filter, shown) in [
+            ('x', "beta x", vec![]),
+            ('w', "beta ", vec![]),
+            ('w', "", vec!["alpha", "beta"]),
+        ] {
+            screen.handle_key(KeyCode::Char(key), KeyModifiers::CONTROL, &mut ctx);
+            assert_eq!(ctx.filter_text, filter);
+            assert_eq!(ctx.filtered_aliases, shown);
+        }
+        ctx.filter_text = "beta".to_owned();
+        ctx.recompute_filtered_aliases();
+        assert_eq!(ctx.filtered_aliases, ["beta"]);
+        screen.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL, &mut ctx);
+        assert_eq!(ctx.filter_text, "");
+        assert_eq!(ctx.filtered_aliases, ["alpha", "beta"]);
+        assert_eq!(ctx.table_state.selected(), Some(0));
     }
 
     #[test]

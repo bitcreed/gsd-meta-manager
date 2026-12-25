@@ -1,4 +1,5 @@
 use super::confirm_popup::{self, ConfirmOutcome, ConfirmPopup};
+use super::text_prompt;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::background::Job;
@@ -57,9 +58,22 @@ impl Screen for CreateProjectScreen {
     fn handle_key(
         &mut self,
         code: KeyCode,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
+        if !matches!(self.phase, CreatePhase::Confirm { .. }) {
+            if text_prompt::edit_text(&mut ctx.input_buffer, code, modifiers, |_, _| true) {
+                ctx.error_message = None;
+                ctx.needs_redraw = true;
+                return ScreenAction::None;
+            }
+            if code == KeyCode::Esc {
+                ctx.input_buffer.clear();
+                ctx.error_message = None;
+                ctx.needs_redraw = true;
+                return ScreenAction::Pop;
+            }
+        }
         match &self.phase {
             CreatePhase::Name => self.handle_name_key(code, ctx),
             CreatePhase::Path { name } => {
@@ -134,17 +148,6 @@ impl Screen for CreateProjectScreen {
 impl CreateProjectScreen {
     fn handle_name_key(&mut self, code: KeyCode, ctx: &mut AppContext) -> ScreenAction {
         match code {
-            KeyCode::Char(c) => {
-                ctx.input_buffer.push(c);
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
-            KeyCode::Backspace => {
-                ctx.input_buffer.pop();
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
             KeyCode::Enter => {
                 let name = ctx.input_buffer.trim().to_string();
                 if name.is_empty() {
@@ -152,7 +155,7 @@ impl CreateProjectScreen {
                     ctx.needs_redraw = true;
                     return ScreenAction::None;
                 }
-                let alias = name.to_lowercase().replace(' ', "-");
+                let alias = alias_for(&name);
                 if ctx.config.projects.contains_key(&alias) {
                     ctx.error_message = Some(format!(
                         "Alias \"{}\" already exists. Choose a different name.",
@@ -167,29 +170,12 @@ impl CreateProjectScreen {
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
-            KeyCode::Esc => {
-                ctx.input_buffer.clear();
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::Pop
-            }
             _ => ScreenAction::None,
         }
     }
 
     fn handle_path_key(&mut self, code: KeyCode, ctx: &mut AppContext, name: &str) -> ScreenAction {
         match code {
-            KeyCode::Char(c) => {
-                ctx.input_buffer.push(c);
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
-            KeyCode::Backspace => {
-                ctx.input_buffer.pop();
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
             KeyCode::Tab => {
                 let typed = ctx.input_buffer.clone();
                 let screens = ctx.background.screen_changes();
@@ -236,12 +222,6 @@ impl CreateProjectScreen {
                     })
                 })
             }
-            KeyCode::Esc => {
-                ctx.input_buffer.clear();
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::Pop
-            }
             _ => ScreenAction::None,
         }
     }
@@ -255,7 +235,7 @@ impl CreateProjectScreen {
     ) -> ScreenAction {
         match self.popup.on_key(code) {
             ConfirmOutcome::Confirm => {
-                let alias = name.to_lowercase().replace(' ', "-");
+                let alias = alias_for(name);
                 let hooks = ctx.config.preferences.hooks.clone();
                 let path_clone = path.to_path_buf();
                 let name_clone = name.to_string();
@@ -345,6 +325,11 @@ fn render_input_footer(frame: &mut Frame, area: Rect, ctx: &AppContext, label: &
     frame.render_widget(Paragraph::new(line), area);
 }
 
+/// The alias a project named `name` is registered under.
+fn alias_for(name: &str) -> String {
+    name.to_lowercase().replace(' ', "-")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,6 +351,20 @@ mod tests {
         type_str(&mut screen, &mut ctx, "/tmp/where");
         assert!(matches!(screen.phase, CreatePhase::Confirm { .. }));
         (screen, ctx)
+    }
+
+    #[test]
+    fn chords_edit_both_fields_and_type_nothing() {
+        let mut ctx = crate::ui::screens::tests::ctx_with_aliases(&["demo"]);
+        let mut screen = CreateProjectScreen::new_name();
+        for next in ["name", ""] {
+            ctx.input_buffer = "one two".to_string();
+            for (key, left) in [('x', "one two"), ('w', "one "), ('u', "")] {
+                screen.handle_key(KeyCode::Char(key), KeyModifiers::CONTROL, &mut ctx);
+                assert_eq!(ctx.input_buffer, left);
+            }
+            type_str(&mut screen, &mut ctx, next);
+        }
     }
 
     #[test]
@@ -405,8 +404,15 @@ mod tests {
         let p = prompt_text(hostile, Path::new("/tmp/a\u{1b}b"));
         assert!(!p.contains('\u{1b}') && !p.contains('\u{9b}'), "got {p:?}");
         assert!(p.starts_with("Create \"") && p.ends_with("? [y/n]"));
-        let (screen, ctx) = confirm_screen(hostile);
+        // The name field refuses such a name, so the phase is built here.
+        let mut screen = CreateProjectScreen::new_name();
+        screen.phase = CreatePhase::Confirm {
+            name: hostile.to_string(),
+            path: PathBuf::from("/tmp/where"),
+        };
+        let ctx = crate::ui::screens::tests::ctx_with_aliases(&["demo"]);
         let text = rows(&screen, &ctx);
+        assert!(text.contains("Create \"ev"), "{text}");
         assert!(!text.contains('\u{1b}') && !text.contains('\u{9b}'));
     }
 

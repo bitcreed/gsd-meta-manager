@@ -20,6 +20,7 @@ use super::confirm_popup::{
     wrapped_rows, ConfirmOutcome, ConfirmPopup,
 };
 use super::driver_confirm::dispatch;
+use super::text_prompt::edit_text;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::driver::steer::{
@@ -483,9 +484,15 @@ impl Screen for AnswerScreen {
     fn handle_key(
         &mut self,
         code: KeyCode,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
+        let below_cap = |typed: &str, _| typed.chars().count() < DIRECTION_ANSWER_MAX_CHARS;
+        if edit_text(&mut self.buffer, code, modifiers, below_cap) {
+            self.error = None;
+            ctx.needs_redraw = true;
+            return ScreenAction::None;
+        }
         match code {
             KeyCode::Enter => {
                 if self.buffer.trim().is_empty() {
@@ -517,20 +524,6 @@ impl Screen for AnswerScreen {
             KeyCode::Esc => {
                 ctx.needs_redraw = true;
                 ScreenAction::Pop
-            }
-            KeyCode::Backspace => {
-                self.buffer.pop();
-                self.error = None;
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
-            KeyCode::Char(c) => {
-                if !self.at_cap() {
-                    self.buffer.push(c);
-                    self.error = None;
-                    ctx.needs_redraw = true;
-                }
-                ScreenAction::None
             }
             _ => ScreenAction::None,
         }
@@ -1112,6 +1105,16 @@ mod tests {
     fn type_into(screen: &mut AnswerScreen, ctx: &mut AppContext, text: &str) {
         for ch in text.chars() {
             screen.handle_key(KeyCode::Char(ch), KeyModifiers::NONE, ctx);
+        }
+    }
+
+    #[test]
+    fn ctrl_u_empties_the_answer_and_another_chord_types_nothing() {
+        let (mut screen, mut ctx, _rx) = answer_screen(None);
+        type_into(&mut screen, &mut ctx, "yes, do");
+        for (chord, left) in [('x', "yes, do"), ('u', "")] {
+            screen.handle_key(KeyCode::Char(chord), KeyModifiers::CONTROL, &mut ctx);
+            assert_eq!(screen.buffer, left);
         }
     }
 
