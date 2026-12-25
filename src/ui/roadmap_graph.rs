@@ -1383,13 +1383,16 @@ impl RoadmapModel {
 
     /// The target a stored cursor resolves to: the stored target when the
     /// model still has it (a fold-hidden phase → its band row, or the shipped
-    /// summary); otherwise the active phase, else the first phase not done,
-    /// else the first visible target. `None` only for an empty model.
+    /// summary); otherwise the active phase, else the first phase not done
+    /// outside the shipped milestones (a phase left unticked in one is
+    /// history, not the next thing to do), else the first visible target.
+    /// `None` only for an empty model.
     pub fn resolve_cursor(&self, stored: Option<&CursorTarget>) -> Option<CursorTarget> {
         if let Some(t) = stored.and_then(|t| self.settle(t)) {
             return Some(t);
         }
         let order = self.list_order();
+        let shipped = |u: usize| self.phases[u].band.is_some_and(|b| self.bands[b].shipped);
         let pick = order
             .iter()
             .copied()
@@ -1398,7 +1401,7 @@ impl RoadmapModel {
                 order
                     .iter()
                     .copied()
-                    .find(|&u| self.phases[u].status != PhaseStatus::Done)
+                    .find(|&u| self.phases[u].status != PhaseStatus::Done && !shipped(u))
             });
         pick.and_then(|u| self.settle(&CursorTarget::Phase(self.phases[u].key.clone())))
             .or_else(|| self.first_target())
@@ -2722,6 +2725,34 @@ mod tests {
         let model = plain(&[("1", "", &[], D)]);
         assert_eq!(model.resolve_cursor(None), Some(phase("1")));
         assert_eq!(RoadmapModel::default().resolve_cursor(None), None);
+    }
+
+    #[test]
+    fn the_default_cursor_skips_shipped_bands() {
+        const BANDS: BSpec<'static> = &[
+            ("v1.0 First", true, 2, &["1", "2"]),
+            ("v2.0 Next", false, 2, &["3", "4"]),
+        ];
+        let spec = |last| {
+            [
+                ("1", "", &[] as &[&str], D),
+                ("2", "", &[], F),
+                ("3", "", &[], D),
+                ("4", "", &[], last),
+            ]
+        };
+        let summary = CursorTarget::Band(BandKey::Shipped);
+
+        let open = build(&spec(F), BANDS, &HashSet::new());
+        assert_eq!(open.resolve_cursor(None), Some(phase("4")));
+        // A stored cursor on the shipped phase rests on the row that folds it.
+        assert_eq!(
+            open.resolve_cursor(Some(&phase("2"))),
+            Some(summary.clone())
+        );
+
+        let nothing_open = build(&spec(D), BANDS, &HashSet::new());
+        assert_eq!(nothing_open.resolve_cursor(None), Some(summary));
     }
 
     #[test]
