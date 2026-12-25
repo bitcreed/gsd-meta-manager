@@ -35,6 +35,11 @@
 #                               (point it at a name that does not exist).
 #   PRE_TAG_CHECK_IN_CONTAINER  set by the dispatch on the INNER run. Asking
 #                               for --container while it is set is a hard error.
+#   PRE_TAG_LOG_DIR             set by the dispatch on the INNER run: the host folder,
+#                               mounted at its own path, that the gate logs go into,
+#                               since the container's own /tmp is gone afterwards. It
+#                               is not TMPDIR, because the tests would then put their
+#                               temp folders on that mount.
 #   PRE_TAG_CONTAINER_CACHE_MAX_GB
 #                               cap on EACH cache volume, in decimal GB (10^9
 #                               bytes, as `docker system df` reports). Default
@@ -56,13 +61,18 @@
 #   - Ownership is the label gsdmm.pre-tag-check=1 PLUS the fixed volume names
 #     gsdmm-pretag-target and gsdmm-pretag-cargo-home. Deletions go by exact name,
 #     by the image repository, or by that label, never global.
+#   - The container of the gate run is always called gsdmm-pretag-run. While one of
+#     that name exists, no other run and no --clean starts, since both would work on
+#     the same volumes. The script stops its own container on Ctrl-C, but never
+#     removes one it finds at the start: that may be a live run.
 #   - The cap is checked before EVERY run, inside the privileged prep step; a
 #     volume over it is wiped, making that run cold.
 #   - The inner run sets CARGO_INCREMENTAL=0, as CI does, so debug/incremental
 #     stops growing.
 #   - After each build the script prunes only its own DANGLING labelled images.
 #   - The BuildKit builder cache cannot be scoped by label, so the script leaves
-#     it alone; pruning it is the operator's global decision.
+#     it alone; pruning it is the operator's global decision. It grows by one Rust
+#     toolchain layer, and the small layers above it, per day with a run.
 #   - gsdmm-target and gsdmm-cargo are NOT this script's. It never touches them.
 #   - --clean (or PRE_TAG_CONTAINER_CLEAN=1) removes both volumes and every image
 #     of the repository or carrying the label, then exits (or, with --container,
@@ -87,7 +97,10 @@ Runs, locally, the gates that .github/workflows/release.yml runs on a tag push.
 
 Gates (run order):
   1  tag / Cargo.toml version   hard-stops on disagreement
-  2  MSRV check                 cargo check on the declared rust-version floor
+  2  MSRV check                 cargo check on the declared rust-version floor, and
+                                release.yml's msrv job must install that floor. A
+                                bare run without the floor's toolchain is SKIPPED;
+                                inside --container that is FAILED.
   3  cargo build --release --locked
   4  cargo test --locked --no-fail-fast
   5  cargo clippy --locked --all-targets -- -D warnings
@@ -147,6 +160,8 @@ Environment:
                               --offline flag and no offline fallback.
 
 Exit status: 0 when no gate FAILED, 1 when any gate FAILED, 2 on bad usage.
+             A --container run stopped by a signal stops its container and exits
+             129 (SIGHUP), 130 (SIGINT, Ctrl-C) or 143 (SIGTERM).
 USAGE
 }
 
@@ -364,6 +379,49 @@ xt_load() {
 	return 0
 }
 
+# Prints the toolchain that release.yml's msrv job installs, for gate 2: of its last
+# dtolnay/rust-toolchain step the `toolchain` input, else the ref when that names a
+# version or a channel (a commit does not). Prints nothing when there is none, or
+# when `with:` is not written as a block. Comments are skipped, as above.
+msrv_job_toolchain() {
+	awk '
+function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+function val(s, q) {
+	sub(/[ \t]#.*$/, "", s); s = trim(s); q = substr(s, 1, 1)
+	if (length(s) >= 2 && (q == "\"" || q == "\047") && substr(s, length(s), 1) == q) s = substr(s, 2, length(s) - 2)
+	return s
+}
+function end_step() {
+	if (ref != "") {
+		if (input != "") found = input
+		else if (flow || (length(ref) == 40 && ref !~ /[^0-9a-f]/)) found = ""
+		else found = ref
+	}
+	ref = ""; input = ""; flow = 0; withind = -1
+}
+BEGIN { injob = 0; stepind = -1; withind = -1; found = ""; ref = ""; input = ""; flow = 0 }
+{
+	t = trim($0)
+	if (t == "" || substr(t, 1, 1) == "#") next
+	match($0, /^ */); ind = RLENGTH
+	if (ind <= 2) { injob = ($0 ~ /^  msrv:[ \t\r]*$/); next }
+	if (!injob) next
+	if (substr(t, 1, 2) == "- " && (stepind < 0 || ind == stepind)) {
+		end_step(); stepind = ind
+		t = substr(t, 3); match(t, /^ */); ind += 2 + RLENGTH; t = trim(t)
+	}
+	c = index(t, ":")
+	if (c == 0) next
+	k = substr(t, 1, c - 1); v = val(substr(t, c + 1))
+	if (withind >= 0 && ind <= withind) withind = -1
+	if (withind >= 0) { if (k == "toolchain") input = v }
+	else if (k == "uses" && index(v, "dtolnay/rust-toolchain@") == 1) ref = substr(v, 24)
+	else if (k == "with") { withind = ind; flow = (v != "") }
+}
+END { end_step(); print found }
+' "$1"
+}
+
 # ===========================================================================
 # --container DISPATCH
 #
@@ -508,6 +566,7 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 	CONTAINER_IMAGE="$CONTAINER_IMAGE_REPO:latest"
 	CONTAINER_TARGET_VOL="gsdmm-pretag-target"
 	CONTAINER_CARGO_VOL="gsdmm-pretag-cargo-home"
+	CONTAINER_RUN_NAME="gsdmm-pretag-run"
 	# OWNERSHIP. Every image this script builds and every volume it creates
 	# carries this one label, held in one variable so build, volume create and
 	# prune cannot drift apart. The two volumes are ALSO owned by their FIXED
@@ -515,6 +574,21 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 	# cannot be relabelled. So every deletion goes by exact name or by label,
 	# never global. gsdmm-target and gsdmm-cargo are NOT ours; never touch them.
 	CONTAINER_LABEL="gsdmm.pre-tag-check=1"
+
+	# --- 2a. ONE RUN AT A TIME ----------------------------------------------
+	# Before anything is wiped, built or chowned: another gate run, or what is left
+	# of one, works on the same cache volumes. It is reported and not removed,
+	# because this script cannot tell a live run from a forgotten one.
+	if "$RUNTIME" container inspect "$CONTAINER_RUN_NAME" >/dev/null 2>&1; then
+		echo "$RULE" >&2
+		echo "HARD ERROR: a container named $CONTAINER_RUN_NAME already exists." >&2
+		echo "Another --container run is going on, or one was cut off. Both would work on" >&2
+		echo "the same cache volumes, so nothing was started or removed." >&2
+		echo "If no run is going on, remove it and start again:" >&2
+		echo "    $RUNTIME rm -f $CONTAINER_RUN_NAME" >&2
+		echo "$RULE" >&2
+		exit 1
+	fi
 
 	# --- 2b. CLEAN ----------------------------------------------------------
 	# Remove ONLY what this script owns: the two volumes by EXACT name, and every
@@ -597,17 +671,22 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 	echo
 
 	# --- 3. BUILD ----------------------------------------------------------
-	# Build on EVERY invocation. The layer cache makes an unchanged Dockerfile
-	# near-instant, and a stale image is a lie about what was tested.
+	# Build on EVERY invocation, because a stale image is a lie about what was
+	# tested. The layer cache makes a second build of the same day near-instant. The
+	# first one of a day installs the Rust toolchains again: RUST_STABLE_STAMP is the
+	# UTC date, so that `stable` is the one CI would install and not the one of the
+	# first build ever.
 	# The build context is scripts/ and the Dockerfile copies nothing from it:
 	# the repo arrives as a bind mount at run time, not as an image layer.
 	#
 	# PRE_TAG_CROSS_TARGETS is the list step 1c derived from release.yml. The
 	# Dockerfile keeps no copy of it, so the image installs exactly the targets
 	# gate 7 will ask for; the layer cache keys on the arg value.
-	echo "+ $RUNTIME build --label $CONTAINER_LABEL --build-arg PRE_TAG_CROSS_TARGETS=\"$CONTAINER_CROSS_TARGETS\" -t $CONTAINER_IMAGE -f pre-tag-check.Dockerfile $CONTAINER_SCRIPT_DIR"
+	RUST_STABLE_STAMP=$(date -u +%F)
+	echo "+ $RUNTIME build --label $CONTAINER_LABEL --build-arg RUST_STABLE_STAMP=$RUST_STABLE_STAMP --build-arg PRE_TAG_CROSS_TARGETS=\"$CONTAINER_CROSS_TARGETS\" -t $CONTAINER_IMAGE -f pre-tag-check.Dockerfile $CONTAINER_SCRIPT_DIR"
 	if ! "$RUNTIME" build \
 		--label "$CONTAINER_LABEL" \
+		--build-arg "RUST_STABLE_STAMP=$RUST_STABLE_STAMP" \
 		--build-arg "PRE_TAG_CROSS_TARGETS=$CONTAINER_CROSS_TARGETS" \
 		-t "$CONTAINER_IMAGE" \
 		-f "$CONTAINER_SCRIPT_DIR/pre-tag-check.Dockerfile" \
@@ -620,9 +699,10 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 	fi
 	echo
 
-	# Reclaim OUR superseded images: a rebuild after a Dockerfile edit re-tags
-	# :latest and leaves the previous image dangling. Scoped to dangling images
-	# carrying our label (no -a), so nothing of anyone else's can match.
+	# Reclaim OUR superseded images: the first build of a day, or one after a
+	# Dockerfile edit, re-tags :latest and leaves the previous image dangling.
+	# Scoped to dangling images carrying our label (no -a), so nothing of anyone
+	# else's can match.
 	# The BuildKit builder cache is deliberately NOT pruned: its prune has no
 	# label filter and would hit every other project's cache on this machine.
 	# Reclaiming it is the operator's global decision, not this script's.
@@ -719,6 +799,75 @@ fi
 		CONTAINER_INNER="$CONTAINER_INNER $(printf '%q' "$TAG_ARG")"
 	fi
 
+	CONTAINER_LOG_DIR=""
+	print_container_logs() {
+		# rmdir removes only an empty folder.
+		if [ -z "$CONTAINER_LOG_DIR" ] || rmdir -- "$CONTAINER_LOG_DIR" 2>/dev/null; then
+			echo "  gate logs: none were written to the host"
+		else
+			echo "  gate logs: $CONTAINER_LOG_DIR"
+		fi
+	}
+
+	# STOPPABLE. bash is PID 1 in the container and ignores the signals the client
+	# passes on. A trap around a client in the foreground is not enough, because bash
+	# runs a trap only after that client has ended; an init process (--init) is not
+	# enough either, because it signals only the shell below it. So the client runs in
+	# the background, `wait` returns at once on a signal, and the trap kills the
+	# container by its name.
+	stop_gate_run() {
+		# $1 = signal name, $2 = exit status.
+		# A second Ctrl-C must not end the kill, and neither must a message to an
+		# output that is gone (a closed terminal, a `tee` that got the same Ctrl-C).
+		trap '' INT TERM HUP PIPE
+		# Not `jobs`: after an interrupted `wait` it can list a client that has ended.
+		# $! is unset while no client was started.
+		local client="${!:-}"
+		local killed=0 deadline=$((SECONDS + 10))
+		# Repeated, because the signal can come before the container exists. After the
+		# kill, wait for the client: it returns once --rm has removed the container.
+		while :; do
+			if [ "$killed" -eq 0 ] && "$RUNTIME" kill "$CONTAINER_RUN_NAME" >/dev/null 2>&1; then
+				killed=1
+			fi
+			{ [ -n "$client" ] && kill -0 "$client" 2>/dev/null; } || break
+			[ "$SECONDS" -lt "$deadline" ] || break
+			sleep 0.2
+		done
+		# A client that was cut off between creating and starting the container leaves
+		# one that `kill` refuses. The name was free when this run began, so it is ours.
+		if "$RUNTIME" container inspect "$CONTAINER_RUN_NAME" >/dev/null 2>&1; then
+			"$RUNTIME" rm -f "$CONTAINER_RUN_NAME" >/dev/null 2>&1
+		fi
+		echo
+		echo "$RULE"
+		echo "!!! STOPPED by SIG$1. THIS RUN HAS CERTIFIED NOTHING. !!!"
+		if { [ "$killed" -eq 0 ] && [ -n "$client" ] && kill -0 "$client" 2>/dev/null; } ||
+			"$RUNTIME" container inspect "$CONTAINER_RUN_NAME" >/dev/null 2>&1; then
+			echo "  The container could NOT be stopped and may still be running. Remove it with:"
+			echo "      $RUNTIME rm -f $CONTAINER_RUN_NAME"
+		fi
+		print_container_logs
+		echo "$RULE"
+		exit "$2"
+	}
+	# Set before the log folder is made: without a trap, bash forgets a SIGINT that
+	# comes while a short command runs and ends normally.
+	trap 'stop_gate_run INT 130' INT
+	trap 'stop_gate_run TERM 143' TERM
+	trap 'stop_gate_run HUP 129' HUP
+
+	# The log folder has the same path inside and outside, so the path that the inner
+	# summary prints is right on the host too.
+	if ! CONTAINER_LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pre-tag-check.XXXXXXXX") ||
+		! CONTAINER_LOG_DIR=$(cd -- "$CONTAINER_LOG_DIR" && pwd); then
+		echo "$RULE" >&2
+		echo "HARD ERROR: could not create a folder for the gate logs." >&2
+		echo "THIS RUN HAS CERTIFIED NOTHING. No gate ran." >&2
+		echo "$RULE" >&2
+		exit 1
+	fi
+
 	# --cpuset-cpus 0-3 so `nproc` reports 4 in there, like the runner: test
 	# parallelism is one of the few things that changes which flakes surface.
 	#
@@ -733,7 +882,7 @@ fi
 	# CARGO_INCREMENTAL=0 mirrors CI: the rust-toolchain step of each job in
 	# release.yml exports it into that job.
 	# It also stops debug/incremental (3.5 GB measured) from regrowing.
-	"$RUNTIME" run --rm \
+	"$RUNTIME" run --rm --name "$CONTAINER_RUN_NAME" \
 		-u "$(id -u):$(id -g)" \
 		--cpuset-cpus 0-3 \
 		-e HOME=/home/runner \
@@ -741,13 +890,17 @@ fi
 		-e CARGO_TARGET_DIR=/cargo-target \
 		-e CARGO_HOME=/cargo-home \
 		-e PRE_TAG_CHECK_IN_CONTAINER=1 \
+		-e PRE_TAG_LOG_DIR="$CONTAINER_LOG_DIR" \
+		-v "$CONTAINER_LOG_DIR:$CONTAINER_LOG_DIR" \
 		-v "$CONTAINER_REPO_ROOT:/work" \
 		-w /work \
 		-v "$CONTAINER_TARGET_VOL:/cargo-target" \
 		-v "$CONTAINER_CARGO_VOL:/cargo-home" \
 		"$CONTAINER_IMAGE" \
-		bash -c "$CONTAINER_INNER"
+		bash -c "$CONTAINER_INNER" &
+	wait "$!"
 	CONTAINER_RC=$?
+	trap - INT TERM HUP
 
 	# Evidence only: report each volume's size after the run. Read-only mounts,
 	# report mode, and a failure here is a WARNING that never alters CONTAINER_RC.
@@ -766,6 +919,7 @@ fi
 	echo "!!! CONTAINER MODE — inner run exited $CONTAINER_RC !!!"
 	echo "  The summary above is the inner run's. This process ran no gates of its"
 	echo "  own and propagates that status verbatim."
+	print_container_logs
 	echo "$RULE"
 	exit "$CONTAINER_RC"
 fi
@@ -830,8 +984,17 @@ print_summary() {
 
 trap 'rc=$?; print_summary; exit "$rc"' EXIT
 
-LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pre-tag-check.XXXXXXXX")
+if [ -n "${PRE_TAG_LOG_DIR:-}" ] && [ -d "$PRE_TAG_LOG_DIR" ] && [ -w "$PRE_TAG_LOG_DIR" ]; then
+	LOG_DIR="$PRE_TAG_LOG_DIR"
+else
+	# A rootless runtime may map the uid to one that cannot write to the host folder.
+	[ -z "${PRE_TAG_LOG_DIR:-}" ] ||
+		echo "PRE_TAG_LOG_DIR ($PRE_TAG_LOG_DIR) is not writable; the gate logs stay in the container."
+	LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pre-tag-check.XXXXXXXX")
+fi
 echo "Gate logs will be written under: $LOG_DIR"
+# Lints differ between releases, so a verdict means little without the versions.
+echo "Rust toolchain: $(rustc --version 2>&1), $(cargo clippy --version 2>&1)"
 echo
 
 run_gate() {
@@ -895,6 +1058,12 @@ fi
 # Mirrors the `msrv` job. The floor is DERIVED from cargo metadata's
 # rust_version — the same field that job reads — so it cannot go stale when the
 # floor moves.
+#
+# Inside the container a missing floor toolchain is FAILED, as a missing target is in
+# gate 7: the image pins that toolchain, so the pin is stale and a green run would
+# certify nothing about the msrv job. That job fails on its own stale toolchain
+# only after the tag is pushed, so this gate compares it with the floor too, in both
+# modes and whatever the compile check said.
 # ---------------------------------------------------------------------------
 section "GATE 2 — MSRV (declared floor compiles)"
 MANIFEST_MSRV=$(printf '%s' "$CARGO_META" | jq -r '.packages[0].rust_version' 2>/dev/null)
@@ -906,7 +1075,7 @@ if [ -z "$MANIFEST_MSRV" ] || [ "$MANIFEST_MSRV" = "null" ]; then
 	G2_NOTE="Cargo.toml declares no rust-version"
 	echo "FAILED: Cargo.toml declares no [package] rust-version; there is no floor"
 	echo "        to certify. The msrv job in release.yml errors out on this too."
-elif ! command -v rustup >/dev/null 2>&1; then
+elif ! command -v rustup >/dev/null 2>&1 && [ -z "${PRE_TAG_CHECK_IN_CONTAINER:-}" ]; then
 	G2_STATUS="SKIPPED"
 	G2_NOTE="rustup not on PATH"
 	echo "Declared floor: $MANIFEST_MSRV"
@@ -926,7 +1095,13 @@ else
 	# Detection here is read-only: `rustup toolchain list` and nothing else.
 	FLOOR_ESCAPED=$(printf '%s' "$MANIFEST_MSRV" | sed -E 's/\./\\./g')
 	MSRV_TOOLCHAIN=$(rustup toolchain list 2>/dev/null | awk '{print $1}' | grep -E "^${FLOOR_ESCAPED}([.-]|$)" | head -1)
-	if [ -z "$MSRV_TOOLCHAIN" ]; then
+	if [ -z "$MSRV_TOOLCHAIN" ] && [ -n "${PRE_TAG_CHECK_IN_CONTAINER:-}" ]; then
+		G2_STATUS="FAILED"
+		G2_NOTE="the image has no toolchain for floor $MANIFEST_MSRV"
+		echo "FAILED: this image has no toolchain for the declared floor $MANIFEST_MSRV. When the"
+		echo "        floor moves, change the pin in scripts/pre-tag-check.Dockerfile and the"
+		echo "        \`toolchain\` input of the msrv job in release.yml with it."
+	elif [ -z "$MSRV_TOOLCHAIN" ]; then
 		G2_STATUS="SKIPPED"
 		G2_NOTE="no installed toolchain for floor $MANIFEST_MSRV"
 		echo
@@ -943,6 +1118,20 @@ else
 			G2_STATUS="FAILED"
 			G2_NOTE="cargo +$MSRV_TOOLCHAIN check failed"
 		fi
+	fi
+fi
+
+if [ -n "$MANIFEST_MSRV" ] && [ "$MANIFEST_MSRV" != "null" ]; then
+	MSRV_JOB_TOOLCHAIN=$(msrv_job_toolchain "$XT_WORKFLOW")
+	# Major and minor, as the msrv job itself compares them.
+	if [ "$(printf '%s' "$MSRV_JOB_TOOLCHAIN" | cut -d. -f1,2)" = "$(printf '%s' "$MANIFEST_MSRV" | cut -d. -f1,2)" ]; then
+		echo "release.yml's msrv job installs $MSRV_JOB_TOOLCHAIN, which is the declared floor."
+	else
+		G2_STATUS="FAILED"
+		G2_NOTE="${G2_NOTE:+$G2_NOTE; }msrv job installs ${MSRV_JOB_TOOLCHAIN:-none}, the floor is $MANIFEST_MSRV"
+		echo "FAILED: the declared floor is $MANIFEST_MSRV, but the toolchain that the msrv job in"
+		echo "        release.yml installs is: ${MSRV_JOB_TOOLCHAIN:-none that this gate can read}."
+		echo "        That job would fail after the tag is pushed. Correct its \`toolchain\` input."
 	fi
 fi
 
