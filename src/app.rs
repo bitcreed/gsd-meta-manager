@@ -2292,27 +2292,20 @@ impl App {
         let (alias, run_id) = (alias.to_string(), run_id.to_string());
         let _ = spawn_detached("check", move || {
             use crate::driver_templates::lint::lint_direction;
-            let (problems, warnings) = match crate::driver::steer::read_direction(&run_dir) {
+            let problems = match crate::driver::steer::read_direction(&run_dir) {
                 Ok(text) => {
                     // The editor shows the body alone, so the findings are numbered
                     // from its first line (WR-04), as `apply_edit` reports them.
                     let report =
                         lint_direction(crate::driver::direction::split_frontmatter(&text).1);
-                    (
-                        report.problems.iter().map(ToString::to_string).collect(),
-                        report.warnings.iter().map(|f| f.as_warning()).collect(),
-                    )
+                    report.problems.iter().map(ToString::to_string).collect()
                 }
-                Err(error) => (
-                    vec![format!("DIRECTION.md could not be read: {error}")],
-                    Vec::new(),
-                ),
+                Err(error) => vec![format!("DIRECTION.md could not be read: {error}")],
             };
             let _ = tx.send(Action::DriverNewRunChecked {
                 alias,
                 run_id,
                 problems,
-                warnings,
             });
         });
     }
@@ -3833,7 +3826,6 @@ impl App {
                 alias,
                 run_id,
                 problems,
-                warnings: _,
             } => {
                 self.finish_new_run_check(&alias, &run_id, problems);
             }

@@ -414,13 +414,13 @@ pub enum Action {
         slug: String,
         result: Result<String, NewRunFailure>,
     },
-    /// The new run's DIRECTION.md was edited and `driver check` ran over it: the
-    /// problems block the launch, the warnings do not.
+    /// The new run's DIRECTION.md was edited and `driver check` ran over it. It carries
+    /// the problems, which block the launch; the launch form lists the warnings from its
+    /// own preflight.
     DriverNewRunChecked {
         alias: String,
         run_id: String,
         problems: Vec<String>,
-        warnings: Vec<String>,
     },
     /// `n` on the `Check DIRECTION.md` popup: the new-run flow ends with the run created
     /// and not launched.
