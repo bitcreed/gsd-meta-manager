@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::oneoff::{CutKey, OneoffScreen};
+use super::owner_file_view::wrap_line;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::oneoff::inbox::{validate_message, InboxRequest};
@@ -102,12 +103,23 @@ impl OneoffStream {
     }
 }
 
+/// A drawn row: the absolute index of its line, and the row inside that line once it
+/// is wrapped at the drawn width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+struct RowPos {
+    line: u64,
+    row: usize,
+}
+
+/// The most footer rows a message takes.
+const MAX_MESSAGE_ROWS: usize = 3;
+
 /// The viewer of one project's run.
 pub struct OneoffViewerScreen {
     alias: String,
     epoch: u64,
-    /// The absolute index of the top visible line while not following.
-    top: u64,
+    /// The top visible row while not following.
+    top: RowPos,
     follow: bool,
     composer: Option<String>,
     /// The soft-cap USD input (`b`), and what is wrong with what was typed.
@@ -116,6 +128,8 @@ pub struct OneoffViewerScreen {
     notice: Option<String>,
     /// The body's height as last drawn, for paging and for the follow anchor.
     height: Cell<usize>,
+    /// The width the lines were last wrapped at.
+    width: Cell<usize>,
     /// Set on drop: the tail loop stops.
     cancel: Arc<AtomicBool>,
 }
@@ -125,13 +139,14 @@ impl OneoffViewerScreen {
         Self {
             alias,
             epoch,
-            top: 0,
+            top: RowPos::default(),
             follow: true,
             composer: None,
             soft_input: None,
             soft_error: None,
             notice: None,
             height: Cell::new(20),
+            width: Cell::new(80),
             cancel,
         }
     }
@@ -143,27 +158,98 @@ impl OneoffViewerScreen {
             .filter(|s| s.epoch == self.epoch)
     }
 
-    /// The absolute index of the first line drawn.
-    fn effective_top(&self, stream: &OneoffStream) -> u64 {
-        let bottom_top = stream.end().saturating_sub(self.height.get() as u64);
-        let first = stream.dropped.saturating_sub(1).min(bottom_top);
-        if self.follow {
-            bottom_top
-        } else {
-            self.top.clamp(first, bottom_top)
+    /// The drawn rows of the line at the absolute index `abs`, at least one: the line
+    /// escaped and wrapped, or the notice that stands for the dropped lines.
+    fn rows_of(&self, stream: &OneoffStream, abs: u64) -> Vec<Line<'static>> {
+        let line = match abs.checked_sub(stream.dropped) {
+            Some(at) => usize::try_from(at)
+                .ok()
+                .and_then(|at| stream.lines.get(at))
+                .map_or_else(Line::default, |line| Line::from(shown(line))),
+            None => Line::from(Span::styled(
+                format!("… {} earlier lines dropped", stream.dropped),
+                Style::default().fg(Color::DarkGray),
+            )),
+        };
+        wrap_line(&line, self.width.get())
+    }
+
+    /// The highest row the view can start at: the notice about dropped lines, else the
+    /// first line.
+    fn first(stream: &OneoffStream) -> RowPos {
+        RowPos {
+            line: stream.dropped.saturating_sub(1),
+            row: 0,
         }
     }
 
-    fn scroll_up(&mut self, stream: &OneoffStream, by: u64) {
-        let top = self.effective_top(stream);
-        self.top = top.saturating_sub(by);
+    /// `by` rows up from `pos`, at most to the first row. Wraps only the lines it passes.
+    fn back(&self, stream: &OneoffStream, mut pos: RowPos, mut by: usize) -> RowPos {
+        let first = Self::first(stream);
+        while by > pos.row {
+            if pos.line <= first.line {
+                return first;
+            }
+            by -= pos.row + 1;
+            pos.line -= 1;
+            pos.row = self.rows_of(stream, pos.line).len() - 1;
+        }
+        pos.row -= by;
+        pos
+    }
+
+    /// `by` rows down from `pos`, at most to the end of the stream. Wraps only the lines
+    /// it passes.
+    fn forward(&self, stream: &OneoffStream, mut pos: RowPos, mut by: usize) -> RowPos {
+        while pos.line < stream.end() {
+            let below = self.rows_of(stream, pos.line).len() - 1 - pos.row;
+            if by <= below {
+                pos.row += by;
+                return pos;
+            }
+            by -= below + 1;
+            pos = RowPos {
+                line: pos.line + 1,
+                row: 0,
+            };
+        }
+        pos
+    }
+
+    /// The top row that puts the last row of the newest line on the last body row.
+    fn bottom(&self, stream: &OneoffStream) -> RowPos {
+        let end = RowPos {
+            line: stream.end(),
+            row: 0,
+        };
+        self.back(stream, end, self.height.get())
+    }
+
+    /// The first row drawn.
+    fn effective_top(&self, stream: &OneoffStream) -> RowPos {
+        let bottom = self.bottom(stream);
+        if self.follow {
+            return bottom;
+        }
+        let mut top = self.top.max(Self::first(stream)).min(bottom);
+        // A wider terminal gives the line fewer rows than the remembered one.
+        top.row = top.row.min(self.rows_of(stream, top.line).len() - 1);
+        top
+    }
+
+    fn scroll_up(&mut self, stream: &OneoffStream, by: usize) {
+        self.top = self.back(stream, self.effective_top(stream), by);
         self.follow = false;
     }
 
-    fn scroll_down(&mut self, stream: &OneoffStream, by: u64) {
-        let top = self.effective_top(stream);
-        self.top = top.saturating_add(by);
-        self.follow = false;
+    /// Down, at most to the end. Following is already there, and only `f` and `G` turn
+    /// it on.
+    fn scroll_down(&mut self, stream: &OneoffStream, by: usize) {
+        if self.follow {
+            return;
+        }
+        let down = self.forward(stream, self.effective_top(stream), by);
+        self.top = down.min(self.bottom(stream));
     }
 
     fn live(&self, ctx: &AppContext) -> bool {
@@ -319,8 +405,8 @@ impl Screen for OneoffViewerScreen {
             return self.soft_key(code, ctx);
         }
         self.notice = None;
-        let page = self.height.get().max(2) as u64 - 1;
-        let Some(stream) = self.stream(ctx).cloned() else {
+        let page = self.height.get().max(2) - 1;
+        let Some(stream) = self.stream(ctx) else {
             return match code {
                 KeyCode::Esc | KeyCode::Char('q') => ScreenAction::Pop,
                 _ => ScreenAction::None,
@@ -328,13 +414,13 @@ impl Screen for OneoffViewerScreen {
         };
         match code {
             KeyCode::Esc | KeyCode::Char('q') => return ScreenAction::Pop,
-            KeyCode::PageUp => self.scroll_up(&stream, page),
-            KeyCode::PageDown => self.scroll_down(&stream, page),
-            KeyCode::Char('k') | KeyCode::Up => self.scroll_up(&stream, 1),
-            KeyCode::Char('j') | KeyCode::Down => self.scroll_down(&stream, 1),
+            KeyCode::PageUp => self.scroll_up(stream, page),
+            KeyCode::PageDown => self.scroll_down(stream, page),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_up(stream, 1),
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_down(stream, 1),
             KeyCode::Char('f') => {
                 if self.follow {
-                    self.top = self.effective_top(&stream);
+                    self.top = self.effective_top(stream);
                     self.follow = false;
                 } else {
                     self.follow = true;
@@ -481,27 +567,17 @@ impl Screen for OneoffViewerScreen {
         let body_rows = inner.height.saturating_sub(head_rows + footer_rows);
         self.height.set(usize::from(body_rows).max(1));
 
-        let top = self.effective_top(stream);
+        self.width.set(usize::from(inner.width).max(1));
+
+        let RowPos { mut line, row } = self.effective_top(stream);
+        let mut skip = row;
         let mut body: Vec<Line> = Vec::new();
-        let first_virtual = stream.dropped.saturating_sub(1);
-        for abs in top..top.saturating_add(u64::from(body_rows)) {
-            if abs >= stream.end() {
-                break;
-            }
-            if abs < stream.dropped {
-                if abs >= first_virtual && stream.dropped > 0 {
-                    body.push(Line::from(Span::styled(
-                        format!("… {} earlier lines dropped", stream.dropped),
-                        dim,
-                    )));
-                }
-                continue;
-            }
-            let idx = usize::try_from(abs - stream.dropped).unwrap_or(usize::MAX);
-            if let Some(line) = stream.lines.get(idx) {
-                body.push(Line::from(shown(line)));
-            }
+        while body.len() < usize::from(body_rows) && line < stream.end() {
+            body.extend(self.rows_of(stream, line).into_iter().skip(skip));
+            skip = 0;
+            line += 1;
         }
+        body.truncate(usize::from(body_rows));
 
         let hint = match (&self.composer, &self.notice) {
             _ if self.soft_input.is_some() => Line::from(vec![
@@ -672,7 +748,10 @@ pub(crate) mod tests {
         key(&mut screen, &mut ctx, KeyCode::Char('k'));
         assert_eq!(
             screen.effective_top(screen.stream(&ctx).unwrap()),
-            before - 1
+            RowPos {
+                line: before.line - 1,
+                row: 0
+            }
         );
         key(&mut screen, &mut ctx, KeyCode::Char('j'));
         assert_eq!(screen.effective_top(screen.stream(&ctx).unwrap()), before);
@@ -1054,5 +1133,151 @@ pub(crate) mod tests {
             drawn.contains("not in the run list") || drawn.contains("cannot be resumed"),
             "{drawn}"
         );
+    }
+
+    /// Line `i`: `words` numbered words of seven cells and a space each.
+    fn long_line(i: usize, words: usize) -> String {
+        (0..words)
+            .map(|w| format!("L{i:02}w{w:03}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn long_lines(n: usize, words: usize) -> Vec<String> {
+        (0..n).map(|i| long_line(i, words)).collect()
+    }
+
+    fn stream_mut(ctx: &mut AppContext) -> &mut OneoffStream {
+        ctx.view_cache
+            .get_mut(ALIAS)
+            .and_then(|c| c.oneoff_stream.as_mut())
+            .unwrap()
+    }
+
+    /// The body rows of a drawn frame: without the borders, the two header rows and a
+    /// one-row footer.
+    fn body_of(drawn: &str) -> Vec<String> {
+        let rows: Vec<&str> = drawn.lines().collect();
+        rows[3..rows.len() - 2]
+            .iter()
+            .map(|r| r.trim_matches('│').trim_end().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_long_line_is_readable_to_its_end() {
+        let (ctx, screen) = viewer_over("oneoff-x", long_lines(1, 38), LiveState::Running);
+        let drawn = text(&screen, &ctx, 100, 20);
+        for word in long_line(0, 38).split(' ') {
+            assert!(drawn.contains(word), "{word} is missing:\n{drawn}");
+        }
+    }
+
+    #[test]
+    fn following_keeps_the_end_of_the_newest_line_on_screen() {
+        let (mut ctx, screen) = viewer_over("oneoff-x", long_lines(50, 38), LiveState::Running);
+        let last = |drawn: &str| body_of(drawn).pop().unwrap_or_default();
+        let drawn = text(&screen, &ctx, 60, 20);
+        assert!(last(&drawn).ends_with("L49w037"), "{drawn}");
+        stream_mut(&mut ctx).push(vec![long_line(50, 38), long_line(51, 38)]);
+        let drawn = text(&screen, &ctx, 60, 20);
+        assert!(last(&drawn).ends_with("L51w037"), "{drawn}");
+        for (width, height) in [(43, 12), (100, 30)] {
+            let drawn = text(&screen, &ctx, width, height);
+            assert!(last(&drawn).ends_with("L51w037"), "{drawn}");
+        }
+    }
+
+    #[test]
+    fn paging_shows_every_row() {
+        let (mut ctx, mut screen) =
+            viewer_over("oneoff-x", long_lines(30, 38), LiveState::Finished);
+        stream_mut(&mut ctx).info.started_at.clear();
+        let words: Vec<String> = long_lines(30, 38)
+            .iter()
+            .flat_map(|l| l.split(' ').map(str::to_owned).collect::<Vec<_>>())
+            .collect();
+        text(&screen, &ctx, 40, 12);
+        // To the top, one row at a time, then down and up again by pages.
+        for _ in 0..1000 {
+            key(&mut screen, &mut ctx, KeyCode::Char('k'));
+        }
+        for code in [KeyCode::PageDown, KeyCode::PageUp] {
+            let mut seen = String::new();
+            let mut frame = text(&screen, &ctx, 40, 12);
+            loop {
+                seen.push_str(&frame);
+                key(&mut screen, &mut ctx, code);
+                let next = text(&screen, &ctx, 40, 12);
+                if next == frame {
+                    break;
+                }
+                frame = next;
+            }
+            let missing: Vec<&String> = words.iter().filter(|w| !seen.contains(*w)).collect();
+            assert!(missing.is_empty(), "{code:?} jumped over {missing:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_taller_than_the_body_is_read_to_its_end_row_by_row() {
+        let (mut ctx, mut screen) =
+            viewer_over("oneoff-x", long_lines(1, 100), LiveState::Finished);
+        text(&screen, &ctx, 40, 10);
+        for _ in 0..100 {
+            key(&mut screen, &mut ctx, KeyCode::Char('k'));
+        }
+        assert!(text(&screen, &ctx, 40, 10).contains("L00w000"));
+        let mut seen = String::new();
+        for _ in 0..100 {
+            seen.push_str(&text(&screen, &ctx, 40, 10));
+            key(&mut screen, &mut ctx, KeyCode::Char('j'));
+        }
+        for word in long_line(0, 100).split(' ') {
+            assert!(seen.contains(word), "{word} was never drawn");
+        }
+    }
+
+    #[test]
+    fn a_scrolled_view_over_wrapped_lines_keeps_its_place() {
+        let (mut ctx, mut screen) = viewer_over("oneoff-x", long_lines(50, 38), LiveState::Running);
+        stream_mut(&mut ctx).info.started_at.clear();
+        text(&screen, &ctx, 60, 20);
+        for _ in 0..4 {
+            key(&mut screen, &mut ctx, KeyCode::PageUp);
+        }
+        let before = text(&screen, &ctx, 60, 20);
+        stream_mut(&mut ctx).push(long_lines(5, 38));
+        assert_eq!(text(&screen, &ctx, 60, 20), before, "lines arrived");
+        // The first row still shows the line it showed, whatever the width.
+        let line = |drawn: &str| body_of(drawn)[0][..3].to_owned();
+        let at = line(&before);
+        for width in [100, 30, 60] {
+            assert_eq!(line(&text(&screen, &ctx, width, 20)), at, "{width}");
+        }
+        assert_eq!(text(&screen, &ctx, 60, 20), before, "back at the old width");
+    }
+
+    #[test]
+    fn scrolling_down_while_following_keeps_following() {
+        let (mut ctx, mut screen) = viewer_over("oneoff-x", long_lines(50, 38), LiveState::Running);
+        stream_mut(&mut ctx).info.started_at.clear();
+        let following = text(&screen, &ctx, 100, 20);
+        for code in [KeyCode::PageDown, KeyCode::Char('j')] {
+            key(&mut screen, &mut ctx, code);
+            assert_eq!(text(&screen, &ctx, 100, 20), following, "{code:?}");
+        }
+        assert!(following.contains("[following]"), "{following}");
+        // Scrolled up, too many pages down stop at the end and follow nothing.
+        key(&mut screen, &mut ctx, KeyCode::PageUp);
+        for _ in 0..5 {
+            key(&mut screen, &mut ctx, KeyCode::PageDown);
+        }
+        let end = text(&screen, &ctx, 100, 20);
+        assert!(!end.contains("[following]"), "{end}");
+        assert_eq!(body_of(&end), body_of(&following));
+        key(&mut screen, &mut ctx, KeyCode::Char('k'));
+        let up = body_of(&text(&screen, &ctx, 100, 20));
+        assert_eq!(up[1..], body_of(&end)[..up.len() - 1], "one row up");
     }
 }
