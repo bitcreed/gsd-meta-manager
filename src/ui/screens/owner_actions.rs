@@ -894,7 +894,7 @@ pub(crate) fn copy_entry_text(
 ) -> Result<(String, usize), String> {
     finish_copy_text(
         crate::inbox::entry_checklist(alias, convention, entry),
-        &list_command(&entry.parts),
+        &list_command(entry.parts()),
     )
 }
 

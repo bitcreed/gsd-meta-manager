@@ -336,7 +336,7 @@ pub(crate) fn groups_behind(
 ) -> Vec<OwnerGroup> {
     if key.kind == "entry" {
         owner_block::entry_for(digest, key, fold_days)
-            .map(|entry| entry.parts)
+            .map(|entry| entry.into_parts())
             .unwrap_or_default()
     } else {
         owner_block::groups_for_copy(digest, key)

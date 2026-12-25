@@ -1000,16 +1000,6 @@ struct LaneRow<'a> {
     entry: TriageEntry,
 }
 
-/// A single group as an entry of its own, for the sections that are not merged.
-fn lone_entry(group: &OwnerGroup) -> TriageEntry {
-    TriageEntry {
-        group: group.clone(),
-        parts: vec![group.clone()],
-        indices: Vec::new(),
-        folded: false,
-    }
-}
-
 /// `inbox --lane L` over several projects (Phase 38, D-05, D-06): the totals line,
 /// the legacy sections of the selected lanes with one collapsed line per phase, the
 /// `--include` sections as collapsed lines, then the fold lines (`Stale:` counting
@@ -1109,7 +1099,7 @@ pub fn render_lanes(entries: &[ProjectEntry], filters: &Filters, fold_days: u32)
             extra.push(LaneRow {
                 project,
                 alias: alias_of(project),
-                entry: lone_entry(group),
+                entry: TriageEntry::lone(group.clone()),
             });
         }
     }
@@ -1419,7 +1409,7 @@ fn collapsed_of_in(
         phrase.push("\u{2192} closes phase".to_owned());
     }
     if entry.is_merged() {
-        phrase.push(plural(entry.parts.len(), "file", "files"));
+        phrase.push(plural(entry.parts().len(), "file", "files"));
     }
     let labels = label_counts(&group.items, group.lane).text();
     if !labels.is_empty() {
@@ -1566,7 +1556,7 @@ pub(crate) fn entry_line(
     if entry.is_merged() {
         tail.push_str(&format!(
             " \u{b7} {}",
-            plural(entry.parts.len(), "file", "files")
+            plural(entry.parts().len(), "file", "files")
         ));
     }
     let labels = label_counts(&entry.group.items, entry.group.lane).text();
@@ -1587,7 +1577,7 @@ pub(crate) fn entry_checklist(
     entry: &TriageEntry,
 ) -> Vec<String> {
     let mut out = vec![format!("  {}", entry_line(alias, convention, entry))];
-    for part in &entry.parts {
+    for part in entry.parts() {
         if entry.is_merged() {
             let name = part.file.rsplit('/').next().unwrap_or(&part.file);
             out.push(format!("    file {}", terminal_capped(name)));

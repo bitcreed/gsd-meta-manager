@@ -88,6 +88,8 @@ pub(crate) fn handoff_no_command_reason(group: &OwnerGroup) -> Option<&'static s
 }
 
 pub use labels::{label_counts, labels_of, Label, LabelCounts};
+#[cfg(test)]
+pub(crate) use triage::TRIAGE_CALLS;
 pub use triage::{
     is_owner_row, next_actions, outside_gate, ranked_checks, ranks_as_closing, stale_totals,
     triage_entries, LaneCounts, NextAction, StaleTotals, TriageEntry, NEXT_LIMIT,

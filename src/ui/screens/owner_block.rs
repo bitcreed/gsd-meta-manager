@@ -607,7 +607,7 @@ fn current_order_key(src: &RowSrc) -> (u8, u8, u8) {
 /// The key of the row `entry` is drawn as: the BLOCKED aggregate, a merged row's
 /// `GroupKey::entry`, or the one group's own identity.
 pub(crate) fn entry_key(entry: &TriageEntry) -> GroupKey {
-    let first = &entry.parts[0];
+    let first = &entry.parts()[0];
     if first.lane == Lane::Blocked {
         GroupKey::aggregate(first)
     } else if entry.is_merged() {
@@ -657,7 +657,7 @@ pub(crate) fn inbox_sources(digest: &OwnerDigest, fold_days: u32) -> (Vec<RowSrc
                 }
                 let siblings: Vec<&OwnerGroup> = blocked_entries
                     .iter()
-                    .flat_map(|e| e.parts.iter())
+                    .flat_map(|e| e.parts().iter())
                     .collect();
                 let mut merged = group.clone();
                 merged.items = siblings
@@ -684,10 +684,10 @@ pub(crate) fn inbox_sources(digest: &OwnerDigest, fold_days: u32) -> (Vec<RowSrc
                     merged: None,
                     files: entry.files().iter().map(|f| (*f).to_owned()).collect(),
                     key: entry_key(entry),
-                    parts: entry.parts.clone(),
+                    parts: entry.parts().to_vec(),
                 });
             } else {
-                half.push(RowSrc::single(&entry.parts[0]));
+                half.push(RowSrc::single(group));
             }
         }
         half.sort_by_key(current_order_key);
