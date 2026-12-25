@@ -36,6 +36,11 @@ case "$1 ${2:-}" in
 	exit
 	;;
 "volume inspect") exit 1 ;;
+rm\ *)
+	[ ! -e "$state/unkillable" ] || exit 1
+	rm -f "$state/exists"
+	exit
+	;;
 kill\ *)
 	[ ! -e "$state/unkillable" ] && [ -s "$state/running" ] || exit 1
 	kill -KILL "$(cat "$state/running")"
@@ -53,6 +58,10 @@ if [ -e "$state/writes-log" ]; then
 	[ -n "$logs" ] || exit 1
 	echo "test result: FAILED" >"$logs/gate4-test.log"
 	exit 1
+fi
+if [ -e "$state/cut-off" ]; then
+	echo created >"$state/exists"
+	sleep 120
 fi
 [ -e "$state/long" ] || exit 0
 trap '' INT TERM HUP
@@ -316,6 +325,40 @@ fn a_run_whose_output_is_closed_still_stops_its_container() {
         ended.status.signal()
     );
     assert!(!bench.container_is_running(), "{:?}", bench.calls());
+}
+
+/// bash forgets a SIGINT that comes while a short command runs and ends normally, unless
+/// a trap is set by then.
+#[test]
+fn a_ctrl_c_just_before_the_container_starts_is_not_lost() {
+    let bench = Bench::new();
+    bench.tool(
+        "mktemp",
+        "#!/usr/bin/env bash\ntrap '' INT\nkill -INT 0\nPATH=${PATH#*:} exec mktemp \"$@\"\n",
+    );
+    let ended = bench.run(&["--container"]);
+
+    let context = format!("{:?}:\n{}", bench.calls(), ended.text);
+    assert_eq!(ended.status.code(), Some(130), "{context}");
+    assert!(!bench.called("run --rm --name"), "{context}");
+    assert_eq!(bench.log_folders(), Vec::<PathBuf>::new(), "{context}");
+}
+
+/// A client that ends between creating and starting the container leaves one that no
+/// `kill` accepts, and that would refuse the next run.
+#[test]
+fn a_container_that_never_started_is_removed() {
+    let bench = Bench::new();
+    bench.switch("cut-off");
+    let mut run = bench.start(&["--container"]);
+    run.wait_for("exists", "created");
+    kill_process_group(run.pid(), Signal::TERM).unwrap();
+    let ended = run.finish();
+
+    let context = format!("{:?}:\n{}", bench.calls(), ended.text);
+    assert_eq!(ended.status.code(), Some(143), "{context}");
+    assert!(!bench.path("state/exists").exists(), "{context}");
+    assert!(!ended.text.contains("NOT be stopped"), "{context}");
 }
 
 #[test]

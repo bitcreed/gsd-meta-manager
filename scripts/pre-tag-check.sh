@@ -64,7 +64,7 @@
 #   - The container of the gate run is always called gsdmm-pretag-run. While one of
 #     that name exists, no other run and no --clean starts, since both would work on
 #     the same volumes. The script stops its own container on Ctrl-C, but never
-#     removes one it finds: that may be a live run.
+#     removes one it finds at the start: that may be a live run.
 #   - The cap is checked before EVERY run, inside the privileged prep step; a
 #     volume over it is wiped, making that run cold.
 #   - The inner run sets CARGO_INCREMENTAL=0, as CI does, so debug/incremental
@@ -746,34 +746,10 @@ fi
 		CONTAINER_INNER="$CONTAINER_INNER $(printf '%q' "$TAG_ARG")"
 	fi
 
-	# --cpuset-cpus 0-3 so `nproc` reports 4 in there, like the runner: test
-	# parallelism is one of the few things that changes which flakes surface.
-	#
-	# A DEDICATED CARGO_TARGET_DIR IS REQUIRED. Sharing the host's target/ would
-	# thrash the developer's build cache between two different environments,
-	# with every subsequent local build paying for this run.
-	#
-	# The /work bind mount is READ-WRITE, like the checkout in CI. No cargo gate
-	# changes Cargo.lock through it: they all run with --locked and fail on a
-	# stale one, as the publish job does.
-	#
-	# CARGO_INCREMENTAL=0 mirrors CI: the rust-toolchain step of each job in
-	# release.yml exports it into that job.
-	# It also stops debug/incremental (3.5 GB measured) from regrowing.
-	#
-	# The log folder has the same path inside and outside, so the path that the inner
-	# summary prints is right on the host too.
-	if ! CONTAINER_LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pre-tag-check.XXXXXXXX") ||
-		! CONTAINER_LOG_DIR=$(cd -- "$CONTAINER_LOG_DIR" && pwd); then
-		echo "$RULE" >&2
-		echo "HARD ERROR: could not create a folder for the gate logs." >&2
-		echo "THIS RUN HAS CERTIFIED NOTHING. No gate ran." >&2
-		echo "$RULE" >&2
-		exit 1
-	fi
+	CONTAINER_LOG_DIR=""
 	print_container_logs() {
 		# rmdir removes only an empty folder.
-		if rmdir -- "$CONTAINER_LOG_DIR" 2>/dev/null; then
+		if [ -z "$CONTAINER_LOG_DIR" ] || rmdir -- "$CONTAINER_LOG_DIR" 2>/dev/null; then
 			echo "  gate logs: none were written to the host"
 		else
 			echo "  gate logs: $CONTAINER_LOG_DIR"
@@ -791,6 +767,9 @@ fi
 		# A second Ctrl-C must not end the kill, and neither must a message to an
 		# output that is gone (a closed terminal, a `tee` that got the same Ctrl-C).
 		trap '' INT TERM HUP PIPE
+		# Not `jobs`: after an interrupted `wait` it can list a client that has ended.
+		# $! is unset while no client was started.
+		local client="${!:-}"
 		local killed=0 deadline=$((SECONDS + 10))
 		# Repeated, because the signal can come before the container exists. After the
 		# kill, wait for the client: it returns once --rm has removed the container.
@@ -798,14 +777,19 @@ fi
 			if [ "$killed" -eq 0 ] && "$RUNTIME" kill "$CONTAINER_RUN_NAME" >/dev/null 2>&1; then
 				killed=1
 			fi
-			[ -n "$(jobs -pr)" ] || break
+			{ [ -n "$client" ] && kill -0 "$client" 2>/dev/null; } || break
 			[ "$SECONDS" -lt "$deadline" ] || break
 			sleep 0.2
 		done
+		# A client that was cut off between creating and starting the container leaves
+		# one that `kill` refuses. The name was free when this run began, so it is ours.
+		if "$RUNTIME" container inspect "$CONTAINER_RUN_NAME" >/dev/null 2>&1; then
+			"$RUNTIME" rm -f "$CONTAINER_RUN_NAME" >/dev/null 2>&1
+		fi
 		echo
 		echo "$RULE"
 		echo "!!! STOPPED by SIG$1. THIS RUN HAS CERTIFIED NOTHING. !!!"
-		if { [ "$killed" -eq 0 ] && [ -n "$(jobs -pr)" ]; } ||
+		if { [ "$killed" -eq 0 ] && [ -n "$client" ] && kill -0 "$client" 2>/dev/null; } ||
 			"$RUNTIME" container inspect "$CONTAINER_RUN_NAME" >/dev/null 2>&1; then
 			echo "  The container could NOT be stopped and may still be running. Remove it with:"
 			echo "      $RUNTIME rm -f $CONTAINER_RUN_NAME"
@@ -814,9 +798,37 @@ fi
 		echo "$RULE"
 		exit "$2"
 	}
+	# Set before the log folder is made: without a trap, bash forgets a SIGINT that
+	# comes while a short command runs and ends normally.
 	trap 'stop_gate_run INT 130' INT
 	trap 'stop_gate_run TERM 143' TERM
 	trap 'stop_gate_run HUP 129' HUP
+
+	# The log folder has the same path inside and outside, so the path that the inner
+	# summary prints is right on the host too.
+	if ! CONTAINER_LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pre-tag-check.XXXXXXXX") ||
+		! CONTAINER_LOG_DIR=$(cd -- "$CONTAINER_LOG_DIR" && pwd); then
+		echo "$RULE" >&2
+		echo "HARD ERROR: could not create a folder for the gate logs." >&2
+		echo "THIS RUN HAS CERTIFIED NOTHING. No gate ran." >&2
+		echo "$RULE" >&2
+		exit 1
+	fi
+
+	# --cpuset-cpus 0-3 so `nproc` reports 4 in there, like the runner: test
+	# parallelism is one of the few things that changes which flakes surface.
+	#
+	# A DEDICATED CARGO_TARGET_DIR IS REQUIRED. Sharing the host's target/ would
+	# thrash the developer's build cache between two different environments,
+	# with every subsequent local build paying for this run.
+	#
+	# The /work bind mount is READ-WRITE, like the checkout in CI. No cargo gate
+	# changes Cargo.lock through it: they all run with --locked and fail on a
+	# stale one, as the publish job does.
+	#
+	# CARGO_INCREMENTAL=0 mirrors CI: the rust-toolchain step of each job in
+	# release.yml exports it into that job.
+	# It also stops debug/incremental (3.5 GB measured) from regrowing.
 	"$RUNTIME" run --rm --name "$CONTAINER_RUN_NAME" \
 		-u "$(id -u):$(id -g)" \
 		--cpuset-cpus 0-3 \
