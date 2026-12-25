@@ -201,9 +201,9 @@ pub(crate) fn row_actions(
         .map_or("", |file| owner_actions::basename(file));
     let mut out: Vec<RowAction> = Vec::new();
 
-    // v: BLOCKED work and a row with no command never carry the action; a command
-    // that cannot start now (unreadable file, unsafe token) is blocked with the
-    // reason `run_plan` prints.
+    // v: BLOCKED work and a row with no command (an unreadable file has none) never
+    // carry the action; a command that cannot start now (unsafe token) is blocked with
+    // the reason `run_plan` prints.
     if !blocked && group.run.is_some() {
         match owner_actions::run_plan(ctx, alias, &group) {
             Ok(plan) => {
@@ -923,8 +923,6 @@ pub(crate) mod fixture {
         context.phase_name = "ask-first".to_owned();
         let mut unreadable = make(Lane::Test, Kind::Uat, "28", "phases/28/28-UAT.md");
         unreadable.phase_name = "garbled".to_owned();
-        unreadable.run = run(RunVerb::VerifyWork, Some("28"), None);
-        unreadable.command = unreadable.run.as_ref().map(ToString::to_string);
         unreadable.counts.unreadable = 1;
         let mut pair_uat = make(Lane::Test, Kind::Uat, "29", "phases/29/29-UAT.md");
         pair_uat.phase_name = "twin".to_owned();
@@ -939,6 +937,21 @@ pub(crate) mod fixture {
             .groups
             .extend([context, unreadable, pair_uat, pair_ver]);
         digest
+    }
+
+    /// Why `v` refuses the rows of a phase after [`break_token`].
+    pub(crate) const UNSAFE_TOKEN_REFUSAL: &str =
+        "Refused: 24; rm -rf is not a safe phase token; nothing started";
+
+    /// Give the commands of phase 24 an unsafe phase token, so that `v` is blocked there.
+    pub(crate) fn break_token(digest: &mut OwnerDigest) {
+        for group in &mut digest.groups {
+            if group.phase == "24" {
+                if let Some(run) = group.run.as_mut() {
+                    run.phase = Some("24; rm -rf".to_owned());
+                }
+            }
+        }
     }
 }
 
@@ -961,6 +974,15 @@ mod tests {
         ctx.inbox_view.filter = LaneFilter::All;
         ctx.inbox_view.open_folds.insert(Fold::OldDebt);
         ctx.inbox_view.open_folds.insert(Fold::Acknowledged);
+        ctx
+    }
+
+    /// [`ctx`] with `v` blocked on phase 24.
+    fn unsafe_token_ctx() -> AppContext {
+        let mut ctx = ctx();
+        let mut broken = digest();
+        fixture::break_token(&mut broken);
+        owe(&mut ctx, ALIAS, broken);
         ctx
     }
 
@@ -1120,11 +1142,10 @@ mod tests {
             "2 files behind this row: expand it and press Enter on a file line",
         );
 
-        // An unreadable source blocks `v` and `x` with their own texts.
+        // An unreadable source has no command, and blocks `x`.
         let bad = find(&rows, |s| s.key.phase == "28");
         let a = of_owner(&ctx, bad, None, false);
-        assert_eq!(ids(&a), [Run, Settle, Open, Acknowledge, Copy, Toggle]);
-        blocked(&a, Run, "No command: the source file is unreadable");
+        assert_eq!(ids(&a), [Settle, Open, Acknowledge, Copy, Toggle]);
         blocked(&a, Settle, owner_settle::UNREADABLE_REFUSAL);
         assert_eq!(get(&a, Open).map(RowAction::is_ready), Some(true));
 
@@ -1147,24 +1168,11 @@ mod tests {
     /// An unsafe phase token is a pure refusal: `v` is blocked with it, never absent.
     #[test]
     fn an_unsafe_phase_token_blocks_the_run_action() {
-        let mut ctx = ctx();
-        let mut d = digest();
-        for group in &mut d.groups {
-            if group.phase == "24" {
-                if let Some(run) = group.run.as_mut() {
-                    run.phase = Some("24; rm -rf".to_owned());
-                }
-            }
-        }
-        owe(&mut ctx, ALIAS, d);
+        let ctx = unsafe_token_ctx();
         let rows = owner_rows(&ctx);
         let row = find(&rows, |s| s.group.items.len() == 6 && s.key.phase == "24");
         let a = of_owner(&ctx, row, None, false);
-        blocked(
-            &a,
-            ActionId::Run,
-            "Refused: 24; rm -rf is not a safe phase token; nothing started",
-        );
+        blocked(&a, ActionId::Run, fixture::UNSAFE_TOKEN_REFUSAL);
     }
 
     /// The inbox's merged same-phase pair: `o` and `A` are blocked with the count
@@ -1501,17 +1509,22 @@ mod tests {
         let (menu, actions) = menu_on(&ctx, |s| s.group.kind == Kind::ContextQuestions);
         assert_eq!(ids(&actions)[0], ActionId::Open);
         assert_eq!(menu.selected(), ActionId::Open);
-        // v blocked (unreadable): the first ready entry, `o`.
+        // x blocked (unreadable): the first ready entry, `o`.
         let (menu, actions) = menu_on(&ctx, |s| s.key.phase == "28");
-        assert!(!get(&actions, ActionId::Run).expect("v").is_ready());
+        assert!(!get(&actions, ActionId::Settle).expect("x").is_ready());
         assert_eq!(menu.selected(), ActionId::Open);
+        // v blocked: the first ready entry, `x`.
+        let ctx = unsafe_token_ctx();
+        let (menu, actions) = menu_on(&ctx, |s| s.key.phase == "24");
+        assert!(!get(&actions, ActionId::Run).expect("v").is_ready());
+        assert_eq!(menu.selected(), ActionId::Settle);
     }
 
     /// j/k walk the ready entries only and clamp; Enter runs the selection.
     #[test]
     fn the_menu_walks_ready_entries_and_enter_runs_the_selection() {
         let ctx = ctx();
-        // The unreadable TEST row: v and x blocked, o A y Space ready.
+        // The unreadable TEST row: no v, x blocked, o A y Space ready.
         let (mut menu, actions) = menu_on(&ctx, |s| s.key.phase == "28");
         assert_eq!(menu.selected(), ActionId::Open);
         assert_eq!(
@@ -1539,8 +1552,9 @@ mod tests {
     /// q close; every other key is swallowed.
     #[test]
     fn the_menu_letters_run_and_everything_else_is_swallowed() {
-        let ctx = ctx();
-        let (mut menu, actions) = menu_on(&ctx, |s| s.key.phase == "28");
+        let ctx = unsafe_token_ctx();
+        let (mut menu, actions) = menu_on(&ctx, |s| s.key.phase == "24");
+        assert!(!get(&actions, ActionId::Run).expect("v").is_ready());
         for (code, want) in [
             (KeyCode::Char('v'), KeyCode::Char('v')),
             (KeyCode::Char('x'), KeyCode::Char('x')),
@@ -1864,10 +1878,10 @@ mod tests {
         assert_eq!(menu.selected(), ActionId::Copy);
 
         // A selection that is listed but not ready moves to a ready entry.
-        let (_, bad) = menu_on(&ctx, |s| s.key.phase == "28");
+        let (_, bad) = menu_on(&unsafe_token_ctx(), |s| s.key.phase == "24");
         menu.selected = ActionId::Run;
         menu.reconcile(&bad);
-        assert_eq!(menu.selected(), ActionId::Open, "v is blocked there");
+        assert_eq!(menu.selected(), ActionId::Settle, "v is blocked there");
         // With nothing ready the listed entry stays.
         let all_blocked: Vec<RowAction> = bad
             .iter()

@@ -6598,6 +6598,9 @@ mod tests {
     #[test]
     fn a_blocked_reason_is_what_the_hotkey_prints() {
         let mut ctx = actions_ctx();
+        let mut broken = ctx.owner_digest(fixture::ALIAS).expect("digest").clone();
+        fixture::break_token(&mut broken);
+        ctx.owner_digests.insert(fixture::ALIAS.to_owned(), broken);
         let by_phase = |ctx: &AppContext, phase: &str, merged: bool, lane: Option<Lane>| {
             stop_rows(ctx)
                 .into_iter()
@@ -6610,7 +6613,11 @@ mod tests {
                 .expect("fixture row")
         };
         let cases = [
-            (by_phase(&ctx, "28", false, None), ActionId::Run, 'v'),
+            (
+                by_phase(&ctx, "24", false, Some(Lane::Test)),
+                ActionId::Run,
+                'v',
+            ),
             (by_phase(&ctx, "28", false, None), ActionId::Settle, 'x'),
             (
                 by_phase(&ctx, "23", false, Some(Lane::Blocked)),

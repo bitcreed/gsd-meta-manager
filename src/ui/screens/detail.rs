@@ -44821,6 +44821,7 @@ mod tests {
     #[test]
     fn an_owner_blocked_reason_is_what_the_hotkey_prints() {
         let (mut screen, mut ctx) = actions_ctx();
+        break_token_24(&mut ctx);
         let rows = row_keys(&ctx);
         let find = |phase: &str, lane: Option<crate::state_reader::owner_items::Lane>| {
             rows.iter()
@@ -44833,8 +44834,9 @@ mod tests {
                 .clone()
         };
         let blocked_lane = Some(crate::state_reader::owner_items::Lane::Blocked);
+        let test_lane = crate::state_reader::owner_items::Lane::Test;
         let cases = [
-            (find("28", None), ActionId::Run, 'v'),
+            (find("24", Some(test_lane)), ActionId::Run, 'v'),
             (find("28", None), ActionId::Settle, 'x'),
             (find("23", blocked_lane), ActionId::Open, 'o'),
         ];
@@ -44858,6 +44860,20 @@ mod tests {
                 "{id:?} on {key:?}"
             );
         }
+        // A row without a command does not list `v`; the key still says why.
+        park_owner(&mut ctx, &find("28", None).0, false, None);
+        key_plain(&mut screen, &mut ctx, KeyCode::Char('v'));
+        assert_eq!(
+            ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
+            Some("No command: the source file is unreadable")
+        );
+    }
+
+    /// Block `v` on phase 24 with an unsafe phase token.
+    fn break_token_24(ctx: &mut AppContext) {
+        let mut digest = ctx.owner_digest(TEST_ALIAS).expect("digest").clone();
+        fixture::break_token(&mut digest);
+        ctx.owner_digests.insert(TEST_ALIAS.to_string(), digest);
     }
 
     fn key_plain(screen: &mut DetailScreen, ctx: &mut AppContext, code: KeyCode) -> ScreenAction {
@@ -45093,30 +45109,24 @@ mod tests {
     #[test]
     fn owner_blocked_menu_entry_prints_the_reason_the_menu_drew() {
         let (mut screen, mut ctx) = actions_ctx();
-        let (key28, _) = row_keys(&ctx)
-            .into_iter()
-            .find(|(key, _)| key.phase == "28")
-            .expect("the unreadable row");
-        park_owner(&mut ctx, &key28, false, None);
+        break_token_24(&mut ctx);
+        park_owner(&mut ctx, &key_24(), false, None);
         owner_draw(&screen, &ctx);
         key(&mut screen, &mut ctx, KeyCode::Enter);
         let drawn = render_detail_to_text_at(&screen, &ctx, 80, 24);
-        assert!(
-            drawn.contains("(No command: the source file is unreadable)"),
-            "{drawn}"
-        );
-        // v and x are blocked: the menu preselects `o`, and k stays there.
+        assert!(drawn.contains("(Refused: 24; rm -rf is not"), "{drawn}");
+        // v is blocked: the menu preselects `x`, and k stays there.
         let selected =
             |screen: &DetailScreen| screen.menu.borrow().as_ref().map(ActionMenu::selected);
-        assert_eq!(selected(&screen), Some(ActionId::Open));
+        assert_eq!(selected(&screen), Some(ActionId::Settle));
         key(&mut screen, &mut ctx, KeyCode::Char('k'));
-        assert_eq!(selected(&screen), Some(ActionId::Open));
+        assert_eq!(selected(&screen), Some(ActionId::Settle));
         let action = key(&mut screen, &mut ctx, KeyCode::Char('v'));
         assert!(matches!(action, ScreenAction::None));
         assert!(screen.menu.borrow().is_none());
         assert_eq!(
             ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
-            Some("No command: the source file is unreadable")
+            Some(fixture::UNSAFE_TOKEN_REFUSAL)
         );
     }
 

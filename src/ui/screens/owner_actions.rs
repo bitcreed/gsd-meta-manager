@@ -68,12 +68,14 @@ pub(crate) fn run_plan(
     if group.lane == Lane::Blocked {
         return Err("No command for BLOCKED work: unblock it first".to_owned());
     }
-    if group.counts.unreadable > 0 {
-        return Err("No command: the source file is unreadable".to_owned());
-    }
     let no_command = || "No command for this row".to_owned();
+    // The command the reader gave the row comes first: a row can count a file as not
+    // understood and still name what to run (a failed verification that lists no gap).
     let command = match group.run.clone() {
         Some(command) => command,
+        None if group.counts.unreadable > 0 => {
+            return Err("No command: the source file is unreadable".to_owned())
+        }
         None => {
             return Err(handoff_no_command_reason(group)
                 .map_or_else(no_command, |reason| format!("No command: {reason}")))
@@ -1372,7 +1374,7 @@ mod tests {
     #[test]
     fn run_plan_refusals() {
         let ctx = ctx_with_aliases(&["alder-api"]);
-        let mut unreadable = group(Lane::Fix, Some(verify(Some("24"), None)));
+        let mut unreadable = group(Lane::Fix, None);
         unreadable.counts.unreadable = 1;
         let mut debt = group(Lane::Test, None);
         debt.scope = Scope::Archived {
@@ -1529,6 +1531,27 @@ mod tests {
             );
             assert_eq!(launched, 0, "{bad:?}: nothing may start");
         }
+    }
+
+    /// A VERIFICATION that failed and lists no gap was read, but holds nothing: the
+    /// reader counts it unreadable and still gives it the planning command.
+    #[test]
+    fn an_empty_gaps_found_row_runs_its_command() {
+        let ctx = ctx_with_aliases(&["alder-api"]);
+        let mut g = group(
+            Lane::Fix,
+            Some(RunCommand {
+                verb: RunVerb::PlanPhaseGaps,
+                phase: Some("16".to_owned()),
+                workstream: None,
+                role: None,
+            }),
+        );
+        g.kind = Kind::Verification;
+        g.counts.unreadable = 1;
+        assert!(g.items.is_empty());
+        let got = run_group(&ctx, "alder-api", &g, &mut |plan| plan.command.to_string());
+        assert_eq!(got, "/gsd-plan-phase 16 --gaps");
     }
 
     fn session_in(dir: &str) -> ClaudeSession {
