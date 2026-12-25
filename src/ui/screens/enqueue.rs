@@ -100,17 +100,15 @@ impl Screen for EnqueueScreen {
         }
         match code {
             KeyCode::Enter => {
-                if !ctx.input_buffer.is_empty() {
-                    let command = ctx.input_buffer.clone();
-                    let done = Some(format!("Queued: {command}"));
-                    let _ =
-                        queue_edit::edit_queue(ctx, &self.alias, QueueEdit::Append(command), done);
-                    ctx.input_buffer.clear();
-                    ctx.needs_redraw = true;
-                    ScreenAction::Pop
-                } else {
-                    ScreenAction::None
+                let command = ctx.input_buffer.trim().to_owned();
+                if command.is_empty() {
+                    return ScreenAction::None;
                 }
+                let done = Some(format!("Queued: {command}"));
+                let _ = queue_edit::edit_queue(ctx, &self.alias, QueueEdit::Append(command), done);
+                ctx.input_buffer.clear();
+                ctx.needs_redraw = true;
+                ScreenAction::Pop
             }
             KeyCode::Tab => suggest_next(ctx, &self.alias),
             KeyCode::Esc => {
@@ -261,5 +259,29 @@ mod tests {
             assert_ne!(press(&mut ctx, code, modifiers), second);
             assert_eq!(&press(&mut ctx, KeyCode::Tab, KeyModifiers::NONE), first);
         }
+    }
+
+    #[test]
+    fn spaces_alone_are_not_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let planning = dir.path().join(".planning");
+        std::fs::create_dir(&planning).unwrap();
+        let mut ctx = ctx();
+        ctx.config.projects.get_mut(ALIAS).unwrap().path = dir.path().to_path_buf();
+        let mut screen = EnqueueScreen::new(ALIAS.to_string());
+
+        screen.handle_key(KeyCode::Char(' '), KeyModifiers::NONE, &mut ctx);
+        let action = screen.handle_key(KeyCode::Enter, KeyModifiers::NONE, &mut ctx);
+        assert!(matches!(action, ScreenAction::None));
+        assert_eq!(std::fs::read_dir(&planning).unwrap().count(), 0);
+
+        ctx.input_buffer = "  /gsd-progress  ".to_owned();
+        let action = screen.handle_key(KeyCode::Enter, KeyModifiers::NONE, &mut ctx);
+        assert!(matches!(action, ScreenAction::Pop));
+        let queued = queue_md::try_load_queue(&planning).unwrap();
+        let commands: Vec<&str> = queued.iter().map(|a| a.command.as_str()).collect();
+        assert_eq!(commands, ["/gsd-progress"]);
+        let status = &ctx.status_message.as_ref().unwrap().0;
+        assert_eq!(status, "Queued: /gsd-progress");
     }
 }
