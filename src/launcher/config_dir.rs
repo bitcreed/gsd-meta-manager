@@ -389,6 +389,21 @@ fn append_unique(map: &mut Map<String, Value>, key: &str, items: &[Value]) {
     }
 }
 
+/// Append [`DENY_TOOLS`] to the `permissions.deny` of a run without a managed tier to
+/// carry them. A `permissions` value that is not an object is replaced.
+fn add_deny_list(settings: &mut Map<String, Value>) {
+    let permissions = settings
+        .entry("permissions".to_owned())
+        .or_insert_with(|| json!({}));
+    if !permissions.is_object() {
+        *permissions = json!({});
+    }
+    if let Value::Object(permissions) = permissions {
+        let deny: Vec<Value> = DENY_TOOLS.iter().map(|t| json!(t)).collect();
+        append_unique(permissions, "deny", &deny);
+    }
+}
+
 /// True when `entry` is a well-formed hook matcher entry (30-REVIEW WR-13): an object
 /// whose `matcher` is absent or a string, whose `hooks` is an array, and whose every
 /// hook item is an object with a string `type`.
@@ -521,6 +536,15 @@ fn without_probe_lists(text: &str) -> String {
     out
 }
 
+/// `command` with `$HOME` and `${HOME}` expanded and quotes removed.
+fn expand_home(command: &str, home: &Path) -> String {
+    let home = home.to_string_lossy();
+    command
+        .replace("${HOME}", &home)
+        .replace("$HOME", &home)
+        .replace(['"', '\''], "")
+}
+
 /// The words of `command` that are absolute paths under `home`, after `~`, `$HOME`
 /// and `${HOME}` are expanded and quotes removed.
 ///
@@ -529,12 +553,7 @@ fn without_probe_lists(text: &str) -> String {
 /// scanner, not a shell parser `[inferred — audit]`: a variable other than `$HOME`
 /// is not expanded.
 fn home_paths_named(command: &str, home: &Path) -> Vec<PathBuf> {
-    let home_text = home.to_string_lossy();
-    let expanded = command
-        .replace("${HOME}", &home_text)
-        .replace("$HOME", &home_text)
-        .replace(['"', '\''], "");
-    without_probe_lists(&expanded)
+    without_probe_lists(&expand_home(command, home))
         .split(|c: char| c.is_whitespace() || ";|&<>()`=,{}".contains(c))
         .filter_map(|word| {
             let path = if word == "~" {
@@ -578,11 +597,7 @@ pub fn hook_is_kept_in(
     if LOCAL_HOSTS.iter().any(|host| command.contains(host)) {
         return false;
     }
-    let home_text = home.to_string_lossy();
-    let expanded = command
-        .replace("${HOME}", &home_text)
-        .replace("$HOME", &home_text)
-        .replace(['"', '\''], "");
+    let expanded = expand_home(command, home);
     let names_gsd = GSD_HOOK_MARKERS
         .iter()
         .any(|marker| expanded.contains(marker))
@@ -717,16 +732,7 @@ pub fn settings_transform_in(
         if let Value::Object(hooks) = hooks {
             insert_gate_hooks(hooks, gate);
         }
-        let permissions = settings
-            .entry("permissions".to_owned())
-            .or_insert_with(|| json!({}));
-        if !permissions.is_object() {
-            *permissions = json!({});
-        }
-        if let Value::Object(permissions) = permissions {
-            let deny: Vec<Value> = DENY_TOOLS.iter().map(|t| json!(t)).collect();
-            append_unique(permissions, "deny", &deny);
-        }
+        add_deny_list(&mut settings);
     }
     Value::Object(settings)
 }
@@ -866,29 +872,70 @@ pub fn read_host_managed(dir: &Path) -> io::Result<Vec<Value>> {
     Ok(docs)
 }
 
-/// Create and fill the per-run config directory. Idempotent: `settings.json` and
-/// the shim are rewritten on every launch, the links and `.claude.json` only when
-/// absent.
-pub fn seed(spec: &SeedSpec) -> io::Result<()> {
-    // The host policy is read first: an unparseable file refuses the launch before
-    // anything is created.
-    let host_managed = if spec.managed {
-        read_host_managed(&spec.host_managed_dir)?
-    } else {
-        Vec::new()
-    };
+/// The per-run settings from the host's `settings.json` ([`settings_transform_in`]).
+///
+/// `home` is given on its own: `host_claude_dir` may be `$CLAUDE_CONFIG_DIR`, so it
+/// says nothing about the `$HOME` the keep roots are relative to.
+fn run_settings(
+    host_claude_dir: &Path,
+    home: &Path,
+    gate: Option<&GateCommands>,
+    keep_roots: &[PathBuf],
+) -> Value {
+    settings_transform_in(
+        Value::Object(read_host_settings(host_claude_dir)),
+        gate,
+        home,
+        &claude_roots_of(host_claude_dir, home),
+        keep_roots,
+    )
+}
 
-    let bin = spec.config_dir.join("bin");
-    create_private_dir(&bin)?;
+/// Write `value` to `path` as indented JSON, mode 0600.
+fn write_json(path: &Path, value: &Value) -> io::Result<()> {
+    let rendered = serde_json::to_vec_pretty(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_atomic(path, &rendered, 0o600)
+}
+
+/// What a driver run and a one-off run have in common: the private directories, the
+/// host links, the managed file (`managed`, for a bwrap-scope run), `settings.json`
+/// and the onboarding file. The callers add only their own shims.
+fn seed_common(
+    config_dir: &Path,
+    host_claude_dir: &Path,
+    managed: Option<&Value>,
+    settings: &Value,
+) -> io::Result<()> {
+    create_private_dir(&config_dir.join("bin"))?;
 
     for name in LINK_FROM_HOST {
-        let src = spec.host_claude_dir.join(name);
-        let dst = spec.config_dir.join(name);
+        let src = host_claude_dir.join(name);
+        let dst = config_dir.join(name);
         if src.exists() && fs::symlink_metadata(&dst).is_err() {
             std::os::unix::fs::symlink(&src, &dst)?;
         }
     }
 
+    if let Some(managed) = managed {
+        let dir = config_dir.join(MANAGED_SUBDIR);
+        create_private_dir(&dir)?;
+        write_json(&dir.join(MANAGED_FILE), managed)?;
+    }
+    write_json(&config_dir.join("settings.json"), settings)?;
+
+    let onboarding = config_dir.join(".claude.json");
+    if fs::symlink_metadata(&onboarding).is_err() {
+        write_atomic(&onboarding, br#"{"hasCompletedOnboarding": true}"#, 0o600)?;
+    }
+    Ok(())
+}
+
+/// Create and fill the per-run config directory. Idempotent: `settings.json` and
+/// the shim are rewritten on every launch, the links and `.claude.json` only when
+/// absent.
+pub fn seed(spec: &SeedSpec) -> io::Result<()> {
+    let bin = spec.config_dir.join("bin");
     let shim = bin.join("driverctl");
     let gate = GateCommands {
         hook: hook_command(&shim, "hook"),
@@ -900,37 +947,26 @@ pub fn seed(spec: &SeedSpec) -> io::Result<()> {
             ),
         ),
     };
-
-    let host_settings = Value::Object(read_host_settings(&spec.host_claude_dir));
-    // The host `$HOME` the keep roots are relative to; `host_claude_dir` may be
-    // `$CLAUDE_CONFIG_DIR`, so it says nothing about it (quick 261113-dck, I-3).
-    let home = spec.host_home.as_path();
-    let claude_roots = claude_roots_of(&spec.host_claude_dir, home);
-    let settings = if spec.managed {
-        let managed_dir = spec.config_dir.join(MANAGED_SUBDIR);
-        create_private_dir(&managed_dir)?;
-        let managed = managed_settings(&gate, &host_managed);
-        let rendered = serde_json::to_vec_pretty(&managed)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        write_atomic(&managed_dir.join(MANAGED_FILE), &rendered, 0o600)?;
-        settings_transform_in(host_settings, None, home, &claude_roots, &spec.keep_roots)
+    // The host policy is read first: an unparseable file refuses the launch before
+    // anything is created.
+    let managed = if spec.managed {
+        let host = read_host_managed(&spec.host_managed_dir)?;
+        Some(managed_settings(&gate, &host))
     } else {
-        settings_transform_in(
-            host_settings,
-            Some(&gate),
-            home,
-            &claude_roots,
-            &spec.keep_roots,
-        )
+        None
     };
-    let rendered = serde_json::to_vec_pretty(&settings)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    write_atomic(&spec.config_dir.join("settings.json"), &rendered, 0o600)?;
-
-    let onboarding = spec.config_dir.join(".claude.json");
-    if fs::symlink_metadata(&onboarding).is_err() {
-        write_atomic(&onboarding, br#"{"hasCompletedOnboarding": true}"#, 0o600)?;
-    }
+    let settings = run_settings(
+        &spec.host_claude_dir,
+        &spec.host_home,
+        (!spec.managed).then_some(&gate),
+        &spec.keep_roots,
+    );
+    seed_common(
+        &spec.config_dir,
+        &spec.host_claude_dir,
+        managed.as_ref(),
+        &settings,
+    )?;
 
     // The socket is pinned here, in the read-only shim: a driver that unsets or
     // rewrites `DRIVERCTL_SOCK` cannot detach a hook or a `driverctl` call from the
@@ -991,60 +1027,31 @@ const ONEOFF_REPORT_DIR_ENV: &str = "GSDMM_ONEOFF_REPORT_DIR";
 /// `bin/driverctl`**, and a `bin/gsd-meta-manager` shim that runs only `taskctl`,
 /// with the report directory pinned.
 pub fn seed_oneoff(spec: &OneoffSeedSpec) -> io::Result<()> {
-    let host_managed = if spec.managed {
-        read_host_managed(&spec.host_managed_dir)?
+    let mut settings = run_settings(
+        &spec.host_claude_dir,
+        &spec.host_home,
+        None,
+        &spec.keep_roots,
+    );
+    let managed = if spec.managed {
+        let host = read_host_managed(&spec.host_managed_dir)?;
+        Some(managed_settings_without_gate(&host))
     } else {
-        Vec::new()
+        if let Value::Object(settings) = &mut settings {
+            add_deny_list(settings);
+        }
+        None
     };
-
-    let bin = spec.config_dir.join("bin");
-    create_private_dir(&bin)?;
-
-    for name in LINK_FROM_HOST {
-        let src = spec.host_claude_dir.join(name);
-        let dst = spec.config_dir.join(name);
-        if src.exists() && fs::symlink_metadata(&dst).is_err() {
-            std::os::unix::fs::symlink(&src, &dst)?;
-        }
-    }
-
-    let host_settings = Value::Object(read_host_settings(&spec.host_claude_dir));
-    let home = spec.host_home.as_path();
-    let claude_roots = claude_roots_of(&spec.host_claude_dir, home);
-    let mut settings =
-        settings_transform_in(host_settings, None, home, &claude_roots, &spec.keep_roots);
-    if spec.managed {
-        let managed_dir = spec.config_dir.join(MANAGED_SUBDIR);
-        create_private_dir(&managed_dir)?;
-        let managed = managed_settings_without_gate(&host_managed);
-        let rendered = serde_json::to_vec_pretty(&managed)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        write_atomic(&managed_dir.join(MANAGED_FILE), &rendered, 0o600)?;
-    } else if let Value::Object(map) = &mut settings {
-        // Degraded: no managed tier exists to carry the deny list.
-        let permissions = map
-            .entry("permissions".to_owned())
-            .or_insert_with(|| json!({}));
-        if !permissions.is_object() {
-            *permissions = json!({});
-        }
-        if let Value::Object(permissions) = permissions {
-            let deny: Vec<Value> = DENY_TOOLS.iter().map(|t| json!(t)).collect();
-            append_unique(permissions, "deny", &deny);
-        }
-    }
-    let rendered = serde_json::to_vec_pretty(&settings)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    write_atomic(&spec.config_dir.join("settings.json"), &rendered, 0o600)?;
-
-    let onboarding = spec.config_dir.join(".claude.json");
-    if fs::symlink_metadata(&onboarding).is_err() {
-        write_atomic(&onboarding, br#"{"hasCompletedOnboarding": true}"#, 0o600)?;
-    }
+    seed_common(
+        &spec.config_dir,
+        &spec.host_claude_dir,
+        managed.as_ref(),
+        &settings,
+    )?;
 
     // The report dir is pinned in the read-only shim; like the driver's `next` shim it
     // is a convenience, not a boundary (the sandbox's writable binds are).
-    let shim = bin.join("gsd-meta-manager");
+    let shim = spec.config_dir.join("bin/gsd-meta-manager");
     let script = format!(
         "#!/bin/sh\ncase \"$1\" in\n  taskctl) {ONEOFF_REPORT_DIR_ENV}={}; export {ONEOFF_REPORT_DIR_ENV}; exec {} \"$@\" ;;\n  *) echo \"gsd-meta-manager: only 'taskctl' is available inside the one-off sandbox\" >&2; exit 2 ;;\nesac\n",
         shell_quote(spec.report_dir.as_os_str()),
