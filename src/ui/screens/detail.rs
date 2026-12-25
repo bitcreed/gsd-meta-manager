@@ -3758,54 +3758,44 @@ fn disk_stage_label(inf: &DiskInference) -> String {
     }
 }
 
-/// Compute disk-inferred status suffix spans for a phase line, e.g. " [Executing 2/3]".
-/// When `show_badges` is true, appends a [verified] or [inferred] badge based on artifact presence.
+/// Did a verification reach a result? A stale report has to be written again, and one with
+/// an unreadable or unknown status says nothing.
+fn verification_concluded(inf: &DiskInference) -> bool {
+    matches!(
+        inf.verification_status,
+        VerificationStatus::Passed
+            | VerificationStatus::GapsFound
+            | VerificationStatus::HumanNeeded
+    )
+}
+
+/// The badge of a phase on the Roadmap tab, e.g. `[Executing 2/3] [verified]`, for
+/// [`phase_badge_and_counts`]. Empty for a phase nothing is known about.
 ///
-/// Its only caller since the PhaseList tab was removed (D-B02) is
-/// [`roadmap_model_for`], which turns these spans into the Roadmap tab's
-/// per-phase `[stage]` badge (D-B08).
-fn disk_suffix_spans(
+/// With `show_badges`, `[verified]` says that there is a summary or a concluded
+/// verification, `[inferred]` that there is neither.
+fn disk_badge(
     phase_number: &str,
     phase_disk_statuses: &std::collections::HashMap<
         String,
         crate::state_reader::disk_status::DiskInference,
     >,
     show_badges: bool,
-) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let disk_inf = phase_disk_statuses.get(phase_number);
-    let disk_label = disk_inf.map(disk_stage_label).unwrap_or_default();
-
-    if !disk_label.is_empty() {
-        spans.push(Span::raw(format!(" [{disk_label}]")));
+) -> String {
+    let Some(inf) = phase_disk_statuses.get(phase_number) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    let label = disk_stage_label(inf);
+    if !label.is_empty() {
+        parts.push(format!("[{label}]"));
     }
-
-    // Append verified/inferred badge when gsd_integration is enabled
     if show_badges {
-        if let Some(inf) = phase_disk_statuses.get(phase_number) {
-            // Same evidence rule as the D-R-P-E-V row: `has_summaries` is
-            // count-derived, so the verification half is read from what the
-            // artifact concluded rather than from the filename existing. A
-            // `*-VERIFICATION.md` that states nothing is not a verified phase.
-            if inf.has_summaries || inf.verification_status != VerificationStatus::Missing {
-                spans.push(Span::styled(
-                    " [verified]",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::DIM),
-                ));
-            } else {
-                spans.push(Span::styled(
-                    " [inferred]",
-                    Style::default()
-                        .fg(Color::DarkGray)
-                        .add_modifier(Modifier::DIM),
-                ));
-            }
-        }
+        let evidence = inf.has_summaries || verification_concluded(inf);
+        let word = if evidence { "[verified]" } else { "[inferred]" };
+        parts.push(word.to_string());
     }
-
-    spans
+    parts.join(" ")
 }
 
 /// The Roadmap tab's list model for one project state (phase 24-05): the ONE
@@ -4269,10 +4259,7 @@ fn phase_badge_and_counts(
             disk_stage_label(&wp.inference),
             wp.short_ref.shown()
         ),
-        None => disk_suffix_spans(&p.number, &owner.phase_disk_statuses, show_badges)
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect(),
+        None => disk_badge(&p.number, &owner.phase_disk_statuses, show_badges),
     };
     let badge = badge.trim();
     let mut from_worktree = false;
@@ -9509,15 +9496,14 @@ pub(super) fn derive_all_stage_statuses(inf: &DiskInference) -> [StageStatus; 5]
     // let a phase render `Execute [--]` (skipped, dimmed) beside a green
     // `Verify [V]`: an undercount on the left could not move the right, so the
     // row contradicted itself. V now reads what the verification artifact
-    // concluded, so a content-free `*-VERIFICATION.md` stub no longer outranks
+    // says, so a content-free `*-VERIFICATION.md` stub no longer outranks
     // a counted Execute stage.
-    let verification_concluded = inf.verification_status != VerificationStatus::Missing;
     let present = [
-        inf.has_context,        // D: Discuss
-        inf.has_research,       // R: Research
-        inf.has_plans,          // P: Plan
-        inf.summary_count > 0,  // E: Execute (at least one)
-        verification_concluded, // V: Verify
+        inf.has_context,                                        // D: Discuss
+        inf.has_research,                                       // R: Research
+        inf.has_plans,                                          // P: Plan
+        inf.summary_count > 0,                                  // E: Execute (at least one)
+        inf.verification_status != VerificationStatus::Missing, // V: Verify
     ];
 
     // Execute is "complete" only if summary_count >= plan_count and plan_count > 0
@@ -9527,8 +9513,8 @@ pub(super) fn derive_all_stage_statuses(inf: &DiskInference) -> [StageStatus; 5]
 
     for i in 0..5 {
         if present[i] {
-            if i == 3 && !execute_complete {
-                // Execute stage: present but not fully complete
+            if i == 3 && !execute_complete || i == 4 && !verification_concluded(inf) {
+                // Execute or Verify: begun, without its result.
                 statuses[i] = StageStatus::Current;
             } else {
                 statuses[i] = StageStatus::Complete;
@@ -27419,6 +27405,32 @@ mod tests {
             StageStatus::Complete,
             "a verification that reached a conclusion is a completed Verify stage"
         );
+
+        let badge = |inf: &DiskInference| {
+            let phases = std::collections::HashMap::from([("7".to_string(), inf.clone())]);
+            disk_badge("7", &phases, true)
+        };
+        for status in [
+            VerificationStatus::Stale,
+            VerificationStatus::Unparseable,
+            VerificationStatus::Unknown("later".to_string()),
+        ] {
+            let open = DiskInference {
+                verification_status: status.clone(),
+                has_summaries: false,
+                summary_count: 0,
+                ..stub.clone()
+            };
+            let statuses = derive_all_stage_statuses(&open);
+            assert_eq!(statuses[4], StageStatus::Current, "{status:?}");
+            assert_eq!(statuses[3], StageStatus::Current, "{status:?}");
+            assert!(badge(&open).ends_with("[inferred]"), "{status:?}");
+            let passed = DiskInference {
+                verification_status: VerificationStatus::Passed,
+                ..open
+            };
+            assert!(badge(&passed).ends_with("[verified]"));
+        }
     }
 
     /// End to end through the real reader, on GSD's real filename shapes: a
