@@ -41,9 +41,8 @@ RUN apt-get update -qq \
 # Rust. `stable` with clippy covers gates 3-5 and 7 (gate 7's foreign rustup
 # targets are added in the LAST layer below); the 1.89.0 pin is here so gate 2
 # — the MSRV gate — can actually run in the container instead of SKIPPING.
-# 1.89.0 MIRRORS THE `dtolnay/rust-toolchain@1.89.0` REF in release.yml's msrv
-# job. If the manifest's rust-version floor moves, BOTH move: this line and
-# that ref. Gate 2 derives the floor from cargo metadata, so it will report the
+# 1.89.0 MIRRORS THE `toolchain` INPUT of release.yml's msrv job. If the
+# manifest's rust-version floor moves, BOTH move: this line and that input. Gate 2 derives the floor from cargo metadata, so it will report the
 # mismatch as a SKIP rather than silently certifying the wrong floor.
 #
 # RUSTUP_HOME/CARGO_HOME live under /usr/local and are world-writable because
@@ -97,7 +96,7 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
 
 # The rustup targets gate 7 needs, and ONLY those: this MIRRORS the "Install
 # stable toolchain with the target" step of release.yml's cross-target-check job
-# (dtolnay/rust-toolchain@stable with `targets: ${{ matrix.target }}`), which
+# (inputs `toolchain: stable` and `targets: ${{ matrix.target }}`), which
 # adds rust-std for each matrix target to stable.
 #
 # THE LIST IS NOT WRITTEN HERE. `./scripts/pre-tag-check.sh --container` reads it

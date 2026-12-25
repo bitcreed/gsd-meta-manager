@@ -44,7 +44,7 @@ A `<project>` is a registered alias, a path inside a registered project, or a di
       "progress": {"phases_done": 3, "phases_total": 6},
       "attention": [{"kind": "verification_human_needed", "phase": "4", "workstream": null, "status": null}],
       "sessions": [{"agent": "claude", "pid": 4242, "session_id": "0f3c9a", "cwd": "/home/me/projects/my-app", "tty": "pts/3"}],
-      "next": {"advisory": true, "source": "phase-20-router", "project": "/home/me/projects/my-app", "target_phase": "4", "decision": "park", "command": null, "reason": "gate_verification_human_needed", "detail": "human_needed"},
+      "next": {"advisory": true, "source": "phase-20-router", "project": "/home/me/projects/my-app", "target_phase": "4", "decision": "park", "command": null, "reason": "gate_verification_human_needed", "detail": "4"},
       "warnings": [],
       "owner": {"test": 2, "decide": 0, "fix_phases": 0, "fix_debug": 0, "blocked": 0, "closeable_phases": 1, "closes_after": {"test": 2, "decide": 0, "fix": 0, "blocked": 0, "phases_open": ["4", "5"], "not_built": ["6"]}}
     },

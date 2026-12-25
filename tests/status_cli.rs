@@ -947,6 +947,27 @@ fn the_readme_skeleton_has_exactly_the_schema_v1_key_paths() {
     assert_eq!(key_paths(&doc), schema_set());
 }
 
+/// The router gives a verification gate the phase as its detail, so a script written
+/// from an example must find the phase there and not the gate's status.
+#[test]
+fn the_status_examples_show_the_phase_as_the_detail_of_a_verification_gate() {
+    let needle = "\"schema\": \"gsd-meta-manager/status\"";
+    for (name, doc) in [("skill", SKILL), ("SCRIPTING.md", SCRIPTING_DOC)] {
+        let example = json_fence(doc, needle);
+        let gates: Vec<&Value> = example["projects"]
+            .as_array()
+            .expect("projects is an array")
+            .iter()
+            .map(|project| &project["next"])
+            .filter(|next| next["reason"] == "gate_verification_human_needed")
+            .collect();
+        assert!(!gates.is_empty(), "{name}: no verification gate is shown");
+        for next in gates {
+            assert_eq!(next["detail"], next["target_phase"], "{name}: {next}");
+        }
+    }
+}
+
 #[test]
 fn the_readme_table_documents_every_schema_v1_path() {
     for path in SCHEMA_PATHS {

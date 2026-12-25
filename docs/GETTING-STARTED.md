@@ -97,7 +97,7 @@ You can register a project from inside the TUI or via the CLI.
 then enter the absolute path to a directory that contains a `.planning/`
 subfolder and press `Enter`; `Esc` cancels.
 
-**From the CLI** (in a separate shell, or before relaunching the TUI):
+**From the CLI**, also while the TUI runs in another terminal:
 
 ```bash
 gsd-meta-manager add /path/to/your/gsd-project
@@ -137,7 +137,7 @@ my-app               /home/me/projects/my-app                           2026-05-
 
 ### 4. Open the dashboard
 
-Relaunch the TUI:
+A running TUI shows the project within about 5 seconds. Otherwise start it:
 
 ```bash
 gsd-meta-manager
@@ -284,14 +284,16 @@ cargo metadata --format-version 1 --locked \
 
 ### Empty dashboard after `add`
 
-The TUI reads the config file on launch. If you registered a project from a
-different shell *while* the TUI was running, quit (`q`) and relaunch. Live
-filesystem watching covers `.planning/` changes inside registered projects, not
-new registrations.
+A running TUI picks up a project that was added from another shell within about
+5 seconds; no restart is needed. If nothing appears, check that
+`gsd-meta-manager list` shows the project, and that the TUI and the `add` command
+use the same config file (`--config`, `$XDG_CONFIG_HOME`).
 
 The `add` command also requires the target path to exist and to hold a
 `.planning/` directory; otherwise it registers nothing and says why. The path is
-canonicalized on registration.
+canonicalized on registration. For a folder without `.planning/`, run
+`/gsd-new-project` in it first, or press `c` on the dashboard to create a new
+project and register it in one step.
 
 ### "Error: alias '...' already exists"
 
@@ -324,7 +326,7 @@ to find out -- it reads the install's `VERSION` file.
 the daily log under `~/.local/share/gsd-meta-manager/` (Linux):
 
 ```bash
-tail -f ~/.local/share/gsd-meta-manager/gsd-meta-manager.log.$(date +%F)
+tail -f ~/.local/share/gsd-meta-manager/gsd-meta-manager.log.$(date -u +%F)
 ```
 
 If `dirs::data_local_dir()` returns nothing on your platform, the binary falls

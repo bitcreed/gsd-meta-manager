@@ -32,9 +32,9 @@ cargo test
 Before submitting changes, make sure all three of these pass cleanly:
 
 ```bash
-cargo build
-cargo test
-cargo clippy -- -D warnings
+cargo build --release --locked
+cargo test --locked --no-fail-fast
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
 Clippy warnings are treated as errors in this project, so please fix them
@@ -47,8 +47,8 @@ Notes on the test suite:
   it fails on a machine without GSD installed, run
   `./scripts/install-conformance-oracle.sh` (needs Node). It never touches an
   existing `~/.claude/gsd-core`.
-- Use `cargo test --no-fail-fast` to see every failing suite in one run, as the
-  release workflow does.
+- `--no-fail-fast` shows every failing suite in one run. The release workflow runs
+  these same commands.
 - Format with `cargo fmt` (rustfmt defaults; there is no `rustfmt.toml`).
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`, which checks the MSRV
@@ -77,7 +77,8 @@ Keep the subject line under ~72 characters and use the imperative mood
 
 1. Fork the repository and create a topic branch off `master`.
 2. Make your change. Keep PRs focused — one concern per PR is easier to review.
-3. Run `cargo build`, `cargo test`, and `cargo clippy -- -D warnings` locally.
+3. Run `cargo build --release --locked`, `cargo test --locked --no-fail-fast` and
+   `cargo clippy --locked --all-targets -- -D warnings` locally.
 4. Push your branch and open a PR against `bitcreed/gsd-meta-manager:master`.
 5. Describe what changed and why in the PR body. Link any related issue.
 

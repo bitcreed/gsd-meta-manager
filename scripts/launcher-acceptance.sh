@@ -22,7 +22,7 @@
 #       ACC_PATH_PREPEND      REHEARSAL ONLY: a directory of fake tools put first on PATH. Refused unless
 #                             ACCEPTANCE_DIR points away from the committed evidence, so a rehearsal can never
 #                             be mistaken for a measurement.
-# Exit: 0 PASS (or ADJUST for d33); 1 a check failed; 2 usage, bad scratch root or existing evidence;
+# Exit: 0 PASS (or ADJUST for d33); 1 a check failed; 2 usage, bad scratch root, existing evidence or no phase folder;
 #       5 host precondition (bwrap, user systemd, claude version, auth); 6 secret gate or evidence scan hit;
 #       7 kit integrity (make_variant.py --check); 8 campaign ceiling would be exceeded or is unmeasurable;
 #       9 pre-registration gate (d33: the rubric commit is not an ancestor of HEAD, or the rubric changed since).
@@ -36,7 +36,18 @@
 set -euo pipefail
 SELF="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$SELF/.." && pwd)"
-PH=".planning/phases/28-sandboxed-driver-launcher"
+# phase_dir NAME: the folder of a phase, relative to the repository. A milestone archive moves it from
+# .planning/phases/ to .planning/milestones/<version>-phases/, so both places are searched. rc 2 when neither has it:
+# reading an absent folder would turn every check into a FAIL and hide evidence that was already paid for.
+phase_dir() {
+  local d
+  for d in "$REPO/.planning/phases/$1" "$REPO"/.planning/milestones/*-phases/"$1"; do
+    if [ -d "$d" ]; then printf '%s\n' "${d#"$REPO"/}"; return 0; fi
+  done
+  echo "${0##*/}: phase folder $1 is neither in .planning/phases/ nor in .planning/milestones/*-phases/ of $REPO" >&2
+  return 2
+}
+PH="$(phase_dir 28-sandboxed-driver-launcher)"
 S2="$REPO/.planning/spikes/002-launcher-caps-and-tool-frontmatter"
 S3="$REPO/.planning/spikes/003-divergent-gap-loop-validation"
 ACC="${ACCEPTANCE_DIR:-$REPO/$PH/acceptance}"
