@@ -42,8 +42,9 @@ fn a_terminate_signal_quits_and_restores_the_terminal() {
     app.wait_until_it_runs();
     let pid = Pid::from_raw(app.child.id() as i32).unwrap();
     kill_process(pid, Signal::TERM).unwrap();
-    // The end of turning mouse capture off, then the alternate screen is left.
-    app.wait_for(b"\x1b[?1000l\x1b[?1049l");
+    // The end of turning mouse capture off, bracketed paste off, then the alternate screen
+    // is left.
+    app.wait_for(b"\x1b[?1000l\x1b[?2004l\x1b[?1049l");
     let status = app.exit();
     let log = app.log();
     assert_eq!(status.code(), Some(0), "{status}\n{log}");
