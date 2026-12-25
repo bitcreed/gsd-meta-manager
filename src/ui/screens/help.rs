@@ -724,6 +724,16 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         row("", "looks resolved  the text says it is fixed"),
         row("Esc / q", "Back to the dashboard (the dashboard selection is unchanged)"),
         Line::from(""),
+        heading("Status Column"),
+        Line::from(""),
+        row(
+            "D R P E V",
+            &format!(
+                "Discuss, Research, Plan, Execute, Verify of the phase the row names: capital = reached, small = next, {} = later",
+                crate::ui::glyphs::BULLET_OPERATOR
+            ),
+        ),
+        Line::from(""),
         // ── The badge legend. Glyph plus text label on every row, so nothing
         // is carried by color alone.
         heading("Dashboard Badges"),
@@ -1010,9 +1020,10 @@ impl HelpKey {
 
 /// The headings whose rows never name a key: their first column holds filter
 /// syntax, a counter label or a glyph. Every other heading is a key section.
-const NON_KEY_SECTIONS: [&str; 6] = [
+const NON_KEY_SECTIONS: [&str; 7] = [
     "Filter Syntax",
     "Owner Work",
+    "Status Column",
     "Dashboard Badges",
     "Work State",
     "Driver Run States",
@@ -1789,6 +1800,19 @@ mod tests {
             .take_while(|line| !line.is_empty())
             .map(str::to_owned)
             .collect()
+    }
+
+    #[test]
+    fn the_status_column_section_explains_the_stage_letters() {
+        for experimental in [true, false] {
+            let text = body_with(experimental);
+            let mut rows = text.lines().skip_while(|line| *line != "Status Column");
+            let row = rows.nth(2).expect("the stage row");
+            assert!(row.starts_with("  D R P E V "), "{row}");
+            for part in ["capital = reached", "small = next", "\u{2219} = later"] {
+                assert!(row.contains(part), "{row}");
+            }
+        }
     }
 
     /// A paused project and one that waits on an external job show the

@@ -388,40 +388,41 @@ pub(super) fn no_active_session_status(alias: &str) -> String {
     format!("No active Claude or Codex session for {alias}")
 }
 
-/// Render the compact D-R-P-E-V pipeline for unfocused dashboard rows.
+/// The five stages of a phase, for the Status cell: a stage that is reached is a
+/// capital, the next one a small letter, a later one a bullet. The text carries the
+/// meaning and the color repeats it.
 fn compact_pipeline(status: &DiskStatus) -> Line<'static> {
-    let stages: [(&str, DiskStatus); 5] = [
-        ("D", DiskStatus::Discussed),
-        ("R", DiskStatus::Researched),
-        ("P", DiskStatus::Planned),
-        ("E", DiskStatus::Partial),
-        ("V", DiskStatus::Complete),
+    let stages: [(&str, &str, DiskStatus); 5] = [
+        ("D", "d", DiskStatus::Discussed),
+        ("R", "r", DiskStatus::Researched),
+        ("P", "p", DiskStatus::Planned),
+        ("E", "e", DiskStatus::Partial),
+        ("V", "v", DiskStatus::Complete),
     ];
 
-    // Build `D  R  P  E  V` with the two-cell inter-stage gap only *between*
-    // stages — never before `D` or after `V`, so the cell aligns with sibling
-    // Status values such as `executing` and `v1.0 Complete` (UIFIX-02).
-    // Each stage letter stays its own span so per-letter color survives.
+    // The two-cell gap goes only *between* stages, so the cell aligns with sibling
+    // Status values such as `executing` and `v1.0 Complete`. Each stage is its own
+    // span, so it keeps its own color.
     let mut spans: Vec<Span> = Vec::with_capacity(stages.len() * 2 - 1);
-    for (i, (label, threshold)) in stages.iter().enumerate() {
+    for (i, (reached, next, threshold)) in stages.into_iter().enumerate() {
         if i > 0 {
             spans.push(Span::raw("  "));
         }
-        let color = if *status >= *threshold {
-            Color::Green
-        } else if *status == prev_status(*threshold) {
-            Color::Yellow
+        let (text, color) = if *status >= threshold {
+            (reached, Color::Green)
+        } else if *status == prev_status(threshold) {
+            (next, Color::Yellow)
         } else {
-            Color::DarkGray
+            (crate::ui::glyphs::BULLET_OPERATOR, Color::DarkGray)
         };
-        spans.push(Span::styled(*label, Style::default().fg(color)));
+        spans.push(Span::styled(text, Style::default().fg(color)));
     }
 
     Line::from(spans)
 }
 
 /// The exact number of terminal cells `compact_pipeline` produces:
-/// five one-cell stage letters plus four two-cell inter-stage gaps
+/// five one-cell stages plus four two-cell inter-stage gaps
 /// (`D  R  P  E  V`). The Status column must never be allocated fewer
 /// cells than this, or the trailing `V` is clipped and a fully-verified
 /// project renders identically to a mid-pipeline one (UIFIX-02 / CR-01).
@@ -1914,7 +1915,9 @@ mod tests {
         let planning = td.path().join(".planning");
         fs::create_dir_all(&planning).unwrap();
         for (rel, content) in files {
-            fs::write(planning.join(rel), content).unwrap();
+            let path = planning.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
         }
         td
     }
@@ -2602,98 +2605,69 @@ mod tests {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    /// Collect the (letter, color) pairs of the stage spans, located by content
-    /// rather than by index so separator spans cannot shift the assertion.
+    /// The `(text, color)` pairs of the stage spans, without the gaps between them.
     fn stage_colors(line: &Line<'_>) -> Vec<(String, Option<Color>)> {
         line.spans
             .iter()
-            .filter(|s| matches!(s.content.as_ref(), "D" | "R" | "P" | "E" | "V"))
+            .filter(|s| !s.content.trim().is_empty())
             .map(|s| (s.content.to_string(), s.style.fg))
             .collect()
     }
 
+    /// Every state has its own text at the same width, so a capture without color still
+    /// tells a finished phase from one that is not started.
     #[test]
-    fn test_compact_pipeline_has_no_leading_blank() {
-        for status in ALL_DISK_STATUSES {
-            let text = rendered(&compact_pipeline(&status));
-            // Assert on the first *char*, not a byte index, so a multi-byte
-            // glyph elsewhere in the row cannot invalidate the check.
-            let first = text.chars().next().expect("pipeline cell is never empty");
-            assert_eq!(first, 'D', "status {:?} rendered {:?}", status, text);
-            assert!(
-                !first.is_whitespace(),
-                "status {:?} rendered a leading blank: {:?}",
-                status,
-                text
-            );
+    fn every_stage_state_has_its_own_text_and_its_colors() {
+        let (green, yellow, gray) = (Color::Green, Color::Yellow, Color::DarkGray);
+        let expected = [
+            (
+                "\u{2219}  \u{2219}  \u{2219}  \u{2219}  \u{2219}",
+                [gray; 5],
+            ),
+            (
+                "d  \u{2219}  \u{2219}  \u{2219}  \u{2219}",
+                [yellow, gray, gray, gray, gray],
+            ),
+            (
+                "D  r  \u{2219}  \u{2219}  \u{2219}",
+                [green, yellow, gray, gray, gray],
+            ),
+            (
+                "D  R  p  \u{2219}  \u{2219}",
+                [green, green, yellow, gray, gray],
+            ),
+            ("D  R  P  e  \u{2219}", [green, green, green, yellow, gray]),
+            ("D  R  P  E  \u{2219}", [green, green, green, green, gray]),
+            ("D  R  P  E  v", [green, green, green, green, yellow]),
+            ("D  R  P  E  V", [green; 5]),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (status, (text, colors)) in ALL_DISK_STATUSES.iter().zip(expected) {
+            let line = compact_pipeline(status);
+            assert_eq!(rendered(&line), text, "{status:?}");
+            assert_eq!(line.width(), usize::from(STATUS_COLUMN_MIN_CELLS));
+            let drawn: Vec<Option<Color>> =
+                stage_colors(&line).into_iter().map(|(_, fg)| fg).collect();
+            assert_eq!(drawn, colors.map(Some), "{status:?}");
+            assert!(seen.insert(text), "{status:?} looks like another state");
         }
-    }
-
-    #[test]
-    fn test_compact_pipeline_exact_cells_and_width() {
-        for status in ALL_DISK_STATUSES {
-            let line = compact_pipeline(&status);
-            let text = rendered(&line);
-            assert_eq!(text, "D  R  P  E  V", "status {:?}", status);
-            assert_eq!(line.width(), 13, "status {:?}", status);
-            assert_eq!(text.chars().next_back(), Some('V'), "status {:?}", status);
-        }
-    }
-
-    #[test]
-    fn test_compact_pipeline_stage_colors_preserved() {
-        // Planned: D, R, P reached (Green); E is next up (Yellow); V not started.
-        let line = compact_pipeline(&DiskStatus::Planned);
-        assert_eq!(
-            stage_colors(&line),
-            vec![
-                ("D".to_string(), Some(Color::Green)),
-                ("R".to_string(), Some(Color::Green)),
-                ("P".to_string(), Some(Color::Green)),
-                ("E".to_string(), Some(Color::Yellow)),
-                ("V".to_string(), Some(Color::DarkGray)),
-            ]
-        );
     }
 
     #[test]
     fn test_compact_pipeline_executed_lights_v_as_next_up() {
-        // The state this whole vocabulary change exists for: implementation is
-        // done, verification is not. `E` must read as reached and `V` as the
-        // next step — never as reached, which is what `Complete` claimed before
-        // `Executed` existed.
+        // Implementation is done, verification is not: `E` reads as reached and `V` as
+        // the next step, never as reached.
         let line = compact_pipeline(&DiskStatus::Executed);
         assert_eq!(
-            stage_colors(&line),
-            vec![
-                ("D".to_string(), Some(Color::Green)),
-                ("R".to_string(), Some(Color::Green)),
-                ("P".to_string(), Some(Color::Green)),
+            stage_colors(&line)[3..],
+            [
                 ("E".to_string(), Some(Color::Green)),
-                ("V".to_string(), Some(Color::Yellow)),
+                ("v".to_string(), Some(Color::Yellow)),
             ],
             "an executed phase renders V green only if `prev_status` was left \
              pointing at Partial — which would also mean the dashboard shows a \
              phase awaiting human verification as verified"
         );
-    }
-
-    #[test]
-    fn test_compact_pipeline_no_workflow_data_still_renders_five_stages() {
-        // A project with no workflow data on disk never yields a short cell.
-        let none = compact_pipeline(&DiskStatus::NoDirectory);
-        assert_eq!(rendered(&none), "D  R  P  E  V");
-        assert!(stage_colors(&none)
-            .iter()
-            .all(|(_, fg)| *fg == Some(Color::DarkGray)));
-
-        let empty = compact_pipeline(&DiskStatus::Empty);
-        assert_eq!(rendered(&empty), "D  R  P  E  V");
-        let empty_colors = stage_colors(&empty);
-        assert_eq!(empty_colors[0], ("D".to_string(), Some(Color::Yellow)));
-        assert!(empty_colors[1..]
-            .iter()
-            .all(|(_, fg)| *fg == Some(Color::DarkGray)));
     }
 
     // --- UIFIX-02: rendered-frame regression (gap closure, 14-04) ----------
