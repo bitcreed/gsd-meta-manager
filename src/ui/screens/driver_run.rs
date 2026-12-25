@@ -339,7 +339,7 @@ pub fn is_live(derived: &DerivedStatus) -> bool {
 /// Where a heartbeat stamp came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeartbeatSource {
-    /// The `last_heartbeat` of the `connected[]` entry with `role: driver`.
+    /// The `last_heartbeat` of the current launch's driver ([`latest_driver`]).
     Driver,
     /// The newest `last_heartbeat` of any connection: the launcher's own, which is
     /// all there is until the driver's first heartbeat lands (the store records the
@@ -347,17 +347,19 @@ pub enum HeartbeatSource {
     LauncherStart,
 }
 
-/// The heartbeat stamp to age: the `role: driver` entry's `last_heartbeat`, else the
+/// The driver connection of the current launch: the last entry with `role: driver`.
+/// `connected[]` is in launch order, and the drivers of earlier launches stay in it for
+/// display only, so an earlier entry never speaks for the run.
+pub(super) fn latest_driver(fm: &DriverFrontmatter) -> Option<&Connection> {
+    fm.connected.iter().rev().find(|c| c.role == "driver")
+}
+
+/// The heartbeat stamp to age: the `last_heartbeat` of the [`latest_driver`], else the
 /// newest stamp among all connections, tagged [`HeartbeatSource::LauncherStart`].
 /// `None` when no connection carries a stamp. "Newest" compares parsed instants; a
 /// stamp that does not parse ranks below any that does.
 pub fn heartbeat_source(fm: &DriverFrontmatter) -> Option<(String, HeartbeatSource)> {
-    if let Some(stamp) = fm
-        .connected
-        .iter()
-        .find(|c| c.role == "driver")
-        .and_then(|c| c.last_heartbeat.as_deref())
-    {
+    if let Some(stamp) = latest_driver(fm).and_then(|c| c.last_heartbeat.as_deref()) {
         return Some((stamp.to_owned(), HeartbeatSource::Driver));
     }
     let rank = |stamp: &str| crate::driverctl::log::epoch_seconds(stamp).unwrap_or(f64::MIN);
@@ -486,8 +488,8 @@ pub fn run_marker_class(entry: &DriverRunEntry, now: SystemTime) -> Option<Marke
     let view = entry.1.as_ref().ok()?;
     let fm = &view.frontmatter;
     match &view.derived {
-        // `AsWritten(Crashed)` is the launcher's own record; `launcher_marker` only
-        // lets it through for the most recent run (a terminal status).
+        // `AsWritten(Crashed)` is the launcher's own record, a terminal status, which
+        // `launcher_marker` lets through only for the first and the last updated run.
         DerivedStatus::Crashed { .. } | DerivedStatus::AsWritten(RunStatus::Crashed) => {
             Some(MarkerClass::Crashed)
         }
@@ -511,18 +513,42 @@ pub fn run_marker_class(entry: &DriverRunEntry, now: SystemTime) -> Option<Marke
     }
 }
 
+/// The index of the readable run with the newest `updated_at`; the first of equal ones.
+/// A stamp that does not parse never counts.
+fn last_updated(entries: &[DriverRunEntry]) -> Option<usize> {
+    let mut newest: Option<(usize, f64)> = None;
+    for (index, (_, entry)) in entries.iter().enumerate() {
+        let Some(at) = entry
+            .as_ref()
+            .ok()
+            .and_then(|view| crate::driverctl::log::epoch_seconds(&view.frontmatter.updated_at))
+        else {
+            continue;
+        };
+        if newest.is_none_or(|(_, best)| at > best) {
+            newest = Some((index, at));
+        }
+    }
+    newest.map(|(index, _)| index)
+}
+
 /// Reduce a project's newest-first run listing to its [`LauncherMarker`] (D-12).
 ///
 /// The runs considered are every run whose **written** status is not terminal, plus
-/// the most recent run (`entries[0]`), so an older run that is still going is not
-/// hidden behind a newer finished one. The class is the maximum by precedence;
-/// `any_live` is true when any considered run derives `AsWritten(Running | Starting)`.
-/// An empty listing is no class. Pure: the lock probes already happened in the listing.
+/// the first run (`entries[0]`) and the run with the newest `updated_at`
+/// ([`last_updated`]), so an older run that is still going, or was launched again, is
+/// not hidden behind a newer finished one. `updated_at` moves with every write and is
+/// text a run can write, so it only ever adds a run and never takes the first one out.
+/// The class is the maximum by precedence; `any_live` is true when any considered run
+/// derives `AsWritten(Running | Starting)`. An empty listing is no class. Pure: the
+/// lock probes already happened in the listing.
 pub fn launcher_marker(entries: &[DriverRunEntry], now: SystemTime) -> LauncherMarker {
     let mut marker = LauncherMarker::default();
+    let updated = last_updated(entries);
     for (index, entry) in entries.iter().enumerate() {
         let Ok(view) = &entry.1 else { continue };
-        if index != 0 && view.frontmatter.status.is_terminal() {
+        let recent = index == 0 || Some(index) == updated;
+        if !recent && view.frontmatter.status.is_terminal() {
             continue;
         }
         if is_live(&view.derived) {
@@ -798,8 +824,9 @@ fn connection_row(conn: &Connection, now: SystemTime, width: usize) -> Line<'sta
     clip_line(Line::from(text), width)
 }
 
-/// The connected section: its rule, at most [`CONNECTED_MAX_ROWS`] rows then `… {k}
-/// more`, or `(none recorded)` for an empty list.
+/// The connected section: its rule, at most [`CONNECTED_MAX_ROWS`] rows, the latest
+/// connection first, then `… {k} more` for the older ones, or `(none recorded)` for an
+/// empty list.
 pub fn connected_section(
     fm: &DriverFrontmatter,
     now: SystemTime,
@@ -811,7 +838,7 @@ pub fn connected_section(
 /// [`connected_section`] in at most `rows` lines (the rule counts). With room for
 /// everything it is the full section; with less, `… {k} more` takes the last line and
 /// the connections before it shrink to fit; with room for the rule and one line, it
-/// shows the first connection alone. `rows` below 2 would be a bare rule, which the
+/// shows the latest connection alone. `rows` below 2 would be a bare rule, which the
 /// tiers never allot (D-29).
 pub fn connected_section_fit(
     fm: &DriverFrontmatter,
@@ -835,7 +862,7 @@ pub fn connected_section_fit(
     } else {
         (1, false)
     };
-    for conn in fm.connected.iter().take(shown) {
+    for conn in fm.connected.iter().rev().take(shown) {
         lines.push(connection_row(conn, now, width));
     }
     if more {
@@ -1411,14 +1438,8 @@ impl ItemRow {
 /// Where the item cursor starts on selecting a run: the first `parked` item, else
 /// `current_item` when it is listed, else the first row (UI-SPEC, D-06).
 pub fn item_cursor_default(rows: &[ItemRow], current_item: Option<&str>) -> Option<String> {
-    let parked = |mark: ItemMark| {
-        matches!(
-            mark,
-            ItemMark::Seen(ItemState::Parked) | ItemMark::NotInDirection(ItemState::Parked)
-        )
-    };
     rows.iter()
-        .find(|row| parked(row.mark))
+        .find(|row| row.is_parked())
         .or_else(|| current_item.and_then(|id| rows.iter().find(|row| row.id == id)))
         .or_else(|| rows.first())
         .map(|row| row.id.clone())
@@ -1462,15 +1483,12 @@ pub fn settle_item_cursor(cache: &mut ProjectViewCache) {
     let Some(detail) = cache.launcher_detail.as_deref() else {
         return;
     };
-    let rows = merged_items(detail);
-    let listed = cache
-        .launcher_item_cursor
-        .as_deref()
-        .is_some_and(|id| rows.iter().any(|row| row.id == id));
-    if !listed {
-        let current = detail.view.frontmatter.current_item.as_deref();
-        cache.launcher_item_cursor = item_cursor_default(&rows, current);
-    }
+    let settled = resolved_item_cursor(
+        &merged_items(detail),
+        cache.launcher_item_cursor.as_deref(),
+        detail.view.frontmatter.current_item.as_deref(),
+    );
+    cache.launcher_item_cursor = settled;
 }
 
 /// Store `detail` as the selected run's when it is for the selected run; a result
@@ -1622,7 +1640,8 @@ pub fn item_row(row: &ItemRow, selected: bool, width: usize) -> Line<'static> {
 
 /// The cursor-item row under the item rows: `{id} {state}: {outcome}` plus
 /// `  answer: {answer}` when the body has one, else `{id}: no outcome recorded`
-/// muted (UI-SPEC). Task 3 of plan 30-02 adds the park rule.
+/// muted (UI-SPEC). A parked item also names the rule that parked it: `{state} by
+/// {rule}`.
 fn cursor_item_line(row: &ItemRow, park_rule: Option<&str>, width: usize) -> Line<'static> {
     let (_, word, color) = item_look(row.mark);
     let id = shown_capped(&row.id);
@@ -1634,13 +1653,7 @@ fn cursor_item_line(row: &ItemRow, park_rule: Option<&str>, width: usize) -> Lin
     {
         Some(outcome) => {
             let by = park_rule
-                .filter(|_| {
-                    matches!(
-                        row.mark,
-                        ItemMark::Seen(ItemState::Parked)
-                            | ItemMark::NotInDirection(ItemState::Parked)
-                    )
-                })
+                .filter(|_| row.is_parked())
                 .map(|rule| format!(" by {}", shown_capped(rule)))
                 .unwrap_or_default();
             spans.push(Span::raw(format!("  {id} ")));
@@ -1819,19 +1832,32 @@ pub struct LogRead {
     pub reset: bool,
     /// The run has no `LOG.md`.
     pub missing: bool,
+    /// Why the log could not be read to its end; `None` for a good read and for a
+    /// missing file.
+    pub error: Option<String>,
 }
 
-/// The cursor and file identity to read from for `run_id`: the tail's own when it
-/// is the tail of that run, else the start of the file. The one rule the blocking
-/// tasks apply, so a read for a newly selected run can never inherit another run's
-/// offset.
-pub fn log_cursor_for(cache: &ProjectViewCache, run_id: &str) -> (TailCursor, Option<(u64, u64)>) {
-    let tail = &cache.launcher_log;
-    if tail.run_id == run_id {
-        (tail.cursor, tail.ident)
+/// The cursor and file identity to read from for `run_id`, given the tail's run and
+/// its own place: that place when it is the tail of this run, else the start of the
+/// file. The one rule the blocking tasks apply, so a read for a newly selected run can
+/// never inherit another run's offset.
+pub(super) fn log_place(
+    tail_run: &str,
+    cursor: TailCursor,
+    ident: Option<(u64, u64)>,
+    run_id: &str,
+) -> (TailCursor, Option<(u64, u64)>) {
+    if tail_run == run_id {
+        (cursor, ident)
     } else {
         (TailCursor::default(), None)
     }
+}
+
+/// [`log_place`] over the tail the cache holds.
+pub fn log_cursor_for(cache: &ProjectViewCache, run_id: &str) -> (TailCursor, Option<(u64, u64)>) {
+    let tail = &cache.launcher_log;
+    log_place(&tail.run_id, tail.cursor, tail.ident, run_id)
 }
 
 /// Read what was appended to `<run_dir>/LOG.md` since `cursor` (D-23).
@@ -1840,7 +1866,8 @@ pub fn log_cursor_for(cache: &ProjectViewCache, run_id: &str) -> (TailCursor, Op
 /// log by byte offset, so an append costs only the new bytes. A file that is gone
 /// is `missing`; a file shorter than the cursor (`restarted`) or whose `(dev, ino)`
 /// differs from the known `ident` (replaced) sets `reset` and is read from the
-/// start. On a read from offset 0 the template preamble is dropped by discarding
+/// start. Any other failure sets `error`, with what was read before it still in the
+/// result. On a read from offset 0 the template preamble is dropped by discarding
 /// lines until the first one `driverctl::log::parse_log` recognises as an event
 /// header. `LOG.md` is opened once with `open_run_file` (no link followed, no FIFO
 /// waited on); the type check, the `(dev, ino)` and every tail read use that one
@@ -1864,26 +1891,32 @@ pub fn read_log_delta(
         lines: Vec::new(),
         reset: false,
         missing: false,
+        error: None,
     };
     // One open, vetted on the handle (T-30-23, T-30-24): `open_run_file` refuses a
     // link (`O_NOFOLLOW`), never blocks on a FIFO (`O_NONBLOCK`) and checks the type
-    // of what it opened. A missing log is `missing`; any other refusal leaves the
-    // read untouched.
+    // of what it opened. A missing log is `missing`; any other refusal is the `error`.
     let mut file = match crate::state_reader::driver_frontmatter::open_run_file(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             read.missing = true;
             return read;
         }
-        Err(_) => return read,
+        Err(error) => {
+            read.error = Some(error.to_string());
+            return read;
+        }
     };
     #[cfg(unix)]
     let now_ident = {
         use std::os::unix::fs::MetadataExt;
-        let Ok(meta) = file.metadata() else {
-            return read;
-        };
-        Some((meta.dev(), meta.ino()))
+        match file.metadata() {
+            Ok(meta) => Some((meta.dev(), meta.ino())),
+            Err(error) => {
+                read.error = Some(error.to_string());
+                return read;
+            }
+        }
     };
     #[cfg(not(unix))]
     let now_ident: Option<(u64, u64)> = None;
@@ -1898,8 +1931,12 @@ pub fn read_log_delta(
     let mut lines: Vec<String> = Vec::new();
     let mut from_start = cursor.offset == 0;
     for _ in 0..LOG_READS_PER_REFRESH {
-        let Ok(batch) = tail_file(&mut file, cursor) else {
-            break;
+        let batch = match tail_file(&mut file, cursor) {
+            Ok(batch) => batch,
+            Err(error) => {
+                read.error = Some(error.to_string());
+                break;
+            }
         };
         if batch.restarted {
             // Whatever was gathered came from the file as it was before it shrank.
@@ -2008,6 +2045,7 @@ pub fn apply_log_read(cache: &mut ProjectViewCache, read: LogRead) -> bool {
     tail.cursor = read.cursor;
     tail.ident = read.ident;
     tail.missing = read.missing;
+    tail.error = read.error;
     for line in &read.lines {
         push_log_line(tail, line);
     }
@@ -2015,7 +2053,8 @@ pub fn apply_log_read(cache: &mut ProjectViewCache, read: LogRead) -> bool {
 }
 
 /// The log body: the reset notice, the ring-overflow notice, then the ring's lines
-/// (or the empty-state copy). A header line is a DarkGray `HH:MM:SS` then the rest
+/// (or the empty-state copy), then why the log could not be read, last because a
+/// following pane shows the end. A header line is a DarkGray `HH:MM:SS` then the rest
 /// in the default style; any other line is indented 4 cells and DarkGray. The
 /// ring's text reaches a `Span` only through [`crate::text::Untrusted::shown`].
 fn log_body_lines(tail: &LauncherLogTail) -> Vec<Line<'static>> {
@@ -2032,7 +2071,17 @@ fn log_body_lines(tail: &LauncherLogTail) -> Vec<Line<'static>> {
             muted_style(),
         )));
     }
+    let error = tail.error.as_deref().map(|error| {
+        Line::from(Span::styled(
+            format!("! LOG.md could not be read: {}", shown_capped(error)),
+            Style::default().fg(Color::Yellow),
+        ))
+    });
     if tail.ring.is_empty() {
+        if let Some(error) = error {
+            lines.push(error);
+            return lines;
+        }
         let copy = if tail.missing {
             "This run has no LOG.md."
         } else {
@@ -2060,6 +2109,7 @@ fn log_body_lines(tail: &LauncherLogTail) -> Vec<Line<'static>> {
             ))),
         }
     }
+    lines.extend(error);
     lines
 }
 
@@ -2117,7 +2167,7 @@ fn render_log_section(
     let scroll = clamp_scroll(requested, total_lines, body_area.height);
     let below = usize::from(tail_offset(metrics).saturating_sub(scroll));
     let (indicator, color) = if live {
-        follow_indicator(true, following, below, None, false)
+        follow_indicator(following, below)
     } else {
         ("[not live]".to_owned(), Color::DarkGray)
     };
@@ -2831,36 +2881,35 @@ pub fn move_selection(cache: &mut ProjectViewCache, delta: isize) {
 // ── Which keys act on the current selection (the footer's input) ───────────
 
 /// Which Driver-tab keys are available for the current selection, so the footer
-/// names only keys that do something and no hint promises a no-op.
-///
-/// Later plans add their own fields (control, answer, edit, relaunch).
+/// names only keys that do something and no hint promises a no-op. A build can steer
+/// and launch on Linux and macOS (`driver_steer::can_steer`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DriverKeys {
     /// `x`: a launcher row is selected and its run may be killed.
     pub kill: bool,
-    /// `s`: start a new run (30-05, D-18); Linux only, because creating the run and
-    /// editing its body are Linux-only writes.
+    /// `s`: start a new run (30-05, D-18); Linux and macOS only, because creating the
+    /// run and editing its body are writes only those builds make.
     pub start: bool,
     /// `PgUp`/`PgDn`/`f`: there is a pane to scroll: the LOG tail of a launcher run
     /// (30-02).
     pub scroll: bool,
     /// `[` / `]`: the selected launcher run has items to move the cursor over.
     pub item: bool,
-    /// `c`: a readable launcher run is selected and this build can steer (Linux).
+    /// `c`: a readable launcher run is selected and this build can steer.
     pub control: bool,
     /// `a`: the item under the cursor is parked or on hold, is in the body, and this
     /// build can steer.
     pub answer: bool,
     /// `u`: the item under the cursor is on hold and this build can steer.
     pub unhold: bool,
-    /// `e`: a readable launcher run is selected and this build can steer (Linux).
+    /// `e`: a readable launcher run is selected and this build can steer.
     pub edit: bool,
-    /// This build cannot steer (not Linux): `c`, `a`, `u`, `e` are absent and the
-    /// footer says why (D-14).
+    /// This build cannot steer (neither Linux nor macOS): `c`, `a`, `u`, `e` are absent
+    /// and the footer says why (D-14).
     pub read_only_platform: bool,
     /// `R`: the selected launcher run may be launched (`Launch`, never launched) or
     /// relaunched (`Relaunch`), and this build can launch (30-05, D-21). `None` for a
-    /// running run, an unknown liveness, a done run or a non-Linux build.
+    /// running run, an unknown liveness, a done run or a build that cannot steer.
     pub launch: Option<super::driver_launch::LaunchKind>,
 }
 
@@ -2910,7 +2959,7 @@ pub fn driver_keys(ctx: &AppContext, alias: &str) -> DriverKeys {
 /// One row of the `Driver Run States` help legend per UI-SPEC run status: the glyph
 /// (a fixed constant), the detail word, and a one-line gloss that promises no more
 /// than the lock probe and the written status can establish.
-pub const RUN_STATES_LEGEND: [(&str, &str, &str); 12] = [
+pub const RUN_STATES_LEGEND: [(&str, &str, &str); 13] = [
     (
         GLYPH_RUN_LIVE,
         "running",
@@ -2920,6 +2969,11 @@ pub const RUN_STATES_LEGEND: [(&str, &str, &str); 12] = [
         GLYPH_RUN_LIVE,
         "starting",
         "run lock held; the driver has not begun",
+    ),
+    (
+        GLYPH_RUN_STALE,
+        "stale",
+        "run lock held; the driver heartbeat is overdue",
     ),
     (
         GLYPH_RUN_CRASHED,
@@ -4552,6 +4606,49 @@ mod tests {
         assert_eq!(heartbeat_source(&e.unwrap().frontmatter), None);
     }
 
+    /// The connections of a run after its second launch: the first launch's driver, kept
+    /// as `lost`, then the launcher and the driver of the current one.
+    fn relaunched(id: &str, lost: &str, launcher: &str, driver: Option<&str>) -> DriverRunEntry {
+        let conn = |role: &str, state: &str, stamp: Option<&str>| Connection {
+            role: role.to_owned(),
+            state: state.to_owned(),
+            last_heartbeat: stamp.map(str::to_owned),
+            ..Default::default()
+        };
+        entry_edit(id, running(), |fm| {
+            fm.connected = vec![
+                conn("driver", "lost", Some(lost)),
+                conn("launcher", "connected", Some(launcher)),
+                conn("driver", "connected", driver),
+            ];
+        })
+    }
+
+    #[test]
+    fn the_heartbeat_is_the_latest_drivers_not_a_retained_ones() {
+        let now = SystemTime::now();
+        let (lost, launcher, fresh) = (stamp_ago(7200), stamp_ago(900), stamp_ago(1));
+        let run = relaunched("20261020-a", &lost, &launcher, Some(&fresh));
+        let fm = &run.1.as_ref().expect("readable").frontmatter;
+        assert_eq!(
+            heartbeat_source(fm),
+            Some((fresh, HeartbeatSource::Driver)),
+            "the retained driver of an earlier launch does not speak for this one"
+        );
+        assert_eq!(status_cell_at(&run, now).detail_word, "running");
+        let marker = launcher_marker(std::slice::from_ref(&run), now);
+        assert_eq!(marker.class, Some(MarkerClass::Driven));
+        assert!(!marker.needs_attention());
+
+        // The current driver has not beaten yet: the launcher's start stands in.
+        let launcher = stamp_ago(2);
+        let run = relaunched("20261020-a", &lost, &launcher, None);
+        assert_eq!(
+            heartbeat_source(&run.1.expect("readable").frontmatter),
+            Some((launcher, HeartbeatSource::LauncherStart))
+        );
+    }
+
     fn rendered_rows(entry: DriverRunEntry, width: u16, height: u16) -> Vec<String> {
         render(cache_of(vec![entry]), width, height).0
     }
@@ -5268,36 +5365,37 @@ mod tests {
 
     #[test]
     fn connections_list_three_rows_then_a_more_row_and_omit_absent_fields() {
-        let conn =
-            |role: &str, pid: Option<u32>| crate::state_reader::driver_frontmatter::Connection {
-                role: role.into(),
-                state: "connected".into(),
-                pid,
-                ..Default::default()
-            };
+        let conn = |role: &str, state: &str, pid: Option<u32>| Connection {
+            role: role.into(),
+            state: state.into(),
+            pid,
+            ..Default::default()
+        };
+        // Two retained drivers of earlier launches, then the current launch.
         let fm = fm_with_caps(|fm| {
             fm.connected = vec![
-                conn("launcher", Some(11)),
-                conn("driver", None),
-                conn("driver", Some(33)),
-                conn("driver", Some(44)),
+                conn("driver", "lost", Some(33)),
+                conn("driver", "lost", Some(44)),
+                conn("launcher", "connected", Some(11)),
+                conn("driver", "connected", None),
             ];
-            fm.connected[1].model = Some("opus".into());
-            fm.connected[1].session_id = Some("1f83d5f6-8bee-4f7c".into());
-            fm.connected[1].last_heartbeat = Some(stamp_ago(65));
-            fm.connected[1].scope_unit = Some("unit.scope".into());
+            fm.connected[3].model = Some("opus".into());
+            fm.connected[3].session_id = Some("1f83d5f6-8bee-4f7c".into());
+            fm.connected[3].last_heartbeat = Some(stamp_ago(65));
+            fm.connected[3].scope_unit = Some("unit.scope".into());
         });
         let text: Vec<String> = connected_section(&fm, SystemTime::now(), 100)
             .iter()
             .map(text_of)
             .collect();
         assert!(text[0].starts_with("\u{2500}\u{2500} connected "));
-        assert_eq!(text[1].trim_end(), "  launcher  connected     pid 11");
         assert_eq!(
-            text[2].trim_end(),
-            "  driver    connected     opus  hb 1:05  unit.scope  1f83d5f6"
+            text[1].trim_end(),
+            "  driver    connected     opus  hb 1:05  unit.scope  1f83d5f6",
+            "the current driver comes first"
         );
-        assert_eq!(text[3].trim_end(), "  driver    connected     pid 33");
+        assert_eq!(text[2].trim_end(), "  launcher  connected     pid 11");
+        assert_eq!(text[3].trim_end(), "  driver    lost          pid 44");
         assert_eq!(text[4].trim(), "\u{2026} 1 more");
         assert_eq!(text.len(), 5, "three rows and the more row: {text:#?}");
 
@@ -5704,6 +5802,7 @@ mod tests {
         let mut cache = log_cache();
         refresh_log(&mut cache, empty.path());
         assert!(cache.launcher_log.missing);
+        assert_eq!(cache.launcher_log.error, None, "an absent log is no error");
         let (rows, _) = render(copy_of(&cache), 140, 40);
         assert!(
             rows.iter().any(|r| r.contains("This run has no LOG.md.")),
@@ -5863,6 +5962,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("LOG.md")).unwrap();
         let read = read_log_delta(dir.path(), LOG_RUN, TailCursor::default(), None);
         assert!(read.lines.is_empty() && !read.missing && !read.reset);
+        assert!(read.error.is_some(), "a directory is named as unreadable");
         #[cfg(unix)]
         {
             let other = tempfile::tempdir().unwrap();
@@ -5878,7 +5978,53 @@ mod tests {
                 read.lines.is_empty(),
                 "a link planted at LOG.md is not followed"
             );
+            assert!(read.error.is_some(), "and the refusal is reported");
         }
+    }
+
+    // Unix-only: only there does opening a directory succeed and then say what it is.
+    #[cfg(unix)]
+    #[test]
+    fn launcher_log_an_unreadable_log_says_why() {
+        const WHY: &str = "LOG.md could not be read: not a regular file";
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("LOG.md");
+        std::fs::create_dir(&log).unwrap();
+        let mut cache = log_cache();
+        assert!(refresh_log(&mut cache, dir.path()));
+        let (rows, _) = render(copy_of(&cache), 140, 40);
+        row_with(&rows, WHY);
+        assert!(
+            !rows.iter().any(|r| r.contains("No events logged yet.")),
+            "{rows:#?}"
+        );
+
+        // A good read clears it.
+        std::fs::remove_dir(&log).unwrap();
+        append(
+            dir.path(),
+            &log_header("2026-10-20T14:02:11Z", "I-01", "start", ""),
+        );
+        assert!(refresh_log(&mut cache, dir.path()));
+        assert_eq!(text_lines(&log_body_lines(&cache.launcher_log)).len(), 1);
+
+        // The log becomes unreadable: the lines stay and the last one says why.
+        let kept = dir.path().join("kept.md");
+        std::fs::rename(&log, &kept).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        assert!(refresh_log(&mut cache, dir.path()));
+        let body = log_body_lines(&cache.launcher_log);
+        let lines = text_lines(&body);
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(lines[0].contains("I-01 start"), "{lines:#?}");
+        assert!(lines[1].contains(WHY), "{lines:#?}");
+        assert_eq!(body[1].spans[0].style.fg, Some(Color::Yellow));
+
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::rename(&kept, &log).unwrap();
+        assert!(refresh_log(&mut cache, dir.path()));
+        assert_eq!(cache.launcher_log.error, None);
+        assert_eq!(text_lines(&log_body_lines(&cache.launcher_log)).len(), 1);
     }
 
     // Linux-only: the FIFO helper needs mknodat, which macOS does not expose.
@@ -5893,6 +6039,7 @@ mod tests {
         let read = within_5s(move || read_log_delta(&run, LOG_RUN, cursor, None));
         assert!(read.lines.is_empty());
         assert!(!read.missing, "a FIFO is not an absent log");
+        assert!(read.error.is_some(), "a FIFO is named as unreadable");
         assert!(!read.reset);
         assert_eq!(read.cursor, cursor, "the cursor is untouched");
         assert_eq!(read.ident, None);
@@ -6326,6 +6473,48 @@ mod tests {
         assert_eq!(
             launcher_marker(&[written_crashed()], now).class,
             Some(MarkerClass::Crashed)
+        );
+    }
+
+    /// A finished or parked run whose last write was `ago_secs` ago.
+    fn ended(id: &str, status: RunStatus, ago_secs: u64) -> DriverRunEntry {
+        let mut run = marker_run(id, status.clone(), DerivedStatus::AsWritten(status));
+        run.1.as_mut().expect("readable").frontmatter.updated_at = stamp_ago(ago_secs);
+        run
+    }
+
+    #[test]
+    fn launcher_marker_a_relaunched_older_run_that_parks_is_flagged() {
+        let marker = launcher_marker(
+            &[
+                ended("20261021-zebra", RunStatus::Done, 7200),
+                ended("20261020-alpha", RunStatus::Parked, 60),
+            ],
+            SystemTime::now(),
+        );
+        assert_eq!(marker.class, Some(MarkerClass::Parked));
+        assert!(marker.needs_attention());
+    }
+
+    #[test]
+    fn launcher_marker_a_later_write_to_an_old_run_does_not_hide_a_parked_one() {
+        let marker = launcher_marker(
+            &[
+                ended("20261021-zebra", RunStatus::Parked, 7200),
+                ended("20261020-alpha", RunStatus::Done, 60),
+            ],
+            SystemTime::now(),
+        );
+        assert_eq!(marker.class, Some(MarkerClass::Parked));
+        assert!(marker.needs_attention());
+
+        // A stamp that does not parse is never the newest.
+        let mut torn = ended("20261019-torn", RunStatus::Parked, 0);
+        torn.1.as_mut().expect("readable").frontmatter.updated_at = "tomorrow".to_owned();
+        let done = ended("20261021-zebra", RunStatus::Done, 7200);
+        assert_eq!(
+            launcher_marker(&[done, torn], SystemTime::now()),
+            LauncherMarker::default()
         );
     }
 
@@ -7030,12 +7219,14 @@ mod tests {
             let extra = fm.connected[0].clone();
             fm.connected.push(extra);
         }
+        fm.connected[4].role = "latest".to_owned();
         let now = SystemTime::now();
         let lines = text_lines(&connected_section_fit(&fm, now, 80, 3));
         assert_eq!(lines.len(), 3, "{lines:#?}");
         assert!(lines[2].contains("4 more"), "{lines:#?}");
         let lines = text_lines(&connected_section_fit(&fm, now, 80, 2));
         assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(lines[1].contains("latest"), "{lines:#?}");
         let full = text_lines(&connected_section_fit(&fm, now, 80, usize::MAX));
         assert_eq!(full.len(), 1 + CONNECTED_MAX_ROWS + 1);
     }

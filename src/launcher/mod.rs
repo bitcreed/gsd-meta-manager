@@ -121,6 +121,25 @@ pub const PROTECTIONS: [&str; 8] = [
     ABSENT_REGISTRY_OVERLAY,
 ];
 
+/// A cap a run can have used up before a launch starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpentCap {
+    /// The dispatches the gate has allowed.
+    Dispatches,
+    /// The active wall-clock minutes.
+    Minutes,
+}
+
+impl SpentCap {
+    /// The `driver launch` flag that raises the cap.
+    pub fn flag(self) -> &'static str {
+        match self {
+            SpentCap::Dispatches => "--cap-dispatches",
+            SpentCap::Minutes => "--cap-minutes",
+        }
+    }
+}
+
 /// Why a launch did not run (or could not continue).
 ///
 /// Every variant but [`UnsupportedPlatform`](Self::UnsupportedPlatform) carries
@@ -154,9 +173,11 @@ pub enum LauncherError {
     /// `claude` is absent or older than the hook `onFailure` minimum (D-28); refused
     /// in both modes.
     ClaudeVersion { detail: String },
-    /// The run's active wall-clock cap is already used up (D-13): nothing was
-    /// written and no driver was started.
-    CapExhausted { detail: String },
+    /// The run has already used up one of its caps, so a driver could do nothing:
+    /// nothing was written and no driver was started. `cap` says which one to raise;
+    /// how to raise it depends on where the launch was asked for, so `detail` leaves it
+    /// out and the text for the command line adds the flag.
+    CapExhausted { cap: SpentCap, detail: String },
     /// DIRECTION.md failed the launch preflight (D-11, DRIVE-03): it is not a plan
     /// the driver can follow, or the human has paused or stopped it. Nothing was
     /// written. Each entry is one rendered `DIRECTION.md:<line>: <message>` line.
@@ -195,7 +216,11 @@ impl std::fmt::Display for LauncherError {
                 missing.join(", ")
             ),
             LauncherError::ClaudeVersion { detail } => write!(f, "claude version: {detail}"),
-            LauncherError::CapExhausted { detail } => write!(f, "cap exhausted: {detail}"),
+            LauncherError::CapExhausted { cap, detail } => write!(
+                f,
+                "cap exhausted: {detail}; raise {} to continue it",
+                cap.flag()
+            ),
             // One problem per line, in the `file:line: message` shape editors and
             // terminals can jump to; no prefix, so every line is the same shape.
             LauncherError::DirectionInvalid { problems } => f.write_str(&problems.join("\n")),
@@ -278,6 +303,7 @@ mod tests {
                 detail: "x".to_owned(),
             },
             LauncherError::CapExhausted {
+                cap: SpentCap::Dispatches,
                 detail: "x".to_owned(),
             },
             LauncherError::DirectionInvalid {
@@ -301,6 +327,23 @@ mod tests {
             "DIRECTION.md:9: I-01: missing `- done-when:`\n\
              DIRECTION.md:14: I-02: missing `- budget:`"
         );
+    }
+
+    #[test]
+    fn a_used_up_cap_names_the_flag_that_raises_it() {
+        for (cap, flag) in [
+            (SpentCap::Dispatches, "--cap-dispatches"),
+            (SpentCap::Minutes, "--cap-minutes"),
+        ] {
+            let error = LauncherError::CapExhausted {
+                cap,
+                detail: "the run has used it all".to_owned(),
+            };
+            assert_eq!(
+                error.to_string(),
+                format!("cap exhausted: the run has used it all; raise {flag} to continue it")
+            );
+        }
     }
 
     #[test]

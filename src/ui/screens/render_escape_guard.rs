@@ -1115,6 +1115,7 @@ fn probe_ctx(identity: &str) -> AppContext {
             ],
             reset: true,
             missing: false,
+            error: Some(identity.to_string()),
         },
     );
     // Without this the detail pane reads `Loading...` and the list and header rows

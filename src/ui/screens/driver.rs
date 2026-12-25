@@ -23,7 +23,6 @@
 //! itself as fact makes that class of failure invisible to the human who is
 //! accountable for the repository.
 
-use chrono::{DateTime, Local, Utc};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -66,13 +65,6 @@ pub const DRIVER_TWO_PANE_MIN_CELLS: u16 = 60;
 
 /// The right-aligned indicator while the pane is following a live tail.
 const INDICATOR_FOLLOWING: &str = "[following]";
-
-/// The right-aligned indicator for a run this session did not spawn.
-///
-/// **It does not say "live"**, because there is nothing live about it: once the
-/// TUI exits, the child's stdout pipe is gone, so reattachment is read-only and
-/// journal-based (Phase 17 D-11).
-const INDICATOR_JOURNAL_ONLY: &str = "[journal only]";
 
 /// The largest scrolled-below count rendered as a figure; past it the indicator
 /// says `+999`, because the exact number stops carrying information long before
@@ -118,26 +110,6 @@ pub(super) fn label_style() -> Style {
 /// parenthesised copy.
 pub(super) fn muted_style() -> Style {
     Style::default().add_modifier(Modifier::DIM)
-}
-
-fn parse_rfc3339(raw: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
-}
-
-/// `MM-DD` and `HH:MM` in the reader's local zone, or placeholders.
-fn local_date_time(started_at: &str) -> (String, String) {
-    match parse_rfc3339(started_at) {
-        Some(dt) => {
-            let local = dt.with_timezone(&Local);
-            (
-                local.format("%m-%d").to_string(),
-                local.format("%H:%M").to_string(),
-            )
-        }
-        None => ("??-??".to_string(), "??:??".to_string()),
-    }
 }
 
 /// The capped composition of BOTH classes, for the prose this tab draws.
@@ -243,57 +215,25 @@ pub(super) struct DriverTabRegions {
     pub output: Option<Rect>,
 }
 
-/// The right-aligned state of the output pane, as a word and a colour.
+/// The right-aligned state of a live run's pane, as a word and a color: it follows the
+/// tail, or the user has scrolled off it and `below` buffered lines sit under the
+/// viewport.
 ///
-/// Four states, and each says something the others do not:
-///
-/// * **following** — the pane is live and pinned to the tail.
-/// * **scrolled +N** — the pane is live and the user has moved off the tail; `N`
-///   is how many buffered lines sit below the viewport. It deliberately does
-///   **not** say *paused*: `paused` already means *"a non-empty HANDOFF is
-///   present"* everywhere else in this tool, and spending the word on a scroll
-///   state would make the vocabulary lie.
-/// * **journal only** — this run started before the current TUI session. Its
-///   live output is gone and what is shown came off disk.
-/// * **ended HH:MM** — the run is over and the journal has stopped growing.
-///
-/// Adopted only qualifies an ended run: while an adopted run is still going its
-/// journal *is* being tailed, so the follow bit is meaningful and the pane's
-/// first row carries the provenance instead.
-pub fn follow_indicator(
-    live: bool,
-    following: bool,
-    below: usize,
-    ended_at: Option<&str>,
-    adopted: bool,
-) -> (String, Color) {
-    if live {
-        return if following {
-            (INDICATOR_FOLLOWING.to_string(), Color::Green)
-        } else if below > SCROLLED_DISPLAY_MAX {
-            (format!("[scrolled +{SCROLLED_DISPLAY_MAX}]"), Color::Yellow)
-        } else {
-            (format!("[scrolled +{below}]"), Color::Yellow)
-        };
-    }
-    if adopted {
-        return (INDICATOR_JOURNAL_ONLY.to_string(), Color::DarkGray);
-    }
-    match ended_at {
-        Some(ended_at) => {
-            let (_, time) = local_date_time(ended_at);
-            (format!("[ended {time}]"), Color::DarkGray)
-        }
-        // A run with no terminal record and no observation. Saying `[ended]`
-        // would assert a fact nothing on disk supports.
-        None => (INDICATOR_JOURNAL_ONLY.to_string(), Color::DarkGray),
+/// The scrolled state deliberately does **not** say *paused*: `paused` already means
+/// *"a non-empty HANDOFF is present"* everywhere else in this tool, and spending the
+/// word on a scroll state would make the vocabulary lie.
+pub fn follow_indicator(following: bool, below: usize) -> (String, Color) {
+    if following {
+        (INDICATOR_FOLLOWING.to_string(), Color::Green)
+    } else if below > SCROLLED_DISPLAY_MAX {
+        (format!("[scrolled +{SCROLLED_DISPLAY_MAX}]"), Color::Yellow)
+    } else {
+        (format!("[scrolled +{below}]"), Color::Yellow)
     }
 }
 
-/// A scrolling pane's header: a DarkGray `── {name} ───` rule with the follow
-/// indicator on its right. [`output_header_line`] is this with the name `output`;
-/// the launcher run's LOG.md pane (30-02) is the same rule with the name `log`, so
-/// the two panes share one construction and one narrow-width rule.
+/// A scrolling pane's header: a dim `── {name} ───` rule with the follow indicator on
+/// its right. The LOG pane of a launcher run uses it.
 pub(super) fn pane_header_line(
     name: &str,
     width: u16,
@@ -1135,31 +1075,23 @@ mod tests {
         );
     }
 
-    /// The four indicator states, each with its own word and colour — and the
-    /// scrolled state deliberately does not spend the word `paused`, which
-    /// already means "a non-empty HANDOFF is present" everywhere else.
+    /// Each state has its own word and color, and the scrolled one does not spend the
+    /// word `paused`, which already means "a non-empty HANDOFF is present" everywhere
+    /// else.
     #[test]
-    fn the_follow_indicator_says_which_of_the_four_states_the_pane_is_in() {
-        let (word, color) = follow_indicator(true, true, 0, None, false);
+    fn the_follow_indicator_says_whether_the_pane_follows_or_is_scrolled() {
+        let (word, color) = follow_indicator(true, 0);
         assert_eq!(word, INDICATOR_FOLLOWING);
         assert_eq!(color, Color::Green);
 
-        let (word, color) = follow_indicator(true, false, 42, None, false);
+        let (word, color) = follow_indicator(false, 42);
         assert_eq!(word, "[scrolled +42]");
         assert_eq!(color, Color::Yellow);
         assert!(!word.contains("paused"));
 
         // A wildly scrolled pane stops widening the field.
-        let (word, _) = follow_indicator(true, false, 100_000, None, false);
+        let (word, _) = follow_indicator(false, 100_000);
         assert_eq!(word, "[scrolled +999]");
-
-        let (word, color) = follow_indicator(false, false, 0, Some("2026-07-29T21:52:00Z"), false);
-        assert!(word.starts_with("[ended "), "{word:?}");
-        assert_eq!(color, Color::DarkGray);
-
-        let (word, color) = follow_indicator(false, false, 0, Some("2026-07-29T21:52:00Z"), true);
-        assert_eq!(word, INDICATOR_JOURNAL_ONLY);
-        assert_eq!(color, Color::DarkGray);
     }
 
     /// The header rule keeps the indicator at every width the pane can reach:

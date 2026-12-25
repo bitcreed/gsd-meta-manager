@@ -455,7 +455,7 @@ pub struct LaunchArgs {
     #[arg(long, default_value_t = 10.0, value_parser = positive_finite_usd)]
     pub max_budget_usd: f64,
     /// Dispatch cap recorded on the run
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
     pub cap_dispatches: u32,
     /// Active wall-clock cap in minutes, recorded on the run
     #[arg(long, default_value_t = 60.0, value_parser = positive_finite_minutes)]
@@ -1413,6 +1413,7 @@ mod tests {
             ("--cap-minutes", "nan"),
             ("--cap-minutes", "inf"),
             ("--cap-minutes", "525601"),
+            ("--cap-dispatches", "0"),
             ("--cap-dispatches", "-1"),
             ("--cap-dispatches", "ten"),
             ("--cap-gap-rounds", "1.5"),
@@ -1424,6 +1425,13 @@ mod tests {
                 "clap's own error text for {flag}={value}: {refused}"
             );
         }
+        // No gap-closure round at all is a real choice; no dispatch at all is not.
+        assert_eq!(
+            parse_launch_field("--cap-gap-rounds", "0")
+                .expect("0 gap rounds")
+                .cap_gap_rounds,
+            0
+        );
         // `--max-budget-usd 0` is clap's error text, not a TUI paraphrase.
         let text = parse_launch_field("--max-budget-usd", "0").unwrap_err();
         assert!(text.contains("the budget must be a finite number greater than 0"));
