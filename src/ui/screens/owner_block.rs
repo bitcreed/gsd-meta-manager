@@ -49,7 +49,7 @@ const NAME_MIN_W: usize = 12;
 
 /// Most item lines an expanded group shows before `... N more` (D-18).
 const MAX_ITEMS: usize = 5;
-/// Most gap lines an item shows before `... N more gaps` (D-18).
+/// Most gap lines an item shows before `... N more gaps`.
 const MAX_GAPS: usize = 2;
 
 /// What identifies a group across digest refreshes (D-18): an owned identity,
@@ -1251,7 +1251,7 @@ fn item_lines(
             let more = item.gaps.len() - MAX_GAPS;
             lines.push(dim_line(
                 7 + shift,
-                &format!("\u{2026} {more} more gaps"),
+                &format!("\u{2026} {}", inbox::plural(more, "more gap", "more gaps")),
                 width,
             ));
         }
@@ -2376,6 +2376,27 @@ mod tests {
     }
 
     #[test]
+    fn the_line_for_the_gaps_left_out_counts_them() {
+        use crate::state_reader::owner_items::OwnerGap;
+        let digest = sample_owner_digest();
+        let mut group = digest.groups[0].clone();
+        for (gaps, want) in [(3, "\u{2026} 1 more gap"), (4, "\u{2026} 2 more gaps")] {
+            group.items[0].gaps = (0..gaps)
+                .map(|n| OwnerGap {
+                    name: format!("gap {n}"),
+                    result: "failed".to_owned(),
+                    reason: None,
+                })
+                .collect();
+            let drawn: Vec<String> = expansion_lines(&RowSrc::single(&group), 80, 0)
+                .iter()
+                .map(|line| text(line).trim().to_owned())
+                .collect();
+            assert!(drawn.iter().any(|line| line == want), "{drawn:?}");
+        }
+    }
+
+    #[test]
     fn the_archived_total_adds_every_lane() {
         let counts = crate::state_reader::owner_items::ArchivedCounts {
             test: 1,
@@ -2913,7 +2934,7 @@ mod tests {
         assert_eq!(rest[4], "    check 2");
         assert_eq!(rest[5], "       gap: gap 0 (failed: slow)");
         assert_eq!(rest[6], "       gap: gap 1 (failed)");
-        assert_eq!(rest[7], "       \u{2026} 1 more gaps");
+        assert_eq!(rest[7], "       \u{2026} 1 more gap");
         assert_eq!(rest[8], "    check 3");
         assert_eq!(rest[9], "    check 4");
         assert_eq!(rest[10], "    \u{2026} 1 more");
