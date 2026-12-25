@@ -654,6 +654,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261224-jhm | Fix the 12 verified review findings in src/launcher (review findings set 11) | 2026-12-24 | 558d0e3b | .planning/quick/261224-jhm-fix-the-12-verified-review-findings-in-src-launcher-review-f |
 | 261224-hx1 | Apply one config value to every registered project: CLI config set/unset with --all or named projects and --dry-run, plus a Config tab key with confirmation popup | 2026-12-24 | 8164982f | .planning/quick/261224-hx1-apply-one-config-value-to-every-registered-project-cli-confi |
 | 261224-hx2 | Make unset in the Config tab findable, name the GSD default, and allow unset on rows gsd-core works without | 2026-12-24 | 12d47f51 | .planning/quick/261224-hx2-make-unset-in-the-config-tab-findable-name-the-gsd-default-a |
+| 261224-09b | Fix the 12 verified review findings in src/ui (review findings set 23) | 2026-12-24 | 163528a8 | .planning/quick/261224-09b-fix-the-12-verified-review-findings-in-src-ui-review-finding |
 
 ## Deferred Items
 
