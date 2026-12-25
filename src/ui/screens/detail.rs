@@ -28,7 +28,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Padding, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
 use std::cell::Cell;
 
@@ -4725,6 +4725,23 @@ fn missing_state_text(ctx: &AppContext, alias: &str, settled: &'static str) -> P
     }
 }
 
+/// What the tabs that draw `.planning/` say for a project that has none yet, and nothing
+/// for any other project.
+///
+/// The command is spelled for Claude Code whatever agent the project uses: the session
+/// these keys open is always one of Claude Code.
+fn first_step_text(ctx: &AppContext, alias: &str) -> Option<Paragraph<'static>> {
+    let sessions = tab_index(&DetailSubView::Sessions) + 1;
+    file_views::is_new_to_gsd(ctx, alias).then(|| {
+        Paragraph::new(format!(
+            "Not a GSD project yet: press {sessions}, then n, to start a session and run \
+             /gsd-new-project"
+        ))
+        .wrap(Wrap { trim: true })
+        .block(Block::new().padding(Padding::horizontal(2)))
+    })
+}
+
 crate::ui::screens::adjudicate_screen!(
     DetailScreen,
     crate::ui::screens::RENDERS_ATTACKER_INFLUENCED_IDENTITY,
@@ -7807,6 +7824,11 @@ impl DetailScreen {
                     .areas(area);
             frame.render_widget(Paragraph::new(header_lines), header_area);
 
+            if let Some(text) = first_step_text(ctx, alias) {
+                frame.render_widget(text, roadmap_area);
+                return;
+            }
+
             // The default (D-A01): the master/detail list over the stored
             // cursor (24-05). The widget resolves the cursor itself; render
             // takes `&self`, so the resolved form is never written back —
@@ -8406,6 +8428,13 @@ impl DetailScreen {
             }
         };
 
+        if let Some(text) = first_step_text(ctx, alias) {
+            let block = Block::default().borders(Borders::ALL).title(" Phases ");
+            frame.render_widget(text, block.inner(area));
+            frame.render_widget(block, area);
+            return;
+        }
+
         // The project's own phases, then each parallel workstream's: the list
         // the selection index addresses (`ProjectState::scoped_phases`).
         let entries = state.scoped_phases();
@@ -8779,6 +8808,10 @@ impl DetailScreen {
         if state.is_none() {
             let msg = missing_state_text(ctx, alias, "  No state data available.");
             frame.render_widget(msg, inner);
+            return;
+        }
+        if let Some(text) = first_step_text(ctx, alias) {
+            frame.render_widget(text, inner);
             return;
         }
         let queued_actions = state.map(|s| &s.queued_actions).filter(|q| !q.is_empty());
@@ -9258,6 +9291,10 @@ impl DetailScreen {
         use crate::browser::BrowserDepth;
 
         let area = self.sub_tab_row(frame, area, &DetailSubView::Browse);
+        if let Some(text) = first_step_text(ctx, &self.alias) {
+            frame.render_widget(text, area);
+            return;
+        }
         let cache = match ctx.view_cache.get(&self.alias) {
             Some(c) => c,
             None => {
@@ -24366,7 +24403,7 @@ mod tests {
     #[test]
     fn a_wide_subject_keeps_the_git_attribution_columns() {
         let subject = "\u{8a2d}\u{5b9a}\u{753b}\u{9762}".repeat(15);
-        let (screen, mut ctx) = git_rows_fixture(&[(&subject, Some("Claude Opus 5"))]);
+        let (screen, mut ctx) = git_rows_fixture(&[(subject.as_str(), Some("Claude Opus 5"))]);
         for author in ["Human", "\u{5c71}\u{7530}\u{592a}\u{90ce}"] {
             ctx.view_cache.get_mut(TEST_ALIAS).unwrap().git_entries[0].author =
                 crate::text::Untrusted::from_untrusted_source(author.to_string());
@@ -32769,6 +32806,48 @@ mod tests {
                     .all(|r| !r.contains("[Executing")),
                 "the badge is in the detail pane, not the list:\n{text}"
             );
+        }
+    }
+
+    #[test]
+    fn a_project_without_planning_names_the_next_step() {
+        use crate::state_reader::{ProjectPresence, ProjectState};
+        let screen = DetailScreen::new(TEST_ALIAS.to_string());
+        let mut ctx = test_ctx();
+        ctx.view_cache
+            .entry(TEST_ALIAS.to_string())
+            .or_default()
+            .browser_current_dir = Some(std::path::PathBuf::from("/nonexistent/.planning"));
+        let next = "Not a GSD project yet: press 6, then n, to start a session and run \
+                    /gsd-new-project";
+        for (tab, before) in [
+            (DetailSubView::RoadmapViz, "No roadmap data available"),
+            (DetailSubView::Pipeline, "No phases found"),
+            (DetailSubView::Queue, "Queue empty"),
+            (DetailSubView::Browse, "(empty directory)"),
+        ] {
+            ctx.detail_sub_view_per_project
+                .insert(TEST_ALIAS.to_string(), tab.clone());
+            for presence in [
+                ProjectPresence::NoPlanning,
+                ProjectPresence::Present,
+                ProjectPresence::FolderMissing,
+            ] {
+                let state = ProjectState {
+                    presence,
+                    ..Default::default()
+                };
+                ctx.project_states.insert(TEST_ALIAS.to_string(), state);
+                let drawn = render_detail_to_text_at(&screen, &ctx, 80, 24);
+                let joined = drawn
+                    .split(|c: char| c.is_whitespace() || c == '\u{2502}')
+                    .filter(|word| !word.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let new = presence == ProjectPresence::NoPlanning;
+                assert_eq!(joined.contains(next), new, "{tab:?}\n{drawn}");
+                assert_eq!(joined.contains(before), !new, "{tab:?}\n{drawn}");
+            }
         }
     }
 
