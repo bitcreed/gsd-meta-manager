@@ -25,7 +25,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::state_reader::git_ops;
-use crate::text::Untrusted;
+use crate::text::{is_identity_char, Untrusted};
 
 /// One worktree block of `git worktree list --porcelain`, as git reported it.
 ///
@@ -82,9 +82,10 @@ pub struct CoreWorktree {
     pub agent_id: Option<String>,
     /// The plan id and spawn time from a Codex-style branch name (D-A06).
     pub branch_plan: Option<BranchPlan>,
-    /// The plan id from GSD's `gsd-plan-head-before-<plan>` ledger file in the
-    /// worktree's admin dir — confirmation only (D-C10 tier 4); usually absent.
-    pub ledger_plan: Option<String>,
+    /// The names of GSD's `gsd-plan-head-before-<name>` ledger files in the
+    /// worktree's admin dir, sorted. Confirmation only and usually empty; the
+    /// attribution decides which of them is a plan.
+    pub ledger_plans: Vec<String>,
 }
 
 /// Everything [`scan_worktrees`] learned about one project.
@@ -391,19 +392,26 @@ fn agent_id_of(roots: &[&Path], raw: &RawWorktree) -> Option<String> {
 /// (`gsd-plan-head-before-<phase>-<plan>`, written by GSD's executor).
 const LEDGER_PREFIX: &str = "gsd-plan-head-before-";
 
+/// The longest ledger name that is kept.
+const LEDGER_NAME_MAX: usize = 64;
+
 /// How much of a worktree's `.git` file is read. The file is one
 /// `gitdir: <path>` line; a larger one is not a worktree pointer.
 const DOT_GIT_FILE_CAP: u64 = 4096;
 
-/// The plan id GSD's commit ledger names, when one is present (D-C10 tier 4).
+/// The names GSD's commit ledgers carry, sorted.
 ///
 /// Confirmation only, and usually absent (it was missing on 9 of 13 live
-/// agents measured), so absence is normal and yields `None`. The worktree's
-/// `.git` must be a FILE reading `gitdir: <admin dir>`; the admin dir must be
-/// absolute and exist. Entries are read in sorted order so the answer does not
-/// depend on directory iteration order, and a ledger id is accepted only when
-/// it passes the plan-id rule — it never becomes a path.
-fn read_ledger_plan(worktree: &Path) -> Option<String> {
+/// agents measured), so absence is normal and yields an empty list. The
+/// worktree's `.git` must be a FILE reading `gitdir: <admin dir>`; git may write
+/// that path relative to the worktree, and it must be an existing directory. A name
+/// is kept when it has 1 to [`LEDGER_NAME_MAX`] identity characters. It never becomes
+/// a path, and the attribution decides whether it is a plan of the project.
+fn read_ledger_plans(worktree: &Path) -> Vec<String> {
+    ledger_names(worktree).unwrap_or_default()
+}
+
+fn ledger_names(worktree: &Path) -> Option<Vec<String>> {
     use std::io::Read;
 
     let dot_git = worktree.join(".git");
@@ -416,8 +424,9 @@ fn read_ledger_plan(worktree: &Path) -> Option<String> {
         .take(DOT_GIT_FILE_CAP)
         .read_to_string(&mut text)
         .ok()?;
-    let admin = PathBuf::from(text.lines().next()?.strip_prefix("gitdir: ")?.trim());
-    if !admin.is_absolute() || !admin.is_dir() {
+    // An absolute path replaces the worktree here.
+    let admin = worktree.join(text.lines().next()?.strip_prefix("gitdir: ")?.trim());
+    if !admin.is_dir() {
         return None;
     }
     let mut ids: Vec<String> = std::fs::read_dir(&admin)
@@ -426,11 +435,13 @@ fn read_ledger_plan(worktree: &Path) -> Option<String> {
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
             let id = name.strip_prefix(LEDGER_PREFIX)?;
-            valid_plan_id(id).then(|| id.to_string())
+            let kept =
+                (1..=LEDGER_NAME_MAX).contains(&id.len()) && id.chars().all(is_identity_char);
+            kept.then(|| id.to_string())
         })
         .collect();
     ids.sort();
-    ids.into_iter().next()
+    Some(ids)
 }
 
 /// Enumerate a project's worktrees, classify each against the agent predicate,
@@ -494,7 +505,7 @@ pub fn scan_worktrees(project_root: &Path) -> CoreScan {
                     .map(|reason| reason.map(Untrusted::from_untrusted_source)),
                 prunable: raw.prunable,
                 agent_pattern,
-                ledger_plan: read_ledger_plan(&raw.path),
+                ledger_plans: read_ledger_plans(&raw.path),
                 path: raw.path,
             }
         })

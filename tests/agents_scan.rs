@@ -322,6 +322,59 @@ fn a_ledger_file_confirms_the_plan() {
 }
 
 #[test]
+fn a_relative_gitdir_leads_to_the_ledger_too() {
+    let Some((_tmp, root)) = agents_fixture() else {
+        return;
+    };
+    let worktree = agent_worktree(&root);
+    let admin = PathBuf::from(git_out(&worktree, &["rev-parse", "--absolute-git-dir"]));
+    std::fs::write(admin.join("gsd-plan-head-before-13-13"), "deadbeef\n").unwrap();
+    let relative = Path::new("../../..").join(admin.strip_prefix(&root).expect("inside the repo"));
+    std::fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", relative.display()),
+    )
+    .unwrap();
+
+    let scan = scan_bare(&root);
+    assert_eq!(scan.rows.len(), 1);
+    assert_eq!(scan.rows[0].ledger_plan.as_deref(), Some("13-13"));
+}
+
+#[test]
+fn a_ledger_file_names_a_custom_plan() {
+    let Some((_tmp, root)) = agents_fixture() else {
+        return;
+    };
+    let planning = root.join(".planning");
+    std::fs::create_dir_all(planning.join("phases")).unwrap();
+    std::fs::write(
+        planning.join("config.json"),
+        r#"{"phase_naming":"custom","project_code":"CCM"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        planning.join("ROADMAP.md"),
+        "### Phase AUTH: Login\n\n### Phase AUTH-2: More\n",
+    )
+    .unwrap();
+    let admin = git_out(&agent_worktree(&root), &["rev-parse", "--absolute-git-dir"]);
+    for name in ["000-junk", "AUTH-2-01"] {
+        std::fs::write(
+            Path::new(&admin).join(format!("gsd-plan-head-before-{name}")),
+            "deadbeef\n",
+        )
+        .unwrap();
+    }
+
+    let scan = scan_bare(&root);
+    assert_eq!(scan.rows.len(), 1);
+    assert_eq!(scan.rows[0].ledger_plan.as_deref(), Some("AUTH-2-01"));
+    let plan = scan.rows[0].plan.as_ref().expect("the agent is attributed");
+    assert_eq!((plan.phase.to_string().as_str(), plan.plan), ("AUTH-2", 1));
+}
+
+#[test]
 fn a_non_git_project_scans_to_no_worktree_rows() {
     let tmp = TempDir::new().unwrap();
     let scan = scan_bare(tmp.path());

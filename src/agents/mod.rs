@@ -478,6 +478,13 @@ pub fn scan_project_with_probe(
                 .and_then(|f| f.description.as_ref())
                 .map(Untrusted::as_raw_for_logic_only);
             let branch_plan = wt.branch_plan.as_ref().map(|bp| bp.plan.as_str());
+            // The first ledger name that is a plan of this project; a junk name
+            // before it hides nothing.
+            let ledger_plan = wt
+                .ledger_plans
+                .iter()
+                .find(|name| waves::PlanRef::from_scope(identity, name).is_some())
+                .cloned();
             // Tiers 1-3 cost nothing; only a row they leave unattributed pays
             // for one `git log` to read its commit scopes (tier 4) before the
             // ledger is consulted (tier 5).
@@ -491,7 +498,7 @@ pub fn scan_project_with_probe(
                         description,
                         branch_plan,
                         scope.as_deref(),
-                        wt.ledger_plan.as_deref(),
+                        ledger_plan.as_deref(),
                     )
                 });
             let wt_planning = core.in_checkout(&wt.path, Path::new(".planning"));
@@ -548,7 +555,7 @@ pub fn scan_project_with_probe(
                 branch: wt.branch.clone(),
                 agent_id: wt.agent_id.clone(),
                 branch_plan: wt.branch_plan.clone(),
-                ledger_plan: wt.ledger_plan.clone(),
+                ledger_plan,
                 locked: wt.locked.is_some(),
                 prunable: wt.prunable,
                 commits_ahead,
