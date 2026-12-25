@@ -1,16 +1,15 @@
 use super::text_prompt;
 use super::{AppContext, Screen, ScreenAction};
 use crate::background::Job;
-use crate::registry;
+use crate::{project_creator, registry};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::Frame;
-use std::path::Path;
 use std::path::PathBuf;
 
 enum AddPhase {
     Alias,
-    Path { alias: String },
+    Path { alias: registry::Alias },
 }
 
 pub struct AddProjectScreen {
@@ -48,12 +47,15 @@ impl Screen for AddProjectScreen {
             ctx.needs_redraw = true;
             return ScreenAction::None;
         }
+        if code == KeyCode::Esc {
+            ctx.input_buffer.clear();
+            ctx.error_message = None;
+            ctx.needs_redraw = true;
+            return ScreenAction::Pop;
+        }
         match &self.phase {
             AddPhase::Alias => self.handle_alias_key(code, ctx),
-            AddPhase::Path { alias } => {
-                let alias = alias.clone();
-                self.handle_path_key(code, ctx, &alias)
-            }
+            AddPhase::Path { alias } => handle_path_key(code, ctx, alias),
         }
     }
 
@@ -61,7 +63,7 @@ impl Screen for AddProjectScreen {
         // Only the top screen is drawn, so the dashboard is not visible behind it.
         let label = match &self.phase {
             AddPhase::Alias => "Alias",
-            AddPhase::Path { .. } => "Path",
+            AddPhase::Path { .. } => "Path (Tab to complete)",
         };
         let above = text_prompt::render_prompt(frame, area, ctx, label);
         render_project_list_background(frame, above, ctx);
@@ -82,103 +84,83 @@ impl Screen for AddProjectScreen {
 
 impl AddProjectScreen {
     fn handle_alias_key(&mut self, code: KeyCode, ctx: &mut AppContext) -> ScreenAction {
-        match code {
-            KeyCode::Enter => {
-                let alias = ctx.input_buffer.trim().to_string();
-                if alias.is_empty() {
-                    ctx.error_message = Some("Alias cannot be empty.".to_string());
-                    ctx.needs_redraw = true;
-                    return ScreenAction::None;
+        if code == KeyCode::Enter {
+            ctx.needs_redraw = true;
+            match judged_alias(ctx) {
+                Ok(alias) => {
+                    self.phase = AddPhase::Path { alias };
+                    ctx.input_buffer.clear();
+                    ctx.error_message = None;
                 }
-                if alias.contains(char::is_whitespace) {
-                    ctx.error_message = Some("Alias cannot contain whitespace.".to_string());
-                    ctx.needs_redraw = true;
-                    return ScreenAction::None;
-                }
-                if ctx.config.projects.contains_key(&alias) {
-                    ctx.error_message = Some(format!(
-                        "Alias \"{}\" already exists. Choose a different alias.",
-                        alias
-                    ));
-                    ctx.needs_redraw = true;
-                    return ScreenAction::None;
-                }
-                self.phase = AddPhase::Path { alias };
-                ctx.input_buffer.clear();
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::None
+                Err(refusal) => ctx.error_message = Some(refusal),
             }
-            KeyCode::Esc => {
-                ctx.input_buffer.clear();
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::Pop
-            }
-            _ => ScreenAction::None,
         }
-    }
-
-    fn handle_path_key(
-        &mut self,
-        code: KeyCode,
-        ctx: &mut AppContext,
-        alias: &str,
-    ) -> ScreenAction {
-        match code {
-            KeyCode::Enter => {
-                let path = PathBuf::from(ctx.input_buffer.trim());
-                // The answer is a line on the dashboard this returns to.
-                let _ = do_add_project(ctx, alias, &path);
-                ScreenAction::Pop
-            }
-            KeyCode::Esc => {
-                ctx.input_buffer.clear();
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::Pop
-            }
-            _ => ScreenAction::None,
-        }
+        ScreenAction::None
     }
 }
 
-fn do_add_project(ctx: &mut AppContext, alias: &str, path: &Path) -> ScreenAction {
-    const ADD: Job = Job::write("add project");
+/// The alias in the input field, by the rules of the registry: the path is asked for only
+/// when it can be registered.
+fn judged_alias(ctx: &AppContext) -> Result<registry::Alias, String> {
+    let typed = ctx.input_buffer.trim();
+    if typed.is_empty() {
+        return Err("Alias cannot be empty.".to_string());
+    }
+    let alias = registry::Alias::new(typed).map_err(|refusal| refusal.to_string())?;
+    if ctx.config.projects.contains_key(alias.as_str()) {
+        return Err(format!(
+            "Alias \"{typed}\" already exists. Choose a different alias."
+        ));
+    }
+    Ok(alias)
+}
 
-    // The TUI registration path gets the SAME refusal as the CLI, with the same
-    // message (D-17-2). A screen that admitted an alias the command line refuses
-    // would be the second registration route, which is how a fourth predicate
-    // came to exist in the first place.
-    let judged = match registry::Alias::new(alias) {
-        Ok(judged) => judged,
-        Err(refusal) => {
-            ctx.error_message = Some(refusal.to_string());
+fn handle_path_key(code: KeyCode, ctx: &mut AppContext, alias: &registry::Alias) -> ScreenAction {
+    match code {
+        KeyCode::Tab => text_prompt::complete_path(ctx),
+        // `resolve_path` would read an empty field as the current folder.
+        KeyCode::Enter if ctx.input_buffer.trim().is_empty() => {
+            ctx.error_message = Some("Path cannot be empty.".to_string());
             ctx.needs_redraw = true;
-            return ScreenAction::None;
+            ScreenAction::None
         }
-    };
+        KeyCode::Enter => {
+            let path = project_creator::resolve_path(&ctx.input_buffer);
+            do_add_project(ctx, alias.clone(), path)
+        }
+        _ => ScreenAction::None,
+    }
+}
 
-    ctx.input_buffer.clear();
+/// Register `path` as `alias`. The prompt closes only when that succeeded; otherwise the
+/// error stands below the path as it was typed.
+fn do_add_project(ctx: &mut AppContext, alias: registry::Alias, path: PathBuf) -> ScreenAction {
+    const ADD: Job = Job::write("add project").one_at_a_time("Still adding the project");
+
     ctx.error_message = None;
-    ctx.status_message = Some((format!("Adding \"{alias}\""), std::time::Instant::now()));
+    let name = alias.as_str().to_string();
+    ctx.status_message = Some((format!("Adding \"{name}\""), std::time::Instant::now()));
+    let screens = ctx.background.screen_changes();
     // Applied to `config.json` as it is on disk now, then adopted (quick
     // 261125-kfc): an entry another process added or removed meanwhile is kept,
     // and the new project's state is loaded and its `.planning/` watched.
-    let path = path.to_path_buf();
-    let alias = alias.to_string();
     ctx.update_registry(
         ADD,
         move |config| {
             let canonical = path.canonicalize().unwrap_or(path);
-            registry::add_project(config, &judged, &canonical)
+            registry::add_project(config, &alias, &canonical)
         },
         move |ctx, ()| {
-            ctx.status_message = Some((format!("Added \"{alias}\""), std::time::Instant::now()));
+            // Otherwise the field belongs to another prompt by now.
+            if ctx.background.screen_changes() == screens {
+                ctx.input_buffer.clear();
+            }
+            ctx.status_message = Some((format!("Added \"{name}\""), std::time::Instant::now()));
             ctx.recompute_filtered_aliases();
-            if let Some(pos) = ctx.filtered_aliases.iter().position(|a| *a == alias) {
+            if let Some(pos) = ctx.filtered_aliases.iter().position(|a| *a == name) {
                 ctx.table_state.select(Some(pos));
             }
+            ScreenAction::Pop
         },
     )
 }
@@ -192,20 +174,183 @@ fn render_project_list_background(frame: &mut Frame, area: Rect, _ctx: &AppConte
     frame.render_widget(block, area);
 }
 
-// State-only tests: no rendering function is called (the src/ui census counts
-// rendering call sites per file) and no process is spawned (this file is not on
-// the spawn allowlist). Quick 260925-x0v.
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::Action;
+    use crate::app::App;
+    use crate::background::testing::{connect, next_done};
     use crate::registry::worktree_fixture::fake_linked_worktree;
+    use crate::ui::screens::tests::drawn;
+    use std::path::Path;
+
+    fn alias(name: &str) -> registry::Alias {
+        registry::Alias::new(name).expect("a valid alias")
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.update(Action::RawKey(crossterm::event::KeyEvent::new(
+            code,
+            KeyModifiers::NONE,
+        )));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    /// The frame with every run of white space as one space.
+    fn frame(app: &App) -> String {
+        let (rows, _) = drawn(app.screen_stack.last().unwrap().as_ref(), &app.ctx);
+        let text = rows.join(" ");
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// An app with an empty registry in `root`, on the path field for `name`.
+    fn on_the_path_field(root: &Path, name: &str) -> App {
+        let mut app = App::new(root.join("config.json")).unwrap();
+        press(&mut app, KeyCode::Char('a'));
+        type_text(&mut app, name);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.top_screen_name(), "add_project");
+        assert_eq!(app.ctx.input_buffer, "");
+        app
+    }
+
+    fn status(app: &App) -> Option<&str> {
+        app.ctx.status_message.as_ref().map(|(m, _)| m.as_str())
+    }
+
+    #[test]
+    fn a_refused_alias_stays_in_the_alias_field() {
+        let mut app = App::new_for_test();
+        for typed in ["caf\u{e9}", "foo/bar"] {
+            press(&mut app, KeyCode::Char('a'));
+            type_text(&mut app, typed);
+            press(&mut app, KeyCode::Enter);
+            let refusal = registry::Alias::new(typed).unwrap_err().to_string();
+            assert_eq!(app.ctx.error_message, Some(refusal));
+            assert_eq!(app.ctx.input_buffer, typed);
+            assert!(frame(&app).contains("Alias: "), "{}", frame(&app));
+            assert!(frame(&app).contains("the alias \""), "{}", frame(&app));
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.top_screen_name(), "normal");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_add_keeps_the_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("proj/good/.planning")).unwrap();
+        let typed = tmp.path().join("proj").display().to_string();
+        let mut app = on_the_path_field(tmp.path(), "foo");
+        let mut rx = connect(&mut app.ctx);
+        type_text(&mut app, &typed);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(status(&app), Some("Adding \"foo\""));
+        assert!(frame(&app).contains("Adding \"foo\""));
+
+        let done = next_done(&mut rx).await;
+        app.update(Action::BackgroundDone(done));
+        assert_eq!(app.top_screen_name(), "add_project");
+        assert_eq!(app.ctx.input_buffer, typed);
+        assert!(frame(&app).contains("No .planning/ directory found at"));
+        assert!(!frame(&app).contains("Adding"), "{}", frame(&app));
+
+        type_text(&mut app, "/good");
+        assert!(!frame(&app).contains("No .planning/"), "{}", frame(&app));
+        press(&mut app, KeyCode::Enter);
+        let done = next_done(&mut rx).await;
+        app.update(Action::BackgroundDone(done));
+        assert_eq!(app.top_screen_name(), "normal");
+        assert_eq!(app.ctx.selected_alias().as_deref(), Some("foo"));
+        assert_eq!(status(&app), Some("Added \"foo\""));
+        assert_eq!(app.ctx.input_buffer, "");
+    }
+
+    #[tokio::test]
+    async fn an_answer_after_esc_leaves_the_next_prompt_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("good/.planning")).unwrap();
+        for (folder, added) in [("missing", false), ("good", true)] {
+            let mut app = on_the_path_field(tmp.path(), "foo");
+            let mut rx = connect(&mut app.ctx);
+            type_text(&mut app, &tmp.path().join(folder).display().to_string());
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Char('a'));
+            type_text(&mut app, "other");
+
+            let done = next_done(&mut rx).await;
+            app.update(Action::BackgroundDone(done));
+            assert_eq!(app.top_screen_name(), "add_project");
+            assert_eq!(app.ctx.input_buffer, "other");
+            assert_eq!(app.ctx.config.projects.contains_key("foo"), added);
+            assert_eq!(status(&app) == Some("Added \"foo\""), added);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_enter_starts_no_second_add() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("good/.planning")).unwrap();
+        let mut app = on_the_path_field(tmp.path(), "foo");
+        let mut rx = connect(&mut app.ctx);
+        type_text(&mut app, &tmp.path().join("good").display().to_string());
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(status(&app), Some("Still adding the project"));
+
+        let done = next_done(&mut rx).await;
+        app.update(Action::BackgroundDone(done));
+        assert_eq!(app.top_screen_name(), "normal");
+        assert_eq!(status(&app), Some("Added \"foo\""));
+        assert_eq!(app.ctx.error_message, None);
+    }
+
+    #[test]
+    fn a_path_from_the_home_folder_is_expanded_and_an_empty_one_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = on_the_path_field(tmp.path(), "foo");
+        type_text(&mut app, "  ");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.ctx.error_message.as_deref(),
+            Some("Path cannot be empty.")
+        );
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Backspace);
+
+        let missing = "~/no-such-folder-of-a-gsdmm-test";
+        type_text(&mut app, missing);
+        press(&mut app, KeyCode::Enter);
+        let expanded = project_creator::resolve_path(missing);
+        assert!(expanded.is_absolute() && !expanded.starts_with("~"));
+        let error = app.ctx.error_message.as_deref().expect("a refusal");
+        assert!(error.contains(&expanded.display().to_string()), "{error}");
+        assert_eq!(app.ctx.input_buffer, missing);
+    }
+
+    #[test]
+    fn tab_completes_the_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("projects")).unwrap();
+        let mut app = on_the_path_field(tmp.path(), "foo");
+        type_text(&mut app, &tmp.path().join("proj").display().to_string());
+        press(&mut app, KeyCode::Tab);
+        let completed = format!("{}/", tmp.path().join("projects").display());
+        assert_eq!(app.ctx.input_buffer, completed);
+        assert!(frame(&app).contains("Path (Tab to complete): "));
+    }
 
     #[test]
     fn the_tui_add_route_refuses_a_linked_worktree_naming_the_main() {
         let tmp = tempfile::tempdir().unwrap();
         let (main, worktree) = fake_linked_worktree(tmp.path());
-        let mut app = crate::app::App::new_for_test();
-        let _ = do_add_project(&mut app.ctx, "agent-x", &worktree);
+        let mut app = App::new_for_test();
+        let _ = do_add_project(&mut app.ctx, alias("agent-x"), worktree);
         assert!(app.ctx.config.projects.is_empty());
         let err = app.ctx.error_message.as_deref().expect("an error is shown");
         assert!(
@@ -233,7 +378,7 @@ mod tests {
             .insert("x".to_owned(), entry("x", "2026-01-01"));
         crate::config::save_config(&seeded, &config_path).unwrap();
 
-        let mut app = crate::app::App::new(config_path.clone()).unwrap();
+        let mut app = App::new(config_path.clone()).unwrap();
         // Another process adds `ext` while this TUI runs.
         seeded
             .projects
@@ -241,7 +386,7 @@ mod tests {
         crate::config::save_config(&seeded, &config_path).unwrap();
 
         let mut rx = crate::loader::testing::connect(&mut app);
-        let _ = do_add_project(&mut app.ctx, "new", &tmp.path().join("new"));
+        let _ = do_add_project(&mut app.ctx, alias("new"), tmp.path().join("new"));
 
         assert_eq!(app.ctx.error_message, None);
         let on_disk = crate::config::load_config(&config_path).unwrap();

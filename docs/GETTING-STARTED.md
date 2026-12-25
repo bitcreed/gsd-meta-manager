@@ -93,9 +93,11 @@ On first launch:
 
 You can register a project from inside the TUI or via the CLI.
 
-**From the TUI:** press `a`, type an alias (no spaces) and press `Enter`,
-then enter the absolute path to a directory that contains a `.planning/`
-subfolder and press `Enter`; `Esc` cancels.
+**From the TUI:** press `a`, type an alias (ASCII letters, digits, `.`, `_` and
+`-`) and press `Enter`, then type the path to a directory that contains a
+`.planning/` subfolder and press `Enter`. The path may start with `~`, and `Tab`
+completes it. An entry that is refused stays in the field with the reason below
+it; `Esc` cancels.
 
 **From the CLI** (in a separate shell, or before relaunching the TUI):
 

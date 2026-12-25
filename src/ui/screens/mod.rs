@@ -2458,8 +2458,8 @@ impl AppContext {
 
     /// Apply `change` to `config.json` as it is on disk, off the UI thread and after
     /// every write asked for earlier. The TUI then adopts the result, also when `change`
-    /// refused, and `done` runs with what it returned. A failure or a refusal becomes the
-    /// error line instead.
+    /// refused, and `done` runs with what it returned and says what the app does next. A
+    /// failure or a refusal becomes the error line instead.
     ///
     /// The returned action is for the caller to hand on
     /// ([`AppContext::run_in_background`]).
@@ -2467,7 +2467,7 @@ impl AppContext {
         &mut self,
         job: Job,
         change: impl FnOnce(&mut crate::config::Config) -> anyhow::Result<T> + Send + 'static,
-        done: impl FnOnce(&mut AppContext, T) + Send + 'static,
+        done: impl FnOnce(&mut AppContext, T) -> ScreenAction + Send + 'static,
     ) -> ScreenAction {
         let path = self.config_path.clone();
         self.needs_redraw = true;
@@ -2481,10 +2481,7 @@ impl AppContext {
                         ctx.adopt_config(fresh);
                         match outcome {
                             Err(e) => format!("{e:#}"),
-                            Ok(value) => {
-                                done(ctx, value);
-                                return ScreenAction::None;
-                            }
+                            Ok(value) => return done(ctx, value),
                         }
                     }
                 };

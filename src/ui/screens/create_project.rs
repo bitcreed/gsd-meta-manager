@@ -3,8 +3,8 @@ use super::text_prompt;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::background::Job;
-use crate::project_creator;
 use crate::ui::mouse::MouseInput;
+use crate::{project_creator, registry};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -12,7 +12,6 @@ use ratatui::text::{Line, Span};
 use ratatui::Frame;
 use std::path::{Path, PathBuf};
 
-const COMPLETE: Job = Job::read("complete path").one_at_a_time("Still completing the path");
 const LOOK: Job = Job::read("look for directory");
 
 enum CreatePhase {
@@ -153,7 +152,13 @@ impl CreateProjectScreen {
                     ctx.needs_redraw = true;
                     return ScreenAction::None;
                 }
+                // Judged before a folder is made under it.
                 let alias = alias_for(&name);
+                if let Err(refusal) = registry::Alias::new(&alias) {
+                    ctx.error_message = Some(refusal.to_string());
+                    ctx.needs_redraw = true;
+                    return ScreenAction::None;
+                }
                 if ctx.config.projects.contains_key(&alias) {
                     ctx.error_message = Some(format!(
                         "Alias \"{}\" already exists. Choose a different name.",
@@ -174,29 +179,7 @@ impl CreateProjectScreen {
 
     fn handle_path_key(&mut self, code: KeyCode, ctx: &mut AppContext, name: &str) -> ScreenAction {
         match code {
-            KeyCode::Tab => {
-                let typed = ctx.input_buffer.clone();
-                let screens = ctx.background.screen_changes();
-                ctx.run_in_background(COMPLETE, move || {
-                    let mut completions = project_creator::tab_complete_path(&typed);
-                    Box::new(move |ctx| {
-                        // Typed on or left: the answer is for another text.
-                        let same_screen = ctx.background.screen_changes() == screens;
-                        if !same_screen || ctx.input_buffer != typed {
-                            return ScreenAction::None;
-                        }
-                        match completions.len() {
-                            0 => ScreenAction::None,
-                            1 => {
-                                ctx.input_buffer = completions.remove(0);
-                                ctx.needs_redraw = true;
-                                ScreenAction::None
-                            }
-                            n => ScreenAction::SetStatusMessage(format!("{n} matches")),
-                        }
-                    })
-                })
-            }
+            KeyCode::Tab => text_prompt::complete_path(ctx),
             KeyCode::Enter => {
                 let path = project_creator::resolve_path(&ctx.input_buffer);
                 let wanted = path.clone();
@@ -320,6 +303,23 @@ mod tests {
         type_str(&mut screen, &mut ctx, "/tmp/where");
         assert!(matches!(screen.phase, CreatePhase::Confirm { .. }));
         (screen, ctx)
+    }
+
+    #[test]
+    fn a_name_whose_alias_the_registry_refuses_stays_in_the_name_field() {
+        let mut ctx = crate::ui::screens::tests::ctx_with_aliases(&["demo"]);
+        let mut screen = CreateProjectScreen::new_name();
+        type_str(&mut screen, &mut ctx, "Caf\u{e9}");
+        assert!(matches!(screen.phase, CreatePhase::Name));
+        let refusal = registry::Alias::new("caf\u{e9}").unwrap_err().to_string();
+        assert_eq!(ctx.error_message, Some(refusal));
+        assert_eq!(ctx.input_buffer, "Caf\u{e9}");
+        assert!(rows(&screen, &ctx).contains("the alias \"caf\u{e9}\""));
+
+        screen.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL, &mut ctx);
+        assert_eq!(ctx.error_message, None);
+        type_str(&mut screen, &mut ctx, "Fresh App");
+        assert!(matches!(&screen.phase, CreatePhase::Path { name } if name == "Fresh App"));
     }
 
     #[test]

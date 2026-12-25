@@ -1,8 +1,10 @@
-//! What the one-line text prompts share: the editing keys, and the footer of the Add and
-//! Create prompts.
+//! What the one-line text prompts share: the editing keys, the path completion, and the
+//! footer of the Add and Create prompts.
 
 use super::driver_steer::tail_cells;
-use super::AppContext;
+use super::{AppContext, ScreenAction};
+use crate::background::Job;
+use crate::project_creator;
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -46,6 +48,33 @@ fn delete_word(text: &mut String) {
         .rfind(separates)
         .and_then(|at| text[at..].chars().next().map(|c| at + c.len_utf8()));
     text.truncate(word_start.unwrap_or(0));
+}
+
+const COMPLETE: Job = Job::read("complete path").one_at_a_time("Still completing the path");
+
+/// `Tab` in a path field: complete `ctx.input_buffer`, or say how many paths match.
+pub(super) fn complete_path(ctx: &mut AppContext) -> ScreenAction {
+    let typed = ctx.input_buffer.clone();
+    let screens = ctx.background.screen_changes();
+    ctx.run_in_background(COMPLETE, move || {
+        let mut completions = project_creator::tab_complete_path(&typed);
+        Box::new(move |ctx| {
+            // Typed on or left: the answer is for another text.
+            let same_screen = ctx.background.screen_changes() == screens;
+            if !same_screen || ctx.input_buffer != typed {
+                return ScreenAction::None;
+            }
+            match completions.len() {
+                0 => ScreenAction::None,
+                1 => {
+                    ctx.input_buffer = completions.remove(0);
+                    ctx.needs_redraw = true;
+                    ScreenAction::None
+                }
+                n => ScreenAction::SetStatusMessage(format!("{n} matches")),
+            }
+        })
+    })
 }
 
 /// Draw the prompt `{label}: {ctx.input_buffer}_` at the bottom of `area` and return what

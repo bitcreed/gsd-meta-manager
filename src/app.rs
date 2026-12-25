@@ -3326,6 +3326,7 @@ impl App {
                             {
                                 ctx.table_state.select(Some(pos));
                             }
+                            ScreenAction::None
                         },
                     );
                     self.process_screen_action(action);
@@ -11469,7 +11470,10 @@ mod tests {
         let action = app.ctx.update_registry(
             remove,
             |config| Ok(config.projects.remove("fresh-proj").is_some()),
-            |_, was_there| assert!(was_there, "the registration was written first"),
+            |_, was_there| {
+                assert!(was_there, "the registration was written first");
+                ScreenAction::None
+            },
         );
         assert!(matches!(action, ScreenAction::None));
 
