@@ -9,6 +9,7 @@ use super::owner_block;
 use super::owner_row_actions;
 use super::queue_delete_confirm::QueueDeleteConfirmScreen;
 use super::queue_edit::{self, QueueEdit};
+use super::text_prompt::edit_text;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::agents::adapters::ChildAgent;
@@ -30,7 +31,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Padding, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
 use std::cell::Cell;
 
@@ -393,7 +394,7 @@ pub(super) const GIT_ROW_MIN_SUBJECT_COLS: usize = 12;
 
 /// How a Git tab log row divides its width (QD-04).
 pub(super) struct GitRowBudget {
-    /// Characters the subject may take. May be zero at absurd widths.
+    /// Cells the subject may take. May be zero at absurd widths.
     pub(super) subject_cols: usize,
     /// Whether the co-author column is drawn at all.
     pub(super) show_co_authors: bool,
@@ -407,16 +408,9 @@ pub(super) struct GitRowBudget {
 /// The author is never dropped: "who wrote this" is the question the row exists
 /// to answer, and the co-author is the newer, more expendable half of it.
 ///
-/// # These are CHARACTERS, not display columns — disclosed
-///
-/// Every count here is `chars().count()` of the ESCAPED string, which equals
-/// display width only for single-width glyphs. A CJK author name or an emoji in
-/// a subject is two cells wide and counted as one, so the row can still overrun
-/// by the number of wide glyphs it holds. That is the pre-existing
-/// display-width question this codebase tracks separately in the open todo
-/// `2026-07-29-badge-glyph-display-width-alignment.md`, and this function
-/// deliberately does not claim to answer it — a half-answer here would make the
-/// todo look closed.
+/// Every count here is in terminal cells, `Span::width` of the ESCAPED string: a
+/// CJK character or an emoji takes two, and counting it as one would push the
+/// attribution columns off the row.
 pub(super) fn git_row_budget(
     total_cols: usize,
     hash_cols: usize,
@@ -457,24 +451,6 @@ pub(super) fn git_row_budget(
             show_co_authors: false,
         },
     }
-}
-
-/// Truncate `subject` to `cols` characters, marking the cut with an ellipsis.
-///
-/// Character-wise, never byte-wise: a byte slice of a multi-byte subject
-/// panics, which is the defect
-/// `a_multibyte_session_id_does_not_panic_the_render` pins elsewhere in this
-/// file.
-fn truncate_subject(subject: &str, cols: usize) -> String {
-    if cols == 0 {
-        return String::new();
-    }
-    if subject.chars().count() <= cols {
-        return subject.to_string();
-    }
-    let mut out: String = subject.chars().take(cols.saturating_sub(1)).collect();
-    out.push('…');
-    out
 }
 
 /// The largest offset the last render pass could display: the tail.
@@ -4752,6 +4728,23 @@ fn missing_state_text(ctx: &AppContext, alias: &str, settled: &'static str) -> P
     }
 }
 
+/// What the tabs that draw `.planning/` say for a project that has none yet, and nothing
+/// for any other project.
+///
+/// The command is spelled for Claude Code whatever agent the project uses: the session
+/// these keys open is always one of Claude Code.
+fn first_step_text(ctx: &AppContext, alias: &str) -> Option<Paragraph<'static>> {
+    let sessions = tab_index(&DetailSubView::Sessions) + 1;
+    file_views::is_new_to_gsd(ctx, alias).then(|| {
+        Paragraph::new(format!(
+            "Not a GSD project yet: press {sessions}, then n, to start a session and run \
+             /gsd-new-project"
+        ))
+        .wrap(Wrap { trim: true })
+        .block(Block::new().padding(Padding::horizontal(2)))
+    })
+}
+
 crate::ui::screens::adjudicate_screen!(
     DetailScreen,
     crate::ui::screens::RENDERS_ATTACKER_INFLUENCED_IDENTITY,
@@ -4795,7 +4788,8 @@ crate::ui::screens::adjudicate_screen!(
      closed — built by `src/app.rs` and forwarded from any screen's \
      `ScreenAction::SetStatusMessage`; THE ESCAPE FOR THIS SURFACE LIVES AT \
      THE RENDER SITE, `DetailScreen::tab_bar_block`, as the dashboard status \
-     footer's does. All of it is third-party text under SAFE-07 and \
+     footer's does. While `ctx.error_message` is set, `super::error_footer` draws \
+     it in place of the footer's key hints, from the same kind of producers. All of it is third-party text under SAFE-07 and \
      none of it was authored by this build. Fixture states: one per \
      sub-view, all eleven, EACH RENDERING ITS POPULATED BRANCH (21-25), plus \
      four within-tab states for the fields that dispatch to a different \
@@ -4873,14 +4867,14 @@ impl Screen for DetailScreen {
         // ('q', 'x', 'r', etc.) don't trigger their global shortcuts.
         if current_view == DetailSubView::Defaults {
             if let Some(editing_idx) = self.config_text_edit_index(ctx) {
-                return self.handle_text_input_key(code, ctx, editing_idx);
+                return self.handle_text_input_key(code, modifiers, ctx, editing_idx);
             }
             // Filter-input intercept (quick 260922-hdi): while the `/` line
             // has focus every key belongs to it, so a query containing x / d /
             // r / q / a digit never clears a value, flips the edit target,
             // switches the tab or pops the screen (T-HDI-01).
             if self.config_filter_typing(ctx) {
-                return self.handle_config_filter_key(code, ctx);
+                return self.handle_config_filter_key(code, modifiers, ctx);
             }
         }
 
@@ -7021,7 +7015,7 @@ impl Screen for DetailScreen {
         let chunks = Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(0),
-            Constraint::Length(1),
+            Constraint::Length(super::footer_rows(ctx, area)),
         ])
         .split(area);
         let tab_area = chunks[0];
@@ -7090,7 +7084,9 @@ impl Screen for DetailScreen {
                 .view_cache
                 .get(&self.alias)
                 .is_some_and(|c| c.backlog_expanded);
-        let footer = if self.focus == DetailFocus::TabBar {
+        let footer = if let Some(error) = super::error_footer(ctx) {
+            error
+        } else if self.focus == DetailFocus::TabBar {
             Paragraph::new(Line::from(tab_bar_footer_spans(ctx.experimental)))
         } else if self.focus == DetailFocus::Pane && sub_view == DetailSubView::Pipeline {
             Paragraph::new(Line::from(waves_pane_footer_spans()))
@@ -7136,6 +7132,10 @@ impl Screen for DetailScreen {
         ctx.detail_sub_view_per_project
             .get(&self.alias)
             .is_some_and(|view| self.config_text_entry_active(view, ctx))
+    }
+
+    fn shows_error(&self) -> bool {
+        true
     }
 
     fn name(&self) -> &str {
@@ -7573,17 +7573,19 @@ impl DetailScreen {
     /// returns `ScreenAction::None`, and `_` swallows the rest, which is what
     /// keeps x / d / r / q / digits / ? / Left / Right / Tab from reaching
     /// their global arms while the operator types.
-    fn handle_config_filter_key(&self, code: KeyCode, ctx: &mut AppContext) -> ScreenAction {
+    fn handle_config_filter_key(
+        &self,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        ctx: &mut AppContext,
+    ) -> ScreenAction {
         let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
+        if edit_text(&mut cache.defaults_filter, code, modifiers, |_, _| true) {
+            select_first_visible(cache);
+            ctx.needs_redraw = true;
+            return ScreenAction::None;
+        }
         match code {
-            KeyCode::Char(c) => {
-                cache.defaults_filter.push(c);
-                select_first_visible(cache);
-            }
-            KeyCode::Backspace => {
-                cache.defaults_filter.pop();
-                select_first_visible(cache);
-            }
             // Clear and leave; the cursor is an underlying index, so it stays
             // on the row it was on.
             KeyCode::Esc => {
@@ -7630,23 +7632,16 @@ impl DetailScreen {
     fn handle_text_input_key(
         &self,
         code: KeyCode,
+        modifiers: KeyModifiers,
         ctx: &mut AppContext,
         editing_idx: usize,
     ) -> ScreenAction {
+        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
+        if cache.defaults_text_buffer.edit(code, modifiers) {
+            ctx.needs_redraw = true;
+            return ScreenAction::None;
+        }
         match code {
-            KeyCode::Char(c) => {
-                let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                // A CHARACTER the operator typed, never a byte.
-                cache.defaults_text_buffer.push_char(c);
-                ctx.needs_redraw = true;
-            }
-            KeyCode::Backspace => {
-                let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                // Backspace removes a whole CHARACTER — a byte-indexed pop is
-                // the `&sid[..8]` panic family one file over.
-                cache.defaults_text_buffer.pop_char();
-                ctx.needs_redraw = true;
-            }
             KeyCode::Esc => {
                 let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                 cache.defaults_editing = None;
@@ -7833,6 +7828,11 @@ impl DetailScreen {
                 Layout::vertical([Constraint::Length(header_height), Constraint::Min(0)])
                     .areas(area);
             frame.render_widget(Paragraph::new(header_lines), header_area);
+
+            if let Some(text) = first_step_text(ctx, alias) {
+                frame.render_widget(text, roadmap_area);
+                return;
+            }
 
             // The default (D-A01): the master/detail list over the stored
             // cursor (24-05). The widget resolves the cursor itself; render
@@ -8110,6 +8110,7 @@ impl DetailScreen {
         frame.render_widget(Paragraph::new(mode_line), mode_area);
 
         // Build log list items
+        let cells = |text: &str| Span::raw(text).width();
         let items: Vec<ListItem> = cache
             .git_entries
             .iter()
@@ -8124,7 +8125,7 @@ impl DetailScreen {
                 // site a reader has to notice.
                 //
                 // The escape happens BEFORE the width budget, not after: the
-                // budget counts what will actually occupy cells, and
+                // budget measures what will actually occupy cells, and
                 // `render_for_terminal` can change a string's length.
                 let hash = entry.hash.shown().to_string();
                 let date = entry.date.shown().to_string();
@@ -8138,14 +8139,14 @@ impl DetailScreen {
                 let graph_cols = if entry.graph.is_empty() {
                     0
                 } else {
-                    entry.graph.chars().count() + 1
+                    cells(&entry.graph) + 1
                 };
                 let budget = git_row_budget(
                     log_area.width as usize,
-                    graph_cols + hash.chars().count(),
-                    date.chars().count(),
-                    author.chars().count(),
-                    co_authors.as_ref().map(|c| c.chars().count()),
+                    graph_cols + cells(&hash),
+                    cells(&date),
+                    cells(&author),
+                    co_authors.as_deref().map(cells),
                 );
 
                 let mut spans = Vec::new();
@@ -8158,7 +8159,7 @@ impl DetailScreen {
                     Span::raw(date),
                     Span::raw(" -- "),
                 ]);
-                let truncated = truncate_subject(&subject, budget.subject_cols);
+                let truncated = fit_cells(&subject, budget.subject_cols);
                 if !truncated.is_empty() {
                     spans.push(Span::raw(truncated));
                 }
@@ -8431,6 +8432,13 @@ impl DetailScreen {
                 return;
             }
         };
+
+        if let Some(text) = first_step_text(ctx, alias) {
+            let block = Block::default().borders(Borders::ALL).title(" Phases ");
+            frame.render_widget(text, block.inner(area));
+            frame.render_widget(block, area);
+            return;
+        }
 
         // The project's own phases, then each parallel workstream's: the list
         // the selection index addresses (`ProjectState::scoped_phases`).
@@ -8805,6 +8813,10 @@ impl DetailScreen {
         if state.is_none() {
             let msg = missing_state_text(ctx, alias, "  No state data available.");
             frame.render_widget(msg, inner);
+            return;
+        }
+        if let Some(text) = first_step_text(ctx, alias) {
+            frame.render_widget(text, inner);
             return;
         }
         let queued_actions = state.map(|s| &s.queued_actions).filter(|q| !q.is_empty());
@@ -9284,6 +9296,10 @@ impl DetailScreen {
         use crate::browser::BrowserDepth;
 
         let area = self.sub_tab_row(frame, area, &DetailSubView::Browse);
+        if let Some(text) = first_step_text(ctx, &self.alias) {
+            frame.render_widget(text, area);
+            return;
+        }
         let cache = match ctx.view_cache.get(&self.alias) {
             Some(c) => c,
             None => {
@@ -11978,28 +11994,31 @@ fn agent_state_style(liveness: AgentLiveness) -> Style {
 }
 
 /// `text` cut to at most `cols` terminal cells, the cut marked with `…`.
-/// Measured with `Span::width` per character, never with `str::len`, so a
-/// wide or multi-byte glyph is never split and never miscounted.
-pub(super) fn fit_cells(text: &str, cols: usize) -> String {
+pub(crate) fn fit_cells(text: &str, cols: usize) -> String {
     if Span::raw(text).width() <= cols {
         return text.to_string();
     }
     if cols == 0 {
         return String::new();
     }
-    let mut out = String::new();
-    let mut used = 0;
-    let mut buf = [0u8; 4];
-    for ch in text.chars() {
-        let w = Span::raw(&*ch.encode_utf8(&mut buf)).width();
-        if used + w > cols - 1 {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
+    let mut out = head_cells(text, cols - 1).to_string();
     out.push('…');
     out
+}
+
+/// The first characters of `text` that fit `cols` terminal cells, without a mark
+/// for what is left out. Measured with `Span::width` per character, never with
+/// `str::len`, so a wide or multi-byte glyph is never split and never miscounted.
+pub(crate) fn head_cells(text: &str, cols: usize) -> &str {
+    let mut used = 0;
+    let mut buf = [0u8; 4];
+    for (at, ch) in text.char_indices() {
+        used += Span::raw(&*ch.encode_utf8(&mut buf)).width();
+        if used > cols {
+            return &text[..at];
+        }
+    }
+    text
 }
 
 /// The widest [`AgentView::summary_forms`] entry whose `Line::width` fits
@@ -24440,6 +24459,26 @@ mod tests {
         );
     }
 
+    /// A wide character takes two cells of the row, and its second cell reads as a
+    /// blank here, so the rows are compared without their blanks.
+    #[test]
+    fn a_wide_subject_keeps_the_git_attribution_columns() {
+        let subject = "\u{8a2d}\u{5b9a}\u{753b}\u{9762}".repeat(15);
+        let (screen, mut ctx) = git_rows_fixture(&[(subject.as_str(), Some("Claude Opus 5"))]);
+        for author in ["Human", "\u{5c71}\u{7530}\u{592a}\u{90ce}"] {
+            ctx.view_cache.get_mut(TEST_ALIAS).unwrap().git_entries[0].author =
+                crate::text::Untrusted::from_untrusted_source(author.to_string());
+            let drawn = render_detail_sized(&screen, &ctx, 80, 30);
+            let row = drawn.lines().find(|l| l.contains("2026-09-17")).unwrap();
+            let row = row.replace(' ', "");
+            assert!(row.contains("\u{8a2d}\u{5b9a}"), "{row:?}");
+            assert!(
+                row.contains(&format!("\u{2026}{author}(ClaudeOpus5)")),
+                "{row:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_narrow_git_row_drops_the_co_author_column_and_keeps_the_author() {
         // Below the point where a 12-char subject still fits beside both, the
@@ -30541,6 +30580,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn chords_edit_the_config_prompts_and_type_nothing() {
+        use crate::state_reader::config_json::ApiKeySetting;
+        let control = KeyModifiers::CONTROL;
+        let (mut ctx, _) = ctx_on_config_row(sparse_gsd_config(), "mode");
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        type_config_filter(&mut screen, &mut ctx, "work flow");
+        for (chord, left) in [('x', "work flow"), ('w', "work "), ('u', "")] {
+            screen.handle_key(KeyCode::Char(chord), control, &mut ctx);
+            assert_eq!(ctx.view_cache[TEST_ALIAS].defaults_filter, left);
+        }
+
+        let mut config = populated_gsd_config();
+        config.project_code = Some("GMM".to_string());
+        let (mut ctx, idx) = ctx_on_config_row(config, "project_code");
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        assert_eq!(ctx.view_cache[TEST_ALIAS].defaults_editing, Some(idx));
+        for (chord, left) in [('x', "GMM"), ('u', "")] {
+            screen.handle_key(KeyCode::Char(chord), control, &mut ctx);
+            let shown = String::from(ctx.view_cache[TEST_ALIAS].defaults_text_buffer.shown());
+            assert_eq!(shown, left);
+        }
+
+        let mut config = populated_gsd_config();
+        let key = Some(ApiKeySetting::Key("OLD-KEY".to_string()));
+        config.brave_search = key.clone();
+        let (mut ctx, idx) = ctx_on_config_row(config, "brave_search");
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        assert_eq!(ctx.view_cache[TEST_ALIAS].defaults_editing, Some(idx));
+        screen.handle_key(KeyCode::Char('x'), control, &mut ctx);
+        assert_eq!(
+            ctx.view_cache[TEST_ALIAS].defaults_text_buffer.char_count(),
+            0
+        );
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        let config = ctx.view_cache[TEST_ALIAS].defaults_config.as_ref();
+        assert_eq!(config.unwrap().brave_search, key);
+    }
+
     /// T-jnf-02 / T-jnf-06, through the REAL `handle_key`: the secret prompt
     /// opens EMPTY, echoes bullets, persists `Key`/`Flag`, and an empty Enter
     /// keeps the stored key.
@@ -32787,6 +32867,48 @@ mod tests {
                     .all(|r| !r.contains("[Executing")),
                 "the badge is in the detail pane, not the list:\n{text}"
             );
+        }
+    }
+
+    #[test]
+    fn a_project_without_planning_names_the_next_step() {
+        use crate::state_reader::{ProjectPresence, ProjectState};
+        let screen = DetailScreen::new(TEST_ALIAS.to_string());
+        let mut ctx = test_ctx();
+        ctx.view_cache
+            .entry(TEST_ALIAS.to_string())
+            .or_default()
+            .browser_current_dir = Some(std::path::PathBuf::from("/nonexistent/.planning"));
+        let next = "Not a GSD project yet: press 6, then n, to start a session and run \
+                    /gsd-new-project";
+        for (tab, before) in [
+            (DetailSubView::RoadmapViz, "No roadmap data available"),
+            (DetailSubView::Pipeline, "No phases found"),
+            (DetailSubView::Queue, "Queue empty"),
+            (DetailSubView::Browse, "(empty directory)"),
+        ] {
+            ctx.detail_sub_view_per_project
+                .insert(TEST_ALIAS.to_string(), tab.clone());
+            for presence in [
+                ProjectPresence::NoPlanning,
+                ProjectPresence::Present,
+                ProjectPresence::FolderMissing,
+            ] {
+                let state = ProjectState {
+                    presence,
+                    ..Default::default()
+                };
+                ctx.project_states.insert(TEST_ALIAS.to_string(), state);
+                let drawn = render_detail_to_text_at(&screen, &ctx, 80, 24);
+                let joined = drawn
+                    .split(|c: char| c.is_whitespace() || c == '\u{2502}')
+                    .filter(|word| !word.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let new = presence == ProjectPresence::NoPlanning;
+                assert_eq!(joined.contains(next), new, "{tab:?}\n{drawn}");
+                assert_eq!(joined.contains(before), !new, "{tab:?}\n{drawn}");
+            }
         }
     }
 
@@ -36681,6 +36803,20 @@ mod tests {
         let action = screen.handle_key(KeyCode::Char('M'), KeyModifiers::SHIFT, &mut ctx);
         assert!(!matches!(action, ScreenAction::ToggleMouseCapture));
         assert_eq!(ctx.view_cache[TEST_ALIAS].defaults_filter, "M");
+    }
+
+    #[test]
+    fn an_error_replaces_the_footer_and_the_title_row_keeps_the_status() {
+        use crate::ui::screens::tests::{assert_error_footer, ctx_with_aliases, drawn};
+        let mut ctx = ctx_with_aliases(&["demo"]);
+        let screen = DetailScreen::new("demo".to_string());
+        assert_error_footer(&screen, &mut ctx);
+
+        ctx.error_message = Some("the disk is full".to_owned());
+        ctx.status_message = Some(("a status".to_owned(), std::time::Instant::now()));
+        let (rows, _) = drawn(&screen, &ctx);
+        assert!(rows[0].contains("a status"), "{rows:?}");
+        assert!(rows[23].contains("the disk is full"), "{rows:?}");
     }
 
     #[test]

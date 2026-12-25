@@ -337,11 +337,12 @@ pub struct ListNode<'a> {
     /// The caller's done/current decision (D-B12).
     pub marker: PhaseMarker,
     /// Implementation finished, independent of the current marker; from
-    /// `state_reader::phase_is_done`. The band and model `done` counts read
-    /// this rather than the marker, because a phase that is both finished and
+    /// `state_reader::phase_is_done`. The band's `done` count reads this
+    /// rather than the marker, because a phase that is both finished and
     /// current draws `*` yet still counts as done — which is what keeps the
     /// active band's count equal to the Roadmap header's
-    /// (`ProjectState::phase_progress`).
+    /// (`ProjectState::phase_progress`). It also satisfies the phases that
+    /// depend on this one, so they are ready while it is still current.
     pub done: bool,
     /// Plans done / total, when known.
     pub plans: Option<(u32, u32)>,
@@ -557,12 +558,6 @@ pub struct RoadmapModel {
     pub bands: Vec<BandFacts>,
     /// Active and ready phases, list order (D-A06).
     pub start_now: Vec<usize>,
-    /// The last wave of ANY roadmap in the model. A model that holds a
-    /// workstream's phases too has one wave count per roadmap: use
-    /// [`RoadmapModel::max_wave_of`] for the "of M" of a phase's own.
-    pub max_wave: usize,
-    pub done: usize,
-    pub total: usize,
     /// At most one bounded cycle line (WR-01).
     pub notes: Vec<String>,
     /// The ids are custom or bracket ids as the project writes them (phase 40
@@ -648,8 +643,8 @@ enum LaneKind {
     Band(usize),
     /// The placeholder row under an empty workstream band.
     NoPhases(usize),
-    /// A fork or merge belonging to this node's row.
-    Connector(usize),
+    /// A fork or merge between lanes.
+    Connector,
     /// A node on a lane.
     Phase(usize, usize),
 }
@@ -861,7 +856,7 @@ fn assign_lanes(seq: &[Slot], reduced: &ParentLists, glyphs: &[&str]) -> Vec<Lan
                 if !rest.is_empty() {
                     let (lanes, links) = connector_row(&active, first, rest, false);
                     out.push(LaneRow {
-                        kind: LaneKind::Connector(u),
+                        kind: LaneKind::Connector,
                         lanes,
                         links,
                     });
@@ -907,7 +902,7 @@ fn assign_lanes(seq: &[Slot], reduced: &ParentLists, glyphs: &[&str]) -> Vec<Lan
                 if !forked.is_empty() {
                     let (lanes, links) = connector_row(&active, lane, &forked, true);
                     out.push(LaneRow {
-                        kind: LaneKind::Connector(u),
+                        kind: LaneKind::Connector,
                         lanes,
                         links,
                     });
@@ -945,16 +940,15 @@ pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> Ro
     let layer = longest_path_layers(&parents);
     let (reduced, implied) = transitive_reduction(&parents, &layer);
 
-    // Status (D-B12): an external dependency counts as satisfied (A12).
+    // An external dependency counts as satisfied, and so does a finished
+    // phase that is still the current one.
+    let satisfied = |p: usize| nodes[p].done || nodes[p].marker == PhaseMarker::Done;
     let status: Vec<PhaseStatus> = (0..n)
         .map(|u| match nodes[u].marker {
             PhaseMarker::Done => PhaseStatus::Done,
             PhaseMarker::Current => PhaseStatus::Active,
             PhaseMarker::Future => {
-                if parents[u]
-                    .iter()
-                    .all(|&p| nodes[p].marker == PhaseMarker::Done)
-                {
+                if parents[u].iter().all(|&p| satisfied(p)) {
                     PhaseStatus::Ready
                 } else {
                     PhaseStatus::Blocked
@@ -1136,7 +1130,7 @@ pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> Ro
                 lanes: row.lanes,
                 links: row.links,
             },
-            LaneKind::Connector(_) => ListRow::Connector {
+            LaneKind::Connector => ListRow::Connector {
                 lanes: row.lanes,
                 links: row.links,
             },
@@ -1156,9 +1150,6 @@ pub fn layout_list(input: &ListInput<'_>, fold_toggles: &HashSet<BandKey>) -> Ro
             .copied()
             .filter(|&u| matches!(status[u], PhaseStatus::Active | PhaseStatus::Ready))
             .collect(),
-        max_wave: layer.iter().map(|l| l + 1).max().unwrap_or(0),
-        done: nodes.iter().filter(|node| node.done).count(),
-        total: n,
         notes: cycle_note(&cycles).into_iter().collect(),
         phases,
         bands,
@@ -1383,13 +1374,16 @@ impl RoadmapModel {
 
     /// The target a stored cursor resolves to: the stored target when the
     /// model still has it (a fold-hidden phase → its band row, or the shipped
-    /// summary); otherwise the active phase, else the first phase not done,
-    /// else the first visible target. `None` only for an empty model.
+    /// summary); otherwise the active phase, else the first phase not done
+    /// outside the shipped milestones (a phase left unticked in one is
+    /// history, not the next thing to do), else the first visible target.
+    /// `None` only for an empty model.
     pub fn resolve_cursor(&self, stored: Option<&CursorTarget>) -> Option<CursorTarget> {
         if let Some(t) = stored.and_then(|t| self.settle(t)) {
             return Some(t);
         }
         let order = self.list_order();
+        let shipped = |u: usize| self.phases[u].band.is_some_and(|b| self.bands[b].shipped);
         let pick = order
             .iter()
             .copied()
@@ -1398,7 +1392,7 @@ impl RoadmapModel {
                 order
                     .iter()
                     .copied()
-                    .find(|&u| self.phases[u].status != PhaseStatus::Done)
+                    .find(|&u| self.phases[u].status != PhaseStatus::Done && !shipped(u))
             });
         pick.and_then(|u| self.settle(&CursorTarget::Phase(self.phases[u].key.clone())))
             .or_else(|| self.first_target())
@@ -1445,8 +1439,8 @@ impl RoadmapModel {
     }
 
     /// The last wave of the roadmap `facts` belongs to — the `M` of "wave N of
-    /// M". [`Self::max_wave`] spans every roadmap in the model, which is the
-    /// wrong denominator for a workstream's phase.
+    /// M". A model can hold the phases of several workstreams, and each of
+    /// their roadmaps counts its own waves.
     pub fn max_wave_of(&self, facts: &PhaseFacts) -> usize {
         self.phases
             .iter()
@@ -1636,6 +1630,39 @@ mod tests {
         layout_list(&input, toggles)
     }
 
+    #[test]
+    fn a_finished_current_phase_does_not_block() {
+        let model = |done: bool| {
+            let deps = ["1".to_string()];
+            let node = |id, deps, marker, done| ListNode {
+                id,
+                name: "",
+                deps,
+                band: None,
+                marker,
+                done,
+                plans: None,
+                goal: None,
+                planned: false,
+                badge: None,
+                scope: None,
+            };
+            let input = ListInput {
+                nodes: vec![node("1", &[], C, done), node("2", &deps, F, false)],
+                bands: Vec::new(),
+            };
+            layout_list(&input, &HashSet::new())
+        };
+        let finished = model(true);
+        assert_eq!(facts(&finished, "1").status, PhaseStatus::Active);
+        assert_eq!(facts(&finished, "2").status, PhaseStatus::Ready);
+        assert_eq!(ids(&finished, &finished.start_now), vec!["1", "2"]);
+
+        let running = model(false);
+        assert_eq!(facts(&running, "2").status, PhaseStatus::Blocked);
+        assert_eq!(ids(&running, &running.start_now), vec!["1"]);
+    }
+
     fn plain(spec: LSpec<'_>) -> RoadmapModel {
         build(spec, &[], &HashSet::new())
     }
@@ -1741,7 +1768,7 @@ mod tests {
         let model = plain(DAILY_VOW);
         let waves: Vec<usize> = model.phases.iter().map(|p| p.wave).collect();
         assert_eq!(waves, vec![1, 2, 3, 4, 5, 5]);
-        assert_eq!(model.max_wave, 5);
+        assert_eq!(model.max_wave_of(&model.phases[0]), 5);
 
         let model = plain(SENTRIQ);
         let waves: Vec<usize> = model.phases.iter().map(|p| p.wave).collect();
@@ -1823,7 +1850,11 @@ mod tests {
         // The external 17 counts as satisfied; 18 is done anyway.
         assert_eq!(facts(&model, "18").external, vec!["17".to_string()]);
         assert_eq!(ids(&model, &model.start_now), vec!["23"]);
-        assert_eq!((model.done, model.total), (5, 6));
+        let done = model
+            .phases
+            .iter()
+            .filter(|p| p.status == PhaseStatus::Done);
+        assert_eq!((done.count(), model.phases.len()), (5, 6));
     }
 
     #[test]
@@ -2635,7 +2666,7 @@ mod tests {
         let model = generated(300, true);
         assert_eq!(model.rows.len(), 300);
         assert!(phase_lanes(&model).iter().all(|&l| l == 0));
-        assert_eq!(model.max_wave, 300);
+        assert_eq!(model.max_wave_of(&model.phases[0]), 300);
         assert_each_phase_once(&model);
     }
 
@@ -2689,6 +2720,34 @@ mod tests {
         let model = plain(&[("1", "", &[], D)]);
         assert_eq!(model.resolve_cursor(None), Some(phase("1")));
         assert_eq!(RoadmapModel::default().resolve_cursor(None), None);
+    }
+
+    #[test]
+    fn the_default_cursor_skips_shipped_bands() {
+        const BANDS: BSpec<'static> = &[
+            ("v1.0 First", true, 2, &["1", "2"]),
+            ("v2.0 Next", false, 2, &["3", "4"]),
+        ];
+        let spec = |last| {
+            [
+                ("1", "", &[] as &[&str], D),
+                ("2", "", &[], F),
+                ("3", "", &[], D),
+                ("4", "", &[], last),
+            ]
+        };
+        let summary = CursorTarget::Band(BandKey::Shipped);
+
+        let open = build(&spec(F), BANDS, &HashSet::new());
+        assert_eq!(open.resolve_cursor(None), Some(phase("4")));
+        // A stored cursor on the shipped phase rests on the row that folds it.
+        assert_eq!(
+            open.resolve_cursor(Some(&phase("2"))),
+            Some(summary.clone())
+        );
+
+        let nothing_open = build(&spec(D), BANDS, &HashSet::new());
+        assert_eq!(nothing_open.resolve_cursor(None), Some(summary));
     }
 
     #[test]
@@ -3143,7 +3202,6 @@ mod tests {
             model.wave_step(&CursorTarget::Phase("ws-a/1".into()), true),
             None
         );
-        assert_eq!(model.max_wave, 2);
         assert_eq!(model.max_wave_of(&model.phases[0]), 2);
         assert_eq!(model.max_wave_of(&model.phases[3]), 1);
     }

@@ -1714,7 +1714,9 @@ impl InboxScreen {
         if let (Some(fold), true) = (fold_line_at(ctx, width, cursor), pinned.fold.height > 0) {
             frame.render_widget(Paragraph::new(fold), pinned.fold);
         }
-        frame.render_widget(Paragraph::new(footer_line(ctx, width)), pinned.footer);
+        let footer =
+            super::error_footer(ctx).unwrap_or_else(|| Paragraph::new(footer_line(ctx, width)));
+        frame.render_widget(footer, pinned.footer);
     }
 
     pub fn new() -> Self {
@@ -2240,12 +2242,13 @@ crate::ui::screens::adjudicate_screen!(
      name, file-status phrase, workstream name and tally from the owner digests \
      read out of `.planning/` (`row_cells`, which escapes them through `shown`), \
      the header numbers, and the status line (`shown`, because it composes \
-     authored copy with a project's phase token or workstream in one string), \
+     authored copy with a project's phase token or workstream in one string) \
+     or, in its place, `ctx.error_message` (`super::error_footer`), \
      and, since quick 261119-f5b, the Enter action menu over a row (its entries \
      carry the run command, the source file's name, the alias and the reason an \
      action is blocked, all through `shown()`). \
-     Fixture states: the inbox over a hostile digest, with a status message, and \
-     with the action menu open over a hostile row.",
+     Fixture states: the inbox over a hostile digest, with a status message, \
+     with an error, and with the action menu open over a hostile row.",
 );
 
 impl Screen for InboxScreen {
@@ -2364,7 +2367,7 @@ impl Screen for InboxScreen {
             Constraint::Min(0),
             Constraint::Length(u16::from(area.height >= 3)),
             Constraint::Length(fold_height),
-            Constraint::Length(1),
+            Constraint::Length(super::footer_rows(ctx, area)),
         ])
         .areas(area);
         frame.render_widget(
@@ -2496,6 +2499,10 @@ impl Screen for InboxScreen {
         };
         self.render_pinned(frame, ctx, pinned, width);
         self.render_menu(frame, area, ctx);
+    }
+
+    fn shows_error(&self) -> bool {
+        true
     }
 
     fn name(&self) -> &str {
@@ -3023,6 +3030,14 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    #[test]
+    fn an_error_replaces_the_footer() {
+        crate::ui::screens::tests::assert_error_footer(
+            &InboxScreen::new(),
+            &mut inbox_fleet_ctx_with_milestones(),
+        );
     }
 
     #[test]

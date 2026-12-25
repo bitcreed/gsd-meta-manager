@@ -38,6 +38,14 @@ pub(super) fn has_planning(ctx: &AppContext, alias: &str) -> bool {
             .is_none_or(|state| state.presence == ProjectPresence::Present)
 }
 
+/// Whether the last read of `alias` found its folder, but no `.planning/` in it: GSD has
+/// not started there yet. Not so for a missing folder, nor before the first read.
+pub(super) fn is_new_to_gsd(ctx: &AppContext, alias: &str) -> bool {
+    ctx.project_states
+        .get(alias)
+        .is_some_and(|state| state.presence == ProjectPresence::NoPlanning)
+}
+
 /// Do `read` in the background and `put` what it found into the view cache of `alias`.
 fn fill<T: Send + 'static>(
     ctx: &mut AppContext,
@@ -124,8 +132,12 @@ fn docs_place(cache: &ProjectViewCache) -> (Option<PathBuf>, Option<PathBuf>) {
 }
 
 /// The Files browser on its first visit: the active phase's directory, or the planning
-/// root when there is none. Later visits keep the place the user left.
+/// root when there is none. Later visits keep the place the user left. A project without
+/// `.planning/` has no place to keep: the state that brings the folder opens it.
 pub(super) fn open_docs(ctx: &mut AppContext, alias: &str) {
+    if is_new_to_gsd(ctx, alias) {
+        return;
+    }
     let planning = planning_dir(ctx, alias);
     let state = ctx.project_states.get(alias).cloned();
     let cache = ctx.view_cache.entry(alias.to_string()).or_default();
@@ -311,6 +323,33 @@ mod tests {
             path: planning.join(name),
             is_dir: false,
         }
+    }
+
+    #[test]
+    fn docs_opened_without_planning_fill_when_the_folder_is_there() {
+        use crate::app::DetailSubView;
+        use crate::state_reader::parse_project_state;
+        let (mut ctx, planning, dir) = project();
+        ctx.view_cache.clear();
+        ctx.detail_sub_view_per_project
+            .insert(ALIAS.to_string(), DetailSubView::Browse);
+        let aside = dir.path().join("aside");
+        std::fs::rename(&planning, &aside).unwrap();
+        let state = parse_project_state(&planning);
+        assert_eq!(state.presence, ProjectPresence::NoPlanning);
+        ctx.project_states.insert(ALIAS.to_string(), state);
+
+        open_docs(&mut ctx, ALIAS);
+        let stored = ctx.view_cache.get(ALIAS);
+        assert!(stored.is_none_or(|cache| cache.browser_current_dir.is_none()));
+
+        std::fs::rename(&aside, &planning).unwrap();
+        let state = parse_project_state(&planning);
+        ctx.project_states.insert(ALIAS.to_string(), state);
+        super::super::detail::open_docs_when_loaded(ALIAS, &mut ctx);
+        let cache = &ctx.view_cache[ALIAS];
+        assert_eq!(cache.browser_current_dir.as_deref(), Some(&*planning));
+        assert!(!cache.browser_entries.is_empty());
     }
 
     /// The list is asked for on the Backlog tab and arrives when the user is elsewhere:

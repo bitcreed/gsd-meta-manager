@@ -29,6 +29,7 @@ mod queue_edit;
 pub mod session_open;
 pub mod settle_pending;
 pub mod settle_popup;
+mod text_prompt;
 
 /// The render-surface census and its behavioural probe (CR-01).
 ///
@@ -50,7 +51,9 @@ use crate::state_reader::ProjectState;
 use crate::watcher::FileWatcher;
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::widgets::TableState;
+use ratatui::style::{Color, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Paragraph, TableState, Wrap};
 use ratatui::Frame;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -329,6 +332,14 @@ pub trait Screen: RenderAdjudicated {
     fn captures_text(&self, _ctx: &AppContext) -> bool {
         false
     }
+    /// Whether this screen draws `ctx.error_message`.
+    ///
+    /// `App` clears the error at a key only when the top screen draws it. An error can
+    /// arrive while a popup or the help is on top, and the key that closes that one must
+    /// not remove what nobody has seen.
+    fn shows_error(&self) -> bool {
+        false
+    }
     /// One mouse input, already filtered and double-click-classified by `App`
     /// (quick 260926-dyf).
     ///
@@ -342,6 +353,27 @@ pub trait Screen: RenderAdjudicated {
     ) -> ScreenAction {
         ScreenAction::None
     }
+}
+
+/// The most rows a live error takes at the bottom of a screen.
+const ERROR_ROWS: u16 = 3;
+
+/// The live error as the footer of a screen: red, wrapped, and escaped here because its
+/// text comes from many places. `None` without one.
+pub(crate) fn error_footer(ctx: &AppContext) -> Option<Paragraph<'static>> {
+    let error = ctx.error_message.as_deref()?;
+    let text = String::from(crate::text::render_for_terminal(error));
+    let line = Line::styled(text, Style::default().fg(Color::Red));
+    Some(Paragraph::new(line).wrap(Wrap { trim: false }))
+}
+
+/// The rows the footer of a screen that covers `area` takes: one, or what
+/// [`error_footer`] needs, up to [`ERROR_ROWS`] and half the area.
+pub(crate) fn footer_rows(ctx: &AppContext, area: Rect) -> u16 {
+    error_footer(ctx).map_or(1, |error| {
+        let rows = u16::try_from(error.line_count(area.width.max(1))).unwrap_or(u16::MAX);
+        rows.min(ERROR_ROWS).min(area.height / 2).max(1)
+    })
 }
 
 pub enum ScreenAction {
@@ -912,10 +944,9 @@ pub fn sanitize_record_lines(raw: &str) -> (Vec<String>, bool) {
 ///
 /// # Character operations, not byte operations
 ///
-/// [`push_char`](Self::push_char) and [`pop_char`](Self::pop_char) are the
-/// `char` family, not the byte family. A byte-indexed edit buffer is the same
-/// shape as the `&sid[..8]` panic round 9 replaced one file over, and it is
-/// asserted over a multibyte edit by
+/// [`edit`](Self::edit) adds and removes whole characters, never bytes. A
+/// byte-indexed edit buffer is the same shape as the `&sid[..8]` panic round 9
+/// replaced one file over, and it is asserted over a multibyte edit by
 /// `tests::the_edit_buffer_pushes_and_pops_whole_characters` rather than assumed
 /// from `String::pop`'s documentation.
 ///
@@ -944,20 +975,14 @@ impl EditBuffer {
         Self(crate::text::Untrusted::from_untrusted_source(raw))
     }
 
-    /// Append one CHARACTER the operator typed.
-    pub fn push_char(&mut self, c: char) {
+    /// Apply a key the operator pressed, by the rules of every text prompt
+    /// ([`text_prompt::edit_text`]). Returns whether it was an editing key, never what
+    /// it changed.
+    pub fn edit(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
         let mut raw = self.0.as_raw_for_logic_only().to_string();
-        raw.push(c);
+        let edited = text_prompt::edit_text(&mut raw, code, modifiers, |_, _| true);
         self.0 = crate::text::Untrusted::from_untrusted_source(raw);
-    }
-
-    /// Remove the last CHARACTER — never the last byte. Returns what was
-    /// removed, or `None` for an empty buffer.
-    pub fn pop_char(&mut self) -> Option<char> {
-        let mut raw = self.0.as_raw_for_logic_only().to_string();
-        let popped = raw.pop();
-        self.0 = crate::text::Untrusted::from_untrusted_source(raw);
-        popped
+        edited
     }
 
     /// Discard the edit (Esc).
@@ -2434,8 +2459,8 @@ impl AppContext {
 
     /// Apply `change` to `config.json` as it is on disk, off the UI thread and after
     /// every write asked for earlier. The TUI then adopts the result, also when `change`
-    /// refused, and `done` runs with what it returned. A failure or a refusal becomes the
-    /// error line instead.
+    /// refused, and `done` runs with what it returned and says what the app does next. A
+    /// failure or a refusal becomes the error line instead.
     ///
     /// The returned action is for the caller to hand on
     /// ([`AppContext::run_in_background`]).
@@ -2443,7 +2468,7 @@ impl AppContext {
         &mut self,
         job: Job,
         change: impl FnOnce(&mut crate::config::Config) -> anyhow::Result<T> + Send + 'static,
-        done: impl FnOnce(&mut AppContext, T) + Send + 'static,
+        done: impl FnOnce(&mut AppContext, T) -> ScreenAction + Send + 'static,
     ) -> ScreenAction {
         let path = self.config_path.clone();
         self.needs_redraw = true;
@@ -2451,16 +2476,19 @@ impl AppContext {
             let updated = crate::config::update_config(&path, change);
             Box::new(move |ctx| {
                 ctx.needs_redraw = true;
-                match updated {
-                    Err(e) => ctx.error_message = Some(format!("Failed to save config: {e}")),
+                let error = match updated {
+                    Err(e) => format!("Failed to save config: {e:#}"),
                     Ok((fresh, outcome)) => {
                         ctx.adopt_config(fresh);
                         match outcome {
-                            Err(e) => ctx.error_message = Some(e.to_string()),
-                            Ok(value) => done(ctx, value),
+                            Err(e) => format!("{e:#}"),
+                            Ok(value) => return done(ctx, value),
                         }
                     }
-                }
+                };
+                ctx.error_message = Some(error);
+                // "Adding ..." and "Removing ..." are no longer true.
+                ctx.status_message = None;
                 ScreenAction::None
             })
         })
@@ -2819,9 +2847,9 @@ mod tests {
 
             // The edit sequence: type two characters, take one back.
             let mut buffer = EditBuffer::seed_from_untrusted_source(hostile.to_string());
-            buffer.push_char('a');
-            buffer.push_char('b');
-            buffer.pop_char();
+            type_char(&mut buffer, 'a');
+            type_char(&mut buffer, 'b');
+            assert!(buffer.edit(KeyCode::Backspace, KeyModifiers::NONE));
             let persisted = buffer.take_raw_for_persistence();
 
             // THE ORACLE: the same edit on the plain `String` the field used to
@@ -2911,6 +2939,10 @@ mod tests {
         );
     }
 
+    fn type_char(buffer: &mut EditBuffer, c: char) {
+        assert!(buffer.edit(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
     /// **Push and pop are CHARACTER operations** (21-30 T1, T-21-30-03).
     ///
     /// A byte-indexed edit buffer is the same family as the `&sid[..8]` panic
@@ -2932,12 +2964,9 @@ mod tests {
             // Round trip: push then pop returns the buffer to where it was.
             let seed = "\u{4e16}\u{754c}cfg";
             let mut buffer = EditBuffer::seed_from_untrusted_source(seed.to_string());
-            buffer.push_char(c);
-            assert_eq!(
-                buffer.pop_char(),
-                Some(c),
-                "popping after pushing {c:?} did not return that character"
-            );
+            type_char(&mut buffer, c);
+            assert_eq!(buffer.char_count(), 6);
+            assert!(buffer.edit(KeyCode::Backspace, KeyModifiers::NONE));
             assert_eq!(
                 buffer.take_raw_for_persistence(),
                 seed,
@@ -2949,13 +2978,13 @@ mod tests {
             // Popping a buffer whose LAST character is multibyte must not
             // panic and must remove the whole character.
             let mut trailing = EditBuffer::seed_from_untrusted_source(format!("cfg{c}"));
-            assert_eq!(trailing.pop_char(), Some(c));
+            trailing.edit(KeyCode::Backspace, KeyModifiers::NONE);
             assert_eq!(trailing.take_raw_for_persistence(), "cfg");
         }
 
-        // An empty buffer pops to `None` rather than panicking.
+        // Nothing to remove is not a panic.
         let mut empty = EditBuffer::default();
-        assert_eq!(empty.pop_char(), None);
+        empty.edit(KeyCode::Backspace, KeyModifiers::NONE);
         assert_eq!(empty.take_raw_for_persistence(), String::new());
     }
 
@@ -3041,6 +3070,56 @@ mod tests {
         };
         ctx.recompute_filtered_aliases();
         ctx
+    }
+
+    /// `screen` at 80x24: the rows as text, and whether a cell of each row is red.
+    pub(super) fn drawn(screen: &dyn Screen, ctx: &AppContext) -> (Vec<String>, Vec<bool>) {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+        terminal
+            .draw(|frame| screen.render(frame, frame.area(), ctx))
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        (0..24u16)
+            .map(|y| {
+                let cells = (0..80u16).map(|x| &buffer[(x, y)]);
+                let red = cells.clone().any(|cell| cell.fg == Color::Red);
+                (cells.map(|cell| cell.symbol()).collect::<String>(), red)
+            })
+            .unzip()
+    }
+
+    /// With a status message and an error both live, `screen` ends in the whole error,
+    /// in red, and without the status there; with neither its frame is as before.
+    pub(super) fn assert_error_footer(screen: &dyn Screen, ctx: &mut AppContext) {
+        assert!(screen.shows_error());
+        let (before, _) = drawn(screen, ctx);
+        // 150 characters: two rows at 80 cells.
+        let error = format!("Refused: {}the end.", "a word ".repeat(19));
+        assert_eq!(error.len(), 150);
+        ctx.error_message = Some(error.clone());
+        ctx.status_message = Some(("a status".to_owned(), std::time::Instant::now()));
+        let (rows, red) = drawn(screen, ctx);
+        let footer = rows[22..].join(" ");
+        assert_eq!(
+            footer.split_whitespace().collect::<Vec<_>>().join(" "),
+            error
+        );
+        assert!(red[22] && red[23], "{red:?}");
+
+        ctx.error_message = None;
+        ctx.status_message = None;
+        assert_eq!(drawn(screen, ctx).0, before);
+    }
+
+    #[test]
+    fn an_error_takes_at_most_three_rows_and_half_the_screen() {
+        let mut ctx = ctx_with_aliases(&["demo"]);
+        assert_eq!(footer_rows(&ctx, Rect::new(0, 0, 80, 24)), 1);
+        ctx.error_message = Some("word ".repeat(200));
+        for (height, rows) in [(24, 3), (6, 3), (5, 2), (3, 1), (1, 1)] {
+            assert_eq!(footer_rows(&ctx, Rect::new(0, 0, 80, height)), rows);
+        }
     }
 
     /// Mark `alias` as driven by a live launcher run: its dashboard marker is

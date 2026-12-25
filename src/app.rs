@@ -3314,7 +3314,7 @@ impl App {
                         REGISTER,
                         move |config| {
                             registry::add_project_unchecked(config, &judged, &path)
-                                .map_err(|e| anyhow::anyhow!("Failed to register: {e}"))
+                                .map_err(|e| anyhow::anyhow!("Failed to register: {e:#}"))
                         },
                         move |ctx, ()| {
                             ctx.status_message = Some((
@@ -3326,6 +3326,7 @@ impl App {
                             {
                                 ctx.table_state.select(Some(pos));
                             }
+                            ScreenAction::None
                         },
                     );
                     self.process_screen_action(action);
@@ -4148,6 +4149,10 @@ impl App {
         }
 
         if let Some(screen) = self.screen_stack.last_mut() {
+            // Before the screen handles the key, so an error this key causes stays.
+            if screen.shows_error() && self.ctx.error_message.take().is_some() {
+                self.needs_redraw = true;
+            }
             let action = screen.handle_key(code, modifiers, &mut self.ctx);
             self.process_screen_action(action);
         }
@@ -7697,10 +7702,13 @@ mod tests {
 
     /// Draw the top of the screen stack into a `TestBackend` and join the cells.
     fn render_top_screen(app: &App) -> String {
+        render_top_screen_at(app, 120, 30)
+    }
+
+    fn render_top_screen_at(app: &App, width: u16, height: u16) -> String {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 
-        let (width, height) = (120u16, 30u16);
         let mut terminal =
             Terminal::new(TestBackend::new(width, height)).expect("TestBackend terminal");
         terminal
@@ -11462,7 +11470,10 @@ mod tests {
         let action = app.ctx.update_registry(
             remove,
             |config| Ok(config.projects.remove("fresh-proj").is_some()),
-            |_, was_there| assert!(was_there, "the registration was written first"),
+            |_, was_there| {
+                assert!(was_there, "the registration was written first");
+                ScreenAction::None
+            },
         );
         assert!(matches!(action, ScreenAction::None));
 
@@ -11532,5 +11543,95 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         app.reload_config_if_changed();
         assert_eq!(sorted_keys(&app.ctx.config), ["a"]);
+    }
+
+    // -----------------------------------------------------------------------
+    // An error is on screen until the next key
+    // -----------------------------------------------------------------------
+
+    /// The frame at 80x24 with every run of white space as one space, so a sentence
+    /// that wraps is still one sentence.
+    fn joined_frame(app: &App) -> String {
+        let frame = render_top_screen_at(app, 80, 24);
+        frame.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn a_refused_remove_says_why_on_the_dashboard() {
+        use crate::ui::screens::driver_run::{LauncherMarker, MarkerClass};
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_registry(dir.path(), &[("a", "2026-01-01"), ("b", "2026-01-01")]);
+        let mut app = App::new(path).unwrap();
+        app.ctx.experimental = true;
+        let marker = LauncherMarker {
+            class: Some(MarkerClass::Driven),
+            any_live: true,
+        };
+        let cache = app.ctx.view_cache.entry("a".to_owned()).or_default();
+        cache.launcher_marker = Some(marker);
+
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('y'));
+        assert_eq!(app.top_screen_name(), "normal");
+        assert!(app.ctx.config.projects.contains_key("a"));
+        let frame = joined_frame(&app);
+        assert!(frame.contains("has a live driver run"), "{frame}");
+
+        app.needs_redraw = false;
+        app.ctx.needs_redraw = false;
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.ctx.selected_alias().as_deref(), Some("b"));
+        assert!(app.needs_redraw || app.ctx.needs_redraw);
+        for _ in 0..2 {
+            let frame = joined_frame(&app);
+            assert!(!frame.contains("has a live driver run"), "{frame}");
+            app.update(Action::Tick);
+        }
+    }
+
+    #[test]
+    fn a_failed_registry_write_replaces_the_pending_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_registry(dir.path(), &[("a", "2026-01-01"), ("b", "2026-01-01")]);
+        let mut app = App::new(path.clone()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('y'));
+        let frame = joined_frame(&app);
+        assert!(frame.contains("Failed to save config"), "{frame}");
+        assert!(frame.contains("line 1 column"), "the cause: {frame}");
+        assert!(!frame.contains("Removing"), "{frame}");
+
+        press(&mut app, KeyCode::Char('j'));
+        let frame = joined_frame(&app);
+        assert!(!frame.contains("Failed to save config"), "{frame}");
+        assert!(!frame.contains("Removing"), "{frame}");
+    }
+
+    #[test]
+    fn an_error_that_arrives_under_a_popup_waits_for_its_screen() {
+        let mut app = App::new_for_test();
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(app.top_screen_name(), "help");
+        app.ctx.error_message = Some("the disk is full".to_owned());
+
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.top_screen_name(), "normal");
+        let frame = joined_frame(&app);
+        assert!(frame.contains("the disk is full"), "{frame}");
+    }
+
+    /// The search footer stays while an error is live, so no key there may clear it.
+    #[test]
+    fn a_key_in_the_search_does_not_clear_an_error() {
+        let mut app = App::new_for_test();
+        press(&mut app, KeyCode::Char('/'));
+        app.ctx.error_message = Some("the disk is full".to_owned());
+        press(&mut app, KeyCode::Char('x'));
+        assert!(!joined_frame(&app).contains("the disk is full"));
+        press(&mut app, KeyCode::Enter);
+        let frame = joined_frame(&app);
+        assert!(frame.contains("the disk is full"), "{frame}");
     }
 }

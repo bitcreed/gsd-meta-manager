@@ -333,6 +333,7 @@ fn do_toggle_opt_in(ctx: &mut AppContext, alias: &str) -> ScreenAction {
             };
             let message = format!("\"{shown}\": driver opt-in {what}");
             ctx.status_message = Some((message, std::time::Instant::now()));
+            ScreenAction::None
         },
     )
 }

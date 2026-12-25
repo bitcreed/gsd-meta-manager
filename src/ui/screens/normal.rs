@@ -4,6 +4,7 @@ use super::delete_confirm::DeleteConfirmScreen;
 use super::detail::DetailScreen;
 use super::driver_run::MarkerClass;
 use super::help::HelpScreen;
+use super::text_prompt::edit_text;
 use super::{AppContext, Screen, ScreenAction, SortMode};
 use crate::app::{
     classify_status, format_workstream_display, project_status_category, DetailSubView,
@@ -685,7 +686,8 @@ crate::ui::screens::adjudicate_screen!(
      with the phase, status and milestone parsed from each project's \
      `.planning/`, echoes the filter text in its search footer, and — the \
      surface no row named until 21-25 — draws `ctx.status_message` in its \
-     STATUS FOOTER. That message is built by six `status_message = Some(..)` \
+     STATUS FOOTER, or `ctx.error_message` in its place, wrapped, through \
+     `super::error_footer`. The status message is built by six `status_message = Some(..)` \
      sites in `src/app.rs`; four of them interpolate a registry key or a run \
      id into a sentence this build wrote (`Auto-registered: {alias}`, \
      `Created project \"{alias}\"`, `Driving {alias} — run {run_id}`, \
@@ -700,7 +702,8 @@ crate::ui::screens::adjudicate_screen!(
      `src/ui/screens/normal.rs`'s status branch. `row_badge`'s lookup keys \
      off the RAW alias while the cell beside it is escaped — the worked \
      example of the split. Fixture states: the dashboard, the dashboard with \
-     a status message, the dashboard with the filter footer active, and the \
+     a status message, the dashboard with an error, the dashboard with the filter \
+     footer active, and the \
      dashboard with owner work (a hostile digest behind the hostile alias).",
 );
 
@@ -730,11 +733,16 @@ impl Screen for NormalScreen {
     fn handle_key(
         &mut self,
         code: KeyCode,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
         if self.searching {
-            return self.handle_search_key(code, ctx);
+            return self.handle_search_key(code, modifiers, ctx);
+        }
+        // No action here has a chord, so Ctrl+D is not `d`.
+        if matches!(code, KeyCode::Char(_)) && !super::owner_actions::is_plain_action_key(modifiers)
+        {
+            return ScreenAction::None;
         }
 
         match code {
@@ -911,18 +919,24 @@ impl Screen for NormalScreen {
         // Split into main area and footer. From 100 columns and 12 rows a
         // one-row `You:` summary sits between them (D-10); narrower or shorter
         // frames keep the two-part split and render as before.
+        let footer = if self.shows_error() {
+            super::footer_rows(ctx, area)
+        } else {
+            1
+        };
         if area.width >= SUMMARY_MIN_WIDTH && area.height >= SUMMARY_MIN_HEIGHT {
             let chunks = Layout::vertical([
                 Constraint::Min(0),
                 Constraint::Length(1),
-                Constraint::Length(1),
+                Constraint::Length(footer),
             ])
             .split(area);
             self.render_main(frame, chunks[0], ctx);
             render_owner_summary(frame, chunks[1], ctx);
             self.render_footer(frame, chunks[2], ctx);
         } else {
-            let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
+            let chunks =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(footer)]).split(area);
             self.render_main(frame, chunks[0], ctx);
             self.render_footer(frame, chunks[1], ctx);
         }
@@ -930,6 +944,11 @@ impl Screen for NormalScreen {
 
     fn captures_text(&self, _ctx: &AppContext) -> bool {
         self.searching
+    }
+
+    /// Not while the search is being typed: its footer stays.
+    fn shows_error(&self) -> bool {
+        !self.searching
     }
 
     fn name(&self) -> &str {
@@ -980,30 +999,23 @@ impl Screen for NormalScreen {
 }
 
 impl NormalScreen {
-    fn handle_search_key(&mut self, code: KeyCode, ctx: &mut AppContext) -> ScreenAction {
+    fn handle_search_key(
+        &mut self,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        ctx: &mut AppContext,
+    ) -> ScreenAction {
+        if edit_text(&mut ctx.filter_text, code, modifiers, |_, _| true) {
+            ctx.recompute_filtered_aliases();
+            if !ctx.filtered_aliases.is_empty() {
+                ctx.table_state.select(Some(0));
+            } else {
+                ctx.table_state.select(None);
+            }
+            ctx.needs_redraw = true;
+            return ScreenAction::None;
+        }
         match code {
-            KeyCode::Char(c) => {
-                ctx.filter_text.push(c);
-                ctx.recompute_filtered_aliases();
-                if !ctx.filtered_aliases.is_empty() {
-                    ctx.table_state.select(Some(0));
-                } else {
-                    ctx.table_state.select(None);
-                }
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
-            KeyCode::Backspace => {
-                ctx.filter_text.pop();
-                ctx.recompute_filtered_aliases();
-                if !ctx.filtered_aliases.is_empty() {
-                    ctx.table_state.select(Some(0));
-                } else {
-                    ctx.table_state.select(None);
-                }
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
             KeyCode::Esc => {
                 self.searching = false;
                 ctx.filter_text.clear();
@@ -1367,8 +1379,9 @@ impl NormalScreen {
             return;
         }
 
-        // Check for status message first
-        if let Some((msg, _)) = &ctx.status_message {
+        if let Some(error) = super::error_footer(ctx) {
+            frame.render_widget(error, area);
+        } else if let Some((msg, _)) = &ctx.status_message {
             let color = if msg.starts_with("Added") || msg.starts_with("Removed") {
                 Color::Green
             } else {
@@ -4666,6 +4679,67 @@ mod tests {
             3,
             "three bytes, one cell: never measure with len"
         );
+    }
+
+    #[test]
+    fn a_chord_on_the_dashboard_runs_no_letter_key() {
+        let mut ctx = ctx_with_aliases(&["alpha", "beta"]);
+        ctx.table_state.select(Some(0));
+        let mut screen = NormalScreen::new();
+        for (key, modifiers) in [
+            ('d', KeyModifiers::CONTROL),
+            ('a', KeyModifiers::CONTROL),
+            ('q', KeyModifiers::CONTROL),
+            ('c', KeyModifiers::ALT),
+        ] {
+            let action = screen.handle_key(KeyCode::Char(key), modifiers, &mut ctx);
+            assert!(matches!(action, ScreenAction::None), "{modifiers:?} {key}");
+        }
+        let action = screen.handle_key(KeyCode::Char('d'), KeyModifiers::NONE, &mut ctx);
+        assert!(matches!(action, ScreenAction::Push(_)));
+    }
+
+    #[test]
+    fn ctrl_u_and_ctrl_w_edit_the_search() {
+        let mut ctx = ctx_with_aliases(&["alpha", "beta"]);
+        let mut screen = NormalScreen::new();
+        screen.searching = true;
+        for key in "beta x".chars() {
+            screen.handle_key(KeyCode::Char(key), KeyModifiers::NONE, &mut ctx);
+        }
+        assert!(ctx.filtered_aliases.is_empty());
+        for (key, filter, shown) in [
+            ('x', "beta x", vec![]),
+            ('w', "beta ", vec![]),
+            ('w', "", vec!["alpha", "beta"]),
+        ] {
+            screen.handle_key(KeyCode::Char(key), KeyModifiers::CONTROL, &mut ctx);
+            assert_eq!(ctx.filter_text, filter);
+            assert_eq!(ctx.filtered_aliases, shown);
+        }
+        ctx.filter_text = "beta".to_owned();
+        ctx.recompute_filtered_aliases();
+        assert_eq!(ctx.filtered_aliases, ["beta"]);
+        screen.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL, &mut ctx);
+        assert_eq!(ctx.filter_text, "");
+        assert_eq!(ctx.filtered_aliases, ["alpha", "beta"]);
+        assert_eq!(ctx.table_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn an_error_replaces_the_footer_but_not_that_of_the_search() {
+        use crate::ui::screens::tests::{assert_error_footer, drawn};
+        let mut ctx = ctx_with_aliases(&["demo"]);
+        let mut screen = NormalScreen::new();
+        assert_error_footer(&screen, &mut ctx);
+
+        ctx.error_message = Some("the disk is full".to_owned());
+        screen.searching = true;
+        ctx.filter_text = "dem".to_owned();
+        let (rows, _) = drawn(&screen, &ctx);
+        assert!(!screen.shows_error());
+        assert!(rows[23].contains("dem"), "{rows:?}");
+        assert!(!rows.join("").contains("the disk is full"), "{rows:?}");
     }
 
     // ── Mouse (quick 260926-dyf) ────────────────────────────────────────

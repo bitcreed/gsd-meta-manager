@@ -1936,6 +1936,14 @@ const DETAIL_TAB_ARRIVAL: &[(&str, bool, &str)] = &[
          `detail::first_string_entry`, never spelled.",
     ),
     (
+        "Detail view with an error",
+        true,
+        "The Queue tab with `ctx.error_message` set, drawn by `super::error_footer` in \
+         place of the key hints. The arrange sets the error on the chrome baseline too, \
+         so the measured arrival here is the body's; the footer's own reach is asserted \
+         by `the_error_states_reach_the_footer`.",
+    ),
+    (
         "Detail view with a status message",
         true,
         "The Queue tab (its body draws `queued_actions[..].command`, as the Queue tab \
@@ -2287,6 +2295,11 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
         cache.defaults_editing = Some(idx);
         cache.defaults_text_buffer = super::EditBuffer::seed_from_untrusted_source(value);
     }),
+    ("Detail view with an error", |identity, ctx| {
+        ctx.detail_sub_view_per_project
+            .insert(identity.to_string(), crate::app::DetailSubView::Queue);
+        ctx.error_message = Some(status_message_like_app_builds_it(identity));
+    }),
     // The detail tab bar's status title (quick 260926-dyf, [inferred I-4]): a
     // new surface for `ctx.status_message`, whose producer set is not closed —
     // the same WR-03 hazard as the dashboard footer, drawn at a second site.
@@ -2299,6 +2312,19 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
         ));
     }),
 ];
+
+fn with_status(mut ctx: AppContext, identity: &str) -> AppContext {
+    let message = status_message_like_app_builds_it(identity);
+    ctx.status_message = Some((message, std::time::Instant::now()));
+    ctx
+}
+
+/// `ctx` with an error beside a status message, so the state also draws which one wins.
+fn with_error(mut ctx: AppContext, identity: &str) -> AppContext {
+    ctx.status_message = Some(("a status".to_string(), std::time::Instant::now()));
+    ctx.error_message = Some(status_message_like_app_builds_it(identity));
+    ctx
+}
 
 fn one_state(label: &str, ctx: AppContext, screen: Box<dyn Screen>) -> ProbeState {
     ProbeState {
@@ -2381,6 +2407,11 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                 one_state(
                     "dashboard with owner work",
                     with_owner,
+                    Box::new(super::normal::NormalScreen::new()),
+                ),
+                one_state(
+                    "dashboard with an error",
+                    with_error(probe_ctx(identity), identity),
                     Box::new(super::normal::NormalScreen::new()),
                 ),
                 one_state(
@@ -2832,6 +2863,11 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                 one_state(
                     "inbox over hostile owner digests",
                     with_owner,
+                    Box::new(super::inbox::InboxScreen::new()),
+                ),
+                one_state(
+                    "inbox with an error",
+                    with_error(probe_ctx(identity), identity),
                     Box::new(super::inbox::InboxScreen::new()),
                 ),
                 one_state(
@@ -3475,6 +3511,11 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                     refused,
                     Box::new(super::add_project::AddProjectScreen::new_alias()),
                 ),
+                one_state(
+                    "alias field with a status message",
+                    with_status(probe_ctx(identity), identity),
+                    Box::new(super::add_project::AddProjectScreen::new_alias()),
+                ),
             ]
         }),
 
@@ -3493,6 +3534,11 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                 one_state(
                     "name field with an error echoed beside it",
                     errored,
+                    Box::new(super::create_project::CreateProjectScreen::new_name()),
+                ),
+                one_state(
+                    "name field with a status message",
+                    with_status(probe_ctx(identity), identity),
                     Box::new(super::create_project::CreateProjectScreen::new_name()),
                 ),
             ]
@@ -4678,6 +4724,25 @@ mod tests {
              branch and the assertion above proves nothing about which branch \
              ran. Find a token only `render_footer`'s status arm can produce."
         );
+    }
+
+    /// The probe states with an error draw it: the token is there with the error and
+    /// gone without it.
+    #[test]
+    fn the_error_states_reach_the_footer() {
+        let clean = clean_identity();
+        for name in ["NormalScreen", "InboxScreen", "DetailScreen"] {
+            let build = fixture_for(name).expect("a fixture");
+            let mut state = build(&clean)
+                .into_iter()
+                .find(|state| state.label.ends_with("with an error"))
+                .expect("a state with an error");
+            let text = render_to_text(state.screen.as_ref(), &state.ctx);
+            assert!(text.contains(STATUS_BRANCH_TOKEN), "{name}:\n{text}");
+            state.ctx.error_message = None;
+            let text = render_to_text(state.screen.as_ref(), &state.ctx);
+            assert!(!text.contains(STATUS_BRANCH_TOKEN), "{name}:\n{text}");
+        }
     }
 
     /// **The detail tab bar's status title is reached** (quick 260926-dyf).

@@ -1,4 +1,5 @@
 use super::queue_edit::{self, QueueEdit};
+use super::text_prompt::edit_text;
 use super::{AppContext, Screen, ScreenAction};
 use crate::background::Job;
 use crate::state_reader::queue_md;
@@ -87,9 +88,14 @@ impl Screen for EnqueueScreen {
     fn handle_key(
         &mut self,
         code: KeyCode,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
+        if edit_text(&mut ctx.input_buffer, code, modifiers, |_, _| true) {
+            ctx.suggestion_index = 0;
+            ctx.needs_redraw = true;
+            return ScreenAction::None;
+        }
         match code {
             KeyCode::Enter => {
                 if !ctx.input_buffer.is_empty() {
@@ -109,18 +115,6 @@ impl Screen for EnqueueScreen {
                 ctx.input_buffer.clear();
                 ctx.needs_redraw = true;
                 ScreenAction::Pop
-            }
-            KeyCode::Backspace => {
-                ctx.input_buffer.pop();
-                ctx.suggestion_index = 0;
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
-            KeyCode::Char(c) => {
-                ctx.input_buffer.push(c);
-                ctx.suggestion_index = 0;
-                ctx.needs_redraw = true;
-                ScreenAction::None
             }
             _ => ScreenAction::None,
         }
@@ -217,6 +211,21 @@ mod tests {
             } else {
                 assert_eq!(ctx.input_buffer, typed, "{screens} changes");
             }
+        }
+    }
+
+    #[test]
+    fn ctrl_u_empties_the_field_and_another_chord_types_nothing() {
+        let mut ctx = ctx();
+        let mut screen = EnqueueScreen::new(ALIAS.to_string());
+        ctx.input_buffer = "/gsd-quick fix it".to_owned();
+        for (key, left) in [
+            ('x', "/gsd-quick fix it"),
+            ('w', "/gsd-quick fix "),
+            ('u', ""),
+        ] {
+            screen.handle_key(KeyCode::Char(key), KeyModifiers::CONTROL, &mut ctx);
+            assert_eq!(ctx.input_buffer, left);
         }
     }
 

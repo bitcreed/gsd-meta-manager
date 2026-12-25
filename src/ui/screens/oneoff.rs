@@ -17,6 +17,7 @@
 
 use std::cell::Cell;
 
+use super::text_prompt::edit_text;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::oneoff::cancel::StopKind;
@@ -373,7 +374,7 @@ impl OneoffScreen {
         ScreenAction::None
     }
 
-    fn input_key(&mut self, code: KeyCode) -> ScreenAction {
+    fn input_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> ScreenAction {
         let OneoffMode::Input {
             mode,
             buffer,
@@ -382,13 +383,15 @@ impl OneoffScreen {
         else {
             return ScreenAction::None;
         };
+        let accept =
+            |text: &str, c: char| !c.is_control() && text.chars().count() < prompt::MAX_TASK_TEXT;
+        if edit_text(buffer, code, modifiers, accept) {
+            *error = None;
+            return ScreenAction::None;
+        }
         match code {
             KeyCode::Esc => {
                 self.mode = OneoffMode::Picker { selected: 0 };
-            }
-            KeyCode::Backspace => {
-                buffer.pop();
-                *error = None;
             }
             KeyCode::Enter => match prompt::check_task_text(buffer) {
                 Ok(()) => {
@@ -397,12 +400,6 @@ impl OneoffScreen {
                 }
                 Err(why) => *error = Some(why),
             },
-            KeyCode::Char(c) if !c.is_control() => {
-                if buffer.chars().count() < prompt::MAX_TASK_TEXT {
-                    buffer.push(c);
-                }
-                *error = None;
-            }
             _ => {}
         }
         ScreenAction::None
@@ -1358,13 +1355,13 @@ impl Screen for OneoffScreen {
     fn handle_key(
         &mut self,
         code: KeyCode,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
         ctx.needs_redraw = true;
         match self.mode {
             OneoffMode::Picker { .. } => self.picker_key(code, ctx),
-            OneoffMode::Input { .. } => self.input_key(code),
+            OneoffMode::Input { .. } => self.input_key(code, modifiers),
             OneoffMode::Confirm { .. } => self.confirm_key(code, ctx),
             OneoffMode::List => self.list_key(code, ctx),
             OneoffMode::Result => self.result_key(code, ctx),
@@ -2390,6 +2387,25 @@ pub(crate) mod tests {
             &screen.mode,
             OneoffMode::Confirm { mode: Mode::Fast, task: TaskSpec::Text(t), .. } if t == "fix x"
         ));
+    }
+
+    #[test]
+    fn ctrl_u_empties_the_task_text_and_another_chord_types_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
+        let mode = OneoffMode::Input {
+            mode: Mode::Fast,
+            buffer: "fix it".to_owned(),
+            error: Some("no".to_owned()),
+        };
+        let mut screen = OneoffScreen::in_mode(ALIAS.to_owned(), mode);
+        for (chord, text, says) in [('x', "fix it", Some("no")), ('u', "", None)] {
+            screen.handle_key(KeyCode::Char(chord), KeyModifiers::CONTROL, &mut ctx);
+            let OneoffMode::Input { buffer, error, .. } = &screen.mode else {
+                panic!("{chord} left the input");
+            };
+            assert_eq!((buffer.as_str(), error.as_deref()), (text, says));
+        }
     }
 
     #[test]

@@ -1,18 +1,17 @@
 use super::confirm_popup::{self, ConfirmOutcome, ConfirmPopup};
+use super::text_prompt;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::background::Job;
-use crate::project_creator;
 use crate::ui::mouse::MouseInput;
+use crate::{project_creator, registry};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use std::path::{Path, PathBuf};
 
-const COMPLETE: Job = Job::read("complete path").one_at_a_time("Still completing the path");
 const LOOK: Job = Job::read("look for directory");
 
 enum CreatePhase {
@@ -47,19 +46,33 @@ impl CreateProjectScreen {
 crate::ui::screens::adjudicate_screen!(
     CreateProjectScreen,
     crate::ui::screens::RENDERS_ATTACKER_INFLUENCED_IDENTITY,
-    "Draws the project name the operator is typing, `ctx.error_message`, and \
-     in its Confirm phase the chosen name and path. The name becomes a \
-     directory, so it is an identity in the full sense. Fixture states: the \
-     name field, and the name field with an error echoed beside it.",
+    "Draws the project name or path the operator is typing and, below it, \
+     `ctx.error_message` or else `ctx.status_message`, and in its Confirm phase \
+     the chosen name and path. The name becomes a directory, so it is an \
+     identity in the full sense. Fixture states: the name field, with an \
+     error, and with a status message.",
 );
 
 impl Screen for CreateProjectScreen {
     fn handle_key(
         &mut self,
         code: KeyCode,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
+        if !matches!(self.phase, CreatePhase::Confirm { .. }) {
+            if text_prompt::edit_text(&mut ctx.input_buffer, code, modifiers, |_, _| true) {
+                ctx.error_message = None;
+                ctx.needs_redraw = true;
+                return ScreenAction::None;
+            }
+            if code == KeyCode::Esc {
+                ctx.input_buffer.clear();
+                ctx.error_message = None;
+                ctx.needs_redraw = true;
+                return ScreenAction::Pop;
+            }
+        }
         match &self.phase {
             CreatePhase::Name => self.handle_name_key(code, ctx),
             CreatePhase::Path { name } => {
@@ -75,44 +88,38 @@ impl Screen for CreateProjectScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        let chunks = ratatui::layout::Layout::vertical([
-            ratatui::layout::Constraint::Min(0),
-            ratatui::layout::Constraint::Length(1),
-        ])
-        .split(area);
+        use ratatui::widgets::{Block, Borders};
         self.popup.record(confirm_popup::PopupLayout::default());
 
-        // Render background
-        use ratatui::widgets::{Block, Borders};
+        let above = match &self.phase {
+            CreatePhase::Name => text_prompt::render_prompt(frame, area, ctx, "Project name"),
+            CreatePhase::Path { .. } => {
+                text_prompt::render_prompt(frame, area, ctx, "Path (Tab to complete)")
+            }
+            // The footer stays an empty line below the popup.
+            CreatePhase::Confirm { .. } => Rect {
+                height: area.height.saturating_sub(1),
+                ..area
+            },
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .title(" GSD Manager ");
-        frame.render_widget(block, chunks[0]);
+        frame.render_widget(block, above);
 
-        // Footer
-        match &self.phase {
-            CreatePhase::Name => {
-                render_input_footer(frame, chunks[1], ctx, "Project name");
-            }
-            CreatePhase::Path { .. } => {
-                render_input_footer(frame, chunks[1], ctx, "Path (Tab to complete)");
-            }
-            CreatePhase::Confirm { name, path } => {
-                // The footer stays an empty line; the question is a modal
-                // popup over the dimmed frame.
-                confirm_popup::dim_background(frame, area);
-                self.popup.record(confirm_popup::render_confirm_popup(
-                    frame,
-                    area,
-                    "Create project",
-                    vec![Line::from(Span::styled(
-                        confirm_popup::strip_key_hint(&prompt_text(name, path)).to_string(),
-                        Style::default().fg(Color::Yellow),
-                    ))],
-                    Color::Yellow,
-                    self.popup.focus,
-                ));
-            }
+        if let CreatePhase::Confirm { name, path } = &self.phase {
+            confirm_popup::dim_background(frame, area);
+            self.popup.record(confirm_popup::render_confirm_popup(
+                frame,
+                area,
+                "Create project",
+                vec![Line::from(Span::styled(
+                    confirm_popup::strip_key_hint(&prompt_text(name, path)).to_string(),
+                    Style::default().fg(Color::Yellow),
+                ))],
+                Color::Yellow,
+                self.popup.focus,
+            ));
         }
     }
 
@@ -126,6 +133,10 @@ impl Screen for CreateProjectScreen {
         !matches!(self.phase, CreatePhase::Confirm { .. })
     }
 
+    fn shows_error(&self) -> bool {
+        !matches!(self.phase, CreatePhase::Confirm { .. })
+    }
+
     fn name(&self) -> &str {
         "create_project"
     }
@@ -134,17 +145,6 @@ impl Screen for CreateProjectScreen {
 impl CreateProjectScreen {
     fn handle_name_key(&mut self, code: KeyCode, ctx: &mut AppContext) -> ScreenAction {
         match code {
-            KeyCode::Char(c) => {
-                ctx.input_buffer.push(c);
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
-            KeyCode::Backspace => {
-                ctx.input_buffer.pop();
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
             KeyCode::Enter => {
                 let name = ctx.input_buffer.trim().to_string();
                 if name.is_empty() {
@@ -152,7 +152,13 @@ impl CreateProjectScreen {
                     ctx.needs_redraw = true;
                     return ScreenAction::None;
                 }
-                let alias = name.to_lowercase().replace(' ', "-");
+                // Judged before a folder is made under it.
+                let alias = alias_for(&name);
+                if let Err(refusal) = registry::Alias::new(&alias) {
+                    ctx.error_message = Some(refusal.to_string());
+                    ctx.needs_redraw = true;
+                    return ScreenAction::None;
+                }
                 if ctx.config.projects.contains_key(&alias) {
                     ctx.error_message = Some(format!(
                         "Alias \"{}\" already exists. Choose a different name.",
@@ -167,52 +173,13 @@ impl CreateProjectScreen {
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
-            KeyCode::Esc => {
-                ctx.input_buffer.clear();
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::Pop
-            }
             _ => ScreenAction::None,
         }
     }
 
     fn handle_path_key(&mut self, code: KeyCode, ctx: &mut AppContext, name: &str) -> ScreenAction {
         match code {
-            KeyCode::Char(c) => {
-                ctx.input_buffer.push(c);
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
-            KeyCode::Backspace => {
-                ctx.input_buffer.pop();
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
-            KeyCode::Tab => {
-                let typed = ctx.input_buffer.clone();
-                let screens = ctx.background.screen_changes();
-                ctx.run_in_background(COMPLETE, move || {
-                    let mut completions = project_creator::tab_complete_path(&typed);
-                    Box::new(move |ctx| {
-                        // Typed on or left: the answer is for another text.
-                        let same_screen = ctx.background.screen_changes() == screens;
-                        if !same_screen || ctx.input_buffer != typed {
-                            return ScreenAction::None;
-                        }
-                        match completions.len() {
-                            0 => ScreenAction::None,
-                            1 => {
-                                ctx.input_buffer = completions.remove(0);
-                                ctx.needs_redraw = true;
-                                ScreenAction::None
-                            }
-                            n => ScreenAction::SetStatusMessage(format!("{n} matches")),
-                        }
-                    })
-                })
-            }
+            KeyCode::Tab => text_prompt::complete_path(ctx),
             KeyCode::Enter => {
                 let path = project_creator::resolve_path(&ctx.input_buffer);
                 let wanted = path.clone();
@@ -236,12 +203,6 @@ impl CreateProjectScreen {
                     })
                 })
             }
-            KeyCode::Esc => {
-                ctx.input_buffer.clear();
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::Pop
-            }
             _ => ScreenAction::None,
         }
     }
@@ -255,7 +216,7 @@ impl CreateProjectScreen {
     ) -> ScreenAction {
         match self.popup.on_key(code) {
             ConfirmOutcome::Confirm => {
-                let alias = name.to_lowercase().replace(' ', "-");
+                let alias = alias_for(name);
                 let hooks = ctx.config.preferences.hooks.clone();
                 let path_clone = path.to_path_buf();
                 let name_clone = name.to_string();
@@ -316,33 +277,9 @@ fn prompt_text(name: &str, path: &Path) -> String {
     )
 }
 
-fn render_input_footer(frame: &mut Frame, area: Rect, ctx: &AppContext, label: &str) {
-    // The split, at the site: the project name and the path a HUMAN READS are
-    // escaped; the bytes handed to `project_creator` and to the filesystem are
-    // `ctx.input_buffer` raw, unchanged. The name becomes a directory, so an
-    // invisible character in it is an identity difference the operator cannot
-    // see at the one moment they could still refuse it.
-    //
-    // Both halves, through the ONE composition (WR-05). See `crate::ui::tests`.
-    let mut spans = vec![
-        Span::raw(format!("{}: ", label)),
-        Span::styled(
-            crate::text::render_for_terminal(&ctx.input_buffer),
-            Style::default().add_modifier(Modifier::UNDERLINED),
-        ),
-        Span::raw("_"),
-    ];
-
-    if let Some(err) = &ctx.error_message {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            crate::text::render_for_terminal(err),
-            Style::default().fg(Color::Red),
-        ));
-    }
-
-    let line = Line::from(spans);
-    frame.render_widget(Paragraph::new(line), area);
+/// The alias a project named `name` is registered under.
+fn alias_for(name: &str) -> String {
+    name.to_lowercase().replace(' ', "-")
 }
 
 #[cfg(test)]
@@ -369,8 +306,41 @@ mod tests {
     }
 
     #[test]
+    fn a_name_whose_alias_the_registry_refuses_stays_in_the_name_field() {
+        let mut ctx = crate::ui::screens::tests::ctx_with_aliases(&["demo"]);
+        let mut screen = CreateProjectScreen::new_name();
+        type_str(&mut screen, &mut ctx, "Caf\u{e9}");
+        assert!(matches!(screen.phase, CreatePhase::Name));
+        let refusal = registry::Alias::new("caf\u{e9}").unwrap_err().to_string();
+        assert_eq!(ctx.error_message, Some(refusal));
+        assert_eq!(ctx.input_buffer, "Caf\u{e9}");
+        assert!(rows(&screen, &ctx).contains("the alias \"caf\u{e9}\""));
+
+        screen.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL, &mut ctx);
+        assert_eq!(ctx.error_message, None);
+        type_str(&mut screen, &mut ctx, "Fresh App");
+        assert!(matches!(&screen.phase, CreatePhase::Path { name } if name == "Fresh App"));
+    }
+
+    #[test]
+    fn chords_edit_both_fields_and_type_nothing() {
+        let mut ctx = crate::ui::screens::tests::ctx_with_aliases(&["demo"]);
+        let mut screen = CreateProjectScreen::new_name();
+        for next in ["name", ""] {
+            ctx.input_buffer = "one two".to_string();
+            for (key, left) in [('x', "one two"), ('w', "one "), ('u', "")] {
+                screen.handle_key(KeyCode::Char(key), KeyModifiers::CONTROL, &mut ctx);
+                assert_eq!(ctx.input_buffer, left);
+            }
+            type_str(&mut screen, &mut ctx, next);
+        }
+    }
+
+    #[test]
     fn text_entry_ends_at_the_confirmation() {
         let (screen, ctx) = confirm_screen("Fresh App");
+        assert!(!screen.shows_error());
+        assert!(CreateProjectScreen::new_name().shows_error());
         assert!(!screen.captures_text(&ctx));
         assert!(CreateProjectScreen::new_name().captures_text(&ctx));
     }
@@ -405,8 +375,15 @@ mod tests {
         let p = prompt_text(hostile, Path::new("/tmp/a\u{1b}b"));
         assert!(!p.contains('\u{1b}') && !p.contains('\u{9b}'), "got {p:?}");
         assert!(p.starts_with("Create \"") && p.ends_with("? [y/n]"));
-        let (screen, ctx) = confirm_screen(hostile);
+        // The name field refuses such a name, so the phase is built here.
+        let mut screen = CreateProjectScreen::new_name();
+        screen.phase = CreatePhase::Confirm {
+            name: hostile.to_string(),
+            path: PathBuf::from("/tmp/where"),
+        };
+        let ctx = crate::ui::screens::tests::ctx_with_aliases(&["demo"]);
         let text = rows(&screen, &ctx);
+        assert!(text.contains("Create \"ev"), "{text}");
         assert!(!text.contains('\u{1b}') && !text.contains('\u{9b}'));
     }
 

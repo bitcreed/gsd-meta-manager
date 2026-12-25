@@ -174,6 +174,7 @@ fn do_remove_project(ctx: &mut AppContext, alias: &str) -> ScreenAction {
         // person.
         move |ctx, ()| {
             ctx.status_message = Some((format!("Removed \"{shown}\""), std::time::Instant::now()));
+            ScreenAction::None
         },
     )
 }

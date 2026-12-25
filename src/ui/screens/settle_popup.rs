@@ -17,11 +17,13 @@ use super::detail::fit_cells;
 use super::detail::{fit_spans, settle_mux_argv, shown};
 use super::driver_steer::tail_cells;
 use super::inbox::InboxScreen;
+use super::owner_actions;
 use super::owner_block::RowSrc;
 use super::owner_settle::{
     self, clean, MoveTarget, Outcome, SettleChoice, SettleDraft, SettlePlan, SettleScope,
     REASON_MAX_CHARS,
 };
+use super::text_prompt::edit_text;
 use super::{AppContext, Screen, ScreenAction};
 use crate::background::Job;
 use crate::ui::mouse::MouseInput;
@@ -240,9 +242,21 @@ impl Screen for SettlePhaseScreen {
     fn handle_key(
         &mut self,
         code: KeyCode,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
+        // A phase token starts with a digit, so a letter first is not text: `j` and `k`
+        // move the list then.
+        let accept = |typed: &str, c: char| {
+            (c.is_ascii_digit() || (!typed.is_empty() && (c.is_ascii_alphabetic() || c == '.')))
+                && typed.chars().count() < TYPED_PHASE_MAX
+        };
+        if edit_text(&mut self.typed, code, modifiers, accept) {
+            self.error = None;
+            ctx.needs_redraw = true;
+            return ScreenAction::None;
+        }
+        let movement = self.typed.is_empty() && owner_actions::is_plain_action_key(modifiers);
         match code {
             KeyCode::Enter => self.enter(ctx),
             KeyCode::Esc => {
@@ -259,31 +273,13 @@ impl Screen for SettlePhaseScreen {
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
-            KeyCode::Backspace => {
-                self.typed.pop();
-                self.error = None;
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
-            // A phase token starts with a digit, so a letter first can only be
-            // movement.
-            KeyCode::Char('j') if self.typed.is_empty() => {
+            KeyCode::Char('j') if movement => {
                 self.step(true);
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
-            KeyCode::Char('k') if self.typed.is_empty() => {
+            KeyCode::Char('k') if movement => {
                 self.step(false);
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
-            KeyCode::Char(c)
-                if (c.is_ascii_digit()
-                    || (!self.typed.is_empty() && (c.is_ascii_alphabetic() || c == '.')))
-                    && self.typed.chars().count() < TYPED_PHASE_MAX =>
-            {
-                self.typed.push(c);
-                self.error = None;
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
@@ -422,9 +418,15 @@ impl Screen for SettleReasonScreen {
     fn handle_key(
         &mut self,
         code: KeyCode,
-        _modifiers: KeyModifiers,
+        modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
+        let below_cap = |typed: &str, _| typed.chars().count() < REASON_MAX_CHARS;
+        if edit_text(&mut self.buffer, code, modifiers, below_cap) {
+            self.error = None;
+            ctx.needs_redraw = true;
+            return ScreenAction::None;
+        }
         match code {
             KeyCode::Enter => {
                 let reason = clean(&self.buffer, REASON_MAX_CHARS);
@@ -449,20 +451,6 @@ impl Screen for SettleReasonScreen {
             KeyCode::Esc => {
                 ctx.needs_redraw = true;
                 ScreenAction::Pop
-            }
-            KeyCode::Backspace => {
-                self.buffer.pop();
-                self.error = None;
-                ctx.needs_redraw = true;
-                ScreenAction::None
-            }
-            KeyCode::Char(c) => {
-                if !self.at_cap() {
-                    self.buffer.push(c);
-                    self.error = None;
-                    ctx.needs_redraw = true;
-                }
-                ScreenAction::None
             }
             _ => ScreenAction::None,
         }
@@ -1133,7 +1121,6 @@ impl Screen for SettleStopScreen {
 mod tests {
     use super::*;
     use crate::ui::screens::inbox::stop_rows;
-    use crate::ui::screens::owner_actions;
     use crate::ui::screens::owner_settle::take_settle_launches;
     use crate::ui::screens::owner_settle::test_support::{fixture_ctx, temp_fixture, tree};
     use ratatui::backend::TestBackend;
@@ -1313,6 +1300,45 @@ mod tests {
         let after = stop_rows(&ctx);
         assert_eq!(after[0].src.key, first.src.key, "the row is still listed");
         assert_eq!(tree(&root), before, "the copy is byte-identical");
+    }
+
+    #[test]
+    fn chords_edit_both_fields_and_type_nothing() {
+        let (_dir, root) = temp_fixture("uat-pending");
+        let mut ctx = fixture_ctx(&root, ALIAS);
+        let draft = tracer_plan(&ctx, Outcome::WontDo, "").draft;
+        let chord = |screen: &mut dyn Screen, ctx: &mut AppContext, key: char| {
+            screen.handle_key(KeyCode::Char(key), KeyModifiers::CONTROL, ctx);
+        };
+
+        let candidate = |number: &str| MoveTarget {
+            number: number.to_owned(),
+            name: None,
+            known: true,
+        };
+        let candidates = vec![candidate("2"), candidate("3")];
+        let mut phase =
+            SettlePhaseScreen::with_candidates(AckHost::Inbox, draft.clone(), candidates, 0);
+        phase.handle_key(KeyCode::Char('j'), KeyModifiers::NONE, &mut ctx);
+        assert_eq!((phase.pick, phase.typed.as_str()), (1, ""));
+        chord(&mut phase, &mut ctx, 'k');
+        assert_eq!(phase.pick, 1, "a chord moves nothing");
+        for key in "12a".chars() {
+            phase.handle_key(KeyCode::Char(key), KeyModifiers::NONE, &mut ctx);
+        }
+        chord(&mut phase, &mut ctx, 'x');
+        assert_eq!(phase.typed, "12a");
+        chord(&mut phase, &mut ctx, 'u');
+        assert_eq!(phase.typed, "");
+
+        let mut reason = SettleReasonScreen::new(AckHost::Inbox, draft, Outcome::WontDo);
+        for key in "no device".chars() {
+            reason.handle_key(KeyCode::Char(key), KeyModifiers::NONE, &mut ctx);
+        }
+        for (key, left) in [('x', "no device"), ('w', "no "), ('u', "")] {
+            chord(&mut reason, &mut ctx, key);
+            assert_eq!(reason.buffer, left);
+        }
     }
 
     /// The row `x` settles on `uat-pending`, and the id of its first drawn item.
