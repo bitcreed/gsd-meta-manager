@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
@@ -706,9 +706,6 @@ async fn write_to_client(client: &mut UnixStream, bytes: &[u8]) -> bool {
 /// How long resolving an allowlisted name may take.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long dialling one vetted address may take.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// The `CONNECT` proxy (D-06): verdict on the name, ONE resolution, every denied
 /// address dropped, a dial to the first vetted address that accepts (never a
 /// second resolution), then a byte tunnel.
@@ -763,14 +760,7 @@ async fn connect(client: &mut UnixStream, ctx: &Ctx, leftover: Vec<u8>, host: St
             }
         };
     }
-    let mut upstream = None;
-    for addr in vetted {
-        if let Ok(Ok(stream)) = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr)).await {
-            upstream = Some(stream);
-            break;
-        }
-    }
-    let Some(mut upstream) = upstream else {
+    let Ok(mut upstream) = upstream::dial_first(vetted, upstream::DIAL_TIMEOUT).await else {
         return ctx.deny(client, &req, 502, "the host is unreachable").await;
     };
     ctx.counters.connect_allowed.fetch_add(1, Ordering::SeqCst);

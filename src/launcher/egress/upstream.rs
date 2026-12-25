@@ -22,8 +22,36 @@ use tokio::net::TcpStream;
 #[cfg(target_os = "linux")]
 use tokio_rustls::TlsConnector;
 
-/// How long dialling the upstream (TCP, and TLS on top of it) may take in total.
+/// How long dialling the upstream (the name lookup, TCP, and TLS on top of it) may take
+/// in total.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long dialling one address may take. Long enough for the first packet and two
+/// retries of it, and short enough that three dead addresses leave half of
+/// [`CONNECT_TIMEOUT`] for a fourth one and TLS.
+pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Connect to the first of `addrs` that accepts, in order, giving each at most `limit`.
+/// Returns the last error when none does, `NotFound` when there is none.
+///
+/// Takes addresses only and never resolves a name, so a caller that vetted them knows
+/// where the connection goes.
+pub(crate) async fn dial_first(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    limit: Duration,
+) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
+    for addr in addrs {
+        match tokio::time::timeout(limit, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => last = e,
+            Err(_) => {
+                last = io::Error::new(io::ErrorKind::TimedOut, "the address did not answer");
+            }
+        }
+    }
+    Err(last)
+}
 
 /// Where inference requests go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,7 +133,8 @@ impl Connector {
             (Upstream::Tls { host, port }, Some(tls)) => {
                 let name = rustls::pki_types::ServerName::try_from(host.clone())
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-                let tcp = TcpStream::connect((host.as_str(), *port)).await?;
+                let addrs = tokio::net::lookup_host((host.as_str(), *port)).await?;
+                let tcp = dial_first(addrs, DIAL_TIMEOUT).await?;
                 Ok(Box::new(tls.connect(name, tcp).await?))
             }
             (Upstream::Tls { .. }, None) => Err(io::Error::other("TLS upstream without a config")),
@@ -150,6 +179,39 @@ fn tls_unsupported() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Linux keeps one connection for a listener with backlog 0 and drops the SYN of the
+    /// next one: an address that never answers, without a network.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_dead_address_leaves_time_for_the_next_one() {
+        let limit = Duration::from_millis(200);
+        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+        socket
+            .bind("127.0.0.1:0".parse().expect("an address"))
+            .expect("bind");
+        let full = socket.listen(0).expect("listen");
+        let dead = full.local_addr().expect("its address");
+        let mut held = Vec::new();
+        while let Ok(stream) = tokio::time::timeout(limit, TcpStream::connect(dead)).await {
+            held.push(stream.expect("a connection in the backlog"));
+            assert!(held.len() < 16, "the backlog never filled");
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the live one");
+        let live = listener.local_addr().expect("its address");
+
+        let stream = dial_first([dead, live], limit)
+            .await
+            .expect("the live address is reached");
+        assert_eq!(stream.peer_addr().expect("a peer"), live);
+
+        let err = dial_first([dead], limit).await.expect_err("dead");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let err = dial_first([], limit).await.expect_err("no address");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn the_production_upstream_is_the_inference_host_on_443() {
