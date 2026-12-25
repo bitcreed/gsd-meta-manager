@@ -1698,7 +1698,7 @@ fn hostile_git_entry(identity: &str) -> crate::state_reader::git_ops::GitLogEntr
 /// tab's Agents sub-view shares Sessions' index but is a different render of
 /// different values — agent descriptions, types, branches and paths — so it is
 /// probed as a state of its own, after `Sessions`.
-const ALL_SUB_VIEWS: [crate::app::DetailSubView; 11] = {
+pub(super) const ALL_SUB_VIEWS: [crate::app::DetailSubView; 11] = {
     use crate::app::DetailSubView::*;
     [
         RoadmapViz, Pipeline, Backlog, GitHistory, Queue, Sessions, Agents, Defaults, Browse,

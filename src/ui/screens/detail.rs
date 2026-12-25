@@ -19731,15 +19731,10 @@ mod tests {
             .expect("the record has a `## Pass-through` section after it")
             .0;
 
-        let missing: Vec<&str> = all_config_entries()
+        let missing: Vec<String> = all_config_entries()
             .iter()
-            .map(|entry| entry.key.as_ref())
+            .map(|entry| entry.key.to_string())
             .filter(|key| !modelled.contains(&format!("`{key}`")))
-            .map(|key| {
-                // Leak-free: the keys are `&'static str` behind `Cow::Borrowed`
-                // for every authored row, and this fixture pushes no others.
-                Box::leak(key.to_string().into_boxed_str()) as &str
-            })
             .collect();
         assert!(
             missing.is_empty(),
@@ -23174,42 +23169,6 @@ mod tests {
 
     // ── The co-author column and the message pane (260916-vr1, Task 3) ─────
 
-    /// Render the detail screen at an arbitrary size and join the cells.
-    ///
-    /// Sized, unlike `render_detail_to_text`'s fixed 120x30, because two of the
-    /// claims below are ABOUT the size: what a narrow row drops, and what a
-    /// short detail area does with the file pane.
-    fn render_detail_sized(
-        screen: &DetailScreen,
-        ctx: &AppContext,
-        width: u16,
-        height: u16,
-    ) -> String {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let mut terminal =
-            Terminal::new(TestBackend::new(width, height)).expect("TestBackend terminal");
-        terminal
-            .draw(|frame| screen.render(frame, frame.area(), ctx))
-            .expect("draw the detail screen");
-        let buffer = terminal.backend().buffer().clone();
-        (0..height)
-            .map(|y| {
-                (0..width)
-                    .map(|x| {
-                        buffer
-                            .cell((x, y))
-                            .map(|cell| cell.symbol())
-                            .unwrap_or(" ")
-                            .to_string()
-                    })
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
     /// The Git tab holding exactly the rows described by `rows`, each a
     /// `(subject, co_authors)` pair.
     fn git_rows_fixture(rows: &[(&str, Option<&str>)]) -> (DetailScreen, AppContext) {
@@ -23269,7 +23228,7 @@ mod tests {
     fn a_git_row_without_co_authors_has_no_trailing_parentheses() {
         let (screen, ctx) =
             git_rows_fixture(&[("with a helper", Some("Claude Opus 5")), ("alone", None)]);
-        let drawn = render_detail_sized(&screen, &ctx, 120, 30);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 120, 30);
 
         let with_row = drawn
             .lines()
@@ -23315,7 +23274,7 @@ mod tests {
 
         let long = "a subject long enough that it cannot possibly fit beside both columns";
         let (screen, ctx) = git_rows_fixture(&[(long, Some("Claude Opus 5"))]);
-        let drawn = render_detail_sized(&screen, &ctx, 80, 30);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 80, 30);
         let row = drawn
             .lines()
             .find(|l| l.contains("a subject long"))
@@ -23341,7 +23300,7 @@ mod tests {
         for author in ["Human", "\u{5c71}\u{7530}\u{592a}\u{90ce}"] {
             ctx.view_cache.get_mut(TEST_ALIAS).unwrap().git_entries[0].author =
                 crate::text::Untrusted::from_untrusted_source(author.to_string());
-            let drawn = render_detail_sized(&screen, &ctx, 80, 30);
+            let drawn = render_detail_to_text_at(&screen, &ctx, 80, 30);
             let row = drawn.lines().find(|l| l.contains("2026-09-17")).unwrap();
             let row = row.replace(' ', "");
             assert!(row.contains("\u{8a2d}\u{5b9a}"), "{row:?}");
@@ -23371,7 +23330,7 @@ mod tests {
         assert_eq!(starved.subject_cols, 0);
 
         let (screen, ctx) = git_rows_fixture(&[("a subject", Some("Claude Opus 5"))]);
-        let drawn = render_detail_sized(&screen, &ctx, 60, 30);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 60, 30);
         let row = drawn
             .lines()
             .find(|l| l.contains("2026-09-17"))
@@ -23386,14 +23345,14 @@ mod tests {
     #[test]
     fn a_failed_git_log_shows_its_reason() {
         let (screen, mut ctx) = git_rows_fixture(&[]);
-        let drawn = render_detail_sized(&screen, &ctx, 120, 30);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 120, 30);
         assert!(drawn.contains("No commits found"), "{drawn}");
 
         // Longer than the pane is wide: its end must be readable too.
         let reason = format!("fatal: {}the end", "a damaged ref, ".repeat(10));
         ctx.view_cache.get_mut(TEST_ALIAS).unwrap().git_error =
             Some(Untrusted::from_untrusted_source(reason));
-        let drawn = render_detail_sized(&screen, &ctx, 120, 30);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 120, 30);
         assert!(
             drawn.contains("git log failed: fatal: a damaged"),
             "{drawn}"
@@ -23452,7 +23411,7 @@ mod tests {
     #[test]
     fn the_commit_message_renders_above_the_file_list() {
         let (screen, ctx) = git_pane_fixture(3, 0);
-        let drawn = render_detail_sized(&screen, &ctx, 120, 30);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 120, 30);
         let lines: Vec<&str> = drawn.lines().collect();
 
         let body_at = lines
@@ -23474,7 +23433,7 @@ mod tests {
     #[test]
     fn the_commit_message_takes_the_whole_detail_area_below_eight_rows() {
         let (screen, ctx) = git_pane_fixture(3, 0);
-        let drawn = render_detail_sized(&screen, &ctx, 120, 14);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 120, 14);
 
         assert!(
             drawn.contains("line 00"),
@@ -23492,7 +23451,7 @@ mod tests {
         // is applied (QD-10), so the recorded `total_lines` is the real scroll
         // range and `clamp_scroll` is not lying to the key handler.
         let (screen, ctx) = git_pane_fixture(40, 10);
-        let drawn = render_detail_sized(&screen, &ctx, 120, 30);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 120, 30);
 
         assert!(drawn.contains("line 10"), "the offset's line is at the top");
         assert!(
@@ -25099,27 +25058,9 @@ mod tests {
         width: u16,
         height: u16,
     ) -> String {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let mut terminal =
-            Terminal::new(TestBackend::new(width, height)).expect("TestBackend terminal");
-        terminal
-            .draw(|frame| screen.render(frame, frame.area(), ctx))
-            .expect("draw the detail screen");
-        let buffer = terminal.backend().buffer().clone();
+        let buffer = render_detail_buffer(screen, ctx, width, height);
         (0..height)
-            .map(|y| {
-                (0..width)
-                    .map(|x| {
-                        buffer
-                            .cell((x, y))
-                            .map(|cell| cell.symbol())
-                            .unwrap_or(" ")
-                            .to_string()
-                    })
-                    .collect::<String>()
-            })
+            .map(|y| buffer_row(&buffer, y))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -26742,6 +26683,21 @@ mod tests {
         }
     }
 
+    /// What each terminal must get before the program it runs: the launchers discovery can
+    /// name, then two values of `$TERMINAL`. Written out here and not taken from
+    /// [`terminal_program_separator`], which it is the expectation for.
+    const TERMINAL_SEPARATORS: [(&str, &str); 9] = [
+        ("kitty", "-e"),
+        ("alacritty", "-e"),
+        ("gnome-terminal", "--"),
+        ("xterm", "-e"),
+        ("ptyxis", "--"),
+        ("xdg-terminal-exec", "--"),
+        ("x-terminal-emulator", "-e"),
+        ("wezterm", "-e"),
+        ("/usr/bin/gnome-terminal", "--"),
+    ];
+
     /// **`launch_terminal_argv` pinned rather than changed** (D-21-49).
     ///
     /// The sibling builder carries NO untrusted element: the separator comes
@@ -26758,23 +26714,10 @@ mod tests {
     /// forces the decision to be made again explicitly.
     #[test]
     fn launch_terminal_argv_carries_no_untrusted_element_and_is_pinned_at_two() {
-        for (term, expected_separator) in [
-            ("kitty", "-e"),
-            ("alacritty", "-e"),
-            ("gnome-terminal", "--"),
-            ("xterm", "-e"),
-            // Newly reachable since 260908-w0d. `launch_terminal_argv` STAYS
-            // AT TWO for them (D-04): no `terminal_leading_options` helper and
-            // no prepended `--new-window`, because that would loosen this
-            // pin's exact property — no third element, therefore no untrusted
-            // element — to buy a window-vs-tab difference on a last-resort
-            // path.
-            ("ptyxis", "--"),
-            ("xdg-terminal-exec", "--"),
-            ("x-terminal-emulator", "-e"),
-            ("wezterm", "-e"),
-            ("/usr/bin/gnome-terminal", "--"),
-        ] {
+        // For every launcher: a leading `--new-window` for the ones that take it
+        // would be a third element, only to choose a window over a tab on a
+        // last-resort path.
+        for (term, expected_separator) in TERMINAL_SEPARATORS {
             assert_eq!(
                 launch_terminal_argv(term),
                 vec![expected_separator.to_string(), "claude".to_string()],
@@ -26817,17 +26760,7 @@ mod tests {
                 role: None,
             },
         ];
-        for (term, expected_separator) in [
-            ("kitty", "-e"),
-            ("alacritty", "-e"),
-            ("gnome-terminal", "--"),
-            ("xterm", "-e"),
-            ("ptyxis", "--"),
-            ("xdg-terminal-exec", "--"),
-            ("x-terminal-emulator", "-e"),
-            ("wezterm", "-e"),
-            ("/usr/bin/gnome-terminal", "--"),
-        ] {
+        for (term, expected_separator) in TERMINAL_SEPARATORS {
             for command in &commands {
                 assert_eq!(
                     owner_terminal_argv(term, command),
@@ -26906,17 +26839,7 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains(' '));
-        for (term, expected_separator) in [
-            ("kitty", "-e"),
-            ("alacritty", "-e"),
-            ("gnome-terminal", "--"),
-            ("xterm", "-e"),
-            ("ptyxis", "--"),
-            ("xdg-terminal-exec", "--"),
-            ("x-terminal-emulator", "-e"),
-            ("wezterm", "-e"),
-            ("/usr/bin/gnome-terminal", "--"),
-        ] {
+        for (term, expected_separator) in TERMINAL_SEPARATORS {
             assert_eq!(
                 settle_terminal_argv(term, &plan),
                 [
@@ -26951,20 +26874,7 @@ mod tests {
         // launcher, this arm must grow with it — and
         // `the_separator_table_covers_every_launcher_the_discovery_consts_name`
         // is what fails when it does not.
-        for (term, expected) in [
-            ("kitty", "-e"),
-            ("alacritty", "-e"),
-            ("gnome-terminal", "--"),
-            ("xterm", "-e"),
-            // Newly reachable since 260908-w0d: the fallback list gained
-            // `ptyxis`, and discovery can now return either launcher by name.
-            ("ptyxis", "--"),
-            ("xdg-terminal-exec", "--"),
-            ("x-terminal-emulator", "-e"),
-            // An arbitrary `$TERMINAL`, and the same value behind a path.
-            ("wezterm", "-e"),
-            ("/usr/bin/gnome-terminal", "--"),
-        ] {
+        for (term, expected) in TERMINAL_SEPARATORS {
             assert_eq!(
                 terminal_program_separator(term),
                 expected,
@@ -29488,22 +29398,7 @@ mod tests {
         );
 
         // ARRIVAL: the popup is drawn, titled with the key, not merely flagged.
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-        let (width, height) = (160u16, 45u16);
-        let mut terminal =
-            Terminal::new(TestBackend::new(width, height)).expect("TestBackend terminal");
-        terminal
-            .draw(|frame| screen.render_defaults_tab(frame, frame.area(), &ctx))
-            .expect("draw the Defaults tab");
-        let buffer = terminal.backend().buffer().clone();
-        let rows: Vec<String> = (0..height)
-            .map(|y| {
-                (0..width)
-                    .filter_map(|x| buffer.cell((x, y)).map(|c| c.symbol().to_string()))
-                    .collect()
-            })
-            .collect();
+        let rows = draw_config_tab(&screen, &ctx, 160, 45);
         assert!(
             rows.iter().any(|r| r.contains(&format!("┌ {key} "))),
             "the chooser popup for `{key}` was not drawn"
@@ -30860,24 +30755,31 @@ mod tests {
 
     // ── quick 260923-md1: Roadmap tab dependency graph ───────────────────
 
+    /// The unfinished phases 1 → 2 → 3, each depending on the one before it.
+    fn three_phase_chain() -> Vec<crate::state_reader::roadmap_md::RoadmapPhase> {
+        [("1", None), ("2", Some("1")), ("3", Some("2"))]
+            .map(
+                |(number, needs)| crate::state_reader::roadmap_md::RoadmapPhase {
+                    number: number.to_string(),
+                    name: format!("Name {number}"),
+                    description: String::new(),
+                    completed: false,
+                    total_plans: 0,
+                    completed_plans: 0,
+                    depends_on: needs.into_iter().map(str::to_string).collect(),
+                },
+            )
+            .to_vec()
+    }
+
     /// A DetailScreen on the Roadmap tab of a project whose roadmap is the
     /// chain 1 → 2 → 3.
     fn roadmap_graph_fixture() -> (DetailScreen, AppContext) {
-        use crate::state_reader::roadmap_md::RoadmapPhase;
-        let phase = |n: &str, deps: &[&str]| RoadmapPhase {
-            number: n.to_string(),
-            name: format!("Name {n}"),
-            description: String::new(),
-            completed: false,
-            total_plans: 0,
-            completed_plans: 0,
-            depends_on: deps.iter().map(|d| d.to_string()).collect(),
-        };
         let mut ctx = test_ctx();
         ctx.project_states.insert(
             TEST_ALIAS.to_string(),
             crate::state_reader::ProjectState {
-                phases: vec![phase("1", &[]), phase("2", &["1"]), phase("3", &["2"])],
+                phases: three_phase_chain(),
                 ..Default::default()
             },
         );
@@ -31963,26 +31865,16 @@ mod tests {
         assert!(status.contains('◦') || status.contains('◌'), "{status}");
     }
 
-    /// A Roadmap-tab fixture over hand-built phases `1` and `2`, phase 2
-    /// active, with `disk` as phase 1's and 2's disk inference.
-    fn two_phase_roadmap(
+    /// A Roadmap-tab fixture over the phases `1`, `2` and `3`, phase 2 active,
+    /// with `disk` as the disk inference of the phases it names.
+    fn three_phase_roadmap(
         disk: &[(&str, crate::state_reader::disk_status::DiskInference)],
     ) -> (DetailScreen, AppContext) {
-        use crate::state_reader::roadmap_md::RoadmapPhase;
-        let phase = |n: &str, deps: &[&str]| RoadmapPhase {
-            number: n.to_string(),
-            name: format!("Name {n}"),
-            description: String::new(),
-            completed: false,
-            total_plans: 0,
-            completed_plans: 0,
-            depends_on: deps.iter().map(|d| d.to_string()).collect(),
-        };
         let mut ctx = test_ctx();
         ctx.project_states.insert(
             TEST_ALIAS.to_string(),
             crate::state_reader::ProjectState {
-                phases: vec![phase("1", &[]), phase("2", &["1"]), phase("3", &["2"])],
+                phases: three_phase_chain(),
                 phase_disk_statuses: disk
                     .iter()
                     .map(|(n, inf)| (n.to_string(), inf.clone()))
@@ -32006,7 +31898,7 @@ mod tests {
             has_summaries: true,
             ..Default::default()
         };
-        let (screen, ctx) = two_phase_roadmap(&[("1", complete)]);
+        let (screen, ctx) = three_phase_roadmap(&[("1", complete)]);
         assert!(
             !ctx.project_states[TEST_ALIAS].phases[0].completed,
             "the box is unticked"
@@ -32029,7 +31921,7 @@ mod tests {
             has_summaries: true,
             ..Default::default()
         };
-        let (screen, mut ctx) = two_phase_roadmap(&[("2", partial)]);
+        let (screen, mut ctx) = three_phase_roadmap(&[("2", partial)]);
         set_roadmap_cursor(&mut ctx, phase_target("2"));
         for (w, h) in [(80, 24), (120, 30)] {
             let text = render_detail_to_text_at(&screen, &ctx, w, h);
@@ -32089,7 +31981,7 @@ mod tests {
 
     #[test]
     fn roadmap_empty_states_explain_themselves() {
-        let (screen, mut ctx) = two_phase_roadmap(&[]);
+        let (screen, mut ctx) = three_phase_roadmap(&[]);
         ctx.project_states
             .get_mut(TEST_ALIAS)
             .unwrap()
@@ -32213,7 +32105,7 @@ mod tests {
 
     #[test]
     fn roadmap_header_keeps_paused_and_change_banner() {
-        let (screen, mut ctx) = two_phase_roadmap(&[]);
+        let (screen, mut ctx) = three_phase_roadmap(&[]);
         let quiet = render_detail_to_text_at(&screen, &ctx, 80, 24);
         for absent in ["Paused", "STATE.md", "[ Status:"] {
             assert!(
@@ -32895,22 +32787,10 @@ mod tests {
         spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    /// Every sub-view, flag on (the Driver included) — derived from the enum's
-    /// full set rather than listed by hand where a mapping exists.
+    /// Every sub-view, flag on (the Driver included): the list the render escape guard
+    /// draws, so that a new one has to be added in one place.
     fn every_sub_view() -> Vec<DetailSubView> {
-        vec![
-            DetailSubView::RoadmapViz,
-            DetailSubView::Pipeline,
-            DetailSubView::Backlog,
-            DetailSubView::GitHistory,
-            DetailSubView::Queue,
-            DetailSubView::Sessions,
-            DetailSubView::Agents,
-            DetailSubView::Defaults,
-            DetailSubView::Browse,
-            DetailSubView::Archive,
-            DetailSubView::Driver,
-        ]
+        super::super::render_escape_guard::ALL_SUB_VIEWS.to_vec()
     }
 
     #[test]
@@ -43721,7 +43601,7 @@ mod tests {
             Some("Cannot open .planning/phases/24-clock/24-UAT.md: not readable")
         );
         // A check a refresh made vanish is dropped by the clamp before the key
-        // runs, so Enter acts on the row (a toggle), never on a stale line.
+        // runs, so Enter opens the row's action menu, never acts on a stale line.
         ctx.status_message = None;
         set(&mut ctx, Some(SubStop::Item("check 3".to_owned())));
         for g in &mut ctx.owner_digests.get_mut(TEST_ALIAS).unwrap().groups {
@@ -43729,6 +43609,7 @@ mod tests {
         }
         let action = key(&mut screen, &mut ctx, KeyCode::Enter);
         assert!(matches!(action, ScreenAction::None));
+        assert!(screen.menu.borrow().is_some());
         assert!(ctx.status_message.is_none());
         assert_eq!(owner_view_of(&ctx).sub_stop(), None);
     }
