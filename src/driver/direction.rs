@@ -39,6 +39,9 @@
 //!    follows a mismatch (fact 2) handles an absent `DIRECTION.md` the same way,
 //!    then retries from a fresh read of the restored save, and both sites share
 //!    one helper (30-REVIEW WR-12, 31-REVIEW WR-03, quick 261028-t3e).
+//!    A displaced file that cannot be put back is renamed, without replacing
+//!    anything, to `DIRECTION.md.saved.<pid>.<n>` in the run dir. No sweep removes
+//!    that name, and the error names it.
 //! 4. **An insane body is never written back (D-12).** An in-place editor save
 //!    (truncate, then write) can be observed half done. A body missing either
 //!    `## Direction` or `## Items` is [`SpliceOutcome::SkippedInsaneBody`] and the
@@ -56,7 +59,9 @@
 //!    `.DIRECTION.md.fm.<pid>.<n>`, created `O_EXCL`, given the original file's
 //!    mode bits and `fsync`ed **before** the exchange, so a power loss between the
 //!    write and the exchange cannot surface an empty `DIRECTION.md`.
-//!    [`sweep_stale_temps`] removes only such temps older than a threshold.
+//!    [`sweep_stale_temps`] removes only such temps older than a threshold. A
+//!    human's file must therefore not stay at a temp name: see the set-aside name in
+//!    fact 3.
 //!
 //! The exchange functions are Linux and macOS only (`renameat2` on Linux, the
 //! `renameatx_np` swap rustix maps `RENAME_EXCHANGE` to on macOS); on other
@@ -84,6 +89,9 @@ pub const DIRECTION_FILE: &str = "DIRECTION.md";
 pub const DIRECTION_LOCK_FILE: &str = "DIRECTION.lock";
 /// The temp-file name prefix the splice uses (D-23).
 pub const TEMP_PREFIX: &str = ".DIRECTION.md.fm.";
+/// The name prefix of a human save that could not be put back at `DIRECTION.md`.
+/// Nothing deletes such a file.
+pub const SAVED_PREFIX: &str = "DIRECTION.md.saved.";
 /// How long [`direction_lock`] retries before giving up (D-13).
 pub const DIRECTION_LOCK_BUDGET: Duration = Duration::from_secs(2);
 /// How many exchange-verify attempts one splice makes.
@@ -501,7 +509,7 @@ mod imp {
 
     use super::{
         body_sane, direction_lock, split_frontmatter, DirectionError, SpliceOutcome, SpliceReport,
-        DIRECTION_FILE, SPLICE_TRIES, TEMP_PREFIX,
+        DIRECTION_FILE, SAVED_PREFIX, SPLICE_TRIES, TEMP_PREFIX,
     };
     use crate::error::LockError;
     use crate::state_reader::driver_frontmatter::{read_run_file_capped, DIRECTION_READ_MAX_BYTES};
@@ -713,6 +721,26 @@ mod imp {
         file.sync_all()
     }
 
+    /// Move the displaced file at `temp_name`, which could not be put back, to a name
+    /// that no sweep removes, and return the sentence for the error. The rename never
+    /// replaces a file. It can fail for the same reason as the put-back; the file then
+    /// stays at the temp name and the sentence says that it will be deleted there.
+    pub(super) fn set_aside(dir: &File, temp_name: &str, temp_path: &Path) -> String {
+        let saved_name = temp_name.replacen(TEMP_PREFIX, SAVED_PREFIX, 1);
+        match renameat_with(dir, temp_name, dir, &saved_name, RenameFlags::NOREPLACE) {
+            Ok(()) => format!(
+                "the displaced file is kept at {}",
+                temp_path.with_file_name(&saved_name).display()
+            ),
+            Err(errno) => format!(
+                "a displaced file was left at {} because it could not be renamed ({errno}), \
+                 and the next launch of this run deletes a file there once it is a minute \
+                 old, so copy it out first",
+                temp_path.display()
+            ),
+        }
+    }
+
     /// What [`exchange_or_restore`] did.
     enum PutBack {
         /// The file at the temp name is now at `DIRECTION.md`, and whatever was
@@ -730,8 +758,8 @@ mod imp {
     /// a file created in the meantime, so on `EEXIST` the exchange runs again
     /// with that file (bounded by [`GIVE_BACK_ROUNDS`]). There is no plain-rename
     /// fallback (module fact 2) and the temp is never unlinked: it holds a
-    /// human's bytes. `failed` is the caller's context phrase for errors. Both
-    /// `give_back_newest` and `run_loop`'s exchange back call this, so the two
+    /// human's bytes, and giving up sets it aside ([`set_aside`]). `failed` is the
+    /// caller's context phrase for errors. Both `give_back_newest` and `run_loop`'s exchange back call this, so the two
     /// sites cannot drift (30-REVIEW WR-12, 31-REVIEW WR-03, quick 261028-t3e;
     /// the `EEXIST` loop living here is [inferred — cleanup 2026-10-28]).
     fn exchange_or_restore(
@@ -757,8 +785,8 @@ mod imp {
                             return Err(io_err(
                                 format!(
                                     "{failed}; DIRECTION.md was absent and the no-replace \
-                                     restore failed; a displaced file was left at {}",
-                                    temp_path.display()
+                                     restore failed; {}",
+                                    set_aside(dir, temp_name, temp_path)
                                 ),
                                 e,
                             ));
@@ -768,10 +796,7 @@ mod imp {
                 Err(errno) => {
                     // Never unlink here: the temp name holds a human's bytes.
                     return Err(io_err(
-                        format!(
-                            "{failed}; a displaced file was left at {}",
-                            temp_path.display()
-                        ),
+                        format!("{failed}; {}", set_aside(dir, temp_name, temp_path)),
                         errno,
                     ));
                 }
@@ -779,13 +804,28 @@ mod imp {
         }
         Err(io_err(
             format!(
-                "{failed}; DIRECTION.md kept disappearing and reappearing; a displaced \
-                 file was left at {}, and the next launch of this run deletes it once \
-                 it is a minute old, so copy it out first",
-                temp_path.display()
+                "{failed}; DIRECTION.md kept disappearing and reappearing; {}",
+                set_aside(dir, temp_name, temp_path)
             ),
             format!("{GIVE_BACK_ROUNDS} restore attempts did not settle"),
         ))
+    }
+
+    /// The error for a file that an exchange back left at the temp name and that could
+    /// not be looked at: it may be a human's save, so it is set aside.
+    fn unreadable_after_exchange(
+        dir: &File,
+        temp_name: &str,
+        temp_path: &Path,
+        err: std::io::Error,
+    ) -> DirectionError {
+        io_err(
+            format!(
+                "could not check the file that came back from DIRECTION.md; {}",
+                set_aside(dir, temp_name, temp_path)
+            ),
+            err,
+        )
     }
 
     /// Put the newer file at `temp_name` in place by exchange, then check that
@@ -813,7 +853,8 @@ mod imp {
                 // whoever removed DIRECTION.md; it is not ours to restore.
                 PutBack::Restored => return Ok(()),
             }
-            let back = seen(temp_path).map_err(|e| io_err(temp_path.display(), e))?;
+            let back = seen(temp_path)
+                .map_err(|e| unreadable_after_exchange(dir, temp_name, temp_path, e))?;
             if expect.as_ref() == Some(&back) {
                 let _ = std::fs::remove_file(temp_path);
                 return Ok(());
@@ -822,10 +863,8 @@ mod imp {
         }
         Err(io_err(
             format!(
-                "newer saves kept arriving; the newest save is the one left at {}, \
-                 and the next launch of this run deletes it once it is a minute old, \
-                 so copy it out first",
-                temp_path.display()
+                "newer saves kept arriving; the newest save is the displaced one; {}",
+                set_aside(dir, temp_name, temp_path)
             ),
             format!("{GIVE_BACK_ROUNDS} give-back exchanges did not settle"),
         ))
@@ -889,8 +928,15 @@ mod imp {
             let temp_name = format!("{TEMP_PREFIX}{}.{n}", std::process::id());
             let temp_path = run_dir.join(&temp_name);
             if let Err(e) = write_temp(&temp_path, &new_content, mode) {
-                let _ = std::fs::remove_file(&temp_path);
-                return Err(io_err(temp_path.display(), e));
+                // A file that was already there is not ours: it may be a stranded save.
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    let _ = std::fs::remove_file(&temp_path);
+                }
+                // Without the counted name, so the same fault always reads the same.
+                return Err(io_err(
+                    format!("could not write a temp file in {}", run_dir.display()),
+                    e,
+                ));
             }
 
             #[cfg(test)]
@@ -944,7 +990,8 @@ mod imp {
                 // [inferred — cleanup 2026-10-28].
                 PutBack::Restored => continue,
             }
-            let back = seen(&temp_path).map_err(|e| io_err(temp_path.display(), e))?;
+            let back = seen(&temp_path)
+                .map_err(|e| unreadable_after_exchange(&dir, &temp_name, &temp_path, e))?;
             if back.bytes.as_deref() == Some(new_content.as_bytes()) {
                 // Our own stale file: drop it and try again.
                 let _ = std::fs::remove_file(&temp_path);
@@ -1481,6 +1528,115 @@ mod tests {
             assert_eq!(report.outcome, SpliceOutcome::Ok, "the retry lands");
             assert_eq!(after, format!("{}{}", block(1), save(3)));
             assert!(no_temps_left(&dir), "every superseded file is cleaned up");
+        }
+
+        /// A temp name that is already in use may hold a stranded save of an earlier
+        /// process with the same pid.
+        #[test]
+        fn a_file_already_at_the_temp_name_is_not_deleted() {
+            use super::super::imp::race_hook::{self, Point};
+
+            let dir = run_dir_with(BODY);
+            // The hook learns the temp name of this splice; the counter is shared with
+            // other tests, so every name of the next thousand is taken.
+            let run_dir = dir.path().to_path_buf();
+            let next = std::rc::Rc::new(std::cell::Cell::new(0u64));
+            let learned = std::rc::Rc::clone(&next);
+            race_hook::set(move |point| {
+                if point == Point::BeforeExchange {
+                    let name = std::fs::read_dir(&run_dir)
+                        .expect("read_dir")
+                        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                        .find(|n| n.starts_with(TEMP_PREFIX))
+                        .expect("the temp exists");
+                    let n = name.rsplit('.').next().and_then(|n| n.parse::<u64>().ok());
+                    learned.set(n.expect("a counted name") + 1);
+                }
+            });
+            splice_frontmatter(dir.path(), &block(1)).expect("splice");
+            race_hook::clear();
+            let names: Vec<PathBuf> = (next.get()..next.get() + 1_000)
+                .map(|n| {
+                    dir.path()
+                        .join(format!("{TEMP_PREFIX}{}.{n}", std::process::id()))
+                })
+                .collect();
+            for name in &names {
+                std::fs::write(name, "stranded").expect("write");
+            }
+
+            let detail = io_detail(splice_frontmatter(dir.path(), &block(2)));
+
+            assert!(
+                detail.contains("could not write a temp file in"),
+                "{detail}"
+            );
+            assert!(names.iter().all(|n| n.exists()), "none was deleted");
+        }
+
+        /// A save lands at every give-back round, so none of them settles. The newest
+        /// save ends at the temp name and must outlive the sweep of the next launch.
+        #[test]
+        fn a_save_that_cannot_be_put_back_is_set_aside() {
+            use super::super::imp::race_hook::{self, Point};
+
+            let dir = run_dir_with(BODY);
+            let run_dir = dir.path().to_path_buf();
+            let last = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = std::rc::Rc::clone(&last);
+            race_hook::set(move |point| {
+                if point == Point::BeforeGiveBack
+                    || (point == Point::BeforeExchange && count.get() == 0)
+                    || (point == Point::AfterExchange && count.get() == 1)
+                {
+                    count.set(count.get() + 1);
+                    rename_save(&run_dir, &save(count.get()));
+                }
+            });
+            let result = splice_frontmatter(dir.path(), &block(1));
+            race_hook::clear();
+            let detail = io_detail(result);
+            let last = last.get();
+            assert!(last > 3, "a save landed at every give-back round");
+
+            assert!(no_temps_left(&dir), "{detail}");
+            sweep_stale_temps(dir.path(), Duration::ZERO).expect("sweep");
+            let saved: Vec<PathBuf> = std::fs::read_dir(dir.path())
+                .expect("read_dir")
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.to_string_lossy().contains("/DIRECTION.md.saved."))
+                .collect();
+            assert_eq!(saved.len(), 1, "{saved:?}");
+            assert_eq!(
+                std::fs::read_to_string(&saved[0]).expect("the kept save"),
+                save(last)
+            );
+            assert!(
+                detail.contains(&saved[0].display().to_string()),
+                "the error names the kept file: {detail}"
+            );
+            assert_eq!(read(&dir), save(last - 1));
+        }
+
+        #[test]
+        fn a_taken_set_aside_name_is_not_replaced_and_the_text_warns() {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let temp_name = format!("{TEMP_PREFIX}1.1");
+            let temp = dir.path().join(&temp_name);
+            let taken = dir.path().join(format!("{SAVED_PREFIX}1.1"));
+            std::fs::write(&temp, "newer").expect("write");
+            std::fs::write(&taken, "older").expect("write");
+            let handle = std::fs::File::open(dir.path()).expect("open the run dir");
+
+            let text = super::super::imp::set_aside(&handle, &temp_name, &temp);
+
+            assert_eq!(std::fs::read_to_string(&taken).expect("read"), "older");
+            assert_eq!(std::fs::read_to_string(&temp).expect("read"), "newer");
+            assert!(text.contains(&temp.display().to_string()), "{text}");
+            assert!(
+                text.contains("the next launch of this run deletes"),
+                "{text}"
+            );
         }
 
         /// Module fact 3's single newer save: save 2 lands before the exchange

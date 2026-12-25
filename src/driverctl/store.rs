@@ -61,6 +61,7 @@ use crate::state_reader::driver_frontmatter::{
     ItemCounts, ItemState, ItemStateEntry, ItemStates, LastEvent, RunStatus, WallClockCap,
     DRIVER_FRONTMATTER_VERSION, HEARTBEAT_STALE_AFTER_S,
 };
+use crate::text::render_for_terminal;
 
 /// The state file inside a run directory.
 pub const STATE_FILE: &str = "state.json";
@@ -502,9 +503,9 @@ pub struct RunStore {
     last_regen: Option<DateTime<Utc>>,
     /// A heartbeat rewrote `state.json` but its regeneration was coalesced away.
     heartbeat_pending: bool,
-    /// How the last splice ended, so a tool-health line is written once per
-    /// transition and not once per event.
-    last_splice: Option<SpliceOutcome>,
+    /// How the last splice ended (its outcome, or the text of its error), so a
+    /// tool-health line is written once per transition and not once per event.
+    last_splice: Option<Result<SpliceOutcome, String>>,
 }
 
 /// How a commit regenerates the DIRECTION.md frontmatter (D-11).
@@ -874,17 +875,19 @@ impl RunStore {
             return;
         }
         let text = self.frontmatter_text();
-        // A lost race or an insane body is not this request's failure: the event
-        // is already durable in LOG.md and state.json. It is surfaced as a
+        // A lost race, an insane body or an error is not this request's failure: the
+        // event is already durable in LOG.md and state.json. It is surfaced as a
         // tool-health line instead (below).
         let report = splice_frontmatter(&self.run_dir, &text);
         self.last_regen = Some((self.clock)());
 
-        // An I/O fault in the splice is treated like a lost race: the human's
-        // bytes stand and the next event retries.
-        let (outcome, lock_timed_out) = match report {
-            Ok(r) => (r.outcome, r.lock_timed_out),
-            Err(_) => (SpliceOutcome::GaveUp, false),
+        // The next event retries after an error as after a lost race, but the log
+        // gives its text: it may be the only place that names a human save which
+        // could not be put back. Escaped, because it holds a path and must stay one
+        // line.
+        let (result, lock_timed_out) = match report {
+            Ok(r) => (Ok(r.outcome), r.lock_timed_out),
+            Err(e) => (Err(render_for_terminal(&e.to_string()).to_string()), false),
         };
         let mut health = Vec::new();
         if lock_timed_out {
@@ -892,18 +895,23 @@ impl RunStore {
         }
         // `[inferred - audit]` once per transition into a bad outcome, so a
         // heartbeat flood against a half-saved body cannot spam LOG.md.
-        if self.last_splice != Some(outcome) {
-            match outcome {
-                SpliceOutcome::SkippedInsaneBody => {
+        if self.last_splice.as_ref() != Some(&result) {
+            match &result {
+                Ok(SpliceOutcome::SkippedInsaneBody) => {
                     health.push(LogEntry::run("skipped-insane-body", Vec::new()));
                 }
-                SpliceOutcome::GaveUp => {
+                Ok(SpliceOutcome::GaveUp) => {
                     health.push(LogEntry::run("splice-gave-up", Vec::new()));
                 }
-                SpliceOutcome::Ok | SpliceOutcome::NoDirection => {}
+                Ok(SpliceOutcome::Ok | SpliceOutcome::NoDirection) => {}
+                Err(reason) => {
+                    let mut entry = LogEntry::run("splice-failed", Vec::new());
+                    entry.detail.push(reason.clone());
+                    health.push(entry);
+                }
             }
         }
-        self.last_splice = Some(outcome);
+        self.last_splice = Some(result);
         if !health.is_empty() {
             let now = self.now_string();
             let data: String = health

@@ -1589,6 +1589,44 @@ fn an_insane_body_is_logged_once_not_once_per_event() {
 }
 
 #[test]
+fn a_failed_splice_is_logged_with_its_reason_once() {
+    let fx = Fixture::new();
+    let mut store = fx.open();
+    store.begin_launch(standalone()).unwrap();
+    let oversized = format!(
+        "{BODY}{}",
+        "x".repeat(usize::try_from(DIRECTION_READ_MAX_BYTES).unwrap())
+    );
+    fs::write(fx.run_dir.join("DIRECTION.md"), &oversized).unwrap();
+    for found in ["1", "2", "3"] {
+        log_ok(&mut store, "reconcile", &[("found", found)]);
+    }
+    let count = |event: &str| log_events(&fx.log()).iter().filter(|e| *e == event).count();
+    assert_eq!(count("RUN | splice-failed"), 1, "{}", fx.log());
+    assert_eq!(count("RUN | splice-gave-up"), 0, "no human save raced it");
+    let log = fx.log();
+    let reason = log
+        .lines()
+        .skip_while(|l| !l.ends_with("| splice-failed"))
+        .nth(1)
+        .expect("a detail line");
+    assert!(
+        reason.starts_with("    ") && reason.contains("larger than 1 MiB"),
+        "{reason:?}"
+    );
+    // The tool-health line did not become the run's last event.
+    assert_eq!(fx.state_json()["last_event"]["event"], "reconcile");
+
+    // A good save in between makes the next failure a new one.
+    fs::write(fx.run_dir.join("DIRECTION.md"), BODY).unwrap();
+    log_ok(&mut store, "reconcile", &[("found", "4")]);
+    assert_eq!(count("RUN | splice-failed"), 1);
+    fs::write(fx.run_dir.join("DIRECTION.md"), &oversized).unwrap();
+    log_ok(&mut store, "reconcile", &[("found", "5")]);
+    assert_eq!(count("RUN | splice-failed"), 2);
+}
+
+#[test]
 fn a_held_direction_lock_is_logged_and_the_splice_proceeds() {
     let fx = Fixture::new();
     let mut store = fx.open();
