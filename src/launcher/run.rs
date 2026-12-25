@@ -109,10 +109,6 @@ use crate::envelope::policy::EnvelopePolicy;
 use crate::error::LockError;
 use crate::state_reader::driver_frontmatter::{read_run_file_capped, RunStatus};
 
-/// The launcher connection's mode for a sandboxed launch (`RUN | launch | mode=`).
-/// A degraded launch records `degraded` instead ([`Posture::as_str`]).
-pub const LAUNCHER_MODE: &str = "bwrap-scope";
-
 /// How long `systemctl --user stop <scope>` may take after the driver exited.
 const SCOPE_STOP_BUDGET: Duration = Duration::from_secs(30);
 
