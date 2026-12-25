@@ -24,7 +24,7 @@
 //! with the workstream and session selectors removed from the environment.
 
 use crate::background::Job;
-use crate::session_detector::ClaudeSession;
+use crate::session_detector::{ClaudeSession, SessionKind};
 use crate::state_reader::owner_items::{
     dir_token, handoff_no_command_reason, is_command_token, is_phase_argument, is_workstream_name,
     scope_state, Kind, Lane, OwnerDigest, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
@@ -51,6 +51,22 @@ pub(crate) struct RunPlan {
     pub command: RunCommand,
     /// A live session whose working directory IS the project path (D-12).
     pub live_session: Option<ClaudeSession>,
+}
+
+impl RunPlan {
+    /// The command as the owner types it into the session to focus: Codex spells a GSD
+    /// command with `$` where Claude has `/`.
+    pub(crate) fn typed_command(&self) -> String {
+        let command = self.command.to_string();
+        let codex = self
+            .live_session
+            .as_ref()
+            .is_some_and(|session| session.kind == SessionKind::Codex);
+        match command.strip_prefix('/') {
+            Some(rest) if codex => format!("${rest}"),
+            _ => command,
+        }
+    }
 }
 
 /// Whether `verb` spells a phase in its command.
@@ -108,10 +124,15 @@ pub(crate) fn run_plan(
     let project = ctx.config.projects.get(alias).ok_or_else(no_command)?;
     // Exact path equality (T-37-06): a sibling directory that merely shares the
     // project path as a string prefix is a different project.
-    let live_session = ctx
-        .active_sessions
-        .iter()
-        .find(|session| session.working_dir == project.path)
+    let live_in_project = |kind: SessionKind| {
+        ctx.active_sessions
+            .iter()
+            .find(|session| session.kind == kind && session.working_dir == project.path)
+    };
+    // The command is a Claude one, so a Claude session comes before a Codex one,
+    // whichever is listed first.
+    let live_session = live_in_project(SessionKind::Claude)
+        .or_else(|| live_in_project(SessionKind::Codex))
         .cloned();
     Ok(RunPlan {
         alias: alias.to_owned(),
@@ -121,12 +142,12 @@ pub(crate) fn run_plan(
     })
 }
 
-/// The status line after a live session was focused: the focus message, and the
-/// command to type when the focus worked (`Switched to ...`). Any other text (a
-/// failure, a missing multiplexer) passes through unchanged.
-pub(crate) fn focus_status(focus_message: String, command: &RunCommand) -> String {
+/// The status line after a live session was focused: the focus message, and what to
+/// type there ([`RunPlan::typed_command`]) when the focus worked (`Switched to ...`).
+/// Any other text (a failure, a missing multiplexer) passes through unchanged.
+pub(crate) fn focus_status(focus_message: String, typed: &str) -> String {
     if focus_message.starts_with(crate::multiplexer::FOCUS_OK_PREFIX) {
-        format!("{focus_message} \u{b7} type {command}")
+        format!("{focus_message} \u{b7} type {typed}")
     } else {
         focus_message
     }
@@ -144,7 +165,7 @@ fn launch_real(plan: &RunPlan) -> String {
         match &plan.live_session {
             Some(_) => focus_status(
                 format!("{} {}", crate::multiplexer::FOCUS_OK_PREFIX, plan.alias),
-                &plan.command,
+                &plan.typed_command(),
             ),
             None => format!("Launched {} in {}", plan.command, plan.alias),
         }
@@ -178,7 +199,7 @@ fn launch_run_real(plan: &RunPlan) -> String {
     use super::detail::{owner_mux_argv, owner_terminal_argv, resolve_launch_plan};
     if let Some(session) = &plan.live_session {
         let message = crate::multiplexer::focus_message(session, &plan.alias);
-        return focus_status(message, &plan.command);
+        return focus_status(message, &plan.typed_command());
     }
     let launch_plan = resolve_launch_plan();
     crate::multiplexer::launch(
@@ -1557,7 +1578,7 @@ mod tests {
     fn session_in(dir: &str) -> ClaudeSession {
         ClaudeSession {
             pid: 4242,
-            kind: crate::session_detector::SessionKind::Claude,
+            kind: SessionKind::Claude,
             session_id: None,
             working_dir: PathBuf::from(dir),
             start_time: Some(1),
@@ -1586,6 +1607,40 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_session_is_focused_before_a_codex_one() {
+        let mut ctx = ctx_with_aliases(&["alder-api"]);
+        let project = ctx.config.projects["alder-api"].path.clone();
+        let claude = session_in(&project.to_string_lossy());
+        let codex = ClaudeSession {
+            pid: 77,
+            kind: SessionKind::Codex,
+            ..claude.clone()
+        };
+        let g = group(Lane::Test, Some(verify(Some("24"), Some("v14"))));
+        let status =
+            |plan: &RunPlan| focus_status("Switched to pane".to_owned(), &plan.typed_command());
+        for sessions in [
+            vec![codex.clone(), claude.clone()],
+            vec![claude.clone(), codex.clone()],
+        ] {
+            ctx.active_sessions = sessions;
+            let plan = run_plan(&ctx, "alder-api", &g).expect("a plan");
+            assert_eq!(plan.live_session.as_ref().map(|s| s.pid), Some(claude.pid));
+            assert_eq!(
+                status(&plan),
+                "Switched to pane \u{b7} type /gsd-verify-work 24 --ws v14"
+            );
+        }
+        ctx.active_sessions = vec![codex.clone()];
+        let plan = run_plan(&ctx, "alder-api", &g).expect("a plan");
+        assert_eq!(plan.live_session.as_ref().map(|s| s.pid), Some(codex.pid));
+        assert_eq!(
+            status(&plan),
+            "Switched to pane \u{b7} type $gsd-verify-work 24 --ws v14"
+        );
+    }
+
+    #[test]
     fn fullwidth_digits_are_not_a_phase_token() {
         assert!(is_command_token("24"));
         assert!(!is_command_token("\u{ff12}\u{ff14}"));
@@ -1599,14 +1654,14 @@ mod tests {
 
     #[test]
     fn the_focus_status_shows_the_command_only_after_a_switch() {
-        let cmd = verify(Some("24"), None);
+        let cmd = "/gsd-verify-work 24";
         assert_eq!(
-            focus_status("Switched to tmux pane %3".to_owned(), &cmd),
+            focus_status("Switched to tmux pane %3".to_owned(), cmd),
             "Switched to tmux pane %3 \u{b7} type /gsd-verify-work 24"
         );
         // A failure passes through unchanged.
         let failed = "Tab-switching requires running inside tmux or herdr (none detected)";
-        assert_eq!(focus_status(failed.to_owned(), &cmd), failed);
+        assert_eq!(focus_status(failed.to_owned(), cmd), failed);
     }
 
     // --- `o`: the contained read (37-05) -----------------------------------

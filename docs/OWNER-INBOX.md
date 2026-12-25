@@ -73,7 +73,9 @@ the oldest; Decide and Fix list the oldest first. The header totals match
 (`/gsd-verify-work N`, `/gsd-plan-phase N --gaps`, `/gsd-debug`, `/gsd-resume-work`,
 `--ws NAME` for workstream groups, `--role ROLE` for a per-session role handoff) and
 runs it in the project through your multiplexer, or switches to the project's live
-session and shows the command to type. A session or claimed handoff has no command, and
+session and shows the command to type. A live Claude session is preferred to a Codex
+one; with only a Codex session, the command is shown as Codex spells it
+(`$gsd-verify-work N`). A session or claimed handoff has no command, and
 its row and `v` say why: `only the pausing session resumes it` (gsd-core 1.24.0 reads
 `HANDOFF.<session_id>.json` only in the session that wrote it) or `claimed by another
 session` (it never reads another session's claim). A role handoff

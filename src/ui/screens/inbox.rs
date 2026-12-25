@@ -4308,7 +4308,7 @@ mod tests {
         screen.run_key(&mut ctx, &mut |run| {
             assert!(run.live_session.is_some(), "the live session is carried");
             seen.push((run.alias.clone(), run.command.to_string()));
-            owner_actions::focus_status("Switched to tmux pane %3".to_owned(), &run.command)
+            owner_actions::focus_status("Switched to tmux pane %3".to_owned(), &run.typed_command())
         });
         assert_eq!(
             seen,

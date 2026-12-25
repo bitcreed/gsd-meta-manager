@@ -207,7 +207,7 @@ pub(crate) fn row_actions(
     if !blocked && group.run.is_some() {
         match owner_actions::run_plan(ctx, alias, &group) {
             Ok(plan) => {
-                let command = shown(&plan.command.to_string());
+                let command = shown(&plan.typed_command());
                 let detail = if plan.live_session.is_some() {
                     format!("focus the live session, type {command}")
                 } else {
@@ -1163,6 +1163,33 @@ mod tests {
         });
         let a = of_owner(&ctx, acked, None, false);
         assert_eq!(ids(&a), [Run, Open, Copy, Toggle]);
+    }
+
+    /// The entry and its footer name what to type into the session `v` focuses.
+    #[test]
+    fn the_run_action_spells_the_command_for_the_session_it_focuses() {
+        use crate::session_detector::{ClaudeSession, SessionKind};
+        let mut ctx = ctx();
+        ctx.active_sessions = vec![ClaudeSession {
+            pid: 4242,
+            kind: SessionKind::Codex,
+            session_id: None,
+            working_dir: ctx.config.projects[ALIAS].path.clone(),
+            start_time: Some(1),
+            tty: None,
+        }];
+        let rows = owner_rows(&ctx);
+        let row = find(&rows, |s| s.key.phase == "24");
+        let a = of_owner(&ctx, row, None, false);
+        ready(
+            &a,
+            ActionId::Run,
+            "focus the live session, type $gsd-verify-work 24",
+        );
+        assert_eq!(
+            get(&a, ActionId::Run).and_then(|run| run.footer.long.as_deref()),
+            Some("run $gsd-verify-work 24")
+        );
     }
 
     /// An unsafe phase token is a pure refusal: `v` is blocked with it, never absent.
