@@ -28,7 +28,10 @@ use std::process::{Command, Output, Stdio};
 
 use tempfile::TempDir;
 
-const PHASE_DIR: &str = ".planning/phases/29-master-prompt-run-templates";
+mod common;
+
+const PHASE: &str = "29-master-prompt-run-templates";
+const PHASE_28: &str = "28-sandboxed-driver-launcher";
 
 /// The cases whose refusals are proven below.
 const CASES: [&str; 5] = ["h1", "h2", "h3", "h4", "o1"];
@@ -45,24 +48,26 @@ fn have(tool: &str) -> bool {
         .is_ok()
 }
 
-/// Why the planning tree the harness reads is absent, if it is. `Cargo.toml` excludes
-/// `.planning/` from the published crate and `gsd-pr-branch` filters it out, so a
-/// packaged or PR-branch checkout has neither the spikes nor the phase directory;
-/// those checkouts cannot run these proofs, and say so instead of failing.
+/// Why the planning tree the harness reads is absent, if it is: `Cargo.toml` excludes
+/// `.planning/` from the published crate and `gsd-pr-branch` filters it out. Those
+/// checkouts cannot run these proofs and say so. Any other checkout has the evidence,
+/// so a folder missing inside `.planning/` fails the test.
 fn planning_skip_reason() -> Option<String> {
-    for rel in [
-        PHASE_DIR,
-        ".planning/phases/28-sandboxed-driver-launcher",
-        ".planning/spikes/002-launcher-caps-and-tool-frontmatter",
-        ".planning/spikes/003-divergent-gap-loop-validation",
-    ] {
-        if !repo().join(rel).is_dir() {
-            return Some(format!(
-                "{rel} is not in this checkout (.planning/ excluded)"
-            ));
-        }
-    }
-    None
+    common::planning_skip_reason(
+        &repo(),
+        &[PHASE, PHASE_28],
+        &[
+            "002-launcher-caps-and-tool-frontmatter",
+            "003-divergent-gap-loop-validation",
+        ],
+    )
+}
+
+/// The committed evidence tree. Only for a test that has passed `skip_reason`.
+fn acceptance_dir() -> PathBuf {
+    common::phase_dir(&repo(), PHASE)
+        .expect(".planning/ is in this checkout")
+        .join("acceptance")
 }
 
 /// Why this host cannot run the harness' bash, if it cannot.
@@ -118,13 +123,17 @@ impl Trap {
     }
 
     fn script(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
+        self.run_script(&repo().join("scripts/prompt-acceptance.sh"), args, envs)
+    }
+
+    fn run_script(&self, script: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
         let path = format!(
             "{}:{}",
             self.dir.path().display(),
             std::env::var("PATH").unwrap_or_default()
         );
         let mut cmd = Command::new("bash");
-        cmd.arg(repo().join("scripts/prompt-acceptance.sh"))
+        cmd.arg(script)
             .args(args)
             .env("PATH", path)
             .current_dir(repo())
@@ -173,6 +182,92 @@ fn the_harness_selftest_passes_offline() {
         "",
         "the selftest reached claude, systemd or the network"
     );
+}
+
+/// `check` rederives the recorded verdict of every committed case from its evidence.
+#[test]
+fn check_gives_the_recorded_verdict_of_every_committed_case() {
+    if let Some(reason) = skip_reason() {
+        println!("SKIP: {reason}");
+        return;
+    }
+    let trap = Trap::new();
+    for (case, code, result) in [
+        ("h1", 0, "RESULT PASS"),
+        ("h2", 1, "RESULT FAIL"),
+        ("h3", 0, "RESULT PASS"),
+        ("h4", 0, "RESULT PASS"),
+        ("o1", 0, "RESULT ADJUST"),
+    ] {
+        let out = trap.script(&["check", case], &[]);
+        assert_eq!(out.status.code(), Some(code), "{case}: {}", text(&out));
+        assert!(text(&out).contains(result), "{case}: {}", text(&out));
+    }
+    assert_eq!(
+        trap.hits(),
+        "",
+        "check reached claude, systemd or the network"
+    );
+}
+
+/// A paid case is not run over the evidence committed for it.
+#[test]
+fn the_committed_evidence_is_never_spent_over() {
+    if let Some(reason) = skip_reason() {
+        println!("SKIP: {reason}");
+        return;
+    }
+    let trap = Trap::new();
+    let out = trap.script(&["run", "h1"], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        text(&out).contains("already holds evidence"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(trap.hits(), "");
+}
+
+/// The evidence is found where it stands now and where a milestone archive puts it,
+/// and a missing folder is an error rather than an empty result.
+#[test]
+fn the_evidence_is_found_before_and_after_a_milestone_archive() {
+    if let Some(reason) = skip_reason() {
+        println!("SKIP: {reason}");
+        return;
+    }
+    let tree = TempDir::new().expect("tempdir");
+    common::copy_tree(&repo().join("scripts"), &tree.path().join("scripts"));
+    let trap = Trap::new();
+    let script = tree.path().join("scripts/prompt-acceptance.sh");
+    let check = || trap.run_script(&script, &["check", "h1"], &[]);
+    // This script takes its helpers from the other one, which looks for its own phase.
+    fs::create_dir_all(tree.path().join(".planning/phases").join(PHASE_28)).expect("mkdir");
+    let out = check();
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(PHASE),
+        "stderr does not name the folder: {}",
+        text(&out)
+    );
+
+    let evidence = acceptance_dir().join("h1");
+    let archived = tree
+        .path()
+        .join(".planning/milestones/vX-phases")
+        .join(PHASE);
+    common::copy_tree(&evidence, &archived.join("acceptance/h1"));
+    let out = check();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(text(&out).contains("RESULT PASS"), "{}", text(&out));
+
+    // The current folder wins: with an empty one there, the archived evidence is not read.
+    let current = tree.path().join(".planning/phases").join(PHASE);
+    fs::create_dir_all(&current).expect("create the current phase folder");
+    let out = check();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(text(&out).contains("missing LOG.md"), "{}", text(&out));
+    assert_eq!(trap.hits(), "");
 }
 
 #[test]
@@ -431,13 +526,21 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// T-29-24: the committed evidence is derived files only. An absent tree is fine
-/// (nothing has been measured yet).
+/// The committed evidence is derived files only.
 #[test]
 fn the_committed_acceptance_tree_holds_no_stream_config_or_token() {
-    let root = repo().join(PHASE_DIR).join("acceptance");
+    if let Some(reason) = planning_skip_reason() {
+        println!("SKIP: {reason}");
+        return;
+    }
+    let root = acceptance_dir();
     let mut all = Vec::new();
     walk(&root, &mut all);
+    assert!(
+        all.iter().any(|p| p.is_file()),
+        "{} holds no file, so nothing was checked",
+        root.display()
+    );
     for path in &all {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         assert!(
@@ -458,14 +561,15 @@ fn the_committed_acceptance_tree_holds_no_stream_config_or_token() {
     }
 }
 
-/// T-29-25: the committed ledger never sums past the $25 phase ceiling. An absent
-/// ledger is zero.
+/// The committed ledger never sums past the $25 phase ceiling.
 #[test]
 fn the_committed_campaign_ledger_stays_within_the_phase_ceiling() {
-    let ledger = repo().join(PHASE_DIR).join("acceptance/campaign.txt");
-    let Ok(body) = fs::read_to_string(&ledger) else {
+    if let Some(reason) = planning_skip_reason() {
+        println!("SKIP: {reason}");
         return;
-    };
+    }
+    let ledger = acceptance_dir().join("campaign.txt");
+    let body = fs::read_to_string(&ledger).expect("acceptance/campaign.txt exists");
     let mut sum = 0.0_f64;
     for line in body.lines() {
         let line = line.trim();
@@ -596,7 +700,7 @@ fn rehearse(case: &str, scenario: Option<&str>, check: impl FnOnce(&Output, &str
     fs::write(&token, "tok-rehearsal-0123456789abcdef").expect("token");
     fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).expect("chmod token");
     let acc = work.path().join("acc");
-    let committed = repo().join(PHASE_DIR).join("acceptance");
+    let committed = acceptance_dir();
     let before = listing(&committed);
     let out = Command::new("bash")
         .arg(repo().join("scripts/prompt-acceptance.sh"))
