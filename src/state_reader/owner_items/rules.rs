@@ -1298,16 +1298,17 @@ pub(super) fn build_digest_with(
     };
     let (superseded, supersedes) = supersession(&files);
     for (at, file) in files.iter().enumerate() {
+        if superseded[at] {
+            // R2: the UAT lists these checks; counting them twice is the bug. An
+            // acknowledged file is no exception: it counts only as superseded.
+            digest.superseded += file.items.len();
+            continue;
+        }
         // R4: an acknowledged file counts once in `hidden.acknowledged_files` and in no
         // other tally. Its groups are still built, flagged, so a request to include
         // acknowledged work can list them; the default listing and every count skip them.
         if file.acknowledged {
             digest.hidden.acknowledged_files += 1;
-        }
-        if superseded[at] {
-            // R2: the UAT lists these checks; counting them twice is the bug.
-            digest.superseded += file.items.len();
-            continue;
         }
         let labels = phase_labels(state, file);
         let group_ctx = GroupContext {
@@ -1688,6 +1689,19 @@ mod tests {
         let mut context = context_file(CONTEXT, old, &[]);
         context.unreadable = Some(Unreadable::Io);
         assert_eq!(digest_of_context(vec![context]).archived.decide, 1);
+    }
+
+    #[test]
+    fn an_acknowledged_file_that_a_uat_replaces_is_only_superseded() {
+        let mut v = verification_file("20", "human_needed", vec![human("1"), human("2")]);
+        v.acknowledged = true;
+        let u = uat_for(
+            "20",
+            &["20-VERIFICATION.md"],
+            vec![row("1", "pending", Category::Pending)],
+        );
+        let d = digest(vec![u, v]);
+        assert_eq!((d.superseded, d.hidden.acknowledged_files), (2, 0));
     }
 
     #[test]
