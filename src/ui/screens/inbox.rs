@@ -6593,6 +6593,30 @@ mod tests {
         );
     }
 
+    /// `y` on an acknowledged BLOCKED row copies that row, also while its phase has a
+    /// current BLOCKED file.
+    #[test]
+    fn y_on_an_acknowledged_blocked_row_copies_its_own_checklist() {
+        let (digest, folded) = owner_block::blocked_fold_digest();
+        let mut ctx = actions_ctx();
+        ctx.owner_digests.insert(fixture::ALIAS.to_owned(), digest);
+        for group in folded.iter().filter(|g| g.acknowledged) {
+            let row = stop_rows(&ctx)
+                .into_iter()
+                .find(|row| row.src.key == GroupKey::of(group))
+                .expect("listed in the open fold");
+            park(&mut ctx, &row, false, None);
+            owner_actions::force_clipboard(Some(wayland_probes()));
+            press_key(&mut ctx, KeyCode::Char('y'));
+            let copied = owner_actions::seam_ran();
+            owner_actions::force_clipboard(None);
+            assert_eq!(copied.len(), 1);
+            let (_, text, _) = &copied[0];
+            assert!(text.contains(&group.items[0].name), "{text}");
+            assert!(!text.contains("phases/23/"), "{text}");
+        }
+    }
+
     /// Every blocked cell the fixture produces: the hotkey prints exactly the
     /// reason the model carries, and pushes nothing.
     #[test]

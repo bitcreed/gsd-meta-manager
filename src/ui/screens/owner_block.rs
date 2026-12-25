@@ -89,7 +89,9 @@ impl GroupKey {
         }
     }
 
-    /// A BLOCKED aggregate row: one per (workstream, phase), over all its files.
+    /// A BLOCKED aggregate row: one per (workstream, phase), over all its current files.
+    /// Only its kind `blocked` tells it from a single group: an old debt or an
+    /// acknowledged row of lane `blocked` has the identity of its one group.
     pub(crate) fn aggregate(group: &OwnerGroup) -> Self {
         Self {
             lane: "blocked",
@@ -101,12 +103,9 @@ impl GroupKey {
 }
 
 /// The group with identity `key` (current, archived or acknowledged), cloned.
-/// `None` for a BLOCKED row's key (the row aggregates several groups and has no
-/// single one to run) and for an identity that has vanished from the digest.
+/// `None` for the key of an aggregate or merged row (it stands for several groups, and
+/// its kind matches none) and for an identity that has vanished from the digest.
 pub(crate) fn group_for(digest: &OwnerDigest, key: &GroupKey) -> Option<OwnerGroup> {
-    if key.lane == "blocked" {
-        return None;
-    }
     digest
         .groups
         .iter()
@@ -114,11 +113,11 @@ pub(crate) fn group_for(digest: &OwnerDigest, key: &GroupKey) -> Option<OwnerGro
         .cloned()
 }
 
-/// The groups a copy of the row with identity `key` covers (37-07, D-09): the one
-/// group of a plain row, every BLOCKED group of the (workstream, phase) for an
-/// aggregate row, empty for a vanished identity.
+/// The groups behind the row with identity `key`: the one group of a plain row, also of
+/// a BLOCKED one in a fold; every current BLOCKED group of the (workstream, phase) for
+/// an aggregate row ([`GroupKey::aggregate`]); empty for a vanished identity.
 pub(crate) fn groups_for_copy(digest: &OwnerDigest, key: &GroupKey) -> Vec<OwnerGroup> {
-    if key.lane == "blocked" {
+    if key.kind == "blocked" {
         return digest
             .groups
             .iter()
@@ -2335,9 +2334,68 @@ pub(crate) fn sample_owner_digest() -> OwnerDigest {
     }
 }
 
+/// [`sample_owner_digest`] plus four BLOCKED groups that only a fold lists: an archived
+/// and an acknowledged one, each in phase 23, which has current BLOCKED groups, and in a
+/// phase that has none. The second value is the four.
+#[cfg(test)]
+pub(crate) fn blocked_fold_digest() -> (OwnerDigest, Vec<OwnerGroup>) {
+    let mut digest = sample_owner_digest();
+    let current = digest
+        .groups
+        .iter()
+        .find(|g| g.lane == Lane::Blocked && g.kind == Kind::Uat)
+        .cloned()
+        .expect("a current BLOCKED group");
+    let folded: Vec<OwnerGroup> = [("23", true), ("33", true), ("23", false), ("34", false)]
+        .into_iter()
+        .map(|(phase, archived)| {
+            let mut group = current.clone();
+            let from = if archived { "archived" } else { "acknowledged" };
+            group.phase = phase.to_owned();
+            group.items.truncate(1);
+            group.items[0].name = format!("{from} check of {phase}");
+            group.file = format!("{from}/{phase}/{phase}-UAT.md");
+            group.acknowledged = !archived;
+            if archived {
+                group.scope = Scope::Archived {
+                    label: "v1.2".to_owned(),
+                    rank: 1,
+                };
+            }
+            group
+        })
+        .collect();
+    digest.groups.extend(folded.iter().cloned());
+    (digest, folded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_row_in_a_fold_is_its_own_group() {
+        let (digest, folded) = blocked_fold_digest();
+        for group in &folded {
+            let key = GroupKey::of(group);
+            assert_eq!(groups_for_copy(&digest, &key), [group.clone()], "{key:?}");
+            assert_eq!(group_for(&digest, &key).as_ref(), Some(group), "{key:?}");
+        }
+        // The current row of phase 23 stands for its two current files.
+        let aggregate = GroupKey::aggregate(&folded[2]);
+        let files: Vec<String> = groups_for_copy(&digest, &aggregate)
+            .iter()
+            .map(|g| format!("{:?} {}", g.kind, g.file))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                "Uat phases/23/23-UAT.md",
+                "Verification phases/23/23-UAT.md"
+            ]
+        );
+        assert!(group_for(&digest, &aggregate).is_none());
+    }
 
     #[test]
     fn a_three_digit_checks_cell_widens_the_planned_grid() {

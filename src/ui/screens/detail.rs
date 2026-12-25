@@ -44864,6 +44864,60 @@ mod tests {
         );
     }
 
+    /// A BLOCKED row in an open fold is itself for every key: its own checklist is
+    /// copied, and the rest refuses it for what it is.
+    #[test]
+    fn the_keys_on_a_blocked_row_in_a_fold_are_about_that_row() {
+        let (digest, folded) = owner_block::blocked_fold_digest();
+        let (mut screen, mut ctx) = actions_ctx();
+        ctx.owner_digests.insert(TEST_ALIAS.to_string(), digest);
+        for group in &folded {
+            let row = GroupKey::of(group);
+            park_owner(&mut ctx, &row, false, None);
+            let footer = owner_footer(&screen, &ctx, 250);
+            assert!(!footer.contains("[x]"), "{row:?}: {footer}");
+
+            owner_actions::force_clipboard(Some(crate::clipboard::ClipboardProbes {
+                os: "linux",
+                wayland_display: true,
+                display: true,
+                on_path: vec!["wl-copy"],
+            }));
+            key(&mut screen, &mut ctx, KeyCode::Char('y'));
+            let (want, lines) = owner_actions::copy_text(
+                TEST_ALIAS,
+                crate::state_reader::phase_num::PhaseIdConvention::Legacy,
+                std::slice::from_ref(group),
+            )
+            .expect("text");
+            assert_eq!(
+                owner_actions::seam_ran(),
+                [(crate::clipboard::Tool::WlCopy, want, lines)],
+                "{row:?}"
+            );
+            owner_actions::force_clipboard(None);
+
+            let settle = owner_settle::settle_group_refusal(group).unwrap_err();
+            for (letter, want) in [
+                ('x', settle.message),
+                ('v', "No command for BLOCKED work: unblock it first"),
+                (
+                    'A',
+                    "Cannot acknowledge a BLOCKED row: gsd-core has no category for it",
+                ),
+            ] {
+                ctx.status_message = None;
+                let action = key(&mut screen, &mut ctx, KeyCode::Char(letter));
+                assert!(matches!(action, ScreenAction::None), "{letter} {row:?}");
+                assert_eq!(
+                    ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
+                    Some(want),
+                    "{letter} on {row:?}"
+                );
+            }
+        }
+    }
+
     /// Block `v` on phase 24 with an unsafe phase token.
     fn break_token_24(ctx: &mut AppContext) {
         let mut digest = ctx.owner_digest(TEST_ALIAS).expect("digest").clone();
