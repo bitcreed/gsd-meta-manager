@@ -6,6 +6,7 @@ use super::file_views;
 use super::help::HelpScreen;
 use super::owner_actions;
 use super::owner_block;
+use super::owner_file_view::wrap_line;
 use super::owner_row_actions;
 use super::queue_delete_confirm::QueueDeleteConfirmScreen;
 use super::queue_edit::{self, QueueEdit};
@@ -834,6 +835,9 @@ pub struct DetailScreen {
     browser_viewport: Cell<ViewportMetrics>,
     /// Last-rendered viewport metrics for the Archive file view.
     archive_viewport: Cell<ViewportMetrics>,
+    /// The rows of the file last drawn by [`Self::render_file_view`]. Wrapping a large file
+    /// takes too long to do it for every frame.
+    file_rows: std::cell::RefCell<Option<FileRows>>,
     /// Last-rendered viewport metrics for the Driver tab's live-output pane.
     ///
     /// A third `Cell` alongside the two above rather than a third
@@ -934,6 +938,42 @@ pub struct DetailScreen {
     /// acts on what the FIRST click selected and never re-hit-tests (dyf
     /// [inferred I-7]); any wheel event and any other click reset it.
     mouse_arm: MouseArm,
+}
+
+/// A planning file as the rows of a pane `width` cells wide, line numbers included.
+struct FileRows {
+    text: String,
+    width: u16,
+    rows: Vec<Line<'static>>,
+}
+
+impl FileRows {
+    /// Each source line has its number on its first row; the rows it wraps to have a blank
+    /// gutter.
+    fn new(text: &str, width: u16) -> Self {
+        let lines = crate::archive::render_markdown_lines(text);
+        let digits = lines.len().max(1).to_string().len();
+        let text_width = usize::from(width).saturating_sub(digits + 1).max(1);
+        let gutter = Style::default().fg(Color::DarkGray);
+        let rows = lines.iter().enumerate().flat_map(|(index, line)| {
+            let wrapped = wrap_line(line, text_width).into_iter().enumerate();
+            wrapped.map(move |(row, line)| {
+                let number = if row == 0 {
+                    format!("{:>digits$} ", index + 1)
+                } else {
+                    " ".repeat(digits + 1)
+                };
+                let mut spans = vec![Span::styled(number, gutter)];
+                spans.extend(line.spans);
+                Line::from(spans)
+            })
+        });
+        Self {
+            text: text.to_string(),
+            width,
+            rows: rows.collect(),
+        }
+    }
 }
 
 /// What the second press of a double-click does (quick 260926-kes,
@@ -1276,6 +1316,7 @@ impl DetailScreen {
             alias,
             browser_viewport: Cell::default(),
             archive_viewport: Cell::default(),
+            file_rows: std::cell::RefCell::default(),
             driver_viewport: Cell::default(),
             git_commit_viewport: Cell::default(),
             backlog_viewport: Cell::default(),
@@ -9248,36 +9289,13 @@ impl DetailScreen {
             }
             ArchiveDepth::FileView { .. } => {
                 if let Some(content) = &cache.archive_file_content {
-                    let styled_lines = crate::archive::render_markdown_lines(content);
-                    let total_lines = styled_lines.len() as u16;
-                    // Split content area into gutter + main content
-                    let gutter_width = (total_lines as usize).max(1).to_string().len() as u16 + 1;
-                    let file_chunks =
-                        Layout::horizontal([Constraint::Length(gutter_width), Constraint::Min(0)])
-                            .split(content_area);
-                    let gutter_area = file_chunks[0];
-                    let text_area = file_chunks[1];
-
-                    let visible_height = text_area.height;
-                    self.archive_viewport.set(ViewportMetrics {
-                        total_lines,
-                        visible_height,
-                    });
-                    let max_scroll = total_lines.saturating_sub(visible_height);
-                    let scroll = cache.archive_scroll_offset.min(max_scroll);
-
-                    // Render line number gutter
-                    let gutter_lines = crate::archive::line_number_lines(
-                        total_lines as usize,
-                        scroll,
-                        visible_height,
+                    self.render_file_view(
+                        frame,
+                        content_area,
+                        content,
+                        cache.archive_scroll_offset,
+                        &self.archive_viewport,
                     );
-                    let gutter = Paragraph::new(gutter_lines);
-                    frame.render_widget(gutter, gutter_area);
-
-                    // Render styled markdown content
-                    let paragraph = Paragraph::new(styled_lines).scroll((scroll, 0));
-                    frame.render_widget(paragraph, text_area);
                 } else {
                     let loading =
                         Paragraph::new("Loading...").style(Style::default().fg(Color::DarkGray));
@@ -9454,33 +9472,13 @@ impl DetailScreen {
             }
             BrowserDepth::View => {
                 if let Some(content) = &cache.browser_file_content {
-                    let styled_lines = crate::archive::render_markdown_lines(content);
-                    let total_lines = styled_lines.len() as u16;
-                    let gutter_width = (total_lines as usize).max(1).to_string().len() as u16 + 1;
-                    let file_chunks =
-                        Layout::horizontal([Constraint::Length(gutter_width), Constraint::Min(0)])
-                            .split(content_area);
-                    let gutter_area = file_chunks[0];
-                    let text_area = file_chunks[1];
-
-                    let visible_height = text_area.height;
-                    self.browser_viewport.set(ViewportMetrics {
-                        total_lines,
-                        visible_height,
-                    });
-                    let max_scroll = total_lines.saturating_sub(visible_height);
-                    let scroll = cache.browser_scroll_offset.min(max_scroll);
-
-                    let gutter_lines = crate::archive::line_number_lines(
-                        total_lines as usize,
-                        scroll,
-                        visible_height,
+                    self.render_file_view(
+                        frame,
+                        content_area,
+                        content,
+                        cache.browser_scroll_offset,
+                        &self.browser_viewport,
                     );
-                    let gutter = Paragraph::new(gutter_lines);
-                    frame.render_widget(gutter, gutter_area);
-
-                    let paragraph = Paragraph::new(styled_lines).scroll((scroll, 0));
-                    frame.render_widget(paragraph, text_area);
                 } else {
                     let loading =
                         Paragraph::new("Loading...").style(Style::default().fg(Color::DarkGray));
@@ -9488,6 +9486,37 @@ impl DetailScreen {
                 }
             }
         }
+    }
+
+    /// Draw a planning file with line numbers, long lines wrapped at the width of `area`,
+    /// from the wrapped row `scroll` on. `viewport` gets the sizes the scroll keys clamp to.
+    fn render_file_view(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        content: &str,
+        scroll: u16,
+        viewport: &Cell<ViewportMetrics>,
+    ) {
+        let mut shown = self.file_rows.borrow_mut();
+        let rows = match shown.take() {
+            Some(rows) if rows.width == area.width && rows.text == content => rows,
+            _ => FileRows::new(content, area.width),
+        };
+        let rows = &shown.insert(rows).rows;
+        let vp = ViewportMetrics {
+            total_lines: u16::try_from(rows.len()).unwrap_or(u16::MAX),
+            visible_height: area.height,
+        };
+        viewport.set(vp);
+        let first = usize::from(clamp_scroll(scroll, vp.total_lines, vp.visible_height));
+        let window: Vec<Line> = rows
+            .iter()
+            .skip(first)
+            .take(usize::from(area.height))
+            .cloned()
+            .collect();
+        frame.render_widget(Paragraph::new(window), area);
     }
 
     /// Build breadcrumb line for the archive tab showing navigation path.
@@ -37379,6 +37408,114 @@ mod tests {
         assert_eq!(ctx.view_cache[TEST_ALIAS].archive_selected[0], list.offset);
         render_detail_to_text_at(&screen, &ctx, 100, 20);
         assert_eq!(mouse_list(&screen).offset, list.offset);
+    }
+
+    /// A file open in the Milestones viewer (`archive`) or in the Files viewer.
+    fn open_file_ctx(archive: bool, path: &str, text: &str) -> (DetailScreen, AppContext) {
+        let path = PathBuf::from(path);
+        let name = path.file_name().expect("a name").to_string_lossy();
+        let name = Untrusted::from_untrusted_source(name.into_owned());
+        let mut ctx = test_ctx();
+        let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+        let view = if archive {
+            cache.archive_depth = crate::archive::ArchiveDepth::FileView {
+                milestone: "v1.0".to_string(),
+                phase_idx: None,
+                file_idx: 0,
+            };
+            cache.archive_file_content = Some(text.to_string());
+            cache.archive_file_name = Some(name);
+            cache.archive_file_path = Some(path);
+            DetailSubView::Archive
+        } else {
+            cache.browser_depth = BrowserDepth::View;
+            cache.browser_current_dir = path.parent().map(PathBuf::from);
+            cache.browser_file_content = Some(text.to_string());
+            cache.browser_file_name = Some(name);
+            cache.browser_file_path = Some(path);
+            DetailSubView::Browse
+        };
+        ctx.detail_sub_view_per_project
+            .insert(TEST_ALIAS.to_string(), view);
+        (DetailScreen::new(TEST_ALIAS.to_string()), ctx)
+    }
+
+    /// Four lines; the third has over 600 characters and ends in `END-OF-THREE`.
+    fn text_with_a_long_line() -> String {
+        format!(
+            "one\ntwo\nwords {}END-OF-THREE\nfour\n",
+            "of prose ".repeat(68)
+        )
+    }
+
+    #[test]
+    fn a_long_line_can_be_read_to_its_end_in_both_viewers() {
+        for archive in [true, false] {
+            let text = text_with_a_long_line();
+            let (mut screen, mut ctx) = open_file_ctx(archive, "/p/.planning/LONG.md", &text);
+            let mut seen = render_detail_to_text_at(&screen, &ctx, 80, 10);
+            for _ in 0..30 {
+                press(&mut screen, &mut ctx, KeyCode::Down);
+                seen.push('\n');
+                seen.push_str(&render_detail_to_text_at(&screen, &ctx, 80, 10));
+            }
+            assert!(seen.contains("END-OF-THREE"), "archive {archive}:\n{seen}");
+
+            let whole = render_detail_to_text_at(&screen, &ctx, 80, 40);
+            let rows: Vec<&str> = whole.lines().map(str::trim_end).collect();
+            let at = |start: &str| rows.iter().position(|row| row.starts_with(start));
+            let third = at("3 words of prose").unwrap_or_else(|| panic!("no line 3:\n{whole}"));
+            let fourth = at("4 four").unwrap_or_else(|| panic!("no line 4:\n{whole}"));
+            assert!(fourth > third + 5, "line 3 takes several rows:\n{whole}");
+            for row in &rows[third + 1..fourth] {
+                assert!(row.starts_with("  "), "a blank gutter: {row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_row_of_a_wrapped_file_is_reachable_and_the_scroll_stops_there() {
+        for archive in [true, false] {
+            let text = text_with_a_long_line();
+            let (mut screen, mut ctx) = open_file_ctx(archive, "/p/.planning/LONG.md", &text);
+            let whole = render_detail_to_text_at(&screen, &ctx, 80, 40);
+            let rows: Vec<&str> = whole.lines().collect();
+            let row_of = |start: &str| rows.iter().position(|row| row.starts_with(start)).unwrap();
+            let drawn = row_of("4 four") - row_of("1 one") + 1;
+            let viewport = if archive {
+                screen.archive_viewport.get()
+            } else {
+                screen.browser_viewport.get()
+            };
+            assert_eq!(usize::from(viewport.total_lines), drawn, "{whole}");
+
+            render_detail_to_text_at(&screen, &ctx, 80, 10);
+            for _ in 0..5 {
+                press(&mut screen, &mut ctx, KeyCode::PageDown);
+            }
+            let end = render_detail_to_text_at(&screen, &ctx, 80, 10);
+            let last = end.lines().rev().nth(1).expect("the row above the footer");
+            assert!(last.starts_with("4 four"), "{end}");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_file_is_built_again_only_for_new_text_or_a_new_width() {
+        let text = text_with_a_long_line();
+        let (screen, mut ctx) = open_file_ctx(true, "/p/.planning/LONG.md", &text);
+        let rows = |ctx: &AppContext, width: u16| {
+            render_detail_to_text_at(&screen, ctx, width, 24);
+            let shown = screen.file_rows.borrow();
+            shown.as_ref().expect("a file is shown").rows.as_ptr()
+        };
+        let first = rows(&ctx, 80);
+        assert_eq!(rows(&ctx, 80), first, "the same text and width");
+        let narrow = rows(&ctx, 60);
+        assert_ne!(narrow, first, "another width");
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.archive_file_content = Some(text.replace("four", "five"));
+        assert_ne!(rows(&ctx, 60), narrow, "another text");
+        assert!(render_detail_to_text_at(&screen, &ctx, 60, 24).contains("4 five"));
     }
 
     #[test]
