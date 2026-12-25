@@ -310,4 +310,6 @@ keep the driver usable on arbitrary projects. Each is its own entry.
   every axis it covers, but it is not your organisation's policy.
 
 A degraded (`--unsandboxed`) run has none of the containment above; see
-[Protections and `protections_absent`](#protections-and-protections_absent).
+[Protections and `protections_absent`](#protections-and-protections_absent). When its launcher
+dies, nothing can stop the agent for you: `driver stop` says that it may still be working and
+exits 1.

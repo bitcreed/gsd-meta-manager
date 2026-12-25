@@ -367,7 +367,8 @@ fn launch_main(args: &LaunchArgs, config: Option<PathBuf>) -> i32 {
 }
 
 /// `driver stop`: signal the launcher (or stop an orphaned scope) and say what
-/// happened. `1` when the launcher was signalled but still holds the run.
+/// happened. `1` when the run may still be working: the launcher was signalled but still
+/// holds it, or it ran unsandboxed and lost its launcher.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn stop_main(target: &str, run_id: &str, wait_secs: u64, config: Option<PathBuf>) -> i32 {
     use gsd_meta_manager::launcher::stop::{stop_run, StopReport};
@@ -382,7 +383,10 @@ fn stop_main(target: &str, run_id: &str, wait_secs: u64, config: Option<PathBuf>
     match stop_run(&project, run_id, std::time::Duration::from_secs(wait_secs)) {
         Ok(report) => {
             out_line(&format!("driver stop: run {run_id}: {report}"));
-            i32::from(matches!(report, StopReport::StillRunning { .. }))
+            i32::from(matches!(
+                report,
+                StopReport::StillRunning { .. } | StopReport::UnsandboxedOrphan
+            ))
         }
         Err(error) => report("stop", &error),
     }
