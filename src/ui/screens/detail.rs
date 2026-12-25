@@ -5638,9 +5638,7 @@ impl Screen for DetailScreen {
                                     save = persist_active_config(
                                         ctx,
                                         &self.alias,
-                                        move |c| {
-                                            mutate_config_entry(c, entry.key.as_ref(), &entry.kind)
-                                        },
+                                        move |c| step_integer(c, entry.key.as_ref()),
                                         |_, _| None,
                                     );
                                 }
@@ -17588,854 +17586,291 @@ fn clear_config_value(config: &mut crate::state_reader::config_json::GsdConfig, 
     }
 }
 
-/// Mutate the config field identified by `key`. Returns true if a mutation was made.
-fn mutate_config_entry(
-    config: &mut crate::state_reader::config_json::GsdConfig,
-    key: &str,
-    kind: &ConfigValueKind,
-) -> bool {
+/// Move the number of an integer row one step on, back to the low end after the highest:
+/// what Enter does there. `false` for a key that is no integer row.
+fn step_integer(config: &mut crate::state_reader::config_json::GsdConfig, key: &str) -> bool {
     use crate::state_reader::config_json::*;
 
-    match kind {
-        ConfigValueKind::Null => false, // Shape unknown: nothing to toggle to
-        // Every arm below initialises its parent block, so an unset row
-        // toggles/cycles exactly as its set counterpart does.
-        ConfigValueKind::Unset(inner) => mutate_config_entry(config, key, inner),
-        ConfigValueKind::String => false, // String editing not supported via Enter
-        ConfigValueKind::Bool => {
-            // Toggle the boolean field
-            match key {
-                "commit_docs" => {
-                    config.commit_docs = Some(!config.commit_docs.unwrap_or(false));
-                    true
-                }
-                "parallelization" | "parallelization.enabled" => {
-                    let now = !config.parallelization_enabled().unwrap_or(false);
-                    config.set_parallelization_enabled(Some(now))
-                }
-                "parallelization.plan_level" => config
-                    .parallelization_block_mut()
-                    .map(|p| p.plan_level = Some(!p.plan_level.unwrap_or(false)))
-                    .is_some(),
-                "parallelization.task_level" => config
-                    .parallelization_block_mut()
-                    .map(|p| p.task_level = Some(!p.task_level.unwrap_or(false)))
-                    .is_some(),
-                "parallelization.skip_checkpoints" => config
-                    .parallelization_block_mut()
-                    .map(|p| p.skip_checkpoints = Some(!p.skip_checkpoints.unwrap_or(false)))
-                    .is_some(),
-                "search_gitignored" => {
-                    config.search_gitignored = Some(!config.search_gitignored.unwrap_or(false));
-                    true
-                }
-                "research" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.research = Some(!wf.research.unwrap_or(false));
-                    true
-                }
-                "plan_check" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.plan_check = Some(!wf.plan_check.unwrap_or(false));
-                    true
-                }
-                "verifier" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.verifier = Some(!wf.verifier.unwrap_or(false));
-                    true
-                }
-                "nyquist_validation" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.nyquist_validation = Some(!wf.nyquist_validation.unwrap_or(false));
-                    true
-                }
-                "auto_advance" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.auto_advance = Some(!wf.auto_advance.unwrap_or(false));
-                    true
-                }
-                "node_repair" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.node_repair = Some(!wf.node_repair.unwrap_or(false));
-                    true
-                }
-                "ui_phase" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.ui_phase = Some(!wf.ui_phase.unwrap_or(false));
-                    true
-                }
-                "ui_safety_gate" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.ui_safety_gate = Some(!wf.ui_safety_gate.unwrap_or(false));
-                    true
-                }
-                "text_mode" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.text_mode = Some(!wf.text_mode.unwrap_or(false));
-                    true
-                }
-                "research_before_questions" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.research_before_questions =
-                        Some(!wf.research_before_questions.unwrap_or(false));
-                    true
-                }
-                "skip_discuss" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.skip_discuss = Some(!wf.skip_discuss.unwrap_or(false));
-                    true
-                }
-                "auto_chain_active" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.auto_chain_active = Some(!wf.auto_chain_active.unwrap_or(false));
-                    true
-                }
-                "use_worktrees" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.use_worktrees = Some(!wf.use_worktrees.unwrap_or(false));
-                    true
-                }
-                "context_warnings" => {
-                    let hooks = config.hooks.get_or_insert_with(HooksConfig::default);
-                    hooks.context_warnings = Some(!hooks.context_warnings.unwrap_or(false));
-                    true
-                }
-                "intel_enabled" => {
-                    let i = config.intel.get_or_insert_with(IntelConfig::default);
-                    i.enabled = Some(!i.enabled.unwrap_or(false));
-                    true
-                }
-                "graphify_enabled" => {
-                    let g = config.graphify.get_or_insert_with(GraphifyConfig::default);
-                    g.enabled = Some(!g.enabled.unwrap_or(false));
-                    true
-                }
-                "pattern_mapper" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.pattern_mapper = Some(!wf.pattern_mapper.unwrap_or(false));
-                    true
-                }
-                "ai_integration_phase" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.ai_integration_phase = Some(!wf.ai_integration_phase.unwrap_or(false));
-                    true
-                }
-                "tdd_mode" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.tdd_mode = Some(!wf.tdd_mode.unwrap_or(false));
-                    true
-                }
-                "code_review" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.code_review = Some(!wf.code_review.unwrap_or(false));
-                    true
-                }
-                "ui_review" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.ui_review = Some(!wf.ui_review.unwrap_or(false));
-                    true
-                }
-                // GSD 1.4–1.8 workflow gates
-                "workflow.specless_probe_fallback" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.specless_probe_fallback = Some(!wf.specless_probe_fallback.unwrap_or(false));
-                    true
-                }
-                "workflow.assumption_delta" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.assumption_delta = Some(!wf.assumption_delta.unwrap_or(false));
-                    true
-                }
-                "workflow.plan_drift_precheck" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.plan_drift_precheck = Some(!wf.plan_drift_precheck.unwrap_or(false));
-                    true
-                }
-                "workflow.plan_chunked" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.plan_chunked = Some(!wf.plan_chunked.unwrap_or(false));
-                    true
-                }
-                "workflow.api_coverage_gate" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.api_coverage_gate = Some(!wf.api_coverage_gate.unwrap_or(false));
-                    true
-                }
-                "workflow.windows_enforce" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.windows_enforce = Some(!wf.windows_enforce.unwrap_or(false));
-                    true
-                }
-                "workflow.mvp_mode" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.mvp_mode = Some(!wf.mvp_mode.unwrap_or(false));
-                    true
-                }
-                // gsd-core 1.14.0 re-sync (quick task 260916-vqw)
-                "workflow.compact_content" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.compact_content = Some(!wf.compact_content.unwrap_or(false));
-                    true
-                }
-                "workflow.agent_hint_routing" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.agent_hint_routing = Some(!wf.agent_hint_routing.unwrap_or(false));
-                    true
-                }
-                "workflow.cross_runtime_execution" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.cross_runtime_execution = Some(!wf.cross_runtime_execution.unwrap_or(false));
-                    true
-                }
-                "workflow.auto_prune_state" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.auto_prune_state = Some(!wf.auto_prune_state.unwrap_or(false));
-                    true
-                }
-                "workflow.context_coverage_gate" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.context_coverage_gate = Some(!wf.context_coverage_gate.unwrap_or(false));
-                    true
-                }
-                "workflow.context_drift_precheck" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.context_drift_precheck = Some(!wf.context_drift_precheck.unwrap_or(false));
-                    true
-                }
-                "workflow.cross_ai_execution" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.cross_ai_execution = Some(!wf.cross_ai_execution.unwrap_or(false));
-                    true
-                }
-                "workflow.live_dom_uat" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.live_dom_uat = Some(!wf.live_dom_uat.unwrap_or(false));
-                    true
-                }
-                "workflow.deep_verify" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.deep_verify = Some(!wf.deep_verify.unwrap_or(false));
-                    true
-                }
-                "workflow.advisor_prefilter" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.advisor_prefilter = Some(!wf.advisor_prefilter.unwrap_or(false));
-                    true
-                }
-                "review.parallel_lanes" => {
-                    let r = config.review.get_or_insert_with(ReviewConfig::default);
-                    r.parallel_lanes = Some(!r.parallel_lanes.unwrap_or(false));
-                    true
-                }
-                // Quick task 261201-89m.
-                "refactor.trigger_enabled" => {
-                    let r = config.refactor.get_or_insert_with(RefactorConfig::default);
-                    r.trigger_enabled = Some(!r.trigger_enabled.unwrap_or(false));
-                    true
-                }
-                "refactor.trigger_strict" => {
-                    let r = config.refactor.get_or_insert_with(RefactorConfig::default);
-                    r.trigger_strict = Some(!r.trigger_strict.unwrap_or(false));
-                    true
-                }
-                "security.injection_blocking" => {
-                    let sec = config.security.get_or_insert_with(SecurityConfig::default);
-                    sec.injection_blocking = Some(!sec.injection_blocking.unwrap_or(false));
-                    true
-                }
-                "hooks.community" => {
-                    let h = config.hooks.get_or_insert_with(HooksConfig::default);
-                    h.community = Some(!h.community.unwrap_or(false));
-                    true
-                }
-                "workflow.deep_verify_all_phases" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.deep_verify_all_phases = Some(!wf.deep_verify_all_phases.unwrap_or(false));
-                    true
-                }
-                "workflow.ui_interaction_capture" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.ui_interaction_capture = Some(!wf.ui_interaction_capture.unwrap_or(false));
-                    true
-                }
-                "workflow.plan_bounce" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.plan_bounce = Some(!wf.plan_bounce.unwrap_or(false));
-                    true
-                }
-                "workflow.plan_review_convergence" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.plan_review_convergence = Some(!wf.plan_review_convergence.unwrap_or(false));
-                    true
-                }
-                "workflow.post_planning_gaps" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.post_planning_gaps = Some(!wf.post_planning_gaps.unwrap_or(false));
-                    true
-                }
-                "workflow.security_enforcement" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.security_enforcement = Some(!wf.security_enforcement.unwrap_or(false));
-                    true
-                }
-                "workflow.worktree_skip_hooks" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.worktree_skip_hooks = Some(!wf.worktree_skip_hooks.unwrap_or(false));
-                    true
-                }
-                "features.global_learnings" => {
-                    let f = config.features.get_or_insert_with(FeaturesConfig::default);
-                    f.global_learnings = Some(!f.global_learnings.unwrap_or(false));
-                    true
-                }
-                "features.thinking_partner" => {
-                    let f = config.features.get_or_insert_with(FeaturesConfig::default);
-                    f.thinking_partner = Some(!f.thinking_partner.unwrap_or(false));
-                    true
-                }
-                "gates.confirm_transition" => {
-                    let g = config.gates.get_or_insert_with(GatesConfig::default);
-                    g.confirm_transition = Some(!g.confirm_transition.unwrap_or(false));
-                    true
-                }
-                "gates.confirm_milestone_scope" => {
-                    let g = config.gates.get_or_insert_with(GatesConfig::default);
-                    g.confirm_milestone_scope = Some(!g.confirm_milestone_scope.unwrap_or(false));
-                    true
-                }
-                "gates.execute_next_plan" => {
-                    let g = config.gates.get_or_insert_with(GatesConfig::default);
-                    g.execute_next_plan = Some(!g.execute_next_plan.unwrap_or(false));
-                    true
-                }
-                "planning.chunked_parallel" => {
-                    let p = config.planning.get_or_insert_with(PlanningConfig::default);
-                    p.chunked_parallel = Some(!p.chunked_parallel.unwrap_or(false));
-                    true
-                }
-                "planning.commit_docs" => {
-                    let p = config.planning.get_or_insert_with(PlanningConfig::default);
-                    p.commit_docs = Some(!p.commit_docs.unwrap_or(false));
-                    true
-                }
-                "planning.pr_strict" => {
-                    let p = config.planning.get_or_insert_with(PlanningConfig::default);
-                    p.pr_strict = Some(!p.pr_strict.unwrap_or(false));
-                    true
-                }
-                "planning.search_gitignored" => {
-                    let p = config.planning.get_or_insert_with(PlanningConfig::default);
-                    p.search_gitignored = Some(!p.search_gitignored.unwrap_or(false));
-                    true
-                }
-                "plan_review.source_grounding" => {
-                    let r = config
-                        .plan_review
-                        .get_or_insert_with(PlanReviewConfig::default);
-                    r.source_grounding = Some(!r.source_grounding.unwrap_or(false));
-                    true
-                }
-                // From unset the first toggle writes `true` — gsd-core's own
-                // default — like every `gates.*` row (INFERRED I-4).
-                "planner.stall_detection_enabled" => {
-                    let p = config.planner.get_or_insert_with(PlannerConfig::default);
-                    p.stall_detection_enabled = Some(!p.stall_detection_enabled.unwrap_or(false));
-                    true
-                }
-                // gsd-core v1.16.0 delta (quick task 261012-jqb). From unset the
-                // first toggle writes `true` — the opt-in direction for the
-                // audit trail (INFERRED I-5).
-                "audit.enabled" => {
-                    let a = config.audit.get_or_insert_with(AuditConfig::default);
-                    a.enabled = Some(!a.enabled.unwrap_or(false));
-                    true
-                }
-                "git.create_tag" => {
-                    let g = config.git.get_or_insert_with(GitConfig::default);
-                    g.create_tag = Some(!g.create_tag.unwrap_or(false));
-                    true
-                }
-                // gsd-core v1.25.0 (quick task 261212-fpx).
-                "webrouter_search" => {
-                    config.webrouter_search = Some(!config.webrouter_search.unwrap_or(false));
-                    true
-                }
-                "autopause.enabled" => {
-                    let a = config
-                        .autopause
-                        .get_or_insert_with(AutopauseConfig::default);
-                    a.enabled = Some(!a.enabled.unwrap_or(false));
-                    true
-                }
-                "git.allow_default_branch_commits" => {
-                    let g = config.git.get_or_insert_with(GitConfig::default);
-                    g.allow_default_branch_commits =
-                        Some(!g.allow_default_branch_commits.unwrap_or(false));
-                    true
-                }
-                "hooks.workflow_guard" => {
-                    let h = config.hooks.get_or_insert_with(HooksConfig::default);
-                    h.workflow_guard = Some(!h.workflow_guard.unwrap_or(false));
-                    true
-                }
-                "graphify.auto_update" => {
-                    let g = config.graphify.get_or_insert_with(GraphifyConfig::default);
-                    g.auto_update = Some(!g.auto_update.unwrap_or(false));
-                    true
-                }
-                "statusline.show_last_command" => {
-                    let s = config
-                        .statusline
-                        .get_or_insert_with(StatuslineConfig::default);
-                    s.show_last_command = Some(!s.show_last_command.unwrap_or(false));
-                    true
-                }
-                "statusline.show_state_freshness" => {
-                    let s = config
-                        .statusline
-                        .get_or_insert_with(StatuslineConfig::default);
-                    s.show_state_freshness = Some(!s.show_state_freshness.unwrap_or(false));
-                    true
-                }
-                "dynamic_routing.enabled" => {
-                    let r = config
-                        .dynamic_routing
-                        .get_or_insert_with(DynamicRoutingConfig::default);
-                    r.enabled = Some(!r.enabled.unwrap_or(false));
-                    true
-                }
-                "dynamic_routing.escalate_on_failure" => {
-                    let r = config
-                        .dynamic_routing
-                        .get_or_insert_with(DynamicRoutingConfig::default);
-                    r.escalate_on_failure = Some(!r.escalate_on_failure.unwrap_or(false));
-                    true
-                }
-                // GSD 1.8 top-level blocks
-                "claude_orchestration.enabled" => {
-                    let c = config
-                        .claude_orchestration
-                        .get_or_insert_with(ClaudeOrchestrationConfig::default);
-                    c.enabled = Some(!c.enabled.unwrap_or(false));
-                    true
-                }
-                "statusline.show_context_tokens" => {
-                    let s = config
-                        .statusline
-                        .get_or_insert_with(StatuslineConfig::default);
-                    s.show_context_tokens = Some(!s.show_context_tokens.unwrap_or(false));
-                    true
-                }
-                "statusline.show_git" => {
-                    let s = config
-                        .statusline
-                        .get_or_insert_with(StatuslineConfig::default);
-                    s.show_git = Some(!s.show_git.unwrap_or(false));
-                    true
-                }
-                "dynamic_routing.provider_escalation" => {
-                    let r = config
-                        .dynamic_routing
-                        .get_or_insert_with(DynamicRoutingConfig::default);
-                    r.provider_escalation = Some(!r.provider_escalation.unwrap_or(false));
-                    true
-                }
-                "capabilities.auto_update" => {
-                    let c = config
-                        .capabilities
-                        .get_or_insert_with(CapabilitiesConfig::default);
-                    c.auto_update = Some(!c.auto_update.unwrap_or(false));
-                    true
-                }
-                _ => false,
-            }
+    match key {
+        "node_repair_budget" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.node_repair_budget.unwrap_or(0);
+            wf.node_repair_budget = Some(if current >= 10 { 0 } else { current + 1 });
+            true
         }
-        ConfigValueKind::Enum(options) => {
-            let cycle = |current: &str| -> String {
-                let idx = options.iter().position(|&o| o == current).unwrap_or(0);
-                let next = (idx + 1) % options.len();
-                options[next].to_string()
-            };
-            match key {
-                "mode" => {
-                    config.mode = cycle(&config.mode);
-                    true
-                }
-                "granularity" => {
-                    config.granularity = cycle(&config.granularity);
-                    true
-                }
-                "model_profile" => {
-                    config.model_profile = cycle(&config.model_profile);
-                    true
-                }
-                // Upstream has no default (INFERRED I-10): from unset the
-                // first press lands on the FIRST option, `dev`, rather than
-                // through `cycle`, whose `unwrap_or(0)` would skip to `research`.
-                "context_profile" => {
-                    config.context_profile = Some(match config.context_profile.as_deref() {
-                        None => options[0].to_string(),
-                        Some(current) => cycle(current),
-                    });
-                    true
-                }
-                "branching_strategy" => {
-                    let git = config.git.get_or_insert_with(GitConfig::default);
-                    let current = git.branching_strategy.as_deref().unwrap_or("none");
-                    git.branching_strategy = Some(cycle(current));
-                    true
-                }
-                "git.repo_tagging" => {
-                    let git = config.git.get_or_insert_with(GitConfig::default);
-                    let current = git.repo_tagging.as_deref().unwrap_or("single");
-                    git.repo_tagging = Some(cycle(current));
-                    true
-                }
-                "discuss_mode" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.discuss_mode.as_deref().unwrap_or("discuss");
-                    wf.discuss_mode = Some(cycle(current));
-                    true
-                }
-                // gsd-core 1.14.0 re-sync (quick task 260916-vqw). The fallback
-                // passed to `cycle` is gsd-core's own documented default, so a
-                // first press advances FROM that rather than from a value this
-                // build invented.
-                "workflow.code_review_point" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.code_review_point.as_deref().unwrap_or("execute:post");
-                    wf.code_review_point = Some(cycle(current));
-                    true
-                }
-                "workflow.context_drift_action" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.context_drift_action.as_deref().unwrap_or("warn");
-                    wf.context_drift_action = Some(cycle(current));
-                    true
-                }
-                "workflow.drift_action" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.drift_action.as_deref().unwrap_or("warn");
-                    wf.drift_action = Some(cycle(current));
-                    true
-                }
-                "workflow.human_verify_mode" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.human_verify_mode.as_deref().unwrap_or("end-of-phase");
-                    wf.human_verify_mode = Some(cycle(current));
-                    true
-                }
-                "plan_review.source_grounding_authority" => {
-                    let r = config
-                        .plan_review
-                        .get_or_insert_with(PlanReviewConfig::default);
-                    let current = r.source_grounding_authority.as_deref().unwrap_or("grep");
-                    r.source_grounding_authority = Some(cycle(current));
-                    true
-                }
-                "statusline.context_position" => {
-                    let s = config
-                        .statusline
-                        .get_or_insert_with(StatuslineConfig::default);
-                    let current = s.context_position.as_deref().unwrap_or("end");
-                    s.context_position = Some(cycle(current));
-                    true
-                }
-                _ => false,
-            }
+        "subagent_timeout" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            // Milliseconds, a minute at a time.
+            let current = wf.subagent_timeout.unwrap_or(300_000);
+            wf.subagent_timeout = Some(if (60_000..1_800_000).contains(&current) {
+                current + 60_000
+            } else {
+                60_000
+            });
+            true
         }
-        ConfigValueKind::Integer => {
-            match key {
-                "node_repair_budget" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.node_repair_budget.unwrap_or(0);
-                    wf.node_repair_budget = Some(if current >= 10 { 0 } else { current + 1 });
-                    true
-                }
-                "subagent_timeout" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    // Milliseconds, a minute at a time.
-                    let current = wf.subagent_timeout.unwrap_or(300_000);
-                    wf.subagent_timeout = Some(if (60_000..1_800_000).contains(&current) {
-                        current + 60_000
-                    } else {
-                        60_000
-                    });
-                    true
-                }
-                "graphify_build_timeout" => {
-                    let g = config.graphify.get_or_insert_with(GraphifyConfig::default);
-                    let current = g.build_timeout.unwrap_or(0);
-                    g.build_timeout = Some(if current >= 600 { 60 } else { current + 30 });
-                    true
-                }
-                "dynamic_routing.max_escalations" => {
-                    let r = config
-                        .dynamic_routing
-                        .get_or_insert_with(DynamicRoutingConfig::default);
-                    let current = r.max_escalations.unwrap_or(0);
-                    r.max_escalations = Some(if current >= 10 { 0 } else { current + 1 });
-                    true
-                }
-                "workflow.test_gate_timeout" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.test_gate_timeout.unwrap_or(0);
-                    wf.test_gate_timeout = Some(if current >= 600 { 60 } else { current + 30 });
-                    true
-                }
-                "external_job.submit_timeout_ms" => {
-                    let e = config
-                        .external_job
-                        .get_or_insert_with(ExternalJobConfig::default);
-                    let current = e.submit_timeout_ms.unwrap_or(0);
-                    e.submit_timeout_ms = Some(if current >= 120000 {
-                        5000
-                    } else {
-                        current + 5000
-                    });
-                    true
-                }
-                "external_job.poll_timeout_ms" => {
-                    let e = config
-                        .external_job
-                        .get_or_insert_with(ExternalJobConfig::default);
-                    let current = e.poll_timeout_ms.unwrap_or(0);
-                    e.poll_timeout_ms = Some(if current >= 60000 {
-                        1000
-                    } else {
-                        current + 1000
-                    });
-                    true
-                }
-                // gsd-core 1.14.0 re-sync (quick task 260916-vqw). Each step and
-                // wrap point is chosen from the key's own documented range, so
-                // the cycle reaches gsd-core's default rather than stepping past
-                // it — the `x` key is always the way back to (unset).
-                "workflow.cross_ai_timeout" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.cross_ai_timeout.unwrap_or(0);
-                    wf.cross_ai_timeout = Some(if current >= 900 { 60 } else { current + 60 });
-                    true
-                }
-                "workflow.drift_threshold" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.drift_threshold.unwrap_or(0);
-                    wf.drift_threshold = Some(if current >= 10 { 1 } else { current + 1 });
-                    true
-                }
-                "workflow.inline_plan_threshold" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.inline_plan_threshold.unwrap_or(0);
-                    wf.inline_plan_threshold = Some(if current >= 20 { 1 } else { current + 1 });
-                    true
-                }
-                // Quick task 261103-f5i. The wrap target is 1, never 0: gsd-core's
-                // minimum for both stall knobs is 1 (I-3).
-                "planner.stall_threshold_minutes" => {
-                    let p = config.planner.get_or_insert_with(PlannerConfig::default);
-                    let current = p.stall_threshold_minutes.unwrap_or(0);
-                    p.stall_threshold_minutes = Some(if current >= 30 { 1 } else { current + 1 });
-                    true
-                }
-                // Quick task 261201-89l, I-89l-2: cycle 1..=10 and wrap to 1
-                // (the planner-knob precedent above); a malformed value is
-                // never touched.
-                "parallelization.max_concurrent_agents" => config
-                    .parallelization_block_mut()
-                    .map(|p| {
-                        let current = p.max_concurrent_agents.unwrap_or(0);
-                        p.max_concurrent_agents = Some(if current >= 10 { 1 } else { current + 1 });
-                    })
-                    .is_some(),
-                "parallelization.min_plans_for_parallel" => config
-                    .parallelization_block_mut()
-                    .map(|p| {
-                        let current = p.min_plans_for_parallel.unwrap_or(0);
-                        p.min_plans_for_parallel =
-                            Some(if current >= 10 { 1 } else { current + 1 });
-                    })
-                    .is_some(),
-                "planner.stall_detect_interval_minutes" => {
-                    let p = config.planner.get_or_insert_with(PlannerConfig::default);
-                    let current = p.stall_detect_interval_minutes.unwrap_or(0);
-                    p.stall_detect_interval_minutes =
-                        Some(if current >= 15 { 1 } else { current + 1 });
-                    true
-                }
-                "workflow.max_discuss_passes" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.max_discuss_passes.unwrap_or(0);
-                    wf.max_discuss_passes = Some(if current >= 10 { 1 } else { current + 1 });
-                    true
-                }
-                "workflow.plan_bounce_passes" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.plan_bounce_passes.unwrap_or(0);
-                    wf.plan_bounce_passes = Some(if current >= 10 { 1 } else { current + 1 });
-                    true
-                }
-                "workflow.smart_zone_tokens" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.smart_zone_tokens.unwrap_or(0);
-                    wf.smart_zone_tokens = Some(if current >= 400_000 {
-                        25_000
-                    } else {
-                        current + 25_000
-                    });
-                    true
-                }
-                // The two thresholds are a PAIR with an ordering constraint
-                // gsd-core enforces (critical strictly below warning), so each
-                // cycles inside its own half of the range rather than through
-                // the whole of 0..100 and straight past the other.
-                "hooks.context_warning_threshold" => {
-                    let h = config.hooks.get_or_insert_with(HooksConfig::default);
-                    let current = h.context_warning_threshold.unwrap_or(0);
-                    h.context_warning_threshold = Some(if current >= 90 {
-                        30
-                    } else {
-                        current.max(25) + 5
-                    });
-                    true
-                }
-                "hooks.context_critical_threshold" => {
-                    let h = config.hooks.get_or_insert_with(HooksConfig::default);
-                    let current = h.context_critical_threshold.unwrap_or(0);
-                    h.context_critical_threshold =
-                        Some(if current >= 25 { 5 } else { current + 5 });
-                    true
-                }
-                "context_window" => {
-                    let current = config.context_window.unwrap_or(0);
-                    config.context_window = Some(if current >= 1_000_000 {
-                        200_000
-                    } else {
-                        current + 200_000
-                    });
-                    true
-                }
-                // Quick task 261201-89m, I-89m-8: 5 to 40 by 5 for the absolute
-                // limit (upstream's default is 15), 1 to 15 by 1 for the jump
-                // (default 5).
-                "refactor.complexity_threshold" => {
-                    let r = config.refactor.get_or_insert_with(RefactorConfig::default);
-                    let current = r
-                        .complexity_threshold
-                        .as_ref()
-                        .and_then(|n| n.as_u64())
-                        .unwrap_or(15);
-                    r.complexity_threshold = Some(serde_json::Number::from(if current >= 40 {
-                        5
-                    } else {
-                        current + 5
-                    }));
-                    true
-                }
-                // gsd-core v1.25.0 (quick task 261212-fpx, I-fpx-8): every cycle
-                // stays inside upstream's valid range. An unset or non-integer
-                // value reads as the documented default, so the first press
-                // steps off it.
-                "git.commit_timeout_ms" => {
-                    let g = config.git.get_or_insert_with(GitConfig::default);
-                    let current = g
-                        .commit_timeout_ms
-                        .as_ref()
-                        .and_then(|n| n.as_u64())
-                        .unwrap_or(30_000);
-                    g.commit_timeout_ms = Some(serde_json::Number::from(if current >= 300_000 {
-                        30_000
-                    } else {
-                        current + 30_000
-                    }));
-                    true
-                }
-                "autopause.threshold_used_pct" => {
-                    let a = config
-                        .autopause
-                        .get_or_insert_with(AutopauseConfig::default);
-                    let current = a
-                        .threshold_used_pct
-                        .as_ref()
-                        .and_then(|n| n.as_u64())
-                        .unwrap_or(75);
-                    a.threshold_used_pct = Some(serde_json::Number::from(if current >= 95 {
-                        50
-                    } else {
-                        current + 5
-                    }));
-                    true
-                }
-                "autopause.request_interval_minutes" => {
-                    let a = config
-                        .autopause
-                        .get_or_insert_with(AutopauseConfig::default);
-                    let current = a
-                        .request_interval_minutes
-                        .as_ref()
-                        .and_then(|n| n.as_u64())
-                        .unwrap_or(30);
-                    a.request_interval_minutes =
-                        Some(serde_json::Number::from(if current >= 120 {
-                            15
-                        } else {
-                            current + 15
-                        }));
-                    true
-                }
-                "autopause.pending_ttl_minutes" => {
-                    let a = config
-                        .autopause
-                        .get_or_insert_with(AutopauseConfig::default);
-                    let current = a
-                        .pending_ttl_minutes
-                        .as_ref()
-                        .and_then(|n| n.as_u64())
-                        .unwrap_or(30);
-                    a.pending_ttl_minutes = Some(serde_json::Number::from(if current >= 120 {
-                        15
-                    } else {
-                        current + 15
-                    }));
-                    true
-                }
-                "refactor.complexity_jump_delta" => {
-                    let r = config.refactor.get_or_insert_with(RefactorConfig::default);
-                    let current = r
-                        .complexity_jump_delta
-                        .as_ref()
-                        .and_then(|n| n.as_u64())
-                        .unwrap_or(5);
-                    r.complexity_jump_delta = Some(serde_json::Number::from(if current >= 15 {
-                        1
-                    } else {
-                        current + 1
-                    }));
-                    true
-                }
-                // 0 is upstream's documented "cap off", so the cycle wraps to it
-                // (quick task 261201-89m, I-89m-8).
-                "review.max_prompt_tokens" => {
-                    let r = config.review.get_or_insert_with(ReviewConfig::default);
-                    let current = r
-                        .max_prompt_tokens
-                        .as_ref()
-                        .and_then(|n| n.as_u64())
-                        .unwrap_or(0);
-                    r.max_prompt_tokens = Some(serde_json::Number::from(if current >= 400_000 {
-                        0
-                    } else {
-                        current + 50_000
-                    }));
-                    true
-                }
-                _ => false,
-            }
+        "graphify_build_timeout" => {
+            let g = config.graphify.get_or_insert_with(GraphifyConfig::default);
+            let current = g.build_timeout.unwrap_or(0);
+            g.build_timeout = Some(if current >= 600 { 60 } else { current + 30 });
+            true
         }
-        // Shape-varying keys are surfaced read-only; never mutated in place.
-        ConfigValueKind::ReadOnly => false,
-        // A secret has no dropdown and no toggle: it is edited only through
-        // the masked text prompt (`set_secret_value`) or cleared with `x`.
-        ConfigValueKind::Secret => false,
+        "dynamic_routing.max_escalations" => {
+            let r = config
+                .dynamic_routing
+                .get_or_insert_with(DynamicRoutingConfig::default);
+            let current = r.max_escalations.unwrap_or(0);
+            r.max_escalations = Some(if current >= 10 { 0 } else { current + 1 });
+            true
+        }
+        "workflow.test_gate_timeout" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.test_gate_timeout.unwrap_or(0);
+            wf.test_gate_timeout = Some(if current >= 600 { 60 } else { current + 30 });
+            true
+        }
+        "external_job.submit_timeout_ms" => {
+            let e = config
+                .external_job
+                .get_or_insert_with(ExternalJobConfig::default);
+            let current = e.submit_timeout_ms.unwrap_or(0);
+            e.submit_timeout_ms = Some(if current >= 120000 {
+                5000
+            } else {
+                current + 5000
+            });
+            true
+        }
+        "external_job.poll_timeout_ms" => {
+            let e = config
+                .external_job
+                .get_or_insert_with(ExternalJobConfig::default);
+            let current = e.poll_timeout_ms.unwrap_or(0);
+            e.poll_timeout_ms = Some(if current >= 60000 {
+                1000
+            } else {
+                current + 1000
+            });
+            true
+        }
+        // gsd-core 1.14.0 re-sync (quick task 260916-vqw). Each step and
+        // wrap point is chosen from the key's own documented range, so
+        // the cycle reaches gsd-core's default rather than stepping past
+        // it — the `x` key is always the way back to (unset).
+        "workflow.cross_ai_timeout" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.cross_ai_timeout.unwrap_or(0);
+            wf.cross_ai_timeout = Some(if current >= 900 { 60 } else { current + 60 });
+            true
+        }
+        "workflow.drift_threshold" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.drift_threshold.unwrap_or(0);
+            wf.drift_threshold = Some(if current >= 10 { 1 } else { current + 1 });
+            true
+        }
+        "workflow.inline_plan_threshold" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.inline_plan_threshold.unwrap_or(0);
+            wf.inline_plan_threshold = Some(if current >= 20 { 1 } else { current + 1 });
+            true
+        }
+        // Quick task 261103-f5i. The wrap target is 1, never 0: gsd-core's
+        // minimum for both stall knobs is 1 (I-3).
+        "planner.stall_threshold_minutes" => {
+            let p = config.planner.get_or_insert_with(PlannerConfig::default);
+            let current = p.stall_threshold_minutes.unwrap_or(0);
+            p.stall_threshold_minutes = Some(if current >= 30 { 1 } else { current + 1 });
+            true
+        }
+        // Quick task 261201-89l, I-89l-2: cycle 1..=10 and wrap to 1
+        // (the planner-knob precedent above); a malformed value is
+        // never touched.
+        "parallelization.max_concurrent_agents" => config
+            .parallelization_block_mut()
+            .map(|p| {
+                let current = p.max_concurrent_agents.unwrap_or(0);
+                p.max_concurrent_agents = Some(if current >= 10 { 1 } else { current + 1 });
+            })
+            .is_some(),
+        "parallelization.min_plans_for_parallel" => config
+            .parallelization_block_mut()
+            .map(|p| {
+                let current = p.min_plans_for_parallel.unwrap_or(0);
+                p.min_plans_for_parallel = Some(if current >= 10 { 1 } else { current + 1 });
+            })
+            .is_some(),
+        "planner.stall_detect_interval_minutes" => {
+            let p = config.planner.get_or_insert_with(PlannerConfig::default);
+            let current = p.stall_detect_interval_minutes.unwrap_or(0);
+            p.stall_detect_interval_minutes = Some(if current >= 15 { 1 } else { current + 1 });
+            true
+        }
+        "workflow.max_discuss_passes" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.max_discuss_passes.unwrap_or(0);
+            wf.max_discuss_passes = Some(if current >= 10 { 1 } else { current + 1 });
+            true
+        }
+        "workflow.plan_bounce_passes" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.plan_bounce_passes.unwrap_or(0);
+            wf.plan_bounce_passes = Some(if current >= 10 { 1 } else { current + 1 });
+            true
+        }
+        "workflow.smart_zone_tokens" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.smart_zone_tokens.unwrap_or(0);
+            wf.smart_zone_tokens = Some(if current >= 400_000 {
+                25_000
+            } else {
+                current + 25_000
+            });
+            true
+        }
+        // The two thresholds are a PAIR with an ordering constraint
+        // gsd-core enforces (critical strictly below warning), so each
+        // cycles inside its own half of the range rather than through
+        // the whole of 0..100 and straight past the other.
+        "hooks.context_warning_threshold" => {
+            let h = config.hooks.get_or_insert_with(HooksConfig::default);
+            let current = h.context_warning_threshold.unwrap_or(0);
+            h.context_warning_threshold = Some(if current >= 90 {
+                30
+            } else {
+                current.max(25) + 5
+            });
+            true
+        }
+        "hooks.context_critical_threshold" => {
+            let h = config.hooks.get_or_insert_with(HooksConfig::default);
+            let current = h.context_critical_threshold.unwrap_or(0);
+            h.context_critical_threshold = Some(if current >= 25 { 5 } else { current + 5 });
+            true
+        }
+        "context_window" => {
+            let current = config.context_window.unwrap_or(0);
+            config.context_window = Some(if current >= 1_000_000 {
+                200_000
+            } else {
+                current + 200_000
+            });
+            true
+        }
+        // Quick task 261201-89m, I-89m-8: 5 to 40 by 5 for the absolute
+        // limit (upstream's default is 15), 1 to 15 by 1 for the jump
+        // (default 5).
+        "refactor.complexity_threshold" => {
+            let r = config.refactor.get_or_insert_with(RefactorConfig::default);
+            let current = r
+                .complexity_threshold
+                .as_ref()
+                .and_then(|n| n.as_u64())
+                .unwrap_or(15);
+            r.complexity_threshold = Some(serde_json::Number::from(if current >= 40 {
+                5
+            } else {
+                current + 5
+            }));
+            true
+        }
+        // gsd-core v1.25.0 (quick task 261212-fpx, I-fpx-8): every cycle
+        // stays inside upstream's valid range. An unset or non-integer
+        // value reads as the documented default, so the first press
+        // steps off it.
+        "git.commit_timeout_ms" => {
+            let g = config.git.get_or_insert_with(GitConfig::default);
+            let current = g
+                .commit_timeout_ms
+                .as_ref()
+                .and_then(|n| n.as_u64())
+                .unwrap_or(30_000);
+            g.commit_timeout_ms = Some(serde_json::Number::from(if current >= 300_000 {
+                30_000
+            } else {
+                current + 30_000
+            }));
+            true
+        }
+        "autopause.threshold_used_pct" => {
+            let a = config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default);
+            let current = a
+                .threshold_used_pct
+                .as_ref()
+                .and_then(|n| n.as_u64())
+                .unwrap_or(75);
+            a.threshold_used_pct = Some(serde_json::Number::from(if current >= 95 {
+                50
+            } else {
+                current + 5
+            }));
+            true
+        }
+        "autopause.request_interval_minutes" => {
+            let a = config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default);
+            let current = a
+                .request_interval_minutes
+                .as_ref()
+                .and_then(|n| n.as_u64())
+                .unwrap_or(30);
+            a.request_interval_minutes = Some(serde_json::Number::from(if current >= 120 {
+                15
+            } else {
+                current + 15
+            }));
+            true
+        }
+        "autopause.pending_ttl_minutes" => {
+            let a = config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default);
+            let current = a
+                .pending_ttl_minutes
+                .as_ref()
+                .and_then(|n| n.as_u64())
+                .unwrap_or(30);
+            a.pending_ttl_minutes = Some(serde_json::Number::from(if current >= 120 {
+                15
+            } else {
+                current + 15
+            }));
+            true
+        }
+        "refactor.complexity_jump_delta" => {
+            let r = config.refactor.get_or_insert_with(RefactorConfig::default);
+            let current = r
+                .complexity_jump_delta
+                .as_ref()
+                .and_then(|n| n.as_u64())
+                .unwrap_or(5);
+            r.complexity_jump_delta = Some(serde_json::Number::from(if current >= 15 {
+                1
+            } else {
+                current + 1
+            }));
+            true
+        }
+        // 0 is upstream's documented "cap off", so the cycle wraps to it
+        // (quick task 261201-89m, I-89m-8).
+        "review.max_prompt_tokens" => {
+            let r = config.review.get_or_insert_with(ReviewConfig::default);
+            let current = r
+                .max_prompt_tokens
+                .as_ref()
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
+            r.max_prompt_tokens = Some(serde_json::Number::from(if current >= 400_000 {
+                0
+            } else {
+                current + 50_000
+            }));
+            true
+        }
+        _ => false,
     }
 }
 
@@ -19390,8 +18825,8 @@ mod tests {
                 "`{dotted}` must have no clear arm"
             );
             assert!(
-                !mutate_config_entry(&mut editable, &dotted, &ConfigValueKind::ReadOnly),
-                "`{dotted}` must have no toggle arm"
+                !step_integer(&mut editable, &dotted),
+                "`{dotted}` must have no step arm"
             );
         }
 
@@ -19430,7 +18865,7 @@ mod tests {
             "the help must NAME the gsd-core version that introduced the key"
         );
 
-        // Editable: the dropdown applies, the toggle flips, the clear unsets.
+        // Editable: the dropdown applies, the clear unsets.
         let mut config = populated_gsd_config();
         assert!(set_config_value(
             &mut config,
@@ -19441,10 +18876,10 @@ mod tests {
             config.workflow.as_ref().unwrap().compact_content,
             Some(false)
         );
-        assert!(mutate_config_entry(
+        assert!(set_config_value(
             &mut config,
             "workflow.compact_content",
-            &ConfigValueKind::Bool
+            "true"
         ));
         assert_eq!(
             config.workflow.as_ref().unwrap().compact_content,
@@ -19520,14 +18955,11 @@ mod tests {
                 Some(serde_json::json!(false)),
                 "{key} set wrote the wrong path"
             );
-            assert!(
-                mutate_config_entry(&mut config, key, &ConfigValueKind::Bool),
-                "{key} toggle"
-            );
+            assert!(set_config_value(&mut config, key, "true"), "{key} set");
             assert_eq!(
                 at(&config),
                 Some(serde_json::json!(true)),
-                "{key} toggle wrote the wrong path"
+                "{key} set wrote the wrong path"
             );
             assert!(clear_config_value(&mut config, key), "{key} clear");
             assert_eq!(at(&config), None, "{key} clear left the key in the file");
@@ -19542,7 +18974,7 @@ mod tests {
 
     /// `git.repo_tagging` (gsd-core v1.19.0, quick task 261027-184) is the one
     /// enum in the delta, so it cannot ride the bool-only loop above. Same
-    /// guarantees: one typed row, its own JSON path on set / cycle / clear (a
+    /// guarantees: one typed row, its own JSON path on set / clear (a
     /// cleared key leaves the file rather than writing null), a drawn `since`
     /// marker, and a 1.19.0-written file surviving a TUI save (T-184-01/02).
     #[test]
@@ -19583,13 +19015,10 @@ mod tests {
         let mut config = parse_gsd_config("{}").unwrap();
         assert!(set_config_value(&mut config, key, "per_repo"), "set");
         assert_eq!(at(&config), Some(serde_json::json!("per_repo")));
-        assert!(mutate_config_entry(&mut config, key, &entry.kind), "cycle");
+        assert!(set_config_value(&mut config, key, "single"), "set");
         assert_eq!(at(&config), Some(serde_json::json!("single")));
         assert!(clear_config_value(&mut config, key), "clear");
         assert_eq!(at(&config), None, "clear left the key in the file");
-        // I-3: from unset the first press advances FROM the documented default.
-        assert!(mutate_config_entry(&mut config, key, &entry.kind), "cycle");
-        assert_eq!(at(&config), Some(serde_json::json!("per_repo")));
 
         let rendered = squeeze_ws(&render_defaults_to_text(120, 40, idx));
         assert!(
@@ -19678,7 +19107,7 @@ mod tests {
                     .cloned()
             };
             let mut config = parse_gsd_config("{}").unwrap();
-            assert!(mutate_config_entry(&mut config, key, &entry.kind), "cycle");
+            assert!(step_integer(&mut config, key), "cycle");
             assert_eq!(
                 at(&config),
                 Some(serde_json::json!(1)),
@@ -19686,7 +19115,7 @@ mod tests {
             );
             let mut config =
                 parse_gsd_config(&format!(r#"{{"planner":{{"{}":{cap}}}}}"#, &key[8..])).unwrap();
-            assert!(mutate_config_entry(&mut config, key, &entry.kind), "wrap");
+            assert!(step_integer(&mut config, key), "wrap");
             assert_eq!(
                 at(&config),
                 Some(serde_json::json!(1)),
@@ -19719,7 +19148,7 @@ mod tests {
         );
 
         // A file carrying all three keys: no pass-through row for either
-        // minute key, none for the whole object, and a toggle of the bool
+        // minute key, none for the whole object, and an edit of the bool
         // leaves both minute values untouched.
         let mut config = parse_gsd_config(
             r#"{"planner":{"stall_detection_enabled":false,"stall_detect_interval_minutes":5,"stall_threshold_minutes":10}}"#,
@@ -19736,10 +19165,10 @@ mod tests {
                 .all(|entry| !entry.key.as_ref().starts_with("planner.")),
             "a planner key still renders as a pass-through row"
         );
-        assert!(mutate_config_entry(
+        assert!(set_config_value(
             &mut config,
             "planner.stall_detection_enabled",
-            &ConfigValueKind::Bool
+            "true"
         ));
         let value = serde_json::to_value(&config).expect("serialises");
         assert_eq!(
@@ -19917,15 +19346,15 @@ mod tests {
                 "`{key}` must have no clear arm"
             );
             assert!(
-                !mutate_config_entry(&mut probe, key, &ConfigValueKind::ReadOnly),
-                "`{key}` must have no toggle arm"
+                !step_integer(&mut probe, key),
+                "`{key}` must have no step arm"
             );
         }
 
-        assert!(mutate_config_entry(
+        assert!(set_config_value(
             &mut config,
             "gates.confirm_milestone_scope",
-            &ConfigValueKind::Bool
+            "true"
         ));
         let saved: serde_json::Value =
             serde_json::from_str(&serialize_gsd_config(&config).expect("serialises")).unwrap();
@@ -20512,17 +19941,13 @@ mod tests {
                     assert_eq!(at(&config, key), Some(serde_json::json!("codex")));
                 }
                 "enum" => {
-                    // INFERRED I-10: from unset, the first press lands on the
-                    // FIRST option, not on the one `cycle` would skip to.
-                    assert!(mutate_config_entry(&mut config, key, &entry.kind));
-                    assert_eq!(at(&config, key), Some(serde_json::json!("dev")));
                     assert!(set_config_value(&mut config, key, "review"));
                     assert_eq!(at(&config, key), Some(serde_json::json!("review")));
                 }
                 "readonly" => {
                     assert!(!set_string_value(&mut config, key, "x"));
                     assert!(!set_config_value(&mut config, key, "true"));
-                    assert!(!mutate_config_entry(&mut config, key, &entry.kind));
+                    assert!(!step_integer(&mut config, key));
                 }
                 other => panic!("unknown kind {other:?}"),
             }
@@ -20535,7 +19960,7 @@ mod tests {
         }
 
         // agent_skills: a typed read-only row, no top-level pass-through row,
-        // and it survives a toggle of another key plus a save byte for byte.
+        // and it survives an edit of another key plus a save byte for byte.
         let mut config =
             parse_gsd_config(r#"{"agent_skills":{"gsd-planner":["skills/x"]}}"#).unwrap();
         let entries = build_defaults_entries(&config);
@@ -20557,11 +19982,7 @@ mod tests {
             1,
             "agent_skills also rendered as a pass-through row"
         );
-        assert!(mutate_config_entry(
-            &mut config,
-            "research",
-            &ConfigValueKind::Bool
-        ));
+        assert!(set_config_value(&mut config, "research", "false"));
         let saved: serde_json::Value =
             serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
         assert_eq!(
@@ -20600,11 +20021,7 @@ mod tests {
         );
         assert!(!row.value.contains(MASKED_SECRET), "value: {:?}", row.value);
         assert_eq!(row.help.since, "v1.21.0");
-        assert!(mutate_config_entry(
-            &mut config,
-            "research",
-            &ConfigValueKind::Bool
-        ));
+        assert!(set_config_value(&mut config, "research", "false"));
         let saved: serde_json::Value =
             serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
         assert_eq!(
@@ -20672,10 +20089,10 @@ mod tests {
             .position(|e| e.key.as_ref() == "workflow.agent_hint_routing")
             .unwrap();
         assert_eq!(idx[0], hint + 1);
-        assert!(mutate_config_entry(
+        assert!(set_config_value(
             &mut config,
             "workflow.cross_runtime_execution",
-            &ConfigValueKind::Bool
+            "false"
         ));
         let saved: serde_json::Value =
             serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
@@ -20721,9 +20138,9 @@ mod tests {
         assert_eq!(pos("workflow.deep_verify"), dom + 1);
         assert_eq!(pos("workflow.deep_verify_all_phases"), dom + 2);
         assert_eq!(pos("workflow.ui_interaction_capture"), dom + 3);
-        for (key, value) in [
-            ("workflow.deep_verify", "true"),
-            ("workflow.deep_verify_all_phases", "false"),
+        for (key, value, other) in [
+            ("workflow.deep_verify", "true", "false"),
+            ("workflow.deep_verify_all_phases", "false", "true"),
         ] {
             let row = &entries[pos(key)];
             assert!(matches!(row.kind, ConfigValueKind::Bool), "{:?}", row.kind);
@@ -20731,11 +20148,7 @@ mod tests {
             assert_ne!(row.category, PASSTHROUGH_CATEGORY);
             assert_eq!(row.value, value);
             assert_eq!(row.help.since, "v1.23.0");
-            assert!(mutate_config_entry(
-                &mut config,
-                key,
-                &ConfigValueKind::Bool
-            ));
+            assert!(set_config_value(&mut config, key, other));
         }
         let saved: serde_json::Value =
             serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
@@ -20812,10 +20225,10 @@ mod tests {
         assert_eq!(serply.value, MASKED_SECRET);
         assert!(!serply.value.contains("SRP-SECRET"), "{}", serply.value);
 
-        assert!(mutate_config_entry(
+        assert!(set_config_value(
             &mut config,
             "workflow.advisor_prefilter",
-            &ConfigValueKind::Bool
+            "false"
         ));
         assert!(clear_config_value(&mut config, "serply_search"));
         let serialized = serialize_gsd_config(&config).unwrap();
@@ -20850,7 +20263,7 @@ mod tests {
 
     /// gsd-core v1.25.0 (quick task 261212-fpx): `git.commit_timeout_ms`,
     /// `webrouter_search` and the eight `autopause.*` keys are typed rows with
-    /// every set / clear / toggle / cycle arm, none of them secret.
+    /// every set / clear / step arm, none of them secret.
     #[test]
     fn commit_timeout_webrouter_and_autopause_are_typed_rows_v1_25_0() {
         use crate::state_reader::config_json::{parse_gsd_config, serialize_gsd_config};
@@ -20953,21 +20366,15 @@ mod tests {
             assert_eq!(default_of(key), None, "{key}");
         }
 
-        // Toggles and cycles on a fresh config.
+        // Edits and steps on a fresh config.
         let mut fresh = parse_gsd_config("{}").unwrap();
         for key in ["webrouter_search", "autopause.enabled"] {
-            assert!(
-                mutate_config_entry(&mut fresh, key, &ConfigValueKind::Bool),
-                "{key}"
-            );
+            assert!(set_config_value(&mut fresh, key, "true"), "{key}");
         }
         assert_eq!(fresh.webrouter_search, Some(true));
         assert_eq!(fresh.autopause.as_ref().unwrap().enabled, Some(true));
         let cycle = |key: &str, cfg: &mut crate::state_reader::config_json::GsdConfig| {
-            assert!(
-                mutate_config_entry(cfg, key, &ConfigValueKind::Integer),
-                "{key}"
-            );
+            assert!(step_integer(cfg, key), "{key}");
         };
         let num = |n: Option<&serde_json::Number>| n.and_then(|n| n.as_u64());
         cycle("git.commit_timeout_ms", &mut fresh);
@@ -21133,11 +20540,7 @@ mod tests {
             "{:?}",
             rows[0].value
         );
-        assert!(mutate_config_entry(
-            &mut config,
-            "research",
-            &ConfigValueKind::Bool
-        ));
+        assert!(set_config_value(&mut config, "research", "false"));
         let saved: serde_json::Value =
             serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
         assert_eq!(
@@ -21250,10 +20653,7 @@ mod tests {
 
     /// The number one Enter on the row leaves in the file.
     fn stepped(config: &mut crate::state_reader::config_json::GsdConfig, key: &str) -> u64 {
-        assert!(
-            mutate_config_entry(config, key, &ConfigValueKind::Integer),
-            "{key} does not step"
-        );
+        assert!(step_integer(config, key), "{key} does not step");
         let path = crate::config_apply::row_path(key).replace('.', "/");
         serde_json::to_value(&*config)
             .unwrap()
@@ -21334,7 +20734,7 @@ mod tests {
     /// The read-only key is asserted in the OTHER direction in the same loop,
     /// so "it is read-only" is a checked property rather than an omission.
     #[test]
-    fn every_editable_resynced_key_sets_toggles_and_clears() {
+    fn every_editable_resynced_key_sets_steps_and_clears() {
         let entries = all_config_entries();
         for (key, expected_kind) in RESYNCED_KEYS
             .iter()
@@ -21359,11 +20759,9 @@ mod tests {
 
             match *expected_kind {
                 "bool" => {
-                    assert!(set_config_value(&mut config, key, "false"), "{key} set");
-                    assert!(
-                        mutate_config_entry(&mut config, key, &entry.kind),
-                        "{key} toggle"
-                    );
+                    for value in ["false", "true"] {
+                        assert!(set_config_value(&mut config, key, value), "{key} set");
+                    }
                 }
                 "enum" => {
                     let options = dropdown_options(&entry.kind);
@@ -21383,10 +20781,6 @@ mod tests {
                             "{key} could not be set to {option:?}"
                         );
                     }
-                    assert!(
-                        mutate_config_entry(&mut config, key, &entry.kind),
-                        "{key} cycle"
-                    );
                 }
                 "string" => {
                     assert!(set_string_value(&mut config, key, "x"), "{key} set");
@@ -21415,22 +20809,21 @@ mod tests {
                     );
                     assert_eq!(at(&config), Some(serde_json::json!(true)), "{key}");
                     assert!(
-                        dropdown_options(&entry.kind).is_empty()
-                            && !mutate_config_entry(&mut config, key, &entry.kind),
-                        "{key}: a secret row has no dropdown and no toggle"
+                        dropdown_options(&entry.kind).is_empty() && !step_integer(&mut config, key),
+                        "{key}: a secret row has no dropdown and no step"
                     );
                 }
                 "integer" => {
                     assert!(
-                        mutate_config_entry(&mut config, key, &ConfigValueKind::Integer),
-                        "{key} has an Integer row but no Integer arm, so Enter on \
+                        step_integer(&mut config, key),
+                        "{key} has an Integer row but no step arm, so Enter on \
                          it is a dead key"
                     );
                 }
                 "readonly" => {
                     assert!(
-                        !mutate_config_entry(&mut config, key, &entry.kind),
-                        "{key} is read-only but the toggle arm accepted it"
+                        !step_integer(&mut config, key),
+                        "{key} is read-only but the step arm accepted it"
                     );
                     assert!(
                         dropdown_options(&entry.kind).is_empty(),
@@ -21472,8 +20865,8 @@ mod tests {
                 "`{key}` was accepted by the clear arm"
             );
             assert!(
-                !mutate_config_entry(&mut config, key, &ConfigValueKind::ReadOnly),
-                "`{key}` was accepted by the toggle arm"
+                !step_integer(&mut config, key),
+                "`{key}` was accepted by the step arm"
             );
         }
         // The control: the same four arms DO recognise a modelled key, so the
@@ -28806,7 +28199,7 @@ mod tests {
         assert!(array.help.summary.len() <= 160, "{}", array.help.summary);
         assert_eq!(array.help.since, "v1.6.0");
 
-        // No set, clear or toggle path writes it, for any starting value.
+        // No set, clear or step path writes it, for any starting value.
         for raw in [
             r#"{"capabilities":{"strict_known_registries":["a"]}}"#,
             r#"{"capabilities":{"strict_known_registries":[]}}"#,
@@ -28823,9 +28216,7 @@ mod tests {
                 .clone();
             assert!(!set_config_value(&mut cfg, KEY, "true"), "{raw}");
             assert!(!clear_config_value(&mut cfg, KEY), "{raw}");
-            for kind in [ConfigValueKind::ReadOnly, ConfigValueKind::Bool] {
-                assert!(!mutate_config_entry(&mut cfg, KEY, &kind), "{raw}");
-            }
+            assert!(!step_integer(&mut cfg, KEY), "{raw}");
             assert_eq!(
                 cfg.capabilities.as_ref().unwrap().strict_known_registries,
                 before,
@@ -30527,10 +29918,10 @@ mod tests {
             at(&config, "/review/ollama_host"),
             Some(serde_json::json!("http://192.168.1.10:11434"))
         );
-        assert!(mutate_config_entry(
+        assert!(set_config_value(
             &mut config,
             "review.parallel_lanes",
-            &ConfigValueKind::Bool
+            "true"
         ));
         assert_eq!(
             at(&config, "/review/parallel_lanes"),
@@ -30630,33 +30021,24 @@ mod tests {
         let number_at = |c: &crate::state_reader::config_json::GsdConfig, p: &str| {
             serde_json::to_value(c).unwrap().pointer(p).cloned()
         };
-        assert!(mutate_config_entry(
-            &mut config,
-            "refactor.complexity_threshold",
-            &ConfigValueKind::Integer
-        ));
+        assert!(step_integer(&mut config, "refactor.complexity_threshold"));
         assert_eq!(
             number_at(&config, "/refactor/complexity_threshold"),
             Some(serde_json::json!(20))
         );
-        assert!(mutate_config_entry(
-            &mut config,
-            "refactor.complexity_jump_delta",
-            &ConfigValueKind::Integer
-        ));
+        assert!(step_integer(&mut config, "refactor.complexity_jump_delta"));
         assert_eq!(
             number_at(&config, "/refactor/complexity_jump_delta"),
             Some(serde_json::json!(6))
         );
 
-        // Every key toggles or cycles, sets where it is a bool, and clears.
-        for (key, kind) in [
-            ("refactor.trigger_enabled", ConfigValueKind::Bool),
-            ("refactor.trigger_strict", ConfigValueKind::Bool),
-            ("security.injection_blocking", ConfigValueKind::Bool),
-            ("hooks.community", ConfigValueKind::Bool),
+        // Every bool sets and every key clears.
+        for key in [
+            "refactor.trigger_enabled",
+            "refactor.trigger_strict",
+            "security.injection_blocking",
+            "hooks.community",
         ] {
-            assert!(mutate_config_entry(&mut config, key, &kind), "{key} toggle");
             assert!(set_config_value(&mut config, key, "true"), "{key} set");
         }
         for key in [
@@ -38688,10 +38070,7 @@ mod tests {
             assert!(!set_config_value(&mut project, key, "true"), "{key}");
             assert!(!set_string_value(&mut project, key, "x"), "{key}");
             assert!(!clear_config_value(&mut project, key), "{key}");
-            assert!(
-                !mutate_config_entry(&mut project, key, &ConfigValueKind::ReadOnly),
-                "{key}"
-            );
+            assert!(!step_integer(&mut project, key), "{key}");
         }
         let before = serialize_gsd_config(&project).unwrap();
 
@@ -45556,17 +44935,6 @@ mod tests {
             Some(serde_json::json!({"enabled": false, "task_level": true}))
         );
         let mut c = parse(block);
-        assert!(mutate_config_entry(
-            &mut c,
-            "parallelization",
-            &ConfigValueKind::Bool
-        ));
-        assert_eq!(pointer(&c, "/parallelization/enabled"), Some(false.into()));
-        assert_eq!(
-            pointer(&c, "/parallelization/task_level"),
-            Some(true.into())
-        );
-        let mut c = parse(block);
         assert!(clear_config_value(&mut c, "parallelization"));
         assert_eq!(
             pointer(&c, "/parallelization"),
@@ -45577,19 +44945,10 @@ mod tests {
         assert_eq!(pointer(&c, "/parallelization"), None);
         let mut c = parse(r#"{"parallelization": 5}"#);
         assert!(!set_config_value(&mut c, "parallelization", "true"));
-        assert!(!mutate_config_entry(
-            &mut c,
-            "parallelization",
-            &ConfigValueKind::Bool
-        ));
         assert!(clear_config_value(&mut c, "parallelization"));
         assert_eq!(pointer(&c, "/parallelization"), None);
         let mut c = crate::state_reader::config_json::GsdConfig::default();
-        assert!(mutate_config_entry(
-            &mut c,
-            "parallelization",
-            &ConfigValueKind::Unset(Box::new(ConfigValueKind::Bool))
-        ));
+        assert!(set_config_value(&mut c, "parallelization", "true"));
         assert_eq!(pointer(&c, "/parallelization"), Some(true.into()));
     }
 
@@ -45749,10 +45108,7 @@ mod tests {
         ] {
             let mut c = parse(r#"{"parallelization":{"enabled":true}}"#);
             assert!(set_config_value(&mut c, key, "false"), "{key}");
-            assert!(
-                mutate_config_entry(&mut c, key, &ConfigValueKind::Bool),
-                "{key}"
-            );
+            assert!(set_config_value(&mut c, key, "true"), "{key}");
             let member = key.rsplit('.').next().unwrap();
             assert_eq!(
                 at(&c, &format!("/parallelization/{member}")),
@@ -45763,20 +45119,19 @@ mod tests {
 
         // The Integer arms cycle 1..=10 and wrap to 1, keeping the members.
         let mut c = parse(r#"{"parallelization":{"enabled":false,"task_level":true}}"#);
-        let int = ConfigValueKind::Integer;
         for key in [
             "parallelization.max_concurrent_agents",
             "parallelization.min_plans_for_parallel",
         ] {
             let member = key.rsplit('.').next().unwrap();
             let ptr = format!("/parallelization/{member}");
-            assert!(mutate_config_entry(&mut c, key, &int), "{key}");
+            assert!(step_integer(&mut c, key), "{key}");
             assert_eq!(at(&c, &ptr), Some(json!(1)), "{key} from unset");
             for _ in 0..9 {
-                assert!(mutate_config_entry(&mut c, key, &int));
+                assert!(step_integer(&mut c, key));
             }
             assert_eq!(at(&c, &ptr), Some(json!(10)), "{key}");
-            assert!(mutate_config_entry(&mut c, key, &int));
+            assert!(step_integer(&mut c, key));
             assert_eq!(at(&c, &ptr), Some(json!(1)), "{key} wraps to 1");
         }
         assert_eq!(at(&c, "/parallelization/enabled"), Some(json!(false)));
@@ -45807,16 +45162,8 @@ mod tests {
             r#"{"parallelization":{"enabled":true,"task_level":true}}"#,
         ] {
             let (mut a, mut b) = (parse(text), parse(text));
-            assert!(mutate_config_entry(
-                &mut a,
-                "parallelization",
-                &ConfigValueKind::Bool
-            ));
-            assert!(mutate_config_entry(
-                &mut b,
-                "parallelization.enabled",
-                &ConfigValueKind::Bool
-            ));
+            assert!(set_config_value(&mut a, "parallelization", "true"));
+            assert!(set_config_value(&mut b, "parallelization.enabled", "true"));
             assert_eq!(
                 at(&a, "/parallelization"),
                 at(&b, "/parallelization"),
@@ -45844,14 +45191,7 @@ mod tests {
         let before = at(&c, "/parallelization");
         for key in PARALLELIZATION_MEMBERS {
             assert!(!set_config_value(&mut c, key, "true"), "{key}");
-            assert!(
-                !mutate_config_entry(&mut c, key, &ConfigValueKind::Bool),
-                "{key}"
-            );
-            assert!(
-                !mutate_config_entry(&mut c, key, &ConfigValueKind::Integer),
-                "{key}"
-            );
+            assert!(!step_integer(&mut c, key), "{key}");
             assert!(!clear_config_value(&mut c, key), "{key}");
         }
         assert_eq!(at(&c, "/parallelization"), before);
