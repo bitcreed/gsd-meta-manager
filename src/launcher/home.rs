@@ -698,7 +698,7 @@ mod imp {
         candidates, dangling_within, hidden_tools, home_allowlist, render_gitconfig, HomeBind,
         HomeSetup, HostFacts, ToolHit, GITCONFIG_FILE, HOME_TOOLS,
     };
-    use crate::launcher::config_dir::write_atomic;
+    use crate::atomic_file::write_atomic;
     use crate::launcher::host_dirs::HostDirs;
     use crate::launcher::process::run_bounded;
 

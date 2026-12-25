@@ -11,11 +11,12 @@
 //! control characters and invisible formatting characters are refused everywhere.
 //! Lengths are counted in `char`s.
 
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::atomic_file;
 use crate::state_reader::driver_frontmatter::read_run_file_capped;
 use crate::text::carries_invisible_formatting;
 
@@ -175,18 +176,11 @@ impl Report {
 /// mode 0600. The rename replaces a planted symlink rather than following it. A second
 /// write replaces the first (last write wins).
 pub fn write_atomic(dir: &Path, report: &Report) -> io::Result<PathBuf> {
-    let rendered = serde_json::to_vec_pretty(report)
+    let mut rendered = serde_json::to_vec_pretty(report)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(&rendered)?;
-    tmp.write_all(b"\n")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
-    }
+    rendered.push(b'\n');
     let path = dir.join(REPORT_FILE);
-    tmp.persist(&path).map_err(|e| e.error)?;
+    atomic_file::write_atomic(&path, &rendered, 0o600)?;
     Ok(path)
 }
 

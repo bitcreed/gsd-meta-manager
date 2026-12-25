@@ -120,6 +120,7 @@ const HELPERS: &[&str] = &[
     "save_to_project(",
     "tab_complete_path(",
     "take_fingerprints(",
+    "try_load_queue(",
     "update_config(",
     "update_global_defaults(",
 ];

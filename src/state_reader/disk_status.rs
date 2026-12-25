@@ -519,8 +519,8 @@ pub(crate) fn read_document(path: impl AsRef<Path>) -> std::io::Result<String> {
 }
 
 /// The most [`read_document`] reads of STATE.md, ROADMAP.md or a queue file: 16 MiB, out
-/// of reach of a real one. Real STATE.md files come close to 1 MiB, and a queue that reads
-/// as empty is overwritten by the next save.
+/// of reach of a real one. Real STATE.md files come close to 1 MiB, and a queue above the
+/// cap can be neither shown nor edited.
 pub(crate) const DOCUMENT_READ_CAP: u64 = 16 << 20;
 
 /// The sorted-first ledger in `names`, read through the cap and counted.

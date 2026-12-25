@@ -1,7 +1,9 @@
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::disk_status::read_document;
 use super::gsd_install::{install_candidates, InstallRoots};
+use crate::atomic_file::write_atomic;
 use std::process::Command;
 
 use serde::Deserialize;
@@ -302,53 +304,89 @@ fn queue_paths(planning_dir: &Path) -> (PathBuf, PathBuf) {
     (canonical, legacy)
 }
 
-/// Load queued actions from a project's queue file.
+/// Read queued actions from a project's queue file.
 ///
-/// Reads the canonical `.planning/meta-manager/QUEUE.md` first; if it is
-/// absent, falls back to the legacy `.planning/QUEUE.md` so existing installs
-/// keep working with no user action. Returns an empty vec if neither exists or
-/// can't be read.
-pub fn load_queue(planning_dir: &Path) -> Vec<QueuedAction> {
+/// Reads the canonical `.planning/meta-manager/QUEUE.md` first; if it is absent, the
+/// legacy `.planning/QUEUE.md`, so existing installs keep working with no user action.
+/// Neither gives an empty vec. Only an absent file falls back: any other error is
+/// returned, because the entries of that file are unknown and not gone. Whoever writes
+/// the list back must read it with this function.
+pub fn try_load_queue(planning_dir: &Path) -> std::io::Result<Vec<QueuedAction>> {
     let (canonical, legacy) = queue_paths(planning_dir);
-    if let Ok(content) = read_document(&canonical) {
-        return parse_queue_md(&content);
+    for path in [canonical, legacy] {
+        match read_document(&path) {
+            Ok(content) => return Ok(parse_queue_md(&content)),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
-    match read_document(&legacy) {
-        Ok(content) => parse_queue_md(&content),
-        Err(_) => Vec::new(),
-    }
+    Ok(Vec::new())
 }
 
-/// Save queued actions atomically to `.planning/meta-manager/QUEUE.md`.
+/// [`try_load_queue`] for display: a queue that cannot be read is logged and shown empty.
+/// Never write this list back.
+pub fn load_queue(planning_dir: &Path) -> Vec<QueuedAction> {
+    try_load_queue(planning_dir).unwrap_or_else(|error| {
+        tracing::warn!(planning_dir = ?planning_dir, %error, "cannot read QUEUE.md");
+        Vec::new()
+    })
+}
+
+/// Save queued actions to `.planning/meta-manager/QUEUE.md`.
 ///
-/// Writes to a temporary file first, then renames to avoid partial writes,
-/// creating the `meta-manager/` subdir if needed. After a successful write,
-/// a lingering legacy root `.planning/QUEUE.md` is removed (one-shot migration
-/// on first write). When the queue is empty, both the canonical file and any
-/// legacy root file are removed.
+/// The file is replaced as a whole, and the `meta-manager/` subdir created if needed.
+/// After a successful write a lingering legacy root `.planning/QUEUE.md` is removed
+/// (one-shot migration on first write). An empty queue has no file: both are removed,
+/// and one that cannot be is an error.
+///
+/// Nothing outside the project's own folder is changed: a `.planning` or `meta-manager`
+/// that is a link is an error, for a save as for a removal.
 pub fn save_queue(planning_dir: &Path, actions: &[QueuedAction]) -> anyhow::Result<()> {
     if !planning_dir.is_dir() {
         anyhow::bail!("Run GSD in this project first to enable queue");
     }
     let (canonical, legacy) = queue_paths(planning_dir);
-    if actions.is_empty() {
-        // Remove the queue (both canonical and legacy) when empty.
-        let _ = std::fs::remove_file(&canonical);
-        let _ = std::fs::remove_file(&legacy);
-        return Ok(());
-    }
     let meta_dir = canonical
         .parent()
         .expect("canonical queue path always has a parent");
+    refuse_link(planning_dir, ".planning")?;
+    refuse_link(meta_dir, ".planning/meta-manager")?;
+    if actions.is_empty() {
+        // The legacy file first: were it the one that stays, its old entries would come
+        // back once the canonical file is gone.
+        remove_if_present(&legacy, ".planning/QUEUE.md")?;
+        remove_if_present(&canonical, ".planning/meta-manager/QUEUE.md")?;
+        return Ok(());
+    }
     std::fs::create_dir_all(meta_dir)?;
-    let content = write_queue_md(actions);
-    let tmp_path = meta_dir.join("QUEUE.md.tmp");
-    std::fs::write(&tmp_path, &content)?;
-    std::fs::rename(&tmp_path, &canonical)?;
+    write_atomic(&canonical, write_queue_md(actions).as_bytes(), 0o644)?;
     // One-shot migration: remove the legacy root queue now that the canonical
     // location holds the current queue.
     let _ = std::fs::remove_file(&legacy);
     Ok(())
+}
+
+/// An error when `dir`, called `name` in the project, is a link. An absent one is fine.
+fn refuse_link(dir: &Path, name: &str) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!("{name} is a link, the queue was not changed")
+        }
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            anyhow::bail!("cannot check {name}, the queue was not changed: {e}")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Remove the queue file at `path`, called `name` in the project, unless it is absent.
+fn remove_if_present(path: &Path, name: &str) -> anyhow::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            anyhow::bail!("cannot remove {name}: {e}")
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Suggest GSD commands based on current project state.
@@ -859,6 +897,135 @@ mod tests {
             "canonical queue should be removed on empty save"
         );
         assert!(load_queue(planning).is_empty());
+    }
+
+    fn queued(command: &str) -> Vec<QueuedAction> {
+        vec![QueuedAction {
+            command: command.to_string(),
+        }]
+    }
+
+    /// The names in `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_queue_is_saved_only_in_the_projects_own_folder() {
+        use std::os::unix::fs::symlink;
+
+        let td = tempfile::tempdir().unwrap();
+        let outside = td.path().join("outside.txt");
+        std::fs::write(&outside, "kept").unwrap();
+        let planning = td.path().join(".planning");
+        let meta = planning.join("meta-manager");
+        std::fs::create_dir_all(&meta).unwrap();
+        symlink(&outside, meta.join("QUEUE.md.tmp")).unwrap();
+        save_queue(&planning, &queued("/gsd-quick")).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept");
+        assert_eq!(load_queue(&planning), queued("/gsd-quick"));
+
+        for linked in [".planning", ".planning/meta-manager"] {
+            for actions in [queued("/gsd-quick"), Vec::new()] {
+                let td = tempfile::tempdir().unwrap();
+                let behind = td.path().join("behind");
+                // Where the queue would be behind either of the two links.
+                let files = [
+                    behind.join("QUEUE.md"),
+                    behind.join("meta-manager").join("QUEUE.md"),
+                ];
+                std::fs::create_dir_all(behind.join("meta-manager")).unwrap();
+                for file in &files {
+                    std::fs::write(file, "- other\n").unwrap();
+                }
+                let link = td.path().join(linked);
+                std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+                symlink(&behind, &link).unwrap();
+
+                let saved = save_queue(&td.path().join(".planning"), &actions);
+
+                let case = format!("{linked} is a link, {} entries", actions.len());
+                for file in &files {
+                    let text = std::fs::read_to_string(file).unwrap_or_default();
+                    assert_eq!(text, "- other\n", "{case}: {}", file.display());
+                }
+                assert_eq!(names_in(&behind), ["QUEUE.md", "meta-manager"], "{case}");
+                assert_eq!(
+                    names_in(&behind.join("meta-manager")),
+                    ["QUEUE.md"],
+                    "{case}"
+                );
+                let error = saved.expect_err(&case).to_string();
+                assert!(error.contains(&format!("{linked} is a link")), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_leaves_only_the_queue_file() {
+        let td = tempfile::tempdir().unwrap();
+        let meta = td.path().join("meta-manager");
+        save_queue(td.path(), &queued("/gsd-quick")).unwrap();
+        assert_eq!(names_in(&meta), ["QUEUE.md"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(meta.join("QUEUE.md"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o644);
+        }
+
+        let td = tempfile::tempdir().unwrap();
+        let meta = td.path().join("meta-manager");
+        std::fs::create_dir_all(meta.join("QUEUE.md")).unwrap();
+        assert!(save_queue(td.path(), &queued("/gsd-quick")).is_err());
+        assert_eq!(
+            names_in(&meta),
+            ["QUEUE.md"],
+            "a failed save leaves no file"
+        );
+    }
+
+    #[test]
+    fn only_an_absent_queue_falls_back() {
+        let td = tempfile::tempdir().unwrap();
+        let canonical = td.path().join("meta-manager").join("QUEUE.md");
+        assert_eq!(try_load_queue(td.path()).unwrap(), []);
+        std::fs::write(td.path().join("QUEUE.md"), "- /gsd-legacy\n").unwrap();
+        assert_eq!(try_load_queue(td.path()).unwrap(), queued("/gsd-legacy"));
+
+        std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+        std::fs::write(&canonical, b"- /gsd-quick \xff\n").unwrap();
+        assert!(try_load_queue(td.path()).is_err(), "not UTF-8");
+        assert_eq!(load_queue(td.path()), []);
+
+        std::fs::remove_file(&canonical).unwrap();
+        std::fs::create_dir(&canonical).unwrap();
+        assert!(try_load_queue(td.path()).is_err(), "a directory");
+        assert_eq!(load_queue(td.path()), []);
+    }
+
+    #[test]
+    fn a_queue_that_cannot_be_removed_is_an_error() {
+        let td = tempfile::tempdir().unwrap();
+        save_queue(td.path(), &[]).expect("there is nothing to remove");
+        let canonical = td.path().join("meta-manager").join("QUEUE.md");
+        std::fs::create_dir_all(&canonical).unwrap();
+        assert!(save_queue(td.path(), &[]).is_err(), "the canonical file");
+
+        let td = tempfile::tempdir().unwrap();
+        save_queue(td.path(), &queued("/gsd-quick")).unwrap();
+        std::fs::create_dir(td.path().join("QUEUE.md")).unwrap();
+        assert!(save_queue(td.path(), &[]).is_err(), "the legacy file");
+        assert_eq!(load_queue(td.path()), queued("/gsd-quick"));
     }
 
     #[test]
