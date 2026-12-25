@@ -1673,4 +1673,19 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_coded_directory_is_read_as_its_phase() {
+        let dir = project();
+        let planning = dir.path().join(".planning");
+        write(&planning.join("config.json"), r#"{"project_code":"XR"}"#);
+        write(&planning.join("phases/XR-02-beta/02-UAT.md"), ROW);
+        write(&planning.join("phases/ZZ-01-other/01-UAT.md"), ROW);
+        let files = scan_of(dir.path());
+        let read: Vec<(&str, &str)> = files
+            .iter()
+            .map(|file| (file.phase_dir.as_str(), file.phase.as_str()))
+            .collect();
+        assert_eq!(read, [("XR-02-beta", "02")]);
+    }
 }

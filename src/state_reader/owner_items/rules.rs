@@ -31,7 +31,7 @@ use super::{
     OpenScan, Origin, OwnerDigest, OwnerGap, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
     AUTOPAUSE_PENDING_RESULT, CONTINUE_HERE_RESULT,
 };
-use crate::state_reader::disk_status::{DiskStatus, VerificationStatus};
+use crate::state_reader::disk_status::{strip_project_code_prefix, DiskStatus, VerificationStatus};
 use crate::state_reader::phase_num::{phase_key, same_phase, PhaseNum};
 use crate::state_reader::session_handoffs::{KeyedHandoff, AUTOPAUSE_PENDING_TTL_MINUTES};
 use crate::state_reader::ProjectState;
@@ -301,10 +301,12 @@ fn owner_item(item: &AuditItem, id: String) -> OwnerItem {
     }
 }
 
-/// The directory name after its token: `alpha` for `01-alpha`.
+/// The directory name after its token: `alpha` for `01-alpha`, and for
+/// `XR-01-alpha` with its project code.
 fn slug_after_token(phase_dir: &str, phase: &str) -> String {
     phase_dir
         .strip_prefix(phase)
+        .or_else(|| strip_project_code_prefix(phase_dir).strip_prefix(phase))
         .unwrap_or(phase_dir)
         .trim_start_matches(['-', '_'])
         .to_owned()
@@ -1703,8 +1705,14 @@ mod tests {
         assert_eq!(d.groups[0].phase_name, "Alpha");
         let mut f = file(vec![row("1", "pending", Category::Pending)]);
         f.phase = "07".to_owned();
-        f.phase_dir = "07-gamma-ray".to_owned();
-        assert_eq!(digest(vec![f]).groups[0].phase_name, "gamma-ray");
+        for dir in ["07-gamma-ray", "XR-07-gamma-ray"] {
+            f.phase_dir = dir.to_owned();
+            assert_eq!(
+                digest(vec![f.clone()]).groups[0].phase_name,
+                "gamma-ray",
+                "{dir}"
+            );
+        }
     }
 
     /// `command` is `run` spelled out, on every group of `d`.
