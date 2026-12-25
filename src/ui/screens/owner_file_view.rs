@@ -47,10 +47,12 @@ fn footer_keys(width: usize, position_w: usize) -> String {
     String::new()
 }
 
-/// `line` cut into rows of at most `width` cells, breaking at the last space in
-/// the row when there is one and at the cell boundary otherwise, each span's
-/// style kept. An empty line stays one empty row.
-fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
+/// `line` cut into rows of at most `width` cells, each span's style kept. A row
+/// ends where a word ends exactly at the edge, else at the last space after a word
+/// in the row, else at the cell boundary: indentation is no place to break, so an
+/// indented long token starts on the row of its indentation. The space a row ends
+/// at is dropped. An empty line stays one empty row.
+pub(super) fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
     let width = width.max(1);
     let chars: Vec<(char, Style)> = line
         .spans
@@ -87,8 +89,11 @@ fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
         let mut used = 0;
         let mut end = start;
         let mut last_space = None;
+        let mut word_seen = false;
         while end < chars.len() && used + cw(chars[end].0) <= width {
-            if chars[end].0 == ' ' && end > start {
+            if chars[end].0 != ' ' {
+                word_seen = true;
+            } else if word_seen {
                 last_space = Some(end);
             }
             used += cw(chars[end].0);
@@ -103,6 +108,11 @@ fn wrap_line(line: &Line<'static>, width: usize) -> Vec<Line<'static>> {
             end = start + 1;
             out.push(regroup(&chars[start..end]));
             start = end;
+            continue;
+        }
+        if chars[end].0 == ' ' {
+            out.push(regroup(&chars[start..end]));
+            start = end + 1;
             continue;
         }
         match last_space {
@@ -456,6 +466,32 @@ mod tests {
                 .collect::<String>()
         ) <= 12));
         assert_eq!(wrap_line(&Line::from(""), 5).len(), 1);
+    }
+
+    #[test]
+    fn wrap_line_fills_a_row_to_its_edge_and_never_breaks_inside_indentation() {
+        let rows = |text: &str| -> Vec<String> {
+            wrap_line(&Line::from(text.to_owned()), 6)
+                .iter()
+                .map(|l| l.to_string())
+                .collect()
+        };
+        assert_eq!(rows("ab cde fgh"), ["ab cde", "fgh"]);
+        assert_eq!(rows("    abcdefghij"), ["    ab", "cdefgh", "ij"]);
+    }
+
+    #[test]
+    fn the_marker_of_an_indented_long_target_is_on_a_row_with_text() {
+        let ctx = ctx_with_aliases(&["alder-api"]);
+        let text = format!("one\n    {}\n", "path/".repeat(20));
+        let screen =
+            OwnerFileViewScreen::new("alder-api", ".planning/HANDOFF.json", &text).at_line(Some(1));
+        let out = draw(&screen, &ctx, 40, 12);
+        let marked = out
+            .lines()
+            .find(|row| row.contains(crate::ui::glyphs::POINTER_RIGHT))
+            .unwrap_or_default();
+        assert!(marked.contains("path/"), "{out}");
     }
 
     #[test]
