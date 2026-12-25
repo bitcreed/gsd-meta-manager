@@ -4,7 +4,7 @@
 //! tab or project is shown by then. Where a tab shows one directory or file at a time,
 //! the answer is dropped if the user has gone on to another one.
 
-use super::{AppContext, ProjectViewCache, ScreenAction};
+use super::{AppContext, DefaultsEditTarget, ProjectViewCache, ScreenAction};
 use crate::archive::ArchiveDepth;
 use crate::background::Job;
 use crate::browser::{self, BrowserDepth, BrowserEntry};
@@ -236,7 +236,24 @@ pub(super) fn load_archive_file(ctx: &mut AppContext, alias: &str, path: PathBuf
     );
 }
 
-/// The two files behind the Config tab, and `done` in the status line.
+/// Which file of `scope` the last load could not use, and why, for the empty tab and the
+/// status line alike. Not escaped: whoever draws it does that.
+pub(super) fn config_problem(
+    cache: &ProjectViewCache,
+    scope: DefaultsEditTarget,
+) -> Option<String> {
+    let (file, reason) = match scope {
+        DefaultsEditTarget::Project => (".planning/config.json", &cache.defaults_config_error),
+        DefaultsEditTarget::Global => (
+            "$GSD_HOME/.gsd/defaults.json",
+            &cache.defaults_user_config_error,
+        ),
+    };
+    Some(format!("{file} {}", reason.as_deref()?))
+}
+
+/// The two files behind the Config tab, and then `done` in the status line, or the reason
+/// why the file of the scope on screen cannot be used.
 pub(super) fn open_settings(ctx: &mut AppContext, alias: &str, done: Option<&'static str>) {
     open_settings_with(ctx, alias, config_json::user_defaults_path(), done);
 }
@@ -274,7 +291,10 @@ fn open_settings_with(
                 });
             }
             if let Some(done) = done {
-                ctx.status_message = Some((done.to_string(), Instant::now()));
+                let cache = ctx.view_cache.get(&alias);
+                let problem = cache.and_then(|c| config_problem(c, c.defaults_edit_target));
+                let status = problem.unwrap_or_else(|| done.to_string());
+                ctx.status_message = Some((status, Instant::now()));
             }
             ctx.needs_redraw = true;
             ScreenAction::None
@@ -470,6 +490,41 @@ mod tests {
         assert_eq!(user.mode, "interactive");
         assert_eq!(cache.defaults_config_error, None);
         assert_eq!(cache.defaults_user_config_error, None);
+    }
+
+    #[test]
+    fn a_reload_of_a_broken_config_says_why() {
+        use crate::ui::screens::DefaultsEditTarget::{Global, Project};
+        let (mut ctx, planning, dir) = project();
+        let global = dir.path().join("defaults.json");
+        let project_file = planning.join("config.json");
+        for (scope, file, name) in [
+            (Project, &project_file, ".planning/config.json"),
+            (Global, &global, "$GSD_HOME/.gsd/defaults.json"),
+        ] {
+            let load = |ctx: &mut AppContext, done| {
+                ctx.status_message = None;
+                open_settings_with(ctx, ALIAS, Some(global.clone()), done);
+                ctx.status_message.take().map(|(text, _)| text)
+            };
+            ctx.view_cache.get_mut(ALIAS).unwrap().defaults_edit_target = scope;
+            std::fs::write(file, TRAILING_COMMA).unwrap();
+            let status = load(&mut ctx, Some("Config reloaded")).expect("a status");
+            assert!(status.starts_with(name), "{status}");
+            assert!(status.contains("does not parse"), "{status}");
+            assert!(status.contains("line 3"), "{status}");
+            assert_eq!(load(&mut ctx, None), None, "arriving on the tab");
+
+            std::fs::write(file, r#"{"mode":"yolo"}"#).unwrap();
+            let status = load(&mut ctx, Some("Config reloaded"));
+            assert_eq!(status.as_deref(), Some("Config reloaded"));
+        }
+
+        // The other file has its own scope to complain in.
+        ctx.view_cache.get_mut(ALIAS).unwrap().defaults_edit_target = Project;
+        std::fs::write(&global, TRAILING_COMMA).unwrap();
+        open_settings_with(&mut ctx, ALIAS, Some(global), Some("Config reloaded"));
+        assert_eq!(ctx.status_message.as_ref().unwrap().0, "Config reloaded");
     }
 
     #[tokio::test]

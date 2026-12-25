@@ -9656,24 +9656,21 @@ impl DetailScreen {
 
         if entries.is_empty() {
             let dim = Style::default().fg(Color::DarkGray);
-            let (file, reason, absent) = match edit_target {
-                DefaultsEditTarget::Project => (
-                    ".planning/config.json",
-                    cache.and_then(|c| c.defaults_config_error.as_deref()),
-                    "  No config loaded (project may not have .planning/config.json)",
-                ),
-                DefaultsEditTarget::Global => (
-                    "$GSD_HOME/.gsd/defaults.json",
-                    cache.and_then(|c| c.defaults_user_config_error.as_deref()),
-                    "  No global template loaded ($GSD_HOME/.gsd/defaults.json missing — saving will create it)",
-                ),
+            let problem = cache.and_then(|c| file_views::config_problem(c, edit_target));
+            let absent = match edit_target {
+                DefaultsEditTarget::Project => {
+                    "  No config loaded (project may not have .planning/config.json)"
+                }
+                DefaultsEditTarget::Global => {
+                    "  No global template loaded ($GSD_HOME/.gsd/defaults.json missing — saving will create it)"
+                }
             };
             let mut lines = if ctx.background.is_running(file_views::CONFIG) {
                 vec![Line::from(Span::styled("  Loading...", dim))]
-            } else if let Some(reason) = reason {
+            } else if let Some(problem) = problem {
                 vec![
                     Line::from(Span::styled(
-                        format!("  {file} {}", shown(reason)),
+                        format!("  {}", shown(&problem)),
                         Style::default().fg(Color::Red),
                     )),
                     Line::from(Span::styled("  Fix the file, then press r to reload", dim)),
