@@ -506,7 +506,8 @@ fn resolve_against(base: &Path, value: &str) -> PathBuf {
 /// Walks `path`'s ancestors (inclusive) to the first `.git`; a `.git`
 /// directory is a main worktree, a `.git` regular file is a gitfile whose
 /// `gitdir:` target's `commondir` (or `worktrees/` parent) identifies a linked
-/// worktree, and a submodule gitfile (`.../modules/...`) is not one.
+/// worktree, and a submodule gitfile (`.../modules/...`) is not one. A git folder with
+/// `objects` of its own is a whole repository, whatever the folders above it are called.
 fn classify_worktree(path: &Path) -> WorktreeKind {
     // Absolutize so a relative input never resolves `.git` against the
     // process cwd's ancestors in a surprising way.
@@ -549,6 +550,9 @@ fn classify_worktree(path: &Path) -> WorktreeKind {
                 // Only linked-worktree admin dirs carry `commondir`.
                 return WorktreeKind::Linked(main_of(&resolve_against(&g, commondir)));
             }
+        }
+        if g.join("objects").is_dir() {
+            return WorktreeKind::NotLinked;
         }
         let g_norm = lexical_normalize(&g);
         if g_norm
@@ -1788,6 +1792,41 @@ mod linked_worktree_tests {
         let mut cfg = Config::new();
         add_project(&mut cfg, &alias("sub"), &sub).expect("a submodule registers");
         assert_eq!(cfg.projects.len(), 1);
+    }
+
+    /// Whole repositories whose git folder lies below a folder called `worktrees`: a
+    /// submodule at `worktrees/foo`, and a separate git folder.
+    #[test]
+    fn a_repository_below_a_folder_called_worktrees_is_not_linked() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let superproject = root.join("super");
+        let submodule = superproject.join("worktrees/foo");
+        let separate = root.join("separate");
+        for (folder, git_dir, gitfile) in [
+            (
+                &submodule,
+                superproject.join(".git/modules/worktrees/foo"),
+                "../../.git/modules/worktrees/foo".to_string(),
+            ),
+            (
+                &separate,
+                root.join("store/worktrees/foo"),
+                root.join("store/worktrees/foo").display().to_string(),
+            ),
+        ] {
+            make_gsd_project(folder);
+            std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+            std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(folder.join(".git"), format!("gitdir: {gitfile}\n")).unwrap();
+            assert_eq!(linked_worktree_main(folder), None);
+            for add in BOTH {
+                let mut cfg = Config::new();
+                add(&mut cfg, &alias("foo"), folder).expect("a whole repository registers");
+                assert!(prune_worktree_entries(&mut cfg).is_empty());
+                assert!(cfg.projects.contains_key("foo"));
+            }
+        }
     }
 
     type Add = fn(&mut Config, &Alias, &Path) -> Result<()>;
