@@ -30,7 +30,7 @@ renderer), code organization, commit conventions, and the milestone release flow
   rehearsal (`scripts/pre-tag-check.sh`, see Release Process) and the router
   conformance oracle.
 
-Optional but recommended (matches the stack listed in `AGENTS.md`):
+Optional but recommended:
 
 - [`cargo-watch`](https://crates.io/crates/cargo-watch) -- live rebuild on save.
 - [`bacon`](https://crates.io/crates/bacon) -- background `cargo check` runner.
@@ -238,13 +238,13 @@ src/
   state_reader/        -- .planning/ file parsers (STATE.md, ROADMAP.md, queue, backlog, ...)
   ui/                  -- ratatui widgets and screen stack (screens/, roadmap_view.rs, glyphs.rs, ...)
   text.rs, error.rs, tui.rs, bounded_output.rs, test_support.rs -- shared helpers
-tests/                 -- 56 integration test files (agents_*, driver*, launcher_*, oneoff_*,
+tests/                 -- integration tests (agents_*, driver*, launcher_*, oneoff_*,
                           registry_test.rs, state_reader_test.rs, ...) plus common/,
                           fixtures/ and launcher_support/
 scripts/               -- release rehearsal and live acceptance harnesses
 .github/workflows/     -- release.yml (the only workflow; runs on version tags)
 docs/                  -- ARCHITECTURE, CONFIGURATION, DEVELOPMENT, TESTING, GETTING-STARTED,
-                          DRIVER-SANDBOX, GSD-CORE-SYNC
+                          DRIVER-SANDBOX, SCRIPTING, OWNER-INBOX, RELEASE, GSD-CORE-SYNC (+ -ARCHIVE)
 ```
 
 Refer to `docs/ARCHITECTURE.md` before adding a new module so it lands in the
@@ -266,7 +266,7 @@ The repository follows Conventional Commits. The observed type distribution in
 
 Scope conventions seen in history:
 
-- `quick-<YYMMDD>-<id>` for quick-task work driven by `/gsd:quick` (pre-dispatch
+- `quick-<YYMMDD>-<id>` for quick-task work driven by `/gsd-quick` (pre-dispatch
   artifact commits use the bare `<YYMMDD>-<id>`, e.g. `docs(261103-klf): ...`).
 - `<phase-number>` for planned phase work.
 - `release` for milestone bumps, `sync` for gsd-core baseline syncs.
@@ -279,8 +279,8 @@ optional; use it for the "why" when the diff alone is not self-explanatory.
 ### GSD workflow gate
 
 Per the `AGENTS.md` "GSD Workflow Enforcement" section, file-changing operations
-should start through a GSD command (`/gsd:quick`, `/gsd:debug`, or
-`/gsd:execute-phase`) so the planning artifacts in `.planning/` stay in sync with
+should start through a GSD command (`/gsd-quick`, `/gsd-debug`, or
+`/gsd-execute-phase`) so the planning artifacts in `.planning/` stay in sync with
 the commit history. The commit scope (`quick-...`, phase number, ...) ties each
 commit back to the planning artifact that authorized it.
 
@@ -323,36 +323,8 @@ per-PR CI jobs, so verification before a PR is on you. Practical guidelines:
 
 ## Release Process
 
-Milestone releases follow the procedure documented in `AGENTS.md` under
-"Release Process". In short, when tagging `vX.Y.Z`:
-
-1. Bump `Cargo.toml` `version` to `X.Y.Z` so `gsd-meta-manager --version` matches
-   the tag (historically the crate version drifted -- do not re-introduce that).
-2. `cargo update` to refresh `Cargo.lock` within current semver bounds; note any
-   deferred semver-breaking deps in the release commit body.
-3. Rehearse the release gates: `./scripts/pre-tag-check.sh --container vX.Y.Z` (needs
-   `docker` or `podman`; builds an `ubuntu-24.04` lookalike, provisions the conformance
-   oracle, and runs tag/version match, MSRV, release build, tests, clippy,
-   `cargo package --locked` and the cross-target check + clippy from release.yml's
-   `cross-target-check` matrix, gate 7). A bare `./scripts/pre-tag-check.sh vX.Y.Z` runs the same
-   gates on your machine but cannot certify the publish job. It never publishes.
-4. Update `.planning/STATE.md` (milestone, status, position, continuity).
-5. Commit as `chore(release): vX.Y.Z -- <milestone name>` with an itemized body.
-6. Create an annotated tag `vX.Y.Z` whose annotation body is the full changelog (this is
-   the canonical changelog -- `git tag -l --format='%(contents)' vX.Y.Z` must
-   render what shipped without consulting the commit log). Pushing the tag triggers
-   `.github/workflows/release.yml`, which publishes to crates.io.
-
-The release workflow can also be started by hand (`gh workflow run release.yml
---ref <branch>`, or "Run workflow" on the Actions tab). That run is a dry run: it
-skips the tag check, ends in `cargo publish --locked --dry-run` without the registry
-token, and publishes nothing. `scripts/pre-tag-check.sh`, the local imitation of
-the workflow, stays until two releases have gone well with the dry run available;
-only then consider removing it.
-
-The full template (including the `git tag -a vX.Y -F - <<'EOF'` form) lives in
-the `AGENTS.md` Release Process section -- treat that file as the source of
-truth.
+Follow [RELEASE.md](RELEASE.md). It is the only description of the release steps, the
+container rehearsal (`scripts/pre-tag-check.sh`) and the dry run on GitHub.
 
 ## Next Steps
 
@@ -363,7 +335,9 @@ truth.
 - `docs/SCRIPTING.md` -- the `status` / `inbox` JSON contracts (pinned by `tests/status_cli.rs` and `tests/inbox_cli.rs`).
 - `docs/TESTING.md` -- test suite layout and how to run it.
 - `docs/DRIVER-SANDBOX.md` -- the sandboxed driver launcher.
-- `docs/GSD-CORE-SYNC.md` -- how the tracked gsd-core baseline is synced.
+- `docs/RELEASE.md` -- the release procedure, step by step.
+- `docs/GSD-CORE-SYNC.md` -- how the tracked gsd-core baseline is synced; older deltas and
+  finished follow-ups are in `docs/GSD-CORE-SYNC-ARCHIVE.md`.
 - `CONTRIBUTING.md` -- external-contributor flow.
 - `README.md` -- end-user installation and feature overview.
-- `AGENTS.md` -- GSD workflow conventions and the canonical release procedure.
+- `AGENTS.md` -- the rules for agents: constraints, commands and what the guard tests want.

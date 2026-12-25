@@ -88,7 +88,7 @@ sha2 = "0.11.0"
 # The declined alternative was a checked-in generated table. Declined because
 # the generator needs network access at generation time and the table is one
 # more artifact that stales silently; a crate stales visibly and refreshes under
-# the release process's existing `cargo update` (AGENTS.md, step 2).
+# the release process's existing `cargo update` (docs/RELEASE.md, step 2).
 #
 # WHY TWO CRATES — this is the whole point, not redundancy. The production class
 # reads `icu_properties` and the exhaustive sweep's oracle in `src/text.rs`'s
