@@ -43,7 +43,9 @@ A sandboxed launch (`bwrap` inside a `systemd-run --user --scope` unit) gives th
 - **Read-only planted-file paths** inside the project (see [Planted-file guard](#planted-file-guard)).
 
 A launch on a host that cannot do this is refused unless you pick **Launch UNSANDBOXED** (or pass
-`--unsandboxed`), which asks a second time and lists what the run would lack.
+`--unsandboxed`), which asks a second time and lists what the run would lack. A project whose git
+directory lies outside its folder, such as a submodule checkout, is refused as well: the sandbox
+shows the agent only the project folder, so it could not commit. Launch from a normal clone.
 
 ## Relocated host directories
 

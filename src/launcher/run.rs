@@ -325,6 +325,41 @@ fn preflight_direction(run_dir: &Path) -> Result<(), LauncherError> {
     Ok(())
 }
 
+/// Refuse a sandboxed launch of a project whose git directory lies outside it.
+///
+/// The sandbox binds the project and nothing else read-write, so in a submodule checkout
+/// (whose `.git` is a file that names a folder of the parent repository) every git
+/// command of the driver would fail and the paid run could commit nothing. A `.git` file
+/// or symlink that stays inside the project works. A project without a `.git` of its own
+/// passes.
+///
+/// `project` must be canonical.
+fn check_git_dir(project: &Path) -> Result<(), LauncherError> {
+    let refuse = |reason: &str| {
+        Err(LauncherError::InvalidRun {
+            detail: format!(
+                "{reason}; the sandbox shows the driver only the project, so it could not \
+                 commit. Launch from a normal clone"
+            ),
+        })
+    };
+    let dot_git = project.join(".git");
+    let git_dir = match fs::symlink_metadata(&dot_git) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_error("look at the project's .git", e)),
+        Ok(meta) if meta.is_file() => planted::gitfile_target(&dot_git),
+        Ok(_) => Some(dot_git),
+    };
+    match git_dir.and_then(|dir| fs::canonicalize(dir).ok()) {
+        Some(dir) if !dir.is_dir() => refuse("the .git of this project names no git directory"),
+        Some(dir) if dir.starts_with(project) => Ok(()),
+        Some(_) => {
+            refuse("the git directory of this project lies outside it (as in a submodule checkout)")
+        }
+        None => refuse("the git directory that the .git of this project names cannot be found"),
+    }
+}
+
 /// The prompt this launch runs (D-04): the embedded `driver-prompt/X.Y.Z` when no
 /// `--prompt-file` was given, otherwise that file's text under a `custom:<sha8>`
 /// version. The source, not the content, decides the version: a file holding the
@@ -637,6 +672,9 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
     preflight_direction(&run_dir)?;
     let project = fs::canonicalize(&opts.project)
         .map_err(|e| io_error(&format!("project {}", opts.project.display()), e))?;
+    if !opts.unsandboxed {
+        check_git_dir(&project)?;
+    }
     check_limits(&opts)?;
 
     // Before the lock: a token refusal or an unreadable prompt writes nothing.
@@ -1469,6 +1507,9 @@ pub fn launch_detached(opts: &LaunchOptions, config: Option<&Path>) -> Result<u3
     preflight_direction(&run_dir)?;
     let project = fs::canonicalize(&opts.project)
         .map_err(|e| io_error(&format!("project {}", opts.project.display()), e))?;
+    if !opts.unsandboxed {
+        check_git_dir(&project)?;
+    }
     check_limits(opts)?;
     // The daemon's working directory is `/`, so a prompt file is made absolute and
     // checked here, in the caller's terminal; the daemon re-reads the same canonical
@@ -1969,6 +2010,54 @@ mod tests {
             Ok(()),
             "a refused state.json counts as no recorded time"
         );
+    }
+
+    #[test]
+    fn only_a_git_directory_inside_the_project_can_be_sandboxed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        fs::create_dir(base.join("sibling")).unwrap();
+        let project = |name: &str| {
+            let dir = base.join(name);
+            fs::create_dir(&dir).unwrap();
+            dir
+        };
+        let with_gitfile = |name: &str, text: &str| {
+            let dir = project(name);
+            fs::write(dir.join(".git"), text).unwrap();
+            dir
+        };
+
+        let plain = project("plain");
+        assert_eq!(check_git_dir(&plain), Ok(()), "no .git");
+        fs::create_dir(plain.join(".git")).unwrap();
+        assert_eq!(check_git_dir(&plain), Ok(()), "a .git directory");
+        let bare = with_gitfile("bare", "gitdir: ./.bare\n");
+        fs::create_dir(bare.join(".bare")).unwrap();
+        assert_eq!(check_git_dir(&bare), Ok(()), "a git directory inside");
+
+        let linked = project("linked");
+        std::os::unix::fs::symlink(base.join("sibling"), linked.join(".git")).unwrap();
+        for (refused, why) in [
+            (with_gitfile("submodule", "gitdir: ../sibling\n"), "outside"),
+            (linked, "outside"),
+            (
+                with_gitfile("missing", "gitdir: ./gone\n"),
+                "cannot be found",
+            ),
+            (with_gitfile("other", "something else\n"), "cannot be found"),
+            (with_gitfile("file", "gitdir: ./.git\n"), "no git directory"),
+        ] {
+            match check_git_dir(&refused) {
+                Err(LauncherError::InvalidRun { detail }) => {
+                    assert!(detail.contains(why), "{}: {detail}", refused.display());
+                    assert!(detail.contains("git directory"), "{detail}");
+                    assert!(detail.contains("clone"), "{detail}");
+                    assert!(detail.len() < 300, "the TUI cuts it: {detail}");
+                }
+                other => panic!("{}: {other:?}", refused.display()),
+            }
+        }
     }
 
     fn stream(lines: &[&str]) -> (tempfile::TempDir, PathBuf) {

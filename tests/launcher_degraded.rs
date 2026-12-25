@@ -143,6 +143,39 @@ fn launch_refuses_when_the_user_manager_is_offline() {
     assert!(err.contains("--unsandboxed"), "{err}");
 }
 
+/// A submodule checkout: the project's `.git` is a file that names a folder outside it.
+/// The sandbox shows the driver only the project, so git would fail on every command.
+#[test]
+fn a_project_whose_git_directory_lies_outside_is_refused_unless_unsandboxed() {
+    let fx = Fixture::new();
+    fx.write_scenario(WELL_MANNERED_SCENARIO);
+    let git_dir = fx.scratch.path().join("super.git/modules/p28");
+    fs::create_dir_all(&git_dir).unwrap();
+    fs::write(
+        fx.project().join(".git"),
+        format!("gitdir: {}\n", git_dir.display()),
+    )
+    .unwrap();
+    let before = snapshot(&fx.run_dir);
+
+    for out in [
+        fx.launch(&[]),
+        fx.launch_command_raw(launcher_support::ALIAS, RUN_ID, &[])
+            .output()
+            .expect("spawn"),
+    ] {
+        assert_refused_cleanly(&fx, &before, &out);
+        let err = stderr(&out);
+        assert!(err.contains("git directory"), "names the reason: {err}");
+        assert!(err.contains("clone"), "names the way out: {err}");
+        assert_eq!(fx.shim_log(), "", "no probe was started");
+    }
+
+    let out = fx.launch(&["--unsandboxed"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(fx.log().contains("RUN | launch | n=1 | mode=degraded"));
+}
+
 #[test]
 fn a_degraded_user_manager_is_usable() {
     // `degraded` exits 1 and is still a manager that can run a scope (RESEARCH §2).

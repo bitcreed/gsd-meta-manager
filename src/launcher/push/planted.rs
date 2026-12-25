@@ -1070,7 +1070,7 @@ fn base_name(path: &str) -> &str {
 }
 
 /// The directory a `gitdir: <path>` file names, or `None` for anything else.
-fn gitfile_target(file: &Path) -> Option<PathBuf> {
+pub(crate) fn gitfile_target(file: &Path) -> Option<PathBuf> {
     let text = read_pointer(file)?;
     let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
     if target.is_empty() {
