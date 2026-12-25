@@ -642,6 +642,13 @@ pub struct ArchivedCounts {
     pub decide: usize,
 }
 
+impl ArchivedCounts {
+    /// Every archived item, in all four lanes: what `Old debt` counts.
+    pub fn total(&self) -> usize {
+        self.test + self.blocked + self.fix + self.decide
+    }
+}
+
 /// The phases that hold each lane's counted work (the §3.2 header lists them; they are
 /// not emitted in JSON).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

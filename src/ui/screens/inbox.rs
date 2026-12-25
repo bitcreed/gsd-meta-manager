@@ -1482,10 +1482,7 @@ fn fold_totals(ctx: &AppContext) -> FoldTotals {
         let Some(digest) = ctx.owner_digest(alias) else {
             continue;
         };
-        let old = digest.archived.test
-            + digest.archived.blocked
-            + digest.archived.fix
-            + digest.archived.decide;
+        let old = digest.archived.total();
         totals.old_debt += old;
         totals.old_projects += usize::from(old > 0);
         totals.old_unit_items |= digest.archived.decide > 0;

@@ -690,14 +690,7 @@ pub(crate) fn inbox_sources(digest: &OwnerDigest, fold_days: u32) -> (Vec<RowSrc
                 half.push(RowSrc::single(&entry.parts[0]));
             }
         }
-        half.sort_by_key(|src| {
-            let g = &src.group;
-            (
-                g.lane.order(),
-                u8::from(g.lane == Lane::Test && !g.closes_phase),
-                u8::from(g.workstream.is_some()),
-            )
-        });
+        half.sort_by_key(current_order_key);
     }
     let [rows, folded] = halves;
     (rows, folded)
@@ -759,18 +752,14 @@ pub(crate) fn acknowledged_sources(digest: &OwnerDigest) -> Vec<RowSrc> {
 /// debt or acknowledged): one for a group, several for a BLOCKED aggregate. Empty
 /// for an identity that has vanished.
 pub(crate) fn files_for(digest: &OwnerDigest, key: &GroupKey) -> Vec<String> {
-    current_sources(digest)
-        .into_iter()
-        .chain(old_debt_sources(digest))
-        .chain(acknowledged_sources(digest))
-        .find(|src| src.key == *key)
+    row_src_for(digest, key)
         .map(|src| src.files)
         .unwrap_or_default()
 }
 
 /// Archived plus acknowledged totals behind the Old debt fold (matches the CLI).
 fn old_debt_total(digest: &OwnerDigest) -> usize {
-    digest.archived.test + digest.archived.blocked + digest.archived.fix + digest.archived.decide
+    digest.archived.total()
 }
 
 /// The selectable folds (D-19): Old debt when it has content, Acknowledged when
@@ -1466,22 +1455,11 @@ pub(crate) fn sub_stop_line(model: &BlockModel, key: &GroupKey, stop: &SubStop) 
 }
 
 /// The sub-stops of an expanded inbox row, in drawn order: a row with fewer than
-/// two parts lists its checks, then one file line per non-empty file; a merged
-/// row lists, per part, its file line and then that part's first [`MAX_ITEMS`]
+/// two parts has those of an Owner block row ([`row_sub_stops`]); a merged row lists, per part, its file line and then that part's first [`MAX_ITEMS`]
 /// checks. Exactly the stops [`inbox_expansion_lines_mapped`] draws.
 pub(crate) fn inbox_sub_stops(src: &RowSrc) -> Vec<SubStop> {
     if src.parts.len() < 2 {
-        return inbox_item_ids(src)
-            .into_iter()
-            .map(SubStop::Item)
-            .chain(
-                src.files
-                    .iter()
-                    .filter(|f| !f.is_empty())
-                    .cloned()
-                    .map(SubStop::File),
-            )
-            .collect();
+        return row_sub_stops(src);
     }
     src.parts
         .iter()
@@ -2395,6 +2373,17 @@ mod tests {
             ]
         );
         assert!(group_for(&digest, &aggregate).is_none());
+    }
+
+    #[test]
+    fn the_archived_total_adds_every_lane() {
+        let counts = crate::state_reader::owner_items::ArchivedCounts {
+            test: 1,
+            blocked: 20,
+            fix: 300,
+            decide: 4000,
+        };
+        assert_eq!(counts.total(), 4321);
     }
 
     #[test]
