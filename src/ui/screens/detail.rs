@@ -18154,8 +18154,13 @@ fn mutate_config_entry(
                 }
                 "subagent_timeout" => {
                     let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.subagent_timeout.unwrap_or(0);
-                    wf.subagent_timeout = Some(if current >= 600 { 60 } else { current + 30 });
+                    // Milliseconds, a minute at a time.
+                    let current = wf.subagent_timeout.unwrap_or(300_000);
+                    wf.subagent_timeout = Some(if (60_000..1_800_000).contains(&current) {
+                        current + 60_000
+                    } else {
+                        60_000
+                    });
                     true
                 }
                 "graphify_build_timeout" => {
@@ -18297,7 +18302,7 @@ fn mutate_config_entry(
                     let h = config.hooks.get_or_insert_with(HooksConfig::default);
                     let current = h.context_critical_threshold.unwrap_or(0);
                     h.context_critical_threshold =
-                        Some(if current >= 20 { 5 } else { current + 5 });
+                        Some(if current >= 25 { 5 } else { current + 5 });
                     true
                 }
                 "context_window" => {
@@ -21231,6 +21236,96 @@ mod tests {
                  pass-through row"
             );
         }
+    }
+
+    /// `{"workflow":{"subagent_timeout":7}}` for the row `subagent_timeout` and 7.
+    fn config_with_number(key: &str, value: u64) -> crate::state_reader::config_json::GsdConfig {
+        let path = crate::config_apply::row_path(key);
+        let json = path.rsplit('.').fold(
+            serde_json::json!(value),
+            |inner, name| serde_json::json!({ name: inner }),
+        );
+        crate::state_reader::config_json::parse_gsd_config(&json.to_string()).unwrap()
+    }
+
+    /// The number one Enter on the row leaves in the file.
+    fn stepped(config: &mut crate::state_reader::config_json::GsdConfig, key: &str) -> u64 {
+        assert!(
+            mutate_config_entry(config, key, &ConfigValueKind::Integer),
+            "{key} does not step"
+        );
+        let path = crate::config_apply::row_path(key).replace('.', "/");
+        serde_json::to_value(&*config)
+            .unwrap()
+            .pointer(&format!("/{path}"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_else(|| panic!("{key} holds no whole number"))
+    }
+
+    #[test]
+    fn subagent_timeout_steps_in_milliseconds() {
+        const KEY: &str = "subagent_timeout";
+        let mut unset = crate::state_reader::config_json::GsdConfig::default();
+        assert_eq!(stepped(&mut unset, KEY), 360_000, "unset");
+        for (from, to) in [
+            (0, 60_000),
+            (30, 60_000),
+            (60, 60_000),
+            (300_000, 360_000),
+            (1_800_000, 60_000),
+            (4_000_000, 60_000),
+        ] {
+            let mut config = config_with_number(KEY, from);
+            assert_eq!(stepped(&mut config, KEY), to, "from {from}");
+        }
+        let mut config = config_with_number(KEY, 60_000);
+        let cycle: Vec<u64> = (0..40).map(|_| stepped(&mut config, KEY)).collect();
+        assert!(cycle.contains(&300_000), "{cycle:?}");
+        assert!(cycle.iter().all(|ms| *ms >= 60_000), "{cycle:?}");
+    }
+
+    /// A step in the wrong unit leaves this range.
+    #[test]
+    fn one_step_from_the_built_in_default_stays_in_range() {
+        let unset = crate::state_reader::config_json::GsdConfig::default();
+        let mut checked = 0;
+        for entry in build_defaults_entries(&unset) {
+            let key = entry.key.as_ref();
+            let Some(default) = entry
+                .builtin_default
+                .filter(|_| matches!(entry.kind.editable(), ConfigValueKind::Integer))
+            else {
+                continue;
+            };
+            let default: u64 = default.parse().unwrap();
+            for mut config in [unset.clone(), config_with_number(key, default)] {
+                let to = stepped(&mut config, key);
+                assert!(
+                    to * 10 >= default && to <= default * 10,
+                    "{key} steps from {default} to {to}"
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked >= 10, "only {checked} rows have a default");
+    }
+
+    /// Every number the row can hold after repeated Enter, from unset.
+    fn cycle_of(key: &str) -> std::collections::BTreeSet<u64> {
+        let mut config = crate::state_reader::config_json::GsdConfig::default();
+        (0..100).map(|_| stepped(&mut config, key)).collect()
+    }
+
+    /// GSD wants the critical threshold below the warning one, and its default is 25.
+    #[test]
+    fn the_critical_threshold_reaches_its_default_and_stays_below_every_warning() {
+        let critical = cycle_of("hooks.context_critical_threshold");
+        let warning = cycle_of("hooks.context_warning_threshold");
+        assert!(critical.contains(&25), "{critical:?}");
+        assert!(
+            critical.last() < warning.first(),
+            "{critical:?} {warning:?}"
+        );
     }
 
     /// Every re-synced key that is editable at all is editable through the arm
