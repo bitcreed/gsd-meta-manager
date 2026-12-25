@@ -7101,6 +7101,7 @@ impl DetailScreen {
                             );
                         }
                     } else {
+                        let name = shown(key.as_ref());
                         return persist_active_config(
                             ctx,
                             &self.alias,
@@ -7111,7 +7112,14 @@ impl DetailScreen {
                                     set_string_value(c, key.as_ref(), &buffer)
                                 }
                             },
-                            |_, _| None,
+                            // Of the text rows only the autopause commands refuse a text.
+                            move |outcome, _| {
+                                (outcome == PersistOutcome::NotApplied).then(|| {
+                                    format!(
+                                        "{name} not saved: blank, over 4096 characters or contains NUL"
+                                    )
+                                })
+                            },
                         );
                     }
                 }
@@ -28281,6 +28289,41 @@ mod tests {
         for malformed in [r#"{"parallelization":5}"#, r#"{"parallelization":[1]}"#] {
             assert_eq!(default_of(malformed, "parallelization.enabled"), None);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rejected_autopause_command_says_why() {
+        use crate::state_reader::config_json::parse_gsd_config;
+        use crate::ui::screens::{DefaultsEditTarget, EditBuffer};
+        const KEY: &str = "autopause.guard_command";
+        let (mut ctx, mut screen, home_td) = global_save_fixture();
+        let file = home_td.path().join(".gsd/defaults.json");
+        let before = std::fs::read(&file).unwrap();
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.defaults_edit_target = DefaultsEditTarget::Global;
+        cache.defaults_user_config = parse_gsd_config(r#"{"commit_docs":true}"#);
+        cache.defaults_selected = entries_for_cache(cache)
+            .iter()
+            .position(|e| e.key.as_ref() == KEY)
+            .unwrap();
+        let mut save = |text: String| {
+            press(&mut screen, &mut ctx, KeyCode::Enter);
+            let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+            assert!(cache.defaults_editing.is_some(), "the prompt is open");
+            cache.defaults_text_buffer = EditBuffer::seed_from_untrusted_source(text);
+            press(&mut screen, &mut ctx, KeyCode::Enter);
+            status_text(&ctx)
+        };
+        for text in ["   ".to_string(), "a\0b".to_string(), "x".repeat(4097)] {
+            assert_eq!(
+                save(text),
+                format!("{KEY} not saved: blank, over 4096 characters or contains NUL")
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+        }
+        assert_eq!(save("x".repeat(4096)), "Defaults saved");
+        assert_ne!(std::fs::read(&file).unwrap(), before);
     }
 
     fn sparse_gsd_config() -> crate::state_reader::config_json::GsdConfig {
