@@ -35,6 +35,11 @@
 #                               (point it at a name that does not exist).
 #   PRE_TAG_CHECK_IN_CONTAINER  set by the dispatch on the INNER run. Asking
 #                               for --container while it is set is a hard error.
+#   PRE_TAG_LOG_DIR             set by the dispatch on the INNER run: the host folder,
+#                               mounted at its own path, that the gate logs go into,
+#                               since the container's own /tmp is gone afterwards. It
+#                               is not TMPDIR, because the tests would then put their
+#                               temp folders on that mount.
 #   PRE_TAG_CONTAINER_CACHE_MAX_GB
 #                               cap on EACH cache volume, in decimal GB (10^9
 #                               bytes, as `docker system df` reports). Default
@@ -756,6 +761,25 @@ fi
 	# release.yml exports it into that job.
 	# It also stops debug/incremental (3.5 GB measured) from regrowing.
 	#
+	# The log folder has the same path inside and outside, so the path that the inner
+	# summary prints is right on the host too.
+	if ! CONTAINER_LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pre-tag-check.XXXXXXXX") ||
+		! CONTAINER_LOG_DIR=$(cd -- "$CONTAINER_LOG_DIR" && pwd); then
+		echo "$RULE" >&2
+		echo "HARD ERROR: could not create a folder for the gate logs." >&2
+		echo "THIS RUN HAS CERTIFIED NOTHING. No gate ran." >&2
+		echo "$RULE" >&2
+		exit 1
+	fi
+	print_container_logs() {
+		# rmdir removes only an empty folder.
+		if rmdir -- "$CONTAINER_LOG_DIR" 2>/dev/null; then
+			echo "  gate logs: none were written to the host"
+		else
+			echo "  gate logs: $CONTAINER_LOG_DIR"
+		fi
+	}
+
 	# STOPPABLE. bash is PID 1 in the container and ignores the signals the client
 	# passes on. A trap around a client in the foreground is not enough, because bash
 	# runs a trap only after that client has ended; an init process (--init) is not
@@ -786,6 +810,7 @@ fi
 			echo "  The container could NOT be stopped and may still be running. Remove it with:"
 			echo "      $RUNTIME rm -f $CONTAINER_RUN_NAME"
 		fi
+		print_container_logs
 		echo "$RULE"
 		exit "$2"
 	}
@@ -800,6 +825,8 @@ fi
 		-e CARGO_TARGET_DIR=/cargo-target \
 		-e CARGO_HOME=/cargo-home \
 		-e PRE_TAG_CHECK_IN_CONTAINER=1 \
+		-e PRE_TAG_LOG_DIR="$CONTAINER_LOG_DIR" \
+		-v "$CONTAINER_LOG_DIR:$CONTAINER_LOG_DIR" \
 		-v "$CONTAINER_REPO_ROOT:/work" \
 		-w /work \
 		-v "$CONTAINER_TARGET_VOL:/cargo-target" \
@@ -827,6 +854,7 @@ fi
 	echo "!!! CONTAINER MODE — inner run exited $CONTAINER_RC !!!"
 	echo "  The summary above is the inner run's. This process ran no gates of its"
 	echo "  own and propagates that status verbatim."
+	print_container_logs
 	echo "$RULE"
 	exit "$CONTAINER_RC"
 fi
@@ -891,7 +919,14 @@ print_summary() {
 
 trap 'rc=$?; print_summary; exit "$rc"' EXIT
 
-LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pre-tag-check.XXXXXXXX")
+if [ -n "${PRE_TAG_LOG_DIR:-}" ] && [ -d "$PRE_TAG_LOG_DIR" ] && [ -w "$PRE_TAG_LOG_DIR" ]; then
+	LOG_DIR="$PRE_TAG_LOG_DIR"
+else
+	# A rootless runtime may map the uid to one that cannot write to the host folder.
+	[ -z "${PRE_TAG_LOG_DIR:-}" ] ||
+		echo "PRE_TAG_LOG_DIR ($PRE_TAG_LOG_DIR) is not writable; the gate logs stay in the container."
+	LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pre-tag-check.XXXXXXXX")
+fi
 echo "Gate logs will be written under: $LOG_DIR"
 echo
 

@@ -67,6 +67,8 @@ runner, provisions the GSD conformance oracle in it with the same
 `scripts/install-conformance-oracle.sh` that the publish job calls, and runs the gates there. It
 needs `docker` or `podman` (`PRE_TAG_CONTAINER_RUNTIME` forces one) and fails when neither is
 usable; it never falls back to a local run.
+The gate logs are kept in a folder on the host, whose path is printed at the end. Ctrl-C stops the
+container as well. A new run is refused while the container of an earlier one still exists.
 
 **Why a bare `./scripts/pre-tag-check.sh vX.Y.Z` cannot certify the publish job.** It runs the
 same seven gates on your machine, which has GSD installed and another git than the runner. The

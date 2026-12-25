@@ -277,7 +277,10 @@ fn stopping_a_container_run_stops_its_container() {
         assert!(!bench.container_is_running(), "{context}");
         assert!(ended.text.contains("CERTIFIED NOTHING"), "{context}");
         assert!(
-            !bench.calls().iter().any(|c| c.contains("prep-script report")),
+            !bench
+                .calls()
+                .iter()
+                .any(|c| c.contains("prep-script report")),
             "a stopped run measures nothing: {context}"
         );
         assert_eq!(bench.log_folders(), Vec::<PathBuf>::new(), "{context}");
@@ -306,7 +309,12 @@ fn a_run_whose_output_is_closed_still_stops_its_container() {
     kill_process_group(run.pid(), Signal::INT).unwrap();
 
     let ended = run.finish();
-    assert_eq!(ended.status.code(), Some(130), "{:?}", ended.status.signal());
+    assert_eq!(
+        ended.status.code(),
+        Some(130),
+        "{:?}",
+        ended.status.signal()
+    );
     assert!(!bench.container_is_running(), "{:?}", bench.calls());
 }
 
@@ -350,4 +358,34 @@ fn a_container_run_is_refused_while_another_one_is_there() {
             assert!(!bench.called(changing), "{changing}: {context}");
         }
     }
+}
+
+#[test]
+fn the_gate_logs_of_a_container_run_are_on_the_host() {
+    let bench = Bench::new();
+    bench.switch("writes-log");
+    let ended = bench.run(&["--container"]);
+
+    let context = format!("{:?}:\n{}", bench.calls(), ended.text);
+    assert_eq!(ended.status.code(), Some(1), "{context}");
+    let folders = bench.log_folders();
+    assert_eq!(folders.len(), 1, "{context}");
+    let folder = folders[0].display();
+    assert!(folders[0].join("gate4-test.log").is_file(), "{context}");
+    let printed = format!("gate logs: {folder}");
+    assert!(ended.text.contains(&printed), "{context}");
+
+    let calls = bench.calls();
+    let gate_run = calls.iter().find(|c| c.contains(" -w /work ")).unwrap();
+    assert!(
+        gate_run.contains(&format!(" -v {folder}:{folder} ")),
+        "{context}"
+    );
+    assert!(!gate_run.contains("TMPDIR"), "{context}");
+
+    let silent = Bench::new();
+    let ended = silent.run(&["--container"]);
+    assert_eq!(ended.status.code(), Some(0), "{}", ended.text);
+    assert!(ended.text.contains("gate logs: none"), "{}", ended.text);
+    assert_eq!(silent.log_folders(), Vec::<PathBuf>::new());
 }
