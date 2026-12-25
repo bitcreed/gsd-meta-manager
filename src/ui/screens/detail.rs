@@ -15732,7 +15732,9 @@ fn active_config_mut(
     }
 }
 
-/// Put the Config tab's cursor on the row `key`.
+/// Put the Config tab's cursor on the row `key`. Its caller's tests run only where
+/// gsd-tools does.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg(test)]
 pub(super) fn select_config_row(cache: &mut super::ProjectViewCache, key: &str) {
     let rows = entries_for_cache(cache);
