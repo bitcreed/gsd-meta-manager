@@ -16143,11 +16143,7 @@ pub(crate) fn run_config_calls(
     use crate::bounded_output::BoundedFailure as F;
     use crate::state_reader::config_secrets::is_secret_key;
     let Some(launcher) = owner_actions::resolve_launcher() else {
-        return Err((
-            0,
-            "gsd-tools.cjs not found. Install: npx -y @opengsd/gsd-core@latest --claude --local"
-                .to_string(),
-        ));
+        return Err((0, owner_actions::GSD_TOOLS_NOT_FOUND.to_string()));
     };
     if launcher.program == "node"
         && !owner_actions::on_path(std::env::var_os("PATH").as_deref(), "node")
@@ -29454,10 +29450,9 @@ mod tests {
         let before = std::fs::read(root.join(".planning/config.json")).unwrap();
         owner_actions::force_launcher(None);
         flip_commit_docs(&mut screen, &mut ctx);
-        let status = status_text(&ctx);
-        assert!(
-            status.starts_with("Config NOT saved: gsd-tools.cjs not found"),
-            "{status}"
+        assert_eq!(
+            status_text(&ctx),
+            format!("Config NOT saved: {}", owner_actions::GSD_TOOLS_NOT_FOUND)
         );
         assert_eq!(
             std::fs::read(root.join(".planning/config.json")).unwrap(),

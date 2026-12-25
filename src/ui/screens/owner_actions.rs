@@ -862,8 +862,28 @@ pub(crate) fn copy_text(
         .iter()
         .flat_map(|group| crate::inbox::group_checklist(alias, convention, group))
         .collect();
-    finish_copy_text(lines)
+    finish_copy_text(lines, &list_command(groups))
 }
+
+/// The command that prints `groups` in a terminal: `inbox --all` lists every lane, and
+/// archived or acknowledged work only when it is asked for.
+fn list_command(groups: &[OwnerGroup]) -> String {
+    let archived = groups
+        .iter()
+        .any(|group| matches!(group.scope, Scope::Archived { .. }));
+    let acknowledged = groups.iter().any(|group| group.acknowledged);
+    let include: Vec<&str> = [(archived, "archived"), (acknowledged, "acknowledged")]
+        .into_iter()
+        .filter_map(|(any, word)| any.then_some(word))
+        .collect();
+    if include.is_empty() {
+        LIST_ALL.to_owned()
+    } else {
+        format!("{LIST_ALL} --include {}", include.join(","))
+    }
+}
+
+const LIST_ALL: &str = "gsd-meta-manager inbox --all";
 
 /// The text `y` copies for one inbox entry (38, D-08): the lines `inbox ALIAS`
 /// prints for it (`inbox::entry_checklist`), so a merged row copies every file's
@@ -873,7 +893,10 @@ pub(crate) fn copy_entry_text(
     convention: PhaseIdConvention,
     entry: &crate::state_reader::owner_items::TriageEntry,
 ) -> Result<(String, usize), String> {
-    finish_copy_text(crate::inbox::entry_checklist(alias, convention, entry))
+    finish_copy_text(
+        crate::inbox::entry_checklist(alias, convention, entry),
+        &list_command(&entry.parts),
+    )
 }
 
 /// The Old debt checklist: the `OLD DEBT` heading and every archived group of
@@ -903,10 +926,12 @@ pub(crate) fn old_debt_text(
     if lines.is_empty() {
         return Err("Nothing to copy: no old debt is listed".to_owned());
     }
-    finish_copy_text(lines)
+    finish_copy_text(lines, &format!("{LIST_ALL} --include archived"))
 }
 
-fn finish_copy_text(lines: Vec<String>) -> Result<(String, usize), String> {
+/// `lines` as the text to copy, or the refusal over 64 KiB, which names `command`: what
+/// lists the same in a terminal.
+fn finish_copy_text(lines: Vec<String>, command: &str) -> Result<(String, usize), String> {
     if lines.is_empty() {
         return Err("Nothing to copy: the group is no longer listed".to_owned());
     }
@@ -914,7 +939,7 @@ fn finish_copy_text(lines: Vec<String>) -> Result<(String, usize), String> {
     text.push('\n');
     if text.len() > crate::clipboard::MAX_COPY_BYTES {
         return Err(format!(
-            "Too large to copy ({} KiB): narrow the lane with 1-4",
+            "Too large to copy ({} KiB): run {command} in a terminal",
             text.len().div_ceil(1024)
         ));
     }
@@ -1080,6 +1105,11 @@ pub(crate) fn test_launcher() -> GsdToolsCmd {
     }
 }
 
+/// What a missing [`resolve_launcher`] is reported as. It searches the user's own install
+/// only, so the advice is a global one.
+pub(crate) const GSD_TOOLS_NOT_FOUND: &str = "gsd-tools not found in your user install (a \
+     project's own copy is not used). Install: npx -y @opengsd/gsd-core@latest --claude --global";
+
 /// The launcher the acknowledge writer runs: the user's own gsd-core install
 /// only, never one the registered project ships (WR-05: the project is untrusted
 /// input, and the child runs with the TUI's environment). The Config tab's
@@ -1153,10 +1183,7 @@ pub(crate) fn ack_request(
             with_workstream_set?;
         }
         phase_dir_is_unique(&cwd, &target)?;
-        let launcher = resolve_launcher().ok_or_else(|| {
-            "gsd-tools.cjs not found. Install: npx -y @opengsd/gsd-core@latest --claude --local"
-                .to_owned()
-        })?;
+        let launcher = resolve_launcher().ok_or_else(|| GSD_TOOLS_NOT_FOUND.to_owned())?;
         if launcher.program == "node" && !on_path(std::env::var_os("PATH").as_deref(), "node") {
             return Err("Cannot acknowledge: node not found on PATH".to_owned());
         }
@@ -2378,7 +2405,7 @@ mod tests {
         force_launcher(None);
         assert_eq!(
             ack_request_now(&ctx, "alder-api", &g).err().as_deref(),
-            Some("gsd-tools.cjs not found. Install: npx -y @opengsd/gsd-core@latest --claude --local")
+            Some(GSD_TOOLS_NOT_FOUND)
         );
         assert_eq!(
             ack_request_now(&ctx, "nobody", &g).err().as_deref(),
@@ -2721,17 +2748,51 @@ mod tests {
         g.items = (0..2000)
             .map(|i| item(&format!("check number {i:04} {}", "x".repeat(60))))
             .collect();
-        let message = copy_text("p", PhaseIdConvention::Legacy, &[g]).expect_err("over 64 KiB");
-        assert!(
-            message.starts_with("Too large to copy (")
-                && message.ends_with(" KiB): narrow the lane with 1-4"),
-            "{message}"
+        let refusal = |g: &OwnerGroup| {
+            copy_text("p", PhaseIdConvention::Legacy, std::slice::from_ref(g))
+                .expect_err("over 64 KiB")
+        };
+        let ends = |message: String, end: &str| {
+            assert!(
+                message.starts_with("Too large to copy (") && message.ends_with(end),
+                "{message}"
+            );
+        };
+        ends(
+            refusal(&g),
+            " KiB): run gsd-meta-manager inbox --all in a terminal",
+        );
+        // What `inbox` lists only on request is asked for.
+        let mut acknowledged = g.clone();
+        acknowledged.acknowledged = true;
+        ends(
+            refusal(&acknowledged),
+            "inbox --all --include acknowledged in a terminal",
+        );
+        g.scope = Scope::Archived {
+            label: "v1.0".to_owned(),
+            rank: 0,
+        };
+        let archived = "inbox --all --include archived in a terminal";
+        ends(refusal(&g), archived);
+        let mut ctx = ctx_with_aliases(&["alder-api"]);
+        ctx.owner_digests.insert(
+            "alder-api".to_owned(),
+            OwnerDigest {
+                groups: vec![g],
+                ..OwnerDigest::default()
+            },
+        );
+        ends(
+            old_debt_text(&ctx, None).expect_err("over 64 KiB"),
+            archived,
         );
         // IN-05: one byte over the limit never prints as the limit itself.
-        let just_over = finish_copy_text(vec!["x".repeat(crate::clipboard::MAX_COPY_BYTES)]);
+        let just_over =
+            finish_copy_text(vec!["x".repeat(crate::clipboard::MAX_COPY_BYTES)], "this");
         assert_eq!(
             just_over,
-            Err("Too large to copy (65 KiB): narrow the lane with 1-4".to_owned())
+            Err("Too large to copy (65 KiB): run this in a terminal".to_owned())
         );
         force_clipboard(None);
         assert!(seam_ran().is_empty(), "nothing was sent");
