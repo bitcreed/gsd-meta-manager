@@ -4,7 +4,7 @@
   "created_at": "2026-12-24T19:01:41.862Z",
   "options": {},
   "base_revision": "dcded044e2a83003ec0017846b2ee0210400ded3",
-  "head_revision": "65e40d9e1c34e57b81e2f5e4f0002f70e4404e0c",
+  "head_revision": "2d71427e69389c30cd6e2d9979f8f6e8bd122846",
   "items": [
     {
       "quick_id": "261224-jhf",
@@ -90,7 +90,7 @@
       "quick_id": "261224-jhj",
       "client_id": null,
       "description": "Fix the 18 verified review findings in src (review findings set 06)",
-      "status": "pending",
+      "status": "complete",
       "depends_on": [],
       "planned_files": [],
       "directory": null,
@@ -99,7 +99,7 @@
       "dispatched_branch": null,
       "dispatched_base": null,
       "wave": 0,
-      "commit": null,
+      "commit": "2d71427e",
       "failure_reason": null,
       "planned": false,
       "merged": false,
