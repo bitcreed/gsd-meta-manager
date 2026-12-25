@@ -255,15 +255,50 @@ pub fn plan_config_set(
         key: String::new(),
         reason: RefusalReason::Serialize,
     };
+    let cleared_nulls = before
+        .explicit_nulls
+        .iter()
+        .filter(|path| !after.explicit_nulls.contains(path));
     let before = serde_json::to_value(before).map_err(|_| serialize_refusal())?;
     let after = serde_json::to_value(after).map_err(|_| serialize_refusal())?;
     let mut calls = Vec::new();
     let mut path = Vec::new();
     walk(&mut path, Some(&before), Some(&after), &mut calls)?;
+    for null in cleared_nulls {
+        clear_null(null, &after, &mut calls)?;
+    }
     Ok(calls)
 }
 
-/// `null` and absent are the same thing to the planner.
+/// Add the call that takes the `null` at the dotted path `null` out of the file, unless a
+/// call in `out` already writes there or the key has a value now.
+fn clear_null(
+    null: &str,
+    after: &Value,
+    out: &mut Vec<ConfigSetCall>,
+) -> Result<(), ConfigSetRefusal> {
+    let whole = ATOMIC_KEYS
+        .iter()
+        .find(|key| null.split('.').next() == Some(**key));
+    let key = whole.copied().unwrap_or(null);
+    if out.iter().any(|call| call.key() == key) {
+        return Ok(());
+    }
+    let path: Vec<String> = key.split('.').map(str::to_owned).collect();
+    let value = present(path.iter().try_fold(after, |at, name| at.get(name)));
+    match whole {
+        // Written without its null member, and not at all when nothing else is in it.
+        Some(_) => {
+            let members = value.filter(|v| !v.as_object().is_some_and(serde_json::Map::is_empty));
+            out.push(plan_leaf(&path, members)?);
+        }
+        None if value.is_none() => out.push(plan_leaf(&path, None)?),
+        None => {}
+    }
+    Ok(())
+}
+
+/// To the walk, `null` and absent are the same; [`clear_null`] tells them apart.
 fn present(v: Option<&Value>) -> Option<&Value> {
     v.filter(|v| !v.is_null())
 }
@@ -792,6 +827,44 @@ mod tests {
         assert_eq!(
             unset_plan(text, |c| c.review = None),
             vec![sv(&["config-set", key, "null"])]
+        );
+    }
+
+    #[test]
+    fn a_null_taken_out_is_unset_once() {
+        // Nothing taken out, nothing to do.
+        let text = r#"{"commit_docs":null,"parallelization":{"enabled":null,"task_level":true}}"#;
+        assert!(unset_plan(text, |_| ()).is_empty());
+
+        let forget_all = |c: &mut GsdConfig| c.explicit_nulls.clear();
+        assert_eq!(
+            unset_plan(text, forget_all),
+            vec![
+                sv(&["config-set", "commit_docs", "null"]),
+                sv(&["config-set", "parallelization", r#"{"task_level":true}"#]),
+            ]
+        );
+        // Two nulls of one whole value, and one the walk has already written over.
+        assert_eq!(
+            unset_plan(
+                r#"{"parallelization":{"enabled":null,"plan_level":null}}"#,
+                forget_all
+            ),
+            vec![sv(&["config-set", "parallelization", "null"])]
+        );
+        assert_eq!(
+            unset_plan(r#"{"commit_docs":null}"#, |c| {
+                forget_all(c);
+                c.commit_docs = Some(true);
+            }),
+            vec![sv(&["config-set", "commit_docs", "true"])]
+        );
+        assert_eq!(
+            unset_plan(r#"{"agent_skills":{"gone":null}}"#, |c| {
+                forget_all(c);
+                c.agent_skills = None;
+            }),
+            vec![sv(&["config-set", "agent_skills.gone", "null"])]
         );
     }
 

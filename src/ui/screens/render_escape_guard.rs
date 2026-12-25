@@ -1344,7 +1344,7 @@ fn hostile_git_entry(identity: &str) -> crate::state_reader::git_ops::GitLogEntr
 /// tab's Agents sub-view shares Sessions' index but is a different render of
 /// different values — agent descriptions, types, branches and paths — so it is
 /// probed as a state of its own, after `Sessions`.
-const ALL_SUB_VIEWS: [crate::app::DetailSubView; 11] = {
+pub(super) const ALL_SUB_VIEWS: [crate::app::DetailSubView; 11] = {
     use crate::app::DetailSubView::*;
     [
         RoadmapViz, Pipeline, Backlog, GitHistory, Queue, Sessions, Agents, Defaults, Browse,
@@ -1406,7 +1406,17 @@ const DETAIL_TAB_ARRIVAL: &[(&str, bool, &str)] = &[
     (
         "GitHistory tab, log failure",
         true,
-        "With no entries and a `git_error`, the tab draws git's reason and nothing else.",
+        "With no entries and a `git_error`, the tab draws the mode line and git's reason.",
+    ),
+    (
+        "GitHistory tab, failed reload",
+        true,
+        "With entries and a `git_error`, the mode line carries git's reason.",
+    ),
+    (
+        "GitHistory tab, unreadable commit",
+        true,
+        "The commit pane of a commit `git show` failed on: it draws git's reason.",
     ),
     (
         "Phases tab with an Owner block",
@@ -1722,9 +1732,9 @@ type SubStateArrange = fn(&str, &mut AppContext);
 ///   list and a split pane whose `Block::title` draws `item.dir_name` and whose
 ///   `Paragraph` draws `item.content`. Neither of those two values is drawn at
 ///   all in the collapsed state.
-/// * **GitHistory, commit pane / log failure** — `git_commit_detail` opens the message
-///   and Files panes below the log, and `git_error` replaces the whole tab with git's
-///   reason.
+/// * **GitHistory, commit pane / log failure / failed reload / unreadable commit** —
+///   `git_commit_detail` opens the message and Files panes below the log, or a pane with
+///   git's reason; `git_error` stands in place of the rows, or beside them.
 /// * **Archive, phase list / file list** — `archive_depth` selects between
 ///   three different renders of three different names:
 ///   `archive_milestones` (MilestoneList), `top_level_files[..].name` plus
@@ -1831,7 +1841,7 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
         if cache.git_entries.is_empty() {
             return;
         }
-        cache.open_git_commit_detail(GitCommitDetail {
+        cache.open_git_commit_detail(Ok(GitCommitDetail {
             hash: hostile(),
             body: vec![hostile()],
             stat: GitDiffStat {
@@ -1840,7 +1850,29 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
                 deletions: 0,
                 file_stats: vec![hostile()],
             },
-        });
+        }));
+    }),
+    ("GitHistory tab, failed reload", |identity, ctx| {
+        ctx.detail_sub_view_per_project
+            .insert(identity.to_string(), crate::app::DetailSubView::GitHistory);
+        let cache = ctx.view_cache.entry(identity.to_string()).or_default();
+        if cache.git_entries.is_empty() {
+            return;
+        }
+        cache.git_error = Some(crate::text::Untrusted::from_untrusted_source(
+            identity.to_string(),
+        ));
+    }),
+    ("GitHistory tab, unreadable commit", |identity, ctx| {
+        ctx.detail_sub_view_per_project
+            .insert(identity.to_string(), crate::app::DetailSubView::GitHistory);
+        let cache = ctx.view_cache.entry(identity.to_string()).or_default();
+        if cache.git_entries.is_empty() {
+            return;
+        }
+        cache.open_git_commit_detail(Err(crate::text::Untrusted::from_untrusted_source(
+            identity.to_string(),
+        )));
     }),
     ("GitHistory tab, log failure", |identity, ctx| {
         ctx.detail_sub_view_per_project

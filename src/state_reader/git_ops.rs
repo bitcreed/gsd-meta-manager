@@ -1025,7 +1025,7 @@ pub async fn load_git_log(
         .await?;
 
     if !output.status.success() {
-        return match log_failure(&String::from_utf8_lossy(&output.stderr)) {
+        return match log_failure(&output.stderr) {
             Some(reason) => Err(anyhow::anyhow!(reason)),
             None => Ok(Vec::new()),
         };
@@ -1056,25 +1056,29 @@ pub async fn load_git_log(
 
 /// Why a `git log` that printed `stderr` failed, or `None` when there is only nothing to
 /// list: no commit yet, or no repository.
+fn log_failure(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let nothing_to_list = text.contains("does not have any commits yet")
+        || text.contains("not a git repository (or any");
+    (!nothing_to_list).then(|| git_reason(stderr))
+}
+
+/// What a failed git command printed on stderr, as one line.
 ///
 /// All of git's lines are kept, joined with spaces: it states the cause and the command
 /// that fixes it on different ones. At most 500 characters of them.
-fn log_failure(stderr: &str) -> Option<String> {
+fn git_reason(stderr: &[u8]) -> String {
     const REASON_CAP: usize = 500;
-    if stderr.contains("does not have any commits yet")
-        || stderr.contains("not a git repository (or any")
-    {
-        return None;
-    }
+    let stderr = String::from_utf8_lossy(stderr);
     let lines: Vec<&str> = stderr
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
     if lines.is_empty() {
-        return Some("git gave no reason".to_owned());
+        return "git gave no reason".to_owned();
     }
-    Some(lines.join(" ").chars().take(REASON_CAP).collect())
+    lines.join(" ").chars().take(REASON_CAP).collect()
 }
 
 /// Lane glyphs, in the rounded style of `git-graph`. One cell per lane.
@@ -1309,9 +1313,8 @@ fn parse_co_authors(field: &str) -> Option<Untrusted> {
 /// Load one commit's full message AND its diff stat, in one value.
 ///
 /// Two subprocesses, one action (QD-07): `git show -s --format=%B` for the
-/// message and the existing [`load_diff_stat`] for the files. A failed
-/// `git show` yields an empty body rather than an error, so the pane still
-/// opens and reads "no message body" instead of hanging on the loading state.
+/// message and the existing [`load_diff_stat`] for the files. When one of them
+/// fails, the error carries git's own reason.
 ///
 /// `hash` arrives RAW and goes out as an argv element — a lookup, not something
 /// a human reads. An escaped hash would name no commit.
@@ -1324,21 +1327,18 @@ pub async fn load_commit_detail(
         .output()
         .await?;
 
-    let body = if output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut lines: Vec<&str> = stdout.lines().collect();
-        // `%B` ends with the message's own trailing newline, so `lines()`
-        // would otherwise hand the pane a blank tail row per newline.
-        while lines.last().is_some_and(|line| line.trim().is_empty()) {
-            lines.pop();
-        }
-        lines
-            .into_iter()
-            .map(|line| Untrusted::from_untrusted_source(line.to_string()))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    anyhow::ensure!(output.status.success(), git_reason(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines: Vec<&str> = stdout.lines().collect();
+    // `%B` ends with the message's own trailing newline, so `lines()`
+    // would otherwise hand the pane a blank tail row per newline.
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    let body = lines
+        .into_iter()
+        .map(|line| Untrusted::from_untrusted_source(line.to_string()))
+        .collect();
 
     let stat = load_diff_stat(project_path, hash).await?;
 
@@ -1350,7 +1350,7 @@ pub async fn load_commit_detail(
 }
 
 /// Load the diff stat of one commit against its first parent. The root commit is compared
-/// with an empty tree.
+/// with an empty tree. A `git show` that fails is an error with git's reason.
 ///
 /// `git show` and not `git diff-tree`: with `-m --first-parent` the latter still prints one
 /// stat per parent of a merge, and its `--diff-merges=first-parent` needs git 2.31.
@@ -1369,9 +1369,7 @@ pub async fn load_diff_stat(project_path: &Path, hash: &str) -> anyhow::Result<G
         .output()
         .await?;
 
-    if !output.status.success() {
-        return Ok(GitDiffStat::default());
-    }
+    anyhow::ensure!(output.status.success(), git_reason(&output.stderr));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
@@ -1410,6 +1408,9 @@ pub async fn load_diff_stat(project_path: &Path, hash: &str) -> anyhow::Result<G
 
     Ok(stat)
 }
+
+#[cfg(test)]
+pub(crate) use tests::{git_ok, repo_with_commit};
 
 #[cfg(test)]
 mod tests {
@@ -1658,7 +1659,7 @@ mod tests {
     // ========================================================================
 
     /// Run one git command in `dir`, reporting only whether it succeeded.
-    fn git_ok(dir: &Path, args: &[&str]) -> bool {
+    pub(crate) fn git_ok(dir: &Path, args: &[&str]) -> bool {
         Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -1670,7 +1671,7 @@ mod tests {
     }
 
     /// A repository with one commit, or `None` when the sandbox forbids git.
-    fn repo_with_commit() -> Option<tempfile::TempDir> {
+    pub(crate) fn repo_with_commit() -> Option<tempfile::TempDir> {
         let dir = tempfile::TempDir::new().ok()?;
         if !try_init_repo_with_commit(dir.path()) {
             return None;
@@ -2513,6 +2514,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("commondir"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_commit_that_cannot_be_shown_is_an_error_with_gits_reason() {
+        let Some(repo) = repo_with_commit() else {
+            return;
+        };
+        let root = repo.path();
+        let unknown = "0123456789012345678901234567890123456789";
+        let error = load_commit_detail(root, unknown).await.unwrap_err();
+        assert!(error.to_string().contains(unknown), "{error}");
+
+        // The commit is there and its message can be read, but not the file it adds.
+        let blob = git_read_raw(root, &["rev-parse", "HEAD:file.txt"]).expect("the blob");
+        let (dir, file) = blob.trim().split_at(2);
+        std::fs::remove_file(root.join(".git/objects").join(dir).join(file)).unwrap();
+        let head = head_sha(root).expect("a repo with one commit has a HEAD");
+        let error = load_commit_detail(root, &head).await.unwrap_err();
+        assert!(error.to_string().contains(blob.trim()), "{error}");
     }
 
     #[tokio::test]

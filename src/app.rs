@@ -3297,12 +3297,15 @@ impl App {
                 planning_only,
             } => {
                 let cache = self.ctx.view_cache.entry(alias).or_default();
-                (cache.git_entries, cache.git_error) = match log {
-                    Ok(entries) => (entries, None),
-                    Err(reason) => (Vec::new(), Some(reason)),
-                };
-                cache.git_planning_only = planning_only;
+                // The filter was switched since: the log for it is still being read.
+                if planning_only != cache.git_planning_only {
+                    return;
+                }
                 cache.loading_git = false;
+                match log {
+                    Ok(entries) => cache.show_git_log(entries),
+                    Err(reason) => cache.git_error = Some(reason),
+                }
                 self.needs_redraw = true;
             }
             Action::PlanningGitignoreProbed { alias, ignored } => {
@@ -3415,26 +3418,8 @@ impl App {
                 data,
             } => {
                 let cache = self.ctx.view_cache.entry(alias.clone()).or_default();
-                // Same clamp as the milestone list above, for the listing this
-                // archive feeds if it is the one on screen.
-                match &cache.archive_depth {
-                    crate::archive::ArchiveDepth::PhaseList { milestone: open }
-                        if *open == milestone =>
-                    {
-                        let rows = data.top_level_files.len() + data.phases.len();
-                        cache.archive_selected[1] =
-                            cache.archive_selected[1].min(rows.saturating_sub(1));
-                    }
-                    crate::archive::ArchiveDepth::FileList {
-                        milestone: open,
-                        phase_idx,
-                    } if *open == milestone => {
-                        let rows = data.phases.get(*phase_idx).map_or(0, |p| p.files.len());
-                        cache.archive_selected[2] =
-                            cache.archive_selected[2].min(rows.saturating_sub(1));
-                    }
-                    _ => {}
-                }
+                let old = self.ctx.archive_cache.get(&alias, &milestone);
+                cache.follow_archive_listing(&milestone, old, &data);
                 cache.archive_loading = false;
                 self.ctx.archive_cache.insert(alias, milestone, data);
                 self.needs_redraw = true;
@@ -6933,6 +6918,97 @@ mod tests {
         assert_eq!(app.ctx.reparse_dispatches, before);
     }
 
+    /// The subjects on the Git tab.
+    fn git_subjects(app: &App) -> Vec<String> {
+        let entries = &app.ctx.view_cache[OBS_ALIAS].git_entries;
+        entries
+            .iter()
+            .map(|entry| entry.message.shown().to_string())
+            .collect()
+    }
+
+    /// A log of commits whose hash and subject are the same word.
+    fn git_log_of(commits: &[&str]) -> Vec<crate::state_reader::git_ops::GitLogEntry> {
+        let field = |text: &str| crate::text::Untrusted::from_untrusted_source(text.to_string());
+        let entry = |commit: &&str| crate::state_reader::git_ops::GitLogEntry {
+            hash: field(commit),
+            date: field("2026-12-25"),
+            author: field("Human"),
+            co_authors: None,
+            graph: String::new(),
+            message: field(commit),
+        };
+        commits.iter().map(entry).collect()
+    }
+
+    #[tokio::test]
+    async fn coming_back_to_the_git_tab_reads_the_log_again() {
+        use crate::state_reader::git_ops::{git_ok, repo_with_commit};
+        let Some(repo) = repo_with_commit() else {
+            return;
+        };
+        let (mut app, mut rx) = app_on_the_driver_tab(repo.path());
+        let press = |app: &mut App, key| app.handle_key(KeyCode::Char(key), KeyModifiers::NONE);
+        press(&mut app, '4');
+        update_until(&mut app, &mut rx, |app| git_subjects(app).len() == 1).await;
+        let first = git_subjects(&app);
+
+        press(&mut app, '3');
+        let commit = ["commit", "--allow-empty", "-m", "made meanwhile"];
+        assert!(git_ok(repo.path(), &commit));
+        press(&mut app, '4');
+        assert_eq!(git_subjects(&app), first, "the old rows stay until then");
+        update_until(&mut app, &mut rx, |app| git_subjects(app).len() == 2).await;
+        assert_eq!(git_subjects(&app)[0], "made meanwhile");
+        let cache = &app.ctx.view_cache[OBS_ALIAS];
+        assert_eq!(cache.git_selected, 1, "the cursor stays on its commit");
+    }
+
+    #[tokio::test]
+    async fn an_answer_for_the_other_filter_is_dropped() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = obs_app(dir.path());
+        let cache = app.ctx.view_cache.entry(OBS_ALIAS.to_string()).or_default();
+        cache.git_planning_only = true;
+        cache.loading_git = true;
+        let answer = |commits: &[&str], planning_only| Action::GitLogLoaded {
+            alias: OBS_ALIAS.to_string(),
+            log: Ok(git_log_of(commits)),
+            planning_only,
+        };
+
+        app.update(answer(&["a", "b"], false));
+        let cache = &app.ctx.view_cache[OBS_ALIAS];
+        assert!(cache.git_planning_only, "the filter stays");
+        assert!(cache.loading_git, "the wanted answer is still coming");
+        assert!(cache.git_entries.is_empty());
+
+        app.update(answer(&["b"], true));
+        assert_eq!(git_subjects(&app), ["b"]);
+        assert!(!app.ctx.view_cache[OBS_ALIAS].loading_git);
+        // The first one again, late: the same.
+        app.update(answer(&["a", "b"], false));
+        assert_eq!(git_subjects(&app), ["b"]);
+        assert!(app.ctx.view_cache[OBS_ALIAS].git_planning_only);
+    }
+
+    #[tokio::test]
+    async fn a_failed_reload_keeps_the_rows_and_says_why() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = obs_app(dir.path());
+        app.ctx.view_cache.entry(OBS_ALIAS.to_string()).or_default();
+        let reason = crate::text::Untrusted::from_untrusted_source("fatal: broken".to_string());
+        for log in [Ok(git_log_of(&["a", "b"])), Err(reason)] {
+            app.update(Action::GitLogLoaded {
+                alias: OBS_ALIAS.to_string(),
+                log,
+                planning_only: false,
+            });
+        }
+        assert_eq!(git_subjects(&app), ["a", "b"]);
+        assert!(app.ctx.view_cache[OBS_ALIAS].git_error.is_some());
+    }
+
     #[tokio::test]
     async fn a_failed_git_log_keeps_its_reason_until_a_load_succeeds() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7973,6 +8049,107 @@ mod tests {
         assert!(after.contains("Phase 02: Late Addition"), "{after}");
         assert!(after.contains("Phase 01: Core Flow"), "{after}");
         assert!(!after.contains("Loading..."), "{after}");
+    }
+
+    /// The listing of a milestone is replaced while one of its files, or its phase's file
+    /// list, is on screen: the tab stays on that phase and file.
+    #[test]
+    fn a_reloaded_archive_keeps_the_open_phase_and_file() {
+        use crate::archive::{ArchiveDepth, ArchiveFile, MilestoneArchive, PhaseArchive};
+        let file = |path: &str| {
+            let path = std::path::PathBuf::from(path);
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            ArchiveFile {
+                name: crate::text::Untrusted::from_untrusted_source(name),
+                path,
+            }
+        };
+        let listing = |top: &[&str], phases: &[(&str, &[&str])]| MilestoneArchive {
+            version: "v1".into(),
+            top_level_files: top.iter().map(|f| file(f)).collect(),
+            phases: phases
+                .iter()
+                .map(|(number, files)| PhaseArchive {
+                    number: crate::state_reader::phase_num::PhaseNum::parse(number).unwrap(),
+                    name: crate::text::Untrusted::from_untrusted_source(format!("p{number}")),
+                    display_name: crate::text::Untrusted::from_untrusted_source(format!(
+                        "Phase {number}: P"
+                    )),
+                    files: files.iter().map(|f| file(f)).collect(),
+                })
+                .collect(),
+        };
+        let plan = "/p/26/26-02-PLAN.md";
+        let phases = |phase_idx| ArchiveDepth::FileList {
+            milestone: "v1".into(),
+            phase_idx,
+        };
+        let view = |phase_idx, file_idx| ArchiveDepth::FileView {
+            milestone: "v1".into(),
+            phase_idx,
+            file_idx,
+        };
+        let list = ArchiveDepth::PhaseList {
+            milestone: "v1".into(),
+        };
+        // (depth, listing rows) after `new` replaced the first listing under `open`.
+        let reload = |open: &ArchiveDepth, path: &str, new: MilestoneArchive| {
+            let mut app = App::new_for_test();
+            app.ctx.archive_cache.insert(
+                "p".into(),
+                "v1".into(),
+                listing(&["/p/R.md"], &[("26", &["/p/26/26-01-PLAN.md", plan])]),
+            );
+            let cache = app.ctx.view_cache.entry("p".into()).or_default();
+            cache.archive_depth = open.clone();
+            cache.archive_selected = [0, 1, 1, 0];
+            cache.archive_file_path = Some(path.into());
+            app.update(Action::ArchiveLoaded {
+                alias: "p".into(),
+                milestone: "v1".into(),
+                data: new,
+            });
+            let cache = &app.ctx.view_cache["p"];
+            (cache.archive_depth.clone(), cache.archive_selected)
+        };
+        let grown = || {
+            let old: &[&str] = &["/p/26/26-01-PLAN.md", "/p/26/26-01-SUMMARY.md", plan];
+            listing(
+                &["/p/A.md", "/p/R.md"],
+                &[("25.1", &["/p/25.1/a.md"]), ("26", old)],
+            )
+        };
+        let without_file = || {
+            listing(
+                &["/p/R.md"],
+                &[("25", &[]), ("26", &["/p/26/26-01-PLAN.md"])],
+            )
+        };
+        let without_phase = || listing(&["/p/R.md"], &[("25", &["/p/25/x.md"])]);
+
+        assert_eq!(
+            reload(&view(Some(0), 1), plan, grown()),
+            (view(Some(1), 2), [0, 3, 2, 0])
+        );
+        assert_eq!(reload(&phases(0), plan, grown()).0, phases(1));
+        assert_eq!(reload(&phases(0), plan, grown()).1[1], 3, "Esc lands on it");
+        assert_eq!(
+            reload(&view(None, 0), "/p/R.md", grown()),
+            (view(None, 1), [0, 1, 1, 0])
+        );
+
+        assert_eq!(
+            reload(&view(Some(0), 1), plan, without_file()),
+            (phases(1), [0, 2, 0, 0])
+        );
+        for open in [view(Some(0), 1), phases(0)] {
+            assert_eq!(reload(&open, plan, without_phase()).0, list);
+        }
+        let empty = || listing(&[], &[]);
+        assert_eq!(
+            reload(&view(None, 0), "/p/R.md", empty()),
+            (list, [0, 0, 1, 0])
+        );
     }
 
     /// The milestone list (the Archive tab's top level) reloads in place too:

@@ -1002,7 +1002,7 @@ correct; only the label a human sees is short. The newer rows all use the full
 dotted spelling, so the tab currently mixes both conventions.
 
 This is recorded rather than fixed here because renaming a label changes what
-`set_config_value`, `clear_config_value` and `mutate_config_entry` match on, and
+`set_config_value`, `clear_config_value` and `step_integer` match on, and
 those three tables are keyed by the label. Doing it properly means moving all
 three to the dotted spelling at once — a change with no user-visible benefit
 beyond consistency, and one that would have been buried inside a key re-sync.

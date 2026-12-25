@@ -6,6 +6,7 @@ use super::file_views;
 use super::help::HelpScreen;
 use super::owner_actions;
 use super::owner_block;
+use super::owner_file_view::wrap_line;
 use super::owner_row_actions;
 use super::queue_delete_confirm::QueueDeleteConfirmScreen;
 use super::queue_edit::{self, QueueEdit};
@@ -22,6 +23,7 @@ use crate::change_tracker::ChangeTracker;
 use crate::config_apply::ConfigEdit;
 use crate::state_reader::disk_status::{DiskInference, DiskStatus, VerificationStatus};
 use crate::state_reader::git_ops;
+use crate::state_reader::owner_items::OwnerDigest;
 use crate::state_reader::{self, backlog};
 use crate::text::Untrusted;
 use crate::ui::mouse::MouseInput;
@@ -367,12 +369,12 @@ pub(super) fn clamp_scroll(offset: u16, total_lines: u16, visible_height: u16) -
     offset.min(total_lines.saturating_sub(visible_height))
 }
 
-/// Move the Backlog content pane's scroll by `delta` rows (quick-260924-drx).
+/// The scroll `offset` of a text moved by `delta` rows.
 ///
 /// The UIFIX-04 order in one place: down ADDS then clamps; up CLAMPS FIRST then
 /// subtracts, so a stale-high offset from a taller pane cannot swallow the
 /// first upward press.
-fn backlog_scroll_by(offset: u16, delta: i32, vp: ViewportMetrics) -> u16 {
+fn scroll_by(offset: u16, delta: i32, vp: ViewportMetrics) -> u16 {
     let step = delta.unsigned_abs().min(u16::MAX as u32) as u16;
     if delta >= 0 {
         clamp_scroll(
@@ -834,6 +836,9 @@ pub struct DetailScreen {
     browser_viewport: Cell<ViewportMetrics>,
     /// Last-rendered viewport metrics for the Archive file view.
     archive_viewport: Cell<ViewportMetrics>,
+    /// The rows of the file last drawn by [`Self::render_file_view`]. Wrapping a large file
+    /// takes too long to do it for every frame.
+    file_rows: std::cell::RefCell<Option<FileRows>>,
     /// Last-rendered viewport metrics for the Driver tab's live-output pane.
     ///
     /// A third `Cell` alongside the two above rather than a third
@@ -934,6 +939,42 @@ pub struct DetailScreen {
     /// acts on what the FIRST click selected and never re-hit-tests (dyf
     /// [inferred I-7]); any wheel event and any other click reset it.
     mouse_arm: MouseArm,
+}
+
+/// A planning file as the rows of a pane `width` cells wide, line numbers included.
+struct FileRows {
+    text: String,
+    width: u16,
+    rows: Vec<Line<'static>>,
+}
+
+impl FileRows {
+    /// Each source line has its number on its first row; the rows it wraps to have a blank
+    /// gutter.
+    fn new(text: &str, width: u16) -> Self {
+        let lines = crate::archive::render_markdown_lines(text);
+        let digits = lines.len().max(1).to_string().len();
+        let text_width = usize::from(width).saturating_sub(digits + 1).max(1);
+        let gutter = Style::default().fg(Color::DarkGray);
+        let rows = lines.iter().enumerate().flat_map(|(index, line)| {
+            let wrapped = wrap_line(line, text_width).into_iter().enumerate();
+            wrapped.map(move |(row, line)| {
+                let number = if row == 0 {
+                    format!("{:>digits$} ", index + 1)
+                } else {
+                    " ".repeat(digits + 1)
+                };
+                let mut spans = vec![Span::styled(number, gutter)];
+                spans.extend(line.spans);
+                Line::from(spans)
+            })
+        });
+        Self {
+            text: text.to_string(),
+            width,
+            rows: rows.collect(),
+        }
+    }
 }
 
 /// What the second press of a double-click does (quick 260926-kes,
@@ -1276,6 +1317,7 @@ impl DetailScreen {
             alias,
             browser_viewport: Cell::default(),
             archive_viewport: Cell::default(),
+            file_rows: std::cell::RefCell::default(),
             driver_viewport: Cell::default(),
             git_commit_viewport: Cell::default(),
             backlog_viewport: Cell::default(),
@@ -1776,7 +1818,8 @@ impl DetailScreen {
     ///   sub-view, through [`switch_to_sub_view`] — an index would name only
     ///   the Docs tab, D-B04); on a build phase it explains
     ///   that the phase is a planned placeholder with no Phases entry, and on
-    ///   a shipped phase that it shipped in an earlier milestone; on a
+    ///   a shipped phase that it shipped in an earlier milestone, on a
+    ///   phase that only a linked worktree holds that it is not merged; on a
     ///   GSD phase it opens the Phases tab with that phase selected — the
     ///   index found by `phase_key`, the tab by [`tab_index`], never a literal
     ///   (T-24-15).
@@ -1866,7 +1909,16 @@ impl DetailScreen {
                 "Phase {} shipped in an earlier milestone — it has no Phases entry",
                 shown_phase(state, &shipped.number)
             )),
-            None => ScreenAction::None,
+            // What no roadmap of the project lists was found on a linked worktree.
+            None => {
+                ScreenAction::SetStatusMessage(match model.phases.iter().find(|p| p.key == key) {
+                    Some(p) if p.status == roadmap_graph::PhaseStatus::Unmerged => format!(
+                        "Phase {} exists only on a worktree: merge it to open it here",
+                        shown(&p.id)
+                    ),
+                    _ => format!("Phase {} has no Phases entry", shown(&key)),
+                })
+            }
         }
     }
 
@@ -1878,10 +1930,9 @@ impl DetailScreen {
     fn selected_waves(&self, ctx: &AppContext) -> Option<(WavesModel, Vec<WavesRow>)> {
         let state = ctx.project_states.get(&self.alias)?;
         let entries = state.scoped_phases();
-        let last = entries.len().checked_sub(1)?;
         let cache = ctx.view_cache.get(&self.alias);
-        let selected = cache.map_or(0, |c| c.pipeline_selected.min(last));
-        let entry = &entries[selected];
+        let selected = selected_row(&DetailSubView::Pipeline, &self.alias, ctx);
+        let entry = entries.get(selected)?;
         let phase = entry.phase;
         let view = agent_view_of(entry, ctx, &self.alias);
         let (inf, worktree) = browsed_inference(entry.owner, view, &phase.number)?;
@@ -2042,11 +2093,7 @@ impl DetailScreen {
     /// sets a status message and stays. Navigation only (T-2l4-04).
     fn agents_enter(&mut self, ctx: &mut AppContext) -> ScreenAction {
         let plan = ctx.agent_views.get(&self.alias).and_then(|view| {
-            let last = agent_list_len(view).checked_sub(1)?;
-            let line = ctx
-                .view_cache
-                .get(&self.alias)
-                .map_or(0, |c| c.agents_selected.min(last));
+            let line = selected_row(&DetailSubView::Agents, &self.alias, ctx);
             agent_row_for_line(view, line).and_then(|index| {
                 let row = &view.agents[index];
                 Some((row.plan.clone()?, row.workstream.clone()))
@@ -2092,12 +2139,10 @@ impl DetailScreen {
                 plan.label()
             ));
         };
-        {
-            let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-            cache.pipeline_selected = index;
-            cache.waves_cursor = None;
-            share_pipeline_selection(cache, ctx.project_states.get(&self.alias));
-        }
+        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
+        cache.pipeline_selected = index;
+        cache.waves_cursor = None;
+        share_pipeline_selection(ctx, &self.alias);
         let action = switch_to_tab(&self.alias, tab_index(&DetailSubView::Pipeline), ctx);
         let identity = ctx.project_states.get(&self.alias).map(|state| {
             crate::state_reader::owner_items::scope_state(state, workstream)
@@ -2436,27 +2481,21 @@ impl DetailScreen {
         {
             return None;
         }
-        let digest = ctx.owner_digest(&self.alias)?;
-        let view = ctx
-            .view_cache
-            .get(&self.alias)
-            .map(|cache| &cache.owner_block)?;
-        let sk = owner_block::skeleton(digest, view);
-        let at = owner_block::resolve_cursor(view, &sk.stops)?;
-        let owner_block::Stop::Row(key) = &sk.stops[at] else {
+        let (digest, view, stop) = self.owner_stop(ctx)?;
+        let owner_block::Stop::Row(key) = stop else {
             return None;
         };
-        if *key != menu.key || view.sub_stop().is_some() {
+        if key != menu.key || view.sub_stop().is_some() {
             return None;
         }
-        let src = owner_block::row_src_for(digest, key)?;
+        let src = owner_block::row_src_for(digest, &key)?;
         Some(owner_row_actions::row_actions(
             ctx,
             owner_row_actions::Host::OwnerBlock,
             &self.alias,
             &src,
             None,
-            view.expanded.contains(key),
+            view.expanded.contains(&key),
         ))
     }
 
@@ -2505,6 +2544,24 @@ impl DetailScreen {
         ctx.needs_redraw = true;
     }
 
+    /// The digest behind the Owner block, the block's view, and the stop its cursor rests
+    /// on. `None` without a digest or a stop.
+    fn owner_stop<'a>(
+        &self,
+        ctx: &'a AppContext,
+    ) -> Option<(
+        &'a OwnerDigest,
+        owner_block::OwnerBlockState,
+        owner_block::Stop,
+    )> {
+        let digest = ctx.owner_digest(&self.alias)?;
+        let cache = ctx.view_cache.get(&self.alias);
+        let view = cache.map(|c| c.owner_block.clone()).unwrap_or_default();
+        let mut stops = owner_block::skeleton(digest, &view).stops;
+        let at = owner_block::resolve_cursor(&view, &stops)?;
+        Some((digest, view, stops.swap_remove(at)))
+    }
+
     /// `x` on the Owner block (39-02, D-03, D-04, D-05): the settle chooser for the
     /// one check under the item sub-cursor, or for the whole phase entry of the
     /// row under the cursor, through [`owner_settle::settle_open`], the function
@@ -2512,19 +2569,10 @@ impl DetailScreen {
     /// to select; every other refusal comes from the target builder.
     fn owner_settle(&mut self, ctx: &mut AppContext) -> ScreenAction {
         let outcome: Result<owner_actions::KeyJob, String> = {
-            let Some(digest) = ctx.owner_digest(&self.alias) else {
+            let Some((digest, view, stop)) = self.owner_stop(ctx) else {
                 return ScreenAction::None;
             };
-            let view = ctx
-                .view_cache
-                .get(&self.alias)
-                .map(|cache| cache.owner_block.clone())
-                .unwrap_or_default();
-            let sk = owner_block::skeleton(digest, &view);
-            let Some(at) = owner_block::resolve_cursor(&view, &sk.stops) else {
-                return ScreenAction::None;
-            };
-            match &sk.stops[at] {
+            match &stop {
                 owner_block::Stop::FoldLine => {
                     Err(super::owner_row_actions::SETTLE_FOLD_LINE_REFUSAL.to_owned())
                 }
@@ -2561,14 +2609,7 @@ impl DetailScreen {
                 }
             }
         };
-        ctx.needs_redraw = true;
-        match outcome {
-            Ok(job) => job(ctx),
-            Err(message) => {
-                ctx.status_message = Some((message, std::time::Instant::now()));
-                ScreenAction::None
-            }
-        }
+        finish(ctx, outcome)
     }
 
     /// `y` on the Owner block (37-07, D-09, D-21): copy the group under the cursor
@@ -2582,22 +2623,11 @@ impl DetailScreen {
             Text(Result<(String, usize), String>),
         }
         let pick = {
-            let Some(digest) = ctx.owner_digest(&self.alias) else {
+            let Some((digest, view, stop)) = self.owner_stop(ctx) else {
                 return ScreenAction::None;
             };
-            let view = ctx
-                .view_cache
-                .get(&self.alias)
-                .map(|cache| cache.owner_block.clone())
-                .unwrap_or_default();
-            let sk = owner_block::skeleton(digest, &view);
-            let Some(at) = owner_block::resolve_cursor(&view, &sk.stops) else {
-                return ScreenAction::None;
-            };
-            match &sk.stops[at] {
-                owner_block::Stop::FoldLine => {
-                    Pick::Fold(owner_block::resolved_fold(&view, &sk.folds))
-                }
+            match &stop {
+                owner_block::Stop::FoldLine => Pick::Fold(owner_fold(digest, &view)),
                 owner_block::Stop::Row(key) => {
                     let groups = owner_block::groups_for_copy(digest, key);
                     Pick::Text(if groups.is_empty() {
@@ -2615,13 +2645,10 @@ impl DetailScreen {
             Pick::Fold(fold) => owner_actions::fold_copy(ctx, fold, Some(&self.alias)),
             Pick::Text(text) => text.map(|(text, lines)| owner_actions::copy(ctx, text, lines)),
         };
-        match outcome {
-            Ok(action) => action,
-            Err(message) => {
-                ctx.status_message = Some((message, std::time::Instant::now()));
-                ScreenAction::None
-            }
-        }
+        finish(
+            ctx,
+            outcome.map(|action| Box::new(move |_: &mut _| action) as _),
+        )
     }
 
     /// `A` on the Owner block (37-06, D-21): the confirm popup for the file of the
@@ -2630,19 +2657,10 @@ impl DetailScreen {
     /// popup, same copy; the fold line says what to select.
     fn owner_ack(&mut self, ctx: &mut AppContext) -> ScreenAction {
         let outcome = {
-            let Some(digest) = ctx.owner_digest(&self.alias) else {
+            let Some((digest, _, stop)) = self.owner_stop(ctx) else {
                 return ScreenAction::None;
             };
-            let view = ctx
-                .view_cache
-                .get(&self.alias)
-                .map(|cache| cache.owner_block.clone())
-                .unwrap_or_default();
-            let sk = owner_block::skeleton(digest, &view);
-            let Some(at) = owner_block::resolve_cursor(&view, &sk.stops) else {
-                return ScreenAction::None;
-            };
-            match &sk.stops[at] {
+            match &stop {
                 owner_block::Stop::FoldLine => {
                     Err("Select a group row to acknowledge it".to_owned())
                 }
@@ -2661,14 +2679,7 @@ impl DetailScreen {
                 },
             }
         };
-        ctx.needs_redraw = true;
-        match outcome {
-            Ok(job) => job(ctx),
-            Err(message) => {
-                ctx.status_message = Some((message, std::time::Instant::now()));
-                ScreenAction::None
-            }
-        }
+        finish(ctx, outcome)
     }
 
     /// `o` on the Owner block (37-05, D-21): the group under the cursor's source
@@ -2676,19 +2687,10 @@ impl DetailScreen {
     /// function the inbox's `o` calls. The fold line says what to select.
     fn owner_open(&mut self, ctx: &mut AppContext) -> ScreenAction {
         let outcome = {
-            let Some(digest) = ctx.owner_digest(&self.alias) else {
+            let Some((digest, _, stop)) = self.owner_stop(ctx) else {
                 return ScreenAction::None;
             };
-            let view = ctx
-                .view_cache
-                .get(&self.alias)
-                .map(|cache| cache.owner_block.clone())
-                .unwrap_or_default();
-            let sk = owner_block::skeleton(digest, &view);
-            let Some(at) = owner_block::resolve_cursor(&view, &sk.stops) else {
-                return ScreenAction::None;
-            };
-            match &sk.stops[at] {
+            match &stop {
                 owner_block::Stop::FoldLine => {
                     Err("Select a group row to open its file".to_owned())
                 }
@@ -2698,14 +2700,7 @@ impl DetailScreen {
                 }
             }
         };
-        ctx.needs_redraw = true;
-        match outcome {
-            Ok(job) => job(ctx),
-            Err(message) => {
-                ctx.status_message = Some((message, std::time::Instant::now()));
-                ScreenAction::None
-            }
-        }
+        finish(ctx, outcome)
     }
 
     /// Enter on a check or `file PATH` line of the Owner block (quick 261118-u4e,
@@ -2715,19 +2710,10 @@ impl DetailScreen {
     /// `o`. Opens the in-app viewer only, never an editor (T-37-16).
     fn owner_open_sub(&mut self, ctx: &mut AppContext) -> ScreenAction {
         let outcome = {
-            let Some(digest) = ctx.owner_digest(&self.alias) else {
+            let Some((digest, view, stop)) = self.owner_stop(ctx) else {
                 return ScreenAction::None;
             };
-            let view = ctx
-                .view_cache
-                .get(&self.alias)
-                .map(|cache| cache.owner_block.clone())
-                .unwrap_or_default();
-            let sk = owner_block::skeleton(digest, &view);
-            let Some(at) = owner_block::resolve_cursor(&view, &sk.stops) else {
-                return ScreenAction::None;
-            };
-            let resolved = match (&sk.stops[at], view.sub_stop()) {
+            let resolved = match (&stop, view.sub_stop()) {
                 (owner_block::Stop::Row(key), Some(stop)) => owner_block::row_src_for(digest, key)
                     .and_then(|src| match stop {
                         owner_block::SubStop::Item(id) => {
@@ -2758,14 +2744,7 @@ impl DetailScreen {
                 None => return self.owner_open(ctx),
             }
         };
-        ctx.needs_redraw = true;
-        match outcome {
-            Ok(job) => job(ctx),
-            Err(message) => {
-                ctx.status_message = Some((message, std::time::Instant::now()));
-                ScreenAction::None
-            }
-        }
+        finish(ctx, outcome)
     }
 
     /// `v` on the Owner block (37-03, D-21): run the group under the cursor through
@@ -2778,19 +2757,10 @@ impl DetailScreen {
         launch: &mut dyn FnMut(&owner_actions::RunPlan) -> String,
     ) -> ScreenAction {
         let message = {
-            let Some(digest) = ctx.owner_digest(&self.alias) else {
+            let Some((digest, _, stop)) = self.owner_stop(ctx) else {
                 return ScreenAction::None;
             };
-            let view = ctx
-                .view_cache
-                .get(&self.alias)
-                .map(|cache| cache.owner_block.clone())
-                .unwrap_or_default();
-            let sk = owner_block::skeleton(digest, &view);
-            let Some(at) = owner_block::resolve_cursor(&view, &sk.stops) else {
-                return ScreenAction::None;
-            };
-            match &sk.stops[at] {
+            match &stop {
                 owner_block::Stop::FoldLine => "Select a group row to run its command".to_owned(),
                 owner_block::Stop::Row(key) => match owner_block::group_for(digest, key) {
                     Some(group) => owner_actions::run_group(ctx, &self.alias, &group, launch),
@@ -2820,21 +2790,12 @@ impl DetailScreen {
         let bare = |chrome| {
             row_actions::footer_spans(Host::OwnerBlock, &[], Enter::Nothing, false, chrome, width)
         };
-        let Some(digest) = ctx.owner_digest(&self.alias) else {
+        let Some((digest, view, stop)) = self.owner_stop(ctx) else {
             return bare(chrome);
         };
-        let view = ctx
-            .view_cache
-            .get(&self.alias)
-            .map(|cache| cache.owner_block.clone())
-            .unwrap_or_default();
-        let sk = owner_block::skeleton(digest, &view);
-        let Some(at) = owner_block::resolve_cursor(&view, &sk.stops) else {
-            return bare(chrome);
-        };
-        match &sk.stops[at] {
+        match &stop {
             owner_block::Stop::FoldLine => {
-                let fold = owner_block::resolved_fold(&view, &sk.folds);
+                let fold = owner_fold(digest, &view);
                 let open = fold.is_some_and(|fold| view.open_folds.contains(&fold));
                 let enter = if fold.is_none() {
                     Enter::Nothing
@@ -2988,6 +2949,100 @@ impl DetailScreen {
         }
     }
 
+    /// `j`/`k` and the arrows on `view`: one row or line by `delta`.
+    fn step(&self, view: &DetailSubView, delta: i32, ctx: &mut AppContext) {
+        if *view == DetailSubView::Defaults {
+            let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
+            if let Some(editing) = cache.defaults_editing {
+                let entries = entries_for_cache(cache);
+                let options = entries
+                    .get(editing)
+                    .map_or_else(Vec::new, |entry| dropdown_options(&entry.kind));
+                if let Some(last) = options.len().checked_sub(1) {
+                    let chosen = &mut cache.defaults_dropdown_selected;
+                    *chosen = chosen.saturating_add_signed(delta as isize).min(last);
+                }
+                ctx.needs_redraw = true;
+                return;
+            }
+        }
+        self.move_selection(view, delta, ctx);
+    }
+
+    /// PageDown / PageUp on `view`. Where a list and a text are on screen together, the
+    /// page keys scroll the text: the Driver's output, or an open commit pane.
+    fn page(&self, view: &DetailSubView, down: bool, ctx: &mut AppContext) {
+        let lines = i32::from(PAGE_SCROLL_LINES);
+        let lines = if down { lines } else { -lines };
+        let cache = ctx.view_cache.get(&self.alias);
+        let commit_open = cache.is_some_and(|c| c.git_commit_detail.is_some());
+        match view {
+            DetailSubView::Driver => self.scroll_driver_output(ctx, lines),
+            DetailSubView::GitHistory if commit_open => self.scroll_git_commit(ctx, lines),
+            DetailSubView::RoadmapViz => {
+                self.roadmap_nav(ctx, RoadmapNav::Page(down));
+            }
+            _ => self.move_selection(view, lines, ctx),
+        }
+    }
+
+    /// Move the selection of `view` by `delta` rows, or scroll the text that is open in
+    /// place of its list by as many lines.
+    fn move_selection(&self, view: &DetailSubView, delta: i32, ctx: &mut AppContext) {
+        use crate::archive::ArchiveDepth;
+        use crate::browser::BrowserDepth;
+        ctx.needs_redraw = true;
+        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
+        let (offset, viewport) = match view {
+            DetailSubView::Driver => return self.move_driver_selection(ctx, delta as isize),
+            DetailSubView::RoadmapViz => {
+                self.roadmap_nav(ctx, RoadmapNav::Step(delta as isize));
+                return;
+            }
+            DetailSubView::Defaults => {
+                // An open chooser edits the row under the cursor, so that stays.
+                if cache.defaults_editing.is_none() {
+                    move_defaults_selection(cache, delta as isize);
+                }
+                return;
+            }
+            DetailSubView::Backlog if cache.backlog_expanded => {
+                (&mut cache.backlog_scroll, &self.backlog_viewport)
+            }
+            DetailSubView::Archive
+                if matches!(cache.archive_depth, ArchiveDepth::FileView { .. }) =>
+            {
+                (&mut cache.archive_scroll_offset, &self.archive_viewport)
+            }
+            DetailSubView::Browse if cache.browser_depth == BrowserDepth::View => {
+                (&mut cache.browser_scroll_offset, &self.browser_viewport)
+            }
+            _ => return self.move_row(view, delta as isize, ctx),
+        };
+        *offset = scroll_by(*offset, delta, viewport.get());
+    }
+
+    /// [`Self::move_selection`] on a list of rows.
+    fn move_row(&self, view: &DetailSubView, delta: isize, ctx: &mut AppContext) {
+        let Some(last) = list_len(view, &self.alias, ctx).checked_sub(1) else {
+            return;
+        };
+        let row = selected_row(view, &self.alias, ctx);
+        let row = row.saturating_add_signed(delta).min(last);
+        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
+        if let Some(stored) = stored_row(view, cache) {
+            *stored = row;
+        }
+        match view {
+            DetailSubView::GitHistory => cache.close_git_commit_detail(),
+            DetailSubView::Pipeline => {
+                cache.waves_cursor = None;
+                share_pipeline_selection(ctx, &self.alias);
+            }
+            _ => {}
+        }
+    }
+
     /// Whether `↑`/`k` on `view` has nothing above it to move to — the test
     /// that sends focus up one level: to the tab bar, or on the Config tab to
     /// its scope strip (quick 260926-1t1, D-01; quick 260929-g9u).
@@ -3007,48 +3062,37 @@ impl DetailScreen {
     /// read of in-memory state, except the Roadmap list, which reuses
     /// [`Self::roadmap_model_and_cursor`] as its key arms already do (T-1t1-05).
     fn content_at_first_row(&self, view: &DetailSubView, ctx: &AppContext) -> bool {
+        use crate::archive::ArchiveDepth;
+        use crate::browser::BrowserDepth;
         let cache = ctx.view_cache.get(&self.alias);
+        let first_row = || selected_row(view, &self.alias, ctx) == 0;
+        let at_top = |offset, viewport: &Cell<ViewportMetrics>| {
+            let vp = viewport.get();
+            clamp_scroll(offset, vp.total_lines, vp.visible_height) == 0
+        };
         match view {
             DetailSubView::RoadmapViz => match self.roadmap_model_and_cursor(ctx) {
                 None => true,
                 Some((model, cursor)) => model.first_target().is_none_or(|first| first == cursor),
             },
-            DetailSubView::Pipeline => cache.is_none_or(|c| c.pipeline_selected == 0),
-            DetailSubView::Backlog => {
-                cache.is_none_or(|c| !c.backlog_expanded && c.backlog_selected == 0)
-            }
-            DetailSubView::GitHistory => {
-                cache.is_none_or(|c| c.git_selected == 0 || c.git_entries.is_empty())
-            }
-            DetailSubView::Queue => cache.is_none_or(|c| c.queue_selected == 0),
-            DetailSubView::Sessions => cache.is_none_or(|c| c.sessions_selected == 0),
-            DetailSubView::Agents => {
-                cache.is_none_or(|c| c.agents_selected.min(agents_list_max(ctx, &self.alias)) == 0)
-            }
-            DetailSubView::Archive => cache.is_none_or(|c| {
-                use crate::archive::ArchiveDepth;
-                match &c.archive_depth {
-                    ArchiveDepth::MilestoneList => c.archive_selected[0] == 0,
-                    ArchiveDepth::PhaseList { .. } => c.archive_selected[1] == 0,
-                    ArchiveDepth::FileList { .. } => c.archive_selected[2] == 0,
-                    ArchiveDepth::FileView { .. } => {
-                        let vp = self.archive_viewport.get();
-                        clamp_scroll(c.archive_scroll_offset, vp.total_lines, vp.visible_height)
-                            == 0
-                    }
+            DetailSubView::Pipeline
+            | DetailSubView::GitHistory
+            | DetailSubView::Queue
+            | DetailSubView::Sessions
+            | DetailSubView::Agents => first_row(),
+            DetailSubView::Backlog => !cache.is_some_and(|c| c.backlog_expanded) && first_row(),
+            DetailSubView::Archive => match cache {
+                Some(c) if matches!(c.archive_depth, ArchiveDepth::FileView { .. }) => {
+                    at_top(c.archive_scroll_offset, &self.archive_viewport)
                 }
-            }),
-            DetailSubView::Browse => cache.is_none_or(|c| {
-                use crate::browser::BrowserDepth;
-                match c.browser_depth {
-                    BrowserDepth::List => c.browser_selected == 0,
-                    BrowserDepth::View => {
-                        let vp = self.browser_viewport.get();
-                        clamp_scroll(c.browser_scroll_offset, vp.total_lines, vp.visible_height)
-                            == 0
-                    }
+                _ => first_row(),
+            },
+            DetailSubView::Browse => match cache {
+                Some(c) if c.browser_depth == BrowserDepth::View => {
+                    at_top(c.browser_scroll_offset, &self.browser_viewport)
                 }
-            }),
+                _ => first_row(),
+            },
             DetailSubView::Defaults => cache.is_none_or(|c| {
                 if c.defaults_editing.is_some() {
                     return false;
@@ -3061,6 +3105,26 @@ impl DetailScreen {
             // The launcher rows, newest first (30-01, D-01): the top is the first
             // position of that order.
             DetailSubView::Driver => super::driver_run::selection_position(cache) == 0,
+        }
+    }
+}
+
+/// The fold the Owner block's fold line stands for.
+fn owner_fold(
+    digest: &OwnerDigest,
+    view: &owner_block::OwnerBlockState,
+) -> Option<owner_block::Fold> {
+    owner_block::resolved_fold(view, &owner_block::skeleton(digest, view).folds)
+}
+
+/// Do what an Owner block key asked for, or say why it was refused.
+fn finish(ctx: &mut AppContext, outcome: Result<owner_actions::KeyJob, String>) -> ScreenAction {
+    ctx.needs_redraw = true;
+    match outcome {
+        Ok(job) => job(ctx),
+        Err(message) => {
+            ctx.status_message = Some((message, std::time::Instant::now()));
+            ScreenAction::None
         }
     }
 }
@@ -3694,54 +3758,44 @@ fn disk_stage_label(inf: &DiskInference) -> String {
     }
 }
 
-/// Compute disk-inferred status suffix spans for a phase line, e.g. " [Executing 2/3]".
-/// When `show_badges` is true, appends a [verified] or [inferred] badge based on artifact presence.
+/// Did a verification reach a result? A stale report has to be written again, and one with
+/// an unreadable or unknown status says nothing.
+fn verification_concluded(inf: &DiskInference) -> bool {
+    matches!(
+        inf.verification_status,
+        VerificationStatus::Passed
+            | VerificationStatus::GapsFound
+            | VerificationStatus::HumanNeeded
+    )
+}
+
+/// The badge of a phase on the Roadmap tab, e.g. `[Executing 2/3] [verified]`, for
+/// [`phase_badge_and_counts`]. Empty for a phase nothing is known about.
 ///
-/// Its only caller since the PhaseList tab was removed (D-B02) is
-/// [`roadmap_model_for`], which turns these spans into the Roadmap tab's
-/// per-phase `[stage]` badge (D-B08).
-fn disk_suffix_spans(
+/// With `show_badges`, `[verified]` says that there is a summary or a concluded
+/// verification, `[inferred]` that there is neither.
+fn disk_badge(
     phase_number: &str,
     phase_disk_statuses: &std::collections::HashMap<
         String,
         crate::state_reader::disk_status::DiskInference,
     >,
     show_badges: bool,
-) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let disk_inf = phase_disk_statuses.get(phase_number);
-    let disk_label = disk_inf.map(disk_stage_label).unwrap_or_default();
-
-    if !disk_label.is_empty() {
-        spans.push(Span::raw(format!(" [{disk_label}]")));
+) -> String {
+    let Some(inf) = phase_disk_statuses.get(phase_number) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    let label = disk_stage_label(inf);
+    if !label.is_empty() {
+        parts.push(format!("[{label}]"));
     }
-
-    // Append verified/inferred badge when gsd_integration is enabled
     if show_badges {
-        if let Some(inf) = phase_disk_statuses.get(phase_number) {
-            // Same evidence rule as the D-R-P-E-V row: `has_summaries` is
-            // count-derived, so the verification half is read from what the
-            // artifact concluded rather than from the filename existing. A
-            // `*-VERIFICATION.md` that states nothing is not a verified phase.
-            if inf.has_summaries || inf.verification_status != VerificationStatus::Missing {
-                spans.push(Span::styled(
-                    " [verified]",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::DIM),
-                ));
-            } else {
-                spans.push(Span::styled(
-                    " [inferred]",
-                    Style::default()
-                        .fg(Color::DarkGray)
-                        .add_modifier(Modifier::DIM),
-                ));
-            }
-        }
+        let evidence = inf.has_summaries || verification_concluded(inf);
+        let word = if evidence { "[verified]" } else { "[inferred]" };
+        parts.push(word.to_string());
     }
-
-    spans
+    parts.join(" ")
 }
 
 /// The Roadmap tab's list model for one project state (phase 24-05): the ONE
@@ -4205,10 +4259,7 @@ fn phase_badge_and_counts(
             disk_stage_label(&wp.inference),
             wp.short_ref.shown()
         ),
-        None => disk_suffix_spans(&p.number, &owner.phase_disk_statuses, show_badges)
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect(),
+        None => disk_badge(&p.number, &owner.phase_disk_statuses, show_badges),
     };
     let badge = badge.trim();
     let mut from_worktree = false;
@@ -4533,22 +4584,100 @@ fn roadmap_summary_lines(
 
 /// Point the Roadmap cursor at the Phases tab's selected phase (D-B03): the
 /// two tabs share one selected phase, so moving it on Phases moves it on the
-/// Roadmap too. `pipeline_selected` is clamped here the same way
-/// `render_pipeline_tab` clamps it, so a stale index still names a phase.
-fn share_pipeline_selection(
-    cache: &mut super::ProjectViewCache,
-    state: Option<&state_reader::ProjectState>,
-) {
-    let Some(state) = state else { return };
-    let entries = state.scoped_phases();
-    let Some(last) = entries.len().checked_sub(1) else {
-        return;
-    };
+/// Roadmap too.
+fn share_pipeline_selection(ctx: &mut AppContext, alias: &str) {
+    let row = selected_row(&DetailSubView::Pipeline, alias, ctx);
+    let state = ctx.project_states.get(alias);
     // The scoped key: a workstream's phase is a different cursor target from
     // the project's same-numbered one.
-    cache.roadmap_cursor = Some(roadmap_graph::CursorTarget::Phase(
-        entries[cache.pipeline_selected.min(last)].key(),
-    ));
+    let key = state.and_then(|state| Some(state.scoped_phases().get(row)?.key()));
+    if let Some(key) = key {
+        let cache = ctx.view_cache.entry(alias.to_string()).or_default();
+        cache.roadmap_cursor = Some(roadmap_graph::CursorTarget::Phase(key));
+    }
+}
+
+/// How many rows the list on `view` has now. 0 while a text is open in place of the list,
+/// and for the tabs that keep a cursor of their own (Roadmap, Config, Driver).
+fn list_len(view: &DetailSubView, alias: &str, ctx: &AppContext) -> usize {
+    use crate::archive::ArchiveDepth;
+    use crate::browser::BrowserDepth;
+    let state = ctx.project_states.get(alias);
+    let cache = ctx.view_cache.get(alias);
+    let milestone = |key: &str| ctx.archive_cache.get(alias, key);
+    match view {
+        DetailSubView::RoadmapViz | DetailSubView::Defaults | DetailSubView::Driver => 0,
+        DetailSubView::Pipeline => state.map_or(0, |s| s.scoped_phase_count()),
+        DetailSubView::Queue => state.map_or(0, |s| s.queued_actions.len()),
+        DetailSubView::Sessions => ctx.sessions_of(alias).len(),
+        DetailSubView::Agents => ctx.agent_views.get(alias).map_or(0, agent_list_len),
+        DetailSubView::Backlog => cache.map_or(0, |c| c.backlog_items.len()),
+        DetailSubView::GitHistory => cache.map_or(0, |c| c.git_entries.len()),
+        DetailSubView::Browse => cache.map_or(0, |c| match c.browser_depth {
+            BrowserDepth::List => c.browser_entries.len(),
+            BrowserDepth::View => 0,
+        }),
+        DetailSubView::Archive => cache.map_or(0, |c| match &c.archive_depth {
+            ArchiveDepth::MilestoneList => c.archive_milestones.len(),
+            ArchiveDepth::PhaseList { milestone: key } => {
+                milestone(key).map_or(0, |m| m.top_level_files.len() + m.phases.len())
+            }
+            ArchiveDepth::FileList {
+                milestone: key,
+                phase_idx,
+            } => milestone(key)
+                .and_then(|m| m.phases.get(*phase_idx))
+                .map_or(0, |phase| phase.files.len()),
+            ArchiveDepth::FileView { .. } => 0,
+        }),
+    }
+}
+
+/// The selected row of the list on `view`, clamped to the rows it has now: the list may
+/// have shrunk since the last key. The render and every key read the row here.
+pub(super) fn selected_row(view: &DetailSubView, alias: &str, ctx: &AppContext) -> usize {
+    use crate::archive::ArchiveDepth;
+    let stored = ctx.view_cache.get(alias).map_or(0, |c| match view {
+        DetailSubView::RoadmapViz | DetailSubView::Defaults | DetailSubView::Driver => 0,
+        DetailSubView::Pipeline => c.pipeline_selected,
+        DetailSubView::Queue => c.queue_selected,
+        DetailSubView::Sessions => c.sessions_selected,
+        DetailSubView::Agents => c.agents_selected,
+        DetailSubView::Backlog => c.backlog_selected,
+        DetailSubView::GitHistory => c.git_selected,
+        DetailSubView::Browse => c.browser_selected,
+        DetailSubView::Archive => match c.archive_depth {
+            ArchiveDepth::MilestoneList => c.archive_selected[0],
+            ArchiveDepth::PhaseList { .. } => c.archive_selected[1],
+            ArchiveDepth::FileList { .. } => c.archive_selected[2],
+            ArchiveDepth::FileView { .. } => 0,
+        },
+    });
+    stored.min(list_len(view, alias, ctx).saturating_sub(1))
+}
+
+/// Where the cache keeps the selected row of the list on `view`, if it has one.
+fn stored_row<'a>(
+    view: &DetailSubView,
+    cache: &'a mut super::ProjectViewCache,
+) -> Option<&'a mut usize> {
+    use crate::archive::ArchiveDepth;
+    Some(match view {
+        DetailSubView::RoadmapViz | DetailSubView::Defaults | DetailSubView::Driver => return None,
+        DetailSubView::Pipeline => &mut cache.pipeline_selected,
+        DetailSubView::Queue => &mut cache.queue_selected,
+        DetailSubView::Sessions => &mut cache.sessions_selected,
+        DetailSubView::Agents => &mut cache.agents_selected,
+        DetailSubView::Backlog => &mut cache.backlog_selected,
+        DetailSubView::GitHistory => &mut cache.git_selected,
+        DetailSubView::Browse => &mut cache.browser_selected,
+        DetailSubView::Archive => match cache.archive_depth {
+            ArchiveDepth::MilestoneList => &mut cache.archive_selected[0],
+            ArchiveDepth::PhaseList { .. } => &mut cache.archive_selected[1],
+            ArchiveDepth::FileList { .. } => &mut cache.archive_selected[2],
+            ArchiveDepth::FileView { .. } => return None,
+        },
+    })
 }
 
 /// Switch to the tab at `new_index` — a thin adapter over
@@ -4595,10 +4724,10 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
         file_views::load_backlog(ctx, alias);
     }
 
-    // Load data for git tab asynchronously
+    // On every visit: commits are made while the user looks elsewhere.
     if new_view == DetailSubView::GitHistory {
-        let cache = ctx.view_cache.entry(alias.to_string()).or_default();
-        if cache.git_entries.is_empty() && !cache.loading_git {
+        let loading = ctx.view_cache.get(alias).is_some_and(|c| c.loading_git);
+        if !loading {
             load_git_log(ctx, alias);
         }
     }
@@ -4633,10 +4762,10 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
 
     // Load this project's launcher runs for the Driver tab, off the render thread.
     //
-    // Unconditional on each visit rather than "only when empty": unlike the
-    // git log, this list changes while the user is looking away —
-    // a run they started from the dashboard finishes, a new one begins — and a
-    // cached-once run list would show a stale set of runs indefinitely. The
+    // Unconditional on each visit rather than "only when empty": this list
+    // changes while the user is looking away — a run started from the dashboard
+    // finishes, a new one begins — and a cached-once run list would show a stale
+    // set of runs indefinitely. The
     // listing is bounded by `LAUNCHER_RUNS_LISTED` and runs in the background
     // (30-01, D-13): the selected run's status comes from the frontmatter plus the
     // run-lock probe, so it is re-read on every visit.
@@ -4676,16 +4805,15 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
     ScreenAction::None
 }
 
-/// Load the Git tab's log in the background. The one place that does: the tab shows its
-/// loading state until [`Action::GitLogLoaded`] brings the commits or the reason of the
-/// failure, which also goes to the log file.
+/// Load the Git tab's log in the background. The one place that does: the rows on screen
+/// stay until [`Action::GitLogLoaded`] brings the commits or the reason of the failure,
+/// which also goes to the log file.
 fn load_git_log(ctx: &mut AppContext, alias: &str) {
     let cache = ctx.view_cache.entry(alias.to_string()).or_default();
-    cache.loading_git = true;
-    cache.git_error = None;
     let (Some(project), Some(tx)) = (ctx.config.projects.get(alias), &ctx.event_tx) else {
         return;
     };
+    cache.loading_git = true;
     let tx = tx.clone();
     let project_path = project.path.clone();
     let alias = alias.to_string();
@@ -4941,10 +5069,6 @@ impl Screen for DetailScreen {
             }
         }
 
-        // The Waves-pane level (quick 260926-2l4, D-01, [inferred I-5]).
-        // AFTER the tab-bar block, BEFORE the main match: while the pane has
-        // the keyboard, no phase-list arm is reachable. Pane focus means
-        // nothing off the Phases tab, so any other tab resets it.
         // The Config scope-strip level (quick 260929-g9u, D-01, D-02). AFTER
         // both Config intercepts, so an arrow typed into a value or the filter
         // is still text; BEFORE the main match, so `←`/`→` here switch the
@@ -4958,6 +5082,10 @@ impl Screen for DetailScreen {
             }
         }
 
+        // The Waves-pane level (quick 260926-2l4, D-01, [inferred I-5]).
+        // AFTER the tab-bar block, BEFORE the main match: while the pane has
+        // the keyboard, no phase-list arm is reachable. Pane focus means
+        // nothing off the Phases tab, so any other tab resets it.
         if self.focus == DetailFocus::Pane {
             if current_view != DetailSubView::Pipeline {
                 self.focus = DetailFocus::Content;
@@ -5111,172 +5239,7 @@ impl Screen for DetailScreen {
                 ScreenAction::None
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                match current_view {
-                    DetailSubView::GitHistory => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if !cache.git_entries.is_empty() {
-                            let max = cache.git_entries.len().saturating_sub(1);
-                            cache.git_selected = (cache.git_selected + 1).min(max);
-                            cache.close_git_commit_detail();
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Backlog => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if cache.backlog_expanded {
-                            // Focused pane: scroll it — add, then clamp.
-                            cache.backlog_scroll = backlog_scroll_by(
-                                cache.backlog_scroll,
-                                1,
-                                self.backlog_viewport.get(),
-                            );
-                        } else if !cache.backlog_items.is_empty() {
-                            let max = cache.backlog_items.len().saturating_sub(1);
-                            cache.backlog_selected = (cache.backlog_selected + 1).min(max);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Pipeline => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if let Some(state) = ctx.project_states.get(&self.alias) {
-                            // Every listed phase, a workstream's included.
-                            let listed = state.scoped_phase_count();
-                            if listed > 0 {
-                                let max = listed.saturating_sub(1);
-                                cache.pipeline_selected = (cache.pipeline_selected + 1).min(max);
-                            }
-                        }
-                        cache.waves_cursor = None;
-                        share_pipeline_selection(cache, ctx.project_states.get(&self.alias));
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Queue => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if let Some(state) = ctx.project_states.get(&self.alias) {
-                            if !state.queued_actions.is_empty() {
-                                let max = state.queued_actions.len().saturating_sub(1);
-                                cache.queue_selected = (cache.queue_selected + 1).min(max);
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Sessions => {
-                        let session_count = ctx
-                            .config
-                            .projects
-                            .get(&self.alias)
-                            .map(|proj| {
-                                ctx.active_sessions
-                                    .iter()
-                                    .filter(|s| s.working_dir == proj.path)
-                                    .count()
-                            })
-                            .unwrap_or(0);
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if session_count > 0 {
-                            let max = session_count.saturating_sub(1);
-                            cache.sessions_selected = (cache.sessions_selected + 1).min(max);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Agents => {
-                        let max = agents_list_max(ctx, &self.alias);
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.agents_selected = (cache.agents_selected + 1).min(max);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Archive => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::archive::ArchiveDepth;
-                        match &cache.archive_depth {
-                            ArchiveDepth::MilestoneList => {
-                                let max = cache.archive_milestones.len().saturating_sub(1);
-                                cache.archive_selected[0] =
-                                    (cache.archive_selected[0] + 1).min(max);
-                            }
-                            ArchiveDepth::PhaseList { milestone } => {
-                                if let Some(data) = ctx.archive_cache.get(&self.alias, milestone) {
-                                    let total = data.top_level_files.len() + data.phases.len();
-                                    let max = total.saturating_sub(1);
-                                    cache.archive_selected[1] =
-                                        (cache.archive_selected[1] + 1).min(max);
-                                }
-                            }
-                            ArchiveDepth::FileList {
-                                milestone,
-                                phase_idx,
-                            } => {
-                                if let Some(data) = ctx.archive_cache.get(&self.alias, milestone) {
-                                    if let Some(phase) = data.phases.get(*phase_idx) {
-                                        let max = phase.files.len().saturating_sub(1);
-                                        cache.archive_selected[2] =
-                                            (cache.archive_selected[2] + 1).min(max);
-                                    }
-                                }
-                            }
-                            ArchiveDepth::FileView { .. } => {
-                                let vp = self.archive_viewport.get();
-                                cache.archive_scroll_offset = clamp_scroll(
-                                    cache.archive_scroll_offset.saturating_add(1),
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                );
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Defaults => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if let Some(editing_idx) = cache.defaults_editing {
-                            // Move dropdown cursor down
-                            let entries = entries_for_cache(cache);
-                            if let Some(entry) = entries.get(editing_idx) {
-                                let options = dropdown_options(&entry.kind);
-                                if !options.is_empty() {
-                                    let max = options.len() - 1;
-                                    cache.defaults_dropdown_selected =
-                                        (cache.defaults_dropdown_selected + 1).min(max);
-                                }
-                            }
-                        } else {
-                            move_defaults_selection(cache, 1);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Browse => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::browser::BrowserDepth;
-                        match cache.browser_depth {
-                            BrowserDepth::List => {
-                                if !cache.browser_entries.is_empty() {
-                                    let max = cache.browser_entries.len().saturating_sub(1);
-                                    cache.browser_selected = (cache.browser_selected + 1).min(max);
-                                }
-                            }
-                            BrowserDepth::View => {
-                                let vp = self.browser_viewport.get();
-                                cache.browser_scroll_offset = clamp_scroll(
-                                    cache.browser_scroll_offset.saturating_add(1),
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                );
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    // `j`/Down move the **run selection**, matching the Pipeline
-                    // tab exactly. The output pane is scrolled with
-                    // PageUp/PageDown and there is deliberately no pane-focus
-                    // mode: the pane's default is to follow its tail, so
-                    // scrolling is the exception rather than a second mode the
-                    // user has to track.
-                    DetailSubView::Driver => {
-                        self.move_driver_selection(ctx, 1);
-                    }
-                    DetailSubView::RoadmapViz => {
-                        self.roadmap_nav(ctx, RoadmapNav::Step(1));
-                    }
-                }
+                self.step(&current_view, 1, ctx);
                 ScreenAction::None
             }
             KeyCode::Char('k') | KeyCode::Up => {
@@ -5298,449 +5261,15 @@ impl Screen for DetailScreen {
                     ctx.needs_redraw = true;
                     return ScreenAction::None;
                 }
-                match current_view {
-                    DetailSubView::GitHistory => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if !cache.git_entries.is_empty() {
-                            cache.git_selected = cache.git_selected.saturating_sub(1);
-                            cache.close_git_commit_detail();
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Backlog => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if cache.backlog_expanded {
-                            cache.backlog_scroll = backlog_scroll_by(
-                                cache.backlog_scroll,
-                                -1,
-                                self.backlog_viewport.get(),
-                            );
-                        } else {
-                            cache.backlog_selected = cache.backlog_selected.saturating_sub(1);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Pipeline => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.pipeline_selected = cache.pipeline_selected.saturating_sub(1);
-                        cache.waves_cursor = None;
-                        share_pipeline_selection(cache, ctx.project_states.get(&self.alias));
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Queue => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.queue_selected = cache.queue_selected.saturating_sub(1);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Sessions => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.sessions_selected = cache.sessions_selected.saturating_sub(1);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Agents => {
-                        let max = agents_list_max(ctx, &self.alias);
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.agents_selected = cache.agents_selected.min(max).saturating_sub(1);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Archive => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::archive::ArchiveDepth;
-                        match &cache.archive_depth {
-                            ArchiveDepth::MilestoneList => {
-                                cache.archive_selected[0] =
-                                    cache.archive_selected[0].saturating_sub(1);
-                            }
-                            ArchiveDepth::PhaseList { .. } => {
-                                cache.archive_selected[1] =
-                                    cache.archive_selected[1].saturating_sub(1);
-                            }
-                            ArchiveDepth::FileList { .. } => {
-                                cache.archive_selected[2] =
-                                    cache.archive_selected[2].saturating_sub(1);
-                            }
-                            ArchiveDepth::FileView { .. } => {
-                                // Clamp FIRST, subtract second. The reverse order lands a
-                                // stale-high offset exactly on max_scroll — the value the
-                                // renderer was already displaying — so the first press would
-                                // not visibly move the viewport (UIFIX-04 / WR-02).
-                                let vp = self.archive_viewport.get();
-                                cache.archive_scroll_offset = clamp_scroll(
-                                    cache.archive_scroll_offset,
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                )
-                                .saturating_sub(1);
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Defaults => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if cache.defaults_editing.is_some() {
-                            cache.defaults_dropdown_selected =
-                                cache.defaults_dropdown_selected.saturating_sub(1);
-                        } else {
-                            move_defaults_selection(cache, -1);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Browse => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::browser::BrowserDepth;
-                        match cache.browser_depth {
-                            BrowserDepth::List => {
-                                cache.browser_selected = cache.browser_selected.saturating_sub(1);
-                            }
-                            BrowserDepth::View => {
-                                // Clamp FIRST, subtract second — see the Archive sibling.
-                                let vp = self.browser_viewport.get();
-                                cache.browser_scroll_offset = clamp_scroll(
-                                    cache.browser_scroll_offset,
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                )
-                                .saturating_sub(1);
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    // The run selection again — see the `j`/Down sibling.
-                    DetailSubView::Driver => {
-                        self.move_driver_selection(ctx, -1);
-                    }
-                    DetailSubView::RoadmapViz => {
-                        self.roadmap_nav(ctx, RoadmapNav::Step(-1));
-                    }
-                }
+                self.step(&current_view, -1, ctx);
                 ScreenAction::None
             }
             KeyCode::PageDown => {
-                match current_view {
-                    DetailSubView::GitHistory => {
-                        // QD-06: the Driver tab's posture, reused. While the
-                        // commit pane is open PageDown scrolls THAT — paging
-                        // the selection instead would close the very pane the
-                        // key was aimed at. With it closed, the key keeps its
-                        // old job of paging the log.
-                        let pane_open = ctx
-                            .view_cache
-                            .get(&self.alias)
-                            .is_some_and(|c| c.git_commit_detail.is_some());
-                        if pane_open {
-                            self.scroll_git_commit(ctx, i32::from(PAGE_SCROLL_LINES));
-                        } else {
-                            let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                            if !cache.git_entries.is_empty() {
-                                let max = cache.git_entries.len().saturating_sub(1);
-                                cache.git_selected =
-                                    (cache.git_selected + PAGE_SCROLL_LINES as usize).min(max);
-                                cache.close_git_commit_detail();
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Backlog => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if cache.backlog_expanded {
-                            cache.backlog_scroll = backlog_scroll_by(
-                                cache.backlog_scroll,
-                                PAGE_SCROLL_LINES as i32,
-                                self.backlog_viewport.get(),
-                            );
-                        } else if !cache.backlog_items.is_empty() {
-                            let max = cache.backlog_items.len().saturating_sub(1);
-                            cache.backlog_selected =
-                                (cache.backlog_selected + PAGE_SCROLL_LINES as usize).min(max);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Pipeline => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if let Some(state) = ctx.project_states.get(&self.alias) {
-                            let listed = state.scoped_phase_count();
-                            if listed > 0 {
-                                let max = listed.saturating_sub(1);
-                                cache.pipeline_selected =
-                                    (cache.pipeline_selected + PAGE_SCROLL_LINES as usize).min(max);
-                            }
-                        }
-                        cache.waves_cursor = None;
-                        share_pipeline_selection(cache, ctx.project_states.get(&self.alias));
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Queue => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if let Some(state) = ctx.project_states.get(&self.alias) {
-                            if !state.queued_actions.is_empty() {
-                                let max = state.queued_actions.len().saturating_sub(1);
-                                cache.queue_selected =
-                                    (cache.queue_selected + PAGE_SCROLL_LINES as usize).min(max);
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Sessions => {
-                        let session_count = ctx
-                            .config
-                            .projects
-                            .get(&self.alias)
-                            .map(|proj| {
-                                ctx.active_sessions
-                                    .iter()
-                                    .filter(|s| s.working_dir == proj.path)
-                                    .count()
-                            })
-                            .unwrap_or(0);
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if session_count > 0 {
-                            let max = session_count.saturating_sub(1);
-                            cache.sessions_selected =
-                                (cache.sessions_selected + PAGE_SCROLL_LINES as usize).min(max);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Agents => {
-                        let max = agents_list_max(ctx, &self.alias);
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.agents_selected =
-                            (cache.agents_selected + PAGE_SCROLL_LINES as usize).min(max);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Archive => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::archive::ArchiveDepth;
-                        match &cache.archive_depth {
-                            ArchiveDepth::MilestoneList => {
-                                let max = cache.archive_milestones.len().saturating_sub(1);
-                                cache.archive_selected[0] = (cache.archive_selected[0]
-                                    + PAGE_SCROLL_LINES as usize)
-                                    .min(max);
-                            }
-                            ArchiveDepth::PhaseList { milestone } => {
-                                if let Some(data) = ctx.archive_cache.get(&self.alias, milestone) {
-                                    let total = data.top_level_files.len() + data.phases.len();
-                                    let max = total.saturating_sub(1);
-                                    cache.archive_selected[1] = (cache.archive_selected[1]
-                                        + PAGE_SCROLL_LINES as usize)
-                                        .min(max);
-                                }
-                            }
-                            ArchiveDepth::FileList {
-                                milestone,
-                                phase_idx,
-                            } => {
-                                if let Some(data) = ctx.archive_cache.get(&self.alias, milestone) {
-                                    if let Some(phase) = data.phases.get(*phase_idx) {
-                                        let max = phase.files.len().saturating_sub(1);
-                                        cache.archive_selected[2] = (cache.archive_selected[2]
-                                            + PAGE_SCROLL_LINES as usize)
-                                            .min(max);
-                                    }
-                                }
-                            }
-                            ArchiveDepth::FileView { .. } => {
-                                let vp = self.archive_viewport.get();
-                                cache.archive_scroll_offset = clamp_scroll(
-                                    cache
-                                        .archive_scroll_offset
-                                        .saturating_add(PAGE_SCROLL_LINES),
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                );
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Defaults => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        move_defaults_selection(cache, PAGE_SCROLL_LINES as isize);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Browse => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::browser::BrowserDepth;
-                        match cache.browser_depth {
-                            BrowserDepth::List => {
-                                if !cache.browser_entries.is_empty() {
-                                    let max = cache.browser_entries.len().saturating_sub(1);
-                                    cache.browser_selected = (cache.browser_selected
-                                        + PAGE_SCROLL_LINES as usize)
-                                        .min(max);
-                                }
-                            }
-                            BrowserDepth::View => {
-                                let vp = self.browser_viewport.get();
-                                cache.browser_scroll_offset = clamp_scroll(
-                                    cache
-                                        .browser_scroll_offset
-                                        .saturating_add(PAGE_SCROLL_LINES),
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                );
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    // The Driver output pane: **add the page step, THEN clamp**
-                    // — the same order as every sibling above, and it was a
-                    // shipped bug in the other direction (UIFIX-04).
-                    //
-                    // Reaching the bottom re-arms the follow bit, because
-                    // reaching the bottom *is* the request to follow (D-19).
-                    DetailSubView::Driver => {
-                        self.scroll_driver_output(ctx, i32::from(PAGE_SCROLL_LINES));
-                    }
-                    DetailSubView::RoadmapViz => {
-                        self.roadmap_nav(ctx, RoadmapNav::Page(true));
-                    }
-                }
+                self.page(&current_view, true, ctx);
                 ScreenAction::None
             }
             KeyCode::PageUp => {
-                match current_view {
-                    DetailSubView::GitHistory => {
-                        // The QD-06 branch again, and the up direction clamps
-                        // FIRST so a stale offset cannot survive a viewport
-                        // that shrank — the UIFIX-04 lesson, through the one
-                        // shared `clamp_scroll` rather than a second copy
-                        // (inside `scroll_git_commit`).
-                        let pane_open = ctx
-                            .view_cache
-                            .get(&self.alias)
-                            .is_some_and(|c| c.git_commit_detail.is_some());
-                        if pane_open {
-                            self.scroll_git_commit(ctx, -i32::from(PAGE_SCROLL_LINES));
-                        } else {
-                            let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                            if !cache.git_entries.is_empty() {
-                                cache.git_selected = cache
-                                    .git_selected
-                                    .saturating_sub(PAGE_SCROLL_LINES as usize);
-                                cache.close_git_commit_detail();
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Backlog => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if cache.backlog_expanded {
-                            cache.backlog_scroll = backlog_scroll_by(
-                                cache.backlog_scroll,
-                                -(PAGE_SCROLL_LINES as i32),
-                                self.backlog_viewport.get(),
-                            );
-                        } else {
-                            cache.backlog_selected = cache
-                                .backlog_selected
-                                .saturating_sub(PAGE_SCROLL_LINES as usize);
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Pipeline => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.pipeline_selected = cache
-                            .pipeline_selected
-                            .saturating_sub(PAGE_SCROLL_LINES as usize);
-                        cache.waves_cursor = None;
-                        share_pipeline_selection(cache, ctx.project_states.get(&self.alias));
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Queue => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.queue_selected = cache
-                            .queue_selected
-                            .saturating_sub(PAGE_SCROLL_LINES as usize);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Sessions => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.sessions_selected = cache
-                            .sessions_selected
-                            .saturating_sub(PAGE_SCROLL_LINES as usize);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Agents => {
-                        let max = agents_list_max(ctx, &self.alias);
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        cache.agents_selected = cache
-                            .agents_selected
-                            .min(max)
-                            .saturating_sub(PAGE_SCROLL_LINES as usize);
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Archive => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::archive::ArchiveDepth;
-                        match &cache.archive_depth {
-                            ArchiveDepth::MilestoneList => {
-                                cache.archive_selected[0] = cache.archive_selected[0]
-                                    .saturating_sub(PAGE_SCROLL_LINES as usize);
-                            }
-                            ArchiveDepth::PhaseList { .. } => {
-                                cache.archive_selected[1] = cache.archive_selected[1]
-                                    .saturating_sub(PAGE_SCROLL_LINES as usize);
-                            }
-                            ArchiveDepth::FileList { .. } => {
-                                cache.archive_selected[2] = cache.archive_selected[2]
-                                    .saturating_sub(PAGE_SCROLL_LINES as usize);
-                            }
-                            ArchiveDepth::FileView { .. } => {
-                                // Clamp FIRST, subtract second — see the `k`/Up sibling.
-                                let vp = self.archive_viewport.get();
-                                cache.archive_scroll_offset = clamp_scroll(
-                                    cache.archive_scroll_offset,
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                )
-                                .saturating_sub(PAGE_SCROLL_LINES);
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Defaults => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        move_defaults_selection(cache, -(PAGE_SCROLL_LINES as isize));
-                        ctx.needs_redraw = true;
-                    }
-                    DetailSubView::Browse => {
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        use crate::browser::BrowserDepth;
-                        match cache.browser_depth {
-                            BrowserDepth::List => {
-                                cache.browser_selected = cache
-                                    .browser_selected
-                                    .saturating_sub(PAGE_SCROLL_LINES as usize);
-                            }
-                            BrowserDepth::View => {
-                                // Clamp FIRST, subtract second — see the `k`/Up sibling.
-                                let vp = self.browser_viewport.get();
-                                cache.browser_scroll_offset = clamp_scroll(
-                                    cache.browser_scroll_offset,
-                                    vp.total_lines,
-                                    vp.visible_height,
-                                )
-                                .saturating_sub(PAGE_SCROLL_LINES);
-                            }
-                        }
-                        ctx.needs_redraw = true;
-                    }
-                    // The Driver output pane: **clamp FIRST, subtract second.**
-                    // The reverse order lands a stale-high offset exactly on
-                    // `max_scroll` — the value the renderer was already
-                    // displaying — so the first press would not visibly move the
-                    // viewport (UIFIX-04 / WR-02). `driver_offset_now` performs
-                    // the clamp for both the following and the scrolled case.
-                    //
-                    // **Any upward scroll clears the follow bit**, automatically
-                    // and without a key of its own (D-19).
-                    DetailSubView::Driver => {
-                        self.scroll_driver_output(ctx, -i32::from(PAGE_SCROLL_LINES));
-                    }
-                    DetailSubView::RoadmapViz => {
-                        self.roadmap_nav(ctx, RoadmapNav::Page(false));
-                    }
-                }
+                self.page(&current_view, false, ctx);
                 ScreenAction::None
             }
             // Tab switching via number keys: `1`-`8` → indices 0-7 (D-B10),
@@ -5865,16 +5394,15 @@ impl Screen for DetailScreen {
                                     // stale answer from a current one (QD-07).
                                     let detail = git_ops::load_commit_detail(&project_path, &hash)
                                         .await
-                                        .unwrap_or_else(|_| git_ops::GitCommitDetail {
-                                            // An empty body opens the pane
-                                            // saying the commit has no readable
-                                            // message, which is a better answer
-                                            // than hanging on `Loading...`.
-                                            hash: crate::text::Untrusted::from_untrusted_source(
-                                                hash.clone(),
-                                            ),
-                                            body: Vec::new(),
-                                            stat: Default::default(),
+                                        .map_err(|error| {
+                                            let reason =
+                                                Untrusted::from_untrusted_source(error.to_string());
+                                            tracing::warn!(
+                                                "git show failed for {}: {}",
+                                                shown(&alias),
+                                                reason.shown()
+                                            );
+                                            reason
                                         });
                                     let _ = tx.send(Action::GitCommitDetailLoaded {
                                         alias,
@@ -5894,20 +5422,8 @@ impl Screen for DetailScreen {
                     DetailSubView::Agents => self.agents_enter(ctx),
                     DetailSubView::Sessions => {
                         // Resume selected session in a new terminal
-                        let filtered_sessions: Vec<_> = ctx
-                            .config
-                            .projects
-                            .get(&self.alias)
-                            .map(|proj| {
-                                ctx.active_sessions
-                                    .iter()
-                                    .filter(|s| s.working_dir == proj.path)
-                                    .cloned()
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                        if let Some(session) = filtered_sessions.get(cache.sessions_selected) {
+                        let row = selected_row(&current_view, &self.alias, ctx);
+                        if let Some(&session) = ctx.sessions_of(&self.alias).get(row) {
                             // The resume gate runs BEFORE resolve_launch_plan,
                             // so a Codex row reaches neither tmux nor a
                             // terminal spawn (260923-lr9, T-lr9-01).
@@ -6109,9 +5625,7 @@ impl Screen for DetailScreen {
                                     save = persist_active_config(
                                         ctx,
                                         &self.alias,
-                                        move |c| {
-                                            mutate_config_entry(c, entry.key.as_ref(), &entry.kind)
-                                        },
+                                        move |c| step_integer(c, entry.key.as_ref()),
                                         |_, _| None,
                                     );
                                 }
@@ -6290,28 +5804,12 @@ impl Screen for DetailScreen {
             // From the Sessions tab, jump to the highlighted session.
             // From any other tab, jump to the first session matching the project's path.
             KeyCode::Tab => {
-                let project_path = ctx.config.projects.get(&self.alias).map(|p| p.path.clone());
-                let session = if current_view == DetailSubView::Sessions {
-                    let filtered: Vec<_> = project_path
-                        .as_ref()
-                        .map(|path| {
-                            ctx.active_sessions
-                                .iter()
-                                .filter(|s| s.working_dir == *path)
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                    filtered.get(cache.sessions_selected).cloned()
+                let row = if current_view == DetailSubView::Sessions {
+                    selected_row(&current_view, &self.alias, ctx)
                 } else {
-                    project_path.and_then(|path| {
-                        ctx.active_sessions
-                            .iter()
-                            .find(|s| s.working_dir == path)
-                            .cloned()
-                    })
+                    0
                 };
+                let session = ctx.sessions_of(&self.alias).get(row).copied().cloned();
                 super::session_open::focus_session(ctx, session, &self.alias)
             }
             // `g`: switch the Config tab between editing the project's
@@ -6361,7 +5859,9 @@ impl Screen for DetailScreen {
             KeyCode::Char('p') if current_view == DetailSubView::GitHistory => {
                 let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                 cache.git_planning_only = !cache.git_planning_only;
+                // They belong to the other filter.
                 cache.git_entries.clear();
+                cache.git_error = None;
                 cache.close_git_commit_detail();
                 cache.git_selected = 0;
                 load_git_log(ctx, &self.alias);
@@ -6845,39 +6345,18 @@ impl Screen for DetailScreen {
                 if current_view == DetailSubView::Archive {
                     let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                     use crate::archive::ArchiveDepth;
-                    if let ArchiveDepth::FileView {
-                        milestone,
-                        phase_idx,
-                        file_idx,
-                    } = &cache.archive_depth
-                    {
-                        // Resolve the file path from archive cache
-                        let archive = ctx.archive_cache.get(&self.alias, milestone);
-                        let file_path = archive.and_then(|data| {
-                            match phase_idx {
-                                None => {
-                                    // Top-level file (entered from PhaseList)
-                                    data.top_level_files.get(*file_idx).map(|f| f.path.clone())
-                                }
-                                Some(idx) => data
-                                    .phases
-                                    .get(*idx)
-                                    .and_then(|p| p.files.get(*file_idx))
-                                    .map(|f| f.path.clone()),
-                            }
-                        });
-
-                        if let Some(path) = file_path {
-                            // Check if file is under milestones/ (archived = read-only)
-                            let path_str = path.to_string_lossy();
-                            if path_str.contains("/milestones/") {
-                                ctx.needs_redraw = true;
-                                return ScreenAction::SetStatusMessage(
-                                    "Archived files are read-only".to_string(),
-                                );
-                            }
+                    if matches!(cache.archive_depth, ArchiveDepth::FileView { .. }) {
+                        // The file on screen, never one looked up in a listing that may
+                        // have changed since.
+                        if let Some(path) = cache.archive_file_path.clone() {
                             ctx.needs_redraw = true;
-                            return ScreenAction::SuspendAndEdit(path, None);
+                            return if is_archived_planning_file(&path) {
+                                ScreenAction::SetStatusMessage(
+                                    "Archived files are read-only".to_string(),
+                                )
+                            } else {
+                                ScreenAction::SuspendAndEdit(path, None)
+                            };
                         }
                     }
                     // Not in FileView depth -- no-op for 'e'
@@ -6996,72 +6475,9 @@ impl Screen for DetailScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        let alias = &self.alias;
-
-        // Coerced, for the reason `effective_sub_view` records: a stored
-        // `Driver` is not a tab when the experimental surfaces are off, and
-        // this read is what feeds the content dispatch below — so the
-        // `render_driver_tab` arm becomes unreachable from here.
-        let sub_view = effective_sub_view(
-            ctx.detail_sub_view_per_project
-                .get(alias)
-                .cloned()
-                .unwrap_or_default(),
-            ctx.experimental,
-        );
-        let tab_idx = tab_index(&sub_view);
-
-        // Split into: tab bar, content, footer
-        let chunks = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Min(0),
-            Constraint::Length(super::footer_rows(ctx, area)),
-        ])
-        .split(area);
-        let tab_area = chunks[0];
-        let content_area = chunks[1];
-        let footer_area = chunks[2];
-        self.reset_regions(tab_area, content_area);
-
-        // Render tab bar. Both this site and its duplicate in
-        // `render_main_only` take their titles from `tab_titles` and their
-        // widget from `tab_bar_widget`; a tier applied to only one of them
-        // would leave the Driver tab visible on one render path and invisible
-        // on the other.
-        let (titles, select) = tab_titles(
-            tab_area.width,
-            tab_idx,
-            driver_live_for(ctx, alias),
-            ctx.experimental,
-        );
-        let tab_block = self.tab_bar_block(tab_area, ctx);
-        self.record_tab_bar(
-            tab_area,
-            &tab_block,
-            &titles,
-            select,
-            tab_idx,
-            ctx.experimental,
-        );
-        let tabs_widget = tab_bar_widget(titles, select, self.focus);
-        frame.render_widget(tabs_widget.block(tab_block), tab_area);
-
-        // Render content based on active tab
-        match sub_view {
-            DetailSubView::RoadmapViz => self.render_roadmap(frame, content_area, ctx),
-            DetailSubView::Backlog => self.render_backlog_tab(frame, content_area, ctx),
-            DetailSubView::GitHistory => self.render_git_tab(frame, content_area, ctx),
-            DetailSubView::Pipeline => self.render_pipeline_tab(frame, content_area, ctx),
-            DetailSubView::Queue => self.render_queue_tab(frame, content_area, ctx),
-            DetailSubView::Sessions => self.render_sessions_tab(frame, content_area, ctx),
-            DetailSubView::Agents => self.render_agents_tab(frame, content_area, ctx),
-            DetailSubView::Archive => self.render_archive_tab(frame, content_area, ctx),
-            DetailSubView::Defaults => self.render_defaults_tab(frame, content_area, ctx),
-            DetailSubView::Browse => self.render_browser_tab(frame, content_area, ctx),
-            // The Driver tab renders from its own module — the one sub-tab that
-            // does. `driver.rs`'s header doc records why.
-            DetailSubView::Driver => self.render_driver(frame, content_area, ctx),
-        }
+        let footer = Constraint::Length(super::footer_rows(ctx, area));
+        let [main_area, footer_area] = Layout::vertical([Constraint::Min(0), footer]).areas(area);
+        let (sub_view, content_area) = self.render_main(frame, main_area, ctx);
 
         // The tab-bar focus cue, part two (the reversed label is part one):
         // while the tab bar has the keyboard, the whole content area is
@@ -7278,17 +6694,7 @@ impl DetailScreen {
         if cache.git_commit_detail.is_none() {
             return;
         }
-        let step = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
-        cache.git_commit_scroll = if delta >= 0 {
-            clamp_scroll(
-                cache.git_commit_scroll.saturating_add(step),
-                vp.total_lines,
-                vp.visible_height,
-            )
-        } else {
-            clamp_scroll(cache.git_commit_scroll, vp.total_lines, vp.visible_height)
-                .saturating_sub(step)
-        };
+        cache.git_commit_scroll = scroll_by(cache.git_commit_scroll, delta, vp);
         ctx.needs_redraw = true;
     }
 
@@ -7486,11 +6892,11 @@ impl DetailScreen {
             _ => {
                 let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                 match current_view {
-                    // The j/k arm's triple.
+                    // What `move_row` does.
                     DetailSubView::Pipeline => {
                         cache.pipeline_selected = index;
                         cache.waves_cursor = None;
-                        share_pipeline_selection(cache, ctx.project_states.get(&self.alias));
+                        share_pipeline_selection(ctx, &self.alias);
                     }
                     DetailSubView::Sessions => cache.sessions_selected = index,
                     DetailSubView::Agents => cache.agents_selected = index,
@@ -7566,8 +6972,6 @@ impl DetailScreen {
 }
 
 impl DetailScreen {
-    /// Handle a keystroke while a text-input editor is open on the Defaults
-    /// tab. Char/Backspace edit the buffer, Enter persists, Esc cancels.
     /// Keys while the Config tab's `/` filter input has focus (quick
     /// 260922-hdi), modelled on `NormalScreen::handle_search_key`. Every arm
     /// returns `ScreenAction::None`, and `_` swallows the rest, which is what
@@ -7629,6 +7033,8 @@ impl DetailScreen {
         queue_edit::edit_queue(ctx, &self.alias, edit, None)
     }
 
+    /// Handle a keystroke while a text-input editor is open on the Defaults
+    /// tab. Char/Backspace edit the buffer, Enter persists, Esc cancels.
     fn handle_text_input_key(
         &self,
         code: KeyCode,
@@ -7682,6 +7088,7 @@ impl DetailScreen {
                             );
                         }
                     } else {
+                        let name = shown(key.as_ref());
                         return persist_active_config(
                             ctx,
                             &self.alias,
@@ -7692,7 +7099,14 @@ impl DetailScreen {
                                     set_string_value(c, key.as_ref(), &buffer)
                                 }
                             },
-                            |_, _| None,
+                            // Of the text rows only the autopause commands refuse a text.
+                            move |outcome, _| {
+                                (outcome == PersistOutcome::NotApplied).then(|| {
+                                    format!(
+                                        "{name} not saved: blank, over 4096 characters or contains NUL"
+                                    )
+                                })
+                            },
                         );
                     }
                 }
@@ -8053,38 +7467,47 @@ impl DetailScreen {
             }
         };
 
-        if cache.loading_git {
-            let msg = Paragraph::new("  Loading git history...")
-                .style(Style::default().fg(Color::DarkGray));
-            frame.render_widget(msg, inner);
-            return;
-        }
-
-        if let Some(reason) = &cache.git_error {
-            let msg = Paragraph::new(format!("git log failed: {}", reason.shown()))
-                .wrap(Wrap { trim: true });
-            frame.render_widget(msg, inner);
-            return;
-        }
+        // Mode indicator line
+        let (mode, other) = if cache.git_planning_only {
+            ("[.planning/ only]", "full repo")
+        } else {
+            ("[Full repo]", ".planning/ only")
+        };
+        let color = if cache.git_planning_only {
+            Color::Yellow
+        } else {
+            Color::DarkGray
+        };
+        let mode_line = match &cache.git_error {
+            Some(reason) if !cache.git_entries.is_empty() => {
+                let text = format!("  {mode}  Not up to date: {}", reason.shown());
+                let text = fit_cells(&text, usize::from(inner.width));
+                Line::styled(text, Style::default().fg(Color::Red))
+            }
+            _ => Line::styled(
+                format!("  {mode}  Press 'p' to show {other}"),
+                Style::default().fg(color),
+            ),
+        };
 
         if cache.git_entries.is_empty() {
-            let msg = Paragraph::new("  No commits found (or not a git repository)");
-            frame.render_widget(msg, inner);
+            let [mode_area, rest] =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+            frame.render_widget(Paragraph::new(mode_line), mode_area);
+            let msg = if cache.loading_git {
+                Paragraph::new("  Loading git history...")
+                    .style(Style::default().fg(Color::DarkGray))
+            } else if let Some(reason) = &cache.git_error {
+                Paragraph::new(format!("git log failed: {}", reason.shown()))
+                    .wrap(Wrap { trim: true })
+            } else if cache.git_planning_only {
+                Paragraph::new("  No commits touch .planning/")
+            } else {
+                Paragraph::new("  No commits found (or not a git repository)")
+            };
+            frame.render_widget(msg, rest);
             return;
         }
-
-        // Mode indicator line
-        let mode_line = if cache.git_planning_only {
-            Line::from(Span::styled(
-                "  [.planning/ only]  Press 'p' to show full repo",
-                Style::default().fg(Color::Yellow),
-            ))
-        } else {
-            Line::from(Span::styled(
-                "  [Full repo]  Press 'p' to show .planning/ only",
-                Style::default().fg(Color::DarkGray),
-            ))
-        };
 
         // Layout: mode indicator (1 line), then log (and optionally the commit
         // pane). The split is 40/60 in the pane's favour — today's 60/40
@@ -8213,7 +7636,16 @@ impl DetailScreen {
                     .style(Style::default().fg(Color::DarkGray))
                     .block(block);
                 frame.render_widget(loading, detail_area);
-            } else if let Some(detail) = cache.git_commit_detail.as_ref() {
+            } else if let Some(Err(reason)) = &cache.git_commit_detail {
+                self.git_commit_viewport.set(ViewportMetrics::default());
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Commit: not readable ");
+                let failure = Paragraph::new(format!("git show failed: {}", reason.shown()))
+                    .wrap(Wrap { trim: true })
+                    .block(block);
+                frame.render_widget(failure, detail_area);
+            } else if let Some(Ok(detail)) = &cache.git_commit_detail {
                 // SHOWN: the title is what a human reads, and `Block::title` is
                 // the widget family that PRESERVES the invisible class most
                 // completely (measured — even `U+202E` reaches a cell through
@@ -8419,7 +7851,6 @@ impl DetailScreen {
     fn render_phases_body(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
         let alias = &self.alias;
         let state = ctx.project_states.get(alias);
-        let cache = ctx.view_cache.get(alias);
 
         let state = match state {
             Some(s) => s,
@@ -8459,9 +7890,7 @@ impl DetailScreen {
             return;
         }
 
-        let selected_index = cache
-            .map(|c| c.pipeline_selected.min(entries.len().saturating_sub(1)))
-            .unwrap_or(0);
+        let selected_index = selected_row(&DetailSubView::Pipeline, &self.alias, ctx);
         // Below the side-by-side width a FOCUSED Waves pane takes the whole
         // tab under a one-row breadcrumb (quick 260926-2l4, D-06); unfocused,
         // the 40/60 split stays.
@@ -8798,7 +8227,6 @@ impl DetailScreen {
     fn render_queue_tab(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
         let alias = &self.alias;
         let state = ctx.project_states.get(alias);
-        let cache = ctx.view_cache.get(alias);
 
         let block = Block::default().borders(Borders::ALL);
         let inner = block.inner(area);
@@ -8829,7 +8257,7 @@ impl DetailScreen {
                 frame.render_widget(msg, inner);
             }
             Some(actions) => {
-                let selected = cache.map(|c| c.queue_selected).unwrap_or(0);
+                let selected = selected_row(&DetailSubView::Queue, &self.alias, ctx);
 
                 let items: Vec<ListItem> = actions
                     .iter()
@@ -8875,25 +8303,14 @@ impl DetailScreen {
 
         let area = self.sub_tab_row(frame, area, &DetailSubView::Sessions);
 
-        // Filter sessions by project path
-        let filtered_sessions: Vec<_> = ctx
-            .config
-            .projects
-            .get(alias)
-            .map(|proj| {
-                ctx.active_sessions
-                    .iter()
-                    .filter(|s| s.working_dir == proj.path)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let sessions = ctx.sessions_of(alias);
 
         // ONE border, titled with the count — the empty state included
         // ([inferred I-16]). An outer frame around the titled list block drew
         // `│┌ Sessions (1) ──┐│` (quick 260926-1t1, D-08).
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" Sessions ({}) ", filtered_sessions.len()));
+            .title(format!(" Sessions ({}) ", sessions.len()));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -8901,7 +8318,7 @@ impl DetailScreen {
             return;
         }
 
-        if filtered_sessions.is_empty() {
+        if sessions.is_empty() {
             let lines = vec![
                 Line::from(""),
                 Line::from("  No active Claude or Codex sessions"),
@@ -8916,17 +8333,10 @@ impl DetailScreen {
             return;
         }
 
-        let selected = ctx
-            .view_cache
-            .get(alias)
-            .map(|c| {
-                c.sessions_selected
-                    .min(filtered_sessions.len().saturating_sub(1))
-            })
-            .unwrap_or(0);
+        let selected = selected_row(&DetailSubView::Sessions, alias, ctx);
 
         use crate::session_detector::SessionKind;
-        let items: Vec<ListItem> = filtered_sessions
+        let items: Vec<ListItem> = sessions
             .iter()
             .map(|session| {
                 // READ BY A HUMAN, so escaped — and shortened by CHARACTERS,
@@ -8937,13 +8347,9 @@ impl DetailScreen {
                     // A Codex session cannot be resumed or "new" from here.
                     (None, SessionKind::Codex) => "unknown".to_string(),
                 };
-                let time_display = session
-                    .start_time
-                    .map(|_| "active".to_string())
-                    .unwrap_or_else(|| "active".to_string());
                 // The location cell is the LAST cell: it is the only
-                // variable-length one, so a narrow pane truncates it and not
-                // the status word. It READS the PID-keyed cache; resolution
+                // variable-length one, so a narrow pane truncates it and
+                // nothing else. It READS the PID-keyed cache; resolution
                 // runs on a blocking task, never here. The label's targets are
                 // tool output and are already escaped (`Untrusted::shown`).
                 let location_display = match ctx.session_locations.lookup(session) {
@@ -8954,11 +8360,10 @@ impl DetailScreen {
                     crate::multiplexer::LocationLookup::At(location) => location.label(),
                 };
                 ListItem::new(Line::from(format!(
-                    "  PID {} | {} | Session: {} | {} | {}",
+                    "  PID {} | {} | Session: {} | {}",
                     session.pid,
                     session.kind.label(),
                     sid_display,
-                    time_display,
                     location_display
                 )))
             })
@@ -8980,7 +8385,7 @@ impl DetailScreen {
         self.record_list(crate::ui::mouse::ListRegion {
             rect: inner,
             offset: list_state.offset(),
-            len: filtered_sessions.len(),
+            len: sessions.len(),
         });
     }
 
@@ -9056,11 +8461,7 @@ impl DetailScreen {
             .map(ListItem::new)
             .collect();
         let len = agent_list_len(view);
-        let selected = ctx
-            .view_cache
-            .get(&self.alias)
-            .map(|c| c.agents_selected.min(len.saturating_sub(1)))
-            .unwrap_or(0);
+        let selected = selected_row(&DetailSubView::Agents, &self.alias, ctx);
         let list = List::new(items)
             .highlight_style(
                 Style::default()
@@ -9248,36 +8649,13 @@ impl DetailScreen {
             }
             ArchiveDepth::FileView { .. } => {
                 if let Some(content) = &cache.archive_file_content {
-                    let styled_lines = crate::archive::render_markdown_lines(content);
-                    let total_lines = styled_lines.len() as u16;
-                    // Split content area into gutter + main content
-                    let gutter_width = (total_lines as usize).max(1).to_string().len() as u16 + 1;
-                    let file_chunks =
-                        Layout::horizontal([Constraint::Length(gutter_width), Constraint::Min(0)])
-                            .split(content_area);
-                    let gutter_area = file_chunks[0];
-                    let text_area = file_chunks[1];
-
-                    let visible_height = text_area.height;
-                    self.archive_viewport.set(ViewportMetrics {
-                        total_lines,
-                        visible_height,
-                    });
-                    let max_scroll = total_lines.saturating_sub(visible_height);
-                    let scroll = cache.archive_scroll_offset.min(max_scroll);
-
-                    // Render line number gutter
-                    let gutter_lines = crate::archive::line_number_lines(
-                        total_lines as usize,
-                        scroll,
-                        visible_height,
+                    self.render_file_view(
+                        frame,
+                        content_area,
+                        content,
+                        cache.archive_scroll_offset,
+                        &self.archive_viewport,
                     );
-                    let gutter = Paragraph::new(gutter_lines);
-                    frame.render_widget(gutter, gutter_area);
-
-                    // Render styled markdown content
-                    let paragraph = Paragraph::new(styled_lines).scroll((scroll, 0));
-                    frame.render_widget(paragraph, text_area);
                 } else {
                     let loading =
                         Paragraph::new("Loading...").style(Style::default().fg(Color::DarkGray));
@@ -9454,33 +8832,13 @@ impl DetailScreen {
             }
             BrowserDepth::View => {
                 if let Some(content) = &cache.browser_file_content {
-                    let styled_lines = crate::archive::render_markdown_lines(content);
-                    let total_lines = styled_lines.len() as u16;
-                    let gutter_width = (total_lines as usize).max(1).to_string().len() as u16 + 1;
-                    let file_chunks =
-                        Layout::horizontal([Constraint::Length(gutter_width), Constraint::Min(0)])
-                            .split(content_area);
-                    let gutter_area = file_chunks[0];
-                    let text_area = file_chunks[1];
-
-                    let visible_height = text_area.height;
-                    self.browser_viewport.set(ViewportMetrics {
-                        total_lines,
-                        visible_height,
-                    });
-                    let max_scroll = total_lines.saturating_sub(visible_height);
-                    let scroll = cache.browser_scroll_offset.min(max_scroll);
-
-                    let gutter_lines = crate::archive::line_number_lines(
-                        total_lines as usize,
-                        scroll,
-                        visible_height,
+                    self.render_file_view(
+                        frame,
+                        content_area,
+                        content,
+                        cache.browser_scroll_offset,
+                        &self.browser_viewport,
                     );
-                    let gutter = Paragraph::new(gutter_lines);
-                    frame.render_widget(gutter, gutter_area);
-
-                    let paragraph = Paragraph::new(styled_lines).scroll((scroll, 0));
-                    frame.render_widget(paragraph, text_area);
                 } else {
                     let loading =
                         Paragraph::new("Loading...").style(Style::default().fg(Color::DarkGray));
@@ -9488,6 +8846,37 @@ impl DetailScreen {
                 }
             }
         }
+    }
+
+    /// Draw a planning file with line numbers, long lines wrapped at the width of `area`,
+    /// from the wrapped row `scroll` on. `viewport` gets the sizes the scroll keys clamp to.
+    fn render_file_view(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        content: &str,
+        scroll: u16,
+        viewport: &Cell<ViewportMetrics>,
+    ) {
+        let mut shown = self.file_rows.borrow_mut();
+        let rows = match shown.take() {
+            Some(rows) if rows.width == area.width && rows.text == content => rows,
+            _ => FileRows::new(content, area.width),
+        };
+        let rows = &shown.insert(rows).rows;
+        let vp = ViewportMetrics {
+            total_lines: u16::try_from(rows.len()).unwrap_or(u16::MAX),
+            visible_height: area.height,
+        };
+        viewport.set(vp);
+        let first = usize::from(clamp_scroll(scroll, vp.total_lines, vp.visible_height));
+        let window: Vec<Line> = rows
+            .iter()
+            .skip(first)
+            .take(usize::from(area.height))
+            .cloned()
+            .collect();
+        frame.render_widget(Paragraph::new(window), area);
     }
 
     /// Build breadcrumb line for the archive tab showing navigation path.
@@ -9561,13 +8950,25 @@ impl DetailScreen {
         Line::from(spans)
     }
 
-    /// Render just the main content area (without footer), used by EnqueueScreen overlay.
+    /// Render just the tab bar and the content (without footer): the backdrop of the
+    /// overlays.
     pub fn render_main_only(&self, frame: &mut Frame, main_area: Rect, ctx: &AppContext) {
+        self.render_main(frame, main_area, ctx);
+    }
+
+    /// Draw the tab bar and the tab under it. Returns the tab drawn and the area of its
+    /// content.
+    fn render_main(
+        &self,
+        frame: &mut Frame,
+        main_area: Rect,
+        ctx: &AppContext,
+    ) -> (DetailSubView, Rect) {
         let alias = &self.alias;
 
-        // Coerced for the same reason as the site in `render`: this is the
-        // third and last read of the stored sub-view, used as the backdrop
-        // behind the Enqueue and Driver-inject overlays.
+        // Coerced, for the reason `effective_sub_view` records: a stored
+        // `Driver` is not a tab when the experimental surfaces are off, and
+        // this read is what feeds the content dispatch below.
         let sub_view = effective_sub_view(
             ctx.detail_sub_view_per_project
                 .get(alias)
@@ -9577,15 +8978,10 @@ impl DetailScreen {
         );
         let tab_idx = tab_index(&sub_view);
 
-        // Split into tab bar and content
-        let chunks = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(main_area);
-        let tab_area = chunks[0];
-        let content_area = chunks[1];
+        let [tab_area, content_area] =
+            Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(main_area);
         self.reset_regions(tab_area, content_area);
 
-        // Render tab bar — the duplicate of the site in `render`, and the reason
-        // `tab_titles` and `tab_bar_widget` exist as one function each rather
-        // than two constructions.
         let (titles, select) = tab_titles(
             tab_area.width,
             tab_idx,
@@ -9604,7 +9000,6 @@ impl DetailScreen {
         let tabs_widget = tab_bar_widget(titles, select, self.focus);
         frame.render_widget(tabs_widget.block(tab_block), tab_area);
 
-        // Render content based on active tab
         match sub_view {
             DetailSubView::RoadmapViz => self.render_roadmap(frame, content_area, ctx),
             DetailSubView::Backlog => self.render_backlog_tab(frame, content_area, ctx),
@@ -9616,12 +9011,11 @@ impl DetailScreen {
             DetailSubView::Archive => self.render_archive_tab(frame, content_area, ctx),
             DetailSubView::Defaults => self.render_defaults_tab(frame, content_area, ctx),
             DetailSubView::Browse => self.render_browser_tab(frame, content_area, ctx),
-            // The duplicate of the dispatch above, used by `EnqueueScreen` to paint
-            // the body behind its footer. The
-            // same delegation: a Driver tab that renders on one path and not the
-            // other is the classic half-landing D-15 names.
+            // The Driver tab renders from its own module — the one sub-tab that
+            // does. `driver.rs`'s header doc records why.
             DetailSubView::Driver => self.render_driver(frame, content_area, ctx),
         }
+        (sub_view, content_area)
     }
 
     fn render_defaults_tab(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
@@ -9942,31 +9336,30 @@ impl DetailScreen {
                         // `Span::styled(buffer.clone(), ..)` does not compile.
                         //
                         // A SECRET prompt draws `masked()` instead — one `•`
-                        // per character, no content (T-jnf-02) — and the width
-                        // arithmetic below then counts bullets.
+                        // per character, no content (T-jnf-02).
                         let rendered: String =
                             if matches!(entry.kind.editable(), ConfigValueKind::Secret) {
                                 cache.defaults_text_buffer.masked()
                             } else {
                                 cache.defaults_text_buffer.shown().into()
                             };
-                        // IN-02: CHARACTERS, not bytes. This read `.len()` on a
-                        // value out of the project's `.planning/config.json`,
-                        // so a CJK value (3 bytes/char) or an emoji one (4)
-                        // sized the popup two to four times wider than the text
-                        // needs. `chars().count()` matches `section_rule` here.
-                        //
-                        // **A character count is still not DISPLAY width** — a
-                        // CJK character occupies two terminal cells and a
-                        // combining mark occupies none — and closing that would
-                        // need `unicode-width`, which is a transitive dependency
-                        // of ratatui rather than a direct one. That residual is
-                        // recorded beside the existing IN-02/IN-03 entry in this
-                        // phase's `deferred-items.md` rather than silently
-                        // improved.
-                        let inner_w =
-                            rendered.chars().count().max(title.chars().count()).max(30) as u16;
-                        let popup_w = (inner_w + 4).min(area.width.saturating_sub(2));
+                        let line = Line::from(vec![
+                            Span::styled(rendered, Style::default().fg(Color::White)),
+                            Span::styled("█", Style::default().fg(Color::Cyan)),
+                        ]);
+                        // In cells: a CJK character takes two, a combining mark none.
+                        let inner_w = line.width().max(Span::raw(title.as_str()).width()).max(30);
+                        let popup_w = u16::try_from(inner_w + 4)
+                            .unwrap_or(u16::MAX)
+                            .min(area.width.saturating_sub(2));
+                        // The end of the text, where the caret is, stays in view. One
+                        // cell more is hidden than has to be: a wide character that is
+                        // cut in half is drawn whole and takes it.
+                        let visible = usize::from(popup_w.saturating_sub(2));
+                        let hidden = match line.width().saturating_sub(visible) {
+                            0 => 0,
+                            over => u16::try_from(over + 1).unwrap_or(u16::MAX),
+                        };
                         let popup_h = 3u16;
                         let popup_x = area.x + (area.width.saturating_sub(popup_w)) / 2;
                         let popup_y = area.y + (area.height.saturating_sub(popup_h)) / 2;
@@ -9977,11 +9370,7 @@ impl DetailScreen {
                             height: popup_h,
                         };
                         frame.render_widget(ratatui::widgets::Clear, popup_area);
-                        let text = Paragraph::new(Line::from(vec![
-                            Span::styled(rendered.clone(), Style::default().fg(Color::White)),
-                            Span::styled("█", Style::default().fg(Color::Cyan)),
-                        ]))
-                        .block(
+                        let text = Paragraph::new(line).scroll((0, hidden)).block(
                             Block::default()
                                 .borders(Borders::ALL)
                                 .border_style(Style::default().fg(Color::Cyan))
@@ -10107,15 +9496,14 @@ pub(super) fn derive_all_stage_statuses(inf: &DiskInference) -> [StageStatus; 5]
     // let a phase render `Execute [--]` (skipped, dimmed) beside a green
     // `Verify [V]`: an undercount on the left could not move the right, so the
     // row contradicted itself. V now reads what the verification artifact
-    // concluded, so a content-free `*-VERIFICATION.md` stub no longer outranks
+    // says, so a content-free `*-VERIFICATION.md` stub no longer outranks
     // a counted Execute stage.
-    let verification_concluded = inf.verification_status != VerificationStatus::Missing;
     let present = [
-        inf.has_context,        // D: Discuss
-        inf.has_research,       // R: Research
-        inf.has_plans,          // P: Plan
-        inf.summary_count > 0,  // E: Execute (at least one)
-        verification_concluded, // V: Verify
+        inf.has_context,                                        // D: Discuss
+        inf.has_research,                                       // R: Research
+        inf.has_plans,                                          // P: Plan
+        inf.summary_count > 0,                                  // E: Execute (at least one)
+        inf.verification_status != VerificationStatus::Missing, // V: Verify
     ];
 
     // Execute is "complete" only if summary_count >= plan_count and plan_count > 0
@@ -10125,8 +9513,8 @@ pub(super) fn derive_all_stage_statuses(inf: &DiskInference) -> [StageStatus; 5]
 
     for i in 0..5 {
         if present[i] {
-            if i == 3 && !execute_complete {
-                // Execute stage: present but not fully complete
+            if i == 3 && !execute_complete || i == 4 && !verification_concluded(inf) {
+                // Execute or Verify: begun, without its result.
                 statuses[i] = StageStatus::Current;
             } else {
                 statuses[i] = StageStatus::Complete;
@@ -11329,10 +10717,11 @@ fn waves_default_cursor(model: &WavesModel, rows: &[WavesRow]) -> usize {
         .unwrap_or(0)
 }
 
-/// The row index the cursor `c` rests on ([inferred I-6]). When its target has
-/// vanished — a refresh, or a fold — it falls to the row that now covers it
-/// (its wave's header or merged row), else to the first row at or after it,
-/// else to the last row. `None` (no cursor yet) lands per
+/// The row index the cursor `c` rests on ([inferred I-6]). When a fold hides its
+/// target, it falls to the row that now covers it (its wave's header or merged
+/// row), else to the first row at or after it, else to the last row. A target
+/// that is no longer in the model lands on the first row. `None` (no cursor yet)
+/// lands per
 /// [`waves_default_cursor`].
 fn waves_cursor_index(
     model: &WavesModel,
@@ -11346,8 +10735,8 @@ fn waves_cursor_index(
     if let Some(found) = rows.iter().position(|row| row.answers_to(c, model)) {
         return found;
     }
-    // The (wave index, plan index) the lost target had, to find what is at or
-    // after it. A plan that left the model entirely orders by its stem.
+    // The (wave index, plan index) of the hidden target, to find what is at or
+    // after it. `None` when the model no longer holds it.
     let key: Option<(usize, usize)> = match c {
         WavesCursor::Plan(id) => model.wave_of(id).map(|wi| {
             let pi = model.waves[wi]
@@ -11385,12 +10774,13 @@ fn waves_cursor_index(
     }
 }
 
-/// `1 plan` or `N parallel` — the wave size in the header's words.
-fn wave_size_words(n: usize) -> String {
-    if n == 1 {
-        "1 plan".to_string()
-    } else {
-        format!("{n} parallel")
+/// The wave size in the header's words: `1 plan`, `N parallel`, or `N plans` for plans
+/// that name no wave, of which nobody knows what runs together.
+fn wave_size_words(wave: Option<u32>, n: usize) -> String {
+    match (wave, n) {
+        (_, 1) => "1 plan".to_string(),
+        (Some(_), n) => format!("{n} parallel"),
+        (None, n) => format!("{n} plans"),
     }
 }
 
@@ -11472,7 +10862,8 @@ fn waves_row_line(
             let title = p.title.as_ref().map(|t| t.shown().to_string());
             let label_w = Span::raw(&*label).width();
             let base = 2 + indent.len() + 1 + 1 + label_w;
-            let tokens_w = tokens.as_ref().map_or(0, |t| 2 + t.len());
+            let text_w = tokens.as_ref().map_or(0, |t| Span::raw(t.as_str()).width());
+            let tokens_w = tokens.as_ref().map_or(0, |_| 2 + text_w);
             let min_title = if title.is_some() {
                 WAVES_MIN_TITLE_CELLS
             } else {
@@ -11528,7 +10919,7 @@ fn waves_row_line(
                 }
             }
             if let (true, Some(tokens)) = (show_tokens, tokens) {
-                let pad = cells.saturating_sub(used + tokens.len()).max(2);
+                let pad = cells.saturating_sub(used + text_w).max(2);
                 spans.push(Span::raw(" ".repeat(pad)));
                 spans.push(Span::styled(tokens, Style::default().fg(Color::DarkGray)));
             }
@@ -11541,7 +10932,7 @@ fn waves_row_line(
                 format!(
                     "{}  {} \u{b7} done \u{2713}",
                     shown(&waves[0].label),
-                    wave_size_words(plans)
+                    wave_size_words(waves[0].wave, plans)
                 )
             } else {
                 format!(
@@ -11564,7 +10955,7 @@ fn waves_row_line(
             let mut text = format!(
                 "{}  {} \u{b7} {}",
                 shown(&w.label),
-                wave_size_words(w.plans.len()),
+                wave_size_words(w.wave, w.plans.len()),
                 wave_state_words(w)
             );
             if w.files > 0 {
@@ -11729,6 +11120,21 @@ fn waves_window(
     (offset, visible(offset))
 }
 
+/// Whether `path` is a file of an archived milestone: below a `milestones` folder of its
+/// project's `.planning/`, or of a workstream in it. The folders above `.planning/` do not
+/// count, whatever they are called.
+fn is_archived_planning_file(path: &std::path::Path) -> bool {
+    path.parent()
+        .into_iter()
+        .flat_map(|dir| dir.components().rev())
+        .map(|part| part.as_os_str())
+        .take_while(|part| *part != ".planning")
+        .any(|part| part == "milestones")
+        && path
+            .components()
+            .any(|part| part.as_os_str() == ".planning")
+}
+
 /// Resolve the markdown file the Docs (Browse) tab's `[e]dit` key should open.
 ///
 /// Pure path logic — no filesystem I/O — so the whole UIFIX-03 contract is unit
@@ -11774,7 +11180,7 @@ fn browse_edit_target(cache: &super::ProjectViewCache) -> Result<std::path::Path
 
     // 3. Archived milestones stay immutable regardless of which tab reached
     //    them — the same guard the Archive tab applies.
-    if candidate.to_string_lossy().contains("/milestones/") {
+    if is_archived_planning_file(&candidate) {
         return Err(READ_ONLY);
     }
 
@@ -12177,17 +11583,6 @@ pub(crate) fn agent_list_len(view: &AgentView) -> usize {
     rows + worktreeless
 }
 
-/// The last selectable line of `alias`'s Agents list: [`agent_list_len`] less
-/// one, with a missing view counting as zero lines. The scroll keys clamp
-/// against it, and the render clamps against the same count.
-fn agents_list_max(ctx: &AppContext, alias: &str) -> usize {
-    ctx.agent_views
-        .get(alias)
-        .map(agent_list_len)
-        .unwrap_or(0)
-        .saturating_sub(1)
-}
-
 /// `+{n}` / `~{n}`, or `?` in place of a count git could not produce.
 fn agent_count(prefix: &str, count: Option<u32>) -> String {
     match count {
@@ -12555,10 +11950,9 @@ fn tab_bar_footer_spans(experimental: bool) -> Vec<Span<'static>> {
 /// then the digit jump and `[j/k]move`, then the tab's own hints. `m` is not
 /// advertised: it stays a working alias, documented in the help popup only.
 ///
-/// `width` is the footer row's width. Only the Driver tab tiers on it today;
-/// its footer is left as it was ([inferred I-13]) — its three forms are
-/// width-measured and pinned, and its `[Esc]back` is still accurate as "back
-/// one level". The other tabs keep a single form.
+/// `width` is the footer row's width. What does not fit is left out by
+/// [`fit_footer`]: the digit jump and `[j/k]move` first, which mean the same on
+/// every tab, then the arrows, and the tab's own keys last.
 ///
 /// `experimental` decides the digit token. **It is the one string that would
 /// otherwise leak the Driver tab onto every other tab** (260917-fko D2): a
@@ -12579,7 +11973,6 @@ fn footer_spans(
         return driver_footer_spans(width, driver_keys);
     }
 
-    let b = Style::default().add_modifier(Modifier::BOLD);
     let arrows = match sub_tab_pair(sub_view) {
         Some((DetailSubView::Sessions, _)) => "Sessions|Agents  ",
         Some(_) => "Files|Milestones  ",
@@ -12595,130 +11988,87 @@ fn footer_spans(
     } else {
         "tab bar  "
     };
-    let mut spans = vec![
-        Span::raw("  "),
-        Span::styled("[\u{2191}]", b),
-        Span::raw(up),
-    ];
+    let hint = FooterToken::hint;
+    let mut tokens = vec![hint("[\u{2191}]", up, 2)];
     if matches!(sub_view, DetailSubView::Pipeline) {
         // `→` and `Enter` descend into the Waves pane on this tab (quick
         // 260926-2l4), so only `←` still switches tab.
-        spans.push(Span::styled("[\u{2190}]", b));
-        spans.push(Span::raw("tabs  "));
-        spans.push(Span::styled("[\u{2192}/Enter]", b));
-        spans.push(Span::raw("waves  "));
+        tokens.push(hint("[\u{2190}]", "tabs  ", 2));
+        tokens.push(hint("[\u{2192}/Enter]", "waves  ", 2));
     } else {
-        spans.push(Span::styled("[\u{2190}/\u{2192}]", b));
-        spans.push(Span::raw(arrows));
+        tokens.push(hint("[\u{2190}/\u{2192}]", arrows, 2));
     }
-    spans.extend([
-        Span::styled(if experimental { "[1-8/D]" } else { "[1-8]" }, b),
-        Span::raw("jump  "),
-        Span::styled("[j/k]", b),
-        Span::raw("move  "),
-    ]);
+    let digits = if experimental { "[1-8/D]" } else { "[1-8]" };
+    tokens.push(hint(digits, "jump  ", 3));
+    tokens.push(hint("[j/k]", "move  ", 3));
 
     match sub_view {
         DetailSubView::Backlog => {
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("view  "));
-            spans.push(Span::styled("[e]", b));
-            spans.push(Span::raw("nqueue  "));
+            tokens.push(hint("[Enter]", "view  ", 1));
+            tokens.push(hint("[e]", "nqueue  ", 1));
         }
         DetailSubView::GitHistory => {
-            spans.push(Span::styled("[p]", b));
-            spans.push(Span::raw("lanning-only  "));
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("commit  "));
+            tokens.push(hint("[p]", "lanning-only  ", 1));
+            tokens.push(hint("[Enter]", "commit  ", 1));
             // QD-06 added no keybinding, so the only place its behaviour can be
             // discovered is here — there is deliberately no new help-screen row.
-            spans.push(Span::styled("[PgUp/PgDn]", b));
-            spans.push(Span::raw("scroll  "));
+            tokens.push(hint("[PgUp/PgDn]", "scroll  ", 1));
         }
         DetailSubView::Queue => {
-            spans.push(Span::styled("[a]", b));
-            spans.push(Span::raw("dd  "));
-            spans.push(Span::styled("[e]", b));
-            spans.push(Span::raw("dit  "));
-            spans.push(Span::styled("[d]", b));
-            spans.push(Span::raw("el  "));
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("done  "));
-            spans.push(Span::styled("[J/K]", b));
-            spans.push(Span::raw("reorder  "));
+            tokens.push(hint("[a]", "dd  ", 1));
+            tokens.push(hint("[e]", "dit  ", 1));
+            tokens.push(hint("[d]", "el  ", 1));
+            tokens.push(hint("[Enter]", "done  ", 1));
+            tokens.push(hint("[J/K]", "reorder  ", 1));
         }
         DetailSubView::Sessions => {
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("resume  "));
-            spans.push(Span::styled("[Tab]", b));
-            spans.push(Span::raw("switch  "));
-            spans.push(Span::styled("[n]", b));
-            spans.push(Span::raw("ew session  "));
+            tokens.push(hint("[Enter]", "resume  ", 1));
+            tokens.push(hint("[Tab]", "switch  ", 1));
+            tokens.push(hint("[n]", "ew session  ", 1));
         }
         // The Sessions tab's Agents sub-view (D-C15): it observes only, so it
         // offers no `n`; `Enter` only navigates, to the row's plan in the
         // Phases Waves pane (quick 260926-2l4, D-05). Scrolling is the shared
         // prefix's `[j/k]`, and the way back to Sessions is its `[←/→]`.
         DetailSubView::Agents => {
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("\u{2192}Phases  "));
+            tokens.push(hint("[Enter]", "\u{2192}Phases  ", 1));
         }
         // The Docs tab's two sub-views name each other through the prefix's
         // `[←/→]Files|Milestones` token (D-B04, quick 260926-1t1).
         DetailSubView::Archive => {
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("open  "));
-            spans.push(Span::styled("[e]", b));
-            spans.push(Span::raw("dit  "));
+            tokens.push(hint("[Enter]", "open  ", 1));
+            tokens.push(hint("[e]", "dit  ", 1));
         }
         DetailSubView::Browse => {
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("open  "));
-            spans.push(Span::styled("[e]", b));
-            spans.push(Span::raw("dit  "));
-            spans.push(Span::styled("[Esc]", b));
-            spans.push(Span::raw("up  "));
-            spans.push(Span::styled("[g]", b));
-            spans.push(Span::raw("root  "));
-            spans.push(Span::styled("[p]", b));
-            spans.push(Span::raw("hase  "));
+            tokens.push(hint("[Enter]", "open  ", 1));
+            tokens.push(hint("[e]", "dit  ", 1));
+            tokens.push(hint("[Esc]", "up  ", 1));
+            tokens.push(hint("[g]", "root  ", 1));
+            tokens.push(hint("[p]", "hase  ", 1));
         }
         DetailSubView::Defaults => {
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("edit  "));
-            spans.push(Span::styled("[x]", b));
-            spans.push(Span::raw(" unset  "));
+            tokens.push(hint("[Enter]", "edit  ", 1));
+            tokens.push(hint("[x]", " unset  ", 1));
             // The Config scope switch (quick 260927-t3s, I-11). Its `d`
             // alias is documented in the help popup only (I-2).
-            spans.push(Span::styled("[g]", b));
-            spans.push(Span::raw(" project/global  "));
-            spans.push(Span::styled("[r]", b));
-            spans.push(Span::raw("eload  "));
-            spans.push(Span::styled("[/]", b));
-            spans.push(Span::raw("filter  "));
-            spans.push(Span::styled("[a]", b));
-            spans.push(Span::raw("pply to all  "));
+            tokens.push(hint("[g]", " project/global  ", 1));
+            tokens.push(hint("[r]", "eload  ", 1));
+            tokens.push(hint("[/]", "filter  ", 1));
+            tokens.push(hint("[a]", "pply to all  ", 1));
         }
         DetailSubView::RoadmapViz => {
             // The Roadmap cursor keys (24-05, D-A10); `j/k`, `g/G`, `[ / ]`
             // and `Enter` are documented in the help popup.
-            spans.push(Span::styled("[h/l]", b));
-            spans.push(Span::raw(" edge  "));
-            spans.push(Span::styled("[Space]", b));
-            spans.push(Span::raw(" fold  "));
-            spans.push(Span::styled("[e]", b));
-            spans.push(Span::raw("nqueue  "));
+            tokens.push(hint("[h/l]", " edge  ", 1));
+            tokens.push(hint("[Space]", " fold  ", 1));
+            tokens.push(hint("[e]", "nqueue  ", 1));
         }
         _ => {
-            spans.push(Span::styled("[e]", b));
-            spans.push(Span::raw("nqueue  "));
+            tokens.push(hint("[e]", "nqueue  ", 1));
         }
     }
 
-    spans.push(Span::styled("[?]", b));
-    spans.push(Span::raw("help"));
-
-    spans
+    fit_footer(tokens, usize::from(width))
 }
 
 /// The Phases tab's footer while its Waves pane has the keyboard (quick
@@ -13365,10 +12715,25 @@ fn build_defaults_entries(
     push(cat, "workflow.plan_chunked", v, k, false, ConfigHelp::new(
         "Writes long plans as an outline plus one short task per plan, each committed, instead of one long run.",
     ));
-    let (v, k) = opt_str(pwf.and_then(|w| w.context_guard_mode.as_deref()));
-    push(cat, "workflow.context_guard_mode", v, k, false, ConfigHelp::new(
-        "How execute-phase reacts to context pressure at a wave boundary: warn (default), auto to pause, or off.",
-    ));
+    let (v, k) = opt_enum(
+        pwf.and_then(|w| w.context_guard_mode.as_deref()),
+        &["auto", "warn", "off"],
+    );
+    push(
+        cat,
+        "workflow.context_guard_mode",
+        v,
+        k,
+        false,
+        ConfigHelp::with_choices(
+            "How execute-phase reacts to context pressure at a wave boundary.",
+            &[
+                ("auto", "pauses the work before the next wave"),
+                ("warn", "says so and goes on, the default"),
+                ("off", "does not look at the context"),
+            ],
+        ),
+    );
     // gsd-core 1.14.0 re-sync (quick task 260916-vqw). `since` is MEASURED per
     // key from gsd-core's own history — see docs/GSD-CORE-SYNC.md for the
     // command, and never edit one of these from memory.
@@ -13998,15 +13363,10 @@ fn build_defaults_entries(
     push(cat, "milestone_branch_template", v, k, false, ConfigHelp::new(
         "Name pattern for a milestone branch, with {milestone} and {slug} substituted, e.g. gsd/{milestone}-{slug}.",
     ));
-    let qbt_proj = pgit
-        .and_then(|g| g.quick_branch_template.as_ref())
-        .map(|v| v.to_string());
-    let (qbt_val, qbt_kind) = match qbt_proj {
-        Some(s) => (s, ConfigValueKind::String),
-        None => (
-            "(unset)".to_string(),
-            ConfigValueKind::Unset(Box::new(ConfigValueKind::String)),
-        ),
+    let (qbt_val, qbt_kind) = match pgit.and_then(|g| g.quick_branch_template.as_ref()) {
+        // An edit starts from this text and would store any other shape as text.
+        Some(v) if !v.is_string() => opt_json_readonly("git.quick_branch_template", Some(v)),
+        template => opt_str(template.and_then(|v| v.as_str())),
     };
     push(cat, "quick_branch_template", qbt_val, qbt_kind, false, ConfigHelp::new(
         "Optional name pattern, with {slug} substituted, for a quick task's branch; unset keeps quick work here.",
@@ -14150,9 +13510,17 @@ fn build_defaults_entries(
     push(cat, "claude_orchestration.enabled", v, k, true, ConfigHelp::new(
         "BETA master switch for the Claude Code Workflow-tool backend and ultraplan offload; gsd-core 1.21.0 says execute-phase does not dispatch through it yet.",
     ));
-    let (v, k) = opt_str(pco.and_then(|c| c.execution_backend.as_deref()));
-    push(cat, "claude_orchestration.execution_backend", v, k, false, ConfigHelp::new(
-        "auto and workflow use the Workflow tool only when every detection gate passes (Claude, nesting host, no kill switch), else inline; inline never uses it.",
+    let (v, k) = opt_enum(
+        pco.and_then(|c| c.execution_backend.as_deref()),
+        &["auto", "workflow", "inline"],
+    );
+    push(cat, "claude_orchestration.execution_backend", v, k, false, ConfigHelp::with_choices(
+        "What runs a wave. The Workflow tool needs every detection gate to pass (Claude, nesting host, no kill switch); else the wave runs inline.",
+        &[
+            ("auto", "the Workflow tool when every gate passes"),
+            ("workflow", "the same gates decide as for auto"),
+            ("inline", "never the Workflow tool"),
+        ],
     ));
     let (v, k) = opt_str(pco.and_then(|c| c.min_agent_sdk_version.as_deref()));
     push(cat, "claude_orchestration.min_agent_sdk_version", v, k, false, ConfigHelp::new(
@@ -14166,10 +13534,24 @@ fn build_defaults_entries(
     push(cat, "statusline.show_context_tokens", v, k, true, ConfigHelp::new(
         "Shows how much of the context window the running session has consumed, in the statusline.",
     ));
-    let (v, k) = opt_str(psl.and_then(|s| s.state_format.as_deref()));
-    push(cat, "statusline.state_format", v, k, false, ConfigHelp::new(
-        "How much GSD state the statusline prints: full spells phase, plan and status; compact abbreviates them.",
-    ));
+    let (v, k) = opt_enum(
+        psl.and_then(|s| s.state_format.as_deref()),
+        &["full", "compact"],
+    );
+    push(
+        cat,
+        "statusline.state_format",
+        v,
+        k,
+        false,
+        ConfigHelp::with_choices(
+            "How much GSD state the statusline prints.",
+            &[
+                ("full", "spells out phase, plan and status"),
+                ("compact", "abbreviates them"),
+            ],
+        ),
+    );
     let (v, k) = opt_bool(psl.and_then(|s| s.show_git));
     push(
         cat,
@@ -14443,6 +13825,15 @@ fn build_defaults_entries(
         if matches!(e.kind, ConfigValueKind::Unset(_) | ConfigValueKind::Null) || e.value.is_empty()
         {
             e.builtin_default = builtin_default_for_key(e.key.as_ref());
+        }
+        // GSD does not fall back to the default over a value it cannot read.
+        if e.key.as_ref() == "parallelization.enabled"
+            && matches!(
+                config.parallelization,
+                Some(crate::state_reader::config_json::ParallelizationSetting::Malformed(_))
+            )
+        {
+            e.builtin_default = None;
         }
         // The derived prompt-cap default (quick task 261201-89m, I-89m-3): only
         // an UNSET row of the two keys, drawn after the (absent) built-in one.
@@ -14749,6 +14140,8 @@ fn builtin_default_for_key(key: &str) -> Option<&'static str> {
         | "planning.pr_strict"
         | "skip_discuss"
         | "text_mode"
+        | "workflow.auto_prune_state"
+        | "capabilities.auto_update"
         | "workflow.compact_content"
         | "workflow.cross_runtime_execution"
         | "workflow.deep_verify"
@@ -14802,6 +14195,7 @@ fn builtin_default_for_key(key: &str) -> Option<&'static str> {
         "milestone_branch_template" => "gsd/{milestone}-{slug}",
         "discuss_mode" => "discuss",
         "phase_naming" => "sequential",
+        "claude_md_path" => "./.claude/CLAUDE.md",
         // The review hosts' defaults are the capability manifests'
         // `invoke.defaultHost` (capabilities/{ollama,lm-studio,llama-cpp}/
         // capability.json:26), not config-defaults.manifest.json, whose value
@@ -16881,6 +16275,27 @@ fn set_config_value(
                 .context_position = Some(value.to_string());
             true
         }
+        "workflow.context_guard_mode" => {
+            config
+                .workflow
+                .get_or_insert_with(WorkflowConfig::default)
+                .context_guard_mode = Some(value.to_string());
+            true
+        }
+        "claude_orchestration.execution_backend" => {
+            config
+                .claude_orchestration
+                .get_or_insert_with(ClaudeOrchestrationConfig::default)
+                .execution_backend = Some(value.to_string());
+            true
+        }
+        "statusline.state_format" => {
+            config
+                .statusline
+                .get_or_insert_with(StatuslineConfig::default)
+                .state_format = Some(value.to_string());
+            true
+        }
         _ => false,
     }
 }
@@ -16964,13 +16379,6 @@ fn set_string_value(
             true
         }
         // GSD 1.4–1.8 string keys
-        "workflow.context_guard_mode" => {
-            config
-                .workflow
-                .get_or_insert_with(WorkflowConfig::default)
-                .context_guard_mode = Some(value.to_string());
-            true
-        }
         "workflow.code_review_command" => {
             config
                 .workflow
@@ -16993,25 +16401,11 @@ fn set_string_value(
             config.claude_md_path = Some(value.to_string());
             true
         }
-        "claude_orchestration.execution_backend" => {
-            config
-                .claude_orchestration
-                .get_or_insert_with(ClaudeOrchestrationConfig::default)
-                .execution_backend = Some(value.to_string());
-            true
-        }
         "claude_orchestration.min_agent_sdk_version" => {
             config
                 .claude_orchestration
                 .get_or_insert_with(ClaudeOrchestrationConfig::default)
                 .min_agent_sdk_version = Some(value.to_string());
-            true
-        }
-        "statusline.state_format" => {
-            config
-                .statusline
-                .get_or_insert_with(StatuslineConfig::default)
-                .state_format = Some(value.to_string());
             true
         }
         "external_job.artifact_dir" => {
@@ -17119,6 +16513,15 @@ fn set_secret_value(
 /// Unset the config field identified by `key`. Keys without an arm here are tried in
 /// [`config_unset::unset_row`]; `false` means neither knows the key.
 fn clear_config_value(config: &mut crate::state_reader::config_json::GsdConfig, key: &str) -> bool {
+    let cleared = clear_setting(config, key);
+    if cleared {
+        // To GSD a `null` in the file is a value, unlike an absent key.
+        config_unset::forget_null(config, key);
+    }
+    cleared
+}
+
+fn clear_setting(config: &mut crate::state_reader::config_json::GsdConfig, key: &str) -> bool {
     use crate::state_reader::config_json::*;
 
     match key {
@@ -18182,849 +17585,291 @@ fn clear_config_value(config: &mut crate::state_reader::config_json::GsdConfig, 
     }
 }
 
-/// Mutate the config field identified by `key`. Returns true if a mutation was made.
-fn mutate_config_entry(
-    config: &mut crate::state_reader::config_json::GsdConfig,
-    key: &str,
-    kind: &ConfigValueKind,
-) -> bool {
+/// Move the number of an integer row one step on, back to the low end after the highest:
+/// what Enter does there. `false` for a key that is no integer row.
+fn step_integer(config: &mut crate::state_reader::config_json::GsdConfig, key: &str) -> bool {
     use crate::state_reader::config_json::*;
 
-    match kind {
-        ConfigValueKind::Null => false, // Shape unknown: nothing to toggle to
-        // Every arm below initialises its parent block, so an unset row
-        // toggles/cycles exactly as its set counterpart does.
-        ConfigValueKind::Unset(inner) => mutate_config_entry(config, key, inner),
-        ConfigValueKind::String => false, // String editing not supported via Enter
-        ConfigValueKind::Bool => {
-            // Toggle the boolean field
-            match key {
-                "commit_docs" => {
-                    config.commit_docs = Some(!config.commit_docs.unwrap_or(false));
-                    true
-                }
-                "parallelization" | "parallelization.enabled" => {
-                    let now = !config.parallelization_enabled().unwrap_or(false);
-                    config.set_parallelization_enabled(Some(now))
-                }
-                "parallelization.plan_level" => config
-                    .parallelization_block_mut()
-                    .map(|p| p.plan_level = Some(!p.plan_level.unwrap_or(false)))
-                    .is_some(),
-                "parallelization.task_level" => config
-                    .parallelization_block_mut()
-                    .map(|p| p.task_level = Some(!p.task_level.unwrap_or(false)))
-                    .is_some(),
-                "parallelization.skip_checkpoints" => config
-                    .parallelization_block_mut()
-                    .map(|p| p.skip_checkpoints = Some(!p.skip_checkpoints.unwrap_or(false)))
-                    .is_some(),
-                "search_gitignored" => {
-                    config.search_gitignored = Some(!config.search_gitignored.unwrap_or(false));
-                    true
-                }
-                "research" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.research = Some(!wf.research.unwrap_or(false));
-                    true
-                }
-                "plan_check" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.plan_check = Some(!wf.plan_check.unwrap_or(false));
-                    true
-                }
-                "verifier" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.verifier = Some(!wf.verifier.unwrap_or(false));
-                    true
-                }
-                "nyquist_validation" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.nyquist_validation = Some(!wf.nyquist_validation.unwrap_or(false));
-                    true
-                }
-                "auto_advance" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.auto_advance = Some(!wf.auto_advance.unwrap_or(false));
-                    true
-                }
-                "node_repair" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.node_repair = Some(!wf.node_repair.unwrap_or(false));
-                    true
-                }
-                "ui_phase" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.ui_phase = Some(!wf.ui_phase.unwrap_or(false));
-                    true
-                }
-                "ui_safety_gate" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.ui_safety_gate = Some(!wf.ui_safety_gate.unwrap_or(false));
-                    true
-                }
-                "text_mode" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.text_mode = Some(!wf.text_mode.unwrap_or(false));
-                    true
-                }
-                "research_before_questions" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.research_before_questions =
-                        Some(!wf.research_before_questions.unwrap_or(false));
-                    true
-                }
-                "skip_discuss" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.skip_discuss = Some(!wf.skip_discuss.unwrap_or(false));
-                    true
-                }
-                "auto_chain_active" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.auto_chain_active = Some(!wf.auto_chain_active.unwrap_or(false));
-                    true
-                }
-                "use_worktrees" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.use_worktrees = Some(!wf.use_worktrees.unwrap_or(false));
-                    true
-                }
-                "context_warnings" => {
-                    let hooks = config.hooks.get_or_insert_with(HooksConfig::default);
-                    hooks.context_warnings = Some(!hooks.context_warnings.unwrap_or(false));
-                    true
-                }
-                "intel_enabled" => {
-                    let i = config.intel.get_or_insert_with(IntelConfig::default);
-                    i.enabled = Some(!i.enabled.unwrap_or(false));
-                    true
-                }
-                "graphify_enabled" => {
-                    let g = config.graphify.get_or_insert_with(GraphifyConfig::default);
-                    g.enabled = Some(!g.enabled.unwrap_or(false));
-                    true
-                }
-                "pattern_mapper" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.pattern_mapper = Some(!wf.pattern_mapper.unwrap_or(false));
-                    true
-                }
-                "ai_integration_phase" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.ai_integration_phase = Some(!wf.ai_integration_phase.unwrap_or(false));
-                    true
-                }
-                "tdd_mode" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.tdd_mode = Some(!wf.tdd_mode.unwrap_or(false));
-                    true
-                }
-                "code_review" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.code_review = Some(!wf.code_review.unwrap_or(false));
-                    true
-                }
-                "ui_review" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.ui_review = Some(!wf.ui_review.unwrap_or(false));
-                    true
-                }
-                // GSD 1.4–1.8 workflow gates
-                "workflow.specless_probe_fallback" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.specless_probe_fallback = Some(!wf.specless_probe_fallback.unwrap_or(false));
-                    true
-                }
-                "workflow.assumption_delta" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.assumption_delta = Some(!wf.assumption_delta.unwrap_or(false));
-                    true
-                }
-                "workflow.plan_drift_precheck" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.plan_drift_precheck = Some(!wf.plan_drift_precheck.unwrap_or(false));
-                    true
-                }
-                "workflow.plan_chunked" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.plan_chunked = Some(!wf.plan_chunked.unwrap_or(false));
-                    true
-                }
-                "workflow.api_coverage_gate" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.api_coverage_gate = Some(!wf.api_coverage_gate.unwrap_or(false));
-                    true
-                }
-                "workflow.windows_enforce" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.windows_enforce = Some(!wf.windows_enforce.unwrap_or(false));
-                    true
-                }
-                "workflow.mvp_mode" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.mvp_mode = Some(!wf.mvp_mode.unwrap_or(false));
-                    true
-                }
-                // gsd-core 1.14.0 re-sync (quick task 260916-vqw)
-                "workflow.compact_content" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.compact_content = Some(!wf.compact_content.unwrap_or(false));
-                    true
-                }
-                "workflow.agent_hint_routing" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.agent_hint_routing = Some(!wf.agent_hint_routing.unwrap_or(false));
-                    true
-                }
-                "workflow.cross_runtime_execution" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.cross_runtime_execution = Some(!wf.cross_runtime_execution.unwrap_or(false));
-                    true
-                }
-                "workflow.auto_prune_state" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.auto_prune_state = Some(!wf.auto_prune_state.unwrap_or(false));
-                    true
-                }
-                "workflow.context_coverage_gate" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.context_coverage_gate = Some(!wf.context_coverage_gate.unwrap_or(false));
-                    true
-                }
-                "workflow.context_drift_precheck" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.context_drift_precheck = Some(!wf.context_drift_precheck.unwrap_or(false));
-                    true
-                }
-                "workflow.cross_ai_execution" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.cross_ai_execution = Some(!wf.cross_ai_execution.unwrap_or(false));
-                    true
-                }
-                "workflow.live_dom_uat" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.live_dom_uat = Some(!wf.live_dom_uat.unwrap_or(false));
-                    true
-                }
-                "workflow.deep_verify" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.deep_verify = Some(!wf.deep_verify.unwrap_or(false));
-                    true
-                }
-                "workflow.advisor_prefilter" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.advisor_prefilter = Some(!wf.advisor_prefilter.unwrap_or(false));
-                    true
-                }
-                "review.parallel_lanes" => {
-                    let r = config.review.get_or_insert_with(ReviewConfig::default);
-                    r.parallel_lanes = Some(!r.parallel_lanes.unwrap_or(false));
-                    true
-                }
-                // Quick task 261201-89m.
-                "refactor.trigger_enabled" => {
-                    let r = config.refactor.get_or_insert_with(RefactorConfig::default);
-                    r.trigger_enabled = Some(!r.trigger_enabled.unwrap_or(false));
-                    true
-                }
-                "refactor.trigger_strict" => {
-                    let r = config.refactor.get_or_insert_with(RefactorConfig::default);
-                    r.trigger_strict = Some(!r.trigger_strict.unwrap_or(false));
-                    true
-                }
-                "security.injection_blocking" => {
-                    let sec = config.security.get_or_insert_with(SecurityConfig::default);
-                    sec.injection_blocking = Some(!sec.injection_blocking.unwrap_or(false));
-                    true
-                }
-                "hooks.community" => {
-                    let h = config.hooks.get_or_insert_with(HooksConfig::default);
-                    h.community = Some(!h.community.unwrap_or(false));
-                    true
-                }
-                "workflow.deep_verify_all_phases" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.deep_verify_all_phases = Some(!wf.deep_verify_all_phases.unwrap_or(false));
-                    true
-                }
-                "workflow.ui_interaction_capture" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.ui_interaction_capture = Some(!wf.ui_interaction_capture.unwrap_or(false));
-                    true
-                }
-                "workflow.plan_bounce" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.plan_bounce = Some(!wf.plan_bounce.unwrap_or(false));
-                    true
-                }
-                "workflow.plan_review_convergence" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.plan_review_convergence = Some(!wf.plan_review_convergence.unwrap_or(false));
-                    true
-                }
-                "workflow.post_planning_gaps" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.post_planning_gaps = Some(!wf.post_planning_gaps.unwrap_or(false));
-                    true
-                }
-                "workflow.security_enforcement" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.security_enforcement = Some(!wf.security_enforcement.unwrap_or(false));
-                    true
-                }
-                "workflow.worktree_skip_hooks" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    wf.worktree_skip_hooks = Some(!wf.worktree_skip_hooks.unwrap_or(false));
-                    true
-                }
-                "features.global_learnings" => {
-                    let f = config.features.get_or_insert_with(FeaturesConfig::default);
-                    f.global_learnings = Some(!f.global_learnings.unwrap_or(false));
-                    true
-                }
-                "features.thinking_partner" => {
-                    let f = config.features.get_or_insert_with(FeaturesConfig::default);
-                    f.thinking_partner = Some(!f.thinking_partner.unwrap_or(false));
-                    true
-                }
-                "gates.confirm_transition" => {
-                    let g = config.gates.get_or_insert_with(GatesConfig::default);
-                    g.confirm_transition = Some(!g.confirm_transition.unwrap_or(false));
-                    true
-                }
-                "gates.confirm_milestone_scope" => {
-                    let g = config.gates.get_or_insert_with(GatesConfig::default);
-                    g.confirm_milestone_scope = Some(!g.confirm_milestone_scope.unwrap_or(false));
-                    true
-                }
-                "gates.execute_next_plan" => {
-                    let g = config.gates.get_or_insert_with(GatesConfig::default);
-                    g.execute_next_plan = Some(!g.execute_next_plan.unwrap_or(false));
-                    true
-                }
-                "planning.chunked_parallel" => {
-                    let p = config.planning.get_or_insert_with(PlanningConfig::default);
-                    p.chunked_parallel = Some(!p.chunked_parallel.unwrap_or(false));
-                    true
-                }
-                "planning.commit_docs" => {
-                    let p = config.planning.get_or_insert_with(PlanningConfig::default);
-                    p.commit_docs = Some(!p.commit_docs.unwrap_or(false));
-                    true
-                }
-                "planning.pr_strict" => {
-                    let p = config.planning.get_or_insert_with(PlanningConfig::default);
-                    p.pr_strict = Some(!p.pr_strict.unwrap_or(false));
-                    true
-                }
-                "planning.search_gitignored" => {
-                    let p = config.planning.get_or_insert_with(PlanningConfig::default);
-                    p.search_gitignored = Some(!p.search_gitignored.unwrap_or(false));
-                    true
-                }
-                "plan_review.source_grounding" => {
-                    let r = config
-                        .plan_review
-                        .get_or_insert_with(PlanReviewConfig::default);
-                    r.source_grounding = Some(!r.source_grounding.unwrap_or(false));
-                    true
-                }
-                // From unset the first toggle writes `true` — gsd-core's own
-                // default — like every `gates.*` row (INFERRED I-4).
-                "planner.stall_detection_enabled" => {
-                    let p = config.planner.get_or_insert_with(PlannerConfig::default);
-                    p.stall_detection_enabled = Some(!p.stall_detection_enabled.unwrap_or(false));
-                    true
-                }
-                // gsd-core v1.16.0 delta (quick task 261012-jqb). From unset the
-                // first toggle writes `true` — the opt-in direction for the
-                // audit trail (INFERRED I-5).
-                "audit.enabled" => {
-                    let a = config.audit.get_or_insert_with(AuditConfig::default);
-                    a.enabled = Some(!a.enabled.unwrap_or(false));
-                    true
-                }
-                "git.create_tag" => {
-                    let g = config.git.get_or_insert_with(GitConfig::default);
-                    g.create_tag = Some(!g.create_tag.unwrap_or(false));
-                    true
-                }
-                // gsd-core v1.25.0 (quick task 261212-fpx).
-                "webrouter_search" => {
-                    config.webrouter_search = Some(!config.webrouter_search.unwrap_or(false));
-                    true
-                }
-                "autopause.enabled" => {
-                    let a = config
-                        .autopause
-                        .get_or_insert_with(AutopauseConfig::default);
-                    a.enabled = Some(!a.enabled.unwrap_or(false));
-                    true
-                }
-                "git.allow_default_branch_commits" => {
-                    let g = config.git.get_or_insert_with(GitConfig::default);
-                    g.allow_default_branch_commits =
-                        Some(!g.allow_default_branch_commits.unwrap_or(false));
-                    true
-                }
-                "hooks.workflow_guard" => {
-                    let h = config.hooks.get_or_insert_with(HooksConfig::default);
-                    h.workflow_guard = Some(!h.workflow_guard.unwrap_or(false));
-                    true
-                }
-                "graphify.auto_update" => {
-                    let g = config.graphify.get_or_insert_with(GraphifyConfig::default);
-                    g.auto_update = Some(!g.auto_update.unwrap_or(false));
-                    true
-                }
-                "statusline.show_last_command" => {
-                    let s = config
-                        .statusline
-                        .get_or_insert_with(StatuslineConfig::default);
-                    s.show_last_command = Some(!s.show_last_command.unwrap_or(false));
-                    true
-                }
-                "statusline.show_state_freshness" => {
-                    let s = config
-                        .statusline
-                        .get_or_insert_with(StatuslineConfig::default);
-                    s.show_state_freshness = Some(!s.show_state_freshness.unwrap_or(false));
-                    true
-                }
-                "dynamic_routing.enabled" => {
-                    let r = config
-                        .dynamic_routing
-                        .get_or_insert_with(DynamicRoutingConfig::default);
-                    r.enabled = Some(!r.enabled.unwrap_or(false));
-                    true
-                }
-                "dynamic_routing.escalate_on_failure" => {
-                    let r = config
-                        .dynamic_routing
-                        .get_or_insert_with(DynamicRoutingConfig::default);
-                    r.escalate_on_failure = Some(!r.escalate_on_failure.unwrap_or(false));
-                    true
-                }
-                // GSD 1.8 top-level blocks
-                "claude_orchestration.enabled" => {
-                    let c = config
-                        .claude_orchestration
-                        .get_or_insert_with(ClaudeOrchestrationConfig::default);
-                    c.enabled = Some(!c.enabled.unwrap_or(false));
-                    true
-                }
-                "statusline.show_context_tokens" => {
-                    let s = config
-                        .statusline
-                        .get_or_insert_with(StatuslineConfig::default);
-                    s.show_context_tokens = Some(!s.show_context_tokens.unwrap_or(false));
-                    true
-                }
-                "statusline.show_git" => {
-                    let s = config
-                        .statusline
-                        .get_or_insert_with(StatuslineConfig::default);
-                    s.show_git = Some(!s.show_git.unwrap_or(false));
-                    true
-                }
-                "dynamic_routing.provider_escalation" => {
-                    let r = config
-                        .dynamic_routing
-                        .get_or_insert_with(DynamicRoutingConfig::default);
-                    r.provider_escalation = Some(!r.provider_escalation.unwrap_or(false));
-                    true
-                }
-                "capabilities.auto_update" => {
-                    let c = config
-                        .capabilities
-                        .get_or_insert_with(CapabilitiesConfig::default);
-                    c.auto_update = Some(!c.auto_update.unwrap_or(false));
-                    true
-                }
-                _ => false,
-            }
+    match key {
+        "node_repair_budget" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.node_repair_budget.unwrap_or(0);
+            wf.node_repair_budget = Some(if current >= 10 { 0 } else { current + 1 });
+            true
         }
-        ConfigValueKind::Enum(options) => {
-            let cycle = |current: &str| -> String {
-                let idx = options.iter().position(|&o| o == current).unwrap_or(0);
-                let next = (idx + 1) % options.len();
-                options[next].to_string()
-            };
-            match key {
-                "mode" => {
-                    config.mode = cycle(&config.mode);
-                    true
-                }
-                "granularity" => {
-                    config.granularity = cycle(&config.granularity);
-                    true
-                }
-                "model_profile" => {
-                    config.model_profile = cycle(&config.model_profile);
-                    true
-                }
-                // Upstream has no default (INFERRED I-10): from unset the
-                // first press lands on the FIRST option, `dev`, rather than
-                // through `cycle`, whose `unwrap_or(0)` would skip to `research`.
-                "context_profile" => {
-                    config.context_profile = Some(match config.context_profile.as_deref() {
-                        None => options[0].to_string(),
-                        Some(current) => cycle(current),
-                    });
-                    true
-                }
-                "branching_strategy" => {
-                    let git = config.git.get_or_insert_with(GitConfig::default);
-                    let current = git.branching_strategy.as_deref().unwrap_or("none");
-                    git.branching_strategy = Some(cycle(current));
-                    true
-                }
-                "git.repo_tagging" => {
-                    let git = config.git.get_or_insert_with(GitConfig::default);
-                    let current = git.repo_tagging.as_deref().unwrap_or("single");
-                    git.repo_tagging = Some(cycle(current));
-                    true
-                }
-                "discuss_mode" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.discuss_mode.as_deref().unwrap_or("discuss");
-                    wf.discuss_mode = Some(cycle(current));
-                    true
-                }
-                // gsd-core 1.14.0 re-sync (quick task 260916-vqw). The fallback
-                // passed to `cycle` is gsd-core's own documented default, so a
-                // first press advances FROM that rather than from a value this
-                // build invented.
-                "workflow.code_review_point" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.code_review_point.as_deref().unwrap_or("execute:post");
-                    wf.code_review_point = Some(cycle(current));
-                    true
-                }
-                "workflow.context_drift_action" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.context_drift_action.as_deref().unwrap_or("warn");
-                    wf.context_drift_action = Some(cycle(current));
-                    true
-                }
-                "workflow.drift_action" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.drift_action.as_deref().unwrap_or("warn");
-                    wf.drift_action = Some(cycle(current));
-                    true
-                }
-                "workflow.human_verify_mode" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.human_verify_mode.as_deref().unwrap_or("end-of-phase");
-                    wf.human_verify_mode = Some(cycle(current));
-                    true
-                }
-                "plan_review.source_grounding_authority" => {
-                    let r = config
-                        .plan_review
-                        .get_or_insert_with(PlanReviewConfig::default);
-                    let current = r.source_grounding_authority.as_deref().unwrap_or("grep");
-                    r.source_grounding_authority = Some(cycle(current));
-                    true
-                }
-                "statusline.context_position" => {
-                    let s = config
-                        .statusline
-                        .get_or_insert_with(StatuslineConfig::default);
-                    let current = s.context_position.as_deref().unwrap_or("end");
-                    s.context_position = Some(cycle(current));
-                    true
-                }
-                _ => false,
-            }
+        "subagent_timeout" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            // Milliseconds, a minute at a time.
+            let current = wf.subagent_timeout.unwrap_or(300_000);
+            wf.subagent_timeout = Some(if (60_000..1_800_000).contains(&current) {
+                current + 60_000
+            } else {
+                60_000
+            });
+            true
         }
-        ConfigValueKind::Integer => {
-            match key {
-                "node_repair_budget" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.node_repair_budget.unwrap_or(0);
-                    wf.node_repair_budget = Some(if current >= 10 { 0 } else { current + 1 });
-                    true
-                }
-                "subagent_timeout" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.subagent_timeout.unwrap_or(0);
-                    wf.subagent_timeout = Some(if current >= 600 { 60 } else { current + 30 });
-                    true
-                }
-                "graphify_build_timeout" => {
-                    let g = config.graphify.get_or_insert_with(GraphifyConfig::default);
-                    let current = g.build_timeout.unwrap_or(0);
-                    g.build_timeout = Some(if current >= 600 { 60 } else { current + 30 });
-                    true
-                }
-                "dynamic_routing.max_escalations" => {
-                    let r = config
-                        .dynamic_routing
-                        .get_or_insert_with(DynamicRoutingConfig::default);
-                    let current = r.max_escalations.unwrap_or(0);
-                    r.max_escalations = Some(if current >= 10 { 0 } else { current + 1 });
-                    true
-                }
-                "workflow.test_gate_timeout" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.test_gate_timeout.unwrap_or(0);
-                    wf.test_gate_timeout = Some(if current >= 600 { 60 } else { current + 30 });
-                    true
-                }
-                "external_job.submit_timeout_ms" => {
-                    let e = config
-                        .external_job
-                        .get_or_insert_with(ExternalJobConfig::default);
-                    let current = e.submit_timeout_ms.unwrap_or(0);
-                    e.submit_timeout_ms = Some(if current >= 120000 {
-                        5000
-                    } else {
-                        current + 5000
-                    });
-                    true
-                }
-                "external_job.poll_timeout_ms" => {
-                    let e = config
-                        .external_job
-                        .get_or_insert_with(ExternalJobConfig::default);
-                    let current = e.poll_timeout_ms.unwrap_or(0);
-                    e.poll_timeout_ms = Some(if current >= 60000 {
-                        1000
-                    } else {
-                        current + 1000
-                    });
-                    true
-                }
-                // gsd-core 1.14.0 re-sync (quick task 260916-vqw). Each step and
-                // wrap point is chosen from the key's own documented range, so
-                // the cycle reaches gsd-core's default rather than stepping past
-                // it — the `x` key is always the way back to (unset).
-                "workflow.cross_ai_timeout" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.cross_ai_timeout.unwrap_or(0);
-                    wf.cross_ai_timeout = Some(if current >= 900 { 60 } else { current + 60 });
-                    true
-                }
-                "workflow.drift_threshold" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.drift_threshold.unwrap_or(0);
-                    wf.drift_threshold = Some(if current >= 10 { 1 } else { current + 1 });
-                    true
-                }
-                "workflow.inline_plan_threshold" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.inline_plan_threshold.unwrap_or(0);
-                    wf.inline_plan_threshold = Some(if current >= 20 { 1 } else { current + 1 });
-                    true
-                }
-                // Quick task 261103-f5i. The wrap target is 1, never 0: gsd-core's
-                // minimum for both stall knobs is 1 (I-3).
-                "planner.stall_threshold_minutes" => {
-                    let p = config.planner.get_or_insert_with(PlannerConfig::default);
-                    let current = p.stall_threshold_minutes.unwrap_or(0);
-                    p.stall_threshold_minutes = Some(if current >= 30 { 1 } else { current + 1 });
-                    true
-                }
-                // Quick task 261201-89l, I-89l-2: cycle 1..=10 and wrap to 1
-                // (the planner-knob precedent above); a malformed value is
-                // never touched.
-                "parallelization.max_concurrent_agents" => config
-                    .parallelization_block_mut()
-                    .map(|p| {
-                        let current = p.max_concurrent_agents.unwrap_or(0);
-                        p.max_concurrent_agents = Some(if current >= 10 { 1 } else { current + 1 });
-                    })
-                    .is_some(),
-                "parallelization.min_plans_for_parallel" => config
-                    .parallelization_block_mut()
-                    .map(|p| {
-                        let current = p.min_plans_for_parallel.unwrap_or(0);
-                        p.min_plans_for_parallel =
-                            Some(if current >= 10 { 1 } else { current + 1 });
-                    })
-                    .is_some(),
-                "planner.stall_detect_interval_minutes" => {
-                    let p = config.planner.get_or_insert_with(PlannerConfig::default);
-                    let current = p.stall_detect_interval_minutes.unwrap_or(0);
-                    p.stall_detect_interval_minutes =
-                        Some(if current >= 15 { 1 } else { current + 1 });
-                    true
-                }
-                "workflow.max_discuss_passes" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.max_discuss_passes.unwrap_or(0);
-                    wf.max_discuss_passes = Some(if current >= 10 { 1 } else { current + 1 });
-                    true
-                }
-                "workflow.plan_bounce_passes" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.plan_bounce_passes.unwrap_or(0);
-                    wf.plan_bounce_passes = Some(if current >= 10 { 1 } else { current + 1 });
-                    true
-                }
-                "workflow.smart_zone_tokens" => {
-                    let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
-                    let current = wf.smart_zone_tokens.unwrap_or(0);
-                    wf.smart_zone_tokens = Some(if current >= 400_000 {
-                        25_000
-                    } else {
-                        current + 25_000
-                    });
-                    true
-                }
-                // The two thresholds are a PAIR with an ordering constraint
-                // gsd-core enforces (critical strictly below warning), so each
-                // cycles inside its own half of the range rather than through
-                // the whole of 0..100 and straight past the other.
-                "hooks.context_warning_threshold" => {
-                    let h = config.hooks.get_or_insert_with(HooksConfig::default);
-                    let current = h.context_warning_threshold.unwrap_or(0);
-                    h.context_warning_threshold = Some(if current >= 90 {
-                        30
-                    } else {
-                        current.max(25) + 5
-                    });
-                    true
-                }
-                "hooks.context_critical_threshold" => {
-                    let h = config.hooks.get_or_insert_with(HooksConfig::default);
-                    let current = h.context_critical_threshold.unwrap_or(0);
-                    h.context_critical_threshold =
-                        Some(if current >= 20 { 5 } else { current + 5 });
-                    true
-                }
-                "context_window" => {
-                    let current = config.context_window.unwrap_or(0);
-                    config.context_window = Some(if current >= 1_000_000 {
-                        200_000
-                    } else {
-                        current + 200_000
-                    });
-                    true
-                }
-                // Quick task 261201-89m, I-89m-8: 5 to 40 by 5 for the absolute
-                // limit (upstream's default is 15), 1 to 15 by 1 for the jump
-                // (default 5).
-                "refactor.complexity_threshold" => {
-                    let r = config.refactor.get_or_insert_with(RefactorConfig::default);
-                    let current = r
-                        .complexity_threshold
-                        .as_ref()
-                        .and_then(|n| n.as_u64())
-                        .unwrap_or(15);
-                    r.complexity_threshold = Some(serde_json::Number::from(if current >= 40 {
-                        5
-                    } else {
-                        current + 5
-                    }));
-                    true
-                }
-                // gsd-core v1.25.0 (quick task 261212-fpx, I-fpx-8): every cycle
-                // stays inside upstream's valid range. An unset or non-integer
-                // value reads as the documented default, so the first press
-                // steps off it.
-                "git.commit_timeout_ms" => {
-                    let g = config.git.get_or_insert_with(GitConfig::default);
-                    let current = g
-                        .commit_timeout_ms
-                        .as_ref()
-                        .and_then(|n| n.as_u64())
-                        .unwrap_or(30_000);
-                    g.commit_timeout_ms = Some(serde_json::Number::from(if current >= 300_000 {
-                        30_000
-                    } else {
-                        current + 30_000
-                    }));
-                    true
-                }
-                "autopause.threshold_used_pct" => {
-                    let a = config
-                        .autopause
-                        .get_or_insert_with(AutopauseConfig::default);
-                    let current = a
-                        .threshold_used_pct
-                        .as_ref()
-                        .and_then(|n| n.as_u64())
-                        .unwrap_or(75);
-                    a.threshold_used_pct = Some(serde_json::Number::from(if current >= 95 {
-                        50
-                    } else {
-                        current + 5
-                    }));
-                    true
-                }
-                "autopause.request_interval_minutes" => {
-                    let a = config
-                        .autopause
-                        .get_or_insert_with(AutopauseConfig::default);
-                    let current = a
-                        .request_interval_minutes
-                        .as_ref()
-                        .and_then(|n| n.as_u64())
-                        .unwrap_or(30);
-                    a.request_interval_minutes =
-                        Some(serde_json::Number::from(if current >= 120 {
-                            15
-                        } else {
-                            current + 15
-                        }));
-                    true
-                }
-                "autopause.pending_ttl_minutes" => {
-                    let a = config
-                        .autopause
-                        .get_or_insert_with(AutopauseConfig::default);
-                    let current = a
-                        .pending_ttl_minutes
-                        .as_ref()
-                        .and_then(|n| n.as_u64())
-                        .unwrap_or(30);
-                    a.pending_ttl_minutes = Some(serde_json::Number::from(if current >= 120 {
-                        15
-                    } else {
-                        current + 15
-                    }));
-                    true
-                }
-                "refactor.complexity_jump_delta" => {
-                    let r = config.refactor.get_or_insert_with(RefactorConfig::default);
-                    let current = r
-                        .complexity_jump_delta
-                        .as_ref()
-                        .and_then(|n| n.as_u64())
-                        .unwrap_or(5);
-                    r.complexity_jump_delta = Some(serde_json::Number::from(if current >= 15 {
-                        1
-                    } else {
-                        current + 1
-                    }));
-                    true
-                }
-                // 0 is upstream's documented "cap off", so the cycle wraps to it
-                // (quick task 261201-89m, I-89m-8).
-                "review.max_prompt_tokens" => {
-                    let r = config.review.get_or_insert_with(ReviewConfig::default);
-                    let current = r
-                        .max_prompt_tokens
-                        .as_ref()
-                        .and_then(|n| n.as_u64())
-                        .unwrap_or(0);
-                    r.max_prompt_tokens = Some(serde_json::Number::from(if current >= 400_000 {
-                        0
-                    } else {
-                        current + 50_000
-                    }));
-                    true
-                }
-                _ => false,
-            }
+        "graphify_build_timeout" => {
+            let g = config.graphify.get_or_insert_with(GraphifyConfig::default);
+            let current = g.build_timeout.unwrap_or(0);
+            g.build_timeout = Some(if current >= 600 { 60 } else { current + 30 });
+            true
         }
-        // Shape-varying keys are surfaced read-only; never mutated in place.
-        ConfigValueKind::ReadOnly => false,
-        // A secret has no dropdown and no toggle: it is edited only through
-        // the masked text prompt (`set_secret_value`) or cleared with `x`.
-        ConfigValueKind::Secret => false,
+        "dynamic_routing.max_escalations" => {
+            let r = config
+                .dynamic_routing
+                .get_or_insert_with(DynamicRoutingConfig::default);
+            let current = r.max_escalations.unwrap_or(0);
+            r.max_escalations = Some(if current >= 10 { 0 } else { current + 1 });
+            true
+        }
+        "workflow.test_gate_timeout" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.test_gate_timeout.unwrap_or(0);
+            wf.test_gate_timeout = Some(if current >= 600 { 60 } else { current + 30 });
+            true
+        }
+        "external_job.submit_timeout_ms" => {
+            let e = config
+                .external_job
+                .get_or_insert_with(ExternalJobConfig::default);
+            let current = e.submit_timeout_ms.unwrap_or(0);
+            e.submit_timeout_ms = Some(if current >= 120000 {
+                5000
+            } else {
+                current + 5000
+            });
+            true
+        }
+        "external_job.poll_timeout_ms" => {
+            let e = config
+                .external_job
+                .get_or_insert_with(ExternalJobConfig::default);
+            let current = e.poll_timeout_ms.unwrap_or(0);
+            e.poll_timeout_ms = Some(if current >= 60000 {
+                1000
+            } else {
+                current + 1000
+            });
+            true
+        }
+        // gsd-core 1.14.0 re-sync (quick task 260916-vqw). Each step and
+        // wrap point is chosen from the key's own documented range, so
+        // the cycle reaches gsd-core's default rather than stepping past
+        // it — the `x` key is always the way back to (unset).
+        "workflow.cross_ai_timeout" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.cross_ai_timeout.unwrap_or(0);
+            wf.cross_ai_timeout = Some(if current >= 900 { 60 } else { current + 60 });
+            true
+        }
+        "workflow.drift_threshold" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.drift_threshold.unwrap_or(0);
+            wf.drift_threshold = Some(if current >= 10 { 1 } else { current + 1 });
+            true
+        }
+        "workflow.inline_plan_threshold" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.inline_plan_threshold.unwrap_or(0);
+            wf.inline_plan_threshold = Some(if current >= 20 { 1 } else { current + 1 });
+            true
+        }
+        // Quick task 261103-f5i. The wrap target is 1, never 0: gsd-core's
+        // minimum for both stall knobs is 1 (I-3).
+        "planner.stall_threshold_minutes" => {
+            let p = config.planner.get_or_insert_with(PlannerConfig::default);
+            let current = p.stall_threshold_minutes.unwrap_or(0);
+            p.stall_threshold_minutes = Some(if current >= 30 { 1 } else { current + 1 });
+            true
+        }
+        // Quick task 261201-89l, I-89l-2: cycle 1..=10 and wrap to 1
+        // (the planner-knob precedent above); a malformed value is
+        // never touched.
+        "parallelization.max_concurrent_agents" => config
+            .parallelization_block_mut()
+            .map(|p| {
+                let current = p.max_concurrent_agents.unwrap_or(0);
+                p.max_concurrent_agents = Some(if current >= 10 { 1 } else { current + 1 });
+            })
+            .is_some(),
+        "parallelization.min_plans_for_parallel" => config
+            .parallelization_block_mut()
+            .map(|p| {
+                let current = p.min_plans_for_parallel.unwrap_or(0);
+                p.min_plans_for_parallel = Some(if current >= 10 { 1 } else { current + 1 });
+            })
+            .is_some(),
+        "planner.stall_detect_interval_minutes" => {
+            let p = config.planner.get_or_insert_with(PlannerConfig::default);
+            let current = p.stall_detect_interval_minutes.unwrap_or(0);
+            p.stall_detect_interval_minutes = Some(if current >= 15 { 1 } else { current + 1 });
+            true
+        }
+        "workflow.max_discuss_passes" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.max_discuss_passes.unwrap_or(0);
+            wf.max_discuss_passes = Some(if current >= 10 { 1 } else { current + 1 });
+            true
+        }
+        "workflow.plan_bounce_passes" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.plan_bounce_passes.unwrap_or(0);
+            wf.plan_bounce_passes = Some(if current >= 10 { 1 } else { current + 1 });
+            true
+        }
+        "workflow.smart_zone_tokens" => {
+            let wf = config.workflow.get_or_insert_with(WorkflowConfig::default);
+            let current = wf.smart_zone_tokens.unwrap_or(0);
+            wf.smart_zone_tokens = Some(if current >= 400_000 {
+                25_000
+            } else {
+                current + 25_000
+            });
+            true
+        }
+        // The two thresholds are a PAIR with an ordering constraint
+        // gsd-core enforces (critical strictly below warning), so each
+        // cycles inside its own half of the range rather than through
+        // the whole of 0..100 and straight past the other.
+        "hooks.context_warning_threshold" => {
+            let h = config.hooks.get_or_insert_with(HooksConfig::default);
+            let current = h.context_warning_threshold.unwrap_or(0);
+            h.context_warning_threshold = Some(if current >= 90 {
+                30
+            } else {
+                current.max(25) + 5
+            });
+            true
+        }
+        "hooks.context_critical_threshold" => {
+            let h = config.hooks.get_or_insert_with(HooksConfig::default);
+            let current = h.context_critical_threshold.unwrap_or(0);
+            h.context_critical_threshold = Some(if current >= 25 { 5 } else { current + 5 });
+            true
+        }
+        "context_window" => {
+            let current = config.context_window.unwrap_or(0);
+            config.context_window = Some(if current >= 1_000_000 {
+                200_000
+            } else {
+                current + 200_000
+            });
+            true
+        }
+        // Quick task 261201-89m, I-89m-8: 5 to 40 by 5 for the absolute
+        // limit (upstream's default is 15), 1 to 15 by 1 for the jump
+        // (default 5).
+        "refactor.complexity_threshold" => {
+            let r = config.refactor.get_or_insert_with(RefactorConfig::default);
+            let current = r
+                .complexity_threshold
+                .as_ref()
+                .and_then(|n| n.as_u64())
+                .unwrap_or(15);
+            r.complexity_threshold = Some(serde_json::Number::from(if current >= 40 {
+                5
+            } else {
+                current + 5
+            }));
+            true
+        }
+        // gsd-core v1.25.0 (quick task 261212-fpx, I-fpx-8): every cycle
+        // stays inside upstream's valid range. An unset or non-integer
+        // value reads as the documented default, so the first press
+        // steps off it.
+        "git.commit_timeout_ms" => {
+            let g = config.git.get_or_insert_with(GitConfig::default);
+            let current = g
+                .commit_timeout_ms
+                .as_ref()
+                .and_then(|n| n.as_u64())
+                .unwrap_or(30_000);
+            g.commit_timeout_ms = Some(serde_json::Number::from(if current >= 300_000 {
+                30_000
+            } else {
+                current + 30_000
+            }));
+            true
+        }
+        "autopause.threshold_used_pct" => {
+            let a = config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default);
+            let current = a
+                .threshold_used_pct
+                .as_ref()
+                .and_then(|n| n.as_u64())
+                .unwrap_or(75);
+            a.threshold_used_pct = Some(serde_json::Number::from(if current >= 95 {
+                50
+            } else {
+                current + 5
+            }));
+            true
+        }
+        "autopause.request_interval_minutes" => {
+            let a = config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default);
+            let current = a
+                .request_interval_minutes
+                .as_ref()
+                .and_then(|n| n.as_u64())
+                .unwrap_or(30);
+            a.request_interval_minutes = Some(serde_json::Number::from(if current >= 120 {
+                15
+            } else {
+                current + 15
+            }));
+            true
+        }
+        "autopause.pending_ttl_minutes" => {
+            let a = config
+                .autopause
+                .get_or_insert_with(AutopauseConfig::default);
+            let current = a
+                .pending_ttl_minutes
+                .as_ref()
+                .and_then(|n| n.as_u64())
+                .unwrap_or(30);
+            a.pending_ttl_minutes = Some(serde_json::Number::from(if current >= 120 {
+                15
+            } else {
+                current + 15
+            }));
+            true
+        }
+        "refactor.complexity_jump_delta" => {
+            let r = config.refactor.get_or_insert_with(RefactorConfig::default);
+            let current = r
+                .complexity_jump_delta
+                .as_ref()
+                .and_then(|n| n.as_u64())
+                .unwrap_or(5);
+            r.complexity_jump_delta = Some(serde_json::Number::from(if current >= 15 {
+                1
+            } else {
+                current + 1
+            }));
+            true
+        }
+        // 0 is upstream's documented "cap off", so the cycle wraps to it
+        // (quick task 261201-89m, I-89m-8).
+        "review.max_prompt_tokens" => {
+            let r = config.review.get_or_insert_with(ReviewConfig::default);
+            let current = r
+                .max_prompt_tokens
+                .as_ref()
+                .and_then(|n| n.as_u64())
+                .unwrap_or(0);
+            r.max_prompt_tokens = Some(serde_json::Number::from(if current >= 400_000 {
+                0
+            } else {
+                current + 50_000
+            }));
+            true
+        }
+        _ => false,
     }
 }
 
@@ -19274,27 +18119,9 @@ mod tests {
         build_defaults_entries(&populated_gsd_config())
     }
 
-    /// The number of `push` call sites in `build_defaults_entries`, MEASURED at
-    /// the time the help was authored and RE-measured at each gsd-core re-sync:
-    /// 73 -> 130 at the 1.14.0 re-sync (quick task 260916-vqw) and 130 -> 132
-    /// at the release-1.15.0 re-sync (quick task 260926-gtk), and 132 -> 139 at
-    /// quick task 260926-jnf (7 top-level keys; kg_backend is a value, not a
-    /// key), and 139 -> 135 at quick task 261012-jqb (gsd-core v1.16.0:
-    /// +gates.confirm_milestone_scope, +audit.enabled, -6 gates.* keys), and
-    /// 135 -> 136 at quick task 261027-184 (gsd-core v1.19.0:
-    /// +git.repo_tagging), and 136 -> 138 at quick task 261103-f5i (gsd-core
-    /// v1.20.0: +planner.stall_threshold_minutes,
-    /// +planner.stall_detect_interval_minutes, promoted from pass-through), then
-    /// 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at
-    /// 261124-fox, 142 -> 144 at 261130-mh5 and 144 -> 150 at quick task
-    /// 261201-89l (the six `parallelization.*` members promoted from
-    /// pass-through) and 150 -> 163 at quick task 261201-89m
-    /// (the flat `review.*` keys, `refactor.*`, `security.injection_blocking`
-    /// and `hooks.community` promoted from pass-through; 152 and 157 after its
-    /// first two commits), and 163 -> 173 at quick task 261212-fpx (gsd-core
-    /// v1.25.0: +git.commit_timeout_ms, +webrouter_search, +8 autopause.*). It is
-    /// asserted rather than trusted so a 139th option cannot slip past the
-    /// coverage assertions below by being added to a list nobody counted.
+    /// The number of `push` call sites in `build_defaults_entries`. Asserted
+    /// rather than trusted, so that an option nobody counted cannot slip past the
+    /// coverage assertions below. A gsd-core re-sync measures it again.
     ///
     /// **It counts STATIC rows only.** `append_passthrough_entries` emits one
     /// row per unmodelled key found in the config it is handed, so a fixture
@@ -19399,10 +18226,8 @@ mod tests {
             }
         }
 
-        // 12 -> 13 at quick task 260926-jnf (`context_profile`), MEASURED.
-        // 13 -> 14 at quick task 261027-184 (`git.repo_tagging`), MEASURED.
         assert_eq!(
-            enum_entries, 14,
+            enum_entries, 17,
             "the Defaults tab's Enum-kinded option count changed; each one needs a per-value \
              explanation"
         );
@@ -19979,8 +18804,8 @@ mod tests {
                 "`{dotted}` must have no clear arm"
             );
             assert!(
-                !mutate_config_entry(&mut editable, &dotted, &ConfigValueKind::ReadOnly),
-                "`{dotted}` must have no toggle arm"
+                !step_integer(&mut editable, &dotted),
+                "`{dotted}` must have no step arm"
             );
         }
 
@@ -20019,7 +18844,7 @@ mod tests {
             "the help must NAME the gsd-core version that introduced the key"
         );
 
-        // Editable: the dropdown applies, the toggle flips, the clear unsets.
+        // Editable: the dropdown applies, the clear unsets.
         let mut config = populated_gsd_config();
         assert!(set_config_value(
             &mut config,
@@ -20030,10 +18855,10 @@ mod tests {
             config.workflow.as_ref().unwrap().compact_content,
             Some(false)
         );
-        assert!(mutate_config_entry(
+        assert!(set_config_value(
             &mut config,
             "workflow.compact_content",
-            &ConfigValueKind::Bool
+            "true"
         ));
         assert_eq!(
             config.workflow.as_ref().unwrap().compact_content,
@@ -20109,14 +18934,11 @@ mod tests {
                 Some(serde_json::json!(false)),
                 "{key} set wrote the wrong path"
             );
-            assert!(
-                mutate_config_entry(&mut config, key, &ConfigValueKind::Bool),
-                "{key} toggle"
-            );
+            assert!(set_config_value(&mut config, key, "true"), "{key} set");
             assert_eq!(
                 at(&config),
                 Some(serde_json::json!(true)),
-                "{key} toggle wrote the wrong path"
+                "{key} set wrote the wrong path"
             );
             assert!(clear_config_value(&mut config, key), "{key} clear");
             assert_eq!(at(&config), None, "{key} clear left the key in the file");
@@ -20131,7 +18953,7 @@ mod tests {
 
     /// `git.repo_tagging` (gsd-core v1.19.0, quick task 261027-184) is the one
     /// enum in the delta, so it cannot ride the bool-only loop above. Same
-    /// guarantees: one typed row, its own JSON path on set / cycle / clear (a
+    /// guarantees: one typed row, its own JSON path on set / clear (a
     /// cleared key leaves the file rather than writing null), a drawn `since`
     /// marker, and a 1.19.0-written file surviving a TUI save (T-184-01/02).
     #[test]
@@ -20172,13 +18994,10 @@ mod tests {
         let mut config = parse_gsd_config("{}").unwrap();
         assert!(set_config_value(&mut config, key, "per_repo"), "set");
         assert_eq!(at(&config), Some(serde_json::json!("per_repo")));
-        assert!(mutate_config_entry(&mut config, key, &entry.kind), "cycle");
+        assert!(set_config_value(&mut config, key, "single"), "set");
         assert_eq!(at(&config), Some(serde_json::json!("single")));
         assert!(clear_config_value(&mut config, key), "clear");
         assert_eq!(at(&config), None, "clear left the key in the file");
-        // I-3: from unset the first press advances FROM the documented default.
-        assert!(mutate_config_entry(&mut config, key, &entry.kind), "cycle");
-        assert_eq!(at(&config), Some(serde_json::json!("per_repo")));
 
         let rendered = squeeze_ws(&render_defaults_to_text(120, 40, idx));
         assert!(
@@ -20267,7 +19086,7 @@ mod tests {
                     .cloned()
             };
             let mut config = parse_gsd_config("{}").unwrap();
-            assert!(mutate_config_entry(&mut config, key, &entry.kind), "cycle");
+            assert!(step_integer(&mut config, key), "cycle");
             assert_eq!(
                 at(&config),
                 Some(serde_json::json!(1)),
@@ -20275,7 +19094,7 @@ mod tests {
             );
             let mut config =
                 parse_gsd_config(&format!(r#"{{"planner":{{"{}":{cap}}}}}"#, &key[8..])).unwrap();
-            assert!(mutate_config_entry(&mut config, key, &entry.kind), "wrap");
+            assert!(step_integer(&mut config, key), "wrap");
             assert_eq!(
                 at(&config),
                 Some(serde_json::json!(1)),
@@ -20308,7 +19127,7 @@ mod tests {
         );
 
         // A file carrying all three keys: no pass-through row for either
-        // minute key, none for the whole object, and a toggle of the bool
+        // minute key, none for the whole object, and an edit of the bool
         // leaves both minute values untouched.
         let mut config = parse_gsd_config(
             r#"{"planner":{"stall_detection_enabled":false,"stall_detect_interval_minutes":5,"stall_threshold_minutes":10}}"#,
@@ -20325,10 +19144,10 @@ mod tests {
                 .all(|entry| !entry.key.as_ref().starts_with("planner.")),
             "a planner key still renders as a pass-through row"
         );
-        assert!(mutate_config_entry(
+        assert!(set_config_value(
             &mut config,
             "planner.stall_detection_enabled",
-            &ConfigValueKind::Bool
+            "true"
         ));
         let value = serde_json::to_value(&config).expect("serialises");
         assert_eq!(
@@ -20506,15 +19325,15 @@ mod tests {
                 "`{key}` must have no clear arm"
             );
             assert!(
-                !mutate_config_entry(&mut probe, key, &ConfigValueKind::ReadOnly),
-                "`{key}` must have no toggle arm"
+                !step_integer(&mut probe, key),
+                "`{key}` must have no step arm"
             );
         }
 
-        assert!(mutate_config_entry(
+        assert!(set_config_value(
             &mut config,
             "gates.confirm_milestone_scope",
-            &ConfigValueKind::Bool
+            "true"
         ));
         let saved: serde_json::Value =
             serde_json::from_str(&serialize_gsd_config(&config).expect("serialises")).unwrap();
@@ -20894,15 +19713,10 @@ mod tests {
             .expect("the record has a `## Pass-through` section after it")
             .0;
 
-        let missing: Vec<&str> = all_config_entries()
+        let missing: Vec<String> = all_config_entries()
             .iter()
-            .map(|entry| entry.key.as_ref())
+            .map(|entry| entry.key.to_string())
             .filter(|key| !modelled.contains(&format!("`{key}`")))
-            .map(|key| {
-                // Leak-free: the keys are `&'static str` behind `Cow::Borrowed`
-                // for every authored row, and this fixture pushes no others.
-                Box::leak(key.to_string().into_boxed_str()) as &str
-            })
             .collect();
         assert!(
             missing.is_empty(),
@@ -21101,17 +19915,13 @@ mod tests {
                     assert_eq!(at(&config, key), Some(serde_json::json!("codex")));
                 }
                 "enum" => {
-                    // INFERRED I-10: from unset, the first press lands on the
-                    // FIRST option, not on the one `cycle` would skip to.
-                    assert!(mutate_config_entry(&mut config, key, &entry.kind));
-                    assert_eq!(at(&config, key), Some(serde_json::json!("dev")));
                     assert!(set_config_value(&mut config, key, "review"));
                     assert_eq!(at(&config, key), Some(serde_json::json!("review")));
                 }
                 "readonly" => {
                     assert!(!set_string_value(&mut config, key, "x"));
                     assert!(!set_config_value(&mut config, key, "true"));
-                    assert!(!mutate_config_entry(&mut config, key, &entry.kind));
+                    assert!(!step_integer(&mut config, key));
                 }
                 other => panic!("unknown kind {other:?}"),
             }
@@ -21124,7 +19934,7 @@ mod tests {
         }
 
         // agent_skills: a typed read-only row, no top-level pass-through row,
-        // and it survives a toggle of another key plus a save byte for byte.
+        // and it survives an edit of another key plus a save byte for byte.
         let mut config =
             parse_gsd_config(r#"{"agent_skills":{"gsd-planner":["skills/x"]}}"#).unwrap();
         let entries = build_defaults_entries(&config);
@@ -21146,11 +19956,7 @@ mod tests {
             1,
             "agent_skills also rendered as a pass-through row"
         );
-        assert!(mutate_config_entry(
-            &mut config,
-            "research",
-            &ConfigValueKind::Bool
-        ));
+        assert!(set_config_value(&mut config, "research", "false"));
         let saved: serde_json::Value =
             serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
         assert_eq!(
@@ -21189,11 +19995,7 @@ mod tests {
         );
         assert!(!row.value.contains(MASKED_SECRET), "value: {:?}", row.value);
         assert_eq!(row.help.since, "v1.21.0");
-        assert!(mutate_config_entry(
-            &mut config,
-            "research",
-            &ConfigValueKind::Bool
-        ));
+        assert!(set_config_value(&mut config, "research", "false"));
         let saved: serde_json::Value =
             serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
         assert_eq!(
@@ -21261,10 +20063,10 @@ mod tests {
             .position(|e| e.key.as_ref() == "workflow.agent_hint_routing")
             .unwrap();
         assert_eq!(idx[0], hint + 1);
-        assert!(mutate_config_entry(
+        assert!(set_config_value(
             &mut config,
             "workflow.cross_runtime_execution",
-            &ConfigValueKind::Bool
+            "false"
         ));
         let saved: serde_json::Value =
             serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
@@ -21310,9 +20112,9 @@ mod tests {
         assert_eq!(pos("workflow.deep_verify"), dom + 1);
         assert_eq!(pos("workflow.deep_verify_all_phases"), dom + 2);
         assert_eq!(pos("workflow.ui_interaction_capture"), dom + 3);
-        for (key, value) in [
-            ("workflow.deep_verify", "true"),
-            ("workflow.deep_verify_all_phases", "false"),
+        for (key, value, other) in [
+            ("workflow.deep_verify", "true", "false"),
+            ("workflow.deep_verify_all_phases", "false", "true"),
         ] {
             let row = &entries[pos(key)];
             assert!(matches!(row.kind, ConfigValueKind::Bool), "{:?}", row.kind);
@@ -21320,11 +20122,7 @@ mod tests {
             assert_ne!(row.category, PASSTHROUGH_CATEGORY);
             assert_eq!(row.value, value);
             assert_eq!(row.help.since, "v1.23.0");
-            assert!(mutate_config_entry(
-                &mut config,
-                key,
-                &ConfigValueKind::Bool
-            ));
+            assert!(set_config_value(&mut config, key, other));
         }
         let saved: serde_json::Value =
             serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
@@ -21401,10 +20199,10 @@ mod tests {
         assert_eq!(serply.value, MASKED_SECRET);
         assert!(!serply.value.contains("SRP-SECRET"), "{}", serply.value);
 
-        assert!(mutate_config_entry(
+        assert!(set_config_value(
             &mut config,
             "workflow.advisor_prefilter",
-            &ConfigValueKind::Bool
+            "false"
         ));
         assert!(clear_config_value(&mut config, "serply_search"));
         let serialized = serialize_gsd_config(&config).unwrap();
@@ -21439,7 +20237,7 @@ mod tests {
 
     /// gsd-core v1.25.0 (quick task 261212-fpx): `git.commit_timeout_ms`,
     /// `webrouter_search` and the eight `autopause.*` keys are typed rows with
-    /// every set / clear / toggle / cycle arm, none of them secret.
+    /// every set / clear / step arm, none of them secret.
     #[test]
     fn commit_timeout_webrouter_and_autopause_are_typed_rows_v1_25_0() {
         use crate::state_reader::config_json::{parse_gsd_config, serialize_gsd_config};
@@ -21542,21 +20340,15 @@ mod tests {
             assert_eq!(default_of(key), None, "{key}");
         }
 
-        // Toggles and cycles on a fresh config.
+        // Edits and steps on a fresh config.
         let mut fresh = parse_gsd_config("{}").unwrap();
         for key in ["webrouter_search", "autopause.enabled"] {
-            assert!(
-                mutate_config_entry(&mut fresh, key, &ConfigValueKind::Bool),
-                "{key}"
-            );
+            assert!(set_config_value(&mut fresh, key, "true"), "{key}");
         }
         assert_eq!(fresh.webrouter_search, Some(true));
         assert_eq!(fresh.autopause.as_ref().unwrap().enabled, Some(true));
         let cycle = |key: &str, cfg: &mut crate::state_reader::config_json::GsdConfig| {
-            assert!(
-                mutate_config_entry(cfg, key, &ConfigValueKind::Integer),
-                "{key}"
-            );
+            assert!(step_integer(cfg, key), "{key}");
         };
         let num = |n: Option<&serde_json::Number>| n.and_then(|n| n.as_u64());
         cycle("git.commit_timeout_ms", &mut fresh);
@@ -21722,11 +20514,7 @@ mod tests {
             "{:?}",
             rows[0].value
         );
-        assert!(mutate_config_entry(
-            &mut config,
-            "research",
-            &ConfigValueKind::Bool
-        ));
+        assert!(set_config_value(&mut config, "research", "false"));
         let saved: serde_json::Value =
             serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
         assert_eq!(
@@ -21755,6 +20543,23 @@ mod tests {
         }
     }
 
+    /// Every key table above. A new table goes in here.
+    const ALL_KEY_TABLES: &[&[(&str, &str)]] = &[
+        RESYNCED_KEYS,
+        RESYNCED_KEYS_1_15_0,
+        RESYNCED_KEYS_1_16_0,
+        RESYNCED_KEYS_1_19_0,
+        PROMOTED_PLANNER_KEYS_1_20_0,
+        PROMOTED_PARALLELIZATION_KEYS,
+        RESYNCED_KEYS_1_21_0,
+        RESYNCED_KEYS_1_22_0,
+        RESYNCED_KEYS_1_23_0,
+        RESYNCED_KEYS_1_24_0,
+        RESYNCED_KEYS_1_25_0,
+        PROMOTED_TOP_LEVEL_KEYS,
+        PROMOTED_SMALL_BLOCK_KEYS,
+    ];
+
     fn kind_name(kind: &ConfigValueKind) -> &'static str {
         match kind {
             ConfigValueKind::Bool => "bool",
@@ -21775,21 +20580,7 @@ mod tests {
     #[test]
     fn every_resynced_key_has_one_row_of_the_right_kind_with_a_measured_since() {
         let entries = all_config_entries();
-        for (key, expected_kind) in RESYNCED_KEYS
-            .iter()
-            .chain(RESYNCED_KEYS_1_15_0)
-            .chain(RESYNCED_KEYS_1_16_0)
-            .chain(RESYNCED_KEYS_1_19_0)
-            .chain(PROMOTED_PLANNER_KEYS_1_20_0)
-            .chain(PROMOTED_PARALLELIZATION_KEYS)
-            .chain(RESYNCED_KEYS_1_21_0)
-            .chain(RESYNCED_KEYS_1_22_0)
-            .chain(RESYNCED_KEYS_1_23_0)
-            .chain(RESYNCED_KEYS_1_24_0)
-            .chain(RESYNCED_KEYS_1_25_0)
-            .chain(PROMOTED_TOP_LEVEL_KEYS)
-            .chain(PROMOTED_SMALL_BLOCK_KEYS)
-        {
+        for (key, expected_kind) in ALL_KEY_TABLES.iter().copied().flatten() {
             let matching: Vec<&ConfigEntry> = entries
                 .iter()
                 .filter(|entry| entry.key.as_ref() == *key)
@@ -21827,29 +20618,102 @@ mod tests {
         }
     }
 
+    /// `{"workflow":{"subagent_timeout":7}}` for the row `subagent_timeout` and 7.
+    fn config_with_number(key: &str, value: u64) -> crate::state_reader::config_json::GsdConfig {
+        let path = crate::config_apply::row_path(key);
+        let json = path.rsplit('.').fold(
+            serde_json::json!(value),
+            |inner, name| serde_json::json!({ name: inner }),
+        );
+        crate::state_reader::config_json::parse_gsd_config(&json.to_string()).unwrap()
+    }
+
+    /// The number one Enter on the row leaves in the file.
+    fn stepped(config: &mut crate::state_reader::config_json::GsdConfig, key: &str) -> u64 {
+        assert!(step_integer(config, key), "{key} does not step");
+        let path = crate::config_apply::row_path(key).replace('.', "/");
+        serde_json::to_value(&*config)
+            .unwrap()
+            .pointer(&format!("/{path}"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_else(|| panic!("{key} holds no whole number"))
+    }
+
+    #[test]
+    fn subagent_timeout_steps_in_milliseconds() {
+        const KEY: &str = "subagent_timeout";
+        let mut unset = crate::state_reader::config_json::GsdConfig::default();
+        assert_eq!(stepped(&mut unset, KEY), 360_000, "unset");
+        for (from, to) in [
+            (0, 60_000),
+            (30, 60_000),
+            (60, 60_000),
+            (300_000, 360_000),
+            (1_800_000, 60_000),
+            (4_000_000, 60_000),
+        ] {
+            let mut config = config_with_number(KEY, from);
+            assert_eq!(stepped(&mut config, KEY), to, "from {from}");
+        }
+        let mut config = config_with_number(KEY, 60_000);
+        let cycle: Vec<u64> = (0..40).map(|_| stepped(&mut config, KEY)).collect();
+        assert!(cycle.contains(&300_000), "{cycle:?}");
+        assert!(cycle.iter().all(|ms| *ms >= 60_000), "{cycle:?}");
+    }
+
+    /// A step in the wrong unit leaves this range.
+    #[test]
+    fn one_step_from_the_built_in_default_stays_in_range() {
+        let unset = crate::state_reader::config_json::GsdConfig::default();
+        let mut checked = 0;
+        for entry in build_defaults_entries(&unset) {
+            let key = entry.key.as_ref();
+            let Some(default) = entry
+                .builtin_default
+                .filter(|_| matches!(entry.kind.editable(), ConfigValueKind::Integer))
+            else {
+                continue;
+            };
+            let default: u64 = default.parse().unwrap();
+            for mut config in [unset.clone(), config_with_number(key, default)] {
+                let to = stepped(&mut config, key);
+                assert!(
+                    to * 10 >= default && to <= default * 10,
+                    "{key} steps from {default} to {to}"
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked >= 10, "only {checked} rows have a default");
+    }
+
+    /// Every number the row can hold after repeated Enter, from unset.
+    fn cycle_of(key: &str) -> std::collections::BTreeSet<u64> {
+        let mut config = crate::state_reader::config_json::GsdConfig::default();
+        (0..100).map(|_| stepped(&mut config, key)).collect()
+    }
+
+    /// GSD wants the critical threshold below the warning one, and its default is 25.
+    #[test]
+    fn the_critical_threshold_reaches_its_default_and_stays_below_every_warning() {
+        let critical = cycle_of("hooks.context_critical_threshold");
+        let warning = cycle_of("hooks.context_warning_threshold");
+        assert!(critical.contains(&25), "{critical:?}");
+        assert!(
+            critical.last() < warning.first(),
+            "{critical:?} {warning:?}"
+        );
+    }
+
     /// Every re-synced key that is editable at all is editable through the arm
     /// its kind dispatches to, and clears back to `(unset)`.
     ///
     /// The read-only key is asserted in the OTHER direction in the same loop,
     /// so "it is read-only" is a checked property rather than an omission.
     #[test]
-    fn every_editable_resynced_key_sets_toggles_and_clears() {
+    fn every_editable_resynced_key_sets_steps_and_clears() {
         let entries = all_config_entries();
-        for (key, expected_kind) in RESYNCED_KEYS
-            .iter()
-            .chain(RESYNCED_KEYS_1_15_0)
-            .chain(RESYNCED_KEYS_1_16_0)
-            .chain(RESYNCED_KEYS_1_19_0)
-            .chain(PROMOTED_PLANNER_KEYS_1_20_0)
-            .chain(PROMOTED_PARALLELIZATION_KEYS)
-            .chain(RESYNCED_KEYS_1_21_0)
-            .chain(RESYNCED_KEYS_1_22_0)
-            .chain(RESYNCED_KEYS_1_23_0)
-            .chain(RESYNCED_KEYS_1_24_0)
-            .chain(RESYNCED_KEYS_1_25_0)
-            .chain(PROMOTED_TOP_LEVEL_KEYS)
-            .chain(PROMOTED_SMALL_BLOCK_KEYS)
-        {
+        for (key, expected_kind) in ALL_KEY_TABLES.iter().copied().flatten() {
             let entry = entries
                 .iter()
                 .find(|entry| entry.key.as_ref() == *key)
@@ -21858,11 +20722,9 @@ mod tests {
 
             match *expected_kind {
                 "bool" => {
-                    assert!(set_config_value(&mut config, key, "false"), "{key} set");
-                    assert!(
-                        mutate_config_entry(&mut config, key, &entry.kind),
-                        "{key} toggle"
-                    );
+                    for value in ["false", "true"] {
+                        assert!(set_config_value(&mut config, key, value), "{key} set");
+                    }
                 }
                 "enum" => {
                     let options = dropdown_options(&entry.kind);
@@ -21882,10 +20744,6 @@ mod tests {
                             "{key} could not be set to {option:?}"
                         );
                     }
-                    assert!(
-                        mutate_config_entry(&mut config, key, &entry.kind),
-                        "{key} cycle"
-                    );
                 }
                 "string" => {
                     assert!(set_string_value(&mut config, key, "x"), "{key} set");
@@ -21914,22 +20772,21 @@ mod tests {
                     );
                     assert_eq!(at(&config), Some(serde_json::json!(true)), "{key}");
                     assert!(
-                        dropdown_options(&entry.kind).is_empty()
-                            && !mutate_config_entry(&mut config, key, &entry.kind),
-                        "{key}: a secret row has no dropdown and no toggle"
+                        dropdown_options(&entry.kind).is_empty() && !step_integer(&mut config, key),
+                        "{key}: a secret row has no dropdown and no step"
                     );
                 }
                 "integer" => {
                     assert!(
-                        mutate_config_entry(&mut config, key, &ConfigValueKind::Integer),
-                        "{key} has an Integer row but no Integer arm, so Enter on \
+                        step_integer(&mut config, key),
+                        "{key} has an Integer row but no step arm, so Enter on \
                          it is a dead key"
                     );
                 }
                 "readonly" => {
                     assert!(
-                        !mutate_config_entry(&mut config, key, &entry.kind),
-                        "{key} is read-only but the toggle arm accepted it"
+                        !step_integer(&mut config, key),
+                        "{key} is read-only but the step arm accepted it"
                     );
                     assert!(
                         dropdown_options(&entry.kind).is_empty(),
@@ -21971,8 +20828,8 @@ mod tests {
                 "`{key}` was accepted by the clear arm"
             );
             assert!(
-                !mutate_config_entry(&mut config, key, &ConfigValueKind::ReadOnly),
-                "`{key}` was accepted by the toggle arm"
+                !step_integer(&mut config, key),
+                "`{key}` was accepted by the step arm"
             );
         }
         // The control: the same four arms DO recognise a modelled key, so the
@@ -22200,10 +21057,12 @@ mod tests {
         assert_eq!(browse_edit_target(&cache), Err(NO_FILE_MSG));
     }
 
-    /// The footer's hint set as one string, at a width where every tab except
-    /// the Driver tab renders its single shipped form.
+    /// A width at which no tab's footer leaves a hint out.
+    const WIDE_FOOTER: u16 = 200;
+
+    /// The footer's whole hint set as one string.
     fn footer_text(sub_view: &DetailSubView) -> String {
-        footer_text_at(sub_view, 120, true)
+        footer_text_at(sub_view, WIDE_FOOTER, true)
     }
 
     fn footer_text_at(sub_view: &DetailSubView, width: u16, experimental: bool) -> String {
@@ -22278,7 +21137,7 @@ mod tests {
     fn the_tabs_hint_drops_shift_d_on_every_tab_when_experimental_is_off() {
         for sub_view in (0..visible_tab_count(false)).map(|index| sub_view_from_index(index, false))
         {
-            let text = footer_text_at(&sub_view, 120, false);
+            let text = footer_text_at(&sub_view, WIDE_FOOTER, false);
             // Phases: `→`/`Enter` descend into the Waves pane (quick 260926-2l4).
             let arrows = match sub_tab_pair(&sub_view) {
                 Some((DetailSubView::Sessions, _)) => "[←/→]Sessions|Agents",
@@ -24241,13 +23100,13 @@ mod tests {
             .collect();
         cache.git_selected = selected;
         if let Some(total_lines) = body_lines {
-            cache.git_commit_detail = Some(GitCommitDetail {
+            cache.git_commit_detail = Some(Ok(GitCommitDetail {
                 hash: field("hash000"),
                 body: (0..total_lines)
                     .map(|i| field(&format!("line {i}")))
                     .collect(),
                 stat: Default::default(),
-            });
+            }));
             cache.git_commit_scroll = stored_offset;
         }
 
@@ -24292,42 +23151,6 @@ mod tests {
 
     // ── The co-author column and the message pane (260916-vr1, Task 3) ─────
 
-    /// Render the detail screen at an arbitrary size and join the cells.
-    ///
-    /// Sized, unlike `render_detail_to_text`'s fixed 120x30, because two of the
-    /// claims below are ABOUT the size: what a narrow row drops, and what a
-    /// short detail area does with the file pane.
-    fn render_detail_sized(
-        screen: &DetailScreen,
-        ctx: &AppContext,
-        width: u16,
-        height: u16,
-    ) -> String {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let mut terminal =
-            Terminal::new(TestBackend::new(width, height)).expect("TestBackend terminal");
-        terminal
-            .draw(|frame| screen.render(frame, frame.area(), ctx))
-            .expect("draw the detail screen");
-        let buffer = terminal.backend().buffer().clone();
-        (0..height)
-            .map(|y| {
-                (0..width)
-                    .map(|x| {
-                        buffer
-                            .cell((x, y))
-                            .map(|cell| cell.symbol())
-                            .unwrap_or(" ")
-                            .to_string()
-                    })
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
     /// The Git tab holding exactly the rows described by `rows`, each a
     /// `(subject, co_authors)` pair.
     fn git_rows_fixture(rows: &[(&str, Option<&str>)]) -> (DetailScreen, AppContext) {
@@ -24366,7 +23189,7 @@ mod tests {
         let (screen, mut ctx) = git_rows_fixture(&[("a subject", None)]);
         let field = |s: &str| Untrusted::from_untrusted_source(s.to_string());
         let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
-        cache.git_commit_detail = Some(GitCommitDetail {
+        cache.git_commit_detail = Some(Ok(GitCommitDetail {
             hash: field("hash000"),
             body: (0..body_lines)
                 .map(|i| field(&format!("line {i:02}")))
@@ -24377,7 +23200,7 @@ mod tests {
                 deletions: 1,
                 file_stats: vec![field(" src/probe_file.rs | 3 ++-")],
             },
-        });
+        }));
         cache.git_commit_scroll = scroll;
 
         (screen, ctx)
@@ -24387,7 +23210,7 @@ mod tests {
     fn a_git_row_without_co_authors_has_no_trailing_parentheses() {
         let (screen, ctx) =
             git_rows_fixture(&[("with a helper", Some("Claude Opus 5")), ("alone", None)]);
-        let drawn = render_detail_sized(&screen, &ctx, 120, 30);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 120, 30);
 
         let with_row = drawn
             .lines()
@@ -24433,7 +23256,7 @@ mod tests {
 
         let long = "a subject long enough that it cannot possibly fit beside both columns";
         let (screen, ctx) = git_rows_fixture(&[(long, Some("Claude Opus 5"))]);
-        let drawn = render_detail_sized(&screen, &ctx, 80, 30);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 80, 30);
         let row = drawn
             .lines()
             .find(|l| l.contains("a subject long"))
@@ -24459,7 +23282,7 @@ mod tests {
         for author in ["Human", "\u{5c71}\u{7530}\u{592a}\u{90ce}"] {
             ctx.view_cache.get_mut(TEST_ALIAS).unwrap().git_entries[0].author =
                 crate::text::Untrusted::from_untrusted_source(author.to_string());
-            let drawn = render_detail_sized(&screen, &ctx, 80, 30);
+            let drawn = render_detail_to_text_at(&screen, &ctx, 80, 30);
             let row = drawn.lines().find(|l| l.contains("2026-09-17")).unwrap();
             let row = row.replace(' ', "");
             assert!(row.contains("\u{8a2d}\u{5b9a}"), "{row:?}");
@@ -24489,7 +23312,7 @@ mod tests {
         assert_eq!(starved.subject_cols, 0);
 
         let (screen, ctx) = git_rows_fixture(&[("a subject", Some("Claude Opus 5"))]);
-        let drawn = render_detail_sized(&screen, &ctx, 60, 30);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 60, 30);
         let row = drawn
             .lines()
             .find(|l| l.contains("2026-09-17"))
@@ -24504,14 +23327,14 @@ mod tests {
     #[test]
     fn a_failed_git_log_shows_its_reason() {
         let (screen, mut ctx) = git_rows_fixture(&[]);
-        let drawn = render_detail_sized(&screen, &ctx, 120, 30);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 120, 30);
         assert!(drawn.contains("No commits found"), "{drawn}");
 
         // Longer than the pane is wide: its end must be readable too.
         let reason = format!("fatal: {}the end", "a damaged ref, ".repeat(10));
         ctx.view_cache.get_mut(TEST_ALIAS).unwrap().git_error =
             Some(Untrusted::from_untrusted_source(reason));
-        let drawn = render_detail_sized(&screen, &ctx, 120, 30);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 120, 30);
         assert!(
             drawn.contains("git log failed: fatal: a damaged"),
             "{drawn}"
@@ -24521,9 +23344,56 @@ mod tests {
     }
 
     #[test]
+    fn a_git_tab_without_rows_says_which_log_is_empty() {
+        let (screen, mut ctx) = git_rows_fixture(&[]);
+        let drawn = render_detail_to_text(&screen, &ctx);
+        assert!(drawn.contains("[Full repo]  Press 'p'"), "{drawn}");
+        assert!(drawn.contains("No commits found"), "{drawn}");
+
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.git_planning_only = true;
+        let drawn = render_detail_to_text(&screen, &ctx);
+        assert!(drawn.contains("[.planning/ only]  Press 'p'"), "{drawn}");
+        assert!(drawn.contains("No commits touch .planning/"), "{drawn}");
+        assert!(!drawn.contains("No commits found"), "{drawn}");
+    }
+
+    #[test]
+    fn a_reload_of_the_git_log_leaves_the_rows_on_screen() {
+        let (screen, mut ctx) = git_rows_fixture(&[("a subject", None)]);
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.loading_git = true;
+        let drawn = render_detail_to_text(&screen, &ctx);
+        assert!(drawn.contains("a subject"), "{drawn}");
+        assert!(!drawn.contains("Loading"), "{drawn}");
+
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.loading_git = false;
+        cache.git_error = Some(Untrusted::from_untrusted_source("fatal: broken".into()));
+        let drawn = render_detail_to_text(&screen, &ctx);
+        assert!(drawn.contains("a subject"), "{drawn}");
+        assert!(drawn.contains("Not up to date: fatal: broken"), "{drawn}");
+    }
+
+    #[test]
+    fn a_commit_git_cannot_show_says_why() {
+        let (screen, mut ctx) = git_rows_fixture(&[("a subject", None)]);
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        let reason = Untrusted::from_untrusted_source("fatal: bad object".into());
+        cache.apply_loaded_commit_detail("hash000", Err(reason));
+        let drawn = render_detail_to_text(&screen, &ctx);
+        assert!(
+            drawn.contains("git show failed: fatal: bad object"),
+            "{drawn}"
+        );
+        assert!(!drawn.contains("files changed"), "{drawn}");
+        assert!(!drawn.contains("no message body"), "{drawn}");
+    }
+
+    #[test]
     fn the_commit_message_renders_above_the_file_list() {
         let (screen, ctx) = git_pane_fixture(3, 0);
-        let drawn = render_detail_sized(&screen, &ctx, 120, 30);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 120, 30);
         let lines: Vec<&str> = drawn.lines().collect();
 
         let body_at = lines
@@ -24545,7 +23415,7 @@ mod tests {
     #[test]
     fn the_commit_message_takes_the_whole_detail_area_below_eight_rows() {
         let (screen, ctx) = git_pane_fixture(3, 0);
-        let drawn = render_detail_sized(&screen, &ctx, 120, 14);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 120, 14);
 
         assert!(
             drawn.contains("line 00"),
@@ -24563,7 +23433,7 @@ mod tests {
         // is applied (QD-10), so the recorded `total_lines` is the real scroll
         // range and `clamp_scroll` is not lying to the key handler.
         let (screen, ctx) = git_pane_fixture(40, 10);
-        let drawn = render_detail_sized(&screen, &ctx, 120, 30);
+        let drawn = render_detail_to_text_at(&screen, &ctx, 120, 30);
 
         assert!(drawn.contains("line 10"), "the offset's line is at the top");
         assert!(
@@ -24748,12 +23618,7 @@ mod tests {
         assert_eq!(browse_offset(&ctx), 0);
     }
 
-    // ── The Driver tab's three action keys (STEER-01, OBS-05) ──────────────
-    //
-    // All three are tab-scoped and all three go through the screens 18-07
-    // landed rather than doing anything themselves. The `i` pair is the one
-    // that matters most: its refusal has to be visible **and** silent on the
-    // wire, and only an assertion on the receiver can see the second half.
+    // ── The fixture the tests of the Driver tab's action keys share ─────────
 
     /// The Driver tab with an event channel and no launcher run.
     fn driver_action_fixture() -> (
@@ -25155,7 +24020,7 @@ mod tests {
 
     /// Give launcher run `index` a cached detail whose body says `control`.
     ///
-    /// Linux-only, like every caller: the steering tests need `write_body`.
+    /// Linux and macOS only, like every caller: the steering tests need `write_body`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn give_control(ctx: &mut AppContext, index: usize, control: Option<&str>) {
         give_items(ctx, index);
@@ -25433,7 +24298,7 @@ mod tests {
             .0
             .contains("could not be read"));
 
-        // On another tab `e` keeps its shipped meaning (here: the Queue tab's edit).
+        // On another tab `e` keeps its shipped meaning (here: the Phases tab's).
         let (mut screen, mut ctx, mut rx3) = launcher_fixture(1);
         ctx.detail_sub_view_per_project
             .insert(TEST_ALIAS.to_string(), DetailSubView::Pipeline);
@@ -25872,7 +24737,7 @@ mod tests {
     /// every `DriverAction`, so a name assertion cannot tell a `Stop` from a
     /// `ToggleOptIn`. The effect has to be observed.
     #[test]
-    fn opting_in_from_the_driver_tab_flips_the_spawn_seam() {
+    fn opting_in_from_the_driver_tab_writes_the_opt_in_record() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut screen, mut ctx, _rx) = driver_optin_fixture(dir.path());
 
@@ -26101,7 +24966,7 @@ mod tests {
                 .expect("the row renders")
                 .to_string()
         };
-        let pending = format!("| active | {}", crate::ui::glyphs::MIDLINE_ELLIPSIS);
+        let pending = format!("| {}", crate::ui::glyphs::MIDLINE_ELLIPSIS);
 
         let (screen, mut ctx) = sessions_fixture("abc12345");
         let row = row_of(&screen, &ctx);
@@ -26115,10 +24980,7 @@ mod tests {
             },
         );
         let row = row_of(&screen, &ctx);
-        assert!(
-            row.contains("| active | \u{2014}"),
-            "absent is a dash: {row}"
-        );
+        assert!(row.contains("| \u{2014}"), "absent is a dash: {row}");
 
         ctx.session_locations.entries.insert(
             4242,
@@ -26135,7 +24997,7 @@ mod tests {
             },
         );
         let row = row_of(&screen, &ctx);
-        assert!(row.contains("| active | tmux 0:1.2"), "{row}");
+        assert!(row.contains("| tmux 0:1.2"), "{row}");
 
         ctx.session_locations
             .entries
@@ -26173,27 +25035,9 @@ mod tests {
         width: u16,
         height: u16,
     ) -> String {
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let mut terminal =
-            Terminal::new(TestBackend::new(width, height)).expect("TestBackend terminal");
-        terminal
-            .draw(|frame| screen.render(frame, frame.area(), ctx))
-            .expect("draw the detail screen");
-        let buffer = terminal.backend().buffer().clone();
+        let buffer = render_detail_buffer(screen, ctx, width, height);
         (0..height)
-            .map(|y| {
-                (0..width)
-                    .map(|x| {
-                        buffer
-                            .cell((x, y))
-                            .map(|cell| cell.symbol())
-                            .unwrap_or(" ")
-                            .to_string()
-                    })
-                    .collect::<String>()
-            })
+            .map(|y| buffer_row(&buffer, y))
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -26889,8 +25733,8 @@ mod tests {
     // ======================================================================
     // THE GENERATED CERTIFICATE — the SHAPE of the corpus is what changed
     //
-    // The two controls above are real and they stay. What they cannot be is
-    // the thing that CERTIFIES the round-trip claim, because they consume an
+    // The enumerated control above is real and it stays. What it cannot be is
+    // the thing that CERTIFIES the round-trip claim, because it consumes an
     // ENUMERATION. An enumeration can only ever fail on a class somebody
     // thought to enumerate, and this phase has now watched that mechanism run
     // three times: round 10 certified a CWE-88 fix with a corpus containing no
@@ -27816,6 +26660,21 @@ mod tests {
         }
     }
 
+    /// What each terminal must get before the program it runs: the launchers discovery can
+    /// name, then two values of `$TERMINAL`. Written out here and not taken from
+    /// [`terminal_program_separator`], which it is the expectation for.
+    const TERMINAL_SEPARATORS: [(&str, &str); 9] = [
+        ("kitty", "-e"),
+        ("alacritty", "-e"),
+        ("gnome-terminal", "--"),
+        ("xterm", "-e"),
+        ("ptyxis", "--"),
+        ("xdg-terminal-exec", "--"),
+        ("x-terminal-emulator", "-e"),
+        ("wezterm", "-e"),
+        ("/usr/bin/gnome-terminal", "--"),
+    ];
+
     /// **`launch_terminal_argv` pinned rather than changed** (D-21-49).
     ///
     /// The sibling builder carries NO untrusted element: the separator comes
@@ -27832,23 +26691,10 @@ mod tests {
     /// forces the decision to be made again explicitly.
     #[test]
     fn launch_terminal_argv_carries_no_untrusted_element_and_is_pinned_at_two() {
-        for (term, expected_separator) in [
-            ("kitty", "-e"),
-            ("alacritty", "-e"),
-            ("gnome-terminal", "--"),
-            ("xterm", "-e"),
-            // Newly reachable since 260908-w0d. `launch_terminal_argv` STAYS
-            // AT TWO for them (D-04): no `terminal_leading_options` helper and
-            // no prepended `--new-window`, because that would loosen this
-            // pin's exact property — no third element, therefore no untrusted
-            // element — to buy a window-vs-tab difference on a last-resort
-            // path.
-            ("ptyxis", "--"),
-            ("xdg-terminal-exec", "--"),
-            ("x-terminal-emulator", "-e"),
-            ("wezterm", "-e"),
-            ("/usr/bin/gnome-terminal", "--"),
-        ] {
+        // For every launcher: a leading `--new-window` for the ones that take it
+        // would be a third element, only to choose a window over a tab on a
+        // last-resort path.
+        for (term, expected_separator) in TERMINAL_SEPARATORS {
             assert_eq!(
                 launch_terminal_argv(term),
                 vec![expected_separator.to_string(), "claude".to_string()],
@@ -27891,17 +26737,7 @@ mod tests {
                 role: None,
             },
         ];
-        for (term, expected_separator) in [
-            ("kitty", "-e"),
-            ("alacritty", "-e"),
-            ("gnome-terminal", "--"),
-            ("xterm", "-e"),
-            ("ptyxis", "--"),
-            ("xdg-terminal-exec", "--"),
-            ("x-terminal-emulator", "-e"),
-            ("wezterm", "-e"),
-            ("/usr/bin/gnome-terminal", "--"),
-        ] {
+        for (term, expected_separator) in TERMINAL_SEPARATORS {
             for command in &commands {
                 assert_eq!(
                     owner_terminal_argv(term, command),
@@ -27980,17 +26816,7 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains(' '));
-        for (term, expected_separator) in [
-            ("kitty", "-e"),
-            ("alacritty", "-e"),
-            ("gnome-terminal", "--"),
-            ("xterm", "-e"),
-            ("ptyxis", "--"),
-            ("xdg-terminal-exec", "--"),
-            ("x-terminal-emulator", "-e"),
-            ("wezterm", "-e"),
-            ("/usr/bin/gnome-terminal", "--"),
-        ] {
+        for (term, expected_separator) in TERMINAL_SEPARATORS {
             assert_eq!(
                 settle_terminal_argv(term, &plan),
                 [
@@ -28025,20 +26851,7 @@ mod tests {
         // launcher, this arm must grow with it — and
         // `the_separator_table_covers_every_launcher_the_discovery_consts_name`
         // is what fails when it does not.
-        for (term, expected) in [
-            ("kitty", "-e"),
-            ("alacritty", "-e"),
-            ("gnome-terminal", "--"),
-            ("xterm", "-e"),
-            // Newly reachable since 260908-w0d: the fallback list gained
-            // `ptyxis`, and discovery can now return either launcher by name.
-            ("ptyxis", "--"),
-            ("xdg-terminal-exec", "--"),
-            ("x-terminal-emulator", "-e"),
-            // An arbitrary `$TERMINAL`, and the same value behind a path.
-            ("wezterm", "-e"),
-            ("/usr/bin/gnome-terminal", "--"),
-        ] {
+        for (term, expected) in TERMINAL_SEPARATORS {
             assert_eq!(
                 terminal_program_separator(term),
                 expected,
@@ -28479,6 +27292,32 @@ mod tests {
             StageStatus::Complete,
             "a verification that reached a conclusion is a completed Verify stage"
         );
+
+        let badge = |inf: &DiskInference| {
+            let phases = std::collections::HashMap::from([("7".to_string(), inf.clone())]);
+            disk_badge("7", &phases, true)
+        };
+        for status in [
+            VerificationStatus::Stale,
+            VerificationStatus::Unparseable,
+            VerificationStatus::Unknown("later".to_string()),
+        ] {
+            let open = DiskInference {
+                verification_status: status.clone(),
+                has_summaries: false,
+                summary_count: 0,
+                ..stub.clone()
+            };
+            let statuses = derive_all_stage_statuses(&open);
+            assert_eq!(statuses[4], StageStatus::Current, "{status:?}");
+            assert_eq!(statuses[3], StageStatus::Current, "{status:?}");
+            assert!(badge(&open).ends_with("[inferred]"), "{status:?}");
+            let passed = DiskInference {
+                verification_status: VerificationStatus::Passed,
+                ..open
+            };
+            assert!(badge(&passed).ends_with("[verified]"));
+        }
     }
 
     /// End to end through the real reader, on GSD's real filename shapes: a
@@ -29216,6 +28055,119 @@ mod tests {
         (ctx, idx)
     }
 
+    #[test]
+    fn an_unchanged_edit_of_the_branch_template_changes_nothing() {
+        const KEY: &str = "quick_branch_template";
+        let text = r#"{"git":{"quick_branch_template":"gsd/quick-{slug}"}}"#;
+        let config = crate::state_reader::config_json::parse_gsd_config(text).unwrap();
+        let (mut ctx, idx) = ctx_on_config_row(config, KEY);
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        assert_eq!(ctx.view_cache[TEST_ALIAS].defaults_editing, Some(idx));
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        let cache = &ctx.view_cache[TEST_ALIAS];
+        assert_eq!(cache.defaults_editing, None);
+        assert_eq!(
+            serde_json::to_value(cache.defaults_config.as_ref().unwrap()).unwrap(),
+            serde_json::from_str::<serde_json::Value>(text).unwrap()
+        );
+
+        let text = r#"{"git":{"quick_branch_template":["a","b"]}}"#;
+        let config = crate::state_reader::config_json::parse_gsd_config(text).unwrap();
+        let entry = &build_defaults_entries(&config)[idx];
+        assert_eq!(entry.key, KEY);
+        assert!(matches!(entry.kind, ConfigValueKind::ReadOnly));
+        assert_eq!(entry.value, r#"["a","b"]"#);
+    }
+
+    /// GSD takes only these values, so a typed one could be refused or do nothing.
+    #[test]
+    fn a_setting_with_a_fixed_set_of_values_is_picked_from_a_list() {
+        for (key, choices) in [
+            ("workflow.context_guard_mode", &["auto", "warn", "off"][..]),
+            ("statusline.state_format", &["full", "compact"]),
+            (
+                "claude_orchestration.execution_backend",
+                &["auto", "workflow", "inline"],
+            ),
+        ] {
+            let last = *choices.last().unwrap();
+            let (mut ctx, idx) = ctx_on_config_row(sparse_gsd_config(), key);
+            let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+            press(&mut screen, &mut ctx, KeyCode::Enter);
+            let cache = &ctx.view_cache[TEST_ALIAS];
+            assert_eq!(cache.defaults_editing, Some(idx), "{key}");
+            let entry = &entries_for_cache(cache)[idx];
+            assert_eq!(dropdown_options(&entry.kind), choices, "{key}");
+            for _ in 1..choices.len() {
+                press(&mut screen, &mut ctx, KeyCode::Down);
+            }
+            press(&mut screen, &mut ctx, KeyCode::Enter);
+            let entry = &entries_for_cache(&ctx.view_cache[TEST_ALIAS])[idx];
+            assert_eq!(entry.value, last, "{key}");
+        }
+    }
+
+    #[test]
+    fn an_unset_row_shows_the_default_gsd_uses() {
+        let default_of = |text: &str, key: &str| {
+            let config = crate::state_reader::config_json::parse_gsd_config(text).unwrap();
+            build_defaults_entries(&config)
+                .iter()
+                .find(|e| e.key.as_ref() == key)
+                .unwrap_or_else(|| panic!("no {key} row"))
+                .builtin_default
+        };
+        for (key, default) in [
+            ("workflow.security_asvs_level", "1"),
+            ("workflow.security_block_on", "high"),
+            ("claude_md_path", "./.claude/CLAUDE.md"),
+            ("capabilities.auto_update", "false"),
+            ("workflow.auto_prune_state", "false"),
+            ("parallelization.enabled", "true"),
+        ] {
+            assert_eq!(default_of("{}", key), Some(default), "{key}");
+        }
+        for malformed in [r#"{"parallelization":5}"#, r#"{"parallelization":[1]}"#] {
+            assert_eq!(default_of(malformed, "parallelization.enabled"), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rejected_autopause_command_says_why() {
+        use crate::state_reader::config_json::parse_gsd_config;
+        use crate::ui::screens::{DefaultsEditTarget, EditBuffer};
+        const KEY: &str = "autopause.guard_command";
+        let (mut ctx, mut screen, home_td) = global_save_fixture();
+        let file = home_td.path().join(".gsd/defaults.json");
+        let before = std::fs::read(&file).unwrap();
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.defaults_edit_target = DefaultsEditTarget::Global;
+        cache.defaults_user_config = parse_gsd_config(r#"{"commit_docs":true}"#);
+        cache.defaults_selected = entries_for_cache(cache)
+            .iter()
+            .position(|e| e.key.as_ref() == KEY)
+            .unwrap();
+        let mut save = |text: String| {
+            press(&mut screen, &mut ctx, KeyCode::Enter);
+            let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+            assert!(cache.defaults_editing.is_some(), "the prompt is open");
+            cache.defaults_text_buffer = EditBuffer::seed_from_untrusted_source(text);
+            press(&mut screen, &mut ctx, KeyCode::Enter);
+            status_text(&ctx)
+        };
+        for text in ["   ".to_string(), "a\0b".to_string(), "x".repeat(4097)] {
+            assert_eq!(
+                save(text),
+                format!("{KEY} not saved: blank, over 4096 characters or contains NUL")
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+        }
+        assert_eq!(save("x".repeat(4096)), "Defaults saved");
+        assert_ne!(std::fs::read(&file).unwrap(), before);
+    }
+
     fn sparse_gsd_config() -> crate::state_reader::config_json::GsdConfig {
         crate::state_reader::config_json::parse_gsd_config(r#"{"mode":"yolo"}"#)
             .expect("the sparse fixture parses")
@@ -29261,7 +28213,7 @@ mod tests {
         assert!(array.help.summary.len() <= 160, "{}", array.help.summary);
         assert_eq!(array.help.since, "v1.6.0");
 
-        // No set, clear or toggle path writes it, for any starting value.
+        // No set, clear or step path writes it, for any starting value.
         for raw in [
             r#"{"capabilities":{"strict_known_registries":["a"]}}"#,
             r#"{"capabilities":{"strict_known_registries":[]}}"#,
@@ -29278,9 +28230,7 @@ mod tests {
                 .clone();
             assert!(!set_config_value(&mut cfg, KEY, "true"), "{raw}");
             assert!(!clear_config_value(&mut cfg, KEY), "{raw}");
-            for kind in [ConfigValueKind::ReadOnly, ConfigValueKind::Bool] {
-                assert!(!mutate_config_entry(&mut cfg, KEY, &kind), "{raw}");
-            }
+            assert!(!step_integer(&mut cfg, KEY), "{raw}");
             assert_eq!(
                 cfg.capabilities.as_ref().unwrap().strict_known_registries,
                 before,
@@ -30425,22 +29375,7 @@ mod tests {
         );
 
         // ARRIVAL: the popup is drawn, titled with the key, not merely flagged.
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-        let (width, height) = (160u16, 45u16);
-        let mut terminal =
-            Terminal::new(TestBackend::new(width, height)).expect("TestBackend terminal");
-        terminal
-            .draw(|frame| screen.render_defaults_tab(frame, frame.area(), &ctx))
-            .expect("draw the Defaults tab");
-        let buffer = terminal.backend().buffer().clone();
-        let rows: Vec<String> = (0..height)
-            .map(|y| {
-                (0..width)
-                    .filter_map(|x| buffer.cell((x, y)).map(|c| c.symbol().to_string()))
-                    .collect()
-            })
-            .collect();
+        let rows = draw_config_tab(&screen, &ctx, 160, 45);
         assert!(
             rows.iter().any(|r| r.contains(&format!("┌ {key} "))),
             "the chooser popup for `{key}` was not drawn"
@@ -30562,6 +29497,42 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn the_config_prompt_shows_the_caret_of_a_long_value() {
+        for letter in ["a", "\u{4e2d}"] {
+            let mut config = populated_gsd_config();
+            config.project_code = Some(letter.repeat(117));
+            let (mut ctx, _) = ctx_on_config_row(config, "project_code");
+            let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+            press(&mut screen, &mut ctx, KeyCode::Enter);
+            for c in "XYZ".chars() {
+                press(&mut screen, &mut ctx, KeyCode::Char(c));
+            }
+            let prompt = |screen: &DetailScreen, ctx: &AppContext| {
+                draw_config_tab(screen, ctx, 80, 24)
+                    .into_iter()
+                    .find(|row| row.contains('\u{2588}'))
+                    .unwrap_or_else(|| panic!("no caret for {letter}"))
+            };
+            assert!(prompt(&screen, &ctx).contains("XYZ\u{2588}"), "{letter}");
+            press(&mut screen, &mut ctx, KeyCode::Backspace);
+            let row = prompt(&screen, &ctx);
+            assert!(row.contains("XY\u{2588}"), "{row}");
+            assert!(!row.contains('Z'), "{row}");
+        }
+
+        // A key longer than the prompt is wide still shows only its mask.
+        let (mut ctx, _) = ctx_on_config_row(populated_gsd_config(), "brave_search");
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        for _ in 0..120 {
+            press(&mut screen, &mut ctx, KeyCode::Char('Q'));
+        }
+        let drawn = draw_config_tab(&screen, &ctx, 80, 24).join("\n");
+        assert!(drawn.contains("\u{2022}\u{2588}"), "{drawn}");
+        assert!(!drawn.contains('Q'), "{drawn}");
     }
 
     // --- quick 260926-jnf: secret config values never reach a cell -------
@@ -30982,10 +29953,10 @@ mod tests {
             at(&config, "/review/ollama_host"),
             Some(serde_json::json!("http://192.168.1.10:11434"))
         );
-        assert!(mutate_config_entry(
+        assert!(set_config_value(
             &mut config,
             "review.parallel_lanes",
-            &ConfigValueKind::Bool
+            "true"
         ));
         assert_eq!(
             at(&config, "/review/parallel_lanes"),
@@ -31085,33 +30056,24 @@ mod tests {
         let number_at = |c: &crate::state_reader::config_json::GsdConfig, p: &str| {
             serde_json::to_value(c).unwrap().pointer(p).cloned()
         };
-        assert!(mutate_config_entry(
-            &mut config,
-            "refactor.complexity_threshold",
-            &ConfigValueKind::Integer
-        ));
+        assert!(step_integer(&mut config, "refactor.complexity_threshold"));
         assert_eq!(
             number_at(&config, "/refactor/complexity_threshold"),
             Some(serde_json::json!(20))
         );
-        assert!(mutate_config_entry(
-            &mut config,
-            "refactor.complexity_jump_delta",
-            &ConfigValueKind::Integer
-        ));
+        assert!(step_integer(&mut config, "refactor.complexity_jump_delta"));
         assert_eq!(
             number_at(&config, "/refactor/complexity_jump_delta"),
             Some(serde_json::json!(6))
         );
 
-        // Every key toggles or cycles, sets where it is a bool, and clears.
-        for (key, kind) in [
-            ("refactor.trigger_enabled", ConfigValueKind::Bool),
-            ("refactor.trigger_strict", ConfigValueKind::Bool),
-            ("security.injection_blocking", ConfigValueKind::Bool),
-            ("hooks.community", ConfigValueKind::Bool),
+        // Every bool sets and every key clears.
+        for key in [
+            "refactor.trigger_enabled",
+            "refactor.trigger_strict",
+            "security.injection_blocking",
+            "hooks.community",
         ] {
-            assert!(mutate_config_entry(&mut config, key, &kind), "{key} toggle");
             assert!(set_config_value(&mut config, key, "true"), "{key} set");
         }
         for key in [
@@ -31721,8 +30683,9 @@ mod tests {
             "arrival kept the input focus"
         );
 
-        // `d` keeps the filter and the cursor on a VISIBLE row. Nothing
-        // mutating follows: Global persists to the real ~/.gsd/defaults.json.
+        // `d` keeps the filter and the cursor on a VISIBLE row. The path of the
+        // global file comes from the cache alone and the fixture leaves it unset,
+        // so an edit would stay in memory.
         let (mut ctx, _) = ctx_on_config_row(sparse_gsd_config(), "mode");
         let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
         type_config_filter(&mut screen, &mut ctx, "drift");
@@ -31770,24 +30733,31 @@ mod tests {
 
     // ── quick 260923-md1: Roadmap tab dependency graph ───────────────────
 
+    /// The unfinished phases 1 → 2 → 3, each depending on the one before it.
+    fn three_phase_chain() -> Vec<crate::state_reader::roadmap_md::RoadmapPhase> {
+        [("1", None), ("2", Some("1")), ("3", Some("2"))]
+            .map(
+                |(number, needs)| crate::state_reader::roadmap_md::RoadmapPhase {
+                    number: number.to_string(),
+                    name: format!("Name {number}"),
+                    description: String::new(),
+                    completed: false,
+                    total_plans: 0,
+                    completed_plans: 0,
+                    depends_on: needs.into_iter().map(str::to_string).collect(),
+                },
+            )
+            .to_vec()
+    }
+
     /// A DetailScreen on the Roadmap tab of a project whose roadmap is the
     /// chain 1 → 2 → 3.
     fn roadmap_graph_fixture() -> (DetailScreen, AppContext) {
-        use crate::state_reader::roadmap_md::RoadmapPhase;
-        let phase = |n: &str, deps: &[&str]| RoadmapPhase {
-            number: n.to_string(),
-            name: format!("Name {n}"),
-            description: String::new(),
-            completed: false,
-            total_plans: 0,
-            completed_plans: 0,
-            depends_on: deps.iter().map(|d| d.to_string()).collect(),
-        };
         let mut ctx = test_ctx();
         ctx.project_states.insert(
             TEST_ALIAS.to_string(),
             crate::state_reader::ProjectState {
-                phases: vec![phase("1", &[]), phase("2", &["1"]), phase("3", &["2"])],
+                phases: three_phase_chain(),
                 ..Default::default()
             },
         );
@@ -32045,6 +31015,46 @@ mod tests {
         assert!(!model.start_now.iter().any(|&u| model.phases[u].id == "13"));
         let none = roadmap_model_for(&fixture_state("sentriq"), None, false, None);
         assert_eq!(phase_row_ids(&none), ["9", "10", "11", "12"]);
+    }
+
+    #[test]
+    fn enter_on_a_worktree_only_phase_says_where_it_is() {
+        use crate::agents::worktree_phases::{WorktreePhase, WorktreeStage};
+        for (id, named) in [("13", "13"), ("13-x\u{1b}[31m", "13-x")] {
+            let mut ctx = test_ctx();
+            ctx.project_states
+                .insert(TEST_ALIAS.to_string(), fixture_state("sentriq"));
+            let view = AgentView {
+                worktree_phases: vec![WorktreePhase {
+                    id: id.to_string(),
+                    name: Untrusted::from_untrusted_source("new-work".to_string()),
+                    stage: WorktreeStage::Researched,
+                    plans_done: 0,
+                    plans_total: 0,
+                    worktree: std::path::PathBuf::from("/x"),
+                    short_ref: Untrusted::from_untrusted_source("a8f61b1".to_string()),
+                    state: crate::agents::unmerged::UnmergedState::AwaitingMerge,
+                }],
+                ..AgentView::default()
+            };
+            ctx.agent_views.insert(TEST_ALIAS.to_string(), view);
+            ctx.detail_sub_view_per_project
+                .insert(TEST_ALIAS.to_string(), DetailSubView::RoadmapViz);
+            let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+            let key = crate::state_reader::phase_num::phase_key(id);
+            cache.roadmap_cursor = Some(roadmap_graph::CursorTarget::Phase(key));
+
+            let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+            let action = screen.handle_key(KeyCode::Enter, KeyModifiers::NONE, &mut ctx);
+            let ScreenAction::SetStatusMessage(said) = action else {
+                panic!("Enter gave no answer for {id:?}");
+            };
+            assert!(said.starts_with(&format!("Phase {named}")), "{said}");
+            assert!(said.contains("only on a worktree"), "{said}");
+            assert!(!said.contains('\u{1b}'), "{said:?}");
+            let view = &ctx.detail_sub_view_per_project[TEST_ALIAS];
+            assert_eq!(*view, DetailSubView::RoadmapViz);
+        }
     }
 
     #[test]
@@ -32833,26 +31843,16 @@ mod tests {
         assert!(status.contains('◦') || status.contains('◌'), "{status}");
     }
 
-    /// A Roadmap-tab fixture over hand-built phases `1` and `2`, phase 2
-    /// active, with `disk` as phase 1's and 2's disk inference.
-    fn two_phase_roadmap(
+    /// A Roadmap-tab fixture over the phases `1`, `2` and `3`, phase 2 active,
+    /// with `disk` as the disk inference of the phases it names.
+    fn three_phase_roadmap(
         disk: &[(&str, crate::state_reader::disk_status::DiskInference)],
     ) -> (DetailScreen, AppContext) {
-        use crate::state_reader::roadmap_md::RoadmapPhase;
-        let phase = |n: &str, deps: &[&str]| RoadmapPhase {
-            number: n.to_string(),
-            name: format!("Name {n}"),
-            description: String::new(),
-            completed: false,
-            total_plans: 0,
-            completed_plans: 0,
-            depends_on: deps.iter().map(|d| d.to_string()).collect(),
-        };
         let mut ctx = test_ctx();
         ctx.project_states.insert(
             TEST_ALIAS.to_string(),
             crate::state_reader::ProjectState {
-                phases: vec![phase("1", &[]), phase("2", &["1"]), phase("3", &["2"])],
+                phases: three_phase_chain(),
                 phase_disk_statuses: disk
                     .iter()
                     .map(|(n, inf)| (n.to_string(), inf.clone()))
@@ -32876,7 +31876,7 @@ mod tests {
             has_summaries: true,
             ..Default::default()
         };
-        let (screen, ctx) = two_phase_roadmap(&[("1", complete)]);
+        let (screen, ctx) = three_phase_roadmap(&[("1", complete)]);
         assert!(
             !ctx.project_states[TEST_ALIAS].phases[0].completed,
             "the box is unticked"
@@ -32899,7 +31899,7 @@ mod tests {
             has_summaries: true,
             ..Default::default()
         };
-        let (screen, mut ctx) = two_phase_roadmap(&[("2", partial)]);
+        let (screen, mut ctx) = three_phase_roadmap(&[("2", partial)]);
         set_roadmap_cursor(&mut ctx, phase_target("2"));
         for (w, h) in [(80, 24), (120, 30)] {
             let text = render_detail_to_text_at(&screen, &ctx, w, h);
@@ -32959,7 +31959,7 @@ mod tests {
 
     #[test]
     fn roadmap_empty_states_explain_themselves() {
-        let (screen, mut ctx) = two_phase_roadmap(&[]);
+        let (screen, mut ctx) = three_phase_roadmap(&[]);
         ctx.project_states
             .get_mut(TEST_ALIAS)
             .unwrap()
@@ -33083,7 +32083,7 @@ mod tests {
 
     #[test]
     fn roadmap_header_keeps_paused_and_change_banner() {
-        let (screen, mut ctx) = two_phase_roadmap(&[]);
+        let (screen, mut ctx) = three_phase_roadmap(&[]);
         let quiet = render_detail_to_text_at(&screen, &ctx, 80, 24);
         for absent in ["Paused", "STATE.md", "[ Status:"] {
             assert!(
@@ -33765,22 +32765,10 @@ mod tests {
         spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    /// Every sub-view, flag on (the Driver included) — derived from the enum's
-    /// full set rather than listed by hand where a mapping exists.
+    /// Every sub-view, flag on (the Driver included): the list the render escape guard
+    /// draws, so that a new one has to be added in one place.
     fn every_sub_view() -> Vec<DetailSubView> {
-        vec![
-            DetailSubView::RoadmapViz,
-            DetailSubView::Pipeline,
-            DetailSubView::Backlog,
-            DetailSubView::GitHistory,
-            DetailSubView::Queue,
-            DetailSubView::Sessions,
-            DetailSubView::Agents,
-            DetailSubView::Defaults,
-            DetailSubView::Browse,
-            DetailSubView::Archive,
-            DetailSubView::Driver,
-        ]
+        super::super::render_escape_guard::ALL_SUB_VIEWS.to_vec()
     }
 
     #[test]
@@ -33818,10 +32806,46 @@ mod tests {
                 "[↑]tab bar"
             };
             for (experimental, digits) in [(true, "[1-8/D]jump"), (false, "[1-8]jump")] {
-                let text = footer_text_at(&view, 120, experimental);
+                let text = footer_text_at(&view, WIDE_FOOTER, experimental);
                 let prefix = format!("  {up}  {arrows}  {digits}  [j/k]move  ");
                 assert!(text.starts_with(&prefix), "{view:?}: {text:?}");
                 assert!(text.ends_with("[?]help"), "{view:?}: {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_content_footer_fits_and_ends_with_help() {
+        for view in every_sub_view() {
+            for experimental in [true, false] {
+                for owner_block_drawn in [true, false] {
+                    let line = |width: u16| {
+                        Line::from(footer_spans(
+                            &view,
+                            width,
+                            experimental,
+                            &live_run_keys(),
+                            owner_block_drawn,
+                        ))
+                    };
+                    let whole = line(WIDE_FOOTER);
+                    for width in 40..=160 {
+                        let line = line(width);
+                        let text = line_text(&line);
+                        assert!(line.width() <= usize::from(width), "{width}: {text}");
+                        assert!(text.ends_with("[?]help"), "{width}: {text}");
+                    }
+                    if view == DetailSubView::Driver {
+                        continue;
+                    }
+                    // What the tab does itself, after what every tab does.
+                    let whole = line_text(&whole);
+                    let own = whole.split_once("[j/k]move  ").unwrap().1;
+                    let first = own.split("  ").next().unwrap();
+                    assert!(first != "[?]help", "{view:?} has a key of its own");
+                    let text = line_text(&line(80));
+                    assert!(text.contains(first), "{view:?} at 80: {text}");
+                }
             }
         }
     }
@@ -34451,6 +33475,57 @@ mod tests {
             line.contains("w1  3 parallel \u{b7} done \u{2713}"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn plans_without_a_wave_are_not_called_parallel() {
+        let plans = [
+            ("19-01", None, Some(1)),
+            ("19-02", None, Some(1)),
+            ("19-03", None, None),
+            ("19-04", None, None),
+            ("19-05", None, None),
+        ];
+        let header = |inf: &DiskInference, label: &str| {
+            let model = waves_model("19", inf, None, false);
+            waves_rows(&model, &std::collections::HashSet::new())
+                .iter()
+                .map(|row| line_text(&waves_row_line(&model, row, false, 60)))
+                .find(|line| line.contains(label))
+                .unwrap_or_else(|| panic!("no {label} row"))
+        };
+        let inf = waves_inference(&plans, &[]);
+        assert!(header(&inf, "w1 ").contains("2 parallel"));
+        assert!(header(&inf, "w? ").contains("3 plans"));
+        // Also when all of them are done and the wave is one folded row.
+        let inf = waves_inference(&plans, &["19-03", "19-04", "19-05"]);
+        assert!(header(&inf, "w? ").contains("3 plans"));
+    }
+
+    #[test]
+    fn the_token_column_lines_up_when_one_side_is_missing() {
+        let inf = DiskInference {
+            plan_count: 3,
+            plan_tokens: vec![
+                token_row("07-01", Some(10_000), Some(12_000)),
+                token_row("07-02", None, Some(12_000)),
+                token_row("07-03", Some(10_000), None),
+            ],
+            ..DiskInference::default()
+        };
+        let model = waves_model("7", &inf, None, false);
+        let rows = waves_rows(&model, &std::collections::HashSet::new());
+        let lines: Vec<Line> = rows
+            .iter()
+            .map(|row| waves_row_line(&model, row, false, 60))
+            .filter(|line| line_text(line).contains("07-0"))
+            .collect();
+        assert_eq!(lines.len(), 3);
+        for line in &lines {
+            let text = line_text(line);
+            assert_eq!(line.width(), 60, "{text:?}");
+            assert!(text.ends_with(['k', '\u{2013}']), "{text:?}");
+        }
     }
 
     /// Phase 13 of 13 waves / 35 plans: waves 1-10 done (28 plans), wave 11
@@ -37381,6 +36456,459 @@ mod tests {
         assert_eq!(mouse_list(&screen).offset, list.offset);
     }
 
+    /// `n` sessions of the project, all Codex, so Enter answers with a message and starts
+    /// nothing.
+    fn codex_sessions_ctx(n: u32) -> (DetailScreen, AppContext) {
+        let (screen, mut ctx) = mouse_codex_sessions();
+        let session = ctx.active_sessions[0].clone();
+        ctx.active_sessions = (0..n)
+            .map(|i| crate::session_detector::ClaudeSession {
+                pid: 1000 + i,
+                ..session.clone()
+            })
+            .collect();
+        (screen, ctx)
+    }
+
+    /// The Milestones tab at `depth`, with 45 rows at each depth.
+    fn long_archive_ctx(depth: crate::archive::ArchiveDepth) -> (DetailScreen, AppContext) {
+        let (screen, mut ctx) = mouse_archive_ctx(45);
+        let data = ctx.archive_cache.get(TEST_ALIAS, "v1.1").expect("loaded");
+        let mut data = data.clone();
+        let file = data.phases[0].files[0].clone();
+        data.phases[0].files = vec![file; 45];
+        data.phases = vec![data.phases[0].clone(); 44];
+        ctx.archive_cache
+            .insert(TEST_ALIAS.to_string(), "v1.1".to_string(), data);
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.archive_depth = depth;
+        (screen, ctx)
+    }
+
+    #[test]
+    fn the_four_navigation_keys_on_every_tab() {
+        use crate::archive::ArchiveDepth;
+        type Row = fn(&mut super::super::ProjectViewCache) -> &mut usize;
+        let milestone = || "v1.1".to_string();
+        let (queue_screen, queue_ctx, _queue_dir) = mouse_queue_ctx(45);
+        let (docs_screen, docs_ctx, _docs_dir) = mouse_docs_files_ctx(43);
+        let new = || DetailScreen::new(TEST_ALIAS.to_string());
+        let (agents_screen, agents_ctx) = on_agents(Some(view_with_list_lines(45)));
+        let (config_ctx, _) = ctx_on_config_row(sparse_gsd_config(), "mode");
+        let config_rows = entries_for_cache(&config_ctx.view_cache[TEST_ALIAS]).len();
+        let lists: [(&str, (DetailScreen, AppContext), Row, usize); 11] = [
+            (
+                "Phases",
+                (new(), mouse_phases_ctx(45)),
+                |c| &mut c.pipeline_selected,
+                45,
+            ),
+            (
+                "Backlog",
+                mouse_backlog_ctx(45, 1),
+                |c| &mut c.backlog_selected,
+                45,
+            ),
+            ("Git", mouse_git_ctx(45, None), |c| &mut c.git_selected, 45),
+            (
+                "Queue",
+                (queue_screen, queue_ctx),
+                |c| &mut c.queue_selected,
+                45,
+            ),
+            (
+                "Sessions",
+                codex_sessions_ctx(45),
+                |c| &mut c.sessions_selected,
+                45,
+            ),
+            (
+                "Agents",
+                (agents_screen, agents_ctx),
+                |c| &mut c.agents_selected,
+                45,
+            ),
+            (
+                "Config",
+                (new(), config_ctx),
+                |c| &mut c.defaults_selected,
+                config_rows,
+            ),
+            (
+                "Files",
+                (docs_screen, docs_ctx),
+                |c| &mut c.browser_selected,
+                45,
+            ),
+            (
+                "Milestones",
+                long_archive_ctx(ArchiveDepth::MilestoneList),
+                |c| &mut c.archive_selected[0],
+                45,
+            ),
+            (
+                "Milestones, phases",
+                long_archive_ctx(ArchiveDepth::PhaseList {
+                    milestone: milestone(),
+                }),
+                |c| &mut c.archive_selected[1],
+                45,
+            ),
+            (
+                "Milestones, files",
+                long_archive_ctx(ArchiveDepth::FileList {
+                    milestone: milestone(),
+                    phase_idx: 0,
+                }),
+                |c| &mut c.archive_selected[2],
+                45,
+            ),
+        ];
+        let page = isize::try_from(PAGE_SCROLL_LINES).unwrap();
+        let keys = [
+            (KeyCode::Char('j'), 1),
+            (KeyCode::Down, 1),
+            (KeyCode::Char('k'), -1),
+            (KeyCode::Up, -1),
+            (KeyCode::PageDown, page),
+            (KeyCode::PageUp, -page),
+        ];
+        for (tab, (mut screen, mut ctx), row, len) in lists {
+            for from in [0, 22, len - 1] {
+                for (key, delta) in keys {
+                    let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+                    *row(cache) = from;
+                    cache.waves_cursor = Some(crate::ui::screens::WavesCursor::Wave(None));
+                    screen.focus = DetailFocus::Content;
+                    press(&mut screen, &mut ctx, key);
+                    let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+                    let to = from.saturating_add_signed(delta).min(len - 1);
+                    assert_eq!(*row(cache), to, "{tab}: {key:?} from row {from}");
+                    let leaves = from == 0 && delta == -1;
+                    let stays = screen.focus == DetailFocus::Content;
+                    assert_eq!(stays, !leaves, "{tab}: {key:?} from row {from}");
+                    if tab == "Phases" && !leaves {
+                        assert!(cache.waves_cursor.is_none(), "{key:?}");
+                        let cursor = roadmap_graph::CursorTarget::Phase((to + 1).to_string());
+                        assert_eq!(cache.roadmap_cursor, Some(cursor), "the shared phase");
+                    }
+                }
+            }
+        }
+
+        // An open text: every key scrolls it, 100 rows in a pane of 10.
+        type Offset = fn(&mut super::super::ProjectViewCache) -> &mut u16;
+        let backlog = || {
+            let (screen, mut ctx) = mouse_backlog_ctx(3, 100);
+            screen.backlog_viewport.set(ViewportMetrics {
+                total_lines: 100,
+                visible_height: 10,
+            });
+            let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+            cache.backlog_expanded = true;
+            (screen, ctx)
+        };
+        let texts: [(&str, (DetailScreen, AppContext), Offset); 4] = [
+            ("Backlog pane", backlog(), |c| &mut c.backlog_scroll),
+            ("Milestones file", archive_fixture(100, 10, 0), |c| {
+                &mut c.archive_scroll_offset
+            }),
+            ("Files file", browse_fixture(100, 10, 0), |c| {
+                &mut c.browser_scroll_offset
+            }),
+            ("Commit pane", git_fixture(45, 7, Some(100), 0), |c| {
+                &mut c.git_commit_scroll
+            }),
+        ];
+        for (pane, (mut screen, mut ctx), offset) in texts {
+            // A stored offset below the end counts as the end.
+            for (from, shown) in [(0, 0), (45, 45), (90, 90), (200, 90)] {
+                for (key, delta) in keys {
+                    let pages = delta.abs() > 1;
+                    if pane == "Commit pane" && !pages {
+                        continue;
+                    }
+                    *offset(ctx.view_cache.get_mut(TEST_ALIAS).unwrap()) = from;
+                    screen.focus = DetailFocus::Content;
+                    press(&mut screen, &mut ctx, key);
+                    let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+                    let to = (shown + i32::try_from(delta).unwrap()).clamp(0, 90);
+                    let now = i32::from(*offset(cache));
+                    assert_eq!(now, to, "{pane}: {key:?} from {from}");
+                }
+            }
+        }
+
+        // The line keys go on to another commit, and its pane with the old one closes.
+        for (key, row) in [(KeyCode::Char('j'), 8), (KeyCode::Char('k'), 6)] {
+            let (mut screen, mut ctx) = git_fixture(45, 7, Some(100), 3);
+            press(&mut screen, &mut ctx, key);
+            let cache = &ctx.view_cache[TEST_ALIAS];
+            assert_eq!(cache.git_selected, row);
+            assert!(cache.git_commit_detail.is_none(), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn after_a_list_shrank_every_key_acts_on_the_highlighted_row() {
+        type Shrink = fn(&mut AppContext, usize);
+        let (queue_screen, queue_ctx, _dir) = mouse_queue_ctx(5);
+        let lists: [(&str, (DetailScreen, AppContext), Shrink); 3] = [
+            (
+                "Phases",
+                (
+                    DetailScreen::new(TEST_ALIAS.to_string()),
+                    mouse_phases_ctx(5),
+                ),
+                |ctx, n| {
+                    ctx.project_states = mouse_phases_ctx(n).project_states;
+                    ctx.view_cache
+                        .get_mut(TEST_ALIAS)
+                        .unwrap()
+                        .pipeline_selected = 4;
+                },
+            ),
+            ("Queue", (queue_screen, queue_ctx), |ctx, n| {
+                let state = ctx.project_states.get_mut(TEST_ALIAS).unwrap();
+                state.queued_actions.truncate(n);
+                ctx.view_cache.get_mut(TEST_ALIAS).unwrap().queue_selected = 4;
+            }),
+            ("Sessions", codex_sessions_ctx(5), |ctx, n| {
+                ctx.active_sessions.truncate(n);
+                ctx.view_cache
+                    .get_mut(TEST_ALIAS)
+                    .unwrap()
+                    .sessions_selected = 4;
+            }),
+        ];
+        for (tab, (mut screen, mut ctx), shrink) in lists {
+            ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+            let marked = |screen: &DetailScreen, ctx: &AppContext| {
+                let drawn = render_detail_to_text(screen, ctx);
+                let row = drawn.lines().find(|line| line.contains("> "));
+                row.unwrap_or_else(|| panic!("{tab}: no highlight:\n{drawn}"))
+                    .to_string()
+            };
+            for key in [KeyCode::Up, KeyCode::PageUp] {
+                shrink(&mut ctx, 2);
+                screen.focus = DetailFocus::Content;
+                let before = marked(&screen, &ctx);
+                press(&mut screen, &mut ctx, key);
+                assert_ne!(marked(&screen, &ctx), before, "{tab}: {key:?} moves");
+                assert_eq!(screen.focus, DetailFocus::Content, "{tab}");
+            }
+
+            shrink(&mut ctx, 1);
+            if tab == "Queue" {
+                let delete = press_for_action(&mut screen, &mut ctx, KeyCode::Char('d'));
+                assert!(matches!(delete, ScreenAction::Push(_)), "`d` finds the row");
+            }
+            if tab == "Sessions" {
+                let resume = press_for_action(&mut screen, &mut ctx, KeyCode::Enter);
+                assert!(matches!(resume, ScreenAction::SetStatusMessage(_)));
+                press(&mut screen, &mut ctx, KeyCode::Tab);
+                let said = ctx.status_message.take().map(|(text, _)| text);
+                let none = crate::ui::screens::normal::no_active_session_status(TEST_ALIAS);
+                assert_ne!(said, Some(none), "Tab finds the row");
+            }
+            press(&mut screen, &mut ctx, KeyCode::Up);
+            assert_eq!(screen.focus, DetailFocus::TabBar, "{tab}: one row left");
+        }
+    }
+
+    fn press_for_action(
+        screen: &mut DetailScreen,
+        ctx: &mut AppContext,
+        key: KeyCode,
+    ) -> ScreenAction {
+        screen.handle_key(key, KeyModifiers::NONE, ctx)
+    }
+
+    #[test]
+    fn paging_does_nothing_while_a_chooser_is_open() {
+        let (mut ctx, row) = ctx_on_config_row(sparse_gsd_config(), "mode");
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        press(&mut screen, &mut ctx, KeyCode::Down);
+        let place = |ctx: &AppContext| {
+            let cache = &ctx.view_cache[TEST_ALIAS];
+            let chosen = cache.defaults_dropdown_selected;
+            (cache.defaults_selected, cache.defaults_editing, chosen)
+        };
+        let open = place(&ctx);
+        assert_eq!((open.0, open.1), (row, Some(row)));
+        for key in [KeyCode::PageDown, KeyCode::PageUp] {
+            press(&mut screen, &mut ctx, key);
+            assert_eq!(place(&ctx), open, "{key:?}");
+        }
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        assert_eq!(ctx.view_cache[TEST_ALIAS].defaults_selected, row);
+    }
+
+    /// A file open in the Milestones viewer (`archive`) or in the Files viewer.
+    fn open_file_ctx(archive: bool, path: &str, text: &str) -> (DetailScreen, AppContext) {
+        let path = PathBuf::from(path);
+        let name = path.file_name().expect("a name").to_string_lossy();
+        let name = Untrusted::from_untrusted_source(name.into_owned());
+        let mut ctx = test_ctx();
+        let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+        let view = if archive {
+            cache.archive_depth = crate::archive::ArchiveDepth::FileView {
+                milestone: "v1.0".to_string(),
+                phase_idx: None,
+                file_idx: 0,
+            };
+            cache.archive_file_content = Some(text.to_string());
+            cache.archive_file_name = Some(name);
+            cache.archive_file_path = Some(path);
+            DetailSubView::Archive
+        } else {
+            cache.browser_depth = BrowserDepth::View;
+            cache.browser_current_dir = path.parent().map(PathBuf::from);
+            cache.browser_file_content = Some(text.to_string());
+            cache.browser_file_name = Some(name);
+            cache.browser_file_path = Some(path);
+            DetailSubView::Browse
+        };
+        ctx.detail_sub_view_per_project
+            .insert(TEST_ALIAS.to_string(), view);
+        (DetailScreen::new(TEST_ALIAS.to_string()), ctx)
+    }
+
+    /// Four lines; the third has over 600 characters and ends in `END-OF-THREE`.
+    fn text_with_a_long_line() -> String {
+        format!(
+            "one\ntwo\nwords {}END-OF-THREE\nfour\n",
+            "of prose ".repeat(68)
+        )
+    }
+
+    #[test]
+    fn a_long_line_can_be_read_to_its_end_in_both_viewers() {
+        for archive in [true, false] {
+            let text = text_with_a_long_line();
+            let (mut screen, mut ctx) = open_file_ctx(archive, "/p/.planning/LONG.md", &text);
+            let mut seen = render_detail_to_text_at(&screen, &ctx, 80, 10);
+            for _ in 0..30 {
+                press(&mut screen, &mut ctx, KeyCode::Down);
+                seen.push('\n');
+                seen.push_str(&render_detail_to_text_at(&screen, &ctx, 80, 10));
+            }
+            assert!(seen.contains("END-OF-THREE"), "archive {archive}:\n{seen}");
+
+            let whole = render_detail_to_text_at(&screen, &ctx, 80, 40);
+            let rows: Vec<&str> = whole.lines().map(str::trim_end).collect();
+            let at = |start: &str| rows.iter().position(|row| row.starts_with(start));
+            let third = at("3 words of prose").unwrap_or_else(|| panic!("no line 3:\n{whole}"));
+            let fourth = at("4 four").unwrap_or_else(|| panic!("no line 4:\n{whole}"));
+            assert!(fourth > third + 5, "line 3 takes several rows:\n{whole}");
+            for row in &rows[third + 1..fourth] {
+                assert!(row.starts_with("  "), "a blank gutter: {row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_row_of_a_wrapped_file_is_reachable_and_the_scroll_stops_there() {
+        for archive in [true, false] {
+            let text = text_with_a_long_line();
+            let (mut screen, mut ctx) = open_file_ctx(archive, "/p/.planning/LONG.md", &text);
+            let whole = render_detail_to_text_at(&screen, &ctx, 80, 40);
+            let rows: Vec<&str> = whole.lines().collect();
+            let row_of = |start: &str| rows.iter().position(|row| row.starts_with(start)).unwrap();
+            let drawn = row_of("4 four") - row_of("1 one") + 1;
+            let viewport = if archive {
+                screen.archive_viewport.get()
+            } else {
+                screen.browser_viewport.get()
+            };
+            assert_eq!(usize::from(viewport.total_lines), drawn, "{whole}");
+
+            render_detail_to_text_at(&screen, &ctx, 80, 10);
+            for _ in 0..5 {
+                press(&mut screen, &mut ctx, KeyCode::PageDown);
+            }
+            let end = render_detail_to_text_at(&screen, &ctx, 80, 10);
+            let last = end.lines().rev().nth(1).expect("the row above the footer");
+            assert!(last.starts_with("4 four"), "{end}");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_file_is_built_again_only_for_new_text_or_a_new_width() {
+        let text = text_with_a_long_line();
+        let (screen, mut ctx) = open_file_ctx(true, "/p/.planning/LONG.md", &text);
+        let rows = |ctx: &AppContext, width: u16| {
+            render_detail_to_text_at(&screen, ctx, width, 24);
+            let shown = screen.file_rows.borrow();
+            shown.as_ref().expect("a file is shown").rows.as_ptr()
+        };
+        let first = rows(&ctx, 80);
+        assert_eq!(rows(&ctx, 80), first, "the same text and width");
+        let narrow = rows(&ctx, 60);
+        assert_ne!(narrow, first, "another width");
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.archive_file_content = Some(text.replace("four", "five"));
+        assert_ne!(rows(&ctx, 60), narrow, "another text");
+        assert!(render_detail_to_text_at(&screen, &ctx, 60, 24).contains("4 five"));
+    }
+
+    #[test]
+    fn the_archive_guard_looks_below_the_planning_folder_only() {
+        let edited = |archive: bool, path: &str| {
+            let (mut screen, mut ctx) = open_file_ctx(archive, path, "text\n");
+            match screen.handle_key(KeyCode::Char('e'), KeyModifiers::NONE, &mut ctx) {
+                ScreenAction::SuspendAndEdit(path, _) => Some(path),
+                ScreenAction::SetStatusMessage(why) => {
+                    assert_eq!(why, READ_ONLY_MSG);
+                    None
+                }
+                _ => panic!("`e` on {path} gave no answer"),
+            }
+        };
+        for archive in [true, false] {
+            for editable in [
+                "/x/milestones/app/.planning/STATE.md",
+                "/x/milestones/app/.planning/phases/01-a/01-PLAN.md",
+                "/p/.planning/phases/01-a/milestones.md",
+                "/x/.planning/milestones/copy/.planning/STATE.md",
+            ] {
+                let path = PathBuf::from(editable);
+                assert_eq!(edited(archive, editable), Some(path), "archive {archive}");
+            }
+            for archived in [
+                "/p/.planning/milestones/v1.0-ROADMAP.md",
+                "/p/.planning/milestones/v1.0-phases/01-a/01-PLAN.md",
+                "/p/.planning/workstreams/ws/milestones/v1.0-ROADMAP.md",
+                "/x/milestones/app/.planning/milestones/v1.0-ROADMAP.md",
+            ] {
+                assert_eq!(edited(archive, archived), None, "{archived} ({archive})");
+            }
+        }
+    }
+
+    #[test]
+    fn e_opens_the_milestone_file_on_screen() {
+        let (_, mut ctx) = mouse_archive_ctx(2);
+        // What is shown was opened from a listing in which it stood second; a new file
+        // that sorts before it has come since.
+        let shown = PathBuf::from("/p/.planning/phases/26-a/26-02-PLAN.md");
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.archive_depth = crate::archive::ArchiveDepth::FileView {
+            milestone: "v1.1".to_string(),
+            phase_idx: Some(0),
+            file_idx: 1,
+        };
+        cache.archive_file_path = Some(shown.clone());
+        cache.archive_file_content = Some("text".to_string());
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        let action = screen.handle_key(KeyCode::Char('e'), KeyModifiers::NONE, &mut ctx);
+        assert!(
+            matches!(&action, ScreenAction::SuspendAndEdit(path, None) if *path == shown),
+            "the editor gets the file on screen"
+        );
+    }
+
     #[test]
     fn mouse_docs_file_view_wheel_scrolls_the_content() {
         let text = (1..=100).map(|i| format!("line {i}\n")).collect::<String>();
@@ -38042,7 +37570,7 @@ mod tests {
         if let Some(lines) = pane_lines {
             let field = |s: &str| Untrusted::from_untrusted_source(s.to_string());
             let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
-            cache.git_commit_detail = Some(GitCommitDetail {
+            cache.git_commit_detail = Some(Ok(GitCommitDetail {
                 hash: field("hash000"),
                 body: (0..lines).map(|i| field(&format!("line {i:02}"))).collect(),
                 stat: GitDiffStat {
@@ -38051,7 +37579,7 @@ mod tests {
                     deletions: 1,
                     file_stats: vec![field(" src/probe_file.rs | 3 ++-")],
                 },
-            });
+            }));
         }
         (screen, ctx)
     }
@@ -38650,10 +38178,7 @@ mod tests {
             assert!(!set_config_value(&mut project, key, "true"), "{key}");
             assert!(!set_string_value(&mut project, key, "x"), "{key}");
             assert!(!clear_config_value(&mut project, key), "{key}");
-            assert!(
-                !mutate_config_entry(&mut project, key, &ConfigValueKind::ReadOnly),
-                "{key}"
-            );
+            assert!(!step_integer(&mut project, key), "{key}");
         }
         let before = serialize_gsd_config(&project).unwrap();
 
@@ -39850,7 +39375,7 @@ mod tests {
     #[test]
     fn saving_a_value_the_filter_no_longer_matches_keeps_the_cursor_on_a_visible_row() {
         let config = crate::state_reader::config_json::parse_gsd_config(
-            r#"{"mode":"yolo","model_profile":"adaptive"}"#,
+            r#"{"mode":"yolo","model_profile":"adaptive","project_code":"adaptive"}"#,
         )
         .unwrap();
         let (mut ctx, idx) = ctx_on_config_row(config, "model_profile");
@@ -39876,8 +39401,9 @@ mod tests {
             !visible.contains(&idx),
             "the row is now legitimately filtered out"
         );
+        assert!(!visible.is_empty(), "project_code still matches");
         assert!(
-            visible.is_empty() || visible.contains(&cache.defaults_selected),
+            visible.contains(&cache.defaults_selected),
             "cursor {} is on a hidden row (visible: {visible:?})",
             cache.defaults_selected
         );
@@ -42921,7 +42447,8 @@ mod tests {
                 .join("\n")
                 .contains("Owner"));
         }
-        // Only acknowledged, archived-zero and Deferred groups with no todos: nothing.
+        // Only Deferred groups without todos, and nothing archived or hidden: nothing.
+        // An acknowledged group would draw its fold.
         let mut quiet = sample();
         quiet.groups.retain(|g| {
             g.acknowledged || g.lane == crate::state_reader::owner_items::Lane::Deferred
@@ -43636,7 +43163,8 @@ mod tests {
 
     /// D-21 (37-07): `y` on a group row copies that group the way the inbox does
     /// (the CLI's checklist lines); a BLOCKED aggregate copies every group of the
-    /// phase; the fold line says what to select. `e` and `x` stay swallowed.
+    /// phase; the fold line copies the old debt, or says that acknowledged items are
+    /// hidden.
     #[test]
     fn owner_block_y_copies_the_selected_group() {
         use crate::ui::screens::owner_actions::{force_clipboard, seam_ran};
@@ -44053,7 +43581,7 @@ mod tests {
             Some("Cannot open .planning/phases/24-clock/24-UAT.md: not readable")
         );
         // A check a refresh made vanish is dropped by the clamp before the key
-        // runs, so Enter acts on the row (a toggle), never on a stale line.
+        // runs, so Enter opens the row's action menu, never acts on a stale line.
         ctx.status_message = None;
         set(&mut ctx, Some(SubStop::Item("check 3".to_owned())));
         for g in &mut ctx.owner_digests.get_mut(TEST_ALIAS).unwrap().groups {
@@ -44061,6 +43589,7 @@ mod tests {
         }
         let action = key(&mut screen, &mut ctx, KeyCode::Enter);
         assert!(matches!(action, ScreenAction::None));
+        assert!(screen.menu.borrow().is_some());
         assert!(ctx.status_message.is_none());
         assert_eq!(owner_view_of(&ctx).sub_stop(), None);
     }
@@ -45518,17 +45047,6 @@ mod tests {
             Some(serde_json::json!({"enabled": false, "task_level": true}))
         );
         let mut c = parse(block);
-        assert!(mutate_config_entry(
-            &mut c,
-            "parallelization",
-            &ConfigValueKind::Bool
-        ));
-        assert_eq!(pointer(&c, "/parallelization/enabled"), Some(false.into()));
-        assert_eq!(
-            pointer(&c, "/parallelization/task_level"),
-            Some(true.into())
-        );
-        let mut c = parse(block);
         assert!(clear_config_value(&mut c, "parallelization"));
         assert_eq!(
             pointer(&c, "/parallelization"),
@@ -45539,19 +45057,10 @@ mod tests {
         assert_eq!(pointer(&c, "/parallelization"), None);
         let mut c = parse(r#"{"parallelization": 5}"#);
         assert!(!set_config_value(&mut c, "parallelization", "true"));
-        assert!(!mutate_config_entry(
-            &mut c,
-            "parallelization",
-            &ConfigValueKind::Bool
-        ));
         assert!(clear_config_value(&mut c, "parallelization"));
         assert_eq!(pointer(&c, "/parallelization"), None);
         let mut c = crate::state_reader::config_json::GsdConfig::default();
-        assert!(mutate_config_entry(
-            &mut c,
-            "parallelization",
-            &ConfigValueKind::Unset(Box::new(ConfigValueKind::Bool))
-        ));
+        assert!(set_config_value(&mut c, "parallelization", "true"));
         assert_eq!(pointer(&c, "/parallelization"), Some(true.into()));
     }
 
@@ -45711,10 +45220,7 @@ mod tests {
         ] {
             let mut c = parse(r#"{"parallelization":{"enabled":true}}"#);
             assert!(set_config_value(&mut c, key, "false"), "{key}");
-            assert!(
-                mutate_config_entry(&mut c, key, &ConfigValueKind::Bool),
-                "{key}"
-            );
+            assert!(set_config_value(&mut c, key, "true"), "{key}");
             let member = key.rsplit('.').next().unwrap();
             assert_eq!(
                 at(&c, &format!("/parallelization/{member}")),
@@ -45725,20 +45231,19 @@ mod tests {
 
         // The Integer arms cycle 1..=10 and wrap to 1, keeping the members.
         let mut c = parse(r#"{"parallelization":{"enabled":false,"task_level":true}}"#);
-        let int = ConfigValueKind::Integer;
         for key in [
             "parallelization.max_concurrent_agents",
             "parallelization.min_plans_for_parallel",
         ] {
             let member = key.rsplit('.').next().unwrap();
             let ptr = format!("/parallelization/{member}");
-            assert!(mutate_config_entry(&mut c, key, &int), "{key}");
+            assert!(step_integer(&mut c, key), "{key}");
             assert_eq!(at(&c, &ptr), Some(json!(1)), "{key} from unset");
             for _ in 0..9 {
-                assert!(mutate_config_entry(&mut c, key, &int));
+                assert!(step_integer(&mut c, key));
             }
             assert_eq!(at(&c, &ptr), Some(json!(10)), "{key}");
-            assert!(mutate_config_entry(&mut c, key, &int));
+            assert!(step_integer(&mut c, key));
             assert_eq!(at(&c, &ptr), Some(json!(1)), "{key} wraps to 1");
         }
         assert_eq!(at(&c, "/parallelization/enabled"), Some(json!(false)));
@@ -45769,16 +45274,8 @@ mod tests {
             r#"{"parallelization":{"enabled":true,"task_level":true}}"#,
         ] {
             let (mut a, mut b) = (parse(text), parse(text));
-            assert!(mutate_config_entry(
-                &mut a,
-                "parallelization",
-                &ConfigValueKind::Bool
-            ));
-            assert!(mutate_config_entry(
-                &mut b,
-                "parallelization.enabled",
-                &ConfigValueKind::Bool
-            ));
+            assert!(set_config_value(&mut a, "parallelization", "true"));
+            assert!(set_config_value(&mut b, "parallelization.enabled", "true"));
             assert_eq!(
                 at(&a, "/parallelization"),
                 at(&b, "/parallelization"),
@@ -45806,14 +45303,7 @@ mod tests {
         let before = at(&c, "/parallelization");
         for key in PARALLELIZATION_MEMBERS {
             assert!(!set_config_value(&mut c, key, "true"), "{key}");
-            assert!(
-                !mutate_config_entry(&mut c, key, &ConfigValueKind::Bool),
-                "{key}"
-            );
-            assert!(
-                !mutate_config_entry(&mut c, key, &ConfigValueKind::Integer),
-                "{key}"
-            );
+            assert!(!step_integer(&mut c, key), "{key}");
             assert!(!clear_config_value(&mut c, key), "{key}");
         }
         assert_eq!(at(&c, "/parallelization"), before);
