@@ -39428,7 +39428,7 @@ mod tests {
     #[test]
     fn saving_a_value_the_filter_no_longer_matches_keeps_the_cursor_on_a_visible_row() {
         let config = crate::state_reader::config_json::parse_gsd_config(
-            r#"{"mode":"yolo","model_profile":"adaptive"}"#,
+            r#"{"mode":"yolo","model_profile":"adaptive","project_code":"adaptive"}"#,
         )
         .unwrap();
         let (mut ctx, idx) = ctx_on_config_row(config, "model_profile");
@@ -39454,8 +39454,9 @@ mod tests {
             !visible.contains(&idx),
             "the row is now legitimately filtered out"
         );
+        assert!(!visible.is_empty(), "project_code still matches");
         assert!(
-            visible.is_empty() || visible.contains(&cache.defaults_selected),
+            visible.contains(&cache.defaults_selected),
             "cursor {} is on a hidden row (visible: {visible:?})",
             cache.defaults_selected
         );
