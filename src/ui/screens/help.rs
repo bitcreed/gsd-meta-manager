@@ -37,11 +37,8 @@
 //! (T-18-63); interpolating them means a renamed or re-pointed glyph fails a
 //! test instead.
 //!
-//! **The Phase 18 injection legend is gone** (30-04, D-02): no key on the Driver tab
-//! can produce an injected message any more, so the `i` row and the `Injected Message
-//! States` legend are removed, with the flag on and off. Every legend row is a glyph
-//! plus a text label, so no meaning is carried by colour alone, and there is no
-//! spinner and no animation anywhere on this surface.
+//! Every legend row is a glyph plus a text label, so no meaning is carried by color
+//! alone, and there is no spinner and no animation anywhere on this surface.
 //!
 //! ## Finding a key (quick 261118-tki)
 //!
@@ -79,8 +76,7 @@ use super::detail::{
     WAVES_GLYPH_HALTED, WAVES_GLYPH_RUNNING, WAVES_GLYPH_STALLED,
 };
 use super::normal::{
-    BADGE_CRASHED, BADGE_DRIVEN, BADGE_EXTERNAL_JOB, BADGE_NEEDS_HUMAN, BADGE_PAUSED,
-    BADGE_SESSION, BADGE_STALE, BADGE_UNKNOWN,
+    BADGE_CRASHED, BADGE_DRIVEN, BADGE_NEEDS_HUMAN, BADGE_SESSION, BADGE_STALE, BADGE_UNKNOWN,
 };
 use super::owner_block::cells;
 use super::owner_file_view::wrap_line;
@@ -102,11 +98,9 @@ use std::cell::Cell;
 /// exists to prevent, one surface over.
 pub(super) const MORE_INDICATOR: &str = "\u{25BE} more";
 
-/// The popup's share of the frame, as percentages (UI-SPEC `## Keybindings`).
-///
-/// Grown from 60×70 in Phase 18. At an 80×24 terminal this is 64×21 rather than
-/// 48×16 — five more content rows and sixteen more columns, which is what keeps
-/// the injection gloss on one line at ordinary widths.
+/// The popup's share of the frame, as percentages (UI-SPEC `## Keybindings`): most
+/// of the frame, because the body is long and its rows are wide. On an 80×24
+/// terminal it is 64×21, which leaves 19 rows of 62 cells inside the border.
 const POPUP_WIDTH_PCT: u16 = 80;
 const POPUP_HEIGHT_PCT: u16 = 90;
 
@@ -122,8 +116,10 @@ const DEFAULT_FRAME_WIDTH: u16 = 80;
 /// The glyph column is the shipped constant rather than a retyped literal, so
 /// the legend cannot drift from the dashboard (T-18-63). The glyphs in
 /// [`DRIVER_ONLY_BADGES`] are the driver surface's own and are left out with the
-/// experimental features off.
-const BADGE_LEGEND: [(&str, &str); 8] = [
+/// experimental features off. A paused project and one that waits on an external job
+/// both show the needs-a-human badge, so their own badges, which rank below it, are
+/// never painted and have no row.
+const BADGE_LEGEND: [(&str, &str); 6] = [
     (
         BADGE_CRASHED,
         "driver run crashed - its lock is free, never finished",
@@ -131,15 +127,13 @@ const BADGE_LEGEND: [(&str, &str); 8] = [
     (BADGE_DRIVEN, "an agent is driving this repo right now"),
     (
         BADGE_NEEDS_HUMAN,
-        "waiting on a human (a parked driver run too)",
+        "waiting on a human: paused, an external job, or a parked driver run",
     ),
     (BADGE_STALE, "driver heartbeat stale - alive but silent"),
     (
         BADGE_UNKNOWN,
         "driver run liveness unknown - lock probe failed",
     ),
-    (BADGE_PAUSED, "paused - a current (non-stale) HANDOFF"),
-    (BADGE_EXTERNAL_JOB, "blocked on an external job, not stuck"),
     (
         BADGE_SESSION,
         "an active Claude or Codex session in this directory",
@@ -361,8 +355,8 @@ fn row(key: &str, description: &str) -> Line<'static> {
 /// (260917-fko D2/D3). **The help screen is the only place keys are documented**,
 /// which is exactly why it has to be gated: leaving the driver rows in while the
 /// surface is hidden would teach a user about a tab they cannot open and keys
-/// that do nothing, and leaving the badge and injection legends in would name
-/// glyphs the dashboard can no longer paint. With the flag on, the Driver
+/// that do nothing, and leaving the driver's badge rows in would name glyphs the
+/// dashboard does not paint then. With the flag on, the Driver
 /// section's heading carries the EXPERIMENTAL marker (D3).
 pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = vec![
@@ -384,7 +378,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         ),
         row("a", "Add project"),
         row("c", "Create new project"),
-        row("d", "Delete project"),
+        row("d", "Remove project from the list (its files stay)"),
         row("G", "Global settings: the GSD global template"),
         row("?", "Toggle this help"),
     ];
@@ -394,9 +388,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
 
     lines.extend([
         row("e", "Enqueue next action (detail view)"),
-        // The Roadmap tab's cursor keys (phase 24-05, D-A10). They replace a
-        // stale `r` row: `r` toggles nothing on the Roadmap and is bound only
-        // on the Config tab. Each wording is unique in this body, so the
+        // The Roadmap tab's cursor keys. Each wording is unique in this body, so the
         // whole-row assertions can tell them from the dashboard's `Enter`.
         row(
             "j/k g/G",
@@ -440,6 +432,46 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
             "Backlog tab: start the selected item as a one-off /gsd-quick run (experimental)",
         ));
     }
+    // The keys of the Queue, Sessions, Git, Docs and Config tabs. Each description
+    // starts with its tab, so a found row says where the key works.
+    lines.extend([
+        row("a", "Queue tab: add a command (detail view)"),
+        row(
+            "e",
+            "Queue tab: edit the selected command; Esc there removes it (detail view)",
+        ),
+        row(
+            "d / x",
+            "Queue tab: delete the selected command, asks first (detail view)",
+        ),
+        row(
+            "J / K",
+            "Queue tab: move the selected command down / up (detail view)",
+        ),
+        row(
+            "Enter / Space",
+            "Queue tab: mark the selected command done, which removes it (detail view)",
+        ),
+        row("n", "Sessions tab: start a new Claude session (detail view)"),
+        row("Enter", "Git tab: open the selected commit (detail view)"),
+        row(
+            "p",
+            "Git tab: show only commits that touch .planning/, or all (detail view)",
+        ),
+        row("Enter", "Docs tab: open the selected folder or file (detail view)"),
+        row(
+            "e",
+            "Docs tab: edit the selected Markdown file in $EDITOR; archived files are read-only (detail view)",
+        ),
+        row("g", "Docs tab, Files: go to the .planning/ folder (detail view)"),
+        row(
+            "p",
+            "Docs tab, Files: go back to the phase folder it opened with (detail view)",
+        ),
+        row("/", "Config tab: filter the settings (detail view)"),
+        row("Enter / Space", "Config tab: edit the selected setting (detail view)"),
+        row("r", "Config tab: reload the settings (detail view)"),
+    ]);
     lines.extend([
         // Phase 24-07 (D-B04) made `m` the Docs / Sessions sub-tab switch;
         // since quick 260926-1t1 it is an alias of the arrows and `[` / `]`,
@@ -480,7 +512,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         row("Up", "Detail view: back to the tab bar from the first row"),
         row("Esc", "Detail view: close a pane or level; then tab bar; then dashboard"),
         row("q", "Detail view: back to the dashboard from anywhere"),
-        row("Tab", "Detail view: switch the terminal to this project's session"),
+        row("Tab", "Dashboard and detail view: switch the terminal to the project's session"),
         row("Enter", "Sessions tab: resume the selected session (detail view)"),
         Line::from(""),
         // ── The Phases tab's Waves pane and the Agents cross-jump (quick
@@ -693,7 +725,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         row("Esc / q", "Back to the dashboard (the dashboard selection is unchanged)"),
         Line::from(""),
         // ── The badge legend. Glyph plus text label on every row, so nothing
-        // is carried by colour alone.
+        // is carried by color alone.
         heading("Dashboard Badges"),
         Line::from(""),
     ]);
@@ -1402,53 +1434,7 @@ mod tests {
         // Building the expected row through the same `row()` helper the body
         // uses means the assertion is "this key is documented, with this
         // meaning, on its own row".
-        for (key, description) in [
-            ("Shift+D", "Jump to the Driver tab from any detail tab"),
-            ("j / k", "Move the run selection"),
-            ("[ / ]", "Move the item cursor in the selected run"),
-            ("PgUp / PgDn", "Scroll the LOG.md tail"),
-            ("f", "Toggle following the LOG.md tail"),
-            ("G", "Jump to the LOG.md tail and follow again"),
-            ("c", "Set control: run, pause or stop (writes DIRECTION.md)"),
-            (
-                "a",
-                "Answer the item under the cursor (also sets hold: false)",
-            ),
-            ("u", "Take the item under the cursor off hold"),
-            ("e", "Edit this run's DIRECTION.md in $EDITOR"),
-            (
-                "s",
-                "Start a new run: name it, edit it, check it, launch it",
-            ),
-            (
-                "R",
-                "Launch or relaunch this run (asks first, shows the spend ceiling)",
-            ),
-            ("x", "Kill this run's sandbox now (asks first)"),
-            ("o", "Toggle driver opt-in for this project"),
-            (
-                "t",
-                "One-off task: pick a todo or type one; q = /gsd-quick, f = /gsd-fast (asks first); starts another run even while one is live",
-            ),
-            (
-                "T",
-                "One-off runs: j/k select, Enter details; m merge, p push, D discard, x stop (TERM, then KILL), X kill now, z pause, u resume (b from its branch, M merge master first), e SUMMARY, d merge diff (o: full diff in $EDITOR)",
-            ),
-            (
-                "v",
-                "In T: v live view of the selected run (r: its newest conflict-resolver session; PgUp/PgDn, j/k, f, G; Esc closes)",
-            ),
-            (
-                "x",
-                "In T or the live view: x stop (TERM, then KILL after 10 s), X kill now, z pause (commit, report partial, end), u resume a paused, stopped or killed run (or retry a paused landing); each asks first. On a run being landed x/X/z act on its conflict resolver",
-            ),
-            ("i", "In the live view: send a message to the running agent"),
-            (
-                "b",
-                "In the live view: set or clear the soft spend cap (judged against the lower-bound estimate; asks the agent to wrap up, then stops it)",
-            ),
-        ] {
-            let expected = row(key, description).spans[0].content.to_string();
+        for expected in driver_rows() {
             assert!(
                 text.lines().any(|line| line == expected),
                 "the help screen is the ONLY place keys are documented, and \
@@ -1794,26 +1780,59 @@ mod tests {
         );
     }
 
+    /// The rows of the badge legend, without its heading.
+    fn badge_rows(experimental: bool) -> Vec<String> {
+        body_with(experimental)
+            .lines()
+            .skip_while(|line| *line != "Dashboard Badges")
+            .skip(2)
+            .take_while(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A paused project and one that waits on an external job show the
+    /// needs-a-human badge, so the legend names both causes there and has no row
+    /// for a badge the dashboard never paints.
     #[test]
-    fn the_badge_legend_names_all_five_dashboard_glyphs_by_their_constants() {
+    fn the_badge_legend_lists_only_badges_the_dashboard_can_paint() {
+        for experimental in [true, false] {
+            let rows = badge_rows(experimental);
+            assert!(!rows.is_empty());
+            for glyph in [
+                crate::ui::screens::normal::BADGE_PAUSED,
+                crate::ui::screens::normal::BADGE_EXTERNAL_JOB,
+            ] {
+                assert!(
+                    !rows.iter().any(|row| row.contains(glyph.trim())),
+                    "{glyph:?}: {rows:#?}"
+                );
+            }
+            let human = rows
+                .iter()
+                .find(|row| row.contains(BADGE_NEEDS_HUMAN.trim()))
+                .expect("the needs-a-human row");
+            assert!(
+                human.contains("paused") && human.contains("external job"),
+                "{human}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_badge_legend_names_the_dashboard_glyphs_by_their_constants() {
         let text = body();
         // Compared against the exported constants rather than against literals
         // retyped here: a renamed or re-pointed glyph must fail this test
         // instead of silently making the documentation wrong (T-18-63).
-        for glyph in [
-            BADGE_DRIVEN,
-            BADGE_NEEDS_HUMAN,
-            BADGE_PAUSED,
-            BADGE_EXTERNAL_JOB,
-            BADGE_SESSION,
-        ] {
+        for glyph in [BADGE_DRIVEN, BADGE_NEEDS_HUMAN, BADGE_SESSION] {
             assert!(
                 text.contains(glyph.trim()),
                 "the badge legend must name {glyph:?}, which the dashboard \
                  actually paints:\n{text}"
             );
         }
-        // Glyph plus text label on every row: nothing is carried by colour
+        // Glyph plus text label on every row: nothing is carried by color
         // alone, which a monochrome terminal is the test for.
         for (_, meaning) in BADGE_LEGEND {
             assert!(text.contains(meaning), "missing the meaning {meaning:?}");
@@ -2053,7 +2072,9 @@ mod tests {
         let mut screen = screen_with_viewport(200, 20);
 
         let title = find_char(&mut screen, &mut ctx, 'j');
-        assert!(title.contains("j: 1/9"), "{title}");
+        let total = matches_of(&ctx, HelpKey::plain('j')).len();
+        assert!(total >= 2);
+        assert!(title.contains(&format!("j: 1/{total} ")), "{title}");
         assert_eq!(screen.scroll_offset(), 0, "the first `j` row is visible");
         // The arrows still scroll.
         press(&mut screen, &mut ctx, KeyCode::Down);
@@ -2198,8 +2219,12 @@ mod tests {
 
     #[test]
     fn the_help_screen_documents_no_driver_row_when_experimental_is_off() {
+        let on = body_with(true);
         let text = body_with(false);
         for expected in driver_rows() {
+            // Present with the flag on, so a reworded row cannot pass by being
+            // absent from both bodies.
+            assert!(on.lines().any(|line| line == expected), "{expected:?}");
             assert!(
                 !text.lines().any(|line| line == expected),
                 "the row {expected:?} documents a surface the user cannot \
@@ -2313,13 +2338,8 @@ mod tests {
             "the driven badge cannot be painted with the flag off, so naming \
              it in the legend would document a glyph nothing renders:\n{text}"
         );
-        // The four badges that survive, so the skip above removed exactly one.
-        for glyph in [
-            BADGE_NEEDS_HUMAN,
-            BADGE_PAUSED,
-            BADGE_EXTERNAL_JOB,
-            BADGE_SESSION,
-        ] {
+        // The badges that do not need the driver stay.
+        for glyph in [BADGE_NEEDS_HUMAN, BADGE_SESSION] {
             assert!(
                 text.contains(glyph.trim()),
                 "{glyph:?} is not a driver badge and must stay:\n{text}"
@@ -2349,15 +2369,7 @@ mod tests {
     fn neither_flag_state_leaves_a_double_blank_line_where_a_section_was_cut() {
         for experimental in [false, true] {
             let lines = help_lines(experimental);
-            let text: Vec<String> = lines
-                .iter()
-                .map(|line| {
-                    line.spans
-                        .iter()
-                        .map(|span| span.content.as_ref())
-                        .collect::<String>()
-                })
-                .collect();
+            let text: Vec<String> = lines.iter().map(line_text).collect();
             for pair in text.windows(2) {
                 assert!(
                     !(pair[0].is_empty() && pair[1].is_empty()),
@@ -2458,11 +2470,6 @@ mod tests {
         }
     }
 
-    /// Phase 24-07 (D-B04) and 25-05 (D-C15): `m` switches sub-view on the
-    /// Docs tab (Files / Milestones) and on the Sessions tab (Sessions /
-    /// Agents) — since quick 260926-1t1 as an alias of the arrows. One shared
-    /// row documents both, as a WHOLE row, exactly once, with the flag on and
-    /// off (it is not a driver key).
     /// One whole row, exactly once, with the flag on and off.
     #[test]
     fn the_a_key_of_the_config_tab_is_documented() {
@@ -2547,6 +2554,16 @@ mod tests {
     }
 
     #[test]
+    fn the_dashboards_d_key_removes_a_project_from_the_list_only() {
+        let expected = line_text(&row("d", "Remove project from the list (its files stay)"));
+        assert!(body().lines().any(|line| line == expected));
+    }
+
+    /// `m` switches the sub-tab on the Docs tab (Files / Milestones) and on the
+    /// Sessions tab (Sessions / Agents), as an alias of the arrows. One shared row
+    /// documents both, as a WHOLE row, exactly once, with the flag on and off (it
+    /// is not a driver key).
+    #[test]
     fn the_m_sub_view_switch_is_documented() {
         let expected = row(
             "m",
@@ -2592,7 +2609,10 @@ mod tests {
                 ("Up", "Detail view: back to the tab bar from the first row"),
                 ("Esc", "Detail view: close a pane or level; then tab bar; then dashboard"),
                 ("q", "Detail view: back to the dashboard from anywhere"),
-                ("Tab", "Detail view: switch the terminal to this project's session"),
+                (
+                    "Tab",
+                    "Dashboard and detail view: switch the terminal to the project's session",
+                ),
                 ("Enter", "Sessions tab: resume the selected session (detail view)"),
             ] {
                 let expected = row(key, description).spans[0].content.to_string();
@@ -2611,7 +2631,7 @@ mod tests {
     #[test]
     fn the_stale_roadmap_toggle_row_is_gone() {
         for line in help_lines(true) {
-            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            let text = line_text(&line);
             let Some(rest) = text.strip_prefix("  r ") else {
                 continue;
             };
@@ -2747,10 +2767,6 @@ mod tests {
         chars.chars().map(HelpKey::plain).collect()
     }
 
-    fn text_of(line: &Line<'static>) -> String {
-        line_text(line)
-    }
-
     #[test]
     fn key_tokens_reads_plain_char_labels() {
         assert_eq!(key_tokens("v o A y x"), Ok(plain_keys("voAyx")));
@@ -2769,11 +2785,11 @@ mod tests {
         let matched = matching_entries(&entries, s);
         assert_eq!(matched.len(), 2);
         assert_eq!(
-            text_of(&lines[entries[matched[0]].first]),
+            line_text(&lines[entries[matched[0]].first]),
             row("s", SORT_ROW).spans[0].content
         );
         assert_eq!(
-            text_of(&lines[entries[matched[1]].first]),
+            line_text(&lines[entries[matched[1]].first]),
             row(
                 "s",
                 "Start a new run: name it, edit it, check it, launch it"
@@ -2785,7 +2801,7 @@ mod tests {
         let e = entries
             .iter()
             .find(|e| {
-                text_of(&lines[e.first])
+                line_text(&lines[e.first])
                     == row("e", "Edit this run's DIRECTION.md in $EDITOR").spans[0].content
             })
             .expect("the driver e row");
@@ -2804,11 +2820,11 @@ mod tests {
             .collect();
         assert_eq!(changed.len(), 2);
         assert_eq!(
-            text_of(&marked[changed[0]]),
+            line_text(&marked[changed[0]]),
             format!("{CURRENT_MATCH_MARKER}{:<13} {SORT_ROW}", "s")
         );
         assert_eq!(
-            text_of(&marked[changed[1]]),
+            line_text(&marked[changed[1]]),
             format!(
                 "{MATCH_MARKER}{:<13} Start a new run: name it, edit it, check it, launch it",
                 "s"
@@ -2912,7 +2928,7 @@ mod tests {
             let entries = help_entries(&lines);
             assert!(!entries.is_empty());
             for e in &entries {
-                let text = text_of(&lines[e.first]);
+                let text = line_text(&lines[e.first]);
                 assert_eq!(text.chars().nth(15), Some(' '), "label overflows: {text:?}");
                 let label: String = text.chars().skip(2).take(13).collect();
                 let label = label.trim();
@@ -2938,7 +2954,7 @@ mod tests {
         for word in NON_KEY_LABELS {
             assert!(
                 entries.iter().any(|e| {
-                    let t = text_of(&lines[e.first]);
+                    let t = line_text(&lines[e.first]);
                     let label: String = t.chars().skip(2).take(13).collect();
                     e.exempt && label.split_whitespace().next() == Some(word)
                 }),
@@ -2955,6 +2971,12 @@ mod tests {
             .expect("a title row")
             .trim()
             .to_string()
+    }
+
+    /// The entries of the authored body that list `key`, in body order.
+    fn matches_of(ctx: &AppContext, key: HelpKey) -> Vec<usize> {
+        let lines = help_lines(ctx.experimental);
+        matching_entries(&help_entries(&lines), key)
     }
 
     fn find_with(
@@ -2985,46 +3007,92 @@ mod tests {
             "v o A y x",
             "Owner block: run, open, acknowledge, copy or settle the selected group or check, as in the inbox (detail view)",
         );
-        for expected in ["x: 1/5", "x: 2/5", "x: 3/5", "x: 4/5", "x: 5/5", "x: 1/5"] {
+        let total = matches_of(&ctx, HelpKey::plain('x')).len();
+        assert!(total >= 2);
+        let mut found = Vec::new();
+        for n in 1..=total {
             let title = find_char(&mut screen, &mut ctx, 'x');
-            assert!(title.contains(expected), "{title}");
-            // The Config tab's `x` row comes first in the popup.
-            if expected == "x: 2/5" {
-                assert!(
-                    line_of(&screen).starts_with(&text_of(&owner_block)[..20]),
-                    "{}",
-                    line_of(&screen)
-                );
-            }
+            assert!(title.contains(&format!("x: {n}/{total} ")), "{title}");
+            found.push(line_of(&screen));
         }
+        assert!(
+            found
+                .iter()
+                .any(|l| line_text(&owner_block).starts_with(l.as_str())),
+            "{found:#?}"
+        );
+        found.dedup();
+        assert_eq!(found.len(), total, "each press moves to another row");
+        let title = find_char(&mut screen, &mut ctx, 'x');
+        assert!(title.contains(&format!("x: 1/{total} ")), "{title}");
         ctx.experimental = false;
+        let off = matches_of(&ctx, HelpKey::plain('x')).len();
+        assert!(off < total, "the Driver rows go with the flag");
         let mut screen = HelpScreen::new();
         let title = find_char(&mut screen, &mut ctx, 'x');
-        assert!(title.contains("x: 1/3"), "{title}");
+        assert!(title.contains(&format!("x: 1/{off} ")), "{title}");
     }
 
     #[test]
     fn case_matters_and_ranges_expand() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut ctx, _rx) = ctx_with_project(dir.path());
-        for (c, expected) in [
-            ('m', "m: 1/1"),
-            ('M', "M: 1/1"),
-            ('3', "3: 1/2"),
-            ('8', "8: 1/1"),
-            ('s', "s: 1/2"),
-            ('g', "g: 1/5"),
-            ('c', "c: 1/2"),
-            ('D', "D: 1/1"),
-        ] {
+        for c in ['m', 'M', '3', '8', 's', 'g', 'c', 'D'] {
+            let total = matches_of(&ctx, HelpKey::plain(c)).len();
+            assert!(total >= 1, "{c} has a row");
             let mut screen = HelpScreen::new();
             let title = find_char(&mut screen, &mut ctx, c);
-            assert!(title.contains(expected), "{c}: {title}");
+            assert!(title.contains(&format!("{c}: 1/{total} ")), "{c}: {title}");
         }
+        let lower = matches_of(&ctx, HelpKey::plain('m'));
+        let upper = matches_of(&ctx, HelpKey::plain('M'));
+        assert!(lower.iter().all(|e| !upper.contains(e)), "case matters");
         let mut screen = HelpScreen::new();
-        let title = find_char(&mut screen, &mut ctx, '3');
-        assert!(title.contains("3: 1/2"), "{title}");
+        find_char(&mut screen, &mut ctx, '3');
         assert!(line_of(&screen).contains("jump straight into a tab"));
+    }
+
+    /// The keys the detail view's tabs bind, each with the tab its row names.
+    #[test]
+    fn every_key_of_the_detail_tabs_is_found_under_its_tab() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
+        let (enter, space) = (KeyCode::Enter, KeyCode::Char(' '));
+        let c = KeyCode::Char;
+        let cases: Vec<(&str, Vec<KeyCode>)> = vec![
+            (
+                "Queue tab: ",
+                vec![c('a'), c('e'), c('d'), c('x'), c('J'), c('K'), enter, space],
+            ),
+            ("Sessions tab: ", vec![c('n'), enter]),
+            ("Git tab: ", vec![c('p'), enter]),
+            ("Docs tab: ", vec![c('e'), enter]),
+            ("Docs tab, Files: ", vec![c('g'), c('p')]),
+            (
+                "Config tab: ",
+                vec![c('/'), c('r'), c('a'), c('x'), c('g'), enter, space],
+            ),
+        ];
+        let mut missing = Vec::new();
+        for experimental in [true, false] {
+            ctx.experimental = experimental;
+            for (tab, keys) in &cases {
+                for &code in keys {
+                    let mut screen = HelpScreen::new();
+                    let total = matches_of(&ctx, HelpKey::of(code)).len();
+                    let found = (0..total).any(|_| {
+                        press(&mut screen, &mut ctx, code);
+                        let at = screen.current_line(experimental).expect("a match");
+                        let row = line_text(&screen.body(experimental)[at]);
+                        row.chars().skip(16).collect::<String>().starts_with(tab)
+                    });
+                    if !found {
+                        missing.push(format!("{tab}{code:?}"));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "keys without a row: {missing:#?}");
     }
 
     #[test]
@@ -3034,7 +3102,7 @@ mod tests {
         let plain = KeyModifiers::NONE;
         let cases: Vec<(KeyCode, &str)> = vec![
             (KeyCode::Char('9'), "no help entry for 9"),
-            (KeyCode::Char('n'), "no help entry for n"),
+            (KeyCode::Char('w'), "no help entry for w"),
             (KeyCode::Char('N'), "no help entry for N"),
             (KeyCode::F(5), "no help entry for F5"),
             (KeyCode::BackTab, "no help entry for Shift+Tab"),
@@ -3063,13 +3131,16 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut ctx, _rx) = ctx_with_project(dir.path());
         for (code, expected) in [
-            (KeyCode::Tab, "Tab: 1/1"),
-            (KeyCode::Char(' '), "Space: 1/4"),
-            (KeyCode::Left, "Left: 1/5"),
+            (KeyCode::Tab, "Tab"),
+            (KeyCode::Char(' '), "Space"),
+            (KeyCode::Left, "Left"),
         ] {
+            let total = matches_of(&ctx, HelpKey::of(code)).len();
+            assert!(total >= 1, "{expected} has a row");
             let mut screen = HelpScreen::new();
             let title = find_with(&mut screen, &mut ctx, code, KeyModifiers::NONE);
-            assert!(title.contains(expected), "{code:?}: {title}");
+            let expected = format!("{expected}: 1/{total} ");
+            assert!(title.contains(&expected), "{code:?}: {title}");
         }
     }
 
@@ -3116,11 +3187,13 @@ mod tests {
             visible_height: 20,
         });
         let title = find_char(&mut screen, &mut ctx, 'g');
-        assert!(title.contains("g: 5/5"), "{title}");
+        let count = matches_of(&ctx, HelpKey::plain('g')).len();
+        assert!(count >= 2);
+        assert!(title.contains(&format!("g: {count}/{count} ")), "{title}");
         assert!(line_of(&screen).contains("Go to the project"));
         let mut screen = HelpScreen::new();
         let title = find_char(&mut screen, &mut ctx, 'g');
-        assert!(title.contains("g: 1/5"), "{title}");
+        assert!(title.contains(&format!("g: 1/{count} ")), "{title}");
         assert!(line_of(&screen).contains("move the phase cursor"));
     }
 

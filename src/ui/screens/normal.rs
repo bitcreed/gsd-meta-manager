@@ -243,6 +243,8 @@ struct BadgeInputs {
 /// OBS-02 asks for. The rank-3 arm stays because this function is pure over its
 /// inputs: a caller passing a narrower predicate still gets the shipped v1.4
 /// badge, and deleting the arm would make that impossible without noticing.
+/// The external-job arm is superseded in the same way: `needs_human` counts a
+/// waiting external job too, so the help's legend lists neither badge.
 fn alias_badge(inputs: BadgeInputs) -> Option<AliasBadge> {
     let BadgeInputs {
         needs_human,
@@ -2389,6 +2391,38 @@ mod tests {
             no_active_session_status("alpha"),
             "No active Claude or Codex session for alpha"
         );
+    }
+
+    /// A paused project and one waiting on an external job both wait on a human, at
+    /// the root and in a workstream, so the badges of the two causes never show.
+    #[test]
+    fn a_paused_or_externally_waiting_project_shows_the_needs_human_badge() {
+        let set: [fn(&mut ProjectState); 2] =
+            [|s| s.paused = true, |s| s.external_job_waiting = true];
+        for (cause, set) in set.into_iter().enumerate() {
+            for in_workstream in [false, true] {
+                let mut ctx = ctx_with_aliases(&["alpha"]);
+                let mut state = ProjectState::default();
+                if in_workstream {
+                    let mut inner = ProjectState::default();
+                    set(&mut inner);
+                    state.workstreams = vec![crate::state_reader::workstreams::WorkstreamState {
+                        name: "ws".to_string(),
+                        active: false,
+                        state: inner,
+                        claim: None,
+                    }];
+                } else {
+                    set(&mut state);
+                }
+                ctx.project_states.insert("alpha".to_string(), state);
+                assert_eq!(
+                    row_badge(&ctx, "alpha"),
+                    Some(NEEDS_HUMAN_BADGE),
+                    "cause {cause}, in_workstream={in_workstream}"
+                );
+            }
+        }
     }
 
     #[test]
