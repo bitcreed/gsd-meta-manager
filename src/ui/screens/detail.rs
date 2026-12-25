@@ -1817,7 +1817,8 @@ impl DetailScreen {
     ///   sub-view, through [`switch_to_sub_view`] — an index would name only
     ///   the Docs tab, D-B04); on a build phase it explains
     ///   that the phase is a planned placeholder with no Phases entry, and on
-    ///   a shipped phase that it shipped in an earlier milestone; on a
+    ///   a shipped phase that it shipped in an earlier milestone, on a
+    ///   phase that only a linked worktree holds that it is not merged; on a
     ///   GSD phase it opens the Phases tab with that phase selected — the
     ///   index found by `phase_key`, the tab by [`tab_index`], never a literal
     ///   (T-24-15).
@@ -1907,7 +1908,16 @@ impl DetailScreen {
                 "Phase {} shipped in an earlier milestone — it has no Phases entry",
                 shown_phase(state, &shipped.number)
             )),
-            None => ScreenAction::None,
+            // What no roadmap of the project lists was found on a linked worktree.
+            None => {
+                ScreenAction::SetStatusMessage(match model.phases.iter().find(|p| p.key == key) {
+                    Some(p) if p.status == roadmap_graph::PhaseStatus::Unmerged => format!(
+                        "Phase {} exists only on a worktree: merge it to open it here",
+                        shown(&p.id)
+                    ),
+                    _ => format!("Phase {} has no Phases entry", shown(&key)),
+                })
+            }
         }
     }
 
@@ -31548,6 +31558,46 @@ mod tests {
         assert!(!model.start_now.iter().any(|&u| model.phases[u].id == "13"));
         let none = roadmap_model_for(&fixture_state("sentriq"), None, false, None);
         assert_eq!(phase_row_ids(&none), ["9", "10", "11", "12"]);
+    }
+
+    #[test]
+    fn enter_on_a_worktree_only_phase_says_where_it_is() {
+        use crate::agents::worktree_phases::{WorktreePhase, WorktreeStage};
+        for (id, named) in [("13", "13"), ("13-x\u{1b}[31m", "13-x")] {
+            let mut ctx = test_ctx();
+            ctx.project_states
+                .insert(TEST_ALIAS.to_string(), fixture_state("sentriq"));
+            let view = AgentView {
+                worktree_phases: vec![WorktreePhase {
+                    id: id.to_string(),
+                    name: Untrusted::from_untrusted_source("new-work".to_string()),
+                    stage: WorktreeStage::Researched,
+                    plans_done: 0,
+                    plans_total: 0,
+                    worktree: std::path::PathBuf::from("/x"),
+                    short_ref: Untrusted::from_untrusted_source("a8f61b1".to_string()),
+                    state: crate::agents::unmerged::UnmergedState::AwaitingMerge,
+                }],
+                ..AgentView::default()
+            };
+            ctx.agent_views.insert(TEST_ALIAS.to_string(), view);
+            ctx.detail_sub_view_per_project
+                .insert(TEST_ALIAS.to_string(), DetailSubView::RoadmapViz);
+            let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+            let key = crate::state_reader::phase_num::phase_key(id);
+            cache.roadmap_cursor = Some(roadmap_graph::CursorTarget::Phase(key));
+
+            let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+            let action = screen.handle_key(KeyCode::Enter, KeyModifiers::NONE, &mut ctx);
+            let ScreenAction::SetStatusMessage(said) = action else {
+                panic!("Enter gave no answer for {id:?}");
+            };
+            assert!(said.starts_with(&format!("Phase {named}")), "{said}");
+            assert!(said.contains("only on a worktree"), "{said}");
+            assert!(!said.contains('\u{1b}'), "{said:?}");
+            let view = &ctx.detail_sub_view_per_project[TEST_ALIAS];
+            assert_eq!(*view, DetailSubView::RoadmapViz);
+        }
     }
 
     #[test]
