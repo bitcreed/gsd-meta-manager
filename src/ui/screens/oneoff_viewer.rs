@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use super::detail::fit_cells;
 use super::oneoff::{CutKey, OneoffScreen};
 use super::owner_file_view::wrap_line;
 use super::{AppContext, Screen, ScreenAction};
@@ -252,11 +253,6 @@ impl OneoffViewerScreen {
         self.top = down.min(self.bottom(stream));
     }
 
-    fn live(&self, ctx: &AppContext) -> bool {
-        self.stream(ctx)
-            .is_some_and(|s| s.info.live == LiveState::Running)
-    }
-
     fn soft_key(&mut self, code: KeyCode, ctx: &mut AppContext) -> ScreenAction {
         let Some(buffer) = self.soft_input.as_mut() else {
             return ScreenAction::None;
@@ -351,6 +347,47 @@ impl OneoffViewerScreen {
     }
 }
 
+impl OneoffViewerScreen {
+    /// The footer: an open input, else what the last key could not do, else what became
+    /// of a request (`ctx.status_message`), else the keys. The two messages wrap to at
+    /// most `max` rows; an input and the keys take one.
+    fn footer(&self, stream: &OneoffStream, ctx: &AppContext, max: usize) -> Vec<Line<'static>> {
+        let dim = Style::default().fg(Color::DarkGray);
+        let asks = Style::default().fg(Color::Yellow);
+        if let Some(typed) = &self.soft_input {
+            let after = self.soft_error.as_deref().map_or_else(
+                || "   Enter set   Esc cancel".to_owned(),
+                |e| format!("   {}", shown(e)),
+            );
+            return vec![Line::from(vec![
+                Span::styled("soft cap USD (empty clears)> ", asks),
+                Span::raw(shown(typed)),
+                Span::raw("_"),
+                Span::styled(after, dim),
+            ])];
+        }
+        if let Some(typed) = &self.composer {
+            return vec![Line::from(vec![
+                Span::styled("message> ", asks),
+                Span::raw(shown(typed)),
+                Span::raw("_"),
+                Span::styled("   Enter send   Esc cancel", dim),
+            ])];
+        }
+        let status = ctx.status_message.as_ref().map(|(message, _)| message);
+        if let Some(message) = self.notice.as_ref().or(status) {
+            return message_rows(message, self.width.get(), max);
+        }
+        let follow = if self.follow { "[following] " } else { "" };
+        let keys = if stream.attempt.is_some() {
+            "PgUp/PgDn j/k scroll · f follow · G end · x stop · X kill · z pause · u resume · Esc close"
+        } else {
+            "PgUp/PgDn j/k scroll · f follow · G end · i message · b soft cap · x stop · X kill · z pause · u resume · Esc close"
+        };
+        vec![Line::from(Span::styled(format!("{follow}{keys}"), dim))]
+    }
+}
+
 impl Drop for OneoffViewerScreen {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
@@ -360,13 +397,38 @@ impl Drop for OneoffViewerScreen {
 crate::ui::screens::adjudicate_screen!(
     OneoffViewerScreen,
     crate::ui::screens::RENDERS_ATTACKER_INFLUENCED_IDENTITY,
-    "Draws the run id, the registry key, the rate-limit words and every rendered stream \
-     line (agent-written text), all through render_for_terminal. Fixture states: a hostile \
-     run id and hostile stream lines, and the composer holding a hostile typed message.",
+    "Draws the run id, the registry key, the rate-limit words, the status message and every \
+     rendered stream line (agent-written text), all through render_for_terminal. Fixture \
+     states: a hostile run id and hostile stream lines, the composer holding a hostile \
+     typed message, and a hostile status message in the footer.",
 );
 
 /// What `i` and `b` say on a conflict-resolver stream (quick 261103-hx7, I-18).
 pub const RESOLVER_NOTICE: &str = "not available for a resolver session";
+
+/// Why the run takes no message and no soft cap right now, or `None` when it does.
+fn input_refusal(live: LiveState) -> Option<&'static str> {
+    match live {
+        LiveState::Running => None,
+        LiveState::Preparing => Some("the run is still starting"),
+        LiveState::Finished | LiveState::Crashed | LiveState::Unknown => Some("run is not live"),
+    }
+}
+
+/// `text` escaped and wrapped at `width` in at most `max` rows; the last one ends in an
+/// ellipsis when text is left.
+fn message_rows(text: &str, width: usize, max: usize) -> Vec<Line<'static>> {
+    let style = Style::default().fg(Color::Yellow);
+    let mut rows = wrap_line(&Line::from(Span::styled(shown(text), style)), width);
+    let max = max.max(1);
+    if rows.len() > max {
+        rows.truncate(max);
+        if let Some(last) = rows.last_mut() {
+            *last = Line::from(Span::styled(fit_cells(&format!("{last}…"), width), style));
+        }
+    }
+    rows
+}
 
 /// `text` escaped, on one line.
 fn shown(text: &str) -> String {
@@ -497,20 +559,14 @@ impl Screen for OneoffViewerScreen {
             KeyCode::Char('i' | 'b') if stream.attempt.is_some() => {
                 self.notice = Some(RESOLVER_NOTICE.to_owned());
             }
-            KeyCode::Char('i') => {
-                if self.live(ctx) {
-                    self.composer = Some(String::new());
-                } else {
-                    self.notice = Some("run is not live".to_owned());
-                }
-            }
-            KeyCode::Char('b') => {
-                if self.live(ctx) {
-                    self.soft_input = Some(String::new());
-                } else {
-                    self.notice = Some("run is not live".to_owned());
-                }
-            }
+            KeyCode::Char('i') => match input_refusal(stream.info.live) {
+                None => self.composer = Some(String::new()),
+                Some(why) => self.notice = Some(why.to_owned()),
+            },
+            KeyCode::Char('b') => match input_refusal(stream.info.live) {
+                None => self.soft_input = Some(String::new()),
+                Some(why) => self.notice = Some(why.to_owned()),
+            },
             _ => {}
         }
         ScreenAction::None
@@ -522,17 +578,14 @@ impl Screen for OneoffViewerScreen {
         let block = Block::default().borders(Borders::ALL).title(title);
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let dim = Style::default().fg(Color::DarkGray);
         let Some(stream) = self.stream(ctx) else {
             frame.render_widget(Paragraph::new("Loading the run's stream..."), inner);
             return;
         };
 
         let state = match stream.info.live {
-            LiveState::Running | LiveState::Preparing => "live",
-            LiveState::Finished => "finished",
-            LiveState::Crashed => "crashed",
-            LiveState::Unknown => "unknown",
+            LiveState::Running => "live",
+            other => other.as_str(),
         };
         let (kind, elapsed) = match stream.attempt {
             Some(n) => (
@@ -562,12 +615,14 @@ impl Screen for OneoffViewerScreen {
                 stream.info.live.may_be_live() || !stream.meter.exact,
             )))),
         ];
-        let footer_rows = 1_u16;
+        self.width.set(usize::from(inner.width).max(1));
         let head_rows = header.len() as u16;
+        // A message may take the body's rows, but never the last one.
+        let spare = usize::from(inner.height.saturating_sub(head_rows + 1));
+        let footer = self.footer(stream, ctx, spare.min(MAX_MESSAGE_ROWS));
+        let footer_rows = footer.len() as u16;
         let body_rows = inner.height.saturating_sub(head_rows + footer_rows);
         self.height.set(usize::from(body_rows).max(1));
-
-        self.width.set(usize::from(inner.width).max(1));
 
         let RowPos { mut line, row } = self.effective_top(stream);
         let mut skip = row;
@@ -579,43 +634,6 @@ impl Screen for OneoffViewerScreen {
         }
         body.truncate(usize::from(body_rows));
 
-        let hint = match (&self.composer, &self.notice) {
-            _ if self.soft_input.is_some() => Line::from(vec![
-                Span::styled(
-                    "soft cap USD (empty clears)> ",
-                    Style::default().fg(Color::Yellow),
-                ),
-                Span::raw(shown(self.soft_input.as_deref().unwrap_or(""))),
-                Span::raw("_"),
-                Span::styled(
-                    self.soft_error.as_deref().map_or_else(
-                        || "   Enter set   Esc cancel".to_owned(),
-                        |e| format!("   {}", shown(e)),
-                    ),
-                    dim,
-                ),
-            ]),
-            (Some(buffer), _) => Line::from(vec![
-                Span::styled("message> ", Style::default().fg(Color::Yellow)),
-                Span::raw(shown(buffer)),
-                Span::raw("_"),
-                Span::styled("   Enter send   Esc cancel", dim),
-            ]),
-            (None, Some(notice)) => Line::from(Span::styled(
-                shown(notice),
-                Style::default().fg(Color::Yellow),
-            )),
-            (None, None) => {
-                let follow = if self.follow { "[following] " } else { "" };
-                let keys = if stream.attempt.is_some() {
-                    "PgUp/PgDn j/k scroll · f follow · G end · x stop · X kill · z pause · u resume · Esc close"
-                } else {
-                    "PgUp/PgDn j/k scroll · f follow · G end · i message · b soft cap · x stop · X kill · z pause · u resume · Esc close"
-                };
-                Line::from(Span::styled(format!("{follow}{keys}"), dim))
-            }
-        };
-
         let mut rows: Vec<Line> = header.to_vec();
         rows.extend(body);
         frame.render_widget(
@@ -626,7 +644,7 @@ impl Screen for OneoffViewerScreen {
             },
         );
         frame.render_widget(
-            Paragraph::new(hint),
+            Paragraph::new(footer),
             Rect {
                 y: inner.y + inner.height.saturating_sub(footer_rows),
                 height: footer_rows.min(inner.height),
@@ -1279,5 +1297,74 @@ pub(crate) mod tests {
         key(&mut screen, &mut ctx, KeyCode::Char('k'));
         let up = body_of(&text(&screen, &ctx, 100, 20));
         assert_eq!(up[1..], body_of(&end)[..up.len() - 1], "one row up");
+    }
+
+    fn say(ctx: &mut AppContext, message: &str) {
+        ctx.status_message = Some((message.to_owned(), std::time::Instant::now()));
+    }
+
+    #[test]
+    fn a_status_message_is_drawn_in_the_footer() {
+        let (mut ctx, mut screen) = viewer_over("oneoff-x", numbered(60), LiveState::Running);
+        let sent = "Not sent to demo: the run has ended";
+        say(&mut ctx, sent);
+        let drawn = text(&screen, &ctx, 100, 20);
+        assert!(drawn.contains(sent), "{drawn}");
+        assert!(drawn.contains("line 59"), "the newest line stays: {drawn}");
+        // An open input and a notice of the screen itself come first.
+        key(&mut screen, &mut ctx, KeyCode::Char('i'));
+        let drawn = text(&screen, &ctx, 100, 20);
+        assert!(
+            drawn.contains("message> ") && !drawn.contains(sent),
+            "{drawn}"
+        );
+        key(&mut screen, &mut ctx, KeyCode::Esc);
+        key(&mut screen, &mut ctx, KeyCode::Char('u'));
+        let drawn = text(&screen, &ctx, 100, 20);
+        assert!(
+            drawn.contains("not in the run list") && !drawn.contains(sent),
+            "{drawn}"
+        );
+        // Without a message the keys come back.
+        ctx.status_message = None;
+        key(&mut screen, &mut ctx, KeyCode::Char('j'));
+        assert!(text(&screen, &ctx, 100, 20).contains("f follow"));
+    }
+
+    #[test]
+    fn a_long_status_message_wraps_and_a_hostile_one_is_escaped() {
+        let (mut ctx, screen) = viewer_over("oneoff-x", numbered(60), LiveState::Running);
+        let message = format!("{} the-end", "word ".repeat(28).trim_end());
+        assert!(message.len() >= 145, "{}", message.len());
+        say(&mut ctx, &message);
+        let drawn = text(&screen, &ctx, 80, 20);
+        assert!(drawn.contains("the-end"), "{drawn}");
+        assert!(drawn.contains("line 59"), "{drawn}");
+        // More than three rows end in an ellipsis, and the body keeps a row.
+        say(&mut ctx, &"word ".repeat(200));
+        for height in [20, 6] {
+            let drawn = text(&screen, &ctx, 80, height);
+            assert!(drawn.contains('…'), "{drawn}");
+            assert!(drawn.contains("line 59"), "{drawn}");
+        }
+        assert_eq!(
+            text(&screen, &ctx, 80, 20).matches("word word").count(),
+            3 * 7
+        );
+        say(&mut ctx, "evil\u{1b}[31m\u{202e}txt");
+        let drawn = text(&screen, &ctx, 80, 20);
+        assert!(!drawn.contains(['\u{1b}', '\u{202e}']), "{drawn:?}");
+    }
+
+    #[test]
+    fn a_preparing_run_says_so() {
+        let (mut ctx, mut screen) = viewer_over("oneoff-x", numbered(3), LiveState::Preparing);
+        assert!(text(&screen, &ctx, 100, 20).contains("oneoff-x  preparing"));
+        for k in ['i', 'b'] {
+            key(&mut screen, &mut ctx, KeyCode::Char(k));
+            assert!(screen.composer.is_none() && screen.soft_input.is_none());
+            let drawn = text(&screen, &ctx, 100, 20);
+            assert!(drawn.contains("the run is still starting"), "{k}: {drawn}");
+        }
     }
 }

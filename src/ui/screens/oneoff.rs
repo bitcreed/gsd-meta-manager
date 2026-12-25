@@ -17,6 +17,7 @@
 
 use std::cell::Cell;
 
+use super::detail::fit_cells;
 use super::text_prompt::edit_text;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
@@ -1345,10 +1346,11 @@ crate::ui::screens::adjudicate_screen!(
     "Draws the registry key in every title, the pending todos' titles and file names \
      (repository text), the typed task, the model, the run list (run ids, report headlines), \
      one run's report fields (agent-written), SUMMARY path, conflicted file names and \
-     land-failure reason, and the merge diff's lines (agent-written file contents), all \
-     through render_for_terminal. Fixture states: picker with hostile todo titles, input \
-     with a typed task, confirm with hostile text, list with hostile runs, result with a \
-     hostile report and a resolved landing, diff with hostile lines.",
+     land-failure reason, the merge diff's lines (agent-written file contents) and the \
+     status message on the diff's border, all through render_for_terminal. Fixture states: \
+     picker with hostile todo titles, input with a typed task, confirm with hostile text, \
+     list with hostile runs, result with a hostile report and a resolved landing, diff with \
+     hostile lines and a hostile status message.",
 );
 
 impl Screen for OneoffScreen {
@@ -1386,10 +1388,14 @@ impl Screen for OneoffScreen {
             self.diff_height.set(rows);
             let (title, body) = self.body(ctx, rows);
             frame.render_widget(Clear, popup);
-            frame.render_widget(
-                Paragraph::new(body).block(Block::default().borders(Borders::ALL).title(title)),
-                popup,
-            );
+            let mut block = Block::default().borders(Borders::ALL).title(title);
+            if let Some((message, _)) = &ctx.status_message {
+                // The popup covers the rows that draw it elsewhere: an export that failed
+                // is said on the border, where it takes no row of the diff.
+                let width = usize::from(popup.width.saturating_sub(2));
+                block = block.title_bottom(fit_cells(&format!(" {} ", shown(message)), width));
+            }
+            frame.render_widget(Paragraph::new(body).block(block), popup);
             return;
         }
         let width = area.width.saturating_sub(4).min(100);
@@ -2120,6 +2126,27 @@ pub(crate) mod tests {
             lines,
             ["Landed:    already in main (contained by 0123456789ab)"]
         );
+    }
+
+    #[test]
+    fn the_diff_popup_draws_the_status_message_on_its_bottom_border() {
+        let (mut ctx, mut screen) = list_over(three_runs());
+        key(&mut screen, &mut ctx, KeyCode::Char('j'));
+        key(&mut screen, &mut ctx, KeyCode::Char('j'));
+        key(&mut screen, &mut ctx, KeyCode::Char('d'));
+        assert!(matches!(screen.mode, OneoffMode::Diff { .. }));
+        let bottom = |text: String| text.lines().last().unwrap_or_default().to_owned();
+        ctx.status_message = None;
+        let quiet = bottom(render_text(&screen, &ctx));
+        assert!(quiet.contains(&"─".repeat(100)), "{quiet}");
+        ctx.status_message = Some((
+            format!("merge diff export failed: a\u{1b}[2J{}", "x".repeat(300)),
+            std::time::Instant::now(),
+        ));
+        let failed = bottom(render_text(&screen, &ctx));
+        assert!(failed.contains("merge diff export failed: a"), "{failed}");
+        assert!(!failed.contains('\u{1b}'), "{failed:?}");
+        assert!(failed.contains("…┘"), "cut inside the border: {failed}");
     }
 
     #[test]

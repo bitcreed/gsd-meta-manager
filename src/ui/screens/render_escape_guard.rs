@@ -3317,6 +3317,10 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                     format!("truncated — 1 more file, ~2 more lines {identity}"),
                 ]),
             ));
+            diff_ctx.status_message = Some((
+                format!("merge diff export failed: {identity}"),
+                std::time::Instant::now(),
+            ));
             states.push(one_state("merge diff", diff_ctx, Box::new(diff)));
             let mut error_ctx = probe_ctx(identity);
             seed(identity, &mut error_ctx);
@@ -3332,8 +3336,8 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             states
         }),
 
-        // The one-off live viewer (quick 261103-gt1): the identity is the run id, a ring
-        // line and, in a second state, the typed message in the composer.
+        // The one-off live viewer: the identity is the run id, a ring line and, in one
+        // state each, the typed message in the composer and the status message.
         "OneoffViewerScreen" => Some(|identity| {
             use super::oneoff_viewer::tests::seed;
             use crossterm::event::{KeyCode, KeyModifiers};
@@ -3342,12 +3346,19 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             let mut viewer_ctx = probe_ctx(identity);
             let viewer = seed(&mut viewer_ctx, identity, identity, lines.clone(), live);
             let mut composer_ctx = probe_ctx(identity);
-            let mut composing = seed(&mut composer_ctx, identity, identity, lines, live);
+            let mut composing = seed(&mut composer_ctx, identity, identity, lines.clone(), live);
             composing.handle_key(KeyCode::Char('i'), KeyModifiers::NONE, &mut composer_ctx);
             for ch in identity.chars() {
                 composing.handle_key(KeyCode::Char(ch), KeyModifiers::NONE, &mut composer_ctx);
             }
+            let mut status_ctx = probe_ctx(identity);
+            let told = seed(&mut status_ctx, identity, identity, lines, live);
+            status_ctx.status_message = Some((
+                format!("Not sent to {identity}: {identity}"),
+                std::time::Instant::now(),
+            ));
             vec![
+                one_state("status message", status_ctx, Box::new(told)),
                 one_state("viewer", viewer_ctx, Box::new(viewer)),
                 one_state("composer", composer_ctx, Box::new(composing)),
             ]
