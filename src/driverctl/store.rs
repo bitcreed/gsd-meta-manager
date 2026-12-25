@@ -461,6 +461,19 @@ fn header_safe(value: &str) -> String {
     cleaned.trim().to_owned()
 }
 
+/// A status reason that fits one LOG header: as it is when it is valid, else cleaned
+/// with [`header_safe`], and never empty.
+fn clean_reason(reason: &str) -> String {
+    log::one_line("reason", Some(reason), 200).unwrap_or_else(|_| {
+        let cleaned = header_safe(reason);
+        if cleaned.is_empty() {
+            "unspecified".to_owned()
+        } else {
+            cleaned
+        }
+    })
+}
+
 /// A string array out of `state.extra`, for the frontmatter projection. A value that
 /// is not an array is treated as absent; non-string items are skipped.
 fn extra_string_list(state: &RunState, key: &str) -> Option<Vec<String>> {
@@ -604,16 +617,7 @@ pub fn frontmatter_for(state: &RunState, direction: &DirectionInfo) -> DriverFro
             .get(EXTRA_SANDBOX)
             .and_then(Value::as_str)
             .map(str::to_owned),
-        sandbox_missing: state
-            .extra
-            .get(EXTRA_SANDBOX_MISSING)
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_owned))
-                    .collect()
-            }),
+        sandbox_missing: extra_string_list(state, EXTRA_SANDBOX_MISSING),
         prompt_version: state
             .extra
             .get(EXTRA_PROMPT_VERSION)
@@ -1421,14 +1425,7 @@ impl RunStore {
         if self.state.ended_by_driver && self.state.status.is_terminal() {
             return Ok(TerminalOutcome::KeptDriverEnd);
         }
-        let reason = log::one_line("reason", Some(reason), 200).unwrap_or_else(|_| {
-            let cleaned = header_safe(reason);
-            if cleaned.is_empty() {
-                "unspecified".to_owned()
-            } else {
-                cleaned
-            }
-        });
+        let reason = clean_reason(reason);
         let mut next = self.state.clone();
         next.status = status.run_status();
         next.status_reason = Some(reason.clone());
@@ -1522,9 +1519,9 @@ impl RunStore {
     ///
     /// Launcher-side only. A name that is a typed [`RunState`] field is refused
     /// with [`StoreError::Io`], so this cannot be used to write `status`, `caps`,
-    /// `launches` or any other state the store owns through its own methods. The
-    /// frontmatter does not depend on `extra`, so it is regenerated on the
-    /// heartbeat schedule only.
+    /// `launches` or any other state the store owns through its own methods. A key
+    /// the frontmatter shows, such as `planted` or `inference_requests`, appears there
+    /// at the next regeneration, because this write follows the heartbeat schedule.
     pub fn set_launcher_key(&mut self, key: &'static str, value: Value) -> Result<(), StoreError> {
         if RUN_STATE_FIELDS.contains(&key) {
             return Err(StoreError::Io {
@@ -1693,14 +1690,7 @@ impl RunStore {
     /// Writes no LOG line (the caller logs the refusal with its own fields).
     /// Launcher-side only.
     pub fn park_after_push(&mut self, reason: &str) -> Result<(), StoreError> {
-        let reason = log::one_line("reason", Some(reason), 200).unwrap_or_else(|_| {
-            let cleaned = header_safe(reason);
-            if cleaned.is_empty() {
-                "unspecified".to_owned()
-            } else {
-                cleaned
-            }
-        });
+        let reason = clean_reason(reason);
         let mut next = self.state.clone();
         if !parked_by_push(&next) {
             next.extra.insert(

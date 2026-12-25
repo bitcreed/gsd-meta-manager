@@ -1,7 +1,7 @@
 //! `driverctl serve`: the standalone socket server over the library [`RunStore`]
 //! (Phase 27, plan 27-06; DCTL-01, D-03, D-20, D-21, D-26).
 //!
-//! This module is Linux-only (the store's frontmatter splice is). The server is
+//! This module is built for Linux and macOS, like the store. The server is
 //! synchronous: std threads for connections and the ticker, plus ONE thread that
 //! hosts a current-thread tokio runtime for nothing but the signal wait. No
 //! `async fn` here calls a blocking function.
