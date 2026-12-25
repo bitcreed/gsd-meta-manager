@@ -274,8 +274,9 @@ crate::ui::screens::adjudicate_screen!(
     "Paints the inbox or the detail view behind a footer that lists the candidate \
      phases (roadmap phase names and backlog slugs read out of `.planning/`), the \
      target (a phase token or a check number) and the phase number the owner typed, \
-     all through `shown`. Fixture states: the hostile identity as candidate number \
-     and name, as the target and as the typed entry.",
+     all through `shown`. Fixture states: the hostile identity in the candidate \
+     names and in the target, once with a typed number and once with a refused \
+     entry.",
 );
 
 impl Screen for SettlePhaseScreen {

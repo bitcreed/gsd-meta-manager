@@ -422,41 +422,6 @@ const IMPL_TAIL: &str = " for ";
 const ADJ_HEAD: &str = "RenderAdj";
 const ADJ_MID: &str = "udicated";
 
-/// **The adjudication reasons that DO use a forbidden verdict word, pinned by
-/// screen and by token** (WR-03, 21-30) — a DISCLOSURE, not a pardon.
-///
-/// `(screen type name, the token it uses, why it is not fixed here)`.
-///
-/// WR-03's step is to MEASURE before asserting, and the measurement found one:
-/// `NormalScreen`'s reason ends *"`row_badge`'s lookup keys off the RAW alias
-/// while the cell beside it is escaped — the worked example of the split."*
-/// That is the finding WR-03 predicts, and it is recorded here rather than
-/// smoothed away by narrowing the check.
-///
-/// **It is not fixed in this plan because `src/ui/screens/normal.rs` is not this
-/// plan's file** — it is 21-29's, merged in wave 1, and this plan's prohibitions
-/// fence the screen files. Rewriting a reason there would be a wave-fence
-/// violation to make a number look right.
-///
-/// **Failure direction: under-detection, ONE screen and ONE token wide, and
-/// LOUD in both other directions.** The entry pins the exact token, so a
-/// SECOND forbidden word in the same reason still goes red; every other screen
-/// is unexempted; and if the reason is ever rewritten the entry reports itself
-/// STALE on every run, so it cannot quietly outlive its subject.
-///
-/// **What would remove it:** one clause rewritten in `normal.rs`'s
-/// `adjudicate_screen!` reason to name the split by provenance — *"`row_badge`'s
-/// lookup keys off the RAW alias while the cell beside it goes through
-/// `render_for_terminal`"* — owned by whoever next edits that file.
-const REASON_VERDICT_EXEMPTIONS: &[(&str, &str, &str)] = &[(
-    "NormalScreen",
-    "escaped",
-    "the status-footer split's worked example: \"`row_badge`'s lookup keys off \
-     the RAW alias while the cell beside it is escaped\". src/ui/screens/normal.rs \
-     is 21-29's file and outside 21-30's fence; the repair is to name the split \
-     by provenance (`render_for_terminal`) rather than by verdict.",
-)];
-
 /// How the macro's OWN definition site is recognised — **structurally, not by
 /// path and line**.
 ///
@@ -2596,12 +2561,9 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             let detail = build(
                 &mut over_detail,
                 AckHost::Detail(identity.to_string()),
-                // The typed entry takes only ASCII digits, letters and dots: the
-                // identity's ASCII part is what survives.
-                &identity
-                    .chars()
-                    .filter(char::is_ascii_digit)
-                    .collect::<String>(),
+                // The field takes digits, letters and dots only, so nothing hostile can be
+                // typed. This state is there for the drawn entry.
+                "12a",
                 false,
             );
             let mut refused_ctx = probe_ctx(identity);
@@ -3697,6 +3659,7 @@ const TEXT_ENTRY_STATES: &[(&str, &str)] = &[
     ("OneoffScreen", "task input"),
     ("OneoffViewerScreen", "composer"),
     ("SettlePhaseScreen", "refused entry with its error row"),
+    ("SettlePhaseScreen", "typed entry over the detail view"),
 ];
 
 fn expects_text(name: &str, label: &str) -> bool {
@@ -4184,47 +4147,15 @@ mod tests {
                  adjudication is a disposition with no argument behind it."
             );
             let found = forbidden_tokens(reason);
-            let exempted = REASON_VERDICT_EXEMPTIONS
-                .iter()
-                .find(|(screen, _, _)| screen == name);
-            match exempted {
-                Some((_, token, why)) => {
-                    // A SATISFIED exemption is REPORTED, not made red — the
-                    // `WAVE_PENDING` idiom 21-29 established. A red here would
-                    // break the tree for a bookkeeping reason the moment the
-                    // reason is finally rewritten.
-                    if found.is_empty() {
-                        println!(
-                            "STALE REASON EXEMPTION: {name} ({path}) no longer \
-                             uses a verdict word, so the exemption shields \
-                             nothing and must be removed. Its recorded reason \
-                             was: {why}"
-                        );
-                    } else {
-                        assert_eq!(
-                            found,
-                            vec![token.to_string()],
-                            "{name} ({path}) is exempted for the token \
-                             {token:?} only, and it now uses {found:?}. An \
-                             exemption widened by drift is an exemption nobody \
-                             decided. Reason: {reason:?}"
-                        );
-                        println!(
-                            "KNOWN REASON VIOLATION (exempt, disclosed): {name} \
-                             ({path}) uses {token:?} — {why}"
-                        );
-                    }
-                }
-                None => assert!(
-                    found.is_empty(),
-                    "{name} ({path})'s adjudication reason uses {found:?} as a \
-                     whole word, which its own doc forbids: the reason must say \
-                     WHICH values the screen draws and WHERE THEIR BYTES COME \
-                     FROM, never that they are escaped or safe. A verdict tells \
-                     the next reader not to look; a provenance tells them where \
-                     to look. Reason: {reason:?}"
-                ),
-            }
+            assert!(
+                found.is_empty(),
+                "{name} ({path})'s adjudication reason uses {found:?} as a \
+                 whole word, which its own doc forbids: the reason must say \
+                 WHICH values the screen draws and WHERE THEIR BYTES COME \
+                 FROM, never that they are escaped or safe. A verdict tells \
+                 the next reader not to look; a provenance tells them where \
+                 to look. Reason: {reason:?}"
+            );
 
             // The MEASUREMENT this control was written to make, printed rather
             // than only asserted, so a `--nocapture` run is the record.
