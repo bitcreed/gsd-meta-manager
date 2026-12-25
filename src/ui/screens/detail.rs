@@ -4981,10 +4981,6 @@ impl Screen for DetailScreen {
             }
         }
 
-        // The Waves-pane level (quick 260926-2l4, D-01, [inferred I-5]).
-        // AFTER the tab-bar block, BEFORE the main match: while the pane has
-        // the keyboard, no phase-list arm is reachable. Pane focus means
-        // nothing off the Phases tab, so any other tab resets it.
         // The Config scope-strip level (quick 260929-g9u, D-01, D-02). AFTER
         // both Config intercepts, so an arrow typed into a value or the filter
         // is still text; BEFORE the main match, so `←`/`→` here switch the
@@ -4998,6 +4994,10 @@ impl Screen for DetailScreen {
             }
         }
 
+        // The Waves-pane level (quick 260926-2l4, D-01, [inferred I-5]).
+        // AFTER the tab-bar block, BEFORE the main match: while the pane has
+        // the keyboard, no phase-list arm is reachable. Pane focus means
+        // nothing off the Phases tab, so any other tab resets it.
         if self.focus == DetailFocus::Pane {
             if current_view != DetailSubView::Pipeline {
                 self.focus = DetailFocus::Content;
@@ -11297,10 +11297,11 @@ fn waves_default_cursor(model: &WavesModel, rows: &[WavesRow]) -> usize {
         .unwrap_or(0)
 }
 
-/// The row index the cursor `c` rests on ([inferred I-6]). When its target has
-/// vanished — a refresh, or a fold — it falls to the row that now covers it
-/// (its wave's header or merged row), else to the first row at or after it,
-/// else to the last row. `None` (no cursor yet) lands per
+/// The row index the cursor `c` rests on ([inferred I-6]). When a fold hides its
+/// target, it falls to the row that now covers it (its wave's header or merged
+/// row), else to the first row at or after it, else to the last row. A target
+/// that is no longer in the model lands on the first row. `None` (no cursor yet)
+/// lands per
 /// [`waves_default_cursor`].
 fn waves_cursor_index(
     model: &WavesModel,
@@ -11314,8 +11315,8 @@ fn waves_cursor_index(
     if let Some(found) = rows.iter().position(|row| row.answers_to(c, model)) {
         return found;
     }
-    // The (wave index, plan index) the lost target had, to find what is at or
-    // after it. A plan that left the model entirely orders by its stem.
+    // The (wave index, plan index) of the hidden target, to find what is at or
+    // after it. `None` when the model no longer holds it.
     let key: Option<(usize, usize)> = match c {
         WavesCursor::Plan(id) => model.wave_of(id).map(|wi| {
             let pi = model.waves[wi]
