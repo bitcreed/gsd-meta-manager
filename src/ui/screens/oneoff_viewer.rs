@@ -498,7 +498,6 @@ impl Screen for OneoffViewerScreen {
             // at the landing when it is not live but its landing runs.
             KeyCode::Char('x' | 'X' | 'z') => {
                 let key = CutKey::from_key(code).unwrap_or(CutKey::Stop);
-                let live = matches!(stream.info.live, LiveState::Running | LiveState::Preparing);
                 let landing_runs = ctx
                     .view_cache
                     .get(&self.alias)
@@ -508,17 +507,22 @@ impl Screen for OneoffViewerScreen {
                             .find(|v| v.record.run_id == stream.run_id)
                     })
                     .is_some_and(|v| v.landing);
-                let target_landing = stream.attempt.is_some() || (!live && landing_runs);
-                if target_landing || live {
-                    let (command, prompt) = key.ask(&stream.run_id, target_landing);
-                    return ScreenAction::Push(Box::new(OneoffScreen::ask_for(
-                        self.alias.clone(),
-                        stream.run_id.clone(),
-                        command,
-                        prompt,
-                    )));
+                let judged = if stream.attempt.is_some() {
+                    Ok(key.ask(&stream.run_id, true))
+                } else {
+                    key.judge(&stream.run_id, stream.info.live, landing_runs)
+                };
+                match judged {
+                    Ok((command, prompt)) => {
+                        return ScreenAction::Push(Box::new(OneoffScreen::ask_for(
+                            self.alias.clone(),
+                            stream.run_id.clone(),
+                            command,
+                            prompt,
+                        )));
+                    }
+                    Err(refusal) => self.notice = Some(refusal),
                 }
-                self.notice = Some(key.refusal(&stream.run_id));
             }
             // klf C-01, I-16: `u` resumes a paused, stopped or killed run, or retries its
             // paused landing; the same question the run list asks.
@@ -857,6 +861,35 @@ pub(crate) mod tests {
         // The keys are named while there is room for them.
         screen.composer = Some("short".to_owned());
         assert!(text(&screen, &ctx, 100, 20).contains("short_   Enter send   Esc cancel"));
+    }
+
+    #[test]
+    fn a_run_whose_state_could_not_be_read_is_not_called_not_running() {
+        let (mut ctx, mut screen) = viewer_over("oneoff-x", numbered(3), LiveState::Unknown);
+        for code in ['x', 'X', 'z'] {
+            let action = key(&mut screen, &mut ctx, KeyCode::Char(code));
+            assert!(matches!(action, ScreenAction::None), "{code}");
+            assert_eq!(
+                screen.notice.as_deref(),
+                Some("The state of oneoff-x could not be read; try again or use task stop")
+            );
+        }
+        let mut view = crate::ui::screens::oneoff::tests::finished_view("x");
+        view.record.run_id = "oneoff-x".to_owned();
+        view.live = LiveState::Unknown;
+        view.landing = true;
+        ctx.view_cache.get_mut(ALIAS).unwrap().oneoff_runs = vec![view];
+        for code in ['x', 'X', 'z'] {
+            let action = key(&mut screen, &mut ctx, KeyCode::Char(code));
+            let ScreenAction::Push(asked) = action else {
+                panic!("{code} asks about the landing");
+            };
+            let (rows, _) = crate::ui::screens::tests::drawn(asked.as_ref(), &ctx);
+            assert!(
+                rows.join("").contains("the landing of oneoff-x"),
+                "{rows:#?}"
+            );
+        }
     }
 
     #[test]

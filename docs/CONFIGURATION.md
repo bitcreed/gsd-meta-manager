@@ -211,7 +211,7 @@ each of those asks first, and a merge is refused while a landing of the same run
 already in progress. The same three keys work in the run's summary and in both live
 views (the run's and its resolver's); on a run that is not live but whose landing is
 running they act on the landing's conflict resolver instead, and the confirmation says
-so. `u` resumes a paused, stopped or killed run (it asks `b` to start from its branch
+so. When the state of a run could not be read, they say that instead of asking. `u` resumes a paused, stopped or killed run (it asks `b` to start from its branch
 or `M` to merge the checkout's branch in first; Esc cancels), or, on a run whose landing
 was paused, asks the merge question again to retry it. While the live view's message or
 soft-cap input is open these keys are typed text. A run an agent resolved a merge for is marked

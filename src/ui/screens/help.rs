@@ -619,7 +619,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
             ),
             row(
                 "T",
-                "One-off runs: j/k select, Enter details; m merge, p push, D discard, x stop (TERM, then KILL), X kill now, z pause, u resume (b from its branch, M merge master first), e SUMMARY, d merge diff (o: full diff in $EDITOR)",
+                "One-off runs: j/k select, Enter details; m merge, p push, D discard, x stop (TERM, then KILL), X kill now, z pause, u resume (b from its branch, M merge checkout's branch first), e SUMMARY, d merge diff (o: full diff in $EDITOR)",
             ),
             row(
                 "v",
@@ -2221,7 +2221,7 @@ mod tests {
             ),
             (
                 "T",
-                "One-off runs: j/k select, Enter details; m merge, p push, D discard, x stop (TERM, then KILL), X kill now, z pause, u resume (b from its branch, M merge master first), e SUMMARY, d merge diff (o: full diff in $EDITOR)",
+                "One-off runs: j/k select, Enter details; m merge, p push, D discard, x stop (TERM, then KILL), X kill now, z pause, u resume (b from its branch, M merge checkout's branch first), e SUMMARY, d merge diff (o: full diff in $EDITOR)",
             ),
             (
                 "v",

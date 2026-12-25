@@ -230,13 +230,28 @@ impl CutKey {
         }
     }
 
-    /// The refusal when the run is neither live nor being landed.
-    pub fn refusal(self, run_id: &str) -> String {
-        format!(
-            "One-off {} is not running, so there is nothing to {}.",
-            shown(run_id),
-            self.word()
-        )
+    /// What the key does on a run in state `live` (`landing`: it is being landed): the
+    /// command with its question, or why nothing is asked. A live run is asked about
+    /// first, then its landing. A state that could not be read is not called finished.
+    pub fn judge(
+        self,
+        run_id: &str,
+        live: LiveState,
+        landing: bool,
+    ) -> Result<(OneoffCommand, Vec<String>), String> {
+        match live {
+            LiveState::Running | LiveState::Preparing => Ok(self.ask(run_id, false)),
+            _ if landing => Ok(self.ask(run_id, true)),
+            LiveState::Unknown => Err(format!(
+                "The state of {} could not be read; try again or use task stop",
+                shown(run_id)
+            )),
+            LiveState::Finished | LiveState::Crashed => Err(format!(
+                "One-off {} is not running, so there is nothing to {}.",
+                shown(run_id),
+                self.word()
+            )),
+        }
     }
 }
 
@@ -649,13 +664,12 @@ impl OneoffScreen {
             // landing is running asks about its landing (I-16).
             KeyCode::Char('x' | 'X' | 'z') => {
                 let key = CutKey::from_key(code).unwrap_or(CutKey::Stop);
-                let live = matches!(view.live, LiveState::Running | LiveState::Preparing);
-                if live || view.landing {
-                    let (command, prompt) = key.ask(&run_id, !live);
-                    self.mode = ask(command, prompt);
-                    ScreenAction::None
-                } else {
-                    message(ctx, key.refusal(&run_id))
+                match key.judge(&run_id, view.live, view.landing) {
+                    Ok((command, prompt)) => {
+                        self.mode = ask(command, prompt);
+                        ScreenAction::None
+                    }
+                    Err(refusal) => message(ctx, refusal),
                 }
             }
             _ => ScreenAction::None,
@@ -998,7 +1012,7 @@ impl OneoffScreen {
                              (conflicts are resolved by a sandboxed agent)",
                         ),
                     ],
-                    hint: "b branch   M merge master first   Esc cancel",
+                    hint: "b branch   M merge checkout's branch first   Esc cancel",
                 }
             }
             OneoffMode::Diff { scroll } => {
@@ -1976,6 +1990,39 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn a_run_whose_state_could_not_be_read_is_not_called_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, mut rx) = ctx_with_project(dir.path());
+        for (landing, asks) in [(false, false), (true, true)] {
+            let mut view = finished_view("x");
+            view.live = LiveState::Unknown;
+            view.landing = landing;
+            set_runs(&mut ctx, vec![view]);
+            for code in ['x', 'X', 'z'] {
+                ctx.status_message = None;
+                let mut screen = OneoffScreen::list(ALIAS.to_owned());
+                key(&mut screen, &mut ctx, KeyCode::Char(code));
+                if asks {
+                    let OneoffMode::Ask { prompt, .. } = &screen.mode else {
+                        panic!("{code}: {:?}", screen.mode);
+                    };
+                    assert!(prompt[0].contains("landing"), "{prompt:?}");
+                } else {
+                    assert_eq!(screen.mode, OneoffMode::List);
+                    let message = ctx.status_message.take().expect("a message").0;
+                    assert_eq!(
+                        message,
+                        format!(
+                            "The state of {MIDDLE} could not be read; try again or use task stop"
+                        )
+                    );
+                }
+                assert!(rx.try_recv().is_err(), "{code} sends nothing by itself");
+            }
+        }
+    }
+
     fn key(screen: &mut OneoffScreen, ctx: &mut AppContext, code: KeyCode) -> ScreenAction {
         screen.handle_key(code, KeyModifiers::NONE, ctx)
     }
@@ -2341,7 +2388,7 @@ pub(crate) mod tests {
             key(&mut screen, &mut ctx, KeyCode::Char('j'));
             key(&mut screen, &mut ctx, KeyCode::Char('u'));
             assert!(matches!(screen.mode, OneoffMode::ResumeAsk { .. }));
-            assert!(render_text(&screen, &ctx).contains("M merge master first"));
+            assert!(render_text(&screen, &ctx).contains("M merge checkout's branch first"));
             // Esc returns to the list.
             key(&mut screen, &mut ctx, KeyCode::Esc);
             assert_eq!(screen.mode, OneoffMode::List);
