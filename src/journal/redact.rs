@@ -4,14 +4,10 @@
 //! `src/ui/`. A retrofit would leave every log written before it lands
 //! unredacted forever, and the user will `cat` or attach that file.
 //!
-//! The seam was held by a type, not by discipline (D-22): the journal writer
-//! (deleted in Phase 31) accepted only [`RedactedLine`], whose sole constructor
-//! runs the redactor. What survives as a live control is [`redact`], which the
-//! launcher's push step routes captured child output through. The
-//! newtype has a private field, one crate-private accessor, and **implements no
-//! traits at all** — no conversion, no dereference, no display, and no
-//! test-only escape-hatch constructor. Each of those would reopen exactly the
-//! seam this type closes.
+//! **No type holds the seam.** A run's live output goes through [`redact`] and
+//! [`redact_value`] in `launcher::process`, and the push step passes the child
+//! output it captured through [`redact`]. Code that writes a child's output
+//! somewhere new has to call them itself.
 //!
 //! Three things about the pattern table are load-bearing and were settled by
 //! executing it rather than by reading it:
@@ -75,8 +71,6 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 use serde_json::{Map, Value};
-
-use super::MAX_EVENT_PAYLOAD_BYTES;
 
 /// What a rule in [`PARTS`] is for, and therefore which consumer reads it.
 ///
@@ -391,73 +385,6 @@ pub fn redact_value(v: &mut Value) {
     }
 }
 
-/// Truncate over-long string leaves at a character boundary (D-31).
-///
-/// Byte slicing (`&s[..max]`) **panics** on a multi-byte boundary, so the cut is
-/// found with `char_indices`. The marker mirrors the field shape of the
-/// retired executor's truncated-line event (`bytes`, `prefix`) so truncation is
-/// visible in the file rather than silent.
-fn cap_payload(v: &mut Value, max: usize) {
-    match v {
-        Value::String(s) => {
-            if s.len() > max {
-                let keep = s
-                    .char_indices()
-                    .map(|(i, c)| i + c.len_utf8())
-                    .take_while(|end| *end <= max)
-                    .last()
-                    .unwrap_or(0);
-                let removed = s.len() - keep;
-                s.truncate(keep);
-                s.push_str(&format!("…[truncated {removed} bytes]"));
-            }
-        }
-        Value::Array(a) => a.iter_mut().for_each(|item| cap_payload(item, max)),
-        Value::Object(m) => m.values_mut().for_each(|val| cap_payload(val, max)),
-        _ => {}
-    }
-}
-
-/// The only value the journal writer accepts (D-22).
-///
-/// Its sole constructor runs the redactor, the inner `String` is private, the
-/// accessor is crate-private, and the type implements no traits whatsoever.
-/// Together those mean there is **no compilable path from a bare `String` to a
-/// written journal line** — the compiler holds the seam, not a code review.
-///
-/// It is a capability-token type with no test escape hatch, deliberately: such
-/// a constructor would reopen exactly the seam the type exists to close. (The
-/// executor's capability token, which this was modelled on, went in
-/// Phase 31.)
-// `dead_code` (Phase 31, `[inferred - audit]`): the journal writer was this
-// type's only consumer and is deleted with the legacy run directory. The type
-// and its tests are kept, rather than deleted in a plan about the envelope guard,
-// because they pin the redact-then-cap-then-serialise order of the redactor.
-#[allow(dead_code)]
-pub struct RedactedLine(String);
-
-impl RedactedLine {
-    /// Redact, cap, then serialise — **in that order**, which is load-bearing.
-    ///
-    /// Capping *after* redacting is what stops a truncation boundary from
-    /// splitting a secret so that it no longer matches a pattern. Capping the
-    /// tree rather than the serialised string is what keeps the output valid
-    /// JSON. And `to_string` rather than its pretty variant is what keeps NDJSON
-    /// framing intact: pretty output emits embedded newlines and would break the
-    /// format outright.
-    pub fn new(mut v: Value) -> Self {
-        redact_value(&mut v);
-        cap_payload(&mut v, MAX_EVENT_PAYLOAD_BYTES);
-        RedactedLine(serde_json::to_string(&v).expect("a Value always serialises"))
-    }
-
-    /// The redacted line, without its newline.
-    #[allow(dead_code)]
-    pub(crate) fn as_line(&self) -> &str {
-        &self.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -740,62 +667,23 @@ mod tests {
 
     #[test]
     fn a_payload_with_embedded_newlines_still_serialises_to_one_line() {
-        let value = serde_json::json!({
+        let mut value = serde_json::json!({
             "kind": "exec_event",
             "text": "line one\nline two\r\n{\"kind\":\"forged\",\"seq\":99}\n",
         });
-        let line = RedactedLine::new(value);
+        redact_value(&mut value);
+        let line = serde_json::to_string(&value).expect("serialises");
 
         assert!(
-            !line.as_line().contains('\n'),
+            !line.contains('\n'),
             "a raw newline in the line would forge a second NDJSON record"
         );
-        assert!(!line.as_line().contains('\r'));
+        assert!(!line.contains('\r'));
         assert!(
-            line.as_line().contains("\\n"),
+            line.contains("\\n"),
             "the newline must survive as an escape inside the string"
         );
-        serde_json::from_str::<Value>(line.as_line()).expect("still valid JSON");
-    }
-
-    #[test]
-    fn an_oversize_payload_is_truncated_on_a_char_boundary_with_a_marker() {
-        // A three-byte character, so the cap lands mid-character: 8192 is not a
-        // multiple of 3. A naive byte slice here panics.
-        let char_bytes = "€".len();
-        assert_eq!(char_bytes, 3);
-        assert_ne!(MAX_EVENT_PAYLOAD_BYTES % char_bytes, 0);
-
-        let original = "€".repeat(4_000);
-        let original_len = original.len();
-        let mut value = serde_json::json!({ "text": original });
-        cap_payload(&mut value, MAX_EVENT_PAYLOAD_BYTES);
-
-        let text = value["text"].as_str().expect("still a string leaf");
-        let kept = MAX_EVENT_PAYLOAD_BYTES - (MAX_EVENT_PAYLOAD_BYTES % char_bytes);
-        let removed = original_len - kept;
-        let marker = format!("…[truncated {removed} bytes]");
-
-        assert!(
-            text.ends_with(&marker),
-            "got tail: {:?}",
-            &text[text.len() - 40..]
-        );
-        assert!(
-            text.len() <= MAX_EVENT_PAYLOAD_BYTES + marker.len(),
-            "at most the cap plus the marker, got {}",
-            text.len()
-        );
-        assert!(
-            text.starts_with('€'),
-            "the truncation must land on a character boundary"
-        );
-        assert_eq!(text.chars().next(), Some('€'));
-
-        // And the capped tree still serialises to one valid line.
-        let line = RedactedLine::new(serde_json::json!({ "text": "€".repeat(4_000) }));
-        serde_json::from_str::<Value>(line.as_line()).expect("valid JSON");
-        assert!(line.as_line().contains("truncated"));
+        serde_json::from_str::<Value>(&line).expect("still valid JSON");
     }
 
     #[test]
@@ -941,15 +829,16 @@ mod tests {
     }
 
     #[test]
-    fn the_only_constructor_redacts_before_it_serialises() {
-        let value = serde_json::json!({
+    fn a_key_in_a_payload_is_gone_once_it_is_serialised() {
+        let mut value = serde_json::json!({
             "text": "key sk-ant-api03-AbCdEf012345_-XyZ end",
         });
-        let line = RedactedLine::new(value);
-        assert!(!line.as_line().contains("sk-ant-api03"));
-        assert!(line.as_line().contains("[REDACTED:anthropic-key]"));
+        redact_value(&mut value);
+        let line = serde_json::to_string(&value).expect("serialises");
+        assert!(!line.contains("sk-ant-api03"));
+        assert!(line.contains("[REDACTED:anthropic-key]"));
         assert!(
-            serde_json::from_str::<Value>(line.as_line()).is_ok(),
+            serde_json::from_str::<Value>(&line).is_ok(),
             "every produced line must reparse as JSON"
         );
     }

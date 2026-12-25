@@ -236,8 +236,7 @@ fn spawn_with(
 ///   31-08 / WR-05 rule from [`last_line_of_tail`]).
 /// * A line that parses as JSON is redacted by tree walk ([`redact_value`], which
 ///   cannot produce invalid JSON, so the outcome reader sees the same `result`,
-///   `rate_limit_event` and OAuth-revoked marker). `RedactedLine::new` is not used:
-///   it truncates string leaves.
+///   `rate_limit_event` and OAuth-revoked marker). No string leaf is truncated.
 /// * Any other line is redacted as text.
 /// * A line over [`MAX_STREAM_LINE`] is discarded through its next `\n` and
 ///   [`OVERLONG_STREAM_NOTE`] is written in its place, never a fragment.

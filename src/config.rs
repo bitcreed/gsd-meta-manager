@@ -764,8 +764,8 @@ mod tests {
 }"#;
 
     /// A real pre-Phase-21 `config.json`, byte for byte: an opt-in carrying the
-    /// legacy `claude_md_digest` with the `fnv1a64:` prefix `journal::argv_digest`
-    /// actually emits, and **no** `prompt_inputs` key at all.
+    /// legacy `claude_md_digest` with the `fnv1a64:` prefix that version wrote, and
+    /// **no** `prompt_inputs` key at all.
     ///
     /// **A byte literal, never a serialised `Config`.** The same distinction
     /// [`PRE_PHASE_17_CONFIG`] and [`PRE_PHASE_19_CONFIG`] record: round-tripping
