@@ -165,6 +165,10 @@ pub(crate) fn control_re() -> &'static Regex {
     })
 }
 
+/// The words a `- control:` line may hold, in the order the steering chooser lists
+/// them.
+pub const CONTROL_WORDS: [&str; 3] = ["run", "pause", "stop"];
+
 /// The hold a `control` word asks for: `Some("pause")` or `Some("stop")` for those
 /// words in any letter case and with surrounding whitespace, else `None`.
 ///
