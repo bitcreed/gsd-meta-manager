@@ -1198,7 +1198,9 @@ fn auth_relaunch(
         Err(e) => {
             let reason = match e {
                 AuthError::Expiring { .. } => {
-                    "auth: host token expires within 5 minutes; refresh the host login".to_owned()
+                    "auth: host token has expired or expires within 5 minutes; refresh the \
+                     host login"
+                        .to_owned()
                 }
                 other => format!("auth: {other}"),
             };

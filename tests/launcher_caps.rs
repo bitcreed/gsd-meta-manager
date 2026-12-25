@@ -758,7 +758,7 @@ fn a_host_token_about_to_expire_is_not_relaunched_with() {
     assert_eq!(state["status"], "parked");
     assert_eq!(
         state["status_reason"],
-        "auth: host token expires within 5 minutes; refresh the host login"
+        "auth: host token has expired or expires within 5 minutes; refresh the host login"
     );
     assert_eq!(launch_lines(&fx.log()), 1, "{}", fx.log());
 }

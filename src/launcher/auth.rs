@@ -92,7 +92,8 @@ pub enum AuthError {
     Missing,
     /// The stored token file is not a private regular file of this user.
     Unsafe { detail: String },
-    /// The host token has too little life left.
+    /// The host token has too little life left, or none: `minutes_left` is negative
+    /// for one that has expired, and 0 on both sides of the expiry.
     Expiring { minutes_left: i64 },
     /// A file that does not hold what it should.
     Malformed { detail: String },
@@ -110,11 +111,21 @@ impl std::fmt::Display for AuthError {
                  (or sign in to Claude Code on this host)",
             ),
             AuthError::Unsafe { detail } => write!(f, "refusing the stored token: {detail}"),
-            AuthError::Expiring { minutes_left } => write!(
-                f,
-                "the host access token expires in {minutes_left} min; run any host `claude` \
-                 command to refresh it, or run `gsd-meta-manager driver auth setup`"
-            ),
+            AuthError::Expiring { minutes_left } => {
+                f.write_str("the host access token ")?;
+                let age = minutes_left.unsigned_abs();
+                match minutes_left {
+                    1.. => write!(f, "expires in {minutes_left} min")?,
+                    0 => f.write_str("has less than a minute left")?,
+                    _ if age < 120 => write!(f, "expired {age} min ago")?,
+                    _ if age < 48 * 60 => write!(f, "expired {} h ago", age / 60)?,
+                    _ => write!(f, "expired {} d ago", age / (24 * 60))?,
+                }
+                f.write_str(
+                    "; run any host `claude` command to refresh it, or run \
+                     `gsd-meta-manager driver auth setup`",
+                )
+            }
             AuthError::Malformed { detail } => write!(f, "unusable token source: {detail}"),
             AuthError::Io { detail } => write!(f, "token file fault: {detail}"),
             AuthError::Invalid { detail } => {
@@ -510,6 +521,26 @@ mod tests {
     fn the_token_source_posture_words_are_setup_token_and_host_token() {
         assert_eq!(TokenSource::Stored.posture(), "setup-token");
         assert_eq!(TokenSource::Host.posture(), "host-token");
+    }
+
+    #[test]
+    fn an_expired_host_token_is_called_expired() {
+        for (minutes_left, says) in [
+            (4, "expires in 4 min"),
+            (0, "has less than a minute left"),
+            (-1, "expired 1 min ago"),
+            (-119, "expired 119 min ago"),
+            (-437, "expired 7 h ago"),
+            (-4320, "expired 3 d ago"),
+        ] {
+            assert_eq!(
+                AuthError::Expiring { minutes_left }.to_string(),
+                format!(
+                    "the host access token {says}; run any host `claude` command to refresh \
+                     it, or run `gsd-meta-manager driver auth setup`"
+                )
+            );
+        }
     }
 
     fn now() -> DateTime<Utc> {
