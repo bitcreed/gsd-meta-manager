@@ -14,11 +14,9 @@
 //! parsing: no strict unknown-field rejection (forbidden everywhere under this
 //! source tree, and grepped for), no panicking accessor, and no `unwrap` on a
 //! wire field. `status` and `rateLimitType` are matched as `&str` with an
-//! explicit fallback arm that carries the observed value, following
-//! `src/executor/stream_json.rs:14-18` and the retired executor's outcome module: this
-//! CLI shipped **three** new `rateLimitType` values on one version line
-//! (`seven_day_opus`, `seven_day_sonnet`, `seven_day_overage_included`), and a
-//! typed parse pinned at the version this repository's captures were taken from
+//! explicit fallback arm that carries the observed value: this CLI shipped
+//! **three** new `rateLimitType` values on one version line (`seven_day_opus`,
+//! `seven_day_sonnet`, `seven_day_overage_included`), and a typed parse pinned at the version this repository's captures were taken from
 //! would have lost all three while a string match with a fallback loses none.
 //!
 //! **A rate limit is read from the structured transport and never from the
@@ -346,7 +344,6 @@ pub fn park_detail(window: &QuotaWindow, resets_at: Option<DateTime<Utc>>) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::stream_json::{parse_line, Envelope, StreamMessage};
     use serde_json::json;
 
     /// The committed capture carrying `status: "allowed"` on a fully successful
@@ -367,19 +364,12 @@ mod tests {
         line.contains(r#""type":"rate_limit_event""#)
     }
 
-    /// Every `rate_limit_event` payload in `transcript`, through the shipped
-    /// parser rather than through a second reader written for the test.
+    /// Every `rate_limit_event` line of `transcript`, as the launcher retains it.
     fn events(transcript: &str) -> Vec<Value> {
         transcript
             .lines()
-            .filter(|line| !line.trim().is_empty())
-            .filter_map(|line| match parse_line(line) {
-                Envelope::Parsed {
-                    msg: StreamMessage::RateLimitEvent(value),
-                    ..
-                } => Some(value),
-                _ => None,
-            })
+            .map(|line| serde_json::from_str::<Value>(line).expect("a transcript line is JSON"))
+            .filter(|value| value["type"] == "rate_limit_event")
             .collect()
     }
 
@@ -878,7 +868,7 @@ mod tests {
     );
 
     #[test]
-    fn every_line_of_the_synthesised_fixture_parses_through_the_shipped_parser() {
+    fn every_line_of_the_synthesised_fixture_is_a_json_object_with_a_type() {
         let lines: Vec<&str> = T09.lines().collect();
         assert!(
             lines.len() >= 4,
@@ -889,14 +879,13 @@ mod tests {
         );
 
         for (index, line) in lines.iter().enumerate() {
-            match parse_line(line) {
-                Envelope::Parsed { .. } => {}
-                other => panic!(
-                    "line {} of the synthesised fixture did not parse, so the fixture \
-                     does not match the wire it claims to: {other:?}",
-                    index + 1
-                ),
-            }
+            let value: Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("line {} of the fixture is not JSON: {e}", index + 1));
+            assert!(
+                value.get("type").is_some_and(Value::is_string),
+                "line {} of the fixture is no message of the wire it claims to match: {value}",
+                index + 1
+            );
         }
     }
 

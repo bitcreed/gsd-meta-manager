@@ -233,7 +233,7 @@ src/
   driverctl/           -- driver control channel (store, serve, protocol, stop guard)
   driver_templates/    -- DIRECTION.md / LOG.md templates and lint
   envelope/            -- credential-shape scan and evidence ledger
-  executor/, journal/  -- stream-json executor; journal reader and redaction
+  journal/             -- log tail, redaction, change classifier, digests
   launcher/            -- sandboxed launch: bwrap/systemd scope, egress server, auth, push
   oneoff/              -- one-off task runs: launch, runtime, merge/land, resolver, cancel, resume
   state_reader/        -- .planning/ file parsers (STATE.md, ROADMAP.md, queue, backlog, ...)

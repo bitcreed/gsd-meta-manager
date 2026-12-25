@@ -21,7 +21,6 @@ pub mod driver_templates;
 pub mod driverctl;
 pub mod envelope;
 pub mod error;
-pub mod executor;
 /// The `GSDMM_EXPERIMENTAL_FEATURES` startup flag (quick task 260917-fko, D1).
 pub mod experimental;
 /// The `inbox` document: the owner's open items across projects as schema v1 JSON (Phase 34).
