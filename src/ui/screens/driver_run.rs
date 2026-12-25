@@ -488,8 +488,8 @@ pub fn run_marker_class(entry: &DriverRunEntry, now: SystemTime) -> Option<Marke
     let view = entry.1.as_ref().ok()?;
     let fm = &view.frontmatter;
     match &view.derived {
-        // `AsWritten(Crashed)` is the launcher's own record; `launcher_marker` only
-        // lets it through for the most recent run (a terminal status).
+        // `AsWritten(Crashed)` is the launcher's own record, a terminal status, which
+        // `launcher_marker` lets through only for the first and the last updated run.
         DerivedStatus::Crashed { .. } | DerivedStatus::AsWritten(RunStatus::Crashed) => {
             Some(MarkerClass::Crashed)
         }
@@ -513,18 +513,42 @@ pub fn run_marker_class(entry: &DriverRunEntry, now: SystemTime) -> Option<Marke
     }
 }
 
+/// The index of the readable run with the newest `updated_at`; the first of equal ones.
+/// A stamp that does not parse never counts.
+fn last_updated(entries: &[DriverRunEntry]) -> Option<usize> {
+    let mut newest: Option<(usize, f64)> = None;
+    for (index, (_, entry)) in entries.iter().enumerate() {
+        let Some(at) = entry
+            .as_ref()
+            .ok()
+            .and_then(|view| crate::driverctl::log::epoch_seconds(&view.frontmatter.updated_at))
+        else {
+            continue;
+        };
+        if newest.is_none_or(|(_, best)| at > best) {
+            newest = Some((index, at));
+        }
+    }
+    newest.map(|(index, _)| index)
+}
+
 /// Reduce a project's newest-first run listing to its [`LauncherMarker`] (D-12).
 ///
 /// The runs considered are every run whose **written** status is not terminal, plus
-/// the most recent run (`entries[0]`), so an older run that is still going is not
-/// hidden behind a newer finished one. The class is the maximum by precedence;
-/// `any_live` is true when any considered run derives `AsWritten(Running | Starting)`.
-/// An empty listing is no class. Pure: the lock probes already happened in the listing.
+/// the first run (`entries[0]`) and the run with the newest `updated_at`
+/// ([`last_updated`]), so an older run that is still going, or was launched again, is
+/// not hidden behind a newer finished one. `updated_at` moves with every write and is
+/// text a run can write, so it only ever adds a run and never takes the first one out.
+/// The class is the maximum by precedence; `any_live` is true when any considered run
+/// derives `AsWritten(Running | Starting)`. An empty listing is no class. Pure: the
+/// lock probes already happened in the listing.
 pub fn launcher_marker(entries: &[DriverRunEntry], now: SystemTime) -> LauncherMarker {
     let mut marker = LauncherMarker::default();
+    let updated = last_updated(entries);
     for (index, entry) in entries.iter().enumerate() {
         let Ok(view) = &entry.1 else { continue };
-        if index != 0 && view.frontmatter.status.is_terminal() {
+        let recent = index == 0 || Some(index) == updated;
+        if !recent && view.frontmatter.status.is_terminal() {
             continue;
         }
         if is_live(&view.derived) {
@@ -800,8 +824,9 @@ fn connection_row(conn: &Connection, now: SystemTime, width: usize) -> Line<'sta
     clip_line(Line::from(text), width)
 }
 
-/// The connected section: its rule, at most [`CONNECTED_MAX_ROWS`] rows then `… {k}
-/// more`, or `(none recorded)` for an empty list.
+/// The connected section: its rule, at most [`CONNECTED_MAX_ROWS`] rows, the latest
+/// connection first, then `… {k} more` for the older ones, or `(none recorded)` for an
+/// empty list.
 pub fn connected_section(
     fm: &DriverFrontmatter,
     now: SystemTime,
@@ -813,7 +838,7 @@ pub fn connected_section(
 /// [`connected_section`] in at most `rows` lines (the rule counts). With room for
 /// everything it is the full section; with less, `… {k} more` takes the last line and
 /// the connections before it shrink to fit; with room for the rule and one line, it
-/// shows the first connection alone. `rows` below 2 would be a bare rule, which the
+/// shows the latest connection alone. `rows` below 2 would be a bare rule, which the
 /// tiers never allot (D-29).
 pub fn connected_section_fit(
     fm: &DriverFrontmatter,
@@ -837,7 +862,7 @@ pub fn connected_section_fit(
     } else {
         (1, false)
     };
-    for conn in fm.connected.iter().take(shown) {
+    for conn in fm.connected.iter().rev().take(shown) {
         lines.push(connection_row(conn, now, width));
     }
     if more {
@@ -5313,36 +5338,37 @@ mod tests {
 
     #[test]
     fn connections_list_three_rows_then_a_more_row_and_omit_absent_fields() {
-        let conn =
-            |role: &str, pid: Option<u32>| crate::state_reader::driver_frontmatter::Connection {
-                role: role.into(),
-                state: "connected".into(),
-                pid,
-                ..Default::default()
-            };
+        let conn = |role: &str, state: &str, pid: Option<u32>| Connection {
+            role: role.into(),
+            state: state.into(),
+            pid,
+            ..Default::default()
+        };
+        // Two retained drivers of earlier launches, then the current launch.
         let fm = fm_with_caps(|fm| {
             fm.connected = vec![
-                conn("launcher", Some(11)),
-                conn("driver", None),
-                conn("driver", Some(33)),
-                conn("driver", Some(44)),
+                conn("driver", "lost", Some(33)),
+                conn("driver", "lost", Some(44)),
+                conn("launcher", "connected", Some(11)),
+                conn("driver", "connected", None),
             ];
-            fm.connected[1].model = Some("opus".into());
-            fm.connected[1].session_id = Some("1f83d5f6-8bee-4f7c".into());
-            fm.connected[1].last_heartbeat = Some(stamp_ago(65));
-            fm.connected[1].scope_unit = Some("unit.scope".into());
+            fm.connected[3].model = Some("opus".into());
+            fm.connected[3].session_id = Some("1f83d5f6-8bee-4f7c".into());
+            fm.connected[3].last_heartbeat = Some(stamp_ago(65));
+            fm.connected[3].scope_unit = Some("unit.scope".into());
         });
         let text: Vec<String> = connected_section(&fm, SystemTime::now(), 100)
             .iter()
             .map(text_of)
             .collect();
         assert!(text[0].starts_with("\u{2500}\u{2500} connected "));
-        assert_eq!(text[1].trim_end(), "  launcher  connected     pid 11");
         assert_eq!(
-            text[2].trim_end(),
-            "  driver    connected     opus  hb 1:05  unit.scope  1f83d5f6"
+            text[1].trim_end(),
+            "  driver    connected     opus  hb 1:05  unit.scope  1f83d5f6",
+            "the current driver comes first"
         );
-        assert_eq!(text[3].trim_end(), "  driver    connected     pid 33");
+        assert_eq!(text[2].trim_end(), "  launcher  connected     pid 11");
+        assert_eq!(text[3].trim_end(), "  driver    lost          pid 44");
         assert_eq!(text[4].trim(), "\u{2026} 1 more");
         assert_eq!(text.len(), 5, "three rows and the more row: {text:#?}");
 
@@ -6374,6 +6400,48 @@ mod tests {
         );
     }
 
+    /// A finished or parked run whose last write was `ago_secs` ago.
+    fn ended(id: &str, status: RunStatus, ago_secs: u64) -> DriverRunEntry {
+        let mut run = marker_run(id, status.clone(), DerivedStatus::AsWritten(status));
+        run.1.as_mut().expect("readable").frontmatter.updated_at = stamp_ago(ago_secs);
+        run
+    }
+
+    #[test]
+    fn launcher_marker_a_relaunched_older_run_that_parks_is_flagged() {
+        let marker = launcher_marker(
+            &[
+                ended("20261021-zebra", RunStatus::Done, 7200),
+                ended("20261020-alpha", RunStatus::Parked, 60),
+            ],
+            SystemTime::now(),
+        );
+        assert_eq!(marker.class, Some(MarkerClass::Parked));
+        assert!(marker.needs_attention());
+    }
+
+    #[test]
+    fn launcher_marker_a_later_write_to_an_old_run_does_not_hide_a_parked_one() {
+        let marker = launcher_marker(
+            &[
+                ended("20261021-zebra", RunStatus::Parked, 7200),
+                ended("20261020-alpha", RunStatus::Done, 60),
+            ],
+            SystemTime::now(),
+        );
+        assert_eq!(marker.class, Some(MarkerClass::Parked));
+        assert!(marker.needs_attention());
+
+        // A stamp that does not parse is never the newest.
+        let mut torn = ended("20261019-torn", RunStatus::Parked, 0);
+        torn.1.as_mut().expect("readable").frontmatter.updated_at = "tomorrow".to_owned();
+        let done = ended("20261021-zebra", RunStatus::Done, 7200);
+        assert_eq!(
+            launcher_marker(&[done, torn], SystemTime::now()),
+            LauncherMarker::default()
+        );
+    }
+
     #[test]
     fn launcher_marker_any_live_follows_running_and_starting_only() {
         let now = SystemTime::now();
@@ -7075,12 +7143,14 @@ mod tests {
             let extra = fm.connected[0].clone();
             fm.connected.push(extra);
         }
+        fm.connected[4].role = "latest".to_owned();
         let now = SystemTime::now();
         let lines = text_lines(&connected_section_fit(&fm, now, 80, 3));
         assert_eq!(lines.len(), 3, "{lines:#?}");
         assert!(lines[2].contains("4 more"), "{lines:#?}");
         let lines = text_lines(&connected_section_fit(&fm, now, 80, 2));
         assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(lines[1].contains("latest"), "{lines:#?}");
         let full = text_lines(&connected_section_fit(&fm, now, 80, usize::MAX));
         assert_eq!(full.len(), 1 + CONNECTED_MAX_ROWS + 1);
     }
