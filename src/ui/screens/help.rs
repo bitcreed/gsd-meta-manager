@@ -2238,8 +2238,8 @@ mod tests {
     #[test]
     fn the_driver_run_states_legend_names_every_run_status_with_its_glyph() {
         use crate::ui::screens::driver_run::{
-            GLYPH_RUN_CRASHED, GLYPH_RUN_DONE, GLYPH_RUN_LIVE, GLYPH_RUN_PARKED, GLYPH_RUN_UNKNOWN,
-            GLYPH_RUN_UNLAUNCHED, RUN_STATES_LEGEND,
+            GLYPH_RUN_CRASHED, GLYPH_RUN_DONE, GLYPH_RUN_LIVE, GLYPH_RUN_PARKED, GLYPH_RUN_STALE,
+            GLYPH_RUN_UNKNOWN, GLYPH_RUN_UNLAUNCHED, RUN_STATES_LEGEND,
         };
         let text = body_with(true);
         assert!(
@@ -2256,6 +2256,7 @@ mod tests {
         // The rows the failing and the waiting states live on, by glyph and word.
         for (glyph, word) in [
             (GLYPH_RUN_LIVE, "running"),
+            (GLYPH_RUN_STALE, "stale"),
             (GLYPH_RUN_CRASHED, "crashed"),
             (GLYPH_RUN_UNKNOWN, "liveness unknown"),
             (GLYPH_RUN_UNLAUNCHED, "not launched"),

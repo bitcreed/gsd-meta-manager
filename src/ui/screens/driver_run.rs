@@ -2974,7 +2974,7 @@ pub fn driver_keys(ctx: &AppContext, alias: &str) -> DriverKeys {
 /// One row of the `Driver Run States` help legend per UI-SPEC run status: the glyph
 /// (a fixed constant), the detail word, and a one-line gloss that promises no more
 /// than the lock probe and the written status can establish.
-pub const RUN_STATES_LEGEND: [(&str, &str, &str); 12] = [
+pub const RUN_STATES_LEGEND: [(&str, &str, &str); 13] = [
     (
         GLYPH_RUN_LIVE,
         "running",
@@ -2984,6 +2984,11 @@ pub const RUN_STATES_LEGEND: [(&str, &str, &str); 12] = [
         GLYPH_RUN_LIVE,
         "starting",
         "run lock held; the driver has not begun",
+    ),
+    (
+        GLYPH_RUN_STALE,
+        "stale",
+        "run lock held; the driver heartbeat is overdue",
     ),
     (
         GLYPH_RUN_CRASHED,
