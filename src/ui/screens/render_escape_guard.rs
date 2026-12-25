@@ -2909,11 +2909,18 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
         }),
 
         "PreferencesScreen" => Some(|identity| {
-            vec![one_state(
-                "preferences screen",
-                probe_ctx(identity),
-                Box::new(super::preferences::PreferencesScreen::new()),
-            )]
+            vec![
+                one_state(
+                    "preferences screen",
+                    probe_ctx(identity),
+                    Box::new(super::preferences::PreferencesScreen::new()),
+                ),
+                one_state(
+                    "preferences screen with a status message",
+                    with_status(probe_ctx(identity), identity),
+                    Box::new(super::preferences::PreferencesScreen::new()),
+                ),
+            ]
         }),
 
         "DetailScreen" => Some(|identity| {

@@ -8,16 +8,26 @@ use crate::{project_creator, registry};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 use ratatui::Frame;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 const LOOK: Job = Job::read("look for directory");
 
 enum CreatePhase {
     Name,
-    Path { name: String },
-    Confirm { name: String, path: PathBuf },
+    Path {
+        name: String,
+    },
+    Confirm {
+        name: String,
+        path: PathBuf,
+        /// Whether the folder exists already. Shared with the job that looks, because
+        /// the effect of a job gets the `AppContext` and not the screen.
+        exists: Arc<AtomicBool>,
+    },
 }
 
 pub struct CreateProjectScreen {
@@ -67,10 +77,7 @@ impl Screen for CreateProjectScreen {
                 return ScreenAction::None;
             }
             if code == KeyCode::Esc {
-                ctx.input_buffer.clear();
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                return ScreenAction::Pop;
+                return text_prompt::leave(ctx);
             }
         }
         match &self.phase {
@@ -79,7 +86,7 @@ impl Screen for CreateProjectScreen {
                 let name = name.clone();
                 self.handle_path_key(code, ctx, &name)
             }
-            CreatePhase::Confirm { name, path } => {
+            CreatePhase::Confirm { name, path, .. } => {
                 let name = name.clone();
                 let path = path.clone();
                 self.handle_confirm_key(code, ctx, &name, &path)
@@ -88,7 +95,6 @@ impl Screen for CreateProjectScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        use ratatui::widgets::{Block, Borders};
         self.popup.record(confirm_popup::PopupLayout::default());
 
         let above = match &self.phase {
@@ -102,21 +108,25 @@ impl Screen for CreateProjectScreen {
                 ..area
             },
         };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(" GSD Manager ");
-        frame.render_widget(block, above);
+        text_prompt::render_empty_main(frame, above);
 
-        if let CreatePhase::Confirm { name, path } = &self.phase {
+        if let CreatePhase::Confirm { name, path, exists } = &self.phase {
             confirm_popup::dim_background(frame, area);
+            let style = Style::default().fg(Color::Yellow);
+            let question = prompt_text(name, path);
+            let question = confirm_popup::strip_key_hint(&question).to_string();
+            let mut body = vec![Line::styled(question, style)];
+            if exists.load(Ordering::Relaxed) {
+                body.push(Line::styled(
+                    "The folder already exists; git init will run in it.",
+                    style,
+                ));
+            }
             self.popup.record(confirm_popup::render_confirm_popup(
                 frame,
                 area,
                 "Create project",
-                vec![Line::from(Span::styled(
-                    confirm_popup::strip_key_hint(&prompt_text(name, path)).to_string(),
-                    Style::default().fg(Color::Yellow),
-                ))],
+                body,
                 Color::Yellow,
                 self.popup.focus,
             ));
@@ -180,27 +190,29 @@ impl CreateProjectScreen {
     fn handle_path_key(&mut self, code: KeyCode, ctx: &mut AppContext, name: &str) -> ScreenAction {
         match code {
             KeyCode::Tab => text_prompt::complete_path(ctx),
+            // `resolve_path` would read an empty field as the current folder.
+            KeyCode::Enter if ctx.input_buffer.trim().is_empty() => {
+                ctx.error_message = Some("Path cannot be empty.".to_string());
+                ctx.needs_redraw = true;
+                ScreenAction::None
+            }
             KeyCode::Enter => {
                 let path = project_creator::resolve_path(&ctx.input_buffer);
                 let wanted = path.clone();
+                let exists = Arc::new(AtomicBool::new(false));
+                let answer = Arc::clone(&exists);
                 self.phase = CreatePhase::Confirm {
                     name: name.to_string(),
                     path,
+                    exists,
                 };
                 self.popup = Self::new_popup();
                 ctx.input_buffer.clear();
                 ctx.error_message = None;
                 ctx.needs_redraw = true;
-                let screens = ctx.background.screen_changes();
                 ctx.run_in_background(LOOK, move || {
-                    let exists = wanted.is_dir();
-                    Box::new(move |ctx| {
-                        if exists && ctx.background.screen_changes() == screens {
-                            let message = "Directory exists; will git-init in it.";
-                            return ScreenAction::SetStatusMessage(message.to_string());
-                        }
-                        ScreenAction::None
-                    })
+                    answer.store(wanted.is_dir(), Ordering::Relaxed);
+                    Box::new(|_| ScreenAction::None)
                 })
             }
             _ => ScreenAction::None,
@@ -250,12 +262,7 @@ impl CreateProjectScreen {
                     ScreenAction::None
                 }
             }
-            ConfirmOutcome::Cancel => {
-                ctx.input_buffer.clear();
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::Pop
-            }
+            ConfirmOutcome::Cancel => text_prompt::leave(ctx),
             ConfirmOutcome::Pending => {
                 ctx.needs_redraw = true;
                 ScreenAction::None
@@ -336,6 +343,76 @@ mod tests {
         }
     }
 
+    /// The frame at 80x24.
+    fn frame(screen: &CreateProjectScreen, ctx: &AppContext) -> String {
+        crate::ui::screens::tests::drawn(screen, ctx).0.join("\n")
+    }
+
+    #[test]
+    fn an_existing_folder_is_named_in_the_popup() {
+        const EXISTS: &str = "The folder already exists; git init will run in it.";
+        let tmp = tempfile::Builder::new().prefix("p").tempdir().unwrap();
+        for (path, exists) in [
+            (tmp.path().to_path_buf(), true),
+            (tmp.path().join("new"), false),
+        ] {
+            let mut ctx = crate::ui::screens::tests::ctx_with_aliases(&["demo"]);
+            let mut screen = CreateProjectScreen::new_name();
+            type_str(&mut screen, &mut ctx, "Fresh App");
+            type_str(&mut screen, &mut ctx, &path.display().to_string());
+            let text = frame(&screen, &ctx);
+            assert!(text.contains("Create \"Fresh App\" at"), "{text}");
+            assert!(
+                text.contains("[ Yes ]") && text.contains("[ No ]"),
+                "{text}"
+            );
+            assert_eq!(text.contains(EXISTS), exists, "{text}");
+            assert_eq!(screen.popup.focus, confirm_popup::ConfirmFocus::Yes);
+            assert!(!screen.popup.clipped());
+            assert!(ctx.status_message.is_none());
+
+            let act = screen.handle_key(KeyCode::Char('n'), KeyModifiers::NONE, &mut ctx);
+            assert!(matches!(act, ScreenAction::Pop));
+            assert!(ctx.status_message.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_about_the_folder_reaches_the_popup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = crate::ui::screens::tests::ctx_with_aliases(&["demo"]);
+        let mut rx = crate::background::testing::connect(&mut ctx);
+        let mut screen = CreateProjectScreen::new_name();
+        type_str(&mut screen, &mut ctx, "fresh");
+        type_str(&mut screen, &mut ctx, &tmp.path().display().to_string());
+        assert!(matches!(screen.phase, CreatePhase::Confirm { .. }));
+        let done = crate::background::testing::next_done(&mut rx).await;
+        assert!(matches!(done.apply(&mut ctx), ScreenAction::None));
+        let text = frame(&screen, &ctx);
+        assert!(text.contains("The folder already exists"), "{text}");
+        assert!(ctx.status_message.is_none());
+    }
+
+    #[test]
+    fn an_empty_path_is_refused() {
+        let mut ctx = crate::ui::screens::tests::ctx_with_aliases(&["demo"]);
+        let mut screen = CreateProjectScreen::new_name();
+        type_str(&mut screen, &mut ctx, "fresh");
+        for typed in ["", "   "] {
+            type_str(&mut screen, &mut ctx, typed);
+            assert!(
+                matches!(&screen.phase, CreatePhase::Path { name } if name == "fresh"),
+                "{typed:?} left the path field"
+            );
+            let text = frame(&screen, &ctx);
+            assert!(text.contains("Path cannot be empty."), "{text}");
+        }
+        screen.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL, &mut ctx);
+        type_str(&mut screen, &mut ctx, ".");
+        assert!(matches!(screen.phase, CreatePhase::Confirm { .. }));
+        assert_eq!(ctx.error_message, None);
+    }
+
     #[test]
     fn text_entry_ends_at_the_confirmation() {
         let (screen, ctx) = confirm_screen("Fresh App");
@@ -380,6 +457,7 @@ mod tests {
         screen.phase = CreatePhase::Confirm {
             name: hostile.to_string(),
             path: PathBuf::from("/tmp/where"),
+            exists: Arc::default(),
         };
         let ctx = crate::ui::screens::tests::ctx_with_aliases(&["demo"]);
         let text = rows(&screen, &ctx);

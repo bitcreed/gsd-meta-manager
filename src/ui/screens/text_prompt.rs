@@ -1,5 +1,5 @@
 //! What the one-line text prompts share: the editing keys, the path completion, and the
-//! footer of the Add and Create prompts.
+//! frame, the footer and the way out of the Add and Create prompts.
 
 use super::driver_steer::tail_cells;
 use super::{AppContext, ScreenAction};
@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
 /// Apply an editing key to `text`, whose caret is always at the end. Returns whether the
@@ -50,6 +50,14 @@ fn delete_word(text: &mut String) {
     text.truncate(word_start.unwrap_or(0));
 }
 
+/// Leave the prompt: nothing typed and no error stays for the next one.
+pub(super) fn leave(ctx: &mut AppContext) -> ScreenAction {
+    ctx.input_buffer.clear();
+    ctx.error_message = None;
+    ctx.needs_redraw = true;
+    ScreenAction::Pop
+}
+
 const COMPLETE: Job = Job::read("complete path").one_at_a_time("Still completing the path");
 
 /// `Tab` in a path field: complete `ctx.input_buffer`, or say how many paths match.
@@ -77,6 +85,32 @@ pub(super) fn complete_path(ctx: &mut AppContext) -> ScreenAction {
     })
 }
 
+/// Draw the main area of a prompt screen: an empty frame, because only the top screen is
+/// drawn.
+pub(super) fn render_empty_main(frame: &mut Frame, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" GSD Manager ");
+    frame.render_widget(block, area);
+}
+
+/// `note` with the rows it takes at the width of `area`, up to half of its height.
+fn with_rows(note: Paragraph<'static>, area: Rect) -> (Paragraph<'static>, u16) {
+    let rows = u16::try_from(note.line_count(area.width.max(1))).unwrap_or(u16::MAX);
+    (note, rows.min(area.height / 2))
+}
+
+/// The live status message for the bottom of `area`, escaped and wrapped, and the rows it
+/// takes, up to half of `area`. `None` without one.
+pub(crate) fn status_note(ctx: &AppContext, area: Rect) -> Option<(Paragraph<'static>, u16)> {
+    let (message, _) = ctx.status_message.as_ref()?;
+    let text = String::from(crate::text::render_for_terminal(message));
+    Some(with_rows(
+        Paragraph::new(text).wrap(Wrap { trim: false }),
+        area,
+    ))
+}
+
 /// Draw the prompt `{label}: {ctx.input_buffer}_` at the bottom of `area` and return what
 /// is left above it. A long input shows its end. Below it stands the live error, or else
 /// the live status message, on as many rows as it needs, up to half of `area`.
@@ -84,15 +118,10 @@ pub(super) fn complete_path(ctx: &mut AppContext) -> ScreenAction {
 /// Only the echo is escaped: what is typed is used as it is. An invisible character in it
 /// can still be noticed here.
 pub(super) fn render_prompt(frame: &mut Frame, area: Rect, ctx: &AppContext, label: &str) -> Rect {
-    let note = super::error_footer(ctx).or_else(|| {
-        let (message, _) = ctx.status_message.as_ref()?;
-        let text = String::from(crate::text::render_for_terminal(message));
-        Some(Paragraph::new(text).wrap(Wrap { trim: false }))
-    });
-    let note_rows = note.as_ref().map_or(0, |note| {
-        let rows = u16::try_from(note.line_count(area.width.max(1))).unwrap_or(u16::MAX);
-        rows.min(area.height / 2)
-    });
+    let note = super::error_footer(ctx)
+        .map(|error| with_rows(error, area))
+        .or_else(|| status_note(ctx, area));
+    let note_rows = note.as_ref().map_or(0, |(_, rows)| *rows);
     let [above, input, below] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(1),
@@ -112,7 +141,7 @@ pub(super) fn render_prompt(frame: &mut Frame, area: Rect, ctx: &AppContext, lab
         Span::raw("_"),
     ]);
     frame.render_widget(Paragraph::new(line), input);
-    if let Some(note) = note {
+    if let Some((note, _)) = note {
         frame.render_widget(note, below);
     }
     above

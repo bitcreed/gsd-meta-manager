@@ -76,7 +76,7 @@ impl Screen for DeleteConfirmScreen {
         //
         // **The split, stated here so a maintainer reading the diff sees the
         // rule rather than the instance:** the value a HUMAN READS goes through
-        // `crate::text::display_identity`; the value used for the removal, the
+        // `crate::text::render_for_terminal`; the value used for the removal, the
         // map keys and the config lookup — `self.alias`, untouched, in
         // `do_remove_project` below — stays RAW.
         //
@@ -265,9 +265,10 @@ mod tests {
 
     #[test]
     fn unregistering_a_project_removes_it_with_no_refusal() {
-        // Phase 31: the TUI can no longer observe a legacy `drive` run, so the
-        // live-run refusal that used to guard this path has no input and is gone.
-        // This pins the plain path: removal succeeds and reports no error.
+        // The refusal for a run of the retired `drive` subcommand is gone. The one for
+        // a live launcher run stays in `do_remove_project`, and
+        // `unregistering_a_project_with_a_live_launcher_run_is_refused` covers it.
+        // This pins a project without such a run: it is removed and no error is shown.
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut ctx, _rx) = ctx_with_project(dir.path());
 
