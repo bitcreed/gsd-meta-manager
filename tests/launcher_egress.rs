@@ -883,6 +883,62 @@ fn a_host_token_falls_back_to_the_initial_one_when_the_file_never_parsed() {
     );
 }
 
+/// A read or a name lookup that has started cannot be cancelled. Stopping the server does
+/// not wait for it: the launcher records the end of the run after this.
+#[test]
+fn stop_does_not_wait_for_a_blocking_call_in_flight() {
+    let stub = Stub::start();
+    let claude_dir = tempfile::tempdir().expect("claude dir");
+    let fifo = claude_dir.path().join(".credentials.json");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .expect("mkfifo");
+    let rig = Rig::start(
+        stub.addr,
+        TokenProvider::Host {
+            claude_dir: claude_dir.path().to_path_buf(),
+            initial: "HOST-TOKEN-INITIAL".to_owned(),
+        },
+        &[],
+    );
+    let mut client = rig.connect();
+    client
+        .write_all(&inference_request("/v1/messages", r#"{"messages":[]}"#))
+        .expect("write the request");
+
+    // The write end opens only once the server has the read end open. From then on the
+    // read is in flight, until the write end is closed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let write_end = loop {
+        match rustix::fs::open(
+            &fifo,
+            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(fd) => break fd,
+            Err(e) => assert!(
+                e == rustix::io::Errno::NXIO && std::time::Instant::now() < deadline,
+                "the server never read the credentials: {e}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let stopper = std::thread::spawn(move || {
+        let _ = done_tx.send(rig.stop());
+    });
+    let stopped = done_rx.recv_timeout(Duration::from_secs(10));
+    drop(write_end);
+    stopper.join().expect("the stop returns in the end");
+    assert!(stopped.is_ok(), "the stop waited for the read: {stopped:?}");
+}
+
 #[test]
 fn the_65th_connection_is_refused_while_64_are_open() {
     let stub = Stub::start();

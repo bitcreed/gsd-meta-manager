@@ -1,10 +1,11 @@
 //! The pure command-line builders of the launcher (Phase 28; D-08, D-16, D-19, D-20).
 //!
-//! Nothing here touches the file system, the clock or the environment: every
-//! host fact is a parameter (the one exception is [`SandboxSpec::from_host`],
-//! which says so). That is what lets the `systemd-run`, `bwrap` and `claude`
-//! command lines be golden-tested on a runner with no bwrap and no user systemd
-//! (D-20, the router-conformance / git-witness lesson).
+//! The argv builders touch neither the file system, the clock nor the environment:
+//! every host fact is a parameter. That is what lets the `systemd-run`, `bwrap` and
+//! `claude` command lines be golden-tested on a runner with no bwrap and no user
+//! systemd (D-20, the router-conformance / git-witness lesson). Three functions read the
+//! file system for them: [`SandboxSpec::from_host_with`] (and with it
+//! [`SandboxSpec::from_host`]), [`guard_binds_for`] and [`etc_entries_in`].
 //!
 //! The profile is the spike-002/003 one (`launcher_s003.py`), validated live in
 //! L1 step 0:
@@ -253,7 +254,8 @@ pub const TMPFS_MASK_DIRS: &[&str] = &[
 /// allowlisted read-only bind, as a second layer (D-20). The git entries close
 /// git's own credential stores for D-27 (a push from inside must find no
 /// credential) `[inferred — audit]`; the package-registry and launcher-token files
-/// close WR-02 (the network is open, so anything readable is exfiltratable).
+/// close WR-02 (the only way out is the allowlisted egress, but an allowed host could
+/// still receive whatever the driver can read).
 pub const NULL_MASK_FILES: &[&str] = &[
     ".claude/.credentials.json",
     ".claude.json",

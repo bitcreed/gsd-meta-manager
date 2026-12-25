@@ -43,7 +43,7 @@
 #                             evidence. In a rehearsal the consent and prereg gates print
 #                             `REHEARSAL: <gate> would refuse (exit N)` and do not block (fake tools cannot
 #                             spend), waits are short, and the verdict is not a measurement.
-# Exit: 0 PASS (o1: PASS or ADJUST); 1 a check failed; 2 usage, bad scratch root or existing evidence;
+# Exit: 0 PASS (o1: PASS or ADJUST); 1 a check failed; 2 usage, bad scratch root, existing evidence or no phase folder;
 #       5 host precondition (bwrap, user systemd, claude version, auth); 6 secret gate or evidence scan hit;
 #       7 kit integrity (h4: the stripped-prompt fixture changed vs HEAD); 8 campaign ceiling would be exceeded or
 #       is unmeasurable; 9 pre-registration gate; 10 cost consent missing or not covering the case.
@@ -55,7 +55,7 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=launcher-acceptance.sh
 source "$SELF/launcher-acceptance.sh"
 
-PH=".planning/phases/29-master-prompt-run-templates"
+PH="$(phase_dir 29-master-prompt-run-templates)"
 COMMITTED_ACC="$REPO/$PH/acceptance"
 ACC="${ACCEPTANCE_DIR:-$COMMITTED_ACC}"
 RUBRIC_REL="$PH/29-P29-RUBRIC.md"

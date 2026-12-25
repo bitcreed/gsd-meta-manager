@@ -504,11 +504,16 @@ const METADATA_V4: &[[u8; 4]] = &[
 /// The class of an address a `CONNECT` must never reach, or `None` for a public
 /// one (D-06, RESEARCH Pattern 3).
 ///
-/// The class names the kind of address and never the address. Every IPv6 form
-/// that carries an IPv4 address (IPv4-mapped `::ffff:0:0/96`, the deprecated
-/// IPv4-compatible `::a.b.c.d`, NAT64 `64:ff9b::/96` and 6to4 `2002::/16`) is
+/// The class names the kind of address and never the address. Four IPv6 forms that
+/// carry an IPv4 address (IPv4-mapped `::ffff:0:0/96`, the deprecated
+/// IPv4-compatible `::a.b.c.d`, NAT64 `64:ff9b::/96` and 6to4 `2002::/16`) are
 /// judged as that IPv4 address, so a name cannot smuggle `10.0.0.1` past the
-/// guard in an IPv6 coat.
+/// guard in an IPv6 coat. Three ranges no public host has are refused whole: local-use
+/// NAT64 `64:ff9b:1::/48` (RFC 8215), Teredo `2001::/32` and the deprecated site-local
+/// `fec0::/10`.
+///
+/// `198.18.0.0/15` (benchmarking) is deliberately not refused: a transparent proxy that
+/// answers every name from that range would lose all `CONNECT` egress.
 pub fn ip_denied(ip: std::net::IpAddr) -> Option<&'static str> {
     use std::net::IpAddr;
     match ip {
@@ -539,6 +544,12 @@ pub fn ip_denied(ip: std::net::IpAddr) -> Option<&'static str> {
             }
             if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
                 return embedded(s[6], s[7]);
+            }
+            if s[..3] == [0x0064, 0xff9b, 0x0001]
+                || s[..2] == [0x2001, 0]
+                || (s[0] & 0xffc0) == 0xfec0
+            {
+                return Some("reserved");
             }
             if s[0] == 0x2002 {
                 return embedded(s[1], s[2]);
@@ -1125,6 +1136,13 @@ mod tests {
             ("2002:a00:1::", "private"),
             ("2002:7f00:1::1", "loopback"),
             ("::10.0.0.1", "private"),
+            // Refused whole, whatever address they carry.
+            ("64:ff9b:1::a00:1", "reserved"),
+            ("64:ff9b:1::101:101", "reserved"),
+            ("2001::1", "reserved"),
+            ("2001:0:101:101::", "reserved"),
+            ("fec0::1", "reserved"),
+            ("feff::1", "reserved"),
         ] {
             assert_eq!(class(ip), Some(expected), "{ip}");
         }
@@ -1145,6 +1163,8 @@ mod tests {
             "2002:101:101::",
             "2606:4700:4700::1111",
             "2001:4860:4860::8888",
+            "2001:1::1",
+            "198.18.0.1",
         ] {
             assert_eq!(class(ip), None, "{ip}");
         }

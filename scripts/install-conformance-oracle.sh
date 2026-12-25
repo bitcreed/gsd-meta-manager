@@ -38,7 +38,7 @@
 # is present-but-broken the operator is told, and fixes it themselves.
 #
 # `set -euo pipefail`, UNLIKE ITS SIBLING scripts/pre-tag-check.sh. That
-# script runs `set -u` only because it owes the operator all five gate results
+# script runs `set -u` only because it owes the operator the result of every gate
 # from one invocation, so it must survive a failure to keep reporting. This
 # script owes nothing of the kind: every step is a precondition for the next,
 # so the first failure is the whole story and an early hard stop is the
@@ -122,11 +122,9 @@ hard_error() {
 # ---------------------------------------------------------------------------
 # CONSTANT EXTRACTION
 #
-# The GSD version is READ OUT OF THE SOURCE at runtime, mirroring the block at
-# scripts/pre-tag-check.sh lines 155-202. Its reasoning applies here verbatim:
-# a version literal spelled in this script would go stale silently, and the
-# publish job would then install a GSD that has nothing to do with the one this
-# build was synced against.
+# The GSD version is READ OUT OF THE SOURCE at runtime: a version literal spelled
+# in this script would go stale silently, and the publish job would then install
+# a GSD that has nothing to do with the one this build was synced against.
 #
 # Match the DECLARATION line only. The constant is also named in the doc
 # comments above it and in GSD_CORE_SYNCED_COMMIT's doc comment, any of which
@@ -274,22 +272,24 @@ STATE
 #
 # A developer's GSD install legitimately runs AHEAD of the
 # synced constant, and hard-failing there would paint this script red on a good
-# tree and train the operator to ignore it. Absence is expected too — the npm
-# package's gsd-core/ directory carries no VERSION file — so "unknown" is a
-# normal answer and not a fault.
+# tree and train the operator to ignore it. An installed gsd-core folder has a
+# VERSION file. The npm package's inner gsd-core/ folder has none; there the
+# package.json one folder up names the version. "unknown" is an answer, not a
+# fault.
 # ---------------------------------------------------------------------------
 version_advisory() {
 	local resolved found="" candidate
 	resolved=$(cd -- "$ORACLE_DIR" 2>/dev/null && pwd -P) || return 0
+	found=$(tr -d '[:space:]' 2>/dev/null <"$resolved/VERSION" || true)
 	for candidate in "$resolved/package.json" "$resolved/../package.json"; do
+		[ -z "$found" ] || break
 		if [ -f "$candidate" ]; then
 			found=$(node -e 'try{process.stdout.write(String(require(process.argv[1]).version||""))}catch(e){}' "$candidate" 2>/dev/null || true)
-			[ -n "$found" ] && break
 		fi
 	done
 
 	if [ -z "$found" ]; then
-		echo "  installed version: unknown (no adjacent package.json carrying a version)"
+		echo "  installed version: unknown (neither a VERSION file nor a package.json names one)"
 		return 0
 	fi
 

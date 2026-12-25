@@ -1443,6 +1443,57 @@ fn the_oracle_is_asked_for_the_canonical_claude_spelling() {
     );
 }
 
+/// `scripts/install-conformance-oracle.sh` names the version of the GSD it finds, and
+/// says when that is not the synced one: a failure of this file on a developer's
+/// machine may come from that difference. The script installs nothing here, because
+/// the folder exists.
+#[test]
+fn the_oracle_script_names_the_installed_version() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // (VERSION, package.json, the version line, whether it differs from the synced one)
+    let rows = [
+        (Some("0.0.1"), None, "installed version: 0.0.1", true),
+        (
+            Some(" 0.0.1\n"),
+            Some("0.0.2"),
+            "installed version: 0.0.1\n",
+            true,
+        ),
+        (Some(""), Some("0.0.2"), "installed version: 0.0.2", true),
+        (None, None, "installed version: unknown", false),
+    ];
+    for (version, package, line, disagrees) in rows {
+        let config = TempDir::new().expect("tempdir");
+        let install = config.path().join("gsd-core");
+        write(
+            &install.join("bin/gsd-tools.cjs"),
+            "process.stdout.write('{}');\n",
+        );
+        if let Some(version) = version {
+            write(&install.join("VERSION"), version);
+        }
+        if let Some(package) = package {
+            write(
+                &install.join("package.json"),
+                &format!("{{\"version\": \"{package}\"}}\n"),
+            );
+        }
+        let out = Command::new("bash")
+            .arg(repo.join("scripts/install-conformance-oracle.sh"))
+            .env("CLAUDE_CONFIG_DIR", config.path())
+            .output()
+            .expect("run the oracle script");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let context = format!(
+            "VERSION {version:?}, package.json {package:?}:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{context}");
+        assert!(stdout.contains(line), "want {line:?} for {context}");
+        assert_eq!(stdout.contains("DISAGREE"), disagrees, "{context}");
+    }
+}
+
 #[test]
 fn every_fixture_reaches_the_state_it_is_named_for() {
     // A guard on the fixtures themselves, independent of the oracle. A fixture

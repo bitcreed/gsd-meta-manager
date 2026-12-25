@@ -88,7 +88,7 @@ sha2 = "0.11.0"
 # The declined alternative was a checked-in generated table. Declined because
 # the generator needs network access at generation time and the table is one
 # more artifact that stales silently; a crate stales visibly and refreshes under
-# the release process's existing `cargo update` (AGENTS.md, step 2).
+# the release process's existing `cargo update` (docs/RELEASE.md, step 2).
 #
 # WHY TWO CRATES — this is the whole point, not redundancy. The production class
 # reads `icu_properties` and the exhaustive sweep's oracle in `src/text.rs`'s
@@ -217,6 +217,13 @@ unicode-properties = { version = "0.1.4", features = ["general-category"] }
 # check, and a default-feature change upstream should fail resolution instead of
 # silently removing it.
 unicode-width = { version = "0.2", features = ["cjk"] }
+
+# Full debug info makes every test binary several hundred megabytes, and there is
+# one per file under tests/. Line tables keep file and line in a backtrace. The
+# test profile inherits this. For variables in a debugger, build with
+# `CARGO_PROFILE_DEV_DEBUG=full`.
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.dev.package.regex]
 opt-level = 3

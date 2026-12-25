@@ -14,7 +14,10 @@
 //! * **The lock is free** (no launcher). If the last recorded scope is nevertheless
 //!   still active, the launcher died and orphaned it: the scope is stopped by name
 //!   and **nothing is written** (D-09). The reader keeps deriving `crashed` for
-//!   such a run, which is the truth.
+//!   such a run, which is the truth. When systemd gives no answer about the scope,
+//!   that is an error, never "not running". An unsandboxed run has no scope to ask
+//!   about: while its record says that it works, the report says that its agent may
+//!   have outlived the launcher.
 //!
 //! The pid is never a liveness signal and no pid file is read or written
 //! (LNCH-02, T-28-05): a recycled pid can at worst receive one `SIGTERM` in the
@@ -32,7 +35,7 @@ use crate::driver::lock::{probe_at, read_holder_at, run_lock_path, LockProbe};
 use crate::driverctl::serve::{valid_run_id, validate_run_dir, DRIVERS_REL};
 use crate::driverctl::store::RunState;
 use crate::state_reader::driver_frontmatter::{
-    read_driver_run, read_run_file_capped, DerivedStatus,
+    read_driver_run, read_run_file_capped, DerivedStatus, RunStatus,
 };
 
 /// How long `systemctl --user is-active` may take.
@@ -58,6 +61,9 @@ pub enum StopReport {
     /// No launcher holds the run, but its recorded scope was alive; it was
     /// stopped by name and nothing was recorded.
     ScopeStopped { unit: String },
+    /// No launcher holds the run, which ran unsandboxed and never recorded an end:
+    /// there is no scope to ask about or to stop, so its agent may still be working.
+    UnsandboxedOrphan,
     /// Nothing to stop.
     NotRunning,
 }
@@ -77,6 +83,10 @@ impl std::fmt::Display for StopReport {
             StopReport::ScopeStopped { unit } => write!(
                 f,
                 "no launcher holds the run; stopped the scope {unit} (nothing was recorded)"
+            ),
+            StopReport::UnsandboxedOrphan => f.write_str(
+                "no launcher holds the run; it ran unsandboxed, so its claude process may \
+                 still be working in the project; check for it by hand (nothing was stopped)",
             ),
             StopReport::NotRunning => f.write_str("the run is not running"),
         }
@@ -194,6 +204,16 @@ fn plausible_scope(unit: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || UNIT_PUNCTUATION.contains(c))
 }
 
+/// Whether the state word `systemctl is-active` printed says that the scope is up, or
+/// `None` when it says neither: no output, a timeout or a word this build does not know.
+fn scope_is_up(printed: Option<&str>) -> Option<bool> {
+    match printed?.lines().next()?.trim() {
+        "active" | "activating" | "deactivating" | "reloading" => Some(true),
+        "inactive" | "failed" | "unknown" => Some(false),
+        _ => None,
+    }
+}
+
 /// No launcher: stop the last recorded scope by name if it is still alive.
 fn stop_orphaned_scope(run_dir: &Path) -> Result<StopReport, LauncherError> {
     let state_path = run_dir.join("state.json");
@@ -208,14 +228,19 @@ fn stop_orphaned_scope(run_dir: &Path) -> Result<StopReport, LauncherError> {
     let state: RunState = serde_json::from_slice(&bytes).map_err(|e| LauncherError::Store {
         detail: format!("{} does not parse: {e}", state_path.display()),
     })?;
-    let Some(unit) = state
+    let Some(launcher) = state
         .connections
         .iter()
         .rev()
         .find(|c| c.role == "launcher")
-        .and_then(|c| c.scope_unit.clone())
     else {
         return Ok(StopReport::NotRunning);
+    };
+    let Some(unit) = launcher.scope_unit.clone() else {
+        return Ok(match state.status {
+            RunStatus::Starting | RunStatus::Running => StopReport::UnsandboxedOrphan,
+            _ => StopReport::NotRunning,
+        });
     };
     if !plausible_scope(&unit) {
         return Err(LauncherError::Store {
@@ -223,16 +248,24 @@ fn stop_orphaned_scope(run_dir: &Path) -> Result<StopReport, LauncherError> {
         });
     }
 
-    let active = run_bounded(
+    let printed = run_bounded(
         "systemctl",
         &["--user".into(), "is-active".into(), unit.clone().into()],
         None,
         &[],
         PROBE_BUDGET,
     )
-    .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "active");
-    if !active {
-        return Ok(StopReport::NotRunning);
+    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+    match scope_is_up(printed.as_deref()) {
+        Some(true) => {}
+        Some(false) => return Ok(StopReport::NotRunning),
+        None => {
+            return Err(LauncherError::Spawn {
+                detail: format!(
+                    "systemd could not be asked about {unit}, so the run may still be working"
+                ),
+            })
+        }
     }
     let stopped = run_bounded(
         "systemctl",
@@ -307,6 +340,44 @@ mod tests {
     }
 
     #[test]
+    fn only_a_known_state_word_is_a_verdict_on_the_scope() {
+        for up in ["active", "activating", "deactivating", "reloading"] {
+            assert_eq!(scope_is_up(Some(up)), Some(true), "{up}");
+        }
+        for down in ["inactive\n", "failed\n", "unknown\n", "inactive\nactive\n"] {
+            assert_eq!(scope_is_up(Some(down)), Some(false), "{down:?}");
+        }
+        for silent in [None, Some(""), Some("\nactive\n"), Some("maintenance\n")] {
+            assert_eq!(scope_is_up(silent), None, "{silent:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_without_a_scope_is_an_orphan_only_while_it_is_recorded_as_working() {
+        let report = |status: &str, connections: &str| {
+            let tmp = tempfile::TempDir::new().unwrap();
+            std::fs::write(
+                tmp.path().join("state.json"),
+                format!(r#"{{"run_id":"r28","status":"{status}","connections":{connections}}}"#),
+            )
+            .unwrap();
+            stop_orphaned_scope(tmp.path()).unwrap()
+        };
+        let launcher = r#"[{"role":"launcher","mode":"degraded","scope_unit":null}]"#;
+        for working in ["starting", "running"] {
+            assert_eq!(
+                report(working, launcher),
+                StopReport::UnsandboxedOrphan,
+                "{working}"
+            );
+            assert_eq!(report(working, "[]"), StopReport::NotRunning, "{working}");
+        }
+        for ended in ["stopped", "done", "parked", "crashed"] {
+            assert_eq!(report(ended, launcher), StopReport::NotRunning, "{ended}");
+        }
+    }
+
+    #[test]
     fn every_report_arm_names_what_happened() {
         let signalled = StopReport::SignalledLauncher {
             pid: 7,
@@ -322,6 +393,10 @@ mod tests {
         }
         .to_string()
         .contains("stopped the scope u.scope"));
+        let orphan = StopReport::UnsandboxedOrphan.to_string();
+        assert!(orphan.contains("unsandboxed"), "{orphan}");
+        assert!(orphan.contains("by hand"), "{orphan}");
+        assert!(!orphan.contains("not running"), "{orphan}");
         assert!(StopReport::NotRunning.to_string().contains("not running"));
     }
 }

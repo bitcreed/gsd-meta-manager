@@ -30,7 +30,7 @@ renderer), code organization, commit conventions, and the milestone release flow
   rehearsal (`scripts/pre-tag-check.sh`, see Release Process) and the router
   conformance oracle.
 
-Optional but recommended (matches the stack listed in `AGENTS.md`):
+Optional but recommended:
 
 - [`cargo-watch`](https://crates.io/crates/cargo-watch) -- live rebuild on save.
 - [`bacon`](https://crates.io/crates/bacon) -- background `cargo check` runner.
@@ -73,11 +73,10 @@ is created on first run; see `docs/CONFIGURATION.md` for details.
 | `cargo run -- --config /tmp/test.json`                   | Run against an isolated config file (handy for testing registry changes).   |
 | `cargo install --path .`                                 | Install the binary into `~/.cargo/bin/` as `gsd-meta-manager`.              |
 | `cargo test`                                             | Run the full test suite (unit + integration tests under `tests/`).          |
-| `cargo test --no-fail-fast`                              | What the release workflow runs: report every failing test binary, not just the first. |
+| `cargo test --locked --no-fail-fast`                     | What the release workflow runs: report every failing test binary, not just the first. |
 | `cargo check --all-targets --locked`                     | Compile every target against `Cargo.lock` (the CI `msrv` job's check).      |
 | `cargo nextest run`                                      | Same suite with parallel execution -- prefer this if `cargo-nextest` is installed. |
-| `cargo clippy -- -D warnings`                            | Lint with all warnings treated as errors (matches the release verify step). |
-| `cargo clippy --all-targets -- -D warnings`              | Same, including tests; CI runs this per cross-target (macOS, Windows).      |
+| `cargo clippy --locked --all-targets -- -D warnings`     | Lint everything, tests included, with warnings as errors. The release workflow runs this on Linux and with `--target` for macOS and Windows. |
 | `cargo fmt`                                              | Format the codebase with rustfmt defaults.                                  |
 | `cargo watch -x check -x test`                           | Re-run `check` then `test` on every file change.                            |
 | `bacon`                                                  | Background `cargo check` loop, surfaces errors without rebuilding.          |
@@ -139,11 +138,12 @@ stdout/stderr will scribble over the UI. All diagnostics therefore go to a file.
 ### Log destination
 
 `main.rs` installs a `tracing-appender` daily-rolling file appender at
-`$XDG_DATA_HOME/gsd-meta-manager/gsd-meta-manager.log` (resolved via the `dirs`
-crate). On Linux this is typically:
+`$XDG_DATA_HOME/gsd-meta-manager/gsd-meta-manager.log.<YYYY-MM-DD>` (resolved via the
+`dirs` crate). The date is the UTC day, on which the file also rotates. On Linux this is
+typically:
 
 ```text
-~/.local/share/gsd-meta-manager/gsd-meta-manager.log
+~/.local/share/gsd-meta-manager/gsd-meta-manager.log.2026-01-31
 ```
 
 If `dirs::data_local_dir()` returns `None`, logs fall back to `/tmp`. ANSI
@@ -167,7 +167,7 @@ Any filter directive accepted by `tracing_subscriber::EnvFilter` works.
 Tail the log in a separate terminal while the TUI runs:
 
 ```bash
-tail -F ~/.local/share/gsd-meta-manager/gsd-meta-manager.log
+tail -F ~/.local/share/gsd-meta-manager/gsd-meta-manager.log.$(date -u +%F)
 ```
 
 ### A frozen screen
@@ -200,6 +200,9 @@ app runs on. If a terminal is left in raw mode all the same, for example after a
 2. Tail the log file in a second terminal.
 3. Add `tracing::debug!(...)` calls in the code path you are investigating.
 4. Reproduce the interaction in the TUI; observe traces in the tail.
+
+Dev and test builds carry line tables only, which is enough for a backtrace. For a
+debugger that shows variables, build with `CARGO_PROFILE_DEV_DEBUG=full cargo build`.
 
 `println!` and `eprintln!` should not be used inside the TUI render/update path.
 They are fine inside CLI subcommands (`add`, `remove`, `list`) because those
@@ -236,13 +239,13 @@ src/
   state_reader/        -- .planning/ file parsers (STATE.md, ROADMAP.md, queue, backlog, ...)
   ui/                  -- ratatui widgets and screen stack (screens/, roadmap_view.rs, glyphs.rs, ...)
   text.rs, error.rs, tui.rs, bounded_output.rs, test_support.rs -- shared helpers
-tests/                 -- 56 integration test files (agents_*, driver*, launcher_*, oneoff_*,
+tests/                 -- integration tests (agents_*, driver*, launcher_*, oneoff_*,
                           registry_test.rs, state_reader_test.rs, ...) plus common/,
                           fixtures/ and launcher_support/
 scripts/               -- release rehearsal and live acceptance harnesses
 .github/workflows/     -- release.yml (the only workflow; runs on version tags)
 docs/                  -- ARCHITECTURE, CONFIGURATION, DEVELOPMENT, TESTING, GETTING-STARTED,
-                          DRIVER-SANDBOX, GSD-CORE-SYNC
+                          DRIVER-SANDBOX, SCRIPTING, OWNER-INBOX, RELEASE, GSD-CORE-SYNC (+ -ARCHIVE)
 ```
 
 Refer to `docs/ARCHITECTURE.md` before adding a new module so it lands in the
@@ -264,7 +267,7 @@ The repository follows Conventional Commits. The observed type distribution in
 
 Scope conventions seen in history:
 
-- `quick-<YYMMDD>-<id>` for quick-task work driven by `/gsd:quick` (pre-dispatch
+- `quick-<YYMMDD>-<id>` for quick-task work driven by `/gsd-quick` (pre-dispatch
   artifact commits use the bare `<YYMMDD>-<id>`, e.g. `docs(261103-klf): ...`).
 - `<phase-number>` for planned phase work.
 - `release` for milestone bumps, `sync` for gsd-core baseline syncs.
@@ -277,8 +280,8 @@ optional; use it for the "why" when the diff alone is not self-explanatory.
 ### GSD workflow gate
 
 Per the `AGENTS.md` "GSD Workflow Enforcement" section, file-changing operations
-should start through a GSD command (`/gsd:quick`, `/gsd:debug`, or
-`/gsd:execute-phase`) so the planning artifacts in `.planning/` stay in sync with
+should start through a GSD command (`/gsd-quick`, `/gsd-debug`, or
+`/gsd-execute-phase`) so the planning artifacts in `.planning/` stay in sync with
 the commit history. The commit scope (`quick-...`, phase number, ...) ties each
 commit back to the planning artifact that authorized it.
 
@@ -304,13 +307,15 @@ per-PR CI jobs, so verification before a PR is on you. Practical guidelines:
   the `.planning/` audit trail clean.
 - Run the release-grade verification locally before opening a PR:
   ```bash
-  cargo build && cargo test && cargo clippy -- -D warnings
+  cargo build --release --locked
+  cargo test --locked --no-fail-fast
+  cargo clippy --locked --all-targets -- -D warnings
   ```
   `cargo test` includes `tests/driver_router_conformance.rs`, which fails by design
   unless GSD's router is available as an oracle; run
   `./scripts/install-conformance-oracle.sh` first on a machine without GSD.
 - Code that is Linux-only must be cfg-gated: the release workflow checks macOS and
-  Windows targets with `cargo clippy --all-targets -- -D warnings`, and
+  Windows targets with `cargo clippy --locked --all-targets -- -D warnings`, and
   `./scripts/pre-tag-check.sh` gate 7 runs the same per-target check locally. A
   test-only helper whose callers are cfg-gated must carry exactly its callers' cfg;
   never silence the lint with a blanket `allow(dead_code)`.
@@ -319,36 +324,8 @@ per-PR CI jobs, so verification before a PR is on you. Practical guidelines:
 
 ## Release Process
 
-Milestone releases follow the procedure documented in `AGENTS.md` under
-"Release Process". In short, when tagging `vX.Y.Z`:
-
-1. Bump `Cargo.toml` `version` to `X.Y.Z` so `gsd-meta-manager --version` matches
-   the tag (historically the crate version drifted -- do not re-introduce that).
-2. `cargo update` to refresh `Cargo.lock` within current semver bounds; note any
-   deferred semver-breaking deps in the release commit body.
-3. Rehearse the release gates: `./scripts/pre-tag-check.sh --container vX.Y.Z` (needs
-   `docker` or `podman`; builds an `ubuntu-24.04` lookalike, provisions the conformance
-   oracle, and runs tag/version match, MSRV, release build, tests, clippy,
-   `cargo package --locked` and the cross-target check + clippy from release.yml's
-   `cross-target-check` matrix, gate 7). A bare `./scripts/pre-tag-check.sh vX.Y.Z` runs the same
-   gates on your machine but cannot certify the publish job. It never publishes.
-4. Update `.planning/STATE.md` (milestone, status, position, continuity).
-5. Commit as `chore(release): vX.Y.Z -- <milestone name>` with an itemized body.
-6. Create an annotated tag `vX.Y.Z` whose annotation body is the full changelog (this is
-   the canonical changelog -- `git tag -l --format='%(contents)' vX.Y.Z` must
-   render what shipped without consulting the commit log). Pushing the tag triggers
-   `.github/workflows/release.yml`, which publishes to crates.io.
-
-The release workflow can also be started by hand (`gh workflow run release.yml
---ref <branch>`, or "Run workflow" on the Actions tab). That run is a dry run: it
-skips the tag check, ends in `cargo publish --locked --dry-run` without the registry
-token, and publishes nothing. `scripts/pre-tag-check.sh`, the local imitation of
-the workflow, stays until two releases have gone well with the dry run available;
-only then consider removing it.
-
-The full template (including the `git tag -a vX.Y -F - <<'EOF'` form) lives in
-the `AGENTS.md` Release Process section -- treat that file as the source of
-truth.
+Follow [RELEASE.md](RELEASE.md). It is the only description of the release steps, the
+container rehearsal (`scripts/pre-tag-check.sh`) and the dry run on GitHub.
 
 ## Next Steps
 
@@ -359,7 +336,9 @@ truth.
 - `docs/SCRIPTING.md` -- the `status` / `inbox` JSON contracts (pinned by `tests/status_cli.rs` and `tests/inbox_cli.rs`).
 - `docs/TESTING.md` -- test suite layout and how to run it.
 - `docs/DRIVER-SANDBOX.md` -- the sandboxed driver launcher.
-- `docs/GSD-CORE-SYNC.md` -- how the tracked gsd-core baseline is synced.
+- `docs/RELEASE.md` -- the release procedure, step by step.
+- `docs/GSD-CORE-SYNC.md` -- how the tracked gsd-core baseline is synced; older deltas and
+  finished follow-ups are in `docs/GSD-CORE-SYNC-ARCHIVE.md`.
 - `CONTRIBUTING.md` -- external-contributor flow.
 - `README.md` -- end-user installation and feature overview.
-- `AGENTS.md` -- GSD workflow conventions and the canonical release procedure.
+- `AGENTS.md` -- the rules for agents: constraints, commands and what the guard tests want.
