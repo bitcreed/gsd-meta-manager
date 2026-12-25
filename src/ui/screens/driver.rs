@@ -232,10 +232,8 @@ pub fn follow_indicator(following: bool, below: usize) -> (String, Color) {
     }
 }
 
-/// A scrolling pane's header: a DarkGray `── {name} ───` rule with the follow
-/// indicator on its right. [`output_header_line`] is this with the name `output`;
-/// the launcher run's LOG.md pane (30-02) is the same rule with the name `log`, so
-/// the two panes share one construction and one narrow-width rule.
+/// A scrolling pane's header: a dim `── {name} ───` rule with the follow indicator on
+/// its right. The LOG pane of a launcher run uses it.
 pub(super) fn pane_header_line(
     name: &str,
     width: u16,

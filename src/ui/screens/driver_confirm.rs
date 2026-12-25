@@ -311,12 +311,12 @@ pub(super) fn dispatch(ctx: &mut AppContext, action: Action, alias: &str) {
 ///
 /// The direction is the one the user confirmed (read from memory before the
 /// update). A grant is refused when the on-disk entry's path differs from the path
-/// the user confirmed: the consent covers the files that were disclosed, and a
-/// project another process repointed is a different set of files (D-14).
+/// the user confirmed: it stays on that project, and an alias another process
+/// repointed names a different one.
 fn do_toggle_opt_in(ctx: &mut AppContext, alias: &str) -> ScreenAction {
     const TOGGLE: Job = Job::write("driver opt-in");
     let was_opted_in = registry::is_opted_in(&ctx.config, alias);
-    // What the user confirmed: the path whose files the popup disclosed.
+    // The project the user confirmed, by its path.
     let confirmed_path = ctx
         .config
         .projects

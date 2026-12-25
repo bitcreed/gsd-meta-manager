@@ -1640,7 +1640,8 @@ pub fn item_row(row: &ItemRow, selected: bool, width: usize) -> Line<'static> {
 
 /// The cursor-item row under the item rows: `{id} {state}: {outcome}` plus
 /// `  answer: {answer}` when the body has one, else `{id}: no outcome recorded`
-/// muted (UI-SPEC). Task 3 of plan 30-02 adds the park rule.
+/// muted (UI-SPEC). A parked item also names the rule that parked it: `{state} by
+/// {rule}`.
 fn cursor_item_line(row: &ItemRow, park_rule: Option<&str>, width: usize) -> Line<'static> {
     let (_, word, color) = item_look(row.mark);
     let id = shown_capped(&row.id);
@@ -2880,36 +2881,35 @@ pub fn move_selection(cache: &mut ProjectViewCache, delta: isize) {
 // ── Which keys act on the current selection (the footer's input) ───────────
 
 /// Which Driver-tab keys are available for the current selection, so the footer
-/// names only keys that do something and no hint promises a no-op.
-///
-/// Later plans add their own fields (control, answer, edit, relaunch).
+/// names only keys that do something and no hint promises a no-op. A build can steer
+/// and launch on Linux and macOS (`driver_steer::can_steer`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DriverKeys {
     /// `x`: a launcher row is selected and its run may be killed.
     pub kill: bool,
-    /// `s`: start a new run (30-05, D-18); Linux only, because creating the run and
-    /// editing its body are Linux-only writes.
+    /// `s`: start a new run (30-05, D-18); Linux and macOS only, because creating the
+    /// run and editing its body are writes only those builds make.
     pub start: bool,
     /// `PgUp`/`PgDn`/`f`: there is a pane to scroll: the LOG tail of a launcher run
     /// (30-02).
     pub scroll: bool,
     /// `[` / `]`: the selected launcher run has items to move the cursor over.
     pub item: bool,
-    /// `c`: a readable launcher run is selected and this build can steer (Linux).
+    /// `c`: a readable launcher run is selected and this build can steer.
     pub control: bool,
     /// `a`: the item under the cursor is parked or on hold, is in the body, and this
     /// build can steer.
     pub answer: bool,
     /// `u`: the item under the cursor is on hold and this build can steer.
     pub unhold: bool,
-    /// `e`: a readable launcher run is selected and this build can steer (Linux).
+    /// `e`: a readable launcher run is selected and this build can steer.
     pub edit: bool,
-    /// This build cannot steer (not Linux): `c`, `a`, `u`, `e` are absent and the
-    /// footer says why (D-14).
+    /// This build cannot steer (neither Linux nor macOS): `c`, `a`, `u`, `e` are absent
+    /// and the footer says why (D-14).
     pub read_only_platform: bool,
     /// `R`: the selected launcher run may be launched (`Launch`, never launched) or
     /// relaunched (`Relaunch`), and this build can launch (30-05, D-21). `None` for a
-    /// running run, an unknown liveness, a done run or a non-Linux build.
+    /// running run, an unknown liveness, a done run or a build that cannot steer.
     pub launch: Option<super::driver_launch::LaunchKind>,
 }
 
