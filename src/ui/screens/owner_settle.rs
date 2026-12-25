@@ -1238,7 +1238,10 @@ mod tests {
         let (digest, folded) = crate::ui::screens::owner_block::blocked_fold_digest();
         for group in &folded {
             let key = GroupKey::of(group);
-            assert_eq!(groups_behind(&digest, &key, 90), [group.clone()]);
+            assert_eq!(
+                groups_behind(&digest, &key, 90),
+                std::slice::from_ref(group)
+            );
             let state = ProjectState::default();
             let refusal = settle_target_for(ALIAS, &state, &digest, &key, None, 90, false)
                 .expect_err("nothing to settle");

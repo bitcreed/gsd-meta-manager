@@ -1340,6 +1340,7 @@ pub(crate) fn row_item_ids(src: &RowSrc) -> Vec<String> {
 
 /// The ids [`inbox_expansion_lines_mapped`] draws: a merged row lists each part's
 /// first [`MAX_ITEMS`] ids in part order, every other row is [`row_item_ids`].
+#[cfg(test)]
 pub(crate) fn inbox_item_ids(src: &RowSrc) -> Vec<String> {
     if src.parts.len() < 2 {
         return row_item_ids(src);
@@ -2356,7 +2357,8 @@ mod tests {
         let (digest, folded) = blocked_fold_digest();
         for group in &folded {
             let key = GroupKey::of(group);
-            assert_eq!(groups_for_copy(&digest, &key), [group.clone()], "{key:?}");
+            let one = std::slice::from_ref(group);
+            assert_eq!(groups_for_copy(&digest, &key), one, "{key:?}");
             assert_eq!(group_for(&digest, &key).as_ref(), Some(group), "{key:?}");
         }
         // The current row of phase 23 stands for its two current files.
