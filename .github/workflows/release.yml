@@ -18,17 +18,25 @@ permissions:
 # scripts/pre-tag-check.Dockerfile is built FROM ubuntu:24.04 to mirror this
 # runner. A floating label would move the runner under a release without moving
 # that image; bump both together, deliberately.
+#
+# Every action is pinned to a commit, with its version in the comment: a tag or a
+# branch can be moved to other code, and the publish job holds the registry token.
+# The rust-toolchain commit must come from that action's master branch (commits of
+# its version branches get garbage-collected); the Rust version is then the
+# `toolchain` input, no longer the ref.
 jobs:
   msrv:
     name: Verify the declared MSRV floor compiles
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install the declared MSRV toolchain
-        uses: dtolnay/rust-toolchain@1.89.0
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.89.0
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Check manifest rust-version matches this job's toolchain
         run: |
@@ -41,7 +49,7 @@ jobs:
           MANIFEST_MM=$(printf '%s' "$MANIFEST_MSRV" | cut -d. -f1,2)
           TOOLCHAIN_MM=$(printf '%s' "$TOOLCHAIN_MSRV" | cut -d. -f1,2)
           if [ "$MANIFEST_MM" != "$TOOLCHAIN_MM" ]; then
-            echo "::error::Cargo.toml rust-version is $MANIFEST_MSRV but this job installed rustc $TOOLCHAIN_MSRV; update the dtolnay/rust-toolchain ref in the msrv job so CI tests the declared floor" >&2
+            echo "::error::Cargo.toml rust-version is $MANIFEST_MSRV but this job installed rustc $TOOLCHAIN_MSRV; update the 'toolchain' input of the msrv job so CI tests the declared floor" >&2
             exit 1
           fi
           echo "Manifest floor $MANIFEST_MSRV agrees with toolchain $TOOLCHAIN_MSRV"
@@ -87,15 +95,16 @@ jobs:
             check_args: --all-targets
             clippy: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install stable toolchain with the target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
 
@@ -111,20 +120,22 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [msrv, cross-target-check]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      # No cache here: files that another run wrote into a cache must not reach the
+      # job that holds the registry token.
 
       # Node is a build-time dependency of the TEST SUITE, not of the crate:
       # the conformance oracle below is a Node program. 24 is the major
       # scripts/pre-tag-check.Dockerfile carries, so the dry run and this job
       # meet the same runtime.
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -154,7 +165,7 @@ jobs:
           fi
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --release --locked
 
       # --no-fail-fast, deliberately. Fail-fast stops at the first failing test
       # BINARY and hides every later suite behind it — which is exactly how
@@ -164,7 +175,7 @@ jobs:
       # gate 4 finally agree; that script's gate 4 comment records the
       # divergence this line closes.
       - name: Test
-        run: cargo test --no-fail-fast
+        run: cargo test --locked --no-fail-fast
 
       - name: Clippy
         run: cargo clippy -- -D warnings
@@ -181,11 +192,3 @@ jobs:
       - name: Publish (dry run)
         if: github.event_name == 'workflow_dispatch'
         run: cargo publish --locked --dry-run
-
-      # `cargo publish` leaves the unpacked crate under target/package/. The
-      # rust-cache post step's target cleaner walks into it as if it were a
-      # project and errors on its missing tests/target and tests/trybuild. It is
-      # scratch, never worth caching, so drop it before that post step runs.
-      - name: Drop cargo package scratch
-        if: always()
-        run: rm -rf target/package
