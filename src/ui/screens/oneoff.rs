@@ -507,22 +507,13 @@ impl OneoffScreen {
                     format!("One-off {id} has no SUMMARY.md to open (a /gsd-fast run writes none)"),
                 ),
             },
-            KeyCode::Char('m') => {
-                if view.landing {
-                    return message(
-                        ctx,
-                        format!("A landing or push of {id} is already in progress"),
-                    );
+            KeyCode::Char('m') => match merge_prompt(&view, self.runs(ctx)) {
+                Ok(prompt) => {
+                    self.mode = ask(OneoffCommand::Merge, prompt);
+                    ScreenAction::None
                 }
-                let question = match merge_question(&view, &id) {
-                    Ok(question) => question,
-                    Err(refusal) => return message(ctx, refusal),
-                };
-                let mut prompt = vec![question];
-                prompt.extend(merge_warning(&view, self.runs(ctx)));
-                self.mode = ask(OneoffCommand::Merge, prompt);
-                ScreenAction::None
-            }
+                Err(refusal) => message(ctx, refusal),
+            },
             KeyCode::Char('p') => {
                 self.mode = ask(
                     OneoffCommand::Push,
@@ -1105,6 +1096,19 @@ fn landing_lines(landing: &Landing) -> Vec<Line<'static>> {
         }
     }
     lines
+}
+
+/// What is asked before the run of `view` is merged, for the run list and the live view:
+/// [`merge_question`] and the warning about sensitive paths, or why nothing is asked.
+/// `runs` are the project's loaded runs.
+pub(crate) fn merge_prompt(view: &OneoffView, runs: &[OneoffView]) -> Result<Vec<String>, String> {
+    let id = shown(&view.record.run_id);
+    if view.landing {
+        return Err(format!("A landing or push of {id} is already in progress"));
+    }
+    let mut prompt = vec![merge_question(view, &id)?];
+    prompt.extend(merge_warning(view, runs));
+    Ok(prompt)
 }
 
 /// The question `m` asks, or why it asks nothing (quick 261103-o2r, D-C, I-16): the

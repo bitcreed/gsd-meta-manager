@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::detail::fit_cells;
-use super::oneoff::{CutKey, OneoffScreen};
+use super::oneoff::{merge_prompt, CutKey, OneoffScreen};
 use super::owner_file_view::wrap_line;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
@@ -519,41 +519,35 @@ impl Screen for OneoffViewerScreen {
             // klf C-01, I-16: `u` resumes a paused, stopped or killed run, or retries its
             // paused landing; the same question the run list asks.
             KeyCode::Char('u') => {
-                let view = ctx
+                let runs = ctx
                     .view_cache
                     .get(&self.alias)
-                    .and_then(|c| {
-                        c.oneoff_runs
-                            .iter()
-                            .find(|v| v.record.run_id == stream.run_id)
-                    })
-                    .cloned();
-                match view.as_ref().map(resume::key_plan) {
-                    Some(KeyPlan::Resume) => {
+                    .map_or(&[][..], |c| &c.oneoff_runs);
+                let Some(view) = runs.iter().find(|v| v.record.run_id == stream.run_id) else {
+                    self.notice = Some("this run is not in the run list".to_owned());
+                    return ScreenAction::None;
+                };
+                match resume::key_plan(view) {
+                    KeyPlan::Resume => {
                         return ScreenAction::Push(Box::new(OneoffScreen::resume_ask_for(
                             self.alias.clone(),
                             stream.run_id.clone(),
                         )));
                     }
-                    Some(KeyPlan::RetryLanding) => {
-                        let (command, prompt) = (
-                            OneoffCommand::Merge,
-                            vec![format!(
-                                "Retry the paused landing of {}? Merge it into your checkout.",
-                                render_for_terminal(&stream.run_id)
-                            )],
-                        );
-                        return ScreenAction::Push(Box::new(OneoffScreen::ask_for(
-                            self.alias.clone(),
-                            stream.run_id.clone(),
-                            command,
-                            prompt,
-                        )));
-                    }
-                    Some(KeyPlan::Refused(why)) => {
+                    KeyPlan::RetryLanding => match merge_prompt(view, runs) {
+                        Ok(prompt) => {
+                            return ScreenAction::Push(Box::new(OneoffScreen::ask_for(
+                                self.alias.clone(),
+                                stream.run_id.clone(),
+                                OneoffCommand::Merge,
+                                prompt,
+                            )));
+                        }
+                        Err(refusal) => self.notice = Some(refusal),
+                    },
+                    KeyPlan::Refused(why) => {
                         self.notice = Some(format!("cannot be resumed: {why}"));
                     }
-                    None => self.notice = Some("this run is not in the run list".to_owned()),
                 }
             }
             KeyCode::Char('i' | 'b') if stream.attempt.is_some() => {
@@ -1366,5 +1360,54 @@ pub(crate) mod tests {
             let drawn = text(&screen, &ctx, 100, 20);
             assert!(drawn.contains("the run is still starting"), "{k}: {drawn}");
         }
+    }
+
+    #[test]
+    fn u_on_a_paused_landing_asks_what_the_run_list_asks() {
+        use crate::oneoff::cancel::StopKind;
+        let id = "oneoff-20261103-100000";
+        let mut view = crate::ui::screens::oneoff::tests::finished_view("x");
+        view.record.run_id = id.to_owned();
+        view.record.dispatch_tip = Some("a".repeat(40));
+        view.record.dispatch_branch = Some("release".to_owned());
+        view.record.changed_files = vec![".github/workflows/ci.yml".to_owned()];
+        view.record.land_failure = Some(crate::oneoff::store::LandFailure {
+            at: "2026-11-03T11:00:00Z".to_owned(),
+            reason: "paused".to_owned(),
+            conflicted: Vec::new(),
+            attempts: Vec::new(),
+            stop: Some(StopKind::Pause),
+        });
+        let (mut ctx, mut screen) = viewer_over(id, numbered(3), LiveState::Finished);
+        let set = |ctx: &mut AppContext, view: &crate::oneoff::store::OneoffView| {
+            ctx.view_cache.get_mut(ALIAS).unwrap().oneoff_runs = vec![view.clone()];
+        };
+        set(&mut ctx, &view);
+        let ScreenAction::Push(ask) = key(&mut screen, &mut ctx, KeyCode::Char('u')) else {
+            panic!("the question is pushed");
+        };
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        t.draw(|f| ask.render(f, f.area(), &ctx)).unwrap();
+        let drawn: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(drawn.contains("into release"), "{drawn}");
+        assert!(drawn.contains(".github/workflows/ci.yml"), "{drawn}");
+
+        // Dispatched on a detached HEAD: nothing is asked, and the notice says what to run.
+        view.record.dispatch_branch = None;
+        view.record.dispatch_detached = true;
+        set(&mut ctx, &view);
+        assert!(matches!(
+            key(&mut screen, &mut ctx, KeyCode::Char('u')),
+            ScreenAction::None
+        ));
+        let drawn = text(&screen, &ctx, 80, 20);
+        assert!(drawn.contains("--into"), "{drawn}");
+        assert!(drawn.contains("<branch>`"), "to its end: {drawn}");
     }
 }
