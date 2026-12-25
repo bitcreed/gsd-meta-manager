@@ -323,86 +323,20 @@ pub fn record_and_check_in(
         )
     })?;
 
-    // **THE SIZE BOUND, BEFORE THE APPEND AND BEFORE THE READ** (`T-19-117`).
-    // A ledger this large is one whose count cannot be established inside the
-    // push step's size bound, so the push step says so rather
-    // than establishing a smaller count from a partial read — see `MAX_LEDGER_BYTES` for the
-    // derivation, why it refuses rather than reads less, and the over-refusal
-    // disclosed from both sides. The check is a `stat`, not a read: one syscall
-    // against a file that may be hundreds of megabytes, which is the same
-    // reasoning `ends_mid_line` below is built on. A file that cannot be stat'd
-    // is not a file this check can refuse on — the append that follows reports
-    // the real error with the real context rather than this probe guessing.
+    // Size and kind are checked before the append and before the read. A ledger past
+    // `MAX_LEDGER_BYTES` is refused, because a partial read would count too few. The
+    // kind comes from the same stat, because a FIFO has length 0, passes the size
+    // check and would then block the read forever.
     //
-    // **AND THE KIND BOUND, IN THE SAME `stat`** (`T-19-120`). `T-19-117`'s bound
-    // above closed unbounded WORK and left unbounded WAIT, which is strictly worse
-    // than the case it was written for: a FIFO at the ledger path STATS AT LENGTH
-    // 0, passes the size comparison, and `std::fs::read` below then blocks
-    // FOREVER. Measured — **exit 124 after 20.02 s under a hard 20-second
-    // timeout**, against the 5-second counting budget, and against the **18 ms** a
-    // 202 MB regular ledger now answers in and the **7.90 s** it answered in
-    // before the size bound existed. A bound over SIZE cannot see it, because the
-    // failure is over KIND.
+    // `std::fs::metadata` follows links on purpose: a ledger that links to a regular
+    // file stays countable. Two tests pin that:
+    // `a_symlinked_to_regular_ledger_is_permitted_and_counted` here, and
+    // `the_link_non_following_stat_variant_is_absent_from_ledger_rs_production_half` in
+    // tests/envelope_pr_cap.rs, which reads this source above the test module. So the
+    // other stat call must not be named here, not even in a comment.
     //
-    // **It belongs in the SAME `stat`, and that is mechanical rather than tidy**:
-    // the syscall is already on this path, so bounding the kind here adds no
-    // second probe and widens no TOCTOU window.
-    //
-    // **`std::fs::metadata` FOLLOWS symlinks, and the link-NON-following variant
-    // beside it in `std::fs` must NOT be substituted for it here.** A ledger that
-    // is a symlink to a regular file is a ledger the push step can count; the
-    // non-following variant would answer about the LINK — never a regular file —
-    // and this check would stop counting it.
-    //
-    // **A CORRECTED REASON (WR-02), BECAUSE THE ONE THIS COMMENT GAVE WAS
-    // BACKWARDS AND THE CONTROL IT NAMED WAS A ONE-SHOT.** It used to say *"the
-    // API name is deliberately not spelled out: a verify step greps this file for
-    // that literal and asserts it appears zero times, so writing it here to
-    // forbid it would make the gate pass vacuously on the very mistake it exists
-    // to catch."* **Both halves were wrong.**
-    //
-    //   * **The stated effect is INVERTED.** Against a zero-occurrence grep,
-    //     writing the literal here to forbid it turns the gate RED, not vacuously
-    //     green — the gate would fire on the DOCUMENTATION of the mistake rather
-    //     than on the mistake. A control whose own reason for existing is stated
-    //     backwards cannot be relied on for what it does.
-    //   * **And the control it named was a plan-time VERIFY STEP, run once, which
-    //     stopped existing when that plan ended.** A one-shot grep is not a
-    //     standing control, and describing it as though it were is how a claimed
-    //     evidentiary weight outruns what the evidence can fail on.
-    //
-    // **WHAT IS TRUE NOW: two STANDING pins carry this property, and one of them
-    // NAMES the forbidden API outright.**
-    //
-    //   * `a_symlinked_to_regular_ledger_is_permitted_and_counted_before_and_after`
-    //     drives a ledger that IS a symlink to a regular file through the push step
-    //     and asserts it is permitted AND that its line is counted THROUGH the
-    //     link — the BEHAVIOUR this check exists for, beside FIFO, directory,
-    //     symlink-to-character-device and fresh-root rows so it is not vacuous.
-    //   * `the_link_non_following_stat_variant_is_absent_from_ledger_rs_production_half`
-    //     slices this file from its top to its single test-module sentinel and
-    //     asserts the forbidden API appears ZERO times in that region, **with its
-    //     literal name written in the assertion** — which lives in the test file
-    //     and therefore OUTSIDE the slice. Four positive controls prove the slice
-    //     is the right region and the sentinel count is asserted to be exactly
-    //     one. **That is what dissolves the inversion a whole-file grep creates.**
-    //
-    // **The name is still not spelled in THIS comment, and the reason is now a
-    // fact about the slice rather than a claim about vacuity**: the assertion's
-    // subject is everything above that test-module sentinel, and this comment is
-    // above it. The pin can name what it forbids; the region it guards cannot.
-    // **Do not add a second test-module sentinel to this file** — the slice would
-    // silently shrink to the first one.
-    //
-    // **The `Err` arm keeps its behaviour exactly**, in the comment above's own
-    // terms: a fresh envelope root has NO ledger file until the first append, so
-    // every first forge call in every fresh root falls through this `Err`. A kind
-    // check placed OUTSIDE the `Ok` arm would refuse all of them.
-    //
-    // **The over-refusal, disclosed from both sides, exactly as the size bound's
-    // own section discloses its:** a ledger that is not a regular file refuses the
-    // forge commands the cap governs and NOTHING ELSE — no other command consults
-    // this file — and the recovery step names the file and the kind found.
+    // Both checks sit inside the `Ok` arm, because a fresh folder has no ledger yet.
+    // For any other fault the append below reports the real error.
     if let Ok(metadata) = std::fs::metadata(&path) {
         if !metadata.file_type().is_file() {
             // An `Err` rather than a `CapVerdict::Refuse`, for the same D-24
