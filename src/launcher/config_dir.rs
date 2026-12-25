@@ -57,6 +57,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
+use crate::atomic_file::write_atomic;
 use crate::driverctl::serve::hash8;
 
 use super::host_dirs::HostDirs;
@@ -277,16 +278,6 @@ fn read_host_settings(host_claude_dir: &Path) -> Map<String, Value> {
             _ => None,
         })
         .unwrap_or_default()
-}
-
-/// Write `contents` to `path` through a temp file and a rename, with `mode`.
-pub(super) fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    io::Write::write_all(&mut tmp, contents)?;
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode))?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
 }
 
 /// The file name of the executable snapshot inside `<config-dir>/bin` ([`snapshot_exe`]).

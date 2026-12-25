@@ -776,6 +776,7 @@ mod fs_store {
     use std::io;
     use std::path::{Path, PathBuf};
 
+    use crate::atomic_file::write_atomic;
     use crate::driver::lock::{probe_at, read_holder_at, LockProbe};
     use crate::driverctl::serve::hash8;
     use crate::state_reader::driver_frontmatter::read_run_file_capped;
@@ -834,17 +835,10 @@ mod fs_store {
 
     /// Write `record` to `<run_dir>/run.json` atomically, 0600.
     pub fn write_record(run_dir: &Path, record: &RunRecord) -> io::Result<()> {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
-        let rendered = serde_json::to_vec_pretty(record)
+        let mut rendered = serde_json::to_vec_pretty(record)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut tmp = tempfile::NamedTempFile::new_in(run_dir)?;
-        tmp.write_all(&rendered)?;
-        tmp.write_all(b"\n")?;
-        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
-        tmp.persist(run_dir.join(RUN_FILE)).map_err(|e| e.error)?;
-        Ok(())
+        rendered.push(b'\n');
+        write_atomic(&run_dir.join(RUN_FILE), &rendered, 0o600)
     }
 
     /// Read `<run_dir>/run.json` capped (symlinks refused).

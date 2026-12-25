@@ -380,6 +380,7 @@ src/
 ├── archive.rs               Milestone archive parsing for the Archive sub-view
 ├── browser.rs               .planning/ docs browser (directory listing + file view)
 ├── bounded_output.rs        run a read-only command with a wall-clock budget (background scans)
+├── atomic_file.rs           replace a small file as a whole: temp file, mode, rename
 ├── text.rs                  terminal-safe rendering and sanitizing of untrusted text
 ├── experimental.rs          GSDMM_EXPERIMENTAL_FEATURES startup flag
 ├── error.rs                 typed error for the run-lock refusal

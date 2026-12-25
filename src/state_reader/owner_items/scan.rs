@@ -28,6 +28,7 @@ use super::{
     deferred, frontmatter, uat, verification, AuditFile, AuditKind, CacheKey, ParseCache, Parsed,
     ParsedFile, Scope, Unreadable,
 };
+use crate::state_reader::phase_identity::legacy_dir_token;
 use crate::state_reader::phase_num::{same_phase, PhaseNum};
 use crate::state_reader::ProjectState;
 
@@ -37,21 +38,7 @@ const READ_CAP: u64 = 1 << 20;
 /// The leading phase token of a directory name, `^(\d+[A-Z]?(?:\.\d+)*)` ignoring
 /// case, else the whole name.
 pub(crate) fn dir_token(name: &str) -> String {
-    let bytes = name.as_bytes();
-    let mut end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-    if end == 0 {
-        return name.to_owned();
-    }
-    if bytes.get(end).is_some_and(u8::is_ascii_alphabetic) {
-        end += 1;
-    }
-    while bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
-        end += 1;
-        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
-            end += 1;
-        }
-    }
-    name[..end].to_owned()
+    legacy_dir_token(name).unwrap_or_else(|| name.to_owned())
 }
 
 /// The phase a directory of `scope`'s `phases/` (or archive) belongs to: **the one
@@ -1458,6 +1445,15 @@ mod tests {
             assert_eq!(phase_of_dir(&legacy, name), dir_token(name), "{name:?}");
         }
         assert_eq!(phase_of_dir(&legacy, "notoken"), "notoken");
+        for (name, token) in [
+            ("12A.1-x", "12A.1"),
+            ("07.1-alpha", "07.1"),
+            ("03.x", "03"),
+            ("", ""),
+            ("notoken", "notoken"),
+        ] {
+            assert_eq!(dir_token(name), token, "{name:?}");
+        }
         // Milestone-prefixed: the whole `M-NN` token (the pre-existing misread).
         let prefixed = ProjectState {
             identity: IdentityContext {

@@ -21,13 +21,14 @@
 //! link and never followed.
 
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
 
+use crate::atomic_file::write_atomic;
 use crate::driver::lock::{probe_at, LockProbe};
 use crate::driverctl::serve::hash8;
 use crate::launcher::process::run_bounded;
@@ -162,13 +163,10 @@ pub fn tail_cut(path: &Path, keep: u64) -> io::Result<Option<u64>> {
     };
     let kept = &window[body.min(window.len())..];
     let dropped = len - kept.len() as u64;
-    let marker = format!("{{\"type\":\"gsdmm_truncated\",\"dropped_bytes\":{dropped}}}\n");
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(marker.as_bytes())?;
-    tmp.write_all(kept)?;
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
-    tmp.persist(path).map_err(|e| e.error)?;
+    let mut cut =
+        format!("{{\"type\":\"gsdmm_truncated\",\"dropped_bytes\":{dropped}}}\n").into_bytes();
+    cut.extend_from_slice(kept);
+    write_atomic(path, &cut, 0o600)?;
     Ok(Some(dropped))
 }
 
@@ -368,11 +366,7 @@ fn keep_summary(view: &OneoffView) -> io::Result<()> {
     fs::File::open(&source)?
         .take(SMALL_FILE_MAX)
         .read_to_end(&mut bytes)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(&view.run_dir)?;
-    tmp.write_all(&bytes)?;
-    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
-    tmp.persist(&target).map_err(|e| e.error)?;
-    Ok(())
+    write_atomic(&target, &bytes, 0o600)
 }
 
 /// Slim the run `run_id` of `project` after a landing: take the run's land lock, slim and

@@ -649,6 +649,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261223-oai | Fix the 13 verified review findings in src/oneoff (review findings set 15) | 2026-12-24 | d45a059c | .planning/quick/261223-oai-fix-the-13-verified-review-findings-in-src-oneoff-review-fin |
 | 261223-oaj | Fix the 7 verified review findings in src/state_reader (review findings set 16) | 2026-12-24 | 2f14cf26 | .planning/quick/261223-oaj-fix-the-7-verified-review-findings-in-src-state-reader-revie |
 | 261223-oak | Fix the 11 verified review findings in src/state_reader (review findings set 17) | 2026-12-24 | b44b1ae8 | .planning/quick/261223-oak-fix-the-11-verified-review-findings-in-src-state-reader-revi |
+| 261224-098 | Fix the 9 verified review findings in src/state_reader (review findings set 19) | 2026-12-24 | 17894022 | .planning/quick/261224-098-fix-the-9-verified-review-findings-in-src-state-reader-revie |
 | 261224-hx1 | Apply one config value to every registered project: CLI config set/unset with --all or named projects and --dry-run, plus a Config tab key with confirmation popup | 2026-12-24 | 8164982f | .planning/quick/261224-hx1-apply-one-config-value-to-every-registered-project-cli-confi |
 | 261224-hx2 | Make unset in the Config tab findable, name the GSD default, and allow unset on rows gsd-core works without | 2026-12-24 | 12d47f51 | .planning/quick/261224-hx2-make-unset-in-the-config-tab-findable-name-the-gsd-default-a |
 
