@@ -13,9 +13,10 @@
 //!   band label) through `crate::text::render_for_terminal` before storing it.
 //!   The model's keys (`PhaseFacts::key`, `BandKey::Named`) are raw-derived
 //!   and used here for matching only. They are never drawn.
-//! * **Measured by chars.** Every width and every truncation is
-//!   `chars().count()` of the stored text, never `str::len` or a byte slice.
-//!   A multibyte name therefore cannot panic the render.
+//! * **Measured in cells.** Every width is `Span::width` of the stored text,
+//!   and every cut is marked with `…` and falls between two characters, so a
+//!   wide name neither pushes a column off the row nor panics the render. Lane
+//!   text alone goes by character: each of its glyphs is one cell.
 //! * **Clipped to its `Rect`.** The area is intersected with the buffer, and
 //!   every cell is written through a `Block` or `Paragraph` rendered into a
 //!   sub-rect of it.
@@ -25,6 +26,8 @@ use crate::ui::roadmap_graph::{
     ScopeFacts, BAND_FILL, BAND_FOLDED, BAND_OPEN, GLYPH_UNMERGED, MARK_DEP, MARK_IMPLIED,
     MARK_SELECTED, MARK_UNBLOCKS, PARALLEL_SEP,
 };
+use crate::ui::screens::detail::{fit_cells, head_cells};
+use crate::ui::screens::driver_steer::tail_cells;
 use crate::ui::LANE_PALETTE;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -195,12 +198,12 @@ pub fn keep_visible(offset: usize, row: usize, visible: usize) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Char-based text helpers
+// Text helpers, measured in terminal cells
 // ---------------------------------------------------------------------------
 
-/// Width of already-escaped text, by `char`.
+/// Width of already-escaped text.
 fn cells(text: &str) -> usize {
-    text.chars().count()
+    Span::raw(text).width()
 }
 
 /// The summed cell width of `spans`.
@@ -208,49 +211,17 @@ fn spans_cells(spans: &[Span<'_>]) -> usize {
     spans.iter().map(|s| cells(&s.content)).sum()
 }
 
-/// `text` cut to `cols` chars, the cut marked with `…`. Char-wise, never
-/// byte-wise (the `truncate_subject` rule of `screens::detail`).
-fn truncate(text: &str, cols: usize) -> String {
-    if cols == 0 {
-        return String::new();
-    }
-    if cells(text) <= cols {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(cols - 1).collect();
-    out.push(ELLIPSIS);
-    out
-}
-
-/// `text` cut from the front to `cols` cells, marked with a leading `…`: a long
-/// custom or bracket id keeps its distinguishing tail (`…02] 05.03`) where a
-/// tail cut would draw every phase of a milestone as the same prefix
-/// (phase-40 re-review WR-01).
-fn truncate_head(text: &str, cols: usize) -> String {
-    if cols == 0 {
-        return String::new();
-    }
-    if cells(text) <= cols {
-        return text.to_string();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let keep = cols - 1;
-    let mut out = String::from(ELLIPSIS);
-    out.extend(&chars[chars.len().saturating_sub(keep)..]);
-    out
-}
-
-/// `text` truncated to `cols` and left-aligned in exactly `cols` cells.
+/// `text` cut to `cols` and left-aligned in exactly `cols` cells.
 fn pad_right(text: &str, cols: usize) -> String {
-    let mut out = truncate(text, cols);
+    let mut out = fit_cells(text, cols);
     let fill = cols.saturating_sub(cells(&out));
     out.extend(std::iter::repeat_n(' ', fill));
     out
 }
 
-/// `text` truncated to `cols` and right-aligned in exactly `cols` cells.
+/// `text` cut to `cols` and right-aligned in exactly `cols` cells.
 fn pad_left(text: &str, cols: usize) -> String {
-    let cut = truncate(text, cols);
+    let cut = fit_cells(text, cols);
     let mut out = " ".repeat(cols.saturating_sub(cells(&cut)));
     out.push_str(&cut);
     out
@@ -259,8 +230,7 @@ fn pad_left(text: &str, cols: usize) -> String {
 /// `spans` fitted into `cols` cells: the overflowing span is cut and marked
 /// with `…`, everything after it dropped.
 fn fit(spans: Vec<Span<'static>>, cols: usize) -> Line<'static> {
-    let total: usize = spans.iter().map(|s| cells(&s.content)).sum();
-    if total <= cols {
+    if spans_cells(&spans) <= cols {
         return Line::from(spans);
     }
     if cols == 0 {
@@ -277,7 +247,7 @@ fn fit(spans: Vec<Span<'static>>, cols: usize) -> Line<'static> {
             out.push(span);
             continue;
         }
-        let cut: String = span.content.chars().take(budget).collect();
+        let cut = head_cells(&span.content, budget).to_string();
         out.push(Span::styled(cut, span.style));
         break;
     }
@@ -522,15 +492,19 @@ fn wrapped_height(text: &str, width: u16, max: u16) -> u16 {
 }
 
 /// End the last row of wrapped text cut short in `body` with `…`: right
-/// after its last drawn character, or over it when the row is full.
+/// after its last drawn character, or over it when the row is full. A wide
+/// character is drawn from its first cell, so the mark goes past its second.
 fn mark_cut(body: Rect, buf: &mut Buffer, style: Style) {
     let y = body.bottom() - 1;
-    let last = (body.x..body.right())
-        .rev()
-        .find(|&x| buf.cell((x, y)).is_some_and(|c| c.symbol() != " "));
+    let last = (body.x..body.right()).rev().find_map(|x| {
+        let symbol = buf.cell((x, y))?.symbol();
+        (symbol != " ").then(|| (x, cells(symbol)))
+    });
     let x = match last {
-        Some(x) if x + 1 < body.right() => x + 1,
-        Some(x) => x,
+        Some((x, wide)) => u16::try_from(usize::from(x) + wide)
+            .ok()
+            .filter(|&after| after < body.right())
+            .unwrap_or(x),
         None => body.x,
     };
     if let Some(cell) = buf.cell_mut((x, y)) {
@@ -881,7 +855,7 @@ impl RoadmapView<'_> {
                     format!("{GAP}{done}/{total} ")
                 };
                 let used = cols.lane + 2 + cells(&tail);
-                let label = truncate(label, w.saturating_sub(used));
+                let label = fit_cells(label, w.saturating_sub(used));
                 let fill = w.saturating_sub(used + cells(&label));
                 glyph_col = Some(spans_cells(&spans));
                 spans.push(Span::styled(format!("{glyph} "), bold()));
@@ -912,7 +886,7 @@ impl RoadmapView<'_> {
                 spans.push(Span::styled(format!("{glyph} "), bold()));
                 spans.push(Span::styled(text.clone(), bold()));
                 spans.push(Span::styled(count, dim()));
-                let used: usize = spans.iter().map(|s| cells(&s.content)).sum();
+                let used = spans_cells(&spans);
                 spans.push(Span::raw(" ".repeat(w.saturating_sub(used))));
                 spans
             }
@@ -1217,12 +1191,14 @@ impl RoadmapView<'_> {
     }
 
     /// `id` fitted to `cols` cells: a custom or bracket id is cut from the front
-    /// ([`truncate_head`]); a numeric id keeps the tail cut it always had.
+    /// ([`tail_cells`]), which keeps its distinguishing end (`…02] 05.03`) where
+    /// a cut at the end would draw every phase of a milestone as the same
+    /// prefix; a numeric id is cut at its end.
     fn fit_id(&self, id: &str, cols: usize) -> String {
         if self.model.wide_ids {
-            truncate_head(id, cols)
+            tail_cells(id, cols)
         } else {
-            truncate(id, cols)
+            fit_cells(id, cols)
         }
     }
 
@@ -1233,15 +1209,15 @@ impl RoadmapView<'_> {
             .filter_map(|e| self.phase(e.node).map(|p| (e, p)))
             .collect();
         let tail_w = facts.iter().map(|(e, _)| cells(&e.tail)).max().unwrap_or(0);
-        let tail_cells = if tail_w > 0 { 1 + tail_w } else { 0 };
+        let tail_cols = if tail_w > 0 { 1 + tail_w } else { 0 };
         let id_w = facts
             .iter()
             .map(|(_, p)| cells(&p.id))
             .max()
             .unwrap_or(0)
-            .min(self.model.id_cap(avail.saturating_sub(2 + 1 + tail_cells)));
+            .min(self.model.id_cap(avail.saturating_sub(2 + 1 + tail_cols)));
         let name_max = facts.iter().map(|(_, p)| cells(&p.name)).max().unwrap_or(0);
-        let fixed = 2 + id_w + 1 + tail_cells;
+        let fixed = 2 + id_w + 1 + tail_cols;
         let name_w = name_max.min(avail.saturating_sub(fixed));
         let mut rows = Vec::with_capacity(facts.len());
         for (e, p) in facts {
@@ -1733,6 +1709,61 @@ mod tests {
             .collect();
         assert!(!rows.is_empty(), "no row for {name:?} in {lines:#?}");
         rows
+    }
+
+    #[test]
+    fn a_wide_name_keeps_the_plans_and_wave_columns() {
+        for length in [15, 60] {
+            let wide = "\u{8a2d}".repeat(length);
+            let spec = [
+                ("1", "Short", &[] as &[&str], C, None),
+                ("2", wide.as_str(), &[], F, None),
+            ];
+            let extras = Extras {
+                plans: &[("1", (1, 3)), ("2", (0, 4))],
+                ..Default::default()
+            };
+            let model = build(&spec, &[], &extras);
+            for width in [80, 120] {
+                let mut state = RoadmapViewState::default();
+                let buf = render(&model, None, width, 24, &mut state);
+                let body = state.list_body;
+                let column = |row: u16, text: &str| {
+                    (body.x..body.right()).find(|&x| {
+                        text.chars().enumerate().all(|(i, c)| {
+                            let at = (x + i as u16, body.y + row);
+                            buf.cell(at)
+                                .is_some_and(|cell| cell.symbol() == c.to_string())
+                        })
+                    })
+                };
+                let at = format!("{length} characters, {width} columns");
+                assert!(column(0, "1/3").is_some(), "{at}");
+                assert_eq!(column(0, "1/3"), column(1, "0/4"), "{at}");
+                assert!(column(0, "W1").is_some(), "{at}");
+                assert_eq!(column(0, "W1"), column(1, "W1"), "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_is_cut_and_padded_by_cells() {
+        let wide = "\u{8a2d}\u{5b9a}ab\u{753b}\u{9762}"; // 10 cells
+        for cols in 0..=12 {
+            let line = |text: &str| fit(vec![Span::raw("x"), Span::raw(text.to_string())], cols);
+            assert_eq!(cells(&pad_right(wide, cols)), cols);
+            assert_eq!(cells(&pad_left(wide, cols)), cols);
+            assert!(line(wide).width() <= cols);
+            let mark = line(wide).spans.last().map(|s| s.content.to_string());
+            assert_eq!(mark.as_deref() == Some("\u{2026}"), (1..11).contains(&cols));
+        }
+        assert_eq!(pad_right(wide, 6), "\u{8a2d}\u{5b9a}a\u{2026}");
+        assert_eq!(pad_right(wide, 4), "\u{8a2d}\u{2026} ");
+        assert_eq!(tail_cells(wide, 6), "\u{2026}b\u{753b}\u{9762}");
+        // A span that fills the room up to the mark is still marked as cut.
+        let line = fit(vec![Span::raw("ab"), Span::raw("cd"), Span::raw("e")], 4);
+        assert_eq!(line.to_string(), "abc\u{2026}");
+        assert_eq!(tail_cells(wide, 0), "");
     }
 
     /// Mockup A's invented `bookly` roadmap (24-02's `lanes_mockup_a_with_bands`).

@@ -391,7 +391,7 @@ pub(super) const GIT_ROW_MIN_SUBJECT_COLS: usize = 12;
 
 /// How a Git tab log row divides its width (QD-04).
 pub(super) struct GitRowBudget {
-    /// Characters the subject may take. May be zero at absurd widths.
+    /// Cells the subject may take. May be zero at absurd widths.
     pub(super) subject_cols: usize,
     /// Whether the co-author column is drawn at all.
     pub(super) show_co_authors: bool,
@@ -405,16 +405,9 @@ pub(super) struct GitRowBudget {
 /// The author is never dropped: "who wrote this" is the question the row exists
 /// to answer, and the co-author is the newer, more expendable half of it.
 ///
-/// # These are CHARACTERS, not display columns — disclosed
-///
-/// Every count here is `chars().count()` of the ESCAPED string, which equals
-/// display width only for single-width glyphs. A CJK author name or an emoji in
-/// a subject is two cells wide and counted as one, so the row can still overrun
-/// by the number of wide glyphs it holds. That is the pre-existing
-/// display-width question this codebase tracks separately in the open todo
-/// `2026-07-29-badge-glyph-display-width-alignment.md`, and this function
-/// deliberately does not claim to answer it — a half-answer here would make the
-/// todo look closed.
+/// Every count here is in terminal cells, `Span::width` of the ESCAPED string: a
+/// CJK character or an emoji takes two, and counting it as one would push the
+/// attribution columns off the row.
 pub(super) fn git_row_budget(
     total_cols: usize,
     hash_cols: usize,
@@ -455,24 +448,6 @@ pub(super) fn git_row_budget(
             show_co_authors: false,
         },
     }
-}
-
-/// Truncate `subject` to `cols` characters, marking the cut with an ellipsis.
-///
-/// Character-wise, never byte-wise: a byte slice of a multi-byte subject
-/// panics, which is the defect
-/// `a_multibyte_session_id_does_not_panic_the_render` pins elsewhere in this
-/// file.
-fn truncate_subject(subject: &str, cols: usize) -> String {
-    if cols == 0 {
-        return String::new();
-    }
-    if subject.chars().count() <= cols {
-        return subject.to_string();
-    }
-    let mut out: String = subject.chars().take(cols.saturating_sub(1)).collect();
-    out.push('…');
-    out
 }
 
 /// The largest offset the last render pass could display: the tail.
@@ -8108,6 +8083,7 @@ impl DetailScreen {
         frame.render_widget(Paragraph::new(mode_line), mode_area);
 
         // Build log list items
+        let cells = |text: &str| Span::raw(text).width();
         let items: Vec<ListItem> = cache
             .git_entries
             .iter()
@@ -8122,7 +8098,7 @@ impl DetailScreen {
                 // site a reader has to notice.
                 //
                 // The escape happens BEFORE the width budget, not after: the
-                // budget counts what will actually occupy cells, and
+                // budget measures what will actually occupy cells, and
                 // `render_for_terminal` can change a string's length.
                 let hash = entry.hash.shown().to_string();
                 let date = entry.date.shown().to_string();
@@ -8136,14 +8112,14 @@ impl DetailScreen {
                 let graph_cols = if entry.graph.is_empty() {
                     0
                 } else {
-                    entry.graph.chars().count() + 1
+                    cells(&entry.graph) + 1
                 };
                 let budget = git_row_budget(
                     log_area.width as usize,
-                    graph_cols + hash.chars().count(),
-                    date.chars().count(),
-                    author.chars().count(),
-                    co_authors.as_ref().map(|c| c.chars().count()),
+                    graph_cols + cells(&hash),
+                    cells(&date),
+                    cells(&author),
+                    co_authors.as_deref().map(cells),
                 );
 
                 let mut spans = Vec::new();
@@ -8156,7 +8132,7 @@ impl DetailScreen {
                     Span::raw(date),
                     Span::raw(" -- "),
                 ]);
-                let truncated = truncate_subject(&subject, budget.subject_cols);
+                let truncated = fit_cells(&subject, budget.subject_cols);
                 if !truncated.is_empty() {
                     spans.push(Span::raw(truncated));
                 }
@@ -11976,28 +11952,31 @@ fn agent_state_style(liveness: AgentLiveness) -> Style {
 }
 
 /// `text` cut to at most `cols` terminal cells, the cut marked with `…`.
-/// Measured with `Span::width` per character, never with `str::len`, so a
-/// wide or multi-byte glyph is never split and never miscounted.
-pub(super) fn fit_cells(text: &str, cols: usize) -> String {
+pub(crate) fn fit_cells(text: &str, cols: usize) -> String {
     if Span::raw(text).width() <= cols {
         return text.to_string();
     }
     if cols == 0 {
         return String::new();
     }
-    let mut out = String::new();
-    let mut used = 0;
-    let mut buf = [0u8; 4];
-    for ch in text.chars() {
-        let w = Span::raw(&*ch.encode_utf8(&mut buf)).width();
-        if used + w > cols - 1 {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
+    let mut out = head_cells(text, cols - 1).to_string();
     out.push('…');
     out
+}
+
+/// The first characters of `text` that fit `cols` terminal cells, without a mark
+/// for what is left out. Measured with `Span::width` per character, never with
+/// `str::len`, so a wide or multi-byte glyph is never split and never miscounted.
+pub(crate) fn head_cells(text: &str, cols: usize) -> &str {
+    let mut used = 0;
+    let mut buf = [0u8; 4];
+    for (at, ch) in text.char_indices() {
+        used += Span::raw(&*ch.encode_utf8(&mut buf)).width();
+        if used > cols {
+            return &text[..at];
+        }
+    }
+    text
 }
 
 /// The widest [`AgentView::summary_forms`] entry whose `Line::width` fits
@@ -24380,6 +24359,26 @@ mod tests {
             row.contains("Human") && row.contains("(Claude Opus 5)"),
             "both attribution columns survive the truncation: {row:?}"
         );
+    }
+
+    /// A wide character takes two cells of the row, and its second cell reads as a
+    /// blank here, so the rows are compared without their blanks.
+    #[test]
+    fn a_wide_subject_keeps_the_git_attribution_columns() {
+        let subject = "\u{8a2d}\u{5b9a}\u{753b}\u{9762}".repeat(15);
+        let (screen, mut ctx) = git_rows_fixture(&[(&subject, Some("Claude Opus 5"))]);
+        for author in ["Human", "\u{5c71}\u{7530}\u{592a}\u{90ce}"] {
+            ctx.view_cache.get_mut(TEST_ALIAS).unwrap().git_entries[0].author =
+                crate::text::Untrusted::from_untrusted_source(author.to_string());
+            let drawn = render_detail_sized(&screen, &ctx, 80, 30);
+            let row = drawn.lines().find(|l| l.contains("2026-09-17")).unwrap();
+            let row = row.replace(' ', "");
+            assert!(row.contains("\u{8a2d}\u{5b9a}"), "{row:?}");
+            assert!(
+                row.contains(&format!("\u{2026}{author}(ClaudeOpus5)")),
+                "{row:?}"
+            );
+        }
     }
 
     #[test]
