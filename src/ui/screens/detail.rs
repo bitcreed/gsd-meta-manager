@@ -12769,10 +12769,25 @@ fn build_defaults_entries(
     push(cat, "workflow.plan_chunked", v, k, false, ConfigHelp::new(
         "Writes long plans as an outline plus one short task per plan, each committed, instead of one long run.",
     ));
-    let (v, k) = opt_str(pwf.and_then(|w| w.context_guard_mode.as_deref()));
-    push(cat, "workflow.context_guard_mode", v, k, false, ConfigHelp::new(
-        "How execute-phase reacts to context pressure at a wave boundary: warn (default), auto to pause, or off.",
-    ));
+    let (v, k) = opt_enum(
+        pwf.and_then(|w| w.context_guard_mode.as_deref()),
+        &["auto", "warn", "off"],
+    );
+    push(
+        cat,
+        "workflow.context_guard_mode",
+        v,
+        k,
+        false,
+        ConfigHelp::with_choices(
+            "How execute-phase reacts to context pressure at a wave boundary.",
+            &[
+                ("auto", "pauses the work before the next wave"),
+                ("warn", "says so and goes on, the default"),
+                ("off", "does not look at the context"),
+            ],
+        ),
+    );
     // gsd-core 1.14.0 re-sync (quick task 260916-vqw). `since` is MEASURED per
     // key from gsd-core's own history — see docs/GSD-CORE-SYNC.md for the
     // command, and never edit one of these from memory.
@@ -13554,9 +13569,17 @@ fn build_defaults_entries(
     push(cat, "claude_orchestration.enabled", v, k, true, ConfigHelp::new(
         "BETA master switch for the Claude Code Workflow-tool backend and ultraplan offload; gsd-core 1.21.0 says execute-phase does not dispatch through it yet.",
     ));
-    let (v, k) = opt_str(pco.and_then(|c| c.execution_backend.as_deref()));
-    push(cat, "claude_orchestration.execution_backend", v, k, false, ConfigHelp::new(
-        "auto and workflow use the Workflow tool only when every detection gate passes (Claude, nesting host, no kill switch), else inline; inline never uses it.",
+    let (v, k) = opt_enum(
+        pco.and_then(|c| c.execution_backend.as_deref()),
+        &["auto", "workflow", "inline"],
+    );
+    push(cat, "claude_orchestration.execution_backend", v, k, false, ConfigHelp::with_choices(
+        "What runs a wave. The Workflow tool needs every detection gate to pass (Claude, nesting host, no kill switch); else the wave runs inline.",
+        &[
+            ("auto", "the Workflow tool when every gate passes"),
+            ("workflow", "the same gates decide as for auto"),
+            ("inline", "never the Workflow tool"),
+        ],
     ));
     let (v, k) = opt_str(pco.and_then(|c| c.min_agent_sdk_version.as_deref()));
     push(cat, "claude_orchestration.min_agent_sdk_version", v, k, false, ConfigHelp::new(
@@ -13570,10 +13593,24 @@ fn build_defaults_entries(
     push(cat, "statusline.show_context_tokens", v, k, true, ConfigHelp::new(
         "Shows how much of the context window the running session has consumed, in the statusline.",
     ));
-    let (v, k) = opt_str(psl.and_then(|s| s.state_format.as_deref()));
-    push(cat, "statusline.state_format", v, k, false, ConfigHelp::new(
-        "How much GSD state the statusline prints: full spells phase, plan and status; compact abbreviates them.",
-    ));
+    let (v, k) = opt_enum(
+        psl.and_then(|s| s.state_format.as_deref()),
+        &["full", "compact"],
+    );
+    push(
+        cat,
+        "statusline.state_format",
+        v,
+        k,
+        false,
+        ConfigHelp::with_choices(
+            "How much GSD state the statusline prints.",
+            &[
+                ("full", "spells out phase, plan and status"),
+                ("compact", "abbreviates them"),
+            ],
+        ),
+    );
     let (v, k) = opt_bool(psl.and_then(|s| s.show_git));
     push(
         cat,
@@ -16285,6 +16322,27 @@ fn set_config_value(
                 .context_position = Some(value.to_string());
             true
         }
+        "workflow.context_guard_mode" => {
+            config
+                .workflow
+                .get_or_insert_with(WorkflowConfig::default)
+                .context_guard_mode = Some(value.to_string());
+            true
+        }
+        "claude_orchestration.execution_backend" => {
+            config
+                .claude_orchestration
+                .get_or_insert_with(ClaudeOrchestrationConfig::default)
+                .execution_backend = Some(value.to_string());
+            true
+        }
+        "statusline.state_format" => {
+            config
+                .statusline
+                .get_or_insert_with(StatuslineConfig::default)
+                .state_format = Some(value.to_string());
+            true
+        }
         _ => false,
     }
 }
@@ -16368,13 +16426,6 @@ fn set_string_value(
             true
         }
         // GSD 1.4–1.8 string keys
-        "workflow.context_guard_mode" => {
-            config
-                .workflow
-                .get_or_insert_with(WorkflowConfig::default)
-                .context_guard_mode = Some(value.to_string());
-            true
-        }
         "workflow.code_review_command" => {
             config
                 .workflow
@@ -16397,25 +16448,11 @@ fn set_string_value(
             config.claude_md_path = Some(value.to_string());
             true
         }
-        "claude_orchestration.execution_backend" => {
-            config
-                .claude_orchestration
-                .get_or_insert_with(ClaudeOrchestrationConfig::default)
-                .execution_backend = Some(value.to_string());
-            true
-        }
         "claude_orchestration.min_agent_sdk_version" => {
             config
                 .claude_orchestration
                 .get_or_insert_with(ClaudeOrchestrationConfig::default)
                 .min_agent_sdk_version = Some(value.to_string());
-            true
-        }
-        "statusline.state_format" => {
-            config
-                .statusline
-                .get_or_insert_with(StatuslineConfig::default)
-                .state_format = Some(value.to_string());
             true
         }
         "external_job.artifact_dir" => {
@@ -18245,10 +18282,8 @@ mod tests {
             }
         }
 
-        // 12 -> 13 at quick task 260926-jnf (`context_profile`), MEASURED.
-        // 13 -> 14 at quick task 261027-184 (`git.repo_tagging`), MEASURED.
         assert_eq!(
-            enum_entries, 14,
+            enum_entries, 17,
             "the Defaults tab's Enum-kinded option count changed; each one needs a per-value \
              explanation"
         );
@@ -28152,6 +28187,34 @@ mod tests {
         cache.defaults_config = Some(config);
         cache.defaults_selected = idx;
         (ctx, idx)
+    }
+
+    /// GSD takes only these values, so a typed one could be refused or do nothing.
+    #[test]
+    fn a_setting_with_a_fixed_set_of_values_is_picked_from_a_list() {
+        for (key, choices) in [
+            ("workflow.context_guard_mode", &["auto", "warn", "off"][..]),
+            ("statusline.state_format", &["full", "compact"]),
+            (
+                "claude_orchestration.execution_backend",
+                &["auto", "workflow", "inline"],
+            ),
+        ] {
+            let last = *choices.last().unwrap();
+            let (mut ctx, idx) = ctx_on_config_row(sparse_gsd_config(), key);
+            let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+            press(&mut screen, &mut ctx, KeyCode::Enter);
+            let cache = &ctx.view_cache[TEST_ALIAS];
+            assert_eq!(cache.defaults_editing, Some(idx), "{key}");
+            let entry = &entries_for_cache(cache)[idx];
+            assert_eq!(dropdown_options(&entry.kind), choices, "{key}");
+            for _ in 1..choices.len() {
+                press(&mut screen, &mut ctx, KeyCode::Down);
+            }
+            press(&mut screen, &mut ctx, KeyCode::Enter);
+            let entry = &entries_for_cache(&ctx.view_cache[TEST_ALIAS])[idx];
+            assert_eq!(entry.value, last, "{key}");
+        }
     }
 
     fn sparse_gsd_config() -> crate::state_reader::config_json::GsdConfig {
