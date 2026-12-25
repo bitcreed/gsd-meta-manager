@@ -1,9 +1,10 @@
 use super::owner_items::markdown::split_table_row;
 use super::phase_identity::{
-    bracket_dir_token, bracket_key, custom_fold, is_custom_shaped, IdentityContext,
+    bracket_dir_token, bracket_key, custom_fold, is_custom_shaped, IdentityConfig, IdentityContext,
 };
 use super::phase_num::{PhaseIdConvention, PhaseNum};
 use super::plan_waves;
+use super::roadmap_md::{parse_roadmap_phases, parse_shipped_phases, RoadmapPhase};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2450,11 +2451,31 @@ fn subdir_names(dir: &Path) -> Vec<String> {
 /// One parse looks up every roadmap phase in them. Listing them again per phase was
 /// a tenth of the whole parse (quick 261222-ih3), so
 /// [`super::parse_project_state_with`] makes one of these and passes it to each
-/// lookup. It is a snapshot: never keep one across parses.
+/// lookup. It is a snapshot: never keep one across parses, and ask it under one
+/// identity only.
+///
+/// Status and directory come from one lookup ([`Self::locate`]), so they cannot
+/// disagree: `phases/` is asked first, an archive only when it has no match.
 pub struct PhaseListings<'a> {
     planning_dir: &'a Path,
     live: OnceCell<Vec<String>>,
     archived: OnceCell<Vec<(PathBuf, Vec<String>)>>,
+    roadmap: OnceCell<RoadmapNumbers>,
+}
+
+/// The phase numbers ROADMAP.md lists as shipped and as live. `live` is left empty
+/// when nothing is shipped: no number can then have been reused.
+#[derive(Default)]
+struct RoadmapNumbers {
+    shipped: Vec<String>,
+    live: Vec<String>,
+}
+
+/// The directory [`PhaseListings::locate`] found for a phase.
+struct LocatedDir {
+    path: PathBuf,
+    name: String,
+    archived: bool,
 }
 
 impl<'a> PhaseListings<'a> {
@@ -2463,6 +2484,7 @@ impl<'a> PhaseListings<'a> {
             planning_dir,
             live: OnceCell::new(),
             archived: OnceCell::new(),
+            roadmap: OnceCell::new(),
         }
     }
 
@@ -2507,21 +2529,57 @@ impl<'a> PhaseListings<'a> {
                 .any(|(milestone, dirs)| holds(milestone, dirs))
     }
 
-    /// Where the phase lives: `phases/` first, then each archived milestone. An
+    /// Whether the roadmap gives `phase_number` to a shipped phase and to a live one.
+    ///
+    /// `/gsd-new-milestone --reset-phase-numbers` restarts at 1 and archives the old
+    /// directories, so an archived `01-old` then belongs to the shipped phase 1 and
+    /// not to the live one. Both lists are needed: a flat roadmap lists as live old
+    /// phases whose only directory is an archive, and a lookup may ask for a shipped
+    /// phase. A missing or unreadable roadmap means that nothing was reused.
+    fn number_was_reused(&self, phase_number: &str, identity: &IdentityContext) -> bool {
+        let numbers = self.roadmap.get_or_init(|| {
+            let Ok(content) = read_document(self.planning_dir.join("ROADMAP.md")) else {
+                return RoadmapNumbers::default();
+            };
+            let mode = identity.config.scan_mode();
+            let ids = |phases: Vec<RoadmapPhase>| phases.into_iter().map(|p| p.number).collect();
+            let shipped: Vec<String> = ids(parse_shipped_phases(&content, mode));
+            let live = if shipped.is_empty() {
+                Vec::new()
+            } else {
+                ids(parse_roadmap_phases(&content, mode))
+            };
+            RoadmapNumbers { shipped, live }
+        });
+        let lists = |ids: &[String]| ids.iter().any(|id| identity.same(id, phase_number));
+        lists(&numbers.shipped) && lists(&numbers.live)
+    }
+
+    /// The phase's directory: `phases/` first, then each archived milestone. An
     /// ambiguous listing ends the search, as findPhaseInternal's does
-    /// (`phase-locator.cts:703`). `select` picks from one listing; it gets the
-    /// milestone directory of an archived one, `None` for `phases/`.
-    fn find(&self, select: impl Fn(&[String], Option<&Path>) -> DirSelection) -> Option<PathBuf> {
-        match select(self.live(), None) {
+    /// (`phase-locator.cts:703`). An archived directory counts only when its number
+    /// was not reused ([`Self::number_was_reused`]).
+    fn locate(&self, phase_number: &str, identity: &IdentityContext) -> Option<LocatedDir> {
+        match select_dir(self.live(), None, phase_number, identity) {
             DirSelection::One(name) => {
-                return Some(self.planning_dir.join("phases").join(name));
+                return Some(LocatedDir {
+                    path: self.planning_dir.join("phases").join(&name),
+                    name,
+                    archived: false,
+                });
             }
             DirSelection::Ambiguous => return None,
             DirSelection::Missing => {}
         }
         for (dir, names) in self.archived() {
-            match select(names, Some(dir)) {
-                DirSelection::One(name) => return Some(dir.join(name)),
+            match select_dir(names, Some(dir), phase_number, identity) {
+                DirSelection::One(name) => {
+                    return (!self.number_was_reused(phase_number, identity)).then(|| LocatedDir {
+                        path: dir.join(&name),
+                        name,
+                        archived: true,
+                    });
+                }
                 DirSelection::Ambiguous => return None,
                 DirSelection::Missing => {}
             }
@@ -2529,35 +2587,30 @@ impl<'a> PhaseListings<'a> {
         None
     }
 
-    /// The phase's status, `select` as for [`Self::find`].
+    /// Where the phase lives, by [`Self::locate`].
+    fn find(&self, phase_number: &str, identity: &IdentityContext) -> Option<PathBuf> {
+        self.locate(phase_number, identity).map(|dir| dir.path)
+    }
+
+    /// The phase's status, read from the directory [`Self::locate`] finds.
     ///
-    /// **Archived is always Complete** (Pitfall 4), and it is asked first.
-    /// Deliberately NOT re-derived through the verification conjunct: a phase
-    /// archived into a milestone shipped, and the milestone archive is the
-    /// corroboration. Its `verification_status` stays `Missing` because nothing was
-    /// read, which is the honest value, not a claim it passed.
-    fn infer(
-        &self,
-        select: impl Fn(&[String], Option<&Path>) -> DirSelection,
-        convention: PhaseIdConvention,
-        owner: impl FnOnce(&str) -> Option<String>,
-    ) -> DiskInference {
-        let archived = self
-            .archived()
-            .iter()
-            .any(|(dir, names)| matches!(select(names, Some(dir)), DirSelection::One(_)));
-        if archived {
-            return DiskInference {
+    /// **An archived directory is Complete without a scan.** Deliberately NOT
+    /// re-derived through the verification conjunct: a phase archived into a
+    /// milestone shipped, and the milestone archive is the corroboration. Its
+    /// `verification_status` stays `Missing` because nothing was read, which is the
+    /// honest value, not a claim it passed.
+    fn infer(&self, phase_number: &str, identity: &IdentityContext) -> DiskInference {
+        match self.locate(phase_number, identity) {
+            Some(dir) if dir.archived => DiskInference {
                 status: DiskStatus::Complete,
                 ..Default::default()
-            };
-        }
-        match select(self.live(), None) {
-            DirSelection::One(name) => {
-                let dir = self.planning_dir.join("phases").join(&name);
-                infer_disk_status_owned(&dir, convention, owner(&name).as_deref())
-            }
-            DirSelection::Ambiguous | DirSelection::Missing => DiskInference {
+            },
+            Some(dir) => infer_disk_status_owned(
+                &dir.path,
+                identity.config.convention,
+                identity.dir_owner(&dir.name).as_deref(),
+            ),
+            None => DiskInference {
                 status: DiskStatus::NoDirectory,
                 ..Default::default()
             },
@@ -2592,7 +2645,9 @@ fn select_dir(
 ///
 /// Search order:
 /// 1. planning_dir/phases/ for directories starting with zero-padded phase number (e.g., "05-")
-/// 2. planning_dir/milestones/*/ for archived phases
+/// 2. planning_dir/milestones/*/ for archived phases, unless the roadmap gives the
+///    number to a shipped phase and to a live one: `--reset-phase-numbers` reuses
+///    numbers, and the archived directory is then the shipped phase's
 ///
 /// Resolves the project's phase identity itself
 /// ([`super::phase_identity::IdentityContext::load`]), so every caller reads
@@ -2607,8 +2662,8 @@ pub fn find_phase_dir(planning_dir: &Path, phase_number: &str) -> Option<PathBuf
 }
 
 /// [`find_phase_dir`] under an already-resolved identity context (the
-/// snapshot's, `ProjectState::identity`): no config, ROADMAP or marker is read
-/// again.
+/// snapshot's, `ProjectState::identity`): no config or marker is read again, and
+/// ROADMAP.md only when an archived directory matched.
 ///
 /// Outside custom naming this is exactly the convention-only search. Under
 /// custom naming (D-10, `matchPhaseDirs` at `phase-id.cts:2038-2110`, v1.24.0) a
@@ -2622,8 +2677,7 @@ pub fn find_phase_dir_with(
     phase_number: &str,
     identity: &IdentityContext,
 ) -> Option<PathBuf> {
-    PhaseListings::new(planning_dir)
-        .find(|names, archive| select_dir(names, archive, phase_number, identity))
+    PhaseListings::new(planning_dir).find(phase_number, identity)
 }
 
 /// Resolve `phase_number` against the directory names of ONE listing under the
@@ -2754,30 +2808,26 @@ pub fn infer_phase_status_in(
     phase_number: &str,
     identity: &IdentityContext,
 ) -> DiskInference {
-    listings.infer(
-        |names, archive| select_dir(names, archive, phase_number, identity),
-        identity.config.convention,
-        |name| {
-            identity
-                .is_custom()
-                .then(|| identity.dir_owner(name))
-                .flatten()
-        },
-    )
+    listings.infer(phase_number, identity)
 }
 
 /// Infer a phase's status by locating its directory and scanning artifacts.
-/// Archived phases (in milestones/) are always Complete per Pitfall 4.
+/// A phase whose directory is in an archive (`milestones/`) is Complete, unless its
+/// number was reused for a live phase. [`infer_phase_status_with`] under an identity
+/// that carries the convention only.
 pub fn infer_phase_status(
     planning_dir: &Path,
     phase_number: &str,
     convention: PhaseIdConvention,
 ) -> DiskInference {
-    PhaseListings::new(planning_dir).infer(
-        |names, _| select_phase_dir(names, phase_number, convention),
-        convention,
-        |_| None,
-    )
+    let identity = IdentityContext {
+        config: IdentityConfig {
+            convention,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    infer_phase_status_with(planning_dir, phase_number, &identity)
 }
 
 #[cfg(test)]
@@ -3874,6 +3924,98 @@ mod tests {
 
         let result = infer_phase_status(dir.path(), "05", PhaseIdConvention::Legacy);
         assert_eq!(result.status, DiskStatus::Complete);
+    }
+
+    /// A roadmap renumbered by `--reset-phase-numbers`: the closed v1.0 and the open
+    /// v2.0 both have the phases 1 and 2.
+    const RENUMBERED_ROADMAP: &str = "# Roadmap\n\n## Milestones\n\n\
+        - \u{2705} **v1.0 Old** - Phases 1-2 (shipped 2026-01-01)\n\
+        - \u{1F6A7} **v2.0 New** - Phases 1-2 (in progress)\n\n\
+        ## Phases\n\n<details>\n\
+        <summary>\u{2705} v1.0 Old (Phases 1-2) - SHIPPED 2026-01-01</summary>\n\n\
+        - [x] Phase 1: Old One (1/1 plans) \u{2014} completed 2026-01-01\n\
+        - [x] Phase 2: Old Two (1/1 plans) \u{2014} completed 2026-01-01\n\n</details>\n\n\
+        - [ ] **Phase 1: New One** - fresh\n\
+        - [ ] **Phase 2: New Two** - fresh\n";
+
+    /// A project with [`RENUMBERED_ROADMAP`] and the archived directories of v1.0.
+    fn renumbered_project() -> (tempfile::TempDir, PathBuf) {
+        let td = tempdir().unwrap();
+        let planning = td.path().join(".planning");
+        for old in ["01-old", "02-old"] {
+            fs::create_dir_all(planning.join("milestones/v1.0-phases").join(old)).unwrap();
+        }
+        fs::write(planning.join("ROADMAP.md"), RENUMBERED_ROADMAP).unwrap();
+        fs::write(
+            planning.join("STATE.md"),
+            "---\nmilestone: v2.0\nstatus: executing\n---\n# Project State\n",
+        )
+        .unwrap();
+        (td, planning)
+    }
+
+    fn parsed(planning: &Path) -> super::super::ProjectState {
+        super::super::parse_project_state_with(planning, &Default::default())
+    }
+
+    #[test]
+    fn a_renumbered_phase_reads_its_own_directory() {
+        let (_td, planning) = renumbered_project();
+        let new_one = planning.join("phases/01-new");
+        fs::create_dir_all(&new_one).unwrap();
+        fs::write(new_one.join("01-01-PLAN.md"), "plan").unwrap();
+
+        let state = parsed(&planning);
+        let one = &state.phase_disk_statuses["1"];
+        assert_eq!((one.status, one.plan_count), (DiskStatus::Planned, 1));
+        assert_eq!(
+            state.phase_disk_statuses["2"].status,
+            DiskStatus::NoDirectory,
+            "a new phase without a directory is not the old one"
+        );
+        assert_eq!(state.phase_progress().done, 0);
+        assert_eq!(
+            crate::browser::resolve_active_phase_dir(&planning, &state),
+            new_one
+        );
+    }
+
+    #[test]
+    fn a_renumbered_phase_without_a_directory_does_not_open_the_old_one() {
+        let (_td, planning) = renumbered_project();
+        for id in ["1", "01", "2"] {
+            assert_eq!(find_phase_dir(&planning, id), None, "{id}");
+        }
+        assert_eq!(
+            crate::browser::resolve_active_phase_dir(&planning, &parsed(&planning)),
+            planning
+        );
+    }
+
+    #[test]
+    fn an_archive_counts_when_its_number_was_not_reused() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("milestones/v1.0-phases/01-old");
+        fs::create_dir_all(&old).unwrap();
+        let flat = "# Roadmap\n\n- [x] **Phase 1: Old One** - done\n- [ ] **Phase 3: New** - x\n";
+        let continued = RENUMBERED_ROADMAP
+            .replace("**Phase 1: New One**", "**Phase 3: New One**")
+            .replace("**Phase 2: New Two**", "**Phase 4: New Two**");
+        for roadmap in [None, Some(flat), Some(continued.as_str())] {
+            if let Some(text) = roadmap {
+                fs::write(dir.path().join("ROADMAP.md"), text).unwrap();
+            }
+            assert_eq!(
+                infer_phase_status(dir.path(), "1", PhaseIdConvention::Legacy).status,
+                DiskStatus::Complete,
+                "{roadmap:?}"
+            );
+            assert_eq!(
+                find_phase_dir(dir.path(), "1").as_ref(),
+                Some(&old),
+                "{roadmap:?}"
+            );
+        }
     }
 
     /// One parse lists each phase root once and shares it between its lookups
@@ -5530,7 +5672,7 @@ actuals:
 
     // ---- custom naming: directory ownership, pairing, fail-safe --------------
 
-    use super::super::phase_identity::{IdentityConfig, PhaseNaming};
+    use super::super::phase_identity::PhaseNaming;
 
     /// A custom project's planning dir with `files` (relative to
     /// `.planning/`) written, and the context a snapshot would build for it.
