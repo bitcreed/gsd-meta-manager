@@ -20628,6 +20628,23 @@ mod tests {
         }
     }
 
+    /// Every key table above. A new table goes in here.
+    const ALL_KEY_TABLES: &[&[(&str, &str)]] = &[
+        RESYNCED_KEYS,
+        RESYNCED_KEYS_1_15_0,
+        RESYNCED_KEYS_1_16_0,
+        RESYNCED_KEYS_1_19_0,
+        PROMOTED_PLANNER_KEYS_1_20_0,
+        PROMOTED_PARALLELIZATION_KEYS,
+        RESYNCED_KEYS_1_21_0,
+        RESYNCED_KEYS_1_22_0,
+        RESYNCED_KEYS_1_23_0,
+        RESYNCED_KEYS_1_24_0,
+        RESYNCED_KEYS_1_25_0,
+        PROMOTED_TOP_LEVEL_KEYS,
+        PROMOTED_SMALL_BLOCK_KEYS,
+    ];
+
     fn kind_name(kind: &ConfigValueKind) -> &'static str {
         match kind {
             ConfigValueKind::Bool => "bool",
@@ -20648,21 +20665,7 @@ mod tests {
     #[test]
     fn every_resynced_key_has_one_row_of_the_right_kind_with_a_measured_since() {
         let entries = all_config_entries();
-        for (key, expected_kind) in RESYNCED_KEYS
-            .iter()
-            .chain(RESYNCED_KEYS_1_15_0)
-            .chain(RESYNCED_KEYS_1_16_0)
-            .chain(RESYNCED_KEYS_1_19_0)
-            .chain(PROMOTED_PLANNER_KEYS_1_20_0)
-            .chain(PROMOTED_PARALLELIZATION_KEYS)
-            .chain(RESYNCED_KEYS_1_21_0)
-            .chain(RESYNCED_KEYS_1_22_0)
-            .chain(RESYNCED_KEYS_1_23_0)
-            .chain(RESYNCED_KEYS_1_24_0)
-            .chain(RESYNCED_KEYS_1_25_0)
-            .chain(PROMOTED_TOP_LEVEL_KEYS)
-            .chain(PROMOTED_SMALL_BLOCK_KEYS)
-        {
+        for (key, expected_kind) in ALL_KEY_TABLES.iter().copied().flatten() {
             let matching: Vec<&ConfigEntry> = entries
                 .iter()
                 .filter(|entry| entry.key.as_ref() == *key)
@@ -20795,21 +20798,7 @@ mod tests {
     #[test]
     fn every_editable_resynced_key_sets_steps_and_clears() {
         let entries = all_config_entries();
-        for (key, expected_kind) in RESYNCED_KEYS
-            .iter()
-            .chain(RESYNCED_KEYS_1_15_0)
-            .chain(RESYNCED_KEYS_1_16_0)
-            .chain(RESYNCED_KEYS_1_19_0)
-            .chain(PROMOTED_PLANNER_KEYS_1_20_0)
-            .chain(PROMOTED_PARALLELIZATION_KEYS)
-            .chain(RESYNCED_KEYS_1_21_0)
-            .chain(RESYNCED_KEYS_1_22_0)
-            .chain(RESYNCED_KEYS_1_23_0)
-            .chain(RESYNCED_KEYS_1_24_0)
-            .chain(RESYNCED_KEYS_1_25_0)
-            .chain(PROMOTED_TOP_LEVEL_KEYS)
-            .chain(PROMOTED_SMALL_BLOCK_KEYS)
-        {
+        for (key, expected_kind) in ALL_KEY_TABLES.iter().copied().flatten() {
             let entry = entries
                 .iter()
                 .find(|entry| entry.key.as_ref() == *key)
