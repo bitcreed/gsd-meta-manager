@@ -300,6 +300,21 @@ mod tests {
         assert_eq!(ws[0].phase, "26.1");
     }
 
+    #[test]
+    fn a_directory_with_a_project_code_is_keyed_by_its_phase() {
+        let td = TempDir::new().unwrap();
+        put(
+            td.path(),
+            "CK-01-foundation",
+            "CK-01-VERIFICATION.md",
+            GAPS,
+            T,
+        );
+        let ws = scan_verifications(td.path());
+        assert_eq!(ws.len(), 1, "{ws:?}");
+        assert_eq!(ws[0].phase, "1");
+    }
+
     /// A project whose `.planning/` carries `config` and `roadmap`, with one
     /// `gaps_found` report in `dir`.
     fn identity_project(config: &str, roadmap: &str, dir: &str, file: &str) -> TempDir {

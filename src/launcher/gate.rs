@@ -247,6 +247,17 @@ mod tests {
     }
 
     #[test]
+    fn a_letter_or_nested_decimal_key_names_its_own_dispatch() {
+        for (prompt, key, parent) in [
+            ("/gsd-plan-phase 7.1.2 --gaps", "7.1.2", "7.1"),
+            ("/gsd-plan-phase 12A --gaps", "12A", "12"),
+        ] {
+            assert!(mentions_phase(prompt, key), "{prompt:?}");
+            assert!(!mentions_phase(prompt, parent), "{prompt:?}");
+        }
+    }
+
+    #[test]
     fn a_decimal_phase_is_not_its_integer_parent_and_the_reverse() {
         // WR-04: the gap-round gate must deny the right phase's dispatch.
         let key = |prompt: &str, phase: &str| mentions_phase(prompt, phase);
