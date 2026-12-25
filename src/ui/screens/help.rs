@@ -404,6 +404,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         // scope. `d`, the old key, is a working alias documented here only
         // (I-2), as `m` is.
         row("g", "Config tab: switch between project and global ($GSD_HOME/.gsd/defaults.json; GSD_HOME defaults to ~) settings; d is an alias (detail view)"),
+        row("x", "Config tab: unset the selected value, so GSD's default applies, also when GSD changes it (detail view)"),
         // Still true on the dashboard; the detail view's split of the two is
         // documented in the navigation block below.
         row("q / Esc", "Quit / Back"),
@@ -2384,6 +2385,27 @@ mod tests {
         }
     }
 
+    /// The Config tab's `x`: one whole row, exactly once, with the flag on and off.
+    #[test]
+    fn the_x_config_unset_key_is_documented() {
+        let expected = row(
+            "x",
+            "Config tab: unset the selected value, so GSD's default applies, also when GSD changes it (detail view)",
+        )
+        .spans[0]
+            .content
+            .to_string();
+        for experimental in [true, false] {
+            let text = body_with(experimental);
+            assert_eq!(
+                text.lines().filter(|line| *line == expected).count(),
+                1,
+                "experimental={experimental}: the row {expected:?} must appear \
+                 exactly once:\n{text}"
+            );
+        }
+    }
+
     /// Quick 260929-g9u (I-9): the Config scope strip's arrows. One WHOLE
     /// row, exactly once, with the flag on and off.
     #[test]
@@ -2865,10 +2887,11 @@ mod tests {
             "v o A y x",
             "Owner block: run, open, acknowledge, copy or settle the selected group or check, as in the inbox (detail view)",
         );
-        for expected in ["x: 1/4", "x: 2/4", "x: 3/4", "x: 4/4", "x: 1/4"] {
+        for expected in ["x: 1/5", "x: 2/5", "x: 3/5", "x: 4/5", "x: 5/5", "x: 1/5"] {
             let title = find_char(&mut screen, &mut ctx, 'x');
             assert!(title.contains(expected), "{title}");
-            if expected == "x: 1/4" {
+            // The Config tab's `x` row comes first in the popup.
+            if expected == "x: 2/5" {
                 assert!(
                     line_of(&screen).starts_with(&text_of(&owner_block)[..20]),
                     "{}",
@@ -2879,7 +2902,7 @@ mod tests {
         ctx.experimental = false;
         let mut screen = HelpScreen::new();
         let title = find_char(&mut screen, &mut ctx, 'x');
-        assert!(title.contains("x: 1/2"), "{title}");
+        assert!(title.contains("x: 1/3"), "{title}");
     }
 
     #[test]

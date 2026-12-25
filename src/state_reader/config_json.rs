@@ -177,11 +177,23 @@ pub enum ParallelizationSetting {
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct GsdConfig {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "text_or_null",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub mode: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "text_or_null",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub granularity: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "text_or_null",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub model_profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_docs: Option<bool>,
@@ -831,6 +843,11 @@ pub struct ExternalJobConfig {
 pub enum RegistryAllowlist {
     Hosts(Vec<String>),
     Malformed(serde_json::Value),
+}
+
+/// Text whose JSON `null` reads as empty, which is how [`GsdConfig`] holds an absent key.
+fn text_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Option::<String>::deserialize(d).map(Option::unwrap_or_default)
 }
 
 /// Wrap ANY present value, JSON `null` included, in `Some`, so that with
@@ -1525,6 +1542,21 @@ mod tests {
     fn test_parse_gsd_config_missing_fields() {
         let config = parse_gsd_config("{}").unwrap();
         assert_eq!(config.mode, "");
+    }
+
+    /// One hand-written `null` must not cost the reader the rest of the file.
+    #[test]
+    fn a_null_text_key_reads_as_absent_and_keeps_the_rest() {
+        let config = parse_gsd_config(
+            r#"{"mode":null,"granularity":null,"model_profile":null,"commit_docs":true}"#,
+        )
+        .expect("the file parses");
+        assert_eq!(config.mode, "");
+        assert_eq!(config.granularity, "");
+        assert_eq!(config.model_profile, "");
+        assert_eq!(config.commit_docs, Some(true));
+        // Another JSON type is still no text.
+        assert!(parse_gsd_config(r#"{"mode":5}"#).is_none());
     }
 
     #[test]

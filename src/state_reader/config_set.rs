@@ -277,6 +277,23 @@ fn present(v: Option<&Value>) -> Option<&Value> {
 /// shorthand toggle on the object form is planned as the whole object.
 const ATOMIC_KEYS: &[&str] = &["parallelization"];
 
+/// Keys gsd-core unsets as one key whatever JSON they hold. The depth matters: it checks a
+/// key below them too (a lane slug of the per-reviewer cap), so unsetting member by member
+/// can be refused after some members are gone.
+const WHOLE_VALUE_KEYS: &[&str] = &[
+    "git.protected_branches",
+    "hooks.secret_read_exempt",
+    "planning.sub_repos",
+    "review.default_reviewers",
+    "review.max_prompt_tokens_per_reviewer",
+    "workflow.code_review_depth_overrides",
+    "workflow.security_asvs_level",
+    "workflow.security_block_on",
+];
+
+/// gsd-core refuses the bare key and accepts `agent_skills.<type>`, one level deep.
+const SKILLS_KEY: &str = "agent_skills";
+
 fn walk(
     path: &mut Vec<String>,
     before: Option<&Value>,
@@ -289,7 +306,20 @@ fn walk(
         before.and_then(Value::as_object),
         after.and_then(Value::as_object),
     );
-    let atomic = path.len() == 1 && ATOMIC_KEYS.contains(&path[0].as_str());
+    let unsetting = before.is_some() && after.is_none();
+    if let Some(types) = b_obj.filter(|_| unsetting && path.len() == 1 && path[0] == SKILLS_KEY) {
+        // Every type, one a `null` stands for included. An empty map stays: gsd-core reads
+        // it like an absent key.
+        for name in types.keys().collect::<BTreeSet<_>>() {
+            path.push(name.clone());
+            let key = checked_key(path);
+            path.pop();
+            out.push(ConfigSetCall::Unset { key: key? });
+        }
+        return Ok(());
+    }
+    let atomic = path.len() == 1 && ATOMIC_KEYS.contains(&path[0].as_str())
+        || unsetting && WHOLE_VALUE_KEYS.contains(&path.join(".").as_str());
     let recurse = match (before, after) {
         (None, None) => return Ok(()),
         (Some(_), Some(_)) => b_obj.is_some() && a_obj.is_some(),
@@ -731,5 +761,58 @@ mod tests {
         assert_eq!(calls.len(), 1);
         // an unchanged object plans nothing
         assert!(plan(&before, &before.clone()).is_empty());
+    }
+
+    /// The calls of an edit that unsets `edit`'s field on a project holding `text`.
+    fn unset_plan(text: &str, edit: impl FnOnce(&mut GsdConfig)) -> Vec<Vec<String>> {
+        let before = parse_gsd_config(text).unwrap();
+        let mut after = before.clone();
+        edit(&mut after);
+        args(&plan_config_set(&before, &after).unwrap())
+    }
+
+    /// An unknown lane slug below the cap would be refused halfway through a plan of
+    /// per-lane calls.
+    #[test]
+    fn a_per_lane_cap_is_unset_as_one_key() {
+        let key = "review.max_prompt_tokens_per_reviewer";
+        let text = r#"{"review":{"max_prompt_tokens_per_reviewer":{"claude":1,"nope":2}}}"#;
+        assert_eq!(
+            unset_plan(text, |c| c
+                .review
+                .as_mut()
+                .unwrap()
+                .max_prompt_tokens_per_reviewer = None),
+            vec![sv(&["config-set", key, "null"])]
+        );
+        // The whole section gone still names the key gsd-core accepts.
+        assert_eq!(
+            unset_plan(text, |c| c.review = None),
+            vec![sv(&["config-set", key, "null"])]
+        );
+    }
+
+    #[test]
+    fn agent_skills_are_unset_one_agent_type_at_a_time() {
+        assert_eq!(
+            unset_plan(
+                r#"{"agent_skills":{"gsd-planner":["skills/x"],"gsd-executor":{"a":{"b":1}},"gone":null}}"#,
+                |c| c.agent_skills = None
+            ),
+            vec![
+                sv(&["config-set", "agent_skills.gone", "null"]),
+                sv(&["config-set", "agent_skills.gsd-executor", "null"]),
+                sv(&["config-set", "agent_skills.gsd-planner", "null"]),
+            ]
+        );
+        assert!(unset_plan(r#"{"agent_skills":{}}"#, |c| c.agent_skills = None).is_empty());
+        // A type gsd-tools cannot be given refuses the whole plan.
+        let before = parse_gsd_config(r#"{"agent_skills":{"a":[],"b.c":[]}}"#).unwrap();
+        let mut after = before.clone();
+        after.agent_skills = None;
+        assert_eq!(
+            plan_config_set(&before, &after).unwrap_err().reason,
+            RefusalReason::KeyPath
+        );
     }
 }
