@@ -9335,7 +9335,7 @@ impl DetailScreen {
                         // there is no other route from the buffer to a cell.
                         // `Span::styled(buffer.clone(), ..)` does not compile.
                         //
-                        // A SECRET prompt draws `masked()` instead — one `•`
+                        // A SECRET prompt draws `masked()` instead — one bullet
                         // per character, no content (T-jnf-02).
                         let rendered: String =
                             if matches!(entry.kind.editable(), ConfigValueKind::Secret) {
@@ -29531,7 +29531,8 @@ mod tests {
             press(&mut screen, &mut ctx, KeyCode::Char('Q'));
         }
         let drawn = draw_config_tab(&screen, &ctx, 80, 24).join("\n");
-        assert!(drawn.contains("\u{2022}\u{2588}"), "{drawn}");
+        let end = format!("{}\u{2588}", crate::ui::glyphs::BULLET_OPERATOR);
+        assert!(drawn.contains(&end), "{drawn}");
         assert!(!drawn.contains('Q'), "{drawn}");
     }
 
@@ -29676,7 +29677,9 @@ mod tests {
         let lines = draw_config_tab(&screen, &ctx, 160, 60);
         let joined = lines.join("\n");
         assert!(
-            lines.iter().any(|l| l.contains(&"•".repeat(15))),
+            lines
+                .iter()
+                .any(|l| l.contains(&crate::ui::glyphs::BULLET_OPERATOR.repeat(15))),
             "ARRIVAL: the prompt must echo one bullet per typed character:\n{joined}"
         );
         for leak in ["NEW-SECRET", "X4K8", "Q7Z9"] {

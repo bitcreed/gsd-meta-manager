@@ -776,7 +776,7 @@ Detection is by key name only. A secret stored under an innocent name, or embedd
 
 | Stored value | Shown as |
 |---|---|
-| a key (any non-empty string, or any number, list or object) | `•••••••• (set)` |
+| a key (any non-empty string, or any number, list or object) | `∙∙∙∙∙∙∙∙ (set)` |
 | `true` / `false` | `true` / `false` (the auto-detection override carries no secret) |
 | `null`, missing, or `""` | `(unset)` |
 
@@ -784,7 +784,7 @@ The mask is always exactly eight bullets. Unlike gsd-core's own `****<last-4>`, 
 
 **Editing a secret row.**
 
-- `Enter` opens an EMPTY prompt — the stored key is never pre-filled. Each typed character is shown as one `•`.
+- `Enter` opens an EMPTY prompt — the stored key is never pre-filled. Each typed character is shown as one `∙`.
 - `Enter` again stores what you typed (surrounding whitespace is trimmed). Typing exactly `true` or `false` stores that override as a boolean; anything else is stored as the key.
 - An empty `Enter` keeps the current value and says `<key> unchanged`. It never clears a key.
 - `x` unsets the value, as on any other row.

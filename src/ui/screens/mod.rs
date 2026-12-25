@@ -1002,12 +1002,12 @@ impl EditBuffer {
     }
 
     /// **The SECRET prompt's only render route** (quick task 260926-jnf,
-    /// T-jnf-02): one `•` per typed character and nothing of the content, so
+    /// T-jnf-02): one bullet per typed character and nothing of the content, so
     /// the operator can see keystrokes and Backspace land while an API key
     /// being typed never reaches a cell. A secret prompt must draw this, never
     /// [`shown`](Self::shown).
     pub fn masked(&self) -> String {
-        "•".repeat(self.char_count())
+        crate::ui::glyphs::BULLET_OPERATOR.repeat(self.char_count())
     }
 
     /// **The one raw take, and the one question it answers: what gets WRITTEN

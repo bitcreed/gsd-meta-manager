@@ -78,8 +78,9 @@ pub const SECRET_NAME_MARKERS: &[&str] = &[
     "api_key", "apikey", "api-key", "token", "secret", "password", "passwd",
 ];
 
-/// What a SET secret renders as: exactly eight bullets, no suffix, no length.
-pub const MASKED_SECRET: &str = "•••••••• (set)";
+/// What a SET secret renders as: exactly eight bullets, no suffix, no length. The
+/// bullet is U+2219, `glyphs::BULLET_OPERATOR`: one cell wide in every terminal.
+pub const MASKED_SECRET: &str = "∙∙∙∙∙∙∙∙ (set)";
 
 /// What a null, missing or empty-string value renders as.
 pub const UNSET_LABEL: &str = "(unset)";
@@ -233,7 +234,7 @@ mod tests {
         assert_eq!(mask_json_value(&json!(false)), "false");
         assert_eq!(mask_json_value(&json!("sk-anything")), MASKED_SECRET);
         assert_eq!(mask_json_value(&json!(42)), MASKED_SECRET);
-        assert_eq!(MASKED_SECRET, "•••••••• (set)");
+        assert_eq!(MASKED_SECRET, "∙∙∙∙∙∙∙∙ (set)");
     }
 
     #[test]
