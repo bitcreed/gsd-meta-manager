@@ -13880,6 +13880,15 @@ fn build_defaults_entries(
         {
             e.builtin_default = builtin_default_for_key(e.key.as_ref());
         }
+        // GSD does not fall back to the default over a value it cannot read.
+        if e.key.as_ref() == "parallelization.enabled"
+            && matches!(
+                config.parallelization,
+                Some(crate::state_reader::config_json::ParallelizationSetting::Malformed(_))
+            )
+        {
+            e.builtin_default = None;
+        }
         // The derived prompt-cap default (quick task 261201-89m, I-89m-3): only
         // an UNSET row of the two keys, drawn after the (absent) built-in one.
         if matches!(e.kind, ConfigValueKind::Unset(_) | ConfigValueKind::Null) {
@@ -14185,6 +14194,8 @@ fn builtin_default_for_key(key: &str) -> Option<&'static str> {
         | "planning.pr_strict"
         | "skip_discuss"
         | "text_mode"
+        | "workflow.auto_prune_state"
+        | "capabilities.auto_update"
         | "workflow.compact_content"
         | "workflow.cross_runtime_execution"
         | "workflow.deep_verify"
@@ -14238,6 +14249,7 @@ fn builtin_default_for_key(key: &str) -> Option<&'static str> {
         "milestone_branch_template" => "gsd/{milestone}-{slug}",
         "discuss_mode" => "discuss",
         "phase_naming" => "sequential",
+        "claude_md_path" => "./.claude/CLAUDE.md",
         // The review hosts' defaults are the capability manifests'
         // `invoke.defaultHost` (capabilities/{ollama,lm-studio,llama-cpp}/
         // capability.json:26), not config-defaults.manifest.json, whose value
@@ -28234,6 +28246,31 @@ mod tests {
             press(&mut screen, &mut ctx, KeyCode::Enter);
             let entry = &entries_for_cache(&ctx.view_cache[TEST_ALIAS])[idx];
             assert_eq!(entry.value, last, "{key}");
+        }
+    }
+
+    #[test]
+    fn an_unset_row_shows_the_default_gsd_uses() {
+        let default_of = |text: &str, key: &str| {
+            let config = crate::state_reader::config_json::parse_gsd_config(text).unwrap();
+            build_defaults_entries(&config)
+                .iter()
+                .find(|e| e.key.as_ref() == key)
+                .unwrap_or_else(|| panic!("no {key} row"))
+                .builtin_default
+        };
+        for (key, default) in [
+            ("workflow.security_asvs_level", "1"),
+            ("workflow.security_block_on", "high"),
+            ("claude_md_path", "./.claude/CLAUDE.md"),
+            ("capabilities.auto_update", "false"),
+            ("workflow.auto_prune_state", "false"),
+            ("parallelization.enabled", "true"),
+        ] {
+            assert_eq!(default_of("{}", key), Some(default), "{key}");
+        }
+        for malformed in [r#"{"parallelization":5}"#, r#"{"parallelization":[1]}"#] {
+            assert_eq!(default_of(malformed, "parallelization.enabled"), None);
         }
     }
 
