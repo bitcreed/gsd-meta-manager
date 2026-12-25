@@ -874,7 +874,7 @@ pub fn open_run_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 /// The bytes form of [`read_driver_run_text`]'s guard, for the launcher and the CLI
 /// that read `DIRECTION.md` under or beside a run lock: a symlink or FIFO at the name
 /// is [`std::io::ErrorKind::InvalidData`] (never followed, never blocking), a file
-/// over the cap is `InvalidData` "larger than the N-byte limit" (the size is checked
+/// over the cap is `InvalidData` "file is larger than 1 MiB" (the size is checked
 /// on the open handle, then the read itself is bounded by `take(cap + 1)` in case it
 /// grew), and a missing name stays [`std::io::ErrorKind::NotFound`].
 ///
@@ -883,15 +883,9 @@ pub fn open_run_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 ///
 /// Blocking file I/O: call it only inside `spawn_blocking` on an async runtime.
 pub fn read_run_file_capped(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    let too_big = || {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "{}: larger than the {DIRECTION_READ_MAX_BYTES}-byte limit",
-                path.display()
-            ),
-        )
-    };
+    // No path in the text, like the errors of `open_run_file`: the callers name the file.
+    let too_big =
+        || std::io::Error::new(std::io::ErrorKind::InvalidData, "file is larger than 1 MiB");
     let file = open_run_file(path)?;
     if file.metadata()?.len() > DIRECTION_READ_MAX_BYTES {
         return Err(too_big());
@@ -936,24 +930,9 @@ pub fn read_driver_run_text(
     let io_err = |e: std::io::Error| FrontmatterError::Io {
         detail: format!("{}: {e}", path.display()),
     };
-    let file = open_run_file(&path).map_err(io_err)?;
-    // T-30-04: the size is read from the open handle, so a file swapped in after
-    // the check cannot dodge it, and the read itself is bounded by `take`.
-    let len = file.metadata().map_err(io_err)?.len();
-    if len > DIRECTION_READ_MAX_BYTES {
-        return Err(FrontmatterError::Io {
-            detail: format!(
-                "{}: {len} bytes is larger than the {DIRECTION_READ_MAX_BYTES}-byte limit",
-                path.display()
-            ),
-        });
-    }
-    let mut text = String::new();
-    std::io::Read::read_to_string(
-        &mut std::io::Read::take(file, DIRECTION_READ_MAX_BYTES + 1),
-        &mut text,
-    )
-    .map_err(io_err)?;
+    let bytes = read_run_file_capped(&path).map_err(io_err)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| io_err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
     let frontmatter = parse_driver_frontmatter(&text)?;
 
     #[cfg(unix)]
@@ -1301,7 +1280,9 @@ mod tests {
         std::fs::write(dir.join("DIRECTION.md"), &text).unwrap();
         match read_driver_run(&dir) {
             Err(FrontmatterError::Io { detail }) => {
-                assert!(detail.contains("larger than"), "{detail}");
+                assert!(detail.contains("larger than 1 MiB"), "{detail}");
+                let path = dir.join("DIRECTION.md").display().to_string();
+                assert_eq!(detail.matches(&path).count(), 1, "{detail}");
             }
             other => panic!("expected an Io refusal, got {other:?}"),
         }
@@ -1310,6 +1291,25 @@ mod tests {
         let pad = DIRECTION_READ_MAX_BYTES as usize - ok.len();
         std::fs::write(dir.join("DIRECTION.md"), format!("{ok}{}", "x".repeat(pad))).unwrap();
         assert!(read_driver_run(&dir).is_ok());
+    }
+
+    #[test]
+    fn a_direction_that_is_not_utf8_is_an_unreadable_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_run(tmp.path(), "20261019-bytes");
+        let path = tmp
+            .path()
+            .join(DRIVER_RUNS_REL)
+            .join("20261019-bytes/DIRECTION.md");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.push(0xff);
+        std::fs::write(&path, bytes).unwrap();
+        let rows = list_driver_runs(tmp.path(), 20);
+        assert!(
+            matches!(rows[0].1, Err(FrontmatterError::Io { .. })),
+            "{:?}",
+            rows[0].1
+        );
     }
 
     #[test]
