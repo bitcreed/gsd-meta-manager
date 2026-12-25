@@ -136,6 +136,10 @@ impl ConfigEdit {
                  source in every project: use `gsd-meta-manager config unset {path} --all`"
             ));
         }
+        // GSD reads an empty `agent_skills` map like an absent key, and the row does too.
+        if path == "agent_skills" {
+            return Self::checked(path, without_empty(value.as_ref()));
+        }
         Self::checked(path, value)
     }
 
@@ -864,6 +868,13 @@ mod tests {
         let config = parse_gsd_config(config).unwrap();
         assert!(ConfigEdit::from_row(&config, STRICT_REGISTRIES, true, "[]").is_ok());
         assert!(ConfigEdit::unset(STRICT_REGISTRIES).is_ok());
+    }
+
+    #[test]
+    fn an_empty_agent_skills_row_applies_as_unset() {
+        let config = parse_gsd_config(r#"{"agent_skills":{}}"#).unwrap();
+        let edit = ConfigEdit::from_row(&config, "agent_skills", true, "{}").unwrap();
+        assert!(edit.is_unset());
     }
 
     #[test]
