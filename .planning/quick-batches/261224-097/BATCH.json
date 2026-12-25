@@ -4,7 +4,7 @@
   "created_at": "2026-12-24T05:11:03.524Z",
   "options": {},
   "base_revision": "338c0f82f52d46d3b61ae7cce1c04ebea857e01b",
-  "head_revision": "163528a8f8fa667df82215377766bbb317495b57",
+  "head_revision": "213e13b23cd203354bcd3dacefbfdba2793971e5",
   "items": [
     {
       "quick_id": "261224-098",
@@ -300,7 +300,7 @@
       "quick_id": "261224-09g",
       "client_id": null,
       "description": "Fix the 17 verified review findings in src/ui/screens (review findings set 31)",
-      "status": "pending",
+      "status": "complete",
       "depends_on": [],
       "planned_files": [
         "src/ui/screens/oneoff_viewer.rs",
@@ -325,7 +325,7 @@
       "dispatched_branch": null,
       "dispatched_base": null,
       "wave": 3,
-      "commit": null,
+      "commit": "213e13b2",
       "failure_reason": null,
       "planned": true,
       "merged": false,
