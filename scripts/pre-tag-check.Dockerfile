@@ -52,7 +52,12 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH
 
-RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path \
+# `stable` MUST BE THE ONE CI INSTALLS TODAY, because a new release brings new
+# default lints. The layer cache would keep the stable of the first build forever,
+# so the script passes the UTC date and a new value rebuilds this layer.
+ARG RUST_STABLE_STAMP
+RUN echo "stable toolchain of ${RUST_STABLE_STAMP:-an unknown day}" \
+ && curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path \
       --default-toolchain stable --profile minimal --component clippy \
  && rustup toolchain install 1.89.0 --profile minimal \
  && chmod -R a+w /usr/local/rustup /usr/local/cargo

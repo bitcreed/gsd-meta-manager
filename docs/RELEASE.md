@@ -81,7 +81,8 @@ installed (`rustup target add T`) and never installs one for you.
 `gsdmm-pretag-cargo-home` are measured, and one above `PRE_TAG_CONTAINER_CACHE_MAX_GB` (default
 20 decimal GB each; `0` wipes on every run) is wiped, which makes that run cold. The inner run
 sets `CARGO_INCREMENTAL=0`, as CI does. Dangling images labeled `gsdmm.pre-tag-check=1` are
-pruned after each build; the BuildKit builder cache is not touched.
+pruned after each build; the BuildKit builder cache is not touched. It grows by one Rust toolchain
+layer per day with a run, because the image installs the stable toolchain of the day, as CI does.
 `./scripts/pre-tag-check.sh --clean` (or `PRE_TAG_CONTAINER_CLEAN=1`) removes both volumes and
 the image and exits; `--clean --container vX.Y.Z` cleans and then runs cold.
 

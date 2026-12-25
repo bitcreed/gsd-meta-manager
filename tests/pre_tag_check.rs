@@ -432,3 +432,37 @@ fn the_gate_logs_of_a_container_run_are_on_the_host() {
     assert!(ended.text.contains("gate logs: none"), "{}", ended.text);
     assert_eq!(silent.log_folders(), Vec::<PathBuf>::new());
 }
+
+#[test]
+fn the_stable_toolchain_of_the_image_is_at_most_a_day_old() {
+    let bench = Bench::new();
+    bench.run(&["--container"]);
+    let calls = bench.calls();
+    let build = calls.iter().find(|c| c.starts_with("build ")).unwrap();
+    let stamp = build
+        .split_once("--build-arg RUST_STABLE_STAMP=")
+        .and_then(|(_, rest)| rest.split(' ').next())
+        .unwrap_or_else(|| panic!("no stamp in: {build}"));
+    assert!(
+        chrono::NaiveDate::parse_from_str(stamp, "%Y-%m-%d").is_ok(),
+        "not a date: {stamp}"
+    );
+
+    // A new value rebuilds the RUN that uses it, and every layer after that.
+    let dockerfile = fs::read_to_string(bench.path("repo/scripts/pre-tag-check.Dockerfile"));
+    let dockerfile = dockerfile.unwrap();
+    let mut instructions = vec![String::new()];
+    for line in dockerfile.lines().filter(|l| !l.starts_with('#')) {
+        instructions.last_mut().unwrap().push_str(line);
+        if !line.ends_with('\\') {
+            instructions.push(String::new());
+        }
+    }
+    instructions.retain(|instruction| !instruction.is_empty());
+    let install = instructions
+        .iter()
+        .position(|i| i.contains("--default-toolchain stable"))
+        .expect("the image installs stable");
+    assert_eq!(instructions[install - 1], "ARG RUST_STABLE_STAMP");
+    assert!(instructions[install].contains("${RUST_STABLE_STAMP"));
+}

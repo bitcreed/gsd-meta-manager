@@ -71,7 +71,8 @@
 #     stops growing.
 #   - After each build the script prunes only its own DANGLING labelled images.
 #   - The BuildKit builder cache cannot be scoped by label, so the script leaves
-#     it alone; pruning it is the operator's global decision.
+#     it alone; pruning it is the operator's global decision. It grows by one Rust
+#     toolchain layer, and the small layers above it, per day with a run.
 #   - gsdmm-target and gsdmm-cargo are NOT this script's. It never touches them.
 #   - --clean (or PRE_TAG_CONTAINER_CLEAN=1) removes both volumes and every image
 #     of the repository or carrying the label, then exits (or, with --container,
@@ -624,17 +625,22 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 	echo
 
 	# --- 3. BUILD ----------------------------------------------------------
-	# Build on EVERY invocation. The layer cache makes an unchanged Dockerfile
-	# near-instant, and a stale image is a lie about what was tested.
+	# Build on EVERY invocation, because a stale image is a lie about what was
+	# tested. The layer cache makes a second build of the same day near-instant. The
+	# first one of a day installs the Rust toolchains again: RUST_STABLE_STAMP is the
+	# UTC date, so that `stable` is the one CI would install and not the one of the
+	# first build ever.
 	# The build context is scripts/ and the Dockerfile copies nothing from it:
 	# the repo arrives as a bind mount at run time, not as an image layer.
 	#
 	# PRE_TAG_CROSS_TARGETS is the list step 1c derived from release.yml. The
 	# Dockerfile keeps no copy of it, so the image installs exactly the targets
 	# gate 7 will ask for; the layer cache keys on the arg value.
-	echo "+ $RUNTIME build --label $CONTAINER_LABEL --build-arg PRE_TAG_CROSS_TARGETS=\"$CONTAINER_CROSS_TARGETS\" -t $CONTAINER_IMAGE -f pre-tag-check.Dockerfile $CONTAINER_SCRIPT_DIR"
+	RUST_STABLE_STAMP=$(date -u +%F)
+	echo "+ $RUNTIME build --label $CONTAINER_LABEL --build-arg RUST_STABLE_STAMP=$RUST_STABLE_STAMP --build-arg PRE_TAG_CROSS_TARGETS=\"$CONTAINER_CROSS_TARGETS\" -t $CONTAINER_IMAGE -f pre-tag-check.Dockerfile $CONTAINER_SCRIPT_DIR"
 	if ! "$RUNTIME" build \
 		--label "$CONTAINER_LABEL" \
+		--build-arg "RUST_STABLE_STAMP=$RUST_STABLE_STAMP" \
 		--build-arg "PRE_TAG_CROSS_TARGETS=$CONTAINER_CROSS_TARGETS" \
 		-t "$CONTAINER_IMAGE" \
 		-f "$CONTAINER_SCRIPT_DIR/pre-tag-check.Dockerfile" \
@@ -647,9 +653,10 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 	fi
 	echo
 
-	# Reclaim OUR superseded images: a rebuild after a Dockerfile edit re-tags
-	# :latest and leaves the previous image dangling. Scoped to dangling images
-	# carrying our label (no -a), so nothing of anyone else's can match.
+	# Reclaim OUR superseded images: the first build of a day, or one after a
+	# Dockerfile edit, re-tags :latest and leaves the previous image dangling.
+	# Scoped to dangling images carrying our label (no -a), so nothing of anyone
+	# else's can match.
 	# The BuildKit builder cache is deliberately NOT pruned: its prune has no
 	# label filter and would hit every other project's cache on this machine.
 	# Reclaiming it is the operator's global decision, not this script's.
@@ -940,6 +947,8 @@ else
 	LOG_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pre-tag-check.XXXXXXXX")
 fi
 echo "Gate logs will be written under: $LOG_DIR"
+# Lints differ between releases, so a verdict means little without the versions.
+echo "Rust toolchain: $(rustc --version 2>&1), $(cargo clippy --version 2>&1)"
 echo
 
 run_gate() {
