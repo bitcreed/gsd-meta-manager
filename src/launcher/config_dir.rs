@@ -116,7 +116,8 @@ const PERMISSION_LISTS: &[&str] = &["allow", "ask", "deny", "additionalDirectori
 /// is a lock whose launcher value is already the strictest one.
 ///
 /// `disableAllHooks` is deliberately NOT here (IN-03): a host administrator's value for
-/// it stays in force, as every other host managed key does, and is never hidden. A host
+/// it stays in force, as every other host managed key does, and is never hidden (the
+/// user's own value never reaches a run, see [`settings_transform`]). A host
 /// that sets it to `true` therefore switches the gate hooks off for driver runs too; the
 /// launcher's own caps (wall clock, gap rounds, the scope limits) do not depend on them.
 const LOCK_KEYS: &[&str] = &[
@@ -661,6 +662,8 @@ fn filter_user_hooks(
 ///   `sandbox::is_stripped_env` (the settings `env` block
 ///   would otherwise re-inject what the process environment scrub removed
 ///   `[inferred — audit]`);
+/// * `disableAllHooks` is removed, and when it was `true` the user's `hooks` go with
+///   it: he switched off his own hooks, and the key would switch off the gate too;
 /// * `skipWebFetchPreflight` and `disableClaudeAiConnectors` are always `true`
 ///   (D-09a: the preflight and the connector fetch would otherwise reach hosts the
 ///   egress proxy refuses);
@@ -700,6 +703,11 @@ pub fn settings_transform_in(
     };
     for key in DROPPED_SETTINGS_KEYS {
         settings.remove(*key);
+    }
+    // Not in `DROPPED_SETTINGS_KEYS`: dropping the key alone would switch the hooks the
+    // user turned off back on.
+    if settings.remove("disableAllHooks") == Some(json!(true)) {
+        settings.remove("hooks");
     }
     if let Some(Value::Object(env)) = settings.get_mut("env") {
         env.retain(|name, _| !is_stripped_env(std::ffi::OsStr::new(name)));

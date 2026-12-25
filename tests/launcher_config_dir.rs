@@ -237,6 +237,35 @@ fn hooks_of(out: &Value, event: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A user's `disableAllHooks` is about his own hooks: it takes them along and never
+/// reaches the run, where it would switch off the dispatch gate as well.
+#[test]
+fn disabled_user_hooks_stay_off_and_the_gate_stays_on() {
+    let gate = gate();
+    let host = |disabled: bool| {
+        json!({
+            "disableAllHooks": disabled,
+            "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "/home/u/.claude/hooks/gsd-guard.sh"}
+            ]}]}
+        })
+    };
+    for gate in [Some(&gate), None] {
+        let off = transform(host(true), gate);
+        assert!(off.get("disableAllHooks").is_none(), "{off}");
+        assert_eq!(off.get("hooks"), transform(json!({}), gate).get("hooks"));
+
+        let on = transform(host(false), gate);
+        assert!(on.get("disableAllHooks").is_none(), "{on}");
+        assert!(
+            hooks_of(&on, "PreToolUse")
+                .iter()
+                .any(|command| command.ends_with("gsd-guard.sh")),
+            "{on}"
+        );
+    }
+}
+
 #[test]
 fn the_claudear_hooks_are_dropped() {
     let host = json!({"hooks": {
