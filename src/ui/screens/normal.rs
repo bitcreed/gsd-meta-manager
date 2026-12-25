@@ -118,46 +118,46 @@ fn prev_status(threshold: DiskStatus) -> DiskStatus {
 // the Alias column aligned at all three dashboard width tiers on any terminal
 // and font. `badge_glyphs_are_width_stable` pins the membership.
 
-/// Rank 1 — an agent is driving this repo *right now*. `⧫` U+29EB BLACK LOZENGE.
+/// Rank 3 — an agent is driving this repo *right now*. `⧫` U+29EB BLACK LOZENGE.
 ///
 /// Shape-distinct from every other badge at a glance. `▲` (up triangle) was
 /// rejected: it is the session `►` rotated, and two glyphs that differ only by
 /// rotation fail the at-a-glance test that is this badge's whole purpose.
 pub(super) const BADGE_DRIVEN: &str = "\u{29EB} ";
 
-/// Rank 2 — this project is waiting on a human. `❢` U+2762 HEAVY EXCLAMATION MARK ORNAMENT.
+/// Rank 4, and rank 2 for a parked launcher run — this project is waiting on a human. `❢` U+2762 HEAVY EXCLAMATION MARK ORNAMENT.
 ///
 /// An exclamation mark is the conventional "come look" mark and shares no
 /// outline with the lozenge, the two pause bars, the clock or the pointer.
 pub(super) const BADGE_NEEDS_HUMAN: &str = "\u{2762} ";
 
-/// A launcher run of this project crashed: its run lock is free while the file says
-/// it was running (30-03, D-12). `✗` BALLOT X, U+2717.
-/// Dashboard rank 1: a false crash invites a relaunch over a live run, so only the
-/// lock probe raises it (never a stale heartbeat, never an unknown probe).
+/// Rank 1 — a launcher run of this project crashed: its run lock is free while the file
+/// says it was running. `✗` BALLOT X, U+2717. A false crash invites a relaunch over a
+/// live run, so only the lock probe raises it (never a stale heartbeat, never an unknown
+/// probe).
 pub(super) const BADGE_CRASHED: &str = "\u{2717} ";
 
-/// A launcher run is live but its heartbeat is older than the file's own threshold
-/// (30-03, D-12). `⬖` U+2B16 DIAMOND WITH LEFT HALF BLACK: filled = live, half = stale,
+/// Rank 5 — a launcher run is live but its heartbeat is older than the file's own
+/// threshold. `⬖` U+2B16 DIAMOND WITH LEFT HALF BLACK: filled = live, half = stale,
 /// open = unknown, and shape-distinct from both.
 pub(super) const BADGE_STALE: &str = "\u{2B16} ";
 
-/// Whether a launcher run is alive could not be established: the lock probe failed
-/// (30-03, D-12). `◊` U+25CA LOZENGE, the run list's own liveness-unknown glyph.
+/// Rank 6 — whether a launcher run is alive could not be established: the lock probe
+/// failed. `◊` U+25CA LOZENGE, the run list's own liveness-unknown glyph.
 pub(super) const BADGE_UNKNOWN: &str = "\u{25CA} ";
 
-/// Rank 3 — a non-empty HANDOFF. `ǁ` U+01C1 LATIN LETTER LATERAL CLICK, which draws as two bars. Shipped
+/// Rank 7 — a non-empty HANDOFF. `ǁ` U+01C1 LATIN LETTER LATERAL CLICK, which draws as two bars. Shipped
 /// in v1.4 as U+2016.
 /// Was `⏸` U+23F8, which several terminals draw emoji-wide (2 cells) while
 /// `unicode-width` reports 1 — see `badge_glyphs_are_width_stable`.
 pub(super) const BADGE_PAUSED: &str = "\u{01C1} ";
 
-/// Rank 4 — blocked on an external/async job, not stuck. `◷` clock face (WHITE
+/// Rank 8 — blocked on an external/async job, not stuck. `◷` clock face (WHITE
 /// CIRCLE WITH UPPER RIGHT QUADRANT). Was `⏳` U+23F3, East-Asian-Width Wide.
 /// Shipped in GSD 1.8.0.
 pub(super) const BADGE_EXTERNAL_JOB: &str = "\u{25F7} ";
 
-/// Rank 5 — an active Claude or Codex session in this project's directory. `►` U+25BA BLACK RIGHT-POINTING POINTER.
+/// Rank 9 — an active Claude or Codex session in this project's directory. `►` U+25BA BLACK RIGHT-POINTING POINTER.
 /// Shipped in v1.0 as U+25B6.
 pub(super) const BADGE_SESSION: &str = "\u{25BA} ";
 
@@ -226,25 +226,17 @@ struct BadgeInputs {
 /// fixed `&'static str`, which is the mechanism enforcing that no HANDOFF body
 /// or agent prose can leak onto a dashboard row (D-13, D-24).
 ///
-/// **No meaning is carried by colour alone.** Every badge is a glyph whose shape
-/// differs from every other badge's shape, so the five ranks remain
-/// distinguishable in a monochrome terminal or to a colour-blind reader. The two
-/// new badges are additionally the only ones carrying `BOLD`, which lifts them
-/// above the three shipped badges without needing a second cell. Magenta for
-/// rank 1 because Cyan, Yellow and Green are taken by ranks 3–5, Red by rank 2,
-/// DarkGray means inert and Blue means directory — Magenta is this codebase's
-/// "this is not one of the ordinary states" colour, which an autonomous agent
-/// driving the user's repo precisely is.
+/// **No meaning is carried by color alone.** Every badge has its own shape, so they stay
+/// distinguishable in a monochrome terminal or to a color-blind reader. The crashed,
+/// needs-human, driven and stale badges are additionally `BOLD`, which lifts them above
+/// the others without needing a second cell. Magenta is the color of "not one of the
+/// ordinary states", which an agent driving the user's repo is.
 ///
-/// **Rank 3 is reachable but production-superseded, and that is intentional.**
-/// `needs_human` (rank 2) counts `state.paused` among its four sources (D-14),
-/// so a paused project on the live dashboard renders the red flag rather than
-/// the cyan pause bars — the stronger "waiting on you" signal, which is what
-/// OBS-02 asks for. The rank-3 arm stays because this function is pure over its
-/// inputs: a caller passing a narrower predicate still gets the shipped v1.4
-/// badge, and deleting the arm would make that impossible without noticing.
-/// The external-job arm is superseded in the same way: `needs_human` counts a
-/// waiting external job too, so the help's legend lists neither badge.
+/// **The paused and the external-job arm are never reached from the dashboard.**
+/// `needs_human` (rank 4) counts a paused project and a waiting external job among its
+/// sources, so both show the red flag, the stronger "waiting on you" signal, and the
+/// help's legend lists neither badge. The arms stay because this function is pure over
+/// its inputs: a caller with a narrower predicate still gets them.
 fn alias_badge(inputs: BadgeInputs) -> Option<AliasBadge> {
     let BadgeInputs {
         needs_human,
@@ -369,9 +361,9 @@ pub(crate) fn row_badge(ctx: &AppContext, alias: &str) -> Option<AliasBadge> {
         has_session,
         // **The single gate for the whole driven surface on this screen**
         // (260917-fko D2): with the flag off no launcher marker reaches the badge,
-        // whatever an earlier scan cached. That removes the driven badge, its
-        // rank-1 slot in `alias_badge`, and therefore the attention-first sort's
-        // driver-first ordering, without touching any consumer. Gating each
+        // whatever an earlier scan cached. That removes the launcher badges from
+        // `alias_badge`, and therefore the attention-first sort's driver-first
+        // ordering, without touching any consumer. Gating each
         // consumer instead is the version that gets half-applied.
         launcher: ctx
             .experimental
@@ -687,27 +679,17 @@ crate::ui::screens::adjudicate_screen!(
     crate::ui::screens::RENDERS_ATTACKER_INFLUENCED_IDENTITY,
     "The dashboard. Draws every registered key in the name column together \
      with the phase, status and milestone parsed from each project's \
-     `.planning/`, echoes the filter text in its search footer, and — the \
-     surface no row named until 21-25 — draws `ctx.status_message` in its \
-     STATUS FOOTER, or `ctx.error_message` in its place, wrapped, through \
-     `super::error_footer`. The status message is built by six `status_message = Some(..)` \
-     sites in `src/app.rs`; four of them interpolate a registry key or a run \
-     id into a sentence this build wrote (`Auto-registered: {alias}`, \
-     `Created project \"{alias}\"`, `Driving {alias} — run {run_id}`, \
-     `Stopping {alias} — run {run_id}`), one is a literal, and the sixth \
-     forwards whatever any screen handed to `ScreenAction::SetStatusMessage` \
-     — so the producer set is not closed. **THE ESCAPE FOR THIS SURFACE \
-     LIVES AT THE RENDER SITE, NOT AT THE PRODUCER**, and a reader who \
-     assumes round 9's producer rule holds everywhere will look for it in \
-     the wrong file: the trust boundary runs through the middle of a \
-     `format!`, so there is no field a carrier could type. The argument, its \
-     residual and what would remove it are written at \
-     `src/ui/screens/normal.rs`'s status branch. `row_badge`'s lookup keys \
-     off the RAW alias while the cell beside it goes through \
-     `render_for_terminal` — the worked example of the split. Fixture states: the dashboard, the dashboard with \
-     a status message, the dashboard with an error, the dashboard with the filter \
-     footer active, and the \
-     dashboard with owner work (a hostile digest behind the hostile alias).",
+     `.planning/`, the filter text in its search footer, in its normal footer \
+     and in the table when nothing matches, and `ctx.status_message` in its \
+     status footer or `ctx.error_message` in its place, wrapped, through \
+     `super::error_footer`. The status message mixes this build's words with \
+     values from projects, and any screen can set it, so it goes through \
+     `render_for_terminal` where it is drawn. `row_badge`'s lookup keys off \
+     the RAW alias while the cell beside it goes through \
+     `render_for_terminal`. Fixture states: the dashboard, with owner work (a \
+     hostile digest behind the hostile alias), with an error, with a status \
+     message, with a kept filter, with a filter that matches nothing, and with \
+     the search footer active.",
 );
 
 /// The summary row appears from this width (D-10).
@@ -782,13 +764,7 @@ impl Screen for NormalScreen {
             }
             // ── The dashboard sort toggle (D-25, OBS-07) ──────────────────
             //
-            // One key, one indicator, no new screen. `s` is free on this
-            // screen: the match above claims `q`, `j`, `k`, `a`, `c`, `d`,
-            // `b`, `M`, `/`, `?`, `i`, `Tab`, `Enter`, `Up` and `Down`, and the
-            // search sub-mode is entered by `/` and handled separately. (`b`
-            // is bound below, beside `Enter`.) The dashboard's `r`, `x` and `o`
-            // were the legacy driver start, stop and opt-in keys; Phase 31
-            // (D-03) retired them, and the Driver tab keeps `o` and `x`.
+            // One key, one indicator, no new screen.
             //
             // **Alphabetical stays the default and that is load-bearing.** A
             // dashboard whose row order changes under the cursor while a run
@@ -844,11 +820,10 @@ impl Screen for NormalScreen {
             // backlog count in its Backlog column, so one-key access to the
             // items behind that number belongs where the number is.
             //
-            // Collision check, performed before this was written: this match
-            // claims `q`, `j`, `k`, `a`, `c`, `d`, `r`, `x`, `o`, `s`, `M`,
-            // `/`, `?`, `Tab`, `Enter`, `Up` and `Down`, and the search sub-mode is
-            // entered by `/` and short-circuits at the top of this handler, so
-            // a `b` typed into the filter never reaches here. `b` was free.
+            // The other keys of this match are `q`, `j`, `k`, `a`, `c`, `d`, `s`,
+            // `i`, `M`, `G`, `/`, `?`, `Tab`, `Enter`, `Esc`, `Up` and `Down`. The
+            // search short-circuits at the top of this handler, so a `b` typed into
+            // the filter never reaches here.
             //
             // The binding is DASHBOARD-SCOPED: `b` on the detail screen is that
             // screen's own business and this arm cannot claim it.
@@ -1401,48 +1376,8 @@ impl NormalScreen {
             } else {
                 Color::default()
             };
-            // ── WR-03: THE ONE PLACE ROUND 9 ESCAPES AT THE CONSUMER ─────────
-            //
-            // Everywhere else in this round the escape lives at the PRODUCER:
-            // the value gets a `crate::text::Untrusted` field, and the compiler
-            // then names every site that draws it. That is not available here,
-            // and the reason is structural rather than a matter of effort.
-            //
-            // `ctx.status_message` is built by six `status_message = Some(..)`
-            // sites in `src/app.rs` (measured at the time this landed).
-            // `:943` builds `format!("Auto-registered: {}", alias)`, `:1218`
-            // `format!("Created project \"{}\"", alias)`, `:1870`
-            // `format!("Driving {alias} — run {run_id}")` and `:2007`
-            // `format!("Stopping {alias} — run {run_id}")`. Each of those is
-            // half a sentence THIS BUILD WROTE and half a registry key or run
-            // id it did not: **the trust boundary runs through the middle of a
-            // format string.** There is no field to give a carrier, because the
-            // thing that reaches this render is one already-composed `String`.
-            //
-            // Escaping at those producers would be wrong in two directions. It
-            // would escape the authored half too — `display_identity` is a
-            // no-op on ASCII, so that is harmless today and becomes wrong the
-            // moment a producer writes a non-ASCII sentence. And it would still
-            // miss a seventh producer, because `:2054` forwards whatever ANY
-            // screen handed to `ScreenAction::SetStatusMessage`, so the
-            // producer set is not closed and cannot be closed by inspection.
-            //
-            // WHAT THIS COSTS, stated so it is not inherited as a full closure.
-            // A seventh producer of `status_message` inherits this escape for
-            // free. A producer that puts a registry key somewhere OTHER than
-            // `status_message` does NOT — it gets whatever its own render site
-            // does. **Direction: under-protection, silent, outside this field.**
-            //
-            // WHAT WOULD REMOVE THE RESIDUAL: a `StatusMessage` type carrying
-            // its authored and untrusted halves separately, so the composition
-            // happens at the render and the carrier survives to it. That is the
-            // real answer and it is deliberately not built here (D-21-21,
-            // accepted debt). What would force it is a seventh producer, or a
-            // second untrusted value in this footer.
-            //
-            // Covered by `render_escape_guard`'s `NormalScreen` fixture state
-            // "dashboard with a status message", which was observed RED against
-            // this exact line before the escape landed.
+            // Escaped here and not where it is built: the message mixes our own words
+            // with values from projects, and any screen can set it.
             let line = Line::from(Span::styled(
                 crate::text::render_for_terminal(msg),
                 Style::default().fg(color),
@@ -1739,7 +1674,7 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::TempDir;
 
-    /// The five badges, as `(glyph, color, modifier)` expectations.
+    /// The badges, as `(glyph, color, modifier)` expectations.
     ///
     /// Spelled out here rather than reusing the production constants for the
     /// glyph *and* the colour together: an assertion built entirely from the
@@ -2036,7 +1971,7 @@ mod tests {
         );
 
         // On the live dashboard the needs-human predicate counts `paused` among
-        // its four sources (D-14), so the same project renders the *rank 2* red
+        // its four sources (D-14), so the same project renders the red
         // flag — the stronger "waiting on you" signal OBS-02 asks for. Asserted
         // here so the supersession is a stated behaviour, not a surprise.
         assert!(crate::ui::screens::needs_human(&state, false));
@@ -2178,7 +2113,7 @@ mod tests {
         assert!(alias_badge(BadgeInputs::default()).is_none());
     }
 
-    // --- OBS-02 / D-24: the five-rank badge table ------------------------
+    // --- OBS-02 / D-24: the badge table ------------------------
 
     #[test]
     fn each_badge_rank_selects_its_own_glyph_in_isolation() {
@@ -2233,8 +2168,8 @@ mod tests {
 
     #[test]
     fn the_driven_badge_outranks_every_other_condition() {
-        // D-24's top rank exists because the user must never be unsure whether
-        // something is driving their repo. Every lower condition set at once
+        // The user must never be unsure whether something is driving his repo. Every
+        // lower condition set at once
         // must still yield exactly the driven badge.
         assert_eq!(
             alias_badge(BadgeInputs {
@@ -2243,7 +2178,7 @@ mod tests {
                 ..Default::default()
             }),
             Some(DRIVEN_BADGE),
-            "ranks 1 and 3 together must yield rank 1"
+            "driven outranks paused"
         );
         assert_eq!(
             alias_badge(BadgeInputs {
@@ -2254,14 +2189,13 @@ mod tests {
                 launcher: Some(MarkerClass::Driven),
             }),
             Some(DRIVEN_BADGE),
-            "every condition at once must still yield rank 1"
+            "driven outranks every condition below it at once"
         );
     }
 
     #[test]
     fn the_needs_human_badge_outranks_an_active_session() {
-        // Ranks 2 and 5 together yield rank 2 only: a project waiting on the
-        // user must not be reported as merely "has a session open".
+        // A project waiting on the user (rank 4) must not be reported as merely "has a session open".
         assert_eq!(
             alias_badge(BadgeInputs {
                 needs_human: true,
@@ -2418,7 +2352,7 @@ mod tests {
     #[test]
     fn every_badge_shape_is_distinct_so_no_meaning_rides_on_colour_alone() {
         // A monochrome terminal, or a colour-blind reader, must still be able to
-        // tell the five ranks apart (UI-SPEC `## Colour`).
+        // tell the badges apart (UI-SPEC `## Colour`).
         let mut glyphs: Vec<&str> = ALL_BADGES.iter().map(|b| b.glyph).collect();
         glyphs.sort_unstable();
         let distinct = glyphs.len();
@@ -2434,14 +2368,13 @@ mod tests {
         colors.dedup();
         assert_eq!(colors.len(), distinct_colors, "two badges share a colour");
 
-        // Only the two new badges carry BOLD, which is what lifts them above the
-        // three shipped badges without needing a second cell.
+        // BOLD lifts these two above the other three without needing a second cell.
         assert!(DRIVEN_BADGE.modifier.contains(Modifier::BOLD));
         assert!(NEEDS_HUMAN_BADGE.modifier.contains(Modifier::BOLD));
         for badge in [PAUSE_BADGE, ASYNC_BADGE, SESSION_BADGE] {
             assert!(
                 !badge.modifier.contains(Modifier::BOLD),
-                "{badge:?} must not compete with the two new ranks"
+                "{badge:?} must not compete with the bold badges"
             );
         }
     }

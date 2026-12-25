@@ -1429,12 +1429,8 @@ impl DetailScreen {
         let project_cells = Line::from(project.as_str()).width();
         let mut block = Block::default().borders(Borders::BOTTOM).title(project);
         if let Some((msg, _)) = &ctx.status_message {
-            // THE ESCAPE LIVES HERE, at the render site, for the reason the
-            // dashboard's WR-03 block records (`normal.rs` `render_footer`):
-            // the message's producer set is not closed — screens forward any
-            // text through `ScreenAction::SetStatusMessage`, and app.rs
-            // interpolates registry keys and run ids — so it is escaped where
-            // it is drawn.
+            // Escaped here and not where it is built: the message mixes our own words
+            // with values from projects, and any screen can set it.
             let room = usize::from(tab_area.width).saturating_sub(project_cells + 3);
             if room >= 8 {
                 let text = fit_cells(crate::text::render_for_terminal(msg).as_ref(), room);
