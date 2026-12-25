@@ -57,9 +57,10 @@
 //!    then feeds the result to `observe_verifications` and calls `flush_heartbeat`
 //!    (the trailing heartbeat flush) under the store mutex.
 //! 8. **SIGTERM and SIGINT stop it gracefully.** The terminal status `stopped`
-//!    (reason `serve:signal`, unless the driver logged `RUN end`) is written and the
-//!    frontmatter regenerated, then the listener stops, the socket is unlinked and
-//!    the lock is released.
+//!    (reason `serve:signal`) is written and the frontmatter regenerated, then the
+//!    listener stops, the socket is unlinked and the lock is released. A run the
+//!    driver ended or paused itself (`RUN end`, other than `fresh-exit`) keeps its
+//!    status and reason.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -79,12 +80,13 @@ use sha2::{Digest, Sha256};
 
 use super::protocol::{Response, MAX_REQUEST_BYTES};
 use super::scan::scan_verifications;
-use super::store::{DriverSpec, LaunchSpec, RunStore, StoreError, TerminalOutcome, TerminalStatus};
+use super::store::{DriverSpec, LaunchSpec, RunStore, StoreError, TerminalStatus};
 use crate::driver::direction::{direction_lock_path, sweep_stale_temps};
 use crate::driver::lock::{
     acquire_at_with_retry, ensure_lock_file, run_lock_path, ACQUIRE_RETRY_BUDGET,
 };
 use crate::error::LockError;
+use crate::state_reader::driver_frontmatter::RunStatus;
 
 /// The per-user directory (under the socket base: `XDG_RUNTIME_DIR`, or
 /// `TMPDIR` on macOS) the default sockets live in.
@@ -910,6 +912,20 @@ fn abort_startup(store: &Mutex<RunStore>, sock: &Path, reason: &str) {
     let _ = fs::remove_file(sock);
 }
 
+/// Record that the server was stopped. A run the driver paused stays paused.
+///
+/// `set_terminal` does not make that exception itself, because the launcher's
+/// `stop:user` goes through it and must override a pause.
+fn record_stop(store: &mut RunStore) -> Result<(), StoreError> {
+    let state = store.state();
+    if state.ended_by_driver && state.status == RunStatus::Paused {
+        return store.end_launch(None);
+    }
+    store
+        .set_terminal(TerminalStatus::Stopped, "serve:signal")
+        .map(|_| ())
+}
+
 /// Serve one run until SIGTERM or SIGINT. See the module header for the order.
 pub fn serve(opts: ServeOptions) -> Result<(), DriverctlError> {
     let (run_dir, run_id) = validate_run_dir(&opts.project, &opts.run_dir)?;
@@ -1005,10 +1021,8 @@ pub fn serve(opts: ServeOptions) -> Result<(), DriverctlError> {
     drop(listener);
     let _ = ticker_handle.join();
     drain_in_flight(&in_flight);
-    let terminal = lock_store(&store).set_terminal(TerminalStatus::Stopped, "serve:signal");
-    match terminal {
-        Ok(TerminalOutcome::Applied | TerminalOutcome::KeptDriverEnd) => {}
-        Err(e) => eprintln!("driverctl serve: could not record the stop: {e}"),
+    if let Err(e) = record_stop(&mut lock_store(&store)) {
+        eprintln!("driverctl serve: could not record the stop: {e}");
     }
     let _ = fs::remove_file(&sock);
     match Arc::try_unwrap(store) {
