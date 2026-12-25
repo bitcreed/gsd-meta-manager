@@ -77,10 +77,7 @@ impl Screen for CreateProjectScreen {
                 return ScreenAction::None;
             }
             if code == KeyCode::Esc {
-                ctx.input_buffer.clear();
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                return ScreenAction::Pop;
+                return text_prompt::leave(ctx);
             }
         }
         match &self.phase {
@@ -98,7 +95,6 @@ impl Screen for CreateProjectScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        use ratatui::widgets::{Block, Borders};
         self.popup.record(confirm_popup::PopupLayout::default());
 
         let above = match &self.phase {
@@ -112,10 +108,7 @@ impl Screen for CreateProjectScreen {
                 ..area
             },
         };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(" GSD Manager ");
-        frame.render_widget(block, above);
+        text_prompt::render_empty_main(frame, above);
 
         if let CreatePhase::Confirm { name, path, exists } = &self.phase {
             confirm_popup::dim_background(frame, area);
@@ -269,12 +262,7 @@ impl CreateProjectScreen {
                     ScreenAction::None
                 }
             }
-            ConfirmOutcome::Cancel => {
-                ctx.input_buffer.clear();
-                ctx.error_message = None;
-                ctx.needs_redraw = true;
-                ScreenAction::Pop
-            }
+            ConfirmOutcome::Cancel => text_prompt::leave(ctx),
             ConfirmOutcome::Pending => {
                 ctx.needs_redraw = true;
                 ScreenAction::None

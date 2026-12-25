@@ -1,5 +1,5 @@
 //! What the one-line text prompts share: the editing keys, the path completion, and the
-//! footer of the Add and Create prompts.
+//! frame, the footer and the way out of the Add and Create prompts.
 
 use super::driver_steer::tail_cells;
 use super::{AppContext, ScreenAction};
@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Frame;
 
 /// Apply an editing key to `text`, whose caret is always at the end. Returns whether the
@@ -50,6 +50,14 @@ fn delete_word(text: &mut String) {
     text.truncate(word_start.unwrap_or(0));
 }
 
+/// Leave the prompt: nothing typed and no error stays for the next one.
+pub(super) fn leave(ctx: &mut AppContext) -> ScreenAction {
+    ctx.input_buffer.clear();
+    ctx.error_message = None;
+    ctx.needs_redraw = true;
+    ScreenAction::Pop
+}
+
 const COMPLETE: Job = Job::read("complete path").one_at_a_time("Still completing the path");
 
 /// `Tab` in a path field: complete `ctx.input_buffer`, or say how many paths match.
@@ -75,6 +83,15 @@ pub(super) fn complete_path(ctx: &mut AppContext) -> ScreenAction {
             }
         })
     })
+}
+
+/// Draw the main area of a prompt screen: an empty frame, because only the top screen is
+/// drawn.
+pub(super) fn render_empty_main(frame: &mut Frame, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" GSD Manager ");
+    frame.render_widget(block, area);
 }
 
 /// `note` with the rows it takes at the width of `area`, up to half of its height.

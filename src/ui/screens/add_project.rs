@@ -48,10 +48,7 @@ impl Screen for AddProjectScreen {
             return ScreenAction::None;
         }
         if code == KeyCode::Esc {
-            ctx.input_buffer.clear();
-            ctx.error_message = None;
-            ctx.needs_redraw = true;
-            return ScreenAction::Pop;
+            return text_prompt::leave(ctx);
         }
         match &self.phase {
             AddPhase::Alias => self.handle_alias_key(code, ctx),
@@ -60,13 +57,12 @@ impl Screen for AddProjectScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        // Only the top screen is drawn, so the dashboard is not visible behind it.
         let label = match &self.phase {
             AddPhase::Alias => "Alias",
             AddPhase::Path { .. } => "Path (Tab to complete)",
         };
         let above = text_prompt::render_prompt(frame, area, ctx, label);
-        render_project_list_background(frame, above, ctx);
+        text_prompt::render_empty_main(frame, above);
     }
 
     fn captures_text(&self, _ctx: &AppContext) -> bool {
@@ -163,15 +159,6 @@ fn do_add_project(ctx: &mut AppContext, alias: registry::Alias, path: PathBuf) -
             ScreenAction::Pop
         },
     )
-}
-
-fn render_project_list_background(frame: &mut Frame, area: Rect, _ctx: &AppContext) {
-    use ratatui::widgets::{Block, Borders};
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" GSD Manager ");
-    frame.render_widget(block, area);
 }
 
 #[cfg(test)]
