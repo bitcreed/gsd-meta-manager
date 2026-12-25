@@ -1,5 +1,6 @@
 /.claude/worktrees/
 /target/
 
-# Phase 21 raw spike transcripts: absolute host paths, redact before promoting to tests/fixtures/
-.planning/phases/21-llm-goal-layer-prompt-injection-hardening/transcripts-raw/
+# Raw transcripts hold absolute host paths: redact one before promoting it to tests/fixtures/.
+# By name, so that it also holds after a milestone archive has moved the phase folder.
+transcripts-raw/
