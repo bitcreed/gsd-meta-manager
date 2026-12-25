@@ -493,6 +493,19 @@ fn verification(root: &Path, status: &str) {
     );
 }
 
+/// Phase `02`, planned and depending on phase 01, under `roadmap`.
+fn dependent_phase(root: &Path, roadmap: &str, milestone: &str) {
+    write(&root.join(".planning/ROADMAP.md"), roadmap);
+    write(
+        &root.join(".planning/STATE.md"),
+        &format!("---\nstatus: in_progress\n{milestone}---\n\n# State\n"),
+    );
+    write(
+        &root.join(".planning/phases/02-beta/02-01-PLAN.md"),
+        "---\nphase: 02\n---\n\n# Plan\n",
+    );
+}
+
 /// One fixture per state the rule table covers, plus the two upstream emits
 /// nothing for and the two gate states it emits a human's command for.
 const FIXTURES: &[Fixture] = &[
@@ -1098,6 +1111,50 @@ const FIXTURES: &[Fixture] = &[
             );
         },
     },
+    // A tick on a phase of the current milestone is not a verification: the
+    // phase has a `gaps_found` report, so its dependents wait.
+    Fixture {
+        name: "dep_ticked_unverified",
+        target: "02",
+        upstream: Upstream::NoAction,
+        build: |root| {
+            dependent_phase(
+                root,
+                "# Roadmap\n\n## Phases\n\n\
+                 - [x] **Phase 01: Alpha** - ticked, not verified\n\
+                 - [ ] **Phase 02: Beta** - the dependent\n\n\
+                 ### Phase 01: Alpha\n\n**Goal**: base\n**Depends on**: Nothing\n\n\
+                 ### Phase 02: Beta\n\n**Goal**: next\n**Depends on**: Phase 01\n",
+                "",
+            );
+            plan(root, "01");
+            summary(root, "01");
+            verification(root, "gaps_found");
+        },
+    },
+    // A phase of a shipped milestone is listed only inside its `<details>` block
+    // and has no artifacts left. Its tick completes it.
+    Fixture {
+        name: "dep_shipped_in_details",
+        target: "02",
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            dependent_phase(
+                root,
+                "# Roadmap\n\n## Milestones\n\n\
+                 - ✅ **v1.0 First** - Phases 01-01 (shipped 2026-01-01)\n\
+                 - 🚧 **v2.0 Second** - Phases 02-02 (in progress)\n\n\
+                 ## Phases\n\n\
+                 <details>\n<summary>✅ v1.0 First (Phases 01-01) - SHIPPED 2026-01-01</summary>\n\n\
+                 - [x] **Phase 01: Alpha** - shipped\n\n\
+                 </details>\n\n\
+                 ### 🚧 v2.0 Second (In Progress)\n\n\
+                 - [ ] **Phase 02: Beta** - the dependent\n\n\
+                 ### Phase 02: Beta\n\n**Goal**: next\n**Depends on**: Phase 01\n",
+                "milestone: v2.0\n",
+            )
+        },
+    },
 ];
 
 /// The shared tree of `v1_25_decimal` and `v1_25_nested_decimal` (#5583): a
@@ -1602,6 +1659,10 @@ fn every_fixture_reaches_the_state_it_is_named_for() {
                             panic!("v1_25 fixture shape `{other}` has no expected state mapped")
                         }
                     })
+            })
+            .or_else(|| {
+                // The target is the planned dependent, not its dependency.
+                fixture.name.starts_with("dep_").then_some("planned")
             })
             .or_else(|| (fixture.name == "uat_testing_does_not_gate").then_some("complete"))
             .or_else(|| {

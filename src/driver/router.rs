@@ -801,27 +801,39 @@ fn verification_gate(inference: &DiskInference) -> Option<RouterReason> {
     }
 }
 
-/// Whether `number` names a phase the project has finished.
+/// Whether `number` names a phase the project has finished, by the rule of
+/// gsd-core's `init.manager`.
 ///
-/// Upstream's `completedNums` is the union of two sources
-/// (`init.cjs:1958-1971`): phases whose computed completion is `phase_complete`,
-/// **and** phases the roadmap ticks off with a `- [x]` checkbox. Both are read
-/// here for the same reason upstream reads both — an archived or hand-ticked
-/// phase has no artifacts left to infer completion from, and treating it as
-/// unfinished would make every dependent phase permanently unroutable.
+/// A phase whose disk status is [`DiskStatus::Complete`] is. A ROADMAP tick
+/// counts only for a phase outside the current milestone: an archived phase has
+/// no artifacts left to infer completion from, and treating it as unfinished
+/// would make every dependent phase permanently unroutable. A current phase has
+/// its artifacts, and a tick there is not a verification. A phase in no
+/// milestone counts as current ([`ProjectState::in_current_milestone`]).
+///
+/// When a shipped and a live phase share a number, the live one decides.
 ///
 /// Pad-insensitive: a `Depends on: Phase 07.1` reference finds the roadmap's
 /// `7.1` row and its disk inference ([`ProjectState::roadmap_phase`]). Raw `==`
 /// left such a dependency permanently unsatisfied — fail-closed, but a phase
 /// that could never be routed.
 fn phase_is_complete(state: &ProjectState, number: &str) -> bool {
-    let ticked = state
-        .roadmap_phase(number)
-        .is_some_and(|phase| phase.completed);
-    let inferred = state
+    if state
         .disk_status_for(number)
-        .is_some_and(|inference| inference.status == DiskStatus::Complete);
-    ticked || inferred
+        .is_some_and(|inference| inference.status == DiskStatus::Complete)
+    {
+        return true;
+    }
+    let mut shipped = state
+        .shipped_phases
+        .iter()
+        .filter(|phase| state.identity.same(&phase.number, number));
+    match state.roadmap_phase(number) {
+        Some(live) => {
+            live.completed && !state.in_current_milestone(&live.number) && shipped.next().is_none()
+        }
+        None => shipped.any(|phase| phase.completed),
+    }
 }
 
 /// The first declared dependency of `target_phase` that is not complete.
@@ -1060,7 +1072,8 @@ pub fn decide(state: &ProjectState, target_phase: &str) -> Decision {
 mod tests {
     use super::*;
     use crate::state_reader::disk_status::{DiskInference, UatStatus, VerificationStatus};
-    use crate::state_reader::roadmap_md::RoadmapPhase;
+    use crate::state_reader::phase_num::PhaseIdConvention;
+    use crate::state_reader::roadmap_md::{roadmap_milestones, RoadmapPhase};
 
     /// A `ProjectState` whose roadmap declares `numbers` and whose disk
     /// inference map receives `statuses` in the order given.
@@ -1378,25 +1391,61 @@ mod tests {
             },
         );
 
-        // Source two: the roadmap ticks it off, with no artifacts left to infer
-        // from — the archived-phase case.
+        let runs = |label: &str, state: &ProjectState| match decide(state, "20") {
+            Decision::Run { command, .. } => assert_eq!(command, "/gsd-execute-phase 20"),
+            other => panic!(
+                "a dependency completed via the {label} source must satisfy the condition: \
+                 treating an archived phase as unfinished makes every dependent phase \
+                 permanently unroutable. Got {other:?}"
+            ),
+        };
+        let parks = |label: &str, state: &ProjectState| {
+            assert_eq!(
+                decide(state, "20"),
+                Decision::Park {
+                    reason: RouterReason::DependencyUnsatisfied,
+                    detail: "19".to_string(),
+                },
+                "{label}"
+            );
+        };
+        runs("inferred", &inferred);
+
+        // A tick on a phase of the current milestone is not a verification.
         let mut ticked = inferred.clone();
         ticked.phases[0].completed = true;
         ticked
             .phase_disk_statuses
             .insert("19".to_string(), DiskInference::default());
+        parks("ticked in the current milestone, not complete", &ticked);
 
-        for (label, state) in [("inferred", inferred), ("roadmap checkbox", ticked)] {
-            match decide(&state, "20") {
-                Decision::Run { command, .. } => assert_eq!(command, "/gsd-execute-phase 20"),
-                other => panic!(
-                    "a dependency completed via the {label} source must satisfy the \
-                     condition — upstream reads BOTH (init.cjs:1958-1971), and treating an \
-                     archived phase as unfinished makes every dependent phase permanently \
-                     unroutable. Got {other:?}"
-                ),
-            }
-        }
+        // Source two: the roadmap ticks it off in a shipped milestone, with no
+        // artifacts left to infer from.
+        let mut shipped = ticked.clone();
+        let archived = shipped.phases.remove(0);
+        shipped.phase_disk_statuses.remove("19");
+        shipped.shipped_phases = vec![archived];
+        runs("shipped collapse", &shipped);
+        shipped.shipped_phases[0].completed = false;
+        parks("in a shipped collapse, never ticked", &shipped);
+
+        // A shipped milestone may also list its phases without a collapse.
+        let milestones = roadmap_milestones(
+            "## Milestones\n\n\
+             - ✅ **v1.0 First** - Phases 1-19 (shipped 2026-01-01)\n\
+             - 🚧 **v2.0 Second** - Phases 20-25 (in progress)\n",
+            PhaseIdConvention::Legacy,
+        );
+        let mut listed = ticked.clone();
+        listed.milestones = milestones;
+        listed.milestone = "v2.0".to_string();
+        assert!(!listed.in_current_milestone("19"));
+        runs("listed in a shipped milestone", &listed);
+
+        // One number, shipped once and live again: the live phase decides.
+        let mut reused = listed.clone();
+        reused.shipped_phases = vec![reused.phases[0].clone()];
+        parks("the live phase of a reused number is not complete", &reused);
     }
 
     /// Decimal and zero-padded spellings name one phase everywhere the router
@@ -2402,8 +2451,20 @@ mod tests {
             park_reason(&decide(&state, "07")),
             RouterReason::DependencyUnsatisfied
         );
-        // Ticked complete, the dependency is satisfied and the phase routes.
+        // A tick alone does not complete a phase of the current milestone.
         state.phases[0].completed = true;
+        assert_eq!(
+            park_reason(&decide(&state, "07")),
+            RouterReason::DependencyUnsatisfied
+        );
+        // Complete on disk, the dependency is satisfied and the phase routes.
+        let complete = DiskInference {
+            status: DiskStatus::Complete,
+            ..Default::default()
+        };
+        state
+            .phase_disk_statuses
+            .insert("GSD.02-05".to_string(), complete.clone());
         match decide(&state, "07") {
             Decision::Run { command, .. } => assert_eq!(command, "/gsd-execute-phase 07"),
             other => panic!("expected a Run, got {other:?}"),
@@ -2417,7 +2478,9 @@ mod tests {
                 ("GSD.02-07", DiskStatus::Planned),
             ],
         );
-        other_milestone.phases[0].completed = true;
+        other_milestone
+            .phase_disk_statuses
+            .insert("GSD.01-05".to_string(), complete);
         other_milestone.phases[2].depends_on = vec!["GSD.01-05".to_string()];
         assert!(matches!(
             decide(&other_milestone, "07"),
