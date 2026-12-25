@@ -895,13 +895,6 @@ pub(crate) fn settle_recheck(
         SettleScope::Check(id) => Some(id.as_str()),
         SettleScope::Phase => None,
     };
-    let gone = move |message: String| {
-        if message.starts_with("Row is no longer listed") {
-            "Row is no longer listed; nothing launched".to_owned()
-        } else {
-            at_yes(message)
-        }
-    };
     let draft = resolve_draft(ctx, &target.alias, &target.key, item);
     // A known Move target must still be listed under the same name (T-39-13), in the
     // roadmap or else in the backlog.
@@ -914,7 +907,7 @@ pub(crate) fn settle_recheck(
     });
     move || {
         let fresh = SettlePlan {
-            draft: draft().map_err(gone)?,
+            draft: draft().map_err(at_yes)?,
             choice: plan.choice.clone(),
         };
         if fresh.prompt() != plan.prompt() || fresh.draft.cwd != plan.draft.cwd {
