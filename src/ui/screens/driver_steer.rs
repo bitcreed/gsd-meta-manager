@@ -84,7 +84,9 @@ pub fn park_warning(item: &str, rule: Option<&str>) -> Option<String> {
 /// an error.
 ///
 /// `live` is whether the run's lock was held when the result arrived: a write to a run
-/// that is not running applies at its next launch, not before its next dispatch.
+/// that is not running applies at its next launch, not before its next dispatch. The
+/// answer and un-hold copy for such a run is short, because the status bar has 62 cells
+/// at 80 columns and the key that launches the run stands at the end.
 /// `park_rule` is the rule the LOG recorded for the answered item, when it is known.
 /// Nothing here claims the driver has applied anything (D-28).
 pub fn steered_message(
@@ -129,6 +131,9 @@ pub fn steered_message(
                     render(item),
                     render(rule)
                 ),
+                None if !live => {
+                    format!("{} answered. It applies at the next launch ([R]).", render(item))
+                }
                 None => format!(
                     "Answer written to {} and hold set to false. The driver re-reads it before its next dispatch.",
                     render(item)
@@ -143,13 +148,20 @@ pub fn steered_message(
             ),
             false,
         ),
-        (SteerOp::Unhold { item }, SteerOutcome::Written { lock_timed_out }) => with_note(
-            format!(
-                "{}: hold set to false. The driver re-reads it before its next dispatch.",
-                render(item)
-            ),
-            *lock_timed_out,
-        ),
+        (SteerOp::Unhold { item }, SteerOutcome::Written { lock_timed_out }) => {
+            let text = if live {
+                format!(
+                    "{}: hold set to false. The driver re-reads it before its next dispatch.",
+                    render(item)
+                )
+            } else {
+                format!(
+                    "{} off hold. It applies at the next launch ([R]).",
+                    render(item)
+                )
+            };
+            with_note(text, *lock_timed_out)
+        }
         (SteerOp::Unhold { item }, SteerOutcome::Unchanged) => (
             format!("{} is already off hold. Nothing was written.", render(item)),
             false,
@@ -445,6 +457,11 @@ pub(crate) fn tail_cells(text: &str, cols: usize) -> String {
 /// Backspace removes, characters past [`DIRECTION_ANSWER_MAX_CHARS`] are ignored.
 /// Enter on an empty buffer does nothing; Enter on a refused one keeps the buffer and
 /// the screen and says why; otherwise the request is dispatched and the screen pops.
+///
+/// When that write fails, the App opens the input again with the text and the reason
+/// ([`AnswerScreen::with_text`]). If the user has gone elsewhere by then, the text waits
+/// in [`answer_drafts`](super::ProjectViewCache::answer_drafts) for the next `a` on the
+/// item. Esc drops the text.
 pub struct AnswerScreen {
     alias: String,
     run_id: String,
@@ -464,6 +481,16 @@ impl AnswerScreen {
             park_rule,
             buffer: String::new(),
             error: None,
+        }
+    }
+
+    /// The same input with `text` typed in, and `error` under it, which the caller has
+    /// escaped.
+    pub fn with_text(self, text: String, error: Option<String>) -> Self {
+        Self {
+            buffer: text,
+            error,
+            ..self
         }
     }
 
@@ -604,16 +631,22 @@ impl Screen for AnswerScreen {
 /// The status (or error) line for a finished apply that needs no screen, and whether
 /// it is an error. `None` for the outcomes that open one ([`EditOutcome::Conflict`],
 /// [`EditOutcome::Insane`], [`EditOutcome::LintProblems`]).
-pub fn edit_done_message(outcome: &EditOutcome, temp: &Path) -> Option<(String, bool)> {
+///
+/// `live` is as for [`steered_message`]: an edit of a run that is not running applies at
+/// its next launch.
+pub fn edit_done_message(outcome: &EditOutcome, temp: &Path, live: bool) -> Option<(String, bool)> {
     match outcome {
         EditOutcome::Unchanged => Some((
             "No changes to DIRECTION.md. Nothing was written.".to_string(),
             false,
         )),
         EditOutcome::Applied { lock_timed_out } => {
-            let mut text =
+            let mut text = if live {
                 "DIRECTION.md updated. The driver re-reads it before its next dispatch."
-                    .to_string();
+            } else {
+                "DIRECTION.md updated. It applies at the next launch ([R])."
+            }
+            .to_string();
             if *lock_timed_out {
                 text.push_str(LOCK_TIMEOUT_NOTE);
             }
@@ -1366,16 +1399,28 @@ mod tests {
             steered_message(&op, &written, true, None).0,
             "Answer written to I-03 and hold set to false. The driver re-reads it before its next dispatch."
         );
-        assert_eq!(
-            steered_message(&op, &written, true, Some("gap-rounds")).0,
-            "I-03 answered; gap-rounds parks it: [e] budget, [R] caps."
-        );
+        for rule in [Some("needs-human"), None] {
+            assert_eq!(
+                steered_message(&op, &written, false, rule).0,
+                "I-03 answered. It applies at the next launch ([R])."
+            );
+        }
+        for live in [true, false] {
+            assert_eq!(
+                steered_message(&op, &written, live, Some("gap-rounds")).0,
+                "I-03 answered; gap-rounds parks it: [e] budget, [R] caps."
+            );
+        }
         let unhold = SteerOp::Unhold {
             item: "I-03".to_string(),
         };
         assert_eq!(
             steered_message(&unhold, &written, true, None).0,
             "I-03: hold set to false. The driver re-reads it before its next dispatch."
+        );
+        assert_eq!(
+            steered_message(&unhold, &written, false, None).0,
+            "I-03 off hold. It applies at the next launch ([R])."
         );
         let (text, error) = steered_message(
             &op,
@@ -1453,6 +1498,30 @@ mod tests {
             );
             // 62 cells is the room the detail tab bar leaves at 80 columns for `proj`.
             assert!(Span::raw(text.as_str()).width() <= 62, "{rule}: {text}");
+        }
+    }
+
+    #[test]
+    fn launcher_steer_the_copy_for_a_run_that_is_not_live_fits_the_status_bar() {
+        let item = "I-03".to_string();
+        let written = SteerOutcome::Written {
+            lock_timed_out: false,
+        };
+        let answer = SteerOp::Answer {
+            item: item.clone(),
+            text: "x".to_string(),
+        };
+        let applied = EditOutcome::Applied {
+            lock_timed_out: false,
+        };
+        let texts = [
+            steered_message(&answer, &written, false, None),
+            steered_message(&SteerOp::Unhold { item }, &written, false, None),
+            edit_done_message(&applied, Path::new(TEMP), false).expect("a message"),
+        ];
+        for (text, error) in texts {
+            assert!(!error && text.ends_with("([R])."), "{text}");
+            assert!(Span::raw(text.as_str()).width() <= 62, "{text}");
         }
     }
 
@@ -1744,30 +1813,36 @@ mod tests {
     fn launcher_edit_the_messages_follow_the_ui_spec() {
         let temp = PathBuf::from(TEMP);
         assert_eq!(
-            edit_done_message(&EditOutcome::Unchanged, &temp),
+            edit_done_message(&EditOutcome::Unchanged, &temp, true),
             Some((
                 "No changes to DIRECTION.md. Nothing was written.".to_string(),
                 false
             ))
         );
-        assert_eq!(
-            edit_done_message(
-                &EditOutcome::Applied {
-                    lock_timed_out: false
-                },
-                &temp
+        for (live, text) in [
+            (
+                true,
+                "DIRECTION.md updated. The driver re-reads it before its next dispatch.",
             ),
-            Some((
-                "DIRECTION.md updated. The driver re-reads it before its next dispatch."
-                    .to_string(),
-                false
-            ))
-        );
+            (
+                false,
+                "DIRECTION.md updated. It applies at the next launch ([R]).",
+            ),
+        ] {
+            let applied = EditOutcome::Applied {
+                lock_timed_out: false,
+            };
+            assert_eq!(
+                edit_done_message(&applied, &temp, live),
+                Some((text.to_string(), false))
+            );
+        }
         let (timed_out, _) = edit_done_message(
             &EditOutcome::Applied {
                 lock_timed_out: true,
             },
             &temp,
+            true,
         )
         .expect("a message");
         assert!(
@@ -1775,7 +1850,7 @@ mod tests {
             "{timed_out}"
         );
         let (failed, is_error) =
-            edit_done_message(&EditOutcome::Failed("disk full".to_string()), &temp)
+            edit_done_message(&EditOutcome::Failed("disk full".to_string()), &temp, true)
                 .expect("message");
         assert!(is_error);
         assert!(
@@ -1793,7 +1868,7 @@ mod tests {
             EditOutcome::LintProblems(vec![]),
         ] {
             assert_eq!(
-                edit_done_message(&outcome, &temp),
+                edit_done_message(&outcome, &temp, true),
                 None,
                 "{outcome:?} opens a screen"
             );

@@ -4,11 +4,12 @@
 //! tab or project is shown by then. Where a tab shows one directory or file at a time,
 //! the answer is dropped if the user has gone on to another one.
 
-use super::{AppContext, ProjectViewCache, ScreenAction};
+use super::{AppContext, DefaultsEditTarget, ProjectViewCache, ScreenAction};
 use crate::archive::ArchiveDepth;
 use crate::background::Job;
 use crate::browser::{self, BrowserDepth, BrowserEntry};
-use crate::state_reader::{backlog, config_json, ProjectPresence};
+use crate::state_reader::backlog::{self, BacklogItem};
+use crate::state_reader::{config_json, ProjectPresence};
 use crate::text::Untrusted;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -67,41 +68,90 @@ fn fill<T: Send + 'static>(
     });
 }
 
-/// The Backlog tab's list, once per project.
+/// Read the Backlog tab's list, unless that is under way. The present one stays on screen
+/// until the answer.
 pub(super) fn load_backlog(ctx: &mut AppContext, alias: &str) {
     let planning = planning_dir(ctx, alias);
     let cache = ctx.view_cache.entry(alias.to_string()).or_default();
-    let Some(planning) = planning.filter(|_| cache.backlog_items.is_empty()) else {
+    cache.backlog_opened = true;
+    let Some(planning) = planning else {
         return;
     };
     if std::mem::replace(&mut cache.loading_backlog, true) {
         return;
     }
-    fill(
-        ctx,
-        alias,
-        BACKLOG,
-        move || backlog::parse_backlog_items(&planning),
-        |cache, items| {
+    let project = alias.to_string();
+    let refused = ctx.run_in_background(BACKLOG, move || {
+        let items = backlog::parse_backlog_items(&planning);
+        Box::new(move |ctx| {
+            let Some(cache) = ctx.view_cache.get_mut(&project) else {
+                return ScreenAction::None;
+            };
             cache.loading_backlog = false;
-            cache.backlog_items = items;
-        },
-    );
+            show_backlog(cache, items);
+            let pane_open = cache.backlog_expanded;
+            ctx.needs_redraw = true;
+            if std::mem::take(&mut cache.reload_backlog) {
+                load_backlog(ctx, &project);
+            } else if pane_open {
+                load_backlog_item(ctx, &project);
+            }
+            ScreenAction::None
+        })
+    });
+    if let ScreenAction::SetStatusMessage(why) = refused {
+        // No answer will come, so the next request has to start a read of its own.
+        if let Some(cache) = ctx.view_cache.get_mut(alias) {
+            cache.loading_backlog = false;
+        }
+        ctx.status_message = Some((why, Instant::now()));
+    }
 }
 
-/// The text of the backlog item under the cursor, unless it was read before.
+/// The project changed: read its Backlog again if the tab was opened. A change during a
+/// read may have come too late for it, so another one follows.
+pub(super) fn reload_backlog(ctx: &mut AppContext, alias: &str) {
+    match ctx.view_cache.get_mut(alias) {
+        Some(cache) if cache.loading_backlog => cache.reload_backlog = true,
+        Some(cache) if cache.backlog_opened => load_backlog(ctx, alias),
+        _ => {}
+    }
+}
+
+/// Put a new list on the tab, with the cursor on the item it was on. That item keeps its
+/// old text until the new one is read. When the item is gone, its pane closes.
+fn show_backlog(cache: &mut ProjectViewCache, mut items: Vec<BacklogItem>) {
+    let old = cache.backlog_items.get_mut(cache.backlog_selected);
+    let same = old.and_then(|old| {
+        let index = items
+            .iter()
+            .position(|item| item.dir_name == old.dir_name)?;
+        items[index].content = old.content.take();
+        Some(index)
+    });
+    cache.backlog_selected = same.unwrap_or_else(|| {
+        cache.backlog_expanded = false;
+        cache.backlog_scroll = 0;
+        cache.backlog_selected.min(items.len().saturating_sub(1))
+    });
+    cache.backlog_items = items;
+}
+
+/// Read the text of the backlog item under the cursor. The present one stays until the
+/// answer.
 pub(super) fn load_backlog_item(ctx: &mut AppContext, alias: &str) {
     let Some(planning) = planning_dir(ctx, alias) else {
         return;
     };
-    let item = ctx
-        .view_cache
-        .get(alias)
-        .and_then(|cache| cache.backlog_items.get(cache.backlog_selected))
-        .filter(|item| item.content.is_none());
-    let Some(dir) = item.map(|item| item.dir_name.clone()) else {
+    let Some(cache) = ctx.view_cache.get_mut(alias) else {
         return;
     };
+    let Some(item) = cache.backlog_items.get(cache.backlog_selected) else {
+        return;
+    };
+    let dir = item.dir_name.clone();
+    cache.backlog_text_reads += 1;
+    let read = cache.backlog_text_reads;
     let name = dir.clone();
     fill(
         ctx,
@@ -110,6 +160,10 @@ pub(super) fn load_backlog_item(ctx: &mut AppContext, alias: &str) {
         // A PATH SEGMENT, so the raw bytes are what the filesystem needs.
         move || backlog::load_backlog_content(&planning, name.as_raw_for_logic_only()),
         move |cache, content| {
+            // These reads run side by side, and only the last one is sure to be current.
+            if cache.backlog_text_reads != read {
+                return;
+            }
             let item = cache
                 .backlog_items
                 .iter_mut()
@@ -236,7 +290,24 @@ pub(super) fn load_archive_file(ctx: &mut AppContext, alias: &str, path: PathBuf
     );
 }
 
-/// The two files behind the Config tab, and `done` in the status line.
+/// Which file of `scope` the last load could not use, and why, for the empty tab and the
+/// status line alike. Not escaped: whoever draws it does that.
+pub(super) fn config_problem(
+    cache: &ProjectViewCache,
+    scope: DefaultsEditTarget,
+) -> Option<String> {
+    let (file, reason) = match scope {
+        DefaultsEditTarget::Project => (".planning/config.json", &cache.defaults_config_error),
+        DefaultsEditTarget::Global => (
+            "$GSD_HOME/.gsd/defaults.json",
+            &cache.defaults_user_config_error,
+        ),
+    };
+    Some(format!("{file} {}", reason.as_deref()?))
+}
+
+/// The two files behind the Config tab, and then `done` in the status line, or the reason
+/// why the file of the scope on screen cannot be used.
 pub(super) fn open_settings(ctx: &mut AppContext, alias: &str, done: Option<&'static str>) {
     open_settings_with(ctx, alias, config_json::user_defaults_path(), done);
 }
@@ -274,7 +345,10 @@ fn open_settings_with(
                 });
             }
             if let Some(done) = done {
-                ctx.status_message = Some((done.to_string(), Instant::now()));
+                let cache = ctx.view_cache.get(&alias);
+                let problem = cache.and_then(|c| config_problem(c, c.defaults_edit_target));
+                let status = problem.unwrap_or_else(|| done.to_string());
+                ctx.status_message = Some((status, Instant::now()));
             }
             ctx.needs_redraw = true;
             ScreenAction::None
@@ -377,6 +451,63 @@ mod tests {
         assert!(!ctx.background.is_running(BACKLOG));
     }
 
+    fn backlog_names(ctx: &AppContext) -> Vec<&str> {
+        let items = &ctx.view_cache[ALIAS].backlog_items;
+        let names = items.iter().map(|i| i.dir_name.as_raw_for_logic_only());
+        names.collect()
+    }
+
+    #[tokio::test]
+    async fn a_change_while_the_backlog_is_read_is_read_after_it() {
+        let (mut ctx, planning, _dir) = project();
+        let mut rx = connect(&mut ctx);
+        load_backlog(&mut ctx, ALIAS);
+        let first = next_done(&mut rx).await;
+        std::fs::create_dir(planning.join("phases/999.2-later")).unwrap();
+        reload_backlog(&mut ctx, ALIAS);
+        first.apply(&mut ctx);
+        assert_eq!(backlog_names(&ctx), ["999.1-idea"]);
+        next_done(&mut rx).await.apply(&mut ctx);
+        assert_eq!(backlog_names(&ctx), ["999.1-idea", "999.2-later"]);
+        assert!(!ctx.view_cache[ALIAS].loading_backlog);
+    }
+
+    #[tokio::test]
+    async fn an_older_text_of_a_backlog_item_does_not_replace_a_newer_one() {
+        let (mut ctx, planning, _dir) = project();
+        load_backlog(&mut ctx, ALIAS);
+        let mut rx = connect(&mut ctx);
+        load_backlog_item(&mut ctx, ALIAS);
+        let older = next_done(&mut rx).await;
+        std::fs::write(planning.join("phases/999.1-idea/NOTE.md"), "# Better\n").unwrap();
+        load_backlog_item(&mut ctx, ALIAS);
+        next_done(&mut rx).await.apply(&mut ctx);
+        older.apply(&mut ctx);
+        let item = &ctx.view_cache[ALIAS].backlog_items[0];
+        let text = item.content.as_ref().unwrap().as_raw_for_logic_only();
+        assert!(text.contains("# Better"), "{text}");
+    }
+
+    #[test]
+    fn a_backlog_item_that_is_gone_takes_its_pane_with_it() {
+        let (mut ctx, planning, _dir) = project();
+        for name in ["999.2-b", "999.3-c"] {
+            std::fs::create_dir(planning.join("phases").join(name)).unwrap();
+        }
+        load_backlog(&mut ctx, ALIAS);
+        let cache = ctx.view_cache.get_mut(ALIAS).unwrap();
+        cache.backlog_selected = 2;
+        cache.backlog_expanded = true;
+        cache.backlog_scroll = 5;
+        std::fs::remove_dir(planning.join("phases/999.3-c")).unwrap();
+        load_backlog(&mut ctx, ALIAS);
+        assert_eq!(backlog_names(&ctx), ["999.1-idea", "999.2-b"]);
+        let cache = &ctx.view_cache[ALIAS];
+        assert_eq!(cache.backlog_selected, 1);
+        assert!(!cache.backlog_expanded);
+        assert_eq!(cache.backlog_scroll, 0);
+    }
+
     #[tokio::test]
     async fn a_file_that_arrives_late_does_not_replace_the_one_shown() {
         let (mut ctx, planning, _dir) = project();
@@ -470,6 +601,41 @@ mod tests {
         assert_eq!(user.mode, "interactive");
         assert_eq!(cache.defaults_config_error, None);
         assert_eq!(cache.defaults_user_config_error, None);
+    }
+
+    #[test]
+    fn a_reload_of_a_broken_config_says_why() {
+        use crate::ui::screens::DefaultsEditTarget::{Global, Project};
+        let (mut ctx, planning, dir) = project();
+        let global = dir.path().join("defaults.json");
+        let project_file = planning.join("config.json");
+        for (scope, file, name) in [
+            (Project, &project_file, ".planning/config.json"),
+            (Global, &global, "$GSD_HOME/.gsd/defaults.json"),
+        ] {
+            let load = |ctx: &mut AppContext, done| {
+                ctx.status_message = None;
+                open_settings_with(ctx, ALIAS, Some(global.clone()), done);
+                ctx.status_message.take().map(|(text, _)| text)
+            };
+            ctx.view_cache.get_mut(ALIAS).unwrap().defaults_edit_target = scope;
+            std::fs::write(file, TRAILING_COMMA).unwrap();
+            let status = load(&mut ctx, Some("Config reloaded")).expect("a status");
+            assert!(status.starts_with(name), "{status}");
+            assert!(status.contains("does not parse"), "{status}");
+            assert!(status.contains("line 3"), "{status}");
+            assert_eq!(load(&mut ctx, None), None, "arriving on the tab");
+
+            std::fs::write(file, r#"{"mode":"yolo"}"#).unwrap();
+            let status = load(&mut ctx, Some("Config reloaded"));
+            assert_eq!(status.as_deref(), Some("Config reloaded"));
+        }
+
+        // The other file has its own scope to complain in.
+        ctx.view_cache.get_mut(ALIAS).unwrap().defaults_edit_target = Project;
+        std::fs::write(&global, TRAILING_COMMA).unwrap();
+        open_settings_with(&mut ctx, ALIAS, Some(global), Some("Config reloaded"));
+        assert_eq!(ctx.status_message.as_ref().unwrap().0, "Config reloaded");
     }
 
     #[tokio::test]

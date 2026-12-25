@@ -4634,7 +4634,7 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
     // Load this project's launcher runs for the Driver tab, off the render thread.
     //
     // Unconditional on each visit rather than "only when empty": unlike the
-    // backlog or the git log, this list changes while the user is looking away —
+    // git log, this list changes while the user is looking away —
     // a run they started from the dashboard finishes, a new one begins — and a
     // cached-once run list would show a stale set of runs indefinitely. The
     // listing is bounded by `LAUNCHER_RUNS_LISTED` and runs in the background
@@ -5833,7 +5833,7 @@ impl Screen for DetailScreen {
                             // either way (quick-260924-drx).
                             cache.backlog_expanded = !cache.backlog_expanded;
                             cache.backlog_scroll = 0;
-                            // Load content if expanding and not yet loaded
+                            // Read on every opening: the file may have changed.
                             if cache.backlog_expanded {
                                 file_views::load_backlog_item(ctx, &self.alias);
                             }
@@ -6378,7 +6378,6 @@ impl Screen for DetailScreen {
                     )
                 } else {
                     ctx.input_buffer.clear();
-                    ctx.suggestion_index = 0;
                     ctx.needs_redraw = true;
                     ScreenAction::Push(Box::new(EnqueueScreen::new(alias)))
                 }
@@ -6502,13 +6501,17 @@ impl Screen for DetailScreen {
                     ),
                     Some(row) => {
                         let park_rule = park_rule_for(cache, &run_id, &row.id);
+                        let place = (run_id.clone(), row.id.clone());
+                        let drafts = ctx.view_cache.get_mut(&self.alias);
+                        let draft = drafts.and_then(|c| c.answer_drafts.remove(&place));
+                        let input = super::driver_steer::AnswerScreen::new(
+                            self.alias.clone(),
+                            run_id,
+                            row.id,
+                            park_rule,
+                        );
                         return ScreenAction::Push(Box::new(
-                            super::driver_steer::AnswerScreen::new(
-                                self.alias.clone(),
-                                run_id,
-                                row.id,
-                                park_rule,
-                            ),
+                            input.with_text(draft.unwrap_or_default(), None),
                         ));
                     }
                 };
@@ -6908,7 +6911,6 @@ impl Screen for DetailScreen {
                         return ctx.not_loaded(&alias);
                     };
                     ctx.input_buffer = command.clone();
-                    ctx.suggestion_index = 0;
                     // Remove the item first; EnqueueScreen will re-add on Enter
                     let done = Some(format!("Editing: {command} (Esc cancels and removes)"));
                     let edit = QueueEdit::Remove { index, command };
@@ -6959,12 +6961,10 @@ impl Screen for DetailScreen {
                     } else {
                         ctx.input_buffer.clear();
                     }
-                    ctx.suggestion_index = 0;
                     ctx.needs_redraw = true;
                     ScreenAction::Push(Box::new(EnqueueScreen::new(alias)))
                 } else {
                     ctx.input_buffer.clear();
-                    ctx.suggestion_index = 0;
                     ctx.needs_redraw = true;
                     // The screen opens at once; the first suggestion fills the field
                     // when it arrives.
@@ -7877,9 +7877,7 @@ impl DetailScreen {
         // While the content pane is open it has the focus, so the tab's own
         // frame recedes to dark gray and the pane carries the cyan `▸` cue
         // (quick 260926-1t1, D-06). Closed, the frame is as it always was.
-        let pane_open = cache.is_some_and(|c| {
-            c.backlog_expanded && !c.loading_backlog && !c.backlog_items.is_empty()
-        });
+        let pane_open = cache.is_some_and(|c| c.backlog_expanded && !c.backlog_items.is_empty());
         let mut block = Block::default().borders(Borders::ALL);
         if pane_open {
             block = block.border_style(Style::default().fg(Color::DarkGray));
@@ -7901,7 +7899,7 @@ impl DetailScreen {
             }
         };
 
-        if cache.loading_backlog {
+        if cache.loading_backlog && cache.backlog_items.is_empty() {
             let msg = Paragraph::new("  Loading...").style(Style::default().fg(Color::DarkGray));
             frame.render_widget(msg, inner);
             return;
@@ -9656,24 +9654,21 @@ impl DetailScreen {
 
         if entries.is_empty() {
             let dim = Style::default().fg(Color::DarkGray);
-            let (file, reason, absent) = match edit_target {
-                DefaultsEditTarget::Project => (
-                    ".planning/config.json",
-                    cache.and_then(|c| c.defaults_config_error.as_deref()),
-                    "  No config loaded (project may not have .planning/config.json)",
-                ),
-                DefaultsEditTarget::Global => (
-                    "$GSD_HOME/.gsd/defaults.json",
-                    cache.and_then(|c| c.defaults_user_config_error.as_deref()),
-                    "  No global template loaded ($GSD_HOME/.gsd/defaults.json missing — saving will create it)",
-                ),
+            let problem = cache.and_then(|c| file_views::config_problem(c, edit_target));
+            let absent = match edit_target {
+                DefaultsEditTarget::Project => {
+                    "  No config loaded (project may not have .planning/config.json)"
+                }
+                DefaultsEditTarget::Global => {
+                    "  No global template loaded ($GSD_HOME/.gsd/defaults.json missing — saving will create it)"
+                }
             };
             let mut lines = if ctx.background.is_running(file_views::CONFIG) {
                 vec![Line::from(Span::styled("  Loading...", dim))]
-            } else if let Some(reason) = reason {
+            } else if let Some(problem) = problem {
                 vec![
                     Line::from(Span::styled(
-                        format!("  {file} {}", shown(reason)),
+                        format!("  {}", shown(&problem)),
                         Style::default().fg(Color::Red),
                     )),
                     Line::from(Span::styled("  Fix the file, then press r to reload", dim)),
@@ -28928,6 +28923,61 @@ mod tests {
         assert!(
             text.contains("WRAPPED_TAIL"),
             "the tail past the pane width was clipped:\n{text}"
+        );
+    }
+
+    fn write_backlog_note(item_dir: &std::path::Path, text: &str) {
+        std::fs::create_dir_all(item_dir).unwrap();
+        std::fs::write(item_dir.join("NOTE.md"), text).unwrap();
+    }
+
+    fn drop_backlog_item(item_dir: &std::path::Path) {
+        std::fs::remove_dir_all(item_dir).unwrap();
+    }
+
+    /// An item added, one removed and one edited between two visits, with the pane open
+    /// on the edited one.
+    #[tokio::test]
+    async fn coming_back_to_the_backlog_reads_it_again() {
+        use crate::background::testing::{connect, next_done};
+        let (mut screen, mut ctx, td) = backlog_content_fixture();
+        let phases = td.path().join(".planning/phases");
+        let write = |dir: &str, text: &str| write_backlog_note(&phases.join(dir), text);
+        write("999.2-dropped", "# Dropped\n");
+        write("999.3-kept", "# Kept\n\nOLD_TEXT\n");
+        press(&mut screen, &mut ctx, KeyCode::Char('3'));
+        press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        let text = render_detail_to_text_at(&screen, &ctx, 120, 40);
+        assert!(text.contains("OLD_TEXT"), "{text}");
+
+        let mut rx = connect(&mut ctx);
+        press(&mut screen, &mut ctx, KeyCode::Char('1'));
+        drop_backlog_item(&phases.join("999.2-dropped"));
+        write("999.3-kept", "# Kept\n\nNEW_TEXT\n");
+        write("999.4-added", "# Added\n");
+        press(&mut screen, &mut ctx, KeyCode::Char('3'));
+        assert!(ctx.view_cache[TEST_ALIAS].loading_backlog, "it is read");
+        let text = render_detail_to_text_at(&screen, &ctx, 120, 40);
+        assert!(text.contains("OLD_TEXT"), "{text}");
+        assert!(text.contains("999.2 - Dropped"), "{text}");
+
+        next_done(&mut rx).await.apply(&mut ctx);
+        let text = render_detail_to_text_at(&screen, &ctx, 120, 40);
+        assert!(!text.contains("Dropped"), "{text}");
+        assert!(text.contains("999.4 - Added"), "{text}");
+        assert!(text.contains("> 999.3 - Kept"), "{text}");
+        assert!(
+            text.contains("OLD_TEXT"),
+            "until the new text is read: {text}"
+        );
+
+        next_done(&mut rx).await.apply(&mut ctx);
+        let text = render_detail_to_text_at(&screen, &ctx, 120, 40);
+        assert!(
+            text.contains("NEW_TEXT") && !text.contains("OLD_TEXT"),
+            "{text}"
         );
     }
 
