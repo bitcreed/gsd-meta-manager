@@ -13,7 +13,7 @@
 //! time, and it reuses the file content that scan already read for its
 //! superseded check — so it costs no additional file IO anywhere.
 
-use super::disk_status::leading_frontmatter_value;
+use super::disk_status::leading_frontmatter_scalar;
 
 /// One execution wave: the plans GSD assigned to the same `wave:` number.
 ///
@@ -45,18 +45,18 @@ impl PlanWave {
 
 /// The `wave:` number declared in a plan file's leading frontmatter.
 ///
-/// Delegates the block anchoring to
-/// [`crate::state_reader::disk_status::leading_frontmatter_value`] rather than
-/// re-implementing it: that function's byte-zero block anchor and column-zero
-/// key match are load-bearing (a nested `wave:` under another mapping key is a
-/// different key), and a second, divergent copy is precisely the defect its doc
-/// comment records.
+/// Delegates the block anchoring, and the cutting of a trailing comment and quotes
+/// (gsd-core's plan template has a comment on its `wave:` line), to
+/// [`crate::state_reader::disk_status::leading_frontmatter_scalar`] rather than
+/// re-implementing it: the byte-zero block anchor and column-zero key match are
+/// load-bearing (a nested `wave:` under another mapping key is a different key),
+/// and a second, divergent copy would be a defect.
 ///
 /// Non-numeric, negative, empty, absent and out-of-range values all yield
 /// `None`; the plan then falls into the unknown bucket instead of panicking or
 /// inventing a number.
 pub fn plan_wave_number(content: &str) -> Option<u32> {
-    leading_frontmatter_value(content, "wave")?
+    leading_frontmatter_scalar(content, "wave")?
         .parse::<u32>()
         .ok()
 }
@@ -349,6 +349,11 @@ mod tests {
         assert_eq!(plan_wave_number(&plan_file("-1")), None);
         assert_eq!(plan_wave_number(&plan_file("")), None);
         assert_eq!(plan_wave_number(&plan_file("99999999999999999999")), None);
+        for commented_or_quoted in ["2 # c", "\"2\"", "'2' # c"] {
+            let content = plan_file(commented_or_quoted);
+            assert_eq!(plan_wave_number(&content), Some(2), "{commented_or_quoted}");
+        }
+        assert_eq!(plan_wave_number(&plan_file("# c")), None);
         assert_eq!(plan_wave_number("---\nphase: 5\n---\n"), None);
         assert_eq!(plan_wave_number(""), None);
     }

@@ -106,10 +106,11 @@ pub enum VerificationStatus {
 }
 
 impl VerificationStatus {
-    /// Classify a raw frontmatter value. Case-insensitive on the known arms;
-    /// anything else is carried verbatim by [`VerificationStatus::Unknown`].
+    /// Classify a raw frontmatter value, read by [`frontmatter_scalar`].
+    /// Case-insensitive on the known arms; any other scalar is carried verbatim by
+    /// [`VerificationStatus::Unknown`].
     pub fn from_raw(raw: &str) -> Self {
-        let trimmed = strip_one_quote_pair(raw.trim());
+        let trimmed = frontmatter_scalar(raw);
         match trimmed.to_ascii_lowercase().as_str() {
             "passed" => VerificationStatus::Passed,
             "gaps_found" => VerificationStatus::GapsFound,
@@ -176,9 +177,10 @@ pub enum UatStatus {
 }
 
 impl UatStatus {
-    /// Classify a raw frontmatter value. Case-insensitive on the known arms.
+    /// Classify a raw frontmatter value, read by [`frontmatter_scalar`].
+    /// Case-insensitive on the known arms.
     pub fn from_raw(raw: &str) -> Self {
-        let trimmed = strip_one_quote_pair(raw.trim());
+        let trimmed = frontmatter_scalar(raw);
         match trimmed.to_ascii_lowercase().as_str() {
             "partial" => UatStatus::Partial,
             "diagnosed" => UatStatus::Diagnosed,
@@ -686,6 +688,10 @@ pub struct DiskInference {
 /// value. Absence of a leading block, or of the key inside it, yields `None` —
 /// fail-safe, never an error.
 ///
+/// The value is **raw**: a trailing comment and quotes are still in it, because
+/// [`plan_title`] reads free text through this function. A reader that compares or
+/// parses the value uses [`leading_frontmatter_scalar`].
+///
 /// **The byte-zero anchor is load-bearing, not stylistic.** The block must open
 /// on the very first line with a bare `---`, and the scan stops at the closing
 /// `---`. GSD's own verification library records the defect this prevents
@@ -817,14 +823,6 @@ pub(crate) fn plan_pair_key(stem: &str, owner: &str) -> Option<u32> {
     })
 }
 
-/// Detect whether a plan file's YAML frontmatter declares `status: superseded`.
-///
-/// GSD 1.8.0 (#2349): a plan marked `status: superseded` was deliberately
-/// reassigned or never executed — its work moved to a later plan, so it can
-/// never gain a matching `*-SUMMARY.md`. Such a plan is excluded from BOTH the
-/// plan and summary counts. A plan without the marker is counted exactly as
-/// before. Fail-safe: a file with no frontmatter, or a closed block with no
-/// `status: superseded`, is treated as a normal plan.
 /// Read a scalar key nested ONE LEVEL inside a block of the **leading** YAML
 /// frontmatter — `parent:` at column zero, `key:` as its direct child.
 ///
@@ -908,9 +906,10 @@ pub(crate) fn leading_frontmatter_nested_value(
 /// The `tokens` count of a nested frontmatter block, as a number.
 ///
 /// `parent` is `"estimate"` for a `*-PLAN.md` and `"actuals"` for its
-/// `*-SUMMARY.md`. The value is truncated at the first whitespace-preceded `#`
-/// (GSD's plan template writes `tokens: 60000   # calibrated projection`),
-/// stripped of surrounding quotes, and parsed as a `u64`. Anything that does not
+/// `*-SUMMARY.md`. The value loses its trailing comment
+/// ([`strip_trailing_yaml_comment`]; GSD's plan template writes
+/// `tokens: 60000   # calibrated projection`) and surrounding quotes, and is
+/// parsed as a `u64`. Anything that does not
 /// parse is `None` — fail-safe, exactly as the rest of this file behaves on a
 /// malformed input, because a guessed number is worse than an absent one.
 ///
@@ -920,16 +919,7 @@ pub(crate) fn leading_frontmatter_nested_value(
 /// reported as the calibrated one.
 fn frontmatter_token_count(content: &str, parent: &str) -> Option<u64> {
     let raw = leading_frontmatter_nested_value(content, parent, "tokens")?;
-    let mut value = raw.as_str();
-    let mut prev_was_space = false;
-    for (index, ch) in raw.char_indices() {
-        if ch == '#' && prev_was_space {
-            value = &raw[..index];
-            break;
-        }
-        prev_was_space = ch.is_whitespace();
-    }
-    value
+    strip_trailing_yaml_comment(&raw)
         .trim()
         .trim_matches(|c| c == '"' || c == '\'')
         .trim()
@@ -937,33 +927,62 @@ fn frontmatter_token_count(content: &str, parent: &str) -> Option<u64> {
         .ok()
 }
 
+/// Detect whether a plan file's YAML frontmatter declares `status: superseded`.
+///
+/// GSD 1.8.0 (#2349): a plan marked `status: superseded` was deliberately
+/// reassigned or never executed — its work moved to a later plan, so it can
+/// never gain a matching `*-SUMMARY.md`. Such a plan is excluded from BOTH the
+/// plan and summary counts. A plan without the marker is counted exactly as
+/// before. Fail-safe: a file with no frontmatter, or a closed block with no
+/// `status: superseded`, is treated as a normal plan.
 fn plan_frontmatter_superseded(content: &str) -> bool {
-    leading_frontmatter_value(content, "status")
+    leading_frontmatter_scalar(content, "status")
         .is_some_and(|value| value.eq_ignore_ascii_case("superseded"))
 }
 
-/// Cut an unquoted trailing YAML comment (a run of whitespace, then `#` and the
-/// rest of the line). A `#` with no whitespace before it is not a comment start
-/// in YAML, so `halted#nospace` keeps its `#` (upstream `isHaltedStatus`,
-/// `plan-dependency-graph.cts`, #2830 review defect 2).
+/// Cut a trailing YAML comment off a trimmed value. A `#` starts a comment at the
+/// beginning of the value or after whitespace, so `halted#nospace` keeps its `#`
+/// (upstream `isHaltedStatus`, `plan-dependency-graph.cts`, #2830 review defect 2).
+///
+/// In a value that begins with a quote, a `#` inside the quotes is text: when only
+/// blanks or a comment follow the closing quote, the value ends there (`"a # b"`,
+/// `"passed"# x`).
 fn strip_trailing_yaml_comment(raw: &str) -> &str {
-    let mut prev_was_space = false;
+    if let Some(quote) = raw.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        if let Some(inner_len) = raw[1..].find(quote) {
+            let (quoted, rest) = raw.split_at(inner_len + 2);
+            let rest = rest.trim_start();
+            if rest.is_empty() || rest.starts_with('#') {
+                return quoted;
+            }
+        }
+    }
+    let mut at_comment_start = true;
     for (index, ch) in raw.char_indices() {
-        if ch == '#' && prev_was_space {
+        if ch == '#' && at_comment_start {
             return raw[..index].trim_end();
         }
-        prev_was_space = ch.is_whitespace();
+        at_comment_start = ch.is_whitespace();
     }
     raw
 }
 
-/// A SUMMARY's frontmatter `status`, normalized the way gsd-core reads a halt or
-/// a block: leading-block, column-zero key; an unquoted trailing comment cut;
-/// trimmed; one quote pair removed; lowercased.
+/// The scalar a raw frontmatter value stands for: trimmed, without its trailing
+/// comment and without one quote pair.
+fn frontmatter_scalar(raw: &str) -> &str {
+    strip_one_quote_pair(strip_trailing_yaml_comment(raw.trim()))
+}
+
+/// [`leading_frontmatter_value`] as a scalar ([`frontmatter_scalar`]): `2 # c`, `"2"`
+/// and `2` all read as `2`. A value that is only a comment is empty.
+pub(crate) fn leading_frontmatter_scalar(content: &str, key: &str) -> Option<String> {
+    leading_frontmatter_value(content, key).map(|raw| frontmatter_scalar(&raw).to_string())
+}
+
+/// A SUMMARY's frontmatter `status` ([`leading_frontmatter_scalar`]), lowercased, the
+/// way gsd-core reads a halt or a block.
 fn summary_status(content: &str) -> Option<String> {
-    let raw = leading_frontmatter_value(content, "status")?;
-    let value = strip_trailing_yaml_comment(&raw).trim();
-    Some(strip_one_quote_pair(value).trim().to_ascii_lowercase())
+    leading_frontmatter_scalar(content, "status").map(|value| value.to_ascii_lowercase())
 }
 
 /// `status: halted` (upstream `isHaltedStatus`, #2830): a designed stop. The
@@ -997,7 +1016,7 @@ fn plan_depends_on(content: &str) -> Vec<String> {
         return Vec::new();
     }
     let clean = |raw: &str| -> Option<String> {
-        let token = strip_one_quote_pair(strip_trailing_yaml_comment(raw.trim()).trim()).trim();
+        let token = frontmatter_scalar(raw);
         (!token.is_empty()).then(|| token.to_string())
     };
     let mut tokens: Vec<String> = Vec::new();
@@ -2314,9 +2333,7 @@ fn matches_phase_token_candidates(file: &str, raw_candidates: &[String]) -> bool
         }
         let normalized = upstream_normalize_phase_name(raw);
         let depadded = if raw.chars().all(|c| c.is_ascii_digit()) {
-            let keep = raw.len().saturating_sub(1);
-            let zeros = raw.bytes().take(keep).take_while(|b| *b == b'0').count();
-            raw[zeros..].to_string()
+            unpad(raw).to_string()
         } else {
             raw.clone()
         };
@@ -3780,6 +3797,40 @@ mod tests {
     }
 
     #[test]
+    fn a_commented_or_quoted_status_reads_like_a_bare_one() {
+        for raw in [
+            "passed",
+            "passed # ok",
+            "\"passed\" # ok",
+            "\"passed\"# x",
+            "'passed'",
+        ] {
+            assert_eq!(
+                VerificationStatus::from_raw(raw),
+                VerificationStatus::Passed,
+                "{raw}"
+            );
+        }
+        assert_eq!(UatStatus::from_raw("pending # x"), UatStatus::Pending);
+        // No comment: a `#` with no space before it, and one inside the quotes.
+        for (raw, text) in [("passed#ok", "passed#ok"), ("\"a # b\"", "a # b")] {
+            assert_eq!(
+                VerificationStatus::from_raw(raw),
+                VerificationStatus::Unknown(text.to_string())
+            );
+            assert_eq!(UatStatus::from_raw(raw), UatStatus::Other(text.to_string()));
+        }
+
+        let dir = implementation_complete_dir();
+        fs::write(
+            dir.path().join("05-VERIFICATION.md"),
+            "---\nstatus: passed # ok\n---\n",
+        )
+        .unwrap();
+        assert_eq!(infer_disk_status(dir.path()).status, DiskStatus::Complete);
+    }
+
+    #[test]
     fn test_absent_uat_artifact_yields_the_missing_status() {
         let dir = tempdir().unwrap();
         let result = infer_disk_status(dir.path());
@@ -4399,6 +4450,18 @@ mod tests {
             "summary of a superseded plan must not be counted"
         );
         assert_eq!(result.status, DiskStatus::Executed);
+        // A comment or quotes around the status change nothing.
+        for (plan, status) in [
+            ("05-03-PLAN.md", "superseded # moved to 05"),
+            ("05-04-PLAN.md", "\"superseded\""),
+        ] {
+            fs::write(
+                dir.path().join(plan),
+                format!("---\nstatus: {status}\n---\nbody"),
+            )
+            .unwrap();
+            assert_eq!(infer_disk_status(dir.path()).plan_count, 1, "{status}");
+        }
     }
 
     #[test]
