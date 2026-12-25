@@ -685,7 +685,8 @@ crate::ui::screens::adjudicate_screen!(
      with the phase, status and milestone parsed from each project's \
      `.planning/`, echoes the filter text in its search footer, and — the \
      surface no row named until 21-25 — draws `ctx.status_message` in its \
-     STATUS FOOTER. That message is built by six `status_message = Some(..)` \
+     STATUS FOOTER, or `ctx.error_message` in its place, wrapped, through \
+     `super::error_footer`. The status message is built by six `status_message = Some(..)` \
      sites in `src/app.rs`; four of them interpolate a registry key or a run \
      id into a sentence this build wrote (`Auto-registered: {alias}`, \
      `Created project \"{alias}\"`, `Driving {alias} — run {run_id}`, \
@@ -700,7 +701,8 @@ crate::ui::screens::adjudicate_screen!(
      `src/ui/screens/normal.rs`'s status branch. `row_badge`'s lookup keys \
      off the RAW alias while the cell beside it is escaped — the worked \
      example of the split. Fixture states: the dashboard, the dashboard with \
-     a status message, the dashboard with the filter footer active, and the \
+     a status message, the dashboard with an error, the dashboard with the filter \
+     footer active, and the \
      dashboard with owner work (a hostile digest behind the hostile alias).",
 );
 
@@ -911,18 +913,24 @@ impl Screen for NormalScreen {
         // Split into main area and footer. From 100 columns and 12 rows a
         // one-row `You:` summary sits between them (D-10); narrower or shorter
         // frames keep the two-part split and render as before.
+        let footer = if self.shows_error() {
+            super::footer_rows(ctx, area)
+        } else {
+            1
+        };
         if area.width >= SUMMARY_MIN_WIDTH && area.height >= SUMMARY_MIN_HEIGHT {
             let chunks = Layout::vertical([
                 Constraint::Min(0),
                 Constraint::Length(1),
-                Constraint::Length(1),
+                Constraint::Length(footer),
             ])
             .split(area);
             self.render_main(frame, chunks[0], ctx);
             render_owner_summary(frame, chunks[1], ctx);
             self.render_footer(frame, chunks[2], ctx);
         } else {
-            let chunks = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(area);
+            let chunks =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(footer)]).split(area);
             self.render_main(frame, chunks[0], ctx);
             self.render_footer(frame, chunks[1], ctx);
         }
@@ -930,6 +938,11 @@ impl Screen for NormalScreen {
 
     fn captures_text(&self, _ctx: &AppContext) -> bool {
         self.searching
+    }
+
+    /// Not while the search is being typed: its footer stays.
+    fn shows_error(&self) -> bool {
+        !self.searching
     }
 
     fn name(&self) -> &str {
@@ -1367,8 +1380,9 @@ impl NormalScreen {
             return;
         }
 
-        // Check for status message first
-        if let Some((msg, _)) = &ctx.status_message {
+        if let Some(error) = super::error_footer(ctx) {
+            frame.render_widget(error, area);
+        } else if let Some((msg, _)) = &ctx.status_message {
             let color = if msg.starts_with("Added") || msg.starts_with("Removed") {
                 Color::Green
             } else {
@@ -4666,6 +4680,22 @@ mod tests {
             3,
             "three bytes, one cell: never measure with len"
         );
+    }
+
+    #[test]
+    fn an_error_replaces_the_footer_but_not_that_of_the_search() {
+        use crate::ui::screens::tests::{assert_error_footer, drawn};
+        let mut ctx = ctx_with_aliases(&["demo"]);
+        let mut screen = NormalScreen::new();
+        assert_error_footer(&screen, &mut ctx);
+
+        ctx.error_message = Some("the disk is full".to_owned());
+        screen.searching = true;
+        ctx.filter_text = "dem".to_owned();
+        let (rows, _) = drawn(&screen, &ctx);
+        assert!(!screen.shows_error());
+        assert!(rows[23].contains("dem"), "{rows:?}");
+        assert!(!rows.join("").contains("the disk is full"), "{rows:?}");
     }
 
     // ── Mouse (quick 260926-dyf) ────────────────────────────────────────

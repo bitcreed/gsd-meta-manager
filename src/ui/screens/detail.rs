@@ -4792,7 +4792,8 @@ crate::ui::screens::adjudicate_screen!(
      closed — built by `src/app.rs` and forwarded from any screen's \
      `ScreenAction::SetStatusMessage`; THE ESCAPE FOR THIS SURFACE LIVES AT \
      THE RENDER SITE, `DetailScreen::tab_bar_block`, as the dashboard status \
-     footer's does. All of it is third-party text under SAFE-07 and \
+     footer's does. While `ctx.error_message` is set, `super::error_footer` draws \
+     it in place of the footer's key hints, from the same kind of producers. All of it is third-party text under SAFE-07 and \
      none of it was authored by this build. Fixture states: one per \
      sub-view, all eleven, EACH RENDERING ITS POPULATED BRANCH (21-25), plus \
      four within-tab states for the fields that dispatch to a different \
@@ -7016,7 +7017,7 @@ impl Screen for DetailScreen {
         let chunks = Layout::vertical([
             Constraint::Length(3),
             Constraint::Min(0),
-            Constraint::Length(1),
+            Constraint::Length(super::footer_rows(ctx, area)),
         ])
         .split(area);
         let tab_area = chunks[0];
@@ -7085,7 +7086,9 @@ impl Screen for DetailScreen {
                 .view_cache
                 .get(&self.alias)
                 .is_some_and(|c| c.backlog_expanded);
-        let footer = if self.focus == DetailFocus::TabBar {
+        let footer = if let Some(error) = super::error_footer(ctx) {
+            error
+        } else if self.focus == DetailFocus::TabBar {
             Paragraph::new(Line::from(tab_bar_footer_spans(ctx.experimental)))
         } else if self.focus == DetailFocus::Pane && sub_view == DetailSubView::Pipeline {
             Paragraph::new(Line::from(waves_pane_footer_spans()))
@@ -7131,6 +7134,10 @@ impl Screen for DetailScreen {
         ctx.detail_sub_view_per_project
             .get(&self.alias)
             .is_some_and(|view| self.config_text_entry_active(view, ctx))
+    }
+
+    fn shows_error(&self) -> bool {
+        true
     }
 
     fn name(&self) -> &str {
@@ -36620,6 +36627,20 @@ mod tests {
         let action = screen.handle_key(KeyCode::Char('M'), KeyModifiers::SHIFT, &mut ctx);
         assert!(!matches!(action, ScreenAction::ToggleMouseCapture));
         assert_eq!(ctx.view_cache[TEST_ALIAS].defaults_filter, "M");
+    }
+
+    #[test]
+    fn an_error_replaces_the_footer_and_the_title_row_keeps_the_status() {
+        use crate::ui::screens::tests::{assert_error_footer, ctx_with_aliases, drawn};
+        let mut ctx = ctx_with_aliases(&["demo"]);
+        let screen = DetailScreen::new("demo".to_string());
+        assert_error_footer(&screen, &mut ctx);
+
+        ctx.error_message = Some("the disk is full".to_owned());
+        ctx.status_message = Some(("a status".to_owned(), std::time::Instant::now()));
+        let (rows, _) = drawn(&screen, &ctx);
+        assert!(rows[0].contains("a status"), "{rows:?}");
+        assert!(rows[23].contains("the disk is full"), "{rows:?}");
     }
 
     #[test]
