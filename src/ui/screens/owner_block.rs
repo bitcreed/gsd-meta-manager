@@ -757,7 +757,8 @@ pub(crate) fn files_for(digest: &OwnerDigest, key: &GroupKey) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Archived plus acknowledged totals behind the Old debt fold (matches the CLI).
+/// The archived lanes summed, behind the Old debt fold (matches the CLI).
+/// Acknowledged groups are not in it.
 fn old_debt_total(digest: &OwnerDigest) -> usize {
     digest.archived.total()
 }
@@ -2787,6 +2788,27 @@ mod tests {
                 .unwrap(),
         );
         assert!(fold.contains("Acknowledged (1 file)"), "{fold}");
+    }
+
+    #[test]
+    fn old_debt_without_items_can_be_opened() {
+        use crate::state_reader::owner_items::read_owner_digest;
+        let tmp = tempfile::tempdir().unwrap();
+        let planning = tmp.path().join(".planning");
+        let dir = planning.join("milestones/v0.9-phases/01-x");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Frontmatter that never ends: the report cannot be read.
+        std::fs::write(dir.join("01-VERIFICATION.md"), "---\nstatus: gaps_found\n").unwrap();
+        let state = crate::state_reader::parse_project_state(&planning);
+        let digest = read_owner_digest(&planning, &state, chrono::Utc::now(), 30);
+        assert_eq!(selectable_folds(&digest), [Fold::OldDebt]);
+        let mut view = OwnerBlockState::default();
+        view.open_folds.insert(Fold::OldDebt);
+        let model = block_model("s", "m", &digest, &view, 120);
+        let fold = text(model.fold_line.as_ref().expect("a fold line"));
+        assert!(fold.contains("Old debt (1)"), "{fold}");
+        let lines = lines_of(&model);
+        assert!(lines.iter().any(|l| l.contains("ph 01")), "{lines:#?}");
     }
 
     #[test]

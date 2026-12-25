@@ -633,7 +633,8 @@ pub struct Hidden {
     pub planned_questions: usize,
 }
 
-/// Item counts of archived groups.
+/// Item counts of archived groups. In `fix` and `decide` a file that cannot be read,
+/// or a failed report that lists nothing, counts as one: it is never clean.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ArchivedCounts {
     pub test: usize,

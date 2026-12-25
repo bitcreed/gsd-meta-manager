@@ -1373,8 +1373,12 @@ pub(super) fn build_digest_with(
             }
             (Scope::Archived { .. }, Lane::Test) => digest.archived.test += group.items.len(),
             (Scope::Archived { .. }, Lane::Blocked) => digest.archived.blocked += group.items.len(),
-            (Scope::Archived { .. }, Lane::Fix) => digest.archived.fix += group.items.len(),
-            (Scope::Archived { .. }, Lane::Decide) => digest.archived.decide += group.items.len(),
+            (Scope::Archived { .. }, Lane::Fix) => {
+                digest.archived.fix += super::gate::lane_items(group);
+            }
+            (Scope::Archived { .. }, Lane::Decide) => {
+                digest.archived.decide += super::gate::lane_items(group);
+            }
             _ => {}
         }
     }
@@ -1651,6 +1655,39 @@ mod tests {
             group.expect("a group").phase_name.clone()
         };
         assert_eq!((name(false), name(true)), ("Alpha".into(), "x".into()));
+    }
+
+    #[test]
+    fn an_archived_file_without_items_counts_as_one() {
+        let old = Scope::Archived {
+            label: "v1".to_owned(),
+            rank: 0,
+        };
+        let empty = |status: &str| {
+            let mut f = verification_file("01", status, Vec::new());
+            f.scope = old.clone();
+            f
+        };
+        let mut unreadable = empty("unknown");
+        unreadable.unreadable = Some(Unreadable::TooLarge);
+        let mut acknowledged = unreadable.clone();
+        acknowledged.acknowledged = true;
+        let mut two = empty("gaps_found");
+        two.items = vec![human("1"), human("2")];
+        for (f, fix) in [
+            (unreadable, 1),
+            (empty("gaps_found"), 1),
+            (two, 2),
+            (acknowledged, 0),
+        ] {
+            let d = digest(vec![f.clone()]);
+            assert_eq!(d.groups.len(), 1, "{f:?}");
+            assert_eq!(d.archived.fix, fix, "{f:?}");
+            assert_eq!(d.archived.total(), fix, "{f:?}");
+        }
+        let mut context = context_file(CONTEXT, old, &[]);
+        context.unreadable = Some(Unreadable::Io);
+        assert_eq!(digest_of_context(vec![context]).archived.decide, 1);
     }
 
     #[test]
