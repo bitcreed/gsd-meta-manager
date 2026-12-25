@@ -12,8 +12,8 @@
 //! required rather than nice to have.
 //!
 //! Three changes, all mandated: the popup grows to `centered_rect(area, 80, 90)`,
-//! it scrolls with the **UIFIX-04 clamp ordering**, and it shows a more-content
-//! indicator on the last visible row while content extends below the viewport.
+//! it scrolls with the **UIFIX-04 clamp ordering**, and its bottom border says
+//! `more` while content extends below the viewport.
 //!
 //! **One copy of the clamp formula, not three.** [`clamp_scroll`] and
 //! [`ViewportMetrics`] are imported from [`super::detail`], which is where the
@@ -21,6 +21,13 @@
 //! hand-rolled `total - visible` expression here is exactly how UIFIX-04 came
 //! back the first time, so there is deliberately no arithmetic of that shape in
 //! this file.
+//!
+//! ## Why the rows are wrapped here
+//!
+//! [`help_lines`] is the authored body, one line per row. [`wrap_body`] fits it to
+//! the popup's text width, so every row can be read to its last word on a narrow
+//! terminal too. Drawing, finding and scrolling count lines of the same wrapped
+//! body ([`HelpScreen::body`]); a second width would scroll to the wrong row.
 //!
 //! ## Why the legends are built from constants
 //!
@@ -30,11 +37,8 @@
 //! (T-18-63); interpolating them means a renamed or re-pointed glyph fails a
 //! test instead.
 //!
-//! **The Phase 18 injection legend is gone** (30-04, D-02): no key on the Driver tab
-//! can produce an injected message any more, so the `i` row and the `Injected Message
-//! States` legend are removed, with the flag on and off. Every legend row is a glyph
-//! plus a text label, so no meaning is carried by colour alone, and there is no
-//! spinner and no animation anywhere on this surface.
+//! Every legend row is a glyph plus a text label, so no meaning is carried by color
+//! alone, and there is no spinner and no animation anywhere on this surface.
 //!
 //! ## Finding a key (quick 261118-tki)
 //!
@@ -72,9 +76,10 @@ use super::detail::{
     WAVES_GLYPH_HALTED, WAVES_GLYPH_RUNNING, WAVES_GLYPH_STALLED,
 };
 use super::normal::{
-    BADGE_CRASHED, BADGE_DRIVEN, BADGE_EXTERNAL_JOB, BADGE_NEEDS_HUMAN, BADGE_PAUSED,
-    BADGE_SESSION, BADGE_STALE, BADGE_UNKNOWN,
+    BADGE_CRASHED, BADGE_DRIVEN, BADGE_NEEDS_HUMAN, BADGE_SESSION, BADGE_STALE, BADGE_UNKNOWN,
 };
+use super::owner_block::cells;
+use super::owner_file_view::wrap_line;
 use super::{AppContext, Screen, ScreenAction};
 use crate::agents::unmerged::{GLYPH_UNMERGED, LABEL_ACTIVE, LABEL_UNMERGED};
 use crate::ui::roadmap_graph::GLYPH_DONE;
@@ -86,20 +91,24 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use std::cell::Cell;
 
-/// The indicator the last visible row carries while content extends below it.
+/// The mark the popup's bottom border carries while content extends below it.
 ///
 /// **Not decoration.** A popup that silently hides half its rows is the same
 /// "looks complete but isn't" failure the Driver pane's ring-overflow notice
 /// exists to prevent, one surface over.
 pub(super) const MORE_INDICATOR: &str = "\u{25BE} more";
 
-/// The popup's share of the frame, as percentages (UI-SPEC `## Keybindings`).
-///
-/// Grown from 60×70 in Phase 18. At an 80×24 terminal this is 64×21 rather than
-/// 48×16 — five more content rows and sixteen more columns, which is what keeps
-/// the injection gloss on one line at ordinary widths.
+/// The popup's share of the frame, as percentages (UI-SPEC `## Keybindings`): most
+/// of the frame, because the body is long and its rows are wide. On an 80×24
+/// terminal it is 64×21, which leaves 19 rows of 62 cells inside the border.
 const POPUP_WIDTH_PCT: u16 = 80;
 const POPUP_HEIGHT_PCT: u16 = 90;
+
+/// The narrowest text the help is wrapped to; a narrower popup cuts it.
+const MIN_TEXT_WIDTH: usize = 30;
+
+/// The frame width assumed until the first draw records the real one.
+const DEFAULT_FRAME_WIDTH: u16 = 80;
 
 /// The dashboard badges, in the priority order [`super::normal`] ranks them,
 /// each paired with what it actually means.
@@ -107,8 +116,10 @@ const POPUP_HEIGHT_PCT: u16 = 90;
 /// The glyph column is the shipped constant rather than a retyped literal, so
 /// the legend cannot drift from the dashboard (T-18-63). The glyphs in
 /// [`DRIVER_ONLY_BADGES`] are the driver surface's own and are left out with the
-/// experimental features off.
-const BADGE_LEGEND: [(&str, &str); 8] = [
+/// experimental features off. A paused project and one that waits on an external job
+/// both show the needs-a-human badge, so their own badges, which rank below it, are
+/// never painted and have no row.
+const BADGE_LEGEND: [(&str, &str); 6] = [
     (
         BADGE_CRASHED,
         "driver run crashed - its lock is free, never finished",
@@ -116,15 +127,13 @@ const BADGE_LEGEND: [(&str, &str); 8] = [
     (BADGE_DRIVEN, "an agent is driving this repo right now"),
     (
         BADGE_NEEDS_HUMAN,
-        "waiting on a human (a parked driver run too)",
+        "waiting on a human: paused, an external job, or a parked driver run",
     ),
     (BADGE_STALE, "driver heartbeat stale - alive but silent"),
     (
         BADGE_UNKNOWN,
         "driver run liveness unknown - lock probe failed",
     ),
-    (BADGE_PAUSED, "paused - a current (non-stale) HANDOFF"),
-    (BADGE_EXTERNAL_JOB, "blocked on an external job, not stuck"),
     (
         BADGE_SESSION,
         "an active Claude or Codex session in this directory",
@@ -147,6 +156,8 @@ pub struct HelpScreen {
     /// What the last render pass could show. Zero before the first pass, which
     /// yields a max scroll of zero — the correct pre-first-render floor.
     viewport: Cell<ViewportMetrics>,
+    /// The frame width of the last render pass, which the body is wrapped for.
+    width: Cell<u16>,
     /// What the last key press found (quick 261118-tki): the marked rows and the
     /// title hint. `None` until a key other than a scroll key or a closer is pressed.
     highlight: Option<Highlight>,
@@ -163,32 +174,37 @@ impl HelpScreen {
         Self {
             scroll_offset: 0,
             viewport: Cell::new(ViewportMetrics::default()),
+            width: Cell::new(DEFAULT_FRAME_WIDTH),
             highlight: None,
         }
     }
 
     /// Help opened scrolled to the section headed `heading` (the screen's own
-    /// section); the top when there is no such section.
-    pub fn at_section(heading: &str, experimental: bool) -> Self {
+    /// section), for a frame `frame_width` wide; the top when there is no such
+    /// section.
+    pub fn at_section(heading: &str, experimental: bool, frame_width: u16) -> Self {
         let mut screen = Self::new();
-        if let Some(at) = help_lines(experimental).iter().position(|l| {
-            l.spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<String>()
-                == heading
-        }) {
-            screen.scroll_offset = at as u16;
+        screen.width.set(frame_width);
+        if let Some(at) = screen
+            .body(experimental)
+            .iter()
+            .position(|l| line_text(l) == heading)
+        {
+            screen.scroll_offset = u16::try_from(at).unwrap_or(u16::MAX);
         }
         screen
+    }
+
+    /// The help body as it is drawn: the authored rows wrapped to the popup.
+    fn body(&self, experimental: bool) -> Vec<Line<'static>> {
+        wrap_body(help_lines(experimental), text_width(self.width.get()))
     }
 
     /// Run one find for `key`: cycle when it repeats the active find, else start
     /// at the first match at or below the top row (wrapping to the first in the
     /// body), then scroll so the current match is visible.
     fn find(&mut self, key: HelpKey, experimental: bool) {
-        let lines = help_lines(experimental);
-        let entries = help_entries(&lines);
+        let entries = help_entries(&self.body(experimental));
         let matched = matching_entries(&entries, key);
         if matched.is_empty() {
             self.highlight = Some(Highlight::Missing { key });
@@ -222,7 +238,7 @@ impl HelpScreen {
         let Some(Highlight::Found { key, current }) = self.highlight else {
             return None;
         };
-        let entries = help_entries(&help_lines(experimental));
+        let entries = help_entries(&self.body(experimental));
         let matched = matching_entries(&entries, key);
         matched.get(current).map(|&m| entries[m].first)
     }
@@ -240,6 +256,30 @@ fn centered_rect(area: Rect, pct_width: u16, pct_height: u16) -> Rect {
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;
     Rect::new(x, y, width, height)
+}
+
+/// The popup's frame, shared by the draw and [`text_width`].
+fn popup_block() -> Block<'static> {
+    Block::default().borders(Borders::ALL)
+}
+
+/// The cells a help row may use in a frame `frame_width` wide: the popup's inner
+/// width, but at least [`MIN_TEXT_WIDTH`].
+fn text_width(frame_width: u16) -> usize {
+    let popup = centered_rect(
+        Rect::new(0, 0, frame_width, 1),
+        POPUP_WIDTH_PCT,
+        POPUP_HEIGHT_PCT,
+    );
+    usize::from(popup_block().inner(popup).width).max(MIN_TEXT_WIDTH)
+}
+
+/// The lines one page moves: the visible rows minus one, which stays on screen so
+/// the reader keeps his place.
+fn page_lines(vp: ViewportMetrics) -> u16 {
+    vp.visible_height
+        .saturating_sub(1)
+        .clamp(1, PAGE_SCROLL_LINES)
 }
 
 /// The `Work State` legend (quick 260929-szq, I-12): what finished, merged,
@@ -315,8 +355,8 @@ fn row(key: &str, description: &str) -> Line<'static> {
 /// (260917-fko D2/D3). **The help screen is the only place keys are documented**,
 /// which is exactly why it has to be gated: leaving the driver rows in while the
 /// surface is hidden would teach a user about a tab they cannot open and keys
-/// that do nothing, and leaving the badge and injection legends in would name
-/// glyphs the dashboard can no longer paint. With the flag on, the Driver
+/// that do nothing, and leaving the driver's badge rows in would name glyphs the
+/// dashboard does not paint then. With the flag on, the Driver
 /// section's heading carries the EXPERIMENTAL marker (D3).
 pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = vec![
@@ -338,7 +378,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         ),
         row("a", "Add project"),
         row("c", "Create new project"),
-        row("d", "Delete project"),
+        row("d", "Remove project from the list (its files stay)"),
         row("G", "Global settings: the GSD global template"),
         row("?", "Toggle this help"),
     ];
@@ -348,9 +388,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
 
     lines.extend([
         row("e", "Enqueue next action (detail view)"),
-        // The Roadmap tab's cursor keys (phase 24-05, D-A10). They replace a
-        // stale `r` row: `r` toggles nothing on the Roadmap and is bound only
-        // on the Config tab. Each wording is unique in this body, so the
+        // The Roadmap tab's cursor keys. Each wording is unique in this body, so the
         // whole-row assertions can tell them from the dashboard's `Enter`.
         row(
             "j/k g/G",
@@ -394,6 +432,46 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
             "Backlog tab: start the selected item as a one-off /gsd-quick run (experimental)",
         ));
     }
+    // The keys of the Queue, Sessions, Git, Docs and Config tabs. Each description
+    // starts with its tab, so a found row says where the key works.
+    lines.extend([
+        row("a", "Queue tab: add a command (detail view)"),
+        row(
+            "e",
+            "Queue tab: edit the selected command; Esc there removes it (detail view)",
+        ),
+        row(
+            "d / x",
+            "Queue tab: delete the selected command, asks first (detail view)",
+        ),
+        row(
+            "J / K",
+            "Queue tab: move the selected command down / up (detail view)",
+        ),
+        row(
+            "Enter / Space",
+            "Queue tab: mark the selected command done, which removes it (detail view)",
+        ),
+        row("n", "Sessions tab: start a new Claude session (detail view)"),
+        row("Enter", "Git tab: open the selected commit (detail view)"),
+        row(
+            "p",
+            "Git tab: show only commits that touch .planning/, or all (detail view)",
+        ),
+        row("Enter", "Docs tab: open the selected folder or file (detail view)"),
+        row(
+            "e",
+            "Docs tab: edit the selected Markdown file in $EDITOR; archived files are read-only (detail view)",
+        ),
+        row("g", "Docs tab, Files: go to the .planning/ folder (detail view)"),
+        row(
+            "p",
+            "Docs tab, Files: go back to the phase folder it opened with (detail view)",
+        ),
+        row("/", "Config tab: filter the settings (detail view)"),
+        row("Enter / Space", "Config tab: edit the selected setting (detail view)"),
+        row("r", "Config tab: reload the settings (detail view)"),
+    ]);
     lines.extend([
         // Phase 24-07 (D-B04) made `m` the Docs / Sessions sub-tab switch;
         // since quick 260926-1t1 it is an alias of the arrows and `[` / `]`,
@@ -434,7 +512,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         row("Up", "Detail view: back to the tab bar from the first row"),
         row("Esc", "Detail view: close a pane or level; then tab bar; then dashboard"),
         row("q", "Detail view: back to the dashboard from anywhere"),
-        row("Tab", "Detail view: switch the terminal to this project's session"),
+        row("Tab", "Dashboard and detail view: switch the terminal to the project's session"),
         row("Enter", "Sessions tab: resume the selected session (detail view)"),
         Line::from(""),
         // ── The Phases tab's Waves pane and the Agents cross-jump (quick
@@ -647,7 +725,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         row("Esc / q", "Back to the dashboard (the dashboard selection is unchanged)"),
         Line::from(""),
         // ── The badge legend. Glyph plus text label on every row, so nothing
-        // is carried by colour alone.
+        // is carried by color alone.
         heading("Dashboard Badges"),
         Line::from(""),
     ]);
@@ -683,69 +761,65 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         )));
     }
 
-    wrap_owner_sections(lines)
+    lines
 }
 
-/// The widest help row the Owner sections may have: the popup is 80% of a
-/// 100-column terminal, 78 cells inside its border, minus a little slack.
-pub(super) const HELP_ROW_MAX: usize = 76;
-
-/// The cells a description may use after the two-space indent and the key column.
-const HELP_DESC_MAX: usize = HELP_ROW_MAX - 2 - 13 - 1;
-
-/// `description` hand-wrapped at spaces to [`HELP_DESC_MAX`] cells: the first row
-/// carries `key`, every continuation hangs under the description with an empty key
-/// (the same convention as the Driver rows above). One `String` per row.
-pub(super) fn wrapped_row(key: &str, description: &str) -> Vec<String> {
-    let mut parts: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for word in description.split(' ') {
-        let fits = current.is_empty()
-            || super::owner_block::cells(&current) + 1 + super::owner_block::cells(word)
-                <= HELP_DESC_MAX;
-        if !fits {
-            parts.push(std::mem::take(&mut current));
-        }
-        if !current.is_empty() {
-            current.push(' ');
-        }
-        current.push_str(word);
+/// The character a row's text starts at under `heading`; the continuation rows
+/// hang under it. Key rows are built by [`row`], the legends by [`help_lines`].
+fn text_column(heading: &str, text: &str) -> usize {
+    if !text.starts_with("  ") {
+        return 0;
     }
-    parts.push(current);
-    parts
-        .iter()
-        .enumerate()
-        .map(|(i, part)| {
-            let key = if i == 0 { key } else { "" };
-            format!("  {key:<13} {part}")
-        })
-        .collect()
+    match heading {
+        // Two blanks, the badge (a glyph and a blank), a blank.
+        "Dashboard Badges" => 5,
+        // Two blanks, the glyph, the 16-cell state word, a blank after each.
+        "Driver Run States" | "Driver Item States" => 21,
+        _ => 16,
+    }
 }
 
-/// Wrap every owner-related row wider than [`HELP_ROW_MAX`] (the "Owner Work" and
-/// "Owner Inbox" sections, and any row that documents the Owner block or the
-/// owner inbox), so no row of the owner screens is cut at 100 columns. Other
-/// rows keep their authored text.
-fn wrap_owner_sections(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
-    let text = |l: &Line<'static>| {
-        l.spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect::<String>()
-    };
-    let start = lines.iter().position(|l| text(l) == "Owner Work");
-    let end = lines.iter().position(|l| text(l) == "Dashboard Badges");
-    let mut out = Vec::with_capacity(lines.len() + 24);
-    for (i, line) in lines.into_iter().enumerate() {
-        let t = text(&line);
-        let in_section = matches!((start, end), (Some(s), Some(e)) if i > s && i < e);
-        let owner_row = in_section || t.contains("Owner block") || t.contains("Owner inbox");
-        if owner_row && t.starts_with("  ") && super::owner_block::cells(&t) > HELP_ROW_MAX {
-            let key = t.get(2..15).unwrap_or("").trim_end().to_owned();
-            let desc = t.get(16..).unwrap_or("").to_owned();
-            out.extend(wrapped_row(&key, &desc).into_iter().map(Line::from));
-        } else {
+/// `lines` with every line wider than `width` cells wrapped at spaces, each
+/// continuation indented to its row's text column. No text is dropped.
+fn wrap_body(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::with_capacity(lines.len() * 2);
+    let mut heading = String::new();
+    for line in lines {
+        let text = line_text(&line);
+        if !text.is_empty() && !text.starts_with("  ") {
+            heading.clone_from(&text);
+        }
+        if cells(&text) <= width {
             out.push(line);
+            continue;
+        }
+        let column = text_column(&heading, &text);
+        let head: String = text.chars().take(column).collect();
+        let indent = cells(&head);
+        let style = line.spans.first().map_or(Style::default(), |s| s.style);
+        let mut skip = column;
+        let rest: Vec<Span<'static>> = line
+            .spans
+            .iter()
+            .map(|span| {
+                let cut = skip.min(span.content.chars().count());
+                skip -= cut;
+                Span::styled(
+                    span.content.chars().skip(cut).collect::<String>(),
+                    span.style,
+                )
+            })
+            .collect();
+        let pieces = wrap_line(&Line::from(rest), width.saturating_sub(indent));
+        for (i, piece) in pieces.into_iter().enumerate() {
+            let lead = if i == 0 {
+                head.clone()
+            } else {
+                " ".repeat(indent)
+            };
+            let mut spans = vec![Span::styled(lead, style)];
+            spans.extend(piece.spans);
+            out.push(Line::from(spans));
         }
     }
     out
@@ -792,7 +866,7 @@ impl Screen for HelpScreen {
             }
             KeyCode::PageDown => {
                 self.scroll_offset = clamp_scroll(
-                    self.scroll_offset.saturating_add(PAGE_SCROLL_LINES),
+                    self.scroll_offset.saturating_add(page_lines(vp)),
                     vp.total_lines,
                     vp.visible_height,
                 );
@@ -812,7 +886,7 @@ impl Screen for HelpScreen {
             KeyCode::PageUp => {
                 self.scroll_offset =
                     clamp_scroll(self.scroll_offset, vp.total_lines, vp.visible_height)
-                        .saturating_sub(PAGE_SCROLL_LINES);
+                        .saturating_sub(page_lines(vp));
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
@@ -833,7 +907,8 @@ impl Screen for HelpScreen {
         let popup_area = centered_rect(area, POPUP_WIDTH_PCT, POPUP_HEIGHT_PCT);
         frame.render_widget(Clear, popup_area);
 
-        let mut help_text = help_lines(ctx.experimental);
+        self.width.set(area.width);
+        let mut help_text = self.body(ctx.experimental);
         let mut title = " Help ".to_string();
         match self.highlight {
             Some(Highlight::Found { key, current }) => {
@@ -855,7 +930,7 @@ impl Screen for HelpScreen {
             }
             None => {}
         }
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let mut block = popup_block().title(title);
         let inner = block.inner(popup_area);
 
         // Record for the key handler, which cannot see this pass.
@@ -866,19 +941,14 @@ impl Screen for HelpScreen {
         });
         let offset = clamp_scroll(self.scroll_offset, total_lines, inner.height);
 
+        if more_below(offset, total_lines, inner.height) {
+            block = block.title_bottom(Line::styled(
+                format!(" {MORE_INDICATOR} "),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
         let paragraph = Paragraph::new(help_text).block(block).scroll((offset, 0));
         frame.render_widget(paragraph, popup_area);
-
-        if more_below(offset, total_lines, inner.height) && inner.height > 0 {
-            let indicator_row = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    MORE_INDICATOR,
-                    Style::default().fg(Color::DarkGray),
-                ))),
-                indicator_row,
-            );
-        }
     }
 
     fn name(&self) -> &str {
@@ -1118,17 +1188,12 @@ enum Highlight {
 }
 
 /// The offset that shows `line`: the current one when the line is already
-/// visible (not under the more-indicator row), else [`clamp_scroll`] with the
-/// line on the top row, or at the view's maximum near the end.
+/// visible, else [`clamp_scroll`] with the line on the top row, or at the view's
+/// maximum near the end.
 fn reveal_offset(offset: u16, line: usize, vp: ViewportMetrics) -> u16 {
     let top = clamp_scroll(offset, vp.total_lines, vp.visible_height);
     let line = u16::try_from(line).unwrap_or(u16::MAX);
-    let mut end = top.saturating_add(vp.visible_height);
-    if more_below(top, vp.total_lines, vp.visible_height) {
-        // MORE_INDICATOR paints over the last visible row.
-        end = end.saturating_sub(1);
-    }
-    if (top..end).contains(&line) {
+    if (top..top.saturating_add(vp.visible_height)).contains(&line) {
         top
     } else {
         clamp_scroll(line, vp.total_lines, vp.visible_height)
@@ -1213,12 +1278,7 @@ mod tests {
     fn body_with(experimental: bool) -> String {
         help_lines(experimental)
             .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
+            .map(line_text)
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -1231,6 +1291,99 @@ mod tests {
 
     fn press(screen: &mut HelpScreen, ctx: &mut AppContext, code: KeyCode) {
         screen.handle_key(code, KeyModifiers::NONE, ctx);
+    }
+
+    /// The rows of the screen's cells after drawing `screen` on a `w`x`h` terminal.
+    fn drawn(screen: &HelpScreen, ctx: &AppContext, w: u16, h: u16) -> Vec<String> {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("backend");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                Screen::render(screen, frame, area, ctx);
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buffer.cell((x, y)).expect("cell").symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// Paging down from the top shows every line of the body whole, and the lines
+    /// together say every word that was written.
+    #[test]
+    fn paging_through_the_help_shows_every_row_whole_at_every_size() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
+        let mut problems: Vec<String> = Vec::new();
+        for experimental in [true, false] {
+            ctx.experimental = experimental;
+            let authored: Vec<String> = help_lines(experimental).iter().map(line_text).collect();
+            for (w, h) in [(80, 24), (100, 30), (50, 10)] {
+                let at = format!("{w}x{h} experimental={experimental}");
+                let mut screen = HelpScreen::new();
+                let mut seen: std::collections::BTreeMap<usize, String> = Default::default();
+                loop {
+                    let rows = drawn(&screen, &ctx, w, h);
+                    let popup =
+                        centered_rect(Rect::new(0, 0, w, h), POPUP_WIDTH_PCT, POPUP_HEIGHT_PCT);
+                    let vp = screen.viewport.get();
+                    let offset = usize::from(screen.scroll_offset());
+                    for (i, row) in rows
+                        .iter()
+                        .skip(usize::from(popup.y) + 1)
+                        .take(usize::from(vp.visible_height))
+                        .enumerate()
+                    {
+                        let text: String = row
+                            .chars()
+                            .skip(usize::from(popup.x) + 1)
+                            .take(usize::from(popup.width) - 2)
+                            .collect();
+                        let text = text.trim_end().to_owned();
+                        let line = offset + i;
+                        if let Some(before) = seen.insert(line, text.clone()) {
+                            if before != text {
+                                problems.push(format!("{at}: covered: {before:?} / {text:?}"));
+                            }
+                        }
+                    }
+                    let bottom = &rows[usize::from(popup.y + popup.height) - 1];
+                    if bottom.contains(MORE_INDICATOR)
+                        != more_below(offset as u16, vp.total_lines, vp.visible_height)
+                    {
+                        problems.push(format!("{at}: wrong mark on the border: {bottom}"));
+                    }
+                    press(&mut screen, &mut ctx, KeyCode::PageDown);
+                    if usize::from(screen.scroll_offset()) == offset {
+                        break;
+                    }
+                }
+                let total = usize::from(screen.viewport.get().total_lines);
+                let skipped: Vec<usize> = (0..total).filter(|i| !seen.contains_key(i)).collect();
+                if !skipped.is_empty() {
+                    problems.push(format!("{at}: lines never shown: {skipped:?}"));
+                }
+                let shown: Vec<String> = seen.into_values().collect();
+                // At 50 columns a path is longer than the text column and is split.
+                let words = |lines: &[String]| -> Vec<String> {
+                    let words = lines.iter().flat_map(|l| l.split_whitespace());
+                    if w >= 80 {
+                        words.map(str::to_owned).collect()
+                    } else {
+                        vec![words.collect()]
+                    }
+                };
+                if words(&shown) != words(&authored) {
+                    problems.push(format!("{at}: a row is cut"));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 
     /// A screen whose viewport says the content is `total` lines in a `visible`
@@ -1281,53 +1434,7 @@ mod tests {
         // Building the expected row through the same `row()` helper the body
         // uses means the assertion is "this key is documented, with this
         // meaning, on its own row".
-        for (key, description) in [
-            ("Shift+D", "Jump to the Driver tab from any detail tab"),
-            ("j / k", "Move the run selection"),
-            ("[ / ]", "Move the item cursor in the selected run"),
-            ("PgUp / PgDn", "Scroll the LOG.md tail"),
-            ("f", "Toggle following the LOG.md tail"),
-            ("G", "Jump to the LOG.md tail and follow again"),
-            ("c", "Set control: run, pause or stop (writes DIRECTION.md)"),
-            (
-                "a",
-                "Answer the item under the cursor (also sets hold: false)",
-            ),
-            ("u", "Take the item under the cursor off hold"),
-            ("e", "Edit this run's DIRECTION.md in $EDITOR"),
-            (
-                "s",
-                "Start a new run: name it, edit it, check it, launch it",
-            ),
-            (
-                "R",
-                "Launch or relaunch this run (asks first, shows the spend ceiling)",
-            ),
-            ("x", "Kill this run's sandbox now (asks first)"),
-            ("o", "Toggle driver opt-in for this project"),
-            (
-                "t",
-                "One-off task: pick a todo or type one; q = /gsd-quick, f = /gsd-fast (asks first); starts another run even while one is live",
-            ),
-            (
-                "T",
-                "One-off runs: j/k select, Enter details; m merge, p push, D discard, x stop (TERM, then KILL), X kill now, z pause, u resume (b from its branch, M merge master first), e SUMMARY, d merge diff (o: full diff in $EDITOR)",
-            ),
-            (
-                "v",
-                "In T: v live view of the selected run (r: its newest conflict-resolver session; PgUp/PgDn, j/k, f, G; Esc closes)",
-            ),
-            (
-                "x",
-                "In T or the live view: x stop (TERM, then KILL after 10 s), X kill now, z pause (commit, report partial, end), u resume a paused, stopped or killed run (or retry a paused landing); each asks first. On a run being landed x/X/z act on its conflict resolver",
-            ),
-            ("i", "In the live view: send a message to the running agent"),
-            (
-                "b",
-                "In the live view: set or clear the soft spend cap (judged against the lower-bound estimate; asks the agent to wrap up, then stops it)",
-            ),
-        ] {
-            let expected = row(key, description).spans[0].content.to_string();
+        for expected in driver_rows() {
             assert!(
                 text.lines().any(|line| line == expected),
                 "the help screen is the ONLY place keys are documented, and \
@@ -1413,13 +1520,12 @@ mod tests {
             ),
         ] {
             let lines: Vec<&str> = text.lines().collect();
-            for expected in wrapped_row(key, description) {
-                assert_eq!(
-                    lines.iter().filter(|line| **line == expected).count(),
-                    1,
-                    "the row {expected:?} must appear exactly once:\n{text}"
-                );
-            }
+            let expected = line_text(&row(key, description));
+            assert_eq!(
+                lines.iter().filter(|line| **line == expected).count(),
+                1,
+                "the row {expected:?} must appear exactly once:\n{text}"
+            );
             assert!(key.chars().count() <= 13, "{key:?} fits the key column");
         }
         // The dashboard sort toggle and the two needs-a-human filter forms.
@@ -1500,17 +1606,11 @@ mod tests {
         ];
         let lines: Vec<&str> = text.lines().collect();
         for (key, description) in rows {
-            let wrapped = wrapped_row(key, description);
-            for expected in &wrapped {
-                assert!(
-                    lines.iter().any(|line| line == expected),
-                    "missing the whole row {expected:?}:\n{text}"
-                );
-            }
+            let expected = line_text(&row(key, description));
             assert_eq!(
-                lines.iter().filter(|l| **l == wrapped[0]).count(),
+                lines.iter().filter(|l| **l == expected).count(),
                 1,
-                "{description:?} must be unique in the body"
+                "the row {expected:?} must appear exactly once:\n{text}"
             );
         }
         // Only what the block binds (37-07, OWN-23): nothing this phase does not
@@ -1528,78 +1628,87 @@ mod tests {
         }
     }
 
+    /// The frame widths the wrap is checked at: 80 and 100 columns, a narrow one,
+    /// and one below the smallest text width.
+    const FRAME_WIDTHS: [u16; 4] = [80, 100, 50, 20];
+
     #[test]
-    fn owner_sections_are_hand_wrapped_and_nothing_is_cut_at_100_columns() {
-        let lines = help_lines(false);
-        let text: Vec<String> = lines
-            .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect();
-        let start = text.iter().position(|l| l == "Owner Work").unwrap();
-        let end = text.iter().position(|l| l == "Dashboard Badges").unwrap();
-        for l in &text[start..end] {
-            assert!(
-                crate::ui::screens::owner_block::cells(l) <= 78,
-                "cut at 100 columns: {l:?}"
-            );
+    fn no_wrapped_row_is_wider_than_the_popup_and_continuations_hang_under_the_text() {
+        for frame_width in FRAME_WIDTHS {
+            let width = text_width(frame_width);
+            for experimental in [true, false] {
+                let lines = wrap_body(help_lines(experimental), width);
+                for line in &lines {
+                    assert!(cells(&line_text(line)) <= width, "{frame_width}: {line:?}");
+                }
+            }
         }
-        // A continuation hangs under the description.
-        let v = text
+        assert_eq!(text_width(100), 78);
+        assert_eq!(text_width(0), MIN_TEXT_WIDTH);
+        // Key rows, badge rows and state rows each hang under their own text.
+        let width = text_width(50);
+        let body: Vec<String> = wrap_body(help_lines(true), width)
             .iter()
-            .position(|l| l.starts_with(&format!("  {:<13} Run the group", "v")))
-            .expect("v row");
-        assert!(
-            text[v + 1].starts_with(&format!("  {:<13} ", "")),
-            "{:?}",
-            text[v + 1]
-        );
-        // Nothing is lost: the wrapped words equal the authored description.
-        let joined: String = text[v..]
+            .map(line_text)
+            .collect();
+        let (state, gloss) = crate::ui::screens::driver_run::RUN_STATES_LEGEND
             .iter()
-            .enumerate()
-            .take_while(|(i, l)| *i == 0 || l.starts_with("                "))
-            .map(|(_, l)| l)
-            .map(|l| l.get(16..).unwrap_or("").to_owned())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(joined.ends_with("you type the command there"), "{joined}");
-        // The overlay opened from the inbox starts at the Owner Inbox heading.
-        let screen = HelpScreen::at_section("Owner Inbox", false);
-        assert_eq!(
-            usize::from(screen.scroll_offset()),
-            text.iter().position(|l| l == "Owner Inbox").unwrap()
-        );
-        assert_eq!(
-            HelpScreen::at_section("No such heading", false).scroll_offset(),
-            0
-        );
+            .map(|(glyph, word, gloss)| (format!("  {glyph} {word:<16} "), gloss))
+            .find(|(start, gloss)| cells(start) + cells(gloss) > width)
+            .expect("a state row that wraps");
+        assert!(!gloss.is_empty());
+        for (start, column) in [
+            (format!("  {:<13} Run the group", "v"), 16),
+            (format!("  {BADGE_SESSION} an active"), 5),
+            (state, 21),
+        ] {
+            let at = body
+                .iter()
+                .position(|l| l.starts_with(&start))
+                .unwrap_or_else(|| panic!("no row {start:?}"));
+            let next = &body[at + 1];
+            assert_eq!(next.len() - next.trim_start().len(), column, "{next:?}");
+        }
     }
 
     #[test]
-    fn help_opened_from_the_inbox_shows_the_inbox_section_at_100x30() {
-        use ratatui::{backend::TestBackend, Terminal};
+    fn help_opened_on_a_section_starts_at_its_heading() {
+        use KeyCode::Char;
         let dir = tempfile::tempdir().expect("temp dir");
-        let (ctx, _rx) = ctx_with_project(dir.path());
-        let screen = HelpScreen::at_section("Owner Inbox", ctx.experimental);
-        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("backend");
-        terminal
-            .draw(|frame| {
-                let area = frame.area();
-                Screen::render(&screen, frame, area, &ctx);
-            })
-            .expect("draw");
-        let buffer = terminal.backend().buffer().clone();
-        let text: String = (0..30)
-            .map(|y| {
-                (0..100)
-                    .map(|x| buffer.cell((x, y)).expect("cell").symbol().to_owned())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("Owner Inbox"), "{text}");
-        assert!(text.contains("Show one lane"), "{text}");
-        assert!(!text.contains("Open project detail"), "{text}");
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
+        for (w, h) in [(80, 24), (100, 30)] {
+            let mut inbox = crate::ui::screens::inbox::InboxScreen::new();
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).expect("backend");
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    Screen::render(&inbox, frame, area, &ctx);
+                })
+                .expect("draw");
+            let action = Screen::handle_key(&mut inbox, Char('?'), KeyModifiers::NONE, &mut ctx);
+            let ScreenAction::Push(help) = action else {
+                panic!("? opens the help");
+            };
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    Screen::render(help.as_ref(), frame, area, &ctx);
+                })
+                .expect("draw");
+            let popup = centered_rect(Rect::new(0, 0, w, h), POPUP_WIDTH_PCT, POPUP_HEIGHT_PCT);
+            let first: String = (popup.x + 1..popup.x + popup.width - 1)
+                .map(|x| {
+                    let cell = terminal.backend().buffer().cell((x, popup.y + 1));
+                    cell.expect("cell").symbol().to_owned()
+                })
+                .collect();
+            assert_eq!(first.trim_end(), "Owner Inbox", "{w}x{h}");
+        }
+        assert_eq!(
+            HelpScreen::at_section("No such heading", false, 100).scroll_offset(),
+            0
+        );
     }
 
     #[test]
@@ -1645,23 +1754,11 @@ mod tests {
         ];
         let lines: Vec<&str> = text.lines().collect();
         for (key, description) in rows {
-            // Rows that are not owner rows keep their authored single line.
-            let authored = row(key, description).spans[0].content.to_string();
-            let wrapped = if lines.contains(&authored.as_str()) {
-                vec![authored]
-            } else {
-                wrapped_row(key, description)
-            };
-            for expected in &wrapped {
-                assert!(
-                    lines.iter().any(|line| line == expected),
-                    "missing the whole row {expected:?}:\n{text}"
-                );
-            }
+            let expected = line_text(&row(key, description));
             assert_eq!(
-                lines.iter().filter(|l| **l == wrapped[0]).count(),
+                lines.iter().filter(|l| **l == expected).count(),
                 1,
-                "{description:?} must be unique in the body"
+                "the row {expected:?} must appear exactly once:\n{text}"
             );
         }
         let at = |heading: &str| {
@@ -1683,26 +1780,59 @@ mod tests {
         );
     }
 
+    /// The rows of the badge legend, without its heading.
+    fn badge_rows(experimental: bool) -> Vec<String> {
+        body_with(experimental)
+            .lines()
+            .skip_while(|line| *line != "Dashboard Badges")
+            .skip(2)
+            .take_while(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A paused project and one that waits on an external job show the
+    /// needs-a-human badge, so the legend names both causes there and has no row
+    /// for a badge the dashboard never paints.
     #[test]
-    fn the_badge_legend_names_all_five_dashboard_glyphs_by_their_constants() {
+    fn the_badge_legend_lists_only_badges_the_dashboard_can_paint() {
+        for experimental in [true, false] {
+            let rows = badge_rows(experimental);
+            assert!(!rows.is_empty());
+            for glyph in [
+                crate::ui::screens::normal::BADGE_PAUSED,
+                crate::ui::screens::normal::BADGE_EXTERNAL_JOB,
+            ] {
+                assert!(
+                    !rows.iter().any(|row| row.contains(glyph.trim())),
+                    "{glyph:?}: {rows:#?}"
+                );
+            }
+            let human = rows
+                .iter()
+                .find(|row| row.contains(BADGE_NEEDS_HUMAN.trim()))
+                .expect("the needs-a-human row");
+            assert!(
+                human.contains("paused") && human.contains("external job"),
+                "{human}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_badge_legend_names_the_dashboard_glyphs_by_their_constants() {
         let text = body();
         // Compared against the exported constants rather than against literals
         // retyped here: a renamed or re-pointed glyph must fail this test
         // instead of silently making the documentation wrong (T-18-63).
-        for glyph in [
-            BADGE_DRIVEN,
-            BADGE_NEEDS_HUMAN,
-            BADGE_PAUSED,
-            BADGE_EXTERNAL_JOB,
-            BADGE_SESSION,
-        ] {
+        for glyph in [BADGE_DRIVEN, BADGE_NEEDS_HUMAN, BADGE_SESSION] {
             assert!(
                 text.contains(glyph.trim()),
                 "the badge legend must name {glyph:?}, which the dashboard \
                  actually paints:\n{text}"
             );
         }
-        // Glyph plus text label on every row: nothing is carried by colour
+        // Glyph plus text label on every row: nothing is carried by color
         // alone, which a monochrome terminal is the test for.
         for (_, meaning) in BADGE_LEGEND {
             assert!(text.contains(meaning), "missing the meaning {meaning:?}");
@@ -1909,13 +2039,19 @@ mod tests {
         let mut screen = screen_with_viewport(200, 20);
 
         press(&mut screen, &mut ctx, KeyCode::PageDown);
-        assert_eq!(screen.scroll_offset(), PAGE_SCROLL_LINES);
+        assert_eq!(screen.scroll_offset(), 19, "one row stays on screen");
         press(&mut screen, &mut ctx, KeyCode::PageUp);
         assert_eq!(
             screen.scroll_offset(),
             0,
             "one page down and one page up is a round trip"
         );
+        // A page moves at least one row and at most `PAGE_SCROLL_LINES`.
+        for (visible, step) in [(0, 1), (1, 1), (2, 1), (19, 18), (60, PAGE_SCROLL_LINES)] {
+            let mut screen = screen_with_viewport(200, visible);
+            press(&mut screen, &mut ctx, KeyCode::PageDown);
+            assert_eq!(screen.scroll_offset(), step, "{visible} rows");
+        }
     }
 
     #[test]
@@ -1936,7 +2072,9 @@ mod tests {
         let mut screen = screen_with_viewport(200, 20);
 
         let title = find_char(&mut screen, &mut ctx, 'j');
-        assert!(title.contains("j: 1/9"), "{title}");
+        let total = matches_of(&ctx, HelpKey::plain('j')).len();
+        assert!(total >= 2);
+        assert!(title.contains(&format!("j: 1/{total} ")), "{title}");
         assert_eq!(screen.scroll_offset(), 0, "the first `j` row is visible");
         // The arrows still scroll.
         press(&mut screen, &mut ctx, KeyCode::Down);
@@ -1993,7 +2131,7 @@ mod tests {
         // The UIFIX-04 backstop: because the up arm clamps FIRST and subtracts
         // second, the very first PageUp after repeated over-scrolling moves.
         press(&mut screen, &mut ctx, KeyCode::PageUp);
-        assert_eq!(screen.scroll_offset(), 10);
+        assert_eq!(screen.scroll_offset(), 30 - 19);
     }
 
     #[test]
@@ -2081,8 +2219,12 @@ mod tests {
 
     #[test]
     fn the_help_screen_documents_no_driver_row_when_experimental_is_off() {
+        let on = body_with(true);
         let text = body_with(false);
         for expected in driver_rows() {
+            // Present with the flag on, so a reworded row cannot pass by being
+            // absent from both bodies.
+            assert!(on.lines().any(|line| line == expected), "{expected:?}");
             assert!(
                 !text.lines().any(|line| line == expected),
                 "the row {expected:?} documents a surface the user cannot \
@@ -2196,13 +2338,8 @@ mod tests {
             "the driven badge cannot be painted with the flag off, so naming \
              it in the legend would document a glyph nothing renders:\n{text}"
         );
-        // The four badges that survive, so the skip above removed exactly one.
-        for glyph in [
-            BADGE_NEEDS_HUMAN,
-            BADGE_PAUSED,
-            BADGE_EXTERNAL_JOB,
-            BADGE_SESSION,
-        ] {
+        // The badges that do not need the driver stay.
+        for glyph in [BADGE_NEEDS_HUMAN, BADGE_SESSION] {
             assert!(
                 text.contains(glyph.trim()),
                 "{glyph:?} is not a driver badge and must stay:\n{text}"
@@ -2232,15 +2369,7 @@ mod tests {
     fn neither_flag_state_leaves_a_double_blank_line_where_a_section_was_cut() {
         for experimental in [false, true] {
             let lines = help_lines(experimental);
-            let text: Vec<String> = lines
-                .iter()
-                .map(|line| {
-                    line.spans
-                        .iter()
-                        .map(|span| span.content.as_ref())
-                        .collect::<String>()
-                })
-                .collect();
+            let text: Vec<String> = lines.iter().map(line_text).collect();
             for pair in text.windows(2) {
                 assert!(
                     !(pair[0].is_empty() && pair[1].is_empty()),
@@ -2341,11 +2470,6 @@ mod tests {
         }
     }
 
-    /// Phase 24-07 (D-B04) and 25-05 (D-C15): `m` switches sub-view on the
-    /// Docs tab (Files / Milestones) and on the Sessions tab (Sessions /
-    /// Agents) — since quick 260926-1t1 as an alias of the arrows. One shared
-    /// row documents both, as a WHOLE row, exactly once, with the flag on and
-    /// off (it is not a driver key).
     /// One whole row, exactly once, with the flag on and off.
     #[test]
     fn the_a_key_of_the_config_tab_is_documented() {
@@ -2430,6 +2554,16 @@ mod tests {
     }
 
     #[test]
+    fn the_dashboards_d_key_removes_a_project_from_the_list_only() {
+        let expected = line_text(&row("d", "Remove project from the list (its files stay)"));
+        assert!(body().lines().any(|line| line == expected));
+    }
+
+    /// `m` switches the sub-tab on the Docs tab (Files / Milestones) and on the
+    /// Sessions tab (Sessions / Agents), as an alias of the arrows. One shared row
+    /// documents both, as a WHOLE row, exactly once, with the flag on and off (it
+    /// is not a driver key).
+    #[test]
     fn the_m_sub_view_switch_is_documented() {
         let expected = row(
             "m",
@@ -2475,7 +2609,10 @@ mod tests {
                 ("Up", "Detail view: back to the tab bar from the first row"),
                 ("Esc", "Detail view: close a pane or level; then tab bar; then dashboard"),
                 ("q", "Detail view: back to the dashboard from anywhere"),
-                ("Tab", "Detail view: switch the terminal to this project's session"),
+                (
+                    "Tab",
+                    "Dashboard and detail view: switch the terminal to the project's session",
+                ),
                 ("Enter", "Sessions tab: resume the selected session (detail view)"),
             ] {
                 let expected = row(key, description).spans[0].content.to_string();
@@ -2494,7 +2631,7 @@ mod tests {
     #[test]
     fn the_stale_roadmap_toggle_row_is_gone() {
         for line in help_lines(true) {
-            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            let text = line_text(&line);
             let Some(rest) = text.strip_prefix("  r ") else {
                 continue;
             };
@@ -2630,10 +2767,6 @@ mod tests {
         chars.chars().map(HelpKey::plain).collect()
     }
 
-    fn text_of(line: &Line<'static>) -> String {
-        line_text(line)
-    }
-
     #[test]
     fn key_tokens_reads_plain_char_labels() {
         assert_eq!(key_tokens("v o A y x"), Ok(plain_keys("voAyx")));
@@ -2652,11 +2785,11 @@ mod tests {
         let matched = matching_entries(&entries, s);
         assert_eq!(matched.len(), 2);
         assert_eq!(
-            text_of(&lines[entries[matched[0]].first]),
+            line_text(&lines[entries[matched[0]].first]),
             row("s", SORT_ROW).spans[0].content
         );
         assert_eq!(
-            text_of(&lines[entries[matched[1]].first]),
+            line_text(&lines[entries[matched[1]].first]),
             row(
                 "s",
                 "Start a new run: name it, edit it, check it, launch it"
@@ -2668,7 +2801,7 @@ mod tests {
         let e = entries
             .iter()
             .find(|e| {
-                text_of(&lines[e.first])
+                line_text(&lines[e.first])
                     == row("e", "Edit this run's DIRECTION.md in $EDITOR").spans[0].content
             })
             .expect("the driver e row");
@@ -2687,11 +2820,11 @@ mod tests {
             .collect();
         assert_eq!(changed.len(), 2);
         assert_eq!(
-            text_of(&marked[changed[0]]),
+            line_text(&marked[changed[0]]),
             format!("{CURRENT_MATCH_MARKER}{:<13} {SORT_ROW}", "s")
         );
         assert_eq!(
-            text_of(&marked[changed[1]]),
+            line_text(&marked[changed[1]]),
             format!(
                 "{MATCH_MARKER}{:<13} Start a new run: name it, edit it, check it, launch it",
                 "s"
@@ -2795,7 +2928,7 @@ mod tests {
             let entries = help_entries(&lines);
             assert!(!entries.is_empty());
             for e in &entries {
-                let text = text_of(&lines[e.first]);
+                let text = line_text(&lines[e.first]);
                 assert_eq!(text.chars().nth(15), Some(' '), "label overflows: {text:?}");
                 let label: String = text.chars().skip(2).take(13).collect();
                 let label = label.trim();
@@ -2821,7 +2954,7 @@ mod tests {
         for word in NON_KEY_LABELS {
             assert!(
                 entries.iter().any(|e| {
-                    let t = text_of(&lines[e.first]);
+                    let t = line_text(&lines[e.first]);
                     let label: String = t.chars().skip(2).take(13).collect();
                     e.exempt && label.split_whitespace().next() == Some(word)
                 }),
@@ -2830,34 +2963,20 @@ mod tests {
         }
     }
 
-    /// Render the screen at 100x30 and return its rows.
-    fn rendered_rows(screen: &HelpScreen, ctx: &AppContext) -> Vec<String> {
-        use ratatui::{backend::TestBackend, Terminal};
-        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("backend");
-        terminal
-            .draw(|frame| {
-                let area = frame.area();
-                Screen::render(screen, frame, area, ctx);
-            })
-            .expect("draw");
-        let buffer = terminal.backend().buffer().clone();
-        (0..30)
-            .map(|y| {
-                (0..100)
-                    .map(|x| buffer.cell((x, y)).expect("cell").symbol().to_owned())
-                    .collect::<String>()
-            })
-            .collect()
-    }
-
     /// The popup's title row, trimmed to what sits between the border corners.
     fn title_of(screen: &HelpScreen, ctx: &AppContext) -> String {
-        rendered_rows(screen, ctx)
+        drawn(screen, ctx, 100, 30)
             .into_iter()
             .find(|r| r.contains(" Help "))
             .expect("a title row")
             .trim()
             .to_string()
+    }
+
+    /// The entries of the authored body that list `key`, in body order.
+    fn matches_of(ctx: &AppContext, key: HelpKey) -> Vec<usize> {
+        let lines = help_lines(ctx.experimental);
+        matching_entries(&help_entries(&lines), key)
     }
 
     fn find_with(
@@ -2875,8 +2994,8 @@ mod tests {
     }
 
     fn line_of(screen: &HelpScreen) -> String {
-        let lines = help_lines(true);
-        text_of(&lines[screen.current_line(true).expect("a current match")])
+        let lines = screen.body(true);
+        line_text(&lines[screen.current_line(true).expect("a current match")])
     }
 
     #[test]
@@ -2888,46 +3007,92 @@ mod tests {
             "v o A y x",
             "Owner block: run, open, acknowledge, copy or settle the selected group or check, as in the inbox (detail view)",
         );
-        for expected in ["x: 1/5", "x: 2/5", "x: 3/5", "x: 4/5", "x: 5/5", "x: 1/5"] {
+        let total = matches_of(&ctx, HelpKey::plain('x')).len();
+        assert!(total >= 2);
+        let mut found = Vec::new();
+        for n in 1..=total {
             let title = find_char(&mut screen, &mut ctx, 'x');
-            assert!(title.contains(expected), "{title}");
-            // The Config tab's `x` row comes first in the popup.
-            if expected == "x: 2/5" {
-                assert!(
-                    line_of(&screen).starts_with(&text_of(&owner_block)[..20]),
-                    "{}",
-                    line_of(&screen)
-                );
-            }
+            assert!(title.contains(&format!("x: {n}/{total} ")), "{title}");
+            found.push(line_of(&screen));
         }
+        assert!(
+            found
+                .iter()
+                .any(|l| line_text(&owner_block).starts_with(l.as_str())),
+            "{found:#?}"
+        );
+        found.dedup();
+        assert_eq!(found.len(), total, "each press moves to another row");
+        let title = find_char(&mut screen, &mut ctx, 'x');
+        assert!(title.contains(&format!("x: 1/{total} ")), "{title}");
         ctx.experimental = false;
+        let off = matches_of(&ctx, HelpKey::plain('x')).len();
+        assert!(off < total, "the Driver rows go with the flag");
         let mut screen = HelpScreen::new();
         let title = find_char(&mut screen, &mut ctx, 'x');
-        assert!(title.contains("x: 1/3"), "{title}");
+        assert!(title.contains(&format!("x: 1/{off} ")), "{title}");
     }
 
     #[test]
     fn case_matters_and_ranges_expand() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut ctx, _rx) = ctx_with_project(dir.path());
-        for (c, expected) in [
-            ('m', "m: 1/1"),
-            ('M', "M: 1/1"),
-            ('3', "3: 1/2"),
-            ('8', "8: 1/1"),
-            ('s', "s: 1/2"),
-            ('g', "g: 1/5"),
-            ('c', "c: 1/2"),
-            ('D', "D: 1/1"),
-        ] {
+        for c in ['m', 'M', '3', '8', 's', 'g', 'c', 'D'] {
+            let total = matches_of(&ctx, HelpKey::plain(c)).len();
+            assert!(total >= 1, "{c} has a row");
             let mut screen = HelpScreen::new();
             let title = find_char(&mut screen, &mut ctx, c);
-            assert!(title.contains(expected), "{c}: {title}");
+            assert!(title.contains(&format!("{c}: 1/{total} ")), "{c}: {title}");
         }
+        let lower = matches_of(&ctx, HelpKey::plain('m'));
+        let upper = matches_of(&ctx, HelpKey::plain('M'));
+        assert!(lower.iter().all(|e| !upper.contains(e)), "case matters");
         let mut screen = HelpScreen::new();
-        let title = find_char(&mut screen, &mut ctx, '3');
-        assert!(title.contains("3: 1/2"), "{title}");
+        find_char(&mut screen, &mut ctx, '3');
         assert!(line_of(&screen).contains("jump straight into a tab"));
+    }
+
+    /// The keys the detail view's tabs bind, each with the tab its row names.
+    #[test]
+    fn every_key_of_the_detail_tabs_is_found_under_its_tab() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
+        let (enter, space) = (KeyCode::Enter, KeyCode::Char(' '));
+        let c = KeyCode::Char;
+        let cases: Vec<(&str, Vec<KeyCode>)> = vec![
+            (
+                "Queue tab: ",
+                vec![c('a'), c('e'), c('d'), c('x'), c('J'), c('K'), enter, space],
+            ),
+            ("Sessions tab: ", vec![c('n'), enter]),
+            ("Git tab: ", vec![c('p'), enter]),
+            ("Docs tab: ", vec![c('e'), enter]),
+            ("Docs tab, Files: ", vec![c('g'), c('p')]),
+            (
+                "Config tab: ",
+                vec![c('/'), c('r'), c('a'), c('x'), c('g'), enter, space],
+            ),
+        ];
+        let mut missing = Vec::new();
+        for experimental in [true, false] {
+            ctx.experimental = experimental;
+            for (tab, keys) in &cases {
+                for &code in keys {
+                    let mut screen = HelpScreen::new();
+                    let total = matches_of(&ctx, HelpKey::of(code)).len();
+                    let found = (0..total).any(|_| {
+                        press(&mut screen, &mut ctx, code);
+                        let at = screen.current_line(experimental).expect("a match");
+                        let row = line_text(&screen.body(experimental)[at]);
+                        row.chars().skip(16).collect::<String>().starts_with(tab)
+                    });
+                    if !found {
+                        missing.push(format!("{tab}{code:?}"));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "keys without a row: {missing:#?}");
     }
 
     #[test]
@@ -2937,7 +3102,7 @@ mod tests {
         let plain = KeyModifiers::NONE;
         let cases: Vec<(KeyCode, &str)> = vec![
             (KeyCode::Char('9'), "no help entry for 9"),
-            (KeyCode::Char('n'), "no help entry for n"),
+            (KeyCode::Char('w'), "no help entry for w"),
             (KeyCode::Char('N'), "no help entry for N"),
             (KeyCode::F(5), "no help entry for F5"),
             (KeyCode::BackTab, "no help entry for Shift+Tab"),
@@ -2950,7 +3115,7 @@ mod tests {
             let title = find_with(&mut screen, &mut ctx, code, plain);
             assert!(title.contains(expected), "{code:?}: {title}");
             assert!(screen.current_line(true).is_none());
-            let rows = rendered_rows(&screen, &ctx);
+            let rows = drawn(&screen, &ctx, 100, 30);
             assert!(
                 !rows
                     .iter()
@@ -2966,13 +3131,16 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut ctx, _rx) = ctx_with_project(dir.path());
         for (code, expected) in [
-            (KeyCode::Tab, "Tab: 1/1"),
-            (KeyCode::Char(' '), "Space: 1/4"),
-            (KeyCode::Left, "Left: 1/5"),
+            (KeyCode::Tab, "Tab"),
+            (KeyCode::Char(' '), "Space"),
+            (KeyCode::Left, "Left"),
         ] {
+            let total = matches_of(&ctx, HelpKey::of(code)).len();
+            assert!(total >= 1, "{expected} has a row");
             let mut screen = HelpScreen::new();
             let title = find_with(&mut screen, &mut ctx, code, KeyModifiers::NONE);
-            assert!(title.contains(expected), "{code:?}: {title}");
+            let expected = format!("{expected}: 1/{total} ");
+            assert!(title.contains(&expected), "{code:?}: {title}");
         }
     }
 
@@ -3012,18 +3180,20 @@ mod tests {
     fn a_fresh_key_starts_at_the_first_match_at_or_below_the_top_row() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut ctx, _rx) = ctx_with_project(dir.path());
-        let total = help_lines(true).len() as u16;
-        let mut screen = HelpScreen::at_section("Owner Inbox", true);
+        let mut screen = HelpScreen::at_section("Owner Inbox", true, 100);
+        let total = screen.body(true).len() as u16;
         screen.viewport.set(ViewportMetrics {
             total_lines: total,
             visible_height: 20,
         });
         let title = find_char(&mut screen, &mut ctx, 'g');
-        assert!(title.contains("g: 5/5"), "{title}");
+        let count = matches_of(&ctx, HelpKey::plain('g')).len();
+        assert!(count >= 2);
+        assert!(title.contains(&format!("g: {count}/{count} ")), "{title}");
         assert!(line_of(&screen).contains("Go to the project"));
         let mut screen = HelpScreen::new();
         let title = find_char(&mut screen, &mut ctx, 'g');
-        assert!(title.contains("g: 1/5"), "{title}");
+        assert!(title.contains(&format!("g: 1/{count} ")), "{title}");
         assert!(line_of(&screen).contains("move the phase cursor"));
     }
 
@@ -3035,8 +3205,8 @@ mod tests {
         };
         assert_eq!(reveal_offset(10, 15, vp), 10, "inside the view");
         assert_eq!(reveal_offset(10, 10, vp), 10, "on the top row");
-        // The last visible row (29) is under the more-indicator.
-        assert_eq!(reveal_offset(10, 29, vp), clamp_scroll(29, 100, 20));
+        assert_eq!(reveal_offset(10, 29, vp), 10, "on the last visible row");
+        assert_eq!(reveal_offset(10, 30, vp), clamp_scroll(30, 100, 20));
         assert_eq!(reveal_offset(10, 50, vp), clamp_scroll(50, 100, 20));
         assert_eq!(reveal_offset(10, 5, vp), 5, "above the view");
         assert_eq!(reveal_offset(10, 99, vp), clamp_scroll(99, 100, 20));
@@ -3053,17 +3223,32 @@ mod tests {
     fn finding_a_key_scrolls_the_current_match_into_view() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut ctx, _rx) = ctx_with_project(dir.path());
-        let total = help_lines(true).len() as u16;
-        let mut screen = screen_with_viewport(total, 20);
-        for _ in 0..6 {
-            find_char(&mut screen, &mut ctx, 'x');
-            let at = screen.current_line(true).expect("a match");
-            let offset = screen.scroll_offset();
-            assert!(
-                (usize::from(offset)..usize::from(offset) + 20).contains(&at),
-                "line {at} outside the view at {offset}"
-            );
-            assert_eq!(offset, clamp_scroll(offset, total, 20));
+        for (w, h) in [(80, 24), (100, 30), (50, 10)] {
+            let mut screen = HelpScreen::new();
+            drawn(&screen, &ctx, w, h);
+            for _ in 0..6 {
+                press(&mut screen, &mut ctx, KeyCode::Char('x'));
+                let rows = drawn(&screen, &ctx, w, h);
+                let vp = screen.viewport.get();
+                let at = screen.current_line(true).expect("a match");
+                let offset = screen.scroll_offset();
+                assert!(
+                    (usize::from(offset)..usize::from(offset + vp.visible_height)).contains(&at),
+                    "{w}x{h}: line {at} outside the view at {offset}"
+                );
+                assert_eq!(
+                    offset,
+                    clamp_scroll(offset, vp.total_lines, vp.visible_height)
+                );
+                // The marked row and its continuation rows, as far as they fit.
+                let entry = help_entries(&screen.body(true))
+                    .into_iter()
+                    .find(|e| e.first == at)
+                    .expect("the match is an entry");
+                let marked = rows.iter().filter(|r| r.contains("\u{2502}> ")).count();
+                let room = usize::from(offset + vp.visible_height) - at;
+                assert_eq!(marked, (entry.last - entry.first + 1).min(room), "{w}x{h}");
+            }
         }
     }
 }
