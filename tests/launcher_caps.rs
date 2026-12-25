@@ -479,6 +479,64 @@ fn a_used_up_dispatch_cap_refuses_the_launch() {
     assert!(raised.status.success(), "{}", stderr(&raised));
 }
 
+/// A fresh-per-item driver that uses one dispatch on I-01, settles `$SETTLED` and ends
+/// its context; a second one only ends the run.
+fn one_item_scenario(settled: &[&str]) -> String {
+    let settle: String = settled
+        .iter()
+        .map(|id| format!("  driverctl log status --item {id} --state done --outcome ok\n"))
+        .collect();
+    format!(
+        r#"
+driverctl log start --mode headless --loop-mode fresh-per-item
+if [ ! -e "$FAKE_CLAUDE_DIR/first" ]; then
+  touch "$FAKE_CLAUDE_DIR/first"
+  printf '%s' '{}' | driverctl hook > "$FAKE_CLAUDE_DIR/hook.txt"
+{settle}  driverctl log end --reason fresh-exit
+else
+  driverctl log end --reason all-done
+fi
+printf '%s\n' '{{"type":"result","subtype":"success"}}'
+"#,
+        gate_payload("run phase 1")
+    )
+}
+
+#[test]
+fn a_fresh_exit_with_no_dispatch_left_starts_no_further_session() {
+    let fx = Fixture::new();
+    fx.write_scenario(&one_item_scenario(&["I-01"]));
+    let out = fx.launch(&["--loop-mode", "fresh-per-item", "--cap-dispatches", "1"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // I-02 is open and could never be dispatched.
+    let log = fx.log();
+    assert_eq!(launch_lines(&log), 1, "{log}");
+    let tripped = cap_tripped_lines(&log);
+    assert_eq!(tripped.len(), 1, "{log}");
+    assert!(
+        tripped[0].contains("cap=dispatches | used=1 | limit=1"),
+        "{}",
+        tripped[0]
+    );
+    let state = fx.state_json();
+    assert_eq!(state["status"], "stopped");
+    assert_eq!(state["status_reason"], "launcher-cap:dispatches");
+}
+
+#[test]
+fn a_fresh_exit_with_no_dispatch_left_lets_a_finished_run_end_as_done() {
+    let fx = Fixture::new();
+    fx.write_scenario(&one_item_scenario(&["I-01", "I-02"]));
+    let out = fx.launch(&["--loop-mode", "fresh-per-item", "--cap-dispatches", "1"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let log = fx.log();
+    assert_eq!(launch_lines(&log), 2, "{log}");
+    assert!(cap_tripped_lines(&log).is_empty(), "{log}");
+    assert_eq!(fx.state_json()["status"], "done", "{log}");
+}
+
 #[test]
 fn a_tripped_run_denies_every_later_dispatch_before_the_scope_has_exited() {
     let fx = Fixture::new();

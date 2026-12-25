@@ -24,7 +24,8 @@
 //!      record `launch-end` with [`RunStore::end_launch`] and go back to step 4
 //!      **in the same process, with the lock and the socket still held** (D-05,
 //!      R3); that is what keeps every fresh-per-item run from reading as
-//!      `crashed` between its launches;
+//!      `crashed` between its launches. A cap that is used up by then trips
+//!      instead of starting a driver that could do nothing;
 //!    * an authentication failure (D-23) relaunches with the host's current token
 //!      at most twice, or parks when the stored token was the one rejected;
 //!    * an exhausted quota (D-15) parks the run, never retried;
@@ -92,6 +93,7 @@ use crate::driver::lock::{
     acquire_at_with_retry, ensure_lock_file, probe_at, read_holder_at, run_lock_path, LockProbe,
     ACQUIRE_RETRY_BUDGET,
 };
+use crate::driver::steer::read_items;
 use crate::driver_templates::lint::{control_line, lint_direction, Finding};
 use crate::driverctl::counters::outstanding_dispatch;
 use crate::driverctl::log::parse_log;
@@ -107,7 +109,7 @@ use crate::driverctl::store::{
 };
 use crate::envelope::policy::EnvelopePolicy;
 use crate::error::LockError;
-use crate::state_reader::driver_frontmatter::{read_run_file_capped, RunStatus};
+use crate::state_reader::driver_frontmatter::{read_run_file_capped, ItemState, RunStatus};
 
 /// How long `systemctl --user stop <scope>` may take after the driver exited.
 const SCOPE_STOP_BUDGET: Duration = Duration::from_secs(30);
@@ -956,7 +958,28 @@ fn run_one_launch(
     let prior_active = active_seconds(lock_store(&session.store).state());
     let remaining = wall_clock_remaining(ctx.opts.limits.wall_clock_min, prior_active);
     if exhausted(remaining) {
-        return trip_between_launches(session, ctx, prior_active);
+        let limit = ctx.opts.limits.wall_clock_min.unwrap_or(0.0);
+        return trip_between_launches(
+            session,
+            ctx,
+            "wall_clock_min",
+            &display_minutes(prior_active).to_string(),
+            &limit.to_string(),
+        );
+    }
+    let stranded = stranded_by_dispatches(
+        &ctx.run_dir,
+        lock_store(&session.store).state(),
+        &ctx.opts.limits,
+    );
+    if let Some((used, limit)) = stranded {
+        return trip_between_launches(
+            session,
+            ctx,
+            "dispatches",
+            &used.to_string(),
+            &limit.to_string(),
+        );
     }
 
     // A degraded launch has no scope to name.
@@ -1407,23 +1430,53 @@ impl CapMonitor {
     }
 }
 
-/// A relaunch that finds no active wall clock left is the cap tripping between two
-/// launches: record it, start nothing.
+/// A relaunch that finds a cap used up is that cap tripping between two launches:
+/// record it, start nothing.
 fn trip_between_launches(
     session: &mut Session,
     ctx: &LaunchContext,
-    prior_active: f64,
+    cap: &str,
+    used: &str,
+    limit: &str,
 ) -> Result<AfterLaunch, LauncherError> {
-    let limit = ctx.opts.limits.wall_clock_min.unwrap_or(0.0);
-    if trip(&ctx.tripped, "wall_clock_min") {
+    if trip(&ctx.tripped, cap) {
         session.stop_serving();
-        lock_store(&session.store).trip_cap(
-            "wall_clock_min",
-            &display_minutes(prior_active).to_string(),
-            &limit.to_string(),
-        )?;
+        lock_store(&session.store).trip_cap(cap, used, limit)?;
     }
     Ok(AfterLaunch::Finished)
+}
+
+/// `(used, limit)` when the next launch could only park what is left, because every
+/// dispatch is used up and an item still needs one.
+///
+/// `None` leaves the launch to a driver that has something to do without a dispatch:
+/// an item left `running` needs its recovery decision, and with nothing open the
+/// driver closes the run (`all-done` or `all-parked`). An unreadable DIRECTION.md
+/// shows no open item, so it is `None` too.
+fn stranded_by_dispatches(
+    run_dir: &Path,
+    state: &RunState,
+    limits: &CapLimits,
+) -> Option<(u32, u32)> {
+    let used = state.hook_dispatches;
+    let limit = limits.dispatches.filter(|limit| used >= *limit)?;
+    if state
+        .items
+        .values()
+        .any(|record| record.state == ItemState::Running)
+    {
+        return None;
+    }
+    let body = read_run_file_capped(&run_dir.join("DIRECTION.md")).ok()?;
+    let open = read_items(&String::from_utf8_lossy(&body))
+        .iter()
+        .any(|item| {
+            !item.is_on_hold()
+                && !state.items.get(&item.id).is_some_and(|record| {
+                    matches!(record.state, ItemState::Done | ItemState::Parked)
+                })
+        });
+    open.then_some((used, limit))
 }
 
 // ---------------------------------------------------------------- detached mode
@@ -1999,6 +2052,54 @@ mod tests {
     /// Whether the stream file's last result is a success.
     fn result_ok(path: &Path) -> bool {
         summarize_stream_file(path, Utc::now()).result_ok()
+    }
+
+    #[test]
+    fn a_used_up_dispatch_cap_strands_only_items_that_need_a_dispatch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let limits = |dispatches| CapLimits {
+            dispatches,
+            ..CapLimits::default()
+        };
+        let state = |items: &[(&str, ItemState)]| {
+            let mut state = RunState {
+                hook_dispatches: 3,
+                ..RunState::default()
+            };
+            for (id, item) in items {
+                state.items.entry((*id).to_owned()).or_default().state = *item;
+            }
+            state
+        };
+        let first_done = state(&[("I-01", ItemState::Done)]);
+        assert_eq!(
+            stranded_by_dispatches(dir.path(), &first_done, &limits(Some(3))),
+            None,
+            "without DIRECTION.md no item is known to be open"
+        );
+
+        let write = |hold: &str| {
+            fs::write(
+                dir.path().join("DIRECTION.md"),
+                format!(
+                    "## Items\n\n### I-01 One\n\n- hold: false\n\n### I-02 Two\n\n- hold: {hold}\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("false");
+        let stranded =
+            |state: &RunState, limit| stranded_by_dispatches(dir.path(), state, &limits(limit));
+        assert_eq!(stranded(&first_done, Some(3)), Some((3, 3)));
+        assert_eq!(stranded(&first_done, Some(2)), Some((3, 2)));
+        assert_eq!(stranded(&first_done, Some(4)), None, "one dispatch is left");
+        assert_eq!(stranded(&first_done, None), None, "no cap");
+        let running = state(&[("I-01", ItemState::Done), ("I-02", ItemState::Running)]);
+        assert_eq!(stranded(&running, Some(3)), None, "I-02 needs its recovery");
+        let settled = state(&[("I-01", ItemState::Done), ("I-02", ItemState::Parked)]);
+        assert_eq!(stranded(&settled, Some(3)), None, "the driver ends the run");
+        write("true");
+        assert_eq!(stranded(&first_done, Some(3)), None, "I-02 is on hold");
     }
 
     /// 27-REVIEW WR-03: the check of the used-up caps reads `state.json` before the run
