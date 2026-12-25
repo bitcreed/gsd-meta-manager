@@ -12,7 +12,7 @@ mod launcher_support;
 use std::fs;
 
 use gsd_meta_manager::driver::lock::{probe_at, run_lock_path, LockProbe};
-use launcher_support::{wait_until, Fixture, DEADLINE, RUN_ID, WAITING_SCENARIO};
+use launcher_support::{wait_until, write_executable, Fixture, DEADLINE, RUN_ID, WAITING_SCENARIO};
 
 fn stdout(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
@@ -114,6 +114,47 @@ fn stop_after_launcher_death_stops_the_recorded_scope() {
     );
 
     // D-09: with the launcher gone the stop records nothing.
+    assert_eq!(fx.log(), log_before, "LOG.md is untouched");
+    assert_eq!(
+        fs::read(fx.run_dir.join("state.json")).unwrap(),
+        state_before,
+        "state.json is untouched"
+    );
+}
+
+/// A shell without a user bus: systemd gives no answer, which is not "it has ended".
+#[test]
+fn stop_reports_an_error_when_systemd_gives_no_answer() {
+    let fx = Fixture::new();
+    fx.write_scenario(WAITING_SCENARIO);
+    let mut launcher = fx.spawn_launch(&[]);
+    fx.wait_for_driver(&mut launcher);
+    launcher.kill().expect("SIGKILL the launcher");
+    launcher.wait().expect("reap the launcher");
+    let log_before = fx.log();
+    let state_before = fs::read(fx.run_dir.join("state.json")).unwrap();
+    write_executable(
+        &fx.shims(),
+        "systemctl",
+        "#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n",
+    );
+
+    let stop = fx
+        .stop_command(RUN_ID, &[])
+        .output()
+        .expect("spawn driver stop");
+    fx.kill_fixture_processes();
+
+    assert_eq!(stop.status.code(), Some(1), "{}", stdout(&stop));
+    let state: serde_json::Value = serde_json::from_slice(&state_before).unwrap();
+    let unit = state["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|c| c["scope_unit"].as_str())
+        .expect("a recorded scope");
+    assert!(stderr(&stop).contains(unit), "{}", stderr(&stop));
+    assert!(!stdout(&stop).contains("not running"), "{}", stdout(&stop));
     assert_eq!(fx.log(), log_before, "LOG.md is untouched");
     assert_eq!(
         fs::read(fx.run_dir.join("state.json")).unwrap(),

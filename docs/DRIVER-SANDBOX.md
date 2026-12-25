@@ -43,7 +43,9 @@ A sandboxed launch (`bwrap` inside a `systemd-run --user --scope` unit) gives th
 - **Read-only planted-file paths** inside the project (see [Planted-file guard](#planted-file-guard)).
 
 A launch on a host that cannot do this is refused unless you pick **Launch UNSANDBOXED** (or pass
-`--unsandboxed`), which asks a second time and lists what the run would lack.
+`--unsandboxed`), which asks a second time and lists what the run would lack. A project whose git
+directory lies outside its folder, such as a submodule checkout, is refused as well: the sandbox
+shows the agent only the project folder, so it could not commit. Launch from a normal clone.
 
 ## Relocated host directories
 
@@ -144,7 +146,8 @@ the run as `egress_allow` and the Driver tab shows its size (`egress <n> hosts`)
 How the CONNECT proxy decides:
 
 - Port 443 only, and only hosts on the run's list.
-- A name that resolves to a loopback, link-local or private address is refused (DNS rebinding).
+- A name that resolves to a loopback, link-local, private or reserved address is refused (DNS
+  rebinding).
 - `api.anthropic.com` is **never** reachable through CONNECT, whatever the list says. All inference
   goes through the inference proxy, which is the one place the token is added.
 - Every request is logged; headers are not. The log (`egress.log`) is capped at 8 MiB and rotated
@@ -277,9 +280,10 @@ keep the driver usable on arbitrary projects. Each is its own entry.
   `TasksMax`: at most 64 connections; request bodies in flight share a 512 MiB weighted budget (a
   body counts four times its length, a chunked one at the 32 MiB maximum), and a request that
   cannot get its share within 10 seconds is answered `503`; a `CONNECT` tunnel ends after 5 minutes
-  without a byte or 1 hour in all; a response relay ends after 10 minutes of upstream silence, 60
-  seconds on one client write, or 2 hours in all. A driver can still use all 64 connection slots
-  for the length of those limits, which shows up as inference failures in that run only.
+  without a byte in either direction or 1 hour in all; sending a request to the API may take 2
+  minutes; a response relay ends after 10 minutes of upstream silence, 60 seconds on one client
+  write, or 2 hours in all. A driver can still use all 64 connection slots for the length of those
+  limits, which shows up as inference failures in that run only.
 - **The same-uid kernel attack surface.** The sandbox is namespaces and mounts, not a virtual
   machine. The agent shares your uid and your kernel; a kernel or `bwrap` vulnerability, or a flaw
   in a namespace the profile leaves open, is outside what this design defends.
@@ -308,4 +312,6 @@ keep the driver usable on arbitrary projects. Each is its own entry.
   every axis it covers, but it is not your organisation's policy.
 
 A degraded (`--unsandboxed`) run has none of the containment above; see
-[Protections and `protections_absent`](#protections-and-protections_absent).
+[Protections and `protections_absent`](#protections-and-protections_absent). When its launcher
+dies, nothing can stop the agent for you: `driver stop` says that it may still be working and
+exits 1.

@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
@@ -60,6 +60,9 @@ pub const MAX_CONNECTIONS: usize = 64;
 
 /// How long [`EgressServer::start`] waits for the listener to be live.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a stopping server waits for a blocking call in flight.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long a response to the client may take to write. A client that does not
 /// read its error does not hold a permit forever.
@@ -209,6 +212,9 @@ impl EgressServer {
                             thread_counters,
                             ready_tx,
                         ));
+                        // Dropping the runtime instead would wait without a limit for a
+                        // name lookup or file read that has already started.
+                        runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e.to_string()));
@@ -239,7 +245,8 @@ impl EgressHandle {
     /// Stop the server and return its counters.
     ///
     /// Open connections are cut: no request outlives the handle. Returns once
-    /// the server thread has ended.
+    /// the server thread has ended. A name lookup or file read that had started may
+    /// still run on for a moment, but nothing uses its result.
     pub fn stop(mut self) -> EgressStats {
         self.shutdown();
         self.counters.snapshot()
@@ -581,16 +588,37 @@ async fn inference(
                 .await
         }
     };
-    if up.write_all(&request).await.is_err() || up.flush().await.is_err() {
-        return ctx
-            .deny_inference(client, &req, 502, "the upstream refused the request")
-            .await;
+    if let Err((status, reason)) = send_request(&mut up, &request, http1::BODY_TIMEOUT).await {
+        return ctx.deny_inference(client, &req, status, reason).await;
     }
     // The request is on the wire: its memory is free for the next body while the
     // response, which can take minutes, is relayed.
     drop(request);
     drop(reservation);
     relay_response(&mut up, client, ctx, &req).await;
+}
+
+/// Write the request to the upstream within `limit`, or say with which status and reason
+/// to refuse it. Until it is written it holds a connection slot and its share of
+/// [`BODY_MEMORY_BUDGET`].
+async fn send_request<W>(
+    up: &mut W,
+    request: &[u8],
+    limit: Duration,
+) -> Result<(), (u16, &'static str)>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let written = tokio::time::timeout(limit, async {
+        up.write_all(request).await?;
+        up.flush().await
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err((502, "the upstream refused the request")),
+        Err(_) => Err((504, "the upstream did not take the request in time")),
+    }
 }
 
 /// What a body reserves of [`BODY_MEMORY_BUDGET`] before it is read: its announced
@@ -699,9 +727,6 @@ async fn write_to_client(client: &mut UnixStream, bytes: &[u8]) -> bool {
 /// How long resolving an allowlisted name may take.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long dialling one vetted address may take.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// The `CONNECT` proxy (D-06): verdict on the name, ONE resolution, every denied
 /// address dropped, a dial to the first vetted address that accepts (never a
 /// second resolution), then a byte tunnel.
@@ -756,14 +781,7 @@ async fn connect(client: &mut UnixStream, ctx: &Ctx, leftover: Vec<u8>, host: St
             }
         };
     }
-    let mut upstream = None;
-    for addr in vetted {
-        if let Ok(Ok(stream)) = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr)).await {
-            upstream = Some(stream);
-            break;
-        }
-    }
-    let Some(mut upstream) = upstream else {
+    let Ok(mut upstream) = upstream::dial_first(vetted, upstream::DIAL_TIMEOUT).await else {
         return ctx.deny(client, &req, 502, "the host is unreachable").await;
     };
     ctx.counters.connect_allowed.fetch_add(1, Ordering::SeqCst);
@@ -786,8 +804,9 @@ async fn connect(client: &mut UnixStream, ctx: &Ctx, leftover: Vec<u8>, host: St
 /// bytes copied to the upstream and to the client after the leftover. Generic over the two streams
 /// so the positive path is unit-tested over `tokio::io::duplex` pairs.
 ///
-/// A tunnel that carries no byte for [`TUNNEL_IDLE`], or stays open for
-/// [`TUNNEL_LIFETIME`], ends with a `TimedOut` error (WR-02).
+/// A tunnel that carries no byte in either direction for [`TUNNEL_IDLE`], or stays open
+/// for [`TUNNEL_LIFETIME`], ends with a `TimedOut` error (WR-02). One busy direction
+/// keeps it open, also after the other one was closed.
 pub async fn tunnel<C, U>(
     client: &mut C,
     upstream: &mut U,
@@ -816,7 +835,7 @@ where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let both = async {
+    let pumped = async {
         if !leftover.is_empty() {
             tokio::time::timeout(idle, upstream.write_all(leftover))
                 .await
@@ -824,20 +843,64 @@ where
         }
         let (mut client_read, mut client_write) = tokio::io::split(client);
         let (mut up_read, mut up_write) = tokio::io::split(upstream);
-        tokio::try_join!(
-            pump(&mut client_read, &mut up_write, idle),
-            pump(&mut up_read, &mut client_write, idle)
-        )
+        let activity = Activity::new();
+        let both = async {
+            tokio::try_join!(
+                pump(&mut client_read, &mut up_write, &activity),
+                pump(&mut up_read, &mut client_write, &activity)
+            )
+        };
+        tokio::select! {
+            biased;
+            result = both => result,
+            () = activity.quiet_for(idle) => Err(timed_out("the tunnel was idle")),
+        }
     };
-    match tokio::time::timeout(lifetime, both).await {
+    match tokio::time::timeout(lifetime, pumped).await {
         Ok(result) => result,
         Err(_) => Err(timed_out("the tunnel reached its lifetime")),
     }
 }
 
+/// When a tunnel last moved a byte, in either direction. The two pumps share it, so a
+/// direction with nothing to say does not end a transfer in the other one.
+struct Activity {
+    start: tokio::time::Instant,
+    /// Milliseconds from `start` to the last byte moved.
+    last_ms: AtomicU64,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Activity {
+            start: tokio::time::Instant::now(),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// A byte moved just now.
+    fn mark(&self) {
+        let ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Return once no byte has moved for `idle`.
+    async fn quiet_for(&self, idle: Duration) {
+        loop {
+            let last = self.start + Duration::from_millis(self.last_ms.load(Ordering::Relaxed));
+            let limit = last + idle;
+            if tokio::time::Instant::now() >= limit {
+                return;
+            }
+            tokio::time::sleep_until(limit).await;
+        }
+    }
+}
+
 /// Copy `from` to `to` until `from` ends, then shut `to` down (a half-close, as
-/// `copy_bidirectional` does). No read or write waits longer than `idle`.
-async fn pump<R, W>(from: &mut R, to: &mut W, idle: Duration) -> io::Result<u64>
+/// `copy_bidirectional` does). Every read and write that moves a byte is marked in
+/// `activity`; the pump has no limit of its own.
+async fn pump<R, W>(from: &mut R, to: &mut W, activity: &Activity) -> io::Result<u64>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -845,19 +908,23 @@ where
     let mut buf = [0u8; 16 * 1024];
     let mut total = 0u64;
     loop {
-        let n = tokio::time::timeout(idle, from.read(&mut buf))
-            .await
-            .map_err(|_| timed_out("the tunnel was idle"))??;
+        let n = from.read(&mut buf).await?;
         if n == 0 {
-            let _ = tokio::time::timeout(idle, to.shutdown()).await;
+            let _ = to.shutdown().await;
             return Ok(total);
         }
-        tokio::time::timeout(idle, async {
-            to.write_all(&buf[..n]).await?;
-            to.flush().await
-        })
-        .await
-        .map_err(|_| timed_out("the tunnel stalled"))??;
+        activity.mark();
+        // Not `write_all`: a slow reader that takes a part of the buffer is not idle.
+        let mut rest = &buf[..n];
+        while !rest.is_empty() {
+            let written = to.write(rest).await?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            activity.mark();
+            rest = &rest[written..];
+        }
+        to.flush().await?;
         total += n as u64;
     }
 }
@@ -918,6 +985,31 @@ mod tests {
         pump.await.expect("join").expect("a clean close");
     }
 
+    #[tokio::test]
+    async fn a_request_the_upstream_does_not_take_is_refused_in_time() {
+        let request = [b'x'; 256];
+        let limit = Duration::from_millis(50);
+
+        let (mut up, _unread) = duplex(64);
+        let refused = send_request(&mut up, &request, limit).await;
+        assert_eq!(refused.map_err(|(status, _)| status), Err(504));
+
+        let (mut up, far) = duplex(64);
+        drop(far);
+        let refused = send_request(&mut up, &request, limit).await;
+        assert_eq!(refused.map_err(|(status, _)| status), Err(502));
+
+        let (mut up, mut far) = duplex(64);
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            far.read_to_end(&mut got).await.map(|_| got)
+        });
+        let sent = send_request(&mut up, &request, Duration::from_secs(60)).await;
+        drop(up);
+        assert_eq!(sent, Ok(()));
+        assert_eq!(reader.await.expect("join").expect("read"), request);
+    }
+
     #[test]
     fn a_body_reserves_a_weighted_share_of_the_budget() {
         use policy::Framing;
@@ -945,6 +1037,75 @@ mod tests {
         .await
         .expect_err("idle");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// A download: the client is silent after its request, for longer than the idle limit.
+    #[tokio::test]
+    async fn a_one_way_transfer_outlives_the_idle_limit() {
+        let (mut client_end, mut client_far) = duplex(64);
+        let (mut up_end, mut up_far) = duplex(64);
+        let pump = tokio::spawn(async move {
+            tunnel_within(
+                &mut client_end,
+                &mut up_end,
+                b"",
+                Duration::from_millis(500),
+                Duration::from_secs(60),
+            )
+            .await
+        });
+        let feeder = tokio::spawn(async move {
+            for _ in 0..30 {
+                if up_far.write_all(b"x").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            up_far
+        });
+        let mut got = [0u8; 30];
+        let read = client_far.read_exact(&mut got).await;
+        drop(client_far);
+        drop(feeder.await.expect("join"));
+        let ended = pump.await.expect("join");
+        assert_eq!(ended.expect("a clean end"), (0, 30));
+        read.expect("every byte arrives");
+    }
+
+    #[tokio::test]
+    async fn a_half_closed_tunnel_keeps_its_open_direction_and_its_idle_limit() {
+        let (mut client_end, mut client_far) = duplex(64);
+        let (mut up_end, mut up_far) = duplex(64);
+        let pump = tokio::spawn(async move {
+            tunnel_within(
+                &mut client_end,
+                &mut up_end,
+                b"",
+                Duration::from_millis(500),
+                Duration::from_secs(60),
+            )
+            .await
+        });
+        client_far.shutdown().await.expect("half-close");
+        let feeder = tokio::spawn(async move {
+            for _ in 0..20 {
+                if up_far.write_all(b"x").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            up_far
+        });
+        let mut got = [0u8; 20];
+        client_far
+            .read_exact(&mut got)
+            .await
+            .expect("the open direction goes on");
+        // Held open and quiet: only the idle limit can end the tunnel now.
+        let _up_far = feeder.await.expect("join");
+        let err = pump.await.expect("join").expect_err("idle");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("idle"), "{err}");
     }
 
     #[tokio::test]

@@ -128,7 +128,8 @@ pub const PROTECTIONS: [&str; 8] = [
 /// `driver launch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LauncherError {
-    /// The run id or the run directory is not acceptable (T-28-04).
+    /// The run id or the run directory is not acceptable (T-28-04), or the project's
+    /// git directory lies outside the project, where a sandboxed driver cannot use it.
     InvalidRun { detail: String },
     /// Another live launcher or `driverctl serve` holds the run lock (D-07).
     Locked { detail: String },

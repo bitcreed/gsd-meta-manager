@@ -24,7 +24,8 @@ use std::time::Duration;
 use gsd_meta_manager::driver::lock::{probe_at, run_lock_path, LockProbe};
 use gsd_meta_manager::state_reader::driver_frontmatter::read_driver_run;
 use launcher_support::{
-    wait_until, write_executable, Fixture, RUN_ID, WAITING_SCENARIO, WELL_MANNERED_SCENARIO,
+    wait_until, write_executable, Fixture, DEADLINE, RUN_ID, WAITING_SCENARIO,
+    WELL_MANNERED_SCENARIO,
 };
 
 fn stderr(out: &std::process::Output) -> String {
@@ -141,6 +142,39 @@ fn launch_refuses_when_the_user_manager_is_offline() {
         "names the user manager: {err}"
     );
     assert!(err.contains("--unsandboxed"), "{err}");
+}
+
+/// A submodule checkout: the project's `.git` is a file that names a folder outside it.
+/// The sandbox shows the driver only the project, so git would fail on every command.
+#[test]
+fn a_project_whose_git_directory_lies_outside_is_refused_unless_unsandboxed() {
+    let fx = Fixture::new();
+    fx.write_scenario(WELL_MANNERED_SCENARIO);
+    let git_dir = fx.scratch.path().join("super.git/modules/p28");
+    fs::create_dir_all(&git_dir).unwrap();
+    fs::write(
+        fx.project().join(".git"),
+        format!("gitdir: {}\n", git_dir.display()),
+    )
+    .unwrap();
+    let before = snapshot(&fx.run_dir);
+
+    for out in [
+        fx.launch(&[]),
+        fx.launch_command_raw(launcher_support::ALIAS, RUN_ID, &[])
+            .output()
+            .expect("spawn"),
+    ] {
+        assert_refused_cleanly(&fx, &before, &out);
+        let err = stderr(&out);
+        assert!(err.contains("git directory"), "names the reason: {err}");
+        assert!(err.contains("clone"), "names the way out: {err}");
+        assert_eq!(fx.shim_log(), "", "no probe was started");
+    }
+
+    let out = fx.launch(&["--unsandboxed"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(fx.log().contains("RUN | launch | n=1 | mode=degraded"));
 }
 
 #[test]
@@ -405,6 +439,40 @@ while :; do sleep 1; done
         "a SIGTERM-proof driver survived the escalation"
     );
     assert_eq!(fx.state_json()["status_reason"], "stop:user");
+}
+
+/// An unsandboxed driver outlives its launcher and has no scope, so nothing can stop it
+/// or ask after it. `driver stop` says so instead of calling the run ended.
+#[test]
+fn stop_of_an_unsandboxed_run_without_a_launcher_says_the_agent_may_still_work() {
+    let fx = Fixture::new();
+    fx.write_scenario(&format!(
+        "echo $$ > \"$FAKE_CLAUDE_DIR/leader.pid\"\n{WAITING_SCENARIO}"
+    ));
+    let mut launcher = fx.spawn_launch(&["--unsandboxed"]);
+    fx.wait_for_driver(&mut launcher);
+    let driver = pid_file(&fx, "leader.pid").expect("the driver wrote its pid");
+    launcher.kill().expect("SIGKILL the launcher");
+    launcher.wait().expect("reap the launcher");
+    let state_before = fs::read(fx.run_dir.join("state.json")).unwrap();
+
+    let stop = fx.stop_command(RUN_ID, &[]).output();
+    let state_after = fs::read(fx.run_dir.join("state.json"));
+    let outlived = alive(driver);
+    // The driver polls for the release file, so the fixture's folder must stay until the
+    // driver has ended.
+    fx.release();
+    let ended = wait_until(DEADLINE, || !alive(driver));
+
+    assert!(ended, "the released driver ends");
+    assert!(outlived, "the driver outlived its launcher and the stop");
+    let stop = stop.expect("driver stop");
+    let said = stdout(&stop);
+    assert_eq!(stop.status.code(), Some(1), "{said}{}", stderr(&stop));
+    assert!(said.contains("unsandboxed"), "{said}");
+    assert!(said.contains("by hand"), "{said}");
+    assert!(!said.contains("not running"), "{said}");
+    assert_eq!(state_after.unwrap(), state_before, "nothing was recorded");
 }
 
 #[test]
