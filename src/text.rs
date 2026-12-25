@@ -1777,10 +1777,10 @@ mod tests {
     /// belongs to the same call.
     ///
     /// Deliberately NOT a method-chain follower. A rule that chased `.method()`
-    /// onto the next line would join
-    /// `Command::new("/bin/sh")` in `driver::liveness`'s test fixture to the
-    /// `.args([.., &format!(..)])` three lines below it and report a fixture
-    /// that spawns a FIXED command — a false positive on correct code.
+    /// onto the next line would join a `Command::new("/bin/sh")` to an
+    /// `.args(["-c", "<fixed program>", &format!(..)])` later in the same chain and
+    /// report a call that runs a FIXED program, with the interpolated value only as an
+    /// argument of it — a false positive on correct code.
     ///
     /// The price is paid, and it is stated as the **method-chain residual** in
     /// [`no_executable_line_under_src_hands_an_interpreter_an_interpolated_program`]'s
@@ -1966,10 +1966,10 @@ mod tests {
     ///    name sits on a line with balanced delimiters and whose interpolation
     ///    sits on a later chained call is never joined to it and is invisible.
     ///    **Under-detection, silent.** The price is paid on purpose: a
-    ///    chain-follower would join `Command::new("/bin/sh")` in
-    ///    `driver::liveness`'s fixture to an unrelated `.args([.., &format!(..)])`
-    ///    three lines below and report correct code — and a census that cries
-    ///    wolf is a census the next author deletes.
+    ///    chain-follower would join a `Command::new("/bin/sh")` that runs a fixed
+    ///    program to a later `.args([.., &format!(..)])` of the same chain and report
+    ///    correct code — and a census that cries wolf is a census the next author
+    ///    deletes.
     /// 5. **Four of five string-building forms are unseen.**
     ///    [`interpolates_into_a_string`] looks for five substrings; a string
     ///    built by `concat!`, `join`, an owned `+`, a `replace` or an owned
@@ -2235,9 +2235,8 @@ mod tests {
     /// census would be a ban on a word rather than a check on a construction,
     /// and the next author would work around it by renaming the binary.
     ///
-    /// The in-tree fixture is `src/driver/liveness.rs:414`,
-    /// `std::process::Command::new("/bin/sh")` with `.args(["-c", "sleep 300;
-    /// :", ..])` — a real spawn of a real interpreter with a fixed program,
+    /// The example is a chained `std::process::Command::new("/bin/sh")` with
+    /// `.args(["-c", "sleep 300; :", ..])`: a real interpreter with a fixed program,
     /// which the census leaves alone. Both directions are driven through the
     /// same predicates the live census consumes: the fixed form is silent, and
     /// the same line with an interpolation added is reported.

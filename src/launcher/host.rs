@@ -80,7 +80,7 @@ pub use super::{
 /// [`decide`]`(_, false)` always refuses and [`Posture::BwrapScope`] is unreachable
 /// by construction: `decide` is the only producer of a [`Posture`]. A const rather
 /// than a `cfg` block, so both arms are compiled (and the off-platform one tested)
-/// on Linux, like `LIVENESS_SUPPORTED` in `driver::liveness`.
+/// on Linux.
 pub const SANDBOX_SUPPORTED: bool = cfg!(target_os = "linux");
 
 /// The sandbox pieces [`detect`] reports missing on a host that cannot sandbox at

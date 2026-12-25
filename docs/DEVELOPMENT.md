@@ -229,7 +229,7 @@ src/
   driver_cli.rs, driverctl_cli.rs, task_cli.rs, taskctl_cli.rs, next_cli.rs
                        -- handlers for the driver / driverctl / task / taskctl / next subcommands
   agents/              -- agent, worktree and workstream discovery for the Agents view
-  driver/              -- driver router, direction, steering, liveness, locking, rate limits
+  driver/              -- driver router, direction, steering, locking, rate limits
   driverctl/           -- driver control channel (store, serve, protocol, stop guard)
   driver_templates/    -- DIRECTION.md / LOG.md templates and lint
   envelope/            -- credential-shape scan and evidence ledger

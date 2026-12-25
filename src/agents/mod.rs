@@ -35,9 +35,8 @@
 //! logic over data. Liveness is classified here, once, by
 //! [`classify_observed`] ([`classify_liveness`] is its mtime-only form).
 //!
-//! [`AgentLiveness`] is **not** the driver's `crate::driver::liveness::Liveness`
-//! (which answers "is this pid our driver"). Never glob-import one beside the
-//! other.
+//! [`AgentLiveness`] says nothing about a driver run: whether one is alive is
+//! answered by the probe of its run lock (`crate::driver::lock::LockProbe`).
 
 pub mod adapters;
 pub mod fixers;
@@ -66,8 +65,7 @@ use crate::text::Untrusted;
 /// What the core concluded about one agent from its adapter's facts.
 ///
 /// `Unknown` means "nothing was established" — no adapter data, or no activity
-/// timestamp — and is never a synonym for dead or stalled (the doctrine
-/// `src/driver/liveness.rs` states for its own `Unknown`).
+/// timestamp — and is never a synonym for dead or stalled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentLiveness {
     /// Activity within [`LIVE_SECS`].
