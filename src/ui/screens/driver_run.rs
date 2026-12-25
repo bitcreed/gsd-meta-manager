@@ -339,7 +339,7 @@ pub fn is_live(derived: &DerivedStatus) -> bool {
 /// Where a heartbeat stamp came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeartbeatSource {
-    /// The `last_heartbeat` of the `connected[]` entry with `role: driver`.
+    /// The `last_heartbeat` of the current launch's driver ([`latest_driver`]).
     Driver,
     /// The newest `last_heartbeat` of any connection: the launcher's own, which is
     /// all there is until the driver's first heartbeat lands (the store records the
@@ -347,17 +347,19 @@ pub enum HeartbeatSource {
     LauncherStart,
 }
 
-/// The heartbeat stamp to age: the `role: driver` entry's `last_heartbeat`, else the
+/// The driver connection of the current launch: the last entry with `role: driver`.
+/// `connected[]` is in launch order, and the drivers of earlier launches stay in it for
+/// display only, so an earlier entry never speaks for the run.
+pub(super) fn latest_driver(fm: &DriverFrontmatter) -> Option<&Connection> {
+    fm.connected.iter().rev().find(|c| c.role == "driver")
+}
+
+/// The heartbeat stamp to age: the `last_heartbeat` of the [`latest_driver`], else the
 /// newest stamp among all connections, tagged [`HeartbeatSource::LauncherStart`].
 /// `None` when no connection carries a stamp. "Newest" compares parsed instants; a
 /// stamp that does not parse ranks below any that does.
 pub fn heartbeat_source(fm: &DriverFrontmatter) -> Option<(String, HeartbeatSource)> {
-    if let Some(stamp) = fm
-        .connected
-        .iter()
-        .find(|c| c.role == "driver")
-        .and_then(|c| c.last_heartbeat.as_deref())
-    {
+    if let Some(stamp) = latest_driver(fm).and_then(|c| c.last_heartbeat.as_deref()) {
         return Some((stamp.to_owned(), HeartbeatSource::Driver));
     }
     let rank = |stamp: &str| crate::driverctl::log::epoch_seconds(stamp).unwrap_or(f64::MIN);
@@ -4550,6 +4552,49 @@ mod tests {
             fm.connected.clear();
         });
         assert_eq!(heartbeat_source(&e.unwrap().frontmatter), None);
+    }
+
+    /// The connections of a run after its second launch: the first launch's driver, kept
+    /// as `lost`, then the launcher and the driver of the current one.
+    fn relaunched(id: &str, lost: &str, launcher: &str, driver: Option<&str>) -> DriverRunEntry {
+        let conn = |role: &str, state: &str, stamp: Option<&str>| Connection {
+            role: role.to_owned(),
+            state: state.to_owned(),
+            last_heartbeat: stamp.map(str::to_owned),
+            ..Default::default()
+        };
+        entry_edit(id, running(), |fm| {
+            fm.connected = vec![
+                conn("driver", "lost", Some(lost)),
+                conn("launcher", "connected", Some(launcher)),
+                conn("driver", "connected", driver),
+            ];
+        })
+    }
+
+    #[test]
+    fn the_heartbeat_is_the_latest_drivers_not_a_retained_ones() {
+        let now = SystemTime::now();
+        let (lost, launcher, fresh) = (stamp_ago(7200), stamp_ago(900), stamp_ago(1));
+        let run = relaunched("20261020-a", &lost, &launcher, Some(&fresh));
+        let fm = &run.1.as_ref().expect("readable").frontmatter;
+        assert_eq!(
+            heartbeat_source(fm),
+            Some((fresh, HeartbeatSource::Driver)),
+            "the retained driver of an earlier launch does not speak for this one"
+        );
+        assert_eq!(status_cell_at(&run, now).detail_word, "running");
+        let marker = launcher_marker(std::slice::from_ref(&run), now);
+        assert_eq!(marker.class, Some(MarkerClass::Driven));
+        assert!(!marker.needs_attention());
+
+        // The current driver has not beaten yet: the launcher's start stands in.
+        let launcher = stamp_ago(2);
+        let run = relaunched("20261020-a", &lost, &launcher, None);
+        assert_eq!(
+            heartbeat_source(&run.1.expect("readable").frontmatter),
+            Some((launcher, HeartbeatSource::LauncherStart))
+        );
     }
 
     fn rendered_rows(entry: DriverRunEntry, width: u16, height: u16) -> Vec<String> {

@@ -243,7 +243,7 @@ fn model_name_ok(model: &str) -> bool {
 
 /// The form for relaunching the run whose frontmatter is `fm` (D-21).
 ///
-/// The caps come from `caps.*.limit` and the model from the driver connection. Each
+/// The caps come from `caps.*.limit` and the model from the latest driver connection. Each
 /// recorded number is re-judged by clap's own parser, so a forged `limit: 1e308` or a
 /// negative one falls back to the default instead of reaching the form. The spend
 /// ceiling and the loop mode are not recorded on the run (the connection's `mode` is
@@ -262,10 +262,7 @@ pub fn relaunch_prefill(fm: &DriverFrontmatter) -> LaunchForm {
         minutes_used_up: false,
         minutes_used: 0.0,
     };
-    if let Some(model) = fm
-        .connected
-        .iter()
-        .find(|c| c.role == "driver")
+    if let Some(model) = super::driver_run::latest_driver(fm)
         .and_then(|c| c.model.as_deref())
         .filter(|m| model_name_ok(m))
     {
@@ -1734,6 +1731,21 @@ mod tests {
         assert_eq!(form.args.max_budget_usd, 10.0);
         assert_eq!(form.args.loop_mode, DriverLoopMode::Loop);
         assert!(!form.minutes_used_up, "9.1 of 90 is not used up");
+    }
+
+    #[test]
+    fn launcher_launch_prefill_takes_the_model_of_the_latest_driver() {
+        let mut fm = fm();
+        let mut current = fm
+            .connected
+            .iter()
+            .find(|c| c.role == "driver")
+            .expect("the fixture has a driver")
+            .clone();
+        assert_eq!(current.model.as_deref(), Some("opus"));
+        current.model = Some("sonnet".to_string());
+        fm.connected.push(current);
+        assert_eq!(relaunch_prefill(&fm).args.model, "sonnet");
     }
 
     #[test]
