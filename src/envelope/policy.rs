@@ -14,7 +14,7 @@
 //! tokenizer and everything that judged a shell command line went with the
 //! Phase 19 guard.
 
-use crate::config::{CredentialSource, DriverOptIn};
+use crate::config::DriverOptIn;
 
 /// The reserved push namespace root (D-05).
 ///
@@ -40,7 +40,7 @@ pub const REASON_SECRET_DETECTED: &str = "secret_detected";
 /// D-24's park reason for a PR attempt beyond the configured cap (SAFE-06).
 pub const REASON_PR_CAP_EXCEEDED: &str = "pr_cap_exceeded";
 
-/// The namespace an alias gets when the project configures none.
+/// The namespace every push of an alias's runs uses.
 ///
 /// Always a prefix, always ending in `/`: see [`validate_namespace`] for why the
 /// trailing slash is load-bearing rather than cosmetic.
@@ -48,7 +48,8 @@ pub fn default_namespace(alias: &str) -> String {
     format!("{DEFAULT_NAMESPACE_ROOT}{alias}/")
 }
 
-/// A configured namespace, or `None` if its shape would weaken the control.
+/// `candidate`, or `None` if its shape would weaken the control. The push step holds
+/// the namespace it is about to use against these rules.
 ///
 /// D-05's rules, each of which exists to refuse a specific way of accidentally
 /// disabling the boundary:
@@ -60,14 +61,12 @@ pub fn default_namespace(alias: &str) -> String {
 ///   segment the whole scheme is built on;
 /// - **the first segment below `refs/heads/` is not `main`, `master` or
 ///   `HEAD`** — the branches the envelope exists to protect;
-/// - **it ends in `/`** — so it is a *prefix* and not one branch. Without this,
-///   a user configuring `refs/heads/` would silently allow every branch, which
-///   is disabling the control by typo.
+/// - **it ends in `/`** — so it is a *prefix* and not one branch, and
+///   `refs/heads/gsd-auto/demo` cannot cover `refs/heads/gsd-auto/demo-2/x`.
 ///
 /// Returns the candidate unchanged on success. It deliberately does **not**
 /// normalise: a namespace that has to be repaired before it is usable is a
-/// namespace whose written form differs from its effect, and the whole point of
-/// the shape rules is that what the user typed is what applies.
+/// namespace whose written form differs from its effect.
 pub fn validate_namespace(candidate: &str) -> Option<String> {
     let below = candidate.strip_prefix(REFS_HEADS)?;
     if !below.ends_with('/') {
@@ -177,7 +176,7 @@ pub const DEFAULT_PR_CAP_PER_24H: u32 = 3;
 /// [`DEFAULT_PR_CAP_PER_24H`], and for the same recorded reason.
 pub const DEFAULT_PR_CAP_PER_RUN: u32 = 1;
 
-/// Every envelope setting for one alias, with every default already decided.
+/// The pull-request caps of one project, with every default already decided.
 ///
 /// **`Default` is deliberately NOT derived**, following the lesson
 /// `config.rs:109-117` records for `Preferences::driver_max_concurrent`: a
@@ -187,54 +186,20 @@ pub const DEFAULT_PR_CAP_PER_RUN: u32 = 1;
 /// [`EnvelopePolicy::resolve`] is the only place they are applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvelopePolicy {
-    /// The validated namespace every push from this alias must sit under.
-    pub namespace: String,
     /// PRs allowed in a rolling 24 hours.
     pub pr_cap_per_24h: u32,
     /// PRs allowed in a single run.
     pub pr_cap_per_run: u32,
-    /// Where the run's credential comes from, or `None` for **no credential**,
-    /// which is the default and means every push fails closed (D-18).
-    pub credential: Option<CredentialSource>,
 }
 
 impl EnvelopePolicy {
     /// Resolve one project's envelope settings — **the only place an envelope
-    /// default is decided** (D-30).
-    ///
-    /// That is the whole point of the function existing: with four
-    /// `Option` fields and three consumers, a default applied at the point of
-    /// use is a default applied differently at each point of use, and the first
-    /// symptom is a run confined to a namespace the preview did not show.
-    ///
-    /// **An invalid configured namespace degrades to the safe default and
-    /// warns; it never widens the control.** A user who types `refs/heads/` has
-    /// written something that would allow every branch, and honouring it would
-    /// be disabling the boundary by typo. Falling back is the only direction to
-    /// be wrong in, and the warning is what keeps the fallback from being
-    /// silent.
-    pub fn resolve(alias: &str, opt_in: &DriverOptIn) -> EnvelopePolicy {
-        let namespace = match opt_in.branch_namespace.as_deref() {
-            Some(configured) => match validate_namespace(configured) {
-                Some(valid) => valid,
-                None => {
-                    tracing::warn!(
-                        alias,
-                        configured,
-                        "the configured branch namespace fails the shape rules that keep it a \
-                         boundary, so the default applies instead",
-                    );
-                    default_namespace(alias)
-                }
-            },
-            None => default_namespace(alias),
-        };
-
+    /// default is decided** (D-30): a default applied at each point of use is a
+    /// default that can differ between them.
+    pub fn resolve(opt_in: &DriverOptIn) -> EnvelopePolicy {
         EnvelopePolicy {
-            namespace,
             pr_cap_per_24h: opt_in.pr_cap_per_24h.unwrap_or(DEFAULT_PR_CAP_PER_24H),
             pr_cap_per_run: opt_in.pr_cap_per_run.unwrap_or(DEFAULT_PR_CAP_PER_RUN),
-            credential: opt_in.credential.clone(),
         }
     }
 }
@@ -262,21 +227,15 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfigured_project_resolves_to_the_default_namespace_and_the_default_caps() {
-        let policy = EnvelopePolicy::resolve("demo", &bare_opt_in());
+    fn an_unconfigured_project_resolves_to_the_default_caps() {
+        let policy = EnvelopePolicy::resolve(&bare_opt_in());
 
-        assert_eq!(policy.namespace, "refs/heads/gsd-auto/demo/");
         assert_eq!(
             policy.pr_cap_per_24h, DEFAULT_PR_CAP_PER_24H,
             "a derived `Default` would make this 0, which means no PR may ever be opened \
              (config.rs:109-117's lesson, applied to a cap)"
         );
         assert_eq!(policy.pr_cap_per_run, DEFAULT_PR_CAP_PER_RUN);
-        assert!(
-            policy.credential.is_none(),
-            "no credential is the default, and it must never resolve to the user's ambient \
-             one — SAFE-05 names that substitution as the failure"
-        );
     }
 
     #[test]
@@ -284,7 +243,7 @@ mod tests {
         // The two arms `driver_max_concurrent_defaults_to_one_from_default_and_from_empty_json`
         // established: the struct path and the JSON path can disagree, and only
         // exercising both catches it.
-        let from_none = EnvelopePolicy::resolve("demo", &bare_opt_in());
+        let from_none = EnvelopePolicy::resolve(&bare_opt_in());
         assert_eq!(from_none.pr_cap_per_24h, 3);
         assert_eq!(from_none.pr_cap_per_run, 1);
 
@@ -292,49 +251,13 @@ mod tests {
             r#"{"opted_in_at":"2026-08-18T00:00:00Z","claude_md_digest":null}"#,
         )
         .expect("a pre-Phase-19 opt-in record must still deserialise");
-        let from_absent_key = EnvelopePolicy::resolve("demo", &from_json);
+        let from_absent_key = EnvelopePolicy::resolve(&from_json);
         assert_eq!(
             from_absent_key.pr_cap_per_24h, 3,
             "an absent key and an explicit `None` must resolve identically, or an old config \
              silently gets a different cap from a new one"
         );
         assert_eq!(from_absent_key.pr_cap_per_run, 1);
-    }
-
-    #[test]
-    fn an_invalid_configured_namespace_falls_back_to_the_default_rather_than_widening() {
-        for hostile in [
-            "refs/heads/",
-            "refs/heads/main/",
-            "refs/heads/x/",
-            "gsd-auto/demo/",
-            "refs/heads/gsd-auto/demo",
-        ] {
-            let opt_in = DriverOptIn {
-                branch_namespace: Some(hostile.to_string()),
-                ..bare_opt_in()
-            };
-            assert_eq!(
-                EnvelopePolicy::resolve("demo", &opt_in).namespace,
-                "refs/heads/gsd-auto/demo/",
-                "a configured namespace that fails the shape rules must degrade to the \
-                 default; honouring {hostile:?} would disable the boundary by typo"
-            );
-        }
-    }
-
-    #[test]
-    fn a_valid_configured_namespace_is_honoured_verbatim() {
-        let opt_in = DriverOptIn {
-            branch_namespace: Some("refs/heads/bots/nightly/".to_string()),
-            ..bare_opt_in()
-        };
-        assert_eq!(
-            EnvelopePolicy::resolve("demo", &opt_in).namespace,
-            "refs/heads/bots/nightly/",
-            "a namespace that passes the shape rules applies exactly as written — the \
-             validator deliberately does not normalise"
-        );
     }
 
     #[test]

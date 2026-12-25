@@ -162,17 +162,15 @@ pub struct PushContext {
 
 // ---------------------------------------------------------------- pure helpers
 
-/// The envelope settings the push step runs under: the project's opt-in resolved
-/// (D-30) when it has one, else the defaults with no credential. Only the PR caps
-/// are read from it; the destination is always the run's own branch.
-pub fn policy_for(alias: &str, opt_in: Option<&DriverOptIn>) -> EnvelopePolicy {
+/// The PR caps the push step runs under: the project's opt-in resolved (D-30) when it
+/// has one, else the defaults. The destination is always the run's own branch, and
+/// `git push` uses the host's own credentials.
+pub fn policy_for(opt_in: Option<&DriverOptIn>) -> EnvelopePolicy {
     match opt_in {
-        Some(opt_in) => EnvelopePolicy::resolve(alias, opt_in),
+        Some(opt_in) => EnvelopePolicy::resolve(opt_in),
         None => EnvelopePolicy {
-            namespace: default_namespace(alias),
             pr_cap_per_24h: DEFAULT_PR_CAP_PER_24H,
             pr_cap_per_run: DEFAULT_PR_CAP_PER_RUN,
-            credential: None,
         },
     }
 }

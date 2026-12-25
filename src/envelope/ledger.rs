@@ -626,10 +626,8 @@ mod tests {
 
     fn policy(cap_24h: u32, cap_run: u32) -> EnvelopePolicy {
         EnvelopePolicy {
-            namespace: "refs/heads/gsd-auto/alpha/".to_string(),
             pr_cap_per_24h: cap_24h,
             pr_cap_per_run: cap_run,
-            credential: None,
         }
     }
 

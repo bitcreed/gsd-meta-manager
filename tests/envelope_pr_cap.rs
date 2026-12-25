@@ -33,17 +33,14 @@ const ALIAS: &str = "alpha";
 /// file.
 const LEDGER_SOURCE: &str = include_str!("../src/envelope/ledger.rs");
 
-/// The policy a fixture wants: only the two caps vary.
+/// The policy a fixture wants.
 ///
 /// Built as a literal rather than resolved from a registry file, because the caps
-/// are what the ledger is handed. The namespace is the real default so the
-/// fixture does not invent a shape.
+/// are what the ledger is handed.
 fn policy_with_caps(cap_24h: u32, cap_run: u32) -> policy::EnvelopePolicy {
     policy::EnvelopePolicy {
-        namespace: policy::default_namespace(ALIAS),
         pr_cap_per_24h: cap_24h,
         pr_cap_per_run: cap_run,
-        credential: None,
     }
 }
 

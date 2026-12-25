@@ -340,7 +340,7 @@ pub fn launch_options_for(
         },
         unsandboxed: args.unsandboxed,
         open_pr,
-        pr_policy: policy_for(alias, opt_in),
+        pr_policy: policy_for(opt_in),
         egress_allow,
     }
 }

@@ -293,7 +293,6 @@ fn launch_main(args: &LaunchArgs, config: Option<PathBuf>) -> i32 {
         }
     };
     let pr_policy = policy_for(
-        &alias,
         registry
             .projects
             .get(&alias)
@@ -530,7 +529,7 @@ fn push_main(target: &str, run_id: &str, ack_planted: bool, config: Option<PathB
         .and_then(|p| p.driver_opt_in.as_ref());
     let ctx = PushContext {
         project,
-        policy: policy_for(&alias, opt_in),
+        policy: policy_for(opt_in),
         alias,
         run_id: run_id.to_owned(),
         driver_root,
