@@ -2187,14 +2187,17 @@ mod tests {
         Producer,
         /// It READS a `claude` argv — this parser and its own arms.
         Consumer,
-        /// A same-spelled token that is not a `claude` option at all.
+        /// A same-spelled token that is not a `claude` option at all, such as the
+        /// `-r` of `git diff-tree`. No site needs it today; it stays for the reason
+        /// given at [`Self::Excluded`].
+        #[allow(dead_code)]
         NotClaude,
         /// In scope for the needle, out of scope for the invariant, with a
         /// reason and a DIRECTION.
         ///
         /// **Deliberately unconstructed today, and kept anyway.** No site in
-        /// this tree needs it: the three measured files are one producer, one
-        /// consumer and one same-spelled non-`claude` flag. It stays because
+        /// this tree needs it: the two measured files are one producer and one
+        /// consumer. It stays because
         /// the vocabulary is the census's contract — the next adjudicator who
         /// meets a genuine exclusion must be able to say so, and a vocabulary
         /// missing the honest answer is a vocabulary that gets a site filed
@@ -2217,7 +2220,7 @@ mod tests {
     /// rewritten option-shaped-successor test spells more option literals.
     /// Quick 261028-n0w re-measured `src/ui/screens/detail.rs` from 6 to 7: the
     /// `--session-id` wire-form rows' test-local option-name constant.
-    const CLAUDE_ARGV_SITES: [(&str, usize, SiteDisposition, &str); 3] = [
+    const CLAUDE_ARGV_SITES: [(&str, usize, SiteDisposition, &str); 2] = [
         (
             "src/session_detector.rs",
             31,
@@ -2225,16 +2228,6 @@ mod tests {
             "this file is the CONSUMER: the option constants themselves plus \
              the parser arms that pin which shapes carry an id. It builds no \
              argv for anything to execute.",
-        ),
-        (
-            "src/state_reader/git_ops.rs",
-            1,
-            SiteDisposition::NotClaude,
-            "its `-r` is `git diff-tree`'s RECURSIVE flag, on a `git` argv. It \
-             names no `claude` option, and it is kept in this table rather than \
-             filtered out of the needle because a false positive that has to be \
-             adjudicated is proof the needle matches more than what it was \
-             aimed at.",
         ),
         (
             "src/ui/screens/detail.rs",
