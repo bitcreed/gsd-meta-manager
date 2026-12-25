@@ -60,25 +60,28 @@ pub(super) fn leave(ctx: &mut AppContext) -> ScreenAction {
 
 const COMPLETE: Job = Job::read("complete path").one_at_a_time("Still completing the path");
 
-/// `Tab` in a path field: complete `ctx.input_buffer`, or say how many paths match.
+/// `Tab` in a path field: complete `ctx.input_buffer` as far as it is certain, and say how
+/// many folders match when it is more than one.
 pub(super) fn complete_path(ctx: &mut AppContext) -> ScreenAction {
     let typed = ctx.input_buffer.clone();
     let screens = ctx.background.screen_changes();
     ctx.run_in_background(COMPLETE, move || {
-        let mut completions = project_creator::tab_complete_path(&typed);
+        let completion = project_creator::tab_complete_path(&typed);
         Box::new(move |ctx| {
             // Typed on or left: the answer is for another text.
             let same_screen = ctx.background.screen_changes() == screens;
             if !same_screen || ctx.input_buffer != typed {
                 return ScreenAction::None;
             }
-            match completions.len() {
-                0 => ScreenAction::None,
-                1 => {
-                    ctx.input_buffer = completions.remove(0);
-                    ctx.needs_redraw = true;
-                    ScreenAction::None
-                }
+            let Some(completion) = completion else {
+                return ScreenAction::None;
+            };
+            if ctx.input_buffer != completion.text {
+                ctx.input_buffer = completion.text;
+                ctx.needs_redraw = true;
+            }
+            match completion.matches {
+                0 | 1 => ScreenAction::None,
                 n => ScreenAction::SetStatusMessage(format!("{n} matches")),
             }
         })
@@ -201,6 +204,33 @@ mod tests {
         ] {
             let expected = ("one two".to_owned(), false);
             assert_eq!(edited("one two", code, modifiers), expected, "{code:?}");
+        }
+    }
+
+    /// Both path fields call this. Without an event channel the job runs at once.
+    #[test]
+    fn tab_fills_in_what_is_certain_and_counts_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["project-a", "project-b", "project-c", "solo"] {
+            std::fs::create_dir(tmp.path().join(name)).unwrap();
+        }
+        std::fs::write(tmp.path().join("solo.txt"), "").unwrap();
+        let path = |name: &str| format!("{}/{name}", tmp.path().display());
+        let mut ctx = ctx_with_aliases(&[]);
+        for (typed, after, status) in [
+            ("p", "project-", Some("3 matches")),
+            ("project-", "project-", Some("3 matches")),
+            ("s", "solo/", None),
+            ("x", "x", None),
+        ] {
+            ctx.input_buffer = path(typed);
+            let shown = match complete_path(&mut ctx) {
+                ScreenAction::SetStatusMessage(text) => Some(text),
+                ScreenAction::None => None,
+                _ => panic!("another action"),
+            };
+            assert_eq!(ctx.input_buffer, path(after), "{typed}");
+            assert_eq!(shown.as_deref(), status, "{typed}");
         }
     }
 

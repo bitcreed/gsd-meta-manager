@@ -381,52 +381,62 @@ impl Tree {
     }
 }
 
-/// Tab-complete a partial path input. Returns matching filesystem entries.
-/// Expands tilde, lists children of the parent directory that match the prefix.
-/// Returns at most 20 results. Silently returns empty vec on any IO error.
-pub fn tab_complete_path(partial: &str) -> Vec<String> {
-    let expanded = expand_tilde(partial);
+/// What Tab makes of a partial path.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Completion {
+    /// The path as far as it is certain: with a `/` at the end for one match, else the
+    /// longest beginning that all matches share.
+    pub text: String,
+    /// How many folders match.
+    pub matches: usize,
+}
 
-    let (search_dir, prefix) = if partial.ends_with('/') || expanded.is_dir() {
-        // List children of this directory
-        (expanded.clone(), String::new())
-    } else {
-        // List children of parent that start with the filename prefix
-        let parent = expanded.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let prefix = expanded
-            .file_name()
-            .map(|f| f.to_string_lossy().to_string())
-            .unwrap_or_default();
-        (parent, prefix)
-    };
-
-    let entries = match std::fs::read_dir(&search_dir) {
-        Ok(entries) => entries,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut results: Vec<String> = entries
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            if prefix.is_empty() {
-                true
-            } else {
-                entry.file_name().to_string_lossy().starts_with(&prefix)
-            }
-        })
-        .map(|entry| {
-            let path = entry.path();
-            let mut s = path.to_string_lossy().to_string();
-            if path.is_dir() {
-                s.push('/');
-            }
-            s
+/// Complete a partial path to the folders it can mean, with the tilde expanded. The
+/// folders inside a folder are offered only after its slash. `None` when nothing matches
+/// or the folder cannot be read.
+pub fn tab_complete_path(partial: &str) -> Option<Completion> {
+    let expanded = expand_tilde(partial).into_os_string().into_string().ok()?;
+    let (folder, prefix) = split_at_name(&expanded);
+    // No listing holds these: the home folder may have siblings that begin like it.
+    if partial == "~" || prefix == ".." {
+        let text = format!("{expanded}/");
+        return Some(Completion { text, matches: 1 });
+    }
+    let listed = if folder.is_empty() { "." } else { folder };
+    let names: Vec<String> = std::fs::read_dir(listed)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            // The field could not hold another name.
+            let name = entry.file_name().into_string().ok()?;
+            // `is_dir` follows a symlink to its folder.
+            (name.starts_with(prefix) && entry.path().is_dir()).then_some(name)
         })
         .collect();
+    let slash = if names.len() == 1 { "/" } else { "" };
+    let shared = shared_beginning(&names)?;
+    Some(Completion {
+        text: format!("{folder}{shared}{slash}"),
+        matches: names.len(),
+    })
+}
 
-    results.sort();
-    results.truncate(20);
-    results
+/// `path` as the folder to search, with its separator, and the beginning of a name in it.
+/// The folder is empty for a name in the current one.
+fn split_at_name(path: &str) -> (&str, &str) {
+    // Every separator is ASCII, so the next byte begins a character.
+    let name = path.rfind(std::path::is_separator).map_or(0, |at| at + 1);
+    path.split_at(name)
+}
+
+/// The longest beginning that all `names` share, by characters. `None` without a name.
+fn shared_beginning(names: &[String]) -> Option<&str> {
+    let (first, others) = names.split_first()?;
+    let shared = others.iter().fold(first.as_str(), |shared, name| {
+        let same = shared.chars().zip(name.chars()).take_while(|(a, b)| a == b);
+        &shared[..same.map(|(c, _)| c.len_utf8()).sum()]
+    });
+    Some(shared)
 }
 
 #[cfg(test)]
@@ -465,10 +475,84 @@ mod tests {
         assert!(result.is_absolute());
     }
 
+    /// The completion of `partial` in `root`, with `root` cut off again.
+    fn completed(root: &Path, partial: &str) -> Option<(String, usize)> {
+        let root = format!("{}/", root.display());
+        let found = tab_complete_path(&format!("{root}{partial}"))?;
+        let text = found.text.strip_prefix(&root).expect("below the root");
+        Some((text.to_string(), found.matches))
+    }
+
     #[test]
-    fn test_tab_complete_nonexistent_returns_empty() {
-        let results = tab_complete_path("/nonexistent_dir_abc123/");
-        assert!(results.is_empty());
+    fn tab_completes_folders_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for folder in ["proj/inner", "projects", "caf\u{e9}s", "caf\u{e8}s", "solo"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join("solo.txt"), "").unwrap();
+        std::fs::write(root.join("file"), "").unwrap();
+        let some = |text: &str, matches| Some((text.to_string(), matches));
+
+        assert_eq!(completed(root, "fil"), None);
+        assert_eq!(completed(root, "nothing/"), None);
+        assert_eq!(completed(root, "solo/"), None, "an empty folder");
+        assert_eq!(completed(root, "so"), some("solo/", 1));
+        assert_eq!(completed(root, "solo"), some("solo/", 1));
+        assert_eq!(completed(root, "p"), some("proj", 2));
+        assert_eq!(completed(root, "proj"), some("proj", 2));
+        assert_eq!(completed(root, "proj/"), some("proj/inner/", 1));
+        // They differ inside a character of two bytes.
+        assert_eq!(completed(root, "c"), some("caf", 2));
+        assert_eq!(completed(root, "proj/.."), some("proj/../", 1));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("proj"), root.join("link")).unwrap();
+            std::os::unix::fs::symlink(root.join("file"), root.join("no link")).unwrap();
+            assert_eq!(completed(root, "li"), some("link/", 1));
+            assert_eq!(completed(root, "no"), None);
+        }
+    }
+
+    #[test]
+    fn the_count_of_matches_has_no_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        for number in 0..25 {
+            std::fs::create_dir(tmp.path().join(format!("app-{number}"))).unwrap();
+        }
+        assert_eq!(completed(tmp.path(), "a"), Some(("app-".to_string(), 25)));
+        assert_eq!(completed(tmp.path(), ""), Some(("app-".to_string(), 25)));
+    }
+
+    #[test]
+    fn the_home_folder_completes_to_itself() {
+        let Some(home) = dirs::home_dir() else { return };
+        let text = format!("{}/", home.display());
+        assert_eq!(
+            tab_complete_path("~"),
+            Some(Completion { text, matches: 1 })
+        );
+    }
+
+    /// A name without a slash is one in the current folder, which for a test is the
+    /// folder of this crate.
+    #[test]
+    fn a_name_without_a_slash_is_searched_in_the_current_folder() {
+        for (path, split) in [
+            ("foo", ("", "foo")),
+            ("a/b", ("a/", "b")),
+            ("/x", ("/", "x")),
+            ("a/b/", ("a/b/", "")),
+            ("", ("", "")),
+        ] {
+            assert_eq!(split_at_name(path), split, "{path:?}");
+        }
+        let text = "tests/".to_string();
+        assert_eq!(
+            tab_complete_path("test"),
+            Some(Completion { text, matches: 1 })
+        );
     }
 
     #[test]
