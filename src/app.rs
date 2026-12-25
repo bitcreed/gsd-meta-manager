@@ -3297,12 +3297,15 @@ impl App {
                 planning_only,
             } => {
                 let cache = self.ctx.view_cache.entry(alias).or_default();
-                (cache.git_entries, cache.git_error) = match log {
-                    Ok(entries) => (entries, None),
-                    Err(reason) => (Vec::new(), Some(reason)),
-                };
-                cache.git_planning_only = planning_only;
+                // The filter was switched since: the log for it is still being read.
+                if planning_only != cache.git_planning_only {
+                    return;
+                }
                 cache.loading_git = false;
+                match log {
+                    Ok(entries) => cache.show_git_log(entries),
+                    Err(reason) => cache.git_error = Some(reason),
+                }
                 self.needs_redraw = true;
             }
             Action::PlanningGitignoreProbed { alias, ignored } => {
@@ -6924,6 +6927,97 @@ mod tests {
         assert!(app.ctx.owner_digests[OBS_ALIAS].test > 0);
         assert!(app.ctx.status_message.is_none());
         assert_eq!(app.ctx.reparse_dispatches, before);
+    }
+
+    /// The subjects on the Git tab.
+    fn git_subjects(app: &App) -> Vec<String> {
+        let entries = &app.ctx.view_cache[OBS_ALIAS].git_entries;
+        entries
+            .iter()
+            .map(|entry| entry.message.shown().to_string())
+            .collect()
+    }
+
+    /// A log of commits whose hash and subject are the same word.
+    fn git_log_of(commits: &[&str]) -> Vec<crate::state_reader::git_ops::GitLogEntry> {
+        let field = |text: &str| crate::text::Untrusted::from_untrusted_source(text.to_string());
+        let entry = |commit: &&str| crate::state_reader::git_ops::GitLogEntry {
+            hash: field(commit),
+            date: field("2026-12-25"),
+            author: field("Human"),
+            co_authors: None,
+            graph: String::new(),
+            message: field(commit),
+        };
+        commits.iter().map(entry).collect()
+    }
+
+    #[tokio::test]
+    async fn coming_back_to_the_git_tab_reads_the_log_again() {
+        use crate::state_reader::git_ops::{git_ok, repo_with_commit};
+        let Some(repo) = repo_with_commit() else {
+            return;
+        };
+        let (mut app, mut rx) = app_on_the_driver_tab(repo.path());
+        let press = |app: &mut App, key| app.handle_key(KeyCode::Char(key), KeyModifiers::NONE);
+        press(&mut app, '4');
+        update_until(&mut app, &mut rx, |app| git_subjects(app).len() == 1).await;
+        let first = git_subjects(&app);
+
+        press(&mut app, '3');
+        let commit = ["commit", "--allow-empty", "-m", "made meanwhile"];
+        assert!(git_ok(repo.path(), &commit));
+        press(&mut app, '4');
+        assert_eq!(git_subjects(&app), first, "the old rows stay until then");
+        update_until(&mut app, &mut rx, |app| git_subjects(app).len() == 2).await;
+        assert_eq!(git_subjects(&app)[0], "made meanwhile");
+        let cache = &app.ctx.view_cache[OBS_ALIAS];
+        assert_eq!(cache.git_selected, 1, "the cursor stays on its commit");
+    }
+
+    #[tokio::test]
+    async fn an_answer_for_the_other_filter_is_dropped() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = obs_app(dir.path());
+        let cache = app.ctx.view_cache.entry(OBS_ALIAS.to_string()).or_default();
+        cache.git_planning_only = true;
+        cache.loading_git = true;
+        let answer = |commits: &[&str], planning_only| Action::GitLogLoaded {
+            alias: OBS_ALIAS.to_string(),
+            log: Ok(git_log_of(commits)),
+            planning_only,
+        };
+
+        app.update(answer(&["a", "b"], false));
+        let cache = &app.ctx.view_cache[OBS_ALIAS];
+        assert!(cache.git_planning_only, "the filter stays");
+        assert!(cache.loading_git, "the wanted answer is still coming");
+        assert!(cache.git_entries.is_empty());
+
+        app.update(answer(&["b"], true));
+        assert_eq!(git_subjects(&app), ["b"]);
+        assert!(!app.ctx.view_cache[OBS_ALIAS].loading_git);
+        // The first one again, late: the same.
+        app.update(answer(&["a", "b"], false));
+        assert_eq!(git_subjects(&app), ["b"]);
+        assert!(app.ctx.view_cache[OBS_ALIAS].git_planning_only);
+    }
+
+    #[tokio::test]
+    async fn a_failed_reload_keeps_the_rows_and_says_why() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = obs_app(dir.path());
+        app.ctx.view_cache.entry(OBS_ALIAS.to_string()).or_default();
+        let reason = crate::text::Untrusted::from_untrusted_source("fatal: broken".to_string());
+        for log in [Ok(git_log_of(&["a", "b"])), Err(reason)] {
+            app.update(Action::GitLogLoaded {
+                alias: OBS_ALIAS.to_string(),
+                log,
+                planning_only: false,
+            });
+        }
+        assert_eq!(git_subjects(&app), ["a", "b"]);
+        assert!(app.ctx.view_cache[OBS_ALIAS].git_error.is_some());
     }
 
     #[tokio::test]

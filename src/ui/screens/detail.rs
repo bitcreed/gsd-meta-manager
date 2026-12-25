@@ -4636,10 +4636,10 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
         file_views::load_backlog(ctx, alias);
     }
 
-    // Load data for git tab asynchronously
+    // On every visit: commits are made while the user looks elsewhere.
     if new_view == DetailSubView::GitHistory {
-        let cache = ctx.view_cache.entry(alias.to_string()).or_default();
-        if cache.git_entries.is_empty() && !cache.loading_git {
+        let loading = ctx.view_cache.get(alias).is_some_and(|c| c.loading_git);
+        if !loading {
             load_git_log(ctx, alias);
         }
     }
@@ -4674,10 +4674,10 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
 
     // Load this project's launcher runs for the Driver tab, off the render thread.
     //
-    // Unconditional on each visit rather than "only when empty": unlike the
-    // git log, this list changes while the user is looking away —
-    // a run they started from the dashboard finishes, a new one begins — and a
-    // cached-once run list would show a stale set of runs indefinitely. The
+    // Unconditional on each visit rather than "only when empty": this list
+    // changes while the user is looking away — a run started from the dashboard
+    // finishes, a new one begins — and a cached-once run list would show a stale
+    // set of runs indefinitely. The
     // listing is bounded by `LAUNCHER_RUNS_LISTED` and runs in the background
     // (30-01, D-13): the selected run's status comes from the frontmatter plus the
     // run-lock probe, so it is re-read on every visit.
@@ -4717,16 +4717,15 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
     ScreenAction::None
 }
 
-/// Load the Git tab's log in the background. The one place that does: the tab shows its
-/// loading state until [`Action::GitLogLoaded`] brings the commits or the reason of the
-/// failure, which also goes to the log file.
+/// Load the Git tab's log in the background. The one place that does: the rows on screen
+/// stay until [`Action::GitLogLoaded`] brings the commits or the reason of the failure,
+/// which also goes to the log file.
 fn load_git_log(ctx: &mut AppContext, alias: &str) {
     let cache = ctx.view_cache.entry(alias.to_string()).or_default();
-    cache.loading_git = true;
-    cache.git_error = None;
     let (Some(project), Some(tx)) = (ctx.config.projects.get(alias), &ctx.event_tx) else {
         return;
     };
+    cache.loading_git = true;
     let tx = tx.clone();
     let project_path = project.path.clone();
     let alias = alias.to_string();
@@ -5906,16 +5905,15 @@ impl Screen for DetailScreen {
                                     // stale answer from a current one (QD-07).
                                     let detail = git_ops::load_commit_detail(&project_path, &hash)
                                         .await
-                                        .unwrap_or_else(|_| git_ops::GitCommitDetail {
-                                            // An empty body opens the pane
-                                            // saying the commit has no readable
-                                            // message, which is a better answer
-                                            // than hanging on `Loading...`.
-                                            hash: crate::text::Untrusted::from_untrusted_source(
-                                                hash.clone(),
-                                            ),
-                                            body: Vec::new(),
-                                            stat: Default::default(),
+                                        .map_err(|error| {
+                                            let reason =
+                                                Untrusted::from_untrusted_source(error.to_string());
+                                            tracing::warn!(
+                                                "git show failed for {}: {}",
+                                                shown(&alias),
+                                                reason.shown()
+                                            );
+                                            reason
                                         });
                                     let _ = tx.send(Action::GitCommitDetailLoaded {
                                         alias,
@@ -6402,7 +6400,9 @@ impl Screen for DetailScreen {
             KeyCode::Char('p') if current_view == DetailSubView::GitHistory => {
                 let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                 cache.git_planning_only = !cache.git_planning_only;
+                // They belong to the other filter.
                 cache.git_entries.clear();
+                cache.git_error = None;
                 cache.close_git_commit_detail();
                 cache.git_selected = 0;
                 load_git_log(ctx, &self.alias);
@@ -8010,38 +8010,47 @@ impl DetailScreen {
             }
         };
 
-        if cache.loading_git {
-            let msg = Paragraph::new("  Loading git history...")
-                .style(Style::default().fg(Color::DarkGray));
-            frame.render_widget(msg, inner);
-            return;
-        }
-
-        if let Some(reason) = &cache.git_error {
-            let msg = Paragraph::new(format!("git log failed: {}", reason.shown()))
-                .wrap(Wrap { trim: true });
-            frame.render_widget(msg, inner);
-            return;
-        }
+        // Mode indicator line
+        let (mode, other) = if cache.git_planning_only {
+            ("[.planning/ only]", "full repo")
+        } else {
+            ("[Full repo]", ".planning/ only")
+        };
+        let color = if cache.git_planning_only {
+            Color::Yellow
+        } else {
+            Color::DarkGray
+        };
+        let mode_line = match &cache.git_error {
+            Some(reason) if !cache.git_entries.is_empty() => {
+                let text = format!("  {mode}  Not up to date: {}", reason.shown());
+                let text = fit_cells(&text, usize::from(inner.width));
+                Line::styled(text, Style::default().fg(Color::Red))
+            }
+            _ => Line::styled(
+                format!("  {mode}  Press 'p' to show {other}"),
+                Style::default().fg(color),
+            ),
+        };
 
         if cache.git_entries.is_empty() {
-            let msg = Paragraph::new("  No commits found (or not a git repository)");
-            frame.render_widget(msg, inner);
+            let [mode_area, rest] =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+            frame.render_widget(Paragraph::new(mode_line), mode_area);
+            let msg = if cache.loading_git {
+                Paragraph::new("  Loading git history...")
+                    .style(Style::default().fg(Color::DarkGray))
+            } else if let Some(reason) = &cache.git_error {
+                Paragraph::new(format!("git log failed: {}", reason.shown()))
+                    .wrap(Wrap { trim: true })
+            } else if cache.git_planning_only {
+                Paragraph::new("  No commits touch .planning/")
+            } else {
+                Paragraph::new("  No commits found (or not a git repository)")
+            };
+            frame.render_widget(msg, rest);
             return;
         }
-
-        // Mode indicator line
-        let mode_line = if cache.git_planning_only {
-            Line::from(Span::styled(
-                "  [.planning/ only]  Press 'p' to show full repo",
-                Style::default().fg(Color::Yellow),
-            ))
-        } else {
-            Line::from(Span::styled(
-                "  [Full repo]  Press 'p' to show .planning/ only",
-                Style::default().fg(Color::DarkGray),
-            ))
-        };
 
         // Layout: mode indicator (1 line), then log (and optionally the commit
         // pane). The split is 40/60 in the pane's favour — today's 60/40
@@ -8170,7 +8179,16 @@ impl DetailScreen {
                     .style(Style::default().fg(Color::DarkGray))
                     .block(block);
                 frame.render_widget(loading, detail_area);
-            } else if let Some(detail) = cache.git_commit_detail.as_ref() {
+            } else if let Some(Err(reason)) = &cache.git_commit_detail {
+                self.git_commit_viewport.set(ViewportMetrics::default());
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Commit: not readable ");
+                let failure = Paragraph::new(format!("git show failed: {}", reason.shown()))
+                    .wrap(Wrap { trim: true })
+                    .block(block);
+                frame.render_widget(failure, detail_area);
+            } else if let Some(Ok(detail)) = &cache.git_commit_detail {
                 // SHOWN: the title is what a human reads, and `Block::title` is
                 // the widget family that PRESERVES the invisible class most
                 // completely (measured — even `U+202E` reaches a cell through
@@ -24206,13 +24224,13 @@ mod tests {
             .collect();
         cache.git_selected = selected;
         if let Some(total_lines) = body_lines {
-            cache.git_commit_detail = Some(GitCommitDetail {
+            cache.git_commit_detail = Some(Ok(GitCommitDetail {
                 hash: field("hash000"),
                 body: (0..total_lines)
                     .map(|i| field(&format!("line {i}")))
                     .collect(),
                 stat: Default::default(),
-            });
+            }));
             cache.git_commit_scroll = stored_offset;
         }
 
@@ -24331,7 +24349,7 @@ mod tests {
         let (screen, mut ctx) = git_rows_fixture(&[("a subject", None)]);
         let field = |s: &str| Untrusted::from_untrusted_source(s.to_string());
         let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
-        cache.git_commit_detail = Some(GitCommitDetail {
+        cache.git_commit_detail = Some(Ok(GitCommitDetail {
             hash: field("hash000"),
             body: (0..body_lines)
                 .map(|i| field(&format!("line {i:02}")))
@@ -24342,7 +24360,7 @@ mod tests {
                 deletions: 1,
                 file_stats: vec![field(" src/probe_file.rs | 3 ++-")],
             },
-        });
+        }));
         cache.git_commit_scroll = scroll;
 
         (screen, ctx)
@@ -24483,6 +24501,53 @@ mod tests {
         );
         assert!(drawn.contains("the end"), "{drawn}");
         assert!(!drawn.contains("No commits found"), "{drawn}");
+    }
+
+    #[test]
+    fn a_git_tab_without_rows_says_which_log_is_empty() {
+        let (screen, mut ctx) = git_rows_fixture(&[]);
+        let drawn = render_detail_to_text(&screen, &ctx);
+        assert!(drawn.contains("[Full repo]  Press 'p'"), "{drawn}");
+        assert!(drawn.contains("No commits found"), "{drawn}");
+
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.git_planning_only = true;
+        let drawn = render_detail_to_text(&screen, &ctx);
+        assert!(drawn.contains("[.planning/ only]  Press 'p'"), "{drawn}");
+        assert!(drawn.contains("No commits touch .planning/"), "{drawn}");
+        assert!(!drawn.contains("No commits found"), "{drawn}");
+    }
+
+    #[test]
+    fn a_reload_of_the_git_log_leaves_the_rows_on_screen() {
+        let (screen, mut ctx) = git_rows_fixture(&[("a subject", None)]);
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.loading_git = true;
+        let drawn = render_detail_to_text(&screen, &ctx);
+        assert!(drawn.contains("a subject"), "{drawn}");
+        assert!(!drawn.contains("Loading"), "{drawn}");
+
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.loading_git = false;
+        cache.git_error = Some(Untrusted::from_untrusted_source("fatal: broken".into()));
+        let drawn = render_detail_to_text(&screen, &ctx);
+        assert!(drawn.contains("a subject"), "{drawn}");
+        assert!(drawn.contains("Not up to date: fatal: broken"), "{drawn}");
+    }
+
+    #[test]
+    fn a_commit_git_cannot_show_says_why() {
+        let (screen, mut ctx) = git_rows_fixture(&[("a subject", None)]);
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        let reason = Untrusted::from_untrusted_source("fatal: bad object".into());
+        cache.apply_loaded_commit_detail("hash000", Err(reason));
+        let drawn = render_detail_to_text(&screen, &ctx);
+        assert!(
+            drawn.contains("git show failed: fatal: bad object"),
+            "{drawn}"
+        );
+        assert!(!drawn.contains("files changed"), "{drawn}");
+        assert!(!drawn.contains("no message body"), "{drawn}");
     }
 
     #[test]
@@ -38171,7 +38236,7 @@ mod tests {
         if let Some(lines) = pane_lines {
             let field = |s: &str| Untrusted::from_untrusted_source(s.to_string());
             let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
-            cache.git_commit_detail = Some(GitCommitDetail {
+            cache.git_commit_detail = Some(Ok(GitCommitDetail {
                 hash: field("hash000"),
                 body: (0..lines).map(|i| field(&format!("line {i:02}"))).collect(),
                 stat: GitDiffStat {
@@ -38180,7 +38245,7 @@ mod tests {
                     deletions: 1,
                     file_stats: vec![field(" src/probe_file.rs | 3 ++-")],
                 },
-            });
+            }));
         }
         (screen, ctx)
     }

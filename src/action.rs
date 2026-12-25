@@ -106,7 +106,8 @@ pub enum Action {
         alias: String,
         ignored: bool,
     },
-    /// One commit's message AND file stat, loaded together (260916-vr1).
+    /// One commit's message AND file stat, loaded together (260916-vr1), or why git could
+    /// not show the commit.
     ///
     /// **`hash` is the hash the load was ASKED for**, carried back so the
     /// handler can drop a payload that arrived for a commit the user has since
@@ -119,7 +120,7 @@ pub enum Action {
     GitCommitDetailLoaded {
         alias: String,
         hash: String,
-        detail: GitCommitDetail,
+        detail: Result<GitCommitDetail, crate::text::Untrusted>,
     },
     SessionsDetected {
         sessions: Vec<crate::session_detector::ClaudeSession>,

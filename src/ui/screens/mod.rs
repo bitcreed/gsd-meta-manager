@@ -1050,13 +1050,13 @@ pub struct ProjectViewCache {
     /// metrics the last render recorded.
     pub backlog_scroll: u16,
     pub git_entries: Vec<GitLogEntry>,
-    /// Why the last load of the log failed. `None` after a load that succeeded and while
-    /// one runs.
+    /// Why the last load of the log failed. `None` after a load that succeeded. The rows of
+    /// the load before it stay.
     pub git_error: Option<crate::text::Untrusted>,
     pub git_selected: usize,
     pub git_planning_only: bool,
-    /// The selected commit's message AND file stat — **and its presence IS
-    /// "the pane is open"** (QD-09).
+    /// The selected commit's message AND file stat, or why git could not show the
+    /// commit — **and its presence IS "the pane is open"** (QD-09).
     ///
     /// There is deliberately no separate `git_detail_open` flag beside it. A
     /// value plus an active flag is two fields that can disagree, and this pane
@@ -1066,7 +1066,7 @@ pub struct ProjectViewCache {
     /// [`ProjectViewCache::close_git_commit_detail`] or
     /// [`ProjectViewCache::apply_loaded_commit_detail`], so the three fields
     /// below cannot drift apart.
-    pub git_commit_detail: Option<GitCommitDetail>,
+    pub git_commit_detail: Option<Result<GitCommitDetail, crate::text::Untrusted>>,
     /// Scroll offset into [`Self::git_commit_detail`]'s body.
     ///
     /// **Meaningless while the Option is `None`** and zeroed on both
@@ -1429,10 +1429,32 @@ impl ProjectViewCache {
     /// The ONE place the pane opens (QD-09): it sets the Option, zeroes the
     /// scroll offset so the new commit starts at its first line, and clears the
     /// loading flag, because the thing that was loading has just arrived.
-    pub fn open_git_commit_detail(&mut self, detail: GitCommitDetail) {
+    pub fn open_git_commit_detail(
+        &mut self,
+        detail: Result<GitCommitDetail, crate::text::Untrusted>,
+    ) {
         self.git_commit_detail = Some(detail);
         self.git_commit_scroll = 0;
         self.loading_commit_detail = false;
+    }
+
+    /// Put a newly read log on the Git tab, with the cursor on the commit it was on. When
+    /// that commit is no longer listed, its pane closes.
+    pub(crate) fn show_git_log(&mut self, entries: Vec<GitLogEntry>) {
+        let raw = |entry: &GitLogEntry| entry.hash.as_raw_for_logic_only().to_string();
+        let selected = self.git_entries.get(self.git_selected).map(raw);
+        match entries
+            .iter()
+            .position(|entry| Some(raw(entry)) == selected)
+        {
+            Some(index) => self.git_selected = index,
+            None => {
+                self.close_git_commit_detail();
+                self.git_selected = self.git_selected.min(entries.len().saturating_sub(1));
+            }
+        }
+        self.git_entries = entries;
+        self.git_error = None;
     }
 
     /// Close the Git tab's commit pane.
@@ -1450,7 +1472,7 @@ impl ProjectViewCache {
     /// Apply a commit detail that has just finished loading — **if it is still
     /// the one being looked at** (QD-07, T-vr1-04).
     ///
-    /// `hash` is the raw hash the load was ASKED for. A detail whose hash no
+    /// `hash` is the raw hash the load was ASKED for. An answer whose hash no
     /// longer matches the selected row is dropped: the selection moved while
     /// the subprocess ran, and rendering this body under that row's title would
     /// attribute one commit's message and files to another.
@@ -1462,7 +1484,11 @@ impl ProjectViewCache {
     /// The guard lives here rather than inline in `app.rs`'s action arm so it
     /// is exercisable without constructing an `App` — and so the three fields
     /// it touches are still only ever written by this impl.
-    pub fn apply_loaded_commit_detail(&mut self, hash: &str, detail: GitCommitDetail) {
+    pub fn apply_loaded_commit_detail(
+        &mut self,
+        hash: &str,
+        detail: Result<GitCommitDetail, crate::text::Untrusted>,
+    ) {
         self.loading_commit_detail = false;
 
         let selected_hash = self
@@ -3993,7 +4019,7 @@ mod tests {
             ..Default::default()
         };
 
-        cache.apply_loaded_commit_detail("bbbbbbb", commit_detail("bbbbbbb"));
+        cache.apply_loaded_commit_detail("bbbbbbb", Ok(commit_detail("bbbbbbb")));
 
         assert!(
             cache.git_commit_detail.is_none(),
@@ -4007,9 +4033,35 @@ mod tests {
 
         // The selected commit's own detail opens it.
         cache.loading_commit_detail = true;
-        cache.apply_loaded_commit_detail("aaaaaaa", commit_detail("aaaaaaa"));
+        cache.apply_loaded_commit_detail("aaaaaaa", Ok(commit_detail("aaaaaaa")));
         assert!(cache.git_commit_detail.is_some());
         assert!(!cache.loading_commit_detail);
+    }
+
+    #[test]
+    fn a_reloaded_log_keeps_the_selected_commit_and_its_pane() {
+        let log = |hashes: &[&str]| hashes.iter().map(|hash| log_entry(hash)).collect();
+        let mut cache = ProjectViewCache {
+            git_entries: log(&["b", "a"]),
+            git_selected: 1,
+            ..Default::default()
+        };
+        cache.open_git_commit_detail(Ok(commit_detail("a")));
+        cache.git_commit_scroll = 3;
+
+        cache.show_git_log(log(&["d", "c", "b", "a"]));
+        assert_eq!(cache.git_selected, 3, "the cursor follows its commit");
+        assert!(cache.git_commit_detail.is_some());
+        assert_eq!(cache.git_commit_scroll, 3);
+
+        cache.show_git_log(log(&["d", "c"]));
+        assert_eq!(cache.git_selected, 1, "a row that exists");
+        assert!(
+            cache.git_commit_detail.is_none(),
+            "the pane never shows one commit under the name of another"
+        );
+        cache.show_git_log(Vec::new());
+        assert_eq!(cache.git_selected, 0);
     }
 
     #[test]
@@ -4020,7 +4072,7 @@ mod tests {
             ..Default::default()
         };
 
-        cache.open_git_commit_detail(commit_detail("aaaaaaa"));
+        cache.open_git_commit_detail(Ok(commit_detail("aaaaaaa")));
         assert!(cache.git_commit_detail.is_some());
         assert_eq!(
             cache.git_commit_scroll, 0,
