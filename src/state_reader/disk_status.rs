@@ -463,7 +463,28 @@ pub(crate) fn read_text_file(path: impl AsRef<Path>) -> std::io::Result<String> 
 /// one byte more is an error.
 pub(crate) fn read_text_file_capped(path: impl AsRef<Path>, cap: u64) -> std::io::Result<String> {
     use std::io::Read;
-    let path = path.as_ref();
+    let file = open_regular_file(path.as_ref())?;
+    let too_large =
+        || std::io::Error::new(std::io::ErrorKind::InvalidInput, "larger than the read cap");
+    let len = file.metadata()?.len();
+    if len > cap {
+        return Err(too_large());
+    }
+    // The length can grow after the check: bound the read itself too. Sized up
+    // front, because `Take` gives `read_to_string` no hint and growing the buffer
+    // cost more than reading the file (quick 261222-ih3).
+    let mut text = String::with_capacity(len as usize + 1);
+    file.take(cap + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > cap {
+        return Err(too_large());
+    }
+    Ok(text)
+}
+
+/// Open a file inside a project for reading without ever blocking, and refuse anything
+/// but a regular file: a FIFO with no writer would otherwise park the reader. The type
+/// is checked on the open handle. Symlinks are followed.
+fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -483,21 +504,7 @@ pub(crate) fn read_text_file_capped(path: impl AsRef<Path>, cap: u64) -> std::io
             "not a regular file",
         ));
     }
-    let too_large =
-        || std::io::Error::new(std::io::ErrorKind::InvalidInput, "larger than the read cap");
-    let len = file.metadata()?.len();
-    if len > cap {
-        return Err(too_large());
-    }
-    // The length can grow after the check: bound the read itself too. Sized up
-    // front, because `Take` gives `read_to_string` no hint and growing the buffer
-    // cost more than reading the file (quick 261222-ih3).
-    let mut text = String::with_capacity(len as usize + 1);
-    file.take(cap + 1).read_to_string(&mut text)?;
-    if text.len() as u64 > cap {
-        return Err(too_large());
-    }
-    Ok(text)
+    Ok(file)
 }
 
 /// The most [`read_text_file`] reads: 1 MiB, the cap of the owner-items reader.
@@ -519,7 +526,7 @@ pub(crate) const DOCUMENT_READ_CAP: u64 = 16 << 20;
 fn read_review_disposition(phase_dir: &Path, mut names: Vec<String>) -> Option<ReviewDisposition> {
     use std::io::Read;
     names.sort();
-    let file = std::fs::File::open(phase_dir.join(names.first()?)).ok()?;
+    let file = open_regular_file(&phase_dir.join(names.first()?)).ok()?;
     let mut bytes = Vec::new();
     file.take(REVIEW_DISPOSITION_READ_CAP)
         .read_to_end(&mut bytes)
@@ -4264,6 +4271,17 @@ mod tests {
         let result = infer_disk_status(dir.path());
         assert_eq!(result.review_disposition, None);
         assert!(!result.has_review);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_named_like_a_ledger_does_not_block_the_scan() {
+        use crate::state_reader::driver_frontmatter::fifo_test_support::{mkfifo, within_5s};
+        let dir = tempdir().unwrap();
+        mkfifo(&dir.path().join("05-REVIEW-DISPOSITION.md"));
+        let path = dir.path().to_path_buf();
+        let result = within_5s(move || infer_disk_status(&path));
+        assert_eq!(result.review_disposition, None);
     }
 
     #[test]
