@@ -440,8 +440,16 @@ fn uat_entries<'a>(file: &'a AuditFile, ids: &mut Ids) -> Vec<Entry<'a>> {
     entries
 }
 
-/// The roadmap name and number of a file's phase.
+/// The roadmap name and number of a file's phase. An archived phase is named after its
+/// own directory: phase numbers can restart per milestone, so the roadmap's phase of the
+/// same number may be another one.
 fn phase_labels(state: &ProjectState, file: &AuditFile) -> (String, String) {
+    if matches!(file.scope, Scope::Archived { .. }) {
+        return (
+            slug_after_token(&file.phase_dir, &file.phase),
+            file.phase.clone(),
+        );
+    }
     let roadmap_phase = scope_state(state, file.workstream.as_deref()).roadmap_phase(&file.phase);
     (
         roadmap_phase.map_or_else(
@@ -1624,6 +1632,25 @@ mod tests {
             (d.archived.test, d.archived.blocked, d.archived.fix),
             (1, 1, 1)
         );
+    }
+
+    #[test]
+    fn an_archived_phase_is_named_after_its_own_directory() {
+        let current = file(vec![row("1", "pending", Category::Pending)]);
+        let mut old = current.clone();
+        old.rel_path = ".planning/milestones/v0.9-phases/01-x/01-UAT.md".to_owned();
+        old.phase_dir = "01-x".to_owned();
+        old.scope = Scope::Archived {
+            label: "v0.9".to_owned(),
+            rank: 0,
+        };
+        let d = digest(vec![current, old]);
+        let name = |archived: bool| {
+            let is_archived = |g: &&OwnerGroup| matches!(g.scope, Scope::Archived { .. });
+            let group = d.groups.iter().find(|g| is_archived(g) == archived);
+            group.expect("a group").phase_name.clone()
+        };
+        assert_eq!((name(false), name(true)), ("Alpha".into(), "x".into()));
     }
 
     #[test]
