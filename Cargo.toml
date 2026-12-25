@@ -218,6 +218,13 @@ unicode-properties = { version = "0.1.4", features = ["general-category"] }
 # silently removing it.
 unicode-width = { version = "0.2", features = ["cjk"] }
 
+# Full debug info makes every test binary several hundred megabytes, and there is
+# one per file under tests/. Line tables keep file and line in a backtrace. The
+# test profile inherits this. For variables in a debugger, build with
+# `CARGO_PROFILE_DEV_DEBUG=full`.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package.regex]
 opt-level = 3
 [profile.dev.package.regex-automata]

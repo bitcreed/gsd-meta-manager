@@ -201,6 +201,9 @@ app runs on. If a terminal is left in raw mode all the same, for example after a
 3. Add `tracing::debug!(...)` calls in the code path you are investigating.
 4. Reproduce the interaction in the TUI; observe traces in the tail.
 
+Dev and test builds carry line tables only, which is enough for a backtrace. For a
+debugger that shows variables, build with `CARGO_PROFILE_DEV_DEBUG=full cargo build`.
+
 `println!` and `eprintln!` should not be used inside the TUI render/update path.
 They are fine inside CLI subcommands (`add`, `remove`, `list`) because those
 exit before the TUI ever starts.
