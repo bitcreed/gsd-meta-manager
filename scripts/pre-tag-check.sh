@@ -56,6 +56,10 @@
 #   - Ownership is the label gsdmm.pre-tag-check=1 PLUS the fixed volume names
 #     gsdmm-pretag-target and gsdmm-pretag-cargo-home. Deletions go by exact name,
 #     by the image repository, or by that label, never global.
+#   - The container of the gate run is always called gsdmm-pretag-run. While one of
+#     that name exists, no other run and no --clean starts, since both would work on
+#     the same volumes. The script stops its own container on Ctrl-C, but never
+#     removes one it finds: that may be a live run.
 #   - The cap is checked before EVERY run, inside the privileged prep step; a
 #     volume over it is wiped, making that run cold.
 #   - The inner run sets CARGO_INCREMENTAL=0, as CI does, so debug/incremental
@@ -147,6 +151,8 @@ Environment:
                               --offline flag and no offline fallback.
 
 Exit status: 0 when no gate FAILED, 1 when any gate FAILED, 2 on bad usage.
+             A --container run stopped by a signal stops its container and exits
+             129 (SIGHUP), 130 (SIGINT, Ctrl-C) or 143 (SIGTERM).
 USAGE
 }
 
@@ -508,6 +514,7 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 	CONTAINER_IMAGE="$CONTAINER_IMAGE_REPO:latest"
 	CONTAINER_TARGET_VOL="gsdmm-pretag-target"
 	CONTAINER_CARGO_VOL="gsdmm-pretag-cargo-home"
+	CONTAINER_RUN_NAME="gsdmm-pretag-run"
 	# OWNERSHIP. Every image this script builds and every volume it creates
 	# carries this one label, held in one variable so build, volume create and
 	# prune cannot drift apart. The two volumes are ALSO owned by their FIXED
@@ -515,6 +522,21 @@ if [ "$CONTAINER" -eq 1 ] || [ "$CLEAN" -eq 1 ]; then
 	# cannot be relabelled. So every deletion goes by exact name or by label,
 	# never global. gsdmm-target and gsdmm-cargo are NOT ours; never touch them.
 	CONTAINER_LABEL="gsdmm.pre-tag-check=1"
+
+	# --- 2a. ONE RUN AT A TIME ----------------------------------------------
+	# Before anything is wiped, built or chowned: another gate run, or what is left
+	# of one, works on the same cache volumes. It is reported and not removed,
+	# because this script cannot tell a live run from a forgotten one.
+	if "$RUNTIME" container inspect "$CONTAINER_RUN_NAME" >/dev/null 2>&1; then
+		echo "$RULE" >&2
+		echo "HARD ERROR: a container named $CONTAINER_RUN_NAME already exists." >&2
+		echo "Another --container run is going on, or one was cut off. Both would work on" >&2
+		echo "the same cache volumes, so nothing was started or removed." >&2
+		echo "If no run is going on, remove it and start again:" >&2
+		echo "    $RUNTIME rm -f $CONTAINER_RUN_NAME" >&2
+		echo "$RULE" >&2
+		exit 1
+	fi
 
 	# --- 2b. CLEAN ----------------------------------------------------------
 	# Remove ONLY what this script owns: the two volumes by EXACT name, and every
@@ -733,7 +755,44 @@ fi
 	# CARGO_INCREMENTAL=0 mirrors CI: the rust-toolchain step of each job in
 	# release.yml exports it into that job.
 	# It also stops debug/incremental (3.5 GB measured) from regrowing.
-	"$RUNTIME" run --rm \
+	#
+	# STOPPABLE. bash is PID 1 in the container and ignores the signals the client
+	# passes on. A trap around a client in the foreground is not enough, because bash
+	# runs a trap only after that client has ended; an init process (--init) is not
+	# enough either, because it signals only the shell below it. So the client runs in
+	# the background, `wait` returns at once on a signal, and the trap kills the
+	# container by its name.
+	stop_gate_run() {
+		# $1 = signal name, $2 = exit status.
+		# A second Ctrl-C must not end the kill, and neither must a message to an
+		# output that is gone (a closed terminal, a `tee` that got the same Ctrl-C).
+		trap '' INT TERM HUP PIPE
+		local killed=0 deadline=$((SECONDS + 10))
+		# Repeated, because the signal can come before the container exists. After the
+		# kill, wait for the client: it returns once --rm has removed the container.
+		while :; do
+			if [ "$killed" -eq 0 ] && "$RUNTIME" kill "$CONTAINER_RUN_NAME" >/dev/null 2>&1; then
+				killed=1
+			fi
+			[ -n "$(jobs -pr)" ] || break
+			[ "$SECONDS" -lt "$deadline" ] || break
+			sleep 0.2
+		done
+		echo
+		echo "$RULE"
+		echo "!!! STOPPED by SIG$1. THIS RUN HAS CERTIFIED NOTHING. !!!"
+		if { [ "$killed" -eq 0 ] && [ -n "$(jobs -pr)" ]; } ||
+			"$RUNTIME" container inspect "$CONTAINER_RUN_NAME" >/dev/null 2>&1; then
+			echo "  The container could NOT be stopped and may still be running. Remove it with:"
+			echo "      $RUNTIME rm -f $CONTAINER_RUN_NAME"
+		fi
+		echo "$RULE"
+		exit "$2"
+	}
+	trap 'stop_gate_run INT 130' INT
+	trap 'stop_gate_run TERM 143' TERM
+	trap 'stop_gate_run HUP 129' HUP
+	"$RUNTIME" run --rm --name "$CONTAINER_RUN_NAME" \
 		-u "$(id -u):$(id -g)" \
 		--cpuset-cpus 0-3 \
 		-e HOME=/home/runner \
@@ -746,8 +805,10 @@ fi
 		-v "$CONTAINER_TARGET_VOL:/cargo-target" \
 		-v "$CONTAINER_CARGO_VOL:/cargo-home" \
 		"$CONTAINER_IMAGE" \
-		bash -c "$CONTAINER_INNER"
+		bash -c "$CONTAINER_INNER" &
+	wait "$!"
 	CONTAINER_RC=$?
+	trap - INT TERM HUP
 
 	# Evidence only: report each volume's size after the run. Read-only mounts,
 	# report mode, and a failure here is a WARNING that never alters CONTAINER_RC.
