@@ -307,7 +307,7 @@ sends a finished run's branch tip to `refs/heads/gsd-auto/<alias>/<run-id>`; `la
 implements `driver stop`. Inside the sandbox the driver reaches the store only through the
 `driverctl` shim. `src/driver/` keeps the pure pieces: `direction` / `steer` (DIRECTION.md
 parsing and atomic edits), `router` (picks the next GSD command with no model call; the contract
-behind `next --json`), `rate_limit`, `liveness`, `kill` and `lock`. `src/envelope/` retains the
+behind `next --json`), `rate_limit`, `kill` and `lock`. `src/envelope/` retains the
 branch-namespace policy, the pull-request ledger and the credential-shape scan used by push.
 See `docs/DRIVER-SANDBOX.md` for the sandbox's boundaries.
 
@@ -401,7 +401,7 @@ src/
 │   └── git_ops.rs           Shell out to git for history, diffs and worktree facts
 ├── launcher/                sandboxed driver launcher: run, sandbox, egress/, auth, push, stop, ...
 ├── driverctl/               run store, socket server, LOG grammar, counters, stop guard
-├── driver/                  DIRECTION/steer, router, rate_limit, liveness, kill, lock
+├── driver/                  DIRECTION/steer, router, rate_limit, kill, lock
 ├── driver_templates/        `driver new` templates and the DIRECTION lint
 ├── envelope/                push branch policy, PR ledger, credential-shape scan
 ├── journal/                 identity-path predicate, change classifier, digests, redactor, log tail

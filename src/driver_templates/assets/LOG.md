@@ -45,6 +45,7 @@ Written by the launcher and the hooks, never by the model:
   RUN   direction-lock-timeout                                                    (DIRECTION.lock not taken in time)
   RUN   skipped-insane-body                                                       (DIRECTION.md body lacks a required section)
   RUN   splice-gave-up                                                            (status block not written: a human save won the race)
+  RUN   splice-failed                                                             (status block not written: an error; the line below has the reason and the path of a kept save)
 
 Current item status = the last `status` event for that id (absent = pending).
 -->

@@ -28,7 +28,7 @@ use std::path::Path;
 
 use crate::driver::direction::{
     blank_comments, body_sane, control_re, item_re, parse_direction, section_heading, write_body,
-    Section, SpliceOutcome,
+    Section, SpliceOutcome, CONTROL_WORDS,
 };
 use crate::driver_templates::lint::lint_direction;
 
@@ -138,9 +138,6 @@ pub fn read_items(body: &str) -> Vec<BodyItem> {
 
 // ── Steering transforms (DTAB-03, D-15) ─────────────────────────────────────
 
-/// The three words `- control:` may hold, in the order the chooser lists them.
-pub const CONTROL_WORDS: [&str; 3] = ["run", "pause", "stop"];
-
 /// One edit the Driver tab's steering keys ask for. Plain data, so it travels inside
 /// an `Action`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,12 +220,16 @@ fn eol_of(raw: &str) -> &'static str {
     }
 }
 
+/// A control line up to its value, as the lint wants it spelled.
+const EMPTY_CONTROL: &str = "- control:";
+
 /// Set the human's control word to `word` (`run`, `pause` or `stop`).
 ///
 /// Every uncommented `- control:` line is rewritten at the byte offsets of its word
 /// (the rest of each line, its indentation and a trailing comment included, is kept).
-/// With none, `- control: {word}` is inserted directly after the first `## Direction`
-/// heading. The post-condition is the store's own reading of the new body:
+/// With none, the first empty `- control:` line under `## Direction` gets the word;
+/// without such a line `- control: {word}` is inserted directly after the first
+/// `## Direction` heading. The post-condition is the store's own reading of the new body:
 /// `parse_direction(&new).control == Some(word)`, which also proves that a second
 /// `- control:` line cannot hold the run (`parse_direction` lets `pause`/`stop` win).
 /// Idempotent: `set_control(set_control(b, w), w) == set_control(b, w)`.
@@ -245,24 +246,38 @@ pub fn set_control(body: &str, word: &str) -> Result<String, SteerError> {
     let insertion;
     if edits.is_empty() {
         let mut offset = 0usize;
-        let mut at: Option<(usize, &'static str, bool)> = None;
+        let mut in_direction = false;
+        let mut heading: Option<(usize, &'static str, bool)> = None;
+        let mut empty_line: Option<usize> = None;
         for raw in blanked.split_inclusive('\n') {
+            let line_start = offset;
             offset += raw.len();
-            if section_heading(raw.trim_end_matches(['\n', '\r'])) == Some(Section::Direction) {
-                at = Some((offset, eol_of(raw), raw.ends_with('\n')));
+            if let Some(section) = section_heading(raw.trim_end_matches(['\n', '\r'])) {
+                in_direction = section == Section::Direction;
+                if in_direction {
+                    heading.get_or_insert((offset, eol_of(raw), raw.ends_with('\n')));
+                }
+                continue;
+            }
+            // Only the exact spelling: neither the store nor the lint reads an empty
+            // line that is indented or capitalized.
+            let value = raw.strip_prefix(EMPTY_CONTROL);
+            if in_direction && value.is_some_and(|rest| rest.trim().is_empty()) {
+                empty_line = Some(line_start + EMPTY_CONTROL.len());
                 break;
             }
         }
-        let Some((end, eol, terminated)) = at else {
+        let Some((heading_end, eol, terminated)) = heading else {
             return Err(SteerError::NoDirectionSection);
         };
-        // A heading on the very last, unterminated line needs a newline of its own.
-        insertion = if terminated {
-            format!("- control: {word}{eol}")
-        } else {
-            format!("{eol}- control: {word}{eol}")
+        let at;
+        (at, insertion) = match empty_line {
+            Some(after_colon) => (after_colon, format!(" {word}")),
+            None if terminated => (heading_end, format!("- control: {word}{eol}")),
+            // A heading on the very last, unterminated line needs a newline of its own.
+            None => (heading_end, format!("{eol}- control: {word}{eol}")),
         };
-        edits.push((end, end, insertion.as_str()));
+        edits.push((at, at, insertion.as_str()));
     }
     let new = splice_ranges(body, &edits)
         .ok_or_else(|| SteerError::PostCondition("offsets".to_string()))?;
@@ -1007,6 +1022,47 @@ pub(crate) mod tests {
                 let once = set_control(body, word).expect("steers");
                 assert_eq!(set_control(&once, word).as_deref(), Ok(once.as_str()));
             }
+        }
+    }
+
+    #[test]
+    fn set_control_fills_an_empty_control_line() {
+        let item = "### I-01 t\n\n- intent: x\n- done-when: y\n- budget: dispatches=1\n";
+        for word in CONTROL_WORDS {
+            for (empty, filled) in [
+                ("- control:", format!("- control: {word}")),
+                ("- control:  ", format!("- control: {word}  ")),
+                (
+                    "- control: <!-- run or pause -->",
+                    format!("- control: {word} <!-- run or pause -->"),
+                ),
+            ] {
+                for eol in ["\n", "\r\n"] {
+                    let body = |line: &str| {
+                        format!("## Direction\n\n- goal: x\n{line}\n\n## Items\n\n{item}")
+                            .replace('\n', eol)
+                    };
+                    let new = set_control(&body(empty), word).expect("steers");
+                    assert_eq!(new, body(&filled));
+                    let report = lint_direction(&new);
+                    assert!(report.is_clean(), "{:#?}", report.problems);
+                    assert_eq!(set_control(&new, word).as_deref(), Ok(new.as_str()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_control_line_in_another_section_is_left_alone() {
+        for word in CONTROL_WORDS {
+            let body = "## Notes\n- control:\n\n## Direction\n\n## Items\n- control:\n";
+            assert_eq!(
+                set_control(body, word),
+                Ok(body.replace(
+                    "## Direction\n",
+                    &format!("## Direction\n- control: {word}\n")
+                ))
+            );
         }
     }
 

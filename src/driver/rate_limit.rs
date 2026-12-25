@@ -21,17 +21,6 @@
 //! typed parse pinned at the version this repository's captures were taken from
 //! would have lost all three while a string match with a fallback loses none.
 //!
-//! **The reason vocabulary is closed and greppable**, one `pub const REASON_*`
-//! per [`QuotaReason`] arm through [`QuotaReason::as_str`], mirroring
-//! `src/envelope/policy.rs`'s `ParkReason` shape. It is a **sibling
-//! taxonomy** beside the envelope's `ParkReason` and the router's `RouterReason`
-//! (and, until Phase 31 retired it, the run-bounds detectors' reason) — never an
-//! extension of any of them: a bounds detector was a fact about *this* run's
-//! budget, while a quota rejection is a fact about a resource
-//! shared with every other Claude surface the user has. They all reach a reader
-//! through the one `parked:` terminal label (the legacy `JournalEvent::Parked`
-//! record they once also shared was deleted in Phase 31).
-//!
 //! **A rate limit is read from the structured transport and never from the
 //! agent's prose** (D-10), and **no dollar figure is ever presented as what a run
 //! cost** (D-16): under subscription auth the CLI's `total_cost_usd` is a
@@ -75,9 +64,6 @@ pub const WINDOW_SEVEN_DAY_OPUS: &str = "seven_day_opus";
 pub const WINDOW_SEVEN_DAY_SONNET: &str = "seven_day_sonnet";
 /// The seven-day window with purchased overage folded in.
 pub const WINDOW_SEVEN_DAY_OVERAGE_INCLUDED: &str = "seven_day_overage_included";
-
-/// The stable identifier a quota park carries as its reason.
-pub const REASON_QUOTA_REJECTED: &str = "quota_rejected";
 
 /// What a window or a reset time is called when it could not be established.
 ///
@@ -139,31 +125,6 @@ pub const MAX_OBSERVED_WINDOW_CHARS: usize = 64;
 /// See [`terminal_reason_names_a_rate_limit`] for why this and not the broader
 /// `api_error` prefix.
 pub const RATE_LIMIT_TERMINAL_MARKER: &str = "rate_limit";
-
-/// Why a run parked on a subscription quota.
-///
-/// One arm today, and it is spelled as an enum rather than as a bare constant
-/// for the reason its three sibling taxonomies are: a second quota condition —
-/// an overage window, an organisation spend cap — is a new arm here and a
-/// compile error at every site that has to classify it, rather than a second
-/// literal minted at a call site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuotaReason {
-    /// The transport reported `status: "rejected"`, or the run's own failure
-    /// named a rate-limit terminal reason.
-    Rejected,
-}
-
-impl QuotaReason {
-    /// The stable snake_case identifier a later reader greps for.
-    ///
-    /// One arm per variant, no wildcard.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            QuotaReason::Rejected => REASON_QUOTA_REJECTED,
-        }
-    }
-}
 
 /// Which quota window a payload named.
 ///
@@ -854,34 +815,6 @@ mod tests {
             !terminal_reason_names_a_rate_limit(None),
             "a run with no terminal reason has not reported a rate limit"
         );
-    }
-
-    // -----------------------------------------------------------------------
-    // The taxonomy
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn the_quota_reason_is_greppable_and_collides_with_no_sibling_taxonomy() {
-        assert_eq!(QuotaReason::Rejected.as_str(), REASON_QUOTA_REJECTED);
-        assert!(
-            REASON_QUOTA_REJECTED.starts_with("quota_"),
-            "a quota reason must be greppable as one, the way `router_` is: \
-              {REASON_QUOTA_REJECTED}"
-        );
-
-        for sibling in [
-            crate::driver::router::REASON_NO_RULE,
-            crate::driver::router::REASON_STATE_UNVERIFIED,
-            crate::driver::router::REASON_DEPENDENCY_UNSATISFIED,
-        ] {
-            assert_ne!(
-                REASON_QUOTA_REJECTED, sibling,
-                "the quota taxonomy and the router's share one parked-reason \
-                 field in the terminal record (the journal's parked event, which is \
-                 retired in 31-05). Two of them sharing an identifier makes 'why \
-                 did this run end' unanswerable from that record"
-            );
-        }
     }
 
     #[test]

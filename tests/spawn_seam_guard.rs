@@ -37,10 +37,6 @@ const SPAWN_ALLOWLIST: &[&str] = &[
     // at a number chosen to be implausible. The module's production surface
     // signals two existing process groups and spawns nothing.
     "src/driver/kill.rs",
-    // A `sleep` child inside this module's own in-source tests, so the pid-reuse
-    // probe can be pointed at a REAL live pid whose cmdline lacks the run id.
-    // No agent, and nothing in the module's production surface spawns anything.
-    "src/driver/liveness.rs",
     // `gitleaks` when a binary happens to be on PATH, as an ADDITIVE second
     // opinion on the built-in credential rules (D-11). Its absence is never a
     // reason to allow, and its output is discarded rather than reproduced. No

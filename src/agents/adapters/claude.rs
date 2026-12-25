@@ -36,8 +36,9 @@
 //! its own `projects/`, while the main account keeps `<home>/.claude`, so one
 //! process sees only one of them in its environment and would miss the other
 //! account's agents. Sessions live under `<root>/projects/<encoded project path>/<session>/`, with
-//! every subagent of that session — at any spawn depth — flat in its
-//! `subagents/` directory as `agent-<id>.meta.json` beside `agent-<id>.jsonl`.
+//! every subagent of that session, at any spawn depth, in its `subagents/`
+//! directory as `agent-<id>.meta.json` beside `agent-<id>.jsonl`. The agents of a
+//! workflow are one level deeper, in `subagents/workflows/<run>/` ([`agent_dirs`]).
 //! The directory name is Claude Code's lossy encoding of the project path
 //! ([`encode_project_dir`]); it is only ever computed forwards, never decoded.
 //!
@@ -299,17 +300,19 @@ fn entry_names(dir: &Path) -> Vec<String> {
 
 /// This project's directories under `<root>/projects/`, deduplicated.
 ///
-/// Candidates, in order: the registered path, its canonical form, and the main
-/// worktree path git reported — Claude Code files sessions under the canonical
-/// working-copy root, which the registered spelling may not be. Each is kept
-/// when its exact encoded directory exists, and only then.
+/// Candidates, in order: the registered path, its canonical form, the main
+/// worktree path git reported, and the path of every linked worktree with its
+/// canonical form. Claude Code files sessions under the canonical working-copy root,
+/// which the registered spelling may not be, and a session started inside a linked
+/// worktree is filed under that worktree. Each is kept when its exact encoded
+/// directory exists, and only then.
 ///
 /// **No prefix fallback (WR-05).** An encoding over 200 units used to fall
 /// back, when its exact directory was absent, to the single entry sharing its
 /// 200-unit prefix. Two projects under one long parent share that prefix, so a
 /// project with no Claude directory yet adopted its sibling's, and the
 /// sibling's live subagents were reported as this project's worktree-less
-/// agents — switching its Status cell on. The three candidate spellings are
+/// agents — switching its Status cell on. The candidate spellings are
 /// already hashed exactly as Claude Code hashes them ([`encode_project_dir`],
 /// pinned against the extracted algorithm), so the fallback only ever rescued a
 /// hash drift, at the price of a wrong project [inferred: dropped rather than
@@ -329,6 +332,12 @@ fn project_dirs(root: &Path, snap: &CoreSnapshot<'_>) -> Vec<PathBuf> {
     }
     if let Some(main) = snap.main_worktree {
         push(main);
+    }
+    for worktree in snap.worktrees {
+        push(&worktree.path);
+        if let Ok(canonical) = std::fs::canonicalize(&worktree.path) {
+            push(&canonical);
+        }
     }
 
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -364,18 +373,34 @@ fn project_dirs_across(roots: &[PathBuf], snap: &CoreSnapshot<'_>) -> Vec<PathBu
     dirs
 }
 
-/// Every session directory of every project directory, sorted so a scan does
-/// not depend on directory iteration order. Symlinked entries are skipped.
-fn session_dirs(project_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut sessions: Vec<PathBuf> = project_dirs
+/// Every directory directly in `parents`, sorted so a scan does not depend on
+/// directory iteration order. Symlinked entries are skipped.
+fn real_subdirs(parents: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = parents
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
         .flat_map(|entries| entries.flatten())
         .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
         .map(|entry| entry.path())
         .collect();
-    sessions.sort();
-    sessions
+    found.sort();
+    found
+}
+
+/// The directories that hold agent files, per session in order: `subagents/`, then
+/// every directory of `subagents/workflows/` by name. A symlinked `workflows` or
+/// workflow directory is skipped, as a symlinked session is.
+fn agent_dirs(sessions: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for session in sessions {
+        let subagents = session.join("subagents");
+        let workflows = subagents.join("workflows");
+        dirs.push(subagents);
+        if std::fs::symlink_metadata(&workflows).is_ok_and(|m| m.is_dir()) {
+            dirs.extend(real_subdirs(&[workflows]));
+        }
+    }
+    dirs
 }
 
 /// The facts one accepted meta contributes to its worktree's row.
@@ -416,13 +441,14 @@ fn meta_joins(meta: &Meta, worktree: &CoreWorktree) -> bool {
 /// worktree agent is found however old its session is).
 ///
 /// For each worktree whose `agent_id` passes [`valid_agent_id`] — re-checked
-/// here, because the id becomes part of a file name (T-25-10) — every session's
-/// `subagents/agent-<id>.meta.json` is statted. Among the sessions that have
-/// one, the one whose transcript is newest is taken; its meta is read, and
+/// here, because the id becomes part of a file name (T-25-10) — the
+/// `agent-<id>.meta.json` of every agent directory ([`agent_dirs`]) is statted. Among
+/// the directories that have one, the one whose transcript is newest is taken; its
+/// meta is read, and
 /// accepted per [`meta_joins`]. Returns the ids that were accepted.
 fn enrich_by_id(
     snap: &CoreSnapshot<'_>,
-    sessions: &[PathBuf],
+    agent_dirs: &[PathBuf],
     per_worktree: &mut [Option<Enrichment>],
 ) -> HashSet<String> {
     let mut matched = HashSet::new();
@@ -431,13 +457,12 @@ fn enrich_by_id(
             continue;
         };
         let mut best: Option<(Option<SystemTime>, PathBuf)> = None;
-        for session in sessions {
-            let subagents = session.join("subagents");
-            let meta_path = subagents.join(format!("agent-{id}{META_SUFFIX}"));
+        for dir in agent_dirs {
+            let meta_path = dir.join(format!("agent-{id}{META_SUFFIX}"));
             if !meta_path.is_file() {
                 continue;
             }
-            let transcript = mtime(&subagents.join(format!("agent-{id}.jsonl")));
+            let transcript = mtime(&dir.join(format!("agent-{id}.jsonl")));
             if best.as_ref().is_none_or(|(newest, _)| transcript > *newest) {
                 best = Some((transcript, meta_path));
             }
@@ -570,11 +595,12 @@ impl Placement<'_, '_> {
 /// Pass two: live subagents the id pass did not match — worktrees whose path
 /// carries no agent id, nested agents, and agents with no worktree at all.
 ///
-/// Per session, `subagents/` is listed and every `agent-<id>.jsonl` whose id
-/// passes [`valid_agent_id`] and was not matched is statted. Only a transcript
-/// at most [`LIVE_SECS`] old (a future mtime is age 0) gets its meta read, so
-/// the metas of the thousands of finished agents in a long history are never
-/// opened. Each id is handled once, in sorted session-then-id order. Returns
+/// Each agent directory ([`agent_dirs`]) is listed and every `agent-<id>.jsonl`
+/// whose id passes [`valid_agent_id`] and was not matched is statted. Only a
+/// transcript at most [`LIVE_SECS`] old (a future mtime is age 0) gets its meta read,
+/// so the metas of the thousands of finished agents in a long history are never
+/// opened. Each id is placed once, in sorted directory-then-id order; a copy with a
+/// stale transcript or an unreadable meta does not use the id up. Returns
 /// the live metas that joined no worktree — the worktree-less group (D-C07),
 /// `agentType` verbatim, with no `gsd-*` filter.
 ///
@@ -584,27 +610,27 @@ impl Placement<'_, '_> {
 /// created in the directory, never while one works, so that prefilter would
 /// hide every agent running longer than two minutes. Every transcript is
 /// statted instead (hundreds in ~10 ms, measured), and the only bound is
-/// coarse: a session whose `subagents/` has seen no spawn for
-/// [`MAX_AGENT_AGE_SECS`] (a day) is skipped by this pass. The consequence
-/// (RESEARCH Assumption A5): an agent running for more than a day in a session
+/// coarse: an agent directory that has seen no spawn for [`MAX_AGENT_AGE_SECS`] (a
+/// day) is skipped by this pass, each by its own mtime, because a spawn in a workflow
+/// directory does not move its parent's. The consequence
+/// (RESEARCH Assumption A5): an agent running for more than a day in a directory
 /// with no newer spawn is hidden from the worktree-less group, and is not
 /// attached as a child or path-joined either [inferred — the bound covers the
 /// whole pass, or it bounds nothing]. A worktree agent's own row is
 /// unaffected: the id pass ([`enrich_by_id`]) is not bounded.
 fn place_live_subagents(
     placement: &mut Placement<'_, '_>,
-    sessions: &[PathBuf],
+    agent_dirs: &[PathBuf],
     matched: &HashSet<String>,
 ) -> Vec<ChildAgent> {
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut placed: HashSet<String> = HashSet::new();
     let mut unjoined = Vec::new();
-    for session in sessions {
-        let subagents = session.join("subagents");
-        let spawned = mtime(&subagents);
+    for dir in agent_dirs {
+        let spawned = mtime(dir);
         if spawned.is_none_or(|at| age_secs(at, placement.snap.now) > MAX_AGENT_AGE_SECS) {
             continue;
         }
-        let mut ids: Vec<String> = entry_names(&subagents)
+        let mut ids: Vec<String> = entry_names(dir)
             .into_iter()
             .filter_map(|name| {
                 let id = name.strip_prefix("agent-")?.strip_suffix(".jsonl")?;
@@ -613,19 +639,19 @@ fn place_live_subagents(
             .collect();
         ids.sort();
         for id in ids {
-            if !seen.insert(id.clone()) {
+            if placed.contains(&id) {
                 continue;
             }
-            let Some(last_activity) = mtime(&subagents.join(format!("agent-{id}.jsonl"))) else {
+            let Some(last_activity) = mtime(&dir.join(format!("agent-{id}.jsonl"))) else {
                 continue;
             };
             if age_secs(last_activity, placement.snap.now) > LIVE_SECS {
                 continue;
             }
-            let Some(meta) = read_meta_capped(&subagents.join(format!("agent-{id}{META_SUFFIX}")))
-            else {
+            let Some(meta) = read_meta_capped(&dir.join(format!("agent-{id}{META_SUFFIX}"))) else {
                 continue;
             };
+            placed.insert(id);
             if let Some(child) = placement.place(&meta, last_activity) {
                 unjoined.push(child);
             }
@@ -644,15 +670,15 @@ impl AgentAdapter for ClaudeCodeAdapter {
         if dirs.is_empty() {
             return AdapterReport::default();
         }
-        let sessions = session_dirs(&dirs);
+        let agent_dirs = agent_dirs(&real_subdirs(&dirs));
         let mut per_worktree: Vec<Option<Enrichment>> = vec![None; snap.worktrees.len()];
-        let matched = enrich_by_id(snap, &sessions, &mut per_worktree);
+        let matched = enrich_by_id(snap, &agent_dirs, &mut per_worktree);
         let mut placement = Placement {
             snap,
             primary: per_worktree.iter().map(Option::is_some).collect(),
             per_worktree,
         };
-        let worktreeless = place_live_subagents(&mut placement, &sessions, &matched);
+        let worktreeless = place_live_subagents(&mut placement, &agent_dirs, &matched);
         AdapterReport {
             per_worktree: placement
                 .per_worktree
@@ -810,6 +836,15 @@ mod tests {
             .iter()
             .find(|(i, _)| *i == index)
             .map(|(_, facts)| facts)
+    }
+
+    /// The types of the agents that joined no worktree.
+    fn loose_types(report: &AdapterReport) -> Vec<&str> {
+        report
+            .worktreeless
+            .iter()
+            .filter_map(|child| raw(&child.agent_type))
+            .collect()
     }
 
     fn raw(value: &Option<Untrusted>) -> Option<&str> {
@@ -1250,6 +1285,125 @@ mod tests {
 
         let report = env.enrich(std::slice::from_ref(&worktree), now);
         assert!(facts(&report, 0).is_none(), "{:?}", report.per_worktree);
+    }
+
+    #[test]
+    fn a_session_started_in_a_linked_worktree_is_scanned() {
+        let env = env();
+        let now = SystemTime::now();
+        let worktree = env.worktree("feature", None);
+        let session_of = |path: &Path| {
+            let subagents = env
+                .root
+                .join("projects")
+                .join(encode_project_dir(path.to_str().expect("utf-8")))
+                .join(SESSION)
+                .join("subagents");
+            std::fs::create_dir_all(&subagents).expect("subagents dir");
+            subagents
+        };
+        live_loose_agent(&session_of(&worktree.path), "aaa1", "Explore", now);
+        live_loose_agent(
+            &session_of(&env.base.join("wts").join("feature-two")),
+            "bbb1",
+            "general-purpose",
+            now,
+        );
+
+        let report = env.enrich(&[worktree], now);
+        assert_eq!(loose_types(&report), ["Explore"]);
+    }
+
+    #[test]
+    fn an_agent_of_a_workflow_is_found() {
+        let env = env();
+        let now = SystemTime::now();
+        let worktree = env.worktree("exec", Some("abc"));
+        let run = env.subagents.join("workflows").join("wf_1");
+        std::fs::create_dir_all(&run).expect("workflow dir");
+        live_loose_agent(&run, "aaa1", "Explore", now);
+        write_meta_in(
+            &run,
+            "abc",
+            json!({
+                "agentType": "gsd-executor",
+                "description": "plan 01",
+                "worktreePath": worktree.path,
+            }),
+        );
+        transcript_in(&run, "abc", now, 7);
+
+        let report = env.enrich(&[worktree], now);
+        assert_eq!(loose_types(&report), ["Explore"]);
+        let row = facts(&report, 0).expect("the worktree is enriched");
+        assert_eq!(raw(&row.agent_type), Some("gsd-executor"));
+        assert_eq!(raw(&row.description), Some("plan 01"));
+        assert_eq!(row.last_activity, Some(now - Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn the_spawn_age_limit_applies_to_each_agent_directory_by_itself() {
+        let now = SystemTime::now();
+        let two_days = now - Duration::from_secs(2 * MAX_AGENT_AGE_SECS);
+        for (nested_is_old, want) in [(false, &["Explore"][..]), (true, &[][..])] {
+            let env = env();
+            let run = env.subagents.join("workflows").join("wf_1");
+            std::fs::create_dir_all(&run).expect("workflow dir");
+            live_loose_agent(&run, "aaa1", "Explore", now);
+            set_modified(&env.subagents, two_days);
+            if nested_is_old {
+                set_modified(&run, two_days);
+            }
+            assert_eq!(loose_types(&env.enrich(&[], now)), want);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_workflow_directory_is_not_followed() {
+        let env = env();
+        let now = SystemTime::now();
+        let outside = env.base.join("outside");
+        std::fs::create_dir_all(outside.join("wf_1")).expect("outside dir");
+        live_loose_agent(&outside.join("wf_1"), "aaa1", "Explore", now);
+        let workflows = env.subagents.join("workflows");
+        std::fs::create_dir_all(&workflows).expect("workflows dir");
+        std::os::unix::fs::symlink(outside.join("wf_1"), workflows.join("wf_1")).expect("symlink");
+        assert!(loose_types(&env.enrich(&[], now)).is_empty());
+
+        std::fs::remove_dir_all(&workflows).expect("remove workflows");
+        std::os::unix::fs::symlink(&outside, &workflows).expect("symlink");
+        assert!(loose_types(&env.enrich(&[], now)).is_empty());
+    }
+
+    #[test]
+    fn a_stale_or_unreadable_copy_of_an_id_does_not_hide_the_live_one() {
+        let now = SystemTime::now();
+        for stale in [true, false] {
+            let env = env();
+            // `SESSION` starts with `0`, so this one sorts after it.
+            let next = env
+                .subagents
+                .parent()
+                .and_then(Path::parent)
+                .expect("project directory")
+                .join("1b6f7a3e-1111-4222-8333-944455556666")
+                .join("subagents");
+            std::fs::create_dir_all(&next).expect("second session");
+            if stale {
+                env.write_meta("aaa1", json!({"agentType": "old"}));
+                env.transcript("aaa1", now, LIVE_SECS + 60);
+            } else {
+                env.write_meta_bytes("aaa1", b"{");
+                env.transcript("aaa1", now, 5);
+            }
+            live_loose_agent(&next, "aaa1", "Explore", now);
+            assert_eq!(
+                loose_types(&env.enrich(&[], now)),
+                ["Explore"],
+                "stale: {stale}"
+            );
+        }
     }
 
     #[test]

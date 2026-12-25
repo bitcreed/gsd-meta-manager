@@ -721,9 +721,9 @@ pub enum DerivedStatus {
     /// or absent: the launcher is gone without having written a terminal status.
     Crashed { written: RunStatus },
     /// The lock probe could not tell (an errno other than `EWOULDBLOCK`). Neither
-    /// crashed nor alive: `Unknown` is never a synonym for `Free` (the
-    /// `driver::liveness` posture). The operator deciding whether to relaunch must
-    /// be told that liveness is unestablished, not given a guess.
+    /// crashed nor alive: `Unknown` is never a synonym for `Free`. The operator
+    /// deciding whether to relaunch must be told that liveness is unestablished, not
+    /// given a guess.
     LivenessUnknown { written: RunStatus },
 }
 

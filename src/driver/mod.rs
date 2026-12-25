@@ -11,7 +11,6 @@
 //! - [`router`] chooses the next GSD command from observed project state with no
 //!   model call, and is the contract behind `next --json` (Phase 20/29);
 //! - [`rate_limit`] classifies a quota event off the stream (Phase 17/28);
-//! - [`liveness`] is the `/proc` probe behind a run's "is it alive" answer;
 //! - [`kill`] and [`lock`] are the process-group signal and the launcher's run
 //!   lock. Only the helpers the launcher calls remain (`signal_group`,
 //!   `acquire_at`, `probe_at` and their types); the legacy
@@ -40,14 +39,9 @@ pub mod router;
 // decides whether a run parks on a shared quota out of reach of a non-Unix
 // build's type checker.
 pub mod rate_limit;
-// [`liveness`] is a `/proc` **read**, and D-10 is explicit that it should carry
-// `src/session_detector.rs`'s honest-failure posture — that module has no
-// platform attributes at all and its reads simply yield nothing off Linux —
-// rather than diverging from the module it copies. [`kill`] and [`lock`] are
-// `#[cfg(unix)]` because a process-group signal and a `flock` have no portable
-// form.
+// [`kill`] and [`lock`] are `#[cfg(unix)]` because a process-group signal and a
+// `flock` have no portable form.
 #[cfg(unix)]
 pub mod kill;
-pub mod liveness;
 #[cfg(unix)]
 pub mod lock;

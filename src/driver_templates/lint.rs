@@ -11,10 +11,12 @@
 //! reads (the gate's control word, the items `driverctl log` accepts, the
 //! frontmatter counts). This lint is a separate, pure, strict reader that does no
 //! I/O, but the two share the comment reader ([`blank_comments`]) and the section
-//! reader ([`section_heading`]), so they cannot disagree about what is an item or
-//! a control line: a commented-out item is invisible to both, and a `### I-n`
-//! heading or a `- control:` line outside its section, or a second `- control:`
-//! line, is reported here instead of being silently honoured or ignored.
+//! reader ([`section_heading`]): a commented-out item is invisible to both, and a
+//! `### I-n` heading or a `- control:` line outside its section, or a second
+//! `- control:` line, is reported here instead of being silently honored or ignored.
+//! The store reads a control line in looser spellings than this lint accepts
+//! (indented, any letter case), so the lint also asks the store's own matcher
+//! ([`control_re`]) and reports such a line.
 //!
 //! # Placeholders (Pitfall 16)
 //!
@@ -32,21 +34,28 @@ use regex::Regex;
 
 use super::DIRECTION_TEMPLATE;
 use crate::cli::DEFAULT_CAP_GAP_ROUNDS;
-use crate::driver::direction::{blank_comments, section_heading, split_frontmatter, Section};
+use crate::driver::direction::{
+    blank_comments, control_re, section_heading, split_frontmatter, Section, CONTROL_WORDS,
+};
 use crate::text::render_for_terminal;
 
 /// The launcher's default gap-round cap (`driver launch --cap-gap-rounds`). An item
 /// budget above it only holds if the human relaunches with a higher cap.
 const DEFAULT_GAP_CAP: u64 = DEFAULT_CAP_GAP_ROUNDS as u64;
 
-/// The `control` words DIRECTION.md may carry.
-const CONTROL_WORDS: [&str; 3] = ["run", "pause", "stop"];
-
 /// The keys an item `budget` may carry.
 const BUDGET_KEYS: [&str; 3] = ["dispatches", "minutes", "gap-rounds"];
 
 /// The keys a `run-budget` may carry.
 const RUN_BUDGET_KEYS: [&str; 2] = ["dispatches", "hours"];
+
+/// The item keys that mean something to the driver. An item may carry each of them
+/// once; any other key is free text.
+const ITEM_KEYS: [&str; 6] = ["intent", "done-when", "budget", "after", "hold", "answer"];
+
+/// How many items the cycle search takes. It recurses once per chained item, and it
+/// also runs on threads with a small stack.
+const MAX_CYCLE_ITEMS: usize = 1_000;
 
 static KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^- ([A-Za-z][A-Za-z-]*):[ \t]*(.*?)[ \t]*$").expect("static regex")
@@ -279,7 +288,17 @@ pub fn lint_direction(text: &str) -> LintReport {
             }
             continue;
         }
-        let Some(caps) = KEY_VALUE.captures(line) else {
+        let caps = KEY_VALUE.captures(line);
+        if control_re().is_match(line) && caps.as_ref().is_none_or(|c| &c[1] != "control") {
+            problems.push(Finding {
+                line: n,
+                message: "write it as `- control: <word>` at the start of the line; the driver \
+                          reads it as it is"
+                    .to_owned(),
+            });
+            continue;
+        }
+        let Some(caps) = caps else {
             continue;
         };
         let (key, value) = (caps[1].to_owned(), caps[2].to_owned());
@@ -306,7 +325,21 @@ pub fn lint_direction(text: &str) -> LintReport {
             }
             (Section::Items, _) => {
                 if let Some(item) = items.last_mut().filter(|i| !i.id.is_empty()) {
-                    item.fields.entry(key).or_insert((n, value));
+                    match item.fields.get(&key) {
+                        Some((first, _)) if ITEM_KEYS.contains(&key.as_str()) => {
+                            problems.push(Finding {
+                                line: n,
+                                message: format!(
+                                    "{}: more than one `- {key}:` line (first on line {first})",
+                                    item.id
+                                ),
+                            });
+                        }
+                        Some(_) => {}
+                        None => {
+                            item.fields.insert(key, (n, value));
+                        }
+                    }
                 }
             }
             _ => {}
@@ -478,8 +511,8 @@ pub fn control_line(text: &str) -> Option<(usize, String)> {
     let mut in_direction = false;
     for (i, raw) in blanked.lines().enumerate() {
         let line = raw.trim_end();
-        if line.starts_with("## ") || line == "##" {
-            in_direction = line.trim() == "## Direction";
+        if let Some(section) = section_heading(line) {
+            in_direction = section == Section::Direction;
             continue;
         }
         if !in_direction {
@@ -495,8 +528,16 @@ pub fn control_line(text: &str) -> Option<(usize, String)> {
 }
 
 /// One problem per dependency cycle in the `after` graph (a self-edge is a cycle),
-/// reported on the `after` line of the cycle's first member in file order.
+/// reported on the `after` line of the cycle's first member in file order. With more
+/// than [`MAX_CYCLE_ITEMS`] items the one problem is that nothing was searched.
 fn cycle_problems(items: &[Item], edges: &BTreeMap<&str, (usize, Vec<&str>)>) -> Vec<Finding> {
+    let mut named = items.iter().filter(|i| !i.id.is_empty());
+    if let Some(over) = named.nth(MAX_CYCLE_ITEMS) {
+        return vec![Finding {
+            line: over.heading_line,
+            message: "too many items to check for cycles".to_owned(),
+        }];
+    }
     // File order of first definitions: the DFS order and the rotation key.
     let mut order: Vec<&str> = Vec::new();
     for item in items.iter().filter(|i| !i.id.is_empty()) {
@@ -992,6 +1033,88 @@ mod tests {
         let p = only_problem(&text);
         assert_eq!(p.line, line_of(&text, "- control: pause"));
         assert!(p.message.contains("more than one `- control:`"), "{p}");
+    }
+
+    #[test]
+    fn a_doubled_item_key_is_flagged_on_the_second_line() {
+        for (key, value) in [
+            ("intent", "again"),
+            ("done-when", "again"),
+            ("budget", "dispatches=1"),
+            ("after", "none"),
+            ("hold", "true"),
+            ("answer", "yes"),
+        ] {
+            let text = format!("{}- {key}: {value}\n", item("I-02", "none"));
+            let text = format!("{}{text}", filled());
+            let last = text.lines().count();
+            let first = line_of(&text, "### I-02")
+                + text
+                    .lines()
+                    .skip(line_of(&text, "### I-02"))
+                    .position(|l| l.starts_with(&format!("- {key}:")))
+                    .expect("the item has the key")
+                + 1;
+            let p = only_problem(&text);
+            assert_eq!(p.line, last, "{key}: {p}");
+            assert_eq!(
+                p.message,
+                format!("I-02: more than one `- {key}:` line (first on line {first})")
+            );
+        }
+        let notes = format!("{}{}- note: a\n- note: b\n", filled(), item("I-02", "none"));
+        assert!(lint_direction(&notes).is_clean(), "a free key may repeat");
+    }
+
+    #[test]
+    fn a_control_line_the_driver_reads_and_the_lint_would_not_is_flagged() {
+        for line in [
+            "  - control: pause",
+            "- Control: pause",
+            "-  control: stop",
+            "- control : pause",
+        ] {
+            let text =
+                filled().replacen("- control: run\n", &format!("- control: run\n{line}\n"), 1);
+            let p = only_problem(&text);
+            assert_eq!(p.line, line_of(&text, line), "{line:?}: {p}");
+            assert!(p.message.contains("write it as `- control: <word>`"), "{p}");
+
+            let elsewhere = format!("{}\n## Notes\n\n{line}\n", filled());
+            let p = only_problem(&elsewhere);
+            assert_eq!(p.line, line_of(&elsewhere, line), "{line:?}: {p}");
+        }
+        let commented = filled().replacen(
+            "- control: run\n",
+            "- control: run\n<!--\n  - control: pause\n-->\n",
+            1,
+        );
+        assert!(lint_direction(&commented).is_clean());
+    }
+
+    /// `count` items, each `after` the next one.
+    fn chain(count: usize) -> String {
+        let mut text = String::from("## Direction\n\n- control: run\n\n## Items\n");
+        for n in 1..=count {
+            let after = if n == count {
+                "none".to_owned()
+            } else {
+                format!("I-{}", n + 1)
+            };
+            text.push_str(&item(&format!("I-{n}"), &after));
+        }
+        text
+    }
+
+    #[test]
+    fn the_cycle_search_is_limited_to_a_thousand_items() {
+        let report = lint_direction(&chain(1_000));
+        assert!(report.is_clean(), "{:#?}", report.problems);
+
+        let text = chain(1_001);
+        let p = only_problem(&text);
+        assert_eq!(p.line, line_of(&text, "### I-1001 "));
+        assert_eq!(p.message, "too many items to check for cycles");
     }
 
     #[test]

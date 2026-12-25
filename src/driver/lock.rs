@@ -428,10 +428,9 @@ pub fn acquire_at_with_retry(
 
 /// What a read-only probe of a lock file found.
 ///
-/// Carries the same posture as [`crate::driver::liveness::Liveness`]: `Unknown`
-/// is an honest "could not tell" and **is never a synonym for `Free`**. A caller
-/// that cannot distinguish `Unknown` from `Free` has converted an I/O fault into
-/// a claim that nothing is running.
+/// `Unknown` is an honest "could not tell" and **is never a synonym for `Free`**.
+/// A caller that cannot distinguish `Unknown` from `Free` has converted an I/O
+/// fault into a claim that nothing is running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockProbe {
     /// An exclusive holder is alive.

@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::log::LogEvent;
-use crate::state_reader::phase_identity::{split_canonical, IdentityContext};
+use crate::state_reader::disk_status::strip_project_code_prefix;
+use crate::state_reader::phase_identity::{legacy_dir_token, split_canonical, IdentityContext};
 use crate::state_reader::phase_num::{PhaseIdConvention, PhaseNum};
 
 /// Two `gaps_found` writes of one phase less than this many seconds apart are
@@ -140,9 +141,6 @@ pub fn worst_phase(state: &GapRoundsState) -> (Option<String>, u32) {
 static STATUS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?m)^status:\s*["']?([A-Za-z_]+)"#).expect("static regex"));
 
-static PHASE_KEY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^0*(\d+(?:\.\d+)?)").expect("static regex"));
-
 /// The one status definition (D-27): the `status:` value in the leading
 /// frontmatter of a VERIFICATION.md, or `None`.
 ///
@@ -158,13 +156,19 @@ pub fn fm_status(raw: &[u8]) -> Option<String> {
     STATUS_RE.captures(fm).map(|c| c[1].to_owned())
 }
 
-/// The phase key of a phase directory name: leading zeros dropped, a decimal
-/// part kept (`01-slugify` -> `1`, `26.1-x` -> `26.1`, `notes` -> `None`).
+/// The phase key of a phase directory name: its whole leading phase token
+/// ([`legacy_dir_token`]) without the leading zeros of the first number
+/// (`01-slugify` -> `1`, `26.1-x` -> `26.1`, `7.1.2-x` -> `7.1.2`, `12A-x` -> `12A`,
+/// `notes` -> `None`).
 ///
 /// Numeric only: a project that reads another identity convention (milestone
 /// prefixed, bracket or custom) keys its directories with [`phase_key_with`].
 pub fn phase_key(dir_name: &str) -> Option<String> {
-    PHASE_KEY_RE.captures(dir_name).map(|c| c[1].to_owned())
+    let token = legacy_dir_token(dir_name)?;
+    let digits = token.bytes().take_while(u8::is_ascii_digit).count();
+    let zeros = token.bytes().take_while(|b| *b == b'0').count();
+    // At least one digit stays: `00` is phase 0.
+    Some(token[zeros.min(digits - 1)..].to_owned())
 }
 
 /// The gap-round key of a phase directory under the project's identity (D-15,
@@ -172,8 +176,9 @@ pub fn phase_key(dir_name: &str) -> Option<String> {
 /// spells, because `launcher::gate::mentions_phase` matches it against the
 /// dispatch prompt:
 ///
-/// - **Legacy** (and every directory the identity layer does not read): exactly
-///   [`phase_key`];
+/// - **Legacy** (and every directory the identity layer does not read):
+///   [`phase_key`] of the name without its project code (`CK-01-foundation` is `1`,
+///   `CK-12A-x` is `12A`);
 /// - **milestone-prefixed**: the whole `M-NN` token as [`PhaseNum`] spells it
 ///   (`03-01-x` is `3-01`, no longer the major `3`);
 /// - **custom**: the owning id verbatim (`CCM-AUTH-login` is `AUTH`); a numeric
@@ -187,7 +192,7 @@ pub fn phase_key_with(dir_name: &str, identity: &IdentityContext) -> Option<Stri
     if identity.is_bracket() {
         let id = identity.dir_phase_id(dir_name)?;
         return match split_canonical(&id) {
-            Some((_, token)) => PHASE_KEY_RE.captures(&token).map(|c| c[1].to_owned()),
+            Some((_, token)) => phase_key(&token),
             // A legacy-named directory of the migration window.
             None => phase_key(dir_name),
         };
@@ -208,7 +213,7 @@ pub fn phase_key_with(dir_name: &str, identity: &IdentityContext) -> Option<Stri
             return Some(num.to_string());
         }
     }
-    phase_key(dir_name)
+    phase_key(strip_project_code_prefix(dir_name))
 }
 
 /// `sha256(raw)` as hex, first 16 characters.
@@ -489,6 +494,9 @@ mod tests {
         assert_eq!(phase_key("27-driverctl").as_deref(), Some("27"));
         assert_eq!(phase_key("00-x").as_deref(), Some("0"));
         assert_eq!(phase_key("010-x").as_deref(), Some("10"));
+        assert_eq!(phase_key("0.5-x").as_deref(), Some("0.5"));
+        assert_eq!(phase_key("12A-x").as_deref(), Some("12A"));
+        assert_eq!(phase_key("7.1.2-x").as_deref(), Some("7.1.2"));
         assert_eq!(phase_key("notes"), None);
         assert_eq!(phase_key(""), None);
     }
@@ -520,6 +528,12 @@ mod tests {
         ] {
             assert_eq!(phase_key_with(name, &ctx), phase_key(name), "{name}");
         }
+        // A project code is not part of the key.
+        assert_eq!(
+            phase_key_with("CK-01-foundation", &ctx).as_deref(),
+            Some("1")
+        );
+        assert_eq!(phase_key_with("CK-notes", &ctx), None);
     }
 
     #[test]

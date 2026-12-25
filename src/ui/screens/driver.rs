@@ -2,8 +2,7 @@
 //! the scrolling pane's header rule, the styles and the capped identity composition.
 //!
 //! **Module-layout decision, recorded here because this is where a reader will
-//! ask the question** (the register of `src/driver/liveness.rs:35-41`). Every
-//! other detail sub-tab renders inline in `detail.rs`; the Driver tab renders from
+//! ask the question.** Every other detail sub-tab renders inline in `detail.rs`; the Driver tab renders from
 //! `driver_run.rs` and `detail.rs` delegates. What lives HERE is what the launcher
 //! view (`driver_run.rs`), the steering screens and the launch form share.
 //!
