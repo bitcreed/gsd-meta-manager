@@ -1881,10 +1881,13 @@ impl AppContext {
         });
         // The LOG tail's place, copied now: the task decides below which run it is
         // for, and reads from here only if that is the run the tail belongs to.
-        let tail = self
+        let (tail_run, tail_cursor, tail_ident) = self
             .view_cache
             .get(alias)
-            .map(|cache| cache.launcher_log.clone())
+            .map(|cache| {
+                let tail = &cache.launcher_log;
+                (tail.run_id.clone(), tail.cursor, tail.ident)
+            })
             .unwrap_or_default();
         // Quick 261103-f5y: whether a one-off is cached, so a project with none (the
         // common case) is sent no `OneoffStatusRefreshed` at all.
@@ -1926,11 +1929,8 @@ impl AppContext {
                     .map(Box::new)
             });
             let log = selected.map(|run_id| {
-                let (cursor, ident) = if tail.run_id == run_id {
-                    (tail.cursor, tail.ident)
-                } else {
-                    (Default::default(), None)
-                };
+                let (cursor, ident) =
+                    driver_run::log_place(&tail_run, tail_cursor, tail_ident, run_id);
                 Box::new(driver_run::read_log_delta(
                     &dir(run_id),
                     run_id,

@@ -1851,17 +1851,27 @@ pub struct LogRead {
     pub error: Option<String>,
 }
 
-/// The cursor and file identity to read from for `run_id`: the tail's own when it
-/// is the tail of that run, else the start of the file. The one rule the blocking
-/// tasks apply, so a read for a newly selected run can never inherit another run's
-/// offset.
-pub fn log_cursor_for(cache: &ProjectViewCache, run_id: &str) -> (TailCursor, Option<(u64, u64)>) {
-    let tail = &cache.launcher_log;
-    if tail.run_id == run_id {
-        (tail.cursor, tail.ident)
+/// The cursor and file identity to read from for `run_id`, given the tail's run and
+/// its own place: that place when it is the tail of this run, else the start of the
+/// file. The one rule the blocking tasks apply, so a read for a newly selected run can
+/// never inherit another run's offset.
+pub(super) fn log_place(
+    tail_run: &str,
+    cursor: TailCursor,
+    ident: Option<(u64, u64)>,
+    run_id: &str,
+) -> (TailCursor, Option<(u64, u64)>) {
+    if tail_run == run_id {
+        (cursor, ident)
     } else {
         (TailCursor::default(), None)
     }
+}
+
+/// [`log_place`] over the tail the cache holds.
+pub fn log_cursor_for(cache: &ProjectViewCache, run_id: &str) -> (TailCursor, Option<(u64, u64)>) {
+    let tail = &cache.launcher_log;
+    log_place(&tail.run_id, tail.cursor, tail.ident, run_id)
 }
 
 /// Read what was appended to `<run_dir>/LOG.md` since `cursor` (D-23).
