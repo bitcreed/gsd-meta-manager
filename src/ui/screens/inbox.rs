@@ -111,17 +111,28 @@ impl LaneFilter {
         }
     }
 
-    /// `No {lane} work` and the key that brings the default back.
-    fn empty_copy(self) -> String {
-        let (lane, key) = match self {
-            LaneFilter::Test => ("test", '1'),
-            LaneFilter::Decide => ("decide", '2'),
-            LaneFilter::Fix => ("fix", '3'),
-            LaneFilter::Blocked => ("blocked", '4'),
-            LaneFilter::All => return " No owner work in any lane".to_owned(),
-            LaneFilter::Default => return " No owner work".to_owned(),
+    /// `No {lane} work`: what the lanes listed under this filter hold.
+    fn empty_lane(self) -> &'static str {
+        match self {
+            LaneFilter::Default => " No owner work",
+            LaneFilter::Test => " No test work",
+            LaneFilter::Decide => " No decide work",
+            LaneFilter::Fix => " No fix work",
+            LaneFilter::Blocked => " No blocked work",
+            LaneFilter::All => " No owner work in any lane",
+        }
+    }
+
+    /// The key that brings the default lanes back, for a filter of one lane.
+    fn empty_hint(self) -> String {
+        let key = match self {
+            LaneFilter::Test => '1',
+            LaneFilter::Decide => '2',
+            LaneFilter::Fix => '3',
+            LaneFilter::Blocked => '4',
+            LaneFilter::All | LaneFilter::Default => return String::new(),
         };
-        format!(" No {lane} work \u{b7} press {key} again for the default lanes")
+        format!("{OWNER_SEP}press {key} again for the default lanes")
     }
 }
 
@@ -811,9 +822,9 @@ fn extras_floor_w(c: &Cells) -> usize {
 /// A row's phrase cell in `w` cells: the phrase, then the extras that fit
 /// **whole** (`2 files` first, then each label count), the phrase cut to the
 /// rest. An extra that does not fit is dropped, never cut mid-label, and leaves
-/// ` · …` after the last whole one (Enter lists each item's label); the phrase
-/// keeps at least [`PHRASE_KEEP_W`] cells (or all of it) before an extra gives
-/// way. Returns `(phrase, extras)`.
+/// ` · …` after the last whole one (the expanded row lists each item's label);
+/// the phrase keeps at least [`PHRASE_KEEP_W`] cells (or all of it) before an
+/// extra gives way. Returns `(phrase, extras)`.
 fn phrase_and_extras(c: &Cells, w: usize) -> (String, String) {
     let phrase = &c.cells.phrase;
     if c.cells.extras.is_empty() {
@@ -972,7 +983,8 @@ fn title_line(section: Section, heads: Option<&Grid>, width: usize) -> Line<'sta
 #[derive(Debug, Clone, PartialEq)]
 enum BodyItem {
     Title(Section),
-    /// An archived milestone's label above its Old debt rows (DIM, escaped).
+    /// The heading above rows of an open fold (DIM): an archived milestone's label
+    /// in Old debt (escaped), the fold's name for Stale and Acknowledged.
     Sub(String),
     Row(usize),
     Extra(Line<'static>),
@@ -1065,16 +1077,19 @@ fn push_title(plan: &mut Vec<BodyItem>, last: &mut Option<Section>, section: Sec
 }
 
 /// The body's lines over the stop rows: titles in front of each section, a
-/// sub-header in front of each Old debt milestone, `extra(row)` under a row, and
+/// sub-header in front of each Old debt milestone and of the Stale (older than
+/// `fold_days`) and Acknowledged rows, `extra(row)` under a row, and
 /// the lingering `ghosts` merged into the current rows in [`row_order`] (never into
 /// the folds), each with its section title when no stop row opens that section.
 fn build_plan(
     rows: &[InboxRow],
     ghosts: &[Ghost],
+    fold_days: u32,
     extra: &mut dyn FnMut(&InboxRow) -> Vec<Line<'static>>,
 ) -> Vec<BodyItem> {
     let mut plan = Vec::new();
     let mut last: Option<Section> = None;
+    let mut last_fold: Option<Fold> = None;
     let mut last_label: Option<Option<String>> = None;
     let mut waiting: Vec<usize> = (0..ghosts.len()).collect();
     waiting.sort_by(|a, b| row_order(&ghosts[*a].row, &ghosts[*b].row));
@@ -1089,6 +1104,19 @@ fn build_plan(
             push_title(&mut plan, &mut last, ghosts[g].row.section);
             plan.push(BodyItem::Ghost(g));
             waiting.next();
+        }
+        if row.fold != last_fold {
+            last_fold = row.fold;
+            last_label = None;
+            match row.fold {
+                Some(Fold::Stale) => {
+                    plan.push(BodyItem::Sub(format!("Stale (older than {fold_days} d)")));
+                }
+                Some(Fold::Acknowledged) => {
+                    plan.push(BodyItem::Sub("Acknowledged".to_owned()));
+                }
+                _ => {}
+            }
         }
         if row.fold.is_none() {
             push_title(&mut plan, &mut last, row.section);
@@ -1114,7 +1142,7 @@ fn build_plan(
 /// The body's lines with nothing expanded.
 #[cfg(test)]
 fn body_plan(rows: &[InboxRow]) -> Vec<BodyItem> {
-    build_plan(rows, &[], &mut |_| Vec::new())
+    build_plan(rows, &[], 90, &mut |_| Vec::new())
 }
 
 /// The lines under an expanded row (D-06): the Owner block's own formatter one
@@ -1157,7 +1185,9 @@ fn selected_sub_line(ctx: &AppContext, row: &InboxRow, map: &[(usize, SubStop)])
     }
 }
 
-/// Widen `offset` the least amount that shows the selected sub-stop's body line (D-04).
+/// Move `offset` the least amount that shows the selected sub-stop with the lines
+/// that belong to it: up to the next stop, or for the last stop to the end of the
+/// row's expansion. When they do not fit, the stop's own line stays in view.
 fn scroll_to_item(
     offset: usize,
     ctx: &AppContext,
@@ -1174,21 +1204,28 @@ fn scroll_to_item(
     let Some(line) = selected_sub_line(ctx, row, &map) else {
         return offset;
     };
-    let Some(pos) = plan
+    let Some(first) = plan
         .iter()
         .position(|item| matches!(item, BodyItem::Row(index) if *index == at))
-        .map(|row_pos| row_pos + 1 + line)
+        .map(|row_pos| row_pos + 1)
     else {
         return offset;
     };
-    let offset = if pos < offset {
-        pos
-    } else if pos >= offset + height {
-        pos + 1 - height
-    } else {
-        offset
+    let pos = first + line;
+    let end = match map.iter().map(|(next, _)| *next).find(|next| *next > line) {
+        Some(next) => first + next - 1,
+        None => {
+            let extras = plan[first..]
+                .iter()
+                .take_while(|item| matches!(item, BodyItem::Extra(_)))
+                .count();
+            (first + extras).saturating_sub(1).max(pos)
+        }
     };
-    offset.min(plan.len().saturating_sub(height))
+    offset
+        .max((end + 1).saturating_sub(height))
+        .min(pos)
+        .min(plan.len().saturating_sub(height))
 }
 
 /// [`build_plan`] with the expanded rows' lines at `width`.
@@ -1203,7 +1240,8 @@ fn full_plan_with(
     ghosts: &[Ghost],
     width: usize,
 ) -> Vec<BodyItem> {
-    build_plan(rows, ghosts, &mut |row| {
+    let fold_days = ctx.config.preferences.owner_fold_days();
+    build_plan(rows, ghosts, fold_days, &mut |row| {
         if ctx.inbox_view.expanded.contains(&row.key()) {
             expansion_for(ctx, row, width)
         } else {
@@ -1394,7 +1432,18 @@ fn empty_copy(ctx: &AppContext) -> String {
     } else if loaded == 0 {
         format!(" No project could be read ({unreadable} unreadable)")
     } else {
-        ctx.inbox_view.filter.empty_copy()
+        // The counts come before the key hint, so a narrow screen cuts only the hint.
+        let filter = ctx.inbox_view.filter;
+        let mut copy = filter.empty_lane().to_owned();
+        if loading + unreadable > 0 {
+            copy.push_str(" so far");
+        }
+        for (n, word) in [(loading, "loading"), (unreadable, "unreadable")] {
+            if n > 0 {
+                copy.push_str(&format!("{OWNER_SEP}{n} {word}"));
+            }
+        }
+        copy + &filter.empty_hint()
     }
 }
 
@@ -1946,9 +1995,10 @@ impl InboxScreen {
         }
     }
 
-    /// `Space` (D-06), and `Enter` off a check line: toggle the group row's
-    /// expansion; on the fold line open or close the fold under the sub-cursor
-    /// (Triage is refused). It never launches anything and never moves the cursor.
+    /// `Space` (D-06): toggle the group row's expansion; on the fold line, where
+    /// `Enter` does the same, open or close the fold under the sub-cursor (Triage is
+    /// refused). It never launches anything and never moves the cursor; an opened
+    /// fold is scrolled to.
     fn toggle_key(&self, ctx: &mut AppContext) {
         let rows = stop_rows(ctx);
         let Some(at) = cursor_pos(ctx, &rows) else {
@@ -1972,12 +2022,28 @@ impl InboxScreen {
                     let was_open = ctx.inbox_view.open_folds.remove(&fold);
                     if !was_open {
                         ctx.inbox_view.open_folds.insert(fold);
+                        self.show_fold(ctx, fold);
                     }
                 }
                 None => {}
             }
         }
         ctx.needs_redraw = true;
+    }
+
+    /// Scroll to the first row of the open `fold`, with the heading above it. The
+    /// cursor stays on the pinned fold line, so nothing else brings the rows in view.
+    fn show_fold(&self, ctx: &mut AppContext, fold: Fold) {
+        let rows = stop_rows(ctx);
+        let plan = full_plan(ctx, &rows, self.width.get());
+        let first = plan
+            .iter()
+            .position(|item| matches!(item, BodyItem::Row(at) if rows[*at].fold == Some(fold)));
+        if let Some(line) = first {
+            let headed = line > 0 && matches!(plan[line - 1], BodyItem::Sub(_));
+            let last_page = plan.len().saturating_sub(self.viewport.get().max(1));
+            ctx.inbox_view.offset = (line - usize::from(headed)).min(last_page);
+        }
     }
 
     /// `Left` / `Right` on the fold line: move the sub-cursor between the
@@ -2642,7 +2708,6 @@ mod tests {
         })
     }
 
-    /// The UI-SPEC "Fixture fleet": nine synthetic projects.
     /// The fleet with a milestone version on every project, as a real one has:
     /// `A` refuses a project without (the footer then does not list it).
     fn inbox_fleet_ctx_with_milestones() -> AppContext {
@@ -2654,6 +2719,7 @@ mod tests {
         ctx
     }
 
+    /// The UI-SPEC "Fixture fleet": nine synthetic projects.
     pub(crate) fn inbox_fleet_ctx() -> AppContext {
         let aliases = [
             "alder-api",
@@ -3668,7 +3734,7 @@ mod tests {
         // Every group row has its columns at the same x.
         for y in &rows {
             let chars: Vec<char> = text[*y].chars().collect();
-            assert_eq!(chars[3], text[*y].chars().nth(3).unwrap());
+            assert_ne!(chars[3], ' ', "the alias starts here, row {y}");
             assert!(chars.len() >= grid.checks_x());
             assert_eq!(chars[grid.checks_x() - 1], ' ', "row {y}");
             assert_eq!(chars[grid.checks_x() - 2], ' ', "row {y}");
@@ -3969,12 +4035,52 @@ mod tests {
         let text = render_inbox_text(&ctx, 100, 30);
         assert_eq!(
             text[2].trim(),
-            "No blocked work \u{b7} press 4 again for the default lanes"
+            "No blocked work so far \u{b7} 1 loading \u{b7} press 4 again for the default lanes"
         );
         // Absent data is never counted as clean: a project with no digest at all.
         let loading = ctx_with_aliases(&["alder-api", "birch-cli"]);
         let text = render_inbox_text(&loading, 100, 30);
         assert!(!text.iter().any(|l| l.contains("No owner work")));
+    }
+
+    /// One project is read and clean, another is loading, unreadable, or there is
+    /// one of each: no lane claims to be empty without saying so.
+    #[test]
+    fn a_partly_read_fleet_never_reads_as_no_work() {
+        for (loading, unreadable, counts) in [
+            (true, false, "\u{b7} 1 loading"),
+            (false, true, "\u{b7} 1 unreadable"),
+            (true, true, "\u{b7} 1 loading \u{b7} 1 unreadable"),
+        ] {
+            for (key, lane) in [
+                ("", "No owner work"),
+                ("1", "No test work"),
+                ("2", "No decide work"),
+                ("3", "No fix work"),
+                ("4", "No blocked work"),
+                ("a", "No owner work in any lane"),
+            ] {
+                let mut aliases = vec!["alder-api"];
+                aliases.extend(loading.then_some("birch-cli"));
+                aliases.extend(unreadable.then_some("cedar-web"));
+                let mut ctx = ctx_with_aliases(&aliases);
+                owe(&mut ctx, "alder-api", OwnerDigest::default());
+                if unreadable {
+                    ctx.owner_digest_failed.insert("cedar-web".to_owned());
+                }
+                assert_eq!(
+                    state_counts(&ctx),
+                    (1, usize::from(loading), usize::from(unreadable))
+                );
+                press(&mut ctx, key);
+                let text = render_inbox_text(&ctx, 80, 24);
+                assert!(
+                    text[2].starts_with(&format!(" {lane} so far {counts}")),
+                    "{:?}",
+                    text[2]
+                );
+            }
+        }
     }
 
     #[test]
@@ -4287,7 +4393,8 @@ mod tests {
     }
 
     #[test]
-    fn a_live_session_is_focused_not_launched() {
+    fn v_on_a_row_with_a_live_session_carries_it_in_the_plan() {
+        owner_actions::take_run_launches();
         let mut ctx = inbox_fleet_ctx();
         let project = ctx.config.projects["dune-app"].path.clone();
         ctx.active_sessions = vec![crate::session_detector::ClaudeSession {
@@ -4298,27 +4405,19 @@ mod tests {
             start_time: Some(1),
             tty: None,
         }];
-        let _screen = open_inbox_and(&mut ctx, &[]);
-        let (backend, _plan) = recorder();
-        // The focus branch records what it was asked to do and injects nothing.
-        let mut seen: Vec<(String, String)> = Vec::new();
-        let screen = InboxScreen::new();
-        screen.run_key(&mut ctx, &mut |run| {
-            assert!(run.live_session.is_some(), "the live session is carried");
-            seen.push((run.alias.clone(), run.command.to_string()));
-            owner_actions::focus_status("Switched to tmux pane %3".to_owned(), &run.typed_command())
-        });
+        let _screen = open_inbox_and(&mut ctx, &[KeyCode::Char('v')]);
+        let launches = owner_actions::take_run_launches();
+        assert_eq!(launches.len(), 1);
+        let session = launches[0].live_session.as_ref();
+        assert_eq!(session.map(|s| s.pid), Some(4242), "the session to focus");
+        assert_eq!(launches[0].alias, "dune-app");
+        assert_eq!(launches[0].command.to_string(), "/gsd-verify-work 24");
         assert_eq!(
-            seen,
-            [("dune-app".to_owned(), "/gsd-verify-work 24".to_owned())]
-        );
-        assert_eq!(
-            ctx.status_message.as_ref().map(|(m, _)| m.as_str()),
-            Some("Switched to tmux pane %3 \u{b7} type /gsd-verify-work 24")
-        );
-        assert!(
-            backend.opened.lock().unwrap().is_empty(),
-            "nothing launched"
+            owner_actions::focus_status(
+                "Switched to tmux pane %3".to_owned(),
+                &launches[0].typed_command()
+            ),
+            "Switched to tmux pane %3 \u{b7} type /gsd-verify-work 24"
         );
     }
 
@@ -4382,16 +4481,24 @@ mod tests {
         let plan = body_plan(&rows);
         // Titles and rows interleave: 4 titles + 9 rows... never panics, always in view.
         for height in 1..plan.len() + 2 {
-            for cursor in 0..rows.len() {
-                let offset = scroll_for(0, &plan, cursor, height);
+            for (cursor, start) in
+                (0..rows.len()).flat_map(|c| [0, plan.len() / 2, plan.len()].map(|s| (c, s)))
+            {
+                let offset = scroll_for(start, &plan, cursor, height);
                 let line = plan
                     .iter()
                     .position(|i| *i == BodyItem::Row(cursor))
                     .unwrap();
                 assert!(
                     line >= offset && line < offset + height,
-                    "h={height} c={cursor}"
+                    "h={height} c={cursor} from {start}"
                 );
+                if height >= 2 && line > 0 && matches!(plan[line - 1], BodyItem::Title(_)) {
+                    assert!(
+                        line > offset,
+                        "the title is cut: h={height} c={cursor} from {start}"
+                    );
+                }
             }
         }
     }
@@ -4401,14 +4508,7 @@ mod tests {
     /// Draw `screen` itself (so it learns the width and the body height, as in the
     /// app, where a frame always precedes a key) and return the rows as text.
     fn render_with(screen: &dyn Screen, ctx: &AppContext, w: u16, h: u16) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("backend");
-        terminal
-            .draw(|frame| {
-                let area = frame.area();
-                screen.render(frame, area, ctx);
-            })
-            .expect("draw");
-        let buffer = terminal.backend().buffer().clone();
+        let buffer = draw_screen(screen, ctx, (w, h));
         (0..h)
             .map(|y| {
                 (0..w)
@@ -4840,9 +4940,90 @@ mod tests {
                 "x={x}"
             );
         }
-        assert!(line_of(&text, "Acknowledged")
-            .1
-            .contains("\u{25be} Acknowledged"));
+        line_of(&text, "\u{25be} Acknowledged");
+    }
+
+    /// Every fold's rows stand under a heading: a milestone label inside Old debt,
+    /// the fold's name for Stale and Acknowledged.
+    #[test]
+    fn the_rows_of_an_open_fold_stand_under_a_heading_that_names_it() {
+        let mut ctx = fleet_with_folds();
+        let fold_after = |ctx: &mut AppContext, days: u32| {
+            ctx.config
+                .preferences
+                .extra
+                .insert("owner".to_owned(), serde_json::json!({"fold_days": days}));
+        };
+        fold_after(&mut ctx, 90);
+        let subs = |ctx: &AppContext| -> Vec<(String, Option<Fold>)> {
+            let rows = stop_rows(ctx);
+            let plan = full_plan(ctx, &rows, 100);
+            plan.windows(2)
+                .filter_map(|pair| match (&pair[0], &pair[1]) {
+                    (BodyItem::Sub(text), BodyItem::Row(at)) => {
+                        Some((text.clone(), rows[*at].fold))
+                    }
+                    (BodyItem::Sub(text), other) => panic!("{text:?} heads {other:?}"),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(subs(&ctx), [], "a closed fold has no heading");
+        ctx.inbox_view.open_folds = [Fold::OldDebt, Fold::Stale, Fold::Acknowledged].into();
+        // The heading and the fold line name the same age.
+        let totals = StaleTotals::default();
+        let line = crate::inbox::stale_fold_text(&totals, 90);
+        let age = &line[line.find("older than").expect("the age clause")..];
+        assert_eq!(
+            subs(&ctx),
+            [
+                ("v1.0".to_owned(), Some(Fold::OldDebt)),
+                ("v0.9".to_owned(), Some(Fold::OldDebt)),
+                (format!("Stale ({age})"), Some(Fold::Stale)),
+                ("Acknowledged".to_owned(), Some(Fold::Acknowledged)),
+            ]
+        );
+        // The configured days, and a fold that is open and empty.
+        ctx.inbox_view.open_folds.remove(&Fold::OldDebt);
+        fold_after(&mut ctx, 60);
+        assert_eq!(subs(&ctx)[0].0, "Stale (older than 60 d)");
+        fold_after(&mut ctx, 3650);
+        assert_eq!(
+            subs(&ctx),
+            [("Acknowledged".to_owned(), Some(Fold::Acknowledged))]
+        );
+    }
+
+    #[test]
+    fn opening_a_fold_on_a_full_screen_shows_its_first_rows() {
+        // The body is 9 lines and the default lanes already fill 13.
+        let size = (100, 14);
+        for (steps, heading) in [(0, "  v1.0"), (1, "  Acknowledged")] {
+            let mut ctx = fleet_with_folds();
+            let mut screen = open_inbox_and(&mut ctx, &[]);
+            keys_on(&mut *screen, &mut ctx, &[KeyCode::End], size);
+            ctx.inbox_view.offset = 0;
+            keys_on(&mut *screen, &mut ctx, &vec![KeyCode::Right; steps], size);
+            let fold = sub_cursor(&ctx).expect("a fold");
+            keys_on(&mut *screen, &mut ctx, &[KeyCode::Enter], size);
+            assert!(ctx.inbox_view.open_folds.contains(&fold));
+            let text = render_with(&*screen, &ctx, size.0, size.1);
+            let body = &text[2..11];
+            let at = body
+                .iter()
+                .position(|l| l.trim_end() == heading)
+                .unwrap_or_else(|| panic!("{heading:?} is not on screen:\n{text:#?}"));
+            assert!(
+                body[at + 1].starts_with(" \u{25b8} "),
+                "the first row of the fold follows: {body:#?}"
+            );
+            assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::FoldLine));
+            assert_eq!(sub_cursor(&ctx), Some(fold));
+            // Closing it leaves a full body.
+            keys_on(&mut *screen, &mut ctx, &[KeyCode::Enter], size);
+            let text = render_with(&*screen, &ctx, size.0, size.1);
+            assert!(text.iter().any(|l| l.ends_with(" 5-13 of 13")), "{text:#?}");
+        }
     }
 
     fn last_alias(ctx: &AppContext) -> String {
@@ -5374,13 +5555,65 @@ mod tests {
         let text = render_inbox_text(&ctx, 120, 40);
         let (_, row) = line_of(&text, "market-app");
         assert!(row.contains("3 checks"), "{row:?}");
-        // Enter lists each file's items under its own sub-heading.
+        // Space lists each file's items under its own sub-heading.
         ctx.inbox_view.expanded.insert(rows[0].key());
         let text = render_inbox_text(&ctx, 120, 40);
         let at = |needle: &str| line_of(&text, needle).0;
         assert!(at("file phases/43/43-UAT.md") < at("UAT item 0"));
         assert!(at("UAT item 1") < at("file phases/43/43-VERIFICATION.md"));
         assert!(at("file phases/43/43-VERIFICATION.md") < at("VERIFICATION item 0"));
+    }
+
+    /// Walking the checks of a merged row that is taller than the body keeps each
+    /// selected check on screen with its `expected:` and `why:` lines, and the
+    /// row's `run` line with the last one.
+    #[test]
+    fn a_selected_check_is_on_screen_with_its_detail_lines() {
+        let long = |kind: Kind| {
+            let mut g = market_group(kind, 5, 4);
+            for item in &mut g.items {
+                item.expected = Some(format!("{} looks right", item.name));
+                item.why_human = Some("only a person can judge it".to_owned());
+            }
+            g
+        };
+        let mut ctx = ctx_with_aliases(&["market-app"]);
+        owe(
+            &mut ctx,
+            "market-app",
+            digest(vec![long(Kind::Uat), long(Kind::Verification)]),
+        );
+        let row = stop_rows(&ctx).remove(0);
+        for size in [(80, 24), (80, 9), (80, 6)] {
+            ctx.inbox_view.cursor = Some(InboxStop::Row(row.key()));
+            ctx.inbox_view.set_sub_stop(None);
+            ctx.inbox_view.expanded.insert(row.key());
+            ctx.inbox_view.offset = 0;
+            let mut screen = InboxScreen::new();
+            let stops = owner_block::inbox_sub_stops(&row.src);
+            assert_eq!(stops.len(), 12, "two files of five checks");
+            let (lines, map) = owner_block::inbox_expansion_lines_mapped(&row.src, 80, 1);
+            let lines: Vec<String> = lines.iter().map(line_text).collect();
+            for (n, stop) in stops.iter().enumerate() {
+                keys_on(&mut screen, &mut ctx, &[KeyCode::Char('j')], size);
+                assert_eq!(ctx.inbox_view.sub_stop().as_ref(), Some(stop));
+                let text = render_with(&screen, &ctx, size.0, size.1);
+                let height = screen.viewport.get();
+                let start = map[n].0;
+                let end = map.get(n + 1).map_or(lines.len(), |(line, _)| *line);
+                let mut block: Vec<&str> = lines[start..end].iter().map(|l| l.trim_end()).collect();
+                if n + 1 == stops.len() {
+                    block.push("run ");
+                }
+                for line in block.iter().take(height) {
+                    assert!(
+                        text.iter().any(|l| l.contains(line)),
+                        "{size:?}, stop {n}: {line:?} is not on screen:\n{}",
+                        text.join("\n")
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -5996,54 +6229,64 @@ mod tests {
         assert_eq!(seen, want);
     }
 
-    /// D-04: on an item line `v`, `o`, `A`, `y` and `g` act on the parent group
-    /// exactly as on the row: same action, same status, same seam record.
-    #[test]
-    fn row_keys_on_an_item_act_on_the_parent() {
-        let probes = crate::clipboard::ClipboardProbes {
-            os: "linux",
-            wayland_display: true,
-            display: true,
-            on_path: vec!["wl-copy"],
+    /// What a row key left behind: the action, the status line, the commands `v`
+    /// ran, what reached the clipboard seam, and the cursor.
+    type RowKeyOutcome = (
+        String,
+        String,
+        Vec<String>,
+        Vec<(crate::clipboard::Tool, String, usize)>,
+        Option<InboxStop>,
+    );
+
+    /// Press `code` on the expanded first row of a fresh context, with the
+    /// sub-cursor on `sub`, or on the row itself.
+    fn row_key_outcome(code: char, sub: Option<SubStop>) -> RowKeyOutcome {
+        let (_dir, mut ctx) = walk_ctx("heuristic-labels", "pricing-app");
+        let row = stop_rows(&ctx).remove(0);
+        ctx.inbox_view.cursor = Some(InboxStop::Row(row.key()));
+        ctx.inbox_view.expanded.insert(row.key());
+        ctx.inbox_view.set_sub_stop(sub);
+        owner_actions::force_clipboard(Some(wayland_probes()));
+        let mut screen = InboxScreen::new();
+        let mut ran: Vec<String> = Vec::new();
+        let action = if code == 'v' {
+            screen.run_key(&mut ctx, &mut |run| {
+                ran.push(format!("{} in {}", run.command, run.alias));
+                "ran".to_owned()
+            })
+        } else {
+            screen.handle_key(KeyCode::Char(code), KeyModifiers::NONE, &mut ctx)
         };
-        let outcome = |code: char, on_item: bool| {
-            let (_dir, mut ctx) = walk_ctx("heuristic-labels", "pricing-app");
-            let row = stop_rows(&ctx).remove(0);
-            ctx.inbox_view.cursor = Some(InboxStop::Row(row.key()));
-            ctx.inbox_view.expanded.insert(row.key());
-            if on_item {
-                ctx.inbox_view.item_cursor = Some("01-UAT.md#2".to_owned());
-            }
-            owner_actions::force_clipboard(Some(probes.clone()));
-            let mut screen = InboxScreen::new();
-            let mut ran: Vec<String> = Vec::new();
-            let action = if code == 'v' {
-                screen.run_key(&mut ctx, &mut |run| {
-                    ran.push(format!("{} in {}", run.command, run.alias));
-                    "ran".to_owned()
-                })
-            } else {
-                screen.handle_key(KeyCode::Char(code), KeyModifiers::NONE, &mut ctx)
-            };
-            let seam = owner_actions::seam_ran();
-            owner_actions::force_clipboard(None);
-            (
-                describe(&action),
-                status(&ctx),
-                ran,
-                seam,
-                ctx.inbox_view.cursor.clone(),
-            )
-        };
-        for code in ['v', 'o', 'A', 'y', 'g'] {
-            let (on_row, on_item) = (outcome(code, false), outcome(code, true));
-            assert_eq!(on_row, on_item, "{code}");
+        let seam = owner_actions::seam_ran();
+        owner_actions::force_clipboard(None);
+        (
+            describe(&action),
+            status(&ctx),
+            ran,
+            seam,
+            ctx.inbox_view.cursor.clone(),
+        )
+    }
+
+    /// Every row key does the same on the sub-stop `sub` as on its row.
+    fn row_keys_act_on_the_parent_from(sub: &SubStop) {
+        for code in ['v', 'o', 'A', 'y', 'g', 'x'] {
+            let on_row = row_key_outcome(code, None);
+            assert_eq!(on_row, row_key_outcome(code, Some(sub.clone())), "{code}");
             let did_something = on_row.0 != "none"
                 || !on_row.1.is_empty()
                 || !on_row.2.is_empty()
                 || !on_row.3.is_empty();
             assert!(did_something, "{code} did something");
         }
+    }
+
+    /// D-04: on an item line `v`, `o`, `A`, `y`, `g` and `x` act on the parent group
+    /// exactly as on the row: same action, same status, same seam record.
+    #[test]
+    fn row_keys_on_an_item_act_on_the_parent() {
+        row_keys_act_on_the_parent_from(&SubStop::Item("01-UAT.md#2".to_owned()));
     }
 
     #[test]
@@ -6053,22 +6296,14 @@ mod tests {
         ctx.inbox_view.cursor = Some(InboxStop::Row(row.key()));
         ctx.inbox_view.expanded.insert(row.key());
         let screen = InboxScreen::new();
-        let draw = |ctx: &AppContext| {
-            let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("backend");
-            terminal
-                .draw(|frame| screen.render(frame, frame.area(), ctx))
-                .expect("draw");
-            terminal.backend().buffer().clone()
-        };
-        let on_row = draw(&ctx);
+        let on_row = draw_screen(&screen, &ctx, (100, 30));
         ctx.inbox_view.item_cursor = Some("01-UAT.md#2".to_owned());
-        let on_item = draw(&ctx);
+        let on_item = draw_screen(&screen, &ctx, (100, 30));
         let rows = |buffer: &ratatui::buffer::Buffer, y: u16| -> String {
             (0..100)
                 .map(|x| buffer[(x, y)].symbol().to_owned())
                 .collect()
         };
-        let mut item_y = None;
         let mut row_y = None;
         // The footer (the last row) names the selected line's keys: it is the one
         // row that may differ in text.
@@ -6082,13 +6317,6 @@ mod tests {
                     "line {y}"
                 );
                 row_y = Some(y);
-            }
-            if b.contains("Pricing")
-                && b.contains("2")
-                && item_y.is_none()
-                && b.contains("01-UAT.md")
-            {
-                item_y = Some(y);
             }
         }
         let row_y = row_y.expect("the row line lost its gutter");
@@ -6108,7 +6336,6 @@ mod tests {
             1,
             "exactly one item line is highlighted: {cyan:?}"
         );
-        let _ = item_y;
         assert_ne!(on_item[(0, cyan[0])].symbol(), ">", "no gutter on an item");
         assert_ne!(
             on_item[(8, row_y)].fg,
@@ -6126,25 +6353,18 @@ mod tests {
         let mut screen = InboxScreen::new();
         // A short terminal: the header, a few body rows and the pinned footer.
         let (w, h) = (100, 12);
-        let mut last = String::new();
         for n in 1..=5 {
             let _ = render_with(&screen, &ctx, w, h);
             screen.handle_key(KeyCode::Char('j'), KeyModifiers::NONE, &mut ctx);
             let text = render_with(&screen, &ctx, w, h);
             let name = format!("01-UAT.md#{n}");
             assert_eq!(item_of(&ctx), Some(name));
-            let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("backend");
-            terminal
-                .draw(|frame| screen.render(frame, frame.area(), &ctx))
-                .expect("draw");
-            let buffer = terminal.backend().buffer().clone();
+            let buffer = draw_screen(&screen, &ctx, (w, h));
             let highlighted = (0..h).any(|y| {
                 buffer[(8, y)].fg == Color::Cyan && y != 0 && !text[usize::from(y)].starts_with('>')
             });
             assert!(highlighted, "item {n} is on screen:\n{}", text.join("\n"));
-            last = text.join("\n");
         }
-        assert!(!last.is_empty());
     }
 
     /// Quick 261118-u4e (I-2, I-5): Enter on a selected check line opens the
@@ -6352,46 +6572,13 @@ mod tests {
     /// `v o A y g` and `x` on a file line act on the parent row, as on a check.
     #[test]
     fn row_keys_on_a_file_line_act_on_the_parent() {
-        let outcome = |code: char, on_file: bool| {
-            let (_dir, mut ctx) = walk_ctx("heuristic-labels", "pricing-app");
-            let row = stop_rows(&ctx).remove(0);
-            ctx.inbox_view.cursor = Some(InboxStop::Row(row.key()));
-            ctx.inbox_view.expanded.insert(row.key());
-            if on_file {
-                ctx.inbox_view
-                    .set_sub_stop(owner_block::inbox_sub_stops(&row.src).pop());
-                assert!(ctx.inbox_view.file_cursor.is_some());
-            }
-            owner_actions::force_clipboard(Some(crate::clipboard::ClipboardProbes {
-                os: "linux",
-                wayland_display: true,
-                display: true,
-                on_path: vec!["wl-copy"],
-            }));
-            let mut screen = InboxScreen::new();
-            let mut ran: Vec<String> = Vec::new();
-            let action = if code == 'v' {
-                screen.run_key(&mut ctx, &mut |run| {
-                    ran.push(format!("{} in {}", run.command, run.alias));
-                    "ran".to_owned()
-                })
-            } else {
-                screen.handle_key(KeyCode::Char(code), KeyModifiers::NONE, &mut ctx)
-            };
-            let seam = owner_actions::seam_ran();
-            owner_actions::force_clipboard(None);
-            (
-                describe(&action),
-                status(&ctx),
-                ran,
-                seam,
-                ctx.inbox_view.cursor.clone(),
-            )
+        let (_dir, ctx) = walk_ctx("heuristic-labels", "pricing-app");
+        let row = stop_rows(&ctx).remove(0);
+        let file = owner_block::inbox_sub_stops(&row.src).pop();
+        let Some(file @ SubStop::File(_)) = file else {
+            panic!("the last stop is the file line: {file:?}");
         };
-        for code in ['v', 'o', 'A', 'y', 'g', 'x'] {
-            let (on_row, on_file) = (outcome(code, false), outcome(code, true));
-            assert_eq!(on_row, on_file, "{code}");
-        }
+        row_keys_act_on_the_parent_from(&file);
     }
 
     /// A refresh that drops the file, or a collapse, clears the file cursor.
@@ -7040,7 +7227,7 @@ mod tests {
         ctx.owner_digests.insert(fixture::ALIAS.to_owned(), digest);
         let drawn = render_with(&screen, &ctx, size.0, size.1).join("\n");
         assert!(!drawn.contains(" Actions "), "{drawn}");
-        // A hotkey acts on the row at once: `y` copies, nothing is swallowed.
+        // The next key acts on the screen at once: `q` leaves it, nothing is swallowed.
         owner_actions::take_run_launches();
         let action = screen.handle_key(KeyCode::Char('q'), KeyModifiers::NONE, &mut ctx);
         assert!(matches!(action, ScreenAction::Pop), "q is the screen's own");
@@ -7107,12 +7294,13 @@ mod tests {
             // On the fold line they step folds and never expand anything.
             keys_on(&mut screen, &mut ctx, &[KeyCode::End], size);
             assert_eq!(ctx.inbox_view.cursor, Some(InboxStop::FoldLine));
+            let folds = fleet_folds(&ctx);
+            assert!(folds.len() >= 2, "{folds:?}");
             keys_on(&mut screen, &mut ctx, &[expand], size);
-            let first = ctx.inbox_view.fold_cursor;
+            assert_eq!(ctx.inbox_view.fold_cursor, Some(folds[1]), "{expand:?}");
             keys_on(&mut screen, &mut ctx, &[collapse], size);
-            assert_ne!(ctx.inbox_view.fold_cursor, None);
+            assert_eq!(ctx.inbox_view.fold_cursor, Some(folds[0]), "{collapse:?}");
             assert!(ctx.inbox_view.expanded.is_empty());
-            let _ = first;
         }
     }
 
