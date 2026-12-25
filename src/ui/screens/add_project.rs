@@ -4,9 +4,6 @@ use crate::background::Job;
 use crate::registry;
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use std::path::Path;
 use std::path::PathBuf;
@@ -31,12 +28,12 @@ impl AddProjectScreen {
 crate::ui::screens::adjudicate_screen!(
     AddProjectScreen,
     crate::ui::screens::RENDERS_ATTACKER_INFLUENCED_IDENTITY,
-    "Draws the alias the operator is typing (`ctx.input_buffer`) and, beside \
-     it, `ctx.error_message` — which on this screen is an `AliasRefusal` \
-     whose Display embeds the alias it refused. The background is an empty \
-     bordered block and draws nothing. Fixture states: the alias field, and \
-     the alias field with a real refusal for the hostile identity echoed \
-     beside it.",
+    "Draws the alias or path the operator is typing (`ctx.input_buffer`) and, below \
+     it, `ctx.error_message` — which on this screen can be an `AliasRefusal` \
+     whose Display embeds the alias it refused — or, without one, \
+     `ctx.status_message`. The background is an empty bordered block and \
+     draws nothing. Fixture states: the alias field, the alias field with a \
+     real refusal for the hostile identity, and with a status message.",
 );
 
 impl Screen for AddProjectScreen {
@@ -61,40 +58,20 @@ impl Screen for AddProjectScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        // This screen renders only a footer - the main area shows the normal screen behind
-        // Since we're on the stack, the normal screen won't render. We need to render footer only.
-        // Actually, for add_project, the old code showed the project list with a footer prompt.
-        // The simplest approach: render just the footer area in the last row.
-        // The parent NormalScreen is not visible (screen stack renders only top).
-        // So we render the project list ourselves + our footer.
-
-        // For simplicity, delegate main rendering to the normal screen pattern
-        // but just render the footer prompt.
-        let chunks = ratatui::layout::Layout::vertical([
-            ratatui::layout::Constraint::Min(0),
-            ratatui::layout::Constraint::Length(1),
-        ])
-        .split(area);
-
-        // Render a minimal project-list block in the main area.
-        //
-        // This used to say "the old code rendered project_list in the
-        // background", citing `src/ui/project_list.rs`. That file was deleted in
-        // 21-21 — it had been orphaned from the module tree since `c297631` (the
-        // commit that introduced the `Screen` trait and `screens/normal.rs`) and
-        // the build never compiled it, so the "old code" being deferred to had
-        // not shipped for the whole of its citation's life.
-        render_project_list_background(frame, chunks[0], ctx);
-
-        // Footer
+        // Only the top screen is drawn, so the dashboard is not visible behind it.
         let label = match &self.phase {
             AddPhase::Alias => "Alias",
             AddPhase::Path { .. } => "Path",
         };
-        render_input_footer(frame, chunks[1], ctx, label);
+        let above = text_prompt::render_prompt(frame, area, ctx, label);
+        render_project_list_background(frame, above, ctx);
     }
 
     fn captures_text(&self, _ctx: &AppContext) -> bool {
+        true
+    }
+
+    fn shows_error(&self) -> bool {
         true
     }
 
@@ -213,41 +190,6 @@ fn render_project_list_background(frame: &mut Frame, area: Rect, _ctx: &AppConte
         .borders(Borders::ALL)
         .title(" GSD Manager ");
     frame.render_widget(block, area);
-}
-
-fn render_input_footer(frame: &mut Frame, area: Rect, ctx: &AppContext, label: &str) {
-    // The split, at the site: what a HUMAN READS is escaped, what is COMMITTED
-    // is raw. `ctx.input_buffer` is still handed to `registry::Alias::new` and
-    // to the path canonicaliser byte-for-byte by the key handler above; only the
-    // echo changes. An invisible character pasted into this field would
-    // otherwise be invisible in the one place the operator could still catch it.
-    //
-    // Both halves, through the ONE composition (WR-05): a paste can carry a raw
-    // `ESC` as easily as a `U+202E`, and `ctx.error_message` is also produced by
-    // non-TUI paths. See `crate::ui::tests` for the census that keeps this true.
-    let mut spans = vec![
-        Span::raw(format!("{}: ", label)),
-        Span::styled(
-            crate::text::render_for_terminal(&ctx.input_buffer),
-            Style::default().add_modifier(Modifier::UNDERLINED),
-        ),
-        Span::raw("_"),
-    ];
-
-    if let Some(err) = &ctx.error_message {
-        // `AliasRefusal`'s own Display embeds the alias it refused, so this row
-        // carries a value this build did not author. Escaped whole: no
-        // invisible-class character may reach a cell whatever part of the
-        // sentence it came from.
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            crate::text::render_for_terminal(err),
-            Style::default().fg(Color::Red),
-        ));
-    }
-
-    let line = Line::from(spans);
-    frame.render_widget(Paragraph::new(line), area);
 }
 
 // State-only tests: no rendering function is called (the src/ui census counts

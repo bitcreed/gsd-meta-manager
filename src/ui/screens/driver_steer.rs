@@ -419,6 +419,9 @@ pub(super) fn tail_cells(text: &str, cols: usize) -> String {
     if Span::raw(text).width() <= cols {
         return text.to_string();
     }
+    if cols == 0 {
+        return String::new();
+    }
     let mut kept: Vec<char> = Vec::new();
     let mut used = 1usize; // the leading ellipsis
     let mut buf = [0u8; 4];

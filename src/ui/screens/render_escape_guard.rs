@@ -2309,6 +2309,12 @@ const DETAIL_SUB_STATES: &[(&str, SubStateArrange)] = &[
     }),
 ];
 
+fn with_status(mut ctx: AppContext, identity: &str) -> AppContext {
+    let message = status_message_like_app_builds_it(identity);
+    ctx.status_message = Some((message, std::time::Instant::now()));
+    ctx
+}
+
 /// `ctx` with an error beside a status message, so the state also draws which one wins.
 fn with_error(mut ctx: AppContext, identity: &str) -> AppContext {
     ctx.status_message = Some(("a status".to_string(), std::time::Instant::now()));
@@ -3480,6 +3486,11 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                     refused,
                     Box::new(super::add_project::AddProjectScreen::new_alias()),
                 ),
+                one_state(
+                    "alias field with a status message",
+                    with_status(probe_ctx(identity), identity),
+                    Box::new(super::add_project::AddProjectScreen::new_alias()),
+                ),
             ]
         }),
 
@@ -3498,6 +3509,11 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                 one_state(
                     "name field with an error echoed beside it",
                     errored,
+                    Box::new(super::create_project::CreateProjectScreen::new_name()),
+                ),
+                one_state(
+                    "name field with a status message",
+                    with_status(probe_ctx(identity), identity),
                     Box::new(super::create_project::CreateProjectScreen::new_name()),
                 ),
             ]

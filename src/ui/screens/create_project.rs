@@ -7,9 +7,8 @@ use crate::project_creator;
 use crate::ui::mouse::MouseInput;
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use std::path::{Path, PathBuf};
 
@@ -48,10 +47,11 @@ impl CreateProjectScreen {
 crate::ui::screens::adjudicate_screen!(
     CreateProjectScreen,
     crate::ui::screens::RENDERS_ATTACKER_INFLUENCED_IDENTITY,
-    "Draws the project name the operator is typing, `ctx.error_message`, and \
-     in its Confirm phase the chosen name and path. The name becomes a \
-     directory, so it is an identity in the full sense. Fixture states: the \
-     name field, and the name field with an error echoed beside it.",
+    "Draws the project name or path the operator is typing and, below it, \
+     `ctx.error_message` or else `ctx.status_message`, and in its Confirm phase \
+     the chosen name and path. The name becomes a directory, so it is an \
+     identity in the full sense. Fixture states: the name field, with an \
+     error, and with a status message.",
 );
 
 impl Screen for CreateProjectScreen {
@@ -89,44 +89,38 @@ impl Screen for CreateProjectScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        let chunks = ratatui::layout::Layout::vertical([
-            ratatui::layout::Constraint::Min(0),
-            ratatui::layout::Constraint::Length(1),
-        ])
-        .split(area);
+        use ratatui::widgets::{Block, Borders};
         self.popup.record(confirm_popup::PopupLayout::default());
 
-        // Render background
-        use ratatui::widgets::{Block, Borders};
+        let above = match &self.phase {
+            CreatePhase::Name => text_prompt::render_prompt(frame, area, ctx, "Project name"),
+            CreatePhase::Path { .. } => {
+                text_prompt::render_prompt(frame, area, ctx, "Path (Tab to complete)")
+            }
+            // The footer stays an empty line below the popup.
+            CreatePhase::Confirm { .. } => Rect {
+                height: area.height.saturating_sub(1),
+                ..area
+            },
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .title(" GSD Manager ");
-        frame.render_widget(block, chunks[0]);
+        frame.render_widget(block, above);
 
-        // Footer
-        match &self.phase {
-            CreatePhase::Name => {
-                render_input_footer(frame, chunks[1], ctx, "Project name");
-            }
-            CreatePhase::Path { .. } => {
-                render_input_footer(frame, chunks[1], ctx, "Path (Tab to complete)");
-            }
-            CreatePhase::Confirm { name, path } => {
-                // The footer stays an empty line; the question is a modal
-                // popup over the dimmed frame.
-                confirm_popup::dim_background(frame, area);
-                self.popup.record(confirm_popup::render_confirm_popup(
-                    frame,
-                    area,
-                    "Create project",
-                    vec![Line::from(Span::styled(
-                        confirm_popup::strip_key_hint(&prompt_text(name, path)).to_string(),
-                        Style::default().fg(Color::Yellow),
-                    ))],
-                    Color::Yellow,
-                    self.popup.focus,
-                ));
-            }
+        if let CreatePhase::Confirm { name, path } = &self.phase {
+            confirm_popup::dim_background(frame, area);
+            self.popup.record(confirm_popup::render_confirm_popup(
+                frame,
+                area,
+                "Create project",
+                vec![Line::from(Span::styled(
+                    confirm_popup::strip_key_hint(&prompt_text(name, path)).to_string(),
+                    Style::default().fg(Color::Yellow),
+                ))],
+                Color::Yellow,
+                self.popup.focus,
+            ));
         }
     }
 
@@ -137,6 +131,10 @@ impl Screen for CreateProjectScreen {
     }
 
     fn captures_text(&self, _ctx: &AppContext) -> bool {
+        !matches!(self.phase, CreatePhase::Confirm { .. })
+    }
+
+    fn shows_error(&self) -> bool {
         !matches!(self.phase, CreatePhase::Confirm { .. })
     }
 
@@ -296,35 +294,6 @@ fn prompt_text(name: &str, path: &Path) -> String {
     )
 }
 
-fn render_input_footer(frame: &mut Frame, area: Rect, ctx: &AppContext, label: &str) {
-    // The split, at the site: the project name and the path a HUMAN READS are
-    // escaped; the bytes handed to `project_creator` and to the filesystem are
-    // `ctx.input_buffer` raw, unchanged. The name becomes a directory, so an
-    // invisible character in it is an identity difference the operator cannot
-    // see at the one moment they could still refuse it.
-    //
-    // Both halves, through the ONE composition (WR-05). See `crate::ui::tests`.
-    let mut spans = vec![
-        Span::raw(format!("{}: ", label)),
-        Span::styled(
-            crate::text::render_for_terminal(&ctx.input_buffer),
-            Style::default().add_modifier(Modifier::UNDERLINED),
-        ),
-        Span::raw("_"),
-    ];
-
-    if let Some(err) = &ctx.error_message {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            crate::text::render_for_terminal(err),
-            Style::default().fg(Color::Red),
-        ));
-    }
-
-    let line = Line::from(spans);
-    frame.render_widget(Paragraph::new(line), area);
-}
-
 /// The alias a project named `name` is registered under.
 fn alias_for(name: &str) -> String {
     name.to_lowercase().replace(' ', "-")
@@ -370,6 +339,8 @@ mod tests {
     #[test]
     fn text_entry_ends_at_the_confirmation() {
         let (screen, ctx) = confirm_screen("Fresh App");
+        assert!(!screen.shows_error());
+        assert!(CreateProjectScreen::new_name().shows_error());
         assert!(!screen.captures_text(&ctx));
         assert!(CreateProjectScreen::new_name().captures_text(&ctx));
     }
