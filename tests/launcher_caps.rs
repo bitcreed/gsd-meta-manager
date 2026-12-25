@@ -154,18 +154,38 @@ fn display_minutes(secs: f64) -> f64 {
     (secs / 60.0 * 10.0).round() / 10.0
 }
 
-/// A `state.json` of a run that already used `secs` active seconds, as an earlier
-/// launch would have left it (the launcher-owned `active_seconds` key).
-fn seed_active_seconds(fx: &Fixture, secs: f64) -> Vec<u8> {
-    let bytes = serde_json::to_vec(&serde_json::json!({
+/// A `state.json` as an earlier launch would have left it, with `key` at `value`.
+fn seed_state(fx: &Fixture, key: &str, value: serde_json::Value) -> Vec<u8> {
+    let mut state = serde_json::json!({
         "schema": 1,
         "run_id": RUN_ID,
         "project_root": fx.project(),
-        "active_seconds": secs,
-    }))
-    .expect("state.json");
+    });
+    state[key] = value;
+    let bytes = serde_json::to_vec(&state).expect("state.json");
     fs::write(fx.run_dir.join("state.json"), &bytes).expect("seed state.json");
     bytes
+}
+
+/// The state of a run that already used `secs` active seconds (the launcher-owned
+/// `active_seconds` key).
+fn seed_active_seconds(fx: &Fixture, secs: f64) -> Vec<u8> {
+    seed_state(fx, "active_seconds", secs.into())
+}
+
+/// Nothing was written and nothing was started: no lock file, no log, `state.json` as
+/// it was, no launcher state directory, no driver.
+fn assert_nothing_started(fx: &Fixture, state_bytes: &[u8]) {
+    assert!(!run_lock_path(&fx.run_dir).exists());
+    assert!(!fx.run_dir.join("LOG.md").exists());
+    assert_eq!(
+        fs::read(fx.run_dir.join("state.json")).unwrap(),
+        state_bytes
+    );
+    assert!(!fx.state_dir().exists(), "no launcher state directory");
+    let shim = fx.shim_log();
+    assert!(!shim.contains("systemd-run --user"), "{shim}");
+    assert!(!shim.contains("claude -p"), "{shim}");
 }
 
 fn gap_lines(log: &str) -> Vec<&str> {
@@ -421,19 +441,12 @@ fn exhausted_wall_clock_refuses_the_launch() {
     let out = fx.launch(&["--cap-minutes", "10"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(stderr(&out).contains("cap exhausted"), "{}", stderr(&out));
-    assert!(stderr(&out).contains("--cap-minutes"), "{}", stderr(&out));
-
-    // Nothing was written: no lock file, no log, state.json as it was, no driver.
-    assert!(!run_lock_path(&fx.run_dir).exists());
-    assert!(!fx.run_dir.join("LOG.md").exists());
-    assert_eq!(
-        fs::read(fx.run_dir.join("state.json")).unwrap(),
-        state_bytes
+    assert!(
+        stderr(&out).contains("raise --cap-minutes"),
+        "{}",
+        stderr(&out)
     );
-    assert!(!fx.state_dir().exists(), "no launcher state directory");
-    let shim = fx.shim_log();
-    assert!(!shim.contains("systemd-run --user"), "{shim}");
-    assert!(!shim.contains("claude -p"), "{shim}");
+    assert_nothing_started(&fx, &state_bytes);
 
     // Exactly at the cap is also nothing left (remaining <= 0) ...
     seed_active_seconds(&fx, 600.0);
@@ -442,6 +455,27 @@ fn exhausted_wall_clock_refuses_the_launch() {
     // ... and a raised cap launches again.
     seed_active_seconds(&fx, 700.0);
     let raised = fx.launch(&["--cap-minutes", "20"]);
+    assert!(raised.status.success(), "{}", stderr(&raised));
+}
+
+#[test]
+fn a_used_up_dispatch_cap_refuses_the_launch() {
+    let fx = Fixture::new();
+    let state_bytes = seed_state(&fx, "hook_dispatches", 10.into());
+    fx.write_scenario(WELL_MANNERED_SCENARIO);
+
+    // The default cap is 10.
+    let out = fx.launch(&[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("cap exhausted"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("raise --cap-dispatches"),
+        "{}",
+        stderr(&out)
+    );
+    assert_nothing_started(&fx, &state_bytes);
+
+    let raised = fx.launch(&["--cap-dispatches", "11"]);
     assert!(raised.status.success(), "{}", stderr(&raised));
 }
 

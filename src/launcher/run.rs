@@ -85,7 +85,7 @@ use super::sandbox::{
     render_prompt, scope_unit_name, systemd_run_argv, LaunchPaths, RunDirMode, SandboxSpec,
     BRIDGE_PORT, MAX_PROMPT_BYTES,
 };
-use super::LauncherError;
+use super::{LauncherError, SpentCap};
 use crate::driver::direction::{direction_lock_path, sweep_stale_temps};
 use crate::driver::kill::{signal_group, DRIVER_TEARDOWN_GRACE};
 use crate::driver::lock::{
@@ -709,9 +709,9 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
     if !gateway.is_empty() {
         eprintln!("{}", gateway_warning(&gateway));
     }
-    // D-13: a run whose active wall clock is used up is refused before anything is
-    // written, the lock file included.
-    check_wall_clock_budget(&run_dir, &opts.limits)?;
+    // D-13: a run that has used up its wall clock or its dispatches is refused before
+    // anything is written, the lock file included.
+    check_caps_left(&run_dir, &opts.limits)?;
 
     // D-07: the run lock first. Nothing below writes before this.
     let lock = acquire_at_with_retry(
@@ -1256,29 +1256,45 @@ fn display_minutes(active_secs: f64) -> f64 {
     (active_secs / 60.0 * 10.0).round() / 10.0
 }
 
-/// Refuse a launch whose run has no active wall clock left, before anything is
-/// written (D-13): reads `state.json` directly, without the lock or the store.
-fn check_wall_clock_budget(run_dir: &Path, limits: &CapLimits) -> Result<(), LauncherError> {
-    let Some(minutes) = limits.wall_clock_min else {
-        return Ok(());
-    };
+/// Refuse a launch whose run has no active wall clock or no dispatch left, before
+/// anything is written (D-13): the driver would cost a session and could do nothing.
+/// Reads `state.json` directly, without the lock or the store.
+pub(crate) fn check_caps_left(run_dir: &Path, limits: &CapLimits) -> Result<(), LauncherError> {
     // Through the guarded read (27-REVIEW WR-03): a FIFO or symlink at `state.json`
-    // counts as no recorded time here, and the store's open then refuses it
+    // counts as nothing used here, and the store's open then refuses it
     // [inferred — cleanup 2026-10-28].
-    let used = read_run_file_capped(&run_dir.join(STATE_FILE))
+    let state = read_run_file_capped(&run_dir.join(STATE_FILE))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|state| state.get(EXTRA_ACTIVE_SECONDS).and_then(Value::as_f64))
+        .unwrap_or_default();
+    let active = state
+        .get(EXTRA_ACTIVE_SECONDS)
+        .and_then(Value::as_f64)
         .filter(|secs| secs.is_finite() && *secs > 0.0)
         .unwrap_or(0.0);
-    if exhausted(wall_clock_remaining(Some(minutes), used)) {
-        return Err(LauncherError::CapExhausted {
-            detail: format!(
-                "the run has used {} of its {minutes} active wall-clock minutes; raise \
-                 --cap-minutes to continue it",
-                display_minutes(used)
-            ),
-        });
+    if let Some(minutes) = limits.wall_clock_min {
+        if exhausted(wall_clock_remaining(Some(minutes), active)) {
+            return Err(LauncherError::CapExhausted {
+                cap: SpentCap::Minutes,
+                detail: format!(
+                    "the run has used {} of its {minutes} active wall-clock minutes",
+                    display_minutes(active)
+                ),
+            });
+        }
+    }
+    let dispatched = state
+        .get("hook_dispatches")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if let Some(limit) = limits.dispatches {
+        // The gate's own comparison (`gate::decide_dispatch`).
+        if dispatched >= u64::from(limit) {
+            return Err(LauncherError::CapExhausted {
+                cap: SpentCap::Dispatches,
+                detail: format!("the run has used {dispatched} of its {limit} dispatches"),
+            });
+        }
     }
     Ok(())
 }
@@ -1550,7 +1566,7 @@ pub fn launch_detached(opts: &LaunchOptions, config: Option<&Path>) -> Result<u3
     // D-28: refuse here, in the caller's terminal, before any state directory or
     // log exists. The daemon decides again for itself.
     decide(&detect(), opts.unsandboxed)?;
-    check_wall_clock_budget(&run_dir, &opts.limits)?;
+    check_caps_left(&run_dir, &opts.limits)?;
 
     let log_path = detached_log_path(&absolute.project, &run_id)?;
     let state_dir = log_path.parent().ok_or_else(|| LauncherError::Io {
@@ -1985,20 +2001,21 @@ mod tests {
         summarize_stream_file(path, Utc::now()).result_ok()
     }
 
-    /// 27-REVIEW WR-03: the wall-clock pre-check reads `state.json` before the run
+    /// 27-REVIEW WR-03: the check of the used-up caps reads `state.json` before the run
     /// lock exists, so a FIFO there must not park the launch.
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_wall_clock_check_does_not_block_on_a_fifo_state_json() {
+    fn the_check_of_the_used_up_caps_does_not_block_on_a_fifo_state_json() {
         use crate::state_reader::driver_frontmatter::fifo_test_support::{mkfifo, within_5s};
         let dir = tempfile::TempDir::new().unwrap();
         mkfifo(&dir.path().join(STATE_FILE));
         let run_dir = dir.path().to_owned();
 
         let outcome = within_5s(move || {
-            check_wall_clock_budget(
+            check_caps_left(
                 &run_dir,
                 &CapLimits {
+                    dispatches: Some(10),
                     wall_clock_min: Some(60.0),
                     ..CapLimits::default()
                 },
@@ -2009,7 +2026,7 @@ mod tests {
         assert_eq!(
             outcome,
             Ok(()),
-            "a refused state.json counts as no recorded time"
+            "a refused state.json counts as nothing used"
         );
     }
 

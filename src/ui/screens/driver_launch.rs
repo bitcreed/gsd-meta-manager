@@ -28,7 +28,7 @@ use super::text_prompt::edit_text;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::cli::{launch_defaults, parse_launch_field, DriverLoopMode, LaunchArgs};
-use crate::launcher::LauncherError;
+use crate::launcher::{LauncherError, SpentCap};
 use crate::state_reader::driver_frontmatter::{DerivedStatus, DriverFrontmatter, RunStatus};
 use crate::ui::mouse::MouseInput;
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -198,7 +198,7 @@ impl LaunchDefaulted {
 }
 
 /// What the launch form holds: the `driver launch` arguments it will confirm, which of
-/// them are defaults, and whether the recorded wall-clock limit is already used up.
+/// them are defaults, and what the run has already used up.
 #[derive(Debug, Clone)]
 pub struct LaunchForm {
     /// The arguments the confirmation launches with. `unsandboxed` is always `false`
@@ -210,6 +210,8 @@ pub struct LaunchForm {
     pub minutes_used_up: bool,
     /// Active wall-clock minutes the run has used (0 when nothing is recorded).
     pub minutes_used: f64,
+    /// Dispatches the run has used (0 when nothing is recorded).
+    pub dispatches_used: u32,
 }
 
 impl LaunchForm {
@@ -221,7 +223,14 @@ impl LaunchForm {
             defaulted: LaunchDefaulted::default(),
             minutes_used_up: false,
             minutes_used: 0.0,
+            dispatches_used: 0,
         }
+    }
+
+    /// The run has used as many dispatches as the form's limit allows, a default one
+    /// included, so the launcher would refuse the launch until the limit is raised.
+    fn dispatches_used_up(&self) -> bool {
+        self.dispatches_used >= self.args.cap_dispatches
     }
 }
 
@@ -261,6 +270,7 @@ pub fn relaunch_prefill(fm: &DriverFrontmatter) -> LaunchForm {
         },
         minutes_used_up: false,
         minutes_used: 0.0,
+        dispatches_used: fm.caps.dispatches.used,
     };
     if let Some(model) = super::driver_run::latest_driver(fm)
         .and_then(|c| c.model.as_deref())
@@ -478,10 +488,17 @@ pub fn launch_error_copy(run_id: &str, error: &LauncherError) -> String {
             }
             copy
         }
-        LauncherError::CapExhausted { detail } => format!(
-            "Could not launch {id}: {}. Raise minutes in the launch form. Nothing was started.",
-            capped_detail(detail).trim_end_matches('.')
-        ),
+        LauncherError::CapExhausted { cap, detail } => {
+            let field = match cap {
+                SpentCap::Dispatches => Field::Dispatches,
+                SpentCap::Minutes => Field::Minutes,
+            };
+            format!(
+                "Could not launch {id}: {}. Raise {} in the launch form. Nothing was started.",
+                capped_detail(detail).trim_end_matches('.'),
+                field.label()
+            )
+        }
         LauncherError::SandboxUnavailable { missing } => sandbox_refused_copy(missing),
         LauncherError::ClaudeVersion { detail } => {
             format!("Launch refused: {}", capped_detail(detail))
@@ -801,7 +818,7 @@ impl LaunchFormScreen {
 
     /// The rows the confirmation cannot be given without: the title, what a launch may
     /// spend and that it keeps running, how it is sandboxed (or why it is refused), the
-    /// blockers, the six fields and the minutes hint. WR-05: these are what the user must
+    /// blockers, the six fields and the hints on used-up caps. WR-05: these are what the user must
     /// read before `y`, so they come first and are never the rows that give way.
     fn essential_lines(&self, ctx: &AppContext) -> Vec<Line<'static>> {
         let yellow = Style::default().fg(Color::Yellow);
@@ -934,6 +951,15 @@ impl LaunchFormScreen {
                 }
             }
             lines.push(Line::from(spans));
+        }
+        if self.form.dispatches_used_up() {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  dispatches: {} already used. Raise the limit or the launcher refuses this launch.",
+                    self.form.dispatches_used
+                ),
+                yellow,
+            )));
         }
         if self.form.minutes_used_up {
             lines.push(Line::from(Span::styled(
@@ -1834,6 +1860,41 @@ mod tests {
     }
 
     #[test]
+    fn launcher_launch_prefill_flags_used_up_dispatches() {
+        const HINT: &str =
+            "  dispatches: 10 already used. Raise the limit or the launcher refuses this launch.";
+        fn hinted(screen: &LaunchFormScreen, ctx: &AppContext) -> bool {
+            text_of(&screen.body_lines(ctx))
+                .iter()
+                .any(|row| row == HINT)
+        }
+        let mut fm = fm();
+        // 1 of 10 used, and a run that was never launched.
+        for form in [relaunch_prefill(&fm), LaunchForm::fresh()] {
+            let (screen, ctx, _rx) = form_screen(LaunchKind::Relaunch, form);
+            assert!(!hinted(&screen, &ctx));
+        }
+
+        fm.caps.dispatches.used = 10;
+        let (mut screen, mut ctx, _rx) = form_screen(LaunchKind::Relaunch, relaunch_prefill(&fm));
+        assert!(hinted(&screen, &ctx));
+        // The hint follows the limit in the form.
+        for (limit, expected) in [("12", false), ("10", true)] {
+            screen.cursor = 3;
+            press(&mut screen, &mut ctx, 'e');
+            screen.editing = Some(limit.to_string());
+            screen.handle_key(KeyCode::Enter, KeyModifiers::NONE, &mut ctx);
+            assert_eq!(screen.args().cap_dispatches.to_string(), limit);
+            assert_eq!(hinted(&screen, &ctx), expected, "limit {limit}");
+        }
+
+        // The launcher judges the default limit as it does a recorded one.
+        fm.caps.dispatches.limit = None;
+        let (screen, ctx, _rx) = form_screen(LaunchKind::Relaunch, relaunch_prefill(&fm));
+        assert!(hinted(&screen, &ctx));
+    }
+
+    #[test]
     fn launcher_launch_a_fresh_form_is_the_clap_defaults() {
         let form = LaunchForm::fresh();
         assert_eq!(form.args.model, "opus");
@@ -2161,15 +2222,6 @@ mod tests {
         );
         assert!(invalid.contains("DIRECTION.md:7: item I-01 has no done-when"));
         assert!(!invalid.contains("DIRECTION.md:9"));
-        let exhausted = copy(LauncherError::CapExhausted {
-            detail: "the run has used 90 of its 90 minutes".to_string(),
-        });
-        assert_eq!(
-            exhausted,
-            format!(
-                "Could not launch {RUN}: the run has used 90 of its 90 minutes. Raise minutes in the launch form. Nothing was started."
-            )
-        );
         assert_eq!(
             copy(LauncherError::SandboxUnavailable {
                 missing: vec!["bwrap".to_string(), "user-systemd".to_string()]
@@ -2202,6 +2254,39 @@ mod tests {
             );
             assert!(text.ends_with("Nothing was started."), "{other:?}: {text}");
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn launcher_launch_a_used_up_cap_names_the_form_field_once() {
+        use crate::driverctl::store::CapLimits;
+        // The launcher's own refusal, so the copy is tested on the text it really gets.
+        let refusal = |state: serde_json::Value| {
+            let dir = tempfile::tempdir().expect("temp dir");
+            std::fs::write(dir.path().join("state.json"), state.to_string()).unwrap();
+            let limits = CapLimits {
+                dispatches: Some(10),
+                wall_clock_min: Some(90.0),
+                gap_rounds: Some(2),
+            };
+            let error = crate::launcher::run::check_caps_left(dir.path(), &limits)
+                .expect_err("a cap is used up");
+            launch_error_copy(RUN, &error)
+        };
+        let minutes = refusal(serde_json::json!({"active_seconds": 5400.0}));
+        assert_eq!(
+            minutes,
+            format!(
+                "Could not launch {RUN}: the run has used 90 of its 90 active wall-clock minutes. Raise minutes in the launch form. Nothing was started."
+            )
+        );
+        let dispatches = refusal(serde_json::json!({"hook_dispatches": 10}));
+        assert_eq!(
+            dispatches,
+            format!(
+                "Could not launch {RUN}: the run has used 10 of its 10 dispatches. Raise dispatches in the launch form. Nothing was started."
+            )
+        );
     }
 
     #[test]
@@ -3167,6 +3252,7 @@ mod tests {
                 detail: esc.to_string(),
             },
             LauncherError::CapExhausted {
+                cap: SpentCap::Minutes,
                 detail: esc.to_string(),
             },
             LauncherError::DirectionInvalid {
