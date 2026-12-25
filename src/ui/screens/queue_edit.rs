@@ -83,11 +83,22 @@ pub(super) fn edit_queue(
 
     let alias = alias.to_string();
     ctx.run_in_background(EDIT, move || {
-        let mut actions = queue_md::load_queue(&planning);
-        let outcome = if !edit.apply(&mut actions) {
-            Err("The queue changed on disk, nothing was done".to_string())
-        } else {
-            queue_md::save_queue(&planning, &actions).map_err(|e| format!("Queue error: {e}"))
+        let read = queue_md::try_load_queue(&planning);
+        let (mut actions, outcome) = match read {
+            // The entries in the file are unknown, so writing it would lose them.
+            Err(e) => {
+                let error = format!("Queue error: cannot read QUEUE.md: {e}");
+                (Vec::new(), Err(error))
+            }
+            Ok(mut actions) => {
+                let outcome = if edit.apply(&mut actions) {
+                    queue_md::save_queue(&planning, &actions)
+                        .map_err(|e| format!("Queue error: {e}"))
+                } else {
+                    Err("The queue changed on disk, nothing was done".to_string())
+                };
+                (actions, outcome)
+            }
         };
         if outcome.is_err() {
             actions = queue_md::load_queue(&planning);
@@ -232,6 +243,34 @@ mod tests {
         edit_queue(&mut ctx, ALIAS, QueueEdit::Append("c".to_string()), None);
         assert_eq!(names(&queue_md::load_queue(&planning)), ["a", "b", "c"]);
         assert_eq!(shown(&ctx), ["a", "b", "c"]);
+    }
+
+    /// The user could not see its entries, so an edit must not replace them.
+    #[test]
+    fn an_unreadable_queue_is_not_edited() {
+        const BYTES: &[u8] = b"# Queue\n\n- a\n- b \xff\n";
+        for (file, other) in [
+            ("meta-manager/QUEUE.md", "QUEUE.md"),
+            ("QUEUE.md", "meta-manager/QUEUE.md"),
+        ] {
+            let (mut ctx, planning, _dir) = project(&[]);
+            std::fs::create_dir_all(planning.join("meta-manager")).unwrap();
+            std::fs::write(planning.join(file), BYTES).unwrap();
+
+            let done = Some("Queued: new".to_string());
+            edit_queue(&mut ctx, ALIAS, QueueEdit::Append("new".to_string()), done);
+
+            let kept = std::fs::read(planning.join(file)).unwrap_or_default();
+            assert_eq!(
+                String::from_utf8_lossy(&kept),
+                String::from_utf8_lossy(BYTES),
+                "{file} keeps its bytes"
+            );
+            assert!(!planning.join(other).exists(), "{file}: no second file");
+            let status = &ctx.status_message.as_ref().unwrap().0;
+            assert!(status.contains("cannot read QUEUE.md"), "{status}");
+            assert!(!shown(&ctx).contains(&"new"), "{file}");
+        }
     }
 
     #[test]

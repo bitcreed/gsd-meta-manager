@@ -304,21 +304,32 @@ fn queue_paths(planning_dir: &Path) -> (PathBuf, PathBuf) {
     (canonical, legacy)
 }
 
-/// Load queued actions from a project's queue file.
+/// Read queued actions from a project's queue file.
 ///
-/// Reads the canonical `.planning/meta-manager/QUEUE.md` first; if it is
-/// absent, falls back to the legacy `.planning/QUEUE.md` so existing installs
-/// keep working with no user action. Returns an empty vec if neither exists or
-/// can't be read.
-pub fn load_queue(planning_dir: &Path) -> Vec<QueuedAction> {
+/// Reads the canonical `.planning/meta-manager/QUEUE.md` first; if it is absent, the
+/// legacy `.planning/QUEUE.md`, so existing installs keep working with no user action.
+/// Neither gives an empty vec. Only an absent file falls back: any other error is
+/// returned, because the entries of that file are unknown and not gone. Whoever writes
+/// the list back must read it with this function.
+pub fn try_load_queue(planning_dir: &Path) -> std::io::Result<Vec<QueuedAction>> {
     let (canonical, legacy) = queue_paths(planning_dir);
-    if let Ok(content) = read_document(&canonical) {
-        return parse_queue_md(&content);
+    for path in [canonical, legacy] {
+        match read_document(&path) {
+            Ok(content) => return Ok(parse_queue_md(&content)),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
-    match read_document(&legacy) {
-        Ok(content) => parse_queue_md(&content),
-        Err(_) => Vec::new(),
-    }
+    Ok(Vec::new())
+}
+
+/// [`try_load_queue`] for display: a queue that cannot be read is logged and shown empty.
+/// Never write this list back.
+pub fn load_queue(planning_dir: &Path) -> Vec<QueuedAction> {
+    try_load_queue(planning_dir).unwrap_or_else(|error| {
+        tracing::warn!(planning_dir = ?planning_dir, %error, "cannot read QUEUE.md");
+        Vec::new()
+    })
 }
 
 /// Save queued actions to `.planning/meta-manager/QUEUE.md`.
@@ -981,6 +992,25 @@ mod tests {
             ["QUEUE.md"],
             "a failed save leaves no file"
         );
+    }
+
+    #[test]
+    fn only_an_absent_queue_falls_back() {
+        let td = tempfile::tempdir().unwrap();
+        let canonical = td.path().join("meta-manager").join("QUEUE.md");
+        assert_eq!(try_load_queue(td.path()).unwrap(), []);
+        std::fs::write(td.path().join("QUEUE.md"), "- /gsd-legacy\n").unwrap();
+        assert_eq!(try_load_queue(td.path()).unwrap(), queued("/gsd-legacy"));
+
+        std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+        std::fs::write(&canonical, b"- /gsd-quick \xff\n").unwrap();
+        assert!(try_load_queue(td.path()).is_err(), "not UTF-8");
+        assert_eq!(load_queue(td.path()), []);
+
+        std::fs::remove_file(&canonical).unwrap();
+        std::fs::create_dir(&canonical).unwrap();
+        assert!(try_load_queue(td.path()).is_err(), "a directory");
+        assert_eq!(load_queue(td.path()), []);
     }
 
     #[test]
