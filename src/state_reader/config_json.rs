@@ -346,9 +346,10 @@ pub struct GsdConfig {
     /// gsd-core v1.24.0's `_deepMergeConfig` (`src/config-loader.cts:363-380`)
     /// lets a project `null` replace the global value at that path and below,
     /// and `_getConfigValue` (`:116-127`) returns a present `null`. So the
-    /// Project view shows no global value there. Display only:
-    /// [`serialize_gsd_config`] never reads it; the save keeps
-    /// [`GsdConfig::null_barrier_sections`]. Quick task 261201-aoy.
+    /// Project view shows no global value there. An edit that takes a path out
+    /// makes [`plan_config_set`](crate::state_reader::config_set::plan_config_set)
+    /// unset it. [`serialize_gsd_config`] never reads the list; what it writes keeps
+    /// only [`GsdConfig::null_barrier_sections`].
     #[serde(skip)]
     pub explicit_nulls: Vec<String>,
     /// Top-level gsd-core keys this build does not model — see [`ExtraKeys`].

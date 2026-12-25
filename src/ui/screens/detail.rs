@@ -16567,6 +16567,15 @@ fn set_secret_value(
 /// Unset the config field identified by `key`. Keys without an arm here are tried in
 /// [`config_unset::unset_row`]; `false` means neither knows the key.
 fn clear_config_value(config: &mut crate::state_reader::config_json::GsdConfig, key: &str) -> bool {
+    let cleared = clear_setting(config, key);
+    if cleared {
+        // To GSD a `null` in the file is a value, unlike an absent key.
+        config_unset::forget_null(config, key);
+    }
+    cleared
+}
+
+fn clear_setting(config: &mut crate::state_reader::config_json::GsdConfig, key: &str) -> bool {
     use crate::state_reader::config_json::*;
 
     match key {

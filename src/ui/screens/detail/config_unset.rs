@@ -5,6 +5,7 @@ use super::{
     entries_for_cache, shown, ConfigEntry, ConfigValueKind, InheritedFrom, PersistOutcome,
     AUTOPAUSE_COMMAND_KEYS, PASSTHROUGH_CATEGORY,
 };
+use crate::config_apply::row_path;
 use crate::state_reader::config_json::{GsdConfig, ParallelizationSetting};
 use crate::state_reader::config_secrets::UNSET_LABEL;
 use crate::ui::screens::{DefaultsEditTarget, ProjectViewCache};
@@ -109,6 +110,22 @@ pub(super) fn refused(
     })
 }
 
+/// Does the file hold a `null` for the row `key`? The shorthand and the `enabled` row of
+/// `parallelization` are one setting.
+fn is_null_of(path: &str, key: &str) -> bool {
+    match key {
+        "parallelization" | "parallelization.enabled" => {
+            matches!(path, "parallelization" | "parallelization.enabled")
+        }
+        _ => path == row_path(key),
+    }
+}
+
+/// Take the `null` of the row `key` out of the ones the file holds; the save then removes it.
+pub(super) fn forget_null(config: &mut GsdConfig, key: &str) {
+    config.explicit_nulls.retain(|path| !is_null_of(path, key));
+}
+
 /// Unset the rows `clear_config_value` has no arm of its own for. `false` for a key that
 /// has no arm here either.
 pub(super) fn unset_row(config: &mut GsdConfig, key: &str) -> bool {
@@ -193,10 +210,17 @@ pub(super) fn status(
     let entry = entries
         .iter()
         .find(|e| e.category != PASSTHROUGH_CATEGORY && e.key == key)?;
+    let config = match cache.defaults_edit_target {
+        DefaultsEditTarget::Project => cache.defaults_config.as_ref(),
+        DefaultsEditTarget::Global => cache.defaults_user_config.as_ref(),
+    };
+    let null_left =
+        config.is_some_and(|c| c.explicit_nulls.iter().any(|path| is_null_of(path, key)));
     let key = shown(key);
     Some(match outcome {
         // The row still shows the config from before the save.
         PersistOutcome::Unverified => not_confirmed(&key),
+        PersistOutcome::Applied if null_left => not_confirmed(&key),
         _ if is_unset(entry) => format!("{key} is unset{}", applies(entry)),
         PersistOutcome::Applied => not_confirmed(&key),
         PersistOutcome::NotApplied | PersistOutcome::Failed => {
@@ -236,7 +260,7 @@ mod tests {
         ctx: AppContext,
         screen: DetailScreen,
         project: tempfile::TempDir,
-        _home: tempfile::TempDir,
+        home: tempfile::TempDir,
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -251,7 +275,7 @@ mod tests {
                 ctx,
                 screen,
                 project: project_dir,
-                _home: home,
+                home,
             }
         }
 
@@ -598,6 +622,85 @@ mod tests {
             );
             assert_eq!(tab.calls(), Some(format!("config-set {key} null\n")));
         }
+    }
+
+    /// GSD reads a `null` in the project's file as a value: it keeps the global one and the
+    /// default out.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn clearing_an_explicit_null_removes_it() {
+        for (key, before, call, after) in [
+            (
+                "commit_docs",
+                r#"{"commit_docs":null,"mode":"yolo"}"#,
+                "commit_docs null",
+                r#"{"mode":"yolo"}"#,
+            ),
+            (
+                "research",
+                r#"{"workflow":{"research":null,"verifier":true}}"#,
+                "workflow.research null",
+                r#"{"workflow":{"verifier":true}}"#,
+            ),
+            (
+                "parallelization",
+                r#"{"parallelization":null}"#,
+                "parallelization null",
+                "{}",
+            ),
+            (
+                "parallelization.enabled",
+                r#"{"parallelization":{"enabled":null}}"#,
+                "parallelization null",
+                "{}",
+            ),
+            (
+                "parallelization.enabled",
+                r#"{"parallelization":{"enabled":null,"plan_level":true}}"#,
+                r#"parallelization {"plan_level":true}"#,
+                r#"{"parallelization":{"plan_level":true}}"#,
+            ),
+        ] {
+            let mut tab = Tab::open(before, None);
+            gsd_tools_writing(after);
+            let status = tab.unset(key);
+            assert_eq!(tab.calls(), Some(format!("config-set {call}\n")), "{key}");
+            assert!(
+                status.starts_with(&format!("{key} is unset; GSD default applies: ")),
+                "{status}"
+            );
+
+            // The same key again: there is nothing left to remove.
+            tab.unset(key);
+            assert_eq!(tab.calls(), Some(format!("config-set {call}\n")), "{key}");
+
+            // gsd-tools that leaves the null is not believed.
+            let mut tab = Tab::open(before, None);
+            gsd_tools_writing(before);
+            let status = tab.unset(key);
+            assert!(
+                status.starts_with(&format!("{key} is not confirmed unset: ")),
+                "{status}"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_null_in_the_global_file_is_removed_too() {
+        let mut tab = Tab::open("{}", Some("{}"));
+        let file = tab.home.path().join(".gsd/defaults.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let text = r#"{"workflow":{"research":null,"verifier":true}}"#;
+        std::fs::write(&file, text).unwrap();
+        let cache = tab.ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.defaults_edit_target = DefaultsEditTarget::Global;
+        cache.defaults_user_config = parse_gsd_config(text);
+        let status = tab.unset("research");
+        assert!(status.starts_with("research is unset"), "{status}");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({"workflow": {"verifier": true}}));
     }
 
     /// A family only the global file sets has a read-only row here, but nothing of it is
