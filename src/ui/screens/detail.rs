@@ -7016,72 +7016,9 @@ impl Screen for DetailScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        let alias = &self.alias;
-
-        // Coerced, for the reason `effective_sub_view` records: a stored
-        // `Driver` is not a tab when the experimental surfaces are off, and
-        // this read is what feeds the content dispatch below — so the
-        // `render_driver_tab` arm becomes unreachable from here.
-        let sub_view = effective_sub_view(
-            ctx.detail_sub_view_per_project
-                .get(alias)
-                .cloned()
-                .unwrap_or_default(),
-            ctx.experimental,
-        );
-        let tab_idx = tab_index(&sub_view);
-
-        // Split into: tab bar, content, footer
-        let chunks = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Min(0),
-            Constraint::Length(super::footer_rows(ctx, area)),
-        ])
-        .split(area);
-        let tab_area = chunks[0];
-        let content_area = chunks[1];
-        let footer_area = chunks[2];
-        self.reset_regions(tab_area, content_area);
-
-        // Render tab bar. Both this site and its duplicate in
-        // `render_main_only` take their titles from `tab_titles` and their
-        // widget from `tab_bar_widget`; a tier applied to only one of them
-        // would leave the Driver tab visible on one render path and invisible
-        // on the other.
-        let (titles, select) = tab_titles(
-            tab_area.width,
-            tab_idx,
-            driver_live_for(ctx, alias),
-            ctx.experimental,
-        );
-        let tab_block = self.tab_bar_block(tab_area, ctx);
-        self.record_tab_bar(
-            tab_area,
-            &tab_block,
-            &titles,
-            select,
-            tab_idx,
-            ctx.experimental,
-        );
-        let tabs_widget = tab_bar_widget(titles, select, self.focus);
-        frame.render_widget(tabs_widget.block(tab_block), tab_area);
-
-        // Render content based on active tab
-        match sub_view {
-            DetailSubView::RoadmapViz => self.render_roadmap(frame, content_area, ctx),
-            DetailSubView::Backlog => self.render_backlog_tab(frame, content_area, ctx),
-            DetailSubView::GitHistory => self.render_git_tab(frame, content_area, ctx),
-            DetailSubView::Pipeline => self.render_pipeline_tab(frame, content_area, ctx),
-            DetailSubView::Queue => self.render_queue_tab(frame, content_area, ctx),
-            DetailSubView::Sessions => self.render_sessions_tab(frame, content_area, ctx),
-            DetailSubView::Agents => self.render_agents_tab(frame, content_area, ctx),
-            DetailSubView::Archive => self.render_archive_tab(frame, content_area, ctx),
-            DetailSubView::Defaults => self.render_defaults_tab(frame, content_area, ctx),
-            DetailSubView::Browse => self.render_browser_tab(frame, content_area, ctx),
-            // The Driver tab renders from its own module — the one sub-tab that
-            // does. `driver.rs`'s header doc records why.
-            DetailSubView::Driver => self.render_driver(frame, content_area, ctx),
-        }
+        let footer = Constraint::Length(super::footer_rows(ctx, area));
+        let [main_area, footer_area] = Layout::vertical([Constraint::Min(0), footer]).areas(area);
+        let (sub_view, content_area) = self.render_main(frame, main_area, ctx);
 
         // The tab-bar focus cue, part two (the reversed label is part one):
         // while the tab bar has the keyboard, the whole content area is
@@ -9569,13 +9506,25 @@ impl DetailScreen {
         Line::from(spans)
     }
 
-    /// Render just the main content area (without footer), used by EnqueueScreen overlay.
+    /// Render just the tab bar and the content (without footer): the backdrop of the
+    /// overlays.
     pub fn render_main_only(&self, frame: &mut Frame, main_area: Rect, ctx: &AppContext) {
+        self.render_main(frame, main_area, ctx);
+    }
+
+    /// Draw the tab bar and the tab under it. Returns the tab drawn and the area of its
+    /// content.
+    fn render_main(
+        &self,
+        frame: &mut Frame,
+        main_area: Rect,
+        ctx: &AppContext,
+    ) -> (DetailSubView, Rect) {
         let alias = &self.alias;
 
-        // Coerced for the same reason as the site in `render`: this is the
-        // third and last read of the stored sub-view, used as the backdrop
-        // behind the Enqueue and Driver-inject overlays.
+        // Coerced, for the reason `effective_sub_view` records: a stored
+        // `Driver` is not a tab when the experimental surfaces are off, and
+        // this read is what feeds the content dispatch below.
         let sub_view = effective_sub_view(
             ctx.detail_sub_view_per_project
                 .get(alias)
@@ -9585,15 +9534,10 @@ impl DetailScreen {
         );
         let tab_idx = tab_index(&sub_view);
 
-        // Split into tab bar and content
-        let chunks = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(main_area);
-        let tab_area = chunks[0];
-        let content_area = chunks[1];
+        let [tab_area, content_area] =
+            Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(main_area);
         self.reset_regions(tab_area, content_area);
 
-        // Render tab bar — the duplicate of the site in `render`, and the reason
-        // `tab_titles` and `tab_bar_widget` exist as one function each rather
-        // than two constructions.
         let (titles, select) = tab_titles(
             tab_area.width,
             tab_idx,
@@ -9612,7 +9556,6 @@ impl DetailScreen {
         let tabs_widget = tab_bar_widget(titles, select, self.focus);
         frame.render_widget(tabs_widget.block(tab_block), tab_area);
 
-        // Render content based on active tab
         match sub_view {
             DetailSubView::RoadmapViz => self.render_roadmap(frame, content_area, ctx),
             DetailSubView::Backlog => self.render_backlog_tab(frame, content_area, ctx),
@@ -9624,12 +9567,11 @@ impl DetailScreen {
             DetailSubView::Archive => self.render_archive_tab(frame, content_area, ctx),
             DetailSubView::Defaults => self.render_defaults_tab(frame, content_area, ctx),
             DetailSubView::Browse => self.render_browser_tab(frame, content_area, ctx),
-            // The duplicate of the dispatch above, used by `EnqueueScreen` to paint
-            // the body behind its footer. The
-            // same delegation: a Driver tab that renders on one path and not the
-            // other is the classic half-landing D-15 names.
+            // The Driver tab renders from its own module — the one sub-tab that
+            // does. `driver.rs`'s header doc records why.
             DetailSubView::Driver => self.render_driver(frame, content_area, ctx),
         }
+        (sub_view, content_area)
     }
 
     fn render_defaults_tab(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
