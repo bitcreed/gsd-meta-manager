@@ -4,7 +4,7 @@
   "created_at": "2026-12-24T19:01:41.862Z",
   "options": {},
   "base_revision": "dcded044e2a83003ec0017846b2ee0210400ded3",
-  "head_revision": "0b417f66be225a5ff85bb6f01e002c594a67576c",
+  "head_revision": "65e40d9e1c34e57b81e2f5e4f0002f70e4404e0c",
   "items": [
     {
       "quick_id": "261224-jhf",
@@ -190,7 +190,7 @@
       "quick_id": "261224-jho",
       "client_id": null,
       "description": "Fix the 4 verified review findings in src/ui/screens (review findings set 24)",
-      "status": "pending",
+      "status": "complete",
       "depends_on": [],
       "planned_files": [],
       "directory": null,
@@ -199,7 +199,7 @@
       "dispatched_branch": null,
       "dispatched_base": null,
       "wave": 0,
-      "commit": null,
+      "commit": "65e40d9e",
       "failure_reason": null,
       "planned": false,
       "merged": false,
