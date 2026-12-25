@@ -34,23 +34,21 @@ pub(super) fn suggest_first(ctx: &mut AppContext, alias: &str) {
         return;
     }
     // The screen itself is the one change of the stack to expect.
-    let _ = suggest(ctx, alias, 1, |_| 0);
+    let _ = suggest(ctx, alias, 1);
 }
 
-/// `Tab`: the suggestion after the one shown last.
+/// `Tab`: the suggestion after the one the field shows, or the first one when it shows
+/// something else.
 fn suggest_next(ctx: &mut AppContext, alias: &str) -> ScreenAction {
-    suggest(ctx, alias, 0, |shown| shown + 1)
+    suggest(ctx, alias, 0)
 }
 
-/// Look up the suggestions for `alias` and show the one `pick` makes of the last index.
+/// Look up the suggestions for `alias` and put one into the field: the one after the
+/// suggestion the field shows, and the first when it shows none. So
+/// `ctx.suggestion_index` needs no reset by whoever changes the field.
 /// The answer is dropped when the field changed since, or when more than `opens` screens
 /// were opened or closed: then it is another field.
-fn suggest(
-    ctx: &mut AppContext,
-    alias: &str,
-    opens: u64,
-    pick: fn(usize) -> usize,
-) -> ScreenAction {
+fn suggest(ctx: &mut AppContext, alias: &str, opens: u64) -> ScreenAction {
     if !ctx.config.projects.contains_key(alias) {
         return ScreenAction::None;
     }
@@ -65,7 +63,12 @@ fn suggest(
         Box::new(move |ctx| {
             let same_screen = ctx.background.screen_changes() - screens <= opens;
             if same_screen && ctx.input_buffer == field && !suggestions.is_empty() {
-                ctx.suggestion_index = pick(ctx.suggestion_index) % suggestions.len();
+                let shown = ctx.suggestion_index;
+                ctx.suggestion_index = if suggestions.get(shown) == Some(&field) {
+                    (shown + 1) % suggestions.len()
+                } else {
+                    0
+                };
                 ctx.input_buffer = suggestions[ctx.suggestion_index].clone();
                 ctx.needs_redraw = true;
             }
@@ -92,7 +95,6 @@ impl Screen for EnqueueScreen {
         ctx: &mut AppContext,
     ) -> ScreenAction {
         if edit_text(&mut ctx.input_buffer, code, modifiers, |_, _| true) {
-            ctx.suggestion_index = 0;
             ctx.needs_redraw = true;
             return ScreenAction::None;
         }
@@ -233,12 +235,31 @@ mod tests {
     fn tab_goes_through_the_suggestions() {
         let mut ctx = ctx();
         let mut screen = EnqueueScreen::new(ALIAS.to_string());
-        let mut seen = Vec::new();
-        for _ in 0..2 {
-            screen.handle_key(KeyCode::Tab, KeyModifiers::NONE, &mut ctx);
-            seen.push(ctx.input_buffer.clone());
+        let suggestions = queue_md::suggest_next_commands(&ctx.project_states[ALIAS])();
+        assert!(suggestions.len() > 1);
+        let mut press = |ctx: &mut AppContext, code, modifiers| {
+            screen.handle_key(code, modifiers, ctx);
+            ctx.input_buffer.clone()
+        };
+        // From the empty field through the list and back to the first.
+        for expected in suggestions.iter().chain([&suggestions[0]]) {
+            assert_eq!(&press(&mut ctx, KeyCode::Tab, KeyModifiers::NONE), expected);
         }
-        assert!(seen.iter().all(|command| command.starts_with("/gsd-")));
-        assert_ne!(seen[0], seen[1]);
+
+        // A field that shows something else gets the first, wherever the index stands.
+        ctx.input_buffer = "/gsd-review-backlog 999.1-idea".to_owned();
+        ctx.suggestion_index = 1;
+        let first = &suggestions[0];
+        assert_eq!(&press(&mut ctx, KeyCode::Tab, KeyModifiers::NONE), first);
+        for (code, modifiers) in [
+            (KeyCode::Char('x'), KeyModifiers::NONE),
+            (KeyCode::Backspace, KeyModifiers::NONE),
+            (KeyCode::Char('u'), KeyModifiers::CONTROL),
+        ] {
+            let second = press(&mut ctx, KeyCode::Tab, KeyModifiers::NONE);
+            assert_eq!(second, suggestions[1]);
+            assert_ne!(press(&mut ctx, code, modifiers), second);
+            assert_eq!(&press(&mut ctx, KeyCode::Tab, KeyModifiers::NONE), first);
+        }
     }
 }

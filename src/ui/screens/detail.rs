@@ -6378,7 +6378,6 @@ impl Screen for DetailScreen {
                     )
                 } else {
                     ctx.input_buffer.clear();
-                    ctx.suggestion_index = 0;
                     ctx.needs_redraw = true;
                     ScreenAction::Push(Box::new(EnqueueScreen::new(alias)))
                 }
@@ -6912,7 +6911,6 @@ impl Screen for DetailScreen {
                         return ctx.not_loaded(&alias);
                     };
                     ctx.input_buffer = command.clone();
-                    ctx.suggestion_index = 0;
                     // Remove the item first; EnqueueScreen will re-add on Enter
                     let done = Some(format!("Editing: {command} (Esc cancels and removes)"));
                     let edit = QueueEdit::Remove { index, command };
@@ -6963,12 +6961,10 @@ impl Screen for DetailScreen {
                     } else {
                         ctx.input_buffer.clear();
                     }
-                    ctx.suggestion_index = 0;
                     ctx.needs_redraw = true;
                     ScreenAction::Push(Box::new(EnqueueScreen::new(alias)))
                 } else {
                     ctx.input_buffer.clear();
-                    ctx.suggestion_index = 0;
                     ctx.needs_redraw = true;
                     // The screen opens at once; the first suggestion fills the field
                     // when it arrives.
