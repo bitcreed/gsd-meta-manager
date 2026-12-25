@@ -748,6 +748,9 @@ pub struct LauncherLogTail {
     pub reset_notice: bool,
     /// The run has no `LOG.md`.
     pub missing: bool,
+    /// Why the last read of the log failed; the lines already shown stay. A good read
+    /// clears it.
+    pub error: Option<String>,
 }
 
 /// Make one string from disk safe to hand to the terminal.

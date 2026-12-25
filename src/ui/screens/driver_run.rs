@@ -1846,6 +1846,9 @@ pub struct LogRead {
     pub reset: bool,
     /// The run has no `LOG.md`.
     pub missing: bool,
+    /// Why the log could not be read to its end; `None` for a good read and for a
+    /// missing file.
+    pub error: Option<String>,
 }
 
 /// The cursor and file identity to read from for `run_id`: the tail's own when it
@@ -1867,7 +1870,8 @@ pub fn log_cursor_for(cache: &ProjectViewCache, run_id: &str) -> (TailCursor, Op
 /// log by byte offset, so an append costs only the new bytes. A file that is gone
 /// is `missing`; a file shorter than the cursor (`restarted`) or whose `(dev, ino)`
 /// differs from the known `ident` (replaced) sets `reset` and is read from the
-/// start. On a read from offset 0 the template preamble is dropped by discarding
+/// start. Any other failure sets `error`, with what was read before it still in the
+/// result. On a read from offset 0 the template preamble is dropped by discarding
 /// lines until the first one `driverctl::log::parse_log` recognises as an event
 /// header. `LOG.md` is opened once with `open_run_file` (no link followed, no FIFO
 /// waited on); the type check, the `(dev, ino)` and every tail read use that one
@@ -1891,26 +1895,32 @@ pub fn read_log_delta(
         lines: Vec::new(),
         reset: false,
         missing: false,
+        error: None,
     };
     // One open, vetted on the handle (T-30-23, T-30-24): `open_run_file` refuses a
     // link (`O_NOFOLLOW`), never blocks on a FIFO (`O_NONBLOCK`) and checks the type
-    // of what it opened. A missing log is `missing`; any other refusal leaves the
-    // read untouched.
+    // of what it opened. A missing log is `missing`; any other refusal is the `error`.
     let mut file = match crate::state_reader::driver_frontmatter::open_run_file(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             read.missing = true;
             return read;
         }
-        Err(_) => return read,
+        Err(error) => {
+            read.error = Some(error.to_string());
+            return read;
+        }
     };
     #[cfg(unix)]
     let now_ident = {
         use std::os::unix::fs::MetadataExt;
-        let Ok(meta) = file.metadata() else {
-            return read;
-        };
-        Some((meta.dev(), meta.ino()))
+        match file.metadata() {
+            Ok(meta) => Some((meta.dev(), meta.ino())),
+            Err(error) => {
+                read.error = Some(error.to_string());
+                return read;
+            }
+        }
     };
     #[cfg(not(unix))]
     let now_ident: Option<(u64, u64)> = None;
@@ -1925,8 +1935,12 @@ pub fn read_log_delta(
     let mut lines: Vec<String> = Vec::new();
     let mut from_start = cursor.offset == 0;
     for _ in 0..LOG_READS_PER_REFRESH {
-        let Ok(batch) = tail_file(&mut file, cursor) else {
-            break;
+        let batch = match tail_file(&mut file, cursor) {
+            Ok(batch) => batch,
+            Err(error) => {
+                read.error = Some(error.to_string());
+                break;
+            }
         };
         if batch.restarted {
             // Whatever was gathered came from the file as it was before it shrank.
@@ -2035,6 +2049,7 @@ pub fn apply_log_read(cache: &mut ProjectViewCache, read: LogRead) -> bool {
     tail.cursor = read.cursor;
     tail.ident = read.ident;
     tail.missing = read.missing;
+    tail.error = read.error;
     for line in &read.lines {
         push_log_line(tail, line);
     }
@@ -2042,7 +2057,8 @@ pub fn apply_log_read(cache: &mut ProjectViewCache, read: LogRead) -> bool {
 }
 
 /// The log body: the reset notice, the ring-overflow notice, then the ring's lines
-/// (or the empty-state copy). A header line is a DarkGray `HH:MM:SS` then the rest
+/// (or the empty-state copy), then why the log could not be read, last because a
+/// following pane shows the end. A header line is a DarkGray `HH:MM:SS` then the rest
 /// in the default style; any other line is indented 4 cells and DarkGray. The
 /// ring's text reaches a `Span` only through [`crate::text::Untrusted::shown`].
 fn log_body_lines(tail: &LauncherLogTail) -> Vec<Line<'static>> {
@@ -2059,7 +2075,17 @@ fn log_body_lines(tail: &LauncherLogTail) -> Vec<Line<'static>> {
             muted_style(),
         )));
     }
+    let error = tail.error.as_deref().map(|error| {
+        Line::from(Span::styled(
+            format!("! LOG.md could not be read: {}", shown_capped(error)),
+            Style::default().fg(Color::Yellow),
+        ))
+    });
     if tail.ring.is_empty() {
+        if let Some(error) = error {
+            lines.push(error);
+            return lines;
+        }
         let copy = if tail.missing {
             "This run has no LOG.md."
         } else {
@@ -2087,6 +2113,7 @@ fn log_body_lines(tail: &LauncherLogTail) -> Vec<Line<'static>> {
             ))),
         }
     }
+    lines.extend(error);
     lines
 }
 
@@ -5775,6 +5802,7 @@ mod tests {
         let mut cache = log_cache();
         refresh_log(&mut cache, empty.path());
         assert!(cache.launcher_log.missing);
+        assert_eq!(cache.launcher_log.error, None, "an absent log is no error");
         let (rows, _) = render(copy_of(&cache), 140, 40);
         assert!(
             rows.iter().any(|r| r.contains("This run has no LOG.md.")),
@@ -5934,6 +5962,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("LOG.md")).unwrap();
         let read = read_log_delta(dir.path(), LOG_RUN, TailCursor::default(), None);
         assert!(read.lines.is_empty() && !read.missing && !read.reset);
+        assert!(read.error.is_some(), "a directory is named as unreadable");
         #[cfg(unix)]
         {
             let other = tempfile::tempdir().unwrap();
@@ -5949,7 +5978,53 @@ mod tests {
                 read.lines.is_empty(),
                 "a link planted at LOG.md is not followed"
             );
+            assert!(read.error.is_some(), "and the refusal is reported");
         }
+    }
+
+    // Unix-only: only there does opening a directory succeed and then say what it is.
+    #[cfg(unix)]
+    #[test]
+    fn launcher_log_an_unreadable_log_says_why() {
+        const WHY: &str = "LOG.md could not be read: not a regular file";
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("LOG.md");
+        std::fs::create_dir(&log).unwrap();
+        let mut cache = log_cache();
+        assert!(refresh_log(&mut cache, dir.path()));
+        let (rows, _) = render(copy_of(&cache), 140, 40);
+        row_with(&rows, WHY);
+        assert!(
+            !rows.iter().any(|r| r.contains("No events logged yet.")),
+            "{rows:#?}"
+        );
+
+        // A good read clears it.
+        std::fs::remove_dir(&log).unwrap();
+        append(
+            dir.path(),
+            &log_header("2026-10-20T14:02:11Z", "I-01", "start", ""),
+        );
+        assert!(refresh_log(&mut cache, dir.path()));
+        assert_eq!(text_lines(&log_body_lines(&cache.launcher_log)).len(), 1);
+
+        // The log becomes unreadable: the lines stay and the last one says why.
+        let kept = dir.path().join("kept.md");
+        std::fs::rename(&log, &kept).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        assert!(refresh_log(&mut cache, dir.path()));
+        let body = log_body_lines(&cache.launcher_log);
+        let lines = text_lines(&body);
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(lines[0].contains("I-01 start"), "{lines:#?}");
+        assert!(lines[1].contains(WHY), "{lines:#?}");
+        assert_eq!(body[1].spans[0].style.fg, Some(Color::Yellow));
+
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::rename(&kept, &log).unwrap();
+        assert!(refresh_log(&mut cache, dir.path()));
+        assert_eq!(cache.launcher_log.error, None);
+        assert_eq!(text_lines(&log_body_lines(&cache.launcher_log)).len(), 1);
     }
 
     // Linux-only: the FIFO helper needs mknodat, which macOS does not expose.
@@ -5964,6 +6039,7 @@ mod tests {
         let read = within_5s(move || read_log_delta(&run, LOG_RUN, cursor, None));
         assert!(read.lines.is_empty());
         assert!(!read.missing, "a FIFO is not an absent log");
+        assert!(read.error.is_some(), "a FIFO is named as unreadable");
         assert!(!read.reset);
         assert_eq!(read.cursor, cursor, "the cursor is untouched");
         assert_eq!(read.ident, None);
