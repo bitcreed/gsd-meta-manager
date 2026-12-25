@@ -605,8 +605,8 @@ fn parse_depends_on(text: &str, own_number: &str, convention: PhaseIdConvention)
 /// the letter uppercased; any other segment (`M-2`) is kept verbatim.
 ///
 /// Leading zeros are **stripped, not parsed**, so an absurdly long digit run
-/// cannot overflow. Private on purpose: [`phase_key`] keeps letter ids raw and
-/// case-sensitive, and changing it would move every other caller.
+/// cannot overflow. Private on purpose: it folds every segment, while
+/// [`phase_key`] keeps the decimals of a letter id as written.
 fn dep_ref_key(id: &str) -> String {
     id.trim()
         .split('.')

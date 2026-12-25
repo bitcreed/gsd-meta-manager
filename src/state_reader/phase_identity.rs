@@ -396,7 +396,7 @@ fn numeric_scope_phase(head: &str, convention: PhaseIdConvention) -> Option<Stri
 
 /// Leading zeros stripped as text, never through an integer parse, so a digit
 /// run of any length neither wraps nor panics. An all-zero run is `0`.
-fn depad(digits: &str) -> &str {
+pub(crate) fn depad(digits: &str) -> &str {
     let stripped = digits.trim_start_matches('0');
     if stripped.is_empty() {
         "0"
