@@ -356,22 +356,11 @@ fn bracket_parts(text: &str) -> Option<BracketParts<'_>> {
     })
 }
 
-/// A whole qualified scope head, `CODE.MM-PP[.SS]` and nothing after it (no slug,
-/// no plan): the pieces of [`bracket_token_re`], anchored at the end.
-/// Groups: 1=code, 2=milestone, 3=the phase token.
-fn qualified_head_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^([A-Za-z][A-Za-z0-9_]*)\.([1-9][0-9]{2,}|[0-9]{2})-([0-9]+(?:\.[0-9]+)?)$")
-            .unwrap()
-    })
-}
-
 /// The leading phase token of a directory name under the legacy rule:
 /// `^(\d+[A-Z]?(?:\.\d+)*)`, case-insensitive, as written. `None` when the name
-/// does not start with a digit. The rule `owner_items::scan::dir_token` applies
-/// (which returns the whole name instead of `None`).
-fn legacy_dir_token(name: &str) -> Option<String> {
+/// does not start with a digit. `owner_items::scan::dir_token` calls it and gives the
+/// whole name instead of `None`.
+pub(crate) fn legacy_dir_token(name: &str) -> Option<String> {
     let bytes = name.as_bytes();
     let mut end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
     if end == 0 {
@@ -440,6 +429,22 @@ pub(crate) fn canonical_pad(digits: &str) -> String {
     format!("{:0>2}", depad(digits))
 }
 
+/// The canonical spelling of a `PP[.SS]` token: every digit run through [`canonical_pad`]
+/// (`5.3` -> `05.03`).
+fn canonical_token(token: &str) -> String {
+    token
+        .split('.')
+        .map(canonical_pad)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Whether `code` is a project code: an ASCII letter, then letters, digits and `_`.
+fn is_project_code(code: &str) -> bool {
+    code.starts_with(|c: char| c.is_ascii_alphabetic())
+        && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// The comparison key of a bracket id or directory name: the code upper-cased,
 /// the milestone, phase and sub-phase de-padded, so `GSD.02-05-real-work`,
 /// `gsd.02-5` and `GSD.02-05` share `GSD.2-5`. Port of `bracketQualifiedKey`
@@ -480,12 +485,7 @@ pub fn bracket_dir_token(dir: &str) -> Option<String> {
 /// canonical ([`is_canonical_segment`]), so a qualified key is only ever built
 /// from canonical segments (an unpadded `[GSD.2] 5:` is no bracket id).
 pub fn qualified_key(code: &str, milestone: &str, token: &str) -> Option<String> {
-    let mut chars = code.chars();
-    let first = chars.next()?;
-    if !first.is_ascii_alphabetic() || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return None;
-    }
-    if !is_canonical_segment(milestone) {
+    if !is_project_code(code) || !is_canonical_segment(milestone) {
         return None;
     }
     let mut segments = token.split('.');
@@ -541,9 +541,7 @@ pub fn display_for(convention: PhaseIdConvention, id: &str) -> Option<String> {
 /// (`v2.0 Foundation`, `next`) is no milestone.
 fn active_bracket_milestone(project_code: Option<&str>, state_milestone: &str) -> Option<String> {
     let code = project_code?.trim();
-    let mut chars = code.chars();
-    let first = chars.next()?;
-    if !first.is_ascii_alphabetic() || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    if !is_project_code(code) {
         return None;
     }
     let raw = state_milestone.trim();
@@ -752,7 +750,11 @@ impl IdentityContext {
                 ..Default::default()
             };
         }
-        let roadmap = super::disk_status::read_document(planning_dir.join("ROADMAP.md")).ok();
+        let roadmap = if bracket {
+            None
+        } else {
+            super::disk_status::read_document(planning_dir.join("ROADMAP.md")).ok()
+        };
         let milestone = super::disk_status::read_document(planning_dir.join("STATE.md"))
             .ok()
             .and_then(
@@ -864,20 +866,12 @@ impl IdentityContext {
         if query.is_empty() || query.starts_with('[') {
             return None;
         }
-        let pad = |parts: &BracketParts<'_>| {
-            let mut token = canonical_pad(parts.phase);
-            if let Some(sub) = parts.sub {
-                token.push('.');
-                token.push_str(&canonical_pad(sub));
-            }
-            token
-        };
-        if let Some(parts) = bracket_parts(query) {
+        if let Some(caps) = bracket_token_re().captures(query) {
             return Some(format!(
                 "{}.{}-{}",
-                parts.code.to_ascii_uppercase(),
-                parts.milestone,
-                pad(&parts)
+                caps[1].to_ascii_uppercase(),
+                &caps[2],
+                canonical_token(&caps[3])
             ));
         }
         // A bare token: digits, at most one sub-phase level, no letter suffix.
@@ -892,12 +886,7 @@ impl IdentityContext {
             return None;
         }
         let active = self.active_milestone.as_deref()?;
-        let mut key = format!("{active}-{}", canonical_pad(phase));
-        if let Some(sub) = sub {
-            key.push('.');
-            key.push_str(&canonical_pad(sub));
-        }
-        Some(key)
+        Some(format!("{active}-{}", canonical_token(query)))
     }
 
     /// The declared ids and the phases-root marker values: upstream's `ids`
@@ -1321,14 +1310,7 @@ impl IdentityContext {
     pub fn dir_phase_id(&self, dir_name: &str) -> Option<String> {
         if self.is_bracket() {
             return match bracket_token_re().captures(dir_name) {
-                Some(caps) => {
-                    let token = caps[3]
-                        .split('.')
-                        .map(canonical_pad)
-                        .collect::<Vec<_>>()
-                        .join(".");
-                    qualified_key(&caps[1], &caps[2], &token)
-                }
+                Some(caps) => qualified_key(&caps[1], &caps[2], &canonical_token(&caps[3])),
                 None => legacy_dir_token(dir_name),
             };
         }
@@ -1410,28 +1392,17 @@ impl IdentityContext {
     /// The qualified key of the bracket phase a scope head (`05`, `05.03`,
     /// `GSD.01-05`) names: see [`Self::plan_scope`].
     fn bracket_scope_phase(&self, head: &str) -> Option<String> {
-        if let Some(caps) = qualified_head_re().captures(head) {
-            let token = caps[3]
-                .split('.')
-                .map(canonical_pad)
-                .collect::<Vec<_>>()
-                .join(".");
-            return qualified_key(&caps[1], &caps[2], &token);
-        }
-        let active = self.active_milestone.as_deref()?;
-        let mut segments = head.split('.');
-        let phase = segments.next()?;
-        let sub = segments.next();
-        let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        if segments.next().is_some() || !numeric(phase) || sub.is_some_and(|s| !numeric(s)) {
+        // A head is the id and nothing else, and `resolve_bracket` is more lenient: it
+        // trims its text, and it reads a directory name, so it would accept a slug.
+        if head.trim() != head {
             return None;
         }
-        let (code, milestone) = active.split_once('.')?;
-        let token = match sub {
-            Some(sub) => format!("{}.{}", canonical_pad(phase), canonical_pad(sub)),
-            None => canonical_pad(phase),
-        };
-        qualified_key(code, milestone, &token)
+        if let Some(caps) = bracket_token_re().captures(head) {
+            if caps.get(3)?.end() != head.len() {
+                return None;
+            }
+        }
+        self.resolve_bracket(head)
     }
 
     /// The phase a prose field (STATE.md's `current_phase`, a handoff, a
@@ -1449,8 +1420,8 @@ impl IdentityContext {
     /// upstream and names a phase of the active milestone: the numeric rule reads
     /// the token and [`Self::resolve`] qualifies it (`05` with active `GSD.02` is
     /// `GSD.02-05`). A token that cannot be qualified (no active milestone) is
-    /// returned as the numeric id it is. (Bracket prose forms such as
-    /// `[GSD.02] 05` are 40-03's.)
+    /// returned as the numeric id it is. The display form (`[GSD.02] 05`) is read by
+    /// `extract_phase_id` as well.
     pub fn phase_from_prose(&self, text: &str) -> Option<String> {
         if self.is_bracket() {
             let id = super::roadmap_md::extract_phase_id(text, self.config.convention)?;
@@ -2600,12 +2571,23 @@ mod tests {
             ctx.plan_scope("gsd.02-5.3-01"),
             Some(("GSD.02-05.03".to_string(), 1))
         );
+        assert_eq!(ctx.plan_scope("5-01"), Some(("GSD.02-05".to_string(), 1)));
+        assert_eq!(
+            ctx.plan_scope("GSD.02-005-01"),
+            Some(("GSD.02-05".to_string(), 1))
+        );
         for none in [
             "05",
             "GSD.01-05-02-03",
             "GSD.2-05-01",
             "GSD.02-05-x-01",
             "x-01",
+            "05 -01",
+            "GSD.02-05 -01",
+            "GSD.02-05--01",
+            "[GSD.02] 05-01",
+            "05.-01",
+            "05.03.07-01",
         ] {
             assert_eq!(ctx.plan_scope(none), None, "{none}");
         }
