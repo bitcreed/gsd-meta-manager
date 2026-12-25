@@ -11964,10 +11964,9 @@ fn tab_bar_footer_spans(experimental: bool) -> Vec<Span<'static>> {
 /// then the digit jump and `[j/k]move`, then the tab's own hints. `m` is not
 /// advertised: it stays a working alias, documented in the help popup only.
 ///
-/// `width` is the footer row's width. Only the Driver tab tiers on it today;
-/// its footer is left as it was ([inferred I-13]) — its three forms are
-/// width-measured and pinned, and its `[Esc]back` is still accurate as "back
-/// one level". The other tabs keep a single form.
+/// `width` is the footer row's width. What does not fit is left out by
+/// [`fit_footer`]: the digit jump and `[j/k]move` first, which mean the same on
+/// every tab, then the arrows, and the tab's own keys last.
 ///
 /// `experimental` decides the digit token. **It is the one string that would
 /// otherwise leak the Driver tab onto every other tab** (260917-fko D2): a
@@ -11988,7 +11987,6 @@ fn footer_spans(
         return driver_footer_spans(width, driver_keys);
     }
 
-    let b = Style::default().add_modifier(Modifier::BOLD);
     let arrows = match sub_tab_pair(sub_view) {
         Some((DetailSubView::Sessions, _)) => "Sessions|Agents  ",
         Some(_) => "Files|Milestones  ",
@@ -12004,130 +12002,87 @@ fn footer_spans(
     } else {
         "tab bar  "
     };
-    let mut spans = vec![
-        Span::raw("  "),
-        Span::styled("[\u{2191}]", b),
-        Span::raw(up),
-    ];
+    let hint = FooterToken::hint;
+    let mut tokens = vec![hint("[\u{2191}]", up, 2)];
     if matches!(sub_view, DetailSubView::Pipeline) {
         // `→` and `Enter` descend into the Waves pane on this tab (quick
         // 260926-2l4), so only `←` still switches tab.
-        spans.push(Span::styled("[\u{2190}]", b));
-        spans.push(Span::raw("tabs  "));
-        spans.push(Span::styled("[\u{2192}/Enter]", b));
-        spans.push(Span::raw("waves  "));
+        tokens.push(hint("[\u{2190}]", "tabs  ", 2));
+        tokens.push(hint("[\u{2192}/Enter]", "waves  ", 2));
     } else {
-        spans.push(Span::styled("[\u{2190}/\u{2192}]", b));
-        spans.push(Span::raw(arrows));
+        tokens.push(hint("[\u{2190}/\u{2192}]", arrows, 2));
     }
-    spans.extend([
-        Span::styled(if experimental { "[1-8/D]" } else { "[1-8]" }, b),
-        Span::raw("jump  "),
-        Span::styled("[j/k]", b),
-        Span::raw("move  "),
-    ]);
+    let digits = if experimental { "[1-8/D]" } else { "[1-8]" };
+    tokens.push(hint(digits, "jump  ", 3));
+    tokens.push(hint("[j/k]", "move  ", 3));
 
     match sub_view {
         DetailSubView::Backlog => {
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("view  "));
-            spans.push(Span::styled("[e]", b));
-            spans.push(Span::raw("nqueue  "));
+            tokens.push(hint("[Enter]", "view  ", 1));
+            tokens.push(hint("[e]", "nqueue  ", 1));
         }
         DetailSubView::GitHistory => {
-            spans.push(Span::styled("[p]", b));
-            spans.push(Span::raw("lanning-only  "));
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("commit  "));
+            tokens.push(hint("[p]", "lanning-only  ", 1));
+            tokens.push(hint("[Enter]", "commit  ", 1));
             // QD-06 added no keybinding, so the only place its behaviour can be
             // discovered is here — there is deliberately no new help-screen row.
-            spans.push(Span::styled("[PgUp/PgDn]", b));
-            spans.push(Span::raw("scroll  "));
+            tokens.push(hint("[PgUp/PgDn]", "scroll  ", 1));
         }
         DetailSubView::Queue => {
-            spans.push(Span::styled("[a]", b));
-            spans.push(Span::raw("dd  "));
-            spans.push(Span::styled("[e]", b));
-            spans.push(Span::raw("dit  "));
-            spans.push(Span::styled("[d]", b));
-            spans.push(Span::raw("el  "));
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("done  "));
-            spans.push(Span::styled("[J/K]", b));
-            spans.push(Span::raw("reorder  "));
+            tokens.push(hint("[a]", "dd  ", 1));
+            tokens.push(hint("[e]", "dit  ", 1));
+            tokens.push(hint("[d]", "el  ", 1));
+            tokens.push(hint("[Enter]", "done  ", 1));
+            tokens.push(hint("[J/K]", "reorder  ", 1));
         }
         DetailSubView::Sessions => {
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("resume  "));
-            spans.push(Span::styled("[Tab]", b));
-            spans.push(Span::raw("switch  "));
-            spans.push(Span::styled("[n]", b));
-            spans.push(Span::raw("ew session  "));
+            tokens.push(hint("[Enter]", "resume  ", 1));
+            tokens.push(hint("[Tab]", "switch  ", 1));
+            tokens.push(hint("[n]", "ew session  ", 1));
         }
         // The Sessions tab's Agents sub-view (D-C15): it observes only, so it
         // offers no `n`; `Enter` only navigates, to the row's plan in the
         // Phases Waves pane (quick 260926-2l4, D-05). Scrolling is the shared
         // prefix's `[j/k]`, and the way back to Sessions is its `[←/→]`.
         DetailSubView::Agents => {
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("\u{2192}Phases  "));
+            tokens.push(hint("[Enter]", "\u{2192}Phases  ", 1));
         }
         // The Docs tab's two sub-views name each other through the prefix's
         // `[←/→]Files|Milestones` token (D-B04, quick 260926-1t1).
         DetailSubView::Archive => {
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("open  "));
-            spans.push(Span::styled("[e]", b));
-            spans.push(Span::raw("dit  "));
+            tokens.push(hint("[Enter]", "open  ", 1));
+            tokens.push(hint("[e]", "dit  ", 1));
         }
         DetailSubView::Browse => {
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("open  "));
-            spans.push(Span::styled("[e]", b));
-            spans.push(Span::raw("dit  "));
-            spans.push(Span::styled("[Esc]", b));
-            spans.push(Span::raw("up  "));
-            spans.push(Span::styled("[g]", b));
-            spans.push(Span::raw("root  "));
-            spans.push(Span::styled("[p]", b));
-            spans.push(Span::raw("hase  "));
+            tokens.push(hint("[Enter]", "open  ", 1));
+            tokens.push(hint("[e]", "dit  ", 1));
+            tokens.push(hint("[Esc]", "up  ", 1));
+            tokens.push(hint("[g]", "root  ", 1));
+            tokens.push(hint("[p]", "hase  ", 1));
         }
         DetailSubView::Defaults => {
-            spans.push(Span::styled("[Enter]", b));
-            spans.push(Span::raw("edit  "));
-            spans.push(Span::styled("[x]", b));
-            spans.push(Span::raw(" unset  "));
+            tokens.push(hint("[Enter]", "edit  ", 1));
+            tokens.push(hint("[x]", " unset  ", 1));
             // The Config scope switch (quick 260927-t3s, I-11). Its `d`
             // alias is documented in the help popup only (I-2).
-            spans.push(Span::styled("[g]", b));
-            spans.push(Span::raw(" project/global  "));
-            spans.push(Span::styled("[r]", b));
-            spans.push(Span::raw("eload  "));
-            spans.push(Span::styled("[/]", b));
-            spans.push(Span::raw("filter  "));
-            spans.push(Span::styled("[a]", b));
-            spans.push(Span::raw("pply to all  "));
+            tokens.push(hint("[g]", " project/global  ", 1));
+            tokens.push(hint("[r]", "eload  ", 1));
+            tokens.push(hint("[/]", "filter  ", 1));
+            tokens.push(hint("[a]", "pply to all  ", 1));
         }
         DetailSubView::RoadmapViz => {
             // The Roadmap cursor keys (24-05, D-A10); `j/k`, `g/G`, `[ / ]`
             // and `Enter` are documented in the help popup.
-            spans.push(Span::styled("[h/l]", b));
-            spans.push(Span::raw(" edge  "));
-            spans.push(Span::styled("[Space]", b));
-            spans.push(Span::raw(" fold  "));
-            spans.push(Span::styled("[e]", b));
-            spans.push(Span::raw("nqueue  "));
+            tokens.push(hint("[h/l]", " edge  ", 1));
+            tokens.push(hint("[Space]", " fold  ", 1));
+            tokens.push(hint("[e]", "nqueue  ", 1));
         }
         _ => {
-            spans.push(Span::styled("[e]", b));
-            spans.push(Span::raw("nqueue  "));
+            tokens.push(hint("[e]", "nqueue  ", 1));
         }
     }
 
-    spans.push(Span::styled("[?]", b));
-    spans.push(Span::raw("help"));
-
-    spans
+    fit_footer(tokens, usize::from(width))
 }
 
 /// The Phases tab's footer while its Waves pane has the keyboard (quick
@@ -21139,10 +21094,12 @@ mod tests {
         assert_eq!(browse_edit_target(&cache), Err(NO_FILE_MSG));
     }
 
-    /// The footer's hint set as one string, at a width where every tab except
-    /// the Driver tab renders its single shipped form.
+    /// A width at which no tab's footer leaves a hint out.
+    const WIDE_FOOTER: u16 = 200;
+
+    /// The footer's whole hint set as one string.
     fn footer_text(sub_view: &DetailSubView) -> String {
-        footer_text_at(sub_view, 120, true)
+        footer_text_at(sub_view, WIDE_FOOTER, true)
     }
 
     fn footer_text_at(sub_view: &DetailSubView, width: u16, experimental: bool) -> String {
@@ -21217,7 +21174,7 @@ mod tests {
     fn the_tabs_hint_drops_shift_d_on_every_tab_when_experimental_is_off() {
         for sub_view in (0..visible_tab_count(false)).map(|index| sub_view_from_index(index, false))
         {
-            let text = footer_text_at(&sub_view, 120, false);
+            let text = footer_text_at(&sub_view, WIDE_FOOTER, false);
             // Phases: `→`/`Enter` descend into the Waves pane (quick 260926-2l4).
             let arrows = match sub_tab_pair(&sub_view) {
                 Some((DetailSubView::Sessions, _)) => "[←/→]Sessions|Agents",
@@ -32979,10 +32936,46 @@ mod tests {
                 "[↑]tab bar"
             };
             for (experimental, digits) in [(true, "[1-8/D]jump"), (false, "[1-8]jump")] {
-                let text = footer_text_at(&view, 120, experimental);
+                let text = footer_text_at(&view, WIDE_FOOTER, experimental);
                 let prefix = format!("  {up}  {arrows}  {digits}  [j/k]move  ");
                 assert!(text.starts_with(&prefix), "{view:?}: {text:?}");
                 assert!(text.ends_with("[?]help"), "{view:?}: {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_content_footer_fits_and_ends_with_help() {
+        for view in every_sub_view() {
+            for experimental in [true, false] {
+                for owner_block_drawn in [true, false] {
+                    let line = |width: u16| {
+                        Line::from(footer_spans(
+                            &view,
+                            width,
+                            experimental,
+                            &live_run_keys(),
+                            owner_block_drawn,
+                        ))
+                    };
+                    let whole = line(WIDE_FOOTER);
+                    for width in 40..=160 {
+                        let line = line(width);
+                        let text = line_text(&line);
+                        assert!(line.width() <= usize::from(width), "{width}: {text}");
+                        assert!(text.ends_with("[?]help"), "{width}: {text}");
+                    }
+                    if view == DetailSubView::Driver {
+                        continue;
+                    }
+                    // What the tab does itself, after what every tab does.
+                    let whole = line_text(&whole);
+                    let own = whole.split_once("[j/k]move  ").unwrap().1;
+                    let first = own.split("  ").next().unwrap();
+                    assert!(first != "[?]help", "{view:?} has a key of its own");
+                    let text = line_text(&line(80));
+                    assert!(text.contains(first), "{view:?} at 80: {text}");
+                }
             }
         }
     }
