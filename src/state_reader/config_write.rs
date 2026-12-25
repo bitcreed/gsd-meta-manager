@@ -21,16 +21,17 @@
 //! `{"pid":N,"acquiredAt":"..."}` plus a newline; a dead pid, our own pid or a
 //! non-positive pid is reclaimed by unlink (`:470-479`); an unparseable body is
 //! never reclaimed; poll 50 ms. The wait is bounded to 2 s here
-//! ([INFERRED I-guw-2]) because the save runs synchronously on the key-handler
-//! thread. Release unlinks only a lock that still carries our body
-//! ([INFERRED I-guw-9]).
+//! ([INFERRED I-guw-2]) so that the background job the save runs in ends and the
+//! status line gives an answer. Release unlinks only a lock that still carries
+//! our body ([INFERRED I-guw-9]).
 //!
-//! The write itself is a same-directory `O_EXCL` temp file, fsynced, given the
-//! target's permission bits, and renamed over the target, so a reader sees the
-//! old or the new file and never a partial one.
+//! The write itself is a same-directory `O_EXCL` temp file that has the target's
+//! permission bits before it has any content, fsynced and renamed over the
+//! target, so a reader sees the old or the new file and never a partial one, and
+//! nobody can read the temp file who cannot read the target.
 //!
-//! Everything here is synchronous on purpose (it is called from sync key
-//! handlers); do not add an `async fn` to this module.
+//! Everything here is synchronous on purpose, because the background job that
+//! calls it is; do not add an `async fn` to this module.
 
 #[cfg(unix)]
 use std::fs::{self, OpenOptions};
@@ -343,16 +344,20 @@ fn acquire(config_path: &Path, policy: LockPolicy) -> Result<LockGuard, ConfigWr
     }
 }
 
-/// Write `bytes` over `path` atomically: a same-directory `O_EXCL` temp file
-/// (`<target>.tmp-<pid>-<n>`), the target's permission bits, `fsync`, rename.
+/// Create the empty temp file for a replacement of `path`, next to it
+/// (`<target>.tmp-<pid>-<n>`, `O_EXCL`). It has its final mode when this returns:
+/// the permission bits of the target, or the umask default for a target that does
+/// not exist yet. Until then only the user can open it.
 /// A foreign file at a temp name is never touched (the next counter is tried).
-/// On any failure the temp file is removed.
 #[cfg(unix)]
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+fn create_temp(path: &Path) -> std::io::Result<(PathBuf, fs::File)> {
+    let target = match fs::metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let create_mode = if target.is_some() { 0o600 } else { 0o666 };
+    let dir = parent_dir(path);
     let name = path
         .file_name()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?
@@ -366,7 +371,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o666)
+            .mode(create_mode)
             .open(&tmp)
         {
             Ok(f) => {
@@ -377,20 +382,30 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    let Some((tmp, mut file)) = created else {
+    let Some((tmp, file)) = created else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "no free temp file name",
         ));
     };
+    if let Some(meta) = target.filter(fs::Metadata::is_file) {
+        let mode = fs::Permissions::from_mode(meta.mode() & 0o7777);
+        if let Err(e) = file.set_permissions(mode) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    Ok((tmp, file))
+}
 
+/// Write `bytes` over `path` atomically: the temp file of [`create_temp`],
+/// `fsync`, rename. On any failure the temp file is removed.
+#[cfg(unix)]
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let (tmp, mut file) = create_temp(path)?;
     let result = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
-        if let Ok(meta) = fs::metadata(path) {
-            if meta.is_file() {
-                file.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o7777))?;
-            }
-        }
         file.sync_all()?;
         fs::rename(&tmp, path)
     })();
@@ -400,7 +415,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(e);
     }
     // Best effort: make the rename itself durable.
-    if let Ok(d) = fs::File::open(dir) {
+    if let Ok(d) = fs::File::open(parent_dir(path)) {
         let _ = d.sync_all();
     }
     Ok(())
@@ -546,6 +561,24 @@ mod tests {
                 mode,
                 "mode {mode:o} must survive the save"
             );
+        }
+    }
+
+    #[test]
+    fn the_temp_file_has_its_final_mode_before_the_content() {
+        let td = TempDir::new().unwrap();
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().mode() & 0o7777;
+        let path = td.path().join("config.json");
+        let plain = td.path().join("plain");
+        fs::write(&plain, b"").unwrap();
+        let (tmp, _file) = create_temp(&path).unwrap();
+        assert_eq!(mode_of(&tmp), mode_of(&plain), "an absent target");
+        fs::write(&path, b"old").unwrap();
+        for mode in [0o600, 0o640] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let (tmp, file) = create_temp(&path).unwrap();
+            assert_eq!(file.metadata().unwrap().len(), 0);
+            assert_eq!(mode_of(&tmp), mode, "mode {mode:o}");
         }
     }
 
@@ -749,6 +782,32 @@ mod tests {
             .collect();
         keys.sort_unstable();
         assert_eq!(keys, ["commit_docs", "mode"], "{saved}");
+    }
+
+    /// gsd-core spreads this file over its defaults when it creates a project, so a null
+    /// in a section switches a default off.
+    #[test]
+    fn a_save_writes_only_the_set_keys_of_a_section() {
+        let saved_after_setting_tdd_mode = |before: &str| -> serde_json::Value {
+            let td = TempDir::new().unwrap();
+            let path = global(&td);
+            fs::write(&path, before).unwrap();
+            update_global_defaults(&path, policy(1000), &GsdConfig::default(), |c| {
+                c.workflow.get_or_insert_default().tdd_mode = Some(true);
+                true
+            })
+            .unwrap();
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap()
+        };
+        let want = serde_json::json!({"mode": "yolo", "workflow": {"tdd_mode": true}});
+        assert_eq!(saved_after_setting_tdd_mode(r#"{"mode":"yolo"}"#), want);
+        assert_eq!(
+            saved_after_setting_tdd_mode(
+                r#"{"mode":"yolo","workflow":{"code_review":null,"node_repair":null}}"#
+            ),
+            want,
+            "the nulls of an earlier save go"
+        );
     }
 
     #[test]

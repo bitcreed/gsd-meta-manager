@@ -752,8 +752,8 @@ impl IdentityContext {
                 ..Default::default()
             };
         }
-        let roadmap = std::fs::read_to_string(planning_dir.join("ROADMAP.md")).ok();
-        let milestone = std::fs::read_to_string(planning_dir.join("STATE.md"))
+        let roadmap = super::disk_status::read_document(planning_dir.join("ROADMAP.md")).ok();
+        let milestone = super::disk_status::read_document(planning_dir.join("STATE.md"))
             .ok()
             .and_then(
                 |content| match super::state_md::read_frontmatter(&content) {

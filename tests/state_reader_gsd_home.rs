@@ -4,7 +4,7 @@
 //! `(process.env.GSD_HOME || os.homedir()) + /.gsd/defaults.json`
 //! (gsd-core fd1bfd09e, v1.16.0). This binary proves the production chain the
 //! Config tab uses: process env -> `user_defaults_path()` ->
-//! `load_user_defaults_from()`.
+//! `load_config_file()`.
 //!
 //! **This file must hold exactly ONE `#[test]`.** The test mutates
 //! process-global environment (`GSD_HOME`, `HOME`), and the test harness runs
@@ -18,7 +18,7 @@
 use std::path::Path;
 
 use gsd_meta_manager::state_reader::config_json::{
-    load_user_defaults_from, user_defaults_path, GSD_HOME_ENV,
+    load_config_file, user_defaults_path, GSD_HOME_ENV,
 };
 use tempfile::TempDir;
 
@@ -40,8 +40,9 @@ fn defaults_in(root: &Path) -> std::path::PathBuf {
 /// the resolved path and the loaded `mode` (never Debug-printing a GsdConfig).
 fn resolve_and_load() -> (std::path::PathBuf, String) {
     let path = user_defaults_path().expect("a usable root resolves a path");
-    let mode = load_user_defaults_from(&path)
-        .expect("the resolved defaults file loads")
+    let mode = load_config_file(&path)
+        .expect("the resolved defaults file parses")
+        .expect("the resolved defaults file exists")
         .mode;
     (path, mode)
 }

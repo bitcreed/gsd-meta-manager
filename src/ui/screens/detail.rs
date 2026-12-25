@@ -3513,9 +3513,9 @@ fn claude_launch_args() -> Vec<String> {
 /// the program vector directly rather than after an emulator's own options, so
 /// there is nothing here for a separator to protect.
 ///
-/// The working directory does not travel in this vector either: it goes as
-/// `tmux new-window -c <dir>` or herdr's JSON `cwd` field, never as a `cd`
-/// written into a program string (T-W0D-03).
+/// The working directory does not travel in this vector either: it goes as the
+/// directory `tmux new-window` is started in or herdr's JSON `cwd` field, never as
+/// a `cd` written into a program string (T-W0D-03).
 fn mux_resume_argv(
     sid: &Untrusted,
 ) -> Result<crate::multiplexer::ExecArgv, crate::multiplexer::MuxError> {
@@ -3785,6 +3785,8 @@ fn disk_suffix_spans(
 ///   AND no roadmap milestone is active — a synthetic band named from STATE.md
 ///   (`{milestone} {milestone_name}`, sentriq's `v0.12 Actuation Routines`).
 ///   A phase no milestone holds joins the active milestone when there is one.
+///   A live or planned entry is looked up from the active milestone on
+///   (`live_milestone_index_of`), a shipped one over all of them.
 /// * **Per phase:** the marker from [`state_reader::ProjectState::phase_marker`]
 ///   (D-B12, the single source of done/current), plan counts from
 ///   `phase_plan_counts`, the goal from `phase_goals`, and the `[stage]` badge
@@ -3864,14 +3866,17 @@ pub(crate) fn roadmap_model_at(
     let entries = state.roadmap_entries();
 
     let active = roadmap_md::active_milestone_index(&state.milestones, &state.milestone);
-    let own_band =
-        |p: &roadmap_md::RoadmapPhase| roadmap_md::milestone_index_of(&state.milestones, &p.number);
+    // Live and planned entries are looked up from the active milestone on: after
+    // `--reset-phase-numbers` the shipped milestone's range holds them too.
+    let live_band = |p: &roadmap_md::RoadmapPhase| {
+        roadmap_md::live_milestone_index_of(&state.milestones, active, &p.number)
+    };
     let milestone = state.milestone.trim();
     // [INFERRED — audit] No active milestone and no STATE.md milestone either:
     // an orphan phase stays band-less rather than joining an unnamed band.
     let synthetic = (active.is_none()
         && !milestone.is_empty()
-        && entries.iter().any(|(p, _)| own_band(p).is_none()))
+        && entries.iter().any(|(p, _)| live_band(p).is_none()))
     .then(|| {
         let label = match &state.milestone_name {
             Some(name) => format!("{} {}", milestone, name.as_raw_for_logic_only().trim()),
@@ -3900,7 +3905,7 @@ pub(crate) fn roadmap_model_at(
         .iter()
         .filter(|p| !held.contains(&phase_key(&p.number)))
         .filter_map(|p| {
-            let band = own_band(p)?;
+            let band = roadmap_md::milestone_index_of(&state.milestones, &p.number)?;
             Some(roadmap_graph::ListNode {
                 id: &p.number,
                 name: &p.name,
@@ -3981,7 +3986,7 @@ pub(crate) fn roadmap_model_at(
                 id: &p.number,
                 name: &p.name,
                 deps: &p.depends_on,
-                band: own_band(p).or(active).or(synthetic),
+                band: live_band(p).or(active).or(synthetic),
                 marker: state.phase_marker(p),
                 done: state_reader::phase_is_done(
                     &p.number,
@@ -4618,31 +4623,7 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
     if new_view == DetailSubView::GitHistory {
         let cache = ctx.view_cache.entry(alias.to_string()).or_default();
         if cache.git_entries.is_empty() && !cache.loading_git {
-            cache.loading_git = true;
-            if let (Some(project), Some(tx)) = (ctx.config.projects.get(alias), &ctx.event_tx) {
-                let tx = tx.clone();
-                let project_path = project.path.clone();
-                let alias_owned = alias.to_string();
-                let planning_only = cache.git_planning_only;
-                tokio::spawn(async move {
-                    match git_ops::load_git_log(&project_path, planning_only, 50).await {
-                        Ok(entries) => {
-                            let _ = tx.send(Action::GitLogLoaded {
-                                alias: alias_owned,
-                                entries,
-                                planning_only,
-                            });
-                        }
-                        Err(_) => {
-                            let _ = tx.send(Action::GitLogLoaded {
-                                alias: alias_owned,
-                                entries: Vec::new(),
-                                planning_only,
-                            });
-                        }
-                    }
-                });
-            }
+            load_git_log(ctx, alias);
         }
     }
 
@@ -4717,6 +4698,36 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
     }
 
     ScreenAction::None
+}
+
+/// Load the Git tab's log in the background. The one place that does: the tab shows its
+/// loading state until [`Action::GitLogLoaded`] brings the commits or the reason of the
+/// failure, which also goes to the log file.
+fn load_git_log(ctx: &mut AppContext, alias: &str) {
+    let cache = ctx.view_cache.entry(alias.to_string()).or_default();
+    cache.loading_git = true;
+    cache.git_error = None;
+    let (Some(project), Some(tx)) = (ctx.config.projects.get(alias), &ctx.event_tx) else {
+        return;
+    };
+    let tx = tx.clone();
+    let project_path = project.path.clone();
+    let alias = alias.to_string();
+    let planning_only = cache.git_planning_only;
+    tokio::spawn(async move {
+        let log = git_ops::load_git_log(&project_path, planning_only, 50)
+            .await
+            .map_err(|error| {
+                let reason = Untrusted::from_untrusted_source(error.to_string());
+                tracing::warn!("git log failed for {}: {}", shown(&alias), reason.shown());
+                reason
+            });
+        let _ = tx.send(Action::GitLogLoaded {
+            alias,
+            log,
+            planning_only,
+        });
+    });
 }
 
 /// The Docs tab was opened before the project's state arrived (quick 261222-ih3):
@@ -6359,33 +6370,7 @@ impl Screen for DetailScreen {
                 cache.git_entries.clear();
                 cache.close_git_commit_detail();
                 cache.git_selected = 0;
-                cache.loading_git = true;
-                if let (Some(project), Some(tx)) =
-                    (ctx.config.projects.get(&self.alias), &ctx.event_tx)
-                {
-                    let tx = tx.clone();
-                    let project_path = project.path.clone();
-                    let alias = self.alias.clone();
-                    let planning_only = cache.git_planning_only;
-                    tokio::spawn(async move {
-                        match git_ops::load_git_log(&project_path, planning_only, 50).await {
-                            Ok(entries) => {
-                                let _ = tx.send(Action::GitLogLoaded {
-                                    alias,
-                                    entries,
-                                    planning_only,
-                                });
-                            }
-                            Err(_) => {
-                                let _ = tx.send(Action::GitLogLoaded {
-                                    alias,
-                                    entries: Vec::new(),
-                                    planning_only,
-                                });
-                            }
-                        }
-                    });
-                }
+                load_git_log(ctx, &self.alias);
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
@@ -8077,6 +8062,13 @@ impl DetailScreen {
             return;
         }
 
+        if let Some(reason) = &cache.git_error {
+            let msg = Paragraph::new(format!("git log failed: {}", reason.shown()))
+                .wrap(Wrap { trim: true });
+            frame.render_widget(msg, inner);
+            return;
+        }
+
         if cache.git_entries.is_empty() {
             let msg = Paragraph::new("  No commits found (or not a git repository)");
             frame.render_widget(msg, inner);
@@ -8297,7 +8289,7 @@ impl DetailScreen {
                     let mut diff_lines: Vec<Line> = stat
                         .file_stats
                         .iter()
-                        .map(|s| Line::from(format!("  {}", s)))
+                        .map(|s| Line::from(format!("  {}", s.shown())))
                         .collect();
 
                     // Summary line with colored insertions/deletions
@@ -9647,26 +9639,41 @@ impl DetailScreen {
         );
 
         if entries.is_empty() {
-            let msg_text = match edit_target {
-                _ if ctx.background.is_running(file_views::CONFIG) => "  Loading...",
-                DefaultsEditTarget::Project => {
-                    "  No config loaded (project may not have .planning/config.json)"
-                }
-                DefaultsEditTarget::Global => {
-                    "  No global template loaded ($GSD_HOME/.gsd/defaults.json missing — saving will create it)"
-                }
+            let dim = Style::default().fg(Color::DarkGray);
+            let (file, reason, absent) = match edit_target {
+                DefaultsEditTarget::Project => (
+                    ".planning/config.json",
+                    cache.and_then(|c| c.defaults_config_error.as_deref()),
+                    "  No config loaded (project may not have .planning/config.json)",
+                ),
+                DefaultsEditTarget::Global => (
+                    "$GSD_HOME/.gsd/defaults.json",
+                    cache.and_then(|c| c.defaults_user_config_error.as_deref()),
+                    "  No global template loaded ($GSD_HOME/.gsd/defaults.json missing — saving will create it)",
+                ),
             };
-            let mut lines = vec![Line::from(Span::styled(
-                msg_text,
-                Style::default().fg(Color::DarkGray),
-            ))];
+            let mut lines = if ctx.background.is_running(file_views::CONFIG) {
+                vec![Line::from(Span::styled("  Loading...", dim))]
+            } else if let Some(reason) = reason {
+                vec![
+                    Line::from(Span::styled(
+                        format!("  {file} {}", shown(reason)),
+                        Style::default().fg(Color::Red),
+                    )),
+                    Line::from(Span::styled("  Fix the file, then press r to reload", dim)),
+                ]
+            } else {
+                vec![Line::from(Span::styled(absent, dim))]
+            };
             if let Some((label, style)) = &gsd_install {
                 lines.push(Line::from(Span::styled(
                     format!("  {}", shown(label)),
                     *style,
                 )));
             }
-            frame.render_widget(Paragraph::new(lines), area);
+            // Wrapped, so that a narrow terminal shows the position in a reason too.
+            let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+            frame.render_widget(text, area);
             return;
         }
 
@@ -15672,22 +15679,34 @@ fn set_config_scope(
     cache: &mut super::ProjectViewCache,
     target: super::DefaultsEditTarget,
 ) -> bool {
-    use super::DefaultsEditTarget;
     if cache.defaults_editing.is_some() || cache.defaults_edit_target == target {
         return false;
     }
     cache.defaults_edit_target = target;
-    // Bootstrap an empty global defaults so switching into the Global view
-    // always has something editable, even before ~/.gsd/defaults.json exists
-    // on disk.
-    if target == DefaultsEditTarget::Global && cache.defaults_user_config.is_none() {
-        cache.defaults_user_config = Some(crate::state_reader::config_json::GsdConfig::default());
-    }
+    fill_absent_global_config(cache);
     cache.defaults_selected = 0;
     // The filter is kept across targets ([INFERRED A8]); row 0 may be one it
     // hides.
     snap_defaults_selection(cache);
     true
+}
+
+/// Give the active Global scope an empty config when it has none, so that it has rows to
+/// edit before the file exists. Never for a file that is there and could not be used: an
+/// empty config would show its settings as unset.
+pub(super) fn fill_absent_global_config(cache: &mut super::ProjectViewCache) {
+    if cache.defaults_edit_target == super::DefaultsEditTarget::Global
+        && cache.defaults_user_config.is_none()
+        && cache.defaults_user_config_error.is_none()
+    {
+        cache.defaults_user_config = Some(crate::state_reader::config_json::GsdConfig::default());
+    }
+}
+
+/// `g` on the Config tab, for the tests of the loader.
+#[cfg(test)]
+pub(super) fn select_global_scope(cache: &mut super::ProjectViewCache) {
+    assert!(set_config_scope(cache, super::DefaultsEditTarget::Global));
 }
 
 /// The status message shown when the Config scope switches to `target`
@@ -15837,8 +15856,14 @@ fn persist_active_config(
         Box::new(move |ctx| {
             if let (Some(fresh), Some(cache)) = (fresh, ctx.view_cache.get_mut(&alias)) {
                 adopt_config(cache, |cache| match target {
-                    super::DefaultsEditTarget::Project => cache.defaults_config = Some(fresh),
-                    super::DefaultsEditTarget::Global => cache.defaults_user_config = Some(fresh),
+                    super::DefaultsEditTarget::Project => {
+                        cache.defaults_config = Some(fresh);
+                        cache.defaults_config_error = None;
+                    }
+                    super::DefaultsEditTarget::Global => {
+                        cache.defaults_user_config = Some(fresh);
+                        cache.defaults_user_config_error = None;
+                    }
                 });
             }
             let reported = ctx
@@ -24338,7 +24363,7 @@ mod tests {
                 files_changed: 1,
                 insertions: 2,
                 deletions: 1,
-                file_stats: vec![" src/probe_file.rs | 3 ++-".to_string()],
+                file_stats: vec![field(" src/probe_file.rs | 3 ++-")],
             },
         });
         cache.git_commit_scroll = scroll;
@@ -24442,6 +24467,25 @@ mod tests {
             !row.contains("Claude Opus 5"),
             "the co-author column is dropped rather than clipped mid-name: {row:?}"
         );
+    }
+
+    #[test]
+    fn a_failed_git_log_shows_its_reason() {
+        let (screen, mut ctx) = git_rows_fixture(&[]);
+        let drawn = render_detail_sized(&screen, &ctx, 120, 30);
+        assert!(drawn.contains("No commits found"), "{drawn}");
+
+        // Longer than the pane is wide: its end must be readable too.
+        let reason = format!("fatal: {}the end", "a damaged ref, ".repeat(10));
+        ctx.view_cache.get_mut(TEST_ALIAS).unwrap().git_error =
+            Some(Untrusted::from_untrusted_source(reason));
+        let drawn = render_detail_sized(&screen, &ctx, 120, 30);
+        assert!(
+            drawn.contains("git log failed: fatal: a damaged"),
+            "{drawn}"
+        );
+        assert!(drawn.contains("the end"), "{drawn}");
+        assert!(!drawn.contains("No commits found"), "{drawn}");
     }
 
     #[test]
@@ -29944,6 +29988,58 @@ mod tests {
         assert!(rows[1].contains("No config loaded"), "{:?}", rows[1]);
     }
 
+    #[test]
+    fn a_config_that_does_not_parse_is_named_with_its_position() {
+        let mut ctx = test_ctx();
+        let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+        cache.defaults_config = None;
+        cache.defaults_config_error =
+            Some("does not parse: syntax error at line 3, column 1".to_string());
+        cache.defaults_user_config_error =
+            Some("does not parse: syntax error at line 14, column 27".to_string());
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        ctx.detail_sub_view_per_project
+            .insert(TEST_ALIAS.to_string(), DetailSubView::Defaults);
+        let text = |screen: &DetailScreen, ctx: &AppContext, width| {
+            let rows = draw_config_tab(screen, ctx, width, 10);
+            let words: Vec<_> = rows[1..]
+                .iter()
+                .flat_map(|r| r.split_whitespace())
+                .collect();
+            words.join(" ")
+        };
+        for width in [120, 60] {
+            let shown = text(&screen, &ctx, width);
+            assert!(
+                shown.starts_with(
+                    ".planning/config.json does not parse: syntax error at line 3, column 1 \
+                     Fix the file, then press r to reload"
+                ),
+                "{width}: {shown}"
+            );
+            assert!(!shown.contains("No config loaded"), "{width}: {shown}");
+        }
+
+        press(&mut screen, &mut ctx, KeyCode::Char('g'));
+        let cache = &ctx.view_cache[TEST_ALIAS];
+        assert_eq!(
+            cache.defaults_edit_target,
+            super::super::DefaultsEditTarget::Global
+        );
+        assert!(cache.defaults_user_config.is_none());
+        assert!(entries_for_cache(cache).is_empty());
+        for width in [120, 60] {
+            let shown = text(&screen, &ctx, width);
+            assert!(
+                shown.starts_with(
+                    "$GSD_HOME/.gsd/defaults.json does not parse: syntax error at line 14, \
+                     column 27 Fix the file"
+                ),
+                "{width}: {shown}"
+            );
+        }
+    }
+
     // --- quick 260929-g9u: the scope strip is a keyboard focus level ------
 
     /// The status message currently shown, if any.
@@ -31983,6 +32079,8 @@ mod tests {
         assert_eq!(ones.len(), 1, "{:?}", model.phases);
         assert_eq!(ones[0].name, "New One");
         assert_ne!(ones[0].status, roadmap_graph::PhaseStatus::Done);
+        let band = &model.bands[ones[0].band.expect("phase 1 has a band")];
+        assert_eq!((band.short.as_str(), band.shipped), ("v2.0", false));
         assert_eq!(phase_row_ids(&model), ["1"]);
     }
 
@@ -37768,7 +37866,7 @@ mod tests {
                     files_changed: 1,
                     insertions: 2,
                     deletions: 1,
-                    file_stats: vec![" src/probe_file.rs | 3 ++-".to_string()],
+                    file_stats: vec![field(" src/probe_file.rs | 3 ++-")],
                 },
             });
         }

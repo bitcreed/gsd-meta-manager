@@ -642,6 +642,13 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261223-oae | Fix the 17 verified review findings in src (review findings set 05) | 2026-12-23 | e3d0f5d3 | .planning/quick/261223-oae-fix-the-17-verified-review-findings-in-src-review-findings-s |
 | 261223-oab | Fix the 11 verified review findings in src/oneoff (review findings set 14) | 2026-12-24 | 338c0f82 | .planning/quick/261223-oab-fix-the-11-verified-review-findings-in-src-oneoff-review-fin |
 | 261223-oad | Fix the 9 verified review findings in src/oneoff (review findings set 13) | 2026-12-24 | 681b187d | .planning/quick/261223-oad-fix-the-9-verified-review-findings-in-src-oneoff-review-find |
+| 261223-oag | Fix the 13 verified review findings in src/launcher (review findings set 10) | 2026-12-24 | 86478c9c | .planning/quick/261223-oag-fix-the-13-verified-review-findings-in-src-launcher-review-f |
+| 261223-oah | Fix the 13 verified review findings in src (review findings set 12) | 2026-12-24 | 5b402f49 | .planning/quick/261223-oah-fix-the-13-verified-review-findings-in-src-review-findings-s |
+| 261224-099 | Fix the 11 verified review findings in src/state_reader/roadmap_md.rs (review findings set 20) | 2026-12-24 | 282a4cf5 | .planning/quick/261224-099-fix-the-11-verified-review-findings-in-src-state-reader-road |
+| 261223-oac | Fix the 10 verified review findings in src/state_reader (review findings set 18) | 2026-12-24 | f915e96e | .planning/quick/261223-oac-fix-the-10-verified-review-findings-in-src-state-reader-revi |
+| 261223-oai | Fix the 13 verified review findings in src/oneoff (review findings set 15) | 2026-12-24 | d45a059c | .planning/quick/261223-oai-fix-the-13-verified-review-findings-in-src-oneoff-review-fin |
+| 261223-oaj | Fix the 7 verified review findings in src/state_reader (review findings set 16) | 2026-12-24 | 2f14cf26 | .planning/quick/261223-oaj-fix-the-7-verified-review-findings-in-src-state-reader-revie |
+| 261223-oak | Fix the 11 verified review findings in src/state_reader (review findings set 17) | 2026-12-24 | b44b1ae8 | .planning/quick/261223-oak-fix-the-11-verified-review-findings-in-src-state-reader-revi |
 | 261224-hx1 | Apply one config value to every registered project: CLI config set/unset with --all or named projects and --dry-run, plus a Config tab key with confirmation popup | 2026-12-24 | 8164982f | .planning/quick/261224-hx1-apply-one-config-value-to-every-registered-project-cli-confi |
 | 261224-hx2 | Make unset in the Config tab findable, name the GSD default, and allow unset on rows gsd-core works without | 2026-12-24 | 12d47f51 | .planning/quick/261224-hx2-make-unset-in-the-config-tab-findable-name-the-gsd-default-a |
 

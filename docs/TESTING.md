@@ -345,7 +345,9 @@ there cannot certify the publish job.
 
 ## CI Integration
 
-The only workflow is `.github/workflows/release.yml`, triggered by pushing a `vX.Y.Z` tag. Its jobs
+The only workflow is `.github/workflows/release.yml`, triggered by pushing a `vX.Y.Z` tag, or by
+hand as a dry run that publishes nothing (the tag check is skipped and the last step is
+`cargo publish --locked --dry-run`). Its jobs
 pin `ubuntu-24.04`:
 
 1. `msrv` — installs the declared `rust-version` toolchain and runs `cargo check --all-targets --locked`.

@@ -343,7 +343,7 @@ pub fn detect_in(
         let state = item_state(row);
         let (commits_ahead, dirty) = match row {
             Some(r) => (r.commits_ahead, r.dirty),
-            None => worktrees::worktree_counts(wt, core.base_sha.as_deref()),
+            None => worktrees::worktree_counts(project_root, wt, core.base_sha.as_deref()),
         };
         let short = short_ref(wt.branch.as_ref(), &wt.path, &agent_ids);
         for key in keys {

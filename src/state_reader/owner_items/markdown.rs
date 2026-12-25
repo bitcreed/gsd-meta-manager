@@ -293,7 +293,7 @@ fn section_of(lines: &[&str], heading: &Heading, end: usize) -> Section {
 /// `splitTableRow`: the trimmed cells of a GFM row. One leading and one trailing `|`
 /// are dropped, the rest is split on a `|` that no backslash precedes, and `\\` and
 /// `\|` inside a cell become `\` and `|`.
-pub(super) fn split_table_row(line: &str) -> Vec<String> {
+pub(in crate::state_reader) fn split_table_row(line: &str) -> Vec<String> {
     let mut stripped = js_trim(line);
     stripped = stripped.strip_prefix('|').unwrap_or(stripped);
     stripped = stripped.strip_suffix('|').unwrap_or(stripped);
@@ -432,6 +432,10 @@ mod tests {
     fn table_cells_split_on_unescaped_pipes_and_unescape() {
         assert_eq!(split_table_row("| a | b \\| c | d |"), ["a", "b | c", "d"]);
         assert_eq!(split_table_row("a|b"), ["a", "b"]);
+        assert_eq!(
+            split_table_row("| x | Not started||"),
+            ["x", "Not started", ""]
+        );
         assert_eq!(split_table_row("| x \\\\ y |"), ["x \\ y"]);
     }
 

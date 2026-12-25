@@ -48,6 +48,9 @@ pub const NO_RUN_COPY: &str = "No one-off task has run here yet; press t";
 /// The picker row that opens the task input.
 const TYPE_ROW: &str = "type a task...";
 
+/// The width of a todo's title in a picker row; longer titles are cut.
+const PICKER_TITLE_CHARS: usize = 90;
+
 /// The headline's width in a run list row; longer headlines are cut.
 const ROW_HEADLINE_CHARS: usize = 36;
 
@@ -287,7 +290,7 @@ impl OneoffScreen {
             .get(&self.alias)
             .and_then(|c| c.oneoff_todos.as_ref())
         {
-            Some(Ok(todos)) => todos,
+            Some(Ok(listed)) => &listed.todos,
             _ => &[],
         }
     }
@@ -809,15 +812,27 @@ impl OneoffScreen {
                         "The pending todos could not be listed: {}",
                         shown(why)
                     ))),
-                    Some(Ok(list)) if list.is_empty() => lines.push(hint("No pending todos.")),
+                    Some(Ok(listed)) if listed.todos.is_empty() => {
+                        lines.push(hint("No pending todos."));
+                    }
+                    Some(Ok(listed)) if listed.older > 0 => {
+                        lines.push(hint(&format!("{} older not listed", listed.older)));
+                    }
                     Some(Ok(_)) => {}
                 }
                 let rows = todos.len() + 1;
                 let selected = (*selected).min(rows - 1);
-                for (i, todo) in todos.iter().enumerate() {
-                    lines.push(row_line(i == selected, &shown(&todo.title)));
+                // Windowed around the selection: the popup shows no more than `avail` rows,
+                // of which the heading, the hints and the blank lines take up to six.
+                let window = avail.saturating_sub(6).max(1).min(rows);
+                let top = selected.saturating_sub(window / 2).min(rows - window);
+                for i in top..top + window {
+                    let text = todos.get(i).map_or_else(
+                        || TYPE_ROW.to_owned(),
+                        |todo| shown_to(&todo.title, PICKER_TITLE_CHARS),
+                    );
+                    lines.push(row_line(i == selected, &text));
                 }
-                lines.push(row_line(selected == todos.len(), TYPE_ROW));
                 lines.push(Line::from(""));
                 lines.push(hint("q /gsd-quick   f /gsd-fast   j/k move   Esc cancel"));
                 (format!(" One-off task: {alias} "), lines)
@@ -1252,13 +1267,18 @@ pub fn result_lines(view: &OneoffView) -> Vec<Line<'static>> {
     // klf C-17, C-18: only what the record normalises to; an old record whose merge
     // landing deleted the branch reads as gone.
     match record.branch_state() {
-        BranchState::Tracked { name, head } => {
+        BranchState::Tracked { name, head, note } => {
             let at = head
                 .as_deref()
                 .map(|h| format!(" @ {}", shown(&h.chars().take(12).collect::<String>())))
                 .unwrap_or_default();
+            // A landed run's branch is merged; what matters is why it is still there.
+            let why = note.map_or_else(
+                || "git branch --no-merged lists it".to_owned(),
+                |note| shown(&note),
+            );
             lines.push(Line::from(format!(
-                "Branch:    {}{at} (git branch --no-merged lists it)",
+                "Branch:    {}{at} ({why})",
                 shown(&name)
             )));
         }
@@ -1410,9 +1430,13 @@ pub(crate) mod tests {
     use super::*;
     use crate::oneoff::report::{Report, ReportStatus};
     use crate::oneoff::store::{RecordStatus, RunRecord};
-    use crate::oneoff::todos::PendingTodo;
+    use crate::oneoff::todos::{PendingTodo, PendingTodos};
     use crate::ui::screens::driver_confirm::tests::{ctx_with_project, ALIAS};
     use std::path::PathBuf;
+
+    fn listed(todos: Vec<PendingTodo>, older: usize) -> Option<Result<PendingTodos, String>> {
+        Some(Ok(PendingTodos { todos, older }))
+    }
 
     fn todo(name: &str, title: &str) -> PendingTodo {
         PendingTodo {
@@ -1455,6 +1479,7 @@ pub(crate) mod tests {
             landing: false,
             land_attempts: Vec::new(),
             summary_file: None,
+            successor_blocks: false,
         }
     }
 
@@ -2278,7 +2303,7 @@ pub(crate) mod tests {
         ctx.view_cache
             .entry(ALIAS.to_owned())
             .or_default()
-            .oneoff_todos = Some(Ok(vec![todo("a.md", "A"), todo("b.md", "B")]));
+            .oneoff_todos = listed(vec![todo("a.md", "A"), todo("b.md", "B")], 0);
         let mut screen = OneoffScreen::picker(ALIAS.to_owned());
         key(&mut screen, &mut ctx, KeyCode::Char('j'));
         key(&mut screen, &mut ctx, KeyCode::Char('q'));
@@ -2296,13 +2321,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_picker_says_how_many_older_todos_are_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
+        let screen = OneoffScreen::picker(ALIAS.to_owned());
+        for (older, shown) in [(5, true), (0, false)] {
+            ctx.view_cache
+                .entry(ALIAS.to_owned())
+                .or_default()
+                .oneoff_todos = listed(vec![todo("a.md", "A")], older);
+            let text = render_text(&screen, &ctx);
+            assert_eq!(text.contains("5 older not listed"), shown, "{text}");
+            assert_eq!(text.contains("not listed"), shown, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_long_picker_keeps_the_selected_row_in_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
+        let todos = (0..200)
+            .map(|n| todo(&format!("t{n:03}.md"), &format!("Todo {n:03}")))
+            .collect();
+        ctx.view_cache
+            .entry(ALIAS.to_owned())
+            .or_default()
+            .oneoff_todos = listed(todos, 30);
+        let mut screen = OneoffScreen::picker(ALIAS.to_owned());
+        assert!(render_text(&screen, &ctx).contains("> Todo 000"));
+        for n in 1..200 {
+            key(&mut screen, &mut ctx, KeyCode::Char('j'));
+            let text = render_text(&screen, &ctx);
+            assert!(text.contains(&format!("> Todo {n:03}")), "{text}");
+        }
+        assert!(render_text(&screen, &ctx).contains("30 older not listed"));
+        key(&mut screen, &mut ctx, KeyCode::Char('j'));
+        assert!(render_text(&screen, &ctx).contains(&format!("> {TYPE_ROW}")));
+    }
+
+    #[test]
     fn the_type_row_opens_an_input_that_refuses_an_empty_task() {
         let dir = tempfile::tempdir().unwrap();
         let (mut ctx, _rx) = ctx_with_project(dir.path());
         ctx.view_cache
             .entry(ALIAS.to_owned())
             .or_default()
-            .oneoff_todos = Some(Ok(vec![todo("a.md", "A")]));
+            .oneoff_todos = listed(vec![todo("a.md", "A")], 0);
         let mut screen = OneoffScreen::picker(ALIAS.to_owned());
         key(&mut screen, &mut ctx, KeyCode::Char('j'));
         key(&mut screen, &mut ctx, KeyCode::Char('f'));

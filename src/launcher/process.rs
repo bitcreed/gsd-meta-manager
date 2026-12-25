@@ -1,8 +1,8 @@
 //! The one launcher spawn file (Phase 28; RESEARCH §6, LNCH-08).
 //!
 //! Every process the launcher starts is built here: `systemd-run` (which runs
-//! `bwrap`, which runs the agent), `systemctl`, and, in later plans, `git` for
-//! the push mirror, `claude setup-token` and `gh`. That is why the spawn
+//! `bwrap`, which runs the agent), `systemctl`, the host probes, `git` for the push
+//! mirror and the landings, `gh`, and `claude setup-token`. That is why the spawn
 //! allowlist (`tests/spawn_seam_guard.rs`) carries ONE entry for the launcher: a
 //! spawn site nobody had to think about is how an agent comes to be launched
 //! outside its sandbox. The agent is reached only through `bwrap` (or, in 28-04,
@@ -40,7 +40,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use crate::bounded_output::{
-    stdout_within, try_stdout_within_with_stderr, BoundedFailure, BoundedOutput,
+    stdout_within, try_stdout_within_with_stderr, wait_until, BoundedFailure, BoundedOutput,
 };
 use crate::journal::redact::{redact, redact_value};
 
@@ -326,8 +326,9 @@ pub fn spawn_bridged_child(argv: &[OsString]) -> std::io::Result<Child> {
 
 /// Run a short host command and return its status and stdout, within `budget`.
 ///
-/// The host environment is inherited, plus `extra_env`. `None` when the command
-/// could not be started or did not finish in time (it is then killed).
+/// The host environment is inherited, plus `extra_env`; a `git` loses the
+/// repository-selecting `GIT_*` variables. `None` when the command could not be started
+/// or did not finish in time (it is then killed).
 pub fn run_bounded(
     program: &str,
     args: &[OsString],
@@ -335,15 +336,10 @@ pub fn run_bounded(
     extra_env: &[(&str, &str)],
     budget: Duration,
 ) -> Option<BoundedOutput> {
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    if let Some(cwd) = cwd {
-        cmd.current_dir(cwd);
-    }
-    for (key, value) in extra_env {
-        cmd.env(key, value);
-    }
-    stdout_within(&mut cmd, budget)
+    stdout_within(
+        &mut host_command(program, args, cwd, &[], extra_env),
+        budget,
+    )
 }
 
 /// Start this binary again with `args` as the detached launcher (D-04).
@@ -489,22 +485,7 @@ pub fn try_run_bounded_with_stderr_env(
     let stderr = sink
         .try_clone()
         .map_err(|err| BoundedFailure::Sink(err.kind()))?;
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    if let Some(cwd) = cwd {
-        cmd.current_dir(cwd);
-    }
-    if program == "git" {
-        for key in GIT_REPO_ENV {
-            cmd.env_remove(key);
-        }
-    }
-    for key in remove_env {
-        cmd.env_remove(key);
-    }
-    for (key, value) in extra_env {
-        cmd.env(key, value);
-    }
+    let mut cmd = host_command(program, args, cwd, remove_env, extra_env);
     let output = try_stdout_within_with_stderr(&mut cmd, budget, Stdio::from(stderr))?;
     let line = stderr_line_of(&mut sink);
     Ok((output, line))
@@ -523,12 +504,14 @@ pub struct CappedOutput {
     pub stderr_line: String,
 }
 
-/// A host command builder shared by the shapes that start `git` or `sh`-like tools:
-/// `git` loses the repository-selecting `GIT_*` variables, then `extra_env` is set.
+/// The one builder of the short host commands. The environment is inherited; `git` loses
+/// the repository-selecting [`GIT_REPO_ENV`], then every name in `remove_env` is
+/// removed, then `extra_env` is set, so an entry there wins over a removal.
 fn host_command(
     program: &str,
     args: &[OsString],
     cwd: Option<&Path>,
+    remove_env: &[&str],
     extra_env: &[(&str, &str)],
 ) -> Command {
     let mut cmd = Command::new(program);
@@ -540,6 +523,9 @@ fn host_command(
         for key in GIT_REPO_ENV {
             cmd.env_remove(key);
         }
+    }
+    for key in remove_env {
+        cmd.env_remove(key);
     }
     for (key, value) in extra_env {
         cmd.env(key, value);
@@ -632,7 +618,7 @@ pub fn run_capped(
     budget: Duration,
 ) -> Option<CappedOutput> {
     let mut sink = tempfile::tempfile().ok()?;
-    let mut cmd = host_command(program, args, cwd, extra_env);
+    let mut cmd = host_command(program, args, cwd, &[], extra_env);
     let deadline = std::time::Instant::now() + budget;
     let mut child = cmd
         .stdin(Stdio::null())
@@ -667,24 +653,13 @@ pub fn run_capped(
         });
     }
     // The stream ended (or the caps were met exactly): the child is about to exit.
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let Ok(Some(status)) = wait_until(&mut child, deadline) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
     };
     Some(CappedOutput {
-        status,
+        status: Some(status),
         stdout,
         truncated: false,
         stderr_line: stderr_line_of(&mut sink),
@@ -692,42 +667,33 @@ pub fn run_capped(
 }
 
 /// Run a host command with its stdout going straight into `out` (klf, C-21): the
-/// bytes never pass through this process. Returns the status and the last stderr
-/// line, or `None` when the command could not be started or did not finish in
+/// bytes never pass through this process. `input` is the command's stdin; without it
+/// that is `/dev/null`. Returns the status and the last stderr line, or `None` when the command could not be started or did not finish in
 /// `budget` (it is killed and reaped).
 pub fn run_to_file(
     program: &str,
     args: &[OsString],
     cwd: Option<&Path>,
     extra_env: &[(&str, &str)],
+    input: Option<File>,
     out: File,
     budget: Duration,
 ) -> Option<(ExitStatus, String)> {
     let mut sink = tempfile::tempfile().ok()?;
-    let mut cmd = host_command(program, args, cwd, extra_env);
+    let mut cmd = host_command(program, args, cwd, &[], extra_env);
     let deadline = std::time::Instant::now() + budget;
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(input.map_or_else(Stdio::null, Stdio::from))
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(sink.try_clone().ok()?))
         .spawn()
         .ok()?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some((status, stderr_line_of(&mut sink))),
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+    let Ok(Some(status)) = wait_until(&mut child, deadline) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    Some((status, stderr_line_of(&mut sink)))
 }
 
 #[cfg(test)]
@@ -789,6 +755,26 @@ mod tests {
                 "a token fragment {run:?} leaked: {line}"
             );
         }
+    }
+
+    /// What a builder does to one variable: `None` inherits it, `Some(None)` removes it.
+    fn set_by<'a>(cmd: &'a Command, name: &str) -> Option<Option<&'a std::ffi::OsStr>> {
+        cmd.get_envs()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value)
+    }
+
+    #[test]
+    fn host_command_scrubs_git_and_applies_extra_env_last() {
+        let git = host_command("git", &[], None, &["HOME", "LANG"], &[("LANG", "C")]);
+        for name in GIT_REPO_ENV {
+            assert_eq!(set_by(&git, name), Some(None), "{name}");
+        }
+        assert_eq!(set_by(&git, "HOME"), Some(None));
+        assert_eq!(set_by(&git, "LANG"), Some(Some("C".as_ref())));
+        assert_eq!(set_by(&git, "PATH"), None, "the rest is inherited");
+        let other = host_command("sh", &[], None, &[], &[]);
+        assert_eq!(other.get_envs().count(), 0);
     }
 
     /// 37 D-15: a name in `remove_env` is gone from the child, and an `extra_env`
@@ -1086,6 +1072,7 @@ mod tests {
             &sh("i=0; while [ $i -lt 40000 ]; do echo 0123456789012345678901234567890123456789012345; i=$((i+1)); done"),
             None,
             &[],
+            None,
             file,
             Duration::from_secs(60),
         )

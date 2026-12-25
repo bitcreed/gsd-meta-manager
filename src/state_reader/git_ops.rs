@@ -1,3 +1,4 @@
+use super::disk_status::{read_text_file, read_text_file_capped};
 use crate::text::Untrusted;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -35,18 +36,22 @@ pub fn head_sha(project_root: &Path) -> Option<String> {
     git_read(project_root, &["rev-parse", "HEAD"])
 }
 
+/// The `git status` of [`is_dirty`] and [`dirty_count`]. Submodules are left out: git
+/// would run a `status` of its own in each of them.
+const STATUS_ARGS: &[&str] = &["status", "--porcelain", "--ignore-submodules=all"];
+
 /// Whether a project's working tree carries any uncommitted change.
 ///
 /// **Untracked files count as dirty.** `git status --porcelain` reports them by
 /// default, and an agent that creates a new file without committing it has
 /// unambiguously changed the project — which is exactly the corroboration
-/// signal the run delta wants.
+/// signal the run delta wants. Changes inside a submodule are not counted.
 ///
 /// Synchronous, and built on [`git_read_raw`], like [`head_sha`]. Returns
 /// `None` — never an error — when the directory is not a git repository or git
 /// is unavailable. Never panics.
 pub fn is_dirty(project_root: &Path) -> Option<bool> {
-    git_read_raw(project_root, &["status", "--porcelain"]).map(|out| !out.trim().is_empty())
+    git_read_raw(project_root, STATUS_ARGS).map(|out| !out.trim().is_empty())
 }
 
 // ============================================================================
@@ -94,7 +99,10 @@ pub fn is_dirty(project_root: &Path) -> Option<bool> {
 /// for one of those properties to go missing, and it would not be the spawn-seam
 /// allowlist entry that noticed.
 pub(crate) fn git_read_raw(project_root: &Path, args: &[&str]) -> Option<String> {
-    let output = git_read_command(project_root, args).output().ok()?;
+    let output = git_project_command(project_root, args)
+        .ok()?
+        .output()
+        .ok()?;
 
     if !output.status.success() {
         return None;
@@ -103,21 +111,206 @@ pub(crate) fn git_read_raw(project_root: &Path, args: &[&str]) -> Option<String>
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The one place a read-only git invocation is spelled: `git <GIT_HARDENING>
-/// --no-optional-locks -C <root> <args…>` under `GIT_OPTIONAL_LOCKS=0`.
-/// [`git_read_raw`], [`git_read_raw_within`] and the async readers
-/// ([`load_git_log`], [`load_commit_detail`], [`load_diff_stat`]) run exactly this, so
-/// neither the hardening nor the no-lock property can go missing from one of them.
-fn git_read_command(project_root: &Path, args: &[&str]) -> std::process::Command {
+/// The one place a read-only git invocation is spelled: `git <GIT_HARDENING> -c
+/// safe.bareRepository=explicit -c log.showSignature=false --no-optional-locks -C <dir>
+/// <args…>` under `GIT_OPTIONAL_LOCKS=0`. [`git_project_command`] and
+/// [`git_worktree_command`] build on it and every read goes through one of the two, so
+/// neither the hardening nor the no-lock property can go missing from a read.
+///
+/// `safe.bareRepository=explicit`: a project's git data is read only from its `.git`.
+/// Without it, git also takes a folder that holds a HEAD, `objects` and `refs` for a
+/// repository and applies the config in it. A linked worktree of a bare repository is
+/// read as before; an older git ignores the key.
+///
+/// `log.showSignature=false`, because a user's `true` puts the signature check into the
+/// output of `log` and `show`, where it reads as part of the commit message. It also
+/// keeps git from starting a signature program for each commit.
+fn git_read_command(dir: &Path, args: &[&str]) -> std::process::Command {
     let mut command = std::process::Command::new("git");
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(GIT_HARDENING)
+        .args(["-c", "safe.bareRepository=explicit"])
+        .args(["-c", "log.showSignature=false"])
         .arg("--no-optional-locks")
         .arg("-C")
-        .arg(project_root)
+        .arg(dir)
         .args(args);
     command
+}
+
+/// A read of the project at `project_root` itself: [`git_read_command`] with
+/// `GIT_COMMON_DIR` set to the project's own `.git`, so that git takes the repository's
+/// configuration, refs and objects from there whatever a `commondir` file says.
+///
+/// An error, and no git, when `.git` holds a `commondir`: git writes that file only for
+/// linked worktrees, and in a main checkout it would lend git another repository's
+/// configuration. A `.git` that is a file (a linked worktree, a submodule, a separate
+/// git directory) is left to git, and so is a folder without a repository.
+///
+/// `GIT_DIR` is not set on purpose. With it git skips its check that the repository
+/// belongs to the current user; with `GIT_COMMON_DIR` alone it still makes it.
+fn git_project_command(
+    project_root: &Path,
+    args: &[&str],
+) -> anyhow::Result<std::process::Command> {
+    let mut command = git_read_command(project_root, args);
+    if let Some(DotGit::Dir(git_dir)) = nearest_dot_git(project_root)? {
+        command.env("GIT_COMMON_DIR", git_dir);
+    }
+    Ok(command)
+}
+
+/// A read in `worktree`, or `None`, and no git, unless `worktree` belongs to the
+/// repository of the project at `project_root`.
+///
+/// A running agent can write its worktree and the worktree's entry in the project's git
+/// directory, so neither decides where git takes its configuration from. The rule,
+/// checked with file reads only:
+///
+/// * the worktree's `.git` is a regular file whose `gitdir:` names
+///   `<common>/worktrees/<name>`, `<common>` being the project's own git directory
+///   ([`project_common_dir`]);
+/// * the `commondir` there is a regular file that leads back to `<common>`;
+/// * the worktree can have no configuration of its own: there is no `config.worktree`,
+///   and `<common>/config` does not mention `extensions.worktreeConfig`, without which
+///   git reads no such file.
+///
+/// `GIT_DIR`, `GIT_COMMON_DIR` and `GIT_WORK_TREE` are then set from the project's path,
+/// so a pointer that changes after the check is not followed either. With `GIT_DIR` set
+/// git no longer checks whom the repository belongs to; the worktrees are only known
+/// from a listing of the project ([`worktree_list_porcelain`]), which passed that check.
+fn git_worktree_command(
+    project_root: &Path,
+    worktree: &Path,
+    args: &[&str],
+) -> Option<std::process::Command> {
+    let common = project_common_dir(project_root)?;
+    let real_common = common.canonicalize().ok()?;
+
+    let admin = read_gitdir_pointer(&worktree.join(".git"))?
+        .canonicalize()
+        .ok()?;
+    if admin.parent()? != real_common.join("worktrees") {
+        return None;
+    }
+    let commondir = admin.join(read_pointer_file(&admin.join("commondir"))?);
+    if commondir.canonicalize().ok()? != real_common {
+        return None;
+    }
+
+    let absent = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    let config = read_text_file(common.join("config")).ok()?;
+    if !absent(&admin.join("config.worktree"))
+        || config.to_ascii_lowercase().contains("worktreeconfig")
+    {
+        return None;
+    }
+
+    // Spelled from the project's path: the canonical paths above are for comparing only,
+    // because git does not open the form `canonicalize` gives on Windows.
+    let mut command = git_read_command(worktree, args);
+    command
+        .env("GIT_DIR", common.join("worktrees").join(admin.file_name()?))
+        .env("GIT_COMMON_DIR", common)
+        .env("GIT_WORK_TREE", worktree);
+    Some(command)
+}
+
+/// The `.git` git finds for a project ([`nearest_dot_git`]).
+enum DotGit {
+    /// A directory, or a link to one.
+    Dir(PathBuf),
+    /// Anything else, a pointer file as a rule.
+    Pointer(PathBuf),
+}
+
+/// The nearest `.git` at or above `project_root`, past a directory without a `HEAD`, as
+/// git looks for it. An error when it is a directory that holds a `commondir`
+/// ([`git_project_command`]).
+fn nearest_dot_git(project_root: &Path) -> anyhow::Result<Option<DotGit>> {
+    // Git walks up the real path, not the symlinks the project was registered through.
+    // On Windows `canonicalize` gives a form git does not open.
+    let root = if cfg!(windows) {
+        std::path::absolute(project_root)
+    } else {
+        project_root.canonicalize()
+    };
+    let Ok(root) = root else {
+        return Ok(None);
+    };
+    let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    for dir in root.ancestors() {
+        let dot_git = dir.join(".git");
+        let Ok(meta) = std::fs::metadata(&dot_git) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            return Ok(Some(DotGit::Pointer(dot_git)));
+        }
+        if !exists(&dot_git.join("HEAD")) {
+            continue;
+        }
+        let commondir = dot_git.join("commondir");
+        anyhow::ensure!(
+            !exists(&commondir),
+            "{} exists. A main checkout has no such file, so git is not run here.",
+            commondir.display()
+        );
+        return Ok(Some(DotGit::Dir(dot_git)));
+    }
+    Ok(None)
+}
+
+/// The common git directory of the project at `project_root`: its `.git` directory, or
+/// where its `.git` file leads.
+///
+/// `None` when there is none, and when `.git` is a file or a link and leads to a place
+/// inside the folder that holds it: an agent in the project can write both.
+fn project_common_dir(project_root: &Path) -> Option<PathBuf> {
+    let (dot_git, common) = match nearest_dot_git(project_root).ok()?? {
+        DotGit::Dir(dir) => (dir.clone(), dir),
+        DotGit::Pointer(file) => {
+            let git_dir = read_gitdir_pointer(&file)?;
+            let commondir = git_dir.join("commondir");
+            let common = if std::fs::symlink_metadata(&commondir).is_ok() {
+                git_dir.join(read_pointer_file(&commondir)?)
+            } else {
+                git_dir
+            };
+            (file, common)
+        }
+    };
+    let is_real_dir = std::fs::symlink_metadata(&dot_git).ok()?.is_dir();
+    let inside = common
+        .canonicalize()
+        .ok()?
+        .starts_with(dot_git.parent()?.canonicalize().ok()?);
+    (is_real_dir || !inside).then_some(common)
+}
+
+/// Where the `gitdir:` line of the `.git` file at `path` leads. A relative one starts at
+/// the file's folder.
+fn read_gitdir_pointer(path: &Path) -> Option<PathBuf> {
+    let text = read_pointer_file(path)?;
+    let target = text.strip_prefix("gitdir: ")?;
+    Some(path.parent()?.join(target))
+}
+
+/// The content of one of git's pointer files without its line end, or `None` when it is
+/// empty, unreadable or not a regular file. A symlink is not one.
+fn read_pointer_file(path: &Path) -> Option<String> {
+    /// Longer than any path a system opens.
+    const POINTER_READ_CAP: u64 = 4096;
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let text = read_text_file_capped(path, POINTER_READ_CAP).ok()?;
+    let text = text.trim_end_matches(['\n', '\r']);
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 /// How long one git read of the agents scan may take before it is killed and
@@ -125,7 +318,7 @@ fn git_read_command(project_root: &Path, args: &[&str]) -> std::process::Command
 ///
 /// The agents scan runs on a blocking task and is re-spawned only after its
 /// result arrives, so a `git status` that never returns — a stuck mount, a
-/// hanging `core.fsmonitor` — used to freeze the scan for the rest of the
+/// file system that stopped answering — used to freeze the scan for the rest of the
 /// session. Ten seconds is far above any healthy read of these commands (a
 /// `status` of a large worktree on a cold cache takes a few seconds) and still
 /// short enough that a wedged worktree costs one late scan rather than every
@@ -144,8 +337,12 @@ pub(crate) fn git_read_raw_within(
     args: &[&str],
     budget: Duration,
 ) -> Option<String> {
-    let output =
-        crate::bounded_output::stdout_within(&mut git_read_command(project_root, args), budget)?;
+    stdout_within(git_project_command(project_root, args).ok()?, budget)
+}
+
+/// The stdout of `command`, or `None` when it fails or outlives `budget`.
+fn stdout_within(mut command: std::process::Command, budget: Duration) -> Option<String> {
+    let output = crate::bounded_output::stdout_within(&mut command, budget)?;
 
     if !output.status.success() {
         return None;
@@ -284,19 +481,23 @@ pub struct WorkingTreeStat {
 /// You cannot know the diff of a command you have not run, so what is previewed
 /// is the state that is actually computable: what is already modified and what
 /// is already untracked. That answers the question the user has — *"if this run
-/// does `git add -A && git commit`, what goes in?"*
+/// does `git add -A && git commit`, what goes in?"* Changes inside a submodule are not
+/// listed.
 ///
 /// Both reads are read-only. An empty struct — never an error — for a
 /// non-repository, an empty repository, or an unavailable git. Never panics.
 pub fn working_tree_stat(project_root: &Path) -> WorkingTreeStat {
-    let stat_lines = git_read_raw(project_root, &["diff", "--stat", "HEAD"])
-        .map(|raw| {
-            raw.lines()
-                .map(|line| line.trim_end().to_string())
-                .filter(|line| !line.trim().is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let stat_lines = git_read_raw(
+        project_root,
+        &["diff", "--stat", "--ignore-submodules=all", "HEAD"],
+    )
+    .map(|raw| {
+        raw.lines()
+            .map(|line| line.trim_end().to_string())
+            .filter(|line| !line.trim().is_empty())
+            .collect()
+    })
+    .unwrap_or_default();
 
     let untracked = git_read_raw(
         project_root,
@@ -527,12 +728,14 @@ pub fn push_refspecs(project_root: &Path) -> PushPreview {
 // Three read-only questions the agent observer (`crate::agents`) asks of a
 // project and of each of its agent worktrees: which worktrees exist, how many
 // commits a worktree's HEAD carries beyond the main worktree's HEAD, and how
-// many paths it has changed. A running agent owns those worktrees, so every
-// call goes through `git_read_raw_within` and inherits its no-lock property
-// (D-B02): a `git status` that refreshed the index of a live agent's worktree,
-// or took its `index.lock`, would be the observer perturbing the thing it
-// observes. Every call is also killed after [`AGENT_GIT_BUDGET`] (WR-02), so
-// one wedged worktree cannot freeze the agents scan for the session.
+// many paths it has changed. A running agent owns those worktrees, so no call
+// takes an optional lock (D-B02): a `git status` that refreshed the index of a
+// live agent's worktree, or took its `index.lock`, would be the observer
+// perturbing the thing it observes. For the same reason a read in a worktree is
+// built by `git_worktree_command`, which runs git only in a worktree of the
+// project's own repository. Every call is also killed after
+// [`AGENT_GIT_BUDGET`] (WR-02), so one wedged worktree cannot freeze the agents
+// scan for the session.
 //
 // Failure is data: every helper answers `None` rather than erroring, and the
 // caller renders that as `?` (D-C16).
@@ -579,6 +782,15 @@ pub(crate) fn worktree_list_porcelain(project_root: &Path) -> Option<PorcelainLi
     })
 }
 
+/// The raw stdout of one git read in `worktree` ([`git_worktree_command`]), within
+/// [`AGENT_GIT_BUDGET`].
+fn git_worktree_read(project_root: &Path, worktree: &Path, args: &[&str]) -> Option<String> {
+    stdout_within(
+        git_worktree_command(project_root, worktree, args)?,
+        AGENT_GIT_BUDGET,
+    )
+}
+
 /// Whether `s` is a full git object id: 40 (SHA-1) or 64 (SHA-256) lowercase
 /// hex characters, and nothing else.
 pub(crate) fn is_full_hex_sha(s: &str) -> bool {
@@ -587,7 +799,8 @@ pub(crate) fn is_full_hex_sha(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// How many commits `worktree`'s HEAD carries beyond `base_sha`.
+/// How many commits `worktree`'s HEAD carries beyond `base_sha`, `worktree` being one of
+/// `project_root`'s own ([`git_worktree_command`]).
 ///
 /// **`base_sha` is refused unless it is a full lowercase hex object id**, and
 /// then git is not run at all. The value is formatted into an argument, so a
@@ -596,30 +809,31 @@ pub(crate) fn is_full_hex_sha(s: &str) -> bool {
 /// the main worktree's resolved HEAD. The worktree side is always the literal
 /// `HEAD` inside `-C <worktree>`, so no branch name ever reaches argv (D-C04).
 ///
-/// `None` when git fails or its output does not parse as `u32` — never a
-/// wrapped or saturated number (D-C16).
-pub(crate) fn commits_ahead(worktree: &Path, base_sha: &str) -> Option<u32> {
+/// `None` when the worktree is not the project's own, when git fails or when its
+/// output does not parse as `u32` — never a wrapped or saturated number (D-C16).
+pub(crate) fn commits_ahead(project_root: &Path, worktree: &Path, base_sha: &str) -> Option<u32> {
     if !is_full_hex_sha(base_sha) {
         return None;
     }
     let range = format!("{base_sha}..HEAD");
-    let raw = git_read_raw_within(worktree, &["rev-list", "--count", &range], AGENT_GIT_BUDGET)?;
+    let raw = git_worktree_read(project_root, worktree, &["rev-list", "--count", &range])?;
     raw.trim().parse::<u32>().ok()
 }
 
 /// How many paths `git status --porcelain` reports in `worktree` — modified,
-/// staged and untracked alike.
+/// staged and untracked alike, changes inside a submodule left out.
 ///
-/// Read through `git_read_raw_within`, so it takes no optional lock and never
-/// refreshes the worktree's index. `None` when git fails or the count does not
-/// fit a `u32`.
-pub(crate) fn dirty_count(worktree: &Path) -> Option<u32> {
-    let raw = git_read_raw_within(worktree, &["status", "--porcelain"], AGENT_GIT_BUDGET)?;
+/// It takes no optional lock and never refreshes the worktree's index. `None`
+/// when `worktree` is not one of `project_root`'s own ([`git_worktree_command`]),
+/// when git fails or when the count does not fit a `u32`.
+pub(crate) fn dirty_count(project_root: &Path, worktree: &Path) -> Option<u32> {
+    let raw = git_worktree_read(project_root, worktree, STATUS_ARGS)?;
     let lines = raw.lines().filter(|line| !line.trim().is_empty()).count();
     u32::try_from(lines).ok()
 }
 
-/// The subjects of at most `max` commits in `range`, newest first.
+/// The subjects of at most `max` commits in `range`, newest first, read in the project
+/// itself. [`worktree_log_subjects`] is the same for one of its worktrees.
 ///
 /// **`range` is refused unless it is exactly `HEAD` or a full lowercase hex
 /// object id followed by `..HEAD`**, and then git is not run at all — the same
@@ -629,24 +843,44 @@ pub(crate) fn dirty_count(worktree: &Path) -> Option<u32> {
 ///
 /// An empty `Vec` when refused, when git fails, or when the range is empty;
 /// never an error (D-C16). Blank subject lines are dropped.
-pub(crate) fn log_subjects(dir: &Path, range: &str, max: u32) -> Vec<String> {
+pub(crate) fn log_subjects(project_root: &Path, range: &str, max: u32) -> Vec<String> {
+    subjects_with(range, max, |args| {
+        git_read_raw_within(project_root, args, AGENT_GIT_BUDGET)
+    })
+}
+
+/// [`log_subjects`] in `worktree`, one of `project_root`'s own. Empty when it is not
+/// ([`git_worktree_command`]).
+pub(crate) fn worktree_log_subjects(
+    project_root: &Path,
+    worktree: &Path,
+    range: &str,
+    max: u32,
+) -> Vec<String> {
+    subjects_with(range, max, |args| {
+        git_worktree_read(project_root, worktree, args)
+    })
+}
+
+/// The range check and the line filter of the two subject readers around `read`.
+fn subjects_with(
+    range: &str,
+    max: u32,
+    read: impl FnOnce(&[&str]) -> Option<String>,
+) -> Vec<String> {
     let allowed = range == "HEAD" || range.strip_suffix("..HEAD").is_some_and(is_full_hex_sha);
     if !allowed {
         return Vec::new();
     }
     let limit = format!("-n{max}");
-    git_read_raw_within(
-        dir,
-        &["log", "--format=%s", &limit, range],
-        AGENT_GIT_BUDGET,
-    )
-    .map(|raw| {
-        raw.lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(str::to_string)
-            .collect()
-    })
-    .unwrap_or_default()
+    read(&["log", "--format=%s", &limit, range])
+        .map(|raw| {
+            raw.lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// One row of a THIRD-PARTY repository's `git log`, in a type that cannot reach
@@ -733,16 +967,25 @@ pub struct GitCommitDetail {
     pub stat: GitDiffStat,
 }
 
+/// What a commit changed against its first parent.
+///
+/// **Public-API note.** `file_stats` holds file names of a third-party repository, so its
+/// lines are [`crate::text::Untrusted`], as the fields of [`GitLogEntry`] are. The field is
+/// `pub` on a crate published to crates.io: its type is semver-relevant.
 #[derive(Debug, Clone, Default)]
 pub struct GitDiffStat {
     pub files_changed: u32,
     pub insertions: u32,
     pub deletions: u32,
-    pub file_stats: Vec<String>,
+    /// git's `<file> | <count> <bar>` lines, one per file.
+    pub file_stats: Vec<crate::text::Untrusted>,
 }
 
 /// Load git log entries for a project.
 /// If `planning_only` is true, only shows commits touching `.planning/` files.
+///
+/// A repository without commits and a folder without a repository are an empty log. Every
+/// other failure is an error that carries git's own reason ([`log_failure`]).
 pub async fn load_git_log(
     project_path: &Path,
     planning_only: bool,
@@ -775,12 +1018,17 @@ pub async fn load_git_log(
         args.extend(["--parents", "--", ".planning/"]);
     }
 
-    let output = tokio::process::Command::from(git_read_command(project_path, &args))
+    // Untranslated messages, because `log_failure` tells two of them apart.
+    let output = tokio::process::Command::from(git_project_command(project_path, &args)?)
+        .env("LC_ALL", "C")
         .output()
         .await?;
 
     if !output.status.success() {
-        return Ok(Vec::new());
+        return match log_failure(&String::from_utf8_lossy(&output.stderr)) {
+            Some(reason) => Err(anyhow::anyhow!(reason)),
+            None => Ok(Vec::new()),
+        };
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -806,6 +1054,29 @@ pub async fn load_git_log(
     Ok(entries)
 }
 
+/// Why a `git log` that printed `stderr` failed, or `None` when there is only nothing to
+/// list: no commit yet, or no repository.
+///
+/// All of git's lines are kept, joined with spaces: it states the cause and the command
+/// that fixes it on different ones. At most 500 characters of them.
+fn log_failure(stderr: &str) -> Option<String> {
+    const REASON_CAP: usize = 500;
+    if stderr.contains("does not have any commits yet")
+        || stderr.contains("not a git repository (or any")
+    {
+        return None;
+    }
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Some("git gave no reason".to_owned());
+    }
+    Some(lines.join(" ").chars().take(REASON_CAP).collect())
+}
+
 /// Lane glyphs, in the rounded style of `git-graph`. One cell per lane.
 pub(crate) const GRAPH_COMMIT: char = '\u{25CD}'; // ◍
 pub(crate) const GRAPH_MERGE: char = '\u{25E6}'; // ◦ (a commit with several parents)
@@ -825,8 +1096,9 @@ const MAX_GRAPH_LANES: usize = 8;
 /// `commits` is `(full id, parent ids)` newest first, children before parents.
 /// Returns one string per commit, all padded to the same width. A lane holds the
 /// id it is waiting for; a commit takes the first lane waiting for it (extra
-/// lanes waiting for it draw `/` and close), hands its lane to its first parent,
-/// and opens a new lane (`\`) for every further parent not already awaited.
+/// lanes waiting for it draw [`GRAPH_JOIN`] and close), hands its lane to its first
+/// parent, and opens a new lane ([`GRAPH_OPEN_RIGHT`] or [`GRAPH_OPEN_LEFT`]) for every
+/// further parent not already awaited.
 ///
 /// Returns all-empty strings when no row needs more than one lane (a linear
 /// history carries no information, and drawing it would only shift the
@@ -1048,7 +1320,7 @@ pub async fn load_commit_detail(
     hash: &str,
 ) -> anyhow::Result<GitCommitDetail> {
     let args = ["show", "-s", "--format=%B", hash];
-    let output = tokio::process::Command::from(git_read_command(project_path, &args))
+    let output = tokio::process::Command::from(git_project_command(project_path, &args)?)
         .output()
         .await?;
 
@@ -1077,10 +1349,23 @@ pub async fn load_commit_detail(
     })
 }
 
-/// Load diff stat for a specific commit hash.
+/// Load the diff stat of one commit against its first parent. The root commit is compared
+/// with an empty tree.
+///
+/// `git show` and not `git diff-tree`: with `-m --first-parent` the latter still prints one
+/// stat per parent of a merge, and its `--diff-merges=first-parent` needs git 2.31.
 pub async fn load_diff_stat(project_path: &Path, hash: &str) -> anyhow::Result<GitDiffStat> {
-    let args = ["diff-tree", "--stat", "--no-commit-id", "-r", hash];
-    let output = tokio::process::Command::from(git_read_command(project_path, &args))
+    let args = [
+        "show",
+        "--root",
+        "-m",
+        "--first-parent",
+        "--stat",
+        "--format=",
+        "--no-color",
+        hash,
+    ];
+    let output = tokio::process::Command::from(git_project_command(project_path, &args)?)
         .output()
         .await?;
 
@@ -1102,7 +1387,7 @@ pub async fn load_diff_stat(project_path: &Path, hash: &str) -> anyhow::Result<G
     let last_line = lines[lines.len() - 1];
     stat.file_stats = lines[..lines.len().saturating_sub(1)]
         .iter()
-        .map(|s| s.to_string())
+        .map(|s| Untrusted::from_untrusted_source(s.to_string()))
         .collect();
 
     // Parse summary line
@@ -1181,6 +1466,37 @@ mod tests {
         assert_eq!(is_dirty(repo.path()), Some(false));
         assert!(head_sha(repo.path()).is_some());
         assert!(!marker.exists(), "the repository's fsmonitor ran");
+    }
+
+    /// Only a repository's `.git` is read, not a folder that is laid out like one.
+    #[tokio::test]
+    async fn a_project_folder_laid_out_as_a_repository_is_not_read() {
+        let Some(repo) = repo_with_commit() else {
+            return;
+        };
+        let root = repo.path();
+        let others = tempfile::tempdir().unwrap();
+        let bare = others.path().join("bare");
+        let worktree = others.path().join("worktree");
+        let path = |path: &Path| path.to_str().unwrap().to_string();
+        assert!(git_ok(
+            root,
+            &["clone", "--quiet", "--bare", ".", &path(&bare)]
+        ));
+        assert!(git_ok(
+            &bare,
+            &["worktree", "add", "--quiet", "-b", "wt", &path(&worktree)]
+        ));
+
+        for (dir, read) in [(root, true), (&*worktree, true), (&*bare, false)] {
+            assert_eq!(head_sha(dir).is_some(), read, "{dir:?}");
+            assert_eq!(!log_subjects(dir, "HEAD", 5).is_empty(), read, "{dir:?}");
+            // A folder that git may not read is a failed log, with git's reason.
+            match load_git_log(dir, false, 5).await {
+                Ok(log) => assert!(read && !log.is_empty(), "{dir:?}"),
+                Err(error) => assert!(!read, "{dir:?}: {error}"),
+            }
+        }
     }
 
     /// Quick task 261201-89j: the probe is `git check-ignore -q --no-index --
@@ -1755,38 +2071,283 @@ mod tests {
     // Agent-worktree reads (Phase 25)
     // ========================================================================
 
+    /// A project with one agent worktree that is one commit ahead and holds one
+    /// untracked file.
+    struct WorktreeFixture {
+        tmp: tempfile::TempDir,
+        root: PathBuf,
+        worktree: PathBuf,
+        base: String,
+    }
+
+    impl WorktreeFixture {
+        /// `None` when the sandbox forbids git.
+        fn new() -> Option<Self> {
+            Self::with_init(|_| vec!["init".to_owned()])
+        }
+
+        /// `init` gives the `git init` arguments for the temp directory. The project is
+        /// `<temp directory>/project`.
+        fn with_init(init: impl FnOnce(&Path) -> Vec<String>) -> Option<Self> {
+            let tmp = tempfile::tempdir().ok()?;
+            let top = tmp.path().canonicalize().ok()?;
+            let root = top.join("project");
+            std::fs::create_dir(&root).ok()?;
+            let init = init(&top);
+            let init: Vec<&str> = init.iter().map(String::as_str).collect();
+            // The second `git init` inside only reinitializes the repository.
+            if !git_ok(&root, &init) || !try_init_repo_with_commit(&root) {
+                return None;
+            }
+            let base = head_sha(&root).expect("a repo with one commit has a HEAD");
+            let worktree = root.join(".claude/worktrees/agent-x");
+            let path = worktree.to_str().expect("a UTF-8 temp path");
+            assert!(git_ok(
+                &root,
+                &["worktree", "add", "--quiet", "-b", "wt", path]
+            ));
+            std::fs::write(worktree.join("a.txt"), "a").unwrap();
+            assert!(git_ok(&worktree, &["add", "a.txt"]));
+            assert!(git_ok(&worktree, &["commit", "-m", "ahead", "--quiet"]));
+            std::fs::write(worktree.join("new.txt"), "new").unwrap();
+            Some(Self {
+                tmp,
+                root,
+                worktree,
+                base,
+            })
+        }
+
+        /// The worktree's directory below the project's `.git/worktrees`.
+        fn admin(&self) -> PathBuf {
+            self.root.join(".git/worktrees/agent-x")
+        }
+
+        /// Commits ahead, dirty count and commit subjects of the worktree.
+        fn read(&self) -> (Option<u32>, Option<u32>, Vec<String>) {
+            (
+                commits_ahead(&self.root, &self.worktree, &self.base),
+                dirty_count(&self.root, &self.worktree),
+                worktree_log_subjects(
+                    &self.root,
+                    &self.worktree,
+                    &format!("{}..HEAD", self.base),
+                    50,
+                ),
+            )
+        }
+    }
+
+    /// What [`WorktreeFixture::read`] gives for the untouched worktree.
+    fn read_in_full() -> (Option<u32>, Option<u32>, Vec<String>) {
+        (Some(1), Some(1), vec!["ahead".to_owned()])
+    }
+
     #[test]
-    fn commits_ahead_refuses_a_base_that_is_not_a_full_hex_sha() {
+    fn a_worktree_of_the_project_is_read() {
+        let Some(fx) = WorktreeFixture::new() else {
+            return;
+        };
+        assert_eq!(fx.read(), read_in_full(), "git's own absolute pointer");
+
+        std::fs::write(
+            fx.worktree.join(".git"),
+            "gitdir: ../../../.git/worktrees/agent-x\n",
+        )
+        .unwrap();
+        assert_eq!(fx.read(), read_in_full(), "the same pointer, relative");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_of_a_project_registered_through_a_symlink_is_read() {
+        let Some(mut fx) = WorktreeFixture::new() else {
+            return;
+        };
+        let link = fx.tmp.path().join("link");
+        std::os::unix::fs::symlink(&fx.root, &link).unwrap();
+        fx.root = link;
+        assert_eq!(fx.read(), read_in_full());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_that_is_not_the_projects_own_is_not_read() {
+        type Change = fn(&WorktreeFixture);
+        let cases: &[(&str, Change)] = &[
+            ("`.git` is a directory", |fx| {
+                std::fs::remove_file(fx.worktree.join(".git")).unwrap();
+                assert!(try_init_repo_with_commit(&fx.worktree));
+            }),
+            ("`.git` is a symlink", |fx| {
+                let pointer = fx.worktree.join(".git");
+                let moved = fx.tmp.path().join("pointer");
+                std::fs::rename(&pointer, &moved).unwrap();
+                std::os::unix::fs::symlink(&moved, &pointer).unwrap();
+            }),
+            ("`.git` names another repository", |fx| {
+                let other = fx.tmp.path().join("other");
+                std::fs::create_dir(&other).unwrap();
+                assert!(try_init_repo_with_commit(&other));
+                std::fs::write(
+                    fx.worktree.join(".git"),
+                    format!("gitdir: {}\n", other.join(".git").display()),
+                )
+                .unwrap();
+            }),
+            ("`commondir` names another directory", |fx| {
+                let other = fx.tmp.path().join("other");
+                std::fs::create_dir(&other).unwrap();
+                assert!(try_init_repo_with_commit(&other));
+                std::fs::write(
+                    fx.admin().join("commondir"),
+                    format!("{}\n", other.join(".git").display()),
+                )
+                .unwrap();
+            }),
+            ("a `config.worktree`", |fx| {
+                std::fs::write(fx.admin().join("config.worktree"), "").unwrap();
+            }),
+            ("the repository allows a `config.worktree`", |fx| {
+                assert!(git_ok(
+                    &fx.root,
+                    &["config", "extensions.worktreeConfig", "true"]
+                ));
+            }),
+            ("a `commondir` in the project's `.git`", |fx| {
+                std::fs::write(fx.root.join(".git/commondir"), ".\n").unwrap();
+            }),
+        ];
+        let mut read_anyway = Vec::new();
+        for (name, change) in cases {
+            let Some(fx) = WorktreeFixture::new() else {
+                return;
+            };
+            assert_eq!(fx.read(), read_in_full(), "before the change: {name}");
+            change(&fx);
+            let read = fx.read();
+            if read != (None, None, Vec::new()) {
+                read_anyway.push((name, read));
+            }
+        }
+        assert!(read_anyway.is_empty(), "{read_anyway:#?}");
+    }
+
+    #[test]
+    fn a_project_whose_git_dir_is_elsewhere_has_its_own_expected_dir() {
+        let separate = |dir: PathBuf| {
+            vec![
+                "init".to_owned(),
+                format!("--separate-git-dir={}", dir.display()),
+            ]
+        };
+        let Some(outside) = WorktreeFixture::with_init(|top| separate(top.join("gitdir"))) else {
+            return;
+        };
+        assert!(outside.root.join(".git").is_file(), "`.git` is a pointer");
+        assert!(outside.tmp.path().join("gitdir/HEAD").is_file());
+        assert_eq!(outside.read(), read_in_full(), "outside the project");
+
+        let inside = WorktreeFixture::with_init(|top| separate(top.join("project/gitdir")))
+            .expect("git worked a moment ago");
+        assert_eq!(
+            inside.read(),
+            (None, None, Vec::new()),
+            "inside the project folder"
+        );
+        assert_eq!(
+            head_sha(&inside.root),
+            Some(inside.base.clone()),
+            "the project itself is read either way"
+        );
+    }
+
+    #[test]
+    fn a_redirected_main_git_dir_is_not_read() {
         let Some(repo) = repo_with_commit() else {
             return;
         };
-        let first = head_sha(repo.path()).expect("a repo with one commit has a HEAD");
-        std::fs::write(repo.path().join("second.txt"), "two").unwrap();
-        assert!(git_ok(repo.path(), &["add", "second.txt"]));
-        assert!(git_ok(repo.path(), &["commit", "-m", "second", "--quiet"]));
+        let root = repo.path();
+        assert!(head_sha(root).is_some());
+        std::fs::write(root.join(".git/commondir"), ".\n").unwrap();
+        assert_eq!(head_sha(root), None);
+        assert_eq!(worktree_list_porcelain(root), None);
+        assert_eq!(log_subjects(root, "HEAD", 50), Vec::<String>::new());
+    }
+
+    #[test]
+    fn worktree_reads_are_pinned_and_project_reads_keep_gits_ownership_check() {
+        let Some(fx) = WorktreeFixture::new() else {
+            return;
+        };
+        let env = |command: &std::process::Command, name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value)
+                .map(|value| {
+                    Path::new(value)
+                        .canonicalize()
+                        .expect("the variable names an existing path")
+                })
+        };
+        let common = fx.root.join(".git");
+
+        let worktree =
+            git_worktree_command(&fx.root, &fx.worktree, STATUS_ARGS).expect("the project's own");
+        assert_eq!(env(&worktree, "GIT_DIR"), Some(fx.admin()));
+        assert_eq!(env(&worktree, "GIT_COMMON_DIR"), Some(common.clone()));
+        assert_eq!(env(&worktree, "GIT_WORK_TREE"), Some(fx.worktree.clone()));
+
+        // With GIT_DIR set, git does not check whom the repository belongs to.
+        let project = git_project_command(&fx.root, STATUS_ARGS).expect("a plain checkout");
+        assert_eq!(env(&project, "GIT_DIR"), None);
+        assert_eq!(env(&project, "GIT_COMMON_DIR"), Some(common));
+        assert_eq!(env(&project, "GIT_WORK_TREE"), None);
+
+        for command in [&worktree, &project] {
+            let args: Vec<&str> = command.get_args().filter_map(|a| a.to_str()).collect();
+            assert!(args.starts_with(GIT_HARDENING), "{args:?}");
+            assert!(args.contains(&"log.showSignature=false"), "{args:?}");
+            assert!(args.contains(&"--ignore-submodules=all"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_inside_a_submodule_is_not_counted() {
+        let Some(repo) = repo_with_commit() else {
+            return;
+        };
+        let root = repo.path();
+        // A repository in the index of another one is a submodule to git, with or
+        // without a `.gitmodules`.
+        std::fs::create_dir(root.join("sub")).unwrap();
+        assert!(try_init_repo_with_commit(&root.join("sub")));
+        assert!(git_ok(root, &["add", "sub"]));
+        assert!(git_ok(root, &["commit", "-m", "submodule", "--quiet"]));
+        std::fs::write(root.join("sub/file.txt"), "changed").unwrap();
+
+        assert_eq!(is_dirty(root), Some(false));
+        assert_eq!(working_tree_stat(root).stat_lines, Vec::<String>::new());
+    }
+
+    #[test]
+    fn commits_ahead_refuses_a_base_that_is_not_a_full_hex_sha() {
+        let Some(fx) = WorktreeFixture::new() else {
+            return;
+        };
+        let ahead = |base: &str| commits_ahead(&fx.root, &fx.worktree, base);
 
         // One assertion per refused value: each is something git itself would
         // happily accept, which is exactly why it must not reach argv.
-        assert_eq!(
-            commits_ahead(repo.path(), "HEAD~1"),
-            None,
-            "a ref expression"
-        );
-        assert_eq!(commits_ahead(repo.path(), "--output=x"), None, "an option");
-        assert_eq!(
-            commits_ahead(repo.path(), &first[..39]),
-            None,
-            "39 hex chars"
-        );
-        assert_eq!(
-            commits_ahead(repo.path(), &first.to_uppercase()),
-            None,
-            "uppercase hex"
-        );
-        assert_eq!(commits_ahead(repo.path(), ""), None, "empty");
+        assert_eq!(ahead("HEAD~1"), None, "a ref expression");
+        assert_eq!(ahead("--output=x"), None, "an option");
+        assert_eq!(ahead(&fx.base[..39]), None, "39 hex chars");
+        assert_eq!(ahead(&fx.base.to_uppercase()), None, "uppercase hex");
+        assert_eq!(ahead(""), None, "empty");
 
         assert_eq!(
-            commits_ahead(repo.path(), &first),
+            ahead(&fx.base),
             Some(1),
             "the first commit's full sha is one behind HEAD"
         );
@@ -1794,21 +2355,30 @@ mod tests {
 
     #[test]
     fn dirty_count_counts_modified_and_untracked_files() {
-        let Some(repo) = repo_with_commit() else {
+        let Some(fx) = WorktreeFixture::new() else {
             return;
         };
-        assert_eq!(dirty_count(repo.path()), Some(0), "a fresh commit is clean");
-
-        std::fs::write(repo.path().join("file.txt"), "changed").unwrap();
-        std::fs::write(repo.path().join("new.txt"), "untracked").unwrap();
+        std::fs::remove_file(fx.worktree.join("new.txt")).unwrap();
         assert_eq!(
-            dirty_count(repo.path()),
+            dirty_count(&fx.root, &fx.worktree),
+            Some(0),
+            "a fresh commit is clean"
+        );
+
+        std::fs::write(fx.worktree.join("file.txt"), "changed").unwrap();
+        std::fs::write(fx.worktree.join("new.txt"), "untracked").unwrap();
+        assert_eq!(
+            dirty_count(&fx.root, &fx.worktree),
             Some(2),
             "one modified tracked file plus one untracked file"
         );
 
         let not_git = tempfile::TempDir::new().unwrap();
-        assert_eq!(dirty_count(not_git.path()), None, "not a repository");
+        assert_eq!(
+            dirty_count(not_git.path(), not_git.path()),
+            None,
+            "not a repository"
+        );
     }
 
     #[test]
@@ -1829,6 +2399,11 @@ mod tests {
                 log_subjects(repo.path(), range, 50),
                 Vec::<String>::new(),
                 "{range} must be refused"
+            );
+            assert_eq!(
+                worktree_log_subjects(repo.path(), repo.path(), range, 50),
+                Vec::<String>::new(),
+                "{range} must be refused in a worktree"
             );
         }
     }
@@ -1866,6 +2441,90 @@ mod tests {
             3,
             "HEAD reaches the initial commit too"
         );
+    }
+
+    // ========================================================================
+    // The diff stat and the failures of the Git tab
+    // ========================================================================
+
+    #[tokio::test]
+    async fn the_diff_stat_of_a_merge_is_against_its_first_parent() {
+        let Some(repo) = repo_with_commit() else {
+            return;
+        };
+        let root = repo.path();
+        let main = current_branch(root).expect("a fresh repo with a commit is on a branch");
+        let commit = |name: &str, body: &str| {
+            std::fs::write(root.join(name), body).unwrap();
+            assert!(git_ok(root, &["add", name]));
+            assert!(git_ok(root, &["commit", "-m", name, "--quiet"]));
+        };
+        assert!(git_ok(root, &["checkout", "--quiet", "-b", "side"]));
+        commit("side.txt", "one line\n");
+        assert!(git_ok(root, &["checkout", "--quiet", &main]));
+        commit("main.txt", "a line\nand another\n");
+        assert!(git_ok(
+            root,
+            &["merge", "--quiet", "--no-ff", "-m", "merge", "side"]
+        ));
+
+        let head = head_sha(root).expect("HEAD is the merge");
+        let stat = load_diff_stat(root, &head).await.expect("git show");
+        assert_eq!(
+            (stat.files_changed, stat.insertions, stat.deletions),
+            (1, 1, 0),
+            "{stat:?}"
+        );
+        assert_eq!(stat.file_stats.len(), 1, "{stat:?}");
+        assert!(format!("{stat:?}").contains("side.txt"), "{stat:?}");
+    }
+
+    #[tokio::test]
+    async fn the_diff_stat_of_the_root_commit_lists_its_files() {
+        let Some(repo) = repo_with_commit() else {
+            return;
+        };
+        let head = head_sha(repo.path()).expect("a repo with one commit has a HEAD");
+        let stat = load_diff_stat(repo.path(), &head).await.expect("git show");
+        assert_eq!(
+            (stat.files_changed, stat.insertions, stat.deletions),
+            (1, 1, 0),
+            "{stat:?}"
+        );
+        assert_eq!(stat.file_stats.len(), 1, "{stat:?}");
+        assert!(format!("{stat:?}").contains("file.txt"), "{stat:?}");
+    }
+
+    #[tokio::test]
+    async fn a_log_failure_carries_gits_reason() {
+        let Some(repo) = repo_with_commit() else {
+            return;
+        };
+        let root = repo.path();
+        let branch = current_branch(root).expect("a fresh repo with a commit is on a branch");
+        std::fs::write(root.join(".git/refs/heads").join(branch), "no hash\n").unwrap();
+        let error = load_git_log(root, false, 10).await.unwrap_err().to_string();
+        assert!(error.contains("broken"), "{error}");
+
+        let redirected = repo_with_commit().expect("git worked a moment ago");
+        std::fs::write(redirected.path().join(".git/commondir"), ".\n").unwrap();
+        let error = load_git_log(redirected.path(), false, 10)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("commondir"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn no_commits_and_no_repository_are_an_empty_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = load_git_log(dir.path(), false, 10).await;
+        assert!(log.expect("no repository").is_empty());
+
+        if git_ok(dir.path(), &["init"]) {
+            let log = load_git_log(dir.path(), false, 10).await;
+            assert!(log.expect("an unborn branch").is_empty());
+        }
     }
 
     fn c(id: &str, parents: &[&str]) -> (String, Vec<String>) {

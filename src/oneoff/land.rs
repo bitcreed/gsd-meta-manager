@@ -47,7 +47,7 @@ use crate::launcher::push::{
 
 use super::runtime::AgentRuntime;
 use super::store::{
-    project_dir_for, read_view, resume_predecessors, rfc3339, write_record, LandTarget, Landing,
+    load_view, project_dir_for, resume_predecessors, rfc3339, write_record, LandTarget, Landing,
     LandingKind, MergeHow, OneoffView, RecordStatus, RunRecord, MAX_CHANGED_FILES,
     MAX_RESUME_CHAIN, NOTE_ALREADY_GONE, NOTE_DELETED_AFTER_LANDING, NOTE_DELETED_BY_DISCARD,
 };
@@ -380,8 +380,7 @@ fn view_of(project: &Path, run_id: &str) -> Result<(PathBuf, OneoffView), String
     }
     let project_dir = project_dir_for(project)
         .ok_or_else(|| "no one-off directory for this project".to_owned())?;
-    let view = read_view(&project_dir, run_id)
-        .ok_or_else(|| format!("no one-off run {run_id} for this project"))?;
+    let view = load_view(&project_dir, run_id).map_err(|pick| pick.detail())?;
     Ok((project_dir, view))
 }
 
@@ -1190,7 +1189,8 @@ fn merge_locked(
         ..Landing::plain(LandingKind::Merged, rfc3339(Utc::now()), branch.clone())
     });
     updated.land_failure = None;
-    if let Some(line) = clear_tracking_after_landing(project, run_id, &head, &mut updated) {
+    if let Some(line) = clear_tracking_after_landing(project, run_id, &head, &branch, &mut updated)
+    {
         lines.push(line);
     }
     lines.extend(write_or_say(&view.run_dir, &updated, LANDING_NOT_RECORDED));
@@ -1286,7 +1286,7 @@ pub(crate) fn record_already_landed(
         "the run's head is already in {branch} ({}); recorded as landed",
         &merge_sha[..merge_sha.len().min(7)]
     )];
-    if let Some(line) = clear_tracking_after_landing(project, &run_id, &head, record) {
+    if let Some(line) = clear_tracking_after_landing(project, &run_id, &head, branch, record) {
         lines.push(line);
     }
     lines.extend(write_or_say(
@@ -1324,7 +1324,7 @@ pub(crate) fn landed_message(
 /// What deleting the tracked branch after a landing came to (klf, I-06).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TrackedDelete {
-    /// `git branch -d` removed it.
+    /// `git branch -D` removed it.
     Deleted,
     /// There was no such branch, or it points elsewhere (nothing of ours to delete).
     Absent,
@@ -1332,40 +1332,49 @@ pub(crate) enum TrackedDelete {
     Left(String),
 }
 
-/// After a landing the tracked branch is merged and stays reachable from the target, so
-/// a safe `git branch -d` removes it (C-07). Only a branch that points at `head` is
-/// touched; a failure is one line, never an error.
+/// After a landing the tracked branch's work is reachable from `target`, the branch the
+/// run landed in, so the branch goes (C-07). Only a branch that points at `head` is
+/// touched, and only while `target` contains `head`: that is checked here, because the
+/// check of `git branch -d` compares with the checked-out branch, which need not be the
+/// target. `-D` still refuses a branch that a worktree has checked out. A failure is one
+/// line, never an error.
 pub(crate) fn delete_tracked_branch_after_landing(
     project: &Path,
     run_id: &str,
     head: &str,
+    target: &str,
 ) -> TrackedDelete {
     let reference = tracked_ref(run_id);
     if ref_commit(project, &reference).as_deref() != Some(head) {
         return TrackedDelete::Absent;
     }
+    let left =
+        |why: &str| TrackedDelete::Left(format!("the tracked branch was not deleted: {why}"));
+    let target_ref = format!("refs/heads/{target}");
+    if !git_in(project, &["merge-base", "--is-ancestor", head, &target_ref]).success {
+        return left(&format!("the run's head is not in {target}"));
+    }
     let name = format!("{BRANCH_PREFIX}{run_id}");
-    let deleted = git_in(project, &["branch", "--delete", "--quiet", &name]);
+    let deleted = git_in(project, &["branch", "-D", "--quiet", &name]);
     if deleted.success {
         TrackedDelete::Deleted
     } else {
-        TrackedDelete::Left(format!(
-            "the tracked branch was not deleted: {}",
-            push::redact_urls(&deleted.last_error)
-        ))
+        left(&push::redact_urls(&deleted.last_error))
     }
 }
 
 /// Delete the tracked branch after a landing and bring `record`'s branch fields in line
-/// with what happened (klf, C-15, I-06). The caller writes the record once afterwards.
-/// Returns the one line to print when the branch was left in place.
+/// with what happened (klf, C-15, I-06). `target` is the branch the run landed in. The
+/// caller writes the record once afterwards. Returns the one line to print when the branch
+/// was left in place; the record keeps it as the note, and a later scan tries again.
 pub(crate) fn clear_tracking_after_landing(
     project: &Path,
     run_id: &str,
     head: &str,
+    target: &str,
     record: &mut RunRecord,
 ) -> Option<String> {
-    match delete_tracked_branch_after_landing(project, run_id, head) {
+    match delete_tracked_branch_after_landing(project, run_id, head, target) {
         TrackedDelete::Deleted => {
             record.tracked_branch = None;
             record.tracking_note = Some(NOTE_DELETED_AFTER_LANDING.to_owned());
@@ -1378,8 +1387,18 @@ pub(crate) fn clear_tracking_after_landing(
             }
             None
         }
-        TrackedDelete::Left(line) => Some(line),
+        TrackedDelete::Left(line) => {
+            record.tracking_note = Some(line.clone());
+            Some(line)
+        }
     }
+}
+
+/// The commit up to which the history of a run is the user's own: where the first
+/// clone of its resume chain started. A resumed run's own `base` is the head of the run
+/// it continues, whose commits an agent wrote.
+fn scan_base(record: &RunRecord) -> Option<&str> {
+    record.dispatch_tip.as_deref().or(record.base.as_deref())
 }
 
 /// Push the run's recorded head to `refs/heads/gsd-auto/<alias>/<run-id>`. Once the head is
@@ -1428,11 +1447,7 @@ fn push_locked(
         return Err("the run made no commits; there is nothing to push".to_owned());
     }
     let mirror = mirror_path(driver_root, project);
-    let url = pinned_push_url(&mirror).ok_or_else(|| {
-        "no push remote was pinned when the mirror was created (the project had no \
-         remote.origin.url when the run started)"
-            .to_owned()
-    })?;
+    let url = pinned_push_url(&mirror).ok_or_else(|| push::no_push_remote_detail(&mirror))?;
     let dest = dest_ref(alias, run_id);
     let private_ref = format!("refs/gsdmm/{run_id}");
     for name in [&dest, &private_ref] {
@@ -1475,11 +1490,12 @@ fn push_locked(
         private_ref: &private_ref,
         dest: &dest,
         start_sha: record.base.as_deref(),
+        scan_base: scan_base(record),
         prior_pushed_sha: prior.as_deref(),
         scan_dir: &scan_dir,
     });
     match pushed {
-        TipPushed::Pushed { sha } => {
+        TipPushed::Pushed { sha, not_scanned } => {
             let unrecorded = record_landing(
                 &view,
                 Landing::plain(
@@ -1490,6 +1506,7 @@ fn push_locked(
             );
             let mut lines = vec![format!("pushed {} to {dest}", &sha[..sha.len().min(12)])];
             lines.extend(unrecorded);
+            lines.extend(not_scanned.warning());
             Ok((lines.join("\n"), Some(dest)))
         }
         TipPushed::AlreadyPushed => Ok((
@@ -1501,9 +1518,10 @@ fn push_locked(
             None,
         )),
         // The report names file, line and rule, never the secret.
-        TipPushed::SecretFound { findings, rendered } => Err(format!(
-            "the credential scan found {findings} finding(s) in the tip; nothing was pushed\n{}",
-            rendered.trim_end()
+        TipPushed::SecretFound(found) => Err(format!(
+            "{}\n{}",
+            found.refusal(),
+            found.rendered.trim_end()
         )),
         TipPushed::FetchFailed { detail }
         | TipPushed::ScanFailed { detail }
@@ -1598,6 +1616,17 @@ mod tests {
             branch: Some("main".to_owned()),
             ancestor: true,
         }
+    }
+
+    #[test]
+    fn the_scan_base_is_where_the_first_clone_started() {
+        let mut record = crate::oneoff::store::tests::record();
+        assert_eq!(scan_base(&record), None);
+        record.base = Some("b".repeat(40));
+        assert_eq!(scan_base(&record), record.base.as_deref());
+        // A resumed run: its base is the head of the run it continues.
+        record.dispatch_tip = Some("d".repeat(40));
+        assert_eq!(scan_base(&record), record.dispatch_tip.as_deref());
     }
 
     #[test]
@@ -2057,6 +2086,7 @@ mod tests {
                 landing: false,
                 land_attempts: Vec::new(),
                 summary_file: None,
+                successor_blocks: false,
             }
         };
         let last = view("c", Some("b"), None, "c.txt");

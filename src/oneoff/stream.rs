@@ -60,12 +60,7 @@ pub enum StreamEvent {
         /// (0 when the line does not say).
         subagents_outstanding: u32,
     },
-    RateLimit {
-        status: String,
-        kind: Option<String>,
-        utilization: Option<f64>,
-        resets_at: Option<i64>,
-    },
+    RateLimit(RateLimitSeen),
     Usage {
         sub: bool,
         message_id: String,
@@ -222,16 +217,18 @@ struct PendingMessage {
 /// visible, so the live figure undercounts: each message's output is estimated as the
 /// larger of the reported count and the visible characters / 4. It is therefore a LOWER
 /// BOUND until a `result` snaps it to the reported cumulative total
-/// ([`is_exact`](Self::is_exact)). A message id already folded into a result's baseline
-/// is ignored if it repeats. One pure fold, shared by the daemon (soft cap) and the
-/// viewer (meter). [`usd`](Self::usd) never decreases.
+/// ([`is_exact`](Self::is_exact)), which may be below what was estimated. A message id
+/// already folded into a result's baseline is ignored if it repeats. One pure fold,
+/// shared by the daemon and the viewer: the spend that is shown and stored is
+/// [`usd`](Self::usd), the soft cap is judged against [`peak_usd`](Self::peak_usd).
 #[derive(Debug, Clone, Default)]
 pub struct SpendEstimate {
     baseline: f64,
     per_message: BTreeMap<String, PendingMessage>,
     /// Ids already folded into `baseline`.
     folded: BTreeSet<String>,
-    high: f64,
+    /// The highest [`usd`](Self::usd) so far.
+    peak: f64,
     /// Whether the latest spend-changing event was a result with a reported cost.
     reported: bool,
 }
@@ -294,23 +291,29 @@ impl SpendEstimate {
             }
             _ => {}
         }
-        self.high = self.high.max(self.baseline + self.pending());
+        self.peak = self.peak.max(self.usd());
     }
 
-    /// The estimate, in notional dollars.
+    /// The spend, in notional dollars: the last reported total plus the estimate of what
+    /// was seen since. It drops when a reported total is below the estimate.
     pub fn usd(&self) -> f64 {
-        self.high
+        self.baseline + self.pending()
+    }
+
+    /// The highest spend seen so far. It never decreases, so a soft cap that was reached
+    /// stays reached.
+    pub fn peak_usd(&self) -> f64 {
+        self.peak
     }
 
     /// Whether the figure is a result's reported cumulative total, not an estimate: the
-    /// latest spend-changing event was a result with a reported cost and the high-water
-    /// mark equals it.
+    /// latest spend-changing event was a result with a reported cost.
     pub fn is_exact(&self) -> bool {
-        self.reported && (self.high - self.baseline).abs() < 1e-9
+        self.reported
     }
 }
 
-/// The latest rate-limit status the stream reported.
+/// A rate-limit status the stream reported.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RateLimitSeen {
     pub status: String,
@@ -328,6 +331,31 @@ pub struct Meter {
     pub rate: Option<RateLimitSeen>,
 }
 
+/// The one fold behind the viewer's header and the whole-file meter: the spend estimate
+/// and the latest rate limit.
+#[derive(Debug, Clone, Default)]
+struct MeterFold {
+    estimate: SpendEstimate,
+    rate: Option<RateLimitSeen>,
+}
+
+impl MeterFold {
+    fn apply(&mut self, event: &StreamEvent) {
+        self.estimate.apply(event);
+        if let StreamEvent::RateLimit(seen) = event {
+            self.rate = Some(seen.clone());
+        }
+    }
+
+    fn meter(&self) -> Meter {
+        Meter {
+            estimate: self.estimate.usd(),
+            exact: self.estimate.is_exact(),
+            rate: self.rate.clone(),
+        }
+    }
+}
+
 /// `resets_at` (unix seconds) as local `HH:MM`.
 fn local_time(unix: i64) -> Option<String> {
     use chrono::TimeZone;
@@ -338,6 +366,7 @@ fn local_time(unix: i64) -> Option<String> {
 }
 
 /// The rate-limit status as one phrase: `allowed_warning five_hour 85% resets 14:05`.
+/// The utilization is a fraction, above 1 when the window ran past its limit.
 pub fn rate_text(rate: &RateLimitSeen) -> String {
     let mut text = rate.status.clone();
     if let Some(kind) = &rate.kind {
@@ -345,8 +374,7 @@ pub fn rate_text(rate: &RateLimitSeen) -> String {
         text.push_str(kind);
     }
     if let Some(u) = rate.utilization {
-        let percent = if u <= 1.0 { u * 100.0 } else { u };
-        text.push_str(&format!(" {percent:.0}%"));
+        text.push_str(&format!(" {:.0}%", u * 100.0));
     }
     if let Some(at) = rate.resets_at.and_then(local_time) {
         text.push_str(&format!(" resets {at}"));
@@ -490,8 +518,8 @@ impl Renderer {
                 )]
             }
             StreamEvent::UserReplay { text } => {
-                let launcher = AgentRuntime::default().wrap_up_message();
-                if text.trim() == launcher {
+                let runtime = AgentRuntime::default();
+                if [runtime.wrap_up_message(), runtime.pause_message()].contains(&text.trim()) {
                     return Self::block("", "launcher: ", text, "");
                 }
                 self.replays_seen += 1;
@@ -521,7 +549,7 @@ impl Renderer {
                 text.push_str(" --");
                 vec![text]
             }
-            StreamEvent::RateLimit { .. }
+            StreamEvent::RateLimit(_)
             | StreamEvent::Usage { .. }
             | StreamEvent::System { .. }
             | StreamEvent::BackgroundTasks { .. }
@@ -566,8 +594,7 @@ pub struct Follower {
     stream: StreamTail,
     injections: StreamTail,
     renderer: Renderer,
-    estimate: SpendEstimate,
-    rate: Option<RateLimitSeen>,
+    fold: MeterFold,
 }
 
 impl Follower {
@@ -576,8 +603,7 @@ impl Follower {
             stream: StreamTail::new(&run_dir.join(super::STREAM_FILE)),
             injections: StreamTail::new(&run_dir.join(super::INJECTIONS_FILE)),
             renderer: Renderer::default(),
-            estimate: SpendEstimate::default(),
-            rate: None,
+            fold: MeterFold::default(),
         }
     }
 
@@ -587,21 +613,7 @@ impl Follower {
         let mut lines = Vec::new();
         for raw in self.stream.poll()? {
             for event in runtime.classify(&raw) {
-                self.estimate.apply(&event);
-                if let StreamEvent::RateLimit {
-                    status,
-                    kind,
-                    utilization,
-                    resets_at,
-                } = &event
-                {
-                    self.rate = Some(RateLimitSeen {
-                        status: status.clone(),
-                        kind: kind.clone(),
-                        utilization: *utilization,
-                        resets_at: *resets_at,
-                    });
-                }
+                self.fold.apply(&event);
                 lines.extend(self.renderer.render(&event));
             }
         }
@@ -612,11 +624,7 @@ impl Follower {
         }
         Ok(FollowBatch {
             lines,
-            meter: Meter {
-                estimate: self.estimate.usd(),
-                exact: self.estimate.is_exact(),
-                rate: self.rate.clone(),
-            },
+            meter: self.fold.meter(),
         })
     }
 }
@@ -635,8 +643,7 @@ pub fn spend_of_file(path: &Path) -> f64 {
 pub fn meter_of_file(path: &Path) -> Meter {
     let runtime = AgentRuntime::default();
     let mut tail = StreamTail::new(path);
-    let mut estimate = SpendEstimate::default();
-    let mut rate = None;
+    let mut fold = MeterFold::default();
     // `poll` reads a bounded batch; keep going until the file is drained.
     while let Ok(lines) = tail.poll() {
         if lines.is_empty() {
@@ -644,29 +651,11 @@ pub fn meter_of_file(path: &Path) -> Meter {
         }
         for line in lines {
             for event in runtime.classify(&line) {
-                estimate.apply(&event);
-                if let StreamEvent::RateLimit {
-                    status,
-                    kind,
-                    utilization,
-                    resets_at,
-                } = &event
-                {
-                    rate = Some(RateLimitSeen {
-                        status: status.clone(),
-                        kind: kind.clone(),
-                        utilization: *utilization,
-                        resets_at: *resets_at,
-                    });
-                }
+                fold.apply(&event);
             }
         }
     }
-    Meter {
-        estimate: estimate.usd(),
-        exact: estimate.is_exact(),
-        rate,
-    }
+    fold.meter()
 }
 
 #[cfg(test)]
@@ -799,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn the_estimate_never_decreases() {
+    fn the_peak_never_decreases() {
         let mut e = SpendEstimate::default();
         let mut last = 0.0;
         for event in [
@@ -809,8 +798,9 @@ mod tests {
             result(Some(1.0)),
         ] {
             e.apply(&event);
-            assert!(e.usd() >= last, "{} < {last}", e.usd());
-            last = e.usd();
+            assert!(e.peak_usd() >= last, "{} < {last}", e.peak_usd());
+            assert!(e.peak_usd() >= e.usd());
+            last = e.peak_usd();
         }
     }
 
@@ -846,6 +836,18 @@ mod tests {
         let capped = meter_text(&meter, 10.0, Some(5.0), Some("2026-11-03T10:00:00Z"), true);
         assert!(capped.contains("soft $5.00 (hit "), "{capped}");
         assert!(!meter_text(&meter, 10.0, Some(5.0), None, true).contains("(hit"));
+    }
+
+    #[test]
+    fn the_utilization_is_a_fraction_also_above_the_limit() {
+        for (utilization, shown) in [(1.02, " 102%"), (1.0, " 100%"), (0.21, " 21%")] {
+            let text = rate_text(&RateLimitSeen {
+                status: "rejected".into(),
+                utilization: Some(utilization),
+                ..RateLimitSeen::default()
+            });
+            assert!(text.contains(shown), "{utilization}: {text}");
+        }
     }
 
     fn rendered(events: &[StreamEvent]) -> Vec<String> {
@@ -1019,7 +1021,8 @@ mod tests {
         let mut e = SpendEstimate::default();
         e.apply(&usage("m1", &opus(), 1_000_000, 0));
         e.apply(&result(Some(2.0)));
-        assert!((e.usd() - 4.0).abs() < 1e-9, "the estimate led the report");
+        assert!((e.usd() - 2.0).abs() < 1e-9, "the report replaces it");
+        assert!((e.peak_usd() - 4.0).abs() < 1e-9, "the estimate led");
         let mut e = SpendEstimate::default();
         e.apply(&usage("m1", &opus(), 100, 0));
         e.apply(&result(Some(2.0)));
@@ -1045,11 +1048,13 @@ mod tests {
         assert!(!e.is_exact(), "later usage");
         e.apply(&result(None));
         assert!(!e.is_exact(), "a result without a cost");
-        // An estimate that overshot the report is not exact either.
+        // A report below the estimate is exact too: it replaces the estimate.
         let mut e = SpendEstimate::default();
         e.apply(&usage("m1", &opus(), 1_000_000, 0));
-        e.apply(&result(Some(1.0)));
-        assert!(!e.is_exact());
+        e.apply(&result(Some(2.0)));
+        assert!(e.is_exact());
+        assert!((e.usd() - 2.0).abs() < 1e-9, "{}", e.usd());
+        assert!((e.peak_usd() - 4.0).abs() < 1e-9, "{}", e.peak_usd());
     }
 
     #[test]

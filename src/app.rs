@@ -3235,11 +3235,14 @@ impl App {
             Action::InstallDetected { global } => self.on_install_detected(global),
             Action::GitLogLoaded {
                 alias,
-                entries,
+                log,
                 planning_only,
             } => {
                 let cache = self.ctx.view_cache.entry(alias).or_default();
-                cache.git_entries = entries;
+                (cache.git_entries, cache.git_error) = match log {
+                    Ok(entries) => (entries, None),
+                    Err(reason) => (Vec::new(), Some(reason)),
+                };
                 cache.git_planning_only = planning_only;
                 cache.loading_git = false;
                 self.needs_redraw = true;
@@ -6800,6 +6803,32 @@ mod tests {
         assert_eq!(app.ctx.reparse_dispatches, before);
     }
 
+    #[tokio::test]
+    async fn a_failed_git_log_keeps_its_reason_until_a_load_succeeds() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = obs_app(dir.path());
+        let cache = app.ctx.view_cache.entry(OBS_ALIAS.to_string()).or_default();
+        cache.loading_git = true;
+
+        let reason = crate::text::Untrusted::from_untrusted_source("fatal: broken".to_string());
+        app.update(Action::GitLogLoaded {
+            alias: OBS_ALIAS.to_string(),
+            log: Err(reason),
+            planning_only: false,
+        });
+        let cache = &app.ctx.view_cache[OBS_ALIAS];
+        assert!(!cache.loading_git);
+        let shown = cache.git_error.as_ref().map(|e| e.shown().to_string());
+        assert_eq!(shown.as_deref(), Some("fatal: broken"));
+
+        app.update(Action::GitLogLoaded {
+            alias: OBS_ALIAS.to_string(),
+            log: Ok(Vec::new()),
+            planning_only: false,
+        });
+        assert!(app.ctx.view_cache[OBS_ALIAS].git_error.is_none());
+    }
+
     /// Quick task 261201-89j: the Config tab's gitignore probe answer lands in
     /// its alias' cache, and never creates a cache for an alias without one.
     #[tokio::test]
@@ -9880,6 +9909,7 @@ mod tests {
         crate::launcher::host::HostCaps {
             missing: Vec::new(),
             claude_version: Some((2, 1, 295)),
+            claude_problem: None,
             overlay: true,
         }
     }
@@ -10065,6 +10095,7 @@ mod tests {
         crate::launcher::host::HostCaps {
             missing: vec!["bwrap".to_string()],
             claude_version: Some((2, 1, 295)),
+            claude_problem: None,
             overlay: false,
         }
     }
@@ -10075,6 +10106,7 @@ mod tests {
         crate::launcher::host::HostCaps {
             missing: Vec::new(),
             claude_version: Some((2, 0, 1)),
+            claude_problem: None,
             overlay: true,
         }
     }
@@ -11014,10 +11046,13 @@ mod tests {
     fn one_off_results_fill_the_view_cache_and_are_inert_with_the_flag_off() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _rx) = app_on_the_driver_tab(dir.path());
-        let todos = vec![crate::oneoff::todos::PendingTodo {
-            file_name: "a.md".to_owned(),
-            title: "A".to_owned(),
-        }];
+        let todos = crate::oneoff::todos::PendingTodos {
+            todos: vec![crate::oneoff::todos::PendingTodo {
+                file_name: "a.md".to_owned(),
+                title: "A".to_owned(),
+            }],
+            older: 0,
+        };
         app.ctx.experimental = false;
         app.update(Action::OneoffTodosListed {
             alias: OBS_ALIAS.to_string(),

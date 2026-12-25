@@ -874,21 +874,18 @@ pub fn open_run_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 /// The bytes form of [`read_driver_run_text`]'s guard, for the launcher and the CLI
 /// that read `DIRECTION.md` under or beside a run lock: a symlink or FIFO at the name
 /// is [`std::io::ErrorKind::InvalidData`] (never followed, never blocking), a file
-/// over the cap is `InvalidData` "larger than the N-byte limit" (the size is checked
+/// over the cap is `InvalidData` "file is larger than 1 MiB" (the size is checked
 /// on the open handle, then the read itself is bounded by `take(cap + 1)` in case it
 /// grew), and a missing name stays [`std::io::ErrorKind::NotFound`].
 ///
+/// The `.md` files of a backlog item are read with it too
+/// ([`crate::state_reader::backlog`]): their text goes into a dispatched prompt.
+///
 /// Blocking file I/O: call it only inside `spawn_blocking` on an async runtime.
 pub fn read_run_file_capped(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    let too_big = || {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "{}: larger than the {DIRECTION_READ_MAX_BYTES}-byte limit",
-                path.display()
-            ),
-        )
-    };
+    // No path in the text, like the errors of `open_run_file`: the callers name the file.
+    let too_big =
+        || std::io::Error::new(std::io::ErrorKind::InvalidData, "file is larger than 1 MiB");
     let file = open_run_file(path)?;
     if file.metadata()?.len() > DIRECTION_READ_MAX_BYTES {
         return Err(too_big());
@@ -933,24 +930,9 @@ pub fn read_driver_run_text(
     let io_err = |e: std::io::Error| FrontmatterError::Io {
         detail: format!("{}: {e}", path.display()),
     };
-    let file = open_run_file(&path).map_err(io_err)?;
-    // T-30-04: the size is read from the open handle, so a file swapped in after
-    // the check cannot dodge it, and the read itself is bounded by `take`.
-    let len = file.metadata().map_err(io_err)?.len();
-    if len > DIRECTION_READ_MAX_BYTES {
-        return Err(FrontmatterError::Io {
-            detail: format!(
-                "{}: {len} bytes is larger than the {DIRECTION_READ_MAX_BYTES}-byte limit",
-                path.display()
-            ),
-        });
-    }
-    let mut text = String::new();
-    std::io::Read::read_to_string(
-        &mut std::io::Read::take(file, DIRECTION_READ_MAX_BYTES + 1),
-        &mut text,
-    )
-    .map_err(io_err)?;
+    let bytes = read_run_file_capped(&path).map_err(io_err)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| io_err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
     let frontmatter = parse_driver_frontmatter(&text)?;
 
     #[cfg(unix)]
@@ -998,9 +980,13 @@ pub type DriverRunEntry = (String, Result<DriverRunView, FrontmatterError>);
 /// List a project's launcher runs, **newest first**, at most `limit` of them (D-30).
 ///
 /// Reads `<project_root>/.planning/meta-manager/drivers/`, keeps the directory
-/// entries whose name is a plain run id, sorts the names descending (a run id starts
-/// with `yyyymmdd`, so byte order is time order) and runs [`read_driver_run`] on each
+/// entries whose name is a plain run id, sorts them and runs [`read_driver_run`] on each
 /// of the first `limit`. A missing drivers directory is an empty list.
+///
+/// A minted run id starts with `yyyymmdd` but carries no time of day, so the names order
+/// the days only. Within one day the time of the last write to `DIRECTION.md` decides (one
+/// stat per run, before the cut to `limit`), a run without that file coming last, and
+/// then the name, descending.
 ///
 /// Read-only and blocking: it must run on `spawn_blocking`, never inside a render
 /// function. A symlink named like a run id is skipped (`DirEntry::file_type` does not
@@ -1012,17 +998,29 @@ pub fn list_driver_runs(project_root: &std::path::Path, limit: usize) -> Vec<Dri
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let mut names: Vec<String> = entries
+    let mut runs: Vec<(String, Option<std::time::SystemTime>)> = entries
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| PLAIN_RUN_ID.is_match(name))
-        .collect();
-    names.sort_unstable_by(|a, b| b.cmp(a));
-    names.truncate(limit);
-    names
-        .into_iter()
         .map(|name| {
+            let written = std::fs::symlink_metadata(dir.join(&name).join("DIRECTION.md"))
+                .and_then(|meta| meta.modified())
+                .ok();
+            (name, written)
+        })
+        .collect();
+    // The `yyyymmdd` of a run id; a shorter name is its own day.
+    let day = |name: &str| name.get(..8).unwrap_or(name).to_owned();
+    runs.sort_unstable_by(|(a, a_written), (b, b_written)| {
+        day(b)
+            .cmp(&day(a))
+            .then_with(|| b_written.cmp(a_written))
+            .then_with(|| b.cmp(a))
+    });
+    runs.truncate(limit);
+    runs.into_iter()
+        .map(|(name, _)| {
             let view = read_driver_run(&dir.join(&name));
             (name, view)
         })
@@ -1083,7 +1081,7 @@ mod tests {
     }
 
     /// Build `<root>/.planning/meta-manager/drivers/<id>/DIRECTION.md` from the spike
-    /// fixture with `run_id` and `launches` replaced.
+    /// fixture with `run_id` replaced.
     fn write_run(root: &std::path::Path, id: &str) {
         let dir = root.join(DRIVER_RUNS_REL).join(id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1112,6 +1110,70 @@ mod tests {
             .collect();
         assert_eq!(two, ["20261019-bbbb", "20261018-cccc"]);
         assert!(list_driver_runs(tmp.path(), 0).is_empty());
+    }
+
+    /// [`write_run`] with a written `status` and a last write `age_s` seconds ago.
+    fn write_run_aged(root: &std::path::Path, id: &str, status: &str, age_s: u64) {
+        write_run(root, id);
+        let path = root.join(DRIVER_RUNS_REL).join(id).join("DIRECTION.md");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let changed = text.replace("status: crashed\n", &format!("status: {status}\n"));
+        std::fs::write(&path, changed).unwrap();
+        let written = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000 - age_s);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(written)
+            .unwrap();
+    }
+
+    fn run_ids(root: &std::path::Path, limit: usize) -> Vec<String> {
+        list_driver_runs(root, limit)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    #[test]
+    fn runs_of_one_day_are_ordered_by_their_last_write() {
+        use crate::ui::screens::driver_run::{launcher_marker, MarkerClass};
+        let marker = |root: &std::path::Path| {
+            launcher_marker(&list_driver_runs(root, 20), std::time::SystemTime::now())
+        };
+
+        // The later run has the slug that sorts first.
+        let tmp = tempfile::tempdir().unwrap();
+        write_run_aged(tmp.path(), "20261223-zeta", "done", 7200);
+        write_run_aged(tmp.path(), "20261223-auth", "parked", 3600);
+        assert_eq!(run_ids(tmp.path(), 20), ["20261223-auth", "20261223-zeta"]);
+        assert_eq!(run_ids(tmp.path(), 1), ["20261223-auth"]);
+        assert_eq!(marker(tmp.path()).class, Some(MarkerClass::Parked));
+        assert!(marker(tmp.path()).needs_attention());
+
+        // An old crash does not outlive a newer finished run of the same day.
+        let tmp = tempfile::tempdir().unwrap();
+        write_run_aged(tmp.path(), "20261223-zeta", "crashed", 7200);
+        write_run_aged(tmp.path(), "20261223-auth", "done", 3600);
+        assert_eq!(marker(tmp.path()).class, None);
+
+        // The day comes before the last write; no DIRECTION.md is last in its day;
+        // equal times fall back to the name.
+        let tmp = tempfile::tempdir().unwrap();
+        write_run_aged(tmp.path(), "20261224-old-file", "done", 9000);
+        write_run_aged(tmp.path(), "20261223-a", "done", 60);
+        write_run_aged(tmp.path(), "20261223-b", "done", 60);
+        let empty = tmp.path().join(DRIVER_RUNS_REL).join("20261223-z-empty");
+        std::fs::create_dir_all(empty).unwrap();
+        assert_eq!(
+            run_ids(tmp.path(), 20),
+            [
+                "20261224-old-file",
+                "20261223-b",
+                "20261223-a",
+                "20261223-z-empty"
+            ]
+        );
     }
 
     #[test]
@@ -1218,7 +1280,9 @@ mod tests {
         std::fs::write(dir.join("DIRECTION.md"), &text).unwrap();
         match read_driver_run(&dir) {
             Err(FrontmatterError::Io { detail }) => {
-                assert!(detail.contains("larger than"), "{detail}");
+                assert!(detail.contains("larger than 1 MiB"), "{detail}");
+                let path = dir.join("DIRECTION.md").display().to_string();
+                assert_eq!(detail.matches(&path).count(), 1, "{detail}");
             }
             other => panic!("expected an Io refusal, got {other:?}"),
         }
@@ -1227,6 +1291,25 @@ mod tests {
         let pad = DIRECTION_READ_MAX_BYTES as usize - ok.len();
         std::fs::write(dir.join("DIRECTION.md"), format!("{ok}{}", "x".repeat(pad))).unwrap();
         assert!(read_driver_run(&dir).is_ok());
+    }
+
+    #[test]
+    fn a_direction_that_is_not_utf8_is_an_unreadable_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_run(tmp.path(), "20261019-bytes");
+        let path = tmp
+            .path()
+            .join(DRIVER_RUNS_REL)
+            .join("20261019-bytes/DIRECTION.md");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.push(0xff);
+        std::fs::write(&path, bytes).unwrap();
+        let rows = list_driver_runs(tmp.path(), 20);
+        assert!(
+            matches!(rows[0].1, Err(FrontmatterError::Io { .. })),
+            "{:?}",
+            rows[0].1
+        );
     }
 
     #[test]

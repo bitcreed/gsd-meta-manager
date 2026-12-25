@@ -311,6 +311,7 @@ fn sandbox_isolates_host_credentials_and_services() {
             HomeBind::Ro(p) => ("ro", p),
             HomeBind::Overlay(p) => ("overlay", p),
             HomeBind::Tmpfs { path, .. } => ("tmpfs", path),
+            HomeBind::Symlink { path, .. } => ("symlink", path),
         };
         println!(
             "LIVE allowlist {tag} ~/{}",
@@ -357,11 +358,7 @@ fn sandbox_isolates_host_credentials_and_services() {
         host_env.retain(|(k, _)| k != key);
         host_env.push((key.into(), value.into()));
     }
-    let mut path = config_dir.join("bin").into_os_string();
-    if let Some(host_path) = std::env::var_os("PATH") {
-        path.push(":");
-        path.push(host_path);
-    }
+    let path = home_setup.child_path(&config_dir.join("bin"), std::env::var_os("PATH").as_deref());
     let env = child_env(
         host_env,
         &[

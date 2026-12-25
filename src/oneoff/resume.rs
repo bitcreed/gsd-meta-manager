@@ -77,9 +77,9 @@ pub fn resume_mode(view: &OneoffView, from: Option<ResumeFrom>) -> Result<Resume
 }
 
 /// Why the run cannot be resumed as an agent session, if it cannot (pure, C-12, I-18,
-/// I-19). `successor_blocks`: the run named by `resumed_by` still exists and did not fail
-/// its resume merge (a failed resume never strands its predecessor).
-pub fn resume_refusal(view: &OneoffView, successor_blocks: bool) -> Result<(), String> {
+/// I-19). A run that was resumed before is refused only while its successor stands for it
+/// ([`OneoffView::successor_blocks`]): a failed resume never strands its predecessor.
+pub fn resume_refusal(view: &OneoffView) -> Result<(), String> {
     let record = &view.record;
     if view.live.may_be_live() {
         return Err("the run is still live; stop or pause it first".to_owned());
@@ -118,7 +118,7 @@ pub fn resume_refusal(view: &OneoffView, successor_blocks: bool) -> Result<(), S
                 .to_owned(),
         );
     }
-    if let (Some(id), true) = (&record.resumed_by, successor_blocks) {
+    if let (Some(id), true) = (&record.resumed_by, view.successor_blocks) {
         return Err(format!("the run was already resumed as {id}"));
     }
     Ok(())
@@ -161,7 +161,7 @@ pub fn key_plan(view: &OneoffView) -> KeyPlan {
             KeyPlan::RetryLanding
         };
     }
-    match resume_refusal(view, view.record.resumed_by.is_some()) {
+    match resume_refusal(view) {
         Ok(()) => KeyPlan::Resume,
         Err(why) => KeyPlan::Refused(why),
     }
@@ -177,7 +177,7 @@ mod io {
     use super::super::land::{self, take_land_lock, LandOptions};
     use super::super::launch::{claim_new_run, run_detached, run_foreground, OneoffOptions};
     use super::super::store::{
-        project_dir_for, read_view, resolve_run, write_record, OneoffView, RunPick,
+        load_view, project_dir_for, read_view, resolve_run, write_record, RunPick,
     };
     use super::super::stream::spend_of_file;
     use super::super::STREAM_FILE;
@@ -197,22 +197,6 @@ mod io {
         },
         /// The run's paused landing was retried; this is its result text.
         Landing { run_id: String, message: String },
-    }
-
-    /// Whether the run `old.resumed_by` names still blocks another resume: its dir exists
-    /// and it did not fail its resume merge (I-18).
-    fn successor_blocks(project_dir: &Path, old: &OneoffView) -> bool {
-        let Some(id) = &old.record.resumed_by else {
-            return false;
-        };
-        match read_view(project_dir, id) {
-            None => false,
-            Some(successor) => successor
-                .record
-                .resume_merge
-                .as_ref()
-                .is_none_or(|m| m.failure.is_none()),
-        }
     }
 
     /// Resume `run_id` of `project` (the one run picked like every other verb does when
@@ -259,12 +243,11 @@ mod io {
                     // Under the old run's land lock: no landing, discard or second resume
                     // can interleave.
                     let _lock = take_land_lock(&picked.run_dir, &old_id)?;
-                    let mut old = read_view(&project_dir, &old_id)
-                        .ok_or_else(|| format!("no one-off run {old_id} for this project"))?;
+                    let mut old = load_view(&project_dir, &old_id).map_err(|pick| pick.detail())?;
                     // The land lock is ours: a landing in progress would have kept us
                     // from taking it, so what the view reads as "landing" is this lock.
                     old.landing = false;
-                    resume_refusal(&old, successor_blocks(&project_dir, &old))?;
+                    resume_refusal(&old)?;
                     if from == ResumeFrom::Master
                         && !matches!(
                             crate::launcher::push::current_branch_and_sha(&project),
@@ -377,7 +360,7 @@ mod tests {
             "t".to_owned(),
             "main".to_owned(),
         ));
-        let why = resume_refusal(&v, false).unwrap_err();
+        let why = resume_refusal(&v).unwrap_err();
         assert!(why.contains("already merged"), "{why}");
     }
 
@@ -388,26 +371,25 @@ mod tests {
             AgentOutcome::Stopped,
             AgentOutcome::Killed,
         ] {
-            assert!(resume_refusal(&view(outcome), false).is_ok());
+            assert!(resume_refusal(&view(outcome)).is_ok());
         }
         // A zero-commit pause resumes from its base.
         let mut empty = view(AgentOutcome::Paused);
         empty.record.commits = Some(0);
         empty.record.tracked_branch = None;
         empty.record.tracking_note = Some("the run made no commits; no branch tracked".to_owned());
-        assert!(resume_refusal(&empty, false).is_ok());
+        assert!(resume_refusal(&empty).is_ok());
     }
 
     #[test]
     fn each_refusal_has_its_own_reason() {
-        let cases: Vec<(OneoffView, bool, &str)> = vec![
+        let cases: Vec<(OneoffView, &str)> = vec![
             (
                 {
                     let mut v = view(AgentOutcome::Paused);
                     v.live = LiveState::Running;
                     v
                 },
-                false,
                 "still live",
             ),
             (
@@ -416,7 +398,6 @@ mod tests {
                     v.landing = true;
                     v
                 },
-                false,
                 "landing",
             ),
             (
@@ -428,18 +409,16 @@ mod tests {
                     });
                     v
                 },
-                false,
                 "already merged",
             ),
-            (view(AgentOutcome::Finished), false, "finished on its own"),
-            (view(AgentOutcome::TimedOut), false, "finished on its own"),
+            (view(AgentOutcome::Finished), "finished on its own"),
+            (view(AgentOutcome::TimedOut), "finished on its own"),
             (
                 {
                     let mut v = view(AgentOutcome::Paused);
                     v.record.head = None;
                     v
                 },
-                false,
                 "no recorded head",
             ),
             (
@@ -448,27 +427,26 @@ mod tests {
                     v.record.tracked_branch = None;
                     v
                 },
-                false,
                 "not in the project",
             ),
             (
                 {
                     let mut v = view(AgentOutcome::Paused);
                     v.record.resumed_by = Some("oneoff-y".to_owned());
+                    v.successor_blocks = true;
                     v
                 },
-                true,
                 "already resumed as oneoff-y",
             ),
         ];
-        for (view, blocks, needle) in cases {
-            let why = resume_refusal(&view, blocks).unwrap_err();
+        for (view, needle) in cases {
+            let why = resume_refusal(&view).unwrap_err();
             assert!(why.contains(needle), "{needle}: {why}");
         }
         // A successor that failed its merge (or is gone) does not block.
         let mut v = view(AgentOutcome::Paused);
         v.record.resumed_by = Some("oneoff-y".to_owned());
-        assert!(resume_refusal(&v, false).is_ok());
+        assert!(resume_refusal(&v).is_ok());
     }
 
     #[test]
@@ -476,15 +454,15 @@ mod tests {
         let crashed = || AgentOutcome::Crashed {
             detail: "the launcher died".to_owned(),
         };
-        assert_eq!(resume_refusal(&view(crashed()), false), Ok(()));
+        assert_eq!(resume_refusal(&view(crashed())), Ok(()));
         // Its work must be in the project, as for any other resumable run.
         let mut untracked = view(crashed());
         untracked.record.tracked_branch = None;
-        assert!(resume_refusal(&untracked, false)
+        assert!(resume_refusal(&untracked)
             .unwrap_err()
             .contains("not in the project"));
         // A run that finished on its own still says so.
-        assert!(resume_refusal(&view(AgentOutcome::Finished), false)
+        assert!(resume_refusal(&view(AgentOutcome::Finished))
             .unwrap_err()
             .contains("finished on its own"));
     }
@@ -532,5 +510,65 @@ mod tests {
             key_plan(&view(AgentOutcome::Finished)),
             KeyPlan::Refused(_)
         ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_key_plan_asks_whether_the_successor_still_stands_for_the_run() {
+        use crate::oneoff::store::{read_view, write_record, RecordStatus, ResumeMerge, RunRecord};
+
+        const OLD: &str = "oneoff-20261103-100000";
+        const NEXT: &str = "oneoff-20261103-110000";
+        let root = tempfile::TempDir::new().unwrap();
+        let next_dir = root.path().join(NEXT);
+        let mut old = view(AgentOutcome::Paused).record;
+        old.run_id = OLD.to_owned();
+        old.resumed_by = Some(NEXT.to_owned());
+        std::fs::create_dir(root.path().join(OLD)).unwrap();
+        write_record(&root.path().join(OLD), &old).unwrap();
+        let plan = || key_plan(&read_view(root.path(), OLD).unwrap());
+        let refused = |what: &str| match plan() {
+            KeyPlan::Refused(why) => assert!(why.contains("already resumed"), "{what}: {why}"),
+            other => panic!("{what}: {other:?}"),
+        };
+
+        assert_eq!(plan(), KeyPlan::Resume, "the successor is gone");
+        std::fs::create_dir(&next_dir).unwrap();
+        refused("the successor has not written its record yet");
+        std::fs::write(next_dir.join("run.json"), "{").unwrap();
+        refused("the successor's record is unreadable");
+
+        let mut base = view(AgentOutcome::Failed {
+            detail: "launcher: no clone".to_owned(),
+        })
+        .record;
+        base.run_id = NEXT.to_owned();
+        base.resumed_from = Some(OLD.to_owned());
+        let with = |change: &dyn Fn(&mut RunRecord)| {
+            let mut next = base.clone();
+            change(&mut next);
+            write_record(&next_dir, &next).unwrap();
+        };
+        with(&|next| {
+            next.status = RecordStatus::Running;
+            next.outcome = None;
+            next.head = None;
+        });
+        refused("the successor is live");
+        with(&|_| {});
+        refused("the successor finished with a head");
+        with(&|next| next.head = None);
+        assert_eq!(plan(), KeyPlan::Resume, "it ended without a head");
+        with(&|next| {
+            next.resume_merge = Some(ResumeMerge {
+                how: None,
+                branch: "main".to_owned(),
+                merge_sha: None,
+                conflicted: Vec::new(),
+                attempts: Vec::new(),
+                failure: Some("unresolved".to_owned()),
+            });
+        });
+        assert_eq!(plan(), KeyPlan::Resume, "it failed its resume merge");
     }
 }

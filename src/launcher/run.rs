@@ -127,8 +127,10 @@ const CHILD_EXIT_WAIT: Duration = Duration::from_secs(5);
 /// How often the monitor loop looks at the child between ticks.
 const CHILD_POLL: Duration = Duration::from_millis(100);
 
-/// How long [`launch_detached`] waits for the daemon to hold the run lock.
-pub(crate) const DETACH_BUDGET: Duration = Duration::from_secs(10);
+/// How long [`launch_detached`] waits for the daemon to hold the run lock. The daemon
+/// probes the host first, so this is longer than its slowest probe may take.
+pub(crate) const DETACH_BUDGET: Duration = Duration::from_secs(30);
+const _: () = assert!(DETACH_BUDGET.as_secs() > super::host::CLAUDE_BUDGET.as_secs());
 
 /// How often [`launch_detached`] looks at the daemon while it waits.
 pub(crate) const DETACH_POLL: Duration = Duration::from_millis(100);
@@ -737,6 +739,9 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
     if matches!(posture, Posture::BwrapScope) {
         if let Some(notice) = home_setup.dangling_notice(&home) {
             eprintln!("{notice}");
+        }
+        if let Some(notice) = home_setup.hidden_notice() {
+            eprintln!("driver launch: {notice}");
         }
     }
     let seeded = seed(&SeedSpec {
@@ -1609,11 +1614,13 @@ fn supervise(
         Posture::Degraded { .. } => driver_argv,
     };
 
-    let mut path = ctx.config_dir.join("bin").into_os_string();
-    if let Some(host_path) = std::env::var_os("PATH") {
-        path.push(":");
-        path.push(host_path);
+    let host_path = std::env::var_os("PATH");
+    let path = match ctx.posture {
+        Posture::BwrapScope => ctx.home_setup.clone(),
+        // Nothing is hidden from a degraded driver.
+        Posture::Degraded { .. } => HomeSetup::default(),
     }
+    .child_path(&ctx.config_dir.join("bin"), host_path.as_deref());
     let mut sets: Vec<(&str, std::ffi::OsString)> = vec![
         ("CLAUDE_CONFIG_DIR", ctx.config_dir.clone().into_os_string()),
         ("DRIVERCTL_SOCK", ctx.sock.clone().into_os_string()),

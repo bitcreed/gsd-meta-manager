@@ -266,6 +266,13 @@ const RUN_STATE_FIELDS: [&str; 18] = [
 /// The `state.json` key holding the last push of the run (28-08, D-24).
 pub const EXTRA_PUSH: &str = "push";
 
+/// How the status reason of a run starts that a push refusal parked.
+pub const PUSH_REFUSED_PREFIX: &str = "push-refused:";
+
+/// The `state.json` key holding `{status, status_reason}` from before a push refusal
+/// parked the run. Written and removed by the store alone.
+const EXTRA_BEFORE_PUSH_PARK: &str = "status_before_push_refusal";
+
 /// What the launcher's push step records about a push (`state.json` `push`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushRecord {
@@ -279,6 +286,9 @@ pub struct PushRecord {
     pub outcome: String,
     /// The pull request the push step opened for this push, if any.
     pub pr: Option<String>,
+    /// What the credential scans left unread, by count; `None` when they read
+    /// everything.
+    pub not_scanned: Option<String>,
 }
 
 /// The 28.1 posture a launch records right after [`RunStore::begin_launch`] (D-26,
@@ -957,6 +967,7 @@ impl RunStore {
         next.recovered_this_launch.clear();
         next.status = RunStatus::Running;
         next.status_reason = None;
+        next.extra.remove(EXTRA_BEFORE_PUSH_PARK);
         next.caps.dispatches.limit = spec.limits.dispatches;
         next.caps.wall_clock_min.limit = spec.limits.wall_clock_min;
         next.caps.gap_rounds.limit = spec.limits.gap_rounds;
@@ -1595,14 +1606,17 @@ impl RunStore {
         self.commit(next, &[], Regen::HeartbeatOnly)
     }
 
-    /// Record a push (28-08, D-24): `state.json` `push = {at, dest, sha, outcome[, pr]}`
-    /// replaces any earlier record, and `RUN | push | dest=<dest> | sha=<short> |
-    /// outcome=<outcome>` is logged.
+    /// Record a push (28-08, D-24): `state.json` `push = {at, dest, sha, outcome[, pr]
+    /// [, not_scanned]}` replaces any earlier record, and `RUN | push | dest=<dest> |
+    /// sha=<short> | outcome=<outcome>[ | not_scanned=<counts>]` is logged. A run that
+    /// an earlier push refusal parked gets its status back
+    /// ([`lift_push_park`](Self::lift_push_park)).
     ///
     /// Launcher-side only; no op, event or argument reaches this from the socket.
     pub fn record_push(&mut self, record: &PushRecord) -> Result<(), StoreError> {
         let mut next = self.state.clone();
         next.extra.insert(EXTRA_PUSH.to_owned(), push_value(record));
+        restore_before_push_park(&mut next);
         let short: String = record.sha.chars().take(12).collect();
         let entry = LogEntry::run(
             "push",
@@ -1610,6 +1624,10 @@ impl RunStore {
                 ("dest", Some(header_safe(&record.dest))),
                 ("sha", Some(header_safe(&short))),
                 ("outcome", Some(header_safe(&record.outcome))),
+                (
+                    "not_scanned",
+                    record.not_scanned.as_deref().map(header_safe),
+                ),
             ],
         );
         self.commit(next, &[entry], Regen::Always)
@@ -1635,6 +1653,10 @@ impl RunStore {
     /// [`set_terminal`](Self::set_terminal), which keeps a driver `RUN end`: a run
     /// whose work was held back must not keep reading as plainly finished.
     ///
+    /// The status and reason from before are kept for
+    /// [`lift_push_park`](Self::lift_push_park); of several refusals in a row, those
+    /// from before the first.
+    ///
     /// Writes no LOG line (the caller logs the refusal with its own fields).
     /// Launcher-side only.
     pub fn park_after_push(&mut self, reason: &str) -> Result<(), StoreError> {
@@ -1647,8 +1669,25 @@ impl RunStore {
             }
         });
         let mut next = self.state.clone();
+        if !parked_by_push(&next) {
+            next.extra.insert(
+                EXTRA_BEFORE_PUSH_PARK.to_owned(),
+                json!({"status": next.status.as_str(), "status_reason": next.status_reason}),
+            );
+        }
         next.status = RunStatus::Parked;
         next.status_reason = Some(reason);
+        self.commit(next, &[], Regen::Always)
+    }
+
+    /// Give a run that a push refusal parked the status and reason it had before, once
+    /// the push step got past its checks. Writes nothing for any other run, nor for one
+    /// parked by a version that did not keep the earlier status. Launcher-side only.
+    pub fn lift_push_park(&mut self) -> Result<(), StoreError> {
+        let mut next = self.state.clone();
+        if !restore_before_push_park(&mut next) {
+            return Ok(());
+        }
         self.commit(next, &[], Regen::Always)
     }
 
@@ -1667,6 +1706,38 @@ impl RunStore {
     }
 }
 
+/// Whether a push refusal parked the run.
+fn parked_by_push(state: &RunState) -> bool {
+    state.status == RunStatus::Parked
+        && state
+            .status_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with(PUSH_REFUSED_PREFIX))
+}
+
+/// Undo [`RunStore::park_after_push`] on `next`. `false` when there is nothing to undo.
+/// Only a finished run is ever pushed, so any other earlier status is not believed.
+fn restore_before_push_park(next: &mut RunState) -> bool {
+    if !parked_by_push(next) {
+        return false;
+    }
+    let Some(before) = next.extra.get(EXTRA_BEFORE_PUSH_PARK) else {
+        return false;
+    };
+    let text = |key: &str| before.get(key).and_then(Value::as_str).map(str::to_owned);
+    let status = RunStatus::from_word(&text("status").unwrap_or_default());
+    if !matches!(
+        status,
+        RunStatus::Done | RunStatus::Parked | RunStatus::Stopped
+    ) {
+        return false;
+    }
+    next.status_reason = text("status_reason");
+    next.status = status;
+    next.extra.remove(EXTRA_BEFORE_PUSH_PARK);
+    true
+}
+
 /// A [`PushRecord`] as the `push` object of `state.json`.
 fn push_value(record: &PushRecord) -> Value {
     let mut object = Map::new();
@@ -1676,6 +1747,9 @@ fn push_value(record: &PushRecord) -> Value {
     object.insert("outcome".to_owned(), json!(record.outcome));
     if let Some(pr) = &record.pr {
         object.insert("pr".to_owned(), json!(pr));
+    }
+    if let Some(not_scanned) = &record.not_scanned {
+        object.insert("not_scanned".to_owned(), json!(not_scanned));
     }
     Value::Object(object)
 }
@@ -1867,6 +1941,88 @@ mod tests {
         )
         .unwrap();
         (run_dir, lock)
+    }
+
+    fn finished(dir: &Path) -> RunStore {
+        let mut store = open(dir);
+        store.begin_launch(LaunchSpec::default()).unwrap();
+        store.state.status = RunStatus::Done;
+        store.state.status_reason = Some("all-done".to_owned());
+        store
+    }
+
+    fn a_push() -> PushRecord {
+        PushRecord {
+            at: "2026-12-23T00:00:00Z".to_owned(),
+            dest: "refs/heads/gsd-auto/p/r28".to_owned(),
+            sha: "a".repeat(40),
+            outcome: "pushed".to_owned(),
+            pr: None,
+            not_scanned: None,
+        }
+    }
+
+    #[test]
+    fn a_push_park_is_lifted_to_the_status_before_the_first_refusal() {
+        for by_push in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = finished(dir.path());
+            store
+                .park_after_push("push-refused:planted_git_config")
+                .unwrap();
+            store
+                .park_after_push("push-refused:secret_detected")
+                .unwrap();
+            assert_eq!(store.state().status, RunStatus::Parked);
+            assert_eq!(
+                store.state().status_reason.as_deref(),
+                Some("push-refused:secret_detected")
+            );
+            if by_push {
+                store.record_push(&a_push()).unwrap();
+            } else {
+                store.lift_push_park().unwrap();
+            }
+            assert_eq!(store.state().status, RunStatus::Done, "{by_push}");
+            assert_eq!(store.state().status_reason.as_deref(), Some("all-done"));
+            assert!(!store.state().extra.contains_key(EXTRA_BEFORE_PUSH_PARK));
+        }
+    }
+
+    #[test]
+    fn a_push_park_without_a_usable_earlier_status_stays() {
+        for before in [None, Some(json!({"status": "polishing"})), Some(json!(1))] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = finished(dir.path());
+            // As an older version left it, then with a word this build does not know.
+            store.state.status = RunStatus::Parked;
+            store.state.status_reason = Some("push-refused:secret_detected".to_owned());
+            if let Some(before) = &before {
+                store
+                    .state
+                    .extra
+                    .insert(EXTRA_BEFORE_PUSH_PARK.to_owned(), before.clone());
+            }
+            store.lift_push_park().unwrap();
+            store.record_push(&a_push()).unwrap();
+            assert_eq!(store.state().status, RunStatus::Parked, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn a_push_park_is_forgotten_by_the_next_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = finished(dir.path());
+        store
+            .park_after_push("push-refused:secret_detected")
+            .unwrap();
+        store.begin_launch(LaunchSpec::default()).unwrap();
+        assert!(!store.state().extra.contains_key(EXTRA_BEFORE_PUSH_PARK));
+        // A park of another kind is not a push's to lift.
+        store.state.status = RunStatus::Parked;
+        store.state.status_reason = Some("quota".to_owned());
+        store.record_push(&a_push()).unwrap();
+        assert_eq!(store.state().status, RunStatus::Parked);
     }
 
     fn valid_state_bytes() -> Vec<u8> {

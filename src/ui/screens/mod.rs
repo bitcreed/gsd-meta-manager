@@ -1026,6 +1026,9 @@ pub struct ProjectViewCache {
     /// metrics the last render recorded.
     pub backlog_scroll: u16,
     pub git_entries: Vec<GitLogEntry>,
+    /// Why the last load of the log failed. `None` after a load that succeeded and while
+    /// one runs.
+    pub git_error: Option<crate::text::Untrusted>,
     pub git_selected: usize,
     pub git_planning_only: bool,
     /// The selected commit's message AND file stat — **and its presence IS
@@ -1132,6 +1135,13 @@ pub struct ProjectViewCache {
     /// `defaults_config` for display and editable via the `g` scope switch
     /// (`d` is its alias; quick 260927-t3s D-01, I-2).
     pub defaults_user_config: Option<crate::state_reader::config_json::GsdConfig>,
+    /// Why the project's `config.json` could not be used at the last load: it reads on
+    /// from the file's name. `None` when it was loaded or does not exist. Both reasons
+    /// hold only our own words, positions and the operating system's error text, never
+    /// file content, because these files can hold API keys.
+    pub defaults_config_error: Option<String>,
+    /// The same for the global defaults file.
+    pub defaults_user_config_error: Option<String>,
     /// The global-defaults file resolved at Config arrival and on `r`
     /// (`~/.gsd/defaults.json` in production). The Config tab reads it and
     /// writes to it, so the file that was loaded is the file that gets
@@ -1277,7 +1287,7 @@ pub struct ProjectViewCache {
     pub new_run_status: Option<driver_launch::NewRunStatus>,
     /// The pending todos the one-off picker lists (quick 261103-f5y): `None` while
     /// the listing is in flight, filled by `Action::OneoffTodosListed`.
-    pub oneoff_todos: Option<Result<Vec<crate::oneoff::todos::PendingTodo>, String>>,
+    pub oneoff_todos: Option<Result<crate::oneoff::todos::PendingTodos, String>>,
     /// The project's newest one-off runs, newest first, read by the Driver tab's
     /// slow-tick refresh (`Action::OneoffStatusRefreshed`). Empty when the project has
     /// none (quick 261103-hx7, C-27).

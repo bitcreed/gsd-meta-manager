@@ -16,8 +16,9 @@
 //!   reader, D-C11), capped at [`REVIEW_READ_CAP`] bytes;
 //! * the entry NAMES of that phase's directory in the main worktree, the project's or a
 //!   workstream's;
-//! * commit subjects, through [`git_ops::log_subjects`] only — whose range is
-//!   `HEAD` or `<hex>..HEAD` and is refused otherwise (D-B02).
+//! * commit subjects, through [`git_ops::worktree_log_subjects`] for a fixer's worktree
+//!   and [`git_ops::log_subjects`] for the main one — whose range is `HEAD` or
+//!   `<hex>..HEAD` and is refused otherwise (D-B02).
 //!
 //! It runs only while a running (Live or Idle) fixer exists — a run whose
 //! fixers have all finished or aged out is over (CR-01) — and it writes
@@ -344,9 +345,12 @@ pub fn estimate(
     let own_subjects: Vec<Vec<String>> = fixers
         .iter()
         .map(|row| match base_sha {
-            Some(base) if !row.prunable => {
-                git_ops::log_subjects(&row.path, &format!("{base}..HEAD"), FIXER_SUBJECTS)
-            }
+            Some(base) if !row.prunable => git_ops::worktree_log_subjects(
+                project_root,
+                &row.path,
+                &format!("{base}..HEAD"),
+                FIXER_SUBJECTS,
+            ),
             _ => Vec::new(),
         })
         .collect();

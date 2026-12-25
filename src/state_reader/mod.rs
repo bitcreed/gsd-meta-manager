@@ -181,8 +181,9 @@ pub struct ProjectState {
     /// by the owner inbox's legacy handoff record (quick task 261201-89h,
     /// I-89h-7).
     pub legacy_handoff_stale: bool,
-    /// True when `.planning/async-jobs/` holds at least one `*.json` manifest —
-    /// the phase is legitimately waiting on an external job (not stuck).
+    /// True when `.planning/async-jobs/` holds at least one `*.json` manifest whose plan
+    /// has no SUMMARY yet — the phase is legitimately waiting on an external job (not
+    /// stuck).
     pub external_job_waiting: bool,
     /// Filesystem root of the project (the directory containing `.planning/`).
     pub project_root: PathBuf,
@@ -519,9 +520,13 @@ impl ProjectState {
     /// band rule: with an active roadmap milestone, a phase in it or in no
     /// milestone at all; with none, a phase in no milestone (the synthetic /
     /// unbanded phases — every phase, in a roadmap without milestones).
+    ///
+    /// Asked about live phases, so the milestone is looked up from the active
+    /// one on ([`roadmap_md::live_milestone_index_of`]).
     pub fn in_current_milestone(&self, phase_id: &str) -> bool {
-        let own = roadmap_md::milestone_index_of(&self.milestones, phase_id);
-        match roadmap_md::active_milestone_index(&self.milestones, &self.milestone) {
+        let active = roadmap_md::active_milestone_index(&self.milestones, &self.milestone);
+        let own = roadmap_md::live_milestone_index_of(&self.milestones, active, phase_id);
+        match active {
             Some(active) => own.is_none() || own == Some(active),
             None => own.is_none(),
         }
@@ -956,7 +961,7 @@ fn detect_handoff(
 
     // Try HANDOFF.md
     let md_path = planning_dir.join("HANDOFF.md");
-    if let Ok(content) = std::fs::read_to_string(&md_path) {
+    if let Ok(content) = disk_status::read_text_file(&md_path) {
         if !content.trim().is_empty() {
             // Extract first non-empty line after any # heading line, or first
             // non-empty line. A file of only headings has no context.
@@ -1080,7 +1085,7 @@ pub(crate) fn phase_id_convention(planning_dir: &Path) -> phase_num::PhaseIdConv
 /// Logs nothing: a config value can be a secret (T-jnf-03).
 pub(crate) fn phase_identity_config(planning_dir: &Path) -> phase_identity::IdentityConfig {
     fn read(dir: &Path) -> Option<serde_json::Value> {
-        let raw = std::fs::read_to_string(dir.join("config.json")).ok()?;
+        let raw = disk_status::read_text_file(dir.join("config.json")).ok()?;
         serde_json::from_str(&raw).ok()
     }
     fn string(config: &Option<serde_json::Value>, key: &str) -> Option<String> {
@@ -1170,9 +1175,10 @@ pub fn parse_project_state_with(
 
     // G10: a non-empty project-root continue-here marker. Content check, not
     // existence check, on `detect_handoff`'s precedent.
-    state.continue_here_present = std::fs::read_to_string(planning_dir.join(".continue-here.md"))
-        .map(|content| !content.trim().is_empty())
-        .unwrap_or(false);
+    state.continue_here_present =
+        disk_status::read_text_file(planning_dir.join(".continue-here.md"))
+            .map(|content| !content.trim().is_empty())
+            .unwrap_or(false);
 
     // G0: a pause the launched session would own (gsd-core #6431, narrowed to
     // the caller's own handoff by #6797 in v1.24.0). STATE.md's `paused_at` was
@@ -1181,8 +1187,6 @@ pub fn parse_project_state_with(
     // keyed `HANDOFF.<session_id>.json` / `HANDOFF.latest.<role_id>.json` belong
     // to other sessions and are not read here (the dashboard's `paused` reads
     // them since quick task 261201-89h; `pause_recorded` stays the router's).
-    // Read through the hardened reader: a FIFO or oversized file must not park or
-    // balloon the `inbox`/`status` parse of a project the user does not own (WR-02).
     if disk_status::read_text_file(planning_dir.join("HANDOFF.json"))
         .is_ok_and(|content| legacy_handoff_is_a_new_sessions_pause(&content))
     {
@@ -1249,43 +1253,25 @@ pub fn parse_project_state_with(
     for phase in &state.phases {
         let inference =
             disk_status::infer_phase_status_in(&listings, &phase.number, &state.identity);
-        // Track the first phase whose IMPLEMENTATION is not finished as the
-        // current phase status.
-        //
-        // **`< Executed`, and the threshold is a decision rather than an
-        // inheritance (WR-04).** This condition read `!= Complete` until Phase
-        // 20 made `Complete` a conjunction (implementation AND verification
-        // passed) and inserted `Executed` beneath it. That silently moved the
-        // threshold: every phase awaiting verification now reads `Executed`, so
-        // the loop stopped at the first *unverified* phase instead of the first
-        // *unexecuted* one, and this repository's own dashboard cell moved from
-        // phase 20 to phase 19.
-        //
-        // The frontier is implementation, and the reason is what this value
-        // feeds: the dashboard row's compact D-R-P-E-V cell
-        // (`ui/screens/normal.rs`) sits beside a phase LABEL taken from
-        // STATE.md's `current_phase`, which GSD advances on execution. A cell
-        // describing a different phase from the one its own row names is worse
-        // than a cell that omits something. The verification gate is not lost by
-        // this choice — it surfaces through the needs-human badge (D-24) and,
-        // for the driver, through the DRIVE-05 gate set, both of which read the
-        // per-phase inference directly rather than this summary.
-        //
-        // Written against the `Ord` Phase 20 added, so the next variant inserted
-        // below `Executed` is included automatically and one inserted above it
-        // is not — which is the behaviour a threshold wants and the reason this
-        // is a comparison rather than a list of variants.
-        if current_phase_inference.is_none()
-            && inference.status < disk_status::DiskStatus::Executed
-            && in_frontier_scope(&state.identity, &phase.number)
-        {
-            current_phase_inference = Some(inference.clone());
-            current_phase_number = frontier_number(&state.identity, &phase.number);
-            current_phase_id = frontier_id(&state.identity, &phase.number);
-        }
         state
             .phase_disk_statuses
             .insert(phase.number.clone(), inference);
+        // The current phase is the first one whose IMPLEMENTATION is not finished. The
+        // threshold and the ROADMAP checkbox that stands in for a missing directory live
+        // in `phase_is_done`.
+        //
+        // Implementation, not verification: the dashboard draws this phase's D-R-P-E-V
+        // cell beside STATE.md's `current_phase`, which GSD advances on execution. The
+        // needs-human badge and the driver's gates read the verification from the
+        // per-phase inference.
+        if current_phase_inference.is_none()
+            && in_frontier_scope(&state.identity, &phase.number)
+            && !phase_is_done(&phase.number, phase.completed, &state.phase_disk_statuses)
+        {
+            current_phase_inference = state.phase_disk_statuses.get(&phase.number).cloned();
+            current_phase_number = frontier_number(&state.identity, &phase.number);
+            current_phase_id = frontier_id(&state.identity, &phase.number);
+        }
     }
     // If every phase is implemented, use the last phase's status — including
     // when some of them are still awaiting verification, which is the same
@@ -1398,7 +1384,7 @@ pub fn parse_project_state_with(
 
     // Detect async external jobs (a phase waiting on an external job is
     // legitimately blocked, not stuck).
-    state.external_job_waiting = detect_async_jobs(planning_dir);
+    state.external_job_waiting = detect_async_jobs(planning_dir, &listings);
 
     // Load parallel workstreams (GSD 1.8.0). Recursion guard: skip when this
     // planning dir is itself a workstream (immediate parent named `workstreams`),
@@ -1416,19 +1402,34 @@ pub fn parse_project_state_with(
     state
 }
 
-/// Returns true when `.planning/async-jobs/` contains at least one `*.json`
-/// manifest. GSD 1.8.0 writes `.planning/async-jobs/<job>.json` for a phase
-/// waiting on an external (long-running) job.
-fn detect_async_jobs(planning_dir: &Path) -> bool {
-    let dir = planning_dir.join("async-jobs");
-    std::fs::read_dir(&dir)
-        .map(|entries| {
-            entries.filter_map(|e| e.ok()).any(|e| {
-                e.file_type().map(|t| t.is_file()).unwrap_or(false)
-                    && e.path().extension().and_then(|x| x.to_str()) == Some("json")
-            })
-        })
-        .unwrap_or(false)
+/// Whether `.planning/async-jobs/` holds a `*.json` manifest of a job that a phase still
+/// waits for. GSD writes one `<job>.json` per external (long-running) job, closes the plan
+/// with its SUMMARY and leaves the manifest in place, so a manifest whose plan has a
+/// SUMMARY no longer counts. Every other one does, an unreadable one included.
+fn detect_async_jobs(planning_dir: &Path, listings: &disk_status::PhaseListings) -> bool {
+    let Ok(entries) = std::fs::read_dir(planning_dir.join("async-jobs")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        entry.file_type().is_ok_and(|kind| kind.is_file())
+            && path.extension().is_some_and(|ext| ext == "json")
+            && !job_plan_is_closed(&path, listings)
+    })
+}
+
+/// Whether the plan named by the job manifest at `path` has its SUMMARY in a phase
+/// directory. `plan_id` is compared exactly, as gsd-core does. One that could name a file
+/// elsewhere is not looked up.
+fn job_plan_is_closed(path: &Path, listings: &disk_status::PhaseListings) -> bool {
+    let manifest = disk_status::read_text_file(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    manifest
+        .as_ref()
+        .and_then(|manifest| manifest.get("plan_id")?.as_str())
+        .filter(|id| !id.is_empty() && !id.contains(['/', '\\']))
+        .is_some_and(|id| listings.any_dir_holds(&format!("{id}-SUMMARY.md")))
 }
 
 /// Count the backlog items in `.planning/phases/`.
@@ -1952,6 +1953,77 @@ mod tests {
         assert!(!state.paused);
     }
 
+    /// The parse reads projects that belong to somebody else, so no file name in one may
+    /// park it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_under_any_name_the_parse_reads_does_not_block_it() {
+        use crate::state_reader::driver_frontmatter::fifo_test_support::{mkfifo, within_5s};
+        const STATE: (&str, &str) = ("STATE.md", "---\nstatus: executing\n---\n");
+        const ROADMAP: (&str, &str) = ("ROADMAP.md", "# Roadmap\n\n- [ ] **Phase 1: Alpha** - x\n");
+        const ITEM: &str = "999.1-idea";
+        for name in [
+            "STATE.md",
+            "ROADMAP.md",
+            "HANDOFF.md",
+            ".continue-here.md",
+            "config.json",
+            "QUEUE.md",
+            "meta-manager/QUEUE.md",
+            "active-workstream",
+            "workstreams/alpha/milestone.lock",
+            "phases/999.1-idea/notes.md",
+            "async-jobs/job.json",
+        ] {
+            println!("{name}");
+            let mut files = vec![STATE, ROADMAP, ("workstreams/alpha/STATE.md", STATE.1)];
+            files.retain(|(file, _)| *file != name);
+            let td = make_planning(&files);
+            let planning = td.path().join(".planning");
+            fs::create_dir_all(planning.join(name).parent().unwrap()).unwrap();
+            mkfifo(&planning.join(name));
+            within_5s(move || {
+                parse_project_state(&planning);
+                queue_md::load_queue(&planning);
+                backlog::parse_backlog_items(&planning);
+                backlog::load_backlog_content(&planning, ITEM);
+                backlog::backlog_dispatch_entry(&planning, ITEM);
+                backlog::backlog_edit_target(&planning, ITEM, None);
+            });
+        }
+
+        // A custom-naming project reads both documents for its identity too.
+        for name in ["STATE.md", "ROADMAP.md"] {
+            println!("custom naming, {name}");
+            let td = make_planning(&[("config.json", r#"{"phase_naming":"custom"}"#)]);
+            let planning = td.path().join(".planning");
+            mkfifo(&planning.join(name));
+            assert!(within_5s(move || {
+                phase_identity::IdentityContext::load(&planning).is_custom()
+            }));
+        }
+
+        println!("the defaults file");
+        let td = TempDir::new().unwrap();
+        let defaults = td.path().join("defaults.json");
+        mkfifo(&defaults);
+        assert!(within_5s(move || config_json::load_config_file(&defaults)).is_err());
+    }
+
+    #[test]
+    fn a_state_md_above_one_mib_still_loads() {
+        let state_md = format!("---\nstatus: executing\n---\n{}", "x".repeat((1 << 20) + 1));
+        let td = make_planning(&[("STATE.md", &state_md), (".continue-here.md", "resume\n")]);
+        let planning = td.path().join(".planning");
+        let state = parse_project_state(&planning);
+        assert_eq!(state.status, "executing");
+        assert!(state.continue_here_present);
+
+        let marker = fs::File::create(planning.join(".continue-here.md")).unwrap();
+        marker.set_len((1 << 20) + 1).unwrap();
+        assert!(!parse_project_state(&planning).continue_here_present);
+    }
+
     #[test]
     fn stale_handoff_json_timestamp_older_than_state_is_not_paused() {
         let td = make_planning(&[
@@ -2415,7 +2487,7 @@ mod tests {
             shipped,
             ["1", "2", "2.1", "3", "4", "5", "6", "07", "08", "9", "10", "11"]
         );
-        assert_eq!(state.current_phase_number, phase_num::PhaseNum::parse("12"));
+        assert_eq!(state.current_phase_number, phase_num::PhaseNum::parse("13"));
         for p in &state.shipped_phases {
             assert!(
                 !state.phase_disk_statuses.contains_key(&p.number),
@@ -2424,6 +2496,24 @@ mod tests {
             );
         }
         assert_eq!(state.phase_progress().total, 5);
+    }
+
+    #[test]
+    fn a_ticked_phase_without_a_directory_is_not_the_frontier() {
+        let td = make_planning(&[
+            ("STATE.md", "---\nstatus: executing\n---\n"),
+            (
+                "ROADMAP.md",
+                "# Roadmap\n\n- [x] **Phase 1: Alpha** - skipped\n- [ ] **Phase 2: Beta** - open\n",
+            ),
+            ("phases/02-beta/02-01-PLAN.md", "# Plan\n"),
+        ]);
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert_eq!(state.current_phase_number, phase_num::PhaseNum::parse("2"));
+        assert_eq!(
+            Some(state.active_phase_number()),
+            phase_num::PhaseNum::parse("2")
+        );
     }
 
     /// quick 260926-fi9 (T-fi9-03): after GSD's `--reset-phase-numbers`, an
@@ -2444,6 +2534,9 @@ mod tests {
         assert_eq!(state.shipped_phases.len(), 1);
         assert_eq!(state.shipped_phases[0].name, "Old One");
         assert!(state.shipped_phases[0].completed);
+        // Both milestones declare phase 1; the open one is the current one's.
+        assert!(state.in_current_milestone("1"));
+        assert_eq!(state.phase_progress(), PhaseProgress { done: 0, total: 1 });
     }
 
     /// A roadmap renumbered by GSD's `--reset-phase-numbers`: the shipped
@@ -2565,6 +2658,43 @@ mod tests {
         ]);
         let state = parse_project_state(&td.path().join(".planning"));
         assert!(state.external_job_waiting);
+    }
+
+    #[test]
+    fn a_job_whose_plan_has_its_summary_is_not_waited_for() {
+        const SUMMARY: &str = "phases/02-build/02-01-SUMMARY.md";
+        const ARCHIVED: &str = "milestones/v1.0-phases/02-build/02-01-SUMMARY.md";
+        const FINISHED: &str = r#"{"plan_id":"02-01","status":"done"}"#;
+        const OPEN: &str = r#"{"plan_id":"02-02"}"#;
+        let waiting = |summary: &str, manifests: &[&str]| {
+            let names: Vec<String> = (0..manifests.len())
+                .map(|i| format!("async-jobs/{i}.json"))
+                .collect();
+            let mut files = vec![
+                ("STATE.md", "---\nstatus: executing\n---\n"),
+                (summary, "# Summary\n"),
+            ];
+            files.extend(
+                names
+                    .iter()
+                    .map(String::as_str)
+                    .zip(manifests.iter().copied()),
+            );
+            let td = make_planning(&files);
+            parse_project_state(&td.path().join(".planning")).external_job_waiting
+        };
+
+        assert!(!waiting(SUMMARY, &[FINISHED]), "an active phase");
+        assert!(!waiting(ARCHIVED, &[FINISHED]), "an archived phase");
+        assert!(waiting(SUMMARY, &[OPEN]), "no SUMMARY of its plan");
+        assert!(waiting(SUMMARY, &[FINISHED, OPEN]), "one of two is open");
+        assert!(waiting(SUMMARY, &["not json"]), "not JSON");
+        assert!(waiting(SUMMARY, &["{}"]), "no plan_id");
+        assert!(waiting(SUMMARY, &[r#"{"plan_id":""}"#]), "an empty plan_id");
+        assert!(
+            waiting(SUMMARY, &[r#"{"plan_id":"../02-build/02-01"}"#]),
+            "a path separator"
+        );
     }
 
     #[test]
@@ -2770,6 +2900,8 @@ mod tests {
         ]);
         let state = parse_project_state(&td.path().join(".planning"));
         assert_eq!(state.phase_id_convention, LEGACY);
+        assert!(state.stale_handoff.is_some());
+        assert!(!state.paused);
     }
 
     #[test]

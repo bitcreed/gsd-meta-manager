@@ -25,8 +25,12 @@ A sandboxed launch (`bwrap` inside a `systemd-run --user --scope` unit) gives th
   read-only allowlist re-bound on top of it (the `claude` install, `node`, the Rust toolchain, the
   GSD and rtk files, the `gsd-meta-manager` binary); everything else in your home directory,
   including dotfile credential stores, is simply absent. A symlink in an allowlisted directory that
-  points out of the allowlist is not followed and dangles inside. A per-run `~/.gitconfig` carries
-  only your `user.name` and `user.email`.
+  points out of the allowlist is not followed and dangles inside. A tool that is itself a symlink
+  (an `npm` upgraded into a user prefix, for example) stays one when its target is visible inside.
+  A tool that `PATH` finds below `/run`, `/tmp` or the runtime directory (the per-shell directories
+  of `fnm`) is reached through its real directory, which the launch adds to the agent's `PATH` when
+  the sandbox shows it; otherwise the launch prints the tool's name. A per-run `~/.gitconfig`
+  carries only your `user.name` and `user.email`.
 - **Gate policy it cannot turn off.** The gate hooks and the deny rules for the agent-to-agent
   tools (`Cron*`, `RemoteTrigger`, `SendMessage`, `ListAgents`, `ScheduleWakeup`, `DesignSync`,
   `mcp__claude_ai_*`) live in a managed settings file bound read-only at `/etc/claude-code`, so a
@@ -182,9 +186,12 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
 **After every launch**, the launcher compares hashes taken before the launch, and re-scans for new
 or changed nested `.git` entries and worktree pointers outside the known worktrees, for new or changed
 `.git/commondir`, `.git/config.worktree` and `.git/objects/info/alternates` files (a `.git/commondir`
-is a finding even without earlier hashes to compare with), and greps every
-git config it finds for keys that execute programs (`fsmonitor`, `hooksPath`, `sshCommand`, `pager`,
-`editor`, `alias`, `filter.`, `textconv`, `credential`, `include`). It never runs a repository's own
+is a finding even without earlier hashes to compare with), for a changed `config`,
+`config.worktree`, `commondir` or hook in the git directory of the project itself, of a nested
+repository or of a submodule (those of linked worktrees included), for a project folder that has
+become laid out as a repository itself, and greps every git config it finds for keys that execute
+programs (`fsmonitor`, `hooksPath`, `sshCommand`, `pager`, `editor`, `alias`, `filter.`, `textconv`,
+`credential`, `include`). It never runs a repository's own
 git configuration to do so. Findings are recorded on the run as `planted`, logged, and shown on the
 Driver tab as `PLANTED <n>` in the warning style.
 
@@ -199,10 +206,26 @@ explicitly:
 gsd-meta-manager driver push <project> <run-id> --ack-planted
 ```
 
+A push that then goes through gives the run the status and reason it had before the refusal.
+
 Push also runs its own git commands with `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
 The steps that check out the agent's commits (the credential-scan worktree) additionally run with
 your global and system git configuration switched off, so a committed `.gitattributes` cannot
 activate a filter driver you defined there (git-lfs, for example).
+
+**The push step scans for credentials.** Before anything is sent, two scans run in a mirror the
+launcher owns: one over the files of the tip, one over every commit and blob the push adds, commit
+messages included. A push sends every commit, so a credential that a later commit removed again
+still stops it. The refusal names the commit and the path, and only rewriting the run's branch
+without that commit clears it. Each scan reads objects of up to 1 MiB and 64 MiB in all. What it
+leaves unread does not block the push; it is reported as `not scanned: ...` with a count per
+reason, and recorded in `state.json` and in the `push` line of `LOG.md` (where binary files are
+counted too).
+
+The dashboard reads an agent worktree only when the worktree's `.git` file leads into the project's
+own git directory and the worktree has no git configuration of its own (`config.worktree`, which git
+reads only in a repository that sets `extensions.worktreeConfig`). Otherwise its commit and change
+counts show `?`.
 
 **Large checkouts.** The nested-repository walk visits at most 1,000,000 directory entries. A
 checkout that exceeds it is scanned only in part. That is reported as `scan-truncated` and parks
@@ -244,6 +267,11 @@ keep the driver usable on arbitrary projects. Each is its own entry.
   flags them after the run and push refuses on git-relevant ones. Nested repositories under
   skipped build directories (`target`, `node_modules`, `.venv`, `venv`, `__pycache__`) are not
   scanned.
+- **Commits from before the run are not scanned as history.** What was on the branch when the run
+  started is your own, and a push sends whatever the remote lacks of it. The scan of the tip's files
+  still covers what is left of those commits in the tree.
+- **The credential scan has limits.** An object over 1 MiB, a binary one and whatever comes after the
+  64 MiB budget are not read. The push goes on and says how much was left out.
 - **The inference and CONNECT proxy runs in the launcher, outside the sandbox's cgroup.** Its
   memory, connections and time are bounded by the proxy itself, not by the scope's `MemoryMax` and
   `TasksMax`: at most 64 connections; request bodies in flight share a 512 MiB weighted budget (a

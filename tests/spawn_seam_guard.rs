@@ -69,8 +69,8 @@ const SPAWN_ALLOWLIST: &[&str] = &[
     // Test-only: `cp` writes fixture scripts so no test thread holds their write
     // descriptor across another thread's fork (ETXTBSY). No agent.
     "src/multiplexer/fixtures.rs",
-    // tmux `new-window`, `list-panes`, `select-window` and `select-pane`, and
-    // the live direct-exec test. No agent.
+    // tmux `new-window`, `list-panes`, `list-clients`, `switch-client`,
+    // `select-window` and `select-pane`, and the live direct-exec test. No agent.
     "src/multiplexer/tmux.rs",
     // The Phase 28 launcher: `systemd-run` (which runs `bwrap`, which runs the
     // agent), `systemctl`, `git` for the push mirror, `claude setup-token` and
@@ -965,7 +965,7 @@ const HOST_GIT_STARTS: &[(&str, &str, GitStart)] = &[
     ),
     ("src/launcher/push.rs", "git_with_env", GitStart::Hardened),
     ("src/launcher/push.rs", "git_capped", GitStart::Hardened),
-    ("src/launcher/push.rs", "git_to_file", GitStart::Hardened),
+    ("src/launcher/push.rs", "git_files", GitStart::Hardened),
     (
         "src/oneoff/land.rs",
         "merge_locked",

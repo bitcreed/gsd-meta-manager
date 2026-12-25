@@ -286,6 +286,41 @@ fn a_push_lands_on_the_reserved_branch_once() {
 }
 
 #[test]
+fn a_one_off_push_scans_every_commit_it_sends() {
+    let fx = fixture();
+    let origin = with_origin(&fx);
+    // The key header is assembled here so this file holds no key shape.
+    let kind = "PRIVATE KEY";
+    let body = "MIIBOgIBAAJBAKj34GkxFhD9";
+    fx.write_scenario(&format!(
+        r#"
+set -e
+G="git -c user.name=t -c user.email=t@example.com"
+printf '%s\n' '-----BEGIN RSA {kind}-----' '{body}' '-----END RSA {kind}-----' > id_rsa
+$G add id_rsa
+$G commit -qm "add"
+$G rm -q id_rsa
+$G commit -qm "remove"
+gsd-meta-manager taskctl report --status done --headline "Did it" --changed "x" --verified "true: ok"
+printf '%s\n' '{{"type":"result","subtype":"success"}}'
+"#
+    ));
+    let out = run(&fx, &["run", ALIAS, "--todo", TODO]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let id = started_id(&out);
+    let finished = wait_finished(&fx);
+    assert_eq!(finished["record"]["commits"], 2, "{finished}");
+
+    let pushed = run(&fx, &["land", "push", ALIAS, &id]);
+    assert_eq!(pushed.status.code(), Some(1), "{pushed:?}");
+    let said = String::from_utf8_lossy(&pushed.stderr);
+    assert!(said.contains("rewrite the run's branch"), "{said}");
+    assert!(said.contains(":id_rsa:1"), "commit and path: {said}");
+    assert!(!said.contains(body), "{said}");
+    assert_eq!(git_text(&origin, &["for-each-ref"]), "");
+}
+
+#[test]
 fn no_report_is_synthesized_from_the_outcome() {
     let fx = fixture();
     fx.write_scenario(
@@ -1149,13 +1184,13 @@ fn a_soft_cap_wraps_up_once_then_stops_the_run_as_over_budget() {
 }
 
 /// The real rate-limit shape, one assistant line that prices at $4, then a wait for
-/// `release` and a result that reports $4.50.
+/// `release` and a result that reports less than the estimate: $2.50.
 const LIVE_SPEND_SCENARIO: &str = r#"
 printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day","resetsAt":1794326400,"unifiedWindows":{"seven_day":{"status":"allowed","resetsAt":1794326400,"utilization":0.21}}}}'
-printf '%s\n' '{"type":"assistant","message":{"id":"m1","model":"claude-opus-5-5","content":[{"type":"text","text":"working"}],"usage":{"input_tokens":1000000,"output_tokens":0}},"parent_tool_use_id":null}'
+printf '%s\n' '{"type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","content":[{"type":"text","text":"working"}],"usage":{"input_tokens":1000000,"output_tokens":0}},"parent_tool_use_id":null}'
 touch "$FAKE_CLAUDE_DIR/started"
 while [ ! -f "$FAKE_CLAUDE_DIR/release" ]; do sleep 0.1; done
-printf '%s\n' '{"type":"result","subtype":"success","total_cost_usd":4.5,"num_turns":1}'
+printf '%s\n' '{"type":"result","subtype":"success","total_cost_usd":2.5,"num_turns":1}'
 "#;
 
 #[test]
@@ -1201,7 +1236,7 @@ fn task_status_shows_live_spend_and_the_rate_limit_of_a_running_run() {
         .lines()
         .find(|l| l.starts_with("spend:"))
         .unwrap_or_else(|| panic!("no spend line in {text}"));
-    assert!(spend.contains("$4.50"), "{spend}");
+    assert!(spend.contains("$2.50"), "{spend}");
     assert!(!spend.contains('≥'), "{spend}");
 }
 
@@ -2604,6 +2639,42 @@ fn a_failing_resume_merge_ends_the_run_failed_and_never_strands_its_predecessor(
     assert_eq!(again.status.code(), Some(0), "{again:?}");
 }
 
+#[test]
+fn a_resume_that_fails_before_its_session_does_not_strand_the_old_run() {
+    let fx = conflict_fixture();
+    let old = paused_conflicting_run(&fx);
+    fx.write_scenario(&resumed_scenario(RESOLVES));
+    fs::write(fx.rec_dir().join("release"), "").unwrap();
+    // The resolver reports $0.50, which leaves too little for the agent session.
+    let out = run(
+        &fx,
+        &[
+            "resume", ALIAS, "--run-id", &old, "--from", "master", "--budget", "0.6", "--detach",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let new = resumed_id(&out);
+    let done = wait_run_finished(&fx, &new);
+    let record = &done["record"];
+    assert_eq!(record["outcome"]["kind"], "failed", "{done}");
+    assert!(
+        record["outcome"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("no budget left after the resume merge"),
+        "{done}"
+    );
+    assert!(record["head"].is_null(), "{done}");
+    assert!(record["resume_merge"]["failure"].is_null(), "{done}");
+    let again = run(
+        &fx,
+        &[
+            "resume", ALIAS, "--run-id", &old, "--from", "branch", "--detach",
+        ],
+    );
+    assert_eq!(again.status.code(), Some(0), "{again:?}");
+}
+
 // ---------------------------------------------------------------- o2r: land target, slim
 
 /// The total size in bytes of everything under `dir`, symlinks counted as links.
@@ -2626,6 +2697,13 @@ fn texts(out: &Output) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     )
+}
+
+/// The run landed and nothing of `gsd-oneoff/<id>` is left, in git or on record.
+fn assert_tracked_branch_deleted(fx: &Fixture, id: &str, record: &Value) {
+    assert_eq!(branch_head(fx.project(), id), None, "{record}");
+    assert!(record["tracked_branch"].is_null(), "{record}");
+    assert_eq!(record["tracking_note"], "deleted after landing", "{record}");
 }
 
 #[test]
@@ -2674,6 +2752,7 @@ fn a_run_lands_into_the_dispatch_branch_and_its_clone_is_slimmed() {
             .contains("after landing"),
         "{record}"
     );
+    assert_tracked_branch_deleted(&fx, &id, record);
     let dir = run_dir(&fx, &id);
     assert!(!dir.join("work").exists(), "the clone is gone");
     assert!(dir.join("run.json").is_file());
@@ -2733,6 +2812,49 @@ fn a_merge_commit_lands_into_a_dispatch_branch_that_is_not_checked_out() {
     let after = status_of_run(&fx, &id);
     assert_eq!(after["record"]["landed"][0]["how"], "merge", "{after}");
     assert_eq!(after["record"]["landed"][0]["detail"], "main", "{after}");
+    assert_tracked_branch_deleted(&fx, &id, &after["record"]);
+}
+
+#[test]
+fn a_tracked_branch_that_cannot_be_deleted_is_shown_and_deleted_later() {
+    let fx = fixture();
+    let (id, status) = quick_run(&fx);
+    let head = status["record"]["head"].as_str().unwrap().to_owned();
+    let other = fx.scratch.path().join("run-wt").display().to_string();
+    let branch = format!("gsd-oneoff/{id}");
+    git(
+        fx.project(),
+        &["worktree", "add", "-q", other.as_str(), branch.as_str()],
+    );
+    let status_text = || texts(&run(&fx, &["status", ALIAS, "--run-id", &id]));
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    let reason = "the tracked branch was not deleted";
+    assert!(texts(&merged).contains(reason), "{merged:?}");
+    assert_eq!(branch_head(fx.project(), &id), Some(head));
+    let shown = status_text();
+    let line = shown.lines().find(|l| l.starts_with("branch:")).unwrap();
+    assert!(line.contains(&branch) && line.contains(reason), "{line}");
+
+    // The branch is free again, and the record is one an older version left: no reason.
+    git(fx.project(), &["worktree", "remove", other.as_str()]);
+    let path = run_dir(&fx, &id).join("run.json");
+    let mut record: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    record["tracking_note"] = Value::Null;
+    fs::write(&path, record.to_string()).unwrap();
+    let list = run(&fx, &["list", ALIAS]);
+    assert_eq!(list.status.code(), Some(0), "{list:?}");
+    assert!(
+        texts(&list).contains(&format!("{id}: deleted its tracked branch")),
+        "{list:?}"
+    );
+    assert_tracked_branch_deleted(&fx, &id, &status_of_run(&fx, &id)["record"]);
+    let shown = status_text();
+    assert!(
+        shown.contains("branch:    none (deleted after landing)"),
+        "{shown}"
+    );
 }
 
 #[test]
@@ -3220,15 +3342,22 @@ fn recycle_an_orphan_run_dir_is_preserved_then_removed() {
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-qm", "orphan work"]);
     let tip = git_text(&work, &["rev-parse", "HEAD"]);
+    // A run whose record is damaged is not an orphan, however old it is.
+    let damaged = "oneoff-20200101-000002";
+    let damaged_dir = projects.join(damaged);
+    fs::create_dir(&damaged_dir).unwrap();
+    fs::write(damaged_dir.join("run.json"), "{\"schema\": 1,").unwrap();
     // A young orphan dir and a directory that is no run id at all are left alone.
     fs::create_dir(projects.join(young)).unwrap();
     fs::create_dir(projects.join("notes")).unwrap();
-    // The orphan is older than an hour (the directory last: its entries change it).
+    // Both are older than an hour (the directory last: its entries change it).
     let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
-    fs::File::open(&dir)
-        .unwrap()
-        .set_modified(two_hours_ago)
-        .unwrap();
+    for old in [&dir, &damaged_dir] {
+        fs::File::open(old)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+    }
 
     let list = run(&fx, &["list", ALIAS]);
     assert_eq!(list.status.code(), Some(0), "{list:?}");
@@ -3242,6 +3371,16 @@ fn recycle_an_orphan_run_dir_is_preserved_then_removed() {
     assert!(projects.join("notes").is_dir());
     let err = String::from_utf8_lossy(&list.stderr);
     assert!(err.contains("orphan"), "{err}");
+    assert!(damaged_dir.join("run.json").is_file(), "{list:?}");
+    assert!(
+        err.lines()
+            .any(|l| l.contains(damaged) && l.contains("run.json")),
+        "{err}"
+    );
+    let status = run(&fx, &["status", ALIAS, "--run-id", damaged]);
+    assert_eq!(status.status.code(), Some(1), "{status:?}");
+    let err = String::from_utf8_lossy(&status.stderr);
+    assert!(err.contains("cannot be read"), "{err}");
 }
 
 #[test]

@@ -228,7 +228,7 @@ pub struct GateCommands {
 }
 
 /// `text` as one single-quoted shell word.
-fn shell_quote(text: &OsStr) -> String {
+pub(super) fn shell_quote(text: &OsStr) -> String {
     let raw = String::from_utf8_lossy(text.as_bytes());
     format!("'{}'", raw.replace('\'', "'\\''"))
 }

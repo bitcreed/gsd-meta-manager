@@ -448,7 +448,13 @@ fn landed(
     // A later success clears the latest failure (I-19).
     record.land_failure = None;
     // C-07: the merge made the run's head reachable from the target.
-    if let Some(line) = clear_tracking_after_landing(land.project, land.run_id, land.head, record) {
+    if let Some(line) = clear_tracking_after_landing(
+        land.project,
+        land.run_id,
+        land.head,
+        land.target_branch,
+        record,
+    ) {
         extra_line = Some(line);
     }
     let unrecorded = persist(land.run_dir, record);
@@ -1006,10 +1012,10 @@ fn resolve_conflicts(
         control: Some(job.control),
         pause_message: None,
     };
-    let session = run_sandboxed_session(&spec, &mut |event| {
-        if let SessionEvent::ScopeUnit(Some(unit)) = event {
-            log_line(dir, &format!("scope unit {unit}"));
-        }
+    let session = run_sandboxed_session(&spec, &mut |event| match event {
+        SessionEvent::ScopeUnit(Some(unit)) => log_line(dir, &format!("scope unit {unit}")),
+        SessionEvent::Notice(notice) => log_line(dir, notice),
+        _ => {}
     });
 
     // C-23, D-08: the resolver's spend counts against the run, kept even when the

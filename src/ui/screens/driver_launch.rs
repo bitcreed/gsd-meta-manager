@@ -2371,6 +2371,7 @@ mod tests {
         let caps = |missing: &[&str], overlay: bool| HostCaps {
             missing: missing.iter().map(|m| (*m).to_owned()).collect(),
             claude_version: Some((2, 1, 295)),
+            claude_problem: None,
             overlay,
         };
 
@@ -2968,6 +2969,7 @@ mod tests {
         let ready = HostCaps {
             missing: Vec::new(),
             claude_version: Some((2, 1, 295)),
+            claude_problem: None,
             overlay: true,
         };
         let dir = tempfile::tempdir().expect("temp dir");
@@ -3013,6 +3015,7 @@ mod tests {
         let ready = HostCaps {
             missing: Vec::new(),
             claude_version: Some((2, 1, 295)),
+            claude_problem: None,
             overlay: true,
         };
         let dir = tempfile::tempdir().expect("temp dir");
@@ -3052,6 +3055,7 @@ mod tests {
         let ready = HostCaps {
             missing: Vec::new(),
             claude_version: Some((2, 1, 295)),
+            claude_problem: None,
             overlay: true,
         };
         let dir = tempfile::tempdir().expect("temp dir");
@@ -3090,6 +3094,7 @@ mod tests {
             &HostCaps {
                 missing: vec!["bwrap".to_string(), "systemd-run".to_string()],
                 claude_version: Some((2, 1, 295)),
+                claude_problem: None,
                 overlay: false,
             },
         );
@@ -3100,6 +3105,7 @@ mod tests {
             &HostCaps {
                 missing: Vec::new(),
                 claude_version: Some((2, 0, 1)),
+                claude_problem: None,
                 overlay: true,
             },
         );
@@ -3109,6 +3115,7 @@ mod tests {
             &HostCaps {
                 missing: Vec::new(),
                 claude_version: None,
+                claude_problem: None,
                 overlay: true,
             },
         );

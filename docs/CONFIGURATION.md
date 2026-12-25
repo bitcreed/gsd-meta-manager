@@ -119,6 +119,7 @@ The binary itself does not require any environment variables to start. It does, 
 | `EDITOR` | Optional | `src/main.rs` (TUI editor launch) | Fallback editor if `$VISUAL` is unset. |
 | `TERMINAL` | Optional | `src/multiplexer/mod.rs` (`plan_launch`), `src/multiplexer/gui.rs` | Preferred GUI terminal emulator for launching Claude sessions. Inside a multiplexer (tmux with `$TMUX` set, or herdr with `$HERDR_ENV=1` and a reachable socket) a new window or tab in the innermost one is tried first; otherwise `$TERMINAL` is used, then `xdg-terminal-exec`, `x-terminal-emulator`, and finally the first installed of `kitty`, `alacritty`, `ptyxis`, `gnome-terminal`, `xterm` (`FALLBACK_TERMINAL_CANDIDATES` in `src/ui/screens/detail.rs`). |
 | `TMUX` | Optional | `src/multiplexer/tmux.rs` | Presence of `$TMUX` indicates the binary is running inside tmux; required for the "switch to existing Claude session" feature under tmux. Absent and no other multiplexer detected → tab-switching returns a clear error. |
+| `TMUX_PANE` | Optional | `src/multiplexer/tmux.rs` | The pane the binary runs in, set by tmux. It tells which terminal is the user's: the one that shows this pane. Switching to a session of another tmux session on the same server moves that terminal there, and no other one. Unset, no terminal is moved. |
 | `HERDR_ENV` | Optional | `src/multiplexer/herdr.rs` | Must equal exactly `1` for the binary to treat itself as running inside herdr. Any other value (including `0` and `true`) is ignored. herdr sets it in every pane. |
 | `HERDR_SOCKET_PATH` | Optional | `src/multiplexer/herdr.rs` | The herdr server socket. Launching opens a tab with one `layout.apply` request on it, and the herdr CLI calls used for focus (`pane list`, `pane process-info`, `agent focus`, `tab focus`) get it passed explicitly. Inside herdr but without it, herdr is reported as not reachable and the launch falls through to a GUI terminal. |
 | `HERDR_WORKSPACE_ID` | Optional | `src/multiplexer/herdr.rs` | The herdr workspace a launched tab opens in. Unset or empty: herdr uses its focused workspace. |
@@ -223,10 +224,12 @@ has none.
 content pane open, starts a `/gsd-quick` one-off at once: no picker, no typing, no
 confirm popup, and another run starts even while others are live. It uses the confirm
 popup's default model and the default spend ceiling and wall clock. The task's first
-line is `Implement backlog item 999.N: <title>`; then comes the item's ROADMAP.md
+line is `Implement backlog item 999.N: <title>`, with the title the tab lists: that of the
+item's ROADMAP.md heading without `(BACKLOG)`, else the first `# ` heading of the item
+directory's first `.md` file, else the directory name. Then comes the item's ROADMAP.md
 section (its `### Phase 999.N:` heading down to the next same-or-higher heading or
 thematic break), or the item directory's `.md` files when ROADMAP.md has no section for
-it, inlined as data between BEGIN/END markers, with control and invisible formatting
+it (only regular files of at most 1 MiB are read, never links), inlined as data between BEGIN/END markers, with control and invisible formatting
 characters removed and capped at 48 KiB behind a visible truncation note. The agent is
 told to delete the `### Phase 999.N:` section from the `## Backlog` section of
 ROADMAP.md, and the `.planning/phases/999.N-*` directory if there is one, if and only
@@ -324,7 +327,9 @@ re-checks exactly as for a landing. The merge commit is the new `base`, and
 spend counts against the new run's budget, the agent session gets the remainder, and
 when that spend leaves less than $0.25 the run ends `failed`. A failed merge ends the new run `failed` before the
 agent starts and never strands the old one: a run whose successor failed its resume merge
-(or whose dir is gone) can be resumed again. The new budget is `--budget`, else what the
+(or whose dir is gone) can be resumed again. A successor that ended without a recorded
+head, for example because the clone failed or no budget was left, does not block either; one
+that is still starting does. The new budget is `--budget`, else what the
 old run had left (refused below $0.25 with "no budget left to resume; pass --budget");
 mode, model, task and wall clock are the old run's, and `--unsandboxed` is never
 inherited. `task resume` stays in the terminal unless `--detach`; the TUI always detaches.
@@ -363,7 +368,7 @@ the CLI and exits non-zero when the run is not live. A message is 1 to 4000
 characters, at most 200 per run, and is put in `<run-dir>/inbox/` (0700, host-only,
 never mounted into the sandbox: only you can inject, never the agent). The inbox is removed
 when the session ends, so a message sent while the run is still being finalized is refused
-at once, and one that was still queued is recorded as refused.
+at once, and one that was still queued is recorded as refused, with its text.
 `<run-dir>/injections.jsonl` (0600) records every message, delivered or refused,
 BEFORE it is written to the agent.
 
@@ -371,15 +376,15 @@ BEFORE it is written to the agent.
 (lower bound) / soft ... / hard $Z (notional)`, and `spend $X.XX / ...` once the figure
 is exact, that is right after a turn's `result` reported the session's cumulative cost.
 The figure is that reported cost plus the token usage seen since, priced from a built-in
-table of first-party list prices (dated 2026-10-06), with 1-hour cache writes at 2 x the
+table of first-party list prices (dated 2026-12-23), with 1-hour cache writes at 2 x the
 input price (5-minute and unsplit writes at 1.25 x). Subagent usage IS included: their
 messages are forwarded in the stream and folded, and the reported cumulative cost covers
 them. The live part undercounts, because the streamed output-token counts are the
 message-start snapshot and the agent's thinking is not visible: each message's output is
 estimated as the larger of the reported count and the visible text plus tool input
 divided by four, and a message already folded into a reported total is not counted
-again. It is a lower bound that each result snaps to the exact figure. It is an estimate,
-not an invoice: subscription tokens are not billed per token. `--max-budget-usd` stays
+again. It is a lower bound that each result snaps to the exact figure: a reported total
+replaces the estimate, also when it is lower. It is an estimate, not an invoice: subscription tokens are not billed per token. `--max-budget-usd` stays
 the real hard ceiling, fixed at launch. The latest rate-limit event of the stream is
 shown next to it (status, window, the window's utilization and the reset time in local
 time).
@@ -400,9 +405,10 @@ in `injections.jsonl` as `wrap_up`, and starts a 5-minute grace. If the session 
 still alive when the grace ends it is stopped and recorded as `over_budget`. Raising
 or clearing the cap during the grace cancels the stop (the wrap-up stays sent), and a
 second crossing restarts the grace without a second message. `run.json` records
-`soft_cap_usd` and `soft_cap_hit_at`. The cap is judged against the lower-bound estimate above, so it can
-fire late, by roughly the unseen output and thinking of the current turn; each result
-snaps the estimate to the exact cumulative figure. `--max-budget-usd` is enforced by the
+`soft_cap_usd` and `soft_cap_hit_at`. The cap is judged against the highest value the
+estimate above has reached, so a lower reported total does not undo a cap that was hit. It
+is a lower bound, so the cap can fire late, by roughly the unseen output and thinking of
+the current turn; each result snaps the estimate to the exact cumulative figure. `--max-budget-usd` is enforced by the
 agent itself and is exact: it stays the real limit.
 
 **Where runs live.** `<data dir>/gsd-meta-manager/oneoff/<hash8 of the
@@ -529,7 +535,23 @@ continues and a resolver's edits included; the TUI's merge question covers the r
 files of the run and of the runs it continues. A `resolved` landing also prints
 `review it: git diff <merge>^1 <merge>`. `push` sends the head
 only to `refs/heads/gsd-auto/<alias>/<run-id>` from the launcher's pinned mirror after
-the credential scan; no pull request is opened, and a planted file refuses it too.
+the credential scan; no pull request is opened, and a planted file refuses it too. The
+scan covers the files of the head and every commit since the first run of the resume
+chain started, so a credential that a later commit removed still refuses the push, until
+the run's branch is rewritten. Objects over 1 MiB and what comes after 64 MiB are not
+read; the output then has a `not scanned: ...` line with the counts.
+
+The mirror (`<data dir>/gsd-meta-manager/driver/<hash>/mirror.git`, where the data dir is
+`$XDG_DATA_HOME` or `~/.local/share` on Linux) is made at the project's first launch,
+driver or one-off, and shared by both. It pins the URL to push to at that moment:
+`remote.origin.pushurl` of your checkout when it is set, else `remote.origin.url`. A
+pushurl that is set but not usable pins nothing. The pin is never refreshed, because an
+agent may have changed the checkout since. So after a change of remote, or when a push is
+refused with `no push URL was pinned`, set the remote, delete that directory and launch
+again. The next launch reads the URL from the checkout, so look at `git remote -v` first.
+A driver run that was launched before the change then reports the edited `.git/config` as
+planted; look at it and push with `driver push <alias> <run-id> --ack-planted`.
+
 After a push the run's clone is removed when `gsd-oneoff/<run-id>` (or any branch of the
 project) holds its head, since the commits then live in that branch and on the remote;
 a push-only run with no such branch keeps its clone and the output says so. A slimmed
@@ -542,15 +564,17 @@ refused with "the run's clone was removed after it landed in <branch>; its work 
 (see below) while it still points at the run's recorded head. While that branch is checked
 out in the project or in a linked worktree, `discard` refuses, names the path and changes
 nothing: check out another branch there first. A landing that succeeds
-deletes the tracked branch with a safe `git branch -d`, because the work is then
-reachable from the branch you merged into.
+deletes the tracked branch, whatever is checked out, once it has checked that the branch
+the run landed in contains the run's head: the work is then reachable from there. A branch
+that a worktree has checked out stays.
 
 Every landing records the git range it advanced your branch over, as `range` in
 `run.json`: `<your HEAD before>..<head>` for `ff` (with `merge_sha` equal to the head)
 and `<your branch's tip>..<merge commit>` for `merge` and `resolved`. Once the landing
 has deleted `gsd-oneoff/<run-id>`, `tracked_branch` is cleared and `tracking_note` reads
-`deleted after landing`; a `discard` that deletes the branch does the same before it
-removes the run dir (`deleted by discard`), so a removal that fails half-way never
+`deleted after landing`. When the branch could not be deleted, `tracked_branch` stays,
+`tracking_note` says why, and a later scan tries again. A `discard` that deletes the
+branch clears the field too, before it removes the run dir (`deleted by discard`), so a removal that fails half-way never
 leaves `run.json` naming a branch that is gone. A `run.json` written before this (a
 merged landing with `tracked_branch` still set, no `range`) is still read: every
 display shows it as landed with no live branch. `task status` prints the landed range
@@ -598,7 +622,8 @@ branch and a `tracking_note` saying why. With a planted finding no git runs in t
 at all, so the record has no head, commit count or changed files either, and `discard` is
 the only way on. A tracking failure never fails the run.
 `task status` prints `branch: gsd-oneoff/<run-id> @ <sha12>` while the branch is
-tracked, and `branch: none (<why>)` once a landing or a discard removed it.
+tracked, with the reason behind it when a landing could not delete it, and `branch: none
+(<why>)` once a landing, a later scan or a discard removed it.
 
 **Cleanup and recovery.** A scan puts a project's run directories in order: on TUI start
 (experimental flag on, off the render thread, one status line when it did something),
@@ -625,7 +650,8 @@ run that needs it) and does the following.
   and a resumed run is not slimmed before a run in its chain lands. A free `run.lock` of
   every finished run is removed first, whatever else happens to the run. Stale `.tmp*`
   files, stop requests and `inbox/` of finished runs are removed, and the resolver clone of an unlanded run's failed attempt is removed only
-  when everything in it is already in a branch of the project.
+  when everything in it is already in a branch of the project. The tracked branch of a
+  landed run that is still there is deleted under the same conditions as after a landing.
 - *Runs already in their target.* A finished, not-paused run that made commits, whose
   recorded dispatch branch still exists and has the run's head among its ancestors (a
   manual merge or fast-forward), is recorded as `already-landed`, its tracked branch is
@@ -638,10 +664,13 @@ run that needs it) and does the following.
   detached or legacy target, a target branch that is gone or no commits is left alone, and
   so are a paused run that no landed successor continues and a run whose successors have
   not landed (discarded, failed or only pushed).
-- *Orphans.* A directory named like a run id with no valid `run.json`, with no lock held
+- *Orphans.* A directory named like a run id with no `run.json`, with no lock held
   and untouched for more than an hour (the daemon creates its directory before its lock)
   has its clone's work preserved as `gsd-oneoff/<dirname>` first (same gate; a finding
-  keeps the directory and warns) and is then removed. Other entries are never touched.
+  keeps the directory and warns) and is then removed. A directory whose `run.json` is
+  there but cannot be read (damaged, or written by a newer version) is not an orphan: it
+  stays until you delete it, with a warning that names the file. Other entries are never
+  touched.
 - *Retention.* Finished records age out after 30 days or beyond the newest 50 per
   project, and only when they are terminal and clean: no clone and no
   `gsd-oneoff/<run-id>` branch. The limits are constants; the config file has no one-off
@@ -667,7 +696,7 @@ Settings that are required only for specific features:
 | Setting | Required for |
 |---------|--------------|
 | `preferences.hooks.pre_create` / `post_create` | Running custom commands around `gsd-meta-manager`'s "create new project" flow (TUI `c` key). |
-| `$TMUX` | Switching to an existing Claude session pane (tab-switching) and opening a launched session in a tmux window. |
+| `$TMUX` | Switching to an existing Claude session pane (tab-switching) and opening a launched session in a tmux window. With `$TMUX_PANE`, switching also moves the user's own terminal to another tmux session of the same server. |
 | `$HERDR_ENV` (equal to `1`) with `$HERDR_SOCKET_PATH` | Switching to an existing Claude session pane inside herdr, and opening a launched session in a herdr tab. |
 | `$TERMINAL` or one of `kitty`/`alacritty`/`gnome-terminal`/`xterm` on `$PATH` | Launching a new terminal window for a Claude session from the TUI. |
 | `$VISUAL` or `$EDITOR` or `vi` on `$PATH` | Opening files in an external editor from the TUI. |
@@ -768,7 +797,7 @@ A project save hands the key to `gsd-tools config-set` as a command-line argumen
 - `parallelization` is saved as a whole, so its other members are kept. `agent_skills` is unset one agent type after the other. gsd-core refuses whole sections (`workflow`) and families such as `effort`: set their members one by one.
 - `a` does not unset `capabilities.strict_known_registries`, because that would allow capabilities from any source in every project. The command does.
 
-**Logs.** When a `config.json` fails to parse, the log line names only the error category and its line and column, never the offending value.
+**Logs.** When a `config.json` or the global `defaults.json` fails to parse, the log line and the Config tab name only the error category and its line and column, never the offending value.
 
 ## Related files in the repository
 

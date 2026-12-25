@@ -60,7 +60,7 @@ pub(super) fn read_documents(planning_dir: &Path) -> Documents {
 
     // Parse STATE.md
     let state_md_path = planning_dir.join("STATE.md");
-    if let Ok(content) = std::fs::read_to_string(&state_md_path) {
+    if let Ok(content) = super::disk_status::read_document(&state_md_path) {
         // ONE exhaustive match with no wildcard arm, deliberately. The two
         // sequential `if let`s this replaced classified `Parsed` and
         // `Unreadable` and would have skipped a third outcome in silence —
@@ -164,7 +164,7 @@ pub(super) fn read_documents(planning_dir: &Path) -> Documents {
     // progress counts when present, read for the current milestone (#5165);
     // otherwise STATE.md frontmatter stands.
     let identity_config = super::phase_identity_config(planning_dir);
-    let roadmap_text = std::fs::read_to_string(planning_dir.join("ROADMAP.md")).ok();
+    let roadmap_text = super::disk_status::read_document(planning_dir.join("ROADMAP.md")).ok();
     if let Some(content) = &roadmap_text {
         // STATE.md is the milestone's primary source; a project whose STATE.md
         // carries no `milestone:` key still names it in ROADMAP's

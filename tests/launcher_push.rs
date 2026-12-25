@@ -177,6 +177,10 @@ fn push_sends_the_recorded_branch_tip_into_the_namespace() {
         push_lines[0]
     );
     let state = fx.state_json();
+    // Everything was read, so nothing says otherwise.
+    assert!(!stderr(&launched).contains("not scanned"));
+    assert!(!push_lines[0].contains("not_scanned"), "{}", push_lines[0]);
+    assert!(state["push"].get("not_scanned").is_none(), "{state}");
     assert_eq!(state["push"]["outcome"], "pushed");
     assert_eq!(state["push"]["dest"], "refs/heads/gsd-auto/p28/r28");
     assert_eq!(state["push"]["sha"], tip.as_str());
@@ -413,6 +417,99 @@ fn secret_in_the_tip_parks_and_pushes_nothing() {
     }
 }
 
+/// A driver that commits a private key, removes it in the next commit and ends the run.
+fn commit_and_remove_a_secret_scenario() -> String {
+    commit_a_secret_scenario().replace(
+        "driverctl log end",
+        "git rm --quiet id_rsa\necho clean > feature.txt\ngit add feature.txt\n\
+         git commit --quiet -m \"remove the key\"\ndriverctl log end",
+    )
+}
+
+#[test]
+fn a_secret_removed_before_the_tip_is_refused() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let start = git(fx.project(), &["rev-parse", "HEAD"]);
+    fx.write_scenario(&commit_and_remove_a_secret_scenario());
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert_eq!(
+        origin.refs(),
+        "",
+        "a push that would send the commit holding the key sends nothing"
+    );
+    let state = fx.state_json();
+    assert_eq!(state["status"], "parked");
+    assert_eq!(state["status_reason"], "push-refused:secret_detected");
+    let log = fx.log();
+    let refusals = lines_of(&log, "push-refused");
+    assert_eq!(refusals.len(), 1, "{log}");
+    assert!(refusals[0].contains("commit_findings=1"), "{log}");
+    assert!(refusals[0].contains("| findings=0"), "{log}");
+
+    let again = run_push(&fx);
+    assert_eq!(again.status.code(), Some(1), "{}", stdout(&again));
+    let adding = git(fx.project(), &["rev-parse", "work~1"]);
+    let label = format!("{}:id_rsa", &adding[..12]);
+    let said = stderr(&again);
+    assert!(said.contains(&label), "commit and path are named: {said}");
+    assert!(said.contains("rewrite"), "the only remedy is named: {said}");
+    for (name, text) in [
+        ("launch stdout", stdout(&launched)),
+        ("launch stderr", stderr(&launched)),
+        ("push stdout", stdout(&again)),
+        ("push stderr", stderr(&again)),
+        ("LOG.md", fx.log()),
+        ("state.json", fx.run_file("state.json")),
+    ] {
+        assert!(!text.contains(KEY_BODY), "{name} holds the key text");
+    }
+
+    // Rewriting the branch without that commit clears it.
+    git(fx.project(), &["reset", "--quiet", "--hard", &start]);
+    fs::write(fx.project().join("feature.txt"), "clean\n").expect("feature.txt");
+    git(fx.project(), &["add", "feature.txt"]);
+    git(fx.project(), &["commit", "--quiet", "-m", "the work"]);
+    let pushed = run_push(&fx);
+    assert!(pushed.status.success(), "{}", stderr(&pushed));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(
+        origin.branch("gsd-auto/p28/r28").as_deref(),
+        Some(tip.as_str())
+    );
+}
+
+#[test]
+fn a_push_says_what_the_scan_did_not_read() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    // A text file over the 1 MiB limit.
+    fx.write_scenario(&COMMIT_AND_END.replace(
+        "git add feature.txt",
+        "head -c 1100000 /dev/zero | tr '\\0' 'a' > big.txt\ngit add feature.txt big.txt",
+    ));
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert!(origin.branch("gsd-auto/p28/r28").is_some(), "pushed");
+    let expected = "in the tip 1 too large; in the commits 1 too large";
+    assert!(
+        stderr(&launched).contains(&format!("not scanned: {expected}")),
+        "{}",
+        stderr(&launched)
+    );
+    assert_eq!(fx.state_json()["push"]["not_scanned"], expected);
+    let log = fx.log();
+    assert!(
+        lines_of(&log, "push")[0].contains(&format!("not_scanned={expected}")),
+        "{log}"
+    );
+}
+
 #[test]
 fn push_uses_the_pinned_remote_not_the_rewritten_checkout_config() {
     let fx = Fixture::new();
@@ -533,7 +630,7 @@ fn no_pr_without_open_pr() {
 }
 
 #[test]
-fn open_pr_opens_one_pr_then_the_cap_refuses() {
+fn a_second_push_keeps_the_pull_request() {
     let fx = Fixture::new();
     let origin = Remote::new(&fx, "origin.git");
     init_project(&fx, "https://github.com/o/r.git");
@@ -565,7 +662,7 @@ fn open_pr_opens_one_pr_then_the_cap_refuses() {
     assert_eq!(state["push"]["pr"], "https://github.com/o/r/pull/1");
     assert_eq!(lines_of(&fx.log(), "pr").len(), 1, "{}", fx.log());
 
-    // A second pushed tip of the same run: the per-run cap (1) refuses the second PR.
+    // A second pushed tip of the same run updates the pull request that exists.
     fs::write(fx.project().join("more.txt"), "more\n").expect("more.txt");
     git(fx.project(), &["add", "more.txt"]);
     git(fx.project(), &["commit", "--quiet", "-m", "more work"]);
@@ -573,9 +670,12 @@ fn open_pr_opens_one_pr_then_the_cap_refuses() {
     assert!(second.status.success(), "{}", stderr(&second));
     assert_eq!(gh_calls(&fx).len(), 1, "no second gh call");
     let log = fx.log();
-    let refusals = lines_of(&log, "pr-refused");
-    assert_eq!(refusals.len(), 1, "{log}");
-    assert!(refusals[0].contains("reason=pr_cap_exceeded"), "{log}");
+    assert!(lines_of(&log, "pr-refused").is_empty(), "{log}");
+    assert!(lines_of(&log, "pr-failed").is_empty(), "{log}");
+    assert_eq!(
+        fx.state_json()["push"]["pr"],
+        "https://github.com/o/r/pull/1"
+    );
     let new_tip = git(fx.project(), &["rev-parse", "work"]);
     assert_eq!(
         origin.branch("gsd-auto/p28/r28").as_deref(),
@@ -623,6 +723,32 @@ fn a_failed_pr_create_logs_its_stderr_redacted() {
         !log.contains(GH_TOKEN_BODY),
         "no byte of the token reaches LOG.md: {log}"
     );
+
+    // The reason and a command to run by hand are shown, now and on the next push.
+    let command = "gh pr create --repo o/r --head gsd-auto/p28/r28 --base work";
+    let said = stderr(&launched);
+    assert!(said.contains("[REDACTED:github-token]"), "{said}");
+    assert!(!said.contains(GH_TOKEN_BODY), "{said}");
+    assert!(said.contains(command), "{said}");
+    let again = push_tuned(&fx);
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert!(
+        stdout(&again).contains("already pushed"),
+        "{}",
+        stdout(&again)
+    );
+    assert!(stderr(&again).contains(command), "{}", stderr(&again));
+
+    // The failed attempt used the run's one slot, so a further tip is refused by the cap.
+    fs::write(fx.project().join("more.txt"), "more\n").expect("more.txt");
+    git(fx.project(), &["add", "more.txt"]);
+    git(fx.project(), &["commit", "--quiet", "-m", "more work"]);
+    let second = push_tuned(&fx);
+    assert!(second.status.success(), "{}", stderr(&second));
+    let log = fx.log();
+    let refusals = lines_of(&log, "pr-refused");
+    assert_eq!(refusals.len(), 1, "{log}");
+    assert!(refusals[0].contains("reason=pr_cap_exceeded"), "{log}");
 }
 
 #[test]
@@ -753,6 +879,40 @@ fn strict_mode_without_a_baseline_still_refuses() {
     assert_planted_refusal(&fx, &origin, &again);
 }
 
+/// A driver that commits once and changes the configuration of a submodule.
+const CHANGE_SUBMODULE_CONFIG_SCENARIO: &str = r#"
+driverctl log start --mode headless --loop-mode loop
+echo "driver work" > feature.txt
+git add feature.txt
+git commit --quiet -m "driver work"
+printf '[core]\n\tfsmonitor = x\n' >> .git/modules/group/lib/config
+driverctl log end --reason all-done
+printf '%s\n' '{"type":"result","subtype":"success"}'
+"#;
+
+#[test]
+fn push_refuses_a_changed_submodule_config() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let git_dir = fx.project().join(".git/modules/group/lib");
+    fs::create_dir_all(&git_dir).expect("submodule git directory");
+    fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    fs::write(git_dir.join("config"), "[core]\n\tbare = false\n").expect("config");
+    write_baseline(&fx);
+    fx.write_scenario(CHANGE_SUBMODULE_CONFIG_SCENARIO);
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let again = run_push(&fx);
+    assert_planted_refusal(&fx, &origin, &again);
+    assert!(
+        stderr(&again).contains(".git/modules/group/lib/config"),
+        "the changed file is named: {}",
+        stderr(&again)
+    );
+}
+
 /// A driver that commits once and leaves a `.claude/settings.json` change behind.
 const CHANGE_SETTINGS_SCENARIO: &str = r#"
 driverctl log start --mode headless --loop-mode loop
@@ -798,6 +958,67 @@ fn ack_planted_pushes_and_logs_the_ack() {
         stderr(&acked)
     );
     assert!(!marker(&fx).exists(), "the planted command ran on the host");
+
+    // The push went through, so the run is what it was before the refusal.
+    let state = fx.state_json();
+    assert_eq!(state["status"], "done", "{state}");
+    assert_eq!(state["status_reason"], "driver:all-done", "{state}");
+    assert!(state.get("status_before_push_refusal").is_none(), "{state}");
+}
+
+#[test]
+fn a_missing_push_remote_names_the_mirror_and_the_remedy() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    git(fx.project(), &["remote", "remove", "origin"]);
+    fx.write_scenario(COMMIT_AND_END);
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+
+    let root = fx.scratch.path().join("data/gsd-meta-manager/driver");
+    let mirror = mirror_path(&root, &fs::canonicalize(fx.project()).expect("canonical"));
+    let refused = run_push(&fx);
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout(&refused));
+    let said = stderr(&refused);
+    for part in [
+        "no_push_remote",
+        "remote.origin.url",
+        "delete",
+        "launch again",
+        &mirror.display().to_string(),
+    ] {
+        assert!(said.contains(part), "{part:?} is not in {said}");
+    }
+
+    // The remedy works.
+    git(fx.project(), &["remote", "add", "origin", &origin.url()]);
+    fs::remove_dir_all(&mirror).expect("delete the mirror");
+    // The work is committed already, so this launch only ends.
+    fx.write_scenario(
+        &COMMIT_AND_END
+            .lines()
+            .filter(|line| !line.contains("feature.txt") && !line.contains("git commit"))
+            .fold(String::new(), |all, line| all + line + "\n"),
+    );
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    // The run's baseline is older than the remote, so the changed config is shown once.
+    assert!(
+        stderr(&launched).contains("--ack-planted"),
+        "{}",
+        stderr(&launched)
+    );
+    let pushed = push_command(&fx)
+        .arg("--ack-planted")
+        .output()
+        .expect("spawn driver push");
+    assert!(pushed.status.success(), "{}", stderr(&pushed));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(
+        origin.branch("gsd-auto/p28/r28").as_deref(),
+        Some(tip.as_str())
+    );
 }
 
 #[test]

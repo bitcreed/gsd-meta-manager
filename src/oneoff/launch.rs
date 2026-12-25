@@ -494,6 +494,7 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
         pause_message: Some(ctx.runtime.pause_message()),
     };
     let mut on_event = |event: SessionEvent<'_>| match event {
+        SessionEvent::Notice(notice) => eprintln!("task run: {notice}"),
         SessionEvent::ScopeUnit(unit) => record.scope_unit = unit.map(str::to_owned),
         SessionEvent::Running => {
             record.status = RecordStatus::Running;
@@ -780,6 +781,9 @@ pub(crate) struct SessionSpec<'a> {
 /// What the session tells its caller while it runs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SessionEvent<'a> {
+    /// A line about the sandbox for the operator. The caller decides where it goes: a
+    /// resolver may run inside the TUI, whose terminal takes no stray lines.
+    Notice(&'a str),
     /// The scope unit the session runs in, before the spawn.
     ScopeUnit(Option<&'a str>),
     /// The agent was spawned.
@@ -802,7 +806,8 @@ pub(crate) struct SessionRun {
     pub soft_cap_usd: Option<f64>,
     pub soft_cap_hit_at: Option<String>,
     /// The session's spend in notional dollars, read from the whole stream after the
-    /// capture pump drained (the supervisor's last tick can miss the final lines).
+    /// capture pump drained. The supervisor's last tick can miss the final lines, so its
+    /// figure counts only when the file gives none.
     pub spend_usd: f64,
     /// How the user stopped, killed or paused the session, completed (klf, C-07).
     pub stop: Option<StopRecord>,
@@ -827,6 +832,11 @@ pub(crate) fn run_sandboxed_session(
     let home_setup = HomeSetup::for_host_with(&host_dirs, &binary, spec.overlay, session_dir)
         .map_err(|e| io_error("derive the sandbox's $HOME allowlist", e))?;
     let sandboxed = matches!(spec.posture, Posture::BwrapScope);
+    if sandboxed {
+        if let Some(notice) = home_setup.hidden_notice() {
+            on_event(SessionEvent::Notice(&notice));
+        }
+    }
     spec.runtime
         .seed_config(
             &config_dir,
@@ -893,11 +903,14 @@ pub(crate) fn run_sandboxed_session(
     };
     on_event(SessionEvent::ScopeUnit(unit.as_deref()));
 
-    let mut path = config_dir.join("bin").into_os_string();
-    if let Some(host_path) = std::env::var_os("PATH") {
-        path.push(":");
-        path.push(host_path);
+    let host_path = std::env::var_os("PATH");
+    let path = if sandboxed {
+        home_setup
+    } else {
+        // Nothing is hidden from an unsandboxed agent.
+        HomeSetup::default()
     }
+    .child_path(&config_dir.join("bin"), host_path.as_deref());
     let mut sets = spec
         .runtime
         .env_sets(&config_dir, spec.posture, spec.credential);
@@ -1066,7 +1079,10 @@ pub(crate) fn run_sandboxed_session(
     let rc = status
         .ok()
         .and_then(|s| s.code().or_else(|| s.signal().map(|signal| 128 + signal)));
-    let spend_usd = spend_of_file(&stream_path).max(end_of_session.spend_usd);
+    let spend_usd = match spend_of_file(&stream_path) {
+        spent if spent > 0.0 => spent,
+        _ => end_of_session.spend_usd,
+    };
 
     Ok(SessionRun {
         rc,
@@ -1815,6 +1831,7 @@ mod tests {
             landing: true,
             land_attempts: Vec::new(),
             summary_file: None,
+            successor_blocks: false,
             record,
         };
         let land = dir.path().join(LAND_DIR);
@@ -2040,6 +2057,7 @@ mod tests {
             landing: true,
             land_attempts: Vec::new(),
             summary_file: None,
+            successor_blocks: false,
         };
         let stopped = |landed: Option<LandingKind>, hold: bool| {
             let mut now = view.record.clone();
@@ -2047,6 +2065,8 @@ mod tests {
                 landed.map(|kind| Landing::plain(kind, "t".to_owned(), "topic".to_owned())),
             );
             write_record(dir.path(), &now).unwrap();
+            // The previous round's request would let go of the lock below too early.
+            super::super::cancel::clear_request(&dir.path().join(LAND_DIR));
             let lock = take_land_lock(dir.path(), &id).unwrap();
             if hold {
                 let outcome = stop_landing(&view, StopKind::Hard, StopBy::Cli, Duration::ZERO);
