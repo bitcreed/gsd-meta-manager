@@ -47,7 +47,7 @@ pub enum Action {
         error: String,
     },
     CreateProjectResult {
-        alias: String,
+        alias: crate::registry::Alias,
         path: std::path::PathBuf,
         success: bool,
         error: Option<String>,

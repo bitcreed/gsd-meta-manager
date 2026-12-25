@@ -1,11 +1,15 @@
 use anyhow::{anyhow, bail, Context};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::bounded_output::wait_until;
-use crate::config::HooksConfig;
+use crate::config::Config;
+use crate::registry::{Alias, AliasRefusal};
+use crate::text::terminal_capped;
 
 /// `git init` writes a few small files; only a dead mount or a hanging git template
 /// hook takes this long.
@@ -108,42 +112,58 @@ pub fn resolve_path(input: &str) -> PathBuf {
     }
 }
 
+/// The alias a project named `name` is registered under, or why it cannot have one.
+pub fn alias_for(name: &str) -> Result<Alias, AliasRefusal> {
+    Alias::new(&name.to_lowercase().replace(' ', "-"))
+}
+
 /// Create a new GSD project: run the pre-create hook, create the directory, run
-/// `git init`, run the post-create hook. The first step that fails ends it.
+/// `git init`, run the post-create hook. The first step that fails ends it. A folder
+/// that is registered in `config` is refused before the first step.
 ///
 /// Blocking, but for a limited time: `git init` has [`GIT_LIMIT`] and each hook
 /// [`HOOK_LIMIT`]. A step that runs longer is killed with everything it started.
-pub fn create_project(name: &str, path: &Path, hooks: &HooksConfig) -> anyhow::Result<()> {
-    create_project_within(name, path, hooks, HOOK_LIMIT, &CREATIONS)
+pub fn create_project(
+    name: &str,
+    alias: &Alias,
+    path: &Path,
+    config: &Config,
+) -> anyhow::Result<()> {
+    create_project_within(name, alias, path, config, HOOK_LIMIT, &CREATIONS)
 }
 
 fn create_project_within(
     name: &str,
+    alias: &Alias,
     path: &Path,
-    hooks: &HooksConfig,
+    config: &Config,
     hook_limit: Duration,
     creations: &Creations,
 ) -> anyhow::Result<()> {
     let _running = creations.enter();
-    let alias = name.to_lowercase().replace(' ', "-");
+    let hooks = &config.preferences.hooks;
+    let alias = alias.as_str();
+    crate::registry::refuse_registered_folder(config, path)?;
 
     if let Some(ref hook_cmd) = hooks.pre_create {
-        execute_hook(hook_cmd, name, path, &alias, hook_limit, creations)
+        execute_hook(hook_cmd, name, path, alias, hook_limit, creations)
             .context("Pre-create hook failed")?;
     }
 
     std::fs::create_dir_all(path)
         .with_context(|| format!("Failed to create directory: {}", path.display()))?;
 
+    let stderr = tempfile::tempfile().ok();
     run_within(
         Command::new("git").arg("init").current_dir(path),
+        stderr.as_ref(),
         GIT_LIMIT,
         creations,
     )
     .context("git init failed")?;
 
     if let Some(ref hook_cmd) = hooks.post_create {
-        execute_hook(hook_cmd, name, path, &alias, hook_limit, creations)
+        execute_hook(hook_cmd, name, path, alias, hook_limit, creations)
             .context("Post-create hook failed")?;
     }
 
@@ -167,6 +187,8 @@ fn execute_hook(
             .env("GSD_PROJECT_NAME", name)
             .env("GSD_PROJECT_PATH", path.as_os_str())
             .env("GSD_PROJECT_ALIAS", alias),
+        // What a hook writes may hold a secret, so it stays out of the message.
+        None,
         limit,
         creations,
     )
@@ -174,18 +196,50 @@ fn execute_hook(
 }
 
 /// Run `command` for at most `limit`, without input and with its output dropped. Any
-/// end but a success is an error.
+/// end but a success is an error. With a file for `stderr`, the error ends with the last
+/// line in it, escaped.
 ///
 /// There is no pipe on purpose: a background process that a finished command leaves
 /// behind would hold it open. Such a process is left alone.
-fn run_within(command: &mut Command, limit: Duration, creations: &Creations) -> anyhow::Result<()> {
-    if creations.is_ending() {
-        bail!("not started, because the app is ending");
-    }
+fn run_within(
+    command: &mut Command,
+    stderr: Option<&File>,
+    limit: Duration,
+    creations: &Creations,
+) -> anyhow::Result<()> {
+    let into = stderr.and_then(|file| file.try_clone().ok());
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(into.map_or_else(Stdio::null, Stdio::from));
+    run_to_the_end(command, limit, creations).map_err(|err| match stderr.and_then(last_line) {
+        Some(line) => anyhow!("{err:#}: {line}"),
+        None => err,
+    })
+}
+
+/// The last line with text in the last 4 KiB of `file`, escaped and cut for the terminal.
+fn last_line(mut file: &File) -> Option<String> {
+    const TAIL: u64 = 4096;
+    let length = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(TAIL)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.take(TAIL).read_to_end(&mut tail).ok()?;
+    let tail = String::from_utf8_lossy(&tail);
+    let line = tail.lines().rev().find(|line| !line.trim().is_empty())?;
+    Some(terminal_capped(line.trim()))
+}
+
+/// [`run_within`] for a command whose streams are set.
+fn run_to_the_end(
+    command: &mut Command,
+    limit: Duration,
+    creations: &Creations,
+) -> anyhow::Result<()> {
+    if creations.is_ending() {
+        bail!("not started, because the app is ending");
+    }
     let deadline = Instant::now() + limit;
     let (mut child, tree) = Tree::start(command).context("could not be started")?;
 
@@ -327,52 +381,62 @@ impl Tree {
     }
 }
 
-/// Tab-complete a partial path input. Returns matching filesystem entries.
-/// Expands tilde, lists children of the parent directory that match the prefix.
-/// Returns at most 20 results. Silently returns empty vec on any IO error.
-pub fn tab_complete_path(partial: &str) -> Vec<String> {
-    let expanded = expand_tilde(partial);
+/// What Tab makes of a partial path.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Completion {
+    /// The path as far as it is certain: with a `/` at the end for one match, else the
+    /// longest beginning that all matches share.
+    pub text: String,
+    /// How many folders match.
+    pub matches: usize,
+}
 
-    let (search_dir, prefix) = if partial.ends_with('/') || expanded.is_dir() {
-        // List children of this directory
-        (expanded.clone(), String::new())
-    } else {
-        // List children of parent that start with the filename prefix
-        let parent = expanded.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let prefix = expanded
-            .file_name()
-            .map(|f| f.to_string_lossy().to_string())
-            .unwrap_or_default();
-        (parent, prefix)
-    };
-
-    let entries = match std::fs::read_dir(&search_dir) {
-        Ok(entries) => entries,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut results: Vec<String> = entries
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            if prefix.is_empty() {
-                true
-            } else {
-                entry.file_name().to_string_lossy().starts_with(&prefix)
-            }
-        })
-        .map(|entry| {
-            let path = entry.path();
-            let mut s = path.to_string_lossy().to_string();
-            if path.is_dir() {
-                s.push('/');
-            }
-            s
+/// Complete a partial path to the folders it can mean, with the tilde expanded. The
+/// folders inside a folder are offered only after its slash. `None` when nothing matches
+/// or the folder cannot be read.
+pub fn tab_complete_path(partial: &str) -> Option<Completion> {
+    let expanded = expand_tilde(partial).into_os_string().into_string().ok()?;
+    let (folder, prefix) = split_at_name(&expanded);
+    // No listing holds these: the home folder may have siblings that begin like it.
+    if partial == "~" || prefix == ".." {
+        let text = format!("{expanded}/");
+        return Some(Completion { text, matches: 1 });
+    }
+    let listed = if folder.is_empty() { "." } else { folder };
+    let names: Vec<String> = std::fs::read_dir(listed)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            // The field could not hold another name.
+            let name = entry.file_name().into_string().ok()?;
+            // `is_dir` follows a symlink to its folder.
+            (name.starts_with(prefix) && entry.path().is_dir()).then_some(name)
         })
         .collect();
+    let slash = if names.len() == 1 { "/" } else { "" };
+    let shared = shared_beginning(&names)?;
+    Some(Completion {
+        text: format!("{folder}{shared}{slash}"),
+        matches: names.len(),
+    })
+}
 
-    results.sort();
-    results.truncate(20);
-    results
+/// `path` as the folder to search, with its separator, and the beginning of a name in it.
+/// The folder is empty for a name in the current one.
+fn split_at_name(path: &str) -> (&str, &str) {
+    // Every separator is ASCII, so the next byte begins a character.
+    let name = path.rfind(std::path::is_separator).map_or(0, |at| at + 1);
+    path.split_at(name)
+}
+
+/// The longest beginning that all `names` share, by characters. `None` without a name.
+fn shared_beginning(names: &[String]) -> Option<&str> {
+    let (first, others) = names.split_first()?;
+    let shared = others.iter().fold(first.as_str(), |shared, name| {
+        let same = shared.chars().zip(name.chars()).take_while(|(a, b)| a == b);
+        &shared[..same.map(|(c, _)| c.len_utf8()).sum()]
+    });
+    Some(shared)
 }
 
 #[cfg(test)]
@@ -411,16 +475,100 @@ mod tests {
         assert!(result.is_absolute());
     }
 
+    /// The completion of `partial` in `root`, with `root` cut off again.
+    fn completed(root: &Path, partial: &str) -> Option<(String, usize)> {
+        let root = format!("{}/", root.display());
+        let found = tab_complete_path(&format!("{root}{partial}"))?;
+        let text = found.text.strip_prefix(&root).expect("below the root");
+        Some((text.to_string(), found.matches))
+    }
+
     #[test]
-    fn test_tab_complete_nonexistent_returns_empty() {
-        let results = tab_complete_path("/nonexistent_dir_abc123/");
-        assert!(results.is_empty());
+    fn tab_completes_folders_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for folder in ["proj/inner", "projects", "caf\u{e9}s", "caf\u{e8}s", "solo"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join("solo.txt"), "").unwrap();
+        std::fs::write(root.join("file"), "").unwrap();
+        let some = |text: &str, matches| Some((text.to_string(), matches));
+
+        assert_eq!(completed(root, "fil"), None);
+        assert_eq!(completed(root, "nothing/"), None);
+        assert_eq!(completed(root, "solo/"), None, "an empty folder");
+        assert_eq!(completed(root, "so"), some("solo/", 1));
+        assert_eq!(completed(root, "solo"), some("solo/", 1));
+        assert_eq!(completed(root, "p"), some("proj", 2));
+        assert_eq!(completed(root, "proj"), some("proj", 2));
+        assert_eq!(completed(root, "proj/"), some("proj/inner/", 1));
+        // They differ inside a character of two bytes.
+        assert_eq!(completed(root, "c"), some("caf", 2));
+        assert_eq!(completed(root, "proj/.."), some("proj/../", 1));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("proj"), root.join("link")).unwrap();
+            std::os::unix::fs::symlink(root.join("file"), root.join("no link")).unwrap();
+            assert_eq!(completed(root, "li"), some("link/", 1));
+            assert_eq!(completed(root, "no"), None);
+        }
+    }
+
+    #[test]
+    fn the_count_of_matches_has_no_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        for number in 0..25 {
+            std::fs::create_dir(tmp.path().join(format!("app-{number}"))).unwrap();
+        }
+        assert_eq!(completed(tmp.path(), "a"), Some(("app-".to_string(), 25)));
+        assert_eq!(completed(tmp.path(), ""), Some(("app-".to_string(), 25)));
+    }
+
+    #[test]
+    fn the_home_folder_completes_to_itself() {
+        let Some(home) = dirs::home_dir() else { return };
+        let text = format!("{}/", home.display());
+        assert_eq!(
+            tab_complete_path("~"),
+            Some(Completion { text, matches: 1 })
+        );
+    }
+
+    /// A name without a slash is one in the current folder, which for a test is the
+    /// folder of this crate.
+    #[test]
+    fn a_name_without_a_slash_is_searched_in_the_current_folder() {
+        for (path, split) in [
+            ("foo", ("", "foo")),
+            ("a/b", ("a/", "b")),
+            ("/x", ("/", "x")),
+            ("a/b/", ("a/b/", "")),
+            ("", ("", "")),
+        ] {
+            assert_eq!(split_at_name(path), split, "{path:?}");
+        }
+        let text = "tests/".to_string();
+        assert_eq!(
+            tab_complete_path("test"),
+            Some(Completion { text, matches: 1 })
+        );
+    }
+
+    #[test]
+    fn the_alias_follows_from_the_name() {
+        assert_eq!(alias_for("My App").unwrap().as_str(), "my-app");
+        assert_eq!(
+            alias_for("Bob's App").unwrap_err(),
+            Alias::new("bob's-app").unwrap_err()
+        );
     }
 
     #[cfg(unix)]
     mod limits {
         use super::*;
-        use std::io::{ErrorKind, Read};
+        use crate::config::HooksConfig;
+        use std::io::ErrorKind;
 
         /// A FIFO that the hook opens as fd 3 and everything it starts inherits. End of
         /// file means that all of those processes are gone.
@@ -482,11 +630,60 @@ mod tests {
             }
         }
 
-        fn hooks(pre: Option<String>, post: Option<String>) -> HooksConfig {
-            HooksConfig {
+        /// A config without projects that has these hooks.
+        fn hooks(pre: Option<String>, post: Option<String>) -> Config {
+            let mut config = Config::new();
+            config.preferences.hooks = HooksConfig {
                 pre_create: pre,
                 post_create: post,
+            };
+            config
+        }
+
+        /// Create `demo` at `path`, without a limit that matters.
+        fn create_demo(path: &Path, config: &Config) -> anyhow::Result<()> {
+            let limit = Duration::from_secs(60);
+            create_project_within("demo", &demo(), path, config, limit, &Creations::new())
+        }
+
+        fn demo() -> Alias {
+            alias_for("demo").unwrap()
+        }
+
+        #[test]
+        fn a_registered_folder_is_refused_before_the_first_hook() {
+            let place = tempfile::tempdir().unwrap();
+            let project = place.path().join("known");
+            std::fs::create_dir(&project).unwrap();
+            let link = place.path().join("link");
+            std::os::unix::fs::symlink(&project, &link).unwrap();
+            let ran = place.path().join("ran");
+            let mut config = hooks(Some(format!("touch '{}'", ran.display())), None);
+            let known = Alias::new("known").unwrap();
+            crate::registry::add_project_unchecked(&mut config, &known, &project).unwrap();
+            for path in [&project, &link] {
+                let err = create_demo(path, &config).expect_err("a second alias");
+                assert_eq!(
+                    format!("{err:#}"),
+                    "this project is already registered as 'known'"
+                );
+                assert!(!ran.exists());
+                assert!(!project.join(".git").exists());
             }
+        }
+
+        #[test]
+        fn a_failed_git_init_says_why() {
+            let place = tempfile::tempdir().unwrap();
+            let project = place.path().join("a\u{202e}b");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::write(project.join(".git"), "no git folder\n").unwrap();
+            let err = format!("{:#}", create_demo(&project, &Config::new()).unwrap_err());
+            assert!(
+                err.starts_with("git init failed: exit status: 128: fatal: "),
+                "{err:?}"
+            );
+            assert!(!err.contains('\u{202e}'), "{err:?}");
         }
 
         /// Run a pre-create hook that writes `marker` and hangs, and check that it was
@@ -500,6 +697,7 @@ mod tests {
                 let project = place.path().join("demo");
                 let err = create_project_within(
                     "demo",
+                    &demo(),
                     &project,
                     &hooks(Some(hook.clone()), None),
                     Duration::from_secs(limit),
@@ -545,13 +743,7 @@ mod tests {
             let mut fifo = Fifo::new();
             let hook = fifo.hook("sleep 120 & echo $! >&3");
             let place = tempfile::tempdir().unwrap();
-            let created = create_project_within(
-                "demo",
-                &place.path().join("demo"),
-                &hooks(None, Some(hook)),
-                Duration::from_secs(60),
-                &Creations::new(),
-            );
+            let created = create_demo(&place.path().join("demo"), &hooks(None, Some(hook)));
             let (pid, ended) = fifo.read_now();
             let raw: Option<i32> = pid.trim().parse().ok();
             if let Some(pid) = raw.and_then(rustix::process::Pid::from_raw) {
@@ -574,7 +766,7 @@ mod tests {
             let create = |hook: &str| {
                 let hooks = hooks(Some(hook.to_string()), None);
                 let limit = Duration::from_secs(120);
-                create_project_within("demo", &project, &hooks, limit, &creations)
+                create_project_within("demo", &demo(), &project, &hooks, limit, &creations)
             };
             let stopped = std::thread::scope(|scope| {
                 let creation = scope.spawn(|| create(&hook));
@@ -599,19 +791,16 @@ mod tests {
         }
 
         #[test]
-        fn a_failing_hook_reports_its_exit_status() {
+        fn a_failing_hook_reports_its_exit_status_and_not_its_output() {
             let place = tempfile::tempdir().unwrap();
-            let err = create_project_within(
-                "demo",
-                &place.path().join("demo"),
-                &hooks(Some("exit 3".to_string()), None),
-                Duration::from_secs(60),
-                &Creations::new(),
-            )
-            .unwrap_err();
+            let words = place.path().join("words");
+            std::fs::write(&words, "to stderr").unwrap();
+            let hook = format!("cat '{}' >&2; exit 3", words.display());
+            let config = hooks(Some(hook.clone()), None);
+            let err = create_demo(&place.path().join("demo"), &config).unwrap_err();
             assert_eq!(
                 format!("{err:#}"),
-                "Pre-create hook failed: exit status: 3: exit 3"
+                format!("Pre-create hook failed: exit status: 3: {hook}")
             );
         }
 

@@ -45,7 +45,7 @@ use gsd_meta_manager::state_reader::{parse_project_state, ProjectState};
 use gsd_meta_manager::text::{cap_rendered as cap, terminal_capped as text};
 use serde_json::{json, Value};
 
-use crate::cli_targets::{self, fail, out_line, slots, Slot};
+use crate::cli_targets::{self, fail, map_slots, out_line, slots, Slot};
 use crate::next_cli;
 
 /// The `schema` field.
@@ -356,44 +356,41 @@ pub fn run(targets: &[String], config: Option<PathBuf>) -> i32 {
         Slot::Failed { .. } => None,
     }));
 
-    let projects: Vec<Value> = slots
-        .into_iter()
-        .map(|slot| match slot {
-            Slot::Failed {
-                target,
-                alias,
-                path,
-                kind,
-                message,
-            } => error_entry(
+    let projects: Vec<Value> = map_slots(slots, |slot| match slot {
+        Slot::Failed {
+            target,
+            alias,
+            path,
+            kind,
+            message,
+        } => error_entry(
+            target.as_deref(),
+            alias.as_deref(),
+            path.as_deref(),
+            kind,
+            &message,
+        ),
+        Slot::Project {
+            target,
+            alias,
+            root,
+        } => {
+            let mut mine: Vec<&ClaudeSession> = sessions
+                .iter()
+                .filter(|s| owning_root(&s.working_dir, &roots) == Some(root.as_path()))
+                .collect();
+            mine.sort_by_key(|s| s.pid);
+            let mine = mine.into_iter().map(session_json).collect();
+            project_entry(
                 target.as_deref(),
                 alias.as_deref(),
-                path.as_deref(),
-                kind,
-                &message,
-            ),
-            Slot::Project {
-                target,
-                alias,
-                root,
-            } => {
-                let mut mine: Vec<&ClaudeSession> = sessions
-                    .iter()
-                    .filter(|s| owning_root(&s.working_dir, &roots) == Some(root.as_path()))
-                    .collect();
-                mine.sort_by_key(|s| s.pid);
-                let mine = mine.into_iter().map(session_json).collect();
-                project_entry(
-                    target.as_deref(),
-                    alias.as_deref(),
-                    &root,
-                    mine,
-                    stale_days,
-                    now,
-                )
-            }
-        })
-        .collect();
+                &root,
+                mine,
+                stale_days,
+                now,
+            )
+        }
+    });
 
     let document = json!({
         "schema": SCHEMA,

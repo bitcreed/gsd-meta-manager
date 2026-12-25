@@ -14,7 +14,7 @@ mod tui;
 /// anchored `exclude` keeps it in the packaged crate.
 const AGENT_SKILL: &str = include_str!("agent_skill.md");
 
-use cli_targets::{canon_or_raw, err_line, out_line};
+use cli_targets::{err_line, out_line};
 use event::EventBus;
 use gsd_meta_manager::app::App;
 use gsd_meta_manager::cli::{Cli, Commands, EnvelopeAction};
@@ -22,7 +22,7 @@ use gsd_meta_manager::config::{load_config, save_config, Config};
 use gsd_meta_manager::input::run_with_terminal_suspended;
 use gsd_meta_manager::launch_target::shell_word;
 use gsd_meta_manager::main_loop::{pump, warn_if_slow, PumpOutcome, Sources};
-use gsd_meta_manager::registry::{add_project, list_projects, remove_project};
+use gsd_meta_manager::registry::{add_project, alias_of_root, list_projects, remove_project};
 use gsd_meta_manager::text::render_for_terminal;
 
 /// What is logged when `RUST_LOG` does not say: this app's warnings and every error.
@@ -228,12 +228,19 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // config saved once) before the new entry is judged (quick 260925-x0v).
             let (config, _pruned) =
                 gsd_meta_manager::registry::load_config_pruning_worktrees(&config_path)?;
+            if let Some(registered) = alias_of_root(&config, &canonical_path) {
+                err_line(&format!(
+                    "Error: this project is already registered as '{}'",
+                    render_for_terminal(&registered)
+                ));
+                std::process::exit(1);
+            }
             // The membership check keeps the RAW bytes (`as_str`) — it is a
             // lookup into `config.projects` and an escaped key would miss every
             // entry. The sentence beneath it is READ, so it carries the escaped
             // form. Same value, one line apart, two different answers; that is
             // the whole split the withdrawn `Display` impl forces you to make.
-            if let Some(existing) = config.projects.get(alias.as_str()) {
+            if config.projects.contains_key(alias.as_str()) {
                 // `render_for_terminal`, not `display_identity`: ONE composition
                 // for every CLI echo, so no site decides for itself which half
                 // of the class applies (WR-01, `21-24`). This particular value
@@ -243,14 +250,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 // that remaining true, and so `grep display_identity src/main.rs`
                 // has nothing to find.
                 let shown = render_for_terminal(alias.as_str());
-                err_line(&if canon_or_raw(&existing.path) == canonical_path {
-                    format!("Error: this project is already registered as '{shown}'")
-                } else {
-                    format!(
-                        "Error: alias '{shown}' already exists. Provide an explicit alias: \
-                         gsd-meta-manager add {path_word} <alias>"
-                    )
-                });
+                err_line(&format!(
+                    "Error: alias '{shown}' already exists. Provide an explicit alias: \
+                     gsd-meta-manager add {path_word} <alias>"
+                ));
                 std::process::exit(1);
             }
             let mut config = config;
@@ -341,9 +344,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // certified by a control that can FAIL, not by this comment:
             // `text::tests::an_untrusted_carrier_implements_none_of_the_string_conversions`
             // asserts the absent conversions at runtime and was observed red by
-            // planting them. The verbatim compile error for the raw `bail!` is
-            // quoted where it belongs — in `registry::remove_project`'s own doc,
-            // beside the signature that produces it.
+            // planting them.
             out_line(&format!("Removed project '{}'", key.escaped_for_display()));
         }
         Some(Commands::List) => {

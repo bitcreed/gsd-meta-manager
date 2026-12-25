@@ -2643,7 +2643,7 @@ mod tests {
 
     #[test]
     fn terminal_names_are_terminals_only() {
-        let rows: [(&str, Option<&str>); 9] = [
+        let rows: [(&str, Option<&str>); 10] = [
             ("/dev/pts/13", Some("pts/13")),
             ("/dev/pts/0", Some("pts/0")),
             ("/dev/tty1", Some("tty1")),
@@ -2653,6 +2653,7 @@ mod tests {
             ("/dev/pts/x", None),
             ("pipe:[1234]", None),
             ("socket:[99]", None),
+            ("", None),
         ];
         for (link, expected) in rows {
             assert_eq!(

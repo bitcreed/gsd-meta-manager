@@ -1,4 +1,7 @@
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
+#[cfg(not(target_os = "linux"))]
 use std::process::Command;
 
 use crate::text::Untrusted;
@@ -60,12 +63,12 @@ pub struct ClaudeSession {
 /// Detect active interactive agent sessions — Claude Code and OpenAI Codex CLI —
 /// by inspecting the Linux /proc filesystem.
 ///
-/// Uses `pgrep -x claude` and `pgrep -x codex` to find PIDs, then reads /proc
-/// entries for each. Claude sessions come first, then Codex sessions. Codex
-/// processes that are not interactive TUIs (see [`build_codex_session`]) are
-/// dropped. Silently skips any PID where reads fail (stale/exited processes),
-/// and a missing `pgrep` yields no sessions of that kind.
-/// Uses std::process::Command (not tokio) — called on a background thread.
+/// Finds the PIDs of both programs in one pass over the process list
+/// ([`pids_of`]), then reads /proc entries for each. Claude sessions come first,
+/// then Codex sessions. Codex processes that are not interactive TUIs (see
+/// [`build_codex_session`]) are dropped. Silently skips any PID where reads fail
+/// (stale/exited processes), and an unreadable process list yields no sessions.
+/// Blocking — called on a background thread.
 ///
 /// The running-agents view reads the process table through a separate,
 /// narrower seam: [`process_probe`] is the ONE cfg-selected swap point for its
@@ -74,26 +77,21 @@ pub struct ClaudeSession {
 /// everything. A future cross-platform backend (e.g. the `sysinfo` crate)
 /// replaces only that constructor's body.
 pub fn detect_sessions() -> Vec<ClaudeSession> {
-    let claude = pgrep_exact(CLAUDE_PROGRAM)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(build_session);
-    let codex = pgrep_exact(CODEX_PROGRAM)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(build_codex_session);
+    let [claude, codex] = pids_of([CLAUDE_PROGRAM, CODEX_PROGRAM]).unwrap_or_default();
+    let claude = claude.into_iter().filter_map(build_session);
+    let codex = codex.into_iter().filter_map(build_codex_session);
     claude.chain(codex).collect()
 }
 
-/// The process name `pgrep -x` matches for a Claude Code session.
+/// The process name of a Claude Code session.
 const CLAUDE_PROGRAM: &str = "claude";
 
-/// The process name `pgrep -x` matches for a Codex CLI session, and the exact
+/// The process name of a Codex CLI session, and the exact
 /// argv[0] basename [`codex_cmdline_is_interactive`] requires.
 const CODEX_PROGRAM: &str = "codex";
 
-/// Codex subcommands that never run the interactive TUI. `e` is `exec`'s
-/// visible alias.
+/// Codex subcommands that never run the interactive TUI, refused at any position
+/// before `--`. `e` is `exec`'s visible alias.
 const NON_INTERACTIVE_CODEX_SUBCOMMANDS: [&str; 6] = [
     "exec",
     "e",
@@ -101,6 +99,28 @@ const NON_INTERACTIVE_CODEX_SUBCOMMANDS: [&str; 6] = [
     "exec-server",
     "mcp",
     "mcp-server",
+];
+
+/// More such subcommands. They are ordinary words, which can also name a profile or a
+/// session (`codex -p review`), so they count only directly after `codex`.
+const NON_INTERACTIVE_CODEX_FIRST_ARGUMENTS: [&str; 17] = [
+    "review",
+    "sandbox",
+    "remote-control",
+    "login",
+    "logout",
+    "update",
+    "doctor",
+    "debug",
+    "plugin",
+    "completion",
+    "features",
+    "queue",
+    "archive",
+    "unarchive",
+    "delete",
+    "migrate-rollouts",
+    "migrate-nfs-db",
 ];
 
 /// The directory name Codex keeps its per-thread writer locks in (under
@@ -117,16 +137,63 @@ const CODEX_FD_SCAN_LIMIT: usize = 4096;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const CODEX_PROCESS_SCAN_LIMIT: usize = 1024;
 
+/// The PIDs of the processes named exactly like each of `names`, ascending, or `None`
+/// when the processes could not be listed.
+///
+/// `GSDMM_PROC_DIR` names a folder to list instead of `/proc`, so a test does not see the
+/// programs of its user. What is known about a PID still comes from `/proc`.
+#[cfg(target_os = "linux")]
+fn pids_of<const N: usize>(names: [&str; N]) -> Option<[Vec<u32>; N]> {
+    let proc_dir = std::env::var_os("GSDMM_PROC_DIR").filter(|dir| !dir.is_empty());
+    pids_named(
+        Path::new(proc_dir.as_deref().unwrap_or("/proc".as_ref())),
+        names,
+    )
+}
+
+/// [`pids_of`] in a folder laid out like `/proc`, which is read once for all names. No PID
+/// at all is `None` as well: a real listing always holds this process.
+#[cfg(target_os = "linux")]
+fn pids_named<const N: usize>(proc_dir: &Path, names: [&str; N]) -> Option<[Vec<u32>; N]> {
+    let mut found: [Vec<u32>; N] = std::array::from_fn(|_| Vec::new());
+    let mut any = false;
+    for entry in std::fs::read_dir(proc_dir).ok()?.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse().ok()) else {
+            continue;
+        };
+        any = true;
+        // The process may have ended in the meantime.
+        let Ok(comm) = std::fs::read(entry.path().join("comm")) else {
+            continue;
+        };
+        let comm = comm.strip_suffix(b"\n").unwrap_or(&comm);
+        if let Some(at) = names.iter().position(|name| name.as_bytes() == comm) {
+            found[at].push(pid);
+        }
+    }
+    found.iter_mut().for_each(|pids| pids.sort_unstable());
+    any.then_some(found)
+}
+
+/// The PIDs of the processes named exactly like each of `names`. There is no `/proc`
+/// here, so `pgrep` is asked; a name it cannot answer for has none.
+#[cfg(not(target_os = "linux"))]
+fn pids_of<const N: usize>(names: [&str; N]) -> Option<[Vec<u32>; N]> {
+    Some(names.map(|name| pgrep_exact(name).unwrap_or_default()))
+}
+
 /// How long one `pgrep` may take before it is killed and read as "could not be
-/// run" (Phase 25 review WR-02). `pgrep` walks `/proc` and answers in
-/// milliseconds; two seconds only ever trips on a wedged process table, and
-/// then it keeps the session poll and the agents scan — both of which wait for
-/// this answer on a blocking task — from hanging with it [inferred budget].
+/// run". It answers in milliseconds; two seconds only ever trips on a wedged
+/// process table, and then it keeps the session poll, which waits for this answer
+/// on a blocking task, from hanging with it [inferred budget].
+#[cfg(not(target_os = "linux"))]
 const PGREP_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// PIDs of processes whose name is exactly `name`. `None` when `pgrep` could
 /// not be run or did not answer within [`PGREP_BUDGET`]; an empty list when it
 /// ran and matched nothing.
+#[cfg(not(target_os = "linux"))]
 fn pgrep_exact(name: &str) -> Option<Vec<u32>> {
     let output = crate::bounded_output::stdout_within(
         Command::new("pgrep").args(["-x", name]),
@@ -157,7 +224,7 @@ fn build_session(pid: u32) -> Option<ClaudeSession> {
     let start_time = read_start_time(pid);
 
     // Read TTY from /proc/PID/fd/0 — the controlling terminal symlinks
-    // here for any interactive Claude session.
+    // here for any interactive Claude session. In a script it is no terminal.
     let tty = read_tty(pid);
 
     Some(ClaudeSession {
@@ -172,7 +239,7 @@ fn build_session(pid: u32) -> Option<ClaudeSession> {
 
 /// A Codex session for `pid`, or `None` unless it is an interactive TUI:
 /// its argv passes [`codex_cmdline_is_interactive`], its stdin is a terminal
-/// device ([`is_terminal_device`]) and its cwd is readable.
+/// ([`read_tty`]) and its cwd is readable.
 ///
 /// The id comes only from the lock files the process holds OPEN, read by
 /// readlink over `/proc/<pid>/fd`. No lock file is ever opened, stat'ed or
@@ -182,7 +249,7 @@ fn build_codex_session(pid: u32) -> Option<ClaudeSession> {
     if !codex_cmdline_is_interactive(&cmdline) {
         return None;
     }
-    let tty = read_tty(pid).filter(|tty| is_terminal_device(tty))?;
+    let tty = read_tty(pid)?;
     let working_dir = read_cwd(pid)?;
 
     Some(ClaudeSession {
@@ -212,10 +279,10 @@ fn read_fd_targets(pid: u32) -> Vec<PathBuf> {
 /// Is this `/proc/<pid>/cmdline` an interactive `codex` TUI?
 ///
 /// True only when argv[0]'s basename is exactly `codex` (so the
-/// `codex-linux-sandbox` helper, which shares the comm, is refused) and no
-/// element before the first `--` is one of
-/// [`NON_INTERACTIVE_CODEX_SUBCOMMANDS`] — anywhere, not only at argv[1], so
-/// `codex -m gpt-5 exec …` is refused too. After `--` everything is a prompt.
+/// `codex-linux-sandbox` helper, which shares the comm, is refused), argv[1] is
+/// none of [`NON_INTERACTIVE_CODEX_FIRST_ARGUMENTS`] and no element before the
+/// first `--` is one of [`NON_INTERACTIVE_CODEX_SUBCOMMANDS`] — anywhere, not only
+/// at argv[1], so `codex -m gpt-5 exec …` is refused too. After `--` everything is a prompt.
 /// Only whole elements match: a prompt `execute the plan` is not `exec`.
 /// Total: an empty or non-UTF-8 cmdline is simply not interactive.
 pub(crate) fn codex_cmdline_is_interactive(cmdline: &[u8]) -> bool {
@@ -228,17 +295,14 @@ pub(crate) fn codex_cmdline_is_interactive(cmdline: &[u8]) -> bool {
     if basename != CODEX_PROGRAM.as_bytes() {
         return false;
     }
-    !args.take_while(|element| *element != b"--").any(|element| {
-        NON_INTERACTIVE_CODEX_SUBCOMMANDS
-            .iter()
-            .any(|sub| element == sub.as_bytes())
-    })
-}
-
-/// Is `tty` (as [`read_tty`] reports it, `/dev/` stripped) a terminal device?
-/// `pts/3` and `tty1` are; `null`, `pipe:[…]` and `socket:[…]` are not.
-pub(crate) fn is_terminal_device(tty: &str) -> bool {
-    tty.starts_with("pts/") || tty.starts_with("tty")
+    let one_of = |subcommands: &[&str], element: &[u8]| {
+        subcommands.iter().any(|sub| element == sub.as_bytes())
+    };
+    let first = args.clone().next().unwrap_or_default();
+    !one_of(&NON_INTERACTIVE_CODEX_FIRST_ARGUMENTS, first)
+        && !args
+            .take_while(|element| *element != b"--")
+            .any(|element| one_of(&NON_INTERACTIVE_CODEX_SUBCOMMANDS, element))
 }
 
 /// The Codex thread id among a process's open-fd readlink `targets`: the
@@ -279,16 +343,11 @@ fn is_lowercase_canonical_uuid(stem: &str) -> bool {
         })
 }
 
+/// The terminal that is `pid`'s stdin, like `pts/3`. `None` for a pipe, `/dev/null` and
+/// everything else that is no terminal.
 fn read_tty(pid: u32) -> Option<String> {
     let link = std::fs::read_link(format!("/proc/{}/fd/0", pid)).ok()?;
-    let s = link.to_string_lossy();
-    // /dev/pts/3 → pts/3 ; /dev/tty1 → tty1 ; anything else passes through.
-    let stripped = s.strip_prefix("/dev/").unwrap_or(&s);
-    if stripped.is_empty() {
-        None
-    } else {
-        Some(stripped.to_string())
-    }
+    crate::multiplexer::terminal_name(&link)
 }
 
 /// The ONE place a session id enters this build: the token after another
@@ -800,7 +859,8 @@ enum SessionIdRank {
 ///
 /// The only condition on the VALUE remains non-emptiness after `trim()`,
 /// unchanged from before this function existed; an empty value does not stop
-/// the scan, so a later well-formed element is still found. Nothing constrains
+/// the scan, so a later well-formed element is still found. Only an element `--`
+/// ends it, because everything behind that is a prompt. Nothing constrains
 /// the id's first byte, character set or length — see [`read_session_id`]'s doc
 /// for why a validator was considered and declined.
 ///
@@ -817,7 +877,7 @@ pub(crate) fn session_id_in_cmdline(cmdline: &[u8]) -> Option<Untrusted> {
     // Two slots rather than an early return, because RANK cannot be resolved
     // without seeing the whole argv: a `--resume` may appear AFTER a
     // `--session-id` and still outrank it (see [`SessionIdRank`]). The scan is
-    // therefore exhaustive. Each slot is filled only if still empty, which is
+    // therefore exhaustive, up to `--`. Each slot is filled only if still empty, which is
     // exactly the old leftmost-wins rule preserved WITHIN a rank.
     //
     // The keep-scanning-past-an-unusable-value behaviour is unchanged: an
@@ -829,6 +889,9 @@ pub(crate) fn session_id_in_cmdline(cmdline: &[u8]) -> Option<Untrusted> {
     let mut index = 0;
     while index < args.len() {
         let element = args[index];
+        if element == b"--" {
+            break;
+        }
         // The ONLY new condition is on the ARGUMENT'S SHAPE — which wire form
         // this element is, if any — plus which OPTION it arrived under, which
         // is a fact about the argv and not about the value. Nothing here
@@ -1075,21 +1138,21 @@ impl ProcessProbe for ProcfsProbe {
         observation
     }
 
-    /// The cwd of every process `pgrep -x codex` matches, taken at most once
+    /// The cwd of every process named exactly `codex`, taken at most once
     /// per probe instance (one poll) and only when first asked — which the
     /// agents core does only for an agent row, so a fleet with no agent
-    /// worktree never runs this `pgrep`.
+    /// worktree never reads the process list for it.
     ///
     /// Every match counts, not only interactive TUIs: the GSD Codex executor
     /// runs `codex exec`, which [`detect_sessions`] deliberately drops. The
     /// sandbox helper that shares the comm only ever runs as a child of a live
     /// codex, so counting it is harmless. At most
     /// [`CODEX_PROCESS_SCAN_LIMIT`] pids are read; only absolute cwds are kept.
-    /// `pgrep` that cannot run is `None`, never an empty list.
+    /// An unreadable process list is `None`, never an empty list.
     fn codex_cwds(&self) -> Option<&[PathBuf]> {
         self.codex
             .get_or_init(|| {
-                pgrep_exact(CODEX_PROGRAM).map(|pids| {
+                pids_of([CODEX_PROGRAM]).map(|[pids]| {
                     pids.into_iter()
                         .take(CODEX_PROCESS_SCAN_LIMIT)
                         .filter_map(read_cwd)
@@ -1240,8 +1303,39 @@ mod tests {
             assert_eq!(
                 probe.codex_cwds(),
                 probe.codex_cwds(),
-                "one pgrep per probe instance"
+                "one listing per probe instance"
             );
+        }
+
+        #[test]
+        fn one_pass_finds_the_pids_of_all_names() {
+            let dir = tempfile::tempdir().unwrap();
+            let names = ["claude", "codex"];
+            assert_eq!(pids_named(&dir.path().join("missing"), names), None);
+            assert_eq!(pids_named(dir.path(), names), None, "no pid at all");
+
+            std::fs::create_dir(dir.path().join("5")).unwrap();
+            assert_eq!(pids_named(dir.path(), names), Some([vec![], vec![]]));
+
+            for (entry, comm) in [
+                ("30", "claude\n"),
+                ("12", "claude\n"),
+                ("7", "codex\n"),
+                ("8", "claude-helper\n"),
+                ("9", "xclaude\n"),
+                ("self", "claude\n"),
+            ] {
+                std::fs::create_dir(dir.path().join(entry)).unwrap();
+                std::fs::write(dir.path().join(entry).join("comm"), comm).unwrap();
+            }
+            assert_eq!(pids_named(dir.path(), names), Some([vec![12, 30], vec![7]]));
+        }
+
+        #[test]
+        fn the_real_listing_holds_this_process() {
+            let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+            let [pids] = pids_named(Path::new("/proc"), [comm.trim_end()]).expect("a listing");
+            assert!(pids.contains(&std::process::id()), "{pids:?}");
         }
 
         #[test]
@@ -1320,11 +1414,37 @@ mod tests {
             &["codex", "mcp"],
             &["codex", "mcp-server"],
             &["codex", "-m", "gpt-5", "exec", "x"],
+            &["codex", "review"],
+            &["codex", "review", "--", "all of it"],
+            &["codex", "sandbox", "linux", "ls"],
+            &["codex", "remote-control"],
+            &["codex", "login"],
+            &["codex", "logout"],
+            &["codex", "update"],
+            &["codex", "doctor"],
+            &["codex", "debug"],
+            &["codex", "plugin"],
+            &["codex", "completion", "bash"],
+            &["codex", "features"],
+            &["codex", "queue"],
+            &["codex", "archive"],
+            &["codex", "unarchive"],
+            &["codex", "delete"],
+            &["codex", "migrate-rollouts"],
+            &["codex", "migrate-nfs-db"],
             &["codex-linux-sandbox", "--", "sh"],
             &["/opt/x/codex-linux-sandbox"],
             &["claude"],
         ] {
             assert!(!codex_interactive(argv), "{argv:?} must not be a session");
+        }
+        // The value of an option, the name of a session, a prompt.
+        for argv in [
+            &["codex", "-p", "review"][..],
+            &["codex", "resume", "review"],
+            &["codex", "--", "review"],
+        ] {
+            assert!(codex_interactive(argv), "{argv:?} is a session");
         }
         assert!(
             !codex_cmdline_is_interactive(b""),
@@ -1338,15 +1458,6 @@ mod tests {
             !codex_cmdline_is_interactive(b"/\0"),
             "a bare `/` argv[0] is not `codex`"
         );
-    }
-
-    #[test]
-    fn only_terminal_devices_count_as_a_codex_stdin() {
-        assert!(is_terminal_device("pts/3"));
-        assert!(is_terminal_device("tty1"));
-        for not_a_tty in ["null", "pipe:[123]", "socket:[9]", ""] {
-            assert!(!is_terminal_device(not_a_tty), "{not_a_tty:?}");
-        }
     }
 
     #[test]
@@ -1614,6 +1725,27 @@ mod tests {
              all, must yield no id and must NOT panic: an index that walks off \
              the end of the argument list would take the whole TUI down on a \
              cmdline any local process can plant."
+        );
+
+        // --- Everything behind `--` is a prompt -----------------------------
+        for argv in [
+            &["claude", "--", "-r is ignored by my script"][..],
+            &["claude", "--", "--resume", "abc"],
+            &["claude", "--", "--resume=abc"],
+            &["claude", "--", "--session-id", "abc"],
+            &["claude", "--resume", "--", "abc"],
+        ] {
+            assert_eq!(parsed(argv), None, "{argv:?}");
+        }
+        assert_eq!(
+            parsed(&["claude", "--resume=abc", "--", "-r def"]).as_deref(),
+            Some("abc"),
+            "an id before `--` is one"
+        );
+        assert_eq!(
+            parsed(&["claude", "--session-id", "--", "--resume=abc"]).as_deref(),
+            Some("abc"),
+            "a `--` that is the value of an option ends nothing"
         );
 
         // --- Shapes that carry no id at all --------------------------------
@@ -2223,7 +2355,7 @@ mod tests {
     const CLAUDE_ARGV_SITES: [(&str, usize, SiteDisposition, &str); 2] = [
         (
             "src/session_detector.rs",
-            31,
+            35,
             SiteDisposition::Consumer,
             "this file is the CONSUMER: the option constants themselves plus \
              the parser arms that pin which shapes carry an id. It builds no \

@@ -40,7 +40,7 @@ use gsd_meta_manager::oneoff::todos::list_pending;
 use gsd_meta_manager::state_reader::owner_items::{read_owner_digest, Lane};
 use gsd_meta_manager::state_reader::parse_project_state;
 
-use crate::cli_targets::{fail, out_line, slots, Slot};
+use crate::cli_targets::{fail, map_slots, out_line, slots, Slot};
 
 fn lane_of(lane: InboxLane) -> Lane {
     match lane {
@@ -159,29 +159,26 @@ pub fn run(
     let fold_days = config.preferences.owner_fold_days();
     // One clock reading per run, so every age in the document shares one instant.
     let now = Utc::now();
-    let entries: Vec<ProjectEntry> = slots(&config, &cwd, targets)
-        .into_iter()
-        .map(|slot| match slot {
-            Slot::Project {
-                target,
-                alias,
-                root,
-            } => read_entry(target, alias, root, &config, &filters, now),
-            Slot::Failed {
-                target,
-                alias,
-                path,
-                kind,
-                message,
-            } => ProjectEntry {
-                target,
-                alias,
-                path,
-                error: Some(EntryError { kind, message }),
-                ..Default::default()
-            },
-        })
-        .collect();
+    let entries: Vec<ProjectEntry> = map_slots(slots(&config, &cwd, targets), |slot| match slot {
+        Slot::Project {
+            target,
+            alias,
+            root,
+        } => read_entry(target, alias, root, &config, &filters, now),
+        Slot::Failed {
+            target,
+            alias,
+            path,
+            kind,
+            message,
+        } => ProjectEntry {
+            target,
+            alias,
+            path,
+            error: Some(EntryError { kind, message }),
+            ..Default::default()
+        },
+    });
     let text = match view_of(json, all, targets, lanes, includes) {
         View::Json => build_document(&entries, &filters, fold_days).to_string(),
         View::Project => render_project(&entries[0], &filters, fold_days),

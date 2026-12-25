@@ -3,8 +3,9 @@ use super::text_prompt;
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::background::Job;
+use crate::project_creator;
+use crate::registry::Alias;
 use crate::ui::mouse::MouseInput;
-use crate::{project_creator, registry};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -20,9 +21,11 @@ enum CreatePhase {
     Name,
     Path {
         name: String,
+        alias: Alias,
     },
     Confirm {
         name: String,
+        alias: Alias,
         path: PathBuf,
         /// Whether the folder exists already. Shared with the job that looks, because
         /// the effect of a job gets the `AppContext` and not the screen.
@@ -82,14 +85,15 @@ impl Screen for CreateProjectScreen {
         }
         match &self.phase {
             CreatePhase::Name => self.handle_name_key(code, ctx),
-            CreatePhase::Path { name } => {
-                let name = name.clone();
-                self.handle_path_key(code, ctx, &name)
+            CreatePhase::Path { name, alias } => {
+                let (name, alias) = (name.clone(), alias.clone());
+                self.handle_path_key(code, ctx, name, alias)
             }
-            CreatePhase::Confirm { name, path, .. } => {
-                let name = name.clone();
-                let path = path.clone();
-                self.handle_confirm_key(code, ctx, &name, &path)
+            CreatePhase::Confirm {
+                name, alias, path, ..
+            } => {
+                let (name, alias, path) = (name.clone(), alias.clone(), path.clone());
+                self.handle_confirm_key(code, ctx, name, alias, path)
             }
         }
     }
@@ -110,7 +114,10 @@ impl Screen for CreateProjectScreen {
         };
         text_prompt::render_empty_main(frame, above);
 
-        if let CreatePhase::Confirm { name, path, exists } = &self.phase {
+        if let CreatePhase::Confirm {
+            name, path, exists, ..
+        } = &self.phase
+        {
             confirm_popup::dim_background(frame, area);
             let style = Style::default().fg(Color::Yellow);
             let question = prompt_text(name, path);
@@ -163,21 +170,23 @@ impl CreateProjectScreen {
                     return ScreenAction::None;
                 }
                 // Judged before a folder is made under it.
-                let alias = alias_for(&name);
-                if let Err(refusal) = registry::Alias::new(&alias) {
-                    ctx.error_message = Some(refusal.to_string());
-                    ctx.needs_redraw = true;
-                    return ScreenAction::None;
-                }
-                if ctx.config.projects.contains_key(&alias) {
+                let alias = match project_creator::alias_for(&name) {
+                    Ok(alias) => alias,
+                    Err(refusal) => {
+                        ctx.error_message = Some(refusal.to_string());
+                        ctx.needs_redraw = true;
+                        return ScreenAction::None;
+                    }
+                };
+                if ctx.config.projects.contains_key(alias.as_str()) {
                     ctx.error_message = Some(format!(
                         "Alias \"{}\" already exists. Choose a different name.",
-                        alias
+                        alias.as_str()
                     ));
                     ctx.needs_redraw = true;
                     return ScreenAction::None;
                 }
-                self.phase = CreatePhase::Path { name };
+                self.phase = CreatePhase::Path { name, alias };
                 ctx.input_buffer.clear();
                 ctx.error_message = None;
                 ctx.needs_redraw = true;
@@ -187,7 +196,13 @@ impl CreateProjectScreen {
         }
     }
 
-    fn handle_path_key(&mut self, code: KeyCode, ctx: &mut AppContext, name: &str) -> ScreenAction {
+    fn handle_path_key(
+        &mut self,
+        code: KeyCode,
+        ctx: &mut AppContext,
+        name: String,
+        alias: Alias,
+    ) -> ScreenAction {
         match code {
             KeyCode::Tab => text_prompt::complete_path(ctx),
             // `resolve_path` would read an empty field as the current folder.
@@ -202,7 +217,8 @@ impl CreateProjectScreen {
                 let exists = Arc::new(AtomicBool::new(false));
                 let answer = Arc::clone(&exists);
                 self.phase = CreatePhase::Confirm {
-                    name: name.to_string(),
+                    name,
+                    alias,
                     path,
                     exists,
                 };
@@ -223,37 +239,31 @@ impl CreateProjectScreen {
         &mut self,
         code: KeyCode,
         ctx: &mut AppContext,
-        name: &str,
-        path: &Path,
+        name: String,
+        alias: Alias,
+        path: PathBuf,
     ) -> ScreenAction {
         match self.popup.on_key(code) {
             ConfirmOutcome::Confirm => {
-                let alias = alias_for(name);
-                let hooks = ctx.config.preferences.hooks.clone();
-                let path_clone = path.to_path_buf();
-                let name_clone = name.to_string();
-                let alias_clone = alias.clone();
+                let config = ctx.config.clone();
+                let status = format!("Creating project \"{}\"...", alias.as_str());
 
                 if let Some(tx) = ctx.event_tx.clone() {
                     tokio::task::spawn_blocking(move || {
-                        let result =
-                            project_creator::create_project(&name_clone, &path_clone, &hooks);
+                        let result = project_creator::create_project(&name, &alias, &path, &config);
                         let (success, error): (bool, Option<String>) = match result {
                             Ok(()) => (true, None),
                             Err(e) => (false, Some(format!("{e:#}"))),
                         };
                         let _ = tx.send(Action::CreateProjectResult {
-                            alias: alias_clone,
-                            path: path_clone,
+                            alias,
+                            path,
                             success,
                             error,
                         });
                     });
 
-                    ctx.status_message = Some((
-                        format!("Creating project \"{}\"...", alias),
-                        std::time::Instant::now(),
-                    ));
+                    ctx.status_message = Some((status, std::time::Instant::now()));
                     ctx.needs_redraw = true;
                     ScreenAction::Pop
                 } else {
@@ -282,11 +292,6 @@ fn prompt_text(name: &str, path: &Path) -> String {
         crate::text::render_for_terminal(name),
         crate::text::render_for_terminal(&path.display().to_string())
     )
-}
-
-/// The alias a project named `name` is registered under.
-fn alias_for(name: &str) -> String {
-    name.to_lowercase().replace(' ', "-")
 }
 
 #[cfg(test)]
@@ -318,7 +323,7 @@ mod tests {
         let mut screen = CreateProjectScreen::new_name();
         type_str(&mut screen, &mut ctx, "Caf\u{e9}");
         assert!(matches!(screen.phase, CreatePhase::Name));
-        let refusal = registry::Alias::new("caf\u{e9}").unwrap_err().to_string();
+        let refusal = Alias::new("caf\u{e9}").unwrap_err().to_string();
         assert_eq!(ctx.error_message, Some(refusal));
         assert_eq!(ctx.input_buffer, "Caf\u{e9}");
         assert!(rows(&screen, &ctx).contains("the alias \"caf\u{e9}\""));
@@ -326,7 +331,7 @@ mod tests {
         screen.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL, &mut ctx);
         assert_eq!(ctx.error_message, None);
         type_str(&mut screen, &mut ctx, "Fresh App");
-        assert!(matches!(&screen.phase, CreatePhase::Path { name } if name == "Fresh App"));
+        assert!(matches!(&screen.phase, CreatePhase::Path { name, .. } if name == "Fresh App"));
     }
 
     #[test]
@@ -401,7 +406,7 @@ mod tests {
         for typed in ["", "   "] {
             type_str(&mut screen, &mut ctx, typed);
             assert!(
-                matches!(&screen.phase, CreatePhase::Path { name } if name == "fresh"),
+                matches!(&screen.phase, CreatePhase::Path { name, .. } if name == "fresh"),
                 "{typed:?} left the path field"
             );
             let text = frame(&screen, &ctx);
@@ -456,6 +461,7 @@ mod tests {
         let mut screen = CreateProjectScreen::new_name();
         screen.phase = CreatePhase::Confirm {
             name: hostile.to_string(),
+            alias: Alias::new("evil").unwrap(),
             path: PathBuf::from("/tmp/where"),
             exists: Arc::default(),
         };

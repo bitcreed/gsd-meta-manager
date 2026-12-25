@@ -129,7 +129,7 @@ pub fn owner_verdict(
 ///
 /// **Cost bound.** This is the only caller of
 /// [`ProcessProbe::codex_cwds`], and it runs only for agent rows, so the
-/// probe's one `pgrep` per poll never runs for a fleet with no agent worktree.
+/// probe's one pass over the process list per poll never runs for a fleet with no agent worktree.
 pub(crate) fn worktree_evidence(
     wt: &CoreWorktree,
     probe: &dyn ProcessProbe,

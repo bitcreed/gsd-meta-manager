@@ -53,11 +53,11 @@ fn a_state_file_that_is_a_pipe_does_not_hold_the_app() {
 fn a_session_poll_that_hangs_does_not_hold_the_app() {
     let mut setup = Setup::new();
     setup.project("a");
-    let pipe = setup.home.path().join("pipe");
-    let file = Fifo::new(&pipe);
-    setup.program("pgrep", &format!("exec cat '{}'", pipe.display()));
+    let process = setup.processes().join("1");
+    std::fs::create_dir(&process).unwrap();
+    let file = Fifo::new(&process.join("comm"));
     let mut app = setup.start(&[]);
-    let _blocked = app.type_until(&[], "running pgrep", || file.reader_is_blocked());
+    let _blocked = app.type_until(&[], "listing the processes", || file.reader_is_blocked());
     quits_cleanly(&mut app);
 }
 

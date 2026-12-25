@@ -189,6 +189,50 @@ fn adding_a_project_twice_says_that_it_is_registered() {
     );
 }
 
+/// One folder is one project: a second alias is refused with the one it has.
+#[cfg(unix)]
+#[test]
+fn a_registered_folder_is_refused_under_another_alias() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let root = canon(tmp.path());
+    let config = root.join("config.json");
+    let demo = project(&root, "demo");
+    let second = project(&root, "my work/demo");
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&demo, &link).expect("symlink");
+    let link = link.to_str().expect("a UTF-8 path");
+    assert_eq!(
+        run_bin(&root, &config, &["add", &demo]).status.code(),
+        Some(0)
+    );
+    let refused = |args: &[&str], alias: &str| {
+        let before = std::fs::read(&config).expect("config.json");
+        let out = run_bin(&root, &config, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stdout(&out));
+        assert_eq!(
+            stderr(&out).trim_end(),
+            format!("Error: this project is already registered as '{alias}'"),
+            "{args:?}"
+        );
+        assert_eq!(std::fs::read(&config).expect("config.json"), before);
+    };
+    refused(&["add", &demo, "other"], "demo");
+    refused(&["add", link, "other"], "demo");
+
+    // The alias that follows from the folder name belongs to another project.
+    let added = run_bin(&root, &config, &["add", &second, "demo-2"]);
+    assert_eq!(added.status.code(), Some(0), "{}", stderr(&added));
+    refused(&["add", &second], "demo-2");
+
+    // A config from before this rule may hold two aliases of one folder.
+    let text = std::fs::read_to_string(&config).expect("config.json");
+    let mut json: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    let entry = json["projects"]["demo"].clone();
+    json["projects"]["also"] = entry;
+    std::fs::write(&config, json.to_string()).expect("config.json");
+    refused(&["add", &demo, "third"], "also");
+}
+
 #[test]
 fn an_empty_list_and_an_unknown_alias_say_how_to_go_on() {
     let tmp = tempfile::TempDir::new().expect("tempdir");

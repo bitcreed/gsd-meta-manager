@@ -88,7 +88,7 @@ The Preferences screen (`G`) shows `mouse`, `owner.*` and `driver.open_pr` with 
 
 Older configs may also carry `preferences.default_runtime`, `preferences.driver_max_concurrent` and a per-project `runtime` key. They are kept and written back unchanged, so an old `config.json` loads, but they now select no agent and cap nothing: the Preferences screen (`G`) no longer offers them.
 
-A creation goes on only when a hook exits `0`. Otherwise it ends there, the project is not registered, and the dashboard shows which step failed, why, and the hook.
+A creation goes on only when a hook exits `0`. Otherwise it ends there, the project is not registered, and the dashboard shows which step failed, why, and the hook. When `git init` fails, it shows the last line git wrote; the output of a hook is never shown, because it may hold a secret. A folder that is already registered is refused before the first hook.
 
 A hook has 120 s (`git init` has 30 s). If it runs longer, it is killed with everything it started, and the creation has failed. `q` waits for a running creation, so it also waits no longer than these limits. Ctrl-C in the terminal ends that wait at once and stops the running step the same way. A process that a hook leaves in the background (`command &`) when it ends in time keeps running and nothing waits for it, so longer work can go there. On Linux and macOS, a process that detached itself completely (its own session, and its parent has ended) is not found and keeps running after the limit too.
 
@@ -106,7 +106,7 @@ CLI flag definitions live in `src/cli.rs`.
 
 | Subcommand | Arguments | Behavior |
 |------------|-----------|----------|
-| `add <path> [alias]` | `path` required, `alias` optional | Canonicalize the path, derive an alias from the directory basename if not provided, and write the entry into `projects`. Fails (exit 1) if the alias already exists. |
+| `add <path> [alias]` | `path` required, `alias` optional | Canonicalize the path, derive an alias from the directory basename if not provided, and write the entry into `projects`. Fails (exit 1) if the alias already exists or the folder is already registered, also under another alias. |
 | `remove <alias>` | `alias` required | Remove a registered project by alias. |
 | `list` | (none) | Print the registered projects table to stdout. |
 | `config set <key> <value>` | `--all` or one or more aliases or paths; `--dry-run` | Set one GSD setting in the `.planning/config.json` of each project, through your gsd-tools. One line per project: the current value, the new one and the outcome (`changed`, `already set`, `failed: <reason>`), then the counts. A failing project does not stop the others. `--dry-run` says `would change` and changes nothing. Exit code 0, 1 when a project failed (or would) or the command was refused, 2 for a usage error, such as neither `--all` nor a project. See "One value for every project" below. |
@@ -134,6 +134,7 @@ The binary itself does not require any environment variables to start. It does, 
 | `HOME` | Optional | `src/state_reader/config_json.rs` (`user_defaults_path`) | Fallback root for `$GSD_HOME/.gsd/defaults.json` (the GSD user defaults overlay) when `GSD_HOME` is unset or empty. If neither is set, the defaults file is simply not loaded. |
 | `GSDMM_EXPERIMENTAL_FEATURES` | Optional | `src/experimental.rs` (read once at startup by `App::from_config`) | Turns on the experimental surfaces, which today means the **Driver** tab and everything that leads to it, one-off tasks (`t` / `T`, and `t` on the Backlog tab) included. **Default is OFF.** Accepted truthy values are `1`, `true`, `yes` and `on`, ASCII-case-insensitive with surrounding whitespace trimmed; unset, empty, `0`, `false`, `no`, `off` and any unrecognised value are OFF. |
 | `GSD_MM_ENVELOPE_ROOT` | Optional | `src/envelope/mod.rs` (`envelope_root`) | Overrides the root directory of the per-alias envelope ledger, which otherwise lives under `dirs::data_local_dir()/gsd-meta-manager/`. Intended for tests; it only moves where the ledger is read and written. Unset or empty uses the default. |
+| `GSDMM_PROC_DIR` | Tests only | `src/session_detector.rs` (`pids_of`) | Linux: a folder that is listed instead of `/proc` to find running `claude` and `codex` programs, so a test does not see those of its user. What is known about a PID still comes from `/proc`. Unset or empty uses `/proc`. |
 | `GSDMM_ONEOFF_REPORT_DIR` | Never set by users | `src/taskctl_cli.rs` (`taskctl report`) | Set by the one-off launcher inside the sandbox (and pinned by the run's `gsd-meta-manager` shim): the directory `taskctl report` writes `report.json` to. Unset, relative or missing makes `taskctl report` exit 1. |
 | `GSDMM_ONEOFF_SOFT_CAP_GRACE_SECS` | Tests only | `src/oneoff/session.rs` (`grace_from_env`) | Shortens the one-off soft cap's grace (integer 1-600 seconds; default 300). Read once by the launcher daemon at session start. |
 | `GSDMM_ONEOFF_IDLE_SETTLE_SECS` | Tests only | `src/oneoff/session.rs` (`idle_settle_from_env`) | Shortens how long a one-off session may stay quiet, with nothing outstanding and no agent report, before the launcher closes the agent's input (integer 1-600 seconds; default 120). Read once by the launcher daemon at session start. |
@@ -301,7 +302,9 @@ pause grace) and then lands NOTHING and starts no further attempt. All three lea
 run unlanded with its branch, keep the attempt dirs, and record `land_failure` with the
 reason `stopped by user`, `killed by user` or `paused` and `stop` set to `hard`, `kill`
 or `pause`. A request that arrives after the landing's last check changes nothing: the
-work lands, and `task stop` says so and names the branch (exit 0). `task land merge` (or
+work lands, and `task stop` says so and names the branch (exit 0). When the landing has not
+ended within `--wait-secs`, stop and kill exit 1; a pause exits 0, because it only leaves
+the request. `task land merge` (or
 `u` in the TUI) tries again; a stale request is cleared when a landing takes its lock. A
 push holds the same lock but cannot be stopped: a stop, kill or pause aimed at it is
 refused, says so and writes no request. The two graces are read by the daemon at start
@@ -369,7 +372,7 @@ cap's wrap-up are delivered during background work; a message you send mid-turn 
 read when that turn ends and starts another. The wall-clock limit, `--max-budget-usd`,
 the soft-cap grace stop and a stop or kill still end a session at any time.
 `gsd-meta-manager task send <project> <text> [--wait-secs 10]` does the same from
-the CLI and exits non-zero when the run is not live. A message is 1 to 4000
+the CLI and exits non-zero when the run is not live, or still being prepared. A message is 1 to 4000
 characters, at most 200 per run, and is put in `<run-dir>/inbox/` (0700, host-only,
 never mounted into the sandbox: only you can inject, never the agent). The inbox is removed
 when the session ends, so a message sent while the run is still being finalized is refused

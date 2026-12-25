@@ -1146,3 +1146,43 @@ fn a_numeric_project_emits_no_display_id_anywhere() {
         "{entry}"
     );
 }
+
+/// `claude -p` in a script reads from a pipe or from nothing. The listing holds only this
+/// one process, so no real session gets into the answer.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_without_a_terminal_has_no_tty() {
+    use std::os::unix::process::CommandExt;
+    let dir = two_phase_project();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let scratch = tempfile::tempdir().expect("a temp dir");
+    // The name of the link is the name of the process.
+    let program = scratch.path().join("claude");
+    std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+    // It ends when its input does, so at the latest with this test.
+    let mut session = Command::new(&program)
+        .arg0("sh")
+        .args(["-c", "read line; :"])
+        .stdin(std::process::Stdio::piped())
+        .current_dir(&root)
+        .spawn()
+        .expect("sh runs");
+    let listing = scratch.path().join("proc");
+    write(&listing.join(format!("{}/comm", session.id())), "claude\n");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_gsd-meta-manager"))
+        .arg("--config")
+        .arg(scratch.path().join("none.json"))
+        .args(["status", root.to_str().unwrap(), "--json"])
+        .env("GSDMM_PROC_DIR", &listing)
+        .output()
+        .expect("the binary runs");
+    let doc = json(&out);
+    drop(session.stdin.take());
+    session.wait().expect("the session ends");
+
+    let sessions = doc["projects"][0]["sessions"].as_array().expect("sessions");
+    assert_eq!(sessions.len(), 1, "{doc}");
+    assert_eq!(sessions[0]["pid"], session.id(), "{doc}");
+    assert_eq!(sessions[0]["tty"], Value::Null, "{doc}");
+}

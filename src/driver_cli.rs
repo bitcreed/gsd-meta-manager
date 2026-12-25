@@ -24,6 +24,8 @@ use gsd_meta_manager::config::{load_config, Config};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use gsd_meta_manager::launch_target::{resolve_launch_target, shell_word};
 use gsd_meta_manager::launcher::LauncherError;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use gsd_meta_manager::text::render_for_terminal;
 
 /// Run one `driver` verb and return the process exit code.
 pub fn run(action: DriverAction, config: Option<PathBuf>) -> i32 {
@@ -301,15 +303,10 @@ fn launch_main(args: &LaunchArgs, config: Option<PathBuf>) -> i32 {
     // D-07: the project's egress allowlist, resolved here so a malformed value
     // refuses the launch before anything is written. The detached child runs this
     // same code with the same `--config`.
-    let egress_allow = match registry
-        .projects
-        .get(&alias)
-        .map(gsd_meta_manager::config::RegisteredProject::driver_egress_allowlist)
-        .transpose()
-    {
-        Ok(hosts) => hosts.unwrap_or_default(),
+    let egress_allow = match registry.egress_allowlist_for(&alias) {
+        Ok(hosts) => hosts,
         Err(e) => {
-            err_line(&format!("driver launch: projects.{alias}.{e}"));
+            err_line(&format!("driver launch: {}", render_for_terminal(&e)));
             return 1;
         }
     };

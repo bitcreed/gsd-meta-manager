@@ -2288,10 +2288,8 @@ mod tests {
     ///
     /// # Why a control at all, and why not a comment
     ///
-    /// [`crate::registry::LegacyRegistryKey`]'s doc claims "no `Display` — so it
-    /// cannot be interpolated at all", and its only evidence is a compile error
-    /// somebody once saw, quoted in a comment at `src/main.rs`. A comment cannot
-    /// go red. Add `impl Display` tomorrow and the doc keeps claiming the
+    /// [`crate::registry::LegacyRegistryKey`]'s doc says that the type has no
+    /// `Display`. A comment cannot go red. Add `impl Display` tomorrow and the doc keeps claiming the
     /// absence while the tree no longer has it — which is this phase's defining
     /// failure shape, one level up: a guard whose green result is not evidence.
     ///
