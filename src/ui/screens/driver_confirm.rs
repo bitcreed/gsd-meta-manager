@@ -26,6 +26,7 @@ use super::confirm_popup::{ConfirmOutcome, ConfirmPopup};
 use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::background::Job;
+use crate::config::DriverOptIn;
 use crate::registry;
 use crate::ui::mouse::MouseInput;
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -79,7 +80,7 @@ impl DriverConfirmScreen {
 /// The prompt for one action, stating the **consequence** rather than the
 /// mechanism, and naming the alias.
 ///
-/// `opted_in` is the project's opt-in state *right now*, which is what decides
+/// `record` is the project's opt-in record *right now*, which is what decides
 /// the direction of a toggle. Free function rather than a method so the whole
 /// prompt matrix is testable without constructing a screen.
 ///
@@ -93,6 +94,10 @@ impl DriverConfirmScreen {
 /// here gates a run — and a safety claim the implementation does not back is
 /// worse than no claim at all.
 ///
+/// Withdrawing removes the whole record, and with it the PR caps a user wrote into
+/// `config.json`; a later grant does not bring them back. When the record holds one,
+/// the prompt says that they are deleted.
+///
 /// The alias is escaped through [`crate::text::render_for_terminal`]: this prompt
 /// is the last thing a human reads before an irreversible act, and
 /// `sanitize_render_line` answers a DIFFERENT question — it strips `ESC` and
@@ -100,7 +105,12 @@ impl DriverConfirmScreen {
 /// class (`General_Category=Cf` union `Default_Ignorable_Code_Point`). The two
 /// compose; neither replaces the other. Nothing dispatched changes:
 /// `do_stop_launcher` and `do_toggle_opt_in` receive `&self.alias` raw.
-fn prompt_text(alias: &str, action: DriverAction, opted_in: bool, run_id: &str) -> String {
+fn prompt_text(
+    alias: &str,
+    action: DriverAction,
+    record: Option<&DriverOptIn>,
+    run_id: &str,
+) -> String {
     // `render_for_terminal`, not a bare `display_identity` (21-28 T3, WR-05).
     // This was the one BARE invisible-class call left in either of this plan's
     // render files: it answered `Cf`/`Default_Ignorable` and said nothing about
@@ -113,12 +123,8 @@ fn prompt_text(alias: &str, action: DriverAction, opted_in: bool, run_id: &str) 
     // a composition. After the worktree merge it cannot edit this file, so this
     // conversion has to happen here.
     let alias = &crate::text::render_for_terminal(alias);
-    match action {
-        DriverAction::ToggleOptIn if opted_in => format!(
-            "Withdraw the driver opt-in for \"{alias}\"? Its PR caps stop applying; the push \
-             step falls back to the defaults. [y/n]"
-        ),
-        DriverAction::StopLauncher => {
+    match (action, record) {
+        (DriverAction::StopLauncher, _) => {
             // The run id is a directory name and so third-party text: both classes
             // are escaped, through the one composition.
             let run_id = crate::text::render_for_terminal(run_id);
@@ -128,7 +134,18 @@ fn prompt_text(alias: &str, action: DriverAction, opted_in: bool, run_id: &str) 
                  the driver finish its current dispatch and end, use [c] then stop. [y/n]"
             )
         }
-        DriverAction::ToggleOptIn => format!(
+        (DriverAction::ToggleOptIn, Some(record)) => {
+            let caps = if record.pr_cap_per_24h.is_some() || record.pr_cap_per_run.is_some() {
+                "The PR caps set in config.json are deleted"
+            } else {
+                "Its PR caps stop applying"
+            };
+            format!(
+                "Withdraw the driver opt-in for \"{alias}\"? {caps}; the push step falls \
+                 back to the defaults. [y/n]"
+            )
+        }
+        (DriverAction::ToggleOptIn, None) => format!(
             "Record a driver opt-in for \"{alias}\"? The push step reads its PR caps from it; \
              without one it uses the defaults. [y/n]"
         ),
@@ -187,15 +204,9 @@ impl Screen for DriverConfirmScreen {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
-        // The screen it was opened from stays rendered, dimmed, behind the popup. The
-        // kill confirmation (`x`) is opened from the Driver tab, so it keeps that tab in
-        // view (UI D6 `[inferred — audit]`); the opt-in toggle keeps the dashboard, as
-        // it did when the dashboard also opened it.
-        if matches!(self.action, DriverAction::StopLauncher) {
-            super::detail::DetailScreen::new(self.alias.clone()).render_main_only(frame, area, ctx);
-        } else {
-            super::normal::NormalScreen::new().render(frame, area, ctx);
-        }
+        // Both actions are opened from the Driver tab, which stays rendered, dimmed,
+        // behind the popup.
+        super::detail::DetailScreen::new(self.alias.clone()).render_main_only(frame, area, ctx);
         super::confirm_popup::dim_background(frame, area);
         // The body is the consent prompt and nothing else (WR-01): Phase 31 deleted
         // the goal layer, so the file list, seam description and re-confirmation
@@ -203,11 +214,16 @@ impl Screen for DriverConfirmScreen {
         // exist.
         let mut body: Vec<Line<'static>> = Vec::new();
 
-        // The opt-in state comes from the registry, which is the same read the
-        // toggle itself performs — so the prompt cannot describe a direction
-        // other than the one `y` will take.
-        let opted_in = registry::is_opted_in(&ctx.config, &self.alias);
-        let prompt = prompt_text(&self.alias, self.action, opted_in, &self.run_id);
+        // The record comes from the config in memory, where the toggle reads its
+        // direction too, so the prompt cannot describe one other than the one `y` will
+        // take.
+        let record = ctx
+            .config
+            .projects
+            .get(&self.alias)
+            .and_then(|entry| entry.driver_opt_in.as_ref());
+        let opted_in = record.is_some();
+        let prompt = prompt_text(&self.alias, self.action, record, &self.run_id);
         let color = prompt_color(self.action, opted_in);
         body.push(Line::from(Span::styled(
             super::confirm_popup::strip_key_hint(&prompt).to_string(),
@@ -216,7 +232,7 @@ impl Screen for DriverConfirmScreen {
         let (title, accent) = match self.action {
             DriverAction::StopLauncher => ("Kill driver run", Color::Red),
             DriverAction::ToggleOptIn if opted_in => ("Withdraw driver opt-in", Color::Red),
-            DriverAction::ToggleOptIn => ("Allow driver", Color::Yellow),
+            DriverAction::ToggleOptIn => ("Record driver opt-in", Color::Yellow),
         };
         self.popup
             .record(super::confirm_popup::render_confirm_popup(
@@ -728,6 +744,17 @@ pub(crate) mod tests {
     /// A launcher run id for the 28-07 tests.
     const RUN: &str = "20261019-0042-abcd";
 
+    /// The record a grant writes, which holds no cap.
+    fn opt_in_record() -> DriverOptIn {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut ctx, _rx) = ctx_with_project(dir.path());
+        registry::record_opt_in(&mut ctx.config, ALIAS).expect("opt in");
+        ctx.config.projects[ALIAS]
+            .driver_opt_in
+            .clone()
+            .expect("a record")
+    }
+
     #[test]
     fn every_prompt_names_the_alias_and_offers_the_same_two_keys() {
         let cases = [
@@ -738,7 +765,8 @@ pub(crate) mod tests {
         ];
 
         for (action, opted_in) in cases {
-            let prompt = prompt_text(ALIAS, action, opted_in, RUN);
+            let record = opted_in.then(opt_in_record);
+            let prompt = prompt_text(ALIAS, action, record.as_ref(), RUN);
             assert!(
                 prompt.contains(ALIAS),
                 "{action:?}/{opted_in} must name the alias, got: {prompt}"
@@ -764,7 +792,8 @@ pub(crate) mod tests {
     /// still names the alias (through `render_for_terminal`).
     #[test]
     fn the_opt_in_prompts_say_what_the_record_feeds_and_claim_no_gate() {
-        let withdraw = prompt_text(ALIAS, DriverAction::ToggleOptIn, true, "");
+        let mut record = opt_in_record();
+        let withdraw = prompt_text(ALIAS, DriverAction::ToggleOptIn, Some(&record), "");
         assert_eq!(
             withdraw,
             format!(
@@ -772,7 +801,19 @@ pub(crate) mod tests {
                  the push step falls back to the defaults. [y/n]"
             )
         );
-        let allow = prompt_text(ALIAS, DriverAction::ToggleOptIn, false, "");
+        // Caps from config.json go with the record, whichever of the two is set.
+        for (per_24h, per_run) in [(Some(3), None), (None, Some(1))] {
+            record.pr_cap_per_24h = per_24h;
+            record.pr_cap_per_run = per_run;
+            assert_eq!(
+                prompt_text(ALIAS, DriverAction::ToggleOptIn, Some(&record), ""),
+                format!(
+                    "Withdraw the driver opt-in for \"{ALIAS}\"? The PR caps set in \
+                     config.json are deleted; the push step falls back to the defaults. [y/n]"
+                )
+            );
+        }
+        let allow = prompt_text(ALIAS, DriverAction::ToggleOptIn, None, "");
         assert_eq!(
             allow,
             format!(
@@ -796,7 +837,8 @@ pub(crate) mod tests {
     fn the_opt_in_prompts_escape_a_hostile_alias() {
         let hostile = "x\u{1b}[2J\u{202e}y\u{200b}z";
         for opted_in in [true, false] {
-            let prompt = prompt_text(hostile, DriverAction::ToggleOptIn, opted_in, "");
+            let record = opted_in.then(opt_in_record);
+            let prompt = prompt_text(hostile, DriverAction::ToggleOptIn, record.as_ref(), "");
             assert!(
                 !prompt.chars().any(|c| c.is_control() && c != '\n'),
                 "a control character reached the prompt: {prompt:?}"
@@ -812,7 +854,7 @@ pub(crate) mod tests {
 
     #[test]
     fn launcher_stop_prompt_names_the_run_the_alias_and_the_whole_scope() {
-        let prompt = prompt_text(ALIAS, DriverAction::StopLauncher, false, RUN);
+        let prompt = prompt_text(ALIAS, DriverAction::StopLauncher, None, RUN);
         assert_eq!(
             prompt,
             format!(
@@ -826,7 +868,7 @@ pub(crate) mod tests {
     #[test]
     fn launcher_stop_prompt_escapes_a_hostile_alias_and_run_id() {
         let hostile = "x\u{1b}[2J\u{202e}y\u{200b}z";
-        let prompt = prompt_text(hostile, DriverAction::StopLauncher, false, hostile);
+        let prompt = prompt_text(hostile, DriverAction::StopLauncher, None, hostile);
         assert!(
             prompt.starts_with("Kill launcher run "),
             "the prompt was not built at all: {prompt:?}"
@@ -900,28 +942,38 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn launcher_kill_confirm_keeps_the_driver_tab_behind_it() {
+    fn both_confirmations_keep_the_driver_tab_behind_them() {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
         let dir = tempfile::tempdir().expect("temp dir");
         let (ctx, _rx) = ctx_with_project(dir.path());
-        let screen = DriverConfirmScreen::new_launcher_stop(ALIAS.to_string(), RUN.to_string());
-        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        t.draw(|f| screen.render(f, f.area(), &ctx)).unwrap();
-        let buf = t.backend().buffer();
-        let text: String = (0..24u16)
-            .map(|y| (0..80u16).map(|x| buf[(x, y)].symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("Kill driver run"), "{text}");
-        assert!(
-            text.contains("Project: proj"),
-            "the Driver tab is behind the kill prompt:\n{text}"
-        );
-        assert!(
-            !text.contains(" GSD Manager "),
-            "not the dashboard:\n{text}"
-        );
+        for (screen, title) in [
+            (
+                DriverConfirmScreen::new_launcher_stop(ALIAS.to_string(), RUN.to_string()),
+                "Kill driver run",
+            ),
+            (
+                DriverConfirmScreen::new(ALIAS.to_string(), DriverAction::ToggleOptIn),
+                "Record driver opt-in",
+            ),
+        ] {
+            let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            t.draw(|f| screen.render(f, f.area(), &ctx)).unwrap();
+            let buf = t.backend().buffer();
+            let text: String = (0..24u16)
+                .map(|y| (0..80u16).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains(title), "{text}");
+            assert!(
+                text.contains("Project: proj"),
+                "the Driver tab is behind {title:?}:\n{text}"
+            );
+            assert!(
+                !text.contains(" GSD Manager "),
+                "not the dashboard:\n{text}"
+            );
+        }
     }
 
     #[test]
@@ -931,7 +983,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let (ctx, _rx) = ctx_with_project(dir.path());
         for (action, title) in [
-            (DriverAction::ToggleOptIn, "Allow driver"),
+            (DriverAction::ToggleOptIn, "Record driver opt-in"),
             (DriverAction::StopLauncher, "Kill driver run"),
         ] {
             let screen = DriverConfirmScreen::new_launcher_stop(ALIAS.to_string(), RUN.to_string());
@@ -986,7 +1038,10 @@ pub(crate) mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Allow driver"), "title missing:\n{text}");
+        assert!(
+            text.contains("Record driver opt-in"),
+            "title missing:\n{text}"
+        );
         assert!(text.contains(ALIAS), "alias missing:\n{text}");
         assert!(
             text.contains("[ Yes ]") && text.contains("[ No ]"),
