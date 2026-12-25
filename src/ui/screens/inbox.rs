@@ -1659,8 +1659,8 @@ fn fold_line_at(
 pub struct InboxScreen {
     /// The body height of the last frame, for `PageUp`/`PageDown` and the scroll.
     viewport: Cell<usize>,
-    /// The width of the last frame: expansion lines are cut to it, and the
-    /// scroll counts them.
+    /// The width of the last frame: expansion lines are cut to it, the scroll
+    /// counts them, and the help opened over this screen wraps to it.
     width: Cell<usize>,
     /// The open action menu (Enter on a group or debug row, quick 261119-f5b).
     /// Only the target and the selection live here; the entries are recomputed from
@@ -2285,6 +2285,7 @@ impl Screen for InboxScreen {
                 ScreenAction::Push(Box::new(super::help::HelpScreen::at_section(
                     "Owner Inbox",
                     ctx.experimental,
+                    u16::try_from(self.width.get()).unwrap_or(u16::MAX),
                 )))
             }
             KeyCode::Char('v') if plain => {
