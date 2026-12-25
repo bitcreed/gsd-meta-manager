@@ -1438,14 +1438,8 @@ impl ItemRow {
 /// Where the item cursor starts on selecting a run: the first `parked` item, else
 /// `current_item` when it is listed, else the first row (UI-SPEC, D-06).
 pub fn item_cursor_default(rows: &[ItemRow], current_item: Option<&str>) -> Option<String> {
-    let parked = |mark: ItemMark| {
-        matches!(
-            mark,
-            ItemMark::Seen(ItemState::Parked) | ItemMark::NotInDirection(ItemState::Parked)
-        )
-    };
     rows.iter()
-        .find(|row| parked(row.mark))
+        .find(|row| row.is_parked())
         .or_else(|| current_item.and_then(|id| rows.iter().find(|row| row.id == id)))
         .or_else(|| rows.first())
         .map(|row| row.id.clone())
@@ -1489,15 +1483,12 @@ pub fn settle_item_cursor(cache: &mut ProjectViewCache) {
     let Some(detail) = cache.launcher_detail.as_deref() else {
         return;
     };
-    let rows = merged_items(detail);
-    let listed = cache
-        .launcher_item_cursor
-        .as_deref()
-        .is_some_and(|id| rows.iter().any(|row| row.id == id));
-    if !listed {
-        let current = detail.view.frontmatter.current_item.as_deref();
-        cache.launcher_item_cursor = item_cursor_default(&rows, current);
-    }
+    let settled = resolved_item_cursor(
+        &merged_items(detail),
+        cache.launcher_item_cursor.as_deref(),
+        detail.view.frontmatter.current_item.as_deref(),
+    );
+    cache.launcher_item_cursor = settled;
 }
 
 /// Store `detail` as the selected run's when it is for the selected run; a result
@@ -1661,13 +1652,7 @@ fn cursor_item_line(row: &ItemRow, park_rule: Option<&str>, width: usize) -> Lin
     {
         Some(outcome) => {
             let by = park_rule
-                .filter(|_| {
-                    matches!(
-                        row.mark,
-                        ItemMark::Seen(ItemState::Parked)
-                            | ItemMark::NotInDirection(ItemState::Parked)
-                    )
-                })
+                .filter(|_| row.is_parked())
                 .map(|rule| format!(" by {}", shown_capped(rule)))
                 .unwrap_or_default();
             spans.push(Span::raw(format!("  {id} ")));
@@ -2181,7 +2166,7 @@ fn render_log_section(
     let scroll = clamp_scroll(requested, total_lines, body_area.height);
     let below = usize::from(tail_offset(metrics).saturating_sub(scroll));
     let (indicator, color) = if live {
-        follow_indicator(true, following, below, None, false)
+        follow_indicator(following, below)
     } else {
         ("[not live]".to_owned(), Color::DarkGray)
     };
