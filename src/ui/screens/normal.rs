@@ -1250,8 +1250,13 @@ impl NormalScreen {
                             Style::default().fg(Color::DarkGray),
                         ))
                     } else {
-                        // All rows: show compact pipeline
-                        match state.and_then(|s| s.current_phase_status.as_ref()) {
+                        // The stages of the phase the label names. A phase the
+                        // roadmap does not know has none, so the first unfinished
+                        // phase on disk stands in.
+                        match state.and_then(|s| {
+                            s.disk_status_for(&s.active_phase_id())
+                                .or(s.current_phase_status.as_ref())
+                        }) {
                             Some(inference) => compact_pipeline(&inference.status),
                             None => Line::from(Span::styled(
                                 crate::text::render_for_terminal(&status_str),
@@ -2668,6 +2673,42 @@ mod tests {
              pointing at Partial — which would also mean the dashboard shows a \
              phase awaiting human verification as verified"
         );
+    }
+
+    /// A project with phases 4 to 6 where phase 4 is planned and phase 6 discussed, and
+    /// STATE.md names `current`.
+    fn state_ahead_of_disk(current: &str) -> ProjectState {
+        let state_md = format!("---\nstatus: executing\ncurrent_phase: {current}\n---\n");
+        let td = make_planning(&[
+            ("STATE.md", state_md.as_str()),
+            (
+                "ROADMAP.md",
+                "# Roadmap\n\n- [ ] **Phase 4: Four** - a\n- [ ] **Phase 5: Five** - b\n\
+                 - [ ] **Phase 6: Six** - c\n",
+            ),
+            ("phases/04-four/04-01-PLAN.md", "# Plan\n"),
+            ("phases/06-six/06-CONTEXT.md", "# Context\n"),
+        ]);
+        parse_project_state(&td.path().join(".planning"))
+    }
+
+    #[test]
+    fn the_status_cell_is_about_the_phase_the_row_names() {
+        for (current, label, letters) in [
+            ("6", "P6: Six", "D  r  \u{2219}  \u{2219}  \u{2219}"),
+            // Not on the roadmap: nothing is known about it but the frontier.
+            ("9", "P9:", "D  R  P  e  \u{2219}"),
+        ] {
+            let mut ctx = ctx_with_aliases(&["orbit"]);
+            ctx.project_states
+                .insert("orbit".to_string(), state_ahead_of_disk(current));
+            for width in [80, 120] {
+                let rows = render_dashboard_cells(&ctx, width, 12);
+                let row = row_with(&rows, "orbit");
+                assert!(find_in_row(row, label).is_some(), "{width}: {row:?}");
+                assert!(find_in_row(row, letters).is_some(), "{width}: {row:?}");
+            }
+        }
     }
 
     // --- UIFIX-02: rendered-frame regression (gap closure, 14-04) ----------
