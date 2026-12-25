@@ -677,6 +677,33 @@ mod tests {
     }
 
     #[test]
+    fn an_exported_pgp_secret_key_blocks() {
+        let kind = "PRIVATE KEY BLOCK";
+        let begin = format!("-----BEGIN PGP {kind}-----");
+        let tmp = tempdir();
+        write(
+            tmp.path(),
+            "backup/key.asc",
+            format!("a note\n{begin}\n\nlQOYBGFrZWZha2VmYWtl\n=AbCd\n-----END PGP {kind}-----\n")
+                .as_bytes(),
+        );
+        write(
+            tmp.path(),
+            "docs/keys.md",
+            format!("An export starts with `{begin}`.\n").as_bytes(),
+        );
+
+        let report = scan_worktree(tmp.path(), ScanLimits::default());
+
+        let found: Vec<(&str, &Path, usize)> = report
+            .findings
+            .iter()
+            .map(|f| (f.rule, f.path.as_path(), f.line as usize))
+            .collect();
+        assert_eq!(found, [("pem", Path::new("backup/key.asc"), 2)]);
+    }
+
+    #[test]
     fn the_rendered_report_never_contains_the_planted_secret() {
         let tmp = tempdir();
         write(

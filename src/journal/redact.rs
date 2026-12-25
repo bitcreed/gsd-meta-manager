@@ -103,9 +103,11 @@ pub enum SecretClass {
 /// **unchanged** by the split: see the WR-15 note below, which records that a
 /// naive reorder silently regressed seven of eight fixtures.
 const PARTS: &[(&str, &str, &str, SecretClass)] = &[
+    // `BLOCK` is the armor of an exported PGP secret key. The END part is required:
+    // without it, a file that only quotes a BEGIN line would block a push.
     (
         "pem",
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?s:.)*?-----END [A-Z ]*PRIVATE KEY-----",
+        r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?s:.)*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----",
         "[REDACTED:private-key]",
         SecretClass::Credential,
     ),
@@ -569,6 +571,16 @@ mod tests {
             "pem private key block",
             "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34GkxFhD9\nabcdefgh\n-----END RSA PRIVATE KEY-----",
             "[REDACTED:private-key]",
+        ),
+        // Split, so that this file does not hold the shape the scan blocks.
+        (
+            "pgp private key block",
+            concat!(
+                "key: -----BEGIN PGP PRIVATE",
+                " KEY BLOCK-----\n\nlQOYBGFrZWZha2VmYWtl\n=AbCd\n-----END PGP PRIVATE",
+                " KEY BLOCK----- end"
+            ),
+            "key: [REDACTED:private-key] end",
         ),
         // ---- headers. `authz basic` is the leak-1 regression row: a value scan
         //      that stopped at whitespace redacted only the scheme word and
