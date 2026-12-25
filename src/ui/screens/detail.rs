@@ -11758,6 +11758,21 @@ fn waves_window(
     (offset, visible(offset))
 }
 
+/// Whether `path` is a file of an archived milestone: below a `milestones` folder of its
+/// project's `.planning/`, or of a workstream in it. The folders above `.planning/` do not
+/// count, whatever they are called.
+fn is_archived_planning_file(path: &std::path::Path) -> bool {
+    path.parent()
+        .into_iter()
+        .flat_map(|dir| dir.components().rev())
+        .map(|part| part.as_os_str())
+        .take_while(|part| *part != ".planning")
+        .any(|part| part == "milestones")
+        && path
+            .components()
+            .any(|part| part.as_os_str() == ".planning")
+}
+
 /// Resolve the markdown file the Docs (Browse) tab's `[e]dit` key should open.
 ///
 /// Pure path logic — no filesystem I/O — so the whole UIFIX-03 contract is unit
@@ -11803,7 +11818,7 @@ fn browse_edit_target(cache: &super::ProjectViewCache) -> Result<std::path::Path
 
     // 3. Archived milestones stay immutable regardless of which tab reached
     //    them — the same guard the Archive tab applies.
-    if candidate.to_string_lossy().contains("/milestones/") {
+    if is_archived_planning_file(&candidate) {
         return Err(READ_ONLY);
     }
 
@@ -37516,6 +37531,40 @@ mod tests {
         cache.archive_file_content = Some(text.replace("four", "five"));
         assert_ne!(rows(&ctx, 60), narrow, "another text");
         assert!(render_detail_to_text_at(&screen, &ctx, 60, 24).contains("4 five"));
+    }
+
+    #[test]
+    fn the_archive_guard_looks_below_the_planning_folder_only() {
+        let edited = |archive: bool, path: &str| {
+            let (mut screen, mut ctx) = open_file_ctx(archive, path, "text\n");
+            match screen.handle_key(KeyCode::Char('e'), KeyModifiers::NONE, &mut ctx) {
+                ScreenAction::SuspendAndEdit(path, _) => Some(path),
+                ScreenAction::SetStatusMessage(why) => {
+                    assert_eq!(why, READ_ONLY_MSG);
+                    None
+                }
+                _ => panic!("`e` on {path} gave no answer"),
+            }
+        };
+        for archive in [true, false] {
+            for editable in [
+                "/x/milestones/app/.planning/STATE.md",
+                "/x/milestones/app/.planning/phases/01-a/01-PLAN.md",
+                "/p/.planning/phases/01-a/milestones.md",
+                "/x/.planning/milestones/copy/.planning/STATE.md",
+            ] {
+                let path = PathBuf::from(editable);
+                assert_eq!(edited(archive, editable), Some(path), "archive {archive}");
+            }
+            for archived in [
+                "/p/.planning/milestones/v1.0-ROADMAP.md",
+                "/p/.planning/milestones/v1.0-phases/01-a/01-PLAN.md",
+                "/p/.planning/workstreams/ws/milestones/v1.0-ROADMAP.md",
+                "/x/milestones/app/.planning/milestones/v1.0-ROADMAP.md",
+            ] {
+                assert_eq!(edited(archive, archived), None, "{archived} ({archive})");
+            }
+        }
     }
 
     #[test]
