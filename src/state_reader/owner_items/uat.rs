@@ -11,6 +11,7 @@
 //! `\w` is ASCII, `\s` is [`js_space`], and `.` excludes four line terminators.
 
 use super::{markdown, AuditItem, Category, Origin};
+use crate::state_reader::phase_identity::depad;
 
 /// What one parse of a UAT body produced.
 #[derive(Debug, Default, PartialEq)]
@@ -157,9 +158,7 @@ fn parse_row_text(text: &str) -> Option<(String, String)> {
     }
     let name = js_trim(after);
     let name = if name.is_empty() { js_trim(text) } else { name };
-    let number = text[..digits].trim_start_matches('0');
-    let number = if number.is_empty() { "0" } else { number };
-    Some((number.to_owned(), name.to_owned()))
+    Some((depad(&text[..digits]).to_owned(), name.to_owned()))
 }
 
 /// `INDENTED_FENCE_DELIM_RE` (`^ {1,3}` then a fence run) when `indented`, else
@@ -648,8 +647,7 @@ fn raw_gap_entry_text(entry: &[&str]) -> String {
 /// `/^\d+$/`, as the test number a gap names (leading zeros dropped, as `parseInt`).
 fn gap_test_number(value: Option<&str>) -> Option<String> {
     let value = value.filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))?;
-    let trimmed = value.trim_start_matches('0');
-    Some(if trimmed.is_empty() { "0" } else { trimmed }.to_owned())
+    Some(depad(value).to_owned())
 }
 
 /// The body of the first level-2 `Gaps` section.

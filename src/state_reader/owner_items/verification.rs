@@ -15,6 +15,7 @@ use serde_yml::{Mapping, Value};
 
 use super::uat::{categorize_item, js_space, js_trim, line_terminator};
 use super::{frontmatter, markdown, AuditItem, Category, EntryFields, Origin};
+use crate::state_reader::phase_identity::depad;
 
 /// What the `status` key of a report says about reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,12 +221,6 @@ fn is_human_verification_heading(text: &str) -> bool {
             .is_some_and(|word| word.eq_ignore_ascii_case("verification"))
 }
 
-/// A decimal test number as `parseInt` would print it.
-fn number_text(digits: &str) -> String {
-    let trimmed = digits.trim_start_matches('0');
-    if trimmed.is_empty() { "0" } else { trimmed }.to_owned()
-}
-
 /// `\s+(.+)` after a marker, as JavaScript backtracks it: the text up to the first
 /// line terminator, or the last whitespace character when only whitespace follows.
 fn ws_then_rest(after: &str) -> Option<&str> {
@@ -281,11 +276,14 @@ fn body_items(lines: &[&str]) -> Vec<AuditItem> {
                 cell.eq_ignore_ascii_case("pass") || cell.eq_ignore_ascii_case("resolved")
             });
             if !passed {
-                items.push(human_needed(Some(number_text(&cells[0])), cells[1].clone()));
+                items.push(human_needed(
+                    Some(depad(&cells[0]).to_owned()),
+                    cells[1].clone(),
+                ));
             }
         } else if let Some((digits, rest)) = numbered {
             items.push(human_needed(
-                Some(number_text(digits)),
+                Some(depad(digits).to_owned()),
                 js_trim(rest).to_owned(),
             ));
         } else if let Some(rest) = bullet {
@@ -308,7 +306,7 @@ fn body_items(lines: &[&str]) -> Vec<AuditItem> {
         }
         if let Some((digits, name)) = numbered_heading(&heading.text) {
             items.push(human_needed(
-                Some(number_text(digits)),
+                Some(depad(digits).to_owned()),
                 js_trim(name).to_owned(),
             ));
         }
