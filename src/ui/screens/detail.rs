@@ -6985,8 +6985,6 @@ impl DetailScreen {
 }
 
 impl DetailScreen {
-    /// Handle a keystroke while a text-input editor is open on the Defaults
-    /// tab. Char/Backspace edit the buffer, Enter persists, Esc cancels.
     /// Keys while the Config tab's `/` filter input has focus (quick
     /// 260922-hdi), modelled on `NormalScreen::handle_search_key`. Every arm
     /// returns `ScreenAction::None`, and `_` swallows the rest, which is what
@@ -7048,6 +7046,8 @@ impl DetailScreen {
         queue_edit::edit_queue(ctx, &self.alias, edit, None)
     }
 
+    /// Handle a keystroke while a text-input editor is open on the Defaults
+    /// tab. Char/Backspace edit the buffer, Enter persists, Esc cancels.
     fn handle_text_input_key(
         &self,
         code: KeyCode,
@@ -9349,31 +9349,30 @@ impl DetailScreen {
                         // `Span::styled(buffer.clone(), ..)` does not compile.
                         //
                         // A SECRET prompt draws `masked()` instead — one `•`
-                        // per character, no content (T-jnf-02) — and the width
-                        // arithmetic below then counts bullets.
+                        // per character, no content (T-jnf-02).
                         let rendered: String =
                             if matches!(entry.kind.editable(), ConfigValueKind::Secret) {
                                 cache.defaults_text_buffer.masked()
                             } else {
                                 cache.defaults_text_buffer.shown().into()
                             };
-                        // IN-02: CHARACTERS, not bytes. This read `.len()` on a
-                        // value out of the project's `.planning/config.json`,
-                        // so a CJK value (3 bytes/char) or an emoji one (4)
-                        // sized the popup two to four times wider than the text
-                        // needs. `chars().count()` matches `section_rule` here.
-                        //
-                        // **A character count is still not DISPLAY width** — a
-                        // CJK character occupies two terminal cells and a
-                        // combining mark occupies none — and closing that would
-                        // need `unicode-width`, which is a transitive dependency
-                        // of ratatui rather than a direct one. That residual is
-                        // recorded beside the existing IN-02/IN-03 entry in this
-                        // phase's `deferred-items.md` rather than silently
-                        // improved.
-                        let inner_w =
-                            rendered.chars().count().max(title.chars().count()).max(30) as u16;
-                        let popup_w = (inner_w + 4).min(area.width.saturating_sub(2));
+                        let line = Line::from(vec![
+                            Span::styled(rendered, Style::default().fg(Color::White)),
+                            Span::styled("█", Style::default().fg(Color::Cyan)),
+                        ]);
+                        // In cells: a CJK character takes two, a combining mark none.
+                        let inner_w = line.width().max(Span::raw(title.as_str()).width()).max(30);
+                        let popup_w = u16::try_from(inner_w + 4)
+                            .unwrap_or(u16::MAX)
+                            .min(area.width.saturating_sub(2));
+                        // The end of the text, where the caret is, stays in view. One
+                        // cell more is hidden than has to be: a wide character that is
+                        // cut in half is drawn whole and takes it.
+                        let visible = usize::from(popup_w.saturating_sub(2));
+                        let hidden = match line.width().saturating_sub(visible) {
+                            0 => 0,
+                            over => u16::try_from(over + 1).unwrap_or(u16::MAX),
+                        };
                         let popup_h = 3u16;
                         let popup_x = area.x + (area.width.saturating_sub(popup_w)) / 2;
                         let popup_y = area.y + (area.height.saturating_sub(popup_h)) / 2;
@@ -9384,11 +9383,7 @@ impl DetailScreen {
                             height: popup_h,
                         };
                         frame.render_widget(ratatui::widgets::Clear, popup_area);
-                        let text = Paragraph::new(Line::from(vec![
-                            Span::styled(rendered.clone(), Style::default().fg(Color::White)),
-                            Span::styled("█", Style::default().fg(Color::Cyan)),
-                        ]))
-                        .block(
+                        let text = Paragraph::new(line).scroll((0, hidden)).block(
                             Block::default()
                                 .borders(Borders::ALL)
                                 .border_style(Style::default().fg(Color::Cyan))
@@ -29659,6 +29654,42 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn the_config_prompt_shows_the_caret_of_a_long_value() {
+        for letter in ["a", "\u{4e2d}"] {
+            let mut config = populated_gsd_config();
+            config.project_code = Some(letter.repeat(117));
+            let (mut ctx, _) = ctx_on_config_row(config, "project_code");
+            let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+            press(&mut screen, &mut ctx, KeyCode::Enter);
+            for c in "XYZ".chars() {
+                press(&mut screen, &mut ctx, KeyCode::Char(c));
+            }
+            let prompt = |screen: &DetailScreen, ctx: &AppContext| {
+                draw_config_tab(screen, ctx, 80, 24)
+                    .into_iter()
+                    .find(|row| row.contains('\u{2588}'))
+                    .unwrap_or_else(|| panic!("no caret for {letter}"))
+            };
+            assert!(prompt(&screen, &ctx).contains("XYZ\u{2588}"), "{letter}");
+            press(&mut screen, &mut ctx, KeyCode::Backspace);
+            let row = prompt(&screen, &ctx);
+            assert!(row.contains("XY\u{2588}"), "{row}");
+            assert!(!row.contains('Z'), "{row}");
+        }
+
+        // A key longer than the prompt is wide still shows only its mask.
+        let (mut ctx, _) = ctx_on_config_row(populated_gsd_config(), "brave_search");
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        for _ in 0..120 {
+            press(&mut screen, &mut ctx, KeyCode::Char('Q'));
+        }
+        let drawn = draw_config_tab(&screen, &ctx, 80, 24).join("\n");
+        assert!(drawn.contains("\u{2022}\u{2588}"), "{drawn}");
+        assert!(!drawn.contains('Q'), "{drawn}");
     }
 
     // --- quick 260926-jnf: secret config values never reach a cell -------
