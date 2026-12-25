@@ -371,7 +371,7 @@ pub(super) struct Target {
 
 /// The names of the real subdirectories of `path` (a symlinked one is skipped),
 /// sorted ascending.
-pub(super) fn subdirectories(path: &Path) -> Vec<String> {
+pub(crate) fn subdirectories(path: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(path) else {
         return Vec::new();
     };

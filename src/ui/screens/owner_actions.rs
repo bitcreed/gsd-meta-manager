@@ -27,8 +27,8 @@ use crate::background::Job;
 use crate::session_detector::{ClaudeSession, SessionKind};
 use crate::state_reader::owner_items::{
     dir_token, handoff_no_command_reason, is_command_token, is_phase_argument, is_workstream_name,
-    scope_state, Kind, Lane, OwnerDigest, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
-    CONTINUE_HERE_RESULT,
+    scope_state, subdirectories, Kind, Lane, OwnerDigest, OwnerGroup, OwnerItem, RunCommand,
+    RunVerb, Scope, CONTINUE_HERE_RESULT,
 };
 use crate::state_reader::phase_num::{PhaseIdConvention, PhaseNum};
 use crate::state_reader::queue_md::GsdToolsCmd;
@@ -719,7 +719,8 @@ pub fn ack_target_for(
 /// keeps its token, a milestone-prefixed `03-01-alpha` is `03`, a custom
 /// `CCM-AUTH-login` and a bracket `GSD.02-05-real-work` are their directory names;
 /// `AUTH` and `GSD.02-05` find no directory. Re-validated with
-/// [`is_phase_argument`]; `Err` carries the value to name in the refusal.
+/// [`is_phase_argument`]; `Err` carries the value to name in the refusal. Two
+/// directories can share a token, which [`phase_dir_is_unique`] refuses.
 fn ack_phase_token(state: &ProjectState, group: &OwnerGroup) -> Result<String, String> {
     if !is_phase_argument(&group.phase) {
         return Err(group.phase.clone());
@@ -737,6 +738,32 @@ fn ack_phase_token(state: &ProjectState, group: &OwnerGroup) -> Result<String, S
         Ok(token)
     } else {
         Err(group.phase.clone())
+    }
+}
+
+/// Refuse `target` when another directory beside its phase directory has the same
+/// leading number: gsd-core finds the directory by that number alone and takes the
+/// first one it lists, which may not hold the file the popup names. A target without a
+/// phase (a debug session) is found by its name. Reads the disk.
+fn phase_dir_is_unique(root: &Path, target: &AckTarget) -> Result<(), String> {
+    if target.phase.is_none() {
+        return Ok(());
+    }
+    // `<root>/<tree>/<dir>/<file>`: the tree is `phases`, an archive or a workstream's.
+    let mut parts = target.rel_file.rsplitn(3, '/');
+    let (Some(file), Some(dir), Some(tree)) = (parts.next(), parts.next(), parts.next()) else {
+        return Ok(());
+    };
+    let token = dir_token(dir);
+    match subdirectories(&root.join(tree))
+        .into_iter()
+        .find(|other| other != dir && dir_token(other) == token)
+    {
+        Some(other) => Err(format!(
+            "Cannot acknowledge {file}: {dir} and {other} share the number {token}, and \
+             gsd-core tells phases apart by it alone"
+        )),
+        None => Ok(()),
     }
 }
 
@@ -1105,7 +1132,8 @@ pub(crate) fn ack_refusal(ctx: &AppContext, alias: &str, group: &OwnerGroup) -> 
 
 /// Everything `A` needs before it may open the popup, or the status line that
 /// says why not (D-14, D-15). What the digest and the state decide is decided here; the
-/// answer reads the pointer file and looks for gsd-tools, so it runs in the background.
+/// answer reads the pointer file and the names beside the phase directory and looks for
+/// gsd-tools, so it runs in the background.
 pub(crate) fn ack_request(
     ctx: &AppContext,
     alias: &str,
@@ -1124,6 +1152,7 @@ pub(crate) fn ack_request(
         if active_workstream_is_set(&cwd) {
             with_workstream_set?;
         }
+        phase_dir_is_unique(&cwd, &target)?;
         let launcher = resolve_launcher().ok_or_else(|| {
             "gsd-tools.cjs not found. Install: npx -y @opengsd/gsd-core@latest --claude --local"
                 .to_owned()
@@ -1181,8 +1210,8 @@ pub(crate) fn ack_open(
 /// state and active-workstream pointer. Only the item count may differ, because a
 /// refresh while the popup is open can change it without changing the file.
 ///
-/// The answer reads the pointer file. It belongs in the job that runs the command, so
-/// that nothing comes in between.
+/// The answer reads the pointer file and the names beside the phase directory. It
+/// belongs in the job that runs the command, so that nothing comes in between.
 pub(crate) fn ack_recheck(
     ctx: &AppContext,
     req: &AckRequest,
@@ -1202,11 +1231,12 @@ pub(crate) fn ack_recheck(
         return Err("The file changed since the popup opened; nothing acknowledged".to_owned());
     }
     let root = project.path.clone();
+    let target = req.target.clone();
     Ok(move || {
         if active_workstream_is_set(&root) {
             with_workstream_set?;
         }
-        Ok(())
+        phase_dir_is_unique(&root, &target)
     })
 }
 
@@ -2359,6 +2389,108 @@ mod tests {
         assert_eq!(request.program, "gsd-tools");
         assert_eq!(request.cwd, ctx.config.projects["alder-api"].path);
         assert_eq!(request.argv[..2], expect_args(&[])[..]);
+    }
+
+    /// A project on disk whose digest lists one UAT group per `(phase, file)`.
+    fn ack_project(files: &[(&str, &str)]) -> (tempfile::TempDir, AppContext, Vec<OwnerGroup>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut ctx = ctx_with_aliases(&["alder-api"]);
+        ctx.config.projects.get_mut("alder-api").unwrap().path = dir.path().to_path_buf();
+        ctx.project_states
+            .insert("alder-api".to_owned(), ack_state("v2.0"));
+        let groups: Vec<OwnerGroup> = files
+            .iter()
+            .map(|(phase, file)| {
+                let path = dir.path().join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "x").unwrap();
+                let mut g = ack_group(Kind::Uat, phase, file);
+                if file.starts_with(".planning/milestones/") {
+                    g.scope = Scope::Archived {
+                        label: "v1.0".to_owned(),
+                        rank: 0,
+                    };
+                }
+                if file.starts_with(".planning/workstreams/") {
+                    g.workstream = Some("ws1".to_owned());
+                }
+                g
+            })
+            .collect();
+        ctx.owner_digests.insert(
+            "alder-api".to_owned(),
+            OwnerDigest {
+                groups: groups.clone(),
+                ..OwnerDigest::default()
+            },
+        );
+        force_launcher(Some(test_launcher()));
+        (dir, ctx, groups)
+    }
+
+    /// gsd-core finds the directory by its leading number, so two that share it could
+    /// be mistaken for each other in every tree it searches.
+    #[test]
+    fn an_acknowledge_that_could_hit_another_phase_is_refused() {
+        for tree in [
+            ".planning/phases",
+            ".planning/milestones/v1.0-phases",
+            ".planning/workstreams/ws1/phases",
+        ] {
+            for (phases, dirs) in [
+                (["03-01", "03-02"], ["03-01-alpha", "03-02-beta"]),
+                (["05", "05"], ["05-a", "05-b"]),
+            ] {
+                let files = dirs.map(|dir| format!("{tree}/{dir}/HUMAN-UAT.md"));
+                let (_dir, ctx, groups) =
+                    ack_project(&[(phases[0], &files[0]), (phases[1], &files[1])]);
+                for g in &groups {
+                    let refusal = ack_request_now(&ctx, "alder-api", g)
+                        .expect_err("two directories, one number");
+                    assert!(
+                        refusal.contains(dirs[0]) && refusal.contains(dirs[1]),
+                        "{refusal}"
+                    );
+                    assert!(refusal.contains("HUMAN-UAT.md"), "{refusal}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_acknowledge_goes_through_where_one_directory_has_the_number() {
+        let current = ".planning/phases/03-alpha/HUMAN-UAT.md";
+        let archived = ".planning/milestones/v1.0-phases/03-old/HUMAN-UAT.md";
+        let (dir, mut ctx, groups) = ack_project(&[("03", current), ("03", archived)]);
+        let phases = dir.path().join(".planning/phases");
+        std::fs::create_dir_all(phases.join("03.1-x")).unwrap();
+        std::fs::write(phases.join("03-02-file"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(phases.join("03.1-x"), phases.join("03-02-link")).unwrap();
+        for g in &groups {
+            let request = ack_request_now(&ctx, "alder-api", g).expect("one directory");
+            assert_eq!(request.target.phase.as_deref(), Some("03"));
+        }
+        // A debug session has no phase, whatever lies beside its folder.
+        let debug = ack_group(Kind::Debug, "", ".planning/debug/slow-start.md");
+        ctx.owner_digests
+            .get_mut("alder-api")
+            .unwrap()
+            .groups
+            .push(debug.clone());
+        assert!(ack_request_now(&ctx, "alder-api", &debug).is_ok());
+    }
+
+    #[test]
+    fn yes_is_refused_when_a_second_directory_appeared_under_the_popup() {
+        let file = ".planning/phases/03-01-alpha/HUMAN-UAT.md";
+        let (dir, ctx, groups) = ack_project(&[("03-01", file)]);
+        let request = ack_request_now(&ctx, "alder-api", &groups[0]).expect("a popup");
+        let recheck = || ack_recheck(&ctx, &request, &groups[0]).expect("still listed")();
+        assert_eq!(recheck(), Ok(()));
+        std::fs::create_dir_all(dir.path().join(".planning/phases/03-02-beta")).unwrap();
+        let refusal = recheck().expect_err("two directories now");
+        assert!(refusal.contains("03-02-beta"), "{refusal}");
     }
 
     #[test]

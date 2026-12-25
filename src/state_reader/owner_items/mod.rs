@@ -53,7 +53,7 @@ pub(crate) use rules::{
     command_phase, command_token, is_command_token, is_phase_argument, is_workstream_name,
     scope_state,
 };
-pub(crate) use scan::dir_token;
+pub(crate) use scan::{dir_token, subdirectories};
 
 /// The `result` of an item that names a role handoff's continue-here file: the item's
 /// name is that file's path, not a check (quick task 261201-nhe, I-nhe-6).
