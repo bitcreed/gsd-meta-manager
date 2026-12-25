@@ -138,11 +138,12 @@ stdout/stderr will scribble over the UI. All diagnostics therefore go to a file.
 ### Log destination
 
 `main.rs` installs a `tracing-appender` daily-rolling file appender at
-`$XDG_DATA_HOME/gsd-meta-manager/gsd-meta-manager.log` (resolved via the `dirs`
-crate). On Linux this is typically:
+`$XDG_DATA_HOME/gsd-meta-manager/gsd-meta-manager.log.<YYYY-MM-DD>` (resolved via the
+`dirs` crate). The date is the UTC day, on which the file also rotates. On Linux this is
+typically:
 
 ```text
-~/.local/share/gsd-meta-manager/gsd-meta-manager.log
+~/.local/share/gsd-meta-manager/gsd-meta-manager.log.2026-01-31
 ```
 
 If `dirs::data_local_dir()` returns `None`, logs fall back to `/tmp`. ANSI
@@ -166,7 +167,7 @@ Any filter directive accepted by `tracing_subscriber::EnvFilter` works.
 Tail the log in a separate terminal while the TUI runs:
 
 ```bash
-tail -F ~/.local/share/gsd-meta-manager/gsd-meta-manager.log
+tail -F ~/.local/share/gsd-meta-manager/gsd-meta-manager.log.$(date -u +%F)
 ```
 
 ### A frozen screen
