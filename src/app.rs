@@ -2638,6 +2638,7 @@ impl App {
         op: &crate::driver::steer::SteerOp,
         outcome: &crate::driver::steer::SteerOutcome,
     ) {
+        use crate::driver::steer::SteerOp;
         let live = self
             .ctx
             .view_cache
@@ -2656,7 +2657,7 @@ impl App {
         // The rule the LOG recorded for an answered item, valid only while the cached
         // tail is for this very run (D-16).
         let park_rule = match op {
-            crate::driver::steer::SteerOp::Answer { item, .. } => self
+            SteerOp::Answer { item, .. } => self
                 .ctx
                 .view_cache
                 .get(alias)
@@ -2671,15 +2672,71 @@ impl App {
             live,
             park_rule.as_deref(),
         );
-        if is_error {
-            self.ctx.error_message = Some(text);
-        } else {
-            self.ctx.status_message = Some((text, std::time::Instant::now()));
+        match op {
+            SteerOp::Answer { item, text: answer } if is_error => {
+                self.give_answer_back(alias, run_id, item, answer, park_rule, text);
+            }
+            _ if is_error => self.ctx.error_message = Some(text),
+            _ => {
+                if let (SteerOp::Answer { item, .. }, Some(cache)) =
+                    (op, self.ctx.view_cache.get_mut(alias))
+                {
+                    let written = (run_id.to_string(), item.clone());
+                    cache.answer_drafts.remove(&written);
+                }
+                self.ctx.status_message = Some((text, std::time::Instant::now()));
+            }
         }
         if let Some(path) = self.ctx.config.projects.get(alias).map(|p| p.path.clone()) {
             self.ctx.schedule_selected_run_refresh(alias, &path, run_id);
         }
         self.needs_redraw = true;
+    }
+
+    /// Return an `answer` that was not written to the user, with `error`, the escaped
+    /// reason.
+    ///
+    /// While the Driver tab still shows that run with nothing over it, the input opens
+    /// again. Otherwise the user is at something else, which no screen may cover: the
+    /// text waits for the next `a` on the item.
+    fn give_answer_back(
+        &mut self,
+        alias: &str,
+        run_id: &str,
+        item: &str,
+        answer: &str,
+        park_rule: Option<String>,
+        error: String,
+    ) {
+        use crate::ui::screens::driver_run::{steer_target, SteerTarget};
+        let sub_view = self.ctx.detail_sub_view_per_project.get(alias);
+        let still_there = driver_tab_is_on_top(self.top_screen_name(), sub_view)
+            && self.ctx.selected_alias().as_deref() == Some(alias)
+            && matches!(
+                steer_target(self.ctx.view_cache.get(alias)),
+                SteerTarget::Run { run_id: shown, .. } if shown == run_id
+            );
+        if still_there {
+            let input = crate::ui::screens::driver_steer::AnswerScreen::new(
+                alias.to_string(),
+                run_id.to_string(),
+                item.to_string(),
+                park_rule,
+            );
+            self.open_screen(Box::new(input.with_text(answer.to_string(), Some(error))));
+            return;
+        }
+        // Without a cache the project is gone, and nothing can be kept for it.
+        let kept = self.ctx.view_cache.get_mut(alias).map(|cache| {
+            let place = (run_id.to_string(), item.to_string());
+            cache.answer_drafts.insert(place, answer.to_string());
+            format!(
+                "Your answer to {} ({}) is kept for [a]. ",
+                crate::text::render_for_terminal(item),
+                crate::text::render_for_terminal(run_id),
+            )
+        });
+        self.ctx.error_message = Some(kept.unwrap_or_default() + &error);
     }
 
     // The one-line `App::schedule_*` wrappers that stood here are gone (WR-09). They
@@ -9371,6 +9428,189 @@ mod tests {
         assert_eq!(items[0].answer.as_deref(), Some("raise the budget"));
         assert_eq!(items[0].hold.as_deref(), Some("false"));
         assert_eq!(items[1].answer, None, "the other item is untouched");
+    }
+
+    /// The Driver tab on an items run whose detail is loaded, and the run's DIRECTION.md.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn answer_fixture(
+        root: &std::path::Path,
+        extra_body: &str,
+    ) -> (App, tokio::sync::mpsc::UnboundedReceiver<Action>, PathBuf) {
+        write_items_run(root, extra_body);
+        let (mut app, mut rx) = app_on_the_driver_tab(root);
+        app.update(run_file_change(root, "DIRECTION.md"));
+        deliver_launcher_refresh(&mut app, &mut rx).await;
+        let direction = root
+            .join(crate::state_reader::driver_frontmatter::DRIVER_RUNS_REL)
+            .join(LAUNCHER_RUN)
+            .join("DIRECTION.md");
+        (app, rx, direction)
+    }
+
+    /// Type `text` and Enter, and hand the request to the App.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn send_answer(
+        app: &mut App,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
+        text: &str,
+    ) -> Action {
+        for ch in text.chars() {
+            app.handle_key(KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.top_screen_name(), "detail", "the input closes at once");
+        next_matching(rx, |a| matches!(a, Action::DriverSteerRequested { .. })).await
+    }
+
+    /// Run the write `request` asks for and return its outcome, not applied yet.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn steered(
+        app: &mut App,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
+        request: Action,
+    ) -> Action {
+        app.update(request);
+        next_matching(rx, |a| matches!(a, Action::DriverSteered { .. })).await
+    }
+
+    /// The item's heading is renamed before the write, so the write is refused: the
+    /// answer is back with the reason, and Enter writes it once the heading is there.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn launcher_steer_a_failed_answer_comes_back_with_its_text() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, mut rx, direction) = answer_fixture(dir.path(), "").await;
+        let before = std::fs::read_to_string(&direction).unwrap();
+
+        app.handle_key(KeyCode::Char('a'), KeyModifiers::NONE);
+        let request = send_answer(&mut app, &mut rx, "use the second socket").await;
+        let renamed = before.replace("### I-01", "### I-41");
+        assert_ne!(renamed, before);
+        std::fs::write(&direction, renamed).unwrap();
+        let outcome = steered(&mut app, &mut rx, request).await;
+        app.update(outcome);
+
+        assert_eq!(app.top_screen_name(), "driver_answer");
+        let text = render_top_screen(&app);
+        assert!(text.contains("use the second socket_"), "{text}");
+        assert!(text.contains("Nothing was written: I-01"), "{text}");
+        assert_eq!(app.ctx.error_message, None);
+
+        std::fs::write(&direction, &before).unwrap();
+        let request = send_answer(&mut app, &mut rx, "").await;
+        let outcome = steered(&mut app, &mut rx, request).await;
+        app.update(outcome);
+        assert_eq!(app.top_screen_name(), "detail");
+        let after = std::fs::read_to_string(&direction).unwrap();
+        let body = crate::driver::direction::split_frontmatter(&after).1;
+        let items = crate::driver::steer::read_items(body);
+        assert_eq!(items[0].answer.as_deref(), Some("use the second socket"));
+    }
+
+    /// Whatever the user is doing when the answer fails stays as it is. The text waits
+    /// for the next `a` on that item of that run, and only there.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn launcher_steer_a_failed_answer_waits_while_the_user_is_elsewhere() {
+        use crate::driver::steer::SteerOutcome;
+        type Move = fn(&mut App);
+        let elsewhere: [(&str, Move, Move); 3] = [
+            (
+                "another tab",
+                |app| {
+                    let tabs = &mut app.ctx.detail_sub_view_per_project;
+                    tabs.insert(OBS_ALIAS.to_string(), DetailSubView::Queue);
+                },
+                |app| {
+                    let tabs = &mut app.ctx.detail_sub_view_per_project;
+                    tabs.insert(OBS_ALIAS.to_string(), DetailSubView::Driver);
+                },
+            ),
+            (
+                "another run",
+                |app| {
+                    let cache = app.ctx.view_cache.get_mut(OBS_ALIAS).unwrap();
+                    let mut other = cache.launcher_runs[0].clone();
+                    other.0 = "20260101-other".to_string();
+                    cache.launcher_runs.push(other);
+                    cache.launcher_selected = 1;
+                    cache.launcher_selected_id = Some("20260101-other".to_string());
+                },
+                |app| {
+                    let cache = app.ctx.view_cache.get_mut(OBS_ALIAS).unwrap();
+                    cache.launcher_selected = 0;
+                    cache.launcher_selected_id = Some(LAUNCHER_RUN.to_string());
+                },
+            ),
+            (
+                "another screen",
+                |app| app.handle_key(KeyCode::Char('c'), KeyModifiers::NONE),
+                |app| app.handle_key(KeyCode::Esc, KeyModifiers::NONE),
+            ),
+        ];
+        for (place, leave, come_back) in elsewhere {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let extra = "\n### I-03 third thing\n\n- hold: true\n";
+            let (mut app, mut rx, _) = answer_fixture(dir.path(), extra).await;
+            app.handle_key(KeyCode::Char('a'), KeyModifiers::NONE);
+            let request = send_answer(&mut app, &mut rx, "use the second socket").await;
+            let Action::DriverSteerRequested { alias, run_id, op } = request else {
+                unreachable!()
+            };
+            leave(&mut app);
+            let (screens, top) = (app.screen_stack.len(), app.top_screen_name().to_string());
+            app.update(Action::DriverSteered {
+                alias,
+                run_id,
+                op,
+                outcome: SteerOutcome::Failed("disk full".to_string()),
+            });
+            assert_eq!(app.screen_stack.len(), screens, "{place}");
+            assert_eq!(app.top_screen_name(), top, "{place}");
+            let error = app.ctx.error_message.clone().expect("an error message");
+            let kept = format!("Your answer to I-01 ({LAUNCHER_RUN}) is kept for [a]. ");
+            assert!(error.starts_with(&kept), "{place}: {error}");
+            assert!(error.contains("disk full"), "{place}: {error}");
+
+            come_back(&mut app);
+            // Another item opens empty.
+            for _ in 0..2 {
+                app.handle_key(KeyCode::Char(']'), KeyModifiers::NONE);
+            }
+            app.handle_key(KeyCode::Char('a'), KeyModifiers::NONE);
+            let text = render_top_screen(&app);
+            assert!(text.contains("Answer I-03> _"), "{place}:\n{text}");
+            app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+            for _ in 0..2 {
+                app.handle_key(KeyCode::Char('['), KeyModifiers::NONE);
+            }
+            // The item of the answer opens with it, and after Esc empty again.
+            for typed in ["use the second socket", ""] {
+                app.handle_key(KeyCode::Char('a'), KeyModifiers::NONE);
+                let text = render_top_screen(&app);
+                let row = format!("Answer I-01> {typed}_");
+                assert!(text.contains(&row), "{place}:\n{text}");
+                app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn launcher_steer_a_written_answer_drops_its_draft() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, mut rx, _) = answer_fixture(dir.path(), "").await;
+        app.handle_key(KeyCode::Char('a'), KeyModifiers::NONE);
+        let request = send_answer(&mut app, &mut rx, "yes").await;
+        let draft = |item: &str| (LAUNCHER_RUN.to_string(), item.to_string());
+        let cache = app.ctx.view_cache.get_mut(OBS_ALIAS).unwrap();
+        for item in ["I-01", "I-02"] {
+            cache.answer_drafts.insert(draft(item), "old".to_string());
+        }
+        let outcome = steered(&mut app, &mut rx, request).await;
+        app.update(outcome);
+        let drafts = &app.ctx.view_cache[OBS_ALIAS].answer_drafts;
+        assert_eq!(drafts.keys().collect::<Vec<_>>(), [&draft("I-02")]);
     }
 
     /// `u` writes `hold: false` at once for the held cursor item, with no screen between.

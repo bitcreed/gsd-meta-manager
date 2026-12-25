@@ -445,6 +445,11 @@ pub(crate) fn tail_cells(text: &str, cols: usize) -> String {
 /// Backspace removes, characters past [`DIRECTION_ANSWER_MAX_CHARS`] are ignored.
 /// Enter on an empty buffer does nothing; Enter on a refused one keeps the buffer and
 /// the screen and says why; otherwise the request is dispatched and the screen pops.
+///
+/// When that write fails, the App opens the input again with the text and the reason
+/// ([`AnswerScreen::with_text`]). If the user has gone elsewhere by then, the text waits
+/// in [`answer_drafts`](super::ProjectViewCache::answer_drafts) for the next `a` on the
+/// item. Esc drops the text.
 pub struct AnswerScreen {
     alias: String,
     run_id: String,
@@ -464,6 +469,16 @@ impl AnswerScreen {
             park_rule,
             buffer: String::new(),
             error: None,
+        }
+    }
+
+    /// The same input with `text` typed in, and `error` under it, which the caller has
+    /// escaped.
+    pub fn with_text(self, text: String, error: Option<String>) -> Self {
+        Self {
+            buffer: text,
+            error,
+            ..self
         }
     }
 

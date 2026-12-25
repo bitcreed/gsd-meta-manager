@@ -6502,13 +6502,17 @@ impl Screen for DetailScreen {
                     ),
                     Some(row) => {
                         let park_rule = park_rule_for(cache, &run_id, &row.id);
+                        let place = (run_id.clone(), row.id.clone());
+                        let drafts = ctx.view_cache.get_mut(&self.alias);
+                        let draft = drafts.and_then(|c| c.answer_drafts.remove(&place));
+                        let input = super::driver_steer::AnswerScreen::new(
+                            self.alias.clone(),
+                            run_id,
+                            row.id,
+                            park_rule,
+                        );
                         return ScreenAction::Push(Box::new(
-                            super::driver_steer::AnswerScreen::new(
-                                self.alias.clone(),
-                                run_id,
-                                row.id,
-                                park_rule,
-                            ),
+                            input.with_text(draft.unwrap_or_default(), None),
                         ));
                     }
                 };

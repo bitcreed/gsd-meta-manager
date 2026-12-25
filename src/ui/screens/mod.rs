@@ -1298,6 +1298,9 @@ pub struct ProjectViewCache {
     /// parked item, else `current_item`, else the first row when the selection
     /// changes or the id is no longer listed.
     pub launcher_item_cursor: Option<String>,
+    /// Answers that could not be written while the user was somewhere else, by run id
+    /// and item id. The next `a` on that item of that run takes the text into its input.
+    pub answer_drafts: HashMap<(String, String), String>,
     /// The launch form's host check and `driver check` verdict for the run the form is
     /// open on (30-05, D-20): the run id it was computed for, and the plain-data result.
     ///
