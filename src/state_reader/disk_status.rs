@@ -1004,9 +1004,11 @@ const MAX_DEPENDS_ON_TOKENS: usize = 256;
 /// (upstream `depends_on:` as `computeDependencyLevels` reads it).
 ///
 /// A line scan, no YAML parser: the column-zero `depends_on:` key inside the
-/// leading `---` block; an inline flow list `[a, b]`; an empty value followed by
-/// indented `- item` lines; or a bare scalar (one token). Each token loses a
-/// trailing comment and one quote pair; empties are dropped; at most
+/// leading `---` block; an inline flow list `[a, b]`; an empty value (or only a
+/// comment) followed by `- item` lines, indented or at column zero; or a bare scalar
+/// (one token). Blank and comment lines between the items are skipped; the list ends
+/// at the closing `---` or the next column-zero line that is no item. Each token loses
+/// a trailing comment and one quote pair; empties are dropped; at most
 /// [`MAX_DEPENDS_ON_TOKENS`] are kept. A flow list that spans lines is not read
 /// (the first line's items only). A `depends_on` that is indented, sits below
 /// the closing `---`, or has no leading block reads as no dependencies.
@@ -1039,17 +1041,16 @@ fn plan_depends_on(content: &str) -> Vec<String> {
             tokens.extend(inner.split(',').filter_map(clean));
         } else if value.is_empty() {
             for item in lines.by_ref() {
-                if item.trim() == "---" || !item.starts_with(char::is_whitespace) {
-                    if item.trim().is_empty() {
-                        continue;
-                    }
-                    break;
-                }
-                let item = item.trim_start();
-                if item == "-" {
+                let indented = item.starts_with(char::is_whitespace);
+                let item = item.trim();
+                if item.is_empty() || item.starts_with('#') || item == "-" {
                     continue;
                 }
-                if let Some(rest) = item.strip_prefix("- ") {
+                let entry = item.strip_prefix("- ");
+                if item == "---" || (!indented && entry.is_none()) {
+                    break;
+                }
+                if let Some(rest) = entry {
                     tokens.extend(clean(rest));
                     if tokens.len() >= MAX_DEPENDS_ON_TOKENS {
                         break;
@@ -6326,6 +6327,16 @@ actuals:
         // The block stops at the next column-zero key.
         let stops = "---\ndepends_on:\n  - 16-03\nfiles_modified:\n  - src/a.rs\n---\n";
         assert_eq!(plan_depends_on(stops), ["16-03"]);
+        // Items at column zero, with a blank and a comment line between them.
+        let unindented = "---\ndepends_on:\n- 16-03\n\n# note\n- \"16-04\" # c\n---\n- 16-05\n";
+        assert_eq!(plan_depends_on(unindented), ["16-03", "16-04"]);
+        let unindented_stops = "---\ndepends_on:\n- 16-03\nfiles_modified:\n- src/a.rs\n---\n";
+        assert_eq!(plan_depends_on(unindented_stops), ["16-03"]);
+        // A comment on the key's line opens the list like an empty value.
+        for item in ["  - 16-03", "- 16-03"] {
+            let commented = format!("---\ndepends_on: # x\n{item}\nwave: 2\n---\n");
+            assert_eq!(plan_depends_on(&commented), ["16-03"], "{item:?}");
+        }
     }
 
     #[test]
@@ -6437,6 +6448,20 @@ actuals:
         );
         assert_eq!(blocked_of(&inf, "16-01"), None);
         assert_eq!(blocked_of(&inf, "16-02-halting"), None);
+    }
+
+    #[test]
+    fn a_halted_dependency_in_an_unindented_list_blocks_its_plan() {
+        let dir = tempdir().unwrap();
+        write_plan(dir.path(), "01-01", "[]");
+        fs::write(
+            dir.path().join("01-02-PLAN.md"),
+            "---\nphase: 1\ndepends_on:\n- 01-01\n---\n",
+        )
+        .unwrap();
+        write_summary(dir.path(), "01-01", "halted");
+        let inf = infer_disk_status(dir.path());
+        assert_eq!(blocked_of(&inf, "01-02"), Some(&["01-01".to_string()][..]));
     }
 
     #[test]
