@@ -168,9 +168,16 @@ pub(super) fn current_phase_dirs(phases_dir: &Path, state: &ProjectState) -> Vec
     names
 }
 
-/// The phase directories the audit scan reads: [`current_phase_dirs`] for every
-/// project that is not bracket, and under the bracket convention gsd-core's
-/// convention-less membership [inferred, 40 amendment C3, D-11/D-14].
+/// The phase directories the audit scan reads.
+///
+/// A project that is not bracket reads [`current_phase_dirs`]. When its current
+/// milestone names no phase (between two milestones, or without a ROADMAP.md) it
+/// reads **every real directory**, as gsd-core does, so that open work left in
+/// `phases/` is never dropped. A custom project stays with its declared phases in
+/// that case too: there a directory belongs to a phase only by declaration.
+///
+/// Under the bracket convention it is gsd-core's convention-less membership
+/// [inferred].
 ///
 /// `cmdAuditUat` lists directories through `listMilestonePhaseDirs` with no
 /// convention, so `getMilestonePhaseFilter` scans the current milestone's section
@@ -185,7 +192,16 @@ pub(super) fn current_phase_dirs(phases_dir: &Path, state: &ProjectState) -> Vec
 /// convention-less (D-11).
 pub(super) fn audit_phase_dirs(phases_dir: &Path, state: &ProjectState) -> Vec<String> {
     if !state.identity.is_bracket() {
-        return current_phase_dirs(phases_dir, state);
+        let listed = state.identity.is_custom()
+            || state
+                .phases
+                .iter()
+                .any(|phase| state.in_current_milestone(&phase.number));
+        return if listed {
+            current_phase_dirs(phases_dir, state)
+        } else {
+            subdirectories(phases_dir)
+        };
     }
     let window: Vec<&str> = state
         .phases
@@ -1616,5 +1632,45 @@ mod tests {
         );
         write(&planning.join("phases/CCM-ZETA-x/ZETA-UAT.md"), ROW);
         assert!(scan_of(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn between_milestones_every_directory_is_read() {
+        let shipped = "# Roadmap\n\n## Phases\n\n<details>\n<summary>✅ v1.0 First (Phases 1-3) - SHIPPED 2026-01-08</summary>\n\n- [x] Phase 3: Demo (1/1 plans) - completed 2026-01-08\n\n</details>\n";
+        let next = format!("{shipped}\n## v2.0 Next\n\nTBD\n");
+        for (what, config, roadmap) in [
+            ("only the shipped list", "{}", Some(shipped)),
+            ("a milestone to be planned", "{}", Some(next.as_str())),
+            ("no roadmap", "{}", None),
+            (
+                "milestone-prefixed",
+                r#"{"phase_id_convention":"milestone-prefixed"}"#,
+                Some(next.as_str()),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let planning = dir.path().join(".planning");
+            write(&planning.join("config.json"), config);
+            if let Some(roadmap) = roadmap {
+                write(&planning.join("ROADMAP.md"), roadmap);
+            }
+            write(
+                &planning.join("STATE.md"),
+                "---\nmilestone: v2.0\nstatus: planning\n---\n\n# State\n",
+            );
+            write(&planning.join("phases/03-demo/03-UAT.md"), ROW);
+            write(&planning.join("phases/09-other/09-UAT.md"), ROW);
+            let state = parse_project_state(&planning);
+            let phases = planning.join("phases");
+            assert_eq!(
+                audit_phase_dirs(&phases, &state),
+                ["03-demo", "09-other"],
+                "{what}"
+            );
+            assert!(
+                current_phase_dirs(&phases, &state).is_empty(),
+                "{what}: the checkpoints keep the declared membership"
+            );
+        }
     }
 }
