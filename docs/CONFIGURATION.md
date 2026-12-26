@@ -110,7 +110,7 @@ CLI flag definitions live in `src/cli.rs`.
 | `remove <alias>` | `alias` required | Remove a registered project by alias. |
 | `list` | (none) | Print the registered projects table to stdout. |
 | `config set <key> <value>` | `--all` or one or more aliases or paths; `--dry-run` | Set one GSD setting in the `.planning/config.json` of each project, through your gsd-tools. One line per project: the current value, the new one and the outcome (`changed`, `already set`, `failed: <reason>`), then the counts. A failing project does not stop the others. `--dry-run` says `would change` and changes nothing. Exit code 0, 1 when a project failed (or would) or the command was refused, 2 for a usage error, such as neither `--all` nor a project. See "One value for every project" below. |
-| `config unset <key>` | the same | Remove the key, so that GSD's default applies. A `null` in the file counts as a value and is removed too. |
+| `config unset <key>` | the same | Remove the key, so that GSD's default applies. A `null` in the file counts as a value and is removed too. A key that is not in the file and that gsd-core does not know is a failure; `--dry-run` starts no gsd-core and does not notice it. |
 | `task ...` | See "One-off tasks" below | Run, inspect, stop, resume and land one-off agent sessions. |
 | _(no subcommand)_ `[target]` | optional alias or path of a registered project | Launch the TUI, opening the given project directly. A target cannot be combined with a subcommand; to open a project whose alias is a subcommand name (for example `list`), pass its path (`./list`). |
 

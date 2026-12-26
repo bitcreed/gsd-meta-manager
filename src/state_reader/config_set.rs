@@ -60,16 +60,23 @@ pub enum ConfigSetCall {
     Set { key: String, arg: String },
     /// `config-set <key> null`: gsd-core deletes the key.
     Unset { key: String },
+    /// `config-set <key> null --dry-run`: whether gsd-core knows the key, for a key the
+    /// file does not hold. It checks the name first, fails with its reason for an unknown
+    /// one, and changes nothing. A gsd-core before v1.14.0 ignores the flag and writes the
+    /// file back with the values it has.
+    CheckUnset { key: String },
     /// `config-set-model-profile <profile>`: gsd-core validates the profile
     /// against its known list and lowercases it.
     ModelProfile { profile: String },
 }
 
 impl ConfigSetCall {
-    /// The dotted config path this call changes.
+    /// The dotted config path this call changes or asks about.
     pub fn key(&self) -> &str {
         match self {
-            ConfigSetCall::Set { key, .. } | ConfigSetCall::Unset { key } => key,
+            ConfigSetCall::Set { key, .. }
+            | ConfigSetCall::Unset { key }
+            | ConfigSetCall::CheckUnset { key } => key,
             ConfigSetCall::ModelProfile { .. } => "model_profile",
         }
     }
@@ -78,7 +85,7 @@ impl ConfigSetCall {
     pub fn value(&self) -> Option<&str> {
         match self {
             ConfigSetCall::Set { arg, .. } => Some(arg),
-            ConfigSetCall::Unset { .. } => None,
+            ConfigSetCall::Unset { .. } | ConfigSetCall::CheckUnset { .. } => None,
             ConfigSetCall::ModelProfile { profile } => Some(profile),
         }
     }
@@ -91,6 +98,10 @@ impl ConfigSetCall {
             }
             ConfigSetCall::Unset { key } => {
                 vec!["config-set".to_owned(), key.clone(), "null".to_owned()]
+            }
+            ConfigSetCall::CheckUnset { key } => {
+                let words = ["config-set", key, "null", "--dry-run"];
+                words.map(str::to_owned).to_vec()
             }
             ConfigSetCall::ModelProfile { profile } => {
                 vec!["config-set-model-profile".to_owned(), profile.clone()]
@@ -105,6 +116,7 @@ impl std::fmt::Debug for ConfigSetCall {
         match self {
             ConfigSetCall::Set { key, .. } => write!(f, "Set({key}, <value>)"),
             ConfigSetCall::Unset { key } => write!(f, "Unset({key})"),
+            ConfigSetCall::CheckUnset { key } => write!(f, "CheckUnset({key})"),
             ConfigSetCall::ModelProfile { .. } => f.write_str("ModelProfile(<value>)"),
         }
     }

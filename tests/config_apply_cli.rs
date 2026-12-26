@@ -311,6 +311,94 @@ fn unset_removes_a_null_and_shows_it() {
     assert_eq!(text(&config_file(&project)), "{}");
 }
 
+const MISSPELLED: &str = "workflow.reserch";
+const QUESTION: &str = "config-set workflow.reserch null --dry-run\n";
+
+/// Two projects without `workflow.reserch`. With `fail`, their gsd-tools fails with it.
+fn two_projects(fail: Option<&str>) -> (Fixture, [PathBuf; 2]) {
+    let fixture = Fixture::new();
+    let projects = [("one", "{}"), ("two", ON)].map(|(alias, config)| {
+        let project = fixture.make(alias, Some(config));
+        if let Some(fail) = fail {
+            std::fs::write(project.join("fail"), fail).unwrap();
+        }
+        project
+    });
+    fixture.register(&["one", "two"]);
+    (fixture, projects)
+}
+
+#[test]
+fn unset_fails_when_gsd_tools_does_not_know_an_absent_key() {
+    for error in [
+        "Error: Unknown config key: \"workflow.reserch\"",
+        "Error: something else",
+    ] {
+        let (fixture, projects) = two_projects(Some(&format!("{error}\n")));
+        let ran = fixture.run(&["unset", MISSPELLED, "--all"]);
+        assert_eq!(ran.code, Some(1), "{}", ran.stdout);
+        for (alias, project) in ["one", "two"].iter().zip(&projects) {
+            let line = ran.line(alias);
+            assert!(line.contains(&format!("failed: {error}")), "{line}");
+            assert_eq!(argv_log(project).as_deref(), Some(QUESTION), "{alias}");
+        }
+        assert_eq!(
+            ran.stdout.lines().last(),
+            Some("0 changed, 0 already unset, 2 failed")
+        );
+    }
+}
+
+#[test]
+fn unset_of_an_absent_key_that_gsd_tools_knows_changes_nothing() {
+    let (fixture, projects) = two_projects(None);
+    let ran = fixture.run(&["unset", MISSPELLED, "--all"]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stdout);
+    for (alias, (project, config)) in ["one", "two"].iter().zip(projects.iter().zip(["{}", ON])) {
+        assert!(ran.line(alias).ends_with("  already unset"));
+        assert_eq!(argv_log(project).as_deref(), Some(QUESTION), "{alias}");
+        assert_eq!(text(&config_file(project)), config);
+    }
+}
+
+/// gsd-tools refuses two of these names, which this app sets in another way.
+#[test]
+fn unset_of_an_absent_key_this_build_has_a_field_for_asks_nobody() {
+    let (fixture, projects) = two_projects(Some("Error: Unknown config key\n"));
+    for key in [
+        "workflow.research",
+        "parallelization.task_level",
+        "agent_skills",
+        "mode",
+    ] {
+        let ran = fixture.run(&["unset", key, "--all"]);
+        assert_eq!(ran.code, Some(0), "{key}: {}", ran.stdout);
+        for (alias, project) in ["one", "two"].iter().zip(&projects) {
+            assert!(ran.line(alias).ends_with("  already unset"), "{key}");
+            assert_eq!(argv_log(project), None, "{key}");
+        }
+    }
+}
+
+#[test]
+fn neither_a_dry_run_nor_a_set_asks_whether_a_key_is_known() {
+    let (fixture, projects) = two_projects(None);
+    let ran = fixture.run(&["unset", MISSPELLED, "--all", "--dry-run"]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stdout);
+    assert_eq!(argv_log(&projects[0]), None);
+    let stored = r#"{"workflow":{"reserch":true}}"#;
+    std::fs::write(projects[0].join("after.json"), stored).unwrap();
+    for ends_with in ["  changed", "  already set"] {
+        let ran = fixture.run(&["set", MISSPELLED, "true", "one"]);
+        assert_eq!(ran.code, Some(0), "{}", ran.stdout);
+        assert!(ran.line("one").ends_with(ends_with), "{}", ran.stdout);
+        assert_eq!(
+            argv_log(&projects[0]).as_deref(),
+            Some("config-set workflow.reserch true\n")
+        );
+    }
+}
+
 #[test]
 fn a_dry_run_runs_nothing_and_changes_no_file() {
     let fixture = five_projects("{}", ON);

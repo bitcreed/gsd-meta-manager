@@ -23,7 +23,7 @@ use std::process::Command;
 
 use gsd_meta_manager::state_reader::config_json::{parse_gsd_config, ApiKeySetting, GsdConfig};
 use gsd_meta_manager::state_reader::config_set::{
-    cli_parse, json_equal, plan_config_set, RefusalReason,
+    cli_parse, json_equal, plan_config_set, ConfigSetCall, RefusalReason,
 };
 use gsd_meta_manager::state_reader::gsd_install::{install_candidates, InstallRoots};
 use gsd_meta_manager::ui::screens::owner_actions::ACK_ENV_REMOVE;
@@ -731,5 +731,33 @@ fn config_set_still_refuses_to_unset_two_keys() {
         let args = ["config-set", key, "null"].map(str::to_owned);
         let (ok, stdout, _stderr) = oracle.run(&root, &args);
         assert!(!ok, "gsd-core now unsets {key}: {stdout}");
+    }
+}
+
+/// What `config unset` asks about a key it does not find and has no field for.
+#[test]
+fn the_question_about_an_unset_key_is_answered_and_changes_nothing() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    let (_dir, root) = temp_project();
+    let file = root.join(".planning/config.json");
+    let before = std::fs::read(&file).unwrap();
+    for (key, known) in [
+        ("workflow.reserch", false),
+        ("workflow.research", true),
+        ("review.models.codex", true),
+    ] {
+        let question = ConfigSetCall::CheckUnset {
+            key: key.to_owned(),
+        };
+        let (ok, stdout, stderr) = oracle.run(&root, &question.args());
+        assert_eq!(ok, known, "{key}: {stdout} {stderr}");
+        assert_eq!(
+            stderr.contains("Unknown config key"),
+            !known,
+            "{key}: {stderr}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), before, "{key}");
     }
 }

@@ -188,6 +188,14 @@ impl ConfigEdit {
         self.value.is_none()
     }
 
+    /// Whether this build has a field for the key, so that its name is right. Asked of the
+    /// config types: a null at the key vanishes in a field, and stays among the names
+    /// nobody knows. False for a key they cannot tell.
+    fn has_a_field(&self) -> bool {
+        parse_gsd_config(&document_of(&self.key, Value::Null))
+            .is_some_and(|config| value_or_null_at(&config, &self.key).is_none())
+    }
+
     pub fn shown_key(&self) -> String {
         terminal_capped(&self.key)
     }
@@ -380,12 +388,18 @@ fn without_empty(skills: Option<&Value>) -> Option<Value> {
         .cloned()
 }
 
+/// The text of a config that holds only `value` at the dotted `key`.
+fn document_of(key: &str, value: Value) -> String {
+    key.rsplit('.')
+        .fold(value, |inner, segment| {
+            Value::Object([(segment.to_owned(), inner)].into_iter().collect())
+        })
+        .to_string()
+}
+
 /// Whether a config that holds only `value` at `key` is one this build can read.
 fn has_the_type_of(key: &str, value: &Value) -> bool {
-    let only_this = key.rsplit('.').fold(value.clone(), |inner, segment| {
-        Value::Object([(segment.to_owned(), inner)].into_iter().collect())
-    });
-    parse_gsd_config(&only_this.to_string()).is_some_and(|config| {
+    parse_gsd_config(&document_of(key, value.clone())).is_some_and(|config| {
         !matches!(
             config.parallelization,
             Some(ParallelizationSetting::Malformed(_))
@@ -434,7 +448,7 @@ pub enum Outcome {
     Changed,
     /// A dry run found another value.
     WouldChange,
-    /// The value was there already; nothing ran.
+    /// The value was there already, or the key was absent; nothing was changed.
     Unchanged,
     Failed(String),
 }
@@ -508,6 +522,16 @@ fn attempt(
     *current = Some(edit.shown_current(&before));
     let plan = edit.plan(&before)?;
     if plan.is_empty() {
+        if edit.is_unset() && !dry_run && !edit.has_a_field() {
+            // A misspelled key is absent everywhere, and only gsd-core knows all names:
+            // installed capabilities add keys per project. Without its answer it is not
+            // known whether the right key is unset.
+            let question = [ConfigSetCall::CheckUnset {
+                key: edit.key.clone(),
+            }];
+            run_config_calls(root, &question, budget)
+                .map_err(|(_, reason)| without_tab_words(&reason).to_owned())?;
+        }
         return Ok(Outcome::Unchanged);
     }
     if active_workstream_is_set(root) {
@@ -1002,6 +1026,60 @@ mod tests {
                 "{report:?}"
             );
         }
+    }
+
+    /// A section whose struct drops names it does not know would hide a misspelled key.
+    #[test]
+    fn a_name_no_section_has_is_left_to_gsd_tools() {
+        for (section, name) in [
+            ("audit", "enabled"),
+            ("autopause", "enabled"),
+            ("capabilities", "auto_update"),
+            ("claude_orchestration", "enabled"),
+            ("dynamic_routing", "max_escalations"),
+            ("external_job", "poll_timeout_ms"),
+            ("features", "thinking_partner"),
+            ("gates", "confirm_transition"),
+            ("git", "base_branch"),
+            ("graphify", "enabled"),
+            ("hooks", "workflow_guard"),
+            ("intel", "enabled"),
+            ("parallelization", "task_level"),
+            ("plan_review", "source_grounding"),
+            ("planner", "stall_detection_enabled"),
+            ("planning", "commit_docs"),
+            ("refactor", "trigger_enabled"),
+            ("review", "default_reviewers"),
+            ("security", "injection_blocking"),
+            ("statusline", "state_format"),
+            ("workflow", "research"),
+        ] {
+            let edit = |name: &str| unset(&format!("{section}.{name}"));
+            assert!(edit(name).has_a_field(), "{section}");
+            assert!(!edit("no_such_name").has_a_field(), "{section}");
+        }
+        for key in ["mode", "agent_skills", "workflow", "parallelization"] {
+            assert!(unset(key).has_a_field(), "{key}");
+        }
+        for key in ["no_such_name", "agent_skills.planner", "a.b.c"] {
+            assert!(!unset(key).has_a_field(), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_gsd_tools_that_cannot_be_asked_leaves_the_key_unknown() {
+        let (_dir, target) = project("{}");
+        fake("exec sleep 30");
+        let edit = unset("workflow.reserch");
+        let report = apply_within(&edit, &target, false, Duration::from_secs(1));
+        assert_eq!(
+            reason(&report),
+            "gsd-tools timed out after 1 s; nothing is confirmed"
+        );
+        assert_eq!(
+            calls(&target),
+            "config-set workflow.reserch null --dry-run\n"
+        );
     }
 
     #[test]
