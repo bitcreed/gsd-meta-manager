@@ -668,6 +668,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261224-09d | Fix the 16 verified review findings in src/ui/screens (review findings set 26) | 2026-12-25 | abcfd20f | .planning/quick/261224-09d-fix-the-16-verified-review-findings-in-src-ui-screens-review |
 | 261224-jhr | Fix the 15 verified review findings in src/ui/screens (review findings set 30) | 2026-12-25 | 6dd91e12 | .planning/quick/261224-jhr-fix-the-15-verified-review-findings-in-src-ui-screens-review |
 | 261224-09a | Fix the 12 verified review findings in src (review findings set 22) | 2026-12-25 | cafda03f | .planning/quick/261224-09a-fix-the-12-verified-review-findings-in-src-review-findings-s |
+| 261224-09f | Fix the 9 verified review findings in src/ui/screens/mod.rs (review findings set 29) | 2026-12-25 | 048704d2 | .planning/quick/261224-09f-fix-the-9-verified-review-findings-in-src-ui-screens-mod-rs |
 
 ## Deferred Items
 
