@@ -621,6 +621,7 @@ const PLAIN_KEYS: &[(&str, bool, &[&str])] = &[
             "ignore",
             "fetchrecursesubmodules",
             "shallow",
+            "update",
         ],
     ),
     ("index", false, &["sparse"]),
@@ -640,8 +641,15 @@ pub(super) fn is_plain_key(key: &ConfigKey) -> bool {
             ("remote", "url" | "pushurl")
             | ("submodule", "url")
             | ("branch", "remote" | "pushremote") => is_ordinary_address(&key.value),
+            ("submodule", "update") => is_plain_update(&key.value),
             _ => true,
         }
+}
+
+/// Whether `value` of `submodule.<name>.update` is one of the ways git knows. Any other one
+/// may name a command.
+pub(super) fn is_plain_update(value: &str) -> bool {
+    ["checkout", "merge", "rebase", "none"].contains(&value)
 }
 
 /// Whether `value` is the name or the address of a remote and nothing else: no

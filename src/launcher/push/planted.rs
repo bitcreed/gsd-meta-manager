@@ -1084,7 +1084,6 @@ impl ConfigKey {
             || matches!(
                 (section, name),
                 ("core", "worktree")
-                    | ("submodule", "update")
                     | ("browser" | "difftool" | "mergetool" | "man" | "lfs", "path")
                     | ("lfs", "clean" | "smudge")
                     | ("imap", "tunnel")
@@ -1095,6 +1094,8 @@ impl ConfigKey {
                     | ("remote", "vcs")
                     | ("sendemail", "smtpserver")
             )
+            || ((section, name) == ("submodule", "update")
+                && !(self.sub.is_some() && plain::is_plain_update(&self.value)))
             || matches!(
                 section,
                 "alias" | "filter" | "credential" | "include" | "includeif" | "pager"
@@ -4034,6 +4035,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_new_submodule_config_with_an_ordinary_update_does_not_block() {
+        const SUB: &str = ".git/worktrees/w/modules/lib";
+        let path = format!("{SUB}/config");
+        for (value, blocks) in [
+            ("checkout", false),
+            ("merge", false),
+            ("rebase", false),
+            ("none", false),
+            ("!x", true),
+            ("\"!x\"", true),
+            ("Merge", true),
+            ("merge x", true),
+            ("me\"rge\"", true),
+            ("", true),
+        ] {
+            let dir = fixture();
+            let p = dir.path();
+            let base = snapshot(p);
+            write_git_dir(
+                p,
+                SUB,
+                &format!("[submodule \"in ner\"]\n\tupdate = {value}\n"),
+            );
+            let key = format!("git-config-key:submodule.in ner.update {path}");
+            let want: &[String] = if blocks {
+                std::slice::from_ref(&key)
+            } else {
+                &[]
+            };
+            for found in blocking(&base, p) {
+                assert_eq!(found, want, "{value:?}");
+            }
+        }
+    }
+
     /// Every key git and its companions write into such a file.
     const EVERY_PLAIN_KEY: &str = "[core]\n\trepositoryFormatVersion = 1\n\tfileMode = true\n\
         \tbare = false\n\tlogAllRefUpdates = true\n\tignoreCase = true\n\
@@ -4050,7 +4087,7 @@ mod tests {
         [submodule]\n\tactive = .\n\trecurse = true\n\talternateLocation = superproject\n\
         \talternateErrorStrategy = info\n\tfetchJobs = 4\n\
         [submodule \"inner\"]\n\tactive = true\n\turl = ../inner.git\n\tbranch = main\n\
-        \tignore = dirty\n\tfetchRecurseSubmodules = true\n\tshallow = true\n\
+        \tignore = dirty\n\tfetchRecurseSubmodules = true\n\tshallow = true\n\tupdate = merge\n\
         [index]\n\tsparse = false\n[user]\n\tname = A\n\temail = a@example.invalid\n\
         [commit]\n\tgpgSign = false\n[lfs]\n\trepositoryFormatVersion = 0\n\
         [lfs \"https://example.invalid/lib.git/info/lfs\"]\n\taccess = basic\n\tlocksVerify = false\n";
