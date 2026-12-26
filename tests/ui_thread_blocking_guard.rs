@@ -184,6 +184,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "the lock of the same small map, after the main loop has ended",
     ),
     (
+        "src/app.rs",
+        "deliver",
+        "the lock of the same small map, taken by the command's own background task",
+    ),
+    (
         "src/ui/screens/detail.rs",
         "waves_edit",
         "in a closure that the job a few lines below calls",

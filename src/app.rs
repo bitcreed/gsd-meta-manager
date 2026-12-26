@@ -4251,11 +4251,8 @@ impl OneoffAnswer {
     fn send(mut self, message: String) {
         self.message = message;
     }
-}
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl Drop for OneoffAnswer {
-    fn drop(&mut self) {
+    fn deliver(&mut self) {
         let _ = self.tx.send(Action::OneoffCommandDone {
             alias: std::mem::take(&mut self.alias),
             message: std::mem::take(&mut self.message),
@@ -4265,6 +4262,13 @@ impl Drop for OneoffAnswer {
             let mut landings = landings.unwrap_or_else(std::sync::PoisonError::into_inner);
             landings.remove(&key);
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for OneoffAnswer {
+    fn drop(&mut self) {
+        self.deliver();
     }
 }
 
