@@ -239,6 +239,11 @@ leaves unread does not block the push; it is reported as `not scanned: ...` with
 reason, and recorded in `state.json` and in the `push` line of `LOG.md` (where binary files are
 counted too).
 
+A project that is a shallow clone can be pushed when the remote has the history the clone leaves
+out, or accepts shallow history (`receive.shallowUpdate`). Otherwise the push fails and says how to
+complete the history. `already pushed` means that the run's branch on the remote has the commit: a
+branch that was deleted there is sent again.
+
 The dashboard reads an agent worktree only when the worktree's `.git` file leads into the project's
 own git directory and the worktree has no git configuration of its own (`config.worktree`, which git
 reads only in a repository that sets `extensions.worktreeConfig`). Otherwise its commit and change

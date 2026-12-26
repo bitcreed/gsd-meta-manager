@@ -21,9 +21,9 @@
 //!    tree of the tip, one over every commit and blob the push adds ([`history`]),
 //!    since a push sends those too. What it adds is what the remote does not have,
 //!    whoever committed it and in whichever run, so the remote is asked for its
-//!    branches and tags first ([`fetch_remote_refs`]). When it cannot be asked,
-//!    nothing is pushed. A hit in either scan pushes nothing and parks the run. What a
-//!    scan left unread is counted, shown and recorded; it does not block.
+//!    branches and tags first ([`remote`]). When it cannot be asked, nothing is pushed.
+//!    A hit in either scan pushes nothing and parks the run. What a scan left unread is
+//!    counted, shown and recorded; it does not block.
 //! 4. **Only when the run is finished** (`done`, `parked` or `stopped`) and nobody
 //!    holds its lock. The launcher runs [`push_run`] once at run end while it still
 //!    holds the lock; `driver push` is the same step for a finished run.
@@ -34,6 +34,7 @@
 
 mod history;
 pub mod planted;
+mod remote;
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -44,6 +45,7 @@ use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
+use remote::Remote;
 use serde_json::Value;
 
 use super::config_dir::{run_state_dir_in, shell_quote};
@@ -82,17 +84,6 @@ pub const REASON_PLANTED_GIT: &str = "planted_git_config";
 /// The mirror config key that pins the push URL.
 const PUSH_URL_KEY: &str = "gsdmm.pushUrl";
 
-/// The remote of the mirror that [`fetch_remote_refs`] asks, and the key of its URL.
-const REMOTE_NAME: &str = "gsdmm";
-const REMOTE_URL_KEY: &str = "remote.gsdmm.url";
-
-/// Where the mirror keeps the branches and tags the push destination named, below
-/// `heads/` and `tags/`. They stay there between pushes, so only new objects are fetched.
-const REMOTE_REFS: &str = "refs/gsdmm-remote";
-
-/// Carries the URL [`fetch_remote_refs`] reads from into git's configuration.
-const DESTINATION_ENV: &str = "GSDMM_PUSH_DESTINATION";
-
 /// The most characters of one captured child stderr line that are persisted.
 const MAX_CAPTURED_LINE_CHARS: usize = 512;
 
@@ -102,7 +93,7 @@ const ALLOWED_PROTOCOLS: &str = "file:git:http:https:ssh";
 /// Reads and local writes (`config`, `rev-parse`, `init`, `worktree`).
 pub(crate) const GIT_QUICK: Duration = Duration::from_secs(30);
 
-/// Fetching the tip from the checkout into the mirror.
+/// Fetching the tip from the checkout into the mirror, and asking the remote what it has.
 pub(crate) const GIT_FETCH: Duration = Duration::from_secs(120);
 
 /// The push to the remote (D-25: 300 s).
@@ -116,7 +107,8 @@ const GH_BUDGET: Duration = Duration::from_secs(120);
 pub enum PushOutcome {
     /// The tip was sent to `dest`; `sha` is the full commit id.
     Pushed { dest: String, sha: String },
-    /// The tip is the one the last push already sent: nothing was done.
+    /// The tip is the one the last push sent, and the run's branch on the remote has it:
+    /// nothing was done.
     AlreadyPushed,
     /// The branch is still at the commit the run started from, or it still has none.
     NothingToPush,
@@ -147,9 +139,9 @@ impl std::fmt::Display for PushOutcome {
                 let short: String = sha.chars().take(12).collect();
                 write!(f, "pushed {short} to {dest}")
             }
-            PushOutcome::AlreadyPushed => {
-                f.write_str("already pushed: the tip is unchanged since the last push")
-            }
+            PushOutcome::AlreadyPushed => f.write_str(
+                "already pushed: the tip is unchanged since the last push, and the remote has it",
+            ),
             PushOutcome::NothingToPush => {
                 f.write_str("nothing to push: the run added no commits to its branch")
             }
@@ -714,10 +706,10 @@ fn remove_scan_dir(mirror: &Path, scan_dir: &Path) {
 /// Send the finished run's recorded branch tip to its reserved branch.
 ///
 /// The order is the decision; each step refuses before the next one can act:
-/// finished status, recorded branch, mirror and pinned URL, destination check, fetch of
-/// the tip into a private mirror ref, "nothing new" / "already sent", the remote's own
-/// branches and tags, credential scan of the tip's whole tree and of every commit the
-/// remote lacks, then the push itself, then the record.
+/// finished status, recorded branch, mirror and pinned URL, destination check, planted
+/// files, "nothing new", the question what the remote has, "already sent", fetch of the
+/// tip into a private mirror ref, credential scan of the tip's whole tree and of every
+/// commit the remote lacks, then the push itself, then the record.
 ///
 /// `store` is the run's store, held by the caller together with the run lock.
 pub fn push_run(ctx: &PushContext, store: &mut RunStore) -> PushOutcome {
@@ -726,10 +718,10 @@ pub fn push_run(ctx: &PushContext, store: &mut RunStore) -> PushOutcome {
 
 /// [`push_run`] with the operator's `--ack-planted` decision.
 ///
-/// The planted-file gate (D-23) sits after the destination check and **before**
-/// the fetch: `git fetch <checkout>` starts `git-upload-pack` inside the
-/// driver-written repository, so a planted config must be found by reading files
-/// first (RESEARCH Pitfall 10).
+/// The planted-file gate (D-23) sits after the destination check and **before** the
+/// tip is looked up and fetched: both start `git-upload-pack` inside the driver-written
+/// repository, so a planted config must be found by reading files first (RESEARCH
+/// Pitfall 10).
 pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool) -> PushOutcome {
     let (branch, start_sha, prior) = {
         let state = store.state();
@@ -956,7 +948,7 @@ pub(crate) struct TipPush<'a> {
     /// so that a long history cannot use up the budget before it. It excludes nothing.
     pub scan_base: Option<&'a str>,
     /// The sha the last successful push sent, if any: a tip equal to it is already
-    /// pushed. It excludes nothing from the scan either.
+    /// pushed when the remote's branch has it. It excludes nothing from the scan either.
     pub prior_pushed_sha: Option<&'a str>,
     /// Where the SAFE-03 scan materializes the tip.
     pub scan_dir: &'a Path,
@@ -972,11 +964,11 @@ pub(crate) enum TipPushed {
     },
     /// The tip is the start commit.
     NothingToPush,
-    /// The tip is what the last push already sent.
+    /// The tip is what the last push sent, and `dest` on the remote has it.
     AlreadyPushed,
     /// A SAFE-03 scan found credentials; nothing was pushed.
     SecretFound(SecretFound),
-    /// The fetch failed or the fetched tip is not a commit (the full message).
+    /// The branch could not be read or fetched from the checkout (the full message).
     FetchFailed { detail: String },
     /// The tip or its commits could not be read for the scan (the full message).
     ScanFailed { detail: String },
@@ -1056,69 +1048,66 @@ impl SecretFound {
     }
 }
 
-/// The store-free core of a push: fetch the tip of `branch` from the checkout into
-/// the mirror's private ref, stop when it is the start commit or what was already
-/// pushed, ask the remote what it has ([`fetch_remote_refs`]), scan the tip's whole tree
-/// and every commit and blob the remote lacks (SAFE-03), then push it to `dest` from the
-/// mirror to the pinned URL, one fixed refspec, no force. A remote that cannot be asked
+/// The store-free core of a push: look up the tip of `branch` in the checkout, stop when
+/// it is the start commit, ask the remote what it has ([`Remote::ask`]), stop when it has
+/// what the last push sent, fetch the tip into the mirror's private ref, scan its whole
+/// tree and every commit and blob the remote lacks (SAFE-03), then push it to `dest` from
+/// the mirror to the pinned URL, one fixed refspec, no force. A remote that cannot be asked
 /// ends in [`TipPushed::PushFailed`], with nothing scanned or sent. The planted-file gate
 /// and the destination checks are the caller's and come first.
 pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
-    let branch = req.branch;
-    let refspec = format!("+refs/heads/{branch}:{}", req.private_ref);
-    let fetch = git(
-        vec![
-            "--git-dir".into(),
-            req.mirror.as_os_str().to_owned(),
-            "fetch".into(),
-            "--quiet".into(),
-            "--no-tags".into(),
-            "--no-recurse-submodules".into(),
-            req.checkout.as_os_str().to_owned(),
-            refspec.into(),
-        ],
-        GIT_FETCH,
-    );
-    if !fetch.success {
-        return TipPushed::FetchFailed {
-            detail: format!(
-                "could not fetch branch {branch} from the checkout: {}",
-                fetch.last_error
-            ),
-        };
-    }
-    let tip = git_mirror_only(
-        vec![
-            "--git-dir".into(),
-            req.mirror.as_os_str().to_owned(),
-            "rev-parse".into(),
-            "--verify".into(),
-            "--quiet".into(),
-            format!("{}^{{commit}}", req.private_ref).into(),
-        ],
-        GIT_QUICK,
-    );
-    if !tip.success || !is_hex_sha(&tip.stdout) {
-        return TipPushed::FetchFailed {
-            detail: format!("the fetched tip of {branch} is not a commit"),
-        };
-    }
-    let tip = tip.stdout;
-
+    let tip = match checkout_tip(req) {
+        Ok(tip) => tip,
+        Err(why) => {
+            return TipPushed::FetchFailed {
+                detail: format!(
+                    "could not fetch branch {} from the checkout: {why}",
+                    req.branch
+                ),
+            }
+        }
+    };
     if req.start_sha == Some(tip.as_str()) {
         return TipPushed::NothingToPush;
     }
-    if req.prior_pushed_sha == Some(tip.as_str()) {
-        return TipPushed::AlreadyPushed;
-    }
 
     let mirror = req.mirror;
-    if let Err(detail) = fetch_remote_refs(mirror, req.url) {
-        return TipPushed::PushFailed {
-            detail: format!(
-                "the remote could not be asked what it already has (nothing was pushed): {detail}"
-            ),
-        };
+    let not_asked = |detail: String| TipPushed::PushFailed {
+        detail: format!(
+            "the remote could not be asked what it already has (nothing was pushed): {detail}"
+        ),
+    };
+    let mut remote = match Remote::ask(mirror, req.url) {
+        Ok(remote) => remote,
+        Err(detail) => return not_asked(detail),
+    };
+    let sent_before = req.prior_pushed_sha == Some(tip.as_str());
+    if sent_before && remote.id_of(req.dest) == Some(tip.as_str()) {
+        return TipPushed::AlreadyPushed;
+    }
+    if let Err(detail) = fetch_tip(req, &tip) {
+        return TipPushed::FetchFailed { detail };
+    }
+
+    let temp_dir = req.scan_dir.parent().unwrap_or(mirror);
+    let commits_unread = |detail: String| TipPushed::ScanFailed {
+        detail: format!(
+            "could not scan the added commits for credentials (nothing was pushed): {detail}"
+        ),
+    };
+    if let Err(detail) = remote.look_up(temp_dir) {
+        return commits_unread(detail);
+    }
+    if sent_before {
+        match leads_back_to(&mut remote, req.dest, &tip, mirror, temp_dir) {
+            Ok(true) => return TipPushed::AlreadyPushed,
+            Ok(false) => {}
+            Err(detail) => return commits_unread(detail),
+        }
+    }
+
+    if let Err(detail) = remote.fetch_all() {
+        return not_asked(detail);
     }
 
     // SAFE-03: the whole tree of the tip first, then what leads up to it.
@@ -1152,19 +1141,11 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
     let report = scan_with_external(scan_dir, ScanLimits::default());
     remove_scan_dir(mirror, scan_dir);
     // Also with findings in the tip, so one refusal names everything there is to fix.
-    let temp_dir = scan_dir.parent().unwrap_or(mirror);
-    let commits =
-        match history::scan_commits(mirror, &tip, req.scan_base, ScanLimits::default(), temp_dir) {
-            Ok(commits) => commits,
-            Err(detail) => {
-                return TipPushed::ScanFailed {
-                    detail: format!(
-                        "could not scan the added commits for credentials (nothing was pushed): \
-                         {detail}"
-                    ),
-                }
-            }
-        };
+    let limits = ScanLimits::default();
+    let commits = match history::scan_commits(mirror, &tip, req.scan_base, limits, temp_dir) {
+        Ok(commits) => commits,
+        Err(detail) => return commits_unread(detail),
+    };
     if !report.is_clean() || !commits.is_clean() {
         return TipPushed::SecretFound(SecretFound::of(&report, &commits));
     }
@@ -1176,6 +1157,7 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
             mirror.as_os_str().to_owned(),
             "push".into(),
             "--quiet".into(),
+            "--porcelain".into(),
             "--no-recurse-submodules".into(),
             req.url.into(),
             format!("{tip}:{}", req.dest).into(),
@@ -1183,9 +1165,13 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
         GIT_PUSH,
     );
     if !pushed.success {
-        return TipPushed::PushFailed {
-            detail: redact_urls(&pushed.last_error),
+        // The remote's reason is on stdout; stderr only says that a ref was not pushed.
+        let detail = if pushed.stdout.contains("(shallow update not allowed)") {
+            SHALLOW_REFUSED.to_owned()
+        } else {
+            redact_urls(&pushed.last_error)
         };
+        return TipPushed::PushFailed { detail };
     }
     TipPushed::Pushed {
         sha: tip,
@@ -1196,95 +1182,98 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
     }
 }
 
-/// Copy the branches and tags of the push destination into [`REMOTE_REFS`], replacing what
-/// an earlier push found there. They say what the remote already has, so an `Err` means
-/// that this is not known and nothing may be pushed. It names the failed step and git's
-/// last line, both without URL userinfo.
-///
-/// The destination is the one `git push <url>` resolves to: the host's `pushInsteadOf`
-/// and `insteadOf` rules apply to it, once. git reads those for a configured remote only,
-/// so the pinned URL is written into the mirror's own configuration for the question; the
-/// push itself still names the pinned URL.
-fn fetch_remote_refs(mirror: &Path, url: &str) -> Result<(), String> {
-    let done = |step: &str, run: GitRun| {
-        if run.success {
-            Ok(run.stdout)
-        } else {
-            Err(format!("{step}: {}", run.last_error))
-        }
-    };
-    let quick = |step: &str, args: &[&str]| done(step, git_mirror(mirror, args, GIT_QUICK));
+/// Why a remote did not take the commits of a shallow clone, and what to do about it.
+const SHALLOW_REFUSED: &str = "the project was cloned without its whole history, and the \
+    remote does not have the part that is missing: fetch it from where the project was cloned \
+    (`git fetch --unshallow <url>`), push the project's branch to the remote, then push the run \
+    again";
 
-    let asked_last = quick(
-        "read the remote that was asked last",
-        &[
-            "config",
-            "--local",
-            "--default",
-            "",
-            "--get",
-            REMOTE_URL_KEY,
+/// The commit `branch` points to in the checkout, as git there names it.
+fn checkout_tip(req: &TipPush<'_>) -> Result<String, String> {
+    let reference = format!("refs/heads/{}", req.branch);
+    let listed = git(
+        vec![
+            "--git-dir".into(),
+            req.mirror.as_os_str().to_owned(),
+            "ls-remote".into(),
+            req.checkout.as_os_str().to_owned(),
+            reference.as_str().into(),
         ],
-    )?;
-    if asked_last != url {
-        // What another remote has says nothing about this one. Gone before the new URL is
-        // on record, so an interruption between the two is made up for by the next push.
-        let refs = quick(
-            "list the refs of the remote that was asked last",
-            &["for-each-ref", "--format=%(refname)", REMOTE_REFS],
-        )?;
-        for name in refs.lines() {
-            quick(
-                "drop a ref of the remote that was asked last",
-                &["update-ref", "--no-deref", "-d", name],
-            )?;
-        }
-        quick(
-            "record the remote",
-            &["config", "--local", "--replace-all", REMOTE_URL_KEY, url],
-        )?;
-    }
-    let destination = quick(
-        "resolve the push URL",
-        &["remote", "get-url", "--push", REMOTE_NAME],
-    )?;
-    if !plausible_url(&destination) {
-        return Err("the push URL does not resolve to a usable one".to_owned());
-    }
-
-    // The rewrite rules have been applied, and reading from the result would apply the
-    // `insteadOf` ones once more. The longest match wins, so a rule for the whole URL that
-    // changes nothing keeps it.
-    let keep = format!("--config-env=url.{destination}.insteadOf={DESTINATION_ENV}");
-    let env = [(DESTINATION_ENV, destination.as_str())];
-    let at_destination = |args: &[&str], budget: Duration| {
-        let mut full = os(&[&keep, "--git-dir"]);
-        full.push(mirror.as_os_str().to_owned());
-        full.extend(os(args));
-        git_with_env(full, budget, &env)
-    };
-    // Except against another rule for exactly this URL.
-    let read_from = done(
-        "resolve the URL to read from",
-        at_destination(&["ls-remote", "--get-url", &destination], GIT_QUICK),
-    )?;
-    if read_from != destination {
-        return Err("git reads from another repository than it pushes to".to_owned());
-    }
-    let fetch = at_destination(
-        &[
-            "fetch",
-            "--quiet",
-            "--prune",
-            "--no-tags",
-            "--no-recurse-submodules",
-            &destination,
-            &format!("+refs/heads/*:{REMOTE_REFS}/heads/*"),
-            &format!("+refs/tags/*:{REMOTE_REFS}/tags/*"),
-        ],
-        GIT_PUSH,
+        GIT_FETCH,
     );
-    done("fetch its branches and tags", fetch).map(drop)
+    if !listed.success {
+        return Err(listed.last_error);
+    }
+    // git also lists refs whose name only ends in the one asked for.
+    let mut lines = listed.stdout.lines().filter_map(|l| l.split_once('\t'));
+    match lines.find(|(_, name)| *name == reference) {
+        Some((sha, _)) if is_hex_sha(sha) => Ok(sha.to_owned()),
+        Some(_) => Err("git named no commit for it".to_owned()),
+        None => Err("it does not exist there".to_owned()),
+    }
+}
+
+/// Fetch the branch from the checkout into the private ref, which then has to be at `tip`.
+///
+/// Of a shallow clone the mirror takes over where the history was cut off. The scan and the
+/// push both work on the mirror, so the push sends nothing the scan did not list. Without
+/// `--update-shallow` git leaves the ref as it was and still exits 0.
+fn fetch_tip(req: &TipPush<'_>, tip: &str) -> Result<(), String> {
+    let branch = req.branch;
+    let fetch = git(
+        vec![
+            "--git-dir".into(),
+            req.mirror.as_os_str().to_owned(),
+            "fetch".into(),
+            "--quiet".into(),
+            "--no-tags".into(),
+            "--no-recurse-submodules".into(),
+            "--update-shallow".into(),
+            req.checkout.as_os_str().to_owned(),
+            format!("+refs/heads/{branch}:{}", req.private_ref).into(),
+        ],
+        GIT_FETCH,
+    );
+    if !fetch.success {
+        return Err(format!(
+            "could not fetch branch {branch} from the checkout: {}",
+            fetch.last_error
+        ));
+    }
+    let arrived = git_mirror_only(
+        vec![
+            "--git-dir".into(),
+            req.mirror.as_os_str().to_owned(),
+            "rev-parse".into(),
+            "--verify".into(),
+            "--quiet".into(),
+            format!("{}^{{commit}}", req.private_ref).into(),
+        ],
+        GIT_QUICK,
+    );
+    if !arrived.success || arrived.stdout != tip {
+        return Err(format!(
+            "branch {branch} in the checkout and what arrived in the push mirror differ \
+             (nothing was pushed); push again"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the remote's `dest` moved on from `tip`, the commit the last push sent there.
+fn leads_back_to(
+    remote: &mut Remote,
+    dest: &str,
+    tip: &str,
+    mirror: &Path,
+    temp_dir: &Path,
+) -> Result<bool, String> {
+    let Some(there) = remote.id_of(dest).map(str::to_owned) else {
+        return Ok(false);
+    };
+    remote.fetch_one(dest, temp_dir)?;
+    // An `Err` also says that the commit did not arrive. The push then finds out.
+    Ok(history::is_reached(mirror, tip, &[there], temp_dir).unwrap_or(false))
 }
 
 /// The push URL pinned in `mirror`, if it is a usable one.
@@ -1530,6 +1519,157 @@ mod tests {
     fn git_ok(dir: &Path, args: &[&str]) {
         let run = git_in(dir, args, GIT_QUICK);
         assert!(run.success, "git {args:?}: {}", run.last_error);
+    }
+
+    /// What `git <args>` prints in `dir`.
+    fn git_says(dir: &Path, args: &[&str]) -> String {
+        let run = git_in(dir, args, GIT_QUICK);
+        assert!(run.success, "git {args:?}: {}", run.last_error);
+        run.stdout
+    }
+
+    /// A project with one commit on `work`, the bare remote that has it, and the mirror.
+    struct PushSetup {
+        dir: tempfile::TempDir,
+        start: String,
+        mirror: PathBuf,
+    }
+
+    const RUN_REF: &str = "refs/heads/gsd-auto/a/r";
+
+    impl PushSetup {
+        fn new() -> PushSetup {
+            let dir = tempfile::tempdir().expect("dir");
+            let remote = dir.path().join("remote.git");
+            git_ok(dir.path(), &["init", "--bare", "--quiet", "remote.git"]);
+            git_ok(dir.path(), &["init", "--quiet", "-b", "work", "project"]);
+            let project = dir.path().join("project");
+            Self::identify(&project);
+            let url = format!("file://{}", remote.display());
+            git_ok(&project, &["remote", "add", "origin", &url]);
+            let start = Self::commit(&project, "README");
+            git_ok(&project, &["push", "--quiet", "origin", "work"]);
+            let mirror = prepare_mirror(&dir.path().join("driver"), &project).expect("mirror");
+            PushSetup { dir, start, mirror }
+        }
+
+        fn identify(repo: &Path) {
+            git_ok(repo, &["config", "user.name", "t"]);
+            git_ok(repo, &["config", "user.email", "t@example.invalid"]);
+            git_ok(repo, &["config", "commit.gpgsign", "false"]);
+        }
+
+        fn project(&self) -> PathBuf {
+            self.dir.path().join("project")
+        }
+
+        fn remote(&self) -> PathBuf {
+            self.dir.path().join("remote.git")
+        }
+
+        /// Add a file called `name` to `repo` and return the commit.
+        fn commit(repo: &Path, name: &str) -> String {
+            fs::write(repo.join(name), format!("{name}\n")).expect("file");
+            git_ok(repo, &["add", name]);
+            git_ok(repo, &["commit", "--quiet", "-m", name]);
+            git_says(repo, &["rev-parse", "HEAD"])
+        }
+
+        /// Another clone of the remote, on `branch`.
+        fn other(&self, branch: &str) -> PathBuf {
+            let url = format!("file://{}", self.remote().display());
+            git_ok(
+                self.dir.path(),
+                &["clone", "--quiet", "-b", branch, &url, "other"],
+            );
+            let other = self.dir.path().join("other");
+            Self::identify(&other);
+            other
+        }
+
+        fn push(&self, branch: &str, prior: Option<&str>) -> TipPushed {
+            push_tip(&TipPush {
+                mirror: &self.mirror,
+                url: &pinned_push_url(&self.mirror).expect("pinned"),
+                checkout: &self.project(),
+                branch,
+                private_ref: "refs/gsdmm/r",
+                dest: RUN_REF,
+                start_sha: Some(&self.start),
+                scan_base: Some(&self.start),
+                prior_pushed_sha: prior,
+                scan_dir: &self.mirror.with_file_name("scan-r"),
+            })
+        }
+
+        fn pushed(&self, prior: Option<&str>) -> String {
+            match self.push("work", prior) {
+                TipPushed::Pushed { sha, .. } => sha,
+                other => panic!("not pushed: {other:?}"),
+            }
+        }
+    }
+
+    /// A plain fetch leaves such a tip out, says so in a warning and succeeds.
+    #[test]
+    fn a_tip_with_a_shallow_merge_is_sent_and_not_taken_for_the_last_one() {
+        let setup = PushSetup::new();
+        let project = setup.project();
+        let first = PushSetup::commit(&project, "feature");
+        assert_eq!(setup.pushed(None), first);
+
+        let other = setup.other("work");
+        PushSetup::commit(&other, "one");
+        PushSetup::commit(&other, "two");
+        git_ok(&other, &["push", "--quiet", "origin", "work"]);
+        git_ok(
+            &project,
+            &["fetch", "--quiet", "--depth=1", "origin", "work"],
+        );
+        git_ok(
+            &project,
+            &[
+                "merge",
+                "--quiet",
+                "--no-edit",
+                "--allow-unrelated-histories",
+                "FETCH_HEAD",
+            ],
+        );
+        let tip = git_says(&project, &["rev-parse", "work"]);
+
+        assert_eq!(setup.pushed(Some(&first)), tip);
+        assert_eq!(git_says(&setup.remote(), &["rev-parse", RUN_REF]), tip);
+    }
+
+    #[test]
+    fn a_run_branch_with_commits_on_top_is_already_pushed() {
+        let setup = PushSetup::new();
+        let tip = PushSetup::commit(&setup.project(), "feature");
+        assert_eq!(setup.pushed(None), tip);
+        assert_eq!(setup.push("work", Some(&tip)), TipPushed::AlreadyPushed);
+
+        let branch = head_of(RUN_REF);
+        let other = setup.other(branch);
+        PushSetup::commit(&other, "review");
+        git_ok(&other, &["push", "--quiet", "origin", branch]);
+        assert_eq!(setup.push("work", Some(&tip)), TipPushed::AlreadyPushed);
+    }
+
+    #[test]
+    fn a_tip_at_the_start_commit_needs_no_remote() {
+        let setup = PushSetup::new();
+        fs::remove_dir_all(setup.remote()).expect("remove the remote");
+        assert_eq!(setup.push("work", None), TipPushed::NothingToPush);
+    }
+
+    #[test]
+    fn a_branch_that_is_not_there_is_named() {
+        let setup = PushSetup::new();
+        let TipPushed::FetchFailed { detail } = setup.push("gone", None) else {
+            panic!("a branch that does not exist was pushed");
+        };
+        assert!(detail.contains("branch gone"), "{detail}");
     }
 
     #[test]

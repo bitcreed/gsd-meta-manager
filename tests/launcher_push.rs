@@ -1595,3 +1595,148 @@ fn ordinary_work_with_worktrees_and_clones_does_not_stop_a_push() {
     fs::remove_dir_all(project.join("nested")).expect("remove the clone");
     assert_eq!(blocking_findings(&with, &project), [""; 0]);
 }
+
+// ---------------------------------------------------------------- what the remote has
+
+/// The branch the fixture run is pushed to.
+const RUN_BRANCH: &str = "gsd-auto/p28/r28";
+
+/// A complete repository whose branch `work` has five commits.
+fn long_repository(fx: &Fixture) -> PathBuf {
+    let dir = fx.scratch.path().join("complete");
+    fs::create_dir(&dir).expect("complete");
+    git(&dir, &["init", "--quiet", "-b", "work"]);
+    git(&dir, &["config", "user.name", "Other"]);
+    git(&dir, &["config", "user.email", "other@example.invalid"]);
+    git(&dir, &["config", "commit.gpgsign", "false"]);
+    for n in 1..=5 {
+        fs::write(dir.join("README"), format!("version {n}\n")).expect("README");
+        git(&dir, &["add", "README"]);
+        git(&dir, &["commit", "--quiet", "-m", &format!("version {n}")]);
+    }
+    dir
+}
+
+/// Make the fixture's project a `--depth 1` clone of `source` whose `origin` is
+/// `origin_url`.
+fn init_shallow_project(fx: &Fixture, source: &Path, origin_url: &str) {
+    let cloned = fx.scratch.path().join("shallow-clone");
+    let (from, to) = (
+        format!("file://{}", source.display()),
+        cloned.display().to_string(),
+    );
+    git(
+        fx.scratch.path(),
+        &["clone", "--quiet", "--depth=1", "-b", "work", &from, &to],
+    );
+    let dir = fx.project();
+    fs::rename(cloned.join(".git"), dir.join(".git")).expect("move the clone");
+    git(dir, &["reset", "--quiet", "--hard"]);
+    git(dir, &["config", "user.name", "Driver Test"]);
+    git(dir, &["config", "user.email", "driver@example.invalid"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+    git(dir, &["remote", "set-url", "origin", origin_url]);
+    assert_eq!(
+        git(dir, &["rev-parse", "--is-shallow-repository"]),
+        "true",
+        "the project leaves history out"
+    );
+}
+
+#[test]
+fn a_shallow_clone_is_pushed_to_the_remote_it_was_cloned_from() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    let complete = long_repository(&fx);
+    git(&complete, &["push", "--quiet", &origin.url(), "work"]);
+    init_shallow_project(&fx, &origin.path, &origin.url());
+    fx.write_scenario(COMMIT_AND_END);
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(
+        origin.branch(RUN_BRANCH).as_deref(),
+        Some(tip.as_str()),
+        "{}",
+        stderr(&launched)
+    );
+    assert_eq!(
+        git(&origin.path, &["rev-list", "--count", RUN_BRANCH]),
+        "6",
+        "the remote has the whole history"
+    );
+}
+
+#[test]
+fn a_shallow_clone_is_pushed_to_an_empty_remote_that_takes_shallow_history() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    git(&origin.path, &["config", "receive.shallowUpdate", "true"]);
+    init_shallow_project(&fx, &long_repository(&fx), &origin.url());
+    fx.write_scenario(COMMIT_AND_END);
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(
+        origin.branch(RUN_BRANCH).as_deref(),
+        Some(tip.as_str()),
+        "{}",
+        stderr(&launched)
+    );
+}
+
+#[test]
+fn a_shallow_clone_the_remote_does_not_take_is_named_with_the_way_out() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    let complete = long_repository(&fx);
+    init_shallow_project(&fx, &complete, &origin.url());
+    fx.write_scenario(COMMIT_AND_END);
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+
+    let push = run_push(&fx);
+    assert_eq!(push.status.code(), Some(1), "{}", stdout(&push));
+    assert_eq!(origin.refs(), "", "nothing arrived");
+    for said in [stderr(&launched), stderr(&push)] {
+        for part in [
+            "without its whole history",
+            "git fetch --unshallow",
+            "then push the run again",
+        ] {
+            assert!(said.contains(part), "{part:?} is missing: {said}");
+        }
+    }
+
+    // With the missing history on the remote, the same push goes through.
+    git(&complete, &["push", "--quiet", &origin.url(), "work"]);
+    let push = run_push(&fx);
+    assert!(push.status.success(), "{}", stderr(&push));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(origin.branch(RUN_BRANCH).as_deref(), Some(tip.as_str()));
+}
+
+#[test]
+fn a_branch_deleted_on_the_remote_is_sent_again() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    fx.write_scenario(COMMIT_AND_END);
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(origin.branch(RUN_BRANCH).as_deref(), Some(tip.as_str()));
+
+    let reference = format!("refs/heads/{RUN_BRANCH}");
+    git(&origin.path, &["update-ref", "-d", &reference]);
+    let push = run_push(&fx);
+    assert!(push.status.success(), "{}", stderr(&push));
+    assert_eq!(
+        origin.branch(RUN_BRANCH).as_deref(),
+        Some(tip.as_str()),
+        "{}",
+        stdout(&push)
+    );
+}

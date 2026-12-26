@@ -7,7 +7,7 @@
 //! not have, and runs the same matcher over each whole object.
 //!
 //! * What the remote has is what [`super::push_tip`] fetched from it into
-//!   [`super::REMOTE_REFS`] just before. Nothing else narrows the scan, so it does not
+//!   [`REMOTE_REFS`] just before. Nothing else narrows the scan, so it does not
 //!   matter who made a commit, or in which run.
 //! * It reads the launcher-owned mirror only, never the checkout, with the host's git
 //!   configuration off.
@@ -19,14 +19,13 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{
-    git_mirror_files, git_mirror_only, is_hex_sha, GitRun, GIT_FETCH, GIT_QUICK, REMOTE_REFS,
-};
+use super::remote::REMOTE_REFS;
+use super::{git_mirror_files, git_mirror_only, is_hex_sha, GitRun, GIT_FETCH, GIT_QUICK};
 use crate::envelope::scan::{printable, scan_object, ScanLimits, ScanReport, SkipReason};
 
 /// How many blobs with a finding get their commit looked up. Each lookup walks the
@@ -109,6 +108,42 @@ pub(super) fn scan_commits(
     name_the_commits(mirror, &added, &hits, &mut report);
     report.sort();
     Ok(report)
+}
+
+/// The revisions that select what is reachable from `tip` and from none of `known`, as
+/// git reads them from its stdin. A remote can have more refs than fit on a command line.
+fn range(tip: &str, known: &[String]) -> Vec<String> {
+    let mut range = vec![tip.to_owned()];
+    range.extend(known.iter().map(|id| format!("^{id}")));
+    range
+}
+
+/// Whether `commit` is reachable from one of `from`. An `Err` when git could not say, also
+/// because the mirror does not have `commit`.
+pub(super) fn is_reached(
+    mirror: &Path,
+    commit: &str,
+    from: &[String],
+    temp_dir: &Path,
+) -> Result<bool, String> {
+    const STEP: &str = "look for a commit in what the remote has";
+    if !is_hex_sha(commit) {
+        return Err(format!("{STEP}: it is not a commit id"));
+    }
+    if from.is_empty() {
+        return Ok(false);
+    }
+    let mut left = run_into_temp(
+        mirror,
+        &["rev-list", "--max-count=1", "--stdin"],
+        Some(lines_file(temp_dir, range(commit, from))?),
+        temp_dir,
+        STEP,
+    )?;
+    let mut text = String::new();
+    left.read_to_string(&mut text)
+        .map_err(|e| format!("{STEP}: {e}"))?;
+    Ok(text.is_empty())
 }
 
 /// Whether `sha` is a commit of the mirror.
@@ -234,15 +269,10 @@ fn read_objects<'a>(
     temp_dir: &Path,
     report: &mut ScanReport,
 ) -> Result<Vec<(&'a Picked, Range<usize>)>, String> {
-    let ids: String = picked.iter().map(|o| format!("{}\n", o.id)).collect();
-    let mut wanted = temp_file(temp_dir)?;
-    std::io::Write::write_all(&mut wanted, ids.as_bytes())
-        .and_then(|()| wanted.seek(SeekFrom::Start(0)).map(drop))
-        .map_err(|e| format!("write the list of objects to read: {e}"))?;
     let bodies = run_into_temp(
         mirror,
         &["cat-file", "--batch"],
-        Some(wanted),
+        Some(lines_file(temp_dir, picked.iter().map(|o| &o.id))?),
         temp_dir,
         "read the added objects",
     )?;
@@ -341,8 +371,25 @@ fn temp_file(dir: &Path) -> Result<File, String> {
     tempfile::tempfile_in(dir).map_err(|e| format!("create a temporary file: {e}"))
 }
 
+/// A temporary file with one line for each of `lines`, rewound for reading.
+pub(super) fn lines_file(
+    dir: &Path,
+    lines: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Result<File, String> {
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(line.as_ref());
+        text.push('\n');
+    }
+    let mut file = temp_file(dir)?;
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.seek(SeekFrom::Start(0)).map(drop))
+        .map_err(|e| format!("write a list for git: {e}"))?;
+    Ok(file)
+}
+
 /// Run git against the mirror with its stdout in a temporary file, rewound for reading.
-fn run_into_temp(
+pub(super) fn run_into_temp(
     mirror: &Path,
     args: &[&str],
     input: Option<File>,
@@ -652,6 +699,29 @@ mod tests {
             let err = read(part).expect_err(part);
             assert!(err.contains("returned only a part of"), "{part:?}: {err}");
         }
+    }
+
+    #[test]
+    fn a_commit_is_reached_only_when_git_says_so() {
+        let repo = Repo::new();
+        let old = repo.commit("old", &[("file", b"old\n")]);
+        let new = repo.commit("new", &[("file", b"new\n")]);
+        let blob = repo.git(&["rev-parse", &format!("{new}:file")]);
+        let temp = tempfile::tempdir().expect("temp");
+        let git_dir = repo.0.path().join(".git");
+        let reached = |commit: &str, from: &[&String]| {
+            let from: Vec<String> = from.iter().map(|id| (*id).clone()).collect();
+            is_reached(&git_dir, commit, &from, temp.path())
+        };
+        assert_eq!(reached(&old, &[&blob, &new]), Ok(true));
+        assert_eq!(reached(&new, &[&new]), Ok(true));
+        assert_eq!(reached(&new, &[&old]), Ok(false));
+        assert_eq!(reached(&new, &[&blob]), Ok(false));
+        assert_eq!(reached(&new, &[]), Ok(false));
+        let absent = "3".repeat(40);
+        assert!(reached(&absent, &[&new]).is_err());
+        assert!(reached(&old, &[&absent]).is_err());
+        assert!(reached("--all", &[&new]).is_err());
     }
 
     #[test]
