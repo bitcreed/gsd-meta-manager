@@ -203,8 +203,9 @@ A typical update cycle proceeds as follows:
   again; `Action::WatchFailed` puts that on the status line once. When the kernel reports lost
   events, every project is watched anew and those with a file changed since the last certain moment
   are reported.
-- **`ChangeTracker` (`src/change_tracker.rs`)** — In-memory log of status transitions and
-  phase completions since launch. Not persisted (per design decision D-07).
+- **`ChangeTracker` (`src/change_tracker.rs`)** — The latest change of each registered project
+  since launch: a phase completion, else a status transition, else completed plans. Not persisted
+  (per design decision D-07).
 - **`ScreenAction::DispatchAction`** — Lets a screen put an `Action` onto the app's channel. Used
   by the one-off screens to open their viewer, read or export a merge diff and send a message or a
   soft cap to a run.
@@ -379,7 +380,7 @@ src/
 │   ├── herdr.rs             herdr backend: focus by session id / pid / cwd, new tab via the socket
 │   └── gui.rs               GUI terminal fallback chain
 ├── project_creator.rs       Bootstrap a fresh GSD project (used by CreateProjectScreen)
-├── change_tracker.rs        In-memory change log
+├── change_tracker.rs        Latest change of each project, in memory
 ├── archive.rs               Milestone archive parsing for the Archive sub-view
 ├── browser.rs               .planning/ docs browser (directory listing + file view)
 ├── bounded_output.rs        run a read-only command with a wall-clock budget (background scans)

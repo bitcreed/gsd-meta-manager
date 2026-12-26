@@ -1,19 +1,20 @@
 use crate::state_reader::ProjectState;
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
-use std::time::Instant;
 
 /// A single change event detected for a project.
 #[derive(Debug, Clone)]
 pub struct ChangeEvent {
     pub description: String,
-    pub timestamp: Instant,
+    /// When this build noticed the change. The wall clock, because the monotonic one
+    /// stands still while the machine is suspended.
+    pub timestamp: DateTime<Utc>,
 }
 
-/// In-memory change tracker that detects status transitions and phase completions
-/// since app launch. Per D-07: in-memory only, no persistence. Per D-08: only tracks
-/// phase completions and status transitions.
+/// The latest change of each project since app launch: a status transition, a phase
+/// completion or completed plans. In memory only.
 pub struct ChangeTracker {
-    changes: HashMap<String, Vec<ChangeEvent>>,
+    changes: HashMap<String, ChangeEvent>,
 }
 
 impl Default for ChangeTracker {
@@ -29,71 +30,69 @@ impl ChangeTracker {
         }
     }
 
-    /// Compare old and new states, generating change events for status transitions
-    /// and phase completions (per D-08).
+    /// Compare old and new states and keep the most important change between them. When
+    /// nothing changed, the change of an earlier refresh stays.
     pub fn detect_changes(&mut self, alias: &str, old: &ProjectState, new: &ProjectState) {
-        let now = Instant::now();
-        let events = self.changes.entry(alias.to_string()).or_default();
+        // In ascending importance: each check overrides the one before it.
+        let mut latest = None;
 
-        // Status transition (per D-08)
-        if old.status != new.status {
-            events.push(ChangeEvent {
-                description: format!("Status: {} -> {}", old.status, new.status),
-                timestamp: now,
-            });
+        if new.completed_plans > old.completed_plans {
+            let diff = new.completed_plans - old.completed_plans;
+            latest = Some(format!(
+                "{} more plan{} completed",
+                diff,
+                if diff == 1 { "" } else { "s" }
+            ));
         }
 
-        // Phase completions (per D-08): check each phase in new that is completed but was not in old
-        for new_phase in &new.phases {
-            if new_phase.completed {
-                let was_completed = old
-                    .phases
-                    .iter()
-                    // Pad-insensitive: the merged row keeps the roadmap's
-                    // first-seen spelling, which moves (`07.1` → `7.1`) when a
-                    // checklist entry is added above a details heading.
-                    .find(|p| {
-                        crate::state_reader::phase_num::same_phase(&p.number, &new_phase.number)
-                    })
-                    .map(|p| p.completed)
-                    .unwrap_or(false);
+        if old.status != new.status {
+            latest = Some(format!("Status: {} -> {}", old.status, new.status));
+        }
 
-                if !was_completed {
-                    events.push(ChangeEvent {
-                        description: format!("Phase {} completed", new_phase.name),
-                        timestamp: now,
-                    });
-                }
+        for new_phase in new.phases.iter().filter(|phase| phase.completed) {
+            let was_completed = old
+                .phases
+                .iter()
+                // Pad-insensitive: the merged row keeps the roadmap's
+                // first-seen spelling, which moves (`07.1` → `7.1`) when a
+                // checklist entry is added above a details heading.
+                .find(|p| crate::state_reader::phase_num::same_phase(&p.number, &new_phase.number))
+                .is_some_and(|p| p.completed);
+            if !was_completed {
+                latest = Some(format!("Phase {} completed", new_phase.name));
             }
         }
 
-        // Plan completions: if total completed_plans increased
-        if new.completed_plans > old.completed_plans {
-            let diff = new.completed_plans - old.completed_plans;
-            events.push(ChangeEvent {
-                description: format!(
-                    "{} more plan{} completed",
-                    diff,
-                    if diff == 1 { "" } else { "s" }
-                ),
-                timestamp: now,
-            });
+        if let Some(description) = latest {
+            self.changes.insert(
+                alias.to_string(),
+                ChangeEvent {
+                    description,
+                    timestamp: Utc::now(),
+                },
+            );
         }
     }
 
-    /// Drop the changes of `alias`.
+    /// Drop the change of `alias`.
     pub(crate) fn forget(&mut self, alias: &str) {
         self.changes.remove(alias);
     }
 
-    /// Get the most recent change event for a project.
-    pub fn latest_change(&self, alias: &str) -> Option<&ChangeEvent> {
-        self.changes.get(alias).and_then(|events| events.last())
+    /// Keep only the changes of the aliases `keep` accepts.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.changes.retain(|alias, _| keep(alias));
     }
 
-    /// Format an Instant as a human-readable relative time string.
-    pub fn format_elapsed(instant: Instant) -> String {
-        let elapsed = instant.elapsed().as_secs();
+    /// Get the most recent change event for a project.
+    pub fn latest_change(&self, alias: &str) -> Option<&ChangeEvent> {
+        self.changes.get(alias)
+    }
+
+    /// The age of `event` at `now` in words. An event in the future is `just now`: the
+    /// wall clock can be set back.
+    pub fn format_elapsed(event: DateTime<Utc>, now: DateTime<Utc>) -> String {
+        let elapsed = (now - event).num_seconds();
         if elapsed < 60 {
             "just now".to_string()
         } else if elapsed < 3600 {
@@ -183,6 +182,28 @@ mod tests {
     }
 
     #[test]
+    fn one_refresh_reports_its_most_important_change() {
+        let mut tracker = ChangeTracker::new();
+        let mut step = |old: &ProjectState, new: &ProjectState| {
+            tracker.detect_changes("proj", old, new);
+            let latest = tracker.latest_change("proj").unwrap();
+            latest.description.clone()
+        };
+        let start = make_state("Executing", 1, vec![("1", "Core", false)]);
+        let phase_done = make_state("Ready to plan", 2, vec![("1", "Core", true)]);
+        assert_eq!(step(&start, &phase_done), "Phase Core completed");
+
+        let status = make_state("Executing", 3, vec![("1", "Core", true)]);
+        assert_eq!(
+            step(&phase_done, &status),
+            "Status: Ready to plan -> Executing"
+        );
+
+        let plan = make_state("Executing", 4, vec![("1", "Core", true)]);
+        assert_eq!(step(&status, &plan), "1 more plan completed");
+    }
+
+    #[test]
     fn test_no_changes() {
         let mut tracker = ChangeTracker::new();
         let state = make_state("active", 2, vec![("1", "Core", true)]);
@@ -192,8 +213,17 @@ mod tests {
     }
 
     #[test]
-    fn test_format_elapsed_just_now() {
-        let instant = Instant::now();
-        assert_eq!(ChangeTracker::format_elapsed(instant), "just now");
+    fn an_age_is_wall_clock_time() {
+        let now = Utc::now();
+        for (seconds, expected) in [
+            (59, "just now"),
+            (60, "1m ago"),
+            (3600, "1h ago"),
+            (86400, "1d ago"),
+            (-3600, "just now"),
+        ] {
+            let event = now - chrono::Duration::seconds(seconds);
+            assert_eq!(ChangeTracker::format_elapsed(event, now), expected);
+        }
     }
 }

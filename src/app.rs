@@ -4038,6 +4038,9 @@ impl App {
         self.ctx
             .archive_cache
             .retain_aliases(|alias| registered.contains_key(alias));
+        self.ctx
+            .change_tracker
+            .retain(|alias| registered.contains_key(alias));
     }
 
     /// One mouse event from the reader (quick 260926-dyf).
@@ -7648,6 +7651,14 @@ mod tests {
             app.ctx
                 .settle_pending
                 .insert(crate::ui::screens::settle_pending::PendingSettle::for_alias_test(alias));
+            app.ctx.change_tracker.detect_changes(
+                alias,
+                &ProjectState::default(),
+                &ProjectState {
+                    status: "executing".to_string(),
+                    ..Default::default()
+                },
+            );
             // Keyed alias THEN milestone. This fixture used to insert the alias
             // as the map's only key, which is how it passed while the real map
             // was keyed by milestone and the prune emptied it every pass.
@@ -7672,16 +7683,15 @@ mod tests {
             view_cache,
             last_refresh,
             archive_cache,
+            change_tracker,
             owner_digests,
             owner_digest_failed,
 
             // Alias-keyed but deliberately NOT pruned, with the reason on the
             // field: `project_states` is the registry's own mirror and loses its
-            // entry in `forget_project`, and so does `change_tracker`;
-            // `detail_sub_view_per_project` holds one enum per alias and is
-            // rewritten on every tab switch.
+            // entry in `forget_project`; `detail_sub_view_per_project` holds one
+            // enum per alias and is rewritten on every tab switch.
             project_states: _,
-            change_tracker: _,
             detail_sub_view_per_project: _,
             // `agent_views` is replaced wholesale by every agents scan, which
             // covers the registered projects only and drops any alias the
@@ -7735,6 +7745,11 @@ mod tests {
         assert!(!view_cache.contains_key(GONE), "view_cache leaked");
         assert!(!last_refresh.contains_key(GONE), "last_refresh leaked");
         assert!(!archive_cache.has_alias(GONE), "archive_cache leaked");
+        assert!(
+            change_tracker.latest_change(GONE).is_none(),
+            "change_tracker leaked"
+        );
+        assert!(change_tracker.latest_change(OBS_ALIAS).is_some());
         assert!(!owner_digests.contains_key(GONE), "owner_digests leaked");
         assert!(!owner_digest_failed.contains(GONE), "failed set leaked");
         for marks in [&loads.pending, &loads.failed, &loads.unranked] {

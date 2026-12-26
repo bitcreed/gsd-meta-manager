@@ -7233,7 +7233,7 @@ impl DetailScreen {
             }
 
             if let Some(event) = ctx.change_tracker.latest_change(alias) {
-                let elapsed = ChangeTracker::format_elapsed(event.timestamp);
+                let elapsed = ChangeTracker::format_elapsed(event.timestamp, chrono::Utc::now());
                 let banner = format!(" [ {} -- {} ]", shown(&event.description), elapsed);
                 header_lines.push(Line::from(Span::styled(
                     banner,
