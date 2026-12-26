@@ -590,6 +590,18 @@ mod tests {
     }
 
     #[test]
+    fn an_lfs_object_whose_file_was_removed_again_keeps_the_clone() {
+        let world = lfs_world();
+        let (work, _) = with_an_image(&world);
+        git(&work, &["rm", "-q", "img.bin"]);
+        git(&work, &["commit", "-qm", "without it"]);
+        world.finish(RUN);
+        let said = land(&world);
+        assert!(work.is_dir(), "gone: {said}");
+        assert!(said.contains("1 LFS object(s) are not in"), "{said}");
+    }
+
+    #[test]
     fn a_file_of_an_lfs_object_that_neither_has_keeps_the_clone() {
         let world = lfs_world();
         let (work, _) = with_an_image(&world);

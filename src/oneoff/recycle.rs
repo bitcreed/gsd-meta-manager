@@ -2297,6 +2297,28 @@ mod tests {
     }
 
     #[test]
+    fn a_clone_somebody_works_in_is_not_even_renamed() {
+        use super::super::removal::stops;
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        let steps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let note = steps.clone();
+        let hook = move |step: &str| note.borrow_mut().push(step.to_owned());
+        let opts = super::super::land::LandOptions::new(Vec::new());
+        let landing = || super::super::land::merge(&world.project, RUN, &opts);
+        let occupied = || Err("somebody works there".to_owned());
+        let said = stops::during(hook, || stand_in::says(occupied, landing)).unwrap();
+        assert!(said.contains("somebody works there"), "{said}");
+        assert!(work.is_dir());
+        let steps = steps.take();
+        assert!(!steps.is_empty());
+        assert!(
+            !steps.iter().any(|s| s == "set the clone aside"),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
     fn a_process_that_comes_right_before_the_rename_gives_the_name_back() {
         use super::super::removal::stops;
         let world = std::rc::Rc::new(World::new());

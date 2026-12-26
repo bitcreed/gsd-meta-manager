@@ -120,12 +120,17 @@ impl Scene {
         self.work.push(Work::File { name, text, blob });
     }
 
-    /// The agent commits an image that is kept in LFS.
-    fn commit_image(&mut self) {
+    /// The agent commits an image that is kept in LFS, and with `and_removes` a commit that
+    /// takes the file away again. The object is then all there is of it.
+    fn commit_image(&mut self, and_removes: bool) {
         let (clone, name) = (self.clone(), self.unique("image") + ".bin");
         let text = format!("{name}\n");
         let at = add_with_lfs(&clone, &clone.join(".git"), &name, &text);
         git(&clone, &["commit", "-qm", &name]);
+        if and_removes {
+            git(&clone, &["rm", "-q", &name]);
+            git(&clone, &["commit", "-qm", "without it"]);
+        }
         self.did_commit(git(&clone, &["rev-parse", "HEAD"]));
         self.work.push(Work::LfsObject { at, text });
     }
@@ -311,10 +316,10 @@ const UNSHOWN: &[Leave] = &[
     ("a tag", Scene::tag),
 ];
 
-/// An image in LFS is committed before the run ends.
+/// An image in LFS is committed and removed again before the run ends.
 fn with_an_image(scene: &mut Scene) {
     scene.world.dead_run(RUN);
-    scene.commit_image();
+    scene.commit_image(true);
     scene.world.finish(RUN);
 }
 
@@ -636,7 +641,7 @@ fn agent(scene: &mut Scene, dice: &mut Dice) -> &'static str {
             "tags its commit"
         }
         13 => {
-            scene.commit_image();
+            scene.commit_image(dice.roll(2) == 0);
             "commits an image in LFS"
         }
         0 | 1 => {
