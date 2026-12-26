@@ -1414,12 +1414,10 @@ impl App {
             });
         });
 
-        self.ctx.status_message = Some((
+        self.show_status(
             crate::text::render_for_terminal(&format!("Stopping launcher run {run_id} on {alias}"))
                 .to_string(),
-            std::time::Instant::now(),
-        ));
-        self.needs_redraw = true;
+        );
     }
 
     /// What a launch needs before it can start: the experimental gate, a registered
@@ -1450,6 +1448,21 @@ impl App {
             return None;
         };
         Some((project, run_dir, tx))
+    }
+
+    /// The hosts a run of `alias` may reach, from `driver.egress` in the registry. A
+    /// malformed entry refuses the launch: the status line says `refusal`, which is safe to
+    /// draw, and why, and the caller must start nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn egress_allow_for(&mut self, alias: &str, refusal: &str) -> Option<Vec<String>> {
+        match self.ctx.config.egress_allowlist_for(alias) {
+            Ok(hosts) => Some(hosts),
+            Err(error) => {
+                let error = crate::text::render_for_terminal(&error);
+                self.show_status(format!("{refusal}: {error}"));
+                None
+            }
+        }
     }
 
     /// The launch form opened: run the host check and the `driver check` lint off the
@@ -1497,30 +1510,11 @@ impl App {
             .projects
             .get(alias)
             .and_then(|project| project.driver_opt_in.clone());
-        // D-07: resolved here, on this thread, so a malformed `driver.egress` refuses the
-        // launch with the reason in the status line and starts nothing.
-        let egress_allow = match self
-            .ctx
-            .config
-            .projects
-            .get(alias)
-            .map(crate::config::RegisteredProject::driver_egress_allowlist)
-            .transpose()
-        {
-            Ok(hosts) => hosts.unwrap_or_default(),
-            Err(error) => {
-                self.ctx.status_message = Some((
-                    format!(
-                        "Not launching {}: projects.{}.{}",
-                        crate::text::render_for_terminal(run_id),
-                        crate::text::render_for_terminal(alias),
-                        crate::text::render_for_terminal(&error.to_string())
-                    ),
-                    std::time::Instant::now(),
-                ));
-                self.needs_redraw = true;
-                return;
-            }
+        let Some(egress_allow) = self.egress_allow_for(
+            alias,
+            &format!("Not launching {}", crate::text::render_for_terminal(run_id)),
+        ) else {
+            return;
         };
         let config_path = self.ctx.config_path.clone();
         let launch = self.launch_seams.launch;
@@ -1543,15 +1537,11 @@ impl App {
                 result,
             });
         });
-        self.ctx.status_message = Some((
-            format!(
-                "Launching {} on {}",
-                crate::text::render_for_terminal(run_id),
-                crate::text::render_for_terminal(alias)
-            ),
-            std::time::Instant::now(),
+        self.show_status(format!(
+            "Launching {} on {}",
+            crate::text::render_for_terminal(run_id),
+            crate::text::render_for_terminal(alias)
         ));
-        self.needs_redraw = true;
     }
 
     /// Show a one-off outcome and re-read the project's Driver tab (and so its
@@ -1589,20 +1579,12 @@ impl App {
             .and_then(|cache| cache.oneoff_runs.iter().find(|v| v.record.run_id == run_id))
             .cloned()
         else {
-            self.ctx.status_message = Some((
-                "No such one-off run to view; press T to list the runs".to_owned(),
-                std::time::Instant::now(),
-            ));
-            self.needs_redraw = true;
+            self.show_status("No such one-off run to view; press T to list the runs".to_owned());
             return;
         };
         if let Some(n) = attempt {
             if !view.land_attempts.contains(&n) {
-                self.ctx.status_message = Some((
-                    "That run has no such resolver session".to_owned(),
-                    std::time::Instant::now(),
-                ));
-                self.needs_redraw = true;
+                self.show_status("That run has no such resolver session".to_owned());
                 return;
             }
         }
@@ -1836,11 +1818,9 @@ impl App {
             return None;
         }
         if !crate::ui::screens::driver_steer::can_steer() {
-            self.ctx.status_message = Some((
+            self.show_status(
                 crate::ui::screens::driver_steer::STEERING_UNSUPPORTED_PLATFORM.to_string(),
-                std::time::Instant::now(),
-            ));
-            self.needs_redraw = true;
+            );
             return None;
         }
         let path = self.project_path_for(alias)?;
@@ -1885,27 +1865,8 @@ impl App {
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let egress_allow = match self
-                .ctx
-                .config
-                .projects
-                .get(alias)
-                .map(crate::config::RegisteredProject::driver_egress_allowlist)
-                .transpose()
-            {
-                Ok(hosts) => hosts.unwrap_or_default(),
-                Err(error) => {
-                    self.ctx.status_message = Some((
-                        format!(
-                            "Not starting a one-off: projects.{}.{}",
-                            crate::text::render_for_terminal(alias),
-                            crate::text::render_for_terminal(&error.to_string())
-                        ),
-                        std::time::Instant::now(),
-                    ));
-                    self.needs_redraw = true;
-                    return;
-                }
+            let Some(egress_allow) = self.egress_allow_for(alias, "Not starting a one-off") else {
+                return;
             };
             let defaults = crate::cli::task_run_defaults();
             // Quick 261103-ubn: a backlog dispatch names its item (the number has passed
@@ -1948,8 +1909,7 @@ impl App {
                     result,
                 });
             });
-            self.ctx.status_message = Some((starting, std::time::Instant::now()));
-            self.needs_redraw = true;
+            self.show_status(starting);
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (project, tx);
@@ -2027,27 +1987,8 @@ impl App {
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let egress_allow = match self
-                .ctx
-                .config
-                .projects
-                .get(alias)
-                .map(crate::config::RegisteredProject::driver_egress_allowlist)
-                .transpose()
-            {
-                Ok(hosts) => hosts.unwrap_or_default(),
-                Err(error) => {
-                    self.ctx.status_message = Some((
-                        format!(
-                            "Not resuming: projects.{}.{}",
-                            crate::text::render_for_terminal(alias),
-                            crate::text::render_for_terminal(&error.to_string())
-                        ),
-                        std::time::Instant::now(),
-                    ));
-                    self.needs_redraw = true;
-                    return;
-                }
+            let Some(egress_allow) = self.egress_allow_for(alias, "Not resuming") else {
+                return;
             };
             let config_path = self.ctx.config_path.clone();
             let alias_for_task = alias.to_string();
@@ -2078,14 +2019,10 @@ impl App {
                     message,
                 });
             });
-            self.ctx.status_message = Some((
-                format!(
-                    "Resuming a one-off on {}...",
-                    crate::text::render_for_terminal(alias)
-                ),
-                std::time::Instant::now(),
+            self.show_status(format!(
+                "Resuming a one-off on {}...",
+                crate::text::render_for_terminal(alias)
             ));
-            self.needs_redraw = true;
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (project, tx, run_id, from);
@@ -2111,27 +2048,9 @@ impl App {
             // A merge landing may need a conflict-resolver session, which runs with the
             // project's egress allowlist as a run does (quick 261103-hx7, C-20, I-12).
             let egress_allow = if command == OneoffCommand::Merge {
-                match self
-                    .ctx
-                    .config
-                    .projects
-                    .get(alias)
-                    .map(crate::config::RegisteredProject::driver_egress_allowlist)
-                    .transpose()
-                {
-                    Ok(hosts) => hosts.unwrap_or_default(),
-                    Err(error) => {
-                        self.ctx.status_message = Some((
-                            format!(
-                                "Not merging: projects.{}.{}",
-                                crate::text::render_for_terminal(alias),
-                                crate::text::render_for_terminal(&error.to_string())
-                            ),
-                            std::time::Instant::now(),
-                        ));
-                        self.needs_redraw = true;
-                        return;
-                    }
+                match self.egress_allow_for(alias, "Not merging") {
+                    Some(hosts) => hosts,
+                    None => return,
                 }
             } else {
                 Vec::new()
@@ -2221,15 +2140,11 @@ impl App {
                     message,
                 });
             });
-            self.ctx.status_message = Some((
-                format!(
-                    "One-off {} on {}...",
-                    command.verb(),
-                    crate::text::render_for_terminal(alias)
-                ),
-                std::time::Instant::now(),
+            self.show_status(format!(
+                "One-off {} on {}...",
+                command.verb(),
+                crate::text::render_for_terminal(alias)
             ));
-            self.needs_redraw = true;
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (project, tx);
@@ -2337,7 +2252,7 @@ impl App {
                 if let Some(path) = self.ctx.config.projects.get(alias).map(|p| p.path.clone()) {
                     self.ctx.schedule_launcher_refresh(alias, &path);
                 }
-                self.ctx.status_message = Some((created_copy(&run_id), std::time::Instant::now()));
+                self.show_status(created_copy(&run_id));
                 self.request_edit(alias, &run_id);
             }
         }
@@ -2422,13 +2337,10 @@ impl App {
             Ok(_pid) => {
                 self.new_run_flow
                     .remove(&(alias.to_string(), run_id.to_string()));
-                self.ctx.status_message = Some((
-                    format!(
-                        "{}: launched {}. It runs detached and keeps running if you close this TUI.",
-                        crate::text::render_for_terminal(alias),
-                        crate::text::render_for_terminal(run_id)
-                    ),
-                    std::time::Instant::now(),
+                self.show_status(format!(
+                    "{}: launched {}. It runs detached and keeps running if you close this TUI.",
+                    crate::text::render_for_terminal(alias),
+                    crate::text::render_for_terminal(run_id)
                 ));
             }
             Err(copy) => self.ctx.error_message = Some(copy),
@@ -2672,7 +2584,7 @@ impl App {
                     if is_error {
                         self.ctx.error_message = Some(text);
                     } else {
-                        self.ctx.status_message = Some((text, std::time::Instant::now()));
+                        self.show_status(text);
                     }
                 }
                 if !matches!(other, EditOutcome::Failed(_)) {
@@ -2744,7 +2656,7 @@ impl App {
                     let written = (run_id.to_string(), item.clone());
                     cache.answer_drafts.remove(&written);
                 }
-                self.ctx.status_message = Some((text, std::time::Instant::now()));
+                self.show_status(text);
             }
         }
         if let Some(path) = self.ctx.config.projects.get(alias).map(|p| p.path.clone()) {
@@ -2836,8 +2748,7 @@ impl App {
                 tracing::info!(summary = %text, "no global gsd-core install found")
             }
         }
-        self.ctx.status_message = Some((text, std::time::Instant::now()));
-        self.needs_redraw = true;
+        self.show_status(text);
     }
 
     /// Resolve where every detected session lives in a terminal multiplexer, off
@@ -3553,11 +3464,7 @@ impl App {
             // status line composed off the render thread.
             Action::ClipboardCopied { outcome } => {
                 self.ctx.owner_copy_busy = false;
-                self.ctx.status_message = Some((
-                    crate::text::render_for_terminal(&outcome).to_string(),
-                    std::time::Instant::now(),
-                ));
-                self.needs_redraw = true;
+                self.show_status(crate::text::render_for_terminal(&outcome).to_string());
             }
             // 30-04, D-14, D-15: a steering key asked for one edit to the selected
             // launcher run's DIRECTION.md body. The key handler touched no file; the
@@ -3677,10 +3584,9 @@ impl App {
             } => {
                 match error {
                     None => {
-                        self.ctx.status_message = Some((
+                        self.show_status(
                             "Discarded your edit. DIRECTION.md was not changed.".to_string(),
-                            std::time::Instant::now(),
-                        ));
+                        );
                     }
                     Some(error) => {
                         self.ctx.error_message = Some(format!(
@@ -3822,11 +3728,7 @@ impl App {
                         Ok(done) => done,
                         Err(why) => format!("Not sent to {alias}: {why}"),
                     };
-                    self.ctx.status_message = Some((
-                        crate::text::render_for_terminal(&message).to_string(),
-                        std::time::Instant::now(),
-                    ));
-                    self.needs_redraw = true;
+                    self.show_status(crate::text::render_for_terminal(&message).to_string());
                 }
             }
             Action::OneoffRunRequested {
@@ -3867,8 +3769,7 @@ impl App {
                     );
                 }
                 if let (true, Some(text)) = (self.ctx.experimental, summary) {
-                    self.ctx.status_message = Some((text, std::time::Instant::now()));
-                    self.needs_redraw = true;
+                    self.show_status(text);
                 }
             }
             // 30-05, D-18: `s` minted a slug; create the run, edit it, check it, then
@@ -3892,11 +3793,9 @@ impl App {
             }
             Action::DriverNewRunLeft { alias, run_id } => {
                 self.new_run_flow.remove(&(alias, run_id.clone()));
-                self.ctx.status_message = Some((
-                    crate::ui::screens::driver_launch::left_unlaunched_copy(&run_id),
-                    std::time::Instant::now(),
+                self.show_status(crate::ui::screens::driver_launch::left_unlaunched_copy(
+                    &run_id,
                 ));
-                self.needs_redraw = true;
             }
             // The launcher rows have exactly one producer
             // (`AppContext::schedule_launcher_refresh`) and are replaced, never
@@ -4318,8 +4217,7 @@ impl App {
                 self.should_quit = true;
             }
             ScreenAction::SetStatusMessage(msg) => {
-                self.ctx.status_message = Some((msg, std::time::Instant::now()));
-                self.needs_redraw = true;
+                self.show_status(msg);
             }
             ScreenAction::SuspendAndEdit(path, line) => {
                 self.pending_editor = Some((path, line));
@@ -4337,11 +4235,9 @@ impl App {
             // Runtime only: nothing is written to `config.json` (D-06, I-2).
             ScreenAction::ToggleMouseCapture => {
                 self.mouse_capture = !self.mouse_capture;
-                self.ctx.status_message = Some((
+                self.show_status(
                     crate::ui::mouse::mouse_status_text(self.mouse_capture).to_string(),
-                    std::time::Instant::now(),
-                ));
-                self.needs_redraw = true;
+                );
             }
         }
     }
@@ -12845,5 +12741,73 @@ mod tests {
         });
         assert!(app.stop_oneoff_work());
         assert!(flags.iter().all(|flag| flag.load(Ordering::SeqCst)));
+    }
+
+    /// Every kind of launch takes the project's egress list, and none starts with a
+    /// malformed one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_malformed_egress_list_refuses_every_launch() {
+        use crate::oneoff::resume::ResumeFrom;
+        const ONEOFF: &str = "oneoff-20261103-142233";
+        let alias = || OBS_ALIAS.to_owned();
+        for (request, refusal) in [
+            (
+                Action::DriverLaunchRequested {
+                    alias: alias(),
+                    run_id: LAUNCHER_RUN.to_owned(),
+                    args: crate::cli::launch_defaults(),
+                },
+                format!("Not launching {LAUNCHER_RUN}"),
+            ),
+            (
+                Action::OneoffRunRequested {
+                    alias: alias(),
+                    mode: crate::oneoff::Mode::Fast,
+                    task: crate::oneoff::TaskSpec::Text("fix x".to_owned()),
+                    model: "sonnet".to_owned(),
+                },
+                "Not starting a one-off".to_owned(),
+            ),
+            (
+                Action::OneoffResumeRequested {
+                    alias: alias(),
+                    run_id: ONEOFF.to_owned(),
+                    from: ResumeFrom::Branch,
+                },
+                "Not resuming".to_owned(),
+            ),
+            (
+                Action::OneoffCommandRequested {
+                    alias: alias(),
+                    run_id: Some(ONEOFF.to_owned()),
+                    command: crate::oneoff::OneoffCommand::Merge,
+                },
+                "Not merging".to_owned(),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, mut rx) = app_on_the_driver_tab(dir.path());
+            app.launch_seams.launch = fake_launch;
+            app.oneoff_seams = OneoffSeams { run: fake_oneoff };
+            let project = app.ctx.config.projects.get_mut(OBS_ALIAS).unwrap();
+            let malformed = serde_json::json!("api.example.com");
+            project.extra.insert("driver".to_owned(), malformed);
+
+            app.needs_redraw = false;
+            app.update(request);
+            let text = status_text(&app);
+            let expected = format!("{refusal}: projects.{OBS_ALIAS}.");
+            assert!(text.starts_with(&expected), "{text}");
+            assert!(text.ends_with("must be an object"), "{text}");
+            assert!(app.needs_redraw);
+            assert!(app.oneoff_landings.lock().unwrap().is_empty());
+
+            // Work that had started would hold a sender and answer.
+            drop(app);
+            let limit = std::time::Duration::from_secs(20);
+            let answer = tokio::time::timeout(limit, rx.recv()).await;
+            assert!(matches!(answer, Ok(None)), "{refusal}: {answer:?}");
+        }
     }
 }
