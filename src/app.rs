@@ -3293,9 +3293,13 @@ impl App {
             Action::InstallDetected { global } => self.on_install_detected(global),
             Action::GitLogLoaded {
                 alias,
+                root,
                 log,
                 planning_only,
             } => {
+                if !self.ctx.is_registered_at(&alias, &root) {
+                    return;
+                }
                 let cache = self.ctx.view_cache.entry(alias).or_default();
                 // The filter was switched since: the log for it is still being read.
                 if planning_only != cache.git_planning_only {
@@ -3318,9 +3322,13 @@ impl App {
             }
             Action::GitCommitDetailLoaded {
                 alias,
+                root,
                 hash,
                 detail,
             } => {
+                if !self.ctx.is_registered_at(&alias, &root) {
+                    return;
+                }
                 let cache = self.ctx.view_cache.entry(alias).or_default();
                 // The hash guard lives on the cache, beside the three fields it
                 // touches, so the pane's state has exactly one writer (QD-07,
@@ -3392,9 +3400,13 @@ impl App {
             }
             Action::ArchiveMilestonesDiscovered {
                 alias,
+                root,
                 milestones,
                 release_maps,
             } => {
+                if !self.ctx.is_registered_at(&alias, &root) {
+                    return;
+                }
                 let cache = self.ctx.view_cache.entry(alias).or_default();
                 // The producer for `archive_milestones` (D-21-20): these are
                 // directory-derived names scanned out of `.planning/archive/`,
@@ -3414,9 +3426,13 @@ impl App {
             }
             Action::ArchiveLoaded {
                 alias,
+                root,
                 milestone,
                 data,
             } => {
+                if !self.ctx.is_registered_at(&alias, &root) {
+                    return;
+                }
                 let cache = self.ctx.view_cache.entry(alias.clone()).or_default();
                 let old = self.ctx.archive_cache.get(&alias, &milestone);
                 cache.follow_archive_listing(&milestone, old, &data);
@@ -6973,6 +6989,7 @@ mod tests {
         cache.loading_git = true;
         let answer = |commits: &[&str], planning_only| Action::GitLogLoaded {
             alias: OBS_ALIAS.to_string(),
+            root: Default::default(),
             log: Ok(git_log_of(commits)),
             planning_only,
         };
@@ -7001,6 +7018,7 @@ mod tests {
         for log in [Ok(git_log_of(&["a", "b"])), Err(reason)] {
             app.update(Action::GitLogLoaded {
                 alias: OBS_ALIAS.to_string(),
+                root: Default::default(),
                 log,
                 planning_only: false,
             });
@@ -7019,6 +7037,7 @@ mod tests {
         let reason = crate::text::Untrusted::from_untrusted_source("fatal: broken".to_string());
         app.update(Action::GitLogLoaded {
             alias: OBS_ALIAS.to_string(),
+            root: Default::default(),
             log: Err(reason),
             planning_only: false,
         });
@@ -7029,6 +7048,7 @@ mod tests {
 
         app.update(Action::GitLogLoaded {
             alias: OBS_ALIAS.to_string(),
+            root: Default::default(),
             log: Ok(Vec::new()),
             planning_only: false,
         });
@@ -7703,10 +7723,11 @@ mod tests {
 
             // Alias-keyed but deliberately NOT pruned, with the reason on the
             // field: `project_states` is the registry's own mirror and loses its
-            // entry in `forget_project`;
+            // entry in `forget_project`, and so does `change_tracker`;
             // `detail_sub_view_per_project` holds one enum per alias and is
             // rewritten on every tab switch.
             project_states: _,
+            change_tracker: _,
             detail_sub_view_per_project: _,
             // `agent_views` is replaced wholesale by every agents scan, which
             // covers the registered projects only and drops any alias the
@@ -7728,7 +7749,6 @@ mod tests {
             table_state: _,
             filtered_aliases: _,
             filter_text: _,
-            change_tracker: _,
             status_message: _,
             error_message: _,
             event_tx: _,
@@ -8008,6 +8028,154 @@ mod tests {
         );
     }
 
+    /// The registry of `app` with `OBS_ALIAS` at `root`, adopted as after a change of
+    /// `config.json`.
+    fn move_project_to(app: &mut App, root: &std::path::Path) {
+        let mut fresh = app.ctx.config.clone();
+        fresh.projects.get_mut(OBS_ALIAS).expect("registered").path = root.to_path_buf();
+        app.ctx.adopt_config(fresh);
+    }
+
+    #[tokio::test]
+    async fn a_project_at_a_new_path_shows_only_the_new_folder() {
+        let (old, new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let folder = |root: &std::path::Path, phase: &str, version: &str, file: &str| {
+            archive_fixture(root, phase);
+            let planning = root.join(".planning");
+            let roadmap = planning.join(format!("milestones/{version}-ROADMAP.md"));
+            std::fs::write(roadmap, "# x\n").unwrap();
+            std::fs::write(planning.join(file), "# x\n").unwrap();
+        };
+        folder(old.path(), "01-alpha-work", "v1.3", "ALPHA.md");
+        folder(new.path(), "01-bravo-work", "v1.4", "BRAVO.md");
+        let (mut app, mut rx) = app_on_the_driver_tab(old.path());
+        let state = crate::state_reader::parse_project_state(&old.path().join(".planning"));
+        app.ctx.project_states.insert(OBS_ALIAS.to_string(), state);
+
+        for (root, file, version, phase, others) in [
+            (
+                old.path(),
+                "ALPHA.md",
+                "v1.3",
+                "Alpha Work",
+                ["BRAVO.md", "v1.4", "Bravo Work"],
+            ),
+            (
+                new.path(),
+                "BRAVO.md",
+                "v1.4",
+                "Bravo Work",
+                ["ALPHA.md", "v1.3", "Alpha Work"],
+            ),
+        ] {
+            if root == new.path() {
+                move_project_to(&mut app, root);
+                update_until(&mut app, &mut rx, |app| {
+                    app.ctx.project_states.contains_key(OBS_ALIAS)
+                })
+                .await;
+            }
+            let mut frames = String::new();
+            // Files, Milestones, and its second row: v1.2, which both folders have.
+            for (keys, wanted) in [
+                (vec![KeyCode::Char('8')], file),
+                (vec![KeyCode::Char('m')], version),
+                (vec![KeyCode::Down, KeyCode::Enter], phase),
+            ] {
+                for key in keys {
+                    press(&mut app, key);
+                }
+                while !render_top_screen(&app).contains(wanted) {
+                    let Some(action) = next_action(&mut rx).await else {
+                        panic!("no {wanted}:\n{}", render_top_screen(&app));
+                    };
+                    app.update(action);
+                }
+                frames += &render_top_screen(&app);
+            }
+            for other in others {
+                assert!(!frames.contains(other), "{other}:\n{frames}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_for_the_old_path_is_dropped() {
+        use crate::archive::{ArchiveDepth, MilestoneArchive};
+        let (old, new) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let answers = |alias: &str, root: &std::path::Path| {
+            let (alias, root) = (alias.to_string(), root.to_path_buf());
+            let detail = crate::state_reader::git_ops::GitCommitDetail {
+                hash: crate::text::Untrusted::from_untrusted_source("a".to_string()),
+                body: Vec::new(),
+                stat: Default::default(),
+            };
+            [
+                Action::GitLogLoaded {
+                    alias: alias.clone(),
+                    root: root.clone(),
+                    log: Ok(git_log_of(&["a", "b"])),
+                    planning_only: false,
+                },
+                Action::GitCommitDetailLoaded {
+                    alias: alias.clone(),
+                    root: root.clone(),
+                    hash: "a".to_string(),
+                    detail: Ok(detail),
+                },
+                Action::ArchiveMilestonesDiscovered {
+                    alias: alias.clone(),
+                    root: root.clone(),
+                    milestones: vec!["v1.0".to_string()],
+                    release_maps: Default::default(),
+                },
+                Action::ArchiveLoaded {
+                    alias,
+                    root,
+                    milestone: "v1.0".to_string(),
+                    data: MilestoneArchive {
+                        version: "v1.0".to_string(),
+                        top_level_files: Vec::new(),
+                        phases: Vec::new(),
+                    },
+                },
+            ]
+        };
+        let (mut app, _rx) = obs_app(old.path());
+        move_project_to(&mut app, new.path());
+        let cache = app.ctx.view_cache.entry(OBS_ALIAS.to_string()).or_default();
+        cache.git_entries = git_log_of(&["a"]);
+        cache.loading_git = true;
+        cache.loading_commit_detail = true;
+        cache.archive_loading = true;
+        cache.archive_depth = ArchiveDepth::MilestoneList;
+
+        for late in answers(OBS_ALIAS, old.path()) {
+            app.update(late);
+            let cache = &app.ctx.view_cache[OBS_ALIAS];
+            assert_eq!(cache.git_entries.len(), 1);
+            assert!(cache.git_commit_detail.is_none());
+            assert!(cache.archive_milestones.is_empty());
+            assert!(!app.ctx.archive_cache.has_alias(OBS_ALIAS));
+            assert!(cache.loading_git && cache.loading_commit_detail && cache.archive_loading);
+        }
+        for current in answers(OBS_ALIAS, new.path()) {
+            app.update(current);
+        }
+        let cache = &app.ctx.view_cache[OBS_ALIAS];
+        assert_eq!(cache.git_entries.len(), 2);
+        assert!(cache.git_commit_detail.is_some());
+        assert_eq!(cache.archive_milestones.len(), 1);
+        assert!(app.ctx.archive_cache.has_alias(OBS_ALIAS));
+        assert!(!cache.loading_git && !cache.loading_commit_detail && !cache.archive_loading);
+
+        for unknown in answers("gone", old.path()) {
+            app.update(unknown);
+        }
+        assert!(!app.ctx.view_cache.contains_key("gone"));
+        assert!(!app.ctx.archive_cache.has_alias("gone"));
+    }
+
     /// A change under `.planning/` reloads the open archive IN PLACE: the old
     /// content stays on screen until the new listing lands, and nothing in
     /// between is `Loading...`.
@@ -8095,6 +8263,15 @@ mod tests {
         // (depth, listing rows) after `new` replaced the first listing under `open`.
         let reload = |open: &ArchiveDepth, path: &str, new: MilestoneArchive| {
             let mut app = App::new_for_test();
+            app.ctx.config.projects.insert(
+                "p".into(),
+                crate::config::RegisteredProject {
+                    path: "/p".into(),
+                    added: "2026-12-25".into(),
+                    driver_opt_in: None,
+                    extra: Default::default(),
+                },
+            );
             app.ctx.archive_cache.insert(
                 "p".into(),
                 "v1".into(),
@@ -8106,6 +8283,7 @@ mod tests {
             cache.archive_file_path = Some(path.into());
             app.update(Action::ArchiveLoaded {
                 alias: "p".into(),
+                root: Default::default(),
                 milestone: "v1".into(),
                 data: new,
             });

@@ -1805,13 +1805,15 @@ impl AppContext {
         // each workstream's milestones, and a loaded key (a bare version,
         // `<ws>/` or `<ws>/<version>`) is resolved by
         // `archive::parse_milestone_key` rather than as a path segment.
-        let planning_dir = project_path.join(".planning");
+        let root = project_path.to_path_buf();
+        let planning_dir = root.join(".planning");
         let _ = spawn_detached("archive", move || {
             if rediscover {
                 let milestones = crate::archive::discover_all_milestones(&planning_dir);
                 let release_maps = crate::archive::release_map_badges(&planning_dir, &milestones);
                 let _ = tx.send(Action::ArchiveMilestonesDiscovered {
                     alias: alias.clone(),
+                    root: root.clone(),
                     milestones,
                     release_maps,
                 });
@@ -1820,6 +1822,7 @@ impl AppContext {
                 let data = crate::archive::load_milestone_by_key(&planning_dir, &milestone);
                 let _ = tx.send(Action::ArchiveLoaded {
                     alias: alias.clone(),
+                    root: root.clone(),
                     milestone,
                     data,
                 });
@@ -2479,20 +2482,18 @@ impl AppContext {
         self.project_states.remove(alias);
         self.detail_sub_view_per_project.remove(alias);
         self.last_refresh.remove(alias);
-        // The owner digest and the Owner block's view state go with the state
-        // (WR-02): an alias re-registered before the next prune would otherwise
-        // keep the removed project's numbers, and the handler refuses a first
-        // fill for an alias that already holds a digest.
+        self.change_tracker.forget(alias);
+        self.settle_pending.forget(alias);
+        // The tabs load most of what they show only when they have nothing yet.
+        self.view_cache.remove(alias);
+        self.archive_cache.retain_aliases(|other| other != alias);
+        // The handler refuses a first fill for an alias that already holds a digest.
         self.owner_digests.remove(alias);
         self.owner_digest_failed.remove(alias);
-        if let Some(cache) = self.view_cache.get_mut(alias) {
-            cache.owner_block = Default::default();
-        }
 
-        // `registry::remove_project` cleans none of the maps above (it takes a
-        // `&mut Config` and has no access to `AppContext` at all), so this is the
-        // **immediate** path, and `App::prune_driver_maps` is the backstop for
-        // every removal that does not come through here (D-27).
+        // `App::prune_driver_maps` is the backstop for a removal that does not come
+        // through here. It never fires for an alias that got another path, because that
+        // one is still registered, so for it only this function forgets.
     }
 
     /// Make `fresh` the registry the TUI works with and bring the per-project
@@ -4321,6 +4322,58 @@ mod tests {
         let selected = ctx.table_state.selected().expect("a row stays selected");
         assert!(selected < ctx.filtered_aliases.len());
         assert!(ctx.needs_redraw);
+    }
+
+    #[test]
+    fn adopting_a_changed_path_forgets_the_old_project() {
+        let mut ctx = ctx_with_aliases(&["keep", "moved"]);
+        for alias in ["keep", "moved"] {
+            let cache = ctx.view_cache.entry(alias.to_string()).or_default();
+            cache.git_entries = vec![log_entry("a")];
+            let archive = crate::archive::MilestoneArchive {
+                version: "v1.0".to_string(),
+                top_level_files: Vec::new(),
+                phases: Vec::new(),
+            };
+            ctx.archive_cache
+                .insert(alias.to_string(), "v1.0".to_string(), archive);
+            ctx.settle_pending
+                .insert(settle_pending::PendingSettle::for_alias_test(alias));
+            let changed = ProjectState {
+                status: "executing".to_string(),
+                ..Default::default()
+            };
+            ctx.change_tracker
+                .detect_changes(alias, &ProjectState::default(), &changed);
+            ctx.detail_sub_view_per_project
+                .insert(alias.to_string(), crate::app::DetailSubView::Browse);
+        }
+        ctx.table_state.select(Some(1));
+        assert_eq!(ctx.selected_alias().as_deref(), Some("moved"));
+
+        let mut fresh = ctx.config.clone();
+        fresh.projects.get_mut("moved").unwrap().path = PathBuf::from("/nonexistent/elsewhere");
+        ctx.adopt_config(fresh);
+
+        let settles = |alias| {
+            let entries = ctx.settle_pending.entries().iter();
+            entries.filter(|entry| entry.alias == alias).count()
+        };
+        for (alias, kept) in [("keep", true), ("moved", false)] {
+            assert_eq!(ctx.view_cache.contains_key(alias), kept, "view of {alias}");
+            assert_eq!(
+                ctx.archive_cache.has_alias(alias),
+                kept,
+                "archive of {alias}"
+            );
+            assert_eq!(settles(alias), usize::from(kept), "settle of {alias}");
+            let change = ctx.change_tracker.latest_change(alias);
+            assert_eq!(change.is_some(), kept, "change of {alias}");
+            assert_eq!(ctx.project_states.contains_key(alias), kept);
+            assert_eq!(ctx.detail_sub_view_per_project.contains_key(alias), kept);
+        }
+        assert_eq!(ctx.load_phase("moved"), crate::loader::LoadPhase::Loading);
+        assert_eq!(ctx.selected_alias().as_deref(), Some("moved"));
     }
 
     /// Adopting a registry reads nothing itself: it asks the loader, and the project is

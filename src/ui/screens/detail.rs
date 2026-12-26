@@ -4782,7 +4782,8 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
                 // covers the root's archives AND each workstream's milestones
                 // (quick 261023-05h). Keys are resolved by
                 // `archive::parse_milestone_key`, never as raw path segments.
-                let planning_dir = project.path.join(".planning");
+                let root = project.path.clone();
+                let planning_dir = root.join(".planning");
                 let alias_owned = alias.to_string();
                 cache.archive_loading = spawn_detached("archive", move || {
                     let milestones = crate::archive::discover_all_milestones(&planning_dir);
@@ -4790,6 +4791,7 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
                         crate::archive::release_map_badges(&planning_dir, &milestones);
                     let _ = tx.send(Action::ArchiveMilestonesDiscovered {
                         alias: alias_owned,
+                        root,
                         milestones,
                         release_maps,
                     });
@@ -4824,6 +4826,7 @@ fn load_git_log(ctx: &mut AppContext, alias: &str) {
             });
         let _ = tx.send(Action::GitLogLoaded {
             alias,
+            root: project_path,
             log,
             planning_only,
         });
@@ -5402,6 +5405,7 @@ impl Screen for DetailScreen {
                                         });
                                     let _ = tx.send(Action::GitCommitDetailLoaded {
                                         alias,
+                                        root: project_path,
                                         hash,
                                         detail,
                                     });
@@ -5479,7 +5483,8 @@ impl Screen for DetailScreen {
                                         cache.archive_loading = true;
                                         if let Some(project) = ctx.config.projects.get(&self.alias)
                                         {
-                                            let planning_dir = project.path.join(".planning");
+                                            let root = project.path.clone();
+                                            let planning_dir = root.join(".planning");
                                             if let Some(tx) = &ctx.event_tx {
                                                 let tx = tx.clone();
                                                 let alias = self.alias.clone();
@@ -5493,6 +5498,7 @@ impl Screen for DetailScreen {
                                                             );
                                                         let _ = tx.send(Action::ArchiveLoaded {
                                                             alias,
+                                                            root,
                                                             milestone: ms,
                                                             data,
                                                         });
@@ -41680,6 +41686,7 @@ mod tests {
                 alias,
                 milestones,
                 release_maps,
+                ..
             } => {
                 let cache = ctx.view_cache.entry(alias).or_default();
                 cache.archive_milestones = milestones
@@ -41693,6 +41700,7 @@ mod tests {
                 alias,
                 milestone,
                 data,
+                ..
             } => {
                 let cache = ctx.view_cache.entry(alias.clone()).or_default();
                 cache.archive_loading = false;
