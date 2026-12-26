@@ -358,6 +358,12 @@ pub trait Screen: RenderAdjudicated {
     fn shows_merge_diff(&self, _alias: &str, _run_id: &str) -> bool {
         false
     }
+    /// Whether this screen waits for the new run it asked for with `slug` in `alias`.
+    ///
+    /// Only then does the answer close it and go on with the run.
+    fn waits_for_new_run(&self, _alias: &str, _slug: &str) -> bool {
+        false
+    }
     /// One mouse input, already filtered and double-click-classified by `App`
     /// (quick 260926-dyf).
     ///
