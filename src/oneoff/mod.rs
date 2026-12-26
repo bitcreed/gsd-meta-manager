@@ -55,7 +55,7 @@ pub mod launch;
 pub mod recycle;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod removal;
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod removal_proof;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod resolve;

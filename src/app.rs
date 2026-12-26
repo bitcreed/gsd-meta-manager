@@ -10346,6 +10346,7 @@ mod tests {
         assert_eq!(items[0].answer.as_deref(), Some("use the second socket"));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     type Move = fn(&mut App);
 
     /// The ways to leave the selected run of the Driver tab, each with the way back.
