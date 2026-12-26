@@ -280,7 +280,8 @@ fails on a blocking call outside a hand-off.
 (`background::PendingWrites`), and actions outside the app that have started (tokio's blocking
 pool). There is no limit on a write, because each one has its own (a settings write: 3s) or is plain
 file work. A running landing of a one-off gets a stop: its conflict resolver is ended, no further
-attempt starts, and a line in the shell says what the app waits for. The cleanup scan of the
+attempt starts, and it lands nothing unless its last step has begun. A line in the shell says that
+the app waits, and the landing's answer follows it. The cleanup scan of the
 one-off runs ends with the project it is at. Everything that only reads ends with the process, even
 when a disk or a child process does not answer: the loader, the polls, open files. `tests/quit.rs`
 checks this on the real binary.
@@ -343,7 +344,15 @@ calls `launcher::run::launch`.
   session, with the checkout changing only at the final fast-forward. `merge.rs` is the pure half
   (resolver budget, conflict-marker scan, merge subject, and `diff_view`, which builds the capped,
   per-file-summarized merge diff the TUI shows; `o` in that popup exports the full diff to a file).
-  A per-run `land.lock` admits one landing at a time.
+  A per-run `land.lock` admits one landing at a time. `land::fast_forward_checkout` is the one
+  function that moves a checked-out branch, for both kinds of merge, and a landing is recorded only
+  after the target ref was read back at the commit.
+- *Removal* (`removal.rs`): the one rule for deleting a run's work. `judge` takes a clone, a run
+  folder or a run's branch, and an authority: proof that nothing in it is lost, or the owner's
+  discard. It returns a token that only it can make, and only that token deletes. A deletion starts
+  with one rename, so one that was cut short is recognized and finished by the next scan. The scan
+  (`recycle.rs`), the landings and `discard` all go through it, and `run.json` keeps the reason for
+  a clone that stayed (`kept`).
 - *TUI surfaces:* `ui/screens/oneoff.rs` (todo picker, task entry, run list with e / m / p / D /
   x / z / u / d / v / r actions) and `oneoff_viewer.rs` (live stream viewer with a composer). Both
   read only the view cache and dispatch `Action`s; all file and git reads run in `App`.
