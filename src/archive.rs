@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::state_reader::gsd_install::compare_prerelease;
 use crate::state_reader::phase_identity::{self, IdentityContext};
-use crate::state_reader::phase_num::PhaseNum;
+use crate::state_reader::phase_num::{letter_phase_key, PhaseNum};
 use crate::text::Untrusted;
 
 /// Depth levels for archive drill-down navigation.
@@ -43,7 +44,11 @@ pub struct MilestoneArchive {
 /// slug — so the untrusted bytes are in both, and the authored half of
 /// `display_name` (`"Phase {padded}: "`) is escaped harmlessly along with them.
 ///
-/// `number` is a [`PhaseNum`]: it survived [`PhaseNum::parse`] (digits and dots
+/// `number` orders the phases of a numeric or bracket project, without a letter
+/// suffix (12 for `12A`). For a phase a custom id owns it is always 1 and nothing
+/// reads it: those are ordered by their ids.
+///
+/// It is a [`PhaseNum`]: it survived [`PhaseNum::parse`] (digits and dots
 /// only), which is a stronger guarantee than any carrier could give it. It was a
 /// `u32`, which silently dropped every archived inserted phase (`07.1-…`) from
 /// the Archive tab.
@@ -105,7 +110,8 @@ impl ArchiveCache {
     }
 
     /// Whether anything is held for `alias`.
-    pub fn has_alias(&self, alias: &str) -> bool {
+    #[cfg(test)]
+    pub(crate) fn has_alias(&self, alias: &str) -> bool {
         self.0.contains_key(alias)
     }
 
@@ -143,76 +149,81 @@ pub fn discover_milestones(milestones_dir: &Path) -> Vec<String> {
         })
         .collect();
 
-    // Natural version sort: split on '.', compare numeric parts
-    versions.sort_by(|a, b| {
-        let parse_parts = |s: &str| -> Vec<u64> {
-            s.trim_start_matches('v')
-                .split('.')
-                .filter_map(|p| p.parse::<u64>().ok())
-                .collect()
-        };
-        let pa = parse_parts(a);
-        let pb = parse_parts(b);
-        pa.cmp(&pb)
-    });
+    versions.sort_by(|a, b| compare_versions(a, b));
 
     versions
 }
 
-/// Load a milestone archive for a given version string.
-///
-/// Scans for top-level files matching `{version}-*` and phase directories
-/// under `{version}-phases/`.
-///
-/// The phase identity is read from the planning directory `milestones_dir`
-/// sits in (a directory named `milestones`); any other directory is read as a
-/// plain numeric archive. [`load_milestone_by_key`] passes the identity of the
-/// project or workstream the key names through [`load_milestone_archive_with`].
-pub fn load_milestone_archive(milestones_dir: &Path, version: &str) -> MilestoneArchive {
-    let identity = match milestones_dir.parent() {
-        Some(planning)
-            if milestones_dir
-                .file_name()
-                .is_some_and(|n| n == "milestones") =>
-        {
-            IdentityContext::load(planning)
-        }
-        _ => IdentityContext::default(),
-    };
-    load_milestone_archive_with(milestones_dir, version, &identity)
+/// Order two milestone versions: by the numbers of the dotted part before the first
+/// dash (each part counts with its leading digits), a pre-release before its release,
+/// two pre-releases as semver orders them, and at last by the text.
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    fn split(version: &str) -> (Vec<u64>, Option<&str>) {
+        let version = version.trim_start_matches('v');
+        let (release, pre) = match version.split_once('-') {
+            Some((release, pre)) => (release, Some(pre)),
+            None => (version, None),
+        };
+        let numbers = release.split('.').map(|part| {
+            let end = part.bytes().take_while(u8::is_ascii_digit).count();
+            part[..end].parse().unwrap_or(0)
+        });
+        (numbers.collect(), pre)
+    }
+    let ((release_a, pre_a), (release_b, pre_b)) = (split(a), split(b));
+    release_a
+        .cmp(&release_b)
+        .then_with(|| match (pre_a, pre_b) {
+            (Some(pre_a), Some(pre_b)) => compare_prerelease(pre_a, pre_b),
+            _ => pre_a.is_none().cmp(&pre_b.is_none()),
+        })
+        .then_with(|| a.cmp(b))
 }
 
-/// [`load_milestone_archive`] with the project's phase identity (D-15, PID-04).
+/// The regular files in `dir` whose name `keep` accepts, by name. Empty when `dir`
+/// cannot be read.
+fn list_archive_files(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<ArchiveFile> {
+    let mut files: Vec<ArchiveFile> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            (keep(&name) && path.is_file()).then(|| ArchiveFile {
+                name: Untrusted::from_untrusted_source(name),
+                path: path.canonicalize().unwrap_or(path),
+            })
+        })
+        .collect();
+    // A sort ORDER, not something a human reads.
+    files.sort_by(|a, b| {
+        a.name
+            .as_raw_for_logic_only()
+            .cmp(b.name.as_raw_for_logic_only())
+    });
+    files
+}
+
+/// Load the archive of milestone `version`, its phases read under the project's phase
+/// identity (D-15, PID-04).
+///
+/// Scans for top-level files matching `{version}-*` and phase directories under
+/// `{version}-phases/`. The files of another milestone whose version starts the same
+/// way (`v1.0-rc.2` beside `v1.0`) are left to that milestone.
 pub fn load_milestone_archive_with(
     milestones_dir: &Path,
     version: &str,
     identity: &IdentityContext,
 ) -> MilestoneArchive {
-    // Top-level files: files starting with "{version}-"
-    let prefix = format!("{}-", version);
-    let mut top_level_files: Vec<ArchiveFile> = std::fs::read_dir(milestones_dir)
+    let prefix = format!("{version}-");
+    let longer: Vec<String> = discover_milestones(milestones_dir)
         .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            name.starts_with(&prefix) && e.path().is_file()
-        })
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            // One of the two places an ArchiveFile is created, so one of the
-            // two places the name is wrapped.
-            ArchiveFile {
-                name: Untrusted::from_untrusted_source(name),
-                path: e.path().canonicalize().unwrap_or_else(|_| e.path()),
-            }
-        })
+        .filter(|other| other.starts_with(&prefix))
+        .map(|other| format!("{other}-"))
         .collect();
-    // A sort ORDER, not something a human reads.
-    top_level_files.sort_by(|a, b| {
-        a.name
-            .as_raw_for_logic_only()
-            .cmp(b.name.as_raw_for_logic_only())
+    let top_level_files = list_archive_files(milestones_dir, |name| {
+        name.starts_with(&prefix) && !longer.iter().any(|other| name.starts_with(other))
     });
 
     // Phases: scan {version}-phases/ directory
@@ -567,27 +578,8 @@ pub(crate) const RELEASE_MAP_FIXTURE_GSD_1_24_0: &str = r#"{
 /// `state.json` and `milestone.lock` are machine state, not docs) and its
 /// `phases/`. Opened in place, so these are the files GSD itself edits.
 fn load_workstream_milestone(ws_dir: &Path, key: &str) -> MilestoneArchive {
-    let mut top_level_files: Vec<ArchiveFile> = std::fs::read_dir(ws_dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            (name.ends_with(".md") || name == "HANDOFF.json") && e.path().is_file()
-        })
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            ArchiveFile {
-                name: Untrusted::from_untrusted_source(name),
-                path: e.path().canonicalize().unwrap_or_else(|_| e.path()),
-            }
-        })
-        .collect();
-    // A sort ORDER, not something a human reads.
-    top_level_files.sort_by(|a, b| {
-        a.name
-            .as_raw_for_logic_only()
-            .cmp(b.name.as_raw_for_logic_only())
+    let top_level_files = list_archive_files(ws_dir, |name| {
+        name.ends_with(".md") || name == "HANDOFF.json"
     });
 
     let phases = collect_phases(&ws_dir.join("phases"), &IdentityContext::load(ws_dir));
@@ -599,11 +591,10 @@ fn load_workstream_milestone(ws_dir: &Path, key: &str) -> MilestoneArchive {
     }
 }
 
-/// Read every phase directory under `phases_dir` and order them: by phase
-/// number for a numeric project exactly as before, by the identity order
-/// ([`IdentityContext::cmp`]) for a custom project, whose ids get a 1-based
-/// `number` in that order (`PhaseArchive.number` is only the Archive tab's sort
-/// key, so no field is added, [inferred]).
+/// Read every phase directory under `phases_dir` and order them: a custom project by
+/// the identity order ([`IdentityContext::cmp`]), any other one as gsd-core's
+/// `comparePhaseNum` does: by integer, then letter suffix (none first), then the rest
+/// of the number (12, 12.1, 12A, 12A.1, 12B, 13).
 fn collect_phases(phases_dir: &Path, identity: &IdentityContext) -> Vec<PhaseArchive> {
     let mut parsed: Vec<(PhaseArchive, String)> = std::fs::read_dir(phases_dir)
         .into_iter()
@@ -620,28 +611,15 @@ fn collect_phases(phases_dir: &Path, identity: &IdentityContext) -> Vec<PhaseArc
         parsed.sort_by(|(a, ida), (b, idb)| {
             identity.cmp(ida, idb).then_with(|| label(a).cmp(&label(b)))
         });
-        let mut position = 0u32;
-        let mut previous: Option<String> = None;
-        for (phase, id) in &mut parsed {
-            if PhaseNum::parse(id).is_some() {
-                continue;
-            }
-            if previous
-                .as_deref()
-                .is_none_or(|prev| !identity.same(prev, id))
-            {
-                position += 1;
-            }
-            previous = Some(id.clone());
-            phase.number = PhaseNum::from(position);
-        }
         return parsed.into_iter().map(|(phase, _)| phase).collect();
     }
+    let letter = |id: &str| split_letter_suffix(id).map(|(_, letter)| letter);
     // Ties (the same bare number in two bracket milestones) order by label, so
     // the listing does not depend on `read_dir`.
-    parsed.sort_by(|(a, _), (b, _)| {
-        a.number
-            .cmp(&b.number)
+    parsed.sort_by(|(a, ida), (b, idb)| {
+        (a.number.major().cmp(&b.number.major()))
+            .then_with(|| letter(ida).cmp(&letter(idb)))
+            .then_with(|| a.number.cmp(&b.number))
             .then_with(|| label(a).cmp(&label(b)))
     });
     parsed.into_iter().map(|(phase, _)| phase).collect()
@@ -669,16 +647,9 @@ pub(crate) fn phase_dir_slug(
         );
     }
     let stripped = crate::state_reader::disk_status::strip_project_code_prefix(dir_name);
-    let coded = identity
-        .config
-        .project_code
-        .as_deref()
-        .filter(|code| !code.is_empty())
-        .and_then(|code| dir_name.strip_prefix(&format!("{code}-")));
+    let coded = identity.strip_code_prefix(dir_name);
     let normalized = crate::state_reader::disk_status::upstream_normalize_phase_name(id);
-    let mut bodies = vec![dir_name, stripped];
-    bodies.extend(coded);
-    for body in bodies {
+    for body in [dir_name, stripped, coded] {
         for prefix in [id, normalized.as_str()] {
             if let Some(rest) = body
                 .strip_prefix(prefix)
@@ -691,22 +662,22 @@ pub(crate) fn phase_dir_slug(
     None
 }
 
-/// Parse a phase directory name like "01-core-infrastructure" into a PhaseArchive.
-///
-/// Reads the phase through the identity layer (D-15): the numeric, decimal and
-/// `M-NN` id as before (an `M-NN` directory is now `03-01` titled by the text
-/// after it, not phase `03` titled `01 Alpha`), a bracket directory as its
-/// qualified key, and a custom directory as the id that owns it. `number` of a
-/// custom phase is provisional (`1`): [`collect_phases`] numbers the whole set.
-pub fn parse_phase_dir_with(
-    dir_name: &str,
-    dir_path: &Path,
-    identity: &IdentityContext,
-) -> Option<PhaseArchive> {
-    parse_phase_entry(dir_name, dir_path, identity).map(|(phase, _)| phase)
+/// The number and the upper-case letter of a letter-suffixed phase id: 12.1 and `A`
+/// for `12A.1`. `None` for any other id.
+fn split_letter_suffix(id: &str) -> Option<(PhaseNum, char)> {
+    let key = letter_phase_key(id)?;
+    let at = key.find(|c: char| c.is_ascii_alphabetic())?;
+    let letter = key[at..].chars().next()?;
+    let number = PhaseNum::parse(&format!("{}{}", &key[..at], &key[at + 1..]))?;
+    Some((number, letter))
 }
 
-/// [`parse_phase_dir_with`] plus the phase id the directory was read as.
+/// Parse a phase directory name like "01-core-infrastructure" into a PhaseArchive and
+/// the phase id it was read as.
+///
+/// Reads the phase through the identity layer (D-15): the numeric, decimal, `M-NN` or
+/// letter-suffixed id, a bracket directory as its qualified key, and a custom
+/// directory as the id that owns it. `None` for a directory that is no phase.
 fn parse_phase_entry(
     dir_name: &str,
     dir_path: &Path,
@@ -738,7 +709,9 @@ fn parse_phase_entry(
         let slug = phase_dir_slug(dir_name, &id, identity)?;
         (PhaseNum::from(1), slug, id.clone())
     } else {
-        return None;
+        let (number, _) = split_letter_suffix(&id)?;
+        let slug = phase_dir_slug(dir_name, &id, identity)?;
+        (number, slug, id.clone())
     };
 
     // Convert kebab-case to Title Case
@@ -760,27 +733,7 @@ fn parse_phase_entry(
     let display_name = format!("Phase {}: {}", label, title);
 
     // List .md files in the phase directory
-    let mut files: Vec<ArchiveFile> = std::fs::read_dir(dir_path)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            name.ends_with(".md") && e.path().is_file()
-        })
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            ArchiveFile {
-                name: Untrusted::from_untrusted_source(name),
-                path: e.path().canonicalize().unwrap_or_else(|_| e.path()),
-            }
-        })
-        .collect();
-    files.sort_by(|a, b| {
-        a.name
-            .as_raw_for_logic_only()
-            .cmp(b.name.as_raw_for_logic_only())
-    });
+    let files = list_archive_files(dir_path, |name| name.ends_with(".md"));
 
     Some((
         PhaseArchive {
@@ -932,6 +885,23 @@ fn parse_inline_styles(line: &str) -> Line<'static> {
 mod tests {
     use super::*;
 
+    /// [`load_milestone_archive_with`] under the identity of the planning directory
+    /// `milestones_dir` sits in, or as a plain numeric archive when it is not named
+    /// `milestones`.
+    fn load_milestone_archive(milestones_dir: &Path, version: &str) -> MilestoneArchive {
+        let identity = match milestones_dir.parent() {
+            Some(planning)
+                if milestones_dir
+                    .file_name()
+                    .is_some_and(|n| n == "milestones") =>
+            {
+                IdentityContext::load(planning)
+            }
+            _ => IdentityContext::default(),
+        };
+        load_milestone_archive_with(milestones_dir, version, &identity)
+    }
+
     /// An archived inserted phase (`07.1-…`) is listed, ordered between its
     /// neighbours, and labelled with GSD's padded spelling. A `u32` parse
     /// dropped it from the Archive tab entirely.
@@ -1014,13 +984,92 @@ mod tests {
     }
 
     #[test]
-    fn a_coded_archive_dir_is_its_phase() {
+    fn an_archive_dir_with_a_project_code_lists_under_its_number() {
         let (_td, archive) = archive_project(
-            r#"{"project_code":"XR"}"#,
+            r#"{"project_code":"ABC"}"#,
             "",
-            &[("XR-01-setup", None), ("ZZ-02-other", None)],
+            &[
+                ("ABC-02-core", None),
+                ("ABC-01-setup", None),
+                ("ABC-12A-fix", None),
+                // The code without a phase, and a prefix that is not the code.
+                ("ABC-notes", None),
+                ("ZZ-02-other", None),
+            ],
         );
-        assert_eq!(labels(&archive), ["Phase 01: Setup"]);
+        assert_eq!(
+            labels(&archive),
+            ["Phase 01: Setup", "Phase 02: Core", "Phase 12A: Fix"]
+        );
+        assert!(archive.phases.iter().all(|p| p.files.len() == 1));
+
+        // A code with a dash of its own, also when the directory spells it in lower case.
+        let (_td, archive) = archive_project(
+            r#"{"project_code":"AUTH-X"}"#,
+            "",
+            &[("AUTH-X-01-setup", None), ("auth-x-02-core", None)],
+        );
+        assert_eq!(labels(&archive), ["Phase 01: Setup", "Phase 02: Core"]);
+    }
+
+    #[test]
+    fn a_letter_suffixed_archive_dir_is_listed_in_order() {
+        let (_td, archive) = archive_project(
+            "{}",
+            "",
+            &[
+                ("13-next", None),
+                ("12B-late", None),
+                ("12A.1-follow-up", None),
+                ("12A-hotfix", None),
+                ("12.1-inserted", None),
+                ("12-base", None),
+                // A word that starts with a digit is not a phase.
+                ("2fa-login", None),
+            ],
+        );
+        assert_eq!(
+            labels(&archive),
+            [
+                "Phase 12: Base",
+                "Phase 12.1: Inserted",
+                "Phase 12A: Hotfix",
+                "Phase 12A.1: Follow Up",
+                "Phase 12B: Late",
+                "Phase 13: Next",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_prerelease_is_listed_before_its_release_and_keeps_its_files() {
+        let td = tempfile::tempdir().unwrap();
+        let milestones = td.path().join(".planning/milestones");
+        let versions = [
+            "v1.0-rc.2",
+            "v1.0-rc.10",
+            "v1.0",
+            "v1.1",
+            "v2.0-alpha",
+            "v2.0-beta",
+            "v2.0",
+        ];
+        for version in versions.iter().rev() {
+            touch(milestones.join(format!("{version}-ROADMAP.md")));
+        }
+        touch(milestones.join("v1.0-MILESTONE-AUDIT.md"));
+        touch(milestones.join("v1.0-rc.2-REQUIREMENTS.md"));
+        assert_eq!(discover_milestones(&milestones), versions);
+
+        let load = |version| load_milestone_by_key(&td.path().join(".planning"), version);
+        assert_eq!(
+            top_names(&load("v1.0")),
+            ["v1.0-MILESTONE-AUDIT.md", "v1.0-ROADMAP.md"]
+        );
+        assert_eq!(
+            top_names(&load("v1.0-rc.2")),
+            ["v1.0-rc.2-REQUIREMENTS.md", "v1.0-rc.2-ROADMAP.md"]
+        );
     }
 
     #[test]
@@ -1057,6 +1106,7 @@ mod tests {
                 // Owned by nobody: skipped, as before.
                 ("misc", None),
                 ("CCM-ZETA-x", None),
+                ("CCM-2024-x", None),
             ],
         );
         assert_eq!(
@@ -1067,12 +1117,6 @@ mod tests {
                 "Phase RETIRED: Old Things"
             ]
         );
-        let numbers: Vec<String> = archive
-            .phases
-            .iter()
-            .map(|p| p.number.to_string())
-            .collect();
-        assert_eq!(numbers, ["1", "2", "3"]);
     }
 
     #[test]

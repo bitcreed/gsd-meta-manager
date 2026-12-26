@@ -908,7 +908,7 @@ impl IdentityContext {
 
     /// `query` without a leading `{project_code}-` (compared case-insensitively,
     /// upstream `customPhaseQuery` `phase-id.cts:1859-1860`).
-    fn strip_code_prefix<'a>(&self, query: &'a str) -> &'a str {
+    pub(crate) fn strip_code_prefix<'a>(&self, query: &'a str) -> &'a str {
         let Some(code) = self
             .config
             .project_code

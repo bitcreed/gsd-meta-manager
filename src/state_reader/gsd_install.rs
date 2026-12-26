@@ -293,7 +293,8 @@ fn valid_identifiers(s: &str) -> bool {
         .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
-fn compare_prerelease(a: &str, b: &str) -> Ordering {
+/// The semver order of two pre-release texts (`rc.2` before `rc.10`).
+pub(crate) fn compare_prerelease(a: &str, b: &str) -> Ordering {
     fn numeric(id: &str) -> bool {
         id.bytes().all(|b| b.is_ascii_digit())
     }
