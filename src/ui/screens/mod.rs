@@ -339,6 +339,10 @@ pub trait Screen: RenderAdjudicated {
     fn shows_error(&self) -> bool {
         false
     }
+    /// The project this screen shows, for a screen that shows exactly one.
+    fn project_alias(&self) -> Option<&str> {
+        None
+    }
     /// Whether this screen shows the merge diff of the one-off run `run_id` of `alias`.
     ///
     /// Only then does the exported diff open in the editor when it is ready.

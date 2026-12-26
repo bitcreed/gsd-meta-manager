@@ -1263,12 +1263,22 @@ impl App {
         }
     }
 
-    /// Gather the facts [`launcher_heartbeat_redraw_wanted`] decides on (30-02, D-08).
+    /// The project the user looks at: that of the topmost screen that shows one, else the
+    /// selected row. An open project view keeps its project when the dashboard behind it
+    /// selects another row, for example because its project has left the filter.
+    fn project_on_screen(&self) -> Option<String> {
+        let mut screens = self.screen_stack.iter().rev();
+        let open = screens.find_map(|screen| screen.project_alias());
+        open.map(str::to_owned)
+            .or_else(|| self.ctx.selected_alias())
+    }
+
+    /// Gather the facts [`launcher_heartbeat_redraw_wanted`] decides on.
     fn launcher_heartbeat_redraw_due(&self) -> bool {
         let Some(top) = self.screen_stack.last() else {
             return false;
         };
-        let Some(alias) = self.ctx.selected_alias() else {
+        let Some(alias) = self.project_on_screen() else {
             return false;
         };
         launcher_heartbeat_redraw_wanted(
@@ -1288,8 +1298,8 @@ impl App {
             })
     }
 
-    /// Re-list the selected project's launcher runs **if the Driver tab is the
-    /// surface on screen** (CR-04).
+    /// Re-list the launcher runs of the project on screen **if the Driver tab is the
+    /// surface on screen**.
     ///
     /// The launcher rows are refreshed by watcher events under a run's directory, but a
     /// lock released by `SIGKILL` emits no file event, so without this the tab is
@@ -1306,7 +1316,7 @@ impl App {
         let Some(top) = self.screen_stack.last() else {
             return;
         };
-        let Some(alias) = self.ctx.selected_alias() else {
+        let Some(alias) = self.project_on_screen() else {
             return;
         };
         if !driver_tab_is_on_top(top.name(), self.ctx.detail_sub_view_per_project.get(&alias)) {
@@ -2727,7 +2737,7 @@ impl App {
         use crate::ui::screens::driver_run::{steer_target, SteerTarget};
         let sub_view = self.ctx.detail_sub_view_per_project.get(alias);
         let still_there = driver_tab_is_on_top(self.top_screen_name(), sub_view)
-            && self.ctx.selected_alias().as_deref() == Some(alias)
+            && self.project_on_screen().as_deref() == Some(alias)
             && matches!(
                 steer_target(self.ctx.view_cache.get(alias)),
                 SteerTarget::Run { run_id: shown, .. } if shown == run_id
@@ -3568,10 +3578,12 @@ impl App {
                 self.needs_redraw = true;
             }
             Action::DriverEditFailed {
-                alias: _,
-                run_id: _,
+                alias,
+                run_id,
                 error,
             } => {
+                // No editor opens, so the new-run flow ends here.
+                self.new_run_flow.remove(&(alias, run_id));
                 self.ctx.error_message = Some(format!(
                     "Could not start the edit: {}. DIRECTION.md was not changed.",
                     crate::text::render_for_terminal(&error)
@@ -3988,7 +4000,7 @@ impl App {
                         self.ctx.detail_sub_view_per_project.get(alias),
                     )
                 });
-                if on_top && self.ctx.selected_alias().as_deref() == Some(alias) {
+                if on_top && self.project_on_screen().as_deref() == Some(alias) {
                     // The selected run: one DIRECTION.md read and one lock probe
                     // replace just that run. Any other run changes only its list row,
                     // so the whole listing is refreshed instead.
@@ -4132,7 +4144,7 @@ impl App {
             let action = screen.handle_mouse(input, &mut self.ctx);
             self.process_screen_action(action);
         }
-        self.ctx.load_selected_first();
+        self.load_shown_first();
         self.needs_redraw = true;
     }
 
@@ -4210,7 +4222,14 @@ impl App {
             let action = screen.handle_key(code, modifiers, &mut self.ctx);
             self.process_screen_action(action);
         }
-        self.ctx.load_selected_first();
+        self.load_shown_first();
+    }
+
+    /// Have the project the user looks at loaded before the others.
+    fn load_shown_first(&mut self) {
+        if let Some(alias) = self.project_on_screen() {
+            self.ctx.load_first(&alias);
+        }
     }
 
     /// Type a pasted text into the open text field as one line. Without a field it does
@@ -12573,5 +12592,77 @@ mod tests {
         let limit = std::time::Duration::from_secs(1);
         let reported = tokio::time::timeout(limit, change_of(&mut rx, &shared)).await;
         assert!(reported.is_err(), "nobody has this folder any more");
+    }
+
+    // -----------------------------------------------------------------------
+    // The project on screen is not always the selected row
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn the_open_driver_tab_stays_live_when_its_project_leaves_the_filter() {
+        use crate::state_reader::driver_frontmatter::{DerivedStatus, RunStatus};
+        let dir = tempfile::tempdir().unwrap();
+        write_items_run(dir.path(), "");
+        let (mut app, mut rx) = app_on_the_driver_tab(dir.path());
+        let other = registered(&dir.path().join("other"), "2026-01-01");
+        app.ctx.config.projects.insert("other".to_owned(), other);
+        app.update(run_file_change(dir.path(), "DIRECTION.md"));
+        deliver_launcher_refresh(&mut app, &mut rx).await;
+        app.ctx.filter_text = "other/n".to_owned();
+        app.ctx.recompute_filtered_aliases();
+        assert_eq!(app.ctx.selected_alias().as_deref(), Some("other"));
+
+        app.update(run_file_change(dir.path(), "DIRECTION.md"));
+        loop {
+            match next_action(&mut rx).await.expect("the run is read again") {
+                Action::LauncherRunRefreshed { alias, .. } => {
+                    assert_eq!(alias, OBS_ALIAS);
+                    break;
+                }
+                Action::LauncherMarkerScanned { .. } => panic!("only the marker was read"),
+                _ => {}
+            }
+        }
+
+        let cache = app.ctx.view_cache.get_mut(OBS_ALIAS).unwrap();
+        let view = cache.launcher_runs[0].1.as_mut().unwrap();
+        view.derived = DerivedStatus::AsWritten(RunStatus::Running);
+        app.needs_redraw = false;
+        app.update(Action::Tick);
+        assert!(app.needs_redraw, "the age of the heartbeat moves");
+
+        for _ in 0..19 {
+            app.update(Action::Tick);
+        }
+        let listed = launcher_listing_reported(&mut rx).await;
+        assert!(listed.is_some(), "the slow tick lists the runs");
+    }
+
+    #[test]
+    fn a_failed_edit_start_ends_the_new_run_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = obs_app(dir.path());
+        for run_id in ["20261020-a", "20261020-b"] {
+            app.new_run_flow
+                .insert((OBS_ALIAS.to_owned(), run_id.to_owned()));
+        }
+        app.update(Action::DriverEditFailed {
+            alias: OBS_ALIAS.to_owned(),
+            run_id: "20261020-a".to_owned(),
+            error: "disk full".to_owned(),
+        });
+        for (run_id, then_launch) in [("20261020-a", false), ("20261020-b", true)] {
+            let temp = dir.path().join(run_id);
+            app.update(Action::DriverEditReady {
+                alias: OBS_ALIAS.to_owned(),
+                run_id: run_id.to_owned(),
+                temp: temp.clone(),
+                base: String::new(),
+            });
+            assert_eq!(
+                app.edit_sessions[&temp].then_launch, then_launch,
+                "{run_id}"
+            );
+        }
     }
 }

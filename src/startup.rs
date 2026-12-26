@@ -810,6 +810,25 @@ mod tests {
         assert!(!screen.contains("loading"), "{screen}");
     }
 
+    #[test]
+    fn the_open_project_is_loaded_first_also_when_another_row_is_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(dir.path(), &["proj-a", "proj-b", "proj-c"]);
+        app.prepare_first_frame(None);
+        let (reader, jobs, step) = stepped_reader();
+        let _rx = connect(&mut app, reader);
+        app.start_loader(None);
+        let next = || jobs.recv_timeout(LONG).unwrap();
+        assert_eq!(next(), "S proj-a");
+
+        let open = crate::ui::screens::detail::DetailScreen::new("proj-c".to_string());
+        app.screen_stack.push(Box::new(open));
+        assert_eq!(app.ctx.selected_alias().as_deref(), Some("proj-a"));
+        press(&mut app, KeyCode::Char('2'));
+        step.send(()).unwrap();
+        assert_eq!(next(), "F proj-c");
+    }
+
     /// D-04: results that arrive one after the other never reorder the rows; the
     /// attention order is applied once, and the selection follows its project.
     #[test]

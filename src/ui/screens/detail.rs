@@ -4937,6 +4937,10 @@ crate::ui::screens::adjudicate_screen!(
 );
 
 impl Screen for DetailScreen {
+    fn project_alias(&self) -> Option<&str> {
+        Some(&self.alias)
+    }
+
     fn handle_key(
         &mut self,
         code: KeyCode,

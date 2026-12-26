@@ -479,17 +479,14 @@ impl AppContext {
         });
     }
 
-    /// Move the selected (or open) project to the front of the queue while its
+    /// Move `alias`, the project the user looks at, to the front of the queue while its
     /// state is missing. Runs after every key and click; it never adds work.
-    pub(crate) fn load_selected_first(&mut self) {
-        let Some(alias) = self.selected_alias() else {
-            return;
-        };
-        if self.load_phase(&alias) == LoadPhase::Settled {
+    pub(crate) fn load_first(&mut self, alias: &str) {
+        if self.load_phase(alias) == LoadPhase::Settled {
             return;
         }
         if let Some(pool) = &self.loads.pool {
-            pool.submit(|queue| queue.promote(&alias));
+            pool.submit(|queue| queue.promote(alias));
         }
     }
 
