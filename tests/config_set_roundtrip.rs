@@ -363,6 +363,26 @@ fn the_config_command_sets_and_unsets_through_the_installed_gsd_tools() {
         assert_eq!((stored(&one), stored(&two)), (value, value));
         assert_eq!(on_disk(&one).mode, "interactive");
     }
+
+    for key in ["model_profile", "workflow.research"] {
+        for root in [&one, &two] {
+            let nulls = r#"{"mode":"yolo","model_profile":null,"workflow":{"research":null}}"#;
+            std::fs::write(root.join(".planning/config.json"), nulls).unwrap();
+        }
+        let stdout = run(&["unset", key]);
+        assert_eq!(
+            stdout.lines().last(),
+            Some("2 changed, 0 already unset, 0 failed"),
+            "{stdout}"
+        );
+        for root in [&one, &two] {
+            let saved = std::fs::read_to_string(root.join(".planning/config.json")).unwrap();
+            let saved: Value = serde_json::from_str(&saved).unwrap();
+            let pointer = format!("/{}", key.replace('.', "/"));
+            assert_eq!(saved.pointer(&pointer), None, "{saved}");
+            assert_eq!(saved["mode"], "yolo");
+        }
+    }
 }
 
 /// The lanes of `review-lane plan --selected`: the ten first-party prompt-fed

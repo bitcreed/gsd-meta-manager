@@ -197,7 +197,26 @@ impl ConfigEdit {
         shown_value(&self.key, self.value.as_ref())
     }
 
-    /// The gsd-tools calls that bring `config` to this edit. None when it is there.
+    /// The dotted paths of the nulls in `config` that this key names. The file holds them,
+    /// although [`value_at`] reads them as unset: gsd-core ignores the global value where
+    /// a project has one. `parallelization` and its member `enabled` are one setting.
+    fn nulls(&self, config: &GsdConfig) -> Vec<String> {
+        const ONE_SETTING: [&str; 2] = [PARALLELIZATION, "parallelization.enabled"];
+        let names_it = |path: &str| {
+            path == self.key
+                || ONE_SETTING.contains(&self.key.as_str()) && ONE_SETTING.contains(&path)
+        };
+        let mut nulls = config.explicit_nulls.clone();
+        nulls.retain(|path| names_it(path));
+        // The config lists its nulls two levels deep.
+        if nulls.is_empty() && value_or_null_at(config, &self.key).is_some_and(|v| v.is_null()) {
+            nulls.push(self.key.clone());
+        }
+        nulls
+    }
+
+    /// The gsd-tools calls that bring `config` to this edit. None when it is there; a key
+    /// is unset only when the file holds no null for it either.
     ///
     /// One key is one call, with two exceptions. gsd-tools takes `parallelization` only as
     /// a whole, so a change of one member sends the others along; and it takes
@@ -208,19 +227,26 @@ impl ConfigEdit {
         // Only the key's own part is compared, so nothing else in the file adds a call.
         let mut before = GsdConfig::default();
         let mut after = GsdConfig::default();
+        let nulls = if self.is_unset() {
+            self.nulls(config)
+        } else {
+            Vec::new()
+        };
         if self.key == PARALLELIZATION || parallelization_member(&self.key).is_some() {
             before.parallelization = config.parallelization.clone();
+            before.explicit_nulls = nulls;
             after.parallelization = config.parallelization.clone();
             self.edit_parallelization(&mut after)?;
             return plan_config_set(&before, &after).map_err(refusal_text);
         }
         if self.key == "agent_skills" {
             before.agent_skills = without_empty(config.agent_skills.as_ref());
+            before.explicit_nulls = nulls;
             after.agent_skills = without_empty(self.value.as_ref());
             return plan_config_set(&before, &after).map_err(refusal_text);
         }
         let there = match (value_at(config, &self.key), &self.value) {
-            (None, None) => true,
+            (None, None) => nulls.is_empty(),
             (Some(current), Some(wanted)) => json_equal(&current, wanted),
             _ => false,
         };
@@ -285,9 +311,13 @@ impl ConfigEdit {
         Ok(())
     }
 
-    /// The value of the key in `config`, as it may be shown.
+    /// The value of the key in `config`, as it may be shown; `null` when that is all the
+    /// file holds for it.
     fn shown_current(&self, config: &GsdConfig) -> String {
-        shown_value(&self.key, value_at(config, &self.key).as_ref())
+        match value_at(config, &self.key) {
+            None if !self.nulls(config).is_empty() => "null".to_owned(),
+            value => shown_value(&self.key, value.as_ref()),
+        }
     }
 }
 
@@ -363,8 +393,15 @@ fn has_the_type_of(key: &str, value: &Value) -> bool {
     })
 }
 
-/// The value at the dotted `key`. A null is what an absent key is.
+/// The value at the dotted `key`. A null is what an absent key is; [`ConfigEdit::nulls`]
+/// tells them apart.
 fn value_at(config: &GsdConfig, key: &str) -> Option<Value> {
+    value_or_null_at(config, key).filter(|value| !value.is_null())
+}
+
+/// The value at the dotted `key`, or the null there. A null that a field of the config
+/// took is gone: only the ones under names this build does not know are found.
+fn value_or_null_at(config: &GsdConfig, key: &str) -> Option<Value> {
     if parallelization_member(key) == Some("enabled") {
         // `parallelization: true` says it too.
         return config.parallelization_enabled().map(Value::Bool);
@@ -372,7 +409,6 @@ fn value_at(config: &GsdConfig, key: &str) -> Option<Value> {
     let config = serde_json::to_value(config).ok()?;
     key.split('.')
         .try_fold(&config, |at, segment| at.get(segment))
-        .filter(|value| !value.is_null())
         .cloned()
 }
 
@@ -875,6 +911,97 @@ mod tests {
         let config = parse_gsd_config(r#"{"agent_skills":{}}"#).unwrap();
         let edit = ConfigEdit::from_row(&config, "agent_skills", true, "{}").unwrap();
         assert!(edit.is_unset());
+    }
+
+    #[test]
+    fn an_unset_takes_a_null_out_of_the_file() {
+        let planned = |key: &str, config: &str| {
+            let config = parse_gsd_config(config).unwrap();
+            let edit = unset(key);
+            let calls = edit.plan(&config).unwrap();
+            let calls: Vec<String> = calls.iter().map(|call| call.args().join(" ")).collect();
+            (calls, edit.shown_current(&config))
+        };
+        for (key, config, call) in [
+            ("mode", r#"{"mode":null}"#, "mode null"),
+            (
+                "model_profile",
+                r#"{"model_profile":null}"#,
+                "model_profile null",
+            ),
+            (
+                "workflow.research",
+                r#"{"workflow":{"research":null}}"#,
+                "workflow.research null",
+            ),
+            (
+                "brand_new.section.name",
+                r#"{"brand_new":{"section":{"name":null}}}"#,
+                "brand_new.section.name null",
+            ),
+            (
+                "parallelization",
+                r#"{"parallelization":null}"#,
+                "parallelization null",
+            ),
+            (
+                "parallelization.enabled",
+                r#"{"parallelization":null}"#,
+                "parallelization null",
+            ),
+            (
+                "parallelization.task_level",
+                r#"{"parallelization":{"enabled":true,"task_level":null}}"#,
+                r#"parallelization {"enabled":true}"#,
+            ),
+            (
+                "agent_skills",
+                r#"{"agent_skills":null}"#,
+                "agent_skills null",
+            ),
+        ] {
+            assert_eq!(
+                planned(key, config),
+                (vec![format!("config-set {call}")], "null".to_owned()),
+                "{key} in {config}"
+            );
+        }
+        // A null elsewhere is not the key's.
+        for (key, config) in [
+            ("workflow.research", r#"{"mode":null}"#),
+            ("workflow.research", r#"{"workflow":null}"#),
+            ("mode", r#"{"workflow":{"mode":null}}"#),
+            (
+                "parallelization.task_level",
+                r#"{"parallelization":{"enabled":null}}"#,
+            ),
+        ] {
+            assert_eq!(
+                planned(key, config),
+                (Vec::new(), UNSET_LABEL.to_owned()),
+                "{key} in {config}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_success_that_left_the_null_is_a_failure() {
+        for (key, config) in [
+            ("model_profile", r#"{"model_profile":null}"#),
+            (
+                "parallelization.task_level",
+                r#"{"parallelization":{"enabled":true,"task_level":null}}"#,
+            ),
+        ] {
+            let (_dir, target) = project(config);
+            fake("");
+            let report = apply_to_project(&unset(key), &target, false);
+            assert_eq!(report.current.as_deref(), Some("null"), "{key}");
+            assert!(
+                reason(&report).ends_with("the file holds null"),
+                "{report:?}"
+            );
+        }
     }
 
     #[test]

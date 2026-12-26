@@ -295,6 +295,23 @@ fn unset_sends_null_and_leaves_a_project_without_the_key_alone() {
 }
 
 #[test]
+fn unset_removes_a_null_and_shows_it() {
+    let fixture = Fixture::new();
+    let project = fixture.make("good", Some(r#"{"model_profile":null}"#));
+    std::fs::write(project.join("after.json"), "{}").unwrap();
+    fixture.register(&["good"]);
+    let ran = fixture.run(&["unset", "model_profile", "--all"]);
+    assert_eq!(ran.code, Some(0), "{} {}", ran.stdout, ran.stderr);
+    let line = ran.line("good");
+    assert!(line.ends_with("null -> (unset)  changed"), "{line}");
+    assert_eq!(
+        argv_log(&project).as_deref(),
+        Some("config-set model_profile null\n")
+    );
+    assert_eq!(text(&config_file(&project)), "{}");
+}
+
+#[test]
 fn a_dry_run_runs_nothing_and_changes_no_file() {
     let fixture = five_projects("{}", ON);
     let before = fixture.configs();
