@@ -1919,6 +1919,32 @@ fn merged_history_of_the_remote_does_not_stop_the_push() {
     );
 }
 
+#[test]
+fn what_a_remote_had_before_it_was_emptied_does_not_narrow_the_scan() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let adding = commit_and_remove_a_key(&fx);
+    git(fx.project(), &["push", "--quiet", "origin", "work"]);
+    move_on(&fx, &origin, "work");
+    let moved_on = origin.branch("work").expect("work");
+    fx.write_scenario(COMMIT_AND_END);
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert!(origin.branch(RUN_BRANCH).is_some(), "{}", stderr(&launched));
+    assert_eq!(
+        in_mirror(&fx, &["rev-parse", "refs/gsdmm-remote/heads/work"]).as_deref(),
+        Some(moved_on.as_str()),
+        "the first push fetched the branch"
+    );
+
+    fs::remove_dir_all(&origin.path).expect("remove the remote");
+    let emptied = Remote::new(&fx, "origin.git");
+    assert_eq!(emptied.url(), origin.url());
+    let next = launch_next_run(&fx);
+    assert_next_run_refused(&fx, &emptied, &next, &adding);
+}
+
 /// Make the fixture's project a repository whose branch `work` has 2,000 commits. The
 /// first adds three text files over the scan's limit per file, the second removes them.
 fn init_project_with_a_long_history(fx: &Fixture, origin_url: &str) {
