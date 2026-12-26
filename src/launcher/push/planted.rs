@@ -1907,8 +1907,10 @@ impl<'a> Judge<'a> {
         }
         match self.now.in_git_dir(path) {
             Some(InGitDir {
-                inside: "", owner, ..
-            }) if owner == Owner::Worktree => matches!(entry, Entry::Dir) || is_unread(),
+                inside: "",
+                owner: Owner::Worktree,
+                ..
+            }) => matches!(entry, Entry::Dir) || is_unread(),
             Some(InGitDir {
                 inside: "",
                 owner: Owner::Submodule,
