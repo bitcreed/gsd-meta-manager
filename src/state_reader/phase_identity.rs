@@ -755,18 +755,7 @@ impl IdentityContext {
         } else {
             super::disk_status::read_document(planning_dir.join("ROADMAP.md")).ok()
         };
-        let milestone = super::disk_status::read_document(planning_dir.join("STATE.md"))
-            .ok()
-            .and_then(
-                |content| match super::state_md::read_frontmatter(&content) {
-                    super::state_md::FrontmatterOutcome::Parsed(fm) => Some(fm.milestone),
-                    super::state_md::FrontmatterOutcome::Recovered { frontmatter, .. } => {
-                        Some(frontmatter.milestone)
-                    }
-                    _ => None,
-                },
-            )
-            .unwrap_or_default();
+        let milestone = super::state_md::declared_milestone(planning_dir).unwrap_or_default();
         Self::build(config, roadmap.as_deref(), planning_dir, &milestone)
     }
 

@@ -550,3 +550,63 @@ fn the_bracket_display_form_is_refused_as_a_target() {
         "--json",
     ]));
 }
+
+/// The phase numbers of a new milestone restarted at 1: phase 1 is open although the
+/// archive of the shipped milestone holds a `01-` directory.
+#[test]
+fn an_open_phase_with_a_shipped_phases_number_is_the_target_and_holds_back_the_next() {
+    let dir = project(&[]);
+    let root = dir.path();
+    write(
+        &root.join(".planning/ROADMAP.md"),
+        "# Roadmap\n\n## Milestones\n\n\
+         - \u{2705} **v1.0 Old** - Phases 1-3 (shipped 2026-01-01)\n\n\
+         ## Phases\n\n\
+         - [ ] **Phase 1: New One** - fresh\n\
+         - [ ] **Phase 2: New Two** - fresh\n\n\
+         ### Phase 1: New One\n\n**Goal**: a\n**Depends on**: Nothing\n\n\
+         ### Phase 2: New Two\n\n**Goal**: b\n**Depends on**: Phase 1\n",
+    );
+    write(
+        &root.join(".planning/STATE.md"),
+        "---\nmilestone: v2.0\nstatus: in_progress\n---\n\n# State\n",
+    );
+    for old in ["01-old", "02-old", "03-old"] {
+        std::fs::create_dir_all(root.join(".planning/milestones/v1.0-phases").join(old)).unwrap();
+    }
+    let home = tempfile::tempdir().unwrap();
+    let isolated = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gsd-meta-manager"));
+        command
+            .arg("next")
+            .arg(root)
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        for var in [
+            "HOME",
+            "GSD_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+        ] {
+            command.env(var, home.path());
+        }
+        json(&command.output().expect("the binary runs"))
+    };
+
+    let hint = isolated(&["--json"]);
+    assert_eq!(hint["target_phase"], "1", "{hint}");
+    assert!(
+        hint["command"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("/gsd-discuss-phase 1")),
+        "{hint}"
+    );
+
+    let hint = isolated(&["--target-phase", "2", "--json"]);
+    assert_eq!(hint["decision"], "park", "{hint}");
+}

@@ -372,18 +372,22 @@ impl ProgressInfo {
     }
 }
 
-/// The frontmatter block of a STATE.md and whether it closes, by the crate's one fence
-/// rule ([`fence::locate`]). Blank lines in front of the opening `---` are accepted here
-/// and only here: gsd-core does not accept them, but such a file would otherwise read as
-/// `unknown` without a marker.
+/// The frontmatter block of a STATE.md and whether it closes. It closes by the crate's one
+/// fence rule ([`fence::scan`]), but opens in two more cases, which gsd-core does not
+/// accept: behind blank lines, and with blanks behind the opening `---`. Such a file would
+/// otherwise read as `unknown` without a marker, and a pause recorded in it would not hold.
 ///
 /// The block is a slice of `content`, which [`yaml_fault_position`] relies on.
 fn state_block(content: &str) -> Option<(&str, bool)> {
-    let text = content
-        .strip_prefix('\u{feff}')
-        .unwrap_or(content)
-        .trim_start();
-    fence::locate(text).map(|fence| (&text[fence.body], fence.closed))
+    let text = content.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace());
+    let opening = text.split_inclusive('\n').next()?;
+    let line = opening.strip_suffix('\n')?;
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if !line.strip_prefix("---").is_some_and(fence::only_blanks) {
+        return None;
+    }
+    let block = fence::scan(text, opening.len());
+    Some((&text[block.body], block.closed))
 }
 
 /// Extract YAML frontmatter from a GSD STATE.md file, without the line ending in front
@@ -806,6 +810,13 @@ pub fn parse_state_md(content: &str) -> Option<StateFrontmatter> {
     }
 }
 
+/// The `milestone:` of the STATE.md in `planning_dir`, or `None` when the file or its
+/// frontmatter cannot be read. Empty when the frontmatter names none.
+pub(super) fn declared_milestone(planning_dir: &std::path::Path) -> Option<String> {
+    let content = super::disk_status::read_document(planning_dir.join("STATE.md")).ok()?;
+    parse_state_md(&content).map(|frontmatter| frontmatter.milestone)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1028,6 +1039,52 @@ mod tests {
             fault_position("\u{feff}\n\n---\nstatus: [unclosed\n---\n").map(|p| p.line),
             Some(4)
         );
+    }
+
+    #[test]
+    fn blanks_behind_the_opening_line_are_accepted() {
+        let read = |content: &str| format!("{:?}", read_frontmatter(content));
+        for (lead, blanks, end) in [("", " ", "\n"), ("", "\t", "\r\n"), ("\n\n", " ", "\n")] {
+            for lines in [
+                &["milestone: v2.0", "status: executing", "---", "# Body", ""][..],
+                &["milestone: v2.0", "status: [unclosed", "---", "# Body", ""],
+            ] {
+                let rest = lines.join(end);
+                assert_eq!(
+                    read(&format!("{lead}---{blanks}{end}{rest}")),
+                    read(&format!("{lead}---{end}{rest}")),
+                    "{lead:?} {blanks:?} {end:?}"
+                );
+            }
+            assert_eq!(
+                parsed(&format!(
+                    "{lead}---{blanks}{end}status: executing{end}---{end}"
+                ))
+                .status,
+                "executing"
+            );
+        }
+    }
+
+    #[test]
+    fn only_dashes_and_blanks_open_a_block_and_an_open_one_is_unreadable() {
+        for first in ["--- text", "---foo", "----", "--- "] {
+            for lead in ["", "\n"] {
+                let outcome = read_frontmatter(&format!("{lead}{first}\nstatus: executing\n"));
+                let unterminated = matches!(
+                    outcome,
+                    FrontmatterOutcome::Unreadable {
+                        fault: FrontmatterFault::Unterminated,
+                        position: None
+                    }
+                );
+                assert_eq!(unterminated, first == "--- ", "{first:?}: {outcome:?}");
+                assert!(
+                    unterminated || matches!(outcome, FrontmatterOutcome::Absent),
+                    "{first:?}: {outcome:?}"
+                );
+            }
+        }
     }
 
     #[test]
