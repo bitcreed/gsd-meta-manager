@@ -160,8 +160,8 @@ mod tests {
     #[test]
     fn only_a_line_of_its_own_closes_a_block() {
         assert_eq!(
-            body("---\na: 1\n---foo\nb: 2\n  ---\nc: 3\n--- \t\n"),
-            Some(("a: 1\n---foo\nb: 2\n  ---\nc: 3", true))
+            body("---\na: 1\n---foo\n--- foo\nb: 2\n  ---\nc: 3\n--- \t\n"),
+            Some(("a: 1\n---foo\n--- foo\nb: 2\n  ---\nc: 3", true))
         );
     }
 
