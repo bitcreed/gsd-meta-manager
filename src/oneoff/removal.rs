@@ -1035,7 +1035,7 @@ pub(crate) mod stops {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::oneoff::testing::{commit, git, put, World, RUN};
+    use crate::oneoff::testing::{commit, git, put, try_git, World, RUN};
 
     /// What the rule says about the clone of the finished run of `world`.
     fn verdict(world: &World) -> Result<(), String> {
@@ -1278,6 +1278,53 @@ mod tests {
         world.finished_run(RUN);
         fs::write(world.project.join(".git/config"), "[broken").unwrap();
         assert!(verdict(&world).is_err());
+    }
+
+    #[test]
+    fn a_commit_only_in_a_branch_that_a_rebase_holds_keeps_the_clone() {
+        let world = World::new();
+        let (_, head) = world.finished_run(RUN);
+        git(&world.project, &["merge", "-q", "--ff-only", &head]);
+        let branch = format!("{BRANCH_PREFIX}{RUN}");
+        git(&world.project, &["branch", "-q", "-D", &branch]);
+        assert_eq!(verdict(&world), Ok(()), "main has the commit");
+        let stopped = try_git(
+            &world.project,
+            &["rebase", "-q", "--exec", "false", "HEAD~1"],
+        );
+        assert!(!stopped.success, "the rebase stops at the failing command");
+        assert_eq!(world.main(), head, "main still has the commit");
+        let why = verdict(&world).expect_err("the end of the rebase moves main");
+        assert!(why.contains("not in any branch of the project"), "{why}");
+    }
+
+    #[test]
+    fn a_warning_beside_an_answer_from_the_clone_keeps_it() {
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        // git leaves such a ref out of its answer, says so and succeeds.
+        put(&work, ".git/refs/tags/zero", &format!("{}\n", "0".repeat(40)));
+        let listed = try_git(&work, &["for-each-ref"]);
+        assert!(listed.success && !listed.last_error.is_empty());
+        let why = verdict(&world).expect_err("a ref was left out");
+        assert!(why.contains("gave no clear answer"), "{why}");
+    }
+
+    #[test]
+    fn an_unfinished_rebase_in_a_worktree_keeps_the_clone() {
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        let linked = work.join("build/wt");
+        add_worktree(&work, &linked);
+        put(&linked, "a.txt", "put away by the rebase\n");
+        let stopped = try_git(
+            &linked,
+            &["rebase", "-q", "--autostash", "--exec", "false", "HEAD~1"],
+        );
+        assert!(!stopped.success, "the rebase stops at the failing command");
+        assert_eq!(git(&linked, &["status", "--porcelain"]), "");
+        let why = verdict(&world).expect_err("only the rebase knows the edit");
+        assert!(why.contains("an unfinished rebase"), "{why}");
     }
 
     #[test]
