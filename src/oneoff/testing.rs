@@ -85,7 +85,7 @@ impl World {
     }
 
     pub(crate) fn new() -> World {
-        World::with_ignore("build/\n*.local\n")
+        World::with_ignore("build/\ntarget/\n*.local\n")
     }
 
     pub(crate) fn dir(&self, id: &str) -> PathBuf {

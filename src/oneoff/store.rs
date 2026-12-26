@@ -785,6 +785,7 @@ mod fs_store {
         derive_live, summary_path_from, valid_oneoff_run_id, LockSeen, OneoffView, RecordStatus,
         RunPick, RunRecord,
     };
+    use crate::oneoff::removal::step;
     use crate::oneoff::{
         KEPT_SUMMARY_FILE, LAND_DIR, LAND_LOCK_FILE, LOCK_FILE, RUN_FILE, RUN_LOCK_FILE, WORK_DIR,
     };
@@ -854,6 +855,7 @@ mod fs_store {
         let mut rendered = serde_json::to_vec_pretty(record)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         rendered.push(b'\n');
+        step("write run.json");
         write_atomic(&run_dir.join(RUN_FILE), &rendered, 0o600)
     }
 
