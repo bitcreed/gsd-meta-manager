@@ -339,6 +339,12 @@ pub trait Screen: RenderAdjudicated {
     fn shows_error(&self) -> bool {
         false
     }
+    /// Whether this screen shows the merge diff of the one-off run `run_id` of `alias`.
+    ///
+    /// Only then does the exported diff open in the editor when it is ready.
+    fn shows_merge_diff(&self, _alias: &str, _run_id: &str) -> bool {
+        false
+    }
     /// One mouse input, already filtered and double-click-classified by `App`
     /// (quick 260926-dyf).
     ///

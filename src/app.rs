@@ -3794,9 +3794,26 @@ impl App {
             Action::OneoffDiffExportRequested { alias, run_id } => {
                 self.request_oneoff_diff_export(&alias, &run_id)
             }
-            Action::OneoffDiffExported { result, .. } => {
+            Action::OneoffDiffExported {
+                alias,
+                run_id,
+                result,
+            } => {
+                // The export can take minutes. An editor that opens over something else
+                // would take the keys meant for that.
+                let still_shown = self
+                    .screen_stack
+                    .last()
+                    .is_some_and(|top| top.shows_merge_diff(&alias, &run_id));
                 match result {
-                    Ok(path) => self.pending_editor = Some((path, None)),
+                    Ok(path) if still_shown => self.pending_editor = Some((path, None)),
+                    Ok(path) => {
+                        self.ctx.status_message = lasting_status(format!(
+                            "The merge diff of {} is in {}",
+                            crate::text::render_for_terminal(&run_id),
+                            crate::text::render_for_terminal(&path.display().to_string())
+                        ));
+                    }
                     Err(why) => {
                         self.ctx.status_message = lasting_status(format!(
                             "merge diff export failed: {}",
@@ -11957,30 +11974,48 @@ mod tests {
         assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_exported_diff_opens_in_the_editor_and_a_failed_export_only_says_so() {
+        use crate::ui::screens::oneoff::OneoffScreen;
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _rx) = app_on_the_driver_tab(dir.path());
-        app.update(Action::OneoffDiffExported {
-            alias: OBS_ALIAS.to_string(),
-            run_id: "oneoff-20261103-142233".to_owned(),
-            result: Err("disk full".to_owned()),
-        });
-        assert!(app.pending_editor.is_none(), "no editor opens on a failure");
-        let message = app
-            .ctx
-            .status_message
-            .as_ref()
-            .map(|(m, _)| m.clone())
-            .unwrap_or_default();
-        assert!(message.contains("disk full"), "{message}");
+        let id = cached_resolved_run(&mut app);
         let path = dir.path().join("merge-0123456789ab.diff");
-        app.update(Action::OneoffDiffExported {
-            alias: OBS_ALIAS.to_string(),
-            run_id: "oneoff-20261103-142233".to_owned(),
-            result: Ok(path.clone()),
-        });
-        assert_eq!(app.pending_editor, Some((path, None)));
+        let export = |app: &mut App, run_id: &str, result: Result<PathBuf, String>| {
+            app.ctx.status_message = None;
+            app.update(Action::OneoffDiffExported {
+                alias: OBS_ALIAS.to_string(),
+                run_id: run_id.to_owned(),
+                result,
+            });
+            app.pending_editor.take()
+        };
+        let runs = || Box::new(OneoffScreen::list(OBS_ALIAS.to_owned()));
+
+        app.open_screen(runs());
+        app.handle_key(KeyCode::Char('d'), KeyModifiers::NONE);
+        assert_eq!(export(&mut app, &id, Err("disk full".to_owned())), None);
+        assert!(status_text(&app).contains("disk full"));
+        let opened = export(&mut app, &id, Ok(path.clone()));
+        assert_eq!(opened, Some((path.clone(), None)));
+        assert_eq!(status_text(&app), "");
+
+        let only_says_where = |app: &mut App, run_id: &str, case: &str| {
+            assert_eq!(export(app, run_id, Ok(path.clone())), None, "{case}");
+            let text = status_text(app);
+            assert!(text.contains(run_id), "{case}: {text}");
+            assert!(text.contains(&path.display().to_string()), "{case}: {text}");
+        };
+        only_says_where(&mut app, "oneoff-20261103-000001", "another run's diff");
+        app.open_screen(runs());
+        only_says_where(&mut app, &id, "a screen above the diff");
+        app.close_screen();
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.top_screen_name(), "oneoff");
+        only_says_where(&mut app, &id, "the summary of the run");
+        app.close_screen();
+        only_says_where(&mut app, &id, "no popup");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
