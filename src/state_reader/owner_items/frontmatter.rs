@@ -71,11 +71,12 @@ fn extract_with(text: &str, strict: bool) -> Result<Mapping, Unparseable> {
 /// Whether a YAML anchor (`&name`) or alias (`*name`) sits where a node starts.
 ///
 /// A conservative token scan, not a YAML parser: a node starts at the beginning of a
-/// line, after `- `, `? `, `: `, a tag, and inside a flow collection after `[`, `{`
-/// or `,`. Quoted scalars are skipped, a ` #` ends the line, and an indicator only
-/// counts when an anchor-name character follows it, so `**bold**`, `R&D` and
-/// `a * b` do not trip it. It may refuse text inside a block scalar; refusing too
-/// much only empties the frontmatter, which every reader treats as absent.
+/// line, after `- `, `? `, `: `, a tag, and inside a flow collection after `[`, `{`,
+/// `,` or any `:` (`{"k":*a}` is YAML). Quoted scalars are skipped, a ` #` ends the
+/// line, and an indicator only counts when an anchor-name character follows it, so
+/// `**bold**`, `R&D` and `a * b` do not trip it. It may refuse text inside a block
+/// scalar. A refusal makes [`extract_checked`] and [`extract_strict`] report an
+/// unreadable block, so refusing too much is visible to the owner.
 fn refuses_anchors(body: &str) -> bool {
     let name_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     let mut depth = 0usize;
@@ -104,6 +105,10 @@ fn refuses_anchors(body: &str) -> bool {
                     }
                     '-' | '?' if blank_next => {}
                     '[' | '{' => depth += 1,
+                    ']' | '}' => {
+                        depth = depth.saturating_sub(1);
+                        at_start = false;
+                    }
                     '!' => {
                         while i < chars.len() && chars[i] != ' ' && chars[i] != '\t' {
                             i += 1;
@@ -114,7 +119,7 @@ fn refuses_anchors(body: &str) -> bool {
                 }
             } else {
                 match c {
-                    ':' if blank_next => at_start = true,
+                    ':' if blank_next || depth > 0 => at_start = true,
                     ',' if depth > 0 => at_start = true,
                     '[' | '{' if depth > 0 => {
                         depth += 1;
@@ -407,6 +412,7 @@ mod tests {
         assert_eq!(updated(&extract("---\nupdated: yesterday\n---\n")), None);
         assert_eq!(updated(&extract("---\nstatus: x\n---\n")), None);
     }
+
     #[test]
     fn a_numeric_milestone_counts_as_present() {
         let map = extract("---\nmilestone: 1.10\n---\n");
@@ -420,6 +426,18 @@ mod tests {
         assert!(extract("---\nlist:\n  - &a one\n  - *a\n---\n").is_empty());
         assert!(extract("---\nflow: [*a, b]\n---\n").is_empty());
         assert!(extract("---\nk: !!str &a v\n---\n").is_empty());
+        // Inside a flow collection a node starts behind a colon without a blank too.
+        for flow in [
+            "{\"k\":*a}",
+            "{\"k\":&a 1}",
+            "{[x]:*a}",
+            "{{x: y}:*a}",
+            "[[], *a]",
+            "[{}, &a x]",
+        ] {
+            assert!(refuses_anchors(&format!("k: {flow}\n")), "{flow}");
+        }
+        assert!(!refuses_anchors("k: [http://x, y]\n"));
     }
 
     #[test]
@@ -435,6 +453,14 @@ mod tests {
             !refuses_anchors("a: \"x\\\" &y\"\n"),
             "an escaped quote stays inside"
         );
+        for empty in ["gaps: []", "gaps: {}", "gaps: [\n  a,\n  b,\n]"] {
+            let body = format!("{empty}\nnote: see foo, *bar* now\n");
+            assert!(!refuses_anchors(&body), "{empty:?}");
+            assert!(
+                refuses_anchors(&format!("{empty}\nx: [b, *a]\n")),
+                "{empty:?}"
+            );
+        }
     }
 
     #[test]
