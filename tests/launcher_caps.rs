@@ -479,6 +479,40 @@ fn a_used_up_dispatch_cap_refuses_the_launch() {
     assert!(raised.status.success(), "{}", stderr(&raised));
 }
 
+/// An item left running needs its recovery decision, and then nothing is open: the driver
+/// has work to do without a dispatch.
+#[test]
+fn a_run_that_only_needs_closing_is_closed_at_its_dispatch_cap() {
+    let fx = Fixture::new();
+    let state = serde_json::json!({
+        "schema": 1,
+        "run_id": RUN_ID,
+        "project_root": fx.project(),
+        "status": "running",
+        "launches": 1,
+        "hook_dispatches": 3,
+        "items": {"I-01": {"state": "running"}, "I-02": {"state": "done"}},
+    });
+    fs::write(fx.run_dir.join("state.json"), state.to_string()).expect("seed state.json");
+    fx.write_scenario(
+        r#"
+driverctl log start --mode headless --loop-mode loop
+driverctl log recovered --item I-01 --action done --reason "it was finished"
+driverctl log status --item I-01 --state done --outcome ok
+driverctl log end --reason all-done
+printf '%s\n' '{"type":"result","subtype":"success"}'
+"#,
+    );
+
+    let out = fx.launch(&["--cap-dispatches", "3"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let state = fx.state_json();
+    assert_eq!(state["launches"], 2, "{state}");
+    assert_eq!(state["status"], "done", "{}", fx.log());
+    assert_eq!(state["items"]["I-01"]["state"], "done", "{state}");
+    assert_eq!(state["hook_dispatches"], 3, "{state}");
+}
+
 /// A fresh-per-item driver that uses one dispatch on I-01, settles `$SETTLED` and ends
 /// its context; a second one only ends the run.
 fn one_item_scenario(settled: &[&str]) -> String {
