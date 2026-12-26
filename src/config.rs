@@ -26,6 +26,10 @@ pub struct Config {
     pub projects: HashMap<String, RegisteredProject>,
     #[serde(default)]
     pub preferences: Preferences,
+    /// Every top-level key this build does not model, for the reason
+    /// [`RegisteredProject::extra`] gives.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -440,6 +444,10 @@ pub enum CredentialSource {
 pub struct HooksConfig {
     pub pre_create: Option<String>,
     pub post_create: Option<String>,
+    /// Every hook this build does not model, for the reason
+    /// [`RegisteredProject::extra`] gives.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// The default number of driver processes that may run at once: **1**.
@@ -590,6 +598,7 @@ impl Config {
             version: CONFIG_SCHEMA_VERSION,
             projects: HashMap::new(),
             preferences: Preferences::default(),
+            extra: Map::new(),
         }
     }
 
@@ -657,18 +666,23 @@ pub fn load_config(path: &Path) -> anyhow::Result<Config> {
 }
 
 /// Save config atomically using tempfile + rename.
+///
+/// A symlinked config stays a link: the file it points to is replaced, and the
+/// temp file sits beside that file, so the rename stays on one filesystem. A link
+/// whose target does not exist has nothing to keep and is replaced by a file.
 pub fn save_config(config: &Config, path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
     }
 
-    let dir = path.parent().unwrap_or(Path::new("."));
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let dir = target.parent().unwrap_or(Path::new("."));
     let mut tmp = NamedTempFile::new_in(dir).context("Failed to create temp file for config")?;
     let json = serde_json::to_string_pretty(config).context("Failed to serialize config")?;
     tmp.write_all(json.as_bytes())
         .context("Failed to write config to temp file")?;
-    tmp.persist(path)
+    tmp.persist(&target)
         .with_context(|| format!("Failed to persist config to {}", path.display()))?;
 
     Ok(())
@@ -754,8 +768,9 @@ mod tests {
 
     /// A config written by a binary from this build's future.
     ///
-    /// Two invented keys — one on a registry entry, one on preferences — plus a
-    /// schema version well above [`CONFIG_SCHEMA_VERSION`].
+    /// An invented key on every level this build models (the top level, a registry
+    /// entry, the preferences, a third hook) plus a schema version well above
+    /// [`CONFIG_SCHEMA_VERSION`].
     const FUTURE_CONFIG: &str = r#"{
   "version": 99,
   "projects": {
@@ -768,10 +783,14 @@ mod tests {
   "preferences": {
     "hooks": {
       "pre_create": null,
-      "post_create": null
+      "post_create": null,
+      "pre_remove": "echo bye"
     },
     "gsd_integration": false,
     "driver_nice_level": 7
+  },
+  "fleet": {
+    "groups": ["home", "work"]
   }
 }"#;
 
@@ -865,6 +884,23 @@ mod tests {
         let path = dir.join("config.json");
         std::fs::write(&path, body).expect("the fixture config is writable");
         path
+    }
+
+    fn read_json(path: &Path) -> Value {
+        let text = std::fs::read_to_string(path).expect("the saved config is readable");
+        serde_json::from_str(&text).expect("the saved config is JSON")
+    }
+
+    /// Register `/p/<alias>` the way every writer does: through [`update_config`].
+    fn add_project(path: &Path, alias: &str) {
+        let (_, outcome) = update_config(path, |config| {
+            config
+                .projects
+                .insert(alias.to_owned(), entry(&format!("/p/{alias}"), "now"));
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .expect("the config is updated");
+        outcome.expect("the project is added");
     }
 
     #[test]
@@ -1226,22 +1262,70 @@ mod tests {
              the newer binary its own migration had already run"
         );
 
-        save_config(&config, &path).expect("the round-tripped config saves");
-        let text = std::fs::read_to_string(&path).expect("the saved config is readable");
+        add_project(&path, "delta");
+        let saved = read_json(&path);
 
-        assert!(
-            text.contains("driver_quarantine_until"),
-            "an unknown registry-entry field must survive a save by this build; \
-             deleting it would be a destructive rewrite by omission. Got:\n{text}"
+        assert_eq!(saved["version"], 99, "the recorded version is kept");
+        assert_eq!(saved["projects"]["delta"]["path"], "/p/delta");
+        assert_eq!(
+            saved["projects"]["gamma"]["driver_quarantine_until"], "2027-04-01T00:00:00+00:00",
+            "an unknown key of a registry entry must survive a save"
         );
-        assert!(
-            text.contains("driver_nice_level"),
-            "an unknown preferences field must survive a save by this build. Got:\n{text}"
+        assert_eq!(
+            saved["preferences"]["driver_nice_level"], 7,
+            "an unknown preference must survive a save"
         );
-        assert!(
-            text.contains("\"version\": 99"),
-            "the recorded version survives the save verbatim. Got:\n{text}"
+        assert_eq!(
+            saved["fleet"],
+            serde_json::json!({"groups": ["home", "work"]}),
+            "an unknown top-level key must survive a save"
         );
+        assert_eq!(
+            saved["preferences"]["hooks"]["pre_remove"], "echo bye",
+            "an unknown hook must survive a save"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_config_stays_a_link_and_its_target_is_updated() {
+        use std::os::unix::fs::symlink;
+
+        fn names(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .expect("the folder is readable")
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (real, linked) = (dir.path().join("real"), dir.path().join("linked"));
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&linked).unwrap();
+        let target = write_config(&real, r#"{"version":2,"projects":{}}"#);
+        let link = linked.join("config.json");
+        symlink("../real/config.json", &link).unwrap();
+        let link_to_link = linked.join("second.json");
+        symlink("config.json", &link_to_link).unwrap();
+
+        for (path, alias) in [(&link, "a"), (&link_to_link, "b")] {
+            add_project(path, alias);
+            for path in [&link, &link_to_link] {
+                assert!(
+                    std::fs::symlink_metadata(path).unwrap().is_symlink(),
+                    "{} must stay a link after adding {alias}",
+                    path.display()
+                );
+            }
+            assert_eq!(
+                read_json(&target)["projects"][alias]["path"],
+                format!("/p/{alias}")
+            );
+        }
+        assert_eq!(names(&real), ["config.json"]);
+        assert_eq!(names(&linked), ["config.json", "second.json"]);
     }
 
     #[test]
