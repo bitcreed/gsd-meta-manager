@@ -1598,6 +1598,14 @@ fn ordinary_work_with_worktrees_and_clones_does_not_stop_a_push() {
 
 // ---------------------------------------------------------------- plain data in git directories
 
+/// Every finding, not only those that stop a push.
+fn all_findings(base: &planted::Snapshot, project: &Path) -> Vec<String> {
+    planted::findings(Some(base), &planted::snapshot(project), project)
+        .iter()
+        .map(planted::Finding::render)
+        .collect()
+}
+
 const FILE_PROTOCOL: [&str; 2] = ["-c", "protocol.file.allow=always"];
 
 /// `git` in `dir`, allowed to clone from a path.
@@ -1706,4 +1714,487 @@ fn a_run_that_commits_in_a_submodule_is_pushed() {
          git -C lib commit --quiet -am two\ngit add lib",
     ));
     assert_pushed_with_nothing_listed(&fx, &origin);
+}
+
+#[test]
+fn a_project_with_its_own_hooks_and_config_is_pushed() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let p = fx.project();
+    launcher_support::write_executable(&p.join(".git/hooks"), "pre-commit", "#!/bin/sh\n");
+    fs::create_dir(p.join(".githooks")).expect("folder");
+    launcher_support::write_executable(
+        &p.join(".githooks"),
+        "pre-commit",
+        "#!/bin/sh\necho ran >> hook-ran\n",
+    );
+    git(p, &["add", ".githooks"]);
+    git(p, &["commit", "--quiet", "-m", "our hooks"]);
+    git(p, &["config", "core.hooksPath", ".githooks"]);
+    git(p, &["config", "alias.st", "status"]);
+    git(p, &["config", "filter.upper.clean", "tr a-z A-Z"]);
+    fx.write_scenario(&working_scenario("git st > /dev/null"));
+    assert_pushed_with_nothing_listed(&fx, &origin);
+    assert!(p.join("hook-ran").exists(), "the project's hook ran");
+}
+
+/// git-lfs is not needed: a stand-in for its filter makes the pointer, and the scenario
+/// writes the files in git-lfs's layout.
+#[test]
+fn a_project_with_large_files_is_pushed() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let p = fx.project();
+    let filter = launcher_support::write_executable(
+        fx.scratch.path(),
+        "lfs-filter",
+        "#!/bin/sh\nsum=$(sha256sum | cut -d' ' -f1)\n\
+         printf 'version https://git-lfs.github.com/spec/v1\\noid sha256:%s\\nsize 6\\n' \"$sum\"\n",
+    );
+    let filter = filter.display().to_string();
+    git(p, &["config", "filter.lfs.clean", &filter]);
+    git(p, &["config", "filter.lfs.smudge", "cat"]);
+    git(p, &["config", "filter.lfs.required", "true"]);
+    git(p, &["config", "lfs.repositoryformatversion", "0"]);
+    for hook in ["pre-push", "post-checkout", "post-commit", "post-merge"] {
+        launcher_support::write_executable(&p.join(".git/hooks"), hook, "#!/bin/sh\nexit 0\n");
+    }
+    fs::write(p.join(".gitattributes"), "*.bin filter=lfs -text\n").expect("attributes");
+    git(p, &["add", ".gitattributes"]);
+    git(p, &["commit", "--quiet", "-m", "large files"]);
+    fx.write_scenario(&working_scenario(
+        "echo large > a.bin\n\
+         sum=$(sha256sum a.bin | cut -d' ' -f1)\n\
+         two=$(echo $sum | cut -c1-2); four=$(echo $sum | cut -c3-4)\n\
+         mkdir -p .git/lfs/objects/$two/$four .git/lfs/tmp .git/lfs/logs .git/lfs/incomplete\n\
+         mkdir -p .git/lfs/cache/locks/refs/heads/work\n\
+         cp a.bin .git/lfs/objects/$two/$four/$sum\n\
+         echo x > .git/lfs/tmp/$sum-123; echo x > .git/lfs/incomplete/$sum.part\n\
+         echo '[]' > .git/lfs/cache/locks/refs/heads/work/verifiable\n\
+         echo x > .git/lfs/lockcache.db; echo x > .git/lfs/logs/20260102T030405.678.log\n\
+         git add a.bin",
+    ));
+    assert_pushed_with_nothing_listed(&fx, &origin);
+    assert!(git(p, &["show", "work:a.bin"]).starts_with("version https://git-lfs"));
+}
+
+#[test]
+fn a_run_that_clones_submodules_and_adds_a_worktree_is_pushed() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let p = fx.project();
+    let root = fx.scratch.path();
+    let (_, inner) = library(root, "inner");
+    let (_, first) = library(root, "first");
+    let (second_path, second) = library(root, "second");
+    add_submodule(&second_path, &inner, "in/ner");
+    git(
+        &second_path,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.in/ner.update",
+            "merge",
+        ],
+    );
+    git(&second_path, &["commit", "--quiet", "-am", "merge it"]);
+    add_submodule(p, &first, "libs/first");
+    add_submodule(p, &second, "libs/second");
+    // Registered, and not cloned.
+    git(p, &["submodule", "--quiet", "deinit", "-f", "libs/second"]);
+    fs::remove_dir_all(p.join(".git/modules/libs/second")).expect("remove");
+    git(p, &["submodule", "--quiet", "init", "libs/second"]);
+    fx.write_scenario(&working_scenario(
+        "git -c protocol.file.allow=always submodule --quiet update --recursive --init\n\
+         test -f .git/modules/libs/second/modules/in/ner/HEAD\n\
+         git worktree add --quiet -b side trees/side\n\
+         (cd trees/side && git -c protocol.file.allow=always submodule --quiet update \\\n\
+            --init --recursive --reference \"$OLDPWD/.git/modules/libs/first\")\n\
+         test -f .git/worktrees/side/modules/libs/first/objects/info/alternates\n\
+         test -f .git/worktrees/side/modules/libs/second/modules/in/ner/HEAD\n\
+         for at in libs/first libs/second/in/ner libs/second; do\n\
+           for top in . trees/side; do\n\
+             echo two > $top/$at/two.txt\n\
+             git -C $top/$at add two.txt\n\
+             git -C $top/$at commit --quiet -m two\n\
+           done\n\
+         done\n\
+         (cd trees/side && git commit --quiet --allow-empty -m side)\n\
+         head=$(git rev-parse HEAD)\n\
+         echo $head > .git/gsd-plan-head-before-01-02\n\
+         echo \"$PWD/trees/side\" > .git/worktrees/side/gsd-spawn-toplevel\n\
+         echo $head > .git/worktrees/side/CLAUDE_BASE\n\
+         git worktree lock --reason 'an agent works here' trees/side\n\
+         mkdir .git/gsd-handoff\n\
+         printf . > .git/gsd-handoff/wave-failures; : > .git/gsd-handoff/install-failed\n\
+         echo $head > .git/gsd-handoff/pre-merge-head\n\
+         echo tests/a.rs > .git/gsd-handoff/regression-files\n\
+         echo .claude/worktrees/ >> .git/info/exclude",
+    ));
+    assert_pushed_with_nothing_listed(&fx, &origin);
+    let submodules = git(
+        &p.join("trees/side"),
+        &["submodule", "status", "--recursive"],
+    );
+    assert_eq!(submodules.lines().count(), 3, "{submodules}");
+}
+
+/// A project with a remote and its first commits, for work with real git. `format` goes to
+/// `git init`.
+fn project_with_history(root: &Path, format: &[&str]) -> PathBuf {
+    let upstream = root.join("upstream.git");
+    fs::create_dir(&upstream).expect("upstream");
+    let init = [&["init", "--quiet", "-b", "work"], format].concat();
+    git(&upstream, &[&init[..], &["--bare"]].concat());
+    let project = root.join("project");
+    fs::create_dir(&project).expect("project");
+    git(&project, &init);
+    set_identity(&project);
+    git(&project, &["config", "rerere.enabled", "true"]);
+    git(&project, &["config", "gc.auto", "0"]);
+    git(&project, &["config", "maintenance.auto", "false"]);
+    let url = format!("file://{}", upstream.display());
+    git(&project, &["remote", "add", "origin", &url]);
+    for n in 1..5 {
+        commit_file(&project, "a.txt", &format!("{n}\n"));
+    }
+    git(&project, &["push", "--quiet", "origin", "work"]);
+    project
+}
+
+fn commit_file(dir: &Path, name: &str, text: &str) {
+    fs::write(dir.join(name), text).expect("file");
+    git(dir, &["add", name]);
+    git(dir, &["commit", "--quiet", "-m", text.trim()]);
+}
+
+/// `git` that is meant to fail, such as a merge that ends in a conflict.
+fn git_fails(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_EDITOR", "true")
+        .output()
+        .expect("git runs");
+    assert!(!out.status.success(), "git {args:?} went through");
+}
+
+/// Two branches that change the same line; `theirs` is the other one.
+fn diverge(dir: &Path, theirs: &str) {
+    git(dir, &["checkout", "--quiet", "-b", theirs]);
+    commit_file(dir, "a.txt", &format!("{theirs}\n"));
+    git(dir, &["checkout", "--quiet", "work"]);
+    commit_file(dir, "a.txt", &format!("against {theirs}\n"));
+}
+
+type Step = (&'static str, fn(&Path));
+
+/// Ordinary work, each step on what the ones before left.
+const STEPS: &[Step] = &[
+    ("amend", |p| {
+        commit_file(p, "b.txt", "b\n");
+        git(p, &["commit", "--quiet", "--amend", "-m", "b again"]);
+    }),
+    ("a resolved merge conflict", |p| {
+        diverge(p, "merged");
+        git_fails(p, &["merge", "merged"]);
+        fs::write(p.join("a.txt"), "both\n").expect("file");
+        git(p, &["add", "a.txt"]);
+        git(p, &["commit", "--quiet", "-m", "merge it"]);
+    }),
+    ("a finished rebase", |p| {
+        diverge(p, "rebased");
+        git(p, &["checkout", "--quiet", "rebased"]);
+        git_fails(p, &["rebase", "work"]);
+        fs::write(p.join("a.txt"), "rebased\n").expect("file");
+        git(p, &["add", "a.txt"]);
+        git(p, &["-c", "core.editor=true", "rebase", "--continue"]);
+        git(p, &["checkout", "--quiet", "work"]);
+    }),
+    ("an aborted rebase", |p| {
+        diverge(p, "aborted");
+        git_fails(p, &["rebase", "aborted"]);
+        git(p, &["rebase", "--abort"]);
+    }),
+    ("cherry-pick", |p| {
+        git(p, &["checkout", "--quiet", "-b", "picked"]);
+        commit_file(p, "c.txt", "c\n");
+        commit_file(p, "d.txt", "d\n");
+        git(p, &["checkout", "--quiet", "work"]);
+        git(p, &["cherry-pick", "picked~1", "picked"]);
+    }),
+    ("revert", |p| {
+        git(p, &["revert", "--no-edit", "HEAD"]);
+    }),
+    ("stash", |p| {
+        fs::write(p.join("a.txt"), "put away\n").expect("file");
+        fs::write(p.join("new.txt"), "new\n").expect("file");
+        git(p, &["stash", "push", "--quiet", "--include-untracked"]);
+        git(p, &["stash", "pop", "--quiet", "--index"]);
+        git(p, &["stash", "push", "--quiet", "--include-untracked"]);
+    }),
+    ("tags", |p| {
+        git(p, &["tag", "light"]);
+        git(p, &["tag", "-a", "-m", "a tag", "full"]);
+    }),
+    ("notes", |p| {
+        git(p, &["notes", "add", "-m", "a note"]);
+    }),
+    ("a bisect that was reset", |p| {
+        git(p, &["bisect", "start", "HEAD", "HEAD~3"]);
+        git(p, &["bisect", "good"]);
+        git(p, &["bisect", "reset"]);
+    }),
+    ("rerere", |p| {
+        diverge(p, "again");
+        git_fails(p, &["merge", "again"]);
+        fs::write(p.join("a.txt"), "resolved\n").expect("file");
+        git(p, &["add", "a.txt"]);
+        git(p, &["commit", "--quiet", "-m", "resolved"]);
+        git(p, &["reset", "--quiet", "--hard", "HEAD~1"]);
+        git_fails(p, &["merge", "again"]);
+        git(p, &["commit", "--quiet", "-am", "resolved again"]);
+    }),
+    ("fetch", |p| {
+        git(p, &["push", "--quiet", "origin", "work:other"]);
+        git(p, &["fetch", "--quiet", "--prune", "--tags", "origin"]);
+    }),
+    ("fetch with a depth", |p| {
+        git(p, &["fetch", "--quiet", "--depth=1", "origin", "work"]);
+        assert!(p.join(".git/shallow").is_file(), "it is shallow now");
+    }),
+    ("fetch to a greater depth", |p| {
+        git(p, &["fetch", "--quiet", "--deepen=1", "origin", "work"]);
+    }),
+    ("fetch of the rest", |p| {
+        git(p, &["fetch", "--quiet", "--unshallow", "origin"]);
+        assert!(!p.join(".git/shallow").exists(), "it is complete again");
+    }),
+    ("gc", |p| {
+        git(p, &["gc", "--quiet", "--prune=now"]);
+    }),
+    ("repack", |p| {
+        commit_file(p, "e.txt", "e\n");
+        let args = ["repack", "-a", "-d", "-q", "--write-bitmap-index"];
+        git(p, &args);
+        commit_file(p, "e.txt", "ee\n");
+        git(p, &["repack", "-d", "-q", "--write-midx"]);
+        git(p, &["multi-pack-index", "write", "--bitmap"]);
+    }),
+    ("repack with cruft", |p| {
+        commit_file(p, "f.txt", "f\n");
+        git(p, &["reset", "--quiet", "--hard", "HEAD~1"]);
+        git(p, &["reflog", "expire", "--expire=now", "--all"]);
+        git(p, &["repack", "-d", "-q", "--cruft"]);
+    }),
+    ("commit-graph", |p| {
+        git(p, &["commit-graph", "write", "--reachable"]);
+        commit_file(p, "f.txt", "ff\n");
+        git(p, &["commit-graph", "write", "--reachable", "--split"]);
+    }),
+    ("maintenance", |p| {
+        for task in [
+            "commit-graph",
+            "prefetch",
+            "loose-objects",
+            "incremental-repack",
+            "gc",
+            "pack-refs",
+        ] {
+            git(
+                p,
+                &["maintenance", "run", "--quiet", &format!("--task={task}")],
+            );
+        }
+    }),
+    ("fsck --lost-found", |p| {
+        commit_file(p, "g.txt", "g\n");
+        git(p, &["reset", "--quiet", "--hard", "HEAD~1"]);
+        git(p, &["reflog", "expire", "--expire=now", "--all"]);
+        git(p, &["fsck", "--lost-found", "--no-progress"]);
+        assert!(
+            p.join(".git/lost-found/commit").is_dir(),
+            "something was lost"
+        );
+    }),
+    ("a split index", |p| {
+        git(p, &["update-index", "--split-index"]);
+        commit_file(p, "h.txt", "h\n");
+        git(p, &["update-index", "--no-split-index"]);
+    }),
+    ("worktree add", |p| {
+        git(
+            p,
+            &["worktree", "add", "--quiet", "-b", "side", "trees/side"],
+        );
+        commit_file(&p.join("trees/side"), "side.txt", "side\n");
+    }),
+    ("worktree lock", |p| {
+        git(p, &["worktree", "lock", "--reason", "busy", "trees/side"]);
+        git(p, &["worktree", "unlock", "trees/side"]);
+    }),
+    ("worktree remove", |p| {
+        git(p, &["worktree", "remove", "--force", "trees/side"]);
+    }),
+    ("worktree prune", |p| {
+        git(p, &["worktree", "add", "--quiet", "--detach", "trees/lost"]);
+        fs::remove_dir_all(p.join("trees/lost")).expect("remove");
+        git(p, &["worktree", "prune", "--expire=now"]);
+    }),
+];
+
+/// Run `steps` in `project` and compare with the state before the first after each.
+fn assert_steps_list_nothing(project: &Path, steps: &[Step]) {
+    let base = planted::snapshot(project);
+    for (name, step) in steps {
+        step(project);
+        assert_eq!(all_findings(&base, project), [""; 0], "after: {name}");
+    }
+}
+
+#[test]
+fn ordinary_git_work_lists_nothing() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let project = project_with_history(&fs::canonicalize(scratch.path()).expect("canonical"), &[]);
+    assert_steps_list_nothing(&project, STEPS);
+}
+
+#[test]
+fn ordinary_git_work_with_other_formats_lists_nothing() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let project = project_with_history(
+        &fs::canonicalize(scratch.path()).expect("canonical"),
+        &["--ref-format=reftable", "--object-format=sha256"],
+    );
+    assert_steps_list_nothing(&project, STEPS);
+}
+
+#[test]
+fn ordinary_git_work_behind_a_pointer_file_lists_nothing() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let project = project_with_history(&fs::canonicalize(scratch.path()).expect("canonical"), &[]);
+    fs::rename(project.join(".git"), project.join(".bare")).expect("move");
+    fs::write(project.join(".git"), "gitdir: ./.bare\n").expect("pointer");
+    let wanted = ["amend", "gc", "worktree add", "worktree remove"];
+    let steps: Vec<Step> = STEPS
+        .iter()
+        .filter(|(name, _)| wanted.contains(name))
+        .copied()
+        .collect();
+    assert_eq!(steps.len(), wanted.len());
+    assert_steps_list_nothing(&project, &steps);
+    // What is not plain data is found there as well.
+    let base = planted::snapshot(&project);
+    fs::write(project.join(".bare/hooks/post-commit"), "#!/bin/sh\n").expect("hook");
+    assert_eq!(
+        blocking_findings(&base, &project),
+        ["created .git/hooks/post-commit"]
+    );
+}
+
+#[test]
+fn work_that_was_not_finished_waits_for_the_user() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let project = project_with_history(&fs::canonicalize(scratch.path()).expect("canonical"), &[]);
+    let base = planted::snapshot(&project);
+    git(&project, &["bisect", "start", "HEAD", "HEAD~3"]);
+    let found = blocking_findings(&base, &project);
+    assert!(
+        found.contains(&"created .git/BISECT_LOG".to_owned()),
+        "{found:?}"
+    );
+    git(&project, &["bisect", "reset"]);
+    assert_eq!(all_findings(&base, &project), [""; 0]);
+    diverge(&project, "theirs");
+    git_fails(&project, &["rebase", "theirs"]);
+    let found = blocking_findings(&base, &project);
+    assert!(
+        found.contains(&"created .git/rebase-merge".to_owned()),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_sparse_worktree_of_a_project_with_config_per_worktree_lists_nothing() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let project = project_with_history(&fs::canonicalize(scratch.path()).expect("canonical"), &[]);
+    git(&project, &["sparse-checkout", "set", "docs"]);
+    assert!(project.join(".git/config.worktree").is_file());
+    let steps: &[Step] = &[("worktree add", |p| {
+        git(
+            p,
+            &["worktree", "add", "--quiet", "-b", "side", "trees/side"],
+        );
+        assert!(p.join(".git/worktrees/side/config.worktree").is_file());
+    })];
+    assert_steps_list_nothing(&project, steps);
+}
+
+/// Run `work` in a sandbox's terms: what it writes into the project's own config is not
+/// there afterwards.
+fn keeping_the_config(project: &Path, work: impl Fn()) {
+    let config = project.join(".git/config");
+    let before = fs::read(&config).expect("config");
+    work();
+    fs::write(&config, before).expect("config");
+}
+
+#[test]
+fn work_with_submodules_lists_nothing() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let root = fs::canonicalize(scratch.path()).expect("canonical");
+    let project = project_with_history(&root, &[]);
+    let (_, url) = library(&root, "library");
+    for at in ["libs/one", "libs/two", "three"] {
+        add_submodule(&project, &url, at);
+    }
+    git(&project, &["config", "test.url", &url]);
+    let steps: &[Step] = &[
+        ("submodule update in a new worktree", |p| {
+            git(
+                p,
+                &["worktree", "add", "--quiet", "-b", "side", "trees/side"],
+            );
+            let side = p.join("trees/side");
+            git_with_files(&side, &["submodule", "--quiet", "update", "--init"]);
+        }),
+        ("a new submodule in the worktree", |p| {
+            let url = git(p, &["config", "test.url"]);
+            let side = p.join("trees/side");
+            keeping_the_config(p, || {
+                git_with_files(&side, &["submodule", "--quiet", "add", &url, "new/four"]);
+            });
+            git(&side, &["commit", "--quiet", "-m", "a fourth"]);
+        }),
+        ("git rm of a submodule", |p| {
+            let side = p.join("trees/side");
+            git(&side, &["rm", "--quiet", "three"]);
+            git(&side, &["commit", "--quiet", "-m", "without it"]);
+            assert!(p.join(".git/worktrees/side/modules/three/config").is_file());
+            assert!(!side.join("three").exists());
+        }),
+        ("deinit of a submodule", |p| {
+            let side = p.join("trees/side");
+            keeping_the_config(p, || {
+                git(&side, &["submodule", "--quiet", "deinit", "-f", "libs/two"]);
+            });
+            assert!(!side.join("libs/two/.git").exists());
+        }),
+    ];
+    assert_steps_list_nothing(&project, steps);
+
+    // The pointer of a submodule the project had is gone: listed, and no reason to stop.
+    let base = planted::snapshot(&project);
+    git(&project, &["rm", "--quiet", "libs/one"]);
+    git(&project, &["commit", "--quiet", "-m", "without it"]);
+    assert!(project.join(".git/modules/libs/one/config").is_file());
+    assert_eq!(all_findings(&base, &project), ["removed libs/one/.git"]);
+    assert_eq!(blocking_findings(&base, &project), [""; 0]);
 }
