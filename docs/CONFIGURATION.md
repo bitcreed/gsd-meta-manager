@@ -584,7 +584,11 @@ file in it, and the run's tracked branch
 (see below) while it still points at the run's recorded head. While that branch is checked
 out in the project or in a linked worktree, or a rebase or a bisect has yet to put it back,
 `discard` refuses, names the path and changes
-nothing. It also removes a run dir whose record is missing or cannot be read, once no lock
+nothing. The same goes while the run may still be at work: when its systemd scope is active or
+does not answer, or when a process works in one of its clones, `discard` says which scope or
+which process (`sleep (pid 4711) works in the run's clone`) and that nothing was discarded; end
+it and discard again. The folder is set aside (see "Cleanup and recovery") before the branch
+goes, so a discard that cannot begin leaves both. It also removes a run dir whose record is missing or cannot be read, once no lock
 in it is held and its run id is more than two minutes old; a `gsd-oneoff/<run-id>` branch
 then stays, because its head was not recorded, and the output names the command that deletes
 it. A discard that was cut short is finished by the next one or the next scan. A landing that succeeds
@@ -671,13 +675,21 @@ run that needs it) and does the following.
   removed, when nothing else in it is lost. A planted finding or a refused tracking keeps the clone and records the reason
   in `tracking_note`; after a planted finding nothing is read from the clone, so the run
   has no recorded head or commit count and only `discard` is left. A lock that cannot be probed, a held land lock, an active or
-  unprobeable scope each mean the run is not touched at all. A crashed run can be
+  unprobeable scope, or a process that works in the clone each mean the run is not touched at
+  all; the scan warns about the scope and names the process, and a later scan recovers the run
+  once they have ended. A crashed run can be
   resumed (`task resume`, `u`).
 - *Landed runs from before.* A finished run with a recorded merge or push that still has
   its clone (a leftover from before the slim existed) is slimmed. A slim that was cut
-  short is finished by the next scan wherever it stopped, for a recovered crashed run too:
-  the checked clone is renamed to `work.removing` in one step before it is deleted, so a
-  half-deleted clone is never judged again. A finished run that nothing landed keeps its clone: that is the unmerged work,
+  short is finished by the next scan wherever it stopped, for a recovered crashed run too.
+  A clone goes in three steps: it is renamed to `work.aside`, then it is checked there, and
+  only when it may go is it renamed to `work.removing` and deleted. What is written to `work`
+  after the first step was not checked, so it stays, and is listed with a reason. A clone that
+  has to stay gets its name back, also when the program was killed in between: the next landing,
+  discard or scan sees to that before anything else, and it never replaces a `work` that holds
+  something. A `work.removing` is deleted without another look. A run directory goes the same
+  way, as `<run-id>.aside` and `<run-id>.removing`, and a run's branch is renamed to
+  `gsd-oneoff/<run-id>.aside` before it is checked and deleted. A finished run that nothing landed keeps its clone: that is the unmerged work,
   and a resumed run is not slimmed before a run in its chain lands. A free `run.lock` of
   every finished run is removed first, whatever else happens to the run. Stale `.tmp*`
   files, stop requests and `inbox/` of finished runs are removed, and the resolver clone of an unlanded run's failed attempt is removed only
@@ -714,19 +726,36 @@ run that needs it) and does the following.
 that exists nowhere else. Everything else, a landing, a push, the scan, a crash recovery,
 deletes a clone, a resolver clone or a run dir only when all of this holds:
 
+- No scope of the run is active, each one that was recorded answers, and no process of yours
+  works in the clone, runs from it or has a file in it open. A process that is gone within two
+  seconds is waited for. This is asked before the clone is set aside and once more after that.
 - The planted-file gate is clean, and no other git repository and no worktree outside the
   clone hangs on it.
+- The clone's `.git`, and that of each worktree in it, has no file but what git, git-lfs and
+  the tools the planted-file check knows write there themselves. A lock file, an object in
+  `lost-found` and a patch that was being edited keep the clone as well.
+- No directory that git takes for a submodule has a file in it: git lists none of those.
 - Every commit in the clone is in a branch or tag of the project: those of every branch, tag,
   detached HEAD, linked worktree and stash, and also those only a reflog still names, such
   as an amended commit. A project branch that a rebase or a bisect has yet to put back does
   not count.
+- The project has every tag of the clone, under the same name and at the same object.
+- Every LFS object of the clone is in `lfs/objects` of the project's git directory, with the
+  same bytes.
 - Nothing is uncommitted: no changed, staged or untracked file, in the clone and in each
-  worktree in it.
+  worktree in it, whatever its name is.
+- Every tracked file has the bytes that the project can give back: what git writes for the
+  commit, the committed blob itself, or an LFS object the project has. The time and size by
+  which git calls a file clean are not enough.
 - No ignored file is under a `.planning/` folder. Planning files are a run's work whatever
   ignores them, so in a project that ignores `.planning/` a run that wrote there keeps its
   clone. Other files that a committed `.gitignore` ignores (build output, caches) do not keep
   a clone: the project declares them reproducible. What only the clone's
-  `.git/info/exclude` or a `.gitignore` that is not committed ignores counts as untracked.
+  `.git/info/exclude` or a `.gitignore` that is not committed ignores counts as untracked,
+  with one limit: an untracked directory that a tool marked as its cache does not keep a
+  clone. Such a directory has a `.gitignore` with the one pattern `*` (comments may stand
+  beside it) and a `CACHEDIR.TAG` with the
+  [standard signature](https://bford.info/cachedir/), both regular files, and no tracked file.
 
 A question that git or the disk does not answer counts as a no. A clone that is kept says so
 with the reason, the number of files and some of their names, in the output of what kept it
