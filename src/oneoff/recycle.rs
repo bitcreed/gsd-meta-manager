@@ -35,8 +35,9 @@ use crate::launcher::process::run_bounded;
 use crate::launcher::push;
 
 use super::land::{
-    clear_tracking_after_landing, git_relevant_planted, land_lock_path, record_already_landed,
-    recorded_branch, ref_commit, take_land_lock, track_branch, tracked_ref, try_land_lock,
+    clear_tracking_after_landing, git_relevant_planted, held_by, land_lock_path,
+    record_already_landed, recorded_branch, ref_commit, take_land_lock, track_branch, tracked_ref,
+    try_land_lock,
 };
 use super::launch::settle_work;
 use super::report::read_validated;
@@ -992,6 +993,15 @@ fn tend_contained(
     .success
     {
         return false;
+    }
+    match held_by(project, &target) {
+        Ok(None) => {}
+        // The end of the rebase or bisect decides where the branch goes.
+        Ok(Some(_)) => return false,
+        Err(why) => {
+            report.warnings.push(format!("{id}: {why}"));
+            return true;
+        }
     }
     let Some(lock) = try_land_lock(&view.run_dir, id) else {
         return true;
@@ -2115,7 +2125,7 @@ mod tests {
         );
     }
 
-    use crate::oneoff::testing::{World, RUN};
+    use crate::oneoff::testing::{self, World, RUN};
 
     #[test]
     fn a_git_that_fails_ages_nothing_out() {
@@ -2136,5 +2146,24 @@ mod tests {
         fs::write(&config, good).unwrap();
         assert!(world.dir(RUN).is_dir(), "{report:?}");
         assert_eq!(report.aged_out, 0);
+    }
+
+    #[test]
+    fn a_target_that_a_rebase_holds_is_no_proof_of_a_landing() {
+        let world = World::new();
+        let (work, head) = world.finished_run(RUN);
+        testing::git(&world.project, &["merge", "-q", "--ff-only", &head]);
+        let stopped = testing::try_git(
+            &world.project,
+            &["rebase", "-q", "--exec", "false", "HEAD~1"],
+        );
+        assert!(!stopped.success, "the rebase stops at the failing command");
+        let report = recycle_project(&world.project);
+        assert_eq!(report.already_landed, 0, "{report:?}");
+        assert_eq!(world.tracked(RUN), Some(head));
+        assert!(work.is_dir());
+        testing::git(&world.project, &["rebase", "--abort"]);
+        assert_eq!(recycle_project(&world.project).already_landed, 1);
+        assert!(!work.exists());
     }
 }
