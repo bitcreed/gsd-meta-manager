@@ -1204,13 +1204,13 @@ mod tests {
             "an index git cannot read",
             "gave no clear answer",
             |_, w| {
-                fs::write(w.join(".git/index"), "garbage").unwrap();
+                fs::write(w.join(".git/index"), "DIRC garbage").unwrap();
             },
         ),
         ("a directory nobody can read", "could not read", |_, w| {
-            ignored_build(w, "locked/x");
+            ignored_build(w, "node_modules/x");
             let none = fs::Permissions::from_mode(0o000);
-            fs::set_permissions(w.join("build/locked"), none).unwrap();
+            fs::set_permissions(w.join("build/node_modules"), none).unwrap();
         }),
     ];
 
