@@ -196,6 +196,9 @@ pub fn launcher_markers_for(
         .collect()
 }
 
+/// The category of a status from STATE.md: one of gsd-core's canonical values
+/// (`STATUS_LIFECYCLE_ENUM`) or free text. The checks go from the most to the least
+/// important one, because free text can name several.
 pub fn classify_status(status: &str) -> StatusCategory {
     // ADR-2207 status vocabulary takes precedence over the generic keyword
     // matching below. Milestone-terminal statuses are truly Complete; the
@@ -209,15 +212,26 @@ pub fn classify_status(status: &str) -> StatusCategory {
         return StatusCategory::Idle;
     }
     let s = status.to_lowercase();
-    if s.contains("executing") || s.contains("active") || s.contains("in progress") {
-        StatusCategory::Active
-    } else if s.contains("blocked") {
+    // For what is also part of a word that says the opposite: `unblocked`, `inactive`.
+    let has_word = |word: &str| s.split(|c: char| !c.is_alphanumeric()).any(|w| w == word);
+    if has_word("blocked") {
         StatusCategory::Blocked
-    } else if s.contains("ready for verification") || s.contains("verifying") {
+    } else if has_word("paused") {
+        // Before the rest, which can name what was paused.
+        StatusCategory::Idle
+    } else if s.contains("executing") || has_word("active") || s.contains("in progress") {
+        StatusCategory::Active
+    } else if has_word("discussing")
+        || s.contains("human_needed")
+        || s.contains("human needed")
+        || s.contains("ready for verification")
+        || s.contains("verifying")
+    {
         // gsd-core's awaiting-verification status, in both forms: the upstream
         // body wording (`Phase complete — ready for verification`) and the
         // normalized frontmatter token (`verifying`). Neither may fall through
-        // to the `complete` branch below (or to Unknown). Ranks below
+        // to the `complete` branch below (or to Unknown). The same goes for a
+        // discussion and for a verification that waits for a human. Ranks below
         // Active/Blocked and above Complete (upstream: "verif outranks
         // complete"). Idle = a user step is next, as for `ready to plan`.
         StatusCategory::Idle
@@ -3297,6 +3311,7 @@ impl App {
             Action::CreateProjectResult {
                 alias,
                 path,
+                selected,
                 success,
                 error,
             } => {
@@ -3308,6 +3323,14 @@ impl App {
                     // meanwhile is kept. `.planning/` may not exist yet; the watcher
                     // reports it when it appears.
                     const REGISTER: Job = Job::write("register created project");
+                    // The hooks of a creation can run for minutes. A cursor that moves
+                    // by then lets the next key act on a project the user never chose
+                    // (`AppContext::pin_selection_to_alias`).
+                    let still_there = move |ctx: &AppContext| {
+                        selected.is_none() || ctx.selected_alias() == selected
+                    };
+                    let untouched = self.top_screen_name() == "normal" && still_there(&self.ctx);
+                    let screens = self.ctx.background.screen_changes();
                     let action = self.ctx.update_registry(
                         REGISTER,
                         move |config| {
@@ -3320,9 +3343,12 @@ impl App {
                                 std::time::Instant::now(),
                             ));
                             ctx.recompute_filtered_aliases();
-                            if let Some(pos) = ctx.filtered_aliases.iter().position(|a| *a == name)
-                            {
-                                ctx.table_state.select(Some(pos));
+                            let row = ctx.filtered_aliases.iter().position(|a| *a == name);
+                            let stayed = untouched
+                                && ctx.background.screen_changes() == screens
+                                && still_there(ctx);
+                            if let (Some(row), true) = (row, stayed) {
+                                ctx.table_state.select(Some(row));
                             }
                             ScreenAction::None
                         },
@@ -7538,6 +7564,7 @@ mod tests {
         app.update(Action::CreateProjectResult {
             alias: registry::Alias::new("demo").unwrap(),
             path: PathBuf::from("/tmp/demo"),
+            selected: None,
             success: false,
             error: Some("Pre-create hook failed: exit status: 3: exit 3".to_string()),
         });
@@ -12663,6 +12690,96 @@ mod tests {
                 app.edit_sessions[&temp].then_launch, then_launch,
                 "{run_id}"
             );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Answers that come when the user has moved on
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_created_project_is_selected_only_where_it_was_asked_for() {
+        type Step = fn(&mut App);
+        let nothing: Step = |_| {};
+        let down: Step = |app| press(app, KeyCode::Char('j'));
+        let open: Step = |app| press(app, KeyCode::Enter);
+        let help: Step = |app| press(app, KeyCode::Char('?'));
+        let two: &[(&str, &str)] = &[("a", "2026-01-01"), ("b", "2026-01-01")];
+        // What the user does while the project is created, and while it is registered.
+        for (case, rows, creating, registering, selected) in [
+            ("nothing", two, nothing, nothing, "new"),
+            ("an empty registry", &[][..], nothing, nothing, "new"),
+            ("another row", two, down, nothing, "b"),
+            ("another row, late", two, nothing, down, "b"),
+            ("a project view", two, open, nothing, "a"),
+            ("a screen, late", two, nothing, help, "a"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = App::new(seed_registry(dir.path(), rows)).unwrap();
+            let mut rx = connect(&mut app);
+            let path = dir.path().join("new");
+            std::fs::create_dir_all(&path).unwrap();
+            let asked_at = app.ctx.selected_alias();
+            creating(&mut app);
+            app.update(Action::CreateProjectResult {
+                alias: registry::Alias::new("new").unwrap(),
+                path,
+                selected: asked_at,
+                success: true,
+                error: None,
+            });
+            registering(&mut app);
+            update_until(&mut app, &mut rx, |app| {
+                app.ctx.config.projects.contains_key("new")
+            })
+            .await;
+            assert_eq!(
+                app.ctx.selected_alias().as_deref(),
+                Some(selected),
+                "{case}"
+            );
+            assert_eq!(status_text(&app), "Created project \"new\"", "{case}");
+        }
+    }
+
+    #[test]
+    fn classify_status_knows_every_canonical_status() {
+        for (status, category) in [
+            // gsd-core's STATUS_LIFECYCLE_ENUM.
+            ("unknown", StatusCategory::Unknown),
+            ("paused", StatusCategory::Idle),
+            ("executing", StatusCategory::Active),
+            ("planning", StatusCategory::Idle),
+            ("discussing", StatusCategory::Idle),
+            ("verifying", StatusCategory::Idle),
+            ("completed", StatusCategory::Complete),
+            ("human_needed", StatusCategory::Idle),
+            ("Human needed: phase 4 complete", StatusCategory::Idle),
+            ("Paused after phase 3 complete", StatusCategory::Idle),
+        ] {
+            assert_eq!(classify_status(status), category, "{status}");
+        }
+    }
+
+    #[test]
+    fn blocked_and_active_are_matched_as_words() {
+        for (status, category) in [
+            (
+                "Blocked: active phase needs a decision",
+                StatusCategory::Blocked,
+            ),
+            (
+                "Executing phase 4 (blocked on API key)",
+                StatusCategory::Blocked,
+            ),
+            (
+                "Executing phase 5, phase 4 unblocked",
+                StatusCategory::Active,
+            ),
+            ("active", StatusCategory::Active),
+            ("inactive", StatusCategory::Unknown),
+        ] {
+            assert_eq!(classify_status(status), category, "{status}");
         }
     }
 }

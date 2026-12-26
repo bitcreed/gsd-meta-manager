@@ -246,6 +246,7 @@ impl CreateProjectScreen {
         match self.popup.on_key(code) {
             ConfirmOutcome::Confirm => {
                 let config = ctx.config.clone();
+                let selected = ctx.selected_alias();
                 let status = format!("Creating project \"{}\"...", alias.as_str());
 
                 if let Some(tx) = ctx.event_tx.clone() {
@@ -258,6 +259,7 @@ impl CreateProjectScreen {
                         let _ = tx.send(Action::CreateProjectResult {
                             alias,
                             path,
+                            selected,
                             success,
                             error,
                         });
@@ -480,9 +482,17 @@ mod tests {
         ctx.config.preferences.hooks.pre_create = Some("exit 3".to_string());
         let act = screen.handle_key(KeyCode::Enter, KeyModifiers::NONE, &mut ctx);
         assert!(matches!(act, ScreenAction::Pop));
-        let Some(Action::CreateProjectResult { success, error, .. }) = rx.recv().await else {
+        let Some(Action::CreateProjectResult {
+            selected,
+            success,
+            error,
+            ..
+        }) = rx.recv().await
+        else {
             panic!("no result of the creation");
         };
+        assert!(selected.is_some());
+        assert_eq!(selected, ctx.selected_alias());
         assert!(!success);
         assert_eq!(
             error.as_deref(),
