@@ -5,7 +5,8 @@
 //! `allowPreamble` option: the block opens only at the first byte (one byte order mark
 //! is tolerated) with a line that is exactly `---`, and closes at the first line that
 //! is `---` plus blanks. A line of four or more dashes closes a block that has no such
-//! line.
+//! line. The reader of STATE.md accepts more opening lines than [`locate`] and shares the
+//! closing rule, [`scan`].
 
 use serde_yml::Value;
 
@@ -36,7 +37,12 @@ pub(super) fn locate(text: &str) -> Option<Fence> {
     } else {
         return None;
     };
-    let open_end = start + open_len;
+    Some(scan(text, start + open_len))
+}
+
+/// The block of `text` whose first line starts at `open_end`, right behind the opening
+/// line. For a caller that has accepted the opening line itself.
+pub(super) fn scan(text: &str, open_end: usize) -> Fence {
     let bytes = text.as_bytes();
     let strict = |line: &str| line.strip_prefix("---").is_some_and(only_blanks);
     let lenient = |line: &str| {
@@ -51,11 +57,11 @@ pub(super) fn locate(text: &str) -> Option<Fence> {
                 body_end -= 1;
             }
         }
-        Some(Fence {
+        Fence {
             body: open_end..body_end,
             closed: true,
             after,
-        })
+        }
     };
     let mut lenient_at: Option<(usize, usize)> = None;
     let mut line_start = open_end;
@@ -82,14 +88,14 @@ pub(super) fn locate(text: &str) -> Option<Fence> {
     if let Some((line_start, next)) = lenient_at {
         return closed_at(line_start, next);
     }
-    Some(Fence {
+    Fence {
         body: open_end..text.len(),
         closed: false,
         after: text.len(),
-    })
+    }
 }
 
-fn only_blanks(rest: &str) -> bool {
+pub(super) fn only_blanks(rest: &str) -> bool {
     rest.chars().all(|c| c == ' ' || c == '\t')
 }
 

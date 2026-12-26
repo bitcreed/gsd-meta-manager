@@ -2061,6 +2061,18 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_behind_the_opening_line_of_state_md_costs_neither_status_nor_pause() {
+        let td = make_planning(&[(
+            "STATE.md",
+            "--- \nstatus: executing\npaused_at: \"2026-01-01T00:00:00Z\"\n---\n# State\n",
+        )]);
+        let state = parse_project_state(&td.path().join(".planning"));
+        assert_eq!(state.status, "executing");
+        assert!(state.pause_recorded);
+        assert!(!state.state_md_unreadable);
+    }
+
+    #[test]
     fn stale_handoff_json_timestamp_older_than_state_is_not_paused() {
         let td = make_planning(&[
             (
