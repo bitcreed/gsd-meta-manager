@@ -18,8 +18,8 @@
 //!    the reserved namespace of Phase 19 ([`DEFAULT_NAMESPACE_ROOT`]). No `--force`,
 //!    no `+`, and the destination is checked with [`classify_push_ref`] first.
 //! 3. **Scanned.** Two SAFE-03 credential scans run in the mirror: one over the full
-//!    tree of the tip, one over every commit and blob the push adds ([`history`]),
-//!    since a push sends those too. What it adds is what the remote does not have,
+//!    tree of the tip, one over every commit, blob and file name the push adds
+//!    ([`history`]), since a push sends those too. What it adds is what the remote does not have,
 //!    whoever committed it and in whichever run, so the remote is asked for its
 //!    branches and tags first ([`remote`]). When it cannot be asked, nothing is pushed.
 //!    From the remote is fetched only what makes the scan shorter, and a fetch that does
@@ -1013,13 +1013,23 @@ impl NotScanned {
 pub(crate) struct SecretFound {
     /// Findings in the files of the tip.
     pub in_tip: usize,
-    /// Findings in the commits and blobs the push would add.
+    /// Findings in the commits, blobs and file names the push would add.
     pub in_commits: usize,
     /// The branches and tags of the remote that the scan of the commits had to do
     /// without, because they could not be fetched.
     pub not_fetched: usize,
     /// Both scan reports (they cannot hold a secret).
     pub rendered: String,
+}
+
+/// `report` with every path in it fit to be shown ([`history::path_for_report`]).
+fn with_paths_for_report(report: &ScanReport) -> ScanReport {
+    let mut fit = report.clone();
+    let findings = fit.findings.iter_mut().map(|finding| &mut finding.path);
+    for path in findings.chain(fit.skipped.iter_mut().map(|(path, _)| path)) {
+        *path = history::path_for_report(&path.to_string_lossy()).into();
+    }
+    fit
 }
 
 impl SecretFound {
@@ -1030,7 +1040,7 @@ impl SecretFound {
             not_fetched,
             rendered: format!(
                 "{}{}",
-                tip.render(),
+                with_paths_for_report(tip).render(),
                 commits.render_as("commit credential scan", "objects")
             ),
         }
@@ -2133,6 +2143,39 @@ mod tests {
         };
         assert!(!found(1, 0).refusal().contains("rewrite"));
         assert!(found(0, 1).refusal().contains("rewrite the run's branch"));
+    }
+
+    #[test]
+    fn a_report_shows_paths_without_the_credentials_in_them() {
+        let token = format!("ghp_{}", "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345");
+        let finding = |path: &str, line, rule| crate::envelope::scan::Finding {
+            path: path.into(),
+            line,
+            rule,
+        };
+        let mut tip = ScanReport::default();
+        tip.findings = vec![
+            finding("docs/a-home-page.png", 7, "aws"),
+            finding("src/API_KEY", 12, "env"),
+            finding(&format!("cache-{token}/x.txt"), 3, "gh"),
+        ];
+        let binary = crate::envelope::scan::SkipReason::Binary;
+        tip.skip(format!("{token}.bin").into(), binary);
+        let found = SecretFound::of(&tip, &ScanReport::default(), 0);
+        for line in [
+            "    docs/a-home-page.png:7  rule=aws\n",
+            "    src/API_KEY:12  rule=env\n",
+            "    cache-[REDACTED:credential]/x.txt:3  rule=gh\n",
+            "    [REDACTED:credential].bin  binary",
+        ] {
+            assert!(
+                found.rendered.contains(line),
+                "{line:?}: {}",
+                found.rendered
+            );
+        }
+        assert!(!found.rendered.contains(&token));
+        assert_eq!((found.in_tip, found.in_commits), (3, 0));
     }
 
     #[test]

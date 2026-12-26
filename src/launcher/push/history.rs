@@ -4,13 +4,16 @@
 //! The tip scan of [`super::push_tip`] reads the final tree. A push also sends the
 //! commits before it, so a credential that a later commit removed again would leave
 //! with them. This scan lists every object reachable from the tip that the remote does
-//! not have, and runs the same matcher over each whole object.
+//! not have, and runs the same matcher over each whole object, and over the path of every
+//! file those commits add.
 //!
 //! * What the remote has is what it named in this push and the mirror holds
 //!   ([`super::remote`]), given by commit id. Nothing else narrows the scan, no ref of
 //!   the mirror either, so it does not matter who made a commit, or in which run.
 //! * It reads the launcher-owned mirror only, never the checkout, with the host's git
 //!   configuration off.
+//! * Paths are stored in trees, which are not read themselves. A name counts as added when
+//!   no parent of the commit has it, also for a content the remote has.
 //! * It matches whole objects, never diff text: the prefix of each diff line would
 //!   break the rule for a key that spans lines.
 //! * An object it declines to read is counted in the report. A git call that fails is
@@ -26,6 +29,7 @@ use std::time::Duration;
 
 use super::{git_mirror_files, git_mirror_only, is_hex_sha, GitRun, GIT_FETCH, GIT_QUICK};
 use crate::envelope::scan::{printable, scan_object, ScanLimits, ScanReport, SkipReason};
+use crate::journal::redact::credential_alternation;
 
 /// How many blobs with a finding get their commit looked up. Each lookup walks the
 /// added commits once more; past this the blob id has to do.
@@ -39,7 +43,7 @@ struct Picked {
     id: String,
     is_commit: bool,
     size: u64,
-    /// The path the listing gave a blob, printable.
+    /// The path the listing gave a blob, fit for a report ([`path_for_report`]).
     path: String,
 }
 
@@ -66,13 +70,21 @@ impl Picked {
     }
 }
 
+/// `path` as a report may show it: without what the credential rules match in it, and
+/// printable. The replacement comes first and on the path alone, because in the text around
+/// it a rule could take an ordinary name for a part of a credential.
+pub(super) fn path_for_report(path: &str) -> String {
+    printable(&credential_alternation().replace_all(path, "[REDACTED:credential]"))
+}
+
 fn label(id: &str, what: &str) -> PathBuf {
     let short: String = id.chars().take(SHORT_ID_CHARS).collect();
     PathBuf::from(format!("{short}:{what}"))
 }
 
 /// Scan every commit and blob reachable from `tip` that is not reachable from one of
-/// `known`: ids the remote named and the mirror holds.
+/// `known`, and the paths these commits add. `known` are ids the remote named and the
+/// mirror holds.
 ///
 /// `own_work_after` only sets the order: what was added after that commit is read before
 /// the older history, so the budget goes to it first. A commit the mirror does not have
@@ -102,6 +114,7 @@ pub(super) fn scan_commits(
     plan.pick(listed, false, &mut report)?;
     let hits = read_objects(mirror, &plan.picked, temp_dir, &mut report)?;
     name_the_commits(mirror, &added, &hits, temp_dir, &mut report);
+    scan_names(mirror, &added, temp_dir, &mut report)?;
     report.sort();
     Ok(report)
 }
@@ -238,7 +251,7 @@ impl Plan {
                 id: id.to_owned(),
                 is_commit,
                 size,
-                path: printable(fields.next().unwrap_or_default()),
+                path: path_for_report(fields.next().unwrap_or_default()),
             };
             match self.limits.declines(self.planned, size) {
                 Some(reason) => report.skip(object.label(), reason),
@@ -355,6 +368,99 @@ fn name_the_commits(
             finding.path = label(&commit, &blob.path);
         }
     }
+}
+
+/// What precedes the commit id in the list of added names. No path in a commit begins with
+/// a slash.
+const COMMIT_MARK: &[u8] = b"//";
+
+/// Match the path of every file the commits of `range` add. A finding names the oldest of
+/// these commits that added the path.
+///
+/// For a merge (`-c`) that is a path none of its parents has: what came in from one of them
+/// is listed there, or the remote has it. Without `--no-renames` a new name for an old
+/// content would be left out.
+fn scan_names(
+    mirror: &Path,
+    range: &[String],
+    temp_dir: &Path,
+    report: &mut ScanReport,
+) -> Result<(), String> {
+    let listed = run_into_temp(
+        mirror,
+        &[
+            "log",
+            "--stdin",
+            "--topo-order",
+            "--reverse",
+            "-c",
+            "--root",
+            "--no-renames",
+            "--diff-filter=A",
+            "--name-only",
+            "-z",
+            "--format=//%H",
+        ],
+        Some(lines_file(temp_dir, range)?),
+        temp_dir,
+        "list the added names",
+    )?;
+    match_names(BufReader::new(listed), report)
+}
+
+/// [`scan_names`] on the output of git: for each commit [`COMMIT_MARK`] and its id, then
+/// the paths it adds, each entry ending in NUL.
+fn match_names(mut reader: impl BufRead, report: &mut ScanReport) -> Result<(), String> {
+    let unknown = || "the list of added names has an unknown entry".to_owned();
+    // Of its own, because a name is not an object that was read.
+    let mut names = ScanReport::default();
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut commit: Option<String> = None;
+    let mut after_commit = false;
+    let mut entry = Vec::new();
+    loop {
+        entry.clear();
+        let read = reader
+            .read_until(0, &mut entry)
+            .map_err(|e| format!("read the list of added names: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        let mut name = entry.strip_suffix(b"\0").ok_or_else(unknown)?;
+        if let Some(id) = name.strip_prefix(COMMIT_MARK) {
+            let id = String::from_utf8_lossy(id).into_owned();
+            if !is_hex_sha(&id) {
+                return Err(unknown());
+            }
+            commit = Some(id);
+            after_commit = true;
+            continue;
+        }
+        let commit = commit.as_deref().ok_or_else(unknown)?;
+        // git sets the names off from the commit: with a line feed before the first one, for
+        // a merge with an empty entry.
+        if std::mem::take(&mut after_commit) {
+            if name.is_empty() {
+                continue;
+            }
+            name = name.strip_prefix(b"\n").unwrap_or(name);
+        }
+        if name.is_empty() {
+            return Err(unknown());
+        }
+        if seen.insert(name.to_vec()) {
+            let shown = path_for_report(&String::from_utf8_lossy(name));
+            let label = label(commit, &format!("(file name) {shown}"));
+            scan_object(&mut names, label, name);
+        }
+    }
+    report
+        .findings
+        .extend(names.findings.into_iter().map(|mut finding| {
+            finding.line = 0;
+            finding
+        }));
+    Ok(())
 }
 
 /// The last line of `file`, `None` when it is empty or cannot be read to its end.
@@ -712,6 +818,139 @@ mod tests {
         for part in ["", "0123", "0123456789", "0123456789x"] {
             let err = read(part).expect_err(part);
             assert!(err.contains("returned only a part of"), "{part:?}: {err}");
+        }
+    }
+
+    /// The label of a finding in the name `shown`, added by `commit`.
+    fn name_label(commit: &str, shown: &str) -> String {
+        format!("{}:(file name) {shown}", &commit[..12])
+    }
+
+    const HIDDEN: &str = "[REDACTED:credential]";
+
+    #[test]
+    fn a_credential_in_an_added_name_is_found_where_no_content_is_new() {
+        let repo = Repo::new();
+        let base = repo.commit("base", &[("old", b"known\n"), ("empty", b"")]);
+        repo.remote_has(&base);
+
+        let renamed = format!("renamed-{}", token());
+        repo.git(&["mv", "old", &renamed]);
+        let renaming = repo.commit("rename", &[]);
+        let empty = repo.commit("empty", &[(&format!("empty-{}", token()), b"")]);
+        let folder = format!("folder-{}", token());
+        fs::create_dir(repo.0.path().join(&folder)).expect("folder");
+        let nested = repo.commit("folder", &[(&format!("{folder}/plain"), b"")]);
+        let gone = format!("gone-{}", token());
+        let adding = repo.commit("add", &[(&gone, b"")]);
+        repo.git(&["rm", "--quiet", &gone]);
+        repo.commit("remove", &[]);
+        // Added once more: the finding stays with the first commit.
+        let tip = repo.commit("again", &[(&gone, b"")]);
+
+        let report = repo.scan(&tip, ScanLimits::default());
+        let mut expected = [
+            name_label(&renaming, &format!("renamed-{HIDDEN}")),
+            name_label(&empty, &format!("empty-{HIDDEN}")),
+            name_label(&nested, &format!("folder-{HIDDEN}/plain")),
+            name_label(&adding, &format!("gone-{HIDDEN}")),
+        ];
+        expected.sort();
+        assert_eq!(labels(&report), expected);
+        assert!(report
+            .findings
+            .iter()
+            .all(|f| (f.rule, f.line) == ("gh", 0)));
+        assert_eq!(
+            report.files_scanned, 6,
+            "six commits, and no name is a file"
+        );
+        assert!(!report
+            .render_as("commit credential scan", "objects")
+            .contains(&token()));
+    }
+
+    #[test]
+    fn a_merge_counts_only_with_the_names_it_adds_itself() {
+        let repo = Repo::new();
+        repo.commit("base", &[("base", b"")]);
+        repo.git(&["checkout", "--quiet", "-b", "theirs"]);
+        let known = format!("known-{}", token());
+        let theirs = repo.commit("theirs", &[(&known, b"")]);
+        repo.git(&["checkout", "--quiet", "work"]);
+        repo.commit("ours", &[("ours", b"")]);
+        repo.git(&["merge", "--quiet", "--no-commit", "theirs"]);
+        let merge = repo.commit("merge", &[(&format!("evil-{}", token()), b"")]);
+        let evil = name_label(&merge, &format!("evil-{HIDDEN}"));
+
+        let mut both = [
+            evil.clone(),
+            name_label(&theirs, &format!("known-{HIDDEN}")),
+        ];
+        both.sort();
+        assert_eq!(labels(&repo.scan(&merge, ScanLimits::default())), both);
+        repo.remote_has(&theirs);
+        assert_eq!(labels(&repo.scan(&merge, ScanLimits::default())), [evil]);
+    }
+
+    #[test]
+    fn known_and_ordinary_names_are_no_finding() {
+        let repo = Repo::new();
+        let known = format!("known-{}", token());
+        let base = repo.commit("base", &[(&known, b"one\n")]);
+        repo.remote_has(&base);
+        fs::create_dir(repo.0.path().join("a home-page")).expect("folder");
+        let tip = repo.commit(
+            "work",
+            &[
+                (&known, b"two\n"),
+                ("id_rsa", b""),
+                ("token.rs", b""),
+                ("api_key.rs", b""),
+                ("bearer-authentication.md", b""),
+                ("task-list-with-a-long-name.md", b""),
+                ("a home-page/\u{fc}ber uns.html", b""),
+                ("\nline", b""),
+            ],
+        );
+        let report = repo.scan(&tip, ScanLimits::default());
+        assert!(report.is_clean(), "{:?}", labels(&report));
+    }
+
+    #[test]
+    fn a_name_and_a_content_with_a_credential_are_two_findings_without_it() {
+        let repo = Repo::new();
+        let base = repo.commit("base", &[]);
+        repo.remote_has(&base);
+        let name = format!("{}.pem", token());
+        let tip = repo.commit("work", &[(&name, key().as_bytes())]);
+        let report = repo.scan(&tip, ScanLimits::default());
+        let shown = format!("{HIDDEN}.pem");
+        assert_eq!(
+            labels(&report),
+            [name_label(&tip, &shown), format!("{}:{shown}", &tip[..12])]
+        );
+    }
+
+    #[test]
+    fn a_list_of_names_that_is_not_understood_is_an_error() {
+        let id = "a".repeat(40);
+        let read = |list: &str| match_names(list.as_bytes(), &mut ScanReport::default());
+        for good in [
+            String::new(),
+            format!("//{id}\0"),
+            format!("//{id}\0\none\0two\0//{id}\0\0three\0"),
+        ] {
+            assert_eq!(read(&good), Ok(()), "{good:?}");
+        }
+        for bad in [
+            "one\0".to_owned(),
+            "//main\0".to_owned(),
+            format!("//{id}"),
+            format!("//{id}\0\none"),
+            format!("//{id}\0\none\0\0two\0"),
+        ] {
+            assert!(read(&bad).is_err(), "{bad:?}");
         }
     }
 

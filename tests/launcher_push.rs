@@ -2055,3 +2055,40 @@ fn a_long_history_the_remote_has_is_not_scanned_again() {
         stderr(&launched)
     );
 }
+
+#[test]
+fn a_credential_in_a_file_name_is_refused_and_not_repeated() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    // Assembled here so this file does not itself hold a token shape.
+    let token = format!("ghp_{}", "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345");
+    fx.write_scenario(&COMMIT_AND_END.replace("feature.txt", &format!("cache-{token}.txt")));
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert_eq!(origin.refs(), "", "nothing reached the remote");
+    let state = fx.state_json();
+    assert_eq!(state["status"], "parked", "{state}");
+    assert_eq!(
+        state["status_reason"], "push-refused:secret_detected",
+        "{state}"
+    );
+
+    let push = run_push(&fx);
+    assert_eq!(push.status.code(), Some(1), "{}", stdout(&push));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    let label = format!("{}:(file name) cache-[REDACTED:credential].txt", &tip[..12]);
+    let said = stderr(&push);
+    assert!(said.contains(&label), "commit and place are named: {said}");
+    for (name, text) in [
+        ("launch stdout", stdout(&launched)),
+        ("launch stderr", stderr(&launched)),
+        ("push stdout", stdout(&push)),
+        ("push stderr", stderr(&push)),
+        ("LOG.md", fx.log()),
+        ("state.json", fx.run_file("state.json")),
+    ] {
+        assert!(!text.contains(&token), "{name} holds the token");
+    }
+}
