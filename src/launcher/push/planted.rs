@@ -29,6 +29,9 @@ use sha2::{Digest, Sha256};
 
 use crate::text::render_for_terminal;
 
+#[allow(dead_code)]
+pub(crate) mod plain;
+
 /// Files whose content is hashed (D-21). Paths are relative to the checkout.
 pub const TRACKED_FILES: &[&str] = &[
     ".git/config",
