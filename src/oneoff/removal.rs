@@ -1230,7 +1230,7 @@ fn nothing_uncommitted(tree: &Tree) -> Result<(), String> {
         tree,
         &[
             "status",
-            "--porcelain=v1",
+            "--porcelain=v2",
             "-z",
             "--no-renames",
             "--untracked-files=no",
@@ -1239,15 +1239,7 @@ fn nothing_uncommitted(tree: &Tree) -> Result<(), String> {
     )?;
     refuse_files(&status_names(&changed), "uncommitted change(s)", place)?;
 
-    let listed = read_tree(
-        tree,
-        &[
-            "ls-files",
-            "--others",
-            "--exclude-per-directory=.gitignore",
-            "-z",
-        ],
-    )?;
+    let listed = list_files(tree, &["--others", "--exclude-per-directory=.gitignore"])?;
     refuse_files(&own_names(tree, &listed), "untracked file(s)", place)?;
 
     // A lowercase letter is an entry assumed unchanged, `S` one kept out of the working tree.
@@ -1258,12 +1250,10 @@ fn nothing_uncommitted(tree: &Tree) -> Result<(), String> {
         .collect();
     refuse_files(&hidden, "file(s) whose changes git was told to skip", place)?;
 
-    let planning = read_tree(
+    let planning = list_files(
         tree,
         &[
-            "ls-files",
             "--others",
-            "-z",
             "--",
             ":(glob)**/.planning",
             ":(glob)**/.planning/**",
@@ -1277,10 +1267,22 @@ fn nothing_uncommitted(tree: &Tree) -> Result<(), String> {
 /// The names in a listing of `tree` that are not in one of the clone's worktrees below it:
 /// git does not see that these are worktrees while the clone is set aside, and their own
 /// listings have those files.
-fn own_names<'a>(tree: &Tree, listing: &'a str) -> Vec<&'a str> {
-    fields(listing)
+fn own_names<'a>(tree: &Tree, listing: &'a [String]) -> Vec<&'a str> {
+    listing
+        .iter()
+        .map(String::as_str)
         .filter(|name| !tree.has_worktree_at(&tree.path.join(name)))
         .collect()
+}
+
+/// The names `git ls-files <args>` lists in `tree`. `-t` puts a letter and a blank before
+/// each: the answer of a git call is trimmed, and without them a name that begins with a
+/// blank would come first in it and lose that, or be gone when it is nothing but blanks.
+fn list_files(tree: &Tree, args: &[&str]) -> Result<Vec<String>, String> {
+    let listed = read_tree(tree, &[&["ls-files", "-t", "-z"], args].concat())?;
+    let name = |field: &str| Some(field.split_once(' ')?.1.to_owned());
+    let names = fields(&listed).map(name).collect::<Option<_>>();
+    names.ok_or_else(|| format!("the files of {} could not be listed", tree.place))
 }
 
 /// Whether `name`, read from git, is not what the file or ref is called: git's answers are
@@ -1294,13 +1296,21 @@ pub(super) fn fields(text: &str) -> impl Iterator<Item = &str> {
     text.split('\0').filter(|field| !field.is_empty())
 }
 
-/// The paths of `git status --porcelain=v1 -z` output whose leading blank may be gone.
+/// The paths of `git status --porcelain=v2 -z` output without renames. Every entry begins
+/// with its kind, so trimming the answer takes nothing from a name. One of another form is
+/// named as it is.
 fn status_names(text: &str) -> Vec<&str> {
+    let name = |entry: &'_ str| -> Option<usize> {
+        let fields_before = match entry.split_once(' ')?.0 {
+            "1" => 8,
+            "u" => 10,
+            _ => return None,
+        };
+        let blank = entry.match_indices(' ').nth(fields_before - 1)?.0;
+        Some(blank + 1)
+    };
     fields(text)
-        .map(|entry| match entry.as_bytes().get(2) {
-            Some(b' ') => &entry[3..],
-            _ => entry.get(2..).unwrap_or(entry),
-        })
+        .map(|entry| &entry[name(entry).unwrap_or(0)..])
         .collect()
 }
 
@@ -1318,7 +1328,11 @@ pub(super) fn some_of(names: &[&str]) -> String {
     let mut shown: Vec<String> = names
         .iter()
         .take(NAMED)
-        .map(|name| clean_text(name, 100))
+        .map(|name| match clean_text(name, 100) {
+            // Without quotes a blank at either end could not be seen.
+            shown if name.trim() != *name => format!("\"{shown}\""),
+            shown => shown,
+        })
         .collect();
     if names.len() > NAMED {
         shown.push(format!("+{} more", names.len() - NAMED));
@@ -1332,18 +1346,21 @@ pub(super) fn some_of(names: &[&str]) -> String {
 fn refuse_private_ignores(tree: &Tree) -> Result<(), String> {
     let place = &tree.place;
     const IGNORES: &str = ":(glob)**/.gitignore";
-    let private = read_tree(tree, &["ls-files", "--others", "-z", "--", IGNORES])?;
+    let private = list_files(tree, &["--others", "--", IGNORES])?;
     let mut pending = own_names(tree, &private);
     if pending.is_empty() {
         return Ok(());
     }
-    let tracked = read_tree(tree, &["ls-files", "-z", "--", IGNORES])?;
-    let committed: HashSet<&str> = fields(&tracked).collect();
+    let tracked = list_files(tree, &["--", IGNORES])?;
+    let committed: HashSet<&str> = tracked.iter().map(String::as_str).collect();
     // From the top down, so that one answer covers everything inside a build directory.
     for depth in 1.. {
         let ancestor = |file: &str| -> Option<String> {
             let end = file.match_indices('/').nth(depth - 1)?.0;
-            Some(file[..end].to_owned())
+            let dir = &file[..end];
+            // A name that the answer would not give back as it is cannot be asked about.
+            let is_whole = !is_garbled(dir) && dir.split('/').all(|part| part.trim() == part);
+            is_whole.then(|| dir.to_owned())
         };
         let dirs: BTreeSet<String> = pending.iter().filter_map(|file| ancestor(file)).collect();
         if dirs.is_empty() {
@@ -1739,6 +1756,47 @@ mod tests {
                 }
             },
         ),
+        (
+            "a file with a blank name",
+            "1 untracked file(s) in the clone: \" \"",
+            |_, w| {
+                put(w, " ", "x\n");
+            },
+        ),
+        (
+            "files with blanks at the ends of their names",
+            "3 untracked file(s) in the clone: \" x\", \"x \", y z",
+            |_, w| {
+                for name in ["x ", " x", "y\nz"] {
+                    put(w, name, "x\n");
+                }
+            },
+        ),
+        (
+            "a file with a blank name in a worktree",
+            "1 untracked file(s) in the clone's worktree wt: \" \"",
+            |_, w| {
+                add_worktree(w, &w.join("build/wt"));
+                put(w, "build/wt/ ", "x\n");
+            },
+        ),
+        (
+            "an edit of a file whose name ends with a blank",
+            "2 uncommitted change(s) in the clone: \" a\", \"b \"",
+            |_, w| {
+                for name in [" a", "b "] {
+                    put(w, name, "x\n");
+                    git(w, &["add", "--", name]);
+                }
+            },
+        ),
+        (
+            "a private .gitignore in a folder with a blank name",
+            "1 uncommitted .gitignore file(s) in the clone: \" /.gitignore\"",
+            |_, w| {
+                put(w, " /.gitignore", "*\n");
+            },
+        ),
         ("a stash", "not in any branch of the project", |_, w| {
             put(w, "a.txt", "stashed\n");
             git(w, &["stash", "push", "-q"]);
@@ -2129,6 +2187,17 @@ mod tests {
         put(&world.project, ".git/refs/tags/zero", &zero);
         let why = verdict(&world).expect_err("a ref was left out");
         assert!(why.contains("gave no clear answer in the project"), "{why}");
+    }
+
+    #[test]
+    fn a_file_with_a_blank_name_keeps_the_clone_after_the_landing() {
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        put(&work, " ", "x\n");
+        let said = land(&world);
+        assert!(work.join(" ").is_file(), "gone: {said}");
+        let reason = "1 untracked file(s) in the clone: \" \"";
+        assert!(said.contains(reason), "{said}");
     }
 
     // ------------------------------------------------------- rename, then prove, then delete
