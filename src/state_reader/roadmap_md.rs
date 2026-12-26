@@ -2578,6 +2578,12 @@ impl RoadmapMilestone {
         }
     }
 
+    /// Whether the roadmap says which phases this milestone has: a numeric range or at
+    /// least one phase under its heading.
+    pub(super) fn declares_phases(&self) -> bool {
+        (self.first.is_some() && self.last.is_some()) || !self.scoped_phases.is_empty()
+    }
+
     /// Whether this milestone holds `phase_id`, by range or heading scope.
     pub fn contains(&self, phase_id: &str) -> bool {
         self.range_contains(phase_id) || self.scoped_phases.contains(&phase_key(phase_id))
@@ -2634,7 +2640,7 @@ pub(crate) fn live_milestone_index_of(
 ///
 /// A value of several words is never compared by its first token: that token of
 /// `Milestone 2: B` is `Milestone`, which `Milestone 1: A` shares.
-fn label_names_milestone(label: &str, wanted: &str) -> bool {
+pub(super) fn label_names_milestone(label: &str, wanted: &str) -> bool {
     if same_milestone(label, wanted) {
         return true;
     }
@@ -2721,8 +2727,8 @@ fn version_lower(a: &[u64], b: &[u64]) -> bool {
 /// Which milestones are shipped, one flag per milestone — the input to the
 /// Roadmap's collapsed shipped-milestones row (D-A07). Display-only.
 ///
-/// A milestone qualifies only when it declares something: a numeric range or
-/// scoped phases. A heading that only mentions a version, like a coverage
+/// A milestone qualifies only when it declares phases
+/// ([`RoadmapMilestone::declares_phases`]). A heading that only mentions a version, like a coverage
 /// section that ends `(v1.5)`, opens no milestone at all (gsd-core #6149), and
 /// a stray milestone without either is never shipped. Then:
 ///
@@ -2734,14 +2740,11 @@ fn version_lower(a: &[u64], b: &[u64]) -> bool {
 ///    `v0.9 < v0.11 < v0.12` (sentriq: no roadmap milestone is `v0.12`).
 /// 3. Otherwise nothing is.
 pub fn shipped_milestones(ms: &[RoadmapMilestone], state_milestone: &str) -> Vec<bool> {
-    let qualifies = |m: &RoadmapMilestone| {
-        (m.first.is_some() && m.last.is_some()) || !m.scoped_phases.is_empty()
-    };
     if let Some(active) = active_milestone_index(ms, state_milestone) {
         return ms
             .iter()
             .enumerate()
-            .map(|(i, m)| i < active && qualifies(m))
+            .map(|(i, m)| i < active && m.declares_phases())
             .collect();
     }
     let Some(current) = state_milestone
@@ -2754,7 +2757,7 @@ pub fn shipped_milestones(ms: &[RoadmapMilestone], state_milestone: &str) -> Vec
     ms.iter()
         .map(|m| {
             let (short, _) = split_milestone_label(m.label.as_raw_for_logic_only());
-            qualifies(m)
+            m.declares_phases()
                 && version_segments(&short).is_some_and(|own| version_lower(&own, &current))
         })
         .collect()

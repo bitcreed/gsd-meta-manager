@@ -806,6 +806,13 @@ pub fn parse_state_md(content: &str) -> Option<StateFrontmatter> {
     }
 }
 
+/// The `milestone:` of the STATE.md in `planning_dir`, or `None` when the file or its
+/// frontmatter cannot be read. Empty when the frontmatter names none.
+pub(super) fn declared_milestone(planning_dir: &std::path::Path) -> Option<String> {
+    let content = super::disk_status::read_document(planning_dir.join("STATE.md")).ok()?;
+    parse_state_md(&content).map(|frontmatter| frontmatter.milestone)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

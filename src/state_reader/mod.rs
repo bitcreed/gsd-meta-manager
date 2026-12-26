@@ -529,21 +529,58 @@ impl ProjectState {
         }
     }
 
-    /// The project's phase count — see [`PhaseProgress`].
+    /// The phases the project is working on: [`Self::roadmap_entries`] in
+    /// [`Self::in_current_milestone`], so a future milestone's build-phase placeholders
+    /// are left out.
     ///
-    /// Scope: [`Self::roadmap_entries`] in [`Self::in_current_milestone`], so
-    /// a future milestone's build-phase placeholders are not counted. Done:
-    /// [`phase_is_done`], which counts the current phase too, so a finished
-    /// milestone reads n/n rather than n-1/n. When the scope is empty (no
-    /// parsable roadmap phases), the STATE.md / `## Progress` bookkeeping
-    /// answers instead, clamped so done never exceeds total.
-    pub fn phase_progress(&self) -> PhaseProgress {
-        let scope: Vec<&roadmap_md::RoadmapPhase> = self
+    /// A current milestone may have no phase there because the roadmap does not say which
+    /// ones it has. After `--reset-phase-numbers` the range of a shipped milestone then
+    /// holds them, and they would be nobody's work. So the live phases of the shipped
+    /// milestones stand in while one of them is open, without the ones that an archive
+    /// holds: those shipped.
+    pub fn current_milestone_phases(&self) -> Vec<&roadmap_md::RoadmapPhase> {
+        let own: Vec<&roadmap_md::RoadmapPhase> = self
             .roadmap_entries()
             .into_iter()
             .map(|(p, _)| p)
             .filter(|p| self.in_current_milestone(&p.number))
             .collect();
+        if !own.is_empty() {
+            return own;
+        }
+        let active = roadmap_md::active_milestone_index(&self.milestones, &self.milestone);
+        let shipped = roadmap_md::shipped_milestones(&self.milestones, &self.milestone);
+        // Only a phase read from an archive is Complete without a verification.
+        let archived = |p: &roadmap_md::RoadmapPhase| {
+            self.phase_disk_statuses.get(&p.number).is_some_and(|disk| {
+                disk.status == disk_status::DiskStatus::Complete
+                    && disk.verification_status == disk_status::VerificationStatus::Missing
+            })
+        };
+        let stand_in: Vec<&roadmap_md::RoadmapPhase> = self
+            .phases
+            .iter()
+            .filter(|p| !archived(p))
+            .filter(|p| {
+                roadmap_md::live_milestone_index_of(&self.milestones, active, &p.number)
+                    .is_some_and(|at| shipped[at])
+            })
+            .collect();
+        if stand_in.iter().all(|p| p.completed) {
+            return Vec::new();
+        }
+        stand_in
+    }
+
+    /// The project's phase count — see [`PhaseProgress`].
+    ///
+    /// Scope: [`Self::current_milestone_phases`]. Done:
+    /// [`phase_is_done`], which counts the current phase too, so a finished
+    /// milestone reads n/n rather than n-1/n. When the scope is empty (no
+    /// parsable roadmap phases), the STATE.md / `## Progress` bookkeeping
+    /// answers instead, clamped so done never exceeds total.
+    pub fn phase_progress(&self) -> PhaseProgress {
+        let scope = self.current_milestone_phases();
         if scope.is_empty() {
             return PhaseProgress {
                 done: self.completed_phases.min(self.total_phases),
@@ -2535,6 +2572,48 @@ mod tests {
         // Both milestones declare phase 1; the open one is the current one's.
         assert!(state.in_current_milestone("1"));
         assert_eq!(state.phase_progress(), PhaseProgress { done: 0, total: 1 });
+    }
+
+    /// A shipped milestone's range holds the live phases, and the current milestone has
+    /// none of its own.
+    #[test]
+    fn open_phases_in_a_shipped_range_count_while_the_current_milestone_names_none() {
+        let numbers_with = |state_milestone: &str, bullets: &str, phases: &str, dir: &str| {
+            let state_md = format!("---\n{state_milestone}status: executing\n---\n");
+            let roadmap = format!("# Roadmap\n\n## Milestones\n\n{bullets}\n## Phases\n\n{phases}");
+            let td = make_planning(&[("STATE.md", &state_md), ("ROADMAP.md", &roadmap)]);
+            fs::create_dir_all(td.path().join(".planning").join(dir)).unwrap();
+            let state = parse_project_state(&td.path().join(".planning"));
+            state
+                .current_milestone_phases()
+                .iter()
+                .map(|p| p.number.clone())
+                .collect::<Vec<_>>()
+        };
+        let numbers = |state: &str, bullets: &str, phases: &str| {
+            numbers_with(state, bullets, phases, "phases")
+        };
+        let v1 = "- \u{2705} **v1.0 Old** - Phases 1-2 (shipped)\n";
+        let v2 = "- \u{1F6A7} **v2.0 New** - Phases 3-4 (in progress)\n";
+        let v3 = "- \u{1F4CB} **v3.0 Later** - Phases 1-2 (planned)\n";
+        let open = "- [x] **Phase 1: A** - a\n- [ ] **Phase 2: B** - b\n";
+        let done = "- [x] **Phase 1: A** - a\n- [x] **Phase 2: B** - b\n";
+        let own = "- [ ] **Phase 3: C** - c\n";
+        let state = "milestone: v2.0\n";
+        assert_eq!(numbers(state, v1, open), ["1", "2"]);
+        assert_eq!(
+            numbers_with(state, v1, open, "milestones/v1.0-phases/01-a"),
+            ["2"],
+            "phase 1 shipped"
+        );
+        assert_eq!(numbers(state, v1, done), [""; 0], "nothing is open");
+        assert_eq!(numbers("", v1, open), [""; 0], "no current milestone");
+        assert_eq!(numbers(state, v3, open), [""; 0], "a planned milestone");
+        assert_eq!(
+            numbers(state, &format!("{v1}{v2}"), &format!("{open}{own}")),
+            ["3"],
+            "the current milestone has phases"
+        );
     }
 
     /// A roadmap renumbered by GSD's `--reset-phase-numbers`: the shipped

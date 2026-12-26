@@ -77,10 +77,8 @@ fn resolve_root(target: &str, config: Option<&Path>) -> Result<PathBuf, String> 
 /// inference at all is not goal-met either. Roadmap order, no re-sorting.
 fn default_target(state: &ProjectState) -> Option<String> {
     state
-        .roadmap_entries()
+        .current_milestone_phases()
         .into_iter()
-        .map(|(phase, _planned)| phase)
-        .filter(|phase| state.in_current_milestone(&phase.number))
         .find(|phase| {
             !state
                 .disk_status_for(&phase.number)

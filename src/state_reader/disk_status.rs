@@ -5,7 +5,11 @@ use super::phase_identity::{
 };
 use super::phase_num::{letter_phase_key, PhaseIdConvention, PhaseNum};
 use super::plan_waves;
-use super::roadmap_md::{parse_roadmap_phases, parse_shipped_phases, RoadmapPhase};
+use super::roadmap_md::{
+    active_milestone_index, label_names_milestone, live_milestone_index_of, parse_roadmap_phases,
+    parse_shipped_phases, roadmap_milestones_in, RoadmapMilestone, RoadmapPhase,
+};
+use super::state_md::declared_milestone;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2438,7 +2442,8 @@ fn subdir_names(dir: &Path) -> Vec<String> {
 /// identity only.
 ///
 /// Status and directory come from one lookup ([`Self::locate`]), so they cannot
-/// disagree: `phases/` is asked first, an archive only when it has no match.
+/// disagree: `phases/` is asked first, an archive only when it has no match and only
+/// for a phase that is its own ([`Self::number_was_reused`]).
 pub struct PhaseListings<'a> {
     planning_dir: &'a Path,
     live: OnceCell<Vec<String>>,
@@ -2446,12 +2451,20 @@ pub struct PhaseListings<'a> {
     roadmap: OnceCell<RoadmapNumbers>,
 }
 
-/// The phase numbers ROADMAP.md lists as shipped and as live. `live` is left empty
-/// when nothing is shipped: no number can then have been reused.
+/// What ROADMAP.md and STATE.md say about whose phase an archived directory is. Empty
+/// when ROADMAP.md cannot be read.
 #[derive(Default)]
 struct RoadmapNumbers {
+    /// The numbers of the phases listed as shipped.
     shipped: Vec<String>,
-    live: Vec<String>,
+    /// The phases listed as live, with their ticks.
+    live: Vec<RoadmapPhase>,
+    milestones: Vec<RoadmapMilestone>,
+    /// The index of the current milestone in `milestones`.
+    active: Option<usize>,
+    /// The name of the current milestone: STATE.md's, else the label of the active one,
+    /// else empty.
+    current: String,
 }
 
 /// The directory [`PhaseListings::locate`] found for a phase.
@@ -2512,36 +2525,108 @@ impl<'a> PhaseListings<'a> {
                 .any(|(milestone, dirs)| holds(milestone, dirs))
     }
 
-    /// Whether the roadmap gives `phase_number` to a shipped phase and to a live one.
-    ///
-    /// `/gsd-new-milestone --reset-phase-numbers` restarts at 1 and archives the old
-    /// directories, so an archived `01-old` then belongs to the shipped phase 1 and
-    /// not to the live one. Both lists are needed: a flat roadmap lists as live old
-    /// phases whose only directory is an archive, and a lookup may ask for a shipped
-    /// phase. A missing or unreadable roadmap means that nothing was reused.
-    fn number_was_reused(&self, phase_number: &str, identity: &IdentityContext) -> bool {
-        let numbers = self.roadmap.get_or_init(|| {
+    /// What the roadmap and STATE.md say, read once and only when a lookup asks.
+    fn roadmap(&self, identity: &IdentityContext) -> &RoadmapNumbers {
+        self.roadmap.get_or_init(|| {
             let Ok(content) = read_document(self.planning_dir.join("ROADMAP.md")) else {
                 return RoadmapNumbers::default();
             };
             let mode = identity.config.scan_mode();
-            let ids = |phases: Vec<RoadmapPhase>| phases.into_iter().map(|p| p.number).collect();
-            let shipped: Vec<String> = ids(parse_shipped_phases(&content, mode));
-            let live = if shipped.is_empty() {
-                Vec::new()
-            } else {
-                ids(parse_roadmap_phases(&content, mode))
+            let declared = declared_milestone(self.planning_dir).unwrap_or_default();
+            let milestones = roadmap_milestones_in(&content, mode, &declared);
+            let active = active_milestone_index(&milestones, &declared);
+            let current = match active {
+                Some(at) if declared.trim().is_empty() => {
+                    milestones[at].label.as_raw_for_logic_only().to_string()
+                }
+                _ => declared,
             };
-            RoadmapNumbers { shipped, live }
-        });
-        let lists = |ids: &[String]| ids.iter().any(|id| identity.same(id, phase_number));
-        lists(&numbers.shipped) && lists(&numbers.live)
+            RoadmapNumbers {
+                shipped: parse_shipped_phases(&content, mode)
+                    .into_iter()
+                    .map(|p| p.number)
+                    .collect(),
+                live: parse_roadmap_phases(&content, mode),
+                milestones,
+                active,
+                current,
+            }
+        })
+    }
+
+    /// Whether the directory for `phase_number` in the archived milestone `archive`
+    /// belongs to another phase than the live one with that number.
+    ///
+    /// `/gsd-new-milestone --reset-phase-numbers` restarts at 1 and archives the old
+    /// directories, so an archived `01-old` may belong to a shipped phase 1 and not to
+    /// the live one. A live phase therefore gets an archived directory only on evidence:
+    /// a wrong Complete hides work and lets the phases after it start, while a wrong
+    /// NoDirectory only offers the phase again. In this order:
+    ///
+    /// 1. A phase the live list does not name keeps its archive: a lookup may ask for a
+    ///    shipped phase. So does every phase when ROADMAP.md cannot be read.
+    /// 2. A number listed as shipped and as live was reused.
+    /// 3. Bracket, milestone-prefixed and custom ids name their milestone or phase
+    ///    themselves and never restart: not reused.
+    /// 4. The archive of the current milestone holds the phases the roadmap still lists:
+    ///    gsd-core names it `<version>-phases`, and STATE.md keeps the version until the
+    ///    next milestone starts.
+    /// 5. When the current milestone declares its phases, a phase of it was reused and a
+    ///    phase of another milestone was not.
+    /// 6. Otherwise the tick decides: a flat roadmap lists as done old phases whose only
+    ///    directory is an archive.
+    fn number_was_reused(
+        &self,
+        phase_number: &str,
+        archive: &Path,
+        identity: &IdentityContext,
+    ) -> bool {
+        let numbers = self.roadmap(identity);
+        let Some(phase) = numbers
+            .live
+            .iter()
+            .find(|p| identity.same(&p.number, phase_number))
+        else {
+            return false;
+        };
+        if numbers
+            .shipped
+            .iter()
+            .any(|id| identity.same(id, phase_number))
+        {
+            return true;
+        }
+        if identity.config.convention != PhaseIdConvention::Legacy
+            || is_custom_shaped(&phase.number)
+        {
+            return false;
+        }
+        let archived_milestone = archive
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.strip_suffix("-phases").unwrap_or(name));
+        if !numbers.current.trim().is_empty()
+            && archived_milestone.is_some_and(|name| label_names_milestone(name, &numbers.current))
+        {
+            return false;
+        }
+        if let Some(active) = numbers
+            .active
+            .filter(|&at| numbers.milestones[at].declares_phases())
+        {
+            let own = live_milestone_index_of(&numbers.milestones, Some(active), &phase.number);
+            if let Some(own) = own {
+                return own == active;
+            }
+        }
+        !phase.completed
     }
 
     /// The phase's directory: `phases/` first, then each archived milestone. An
     /// ambiguous listing ends the search, as findPhaseInternal's does
-    /// (`phase-locator.cts:703`). An archived directory counts only when its number
-    /// was not reused ([`Self::number_was_reused`]).
+    /// (`phase-locator.cts:703`). An archive whose directory is another phase's
+    /// ([`Self::number_was_reused`]) is passed over: the phase's own one may come
+    /// later, as the listing has no fixed order.
     fn locate(&self, phase_number: &str, identity: &IdentityContext) -> Option<LocatedDir> {
         match select_dir(self.live(), None, phase_number, identity) {
             DirSelection::One(name) => {
@@ -2557,7 +2642,10 @@ impl<'a> PhaseListings<'a> {
         for (dir, names) in self.archived() {
             match select_dir(names, Some(dir), phase_number, identity) {
                 DirSelection::One(name) => {
-                    return (!self.number_was_reused(phase_number, identity)).then(|| LocatedDir {
+                    if self.number_was_reused(phase_number, dir, identity) {
+                        continue;
+                    }
+                    return Some(LocatedDir {
                         path: dir.join(&name),
                         name,
                         archived: true,
@@ -2628,9 +2716,10 @@ fn select_dir(
 ///
 /// Search order:
 /// 1. planning_dir/phases/ for directories starting with zero-padded phase number (e.g., "05-")
-/// 2. planning_dir/milestones/*/ for archived phases, unless the roadmap gives the
-///    number to a shipped phase and to a live one: `--reset-phase-numbers` reuses
-///    numbers, and the archived directory is then the shipped phase's
+/// 2. planning_dir/milestones/*/ for archived phases, passing over a directory that is
+///    another phase's: `--reset-phase-numbers` reuses numbers, so a phase the roadmap
+///    lists as live gets an archived directory only when the roadmap, its tick or the
+///    archive's milestone says that it is its own
 ///
 /// Resolves the project's phase identity itself
 /// ([`super::phase_identity::IdentityContext::load`]), so every caller reads
@@ -2646,7 +2735,7 @@ pub fn find_phase_dir(planning_dir: &Path, phase_number: &str) -> Option<PathBuf
 
 /// [`find_phase_dir`] under an already-resolved identity context (the
 /// snapshot's, `ProjectState::identity`): no config or marker is read again, and
-/// ROADMAP.md only when an archived directory matched.
+/// ROADMAP.md and STATE.md only when an archived directory matched.
 ///
 /// Outside custom naming this is exactly the convention-only search. Under
 /// custom naming (D-10, `matchPhaseDirs` at `phase-id.cts:2038-2110`, v1.24.0) a
@@ -2795,9 +2884,10 @@ pub fn infer_phase_status_in(
 }
 
 /// Infer a phase's status by locating its directory and scanning artifacts.
-/// A phase whose directory is in an archive (`milestones/`) is Complete, unless its
-/// number was reused for a live phase. [`infer_phase_status_with`] under an identity
-/// that carries the convention only.
+/// A phase whose own directory is in an archive (`milestones/`) is Complete; an open
+/// phase that only shares its number with an archived one has no directory (see
+/// [`find_phase_dir`]). [`infer_phase_status_with`] under an identity that carries the
+/// convention only.
 pub fn infer_phase_status(
     planning_dir: &Path,
     phase_number: &str,
@@ -4056,6 +4146,210 @@ mod tests {
                 Some(&old),
                 "{roadmap:?}"
             );
+        }
+    }
+
+    /// A planning directory with the archive of v1.0 (three phases), no `phases/`,
+    /// STATE.md at `milestone` and ROADMAP.md with `roadmap` below its title.
+    fn archived_v1(milestone: &str, roadmap: &str) -> (tempfile::TempDir, PathBuf) {
+        let td = tempdir().unwrap();
+        let planning = td.path().join(".planning");
+        for old in ["01-old", "02-old", "03-old"] {
+            fs::create_dir_all(planning.join("milestones/v1.0-phases").join(old)).unwrap();
+        }
+        fs::write(
+            planning.join("STATE.md"),
+            format!("---\nmilestone: {milestone}\nstatus: executing\n---\n# Project State\n"),
+        )
+        .unwrap();
+        fs::write(
+            planning.join("ROADMAP.md"),
+            format!("# Roadmap\n\n{roadmap}"),
+        )
+        .unwrap();
+        (td, planning)
+    }
+
+    /// The shipped v1.0 as a bullet, with its range.
+    const V1_BULLET: &str = "- \u{2705} **v1.0 Old** - Phases 1-3 (shipped 2026-01-01)\n";
+    /// The open v2.0 as a bullet, with the range it restarted.
+    const V2_RESTARTED: &str = "- \u{1F6A7} **v2.0 New** - Phases 1-2 (in progress)\n";
+    const TWO_OPEN_PHASES: &str =
+        "- [ ] **Phase 1: New One** - fresh\n- [ ] **Phase 2: New Two** - fresh\n";
+
+    #[test]
+    fn an_open_phase_does_not_take_a_shipped_phases_archive() {
+        let bullets =
+            |list: &str, phases: &str| format!("## Milestones\n\n{list}\n## Phases\n\n{phases}");
+        let ticked = TWO_OPEN_PHASES.replace("- [ ] **Phase 1", "- [x] **Phase 1");
+        let link = "[v1.0 archive](milestones/v1.0-ROADMAP.md)\n\n## Phases\n\n";
+        for (case, roadmap, done) in [
+            (
+                "both ranges",
+                bullets(&format!("{V1_BULLET}{V2_RESTARTED}"), TWO_OPEN_PHASES),
+                0,
+            ),
+            (
+                "the shipped bullet alone",
+                bullets(V1_BULLET, TWO_OPEN_PHASES),
+                0,
+            ),
+            (
+                "a link to the archive",
+                format!("{link}{TWO_OPEN_PHASES}"),
+                0,
+            ),
+            ("no word about v1.0", TWO_OPEN_PHASES.to_string(), 0),
+            (
+                "the current bullet without a range",
+                bullets(
+                    &format!("{V1_BULLET}- \u{1F6A7} **v2.0 New** (in progress)\n"),
+                    TWO_OPEN_PHASES,
+                ),
+                0,
+            ),
+            // The tick alone makes the phase done, not the other phase's directory.
+            (
+                "both ranges, phase 1 ticked",
+                bullets(&format!("{V1_BULLET}{V2_RESTARTED}"), &ticked),
+                1,
+            ),
+            (
+                "a collapsed list of v1.0, phase 1 ticked",
+                format!(
+                    "<details>\n<summary>v1.0 Old - SHIPPED 2026-01-01</summary>\n\n\
+                     - [x] Phase 1: Old One\n\n</details>\n\n{ticked}"
+                ),
+                1,
+            ),
+        ] {
+            let (_td, planning) = archived_v1("v2.0", &roadmap);
+            let state = parsed(&planning);
+            for id in ["1", "2"] {
+                assert_eq!(
+                    state.phase_disk_statuses[id].status,
+                    DiskStatus::NoDirectory,
+                    "{case}: {id}"
+                );
+            }
+            let progress = state.phase_progress();
+            assert_eq!((progress.done, progress.total), (done, 2), "{case}");
+            for id in ["1", "01"] {
+                assert_eq!(find_phase_dir(&planning, id), None, "{case}: {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_archive_stays_the_phases_own_on_the_roadmaps_or_the_archives_word() {
+        let later = "- [ ] **Phase 4: New** - fresh\n";
+        for (case, milestone, roadmap) in [
+            (
+                "a ticked phase of a flat list",
+                "v2.0",
+                format!("- [x] **Phase 1: Old One** - done\n{later}"),
+            ),
+            (
+                "a phase under the heading of v1.0",
+                "v2.0",
+                "## v1.0 Old\n\n### Phase 1: Old One\n\n**Goal**: a\n\n\
+                 ## v2.0 New\n\n### Phase 4: New\n\n**Goal**: b\n"
+                    .to_string(),
+            ),
+            (
+                "the archive of the milestone STATE.md names",
+                "v1.0",
+                format!("- [ ] **Phase 1: Old One** - done\n{later}"),
+            ),
+            (
+                "a phase in the range of v1.0",
+                "v2.0",
+                format!(
+                    "## Milestones\n\n{V1_BULLET}\
+                     - \u{1F6A7} **v2.0 New** - Phases 4-5 (in progress)\n\n\
+                     ## Phases\n\n- [ ] **Phase 1: Old One** - done\n{later}"
+                ),
+            ),
+        ] {
+            let (_td, planning) = archived_v1(milestone, &roadmap);
+            assert_eq!(
+                parsed(&planning).phase_disk_statuses["1"].status,
+                DiskStatus::Complete,
+                "{case}"
+            );
+            assert_eq!(
+                find_phase_dir(&planning, "1"),
+                Some(planning.join("milestones/v1.0-phases/01-old")),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_phase_finds_its_own_archive_behind_another_phases() {
+        let roadmap =
+            format!("## Milestones\n\n{V1_BULLET}{V2_RESTARTED}\n## Phases\n\n{TWO_OPEN_PHASES}");
+        let (_td, planning) = archived_v1("v2.0", &roadmap);
+        let identity = IdentityContext::default();
+        let old = (
+            planning.join("milestones/v1.0-phases"),
+            vec!["01-old".to_string()],
+        );
+        let own = (
+            planning.join("milestones/v2.0-phases"),
+            vec!["01-new".to_string()],
+        );
+        for order in [[old.clone(), own.clone()], [own.clone(), old]] {
+            let listings = PhaseListings::new(&planning);
+            listings.archived.set(order.to_vec()).unwrap();
+            assert_eq!(
+                listings.find("1", &identity),
+                Some(own.0.join("01-new")),
+                "{order:?}"
+            );
+        }
+    }
+
+    /// Ids that name their milestone or phase do not restart, so nothing has to prove
+    /// that the archive is an open phase's own.
+    #[test]
+    fn an_archive_belongs_to_an_open_phase_whose_id_never_restarts() {
+        for (config, heading, id, dir) in [
+            (
+                r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,
+                "### [GSD.01] 05: Old",
+                "GSD.01-05",
+                "GSD.01-05-old",
+            ),
+            (
+                r#"{"phase_id_convention":"milestone-prefixed"}"#,
+                "### Phase 1-05: Old",
+                "1-05",
+                "01-05-old",
+            ),
+            (
+                r#"{"phase_naming":"custom"}"#,
+                "### Phase AUTH: Old",
+                "AUTH",
+                "AUTH",
+            ),
+        ] {
+            let (_td, planning) = archived_v1("v2.0", &format!("{heading}\n\n**Goal**: a\n"));
+            fs::write(planning.join("config.json"), config).unwrap();
+            let own = planning.join("milestones/v1.0-phases").join(dir);
+            fs::create_dir_all(&own).unwrap();
+            let state = parsed(&planning);
+            assert_eq!(state.phases.len(), 1, "{config}");
+            assert_eq!(
+                (state.phases[0].number.as_str(), state.phases[0].completed),
+                (id, false)
+            );
+            assert_eq!(
+                state.phase_disk_statuses[id].status,
+                DiskStatus::Complete,
+                "{id}"
+            );
+            assert_eq!(find_phase_dir(&planning, id), Some(own), "{id}");
         }
     }
 
