@@ -13,7 +13,8 @@ use crate::launcher::push::planted::plain::{self, Kind};
 
 use super::merge::clean_text;
 use super::removal::{
-    ask_project, fields, read_tree, refuse_files, some_of, tree_of, with_private_folder, Tree,
+    ask_project, fields, is_garbled, read_tree, refuse_files, some_of, tree_of,
+    with_private_folder, Tree,
 };
 
 /// Refuse files in the git directory of `clone`, and in those of its linked worktrees, that
@@ -123,12 +124,6 @@ fn index_of(tree: &Tree) -> Result<Vec<Entry>, String> {
     let listed = read_tree(tree, &["ls-files", "--stage", "-z"])?;
     let entries = fields(&listed).map(entry).collect::<Option<_>>();
     entries.ok_or_else(|| format!("the index of {} could not be read", tree.place))
-}
-
-/// Whether `name`, read from git, is not what the file is called: git's answers are read as
-/// text, and a byte that is none was replaced.
-fn is_garbled(name: &str) -> bool {
-    name.contains(char::REPLACEMENT_CHARACTER)
 }
 
 /// Refuse files in a directory of `tree` that git takes for a submodule: it never looks into

@@ -57,7 +57,7 @@ const NAMED: usize = 3;
 /// How many commits one git call is asked about.
 const COMMITS_PER_CALL: usize = 100;
 
-/// The most tags and remote-tracking refs of a clone that are looked up one by one.
+/// The most remote-tracking refs of a clone that are looked up one by one.
 const MAX_SINGLE_LOOKUPS: usize = 200;
 
 /// The most directories one `git check-ignore` call is asked about.
@@ -706,8 +706,8 @@ fn clones_in(dir: &Path) -> Result<Vec<(PathBuf, &'static str)>, String> {
 ///    project has every LFS object of the clone.
 /// 4. Every commit that a ref, a detached HEAD, a worktree's HEAD, a stash or a reflog of the
 ///    clone reaches, above `base`, is in a branch or tag of the project. A branch that a
-///    rebase or bisect holds does not count. Tags and remote-tracking refs came with the
-///    clone and are fine while the project has their object.
+///    rebase or bisect holds does not count. The project has every tag of the clone, under
+///    its name and at its object, and the object of every remote-tracking ref.
 /// 5. The clone and its linked worktrees have no change, no untracked file and no index entry
 ///    that hides one. Files a committed `.gitignore` ignores may go, except those under a
 ///    `.planning/` folder.
@@ -1084,9 +1084,14 @@ fn commits_are_in_the_project(
             "--format=%(objectname) %(objecttype) %(refname)",
         ],
     )?;
-    let listing = ["for-each-ref", "--format=%(objectname)"];
+    let listing = ["for-each-ref", "--format=%(objectname) %(refname)"];
     let project_refs = ask_project(project, &listing, push::GIT_QUICK)?;
-    let known: HashSet<&str> = project_refs.lines().collect();
+    // `<object> <name>`: what a tag has to share with one of the project.
+    let refs_there: HashSet<&str> = project_refs.lines().collect();
+    let known: HashSet<&str> = project_refs
+        .lines()
+        .filter_map(|line| Some(line.split_once(' ')?.0))
+        .collect();
     let mut lookups = 0_usize;
     for line in refs.lines() {
         let mut fields = line.splitn(3, ' ');
@@ -1094,13 +1099,16 @@ fn commits_are_in_the_project(
         else {
             return Err("the clone's refs could not be read".to_owned());
         };
-        if name.starts_with("refs/remotes/") || name.starts_with("refs/tags/") {
-            if known.contains(sha) {
-                continue;
-            }
-            lookups += 1;
-            let has =
-                lookups <= MAX_SINGLE_LOOKUPS && project_says(project, &["cat-file", "-e", sha])?;
+        let is_tag = name.starts_with("refs/tags/");
+        if is_tag || name.starts_with("refs/remotes/") {
+            let has = if is_tag {
+                !is_garbled(name) && refs_there.contains(&*format!("{sha} {name}"))
+            } else if known.contains(sha) {
+                true
+            } else {
+                lookups += 1;
+                lookups <= MAX_SINGLE_LOOKUPS && project_says(project, &["cat-file", "-e", sha])?
+            };
             if !has {
                 return Err(format!(
                     "{} in the clone is not in the project",
@@ -1273,6 +1281,12 @@ fn own_names<'a>(tree: &Tree, listing: &'a str) -> Vec<&'a str> {
     fields(listing)
         .filter(|name| !tree.has_worktree_at(&tree.path.join(name)))
         .collect()
+}
+
+/// Whether `name`, read from git, is not what the file or ref is called: git's answers are
+/// read as text, and a byte that is none was replaced.
+pub(super) fn is_garbled(name: &str) -> bool {
+    name.contains(char::REPLACEMENT_CHARACTER)
 }
 
 /// The NUL-separated fields of a git listing.
@@ -1762,6 +1776,20 @@ mod tests {
             },
         ),
         (
+            "a lightweight tag on a landed commit",
+            "tags/v9 in the clone is not in the project",
+            |_, w| {
+                git(w, &["tag", "v9"]);
+            },
+        ),
+        (
+            "a tag the project has at another object",
+            "tags/there in the clone is not in the project",
+            |_, w| {
+                git(w, &["tag", "-f", "there"]);
+            },
+        ),
+        (
             "a commit in a worktree",
             "not in any branch of the project",
             |_, w| {
@@ -1946,6 +1974,8 @@ mod tests {
         for (what, reason, leave) in KEPT {
             let world = World::new();
             commit_gitlink(&world.project, "vendor/lib");
+            git(&world.project, &["tag", "there"]);
+            git(&world.project, &["tag", "-a", "-m", "x", "annotated"]);
             let (work, _) = world.finished_run(RUN);
             assert_eq!(verdict(&world), Ok(()), "{what}: clean before");
             leave(&world, &work);
@@ -2024,6 +2054,38 @@ mod tests {
         assert_eq!(world.main(), head, "main still has the commit");
         let why = verdict(&world).expect_err("the end of the rebase moves main");
         assert!(why.contains("not in any branch of the project"), "{why}");
+    }
+
+    #[test]
+    fn a_tag_the_project_lacks_keeps_the_clone_after_the_landing() {
+        let there = ["v1", "-a", "-m", "v1"];
+        for (args, name) in [
+            (&["tag", "v9"][..], "v9"),
+            (&["tag", "-a", "-m", "v9", "v9"], "v9"),
+            (&["tag", "-f", "v1"], "v1"),
+        ] {
+            let world = World::new();
+            git(&world.project, &[&["tag"], &there[..]].concat());
+            let (work, _) = world.finished_run(RUN);
+            assert_eq!(
+                git(&work, &["tag"]),
+                "v1",
+                "the clone has the project's tag"
+            );
+            git(&work, args);
+            let said = land(&world);
+            assert!(work.is_dir(), "gone: {said}");
+            let reason = format!("tags/{name} in the clone is not in the project");
+            assert!(said.contains(&reason), "{said}");
+            // The owner takes the tag over.
+            let tag = format!("+refs/tags/{name}:refs/tags/{name}");
+            git(
+                &world.project,
+                &["fetch", "-q", work.to_str().unwrap(), &tag],
+            );
+            scan(&world);
+            assert!(!work.exists(), "{name}");
+        }
     }
 
     #[test]
