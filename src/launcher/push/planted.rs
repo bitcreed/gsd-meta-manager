@@ -2501,6 +2501,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn what_cannot_be_looked_at_any_more_is_changed_and_not_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        for (closed, line) in [
+            ("nested", "changed nested/.git/hooks/post-checkout"),
+            (".git/info", "changed .git/info/attributes"),
+        ] {
+            let dir = fixture();
+            let p = dir.path();
+            write_git_dir(p, "nested/.git", PLAIN);
+            write(p, "nested/.git/hooks/post-checkout", "#!/bin/sh\n");
+            write(p, ".git/info/attributes", "*.x text\n");
+            let base = snapshot(p);
+            let mode = |mode| {
+                fs::set_permissions(p.join(closed), fs::Permissions::from_mode(mode))
+                    .expect("mode");
+            };
+            mode(0o000);
+            let is_closed = fs::read_dir(p.join(closed)).is_err();
+            let [found, _] = blocking(&base, p);
+            mode(0o755);
+            if is_closed {
+                assert!(found.contains(&line.to_owned()), "{closed}: {found:?}");
+            }
+        }
+    }
+
+    /// Old versions of git made HEAD a link to the file of the branch.
+    #[test]
+    fn a_submodule_whose_head_is_a_link_is_compared_like_any_other() {
+        const SUB: &str = ".git/modules/lib";
+        let dir = fixture();
+        let p = dir.path();
+        write_git_dir(p, SUB, PLAIN);
+        fs::remove_file(p.join(SUB).join("HEAD")).expect("remove");
+        std::os::unix::fs::symlink("refs/heads/main", p.join(SUB).join("HEAD")).expect("link");
+        let base = snapshot(p);
+        assert_eq!(blocking(&base, p)[0], [""; 0]);
+        let hook = format!("{SUB}/hooks/post-checkout");
+        write(p, &hook, "#!/bin/sh\n");
+        assert_eq!(blocking(&base, p)[0], [format!("created {hook}")]);
+    }
+
     /// The config of a submodule checked out in `.git/worktrees/w`, as git writes it.
     const AS_GIT_WRITES: &str = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\t\
         bare = false\n\tlogallrefupdates = true\n\t\
