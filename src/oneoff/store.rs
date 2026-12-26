@@ -538,6 +538,13 @@ pub fn valid_oneoff_run_id(id: &str) -> bool {
     RUN_ID_RE.is_match(id)
 }
 
+/// When the run `id` was started, as its id says.
+pub(crate) fn started_at_of(id: &str) -> Option<chrono::DateTime<Utc>> {
+    let stamp = id.get("oneoff-".len().."oneoff-YYYYMMDD-HHMMSS".len())?;
+    let at = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()?;
+    Some(at.and_utc())
+}
+
 /// `text` cut to `max` characters, with control characters replaced by spaces.
 fn fit(text: &str, max: usize) -> String {
     let cleaned = clean_text(text, usize::MAX);

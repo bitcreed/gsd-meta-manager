@@ -263,4 +263,53 @@ impl World {
         );
         found.success && !found.stdout.is_empty()
     }
+
+    /// A process that works in `dir` until the returned [`Worker`] is dropped, or, with
+    /// `open`, one that works elsewhere and has that file open.
+    pub(crate) fn worker(&self, dir: &Path, open: Option<&Path>) -> Worker {
+        let own = tempfile::TempDir::new_in(self.root.path()).unwrap();
+        let (up, stop) = (own.path().join("up"), own.path().join("stop"));
+        let script = "if [ -n \"$3\" ]; then exec 9>>\"$3\"; fi; echo $$ >\"$1.new\"; \
+                      mv \"$1.new\" \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.02; done";
+        let mut args: Vec<std::ffi::OsString> = vec!["-c".into(), script.into(), "sh".into()];
+        args.extend([up.clone().into(), stop.clone().into()]);
+        args.push(open.map_or_else(Default::default, |file| file.as_os_str().to_owned()));
+        let cwd = if open.is_some() { own.path() } else { dir }.to_path_buf();
+        let thread = std::thread::spawn(move || {
+            let budget = Duration::from_secs(300);
+            let ended = crate::launcher::process::run_bounded("sh", &args, Some(&cwd), &[], budget);
+            assert!(ended.is_some_and(|out| out.status.success()));
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let pid = loop {
+            if let Ok(pid) = fs::read_to_string(&up) {
+                break pid.trim().to_owned();
+            }
+            assert!(std::time::Instant::now() < deadline, "the worker started");
+            std::thread::yield_now();
+        };
+        Worker {
+            own,
+            pid,
+            thread: Some(thread),
+        }
+    }
+}
+
+/// A process a test started ([`World::worker`]). It ends when this is dropped.
+pub(crate) struct Worker {
+    own: tempfile::TempDir,
+    pub pid: String,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        fs::write(self.own.path().join("stop"), "").unwrap();
+        let ended = self.thread.take().unwrap().join();
+        assert!(
+            ended.is_ok() || std::thread::panicking(),
+            "the worker ended"
+        );
+    }
 }

@@ -8,6 +8,9 @@
 //! clear a deletion: proof that everything in it is in the project, and the owner's own
 //! `task land discard`.
 //!
+//! For both, no scope or process of the run may still work in a clone ([`refuse_occupants`]):
+//! that is asked before the rename, and after it once more.
+//!
 //! What counts as proof for a clone is in [`prove_clone`]. Whatever cannot be answered (a
 //! git that fails, a timeout, a warning in place of an answer, an unreadable file) keeps the
 //! work, with a reason the user is shown.
@@ -38,7 +41,8 @@ use super::land::{
     branches_in_use, planted_findings, ref_commits, scan_base, tracked_ref, BranchUse, UseKind,
 };
 use super::merge::clean_text;
-use super::store::{valid_oneoff_run_id, RunRecord};
+use super::occupants::{refuse_occupants, Run};
+use super::store::valid_oneoff_run_id;
 use super::unshown;
 use super::{ASIDE_DIR, ASIDE_SUFFIX, BRANCH_PREFIX, LAND_DIR, LAND_LOCK_FILE, RUN_FILE, WORK_DIR};
 
@@ -70,18 +74,15 @@ const DIRS_PER_CALL: usize = 200;
 /// What stands to be deleted.
 #[derive(Clone, Copy)]
 pub(crate) enum Subject<'a> {
-    /// The clone `<holder>/work`. Its planted-file baseline sits beside it. `base` is the
-    /// commit the run's work started from: what is below it was the user's own.
+    /// The clone `<holder>/work` of `run`. Its planted-file baseline sits beside it. `base`
+    /// is the commit the run's work started from: what is below it was the user's own.
     Clone {
         holder: &'a Path,
+        run: Run<'a>,
         base: Option<&'a str>,
     },
-    /// The run folder `<project_dir>/<id>`, `record` when it could be read.
-    RunDir {
-        project_dir: &'a Path,
-        id: &'a str,
-        record: Option<&'a RunRecord>,
-    },
+    /// The run folder `<project_dir>/<run-id>`.
+    RunDir { project_dir: &'a Path, run: Run<'a> },
     /// The run's branch in the project, at `head`. With proof, `landed_in` names the branch
     /// that must contain it.
     TrackedBranch {
@@ -199,6 +200,19 @@ fn aside_of(name: &Path) -> PathBuf {
     with_suffix(name, ASIDE_SUFFIX)
 }
 
+/// `Err` with the reason when a scope or a process of `run` may still work in one of the
+/// clones of the run folder `dir`.
+pub(crate) fn nobody_works_in(project: &Path, run: Run<'_>, dir: &Path) -> Result<(), String> {
+    let clones: Vec<(PathBuf, PathBuf)> = clones_in(dir)?
+        .into_iter()
+        .map(|(holder, name)| {
+            let clone = holder.join(name);
+            (holder, clone)
+        })
+        .collect();
+    refuse_occupants(project, run, &clones)
+}
+
 /// Set `subject` aside and decide whether it may be deleted. `Err` is the reason to keep it;
 /// it then has its name back. The caller holds the run's land lock.
 pub(crate) fn judge(
@@ -211,29 +225,34 @@ pub(crate) fn judge(
         settled: false,
     };
     match subject {
-        Subject::Clone { holder, base } => {
+        Subject::Clone { holder, run, base } => {
             let name = holder.join(WORK_DIR);
             give_back(&name)?;
             if !is_real_dir(&name) {
                 return Err("the run's clone is not a directory".to_owned());
             }
+            let nobody_works_at = |clone: &Path| {
+                refuse_occupants(project, run, &[(holder.to_path_buf(), clone.to_path_buf())])
+            };
+            nobody_works_at(&name)?;
             let set_aside = SetAside::take(name, "set the clone aside")?;
             let clone = set_aside.moved(Path::new(""));
-            cleared(What::Clone(set_aside)).when(|| match authority {
-                Authority::Proof => prove_clone(project, holder, &clone, base),
-                Authority::Discard => Ok(()),
+            cleared(What::Clone(set_aside)).when(|| {
+                nobody_works_at(&clone.now)?;
+                match authority {
+                    Authority::Proof => prove_clone(project, holder, &clone, base),
+                    Authority::Discard => Ok(()),
+                }
             })
         }
-        Subject::RunDir {
-            project_dir,
-            id,
-            record,
-        } => {
+        Subject::RunDir { project_dir, run } => {
+            let Run { id, record } = run;
             let name = project_dir.join(id);
             if valid_oneoff_run_id(id) {
                 give_back(&name)?;
             }
             check_run_dir(project_dir, id)?;
+            nobody_works_in(project, run, &name)?;
             let set_aside = SetAside::take(name, "set the run folder aside")?;
             let now = set_aside.now();
             let moved = |inside: &Path| set_aside.moved(inside);
@@ -248,6 +267,7 @@ pub(crate) fn judge(
             });
             cleared(What::RunDir(set_aside)).when(|| {
                 let clones = clones?;
+                nobody_works_in(project, run, &now)?;
                 if authority == Authority::Discard {
                     return Ok(());
                 }
@@ -1800,8 +1820,13 @@ mod tests {
         let record = world.record(RUN);
         let holder = world.dir(RUN);
         let base = scan_base(&record);
+        let run = Run {
+            id: RUN,
+            record: Some(&record),
+        };
         let subject = Subject::Clone {
             holder: &holder,
+            run,
             base,
         };
         judge(&world.project, subject, Authority::Proof).map(|_| ())

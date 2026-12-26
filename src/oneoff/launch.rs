@@ -65,6 +65,7 @@ use super::land::{
     git_relevant_planted, landing_in_progress, push_in_progress, take_land_lock, track_branch,
 };
 use super::merge::{clean_text, MIN_RESOLVER_BUDGET_USD};
+use super::occupants::Run;
 use super::removal::{judge, Authority, Cleared, Subject};
 use super::report::{read_validated, ReportStatus};
 use super::resolve::{merge_master_into_run, ResumeMergeJob};
@@ -1383,10 +1384,13 @@ pub fn run_detached(opts: &OneoffOptions, config: Option<&Path>) -> Result<Start
                 let detail = log_tail(&log_path, 0);
                 // A daemon that refused before writing anything leaves only its log.
                 if !run_dir.join(super::RUN_FILE).exists() {
-                    let subject = Subject::RunDir {
-                        project_dir: &project_dir,
+                    let run = Run {
                         id: &run_id,
                         record: None,
+                    };
+                    let subject = Subject::RunDir {
+                        project_dir: &project_dir,
+                        run,
                     };
                     // One that cannot go is an orphan: the scan looks after it.
                     if let Ok(_lock) = take_land_lock(&run_dir, &run_id) {

@@ -24,8 +24,6 @@ use chrono::Utc;
 
 use crate::atomic_file::write_atomic;
 use crate::driver::lock::{probe_at, LockProbe};
-use crate::driverctl::serve::hash8;
-use crate::launcher::process::run_bounded;
 use crate::launcher::push;
 
 use super::land::{
@@ -34,16 +32,17 @@ use super::land::{
     tracked_ref, try_land_lock,
 };
 use super::launch::settle_work;
+use super::occupants::{probe_scope, refuse_scope, Run, ScopeState};
 use super::removal::{
     finish_clone_removal, finish_run_removals, give_branches_back, is_real_dir, judge,
-    remove_host_file, remove_litter, run_branch, step, written_meanwhile, Authority, Cleared,
-    Subject, REMOVING_DIR,
+    nobody_works_in, remove_host_file, remove_litter, run_branch, step, written_meanwhile,
+    Authority, Cleared, Subject, REMOVING_DIR,
 };
 use super::report::read_validated;
 use super::store::{
     project_dir_for, read_record, read_runs_in, read_view, resume_predecessors, resume_successors,
     rfc3339, run_ids_newest_first, synthesize, verified_summary, write_record, KeptClone,
-    LandingKind, LiveState, OneoffView, Pruned, RecordStatus, ReportSource,
+    LandingKind, LiveState, OneoffView, Pruned, RecordStatus, ReportSource, RunRecord,
     NOTE_DELETED_AFTER_LANDING,
 };
 use super::stream::spend_of_file;
@@ -193,15 +192,27 @@ fn has_clone_in(holder: &Path) -> bool {
         .any(|name| fs::symlink_metadata(holder.join(name)).is_ok())
 }
 
+/// The clone in `holder` of the run with this `record`.
+fn clone_of<'a>(holder: &'a Path, record: &'a RunRecord) -> Subject<'a> {
+    Subject::Clone {
+        holder,
+        run: Run {
+            id: &record.run_id,
+            record: Some(record),
+        },
+        base: scan_base(record),
+    }
+}
+
 /// Remove the clone of the run folder or attempt dir `holder`, if there is one and it may
 /// go ([`judge`]). Returns whether there was one; `Err` says why it stays.
-fn remove_clone_in(project: &Path, holder: &Path, base: Option<&str>) -> Result<bool, String> {
+fn remove_clone_in(project: &Path, holder: &Path, record: &RunRecord) -> Result<bool, String> {
     let had_rest = finish_clone_removal(holder)
         .map_err(|e| format!("remove {}: {e}", holder.join(REMOVING_DIR).display()))?;
     if !has_clone_in(holder) {
         return Ok(had_rest);
     }
-    judge(project, Subject::Clone { holder, base }, Authority::Proof)?.remove()?;
+    judge(project, clone_of(holder, record), Authority::Proof)?.remove()?;
     written_meanwhile(holder)?;
     Ok(true)
 }
@@ -368,10 +379,9 @@ pub(crate) fn slim_locked(
     }
     // The run's clone is deleted only when nothing in it is lost. It is set aside first, and
     // gets its name back when anything before the deletion fails.
-    let base = scan_base(record);
     let holder = run_dir.as_path();
     let cleared = if has_clone_in(holder) {
-        match judge(project, Subject::Clone { holder, base }, Authority::Proof) {
+        match judge(project, clone_of(holder, record), Authority::Proof) {
             Ok(cleared) => Some(cleared),
             Err(why) => return SlimOutcome::Kept(why),
         }
@@ -447,7 +457,7 @@ pub(crate) fn slim_locked(
             let is_attempt = name.parse::<u32>().is_ok()
                 && fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir());
             if is_attempt {
-                if let Err(why) = remove_clone_in(project, &path, base) {
+                if let Err(why) = remove_clone_in(project, &path, record) {
                     notes.push(format!("kept the resolver clone {LAND_DIR}/{name}: {why}"));
                     kept.push(kept_clone(&format!("{LAND_DIR}/{name}/{WORK_DIR}"), &why));
                     continue;
@@ -507,21 +517,6 @@ pub const RETENTION_MAX_FINISHED: usize = 50;
 /// An orphan run dir younger than this is never touched: the daemon creates its dir
 /// before it takes its lock (T-o2r-04).
 pub const ORPHAN_MIN_AGE: Duration = Duration::from_secs(3600);
-/// How long `systemctl --user is-active` may take.
-const SCOPE_PROBE_BUDGET: Duration = Duration::from_secs(10);
-
-/// What the run's systemd scope unit says (I-09).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScopeState {
-    /// The record names no scope (an unsandboxed run, or one that died before it).
-    NoScope,
-    Inactive,
-    Active,
-    /// The probe did not answer, or the recorded unit is not the one this run would
-    /// have: never read as inactive.
-    Unprobeable,
-}
-
 /// Whether a run is dead and may be recovered (pure, D-B): the record says live, its
 /// run lock is free, no landing holds its land lock and its scope, if it has one, is
 /// not active. A lock probe that could not tell is [`LiveState::Unknown`] and never
@@ -530,39 +525,6 @@ pub(crate) fn is_dead(live: LiveState, land_lock_free: bool, scope: ScopeState) 
     live == LiveState::Crashed
         && land_lock_free
         && matches!(scope, ScopeState::NoScope | ScopeState::Inactive)
-}
-
-/// The scope state `systemctl --user is-active` printed (`None`: it did not answer).
-pub(crate) fn scope_state_from(printed: Option<&str>) -> ScopeState {
-    match printed.map(str::trim) {
-        Some("active" | "activating" | "deactivating" | "reloading") => ScopeState::Active,
-        Some("inactive" | "failed") => ScopeState::Inactive,
-        _ => ScopeState::Unprobeable,
-    }
-}
-
-/// Probe the scope the record names. Only a unit equal to the one rebuilt from the run
-/// id and the project hash is passed to `systemctl` (I-09, T-o2r-08).
-fn probe_scope(project: &Path, record: &super::store::RunRecord) -> ScopeState {
-    let Some(unit) = &record.scope_unit else {
-        return ScopeState::NoScope;
-    };
-    let expected = format!(
-        "{}.scope",
-        super::launch::scope_unit(&record.run_id, &hash8(project))
-    );
-    if *unit != expected {
-        return ScopeState::Unprobeable;
-    }
-    let printed = run_bounded(
-        "systemctl",
-        &["--user".into(), "is-active".into(), unit.into()],
-        None,
-        &[],
-        SCOPE_PROBE_BUDGET,
-    )
-    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
-    scope_state_from(printed.as_deref())
 }
 
 /// A finished record as the retention policy sees it.
@@ -598,10 +560,7 @@ pub(crate) fn past_retention(age_days: i64, rank: usize) -> bool {
 /// crash-recovered run has none. A run that a successor continues is not slimmed here: it
 /// waits for a landing in its chain, which closes it out through [`contained_candidate`]
 /// (quick 261103-qqm, I-03).
-pub(crate) fn leftover_slim_note(
-    record: &super::store::RunRecord,
-    leftovers: bool,
-) -> Option<String> {
+pub(crate) fn leftover_slim_note(record: &RunRecord, leftovers: bool) -> Option<String> {
     if let Some(pruned) = &record.pruned {
         return leftovers.then(|| pruned.note.clone());
     }
@@ -760,8 +719,12 @@ fn tend_run(project: &Path, project_dir: &Path, view: &OneoffView, report: &mut 
     let run_dir = &view.run_dir;
     if view.live == LiveState::Crashed {
         let scope = probe_scope(project, &view.record);
-        if is_dead(view.live, lock_is_free(&land_lock_path(run_dir)), scope) {
+        let free = lock_is_free(&land_lock_path(run_dir));
+        let unit = view.record.scope_unit.as_deref().unwrap_or_default();
+        if is_dead(view.live, free, scope) {
             recover_dead(project, project_dir, &id, report);
+        } else if let (true, Err(why)) = (free, refuse_scope(unit, scope)) {
+            report.warnings.push(format!("{id}: left alone: {why}"));
         }
         return;
     }
@@ -788,7 +751,7 @@ fn tend_run(project: &Path, project_dir: &Path, view: &OneoffView, report: &mut 
 /// quick 261103-pd7, D-03): a finished run with commits and a recorded head, not paused,
 /// not continued by another run, with no landing that put its work on the target, and a
 /// recorded target branch. A detached or legacy target has no branch to look in.
-pub(crate) fn already_landed_candidate(record: &super::store::RunRecord) -> Option<String> {
+pub(crate) fn already_landed_candidate(record: &RunRecord) -> Option<String> {
     if record.status != RecordStatus::Finished
         || record.head.is_none()
         || record.commits.unwrap_or(0) == 0
@@ -813,8 +776,8 @@ pub(crate) fn already_landed_candidate(record: &super::store::RunRecord) -> Opti
 /// the chain has landed, its clone is as dead as any landed run's. A push puts nothing on a
 /// project branch and so never qualifies.
 pub(crate) fn successor_landing_branch(
-    record: &super::store::RunRecord,
-    successors: &[super::store::RunRecord],
+    record: &RunRecord,
+    successors: &[RunRecord],
 ) -> Option<String> {
     if record.status != RecordStatus::Finished
         || record.head.is_none()
@@ -845,10 +808,7 @@ pub(crate) fn successor_landing_branch(
 /// The branch the run's head may already be in, by either rule: a plain run
 /// ([`already_landed_candidate`]) or a predecessor whose successor landed
 /// ([`successor_landing_branch`]).
-pub(crate) fn contained_candidate(
-    project_dir: &Path,
-    record: &super::store::RunRecord,
-) -> Option<String> {
+pub(crate) fn contained_candidate(project_dir: &Path, record: &RunRecord) -> Option<String> {
     already_landed_candidate(record)
         .or_else(|| successor_landing_branch(record, &resume_successors(project_dir, record)))
 }
@@ -1060,7 +1020,7 @@ fn tidy_finished(project: &Path, view: &OneoffView, report: &mut RecycleReport) 
         if name.parse::<u32>().is_err() || !is_real_dir(&entry.path()) {
             continue;
         }
-        match remove_clone_in(project, &entry.path(), scan_base(&view.record)) {
+        match remove_clone_in(project, &entry.path(), &view.record) {
             Ok(true) => removed.set(removed.get() + 1),
             Ok(false) => {}
             Err(why) => {
@@ -1089,6 +1049,14 @@ fn recover_dead(project: &Path, project_dir: &Path, id: &str, report: &mut Recyc
     };
     // `view.landing` is our own lock; the run lock and the scope are what matter.
     if !is_dead(view.live, true, probe_scope(project, &view.record)) {
+        return;
+    }
+    let run = Run {
+        id,
+        record: Some(&view.record),
+    };
+    if let Err(why) = nobody_works_in(project, run, &run_dir) {
+        report.warnings.push(format!("{id}: left alone: {why}"));
         return;
     }
     let mut record = view.record.clone();
@@ -1246,11 +1214,8 @@ fn remove_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recy
             }
         }
     }
-    let subject = Subject::RunDir {
-        project_dir,
-        id,
-        record: None,
-    };
+    let run = Run { id, record: None };
+    let subject = Subject::RunDir { project_dir, run };
     match judge(project, subject, Authority::Proof) {
         Err(why) => keep(&why),
         Ok(cleared) => match cleared.remove() {
@@ -1313,11 +1278,11 @@ fn age_out(project: &Path, project_dir: &Path, report: &mut RecycleReport) {
         else {
             continue;
         };
-        let subject = Subject::RunDir {
-            project_dir,
+        let run = Run {
             id: &id,
             record: Some(&view.record),
         };
+        let subject = Subject::RunDir { project_dir, run };
         match judge(project, subject, Authority::Proof).and_then(Cleared::remove) {
             Ok(()) => report.aged_out += 1,
             Err(why) => report
@@ -1329,6 +1294,7 @@ fn age_out(project: &Path, project_dir: &Path, report: &mut RecycleReport) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::occupants::{scope_state_from, stand_in};
     use super::super::{Mode, BRANCH_PREFIX};
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -1342,7 +1308,12 @@ mod tests {
         base: Option<&str>,
     ) -> Result<(), String> {
         assert_eq!(clone, holder.join(WORK_DIR));
-        judge(project, Subject::Clone { holder, base }, Authority::Proof).map(|_| ())
+        let run = Run {
+            id: "oneoff-20260101-100000",
+            record: None,
+        };
+        let subject = Subject::Clone { holder, run, base };
+        judge(project, subject, Authority::Proof).map(|_| ())
     }
 
     #[test]
@@ -2252,6 +2223,104 @@ mod tests {
         recycle_project(&world.project);
         assert!(!attempt.exists());
         assert_eq!(kept(), []);
+    }
+
+    /// What a scan with the real look at scopes and processes says.
+    fn real_scan(world: &World) -> RecycleReport {
+        stand_in::real(|| recycle_project(&world.project))
+    }
+
+    #[test]
+    fn a_dead_run_is_left_as_it_is_while_somebody_works_in_its_clone() {
+        for with_open_file in [false, true] {
+            let world = World::new();
+            let work = world.dead_run(RUN);
+            testing::commit(&work, "agent.txt", "agent\n");
+            testing::put(&work, "log.txt", "log\n");
+            let file = world.dir(RUN).join(RUN_FILE);
+            let record = fs::read(&file).unwrap();
+            let log = work.join("log.txt");
+            let worker = world.worker(&work, with_open_file.then_some(&*log));
+            let report = real_scan(&world);
+            let who = format!(
+                "{RUN}: left alone: sh (pid {}) works in the run's clone",
+                worker.pid
+            );
+            assert_eq!(report.warnings, [who]);
+            assert_eq!(report.recovered, 0);
+            assert_eq!(fs::read(&file).unwrap(), record);
+            assert_eq!(world.tracked(RUN), None);
+            assert!(work.join("log.txt").is_file());
+            drop(worker);
+            let report = real_scan(&world);
+            assert_eq!(report.recovered, 1, "{report:?}");
+            assert!(world.tracked(RUN).is_some());
+            assert_eq!(
+                world.record(RUN).kept[0].reason,
+                "1 untracked file(s) in the clone: log.txt"
+            );
+        }
+    }
+
+    #[test]
+    fn a_landed_clone_goes_only_when_nobody_works_in_it() {
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        let holder = world.dir(RUN).join("land/1");
+        fs::create_dir_all(&holder).unwrap();
+        let attempt = holder.join("work");
+        let (from, to) = (work.to_str().unwrap(), attempt.to_str().unwrap());
+        testing::git(&holder, &["clone", "-q", "--no-hardlinks", from, to]);
+        let in_attempt = world.worker(&attempt, None);
+        let in_work = world.worker(&work, None);
+        let opts = super::super::land::LandOptions::new(Vec::new());
+        let landed =
+            stand_in::real(|| super::super::land::merge(&world.project, RUN, &opts)).unwrap();
+        let reason = |pid: &str| format!("sh (pid {pid}) works in the run's clone");
+        assert!(landed.contains(&reason(&in_work.pid)), "{landed}");
+        let kept = || -> Vec<(String, String)> {
+            let kept = world.record(RUN).kept;
+            kept.into_iter().map(|k| (k.clone, k.reason)).collect()
+        };
+        assert_eq!(kept(), [("work".to_owned(), reason(&in_work.pid))]);
+        drop(in_work);
+        real_scan(&world);
+        assert!(!work.exists());
+        assert_eq!(
+            kept(),
+            [("land/1/work".to_owned(), reason(&in_attempt.pid))]
+        );
+        drop(in_attempt);
+        real_scan(&world);
+        assert!(!attempt.exists());
+        assert_eq!(kept(), []);
+    }
+
+    #[test]
+    fn a_process_that_comes_right_before_the_rename_gives_the_name_back() {
+        use super::super::removal::stops;
+        let world = std::rc::Rc::new(World::new());
+        let (work, _) = world.finished_run(RUN);
+        let comes = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let hook = {
+            let (world, work, comes) = (world.clone(), work.clone(), comes.clone());
+            move |step: &str| {
+                if step == "set the clone aside" {
+                    comes.replace(Some(world.worker(&work, None)));
+                }
+            }
+        };
+        let opts = super::super::land::LandOptions::new(Vec::new());
+        let landing = || super::super::land::merge(&world.project, RUN, &opts);
+        let said = stops::during(hook, || stand_in::real(landing)).unwrap();
+        let worker = comes.take().expect("the clone was set aside");
+        let reason = format!("sh (pid {}) works in the run's clone", worker.pid);
+        assert!(said.contains(&reason), "{said}");
+        assert!(work.is_dir());
+        assert!(!world.dir(RUN).join(ASIDE_DIR).exists());
+        drop(worker);
+        real_scan(&world);
+        assert!(!work.exists());
     }
 
     #[test]

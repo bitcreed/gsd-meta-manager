@@ -49,6 +49,7 @@ use crate::launcher::push::{
 };
 
 use super::cancel::StopKind;
+use super::occupants::Run;
 use super::removal::{
     finish_run_removals, give_names_back, judge, may_ask_git, own_branch, refuse_a_used_branch,
     remove_host_file, step, Authority, Cleared, Subject,
@@ -1926,10 +1927,13 @@ pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
         }
         Err(pick) => return Err(pick.detail()),
     };
-    let subject = Subject::RunDir {
-        project_dir: &project_dir,
+    let run = Run {
         id: run_id,
         record: view.as_ref().map(|view| &view.record),
+    };
+    let subject = Subject::RunDir {
+        project_dir: &project_dir,
+        run,
     };
     let nothing = |why: String| format!("{why}; nothing was discarded");
     let cleared = judge(project, subject, Authority::Discard).map_err(nothing)?;
@@ -2015,10 +2019,8 @@ fn refuse_a_starting_run(project_dir: &Path, run_id: &str) -> Result<(), String>
     if super::store::live_seen(project_dir, &run_dir) != LockSeen::Free {
         return Err("the run is still live; stop it first".to_owned());
     }
-    let started = run_id
-        .get("oneoff-".len().."oneoff-YYYYMMDD-HHMMSS".len())
-        .and_then(|stamp| chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok());
-    let old = started.is_some_and(|at| Utc::now() - at.and_utc() > START_GRACE);
+    let started = super::store::started_at_of(run_id);
+    let old = started.is_some_and(|at| Utc::now() - at > START_GRACE);
     if !old {
         return Err("the run may still be starting; try again in two minutes".to_owned());
     }
