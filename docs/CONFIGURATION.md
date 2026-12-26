@@ -31,7 +31,7 @@ The file is JSON. The top-level shape mirrors the `Config` struct in `src/config
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "projects": {
     "my-app": {
       "path": "/home/me/projects/my-app",
@@ -53,7 +53,7 @@ The file is JSON. The top-level shape mirrors the `Config` struct in `src/config
 
 | Key | Type | Required | Description |
 |-----|------|----------|-------------|
-| `version` | integer | Yes (written by binary) | Schema version. Currently `1`. Set automatically when the config is created. |
+| `version` | integer | Yes (written by binary) | Schema version. Currently `2`. Set automatically when the config is created. |
 | `projects` | object | Yes (may be empty) | Map of `alias` → `RegisteredProject`. Managed via the `add` / `remove` CLI subcommands or the `a` / `d` keys in the TUI. |
 | `preferences` | object | Optional | User preferences. Defaults to an empty `Preferences` if absent (uses `#[serde(default)]`). |
 
@@ -86,7 +86,7 @@ The default for `driver.egress` is **empty, which means no CONNECT egress at all
 
 The Preferences screen (`G`) shows `mouse`, `owner.*` and `driver.open_pr` with the values in effect; edit them in this file. A dotted name is a nested key: `"owner": { "stale_days": 45 }`.
 
-Older configs may also carry `preferences.default_runtime`, `preferences.driver_max_concurrent` and a per-project `runtime` key. They are kept and written back unchanged, so an old `config.json` loads, but they now select no agent and cap nothing: the Preferences screen (`G`) no longer offers them.
+Older configs may also carry `preferences.default_runtime`, `preferences.driver_max_concurrent` and a per-project `runtime` key. They are kept and written back unchanged, so an old `config.json` loads, but they now select no agent and cap nothing: the Preferences screen (`G`) no longer offers them. A key this version does not know is kept in the same way on every level, so a config that a newer version wrote survives a save.
 
 A creation goes on only when a hook exits `0`. Otherwise it ends there, the project is not registered, and the dashboard shows which step failed, why, and the hook. When `git init` fails, it shows the last line git wrote; the output of a hook is never shown, because it may hold a secret. A folder that is already registered is refused before the first hook.
 
@@ -168,6 +168,8 @@ Two things are deliberately **not** affected by it:
   tab's `o` key, carries the per-project PR caps the push step reads
   (`launcher::push::policy_for`). A `branch_namespace` key in it is accepted
   but not used: every run pushes to `refs/heads/gsd-auto/<alias>/<run-id>`.
+  A `credential` key is accepted but not used either: a push runs outside the
+  sandbox with your own git credentials.
   A project without a record pushes under the defaults; nothing refuses a launch
   for lacking it. There is no manager-wide concurrency cap either.
 
@@ -696,7 +698,7 @@ The binary additionally reads `dirs::data_local_dir()` (typically `~/.local/shar
 
 Nothing is strictly required for the binary to start. Specifically:
 
-- The config file is **optional** — a missing file produces an in-memory default `Config { version: 1, projects: {}, preferences: Default::default() }` (`load_config` in `src/config.rs`).
+- The config file is **optional** — a missing file produces an in-memory default `Config { version: 2, projects: {}, preferences: Default::default() }` (`load_config` in `src/config.rs`).
 - All `preferences` fields default through `#[serde(default)]`.
 - All env vars listed above are optional — each has a fallback.
 
@@ -716,11 +718,11 @@ The defaults declared in source (`src/config.rs`):
 
 | Setting | Default | Source |
 |---------|---------|--------|
-| `version` | `1` | `Config::new` |
+| `version` | `2` | `Config::new` |
 | `projects` | `{}` (empty map) | `Config::new` |
 | `preferences.hooks.pre_create` | `None` | `HooksConfig::default` |
 | `preferences.hooks.post_create` | `None` | `HooksConfig::default` |
-| `preferences.gsd_integration` | `false` | `Preferences` derives `Default` (bool default is `false`) |
+| `preferences.gsd_integration` | `false` | `Preferences::default` |
 | Config path | `dirs::config_dir() + "gsd-meta-manager/config.json"` | `Config::default_path` |
 | Log directory | `dirs::data_local_dir() + "gsd-meta-manager/"` (one file per day, at most the newest 14 are kept) | `src/main.rs` |
 | Log filename pattern | `gsd-meta-manager.log.<YYYY-MM-DD>` (only files that begin with `gsd-meta-manager.log` are ever deleted) | `src/main.rs` |
@@ -735,7 +737,7 @@ There is no first-class notion of development/staging/production environments in
 
 - **Per-invocation config override**: pass `--config /alternate/path/config.json` to use a different registry without modifying the default file. Useful for keeping work and personal projects separate, or for integration tests.
 - **Per-platform paths**: the defaults adapt automatically because they are derived from the `dirs` crate (`config_dir` and `data_local_dir`), so the same binary picks `XDG`-style paths on Linux, `Application Support` on macOS, and `%APPDATA%` / `%LOCALAPPDATA%` on Windows without configuration.
-- **Atomic writes**: `save_config` uses `tempfile::NamedTempFile` plus `persist` (rename) to update the config file atomically, so a partial write cannot corrupt the registry. Every registry write re-reads `config.json` and applies only its own change, so an entry another process added or removed is kept: the TUI does it through `update_config`, and the CLI `add` and `remove` load the file immediately before they save. The TUI also adopts edits other processes make, within one session poll (about 5 seconds). Writers are not locked against each other, so two writes landing within the same few milliseconds can still lose one. A `config.json` that does not parse is never overwritten.
+- **Atomic writes**: `save_config` uses `tempfile::NamedTempFile` plus `persist` (rename) to update the config file atomically, so a partial write cannot corrupt the registry. A symlinked `config.json` stays a link, and the file it points to is updated. Every registry write re-reads `config.json` and applies only its own change, so an entry another process added or removed is kept: the TUI does it through `update_config`, and the CLI `add` and `remove` load the file immediately before they save. The TUI also adopts edits other processes make, within one session poll (about 5 seconds). Writers are not locked against each other, so two writes landing within the same few milliseconds can still lose one. A `config.json` that does not parse is never overwritten.
 
 ## Unsetting a value (Config tab)
 

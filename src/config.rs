@@ -334,11 +334,10 @@ pub struct DriverOptIn {
     /// `refs/heads/gsd-auto/<alias>/` (`launcher::push::dest_ref`).
     #[serde(default)]
     pub branch_namespace: Option<String>,
-    /// Where this project's driven runs get their git credential (D-18).
-    ///
-    /// `None` — the default — means **no credential**, which means every push
-    /// fails closed with a legible reason. See [`CredentialSource`] for why
-    /// there is deliberately no ambient fallback.
+    /// Legacy: the git credential an older version was to push with. Kept so that an
+    /// old config loads and round-trips; nothing reads it. The launcher pushes from
+    /// outside the sandbox with the host's own git credentials (`launcher::push`),
+    /// whether this key is set or not.
     #[serde(default)]
     pub credential: Option<CredentialSource>,
     /// How many pull requests a driven run of this project may open in a
@@ -400,7 +399,8 @@ pub struct PromptInput {
     pub extra: Map<String, Value>,
 }
 
-/// Where a driven run's git credential comes from (D-18).
+/// Legacy: the value of [`DriverOptIn::credential`], kept so that an old config
+/// loads and round-trips. Nothing reads it, so it confines no push.
 ///
 /// Exactly two variants, and **the absent third one is the decision**: there is
 /// deliberately no literal-token variant. `config.json` lives in the registry
@@ -408,14 +408,6 @@ pub struct PromptInput {
 /// kind of file that gets synced, backed up and pasted into a bug report. It has
 /// no protection posture at all, so it is not a secret store and this type will
 /// not pretend otherwise by offering a field that invites one.
-///
-/// **The default is no credential, and no credential means every push fails
-/// closed with a legible reason.** There is no ambient fallback, and that
-/// absence is the requirement rather than an omission: SAFE-05 says a driven run
-/// must not inherit the user's credentials, and "unconfigured" silently meaning
-/// "the user's credentials" is the exact failure it names. A project with no
-/// configured credential can still be driven, can read and can commit; it cannot
-/// push, and it says so up front rather than at minute 90.
 ///
 /// Tagged (`{"source": "env", …}`) so the JSON is self-describing — a registry
 /// file two binary versions may share should not need a schema to be read.
@@ -937,9 +929,7 @@ mod tests {
         );
         assert!(
             opt_in.credential.is_none(),
-            "an old config must not acquire a credential source by being read; no credential \
-             is the default, and it fails closed rather than reaching for the user's own \
-             (SAFE-05, D-18)"
+            "an old config must not acquire a credential source by being read"
         );
         assert!(
             opt_in.pr_cap_per_24h.is_none(),
