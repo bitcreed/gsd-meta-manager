@@ -140,6 +140,26 @@ pub(super) fn sanitize_for_display(text: &str) -> String {
         .join("\n")
 }
 
+/// The untrimmed body of the first level-2 section whose heading starts with `open
+/// questions`; `None` without one, or when the body is empty or only `none`.
+fn open_questions_body(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let section = markdown::collect_section(
+        &lines,
+        |heading| {
+            heading.level == 2
+                && heading
+                    .text
+                    .trim()
+                    .to_lowercase()
+                    .starts_with("open questions")
+        },
+        true,
+    )?;
+    let body = js_trim(&section.body);
+    (!body.is_empty() && !body.eq_ignore_ascii_case("none")).then_some(section.body)
+}
+
 /// `deriveOpenQuestions`: the complete, sanitized question list of a document.
 pub(super) fn derive_open_questions(text: &str, fm: &Mapping) -> Vec<String> {
     let mut questions = Vec::new();
@@ -154,25 +174,10 @@ pub(super) fn derive_open_questions(text: &str, fm: &Mapping) -> Vec<String> {
     if !questions.is_empty() {
         return questions;
     }
-    let lines: Vec<&str> = text.split('\n').collect();
-    let Some(section) = markdown::collect_section(
-        &lines,
-        |heading| {
-            heading.level == 2
-                && heading
-                    .text
-                    .trim()
-                    .to_lowercase()
-                    .starts_with("open questions")
-        },
-        true,
-    ) else {
+    let Some(body) = open_questions_body(text) else {
         return questions;
     };
-    let body = js_trim(&section.body);
-    if body.is_empty() || body.eq_ignore_ascii_case("none") {
-        return questions;
-    }
+    let body = js_trim(&body);
     body.split('\n')
         .map(js_trim)
         .filter(|line| !line.is_empty() && *line != "-" && *line != "*")
@@ -256,26 +261,10 @@ pub(super) fn top_level_entries(text: &str, fm: &Mapping) -> Vec<ContextEntry> {
             return entries;
         }
     }
-    let lines: Vec<&str> = text.split('\n').collect();
-    let Some(section) = markdown::collect_section(
-        &lines,
-        |heading| {
-            heading.level == 2
-                && heading
-                    .text
-                    .trim()
-                    .to_lowercase()
-                    .starts_with("open questions")
-        },
-        true,
-    ) else {
+    let Some(body) = open_questions_body(text) else {
         return Vec::new();
     };
-    let body = js_trim(&section.body);
-    if body.is_empty() || body.eq_ignore_ascii_case("none") {
-        return Vec::new();
-    }
-    let rows: Vec<&str> = section.body.split('\n').collect();
+    let rows: Vec<&str> = body.split('\n').collect();
     let base = rows
         .iter()
         .filter(|row| !is_rule(js_trim(row)))
@@ -555,6 +544,19 @@ mod tests {
     fn the_section_ends_at_the_next_heading_of_its_level_or_higher() {
         let text = "## Open Questions\n\n- A?\n### Sub\n- B?\n## Next\n- C?\n";
         assert_eq!(questions_of(text), ["- A?", "- B?"]);
+    }
+
+    #[test]
+    fn the_open_questions_body_is_absent_when_it_asks_nothing() {
+        for text in [
+            "# T\n\n## Decisions\n\n- a\n",
+            "## Open Questions\n\n## Next\n",
+            "## Open Questions\n\nNone\n",
+        ] {
+            assert_eq!(open_questions_body(text), None, "{text:?}");
+        }
+        let body = open_questions_body("## Open Questions (2)\n\n  - a?\n\n## Next\n").unwrap();
+        assert!(body.contains("  - a?"), "untrimmed: {body:?}");
     }
 
     #[test]

@@ -693,9 +693,7 @@ fn hostile_project_state(identity: &str) -> crate::state_reader::ProjectState {
 
     ProjectState {
         status: identity.to_string(),
-        current_phase: "1".to_string(),
         current_phase_name: identity.to_string(),
-        current_plan: identity.to_string(),
         total_phases: 1,
         completed_phases: 0,
         total_plans: 1,

@@ -21,6 +21,7 @@
 //!   and a workstream name of `^[A-Za-z0-9._-]+$`; anything else gives no command,
 //!   so a hostile directory name can never reach a command line.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
@@ -32,7 +33,8 @@ use super::{
     AUTOPAUSE_PENDING_RESULT, CONTINUE_HERE_RESULT,
 };
 use crate::state_reader::disk_status::{strip_project_code_prefix, DiskStatus, VerificationStatus};
-use crate::state_reader::phase_num::{phase_key, same_phase, PhaseNum};
+use crate::state_reader::phase_identity::IdentityContext;
+use crate::state_reader::phase_num::{phase_key, same_phase};
 use crate::state_reader::session_handoffs::{KeyedHandoff, AUTOPAUSE_PENDING_TTL_MINUTES};
 use crate::state_reader::ProjectState;
 
@@ -329,22 +331,22 @@ fn numeric_test(item: &OwnerItem) -> (bool, u64) {
     }
 }
 
-/// The D-20 sort key of a group.
-fn sort_key(group: &OwnerGroup) -> (usize, usize, u8, bool, Option<PhaseNum>, String, String) {
-    let (scope, rank) = match &group.scope {
-        Scope::Current => (0, 0),
-        Scope::Archived { rank, .. } => (1, *rank),
+/// The order of two groups: scope, archive rank, lane, phase, file. Phases compare by
+/// the identity of the project itself, also those of a workstream, so one comparison
+/// orders all pairs; a group without a phase follows the numbered and declared phases.
+fn compare_groups(a: &OwnerGroup, b: &OwnerGroup, identity: &IdentityContext) -> Ordering {
+    let place = |group: &OwnerGroup| {
+        let (scope, rank) = match &group.scope {
+            Scope::Current => (0, 0),
+            Scope::Archived { rank, .. } => (1, *rank),
+        };
+        (scope, rank, group.lane.order())
     };
-    let parsed = PhaseNum::parse(&group.phase);
-    (
-        scope,
-        rank,
-        group.lane.order(),
-        parsed.is_none(),
-        parsed,
-        group.phase.clone(),
-        group.file.clone(),
-    )
+    place(a)
+        .cmp(&place(b))
+        .then_with(|| identity.cmp(&a.phase, &b.phase))
+        .then_with(|| a.phase.cmp(&b.phase))
+        .then_with(|| a.file.cmp(&b.file))
 }
 
 /// One item on its way into a group, with the gaps R3 merged into it.
@@ -1349,7 +1351,9 @@ pub(super) fn build_digest_with(
     handoff_groups(&mut digest, &pause.handoffs, state, &ctx);
     checkpoint_groups(&mut digest, &pause.checkpoints, state, &ctx);
     workstream_idle_groups(&mut digest, state);
-    digest.groups.sort_by_key(sort_key);
+    digest
+        .groups
+        .sort_by(|a, b| compare_groups(a, b, &state.identity));
     digest.closes_after = super::gate::closes_after(&digest.groups, state);
 
     let mut fix_phases: BTreeSet<(Option<&str>, String)> = BTreeSet::new();
@@ -1759,6 +1763,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["2", "10"]
         );
+    }
+
+    #[test]
+    fn custom_groups_sort_in_the_order_the_roadmap_declares() {
+        let dir = tempfile::tempdir().unwrap();
+        let planning = dir.path().join(".planning");
+        std::fs::create_dir_all(&planning).unwrap();
+        std::fs::write(planning.join("config.json"), r#"{"phase_naming":"custom"}"#).unwrap();
+        std::fs::write(
+            planning.join("ROADMAP.md"),
+            "# Roadmap\n\n## Phases\n\n- [ ] **Phase SETUP: Base** - a\n- [ ] **Phase AUTH: Login** - b\n\n### Phase SETUP: Base\n\n**Goal**: a\n\n### Phase AUTH: Login\n\n**Goal**: b\n",
+        )
+        .unwrap();
+        let state = crate::state_reader::parse_project_state(&planning);
+        let files = ["AUTH", "SETUP"].map(|phase| {
+            let mut f = file(vec![row("1", "pending", Category::Pending)]);
+            f.phase = phase.to_owned();
+            f.phase_dir = phase.to_owned();
+            f.rel_path = format!(".planning/phases/{phase}/{phase}-UAT.md");
+            f
+        });
+        let d = build_digest(files.to_vec(), OpenScan::default(), &state, now(), 30);
+        let order: Vec<&str> = d.groups.iter().map(|g| g.phase.as_str()).collect();
+        assert_eq!(order, ["SETUP", "AUTH"]);
     }
 
     #[test]

@@ -10,19 +10,8 @@
 use std::collections::BTreeSet;
 
 use super::{ClosesAfter, Kind, Lane, LanePhases, OwnerGroup, Scope};
-use crate::state_reader::phase_num::{phase_key, same_phase, PhaseNum};
+use crate::state_reader::phase_num::{phase_key, same_phase};
 use crate::state_reader::ProjectState;
-
-/// Phase order: numeric phases by number, anything unparseable last by text.
-fn order_key(phase: &str) -> (bool, Option<PhaseNum>, String) {
-    let parsed = PhaseNum::parse(phase);
-    (parsed.is_none(), parsed, phase.to_owned())
-}
-
-fn sorted(mut phases: Vec<String>) -> Vec<String> {
-    phases.sort_by_key(|phase| order_key(phase));
-    phases
-}
 
 /// The items one group adds to its lane's gate total. A checkpoint is one decision
 /// whatever it lists, as in the digest total. An unreadable file is work in Decide
@@ -45,7 +34,10 @@ pub(super) fn lane_items(group: &OwnerGroup) -> usize {
     }
 }
 
-/// The gate of the root scope (workstream scopes are not exposed, [INFERRED] D-12).
+/// The gate of the root scope (workstream scopes are not exposed). Its phases come in
+/// the project's own order ([`IdentityContext::cmp`]).
+///
+/// [`IdentityContext::cmp`]: crate::state_reader::phase_identity::IdentityContext::cmp
 pub(super) fn closes_after(groups: &[OwnerGroup], state: &ProjectState) -> ClosesAfter {
     let mut gate = ClosesAfter::default();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -99,6 +91,10 @@ pub(super) fn closes_after(groups: &[OwnerGroup], state: &ProjectState) -> Close
             }
         }
     }
+    let sorted = |mut phases: Vec<String>| {
+        phases.sort_by(|a, b| state.identity.cmp(a, b));
+        phases
+    };
     gate.phases_open = sorted(gate.phases_open);
     gate.not_built = sorted(gate.not_built);
     gate.lane_phases = LanePhases {
@@ -295,6 +291,23 @@ mod tests {
         let gate = closes_after(&groups, &state);
         assert_eq!(gate.phases_open, ["2", "7", "7.1", "10"]);
         assert_eq!(gate.lane_phases.test, ["2", "7.1", "10"]);
+    }
+
+    #[test]
+    fn custom_and_bracket_phases_come_out_in_roadmap_order() {
+        use crate::state_reader::phase_identity::PhaseNaming;
+        use crate::state_reader::phase_num::PhaseIdConvention;
+        let mut custom = state(&[("AUTH", false, 1), ("SETUP", false, 1)]);
+        custom.identity.config.naming = PhaseNaming::Custom;
+        custom.identity.declared = vec!["SETUP".to_owned(), "AUTH".to_owned()];
+        assert_eq!(closes_after(&[], &custom).phases_open, ["SETUP", "AUTH"]);
+
+        let mut bracket = state(&[("GSD.02-100", false, 0), ("GSD.02-99", false, 0)]);
+        bracket.identity.config.convention = PhaseIdConvention::Bracket;
+        assert_eq!(
+            closes_after(&[], &bracket).not_built,
+            ["GSD.02-99", "GSD.02-100"]
+        );
     }
 
     #[test]

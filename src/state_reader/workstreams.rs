@@ -113,7 +113,8 @@ pub struct WorkstreamState {
 }
 
 impl WorkstreamState {
-    /// The phase a LIVE claim names, as of `now`.
+    /// The phase a LIVE claim names, as of `now`: the claim's custom or bracket id,
+    /// else its number.
     ///
     /// Live is GSD's own rule: the heartbeat is younger than
     /// [`MILESTONE_CLAIM_TTL`]. A heartbeat further in the future than that is
@@ -121,18 +122,18 @@ impl WorkstreamState {
     /// live forever), so the age is bounded on both sides. The phase must also
     /// be one this workstream's roadmap lists — a claim naming a phase nobody
     /// can see would only ever draw `P<n>: Unknown`.
-    pub fn live_claim_phase(&self, now: DateTime<Utc>) -> Option<PhaseNum> {
+    fn live_claim_phase_id(&self, now: DateTime<Utc>) -> Option<String> {
         let claim = self.claim.as_ref()?;
-        let phase = claim.phase.as_ref()?;
         let age = now.signed_duration_since(claim.updated_at?);
         if age >= MILESTONE_CLAIM_TTL || age <= -MILESTONE_CLAIM_TTL {
             return None;
         }
-        self.state
-            .phases
-            .iter()
-            .any(|p| PhaseNum::parse(&p.number).as_ref() == Some(phase))
-            .then(|| phase.clone())
+        let id = match (&claim.phase_id, &claim.phase) {
+            (Some(id), _) => id.clone(),
+            (None, Some(phase)) => phase.to_string(),
+            (None, None) => return None,
+        };
+        self.state.roadmap_phase(&id).map(|_| id)
     }
 
     /// The most advanced phase that has a directory and is not yet implemented.
@@ -149,82 +150,18 @@ impl WorkstreamState {
     /// rather than listing variants, so a variant inserted between them is
     /// included automatically.
     ///
-    /// Ranking is the most advanced stage first, then the lowest number within a
-    /// stage. Stage outranks number because work in flight beats an earlier phase
-    /// that, in a parallel milestone, may merely be waiting on a dependency. A
-    /// phase whose number does not parse as a [`PhaseNum`] is skipped, as it
-    /// abstains in [`ProjectState::active_phase_number`].
+    /// Ranking is the most advanced stage first, then the earliest phase in
+    /// [`super::phase_identity::IdentityContext::cmp`] order within a stage. Stage
+    /// outranks order because work in flight beats an earlier phase that, in a
+    /// parallel milestone, may merely be waiting on a dependency. In a numeric
+    /// project a phase whose number does not parse as a [`PhaseNum`] is skipped, as
+    /// it abstains in [`ProjectState::active_phase_number`], and the answer is the
+    /// canonical spelling of the number.
     ///
     /// Works on the in-memory state only — the render loop calls this, so it
     /// must not touch the filesystem.
     ///
     /// [`ProjectState::active_phase_number`]: super::ProjectState::active_phase_number
-    fn real_unfinished_phase(&self) -> Option<PhaseNum> {
-        self.state
-            .phases
-            .iter()
-            .filter_map(|p| {
-                let status = self.state.phase_disk_statuses.get(&p.number)?.status;
-                if status <= DiskStatus::NoDirectory || status >= DiskStatus::Executed {
-                    return None;
-                }
-                Some((status, std::cmp::Reverse(PhaseNum::parse(&p.number)?)))
-            })
-            .max()
-            .map(|(_, std::cmp::Reverse(num))| num)
-    }
-
-    /// The phase this workstream is working on, for display.
-    ///
-    /// **Three steps: a live claim, else the most advanced real unfinished phase,
-    /// else [`ProjectState::active_phase_number`].** A workstream is the unit GSD
-    /// uses to run a milestone's phases in PARALLEL, which is exactly where the
-    /// established rule is weakest: `STATE.md`'s `current_phase` is one slot
-    /// shared by every session (sentriq's v0.14 says 24 while its owner works
-    /// 26), and the disk frontier is the first phase that is not yet executed —
-    /// here 27, which has no directory at all. The claim is the one input that
-    /// says which phase a session is working on, so it leads while it is live.
-    /// Once it lapses (or there never was one) the established rule alone could
-    /// still land on a phase nobody has started, so the middle step prefers a
-    /// phase that really is mid-build (28). The established rule answers only
-    /// when no listed phase is real and unfinished.
-    ///
-    /// `None` only when the workstream's roadmap lists no phase, so there is
-    /// nothing to name.
-    ///
-    /// [`ProjectState::active_phase_number`]: super::ProjectState::active_phase_number
-    pub fn focus_phase_number(&self, now: DateTime<Utc>) -> Option<PhaseNum> {
-        if self.state.phases.is_empty() {
-            return None;
-        }
-        Some(
-            self.live_claim_phase(now)
-                .or_else(|| self.real_unfinished_phase())
-                .unwrap_or_else(|| self.state.active_phase_number()),
-        )
-    }
-
-    /// The phase a LIVE claim names, as an id (D-01, D-05): the claim's custom
-    /// or bracket id, else its number, under the same liveness and
-    /// listed-in-the-roadmap rules as [`Self::live_claim_phase`].
-    fn live_claim_phase_id(&self, now: DateTime<Utc>) -> Option<String> {
-        let claim = self.claim.as_ref()?;
-        let age = now.signed_duration_since(claim.updated_at?);
-        if age >= MILESTONE_CLAIM_TTL || age <= -MILESTONE_CLAIM_TTL {
-            return None;
-        }
-        let id = match (&claim.phase_id, &claim.phase) {
-            (Some(id), _) => id.clone(),
-            (None, Some(phase)) => phase.to_string(),
-            (None, None) => return None,
-        };
-        self.state.roadmap_phase(&id).map(|_| id)
-    }
-
-    /// [`Self::real_unfinished_phase`] over ids: the most advanced stage first,
-    /// then the earliest phase in [`super::phase_identity::IdentityContext::cmp`]
-    /// order. A numeric project skips a phase whose number does not parse, as
-    /// the numeric form does, so the two agree on every numeric workstream.
     fn real_unfinished_phase_id(&self) -> Option<String> {
         let identity = &self.state.identity;
         let wide = identity.is_custom() || identity.is_bracket();
@@ -256,17 +193,28 @@ impl WorkstreamState {
             }
         }
         best.map(|(_, id)| {
-            // The numeric form answers with the canonical spelling.
             PhaseNum::parse(id).map_or_else(|| id.to_string(), |num| num.to_string())
         })
     }
 
-    /// The phase this workstream is working on, as an id: the three steps of
-    /// [`Self::focus_phase_number`] (a live claim, else the most advanced real
-    /// unfinished phase ranked through the identity order, else
-    /// [`ProjectState::active_phase_id`]) for numeric, decimal, `M-NN`, custom
-    /// and bracket workstreams alike. For a numeric workstream this is exactly
-    /// `focus_phase_number(now).map(|n| n.to_string())`.
+    /// The phase this workstream is working on, as an id for numeric, decimal, `M-NN`,
+    /// custom and bracket workstreams alike.
+    ///
+    /// **Three steps: a live claim, else the most advanced real unfinished phase,
+    /// else [`ProjectState::active_phase_id`].** A workstream is the unit GSD
+    /// uses to run a milestone's phases in PARALLEL, which is exactly where the
+    /// established rule is weakest: `STATE.md`'s `current_phase` is one slot
+    /// shared by every session (sentriq's v0.14 says 24 while its owner works
+    /// 26), and the disk frontier is the first phase that is not yet executed —
+    /// here 27, which has no directory at all. The claim is the one input that
+    /// says which phase a session is working on, so it leads while it is live.
+    /// Once it lapses (or there never was one) the established rule alone could
+    /// still land on a phase nobody has started, so the middle step prefers a
+    /// phase that really is mid-build (28). The established rule answers only
+    /// when no listed phase is real and unfinished.
+    ///
+    /// `None` only when the workstream's roadmap lists no phase, so there is
+    /// nothing to name.
     ///
     /// [`ProjectState::active_phase_id`]: super::ProjectState::active_phase_id
     pub fn focus_phase_id(&self, now: DateTime<Utc>) -> Option<String> {
@@ -825,8 +773,8 @@ mod tests {
         assert_eq!(v14.state.state_md_phase_number, Some(PhaseNum::from(24)));
         assert_eq!(v14.state.active_phase_number(), PhaseNum::from(27));
 
-        assert_eq!(v14.live_claim_phase(now), Some(PhaseNum::from(26)));
-        assert_eq!(v14.focus_phase_number(now), Some(PhaseNum::from(26)));
+        assert_eq!(v14.live_claim_phase_id(now), Some("26".to_string()));
+        assert_eq!(v14.focus_phase_id(now), Some("26".to_string()));
         let phase = v14.focus_phase(now).expect("26 is on the roadmap");
         assert_eq!(phase.name, "Push-to-Talk Voice");
         // The pipeline the dashboard draws for it is phase 26's own.
@@ -846,12 +794,9 @@ mod tests {
         let v13 = ws(&root, "v0-13-public-beta");
 
         assert!(v13.claim.is_none());
-        assert_eq!(v13.live_claim_phase(now), None);
-        assert_eq!(
-            v13.focus_phase_number(now),
-            Some(v13.state.active_phase_number())
-        );
-        assert_eq!(v13.focus_phase_number(now), Some(PhaseNum::from(22)));
+        assert_eq!(v13.live_claim_phase_id(now), None);
+        assert_eq!(v13.focus_phase_id(now), Some(v13.state.active_phase_id()));
+        assert_eq!(v13.focus_phase_id(now), Some("22".to_string()));
         assert_eq!(v13.focus_phase(now).unwrap().name, "Play Release Readiness");
     }
 
@@ -867,13 +812,10 @@ mod tests {
 
         // 53 minutes old at `now`: live. Four hours on from the heartbeat: not.
         let just_inside = now + MILESTONE_CLAIM_TTL - Duration::minutes(54);
-        assert_eq!(
-            v14.focus_phase_number(just_inside),
-            Some(PhaseNum::from(26))
-        );
+        assert_eq!(v14.focus_phase_id(just_inside), Some("26".to_string()));
         let expired = now + MILESTONE_CLAIM_TTL;
-        assert_eq!(v14.live_claim_phase(expired), None);
-        assert_eq!(v14.focus_phase_number(expired), Some(PhaseNum::from(28)));
+        assert_eq!(v14.live_claim_phase_id(expired), None);
+        assert_eq!(v14.focus_phase_id(expired), Some("28".to_string()));
         assert_eq!(
             v14.focus_phase(expired).expect("28 is on the roadmap").name,
             "Mechanic Toolbox, Full Data Access and Voice-Started Actions"
@@ -905,7 +847,7 @@ mod tests {
         let v14 = ws(&root, "v0-14-voice-assistant");
 
         assert!(v14.claim.is_none());
-        assert_eq!(v14.focus_phase_number(now), Some(PhaseNum::from(28)));
+        assert_eq!(v14.focus_phase_id(now), Some("28".to_string()));
         assert_eq!(
             v14.focus_phase(now).expect("28 is on the roadmap").name,
             "Mechanic Toolbox, Full Data Access and Voice-Started Actions"
@@ -923,7 +865,7 @@ mod tests {
         let (_td, root, now) = sentriq();
         let v14 = ws(&root, "v0-14-voice-assistant");
         let long_before = now - MILESTONE_CLAIM_TTL - Duration::hours(1);
-        assert_eq!(v14.live_claim_phase(long_before), None);
+        assert_eq!(v14.live_claim_phase_id(long_before), None);
     }
 
     /// A claim for a phase the roadmap does not list would only ever draw
@@ -944,8 +886,8 @@ mod tests {
         let v14 = ws(&root, "v0-14-voice-assistant");
 
         assert_eq!(v14.claim.as_ref().unwrap().phase, Some(PhaseNum::from(99)));
-        assert_eq!(v14.live_claim_phase(now), None);
-        assert_eq!(v14.focus_phase_number(now), Some(PhaseNum::from(28)));
+        assert_eq!(v14.live_claim_phase_id(now), None);
+        assert_eq!(v14.focus_phase_id(now), Some("28".to_string()));
     }
 
     /// With no listed phase both real and unfinished, the third step is the
@@ -978,12 +920,12 @@ mod tests {
         );
         assert_eq!(v14.state.active_phase_number(), PhaseNum::from(28));
         let expired = now + MILESTONE_CLAIM_TTL;
-        assert_eq!(v14.live_claim_phase(expired), None);
+        assert_eq!(v14.live_claim_phase_id(expired), None);
         assert_eq!(
-            v14.focus_phase_number(expired),
-            Some(v14.state.active_phase_number())
+            v14.focus_phase_id(expired),
+            Some(v14.state.active_phase_id())
         );
-        assert_eq!(v14.focus_phase_number(expired), Some(PhaseNum::from(28)));
+        assert_eq!(v14.focus_phase_id(expired), Some("28".to_string()));
     }
 
     const WS14_P27: &str =
@@ -1008,7 +950,7 @@ mod tests {
             v14.state.phase_disk_statuses["27"].status,
             DiskStatus::Discussed
         );
-        assert_eq!(v14.focus_phase_number(expired), Some(PhaseNum::from(28)));
+        assert_eq!(v14.focus_phase_id(expired), Some("28".to_string()));
 
         fs::write(dir.join("27-01-PLAN.md"), "# Plan\n").unwrap();
         let root = parse_project_state(&planning);
@@ -1017,7 +959,7 @@ mod tests {
             v14.state.phase_disk_statuses["27"].status,
             DiskStatus::Planned
         );
-        assert_eq!(v14.focus_phase_number(expired), Some(PhaseNum::from(28)));
+        assert_eq!(v14.focus_phase_id(expired), Some("28".to_string()));
     }
 
     /// Two phases at the same stage: the lower-numbered one wins. A live claim
@@ -1044,10 +986,10 @@ mod tests {
             DiskStatus::Partial
         );
         assert_eq!(
-            v14.focus_phase_number(now + MILESTONE_CLAIM_TTL),
-            Some(PhaseNum::from(27))
+            v14.focus_phase_id(now + MILESTONE_CLAIM_TTL),
+            Some("27".to_string())
         );
-        assert_eq!(v14.focus_phase_number(now), Some(PhaseNum::from(26)));
+        assert_eq!(v14.focus_phase_id(now), Some("26".to_string()));
     }
 
     /// The lock is third-party JSON: every shape GSD writes parses, and no
@@ -1188,28 +1130,27 @@ mod tests {
 
     // ── D-01/D-05 (40-05): custom and bracket workstream focus ──────────────
 
-    /// For a numeric workstream the id focus is the number focus, at every
-    /// instant the sentriq fixture's claim and fallback steps cover.
+    /// The focus of both workstreams at every instant the sentriq fixture's claim and
+    /// fallback steps cover, and the row drawn is the row the id names.
     #[test]
-    fn focus_phase_id_equals_the_number_focus_for_numeric_workstreams() {
+    fn the_focus_of_numeric_workstreams_at_each_instant() {
         let (_td, root, now) = sentriq();
-        for name in ["v0-13-public-beta", "v0-14-voice-assistant"] {
+        let instants = [
+            now,
+            now + MILESTONE_CLAIM_TTL,
+            now + Duration::minutes(1),
+            now - Duration::days(30),
+        ];
+        for (name, expected) in [
+            ("v0-13-public-beta", ["22", "22", "22", "22"]),
+            ("v0-14-voice-assistant", ["26", "28", "26", "28"]),
+        ] {
             let w = ws(&root, name);
-            for at in [
-                now,
-                now + MILESTONE_CLAIM_TTL,
-                now + Duration::minutes(1),
-                now - Duration::days(30),
-            ] {
+            for (at, id) in instants.into_iter().zip(expected) {
+                assert_eq!(w.focus_phase_id(at).as_deref(), Some(id), "{name} at {at}");
                 assert_eq!(
-                    w.focus_phase_id(at),
-                    w.focus_phase_number(at).map(|n| n.to_string()),
-                    "{name} at {at}"
-                );
-                // The row drawn is the row that number names.
-                assert_eq!(
-                    w.focus_phase(at).and_then(|p| PhaseNum::parse(&p.number)),
-                    w.focus_phase_number(at),
+                    w.focus_phase(at).map(|p| p.number.as_str()),
+                    Some(id),
                     "{name} at {at}"
                 );
             }

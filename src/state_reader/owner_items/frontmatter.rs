@@ -1,12 +1,10 @@
 //! YAML frontmatter of an audit file, read the way gsd-core 1.21.0 reads it.
 //!
-//! The fence is a port of upstream's `locateFrontmatterFence`: it opens only at
-//! byte 0 (a leading BOM is tolerated) and `disk_status::leading_block`, which trims
-//! the first line, is deliberately not reused because it would diverge from the
-//! oracle. A block that never closes yields an empty mapping, so a truncated header
-//! can neither assert a status nor hide a row. The closed block is parsed as a
-//! `serde_yml::Value` (never a typed struct, so an odd value cannot fail the read)
-//! with one ambiguous-colon repair retry, like `state_md`.
+//! The fence and the parse are the crate's shared ones ([`fence`]): the block opens only
+//! at byte 0 (a leading BOM is tolerated) and the closed block is parsed as a
+//! `serde_yml::Value` (never a typed struct, so an odd value cannot fail the read) with
+//! one ambiguous-colon repair retry. A block that never closes yields an empty mapping,
+//! so a truncated header can neither assert a status nor hide a row.
 //!
 //! A block that holds a YAML anchor or alias is refused before it is parsed
 //! ([`refuses_anchors`]): `serde_yml` would expand an alias bomb for seconds, so the
@@ -18,82 +16,7 @@
 use chrono::{DateTime, Utc};
 use serde_yml::{Mapping, Value};
 
-/// Where a frontmatter block sits inside a text.
-#[derive(Debug, PartialEq, Eq)]
-struct Fence {
-    /// Byte range of the body, between the opening and the closing fence.
-    body: std::ops::Range<usize>,
-    closed: bool,
-}
-
-/// Port of `locateFrontmatterFence` without the `allowPreamble` option.
-fn locate_fence(text: &str) -> Option<Fence> {
-    let start = if text.starts_with('\u{feff}') {
-        '\u{feff}'.len_utf8()
-    } else {
-        0
-    };
-    let after = &text[start..];
-    let open_len = if after.starts_with("---\r\n") {
-        5
-    } else if after.starts_with("---\n") {
-        4
-    } else {
-        return None;
-    };
-    let open_end = start + open_len;
-    let bytes = text.as_bytes();
-    let strict = |line: &str| line.strip_prefix("---").is_some_and(only_blanks);
-    let lenient = |line: &str| {
-        let dashes = line.bytes().take_while(|b| *b == b'-').count();
-        dashes >= 4 && only_blanks(&line[dashes..])
-    };
-    let closed_at = |line_start: usize| {
-        let mut body_end = open_end;
-        if line_start > open_end {
-            body_end = line_start - 1;
-            if body_end > open_end && bytes[body_end - 1] == b'\r' {
-                body_end -= 1;
-            }
-        }
-        Some(Fence {
-            body: open_end..body_end,
-            closed: true,
-        })
-    };
-    let mut lenient_at: Option<usize> = None;
-    let mut line_start = open_end;
-    while line_start <= text.len() {
-        let newline = text[line_start..].find('\n').map(|n| n + line_start);
-        let line_end = match newline {
-            Some(n) if n > line_start && bytes[n - 1] == b'\r' => n - 1,
-            Some(n) => n,
-            None => text.len(),
-        };
-        let line = &text[line_start..line_end];
-        if strict(line) {
-            return closed_at(line_start);
-        }
-        if lenient_at.is_none() && lenient(line) {
-            lenient_at = Some(line_start);
-        }
-        match newline {
-            Some(n) => line_start = n + 1,
-            None => break,
-        }
-    }
-    if let Some(line_start) = lenient_at {
-        return closed_at(line_start);
-    }
-    Some(Fence {
-        body: open_end..text.len(),
-        closed: false,
-    })
-}
-
-fn only_blanks(rest: &str) -> bool {
-    rest.chars().all(|c| c == ' ' || c == '\t')
-}
+use crate::state_reader::fence;
 
 /// A closed frontmatter block whose YAML could not be read (after one repair attempt,
 /// or because it carries an anchor or alias, which the reader refuses).
@@ -122,43 +45,38 @@ pub(super) fn extract_strict(text: &str) -> Result<Mapping, Unparseable> {
 }
 
 fn extract_with(text: &str, strict: bool) -> Result<Mapping, Unparseable> {
-    let Some(fence) = locate_fence(text) else {
+    let Some(block) = fence::locate(text) else {
         return Ok(Mapping::new());
     };
-    if !fence.closed {
+    if !block.closed {
         return if strict {
             Err(Unparseable)
         } else {
             Ok(Mapping::new())
         };
     }
-    // The body loses its last newline; a final `key:` without one is a YAML error.
-    let body = format!("{}\n", &text[fence.body]);
-    let body = body.as_str();
+    let body = &text[block.body];
     if refuses_anchors(body) {
         return Err(Unparseable);
     }
-    let parsed = serde_yml::from_str::<Value>(body).ok().or_else(|| {
-        crate::state_reader::state_md::repair_frontmatter_block(body)
-            .and_then(|(repaired, _)| serde_yml::from_str::<Value>(&repaired).ok())
-    });
-    match parsed {
-        Some(Value::Mapping(map)) => Ok(map),
+    match fence::parse(body) {
+        Ok((Value::Mapping(map), _)) => Ok(map),
         // An empty block (or one of only comments) holds nothing to hide.
-        Some(Value::Null) => Ok(Mapping::new()),
-        Some(_) if !strict => Ok(Mapping::new()),
-        Some(_) | None => Err(Unparseable),
+        Ok((Value::Null, _)) => Ok(Mapping::new()),
+        Ok(_) if !strict => Ok(Mapping::new()),
+        Ok(_) | Err(_) => Err(Unparseable),
     }
 }
 
 /// Whether a YAML anchor (`&name`) or alias (`*name`) sits where a node starts.
 ///
 /// A conservative token scan, not a YAML parser: a node starts at the beginning of a
-/// line, after `- `, `? `, `: `, a tag, and inside a flow collection after `[`, `{`
-/// or `,`. Quoted scalars are skipped, a ` #` ends the line, and an indicator only
-/// counts when an anchor-name character follows it, so `**bold**`, `R&D` and
-/// `a * b` do not trip it. It may refuse text inside a block scalar; refusing too
-/// much only empties the frontmatter, which every reader treats as absent.
+/// line, after `- `, `? `, `: `, a tag, and inside a flow collection after `[`, `{`,
+/// `,` or any `:` (`{"k":*a}` is YAML). Quoted scalars are skipped, a ` #` ends the
+/// line, and an indicator only counts when an anchor-name character follows it, so
+/// `**bold**`, `R&D` and `a * b` do not trip it. It may refuse text inside a block
+/// scalar. A refusal makes [`extract_checked`] and [`extract_strict`] report an
+/// unreadable block, so refusing too much is visible to the owner.
 fn refuses_anchors(body: &str) -> bool {
     let name_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     let mut depth = 0usize;
@@ -187,6 +105,10 @@ fn refuses_anchors(body: &str) -> bool {
                     }
                     '-' | '?' if blank_next => {}
                     '[' | '{' => depth += 1,
+                    ']' | '}' => {
+                        depth = depth.saturating_sub(1);
+                        at_start = false;
+                    }
                     '!' => {
                         while i < chars.len() && chars[i] != ' ' && chars[i] != '\t' {
                             i += 1;
@@ -197,7 +119,7 @@ fn refuses_anchors(body: &str) -> bool {
                 }
             } else {
                 match c {
-                    ':' if blank_next => at_start = true,
+                    ':' if blank_next || depth > 0 => at_start = true,
                     ',' if depth > 0 => at_start = true,
                     '[' | '{' if depth > 0 => {
                         depth += 1;
@@ -269,12 +191,9 @@ pub(super) fn source(map: &Mapping) -> Vec<String> {
         .collect()
 }
 
-/// The `updated` value as an RFC 3339 instant, or `None`.
+/// The `updated` value: an RFC 3339 instant or a bare date ([`moment`]), else `None`.
 pub(super) fn updated(map: &Mapping) -> Option<DateTime<Utc>> {
-    let text = fm_str(map, "updated")?;
-    DateTime::parse_from_rfc3339(text.trim())
-        .ok()
-        .map(|moment| moment.with_timezone(&Utc))
+    moment(&fm_str(map, "updated")?)
 }
 
 /// A frontmatter moment: RFC 3339 (an offset or milliseconds are read exactly) or a
@@ -303,8 +222,8 @@ pub(super) fn moment(value: &str) -> Option<DateTime<Utc>> {
 /// The body of a closed frontmatter fence, as written (not parsed): what a reader
 /// scans when the YAML inside it is rejected. `None` without a closed fence.
 pub(super) fn fence_body(text: &str) -> Option<&str> {
-    let fence = locate_fence(text)?;
-    fence.closed.then(|| &text[fence.body])
+    let block = fence::locate(text)?;
+    block.closed.then(|| &text[block.body])
 }
 
 /// A display string for any value inside a list item: null is empty, a list is
@@ -441,10 +360,9 @@ mod tests {
     fn a_lenient_closer_is_used_only_without_a_strict_one() {
         let map = extract("---\nstatus: a\n-----\nbody\n");
         assert_eq!(fm_str(&map, "status").as_deref(), Some("a"));
-        let text = "---\na: 1\n-----\nb: 2\n---\n";
-        let fence = locate_fence(text).unwrap();
         assert_eq!(
-            &text[fence.body], "a: 1\n-----\nb: 2",
+            fence_body("---\na: 1\n-----\nb: 2\n---\n"),
+            Some("a: 1\n-----\nb: 2"),
             "the strict closer wins"
         );
     }
@@ -482,15 +400,22 @@ mod tests {
     }
 
     #[test]
-    fn updated_parses_rfc_3339_only() {
+    fn updated_is_an_instant_or_a_bare_date() {
         let map = extract("---\nupdated: 2026-01-10T12:00:00Z\n---\n");
         assert_eq!(
             updated(&map).unwrap().to_rfc3339(),
             "2026-01-10T12:00:00+00:00"
         );
+        assert_eq!(
+            updated(&extract("---\nupdated: 2026-08-01\n---\n"))
+                .unwrap()
+                .to_rfc3339(),
+            "2026-08-01T00:00:00+00:00"
+        );
         assert_eq!(updated(&extract("---\nupdated: yesterday\n---\n")), None);
         assert_eq!(updated(&extract("---\nstatus: x\n---\n")), None);
     }
+
     #[test]
     fn a_numeric_milestone_counts_as_present() {
         let map = extract("---\nmilestone: 1.10\n---\n");
@@ -504,6 +429,18 @@ mod tests {
         assert!(extract("---\nlist:\n  - &a one\n  - *a\n---\n").is_empty());
         assert!(extract("---\nflow: [*a, b]\n---\n").is_empty());
         assert!(extract("---\nk: !!str &a v\n---\n").is_empty());
+        // Inside a flow collection a node starts behind a colon without a blank too.
+        for flow in [
+            "{\"k\":*a}",
+            "{\"k\":&a 1}",
+            "{[x]:*a}",
+            "{{x: y}:*a}",
+            "[[], *a]",
+            "[{}, &a x]",
+        ] {
+            assert!(refuses_anchors(&format!("k: {flow}\n")), "{flow}");
+        }
+        assert!(!refuses_anchors("k: [http://x, y]\n"));
     }
 
     #[test]
@@ -519,6 +456,14 @@ mod tests {
             !refuses_anchors("a: \"x\\\" &y\"\n"),
             "an escaped quote stays inside"
         );
+        for empty in ["gaps: []", "gaps: {}", "gaps: [\n  a,\n  b,\n]"] {
+            let body = format!("{empty}\nnote: see foo, *bar* now\n");
+            assert!(!refuses_anchors(&body), "{empty:?}");
+            assert!(
+                refuses_anchors(&format!("{empty}\nx: [b, *a]\n")),
+                "{empty:?}"
+            );
+        }
     }
 
     #[test]
