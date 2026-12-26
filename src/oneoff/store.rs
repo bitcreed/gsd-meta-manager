@@ -539,6 +539,7 @@ pub fn valid_oneoff_run_id(id: &str) -> bool {
 }
 
 /// When the run `id` was started, as its id says.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn started_at_of(id: &str) -> Option<chrono::DateTime<Utc>> {
     let stamp = id.get("oneoff-".len().."oneoff-YYYYMMDD-HHMMSS".len())?;
     let at = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()?;
@@ -992,7 +993,7 @@ mod fs_store {
             return None;
         }
         let canonical = fs::canonicalize(&candidate).ok()?;
-        let root = fs::canonicalize(&work).ok()?;
+        let root = fs::canonicalize(work).ok()?;
         canonical.starts_with(&root).then_some(candidate)
     }
 

@@ -2421,7 +2421,7 @@ mod tests {
     fn names(world: &World) -> Vec<&'static str> {
         let there = |name: &&str| world.dir(RUN).join(name).exists();
         let names = [WORK_DIR, ASIDE_DIR, REMOVING_DIR].into_iter();
-        names.filter(|name| there(&name)).collect()
+        names.filter(there).collect()
     }
 
     #[test]
@@ -2569,7 +2569,8 @@ mod tests {
     #[test]
     fn work_in_any_worktree_keeps_the_clone_and_everything_is_where_it_was() {
         use std::os::unix::fs::MetadataExt;
-        let leave: [(&str, fn(&Path)); 4] = [
+        type Leave = fn(&Path);
+        let leave: [(&str, Leave); 4] = [
             ("not in any branch of the project", |at| {
                 commit(at, "w.txt", "w\n");
             }),

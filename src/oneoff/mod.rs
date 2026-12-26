@@ -82,6 +82,7 @@ pub const WORK_DIR: &str = "work";
 /// so that it can be proved before it is deleted.
 pub(crate) const ASIDE_SUFFIX: &str = ".aside";
 /// The name a clone has while it is set aside.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const ASIDE_DIR: &str = "work.aside";
 /// The one directory of the run dir the sandbox may write besides the clone.
 pub const REPORT_SUBDIR: &str = "report";
