@@ -1353,14 +1353,14 @@ impl ProjectViewCache {
         self.archive_file_content.is_some() && self.archive_file_path.as_deref() == Some(path)
     }
 
-    /// Show the new text of the file at `path` in each viewer that has it open, as that
-    /// viewer reads it. For a return from `$EDITOR`.
-    pub fn replace_file_text(&mut self, path: &std::path::Path, browser: &str, archive: &str) {
+    /// Show the new text of the file at `path` in each viewer that has it open. For a
+    /// return from `$EDITOR`.
+    pub fn replace_file_text(&mut self, path: &std::path::Path, text: &str) {
         if self.browser_shows(path) {
-            self.browser_file_content = Some(browser.to_string());
+            self.browser_file_content = Some(text.to_string());
         }
         if self.archive_shows(path) {
-            self.archive_file_content = Some(archive.to_string());
+            self.archive_file_content = Some(text.to_string());
         }
     }
 

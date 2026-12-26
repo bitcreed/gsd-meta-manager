@@ -989,11 +989,10 @@ impl App {
         }
         let edited = edited.to_path_buf();
         let action = self.ctx.run_in_background(REREAD, move || {
-            let browser = crate::browser::read_md_file(&edited);
-            let archive = crate::archive::read_archive_file(&edited);
+            let text = crate::browser::read_md_file(&edited);
             Box::new(move |ctx| {
                 for cache in ctx.view_cache.values_mut() {
-                    cache.replace_file_text(&edited, &browser, &archive);
+                    cache.replace_file_text(&edited, &text);
                 }
                 ScreenAction::None
             })

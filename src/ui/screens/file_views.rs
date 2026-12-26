@@ -294,7 +294,7 @@ pub(super) fn load_archive_file(ctx: &mut AppContext, alias: &str, path: PathBuf
         ctx,
         alias,
         FILE,
-        move || crate::archive::read_archive_file(&path),
+        move || browser::read_md_file(&path),
         move |cache, text| {
             if matches!(cache.archive_depth, ArchiveDepth::FileView { .. })
                 && cache.archive_file_path.as_ref() == Some(&shown)
@@ -525,6 +525,26 @@ mod tests {
         assert_eq!(cache.backlog_selected, 1);
         assert!(!cache.backlog_expanded);
         assert_eq!(cache.backlog_scroll, 0);
+    }
+
+    #[tokio::test]
+    async fn a_milestone_file_that_cannot_be_read_says_why() {
+        let (mut ctx, planning, _dir) = project();
+        let mut rx = connect(&mut ctx);
+        let path = planning.join("milestones/v1.0-ROADMAP.md");
+        std::fs::create_dir(planning.join("milestones")).unwrap();
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        ctx.view_cache.get_mut(ALIAS).unwrap().archive_depth = ArchiveDepth::FileView {
+            milestone: "v1.0".to_string(),
+            phase_idx: None,
+            file_idx: 0,
+        };
+        load_archive_file(&mut ctx, ALIAS, path.clone());
+        next_done(&mut rx).await.apply(&mut ctx);
+
+        let text = ctx.view_cache[ALIAS].archive_file_content.as_deref();
+        assert_eq!(text, Some(browser::read_md_file(&path).as_str()));
+        assert!(text.is_some_and(|text| text.contains("UTF-8")), "{text:?}");
     }
 
     #[tokio::test]

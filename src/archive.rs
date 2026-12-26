@@ -798,20 +798,6 @@ fn parse_phase_entry(
     ))
 }
 
-/// Read archive file content. Returns error message on failure.
-pub fn read_archive_file(path: &Path) -> String {
-    match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(_) => {
-            let filename = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            format!("Could not read file: {}", filename)
-        }
-    }
-}
-
 /// Render markdown text into styled ratatui Lines.
 ///
 /// Supports: `#`/`##`/`###` headings, `**bold**` inline, triple-backtick
