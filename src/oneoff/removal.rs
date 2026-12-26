@@ -39,6 +39,7 @@ use super::land::{
 };
 use super::merge::clean_text;
 use super::store::{valid_oneoff_run_id, RunRecord};
+use super::unshown;
 use super::{ASIDE_DIR, ASIDE_SUFFIX, BRANCH_PREFIX, LAND_DIR, LAND_LOCK_FILE, RUN_FILE, WORK_DIR};
 
 /// What a folder's name ends with once it was cleared.
@@ -697,7 +698,7 @@ fn clones_in(dir: &Path) -> Result<Vec<(PathBuf, &'static str)>, String> {
 ///
 /// 1. It is a directory with a repository of its own. Its linked worktrees are inside of it,
 ///    no merge, rebase or the like is unfinished in any of them, and no other repository is
-///    inside.
+///    inside. Their git directories hold no file but git's own plain data.
 /// 2. The planted-file check finds nothing git-relevant against the baseline in
 ///    `baseline_dir`, and saw the whole tree. Everything up to here reads files only: no git
 ///    runs in the clone before it.
@@ -735,6 +736,7 @@ fn prove_clone(
         refuse_unfinished(&worktree.admin)?;
     }
     refuse_other_repositories(&clone.now, &worktrees)?;
+    unshown::refuse_files_in_git_dirs(&clone.now)?;
     let snapshot = planted::snapshot(&clone.now);
     let findings = planted_findings(baseline_dir, &clone.now, &snapshot)
         .iter()
@@ -1278,7 +1280,7 @@ fn status_names(text: &str) -> Vec<&str> {
 }
 
 /// `Err` naming how many files there are and some of them, unless there are none.
-fn refuse_files(names: &[&str], what: &str, place: &str) -> Result<(), String> {
+pub(super) fn refuse_files(names: &[&str], what: &str, place: &str) -> Result<(), String> {
     if names.is_empty() {
         return Ok(());
     }
@@ -1803,6 +1805,66 @@ mod tests {
             "gave no clear answer",
             |_, w| {
                 fs::write(w.join(".git/index"), "DIRC garbage").unwrap();
+            },
+        ),
+        (
+            "a file in .git",
+            "1 file(s) in .git of the clone: sdd/progress.md",
+            |_, w| {
+                put(w, ".git/sdd/progress.md", "x\n");
+            },
+        ),
+        (
+            "a file in the git directory of a worktree",
+            "1 file(s) in .git of the clone: worktrees/wt/notes.md",
+            |_, w| {
+                add_worktree(w, &w.join("build/wt"));
+                put(w, ".git/worktrees/wt/notes.md", "x\n");
+            },
+        ),
+        (
+            "a link in .git",
+            "1 file(s) in .git of the clone: MERGE_MSG",
+            |_, w| {
+                std::os::unix::fs::symlink("../a.txt", w.join(".git/MERGE_MSG")).unwrap();
+            },
+        ),
+        (
+            "a file where git has a folder",
+            "1 file(s) in .git of the clone: lost-found",
+            |_, w| {
+                put(w, ".git/lost-found", "x\n");
+            },
+        ),
+        (
+            "a folder in .git nobody can read",
+            "could not read",
+            |_, w| {
+                put(w, ".git/sdd/progress.md", "x\n");
+                let none = fs::Permissions::from_mode(0o000);
+                fs::set_permissions(w.join(".git/sdd"), none).unwrap();
+            },
+        ),
+        (
+            "an object git found lost",
+            "1 file(s) in .git of the clone: lost-found/other/",
+            |_, w| {
+                let id = "1".repeat(40);
+                put(w, &format!(".git/lost-found/other/{id}"), "x\n");
+            },
+        ),
+        (
+            "the lock of an unfinished git",
+            "1 file(s) in .git of the clone: index.lock",
+            |_, w| {
+                put(w, ".git/index.lock", "");
+            },
+        ),
+        (
+            "a patch that was being edited",
+            "1 file(s) in .git of the clone: ADD_EDIT.patch",
+            |_, w| {
+                put(w, ".git/ADD_EDIT.patch", "+x\n");
             },
         ),
         ("a directory nobody can read", "could not read", |_, w| {

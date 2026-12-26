@@ -19,6 +19,7 @@ const NEUTRAL_FILES: &[&str] = &[
     "src/oneoff/land.rs",
     "src/oneoff/recycle.rs",
     "src/oneoff/removal.rs",
+    "src/oneoff/unshown.rs",
     "src/oneoff/merge.rs",
     "src/oneoff/resolve.rs",
     "src/oneoff/stream.rs",
