@@ -183,7 +183,8 @@ pub struct ProjectState {
     pub external_job_waiting: bool,
     /// Filesystem root of the project (the directory containing `.planning/`).
     pub project_root: PathBuf,
-    /// G10: a **non-empty** `.planning/.continue-here.md` at the project root.
+    /// G10: a **non-empty** `.planning/.continue-here.md` at the project root, or one
+    /// that is there but cannot be read.
     ///
     /// A hard stop whose only bypass is `--force` (`next.md:46-58`). The content
     /// check, rather than a bare existence check, follows the precedent
@@ -1212,11 +1213,21 @@ pub fn parse_project_state_with(
     state.gsd_install = gsd_install::detect_gsd_install(Some(&state.project_root), roots);
 
     // G10: a non-empty project-root continue-here marker. Content check, not
-    // existence check, on `detect_handoff`'s precedent.
-    state.continue_here_present =
-        disk_status::read_text_file(planning_dir.join(".continue-here.md"))
-            .map(|content| !content.trim().is_empty())
-            .unwrap_or(false);
+    // existence check, on `detect_handoff`'s precedent. A marker that cannot be read
+    // (too large, not text) is one all the same: only a missing file says that nothing
+    // stops the project. Without `.planning/` nothing is there.
+    let marker_path = planning_dir.join(".continue-here.md");
+    state.continue_here_present = match disk_status::read_text_file(&marker_path) {
+        Ok(content) => !content.trim().is_empty(),
+        Err(error) => {
+            let unreadable = state.presence == ProjectPresence::Present
+                && error.kind() != std::io::ErrorKind::NotFound;
+            if unreadable {
+                tracing::warn!("Unreadable {}: {}", marker_path.display(), error);
+            }
+            unreadable
+        }
+    };
 
     // G0: a pause the launched session would own (gsd-core #6431, narrowed to
     // the caller's own handoff by #6797 in v1.24.0). STATE.md's `paused_at` was
@@ -2057,6 +2068,34 @@ mod tests {
 
         let marker = fs::File::create(planning.join(".continue-here.md")).unwrap();
         marker.set_len((1 << 20) + 1).unwrap();
+        assert!(parse_project_state(&planning).continue_here_present);
+    }
+
+    #[test]
+    fn a_root_marker_stops_the_router_unless_it_is_absent_or_blank() {
+        let td = make_planning(&[("STATE.md", "---\nstatus: executing\n---\n")]);
+        let planning = td.path().join(".planning");
+        let present = || parse_project_state(&planning).continue_here_present;
+        assert!(!present(), "absent");
+        let above_the_limit = vec![b'x'; (1 << 20) + 1];
+        for (content, wanted) in [
+            (&b"resume here\n"[..], true),
+            (&above_the_limit, true),
+            (b"resume \xff\n", true),
+            (b"", false),
+            (b" \n\t\n", false),
+        ] {
+            fs::write(planning.join(".continue-here.md"), content).unwrap();
+            assert_eq!(present(), wanted, "{} bytes", content.len());
+        }
+    }
+
+    #[test]
+    fn a_project_without_a_planning_folder_has_no_root_marker() {
+        let td = tempfile::tempdir().unwrap();
+        let planning = td.path().join(".planning");
+        assert!(!parse_project_state(&planning).continue_here_present);
+        fs::write(&planning, "a file").unwrap();
         assert!(!parse_project_state(&planning).continue_here_present);
     }
 
