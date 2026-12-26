@@ -3122,93 +3122,14 @@ impl App {
                 project_path,
                 changed_path,
             } => {
-                // Find the alias matching this project path
-                let alias = self
-                    .ctx
-                    .config
-                    .projects
-                    .iter()
-                    .find(|(_, proj)| proj.path == project_path)
-                    .map(|(alias, _)| alias.clone());
-
-                if let Some(alias) = alias {
-                    // Classify BEFORE the dedup check. D-14 is explicit that
-                    // the two routes must not share `last_refresh`: if the
-                    // driver route went through the 500ms map, one journal
-                    // append could suppress a genuine STATE.md re-parse for
-                    // half a second — a performance bug traded for a
-                    // correctness bug.
-                    match crate::journal::classify_change(&project_path, &changed_path) {
-                        // A launcher run's own files (30-01, D-24). Refreshes the
-                        // launcher list for the alias whose Driver tab is open and
-                        // does NOTHING ELSE: no re-parse (OBS-06), no `last_refresh`
-                        // entry, so a heartbeat-rate stream of these cannot starve
-                        // a genuine STATE.md re-parse of its 500 ms window.
-                        crate::journal::ChangeKind::DriverRun { run_id } => {
-                            let on_top = self.screen_stack.last().is_some_and(|top| {
-                                driver_tab_is_on_top(
-                                    top.name(),
-                                    self.ctx.detail_sub_view_per_project.get(&alias),
-                                )
-                            });
-                            if on_top && self.ctx.selected_alias().as_deref() == Some(&alias) {
-                                // The selected run: one DIRECTION.md read and one lock
-                                // probe replace just that run (D-24, D-25). Any other
-                                // run changes only its list row, so the whole listing
-                                // is refreshed instead.
-                                let selected = self
-                                    .ctx
-                                    .view_cache
-                                    .get(&alias)
-                                    .and_then(|cache| cache.launcher_selected_id.as_deref());
-                                if selected == Some(run_id.as_str()) {
-                                    self.ctx.schedule_selected_run_refresh(
-                                        &alias,
-                                        &project_path,
-                                        &run_id,
-                                    );
-                                } else {
-                                    self.ctx.schedule_launcher_refresh(&alias, &project_path);
-                                }
-                            } else {
-                                // The Driver tab is not open for this project: its
-                                // dashboard marker is refreshed by a one-project
-                                // listing instead (30-03, D-13). When the tab IS on
-                                // top the refresh handlers recompute the marker from
-                                // the rows they just stored.
-                                self.ctx.schedule_launcher_marker(&alias, &project_path);
-                            }
-                        }
-                        // The splice temps, `state.json`, the locks, editor swap
-                        // files: nothing reads them, so nothing refreshes (T-30-03).
-                        crate::journal::ChangeKind::Ignored => {}
-                        crate::journal::ChangeKind::Planning => {
-                            // The Archive tab reloads in place, and AHEAD of the
-                            // dedup below rather than behind it: the dedup drops
-                            // the last write of a burst that lands inside 500 ms
-                            // of the previous refresh, and for a milestone being
-                            // archived that last write is the one that matters.
-                            // The reload is a few `read_dir`s bounded by the
-                            // archives this alias has open — nothing at all for
-                            // an alias whose Archive tab was never visited — so
-                            // it does not need the throttle `parse_project_state`
-                            // does.
-                            self.ctx.schedule_archive_refresh(&alias, &project_path);
-                            // For the same reasons; only for an opened Backlog tab.
-                            self.ctx.schedule_backlog_refresh(&alias);
-
-                            // Dedup: skip if last refresh was less than 500ms ago,
-                            // but remember the skipped write: the tick re-parses
-                            // the alias once the window has passed (WR-06).
-                            if self.reparse_window_open(&alias, std::time::Instant::now()) {
-                                self.reparse_pending.insert(alias);
-                                return;
-                            }
-
-                            self.reparse_pending.remove(&alias);
-                            self.schedule_reparse(&alias, &project_path);
-                        }
-                    }
+                // One folder can be registered under several aliases.
+                let projects = self.ctx.config.projects.iter();
+                let aliases: Vec<String> = projects
+                    .filter(|(_, project)| project.path == project_path)
+                    .map(|(alias, _)| alias.clone())
+                    .collect();
+                for alias in aliases {
+                    self.on_file_change(&alias, &project_path, &changed_path);
                 }
             }
             Action::WatchFailed {
@@ -4050,6 +3971,65 @@ impl App {
                         self.needs_redraw = true;
                     }
                 }
+            }
+        }
+    }
+
+    /// `changed_path` changed below the folder `project_path` of `alias`.
+    fn on_file_change(&mut self, alias: &str, project_path: &Path, changed_path: &Path) {
+        // Before the check of the re-parse window: a write of a running driver must not
+        // open that window, or it would hold back the re-parse for a change of STATE.md.
+        match crate::journal::classify_change(project_path, changed_path) {
+            // A launcher run's own files: only what shows the run is read again.
+            crate::journal::ChangeKind::DriverRun { run_id } => {
+                let on_top = self.screen_stack.last().is_some_and(|top| {
+                    driver_tab_is_on_top(
+                        top.name(),
+                        self.ctx.detail_sub_view_per_project.get(alias),
+                    )
+                });
+                if on_top && self.ctx.selected_alias().as_deref() == Some(alias) {
+                    // The selected run: one DIRECTION.md read and one lock probe
+                    // replace just that run. Any other run changes only its list row,
+                    // so the whole listing is refreshed instead.
+                    let selected = self
+                        .ctx
+                        .view_cache
+                        .get(alias)
+                        .and_then(|cache| cache.launcher_selected_id.as_deref());
+                    if selected == Some(run_id.as_str()) {
+                        self.ctx
+                            .schedule_selected_run_refresh(alias, project_path, &run_id);
+                    } else {
+                        self.ctx.schedule_launcher_refresh(alias, project_path);
+                    }
+                } else {
+                    // The tab is not open for this project, so only its dashboard
+                    // marker is refreshed. With the tab on top the refresh handlers
+                    // compute the marker from the rows they stored.
+                    self.ctx.schedule_launcher_marker(alias, project_path);
+                }
+            }
+            // The splice temps, `state.json`, the locks, editor swap files: nothing
+            // reads them.
+            crate::journal::ChangeKind::Ignored => {}
+            crate::journal::ChangeKind::Planning => {
+                // Ahead of the window below, which holds back the last write of a
+                // burst: for a milestone being archived that is the one that matters.
+                // It reads a few directories, and only for an opened Archive tab.
+                self.ctx.schedule_archive_refresh(alias, project_path);
+                // For the same reasons; only for an opened Backlog tab.
+                self.ctx.schedule_backlog_refresh(alias);
+
+                // Remembered, so that the tick re-parses the alias once the window
+                // has passed.
+                if self.reparse_window_open(alias, std::time::Instant::now()) {
+                    self.reparse_pending.insert(alias.to_string());
+                    return;
+                }
+
+                self.reparse_pending.remove(alias);
+                self.schedule_reparse(alias, project_path);
             }
         }
     }
@@ -12488,5 +12468,110 @@ mod tests {
             pass(&mut app, 10);
             assert_eq!(status_text(&app), text);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Two aliases for one folder
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_change_reaches_every_alias_of_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".planning")).unwrap();
+        let (mut app, _rx) = obs_app(dir.path());
+        let projects = &mut app.ctx.config.projects;
+        projects.insert("twin".to_owned(), registered(dir.path(), "2026-01-01"));
+        projects.insert(
+            "other".to_owned(),
+            registered(&dir.path().join("other"), "2026-01-01"),
+        );
+        let both = || std::collections::HashSet::from([OBS_ALIAS.to_owned(), "twin".to_owned()]);
+
+        app.update(planning_change(dir.path()));
+        assert_eq!(app.ctx.reparse_dispatches, 2);
+        let parsed: std::collections::HashSet<String> =
+            app.ctx.last_refresh.keys().cloned().collect();
+        assert_eq!(parsed, both());
+
+        // Inside the window whatever the machine does: it starts now.
+        for stamp in app.ctx.last_refresh.values_mut() {
+            *stamp = std::time::Instant::now();
+        }
+        app.update(planning_change(dir.path()));
+        assert_eq!(app.ctx.reparse_dispatches, 2);
+        assert_eq!(app.reparse_pending, both());
+    }
+
+    /// Wait until the watcher reports a change of `root`.
+    async fn change_of(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>, root: &Path) {
+        while let Some(action) = rx.recv().await {
+            let here = |path: &Path| path == root;
+            if matches!(&action, Action::FileChanged { project_path, .. } if here(project_path)) {
+                return;
+            }
+        }
+    }
+
+    /// Change `root` until the watcher says so.
+    async fn wait_for_change(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
+        root: &Path,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut n = 0;
+        while std::time::Instant::now() < deadline {
+            n += 1;
+            std::fs::write(root.join(".planning/STATE.md"), n.to_string()).unwrap();
+            let limit = std::time::Duration::from_secs(1);
+            if tokio::time::timeout(limit, change_of(rx, root))
+                .await
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn removing_one_alias_keeps_the_watch_of_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        // The watcher reports the paths it was given; a link in the temp path stays out.
+        let root = dir.path().canonicalize().unwrap();
+        let [shared, later, last] = ["shared", "later", "last"].map(|name| root.join(name));
+        for project in [&shared, &later, &last] {
+            std::fs::create_dir_all(project.join(".planning")).unwrap();
+        }
+        let registry = |entries: &[(&str, &PathBuf)]| {
+            let mut config = Config::new();
+            for (alias, path) in entries {
+                let entry = registered(path, "2026-01-01");
+                config.projects.insert((*alias).to_owned(), entry);
+            }
+            config
+        };
+        let mut app = App::new_for_test();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.ctx.watcher = Some(crate::watcher::FileWatcher::new(tx).unwrap());
+        app.ctx
+            .adopt_config(registry(&[("one", &shared), ("two", &shared)]));
+        assert!(wait_for_change(&mut rx, &shared).await);
+
+        // The watcher works in order: when it reports `later`, it has done all that the
+        // removal asked for.
+        app.ctx
+            .adopt_config(registry(&[("one", &shared), ("later", &later)]));
+        assert!(wait_for_change(&mut rx, &later).await);
+        while rx.try_recv().is_ok() {}
+        assert!(wait_for_change(&mut rx, &shared).await, "the watch is gone");
+
+        // The last alias takes the watch with it.
+        app.ctx.adopt_config(registry(&[("last", &last)]));
+        assert!(wait_for_change(&mut rx, &last).await);
+        while rx.try_recv().is_ok() {}
+        std::fs::write(shared.join(".planning/STATE.md"), "x").unwrap();
+        let limit = std::time::Duration::from_secs(1);
+        let reported = tokio::time::timeout(limit, change_of(&mut rx, &shared)).await;
+        assert!(reported.is_err(), "nobody has this folder any more");
     }
 }

@@ -2393,11 +2393,13 @@ impl AppContext {
 
     /// Stop tracking a project that left the registry: unwatch its `.planning/`
     /// directory and drop every per-alias map entry.
+    ///
+    /// The watch belongs to the folder and not to the alias, so it stays while another
+    /// alias in the registry, which is the new one by now, has the same folder.
     pub(crate) fn forget_project(&mut self, alias: &str, path: &std::path::Path) {
-        // Unwatch the project's .planning/ directory
-        if let Some(ref mut watcher) = self.watcher {
-            let planning_dir = path.join(".planning");
-            let _ = watcher.unwatch(&planning_dir);
+        let still_used = self.config.projects.values().any(|p| p.path == path);
+        if let (Some(watcher), false) = (&mut self.watcher, still_used) {
+            let _ = watcher.unwatch(&path.join(".planning"));
         }
 
         self.loads.forget(alias);
