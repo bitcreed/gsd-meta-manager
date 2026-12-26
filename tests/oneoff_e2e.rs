@@ -3431,6 +3431,180 @@ fn recycle_an_orphan_with_a_planted_file_is_kept() {
     assert!(String::from_utf8_lossy(&list.stderr).contains("planted"));
 }
 
+// ---------------------------------------------------------------- kept clones
+
+/// What `out` printed to stdout.
+fn stdout_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The command printed after `word` in `text`.
+fn printed_command(text: &str, word: &str) -> String {
+    let mut found = text.lines().filter_map(|l| l.trim().strip_prefix(word));
+    let command = found
+        .next()
+        .unwrap_or_else(|| panic!("no {word} in {text}"));
+    assert_eq!(found.next(), None, "{text}");
+    command.trim().to_owned()
+}
+
+/// Run a printed command line in a shell, as the user would paste it.
+fn paste(fx: &Fixture, line: &str) -> Output {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = fx.scratch.path().join("pasted-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let program = bin.join("gsd-meta-manager");
+    let text = format!(
+        "#!/bin/sh\nexec '{}' --config '{}' \"$@\"\n",
+        env!("CARGO_BIN_EXE_gsd-meta-manager"),
+        fx.registry().display()
+    );
+    fs::write(&program, text).unwrap();
+    fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+    let hermetic = fx.hermetic_command();
+    let mut shell = Command::new("/bin/sh");
+    shell.env_clear().args(["-c", line]).stdin(Stdio::null());
+    for (name, value) in hermetic.get_envs() {
+        if let Some(value) = value {
+            shell.env(name, value);
+        }
+    }
+    let path = format!("{}:{}:/usr/bin:/bin", bin.display(), fx.shims().display());
+    shell.env("PATH", path).output().unwrap()
+}
+
+/// `task list` shows the kept clone or folder of `id` with `reason`, today and tomorrow, and
+/// the command it prints removes it.
+fn assert_listed_until_removed(fx: &Fixture, id: &str, reason: &str) {
+    let lists = [(); 2].map(|()| {
+        let list = run(fx, &["list", ALIAS]);
+        assert_eq!(list.status.code(), Some(0), "{list:?}");
+        let text = stdout_of(&list);
+        assert!(text.contains(id) && text.contains(reason), "{text}");
+        text
+    });
+    assert_eq!(lists[0], lists[1], "nothing changed in between");
+    assert!(run_dir(fx, id).is_dir());
+    let gone = paste(fx, &printed_command(&lists[1], "remove:"));
+    assert_eq!(gone.status.code(), Some(0), "{gone:?}");
+    assert!(!run_dir(fx, id).exists(), "{gone:?}");
+    let list = run(fx, &["list", ALIAS]);
+    assert_eq!(stdout_of(&list).trim(), "task list: no one-off runs");
+}
+
+#[test]
+fn a_kept_clone_of_a_landed_run_is_shown_until_it_is_removed() {
+    let fx = fixture();
+    let (id, _) = quick_run(&fx);
+    let work = run_dir(&fx, &id).join("work");
+
+    // Before the landing there is one too, and nothing is wrong with it.
+    let list = stdout_of(&run(&fx, &["list", ALIAS]));
+    assert!(list.contains("the run has not landed yet"), "{list}");
+
+    fs::write(work.join("left over.txt"), "nowhere else").unwrap();
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+
+    let status = stdout_of(&run(&fx, &["status", ALIAS]));
+    let path = work.display().to_string();
+    assert!(status.contains(&path), "{status}");
+    assert!(status.contains("left over.txt"), "{status}");
+    let again = paste(&fx, &printed_command(&status, "show:"));
+    assert_eq!(stdout_of(&again), status);
+    printed_command(&status, "remove:");
+
+    let value = status_of_run(&fx, &id);
+    assert_eq!(value["clones"][0]["path"], path.as_str(), "{value}");
+    let reason = value["clones"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("left over.txt"), "{value}");
+    assert_listed_until_removed(&fx, &id, reason);
+}
+
+/// Once what kept the clone is gone, the next look removes it and forgets the reason.
+#[test]
+fn a_kept_clone_goes_once_nothing_is_lost_with_it() {
+    let fx = fixture();
+    let (id, _) = quick_run(&fx);
+    let extra = run_dir(&fx, &id).join("work/extra.txt");
+    fs::write(&extra, "nowhere else").unwrap();
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    let kept = status_of_run(&fx, &id);
+    assert_eq!(kept["record"]["kept"][0]["clone"], "work", "{kept}");
+
+    fs::remove_file(&extra).unwrap();
+    let list = stdout_of(&run(&fx, &["list", ALIAS]));
+    assert!(!list.contains("extra.txt"), "{list}");
+    let after = status_of_run(&fx, &id);
+    assert_eq!(after["clones"], serde_json::json!([]), "{after}");
+    assert_eq!(after["record"]["kept"], serde_json::json!([]), "{after}");
+}
+
+#[test]
+fn a_kept_clone_of_a_crashed_run_is_shown_until_it_is_removed() {
+    let fx = fixture();
+    let (id, _) = crashed_run(&fx);
+    fs::write(run_dir(&fx, &id).join("work/half.txt"), "half done").unwrap();
+    assert_listed_until_removed(&fx, &id, "half.txt");
+}
+
+/// A run folder that is hours old, with a clone of the project and no record.
+fn old_orphan(fx: &Fixture) -> (&'static str, PathBuf) {
+    let id = "oneoff-20200101-000000";
+    let dir = run_dir(fx, id);
+    fs::create_dir_all(&dir).unwrap();
+    let (from, to) = (fx.project().display().to_string(), dir.join("work"));
+    let to = to.display().to_string();
+    git(&dir, &["clone", "-q", "--no-hardlinks", &from, &to]);
+    (id, dir)
+}
+
+fn make_two_hours_old(dir: &Path) {
+    let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    let dir = fs::File::open(dir).unwrap();
+    dir.set_modified(two_hours_ago).unwrap();
+}
+
+#[test]
+fn a_kept_folder_of_an_orphan_is_shown_until_it_is_removed() {
+    let fx = fixture();
+    let (id, dir) = old_orphan(&fx);
+    fs::write(dir.join("work/orphan.txt"), "nowhere else").unwrap();
+    make_two_hours_old(&dir);
+
+    let list = run(&fx, &["list", ALIAS, "--json"]);
+    let value: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert!(value[0]["record"].is_null(), "{value}");
+    assert_eq!(value[0]["id"], id);
+    assert_eq!(value[0]["path"], dir.display().to_string());
+    let reason = value[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("orphan.txt"), "{value}");
+    assert_listed_until_removed(&fx, id, reason);
+}
+
+#[test]
+fn a_kept_folder_with_an_unreadable_record_is_shown_until_it_is_removed() {
+    let fx = fixture();
+    let (id, dir) = old_orphan(&fx);
+    fs::write(dir.join("run.json"), "{\"schema\": 1,").unwrap();
+    make_two_hours_old(&dir);
+
+    // Named or not: the folder is not nothing.
+    for args in [
+        &["status", ALIAS, "--run-id", id][..],
+        &["status", ALIAS][..],
+    ] {
+        let status = run(&fx, args);
+        assert_eq!(status.status.code(), Some(1), "{status:?}");
+        let err = String::from_utf8_lossy(&status.stderr);
+        assert!(err.contains("cannot be read"), "{err}");
+        assert!(err.contains(&dir.display().to_string()), "{err}");
+        printed_command(&err, "remove:");
+    }
+    assert_listed_until_removed(&fx, id, "its record cannot be read");
+}
+
 // ---------------------------------------------------------------- pd7: already landed
 
 /// Merge the run's tracked branch into `main` by hand with a `--no-ff` merge commit, then

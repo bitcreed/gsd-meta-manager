@@ -753,7 +753,8 @@ pub enum LandAction {
         /// The run id (`task status` shows it)
         run_id: String,
     },
-    /// Delete the run's directory, its clone included
+    /// Delete the run's directory and its branch, with every commit and file in them that is
+    /// saved nowhere else; also a directory whose record is missing or cannot be read
     Discard {
         /// Alias or path of a registered project
         project: String,

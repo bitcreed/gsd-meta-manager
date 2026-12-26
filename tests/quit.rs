@@ -8,6 +8,7 @@
 mod common;
 
 use common::pty::{App, Fifo, Setup};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Far less than the blocked work takes, which is forever, and enough for a busy machine.
@@ -130,4 +131,161 @@ fn ctrl_c_after_quitting_stops_a_hanging_hook() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(!new.exists());
+}
+
+/// git in `dir` without the host's configuration.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let run = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "git {args:?}: {run:?}");
+    String::from_utf8(run.stdout).unwrap().trim().to_owned()
+}
+
+const RUN: &str = "oneoff-20260101-100000";
+
+/// A project with a finished one-off run that can be landed.
+struct Landing {
+    setup: Setup,
+    project: PathBuf,
+    run_dir: PathBuf,
+    /// The commit the run made.
+    head: String,
+}
+
+impl Landing {
+    fn new() -> Landing {
+        use gsd_meta_manager::oneoff::{store, AgentOutcome, Mode, TaskSpec};
+        let mut setup = Setup::new();
+        setup.experimental = true;
+        let planning = setup.project("a");
+        let project = std::fs::canonicalize(planning.parent().unwrap()).unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        std::fs::write(project.join("a.txt"), "one\n").unwrap();
+        git(&project, &["add", "-A"]);
+        git(&project, &["commit", "-qm", "start"]);
+        let base = git(&project, &["rev-parse", "HEAD"]);
+
+        let root = setup.home.path().join("data/gsd-meta-manager/oneoff");
+        let run_dir = store::project_dir_in(&root, &project).join(RUN);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let work = run_dir.join("work");
+        let (from, to) = (project.to_str().unwrap(), work.to_str().unwrap());
+        git(&run_dir, &["clone", "-q", "--no-hardlinks", from, to]);
+        git(&work, &["switch", "-q", "-c", &format!("gsd-oneoff/{RUN}")]);
+        std::fs::write(work.join("b.txt"), "two\n").unwrap();
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-qm", "work"]);
+        let head = git(&work, &["rev-parse", "HEAD"]);
+        let mut record = store::RunRecord::new(
+            RUN,
+            "a",
+            project.clone(),
+            Mode::Fast,
+            TaskSpec::Text("x".to_owned()),
+            "agent",
+            "m",
+            1.0,
+            10.0,
+            "2026-01-01T10:00:00Z".parse().unwrap(),
+        );
+        record.status = store::RecordStatus::Finished;
+        record.outcome = Some(AgentOutcome::Finished);
+        record.base = Some(base.clone());
+        record.head = Some(head.clone());
+        record.commits = Some(1);
+        record.dispatch_branch = Some("main".to_owned());
+        record.dispatch_tip = Some(base);
+        store::write_record(&run_dir, &record).unwrap();
+        Landing {
+            setup,
+            project,
+            run_dir,
+            head,
+        }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.setup.home.path().join(name)
+    }
+
+    /// Shell code that says it was reached and then waits for the file `go`.
+    fn wait_here(&self) -> String {
+        format!(
+            "touch '{}'; while [ ! -e '{}' ]; do sleep 0.1; done",
+            self.file("reached").display(),
+            self.file("go").display()
+        )
+    }
+
+    /// Start the landing in the app, quit while it waits, and let it go on after the app
+    /// has said that it waits.
+    fn quit_meanwhile(self) -> (App, PathBuf, String) {
+        let (reached, go) = (self.file("reached"), self.file("go"));
+        let mut app = self.setup.start(&["a"]);
+        // The Driver tab, its runs, merge the first one, yes.
+        app.type_until(&["D", "T", "m", "y"], "landing a run", || {
+            reached.exists().then_some(())
+        });
+        app.type_until_seen(&["\x1b", "q"], b"\x1b[?1049l");
+        app.wait_for(b"Waiting for the running merge to stop or finish");
+        assert_eq!(app.child.try_wait().unwrap(), None, "did not wait");
+        std::fs::write(go, "").unwrap();
+        (app, self.project, self.head)
+    }
+}
+
+/// A script git runs for the user.
+fn script(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
+    std::fs::set_permissions(path, PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// The merge has begun when the user quits, so it lands, and the user reads that it did.
+#[test]
+fn quitting_during_a_landing_says_that_it_landed() {
+    let landing = Landing::new();
+    let hook = landing.project.join(".git/hooks/post-merge");
+    script(&hook, &landing.wait_here());
+    let (mut app, project, head) = landing.quit_meanwhile();
+    app.wait_for(b"landed 1 commit(s)");
+    assert_eq!(app.exit().code(), Some(0), "{}", app.log());
+    assert_eq!(git(&project, &["rev-parse", "main"]), head);
+}
+
+/// The user quits before the merge has begun, so nothing lands, and he reads that too.
+#[test]
+fn quitting_before_the_merge_of_a_landing_stops_it_and_says_so() {
+    let landing = Landing::new();
+    let project = landing.project.clone();
+    // git runs the filter when it looks whether the checkout is clean.
+    let filter = landing.file("filter.sh");
+    let lock = landing.run_dir.join("land.lock");
+    let text = format!(
+        "if [ -e '{}' ]; then {}; fi\ncat",
+        lock.display(),
+        landing.wait_here()
+    );
+    script(&filter, &text);
+    let info = project.join(".git/info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("attributes"), "a.txt filter=slow\n").unwrap();
+    git(
+        &project,
+        &["config", "filter.slow.clean", filter.to_str().unwrap()],
+    );
+    std::fs::write(project.join("a.txt"), "one\n").unwrap();
+    let before = git(&project, &["rev-parse", "main"]);
+    let (mut app, project, _) = landing.quit_meanwhile();
+    app.wait_for(b"the landing was stopped; nothing was merged");
+    assert_eq!(app.exit().code(), Some(0), "{}", app.log());
+    assert_eq!(git(&project, &["rev-parse", "main"]), before);
 }

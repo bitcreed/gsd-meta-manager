@@ -225,6 +225,14 @@ pub struct Pruned {
     pub note: String,
 }
 
+/// A clone that outlived its run, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptClone {
+    /// Its place in the run's folder: `work`, or `land/<n>/work` for a conflict resolver's.
+    pub clone: String,
+    pub reason: String,
+}
+
 /// Where a run's work lands (quick 261103-o2r, D-C): the branch HEAD pointed at when it
 /// was dispatched, or what a record written before that says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,6 +345,10 @@ pub struct RunRecord {
     /// Set once the clone and the bulky files were removed (o2r, D-A).
     #[serde(default)]
     pub pruned: Option<Pruned>,
+    /// The clones the last look at this run kept, because something in them is saved
+    /// nowhere else. A clone that is on disk but not named here was not looked at.
+    #[serde(default)]
+    pub kept: Vec<KeptClone>,
 }
 
 impl RunRecord {
@@ -396,6 +408,7 @@ impl RunRecord {
             dispatch_tip: None,
             dispatch_detached: false,
             pruned: None,
+            kept: Vec::new(),
         }
     }
 
@@ -655,6 +668,8 @@ pub struct OneoffView {
     pub landing: bool,
     /// The resolver attempt dirs `land/<n>` that exist, ascending (D-08, C-25).
     pub land_attempts: Vec<u32>,
+    /// The clones on disk, named as in [`KeptClone::clone`].
+    pub clones: Vec<String>,
     /// The SUMMARY.md the TUI may open (T-f5y-13): `<run-dir>/work/<summary_path>`,
     /// checked off the render thread to be a regular file whose canonical path sits
     /// under the clone. `None` when there is no such file.
@@ -664,7 +679,63 @@ pub struct OneoffView {
     pub successor_blocks: bool,
 }
 
-/// The most runs the Driver tab reads and lists (quick 261103-hx7, I-21).
+impl OneoffView {
+    /// The clones of a run that no longer runs and is not being landed, each with why it is
+    /// still there.
+    pub fn kept_clones(&self) -> Vec<KeptClone> {
+        if self.live.may_be_live() || self.landing {
+            return Vec::new();
+        }
+        let not_looked_at = if self.record.landed.is_empty() && self.record.pruned.is_none() {
+            "the run has not landed yet"
+        } else {
+            "nobody has checked yet that everything in it is saved elsewhere"
+        };
+        let reason = |clone: &String| {
+            let recorded = self.record.kept.iter().find(|kept| kept.clone == *clone);
+            recorded.map_or(not_looked_at, |kept| kept.reason.as_str())
+        };
+        self.clones
+            .iter()
+            .map(|clone| KeptClone {
+                clone: clone.clone(),
+                reason: reason(clone).to_owned(),
+            })
+            .collect()
+    }
+}
+
+/// A run folder whose record is missing or cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFolder {
+    pub id: String,
+    pub path: PathBuf,
+    /// Why it is not listed as a run.
+    pub reason: String,
+}
+
+/// The command that shows the run `run_id` of `alias`, to be pasted into a shell.
+pub fn status_command(alias: &str, run_id: &str) -> String {
+    use crate::launch_target::shell_word;
+    format!(
+        "gsd-meta-manager task status {} --run-id {}",
+        shell_word(alias),
+        shell_word(run_id)
+    )
+}
+
+/// The command that removes the run `run_id` of `alias`, to be pasted into a shell.
+pub fn discard_command(alias: &str, run_id: &str) -> String {
+    use crate::launch_target::shell_word;
+    format!(
+        "gsd-meta-manager task land discard {} {}",
+        shell_word(alias),
+        shell_word(run_id)
+    )
+}
+
+/// The newest runs the Driver tab reads and lists. An older run is listed too while it
+/// still has a clone.
 pub const ONEOFF_RUNS_LISTED: usize = 20;
 
 /// What the Driver tab's one-off status line counts (quick 261103-hx7, C-26).
@@ -783,8 +854,9 @@ mod fs_store {
 
     use super::{
         derive_live, summary_path_from, valid_oneoff_run_id, LockSeen, OneoffView, RecordStatus,
-        RunPick, RunRecord,
+        RunFolder, RunPick, RunRecord, ONEOFF_RUNS_LISTED,
     };
+    use crate::oneoff::removal::{is_real_dir, step};
     use crate::oneoff::{
         KEPT_SUMMARY_FILE, LAND_DIR, LAND_LOCK_FILE, LOCK_FILE, RUN_FILE, RUN_LOCK_FILE, WORK_DIR,
     };
@@ -792,7 +864,23 @@ mod fs_store {
     /// `dirs::data_local_dir()/gsd-meta-manager/oneoff`, or `None` without a data dir.
     /// Never a `/tmp` fallback.
     pub fn oneoff_root() -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(root) = TEST_ROOT.with_borrow(Clone::clone) {
+            return Some(root);
+        }
         dirs::data_local_dir().map(|d| d.join("gsd-meta-manager").join("oneoff"))
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static TEST_ROOT: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Point [`oneoff_root`] at a scratch directory for the calls of this thread.
+    #[cfg(test)]
+    pub(crate) fn set_test_root(root: Option<PathBuf>) {
+        TEST_ROOT.set(root);
     }
 
     /// `<root>/<hash8(canonical project)>`.
@@ -838,6 +926,7 @@ mod fs_store {
         let mut rendered = serde_json::to_vec_pretty(record)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         rendered.push(b'\n');
+        step("write run.json");
         write_atomic(&run_dir.join(RUN_FILE), &rendered, 0o600)
     }
 
@@ -928,6 +1017,7 @@ mod fs_store {
             .and_then(|rel| verified_summary(&run_dir, rel));
         let landing = landing_held(&run_dir);
         let land_attempts = land_attempts_of(&run_dir);
+        let clones = clones_in(&run_dir, &land_attempts);
         let successor_blocks = successor_blocks(project_dir, &record);
         Ok(OneoffView {
             record,
@@ -935,6 +1025,7 @@ mod fs_store {
             run_dir,
             landing,
             land_attempts,
+            clones,
             summary_file,
             successor_blocks,
         })
@@ -1061,6 +1152,65 @@ mod fs_store {
         found
     }
 
+    /// The clones in `run_dir`: its own and those of the resolver `attempts`.
+    fn clones_in(run_dir: &Path, attempts: &[u32]) -> Vec<String> {
+        let own = std::iter::once(WORK_DIR.to_owned());
+        let of_attempts = attempts
+            .iter()
+            .map(|n| format!("{LAND_DIR}/{n}/{WORK_DIR}"));
+        own.chain(of_attempts)
+            .filter(|clone| is_real_dir(&run_dir.join(clone)))
+            .collect()
+    }
+
+    /// The run folders under `project_dir` whose record is missing or cannot be read,
+    /// newest first.
+    pub fn folders_without_a_record(project_dir: &Path) -> Vec<RunFolder> {
+        run_ids_newest_first(project_dir)
+            .into_iter()
+            .filter_map(|id| folder_without_a_record(project_dir, &id))
+            .collect()
+    }
+
+    /// The folder of the run `id`, when it is there without a readable record.
+    pub fn folder_without_a_record(project_dir: &Path, id: &str) -> Option<RunFolder> {
+        let Err(RunPick::Unreadable(id, why)) = load_view(project_dir, id) else {
+            return None;
+        };
+        let path = project_dir.join(&id);
+        let missing = matches!(
+            fs::symlink_metadata(path.join(RUN_FILE)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+        );
+        let reason = if missing {
+            "it has no record".to_owned()
+        } else {
+            format!("its record cannot be read: {why}")
+        };
+        Some(RunFolder { id, path, reason })
+    }
+
+    /// What the Driver tab lists of `project`: its newest [`ONEOFF_RUNS_LISTED`] runs, the
+    /// older ones that still have a clone, and the folders without a readable record.
+    pub fn read_listed(project: &Path) -> (Vec<OneoffView>, Vec<RunFolder>) {
+        let Some(project_dir) = project_dir_for(project) else {
+            return Default::default();
+        };
+        let mut runs = Vec::new();
+        let mut folders = Vec::new();
+        for id in run_ids_newest_first(&project_dir) {
+            match read_view(&project_dir, &id) {
+                Some(view) => {
+                    if runs.len() < ONEOFF_RUNS_LISTED || !view.clones.is_empty() {
+                        runs.push(view);
+                    }
+                }
+                None => folders.extend(folder_without_a_record(&project_dir, &id)),
+            }
+        }
+        (runs, folders)
+    }
+
     /// Every valid run id under `project_dir`, newest first.
     pub fn run_ids_newest_first(project_dir: &Path) -> Vec<String> {
         let mut ids: Vec<String> = fs::read_dir(project_dir)
@@ -1085,13 +1235,6 @@ mod fs_store {
             Some(n) => views.take(n).collect(),
             None => views.collect(),
         }
-    }
-
-    /// [`read_runs_in`] for `project`.
-    pub fn read_runs(project: &Path, limit: Option<usize>) -> Vec<OneoffView> {
-        project_dir_for(project)
-            .map(|dir| read_runs_in(&dir, limit))
-            .unwrap_or_default()
     }
 
     /// The run a verb acts on (quick 261103-hx7, I-03). `Some(id)` is that run, or
@@ -1127,6 +1270,34 @@ mod fs_store {
     mod tests {
         use super::*;
         use tempfile::TempDir;
+
+        #[test]
+        fn the_list_has_older_runs_with_a_clone_and_folders_without_a_record() {
+            let world = crate::oneoff::testing::World::new();
+            let id = |n: usize| format!("oneoff-20260101-1000{n:02}");
+            for n in 0..30 {
+                let mut record = crate::oneoff::store::tests::record();
+                record.run_id = id(n);
+                fs::create_dir(world.dir(&id(n))).unwrap();
+                write_record(&world.dir(&id(n)), &record).unwrap();
+            }
+            fs::create_dir(world.clone_of(&id(1))).unwrap();
+            fs::create_dir_all(world.dir(&id(3)).join("land/2/work")).unwrap();
+            fs::write(world.dir(&id(2)).join(RUN_FILE), "{").unwrap();
+            fs::remove_file(world.dir(&id(0)).join(RUN_FILE)).unwrap();
+
+            let (runs, folders) = read_listed(&world.project);
+            let listed: Vec<String> = runs.iter().map(|v| v.record.run_id.clone()).collect();
+            let expected: Vec<String> = (10..30).rev().chain([3, 1]).map(id).collect();
+            assert_eq!(listed, expected);
+            assert_eq!(runs[20].clones, ["land/2/work"]);
+            assert_eq!(runs[21].clones, ["work"]);
+            let ids: Vec<&str> = folders.iter().map(|f| f.id.as_str()).collect();
+            assert_eq!(ids, [id(2), id(0)]);
+            assert!(folders[0].reason.contains("cannot be read"), "{folders:?}");
+            assert_eq!(folders[1].reason, "it has no record");
+            assert_eq!(folders[1].path, world.dir(&id(0)));
+        }
 
         #[test]
         fn the_newest_run_id_honors_the_collision_suffix() {
@@ -1673,6 +1844,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_clone_that_is_still_there_has_a_reason() {
+        let mut old = serde_json::to_value(record()).unwrap();
+        old.as_object_mut().unwrap().remove("kept");
+        let mut view = OneoffView {
+            record: serde_json::from_value(old).unwrap(),
+            live: LiveState::Finished,
+            run_dir: PathBuf::from("/runs/x"),
+            landing: false,
+            land_attempts: vec![1],
+            clones: vec!["work".to_owned(), "land/1/work".to_owned()],
+            summary_file: None,
+            successor_blocks: false,
+        };
+        let reasons = |view: &OneoffView| -> Vec<String> {
+            view.kept_clones().into_iter().map(|k| k.reason).collect()
+        };
+        assert_eq!(reasons(&view), ["the run has not landed yet"; 2]);
+        view.record.kept = vec![KeptClone {
+            clone: "work".to_owned(),
+            reason: "1 file".to_owned(),
+        }];
+        assert_eq!(reasons(&view), ["1 file", "the run has not landed yet"]);
+        // A version that kept no reasons may have landed it.
+        view.record.landed.push(Landing::plain(
+            LandingKind::Merged,
+            "t".to_owned(),
+            "main".to_owned(),
+        ));
+        assert!(reasons(&view)[1].contains("nobody has checked"));
+        // A clone in use is not a leftover.
+        view.landing = true;
+        assert!(view.kept_clones().is_empty());
+        view.landing = false;
+        view.live = LiveState::Running;
+        assert!(view.kept_clones().is_empty());
+        // What is recorded about a clone that is gone is not shown.
+        view.live = LiveState::Finished;
+        view.clones.clear();
+        assert!(view.kept_clones().is_empty());
+    }
+
+    #[test]
+    fn the_printed_commands_can_be_pasted() {
+        let id = "oneoff-20260101-100000";
+        assert_eq!(
+            discard_command("p", id),
+            format!("gsd-meta-manager task land discard p {id}")
+        );
+        assert_eq!(
+            status_command("my app", id),
+            format!("gsd-meta-manager task status 'my app' --run-id {id}")
+        );
+    }
+
+    #[test]
     fn the_landing_and_spend_fields_are_optional_on_read_and_round_trip() {
         let mut value = serde_json::to_value(record()).unwrap();
         let object = value.as_object_mut().unwrap();
@@ -1770,6 +1996,7 @@ pub(crate) mod tests {
             landing,
             land_attempts: Vec::new(),
             summary_file: None,
+            clones: Vec::new(),
             successor_blocks: false,
         }
     }

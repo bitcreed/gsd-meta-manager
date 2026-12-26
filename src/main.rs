@@ -21,7 +21,7 @@ use gsd_meta_manager::cli::{Cli, Commands, EnvelopeAction};
 use gsd_meta_manager::config::{load_config, save_config, Config};
 use gsd_meta_manager::input::run_with_terminal_suspended;
 use gsd_meta_manager::launch_target::shell_word;
-use gsd_meta_manager::main_loop::{pump, warn_if_slow, PumpOutcome, Sources};
+use gsd_meta_manager::main_loop::{answers_of_landings, pump, warn_if_slow, PumpOutcome, Sources};
 use gsd_meta_manager::registry::{add_project, alias_of_root, list_projects, remove_project};
 use gsd_meta_manager::text::render_for_terminal;
 
@@ -557,7 +557,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let mut sources = event_bus.into_sources();
 
             let result = run_tui_loop(&mut terminal, &mut app, &mut sources, &input).await;
-            // The runtime waits for a landing that has started, and that can take long.
+            // A landing that has started is waited for, and that can take long.
             let stopping = app.stop_oneoff_work();
             #[cfg(unix)]
             tui::stop_creations_when_interrupted();
@@ -583,8 +583,14 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // Dropping it would only show the cursor, which `restore` did, and print
             // when that fails.
             std::mem::forget(terminal);
-            if stopping && lost.is_none() {
-                err_line("Stopping the running merge... (Ctrl-C to leave now)");
+            if lost.is_none() {
+                if stopping {
+                    err_line(
+                        "Waiting for the running merge to stop or finish... (Ctrl-C to leave now)",
+                    );
+                }
+                let running = || app.stop_oneoff_work();
+                answers_of_landings(&mut sources.actions, running, err_line).await;
             }
             if let Some(reason) = &lost {
                 tui::limit_exit();

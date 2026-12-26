@@ -672,7 +672,7 @@ pub struct App {
     pub pending_osc52: Option<String>,
     /// The stop flag of every landing this App started, by `<alias>/<run-id>`. A stop of
     /// such a landing sets it, and so does quitting ([`App::stop_oneoff_work`]). The
-    /// landing removes its entry when it ends.
+    /// landing removes its entry when it has ended and sent its answer.
     pub oneoff_landings: std::sync::Arc<
         std::sync::Mutex<
             std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -1956,8 +1956,9 @@ impl App {
     }
 
     /// The app ends: stop the landings this App started and the cleanup scan, which the
-    /// runtime would otherwise wait for. Returns whether a landing runs; it still needs a
-    /// moment to end its resolver.
+    /// runtime would otherwise wait for. Returns whether a landing runs. It ends before the
+    /// target moves, or finishes when the target is being moved already, and answers
+    /// either way.
     pub fn stop_oneoff_work(&self) -> bool {
         use std::sync::atomic::Ordering;
         self.recycle_stop.store(true, Ordering::SeqCst);
@@ -2059,14 +2060,30 @@ impl App {
             let landing_key = format!("{alias}/{}", run_id.clone().unwrap_or_default());
             // A landing this App starts gets a stop flag the App can set; a stop of the
             // landing sets it and writes the request file. Quitting sets it too and waits
-            // until the landing has stopped. When the process is ended during that wait,
-            // bwrap's `--die-with-parent` ends the resolver with it.
+            // for the answer. When the process is ended during that wait, bwrap's
+            // `--die-with-parent` ends the resolver with it.
             let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             if command == OneoffCommand::Merge {
-                if let Ok(mut map) = self.oneoff_landings.lock() {
-                    map.insert(landing_key.clone(), std::sync::Arc::clone(&flag));
+                let mut map = landings
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if map.contains_key(&landing_key) {
+                    drop(map);
+                    self.show_status("This one-off is being merged already".to_owned());
+                    return;
                 }
+                map.insert(landing_key.clone(), std::sync::Arc::clone(&flag));
             }
+            let answer = OneoffAnswer {
+                tx,
+                alias: alias.to_string(),
+                message: format!(
+                    "{} ended without an answer; look at the run before you try again",
+                    command.verb()
+                ),
+                landing: (command == OneoffCommand::Merge)
+                    .then(|| (std::sync::Arc::clone(&landings), landing_key.clone())),
+            };
             tokio::task::spawn_blocking(move || {
                 use crate::oneoff::cancel::{StopBy, StopKind};
                 use crate::oneoff::launch::StopTarget;
@@ -2110,11 +2127,7 @@ impl App {
                     OneoffCommand::Merge => {
                         let mut opts = crate::oneoff::land::LandOptions::new(egress_allow);
                         opts.user_stop = std::sync::Arc::clone(&flag);
-                        let result = crate::oneoff::land::merge(&project, &id, &opts);
-                        if let Ok(mut map) = landings.lock() {
-                            map.remove(&landing_key);
-                        }
-                        result
+                        crate::oneoff::land::merge(&project, &id, &opts)
                     }
                     OneoffCommand::Push => match crate::launcher::config_dir::driver_root() {
                         Some(root) => {
@@ -2130,13 +2143,9 @@ impl App {
                     OneoffCommand::KillLanding => stop_with(StopKind::Kill, StopTarget::Landing),
                     OneoffCommand::PauseLanding => stop_with(StopKind::Pause, StopTarget::Landing),
                 };
-                let message = match result {
+                answer.send(match result {
                     Ok(done) => done.replace('\n', "; "),
                     Err(why) => format!("{} refused: {}", command.verb(), why.replace('\n', "; ")),
-                };
-                let _ = tx.send(Action::OneoffCommandDone {
-                    alias: alias_for_task,
-                    message,
                 });
             });
             self.show_status(format!(
@@ -3638,9 +3647,15 @@ impl App {
                     self.needs_redraw = true;
                 }
             }
-            Action::OneoffStatusRefreshed { alias, runs } => {
+            Action::OneoffStatusRefreshed {
+                alias,
+                runs,
+                folders,
+            } => {
                 if self.ctx.experimental {
-                    self.ctx.view_cache.entry(alias).or_default().oneoff_runs = runs;
+                    let cache = self.ctx.view_cache.entry(alias).or_default();
+                    cache.oneoff_runs = runs;
+                    cache.oneoff_folders = folders;
                     self.needs_redraw = true;
                 }
             }
@@ -4217,6 +4232,49 @@ impl App {
                 );
             }
         }
+    }
+}
+
+/// The landings an App started, by `<alias>/<run-id>`, with their stop flags.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type Landings = std::sync::Mutex<HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>;
+
+/// The answer of a one-off command. It is sent when this is dropped, so also when the
+/// command panics, and only then does a landing stop counting as running: whoever sees that
+/// none runs has its answer in the queue.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct OneoffAnswer {
+    tx: tokio::sync::mpsc::UnboundedSender<Action>,
+    alias: String,
+    message: String,
+    /// The entry in [`App::oneoff_landings`] of a merge.
+    landing: Option<(std::sync::Arc<Landings>, String)>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl OneoffAnswer {
+    /// Answer with `message`.
+    fn send(mut self, message: String) {
+        self.message = message;
+    }
+
+    fn deliver(&mut self) {
+        let _ = self.tx.send(Action::OneoffCommandDone {
+            alias: std::mem::take(&mut self.alias),
+            message: std::mem::take(&mut self.message),
+        });
+        if let Some((landings, key)) = self.landing.take() {
+            let landings = landings.lock();
+            let mut landings = landings.unwrap_or_else(std::sync::PoisonError::into_inner);
+            landings.remove(&key);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for OneoffAnswer {
+    fn drop(&mut self) {
+        self.deliver();
     }
 }
 
@@ -11753,11 +11811,18 @@ mod tests {
         });
         assert_eq!(app.ctx.view_cache[OBS_ALIAS].oneoff_todos, Some(Ok(todos)));
         let view = crate::ui::screens::oneoff::tests::finished_view("x");
+        let folder = crate::oneoff::store::RunFolder {
+            id: "oneoff-20260101-100000".to_owned(),
+            path: PathBuf::from("/runs/oneoff-20260101-100000"),
+            reason: "it has no record".to_owned(),
+        };
         app.update(Action::OneoffStatusRefreshed {
             alias: OBS_ALIAS.to_string(),
+            folders: vec![folder.clone()],
             runs: vec![view.clone()],
         });
         assert_eq!(app.ctx.view_cache[OBS_ALIAS].oneoff_runs, vec![view]);
+        assert_eq!(app.ctx.view_cache[OBS_ALIAS].oneoff_folders, vec![folder]);
     }
 
     /// A run with a resolved merge landing, in the project's cache.
@@ -12725,6 +12790,59 @@ mod tests {
         });
         assert!(app.stop_oneoff_work());
         assert!(flags.iter().all(|flag| flag.load(Ordering::SeqCst)));
+    }
+
+    /// A landing that panics still answers, and then no longer counts as running.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_landing_that_panics_answers_and_no_longer_counts_as_running() {
+        let app = App::new_for_test();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let landings = std::sync::Arc::clone(&app.oneoff_landings);
+        let flag = Default::default();
+        landings.lock().unwrap().insert("a/run".to_owned(), flag);
+        let answer = OneoffAnswer {
+            tx,
+            alias: "a".to_owned(),
+            message: "no answer".to_owned(),
+            landing: Some((landings, "a/run".to_owned())),
+        };
+        let landing = std::thread::spawn(move || {
+            let _answer = answer;
+            panic!("on purpose");
+        });
+        assert!(landing.join().is_err());
+        assert!(!app.stop_oneoff_work());
+        let answer = rx.try_recv();
+        assert!(
+            matches!(&answer, Ok(Action::OneoffCommandDone { message, .. }) if message == "no answer"),
+            "{answer:?}"
+        );
+    }
+
+    /// The first landing keeps its stop flag when the same run is merged once more.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_run_that_is_being_merged_is_not_merged_a_second_time() {
+        const RUN: &str = "oneoff-20261103-142233";
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = app_on_the_driver_tab(dir.path());
+        app.ctx.experimental = true;
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let key = format!("{OBS_ALIAS}/{RUN}");
+        let landings = std::sync::Arc::clone(&app.oneoff_landings);
+        landings
+            .lock()
+            .unwrap()
+            .insert(key.clone(), std::sync::Arc::clone(&flag));
+        app.update(Action::OneoffCommandRequested {
+            alias: OBS_ALIAS.to_owned(),
+            run_id: Some(RUN.to_owned()),
+            command: crate::oneoff::OneoffCommand::Merge,
+        });
+        assert_eq!(status_text(&app), "This one-off is being merged already");
+        let landings = landings.lock().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&landings[&key], &flag));
     }
 
     /// Every kind of launch takes the project's egress list, and none starts with a

@@ -1,0 +1,220 @@
+//! A project and its one-off runs in scratch directories, for the tests of this module.
+//!
+//! [`World`] points the one-off root of its thread at its own directory, so a test calls
+//! the same functions the program calls. The clones are made as a launch makes them.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use chrono::Utc;
+
+use super::launch::settle_work;
+use super::store::{
+    project_dir_for, read_record, rfc3339, set_test_root, write_record, RecordStatus, RunRecord,
+};
+use super::{AgentOutcome, Mode, TaskSpec, BRANCH_PREFIX, WORK_DIR};
+use crate::launcher::push::{self, planted};
+
+/// The run most tests use.
+pub(crate) const RUN: &str = "oneoff-20260101-100000";
+
+pub(crate) struct World {
+    pub root: tempfile::TempDir,
+    pub project: PathBuf,
+    /// Holds one directory per run.
+    pub runs: PathBuf,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        set_test_root(None);
+    }
+}
+
+/// Hardened git without the host's configuration, with a fixed identity.
+pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
+    let run = try_git(dir, args);
+    assert!(run.success, "git {args:?}: {}", run.last_error);
+    run.stdout
+}
+
+/// [`git`] for a command that may fail.
+pub(crate) fn try_git(dir: &Path, args: &[&str]) -> push::GitRun {
+    let mut full = vec!["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    full.extend_from_slice(args);
+    push::git_in_clone(dir, &full, push::GIT_QUICK)
+}
+
+/// Write `name` in `dir`, its directories included.
+pub(crate) fn put(dir: &Path, name: &str, text: &str) {
+    let path = dir.join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+/// Commit everything that is not ignored in `dir` and return the commit.
+pub(crate) fn commit(dir: &Path, name: &str, text: &str) -> String {
+    put(dir, name, text);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", name]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+impl World {
+    /// A project whose `main` holds `a.txt` and a `.gitignore` with `ignore` in it.
+    pub(crate) fn with_ignore(ignore: &str) -> World {
+        let root = tempfile::TempDir::new().unwrap();
+        let project = root.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let project = fs::canonicalize(project).unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        for (key, value) in [("user.name", "o"), ("user.email", "o@example.com")] {
+            git(&project, &["config", key, value]);
+        }
+        put(&project, ".gitignore", ignore);
+        commit(&project, "a.txt", "one\n");
+        World::around(root, project)
+    }
+
+    /// A world whose project is a copy of `project`.
+    pub(crate) fn copy_of(project: &Path) -> World {
+        fn copy(from: &Path, to: &Path) {
+            fs::create_dir(to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let to = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy(&entry.path(), &to);
+                } else {
+                    fs::copy(entry.path(), to).unwrap();
+                }
+            }
+        }
+        let root = tempfile::TempDir::new().unwrap();
+        let to = fs::canonicalize(root.path()).unwrap().join("project");
+        copy(project, &to);
+        World::around(root, to)
+    }
+
+    fn around(root: tempfile::TempDir, project: PathBuf) -> World {
+        set_test_root(Some(root.path().join("oneoff")));
+        let runs = project_dir_for(&project).unwrap();
+        fs::create_dir_all(&runs).unwrap();
+        World {
+            root,
+            project,
+            runs,
+        }
+    }
+
+    pub(crate) fn new() -> World {
+        World::with_ignore("build/\ntarget/\n*.local\n")
+    }
+
+    pub(crate) fn dir(&self, id: &str) -> PathBuf {
+        self.runs.join(id)
+    }
+
+    pub(crate) fn clone_of(&self, id: &str) -> PathBuf {
+        self.dir(id).join(WORK_DIR)
+    }
+
+    pub(crate) fn record(&self, id: &str) -> RunRecord {
+        read_record(&self.dir(id)).unwrap()
+    }
+
+    pub(crate) fn main(&self) -> String {
+        git(&self.project, &["rev-parse", "refs/heads/main"])
+    }
+
+    /// The tip of the run's branch in the project.
+    pub(crate) fn tracked(&self, id: &str) -> Option<String> {
+        let name = format!("refs/heads/{BRANCH_PREFIX}{id}");
+        let run = try_git(&self.project, &["rev-parse", "--verify", "--quiet", &name]);
+        run.success.then_some(run.stdout)
+    }
+
+    /// A run whose launcher has died: the clone at the project's HEAD, the record still
+    /// says `running` and nothing holds a lock. Returns the clone.
+    pub(crate) fn dead_run(&self, id: &str) -> PathBuf {
+        let dir = self.dir(id);
+        fs::create_dir(&dir).unwrap();
+        let work = dir.join(WORK_DIR);
+        let base = git(&self.project, &["rev-parse", "HEAD"]);
+        let (from, to) = (self.project.to_str().unwrap(), work.to_str().unwrap());
+        git(&dir, &["clone", "-q", "--no-hardlinks", from, to]);
+        git(
+            &work,
+            &["switch", "-q", "-c", &format!("{BRANCH_PREFIX}{id}")],
+        );
+        planted::save_baseline_if_absent(&dir, &planted::snapshot(&work)).unwrap();
+        let mut record = RunRecord::new(
+            id,
+            "p",
+            self.project.clone(),
+            Mode::Quick,
+            TaskSpec::Text("x".to_owned()),
+            "agent",
+            "m",
+            10.0,
+            60.0,
+            Utc::now(),
+        );
+        record.status = RecordStatus::Running;
+        record.base = Some(base.clone());
+        record.dispatch_tip = Some(base);
+        record.dispatch_branch = push::head_branch(&self.project);
+        record.dispatch_detached = record.dispatch_branch.is_none();
+        write_record(&dir, &record).unwrap();
+        work
+    }
+
+    /// Finish the run `id` as its launcher does: its facts are read and its branch tracked.
+    pub(crate) fn finish(&self, id: &str) {
+        let mut record = self.record(id);
+        let (dir, work) = (self.dir(id), self.clone_of(id));
+        settle_work(&self.project, &dir, &work, id, Mode::Quick, &mut record);
+        record.outcome = Some(AgentOutcome::Finished);
+        record.status = RecordStatus::Finished;
+        record.ended_at = Some(rfc3339(Utc::now()));
+        write_record(&dir, &record).unwrap();
+    }
+
+    /// A finished run whose agent committed `agent.txt`. Returns the clone and the head.
+    pub(crate) fn finished_run(&self, id: &str) -> (PathBuf, String) {
+        let work = self.dead_run(id);
+        let head = commit(&work, "agent.txt", "agent\n");
+        self.finish(id);
+        (work, head)
+    }
+
+    /// Change the record of `id` on disk.
+    pub(crate) fn edit(&self, id: &str, edit: impl FnOnce(&mut RunRecord)) {
+        let mut record = self.record(id);
+        edit(&mut record);
+        write_record(&self.dir(id), &record).unwrap();
+    }
+
+    /// Make the directory of `id` look two hours old.
+    pub(crate) fn make_old(&self, id: &str) {
+        let old = SystemTime::now() - Duration::from_secs(2 * 3600);
+        let dir = self.dir(id);
+        fs::File::open(dir).unwrap().set_modified(old).unwrap();
+    }
+
+    /// Whether `commit` is in a branch or tag of the project.
+    pub(crate) fn has(&self, commit: &str) -> bool {
+        let found = try_git(
+            &self.project,
+            &[
+                "for-each-ref",
+                "--contains",
+                commit,
+                "refs/heads",
+                "refs/tags",
+            ],
+        );
+        found.success && !found.stdout.is_empty()
+    }
+}

@@ -101,6 +101,7 @@ const HELPERS: &[&str] = &[
     "read_capped(",
     "read_documents(",
     "read_job(",
+    "read_listed(",
     "read_log_delta(",
     "read_md_file(",
     "read_owner_digest(",
@@ -182,6 +183,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "src/app.rs",
         "stop_oneoff_work",
         "the lock of the same small map, after the main loop has ended",
+    ),
+    (
+        "src/app.rs",
+        "deliver",
+        "the lock of the same small map, taken by the command's own background task",
     ),
     (
         "src/ui/screens/detail.rs",

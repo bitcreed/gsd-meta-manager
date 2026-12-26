@@ -27,8 +27,8 @@ use crate::oneoff::cancel::StopKind;
 use crate::oneoff::resume::{self, KeyPlan, ResumeFrom};
 use crate::oneoff::runtime::AgentRuntime;
 use crate::oneoff::store::{
-    run_counts, BranchState, LandTarget, Landing, LandingKind, LiveState, MergeHow, OneoffView,
-    ReportSource,
+    discard_command, run_counts, BranchState, LandTarget, Landing, LandingKind, LiveState,
+    MergeHow, OneoffView, ReportSource, RunFolder,
 };
 use crate::oneoff::{prompt, Mode, OneoffCommand, TaskSpec};
 use crate::text::render_for_terminal;
@@ -371,6 +371,12 @@ impl OneoffScreen {
             .map_or(&[], |c| c.oneoff_runs.as_slice())
     }
 
+    fn folders<'a>(&self, ctx: &'a AppContext) -> &'a [RunFolder] {
+        ctx.view_cache
+            .get(&self.alias)
+            .map_or(&[], |c| c.oneoff_folders.as_slice())
+    }
+
     /// The index of the selected run in the list: the one named by `run_id`, else the
     /// newest.
     fn selected_index(&self, runs: &[OneoffView]) -> usize {
@@ -597,8 +603,8 @@ impl OneoffScreen {
                 self.mode = ask(
                     OneoffCommand::Discard,
                     vec![format!(
-                        "Discard {id}? Its clone, its tracked branch and every commit not \
-                         merged or pushed are deleted."
+                        "Discard {id}? Its clone and its tracked branch are deleted, with every \
+                         commit that is not merged or pushed and every uncommitted file."
                     )],
                 );
                 ScreenAction::None
@@ -969,13 +975,20 @@ impl OneoffScreen {
             }
             OneoffMode::List => {
                 let runs = self.runs(ctx);
-                let (content, hint) = if runs.is_empty() {
+                let below = folder_lines(self.folders(ctx), &self.alias);
+                let below_rows = rows_of(&below, width);
+                let (mut content, hint) = if runs.is_empty() && below.is_empty() {
                     (vec![Line::from(NO_RUN_COPY)], "")
+                } else if runs.is_empty() {
+                    (Vec::new(), "Esc close")
                 } else {
-                    let left = avail.saturating_sub(rows_of(&hint_lines(LIST_HINT, false), width));
+                    let left = avail
+                        .saturating_sub(rows_of(&hint_lines(LIST_HINT, false), width))
+                        .saturating_sub(below_rows);
                     let selected = self.selected_index(runs);
                     (list_lines(runs, selected, cells, left), LIST_HINT)
                 };
+                content.extend(below);
                 Body {
                     title: format!(" One-offs: {alias} "),
                     content,
@@ -1115,16 +1128,55 @@ fn list_lines(
             .as_ref()
             .map_or_else(String::new, |r| shown(&r.headline));
         let mode = record.mode.command().trim_start_matches("/gsd-");
+        let kept = if view.kept_clones().is_empty() {
+            ""
+        } else {
+            "[clone kept] "
+        };
         let row = format!(
-            "{:<24} {:<9} {:<5} {:<11} {:<11} {}",
+            "{:<24} {:<9} {:<5} {:<11} {:<11} {}{}",
             shown_to(&record.run_id, 24),
             view.live.as_str(),
             mode,
             shown_to(&outcome, 11),
             shown_to(&landing_label(view), 11),
+            kept,
             headline
         );
         lines.push(row_line(at == selected, row.trim_end(), cells));
+    }
+    lines
+}
+
+/// How many run folders without a record the list names.
+const FOLDERS_SHOWN: usize = 3;
+
+/// The run folders without a readable record, below the run list: why each is there and
+/// what removes it. No key acts on them, because they have no run to select.
+fn folder_lines(folders: &[RunFolder], alias: &str) -> Vec<Line<'static>> {
+    if folders.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("{} run folder(s) without a readable record:", folders.len()),
+            Style::default().fg(Color::Yellow),
+        )),
+    ];
+    for folder in folders.iter().take(FOLDERS_SHOWN) {
+        lines.push(Line::from(format!(
+            "  {}: {}",
+            shown(&folder.id),
+            shown(&folder.reason)
+        )));
+        lines.push(Line::from(format!(
+            "    remove: {}",
+            escaped(&discard_command(alias, &folder.id))
+        )));
+    }
+    if folders.len() > FOLDERS_SHOWN {
+        lines.push(Line::from("  `task list` shows the others"));
     }
     lines
 }
@@ -1412,6 +1464,20 @@ pub fn result_lines(view: &OneoffView) -> Vec<Line<'static>> {
             shown(&pruned.at)
         )));
     }
+    let kept = view.kept_clones();
+    for clone in &kept {
+        let path = view.run_dir.join(&clone.clone).display().to_string();
+        lines.push(Line::from(format!(
+            "Clone:     kept at {}: {}",
+            escaped(&path),
+            escaped(&clone.reason)
+        )));
+    }
+    if !kept.is_empty() {
+        lines.push(Line::from(
+            "           D deletes it, with the run and its branch",
+        ));
+    }
     for landing in &record.landed {
         lines.extend(landing_lines(landing));
     }
@@ -1647,6 +1713,7 @@ pub(crate) mod tests {
             landing: false,
             land_attempts: Vec::new(),
             summary_file: None,
+            clones: Vec::new(),
             successor_blocks: false,
         }
     }
@@ -1819,6 +1886,72 @@ pub(crate) mod tests {
                     assert!(shows(&rows, LIST_HINT), "{size:?} {n}: {rows:#?}");
                     key(&mut screen, &mut ctx, KeyCode::Char('j'));
                 }
+            }
+        }
+    }
+
+    fn folders(count: usize) -> Vec<RunFolder> {
+        (0..count)
+            .map(|n| RunFolder {
+                id: format!("oneoff-20250101-1000{n:02}"),
+                path: PathBuf::from("/runs/x"),
+                reason: "it has no record".to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_kept_clone_is_marked_in_the_list_and_explained_in_the_summary() {
+        let mut runs = three_runs();
+        runs[1].clones = vec!["work".to_owned()];
+        runs[1].run_dir = PathBuf::from("/runs/middle");
+        runs[1].record.kept = vec![crate::oneoff::store::KeptClone {
+            clone: "work".to_owned(),
+            reason: "1 untracked file(s) in the clone: x.txt".to_owned(),
+        }];
+        let (mut ctx, mut screen) = list_over(runs);
+        let rows = render_at(&screen, &ctx, (120, 40));
+        let marked: Vec<&String> = rows.iter().filter(|r| r.contains("[clone kept]")).collect();
+        assert_eq!(marked.len(), 1, "{rows:#?}");
+        assert!(marked[0].contains(MIDDLE), "{rows:#?}");
+        key(&mut screen, &mut ctx, KeyCode::Char('j'));
+        key(&mut screen, &mut ctx, KeyCode::Enter);
+        let rows = render_at(&screen, &ctx, (120, 40));
+        let why = "Clone: kept at /runs/middle/work: 1 untracked file(s) in the clone: x.txt";
+        assert!(shows(&rows, why), "{rows:#?}");
+        assert!(shows(&rows, "D deletes it, with the run"), "{rows:#?}");
+        key(&mut screen, &mut ctx, KeyCode::Char('D'));
+        let rows = render_at(&screen, &ctx, (120, 40));
+        assert!(shows(&rows, "every uncommitted file"), "{rows:#?}");
+    }
+
+    #[test]
+    fn folders_without_a_record_stand_below_the_list_at_any_size() {
+        for (count, runs) in [(1, 0), (2, 3), (5, 3), (5, 20)] {
+            let runs: Vec<OneoffView> = (0..runs).map(|_| finished_view("x")).collect();
+            let has_runs = !runs.is_empty();
+            let (mut ctx, screen) = list_over(runs);
+            let cache = ctx.view_cache.get_mut(ALIAS).unwrap();
+            cache.oneoff_folders = folders(count);
+            for size in SIZES {
+                let rows = render_at(&screen, &ctx, size);
+                assert!(!shows(&rows, NO_RUN_COPY), "{rows:#?}");
+                assert!(
+                    shows(&rows, &format!("{count} run folder(s) without a readable")),
+                    "{rows:#?}"
+                );
+                assert_eq!(
+                    rows_with(&rows, "it has no record"),
+                    count.min(3),
+                    "{rows:#?}"
+                );
+                let first = format!(
+                    "remove: gsd-meta-manager task land discard {ALIAS} oneoff-20250101-100000"
+                );
+                assert!(shows(&rows, &first), "{rows:#?}");
+                assert_eq!(shows(&rows, "shows the others"), count > 3, "{rows:#?}");
+                assert_eq!(rows_with(&rows, "> oneoff-") == 1, has_runs, "{rows:#?}");
+                assert!(shows(&rows, "Esc close"), "{size:?}: {rows:#?}");
             }
         }
     }

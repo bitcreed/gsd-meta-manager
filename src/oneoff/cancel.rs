@@ -332,6 +332,7 @@ mod io {
         STOP_REQUEST_FILE,
     };
     use crate::launcher::process::run_bounded;
+    use crate::oneoff::removal::remove_host_file;
     use crate::oneoff::store::rfc3339;
 
     /// A request for `kind` made now by `by`.
@@ -398,7 +399,7 @@ mod io {
 
     /// Remove a stale request in `dir` (a landing does it right after taking its lock).
     pub fn clear_request(dir: &Path) {
-        let _ = fs::remove_file(dir.join(STOP_REQUEST_FILE));
+        let _ = remove_host_file(&dir.join(STOP_REQUEST_FILE));
     }
 
     /// Signal the scope `unit` by name: `systemctl --user kill --signal=<sig> <unit>`.

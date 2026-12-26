@@ -60,6 +60,38 @@ pub fn warn_if_slow(what: &str, took: Duration) {
     }
 }
 
+/// The app has ended: hand every one-off answer in `actions` to `say`, and wait for more
+/// while `running` says that a landing runs. A landing sends its answer before it counts as
+/// ended.
+pub async fn answers_of_landings(
+    actions: &mut mpsc::UnboundedReceiver<Action>,
+    running: impl Fn() -> bool,
+    mut say: impl FnMut(&str),
+) {
+    use crate::text::render_for_terminal;
+    let mut tell = |action: Action| {
+        if let Action::OneoffCommandDone { alias, message } = action {
+            let (alias, message) = (render_for_terminal(&alias), render_for_terminal(&message));
+            say(&format!("{alias}: {message}"));
+        }
+    };
+    loop {
+        // Asked before the queue is emptied, so the last answer is not missed.
+        let more = running();
+        while let Ok(action) = actions.try_recv() {
+            tell(action);
+        }
+        if !more {
+            return;
+        }
+        match tokio::time::timeout(Duration::from_millis(100), actions.recv()).await {
+            Ok(Some(action)) => tell(action),
+            Ok(None) => return,
+            Err(_) => {}
+        }
+    }
+}
+
 /// The receiving ends the loop serves.
 pub struct Sources {
     /// Terminal events ([`crate::input::InputReader`]).
@@ -606,5 +638,35 @@ mod tests {
             pump(&mut app, &mut rx, &Instant::now).await,
             PumpOutcome::RedrawTick
         );
+    }
+
+    #[tokio::test]
+    async fn the_answers_of_landings_are_told_until_the_last_has_ended() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let done = |message: &str| Action::OneoffCommandDone {
+            alias: "a".to_owned(),
+            message: message.to_owned(),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(done("before")).unwrap();
+        tx.send(note("not an answer")).unwrap();
+        // The landing ends, with its answer, right after it was seen running.
+        let asked = AtomicUsize::new(0);
+        let running = || {
+            if asked.fetch_add(1, Ordering::SeqCst) > 0 {
+                return false;
+            }
+            tx.send(done("landed\u{1b}[2J")).unwrap();
+            true
+        };
+        let mut told = Vec::new();
+        let answers = answers_of_landings(&mut rx, running, |line| told.push(line.to_owned()));
+        tokio::time::timeout(Duration::from_secs(20), answers)
+            .await
+            .unwrap();
+        assert_eq!(told[0], "a: before");
+        assert!(told[1].starts_with("a: landed"), "{told:?}");
+        assert!(!told[1].contains('\u{1b}'), "{told:?}");
+        assert_eq!(told.len(), 2, "{told:?}");
     }
 }

@@ -63,6 +63,7 @@ use super::cancel::{
 use super::inbox::{ensure_inbox, pause_outcome_since, InjectionKind, InjectionOutcome};
 use super::land::{git_relevant_planted, landing_in_progress, push_in_progress, track_branch};
 use super::merge::{clean_text, MIN_RESOLVER_BUDGET_USD};
+use super::removal::{judge, Authority, Cleared, Subject};
 use super::report::{read_validated, ReportStatus};
 use super::resolve::{merge_master_into_run, ResumeMergeJob};
 use super::resume::{ResumeFrom, ResumeSpec};
@@ -1380,7 +1381,14 @@ pub fn run_detached(opts: &OneoffOptions, config: Option<&Path>) -> Result<Start
                 let detail = log_tail(&log_path, 0);
                 // A daemon that refused before writing anything leaves only its log.
                 if !run_dir.join(super::RUN_FILE).exists() {
-                    let _ = fs::remove_dir_all(&run_dir);
+                    let subject = Subject::RunDir {
+                        project_dir: &project_dir,
+                        id: &run_id,
+                        record: None,
+                    };
+                    // One that cannot go is an orphan: the scan looks after it.
+                    let _ = judge(&absolute.project, subject, Authority::Proof)
+                        .and_then(Cleared::remove);
                 }
                 return Err(LauncherError::DaemonExited {
                     code: status.code().unwrap_or(1),
@@ -1831,6 +1839,7 @@ mod tests {
             landing: true,
             land_attempts: Vec::new(),
             summary_file: None,
+            clones: Vec::new(),
             successor_blocks: false,
             record,
         };
@@ -2057,6 +2066,7 @@ mod tests {
             landing: true,
             land_attempts: Vec::new(),
             summary_file: None,
+            clones: Vec::new(),
             successor_blocks: false,
         };
         let stopped = |landed: Option<LandingKind>, hold: bool| {

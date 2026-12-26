@@ -13,13 +13,16 @@
 //!   the launcher's mirror whose URL was pinned before any sandbox, after the SAFE-03
 //!   scan, through the store-free core the driver's push uses. No pull request (I-11). It
 //!   holds the land lock until the push is recorded, and it cannot be stopped.
-//! * **discard** deletes the run dir once the run is not live, and the run's tracked
+//! * **discard** deletes the run folder once the run is not live, and the run's tracked
 //!   branch `gsd-oneoff/<run-id>` while it still points at the recorded head. It holds the
-//!   land lock through the removal and refuses while a worktree has that branch checked out.
+//!   land lock through the removal and refuses while a worktree uses that branch. It also
+//!   removes a folder whose record is missing or cannot be read; the branch then stays.
 //!
 //! Quick 261103-hx7: the daemon tracks every finished run that made commits as
 //! `refs/heads/gsd-oneoff/<run-id>` in the project ([`track_branch`], after the same
-//! planted-file gate), and a landing deletes that branch with a safe `git branch -d`.
+//! planted-file gate). After a landing the branch is deleted, once the target branch
+//! contains its head and no worktree uses it, and only while it still points at that head
+//! ([`delete_tracked_branch_after_landing`]).
 //!
 //! Every refusal changes nothing in the checkout.
 //!
@@ -45,11 +48,16 @@ use crate::launcher::push::{
     TipPushed,
 };
 
+use super::cancel::StopKind;
+use super::removal::{
+    finish_run_removals, judge, remove_host_file, step, Authority, Cleared, Subject,
+};
 use super::runtime::AgentRuntime;
 use super::store::{
-    load_view, project_dir_for, resume_predecessors, rfc3339, write_record, LandTarget, Landing,
-    LandingKind, MergeHow, OneoffView, RecordStatus, RunRecord, MAX_CHANGED_FILES,
-    MAX_RESUME_CHAIN, NOTE_ALREADY_GONE, NOTE_DELETED_AFTER_LANDING, NOTE_DELETED_BY_DISCARD,
+    load_view, project_dir_for, resume_predecessors, rfc3339, write_record, LandFailure,
+    LandTarget, Landing, LandingKind, LockSeen, MergeHow, OneoffView, RecordStatus, RunPick,
+    RunRecord, MAX_CHANGED_FILES, MAX_RESUME_CHAIN, NOTE_ALREADY_GONE, NOTE_DELETED_AFTER_LANDING,
+    NOTE_DELETED_BY_DISCARD,
 };
 use super::BRANCH_PREFIX;
 use super::LAND_LOCK_FILE;
@@ -68,7 +76,7 @@ const SENSITIVE_FILES: &[&str] = &[
     "AGENTS.md",
 ];
 
-/// The plain `git merge --ff-only` budget.
+/// The budget of the user's own `git merge --ff-only`.
 const MERGE_BUDGET: Duration = Duration::from_secs(300);
 
 /// How long a second landing of the same run waits for the land lock before refusing.
@@ -81,8 +89,9 @@ pub struct LandOptions {
     pub egress_allow: Vec<String>,
     /// Set by the caller to stop a resolver session: by the CLI's signal handlers, and by
     /// the TUI for a hard stop or a kill, through the flag it keeps per landing in
-    /// `App::oneoff_landings`. Quitting the TUI sets it too and waits for the landing to
-    /// stop; when the TUI is ended during that wait, the resolver ends with it.
+    /// `App::oneoff_landings`. Quitting the TUI sets it too and waits for the answer: a
+    /// landing stops before the target moves, and finishes once it is being moved. When
+    /// the TUI is ended during that wait, the resolver ends with it.
     pub user_stop: Arc<AtomicBool>,
     /// `--into <branch>`: land into this existing local branch instead of the run's
     /// recorded dispatch branch (quick 261103-o2r, D-C).
@@ -161,7 +170,7 @@ impl Drop for LandLock {
 /// scan's to remove.
 pub(crate) fn unlink_if_held(lock: &RunLock, path: &Path) {
     if lock.is_at(path) {
-        let _ = fs::remove_file(path);
+        let _ = remove_host_file(path);
     }
 }
 
@@ -179,10 +188,20 @@ pub(crate) fn take_push_lock(run_dir: &Path, run_id: &str) -> Result<LandLock, S
 }
 
 fn take_lock_as(run_dir: &Path, holder: &str) -> Result<LandLock, String> {
+    take_lock_with(run_dir, |path| {
+        acquire_at_with_retry(path, holder, std::process::id(), LAND_LOCK_WAIT)
+    })
+}
+
+/// Take the land lock with `acquire`, again when the file it locked is not at the path any
+/// more.
+fn take_lock_with(
+    run_dir: &Path,
+    mut acquire: impl FnMut(&Path) -> Result<RunLock, LockError>,
+) -> Result<LandLock, String> {
     let path = land_lock_path(run_dir);
     for _ in 0..LAND_LOCK_REOPENS {
-        let lock = acquire_at_with_retry(&path, holder, std::process::id(), LAND_LOCK_WAIT)
-            .map_err(land_lock_refusal)?;
+        let lock = acquire(&path).map_err(land_lock_refusal)?;
         if lock.is_at(&path) {
             return Ok(LandLock { path, lock });
         }
@@ -389,8 +408,17 @@ fn view_of(project: &Path, run_id: &str) -> Result<(PathBuf, OneoffView), String
 /// (strict without one). File reads only, so it may run before any git touches the
 /// clone (quick 261103-hx7, C-05).
 pub(crate) fn git_relevant_planted(run_dir: &Path, work: &Path) -> Vec<planted::Finding> {
+    planted_findings(run_dir, work, &planted::snapshot(work))
+}
+
+/// [`git_relevant_planted`] for a look at `work` that was taken already.
+pub(crate) fn planted_findings(
+    run_dir: &Path,
+    work: &Path,
+    now: &planted::Snapshot,
+) -> Vec<planted::Finding> {
     let baseline = planted::load_baseline(run_dir).ok().flatten();
-    planted::findings(baseline.as_ref(), &planted::snapshot(work), work)
+    planted::findings(baseline.as_ref(), now, work)
         .into_iter()
         .filter(planted::Finding::is_git_relevant)
         .collect()
@@ -430,18 +458,27 @@ pub(crate) fn tracked_ref(run_id: &str) -> String {
     format!("refs/heads/{BRANCH_PREFIX}{run_id}")
 }
 
-/// The commit `reference` names in `project`, if it exists.
-pub(crate) fn ref_commit(project: &Path, reference: &str) -> Option<String> {
-    let found = git_in(
+/// The commit the full ref `reference` points at in `project`; `None` when git says there
+/// is no such ref. A git that fails, or prints a warning instead of an answer (a broken
+/// ref), is an error: whoever asks keeps or refuses, and never takes it for "no such ref".
+pub(crate) fn ref_commit(project: &Path, reference: &str) -> Result<Option<String>, String> {
+    let listed = git_in(
         project,
         &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{reference}^{{commit}}"),
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            reference,
         ],
     );
-    (found.success && push::is_hex_sha(&found.stdout)).then_some(found.stdout)
+    // The pattern also matches refs below `<reference>/`.
+    let found = listed.stdout.lines().find_map(|line| {
+        let (sha, name) = line.split_once(' ')?;
+        (name == reference && push::is_hex_sha(sha)).then(|| sha.to_owned())
+    });
+    if !listed.success || (found.is_none() && !listed.last_error.is_empty()) {
+        return Err(format!("could not read {reference}: {}", listed.last_error));
+    }
+    Ok(found)
 }
 
 /// Track the run's `head` in `project` as `refs/heads/gsd-oneoff/<run-id>` so that
@@ -457,7 +494,7 @@ pub(crate) fn track_branch(
     head: &str,
 ) -> Result<String, String> {
     let reference = tracked_ref(run_id);
-    if let Some(existing) = ref_commit(project, &reference) {
+    if let Some(existing) = ref_commit(project, &reference)? {
         return if existing == head {
             Ok(reference)
         } else {
@@ -467,6 +504,7 @@ pub(crate) fn track_branch(
             ))
         };
     }
+    step("track the run's branch");
     let fetch = push::git(
         vec![
             "-C".into(),
@@ -486,7 +524,7 @@ pub(crate) fn track_branch(
             push::redact_urls(&fetch.last_error)
         ));
     }
-    match ref_commit(project, &reference) {
+    match ref_commit(project, &reference)? {
         Some(sha) if sha == head => Ok(reference),
         Some(sha) => Err(format!(
             "the fetched branch is at {}, not the recorded head; not tracked",
@@ -719,13 +757,13 @@ pub(crate) fn choose_target(
 /// The branch a record names, as a name below `refs/heads/`. Runs dispatched while a tag had
 /// the branch's name recorded git's lengthened short form `heads/<name>`: that prefix goes
 /// unless a branch of the recorded name exists.
-pub(crate) fn recorded_branch(project: &Path, name: &str) -> String {
-    match name.strip_prefix("heads/") {
-        Some(rest) if ref_commit(project, &format!("refs/heads/{name}")).is_none() => {
+pub(crate) fn recorded_branch(project: &Path, name: &str) -> Result<String, String> {
+    Ok(match name.strip_prefix("heads/") {
+        Some(rest) if ref_commit(project, &format!("refs/heads/{name}"))?.is_none() => {
             rest.to_owned()
         }
         _ => name.to_owned(),
-    }
+    })
 }
 
 /// One entry of `git worktree list --porcelain`.
@@ -755,10 +793,80 @@ pub(crate) fn parse_worktrees(text: &str) -> Vec<Worktree> {
     found
 }
 
-/// The paths of all worktrees of `project`, its own included, that have `branch` checked
-/// out (I-06). A listing that cannot be read is an error, never "none": moving or deleting
-/// a branch a worktree has checked out would desync that worktree.
-fn checked_out_at(project: &Path, branch: &str) -> Result<Vec<PathBuf>, String> {
+/// Why a worktree needs a branch to stay as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UseKind {
+    CheckedOut,
+    /// An unfinished rebase moves the branch when it ends, and puts it back when aborted.
+    Rebase,
+    /// An unfinished bisect returns to the branch.
+    Bisect,
+}
+
+/// One use of a branch by a worktree of the project ([`branches_in_use`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BranchUse {
+    /// The full ref.
+    pub reference: String,
+    pub path: PathBuf,
+    /// The worktree is the project itself.
+    pub own: bool,
+    pub kind: UseKind,
+}
+
+impl BranchUse {
+    pub(crate) fn verb(&self) -> &'static str {
+        match self.kind {
+            UseKind::CheckedOut => "is checked out in",
+            UseKind::Rebase => "is held by a rebase in",
+            UseKind::Bisect => "is held by a bisect in",
+        }
+    }
+
+    pub(crate) fn remedy(&self) -> &'static str {
+        match self.kind {
+            UseKind::CheckedOut => "check out another branch there first",
+            UseKind::Rebase | UseKind::Bisect => "finish or abort it there first",
+        }
+    }
+}
+
+/// The text of a state file in a git directory, `None` when there is none.
+fn read_state(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("could not read {}: {e}", path.display())),
+    }
+}
+
+/// The branches the unfinished rebase or bisect in the git directory `git_dir` holds.
+/// `git worktree list` calls such a worktree detached.
+fn held_in(git_dir: &Path) -> Result<Vec<(String, UseKind)>, String> {
+    let mut held = Vec::new();
+    // `update-refs` has three lines for every branch the rebase moves: ref, old, new.
+    for file in [
+        "rebase-merge/head-name",
+        "rebase-merge/update-refs",
+        "rebase-apply/head-name",
+    ] {
+        for line in read_state(&git_dir.join(file))?.unwrap_or_default().lines() {
+            if line.starts_with("refs/heads/") {
+                held.push((line.trim_end().to_owned(), UseKind::Rebase));
+            }
+        }
+    }
+    // The name below `refs/heads/`, or the commit of a detached start.
+    if let Some(start) = read_state(&git_dir.join("BISECT_START"))? {
+        held.push((format!("refs/heads/{}", start.trim()), UseKind::Bisect));
+    }
+    Ok(held)
+}
+
+/// Every use of a branch by a worktree of `project`, the project's own checkout included:
+/// checked out, or held by an unfinished rebase or bisect. What cannot be read is an error,
+/// never "none": moving or deleting a branch a worktree uses would desync that worktree.
+pub(crate) fn branches_in_use(project: &Path) -> Result<Vec<BranchUse>, String> {
     let mut listed = git_in(project, &["worktree", "list", "--porcelain", "-z"]);
     if !listed.success {
         listed = git_in(project, &["worktree", "list", "--porcelain"]);
@@ -769,21 +877,73 @@ fn checked_out_at(project: &Path, branch: &str) -> Result<Vec<PathBuf>, String> 
             listed.last_error
         ));
     }
-    let wanted = format!("refs/heads/{branch}");
-    Ok(parse_worktrees(&listed.stdout)
-        .into_iter()
-        .filter(|w| w.branch.as_deref() == Some(wanted.as_str()))
-        .map(|w| w.path)
-        .collect())
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let own = real(project);
+    let mut uses = Vec::new();
+    let mut add = |reference: String, path: &Path, kind| {
+        uses.push(BranchUse {
+            reference,
+            path: path.to_path_buf(),
+            own: real(path) == own,
+            kind,
+        });
+    };
+    let worktrees = parse_worktrees(&listed.stdout);
+    for worktree in &worktrees {
+        if let Some(reference) = &worktree.branch {
+            add(reference.clone(), &worktree.path, UseKind::CheckedOut);
+        }
+    }
+
+    let common = git_in(project, &["rev-parse", "--git-common-dir"]);
+    if !common.success || common.stdout.is_empty() {
+        return Err(format!(
+            "could not find the project's git directory: {}",
+            common.last_error
+        ));
+    }
+    // The main worktree is the first in the list.
+    let main = worktrees.first().map_or(project, |w| w.path.as_path());
+    let common = project.join(&common.stdout);
+    let mut git_dirs = vec![(common.clone(), main.to_path_buf())];
+    let linked = common.join("worktrees");
+    let unreadable = |e: std::io::Error| format!("could not read {}: {e}", linked.display());
+    match fs::read_dir(&linked) {
+        Ok(entries) => {
+            for entry in entries {
+                let dir = entry.map_err(unreadable)?.path();
+                let gitfile = read_state(&dir.join("gitdir"))?;
+                let path = gitfile
+                    .and_then(|text| Some(dir.join(text.trim_end()).parent()?.to_path_buf()))
+                    .unwrap_or_else(|| dir.clone());
+                git_dirs.push((dir, path));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(unreadable(e)),
+    }
+    for (git_dir, path) in git_dirs {
+        for (reference, kind) in held_in(&git_dir)? {
+            add(reference, &path, kind);
+        }
+    }
+    Ok(uses)
 }
 
-/// The path of a worktree other than the project's own that has `branch` checked out
-/// ([`checked_out_at`]).
-fn checked_out_elsewhere(project: &Path, branch: &str) -> Result<Option<PathBuf>, String> {
-    let own = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
-    Ok(checked_out_at(project, branch)?
+/// The uses of `branch` ([`branches_in_use`]).
+fn uses_of(project: &Path, branch: &str) -> Result<Vec<BranchUse>, String> {
+    let wanted = format!("refs/heads/{branch}");
+    let mut uses = branches_in_use(project)?;
+    uses.retain(|u| u.reference == wanted);
+    Ok(uses)
+}
+
+/// The rebase or bisect that holds `branch`. What such a branch points at now is no proof
+/// that work landed in it: ending or aborting the operation moves it.
+pub(crate) fn held_by(project: &Path, branch: &str) -> Result<Option<BranchUse>, String> {
+    Ok(uses_of(project, branch)?
         .into_iter()
-        .find(|path| fs::canonicalize(path).unwrap_or_else(|_| path.clone()) != own))
+        .find(|u| u.kind != UseKind::CheckedOut))
 }
 
 /// A branch name `--into` or a record names, checked before it reaches any git argv.
@@ -799,27 +959,32 @@ fn check_branch_name(project: &Path, name: &str) -> Result<(), String> {
 }
 
 /// Look the chosen target up in `project` (D-C): the name is validated, a branch that
-/// is gone refuses with the `--into` hint, and a branch another worktree has checked
-/// out refuses naming that worktree.
+/// is gone refuses with the `--into` hint, and a branch that another worktree has checked
+/// out, or that a rebase or bisect in any worktree holds, refuses naming that worktree.
 fn resolve_target(
     project: &Path,
     choice: TargetChoice,
     checkout_branch: Option<&str>,
 ) -> Result<Target, String> {
     match choice {
-        TargetChoice::Checkout => Ok(Target {
-            branch: checkout_branch.unwrap_or_default().to_owned(),
-            checked_out: true,
-        }),
+        TargetChoice::Checkout => {
+            let branch = checkout_branch.unwrap_or_default().to_owned();
+            refuse_a_used_target(project, &branch)?;
+            Ok(Target {
+                branch,
+                checked_out: true,
+            })
+        }
         TargetChoice::Branch { name, explicit } => {
             check_branch_name(project, &name)?;
             if checkout_branch == Some(name.as_str()) {
+                refuse_a_used_target(project, &name)?;
                 return Ok(Target {
                     branch: name,
                     checked_out: true,
                 });
             }
-            if ref_commit(project, &format!("refs/heads/{name}")).is_none() {
+            if ref_commit(project, &format!("refs/heads/{name}"))?.is_none() {
                 return Err(if explicit {
                     format!("there is no local branch {name:?} to land into")
                 } else {
@@ -829,13 +994,7 @@ fn resolve_target(
                     )
                 });
             }
-            if let Some(path) = checked_out_elsewhere(project, &name)? {
-                return Err(format!(
-                    "{name:?} is checked out in the worktree {}; land from that worktree or \
-                     check out another branch there first",
-                    path.display()
-                ));
-            }
+            refuse_a_used_target(project, &name)?;
             Ok(Target {
                 branch: name,
                 checked_out: false,
@@ -844,9 +1003,29 @@ fn resolve_target(
     }
 }
 
+/// Refuse a landing target that anything but the project's own plain checkout uses.
+fn refuse_a_used_target(project: &Path, branch: &str) -> Result<(), String> {
+    let used = uses_of(project, branch)?
+        .into_iter()
+        .find(|u| !u.own || u.kind != UseKind::CheckedOut);
+    let Some(used) = used else {
+        return Ok(());
+    };
+    let or_there = match used.kind {
+        UseKind::CheckedOut => "land from that worktree or ",
+        UseKind::Rebase | UseKind::Bisect => "",
+    };
+    Err(format!(
+        "{branch:?} {} the worktree {}; {or_there}{}",
+        used.verb(),
+        used.path.display(),
+        used.remedy()
+    ))
+}
+
 /// Move `branch` of `project` from `old` to `new` with `git update-ref` and the expected
 /// old value, never touching a working tree or an index (quick 261103-o2r, D-C, I-05).
-/// The tip is read again and the worktree list checked right before; any change refuses
+/// The tip and the uses of the branch are read again right before; any change refuses
 /// with nothing changed.
 pub(crate) fn update_target(
     project: &Path,
@@ -857,30 +1036,198 @@ pub(crate) fn update_target(
 ) -> Result<(), String> {
     let reference = format!("refs/heads/{branch}");
     let moved = || format!("the target branch {branch} moved during the landing; nothing changed");
-    if ref_commit(project, &reference).as_deref() != Some(old) {
+    if ref_commit(project, &reference)?.as_deref() != Some(old) {
         return Err(moved());
     }
-    if push::head_branch(project).as_deref() == Some(branch) {
-        return Err(format!(
-            "the target branch {branch} was checked out during the landing; nothing changed"
-        ));
+    if let Some(used) = uses_of(project, branch)?.first() {
+        return Err(if used.own && used.kind == UseKind::CheckedOut {
+            format!(
+                "the target branch {branch} was checked out during the landing; nothing changed"
+            )
+        } else {
+            format!(
+                "{branch:?} {} the worktree {}; nothing changed",
+                used.verb(),
+                used.path.display()
+            )
+        });
     }
-    if let Some(path) = checked_out_elsewhere(project, branch)? {
-        return Err(format!(
-            "{branch:?} is checked out in the worktree {}; nothing changed",
-            path.display()
-        ));
-    }
+    step("move the target branch");
     let message = format!("gsd-meta-manager: land {run_id}");
-    let updated = git_in(
+    let _ = git_in(
         project,
         &["update-ref", "-m", &message, &reference, new, old],
     );
-    if updated.success {
-        Ok(())
-    } else {
-        Err(moved())
+    // The branch itself says whether the landing happened, not git's exit status.
+    match ref_commit(project, &reference) {
+        Ok(found) if found.as_deref() == Some(new) => Ok(()),
+        Ok(_) => Err(moved()),
+        Err(why) => Err(format!("{why}; the landing was not recorded")),
     }
+}
+
+/// How [`fast_forward_checkout`] ended when it did not fail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Forwarded {
+    /// The branch was read at the new commit. The line says what git complained about.
+    Landed(Option<String>),
+    /// The branch was not at its expected tip any more; nothing was merged.
+    Moved,
+    /// The user asked for a stop before the merge began; nothing was merged.
+    Stopped(StopKind),
+}
+
+/// The most files in the way that a refusal names.
+const NAMED_OBSTACLES: usize = 5;
+
+/// The untracked and ignored files of the checkout `project` at paths that `new` adds to
+/// `tip`. git's own check calls an ignored file expendable.
+fn files_in_the_way(project: &Path, tip: &str, new: &str) -> Result<Vec<String>, String> {
+    let mut args = diff_args(project, &["--name-only", "-z", "--diff-filter=A"], tip, new);
+    args.insert(2, "--literal-pathspecs".into());
+    let added = push::git(args, DIFF_BUDGET);
+    if !added.success {
+        return Err(format!(
+            "could not list the files the landing adds: {}",
+            added.last_error
+        ));
+    }
+    let mut suspects: Vec<String> = Vec::new();
+    for path in added.stdout.split('\0').filter(|p| !p.is_empty()) {
+        // The path itself, or the file that stands where one of its directories goes.
+        let taken = Path::new(path)
+            .ancestors()
+            .filter(|a| !a.as_os_str().is_empty())
+            .find_map(|a| match fs::symlink_metadata(project.join(a)) {
+                Ok(meta) if a == Path::new(path) || !meta.is_dir() => Some(Ok(a)),
+                Ok(_) => None,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    None
+                }
+                Err(e) => Some(Err(format!("could not look at {path}: {e}"))),
+            })
+            .transpose()?;
+        if let Some(taken) = taken.and_then(Path::to_str) {
+            if !suspects.iter().any(|s| s == taken) {
+                suspects.push(taken.to_owned());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for path in &suspects {
+        // Empty for a path that git tracks: the merge replaces or removes that one.
+        let others = git_in(
+            project,
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                "--others",
+                "-z",
+                "--",
+                path,
+            ],
+        );
+        if !others.success {
+            return Err(format!("could not look at {path}: {}", others.last_error));
+        }
+        found.extend(
+            others
+                .stdout
+                .split('\0')
+                .filter(|p| !p.is_empty())
+                .map(|p| super::merge::clean_text(p, 200)),
+        );
+    }
+    Ok(found)
+}
+
+/// Fast-forward the checkout of `project`, which has `branch` checked out at `tip`, to its
+/// descendant `new` with the user's own git, hooks included. The branch's merge options
+/// cannot turn it into a merge that leaves the branch where it was.
+///
+/// Afterwards the branch alone decides: it is read, and unless it is at `new` nothing
+/// landed, whatever git's exit status was. `Err` says why trying again cannot help.
+pub(crate) fn fast_forward_checkout(
+    project: &Path,
+    branch: &str,
+    tip: &str,
+    new: &str,
+    stop: &dyn Fn() -> Option<StopKind>,
+) -> Result<Forwarded, String> {
+    let reference = format!("refs/heads/{branch}");
+    if push::head_branch(project).as_deref() != Some(branch) {
+        return Err("the checkout switched branches; nothing was merged".to_owned());
+    }
+    refuse_a_used_target(project, branch)?;
+    if ref_commit(project, &reference)?.as_deref() != Some(tip) {
+        return Ok(Forwarded::Moved);
+    }
+    let in_the_way = files_in_the_way(project, tip, new)?;
+    if !in_the_way.is_empty() {
+        let more = in_the_way.len().saturating_sub(NAMED_OBSTACLES);
+        let mut named = in_the_way;
+        named.truncate(NAMED_OBSTACLES);
+        let more = match more {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        return Err(format!(
+            "the landing would overwrite files in the checkout that git does not track: \
+             {}{more}; move them away first; nothing was merged",
+            named.join(", ")
+        ));
+    }
+    if let Some(kind) = stop() {
+        return Ok(Forwarded::Stopped(kind));
+    }
+    let args: Vec<OsString> = [
+        "-C",
+        &project.to_string_lossy(),
+        "merge",
+        "--ff-only",
+        "--no-squash",
+        "--commit",
+        "--no-overwrite-ignore",
+        "--quiet",
+        new,
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    step("fast-forward the checkout");
+    let complaint = match run_bounded_with_stderr(
+        "git",
+        &args,
+        None,
+        &[("GIT_TERMINAL_PROMPT", "0")],
+        MERGE_BUDGET,
+    ) {
+        Some((out, _)) if out.status.success() => None,
+        Some((_, line)) => Some(format!("failed: {}", push::redact_urls(&line))),
+        None => Some("did not finish".to_owned()),
+    };
+    let found = ref_commit(project, &reference)
+        .map_err(|why| format!("{why}; it may have landed, and nothing was recorded"))?;
+    if found.as_deref() == Some(new) {
+        return Ok(Forwarded::Landed(complaint.map(|why| {
+            format!("warning: {branch} was advanced, but git merge {why}")
+        })));
+    }
+    if found.as_deref() != Some(tip) {
+        return Ok(Forwarded::Moved);
+    }
+    Err(match complaint {
+        Some(why) => format!("git merge --ff-only {why}"),
+        None => format!(
+            "git merge --ff-only did not advance {branch} (did the checkout switch branches?); \
+             nothing was recorded"
+        ),
+    })
 }
 
 /// Where a landing takes the run's work from (quick 261103-o2r, D-A).
@@ -948,7 +1295,7 @@ fn run_source(project: &Path, view: &OneoffView, head: &str) -> Result<RunSource
             run_id: &record.run_id,
             pruned_note: record.pruned.as_ref().map(|p| p.note.as_str()),
             clone_present,
-            tracked_at_head: ref_commit(project, &tracked_ref(&record.run_id)).as_deref()
+            tracked_at_head: ref_commit(project, &tracked_ref(&record.run_id))?.as_deref()
                 == Some(head),
             merged_into,
         },
@@ -1012,7 +1359,7 @@ fn merge_locked(
             name,
             explicit: false,
         } => TargetChoice::Branch {
-            name: recorded_branch(project, &name),
+            name: recorded_branch(project, &name)?,
             explicit: false,
         },
         other => other,
@@ -1032,12 +1379,7 @@ fn merge_locked(
             .iter()
             .any(|l| l.kind.puts_work_on_target())
     {
-        let tip_ref = if target.checked_out {
-            "HEAD".to_owned()
-        } else {
-            format!("refs/heads/{}", target.branch)
-        };
-        if let Some(tip) = ref_commit(project, &tip_ref) {
+        if let Some(tip) = ref_commit(project, &format!("refs/heads/{}", target.branch))? {
             if git_in(project, &["merge-base", "--is-ancestor", &head, &tip]).success {
                 let mut updated = view.record.clone();
                 let message = record_already_landed(
@@ -1100,13 +1442,8 @@ fn merge_locked(
     if !fetched.success || fetched.stdout != head {
         return Err("the fetched tip is not the recorded head; nothing was merged".to_owned());
     }
-    let tip_ref = if target.checked_out {
-        "HEAD".to_owned()
-    } else {
-        format!("refs/heads/{}", target.branch)
-    };
-    let Some(tip) = ref_commit(project, &tip_ref) else {
-        return Err(format!("could not read {}", target.branch));
+    let Some(tip) = ref_commit(project, &format!("refs/heads/{}", target.branch))? else {
+        return Err(format!("the branch {:?} no longer exists", target.branch));
     };
     let ancestor = git_in(project, &["merge-base", "--is-ancestor", &tip, &head]);
     facts.ancestor = ancestor.success;
@@ -1124,52 +1461,35 @@ fn merge_locked(
         return Ok((message, branch));
     }
 
-    // klf I-08: the target's tip before the fast-forward starts the landed range.
-    let old_head = Some(tip.clone());
+    let stop = || super::resolve::stop_wanted(&view.run_dir, &opts.user_stop);
+    let mut complaint = None;
     if target.checked_out {
-        // C-19: the user's own git, hooks included.
-        let args: Vec<OsString> = [
-            "-C",
-            &project.to_string_lossy(),
-            "merge",
-            "--ff-only",
-            "--quiet",
-            &head,
-        ]
-        .iter()
-        .map(OsString::from)
-        .collect();
-        match run_bounded_with_stderr(
-            "git",
-            &args,
-            None,
-            &[("GIT_TERMINAL_PROMPT", "0")],
-            MERGE_BUDGET,
-        ) {
-            Some((out, _)) if out.status.success() => {}
-            Some((_, line)) => {
+        match fast_forward_checkout(project, &branch, &tip, &head, &stop)? {
+            Forwarded::Landed(line) => complaint = line,
+            Forwarded::Moved => {
                 return Err(format!(
-                    "git merge --ff-only failed: {}",
-                    push::redact_urls(&line)
+                    "the target branch {branch} moved during the landing; nothing was recorded; \
+                     land it again"
                 ))
             }
-            None => return Err("git merge did not finish".to_owned()),
+            Forwarded::Stopped(kind) => return Err(record_stop(&view, kind)),
         }
     } else {
+        if let Some(kind) = stop() {
+            return Err(record_stop(&view, kind));
+        }
         // D-C, I-05: not checked out, so nothing but the ref moves.
         update_target(project, &target.branch, &head, &tip, run_id)?;
     }
-    // mnr D-04: name what actually landed. The target advanced from `old_head` to
+    // mnr D-04: name what actually landed. The target advanced from `tip` to
     // `head`, which can be more than the agent's own commits: a resumed run carries the
     // commits of the runs it continued (the agent's too, qqm I-05) and a host merge commit
     // (not the agent's).
-    let landed = old_head.as_deref().and_then(|old| {
-        let counted = git_in(project, &["rev-list", "--count", &format!("{old}..{head}")]);
-        counted
-            .success
-            .then(|| counted.stdout.trim().parse::<u32>().ok())
-            .flatten()
-    });
+    let counted = git_in(project, &["rev-list", "--count", &format!("{tip}..{head}")]);
+    let landed = counted
+        .success
+        .then(|| counted.stdout.trim().parse::<u32>().ok())
+        .flatten();
     let agent = chain_agent_commits(project, record, &tip);
     let mut lines = vec![landed_message(
         landed,
@@ -1178,6 +1498,7 @@ fn merge_locked(
         &branch,
         &head[..head.len().min(12)],
     )];
+    lines.extend(complaint);
     if !target.checked_out {
         lines.push(super::resolve::not_checked_out_line(&branch));
     }
@@ -1186,7 +1507,7 @@ fn merge_locked(
     updated.landed.push(Landing {
         how: Some(MergeHow::Ff),
         merge_sha: Some(head.clone()),
-        range: old_head.map(|old| format!("{old}..{head}")),
+        range: Some(format!("{tip}..{head}")),
         ..Landing::plain(LandingKind::Merged, rfc3339(Utc::now()), branch.clone())
     });
     updated.land_failure = None;
@@ -1197,6 +1518,26 @@ fn merge_locked(
     lines.extend(write_or_say(&view.run_dir, &updated, LANDING_NOT_RECORDED));
     lines.extend(landed_warning(project, record, &tip, &head));
     Ok((lines.join("\n"), branch))
+}
+
+/// Record that the user ended the landing before anything was merged. Returns the lines to
+/// print.
+fn record_stop(view: &OneoffView, kind: StopKind) -> String {
+    let mut record = view.record.clone();
+    record.land_failure = Some(LandFailure {
+        at: rfc3339(Utc::now()),
+        reason: super::resolve::stop_reason(kind).to_owned(),
+        conflicted: Vec::new(),
+        attempts: Vec::new(),
+        stop: Some(kind),
+    });
+    let mut lines = vec![super::resolve::stopped_line(kind)];
+    lines.extend(write_or_say(
+        &view.run_dir,
+        &record,
+        "the stop could not be recorded",
+    ));
+    lines.join("\n")
 }
 
 /// The agent's commits in this landing (quick 261103-qqm, I-05): the sum, over the landed
@@ -1271,6 +1612,14 @@ pub(crate) fn record_already_landed(
     if !git_in(project, &["merge-base", "--is-ancestor", &head, tip]).success {
         return Err(format!("the run's head is not in {branch}"));
     }
+    if let Some(used) = held_by(project, branch)? {
+        return Err(format!(
+            "{branch:?} {} the worktree {}; {}",
+            used.verb(),
+            used.path.display(),
+            used.remedy()
+        ));
+    }
     let merge_sha = containing_commit(project, &head, tip).unwrap_or_else(|| tip.to_owned());
     record.landed.push(Landing {
         merge_sha: Some(merge_sha.clone()),
@@ -1325,7 +1674,7 @@ pub(crate) fn landed_message(
 /// What deleting the tracked branch after a landing came to (klf, I-06).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TrackedDelete {
-    /// `git branch -D` removed it.
+    /// It is gone.
     Deleted,
     /// There was no such branch, or it points elsewhere (nothing of ours to delete).
     Absent,
@@ -1335,32 +1684,30 @@ pub(crate) enum TrackedDelete {
 
 /// After a landing the tracked branch's work is reachable from `target`, the branch the
 /// run landed in, so the branch goes (C-07). Only a branch that points at `head` is
-/// touched, and only while `target` contains `head`: that is checked here, because the
-/// check of `git branch -d` compares with the checked-out branch, which need not be the
-/// target. `-D` still refuses a branch that a worktree has checked out. A failure is one
-/// line, never an error.
+/// touched, and only when the rule for deletions allows it ([`super::removal`]): no
+/// worktree uses the branch, `target` contains `head`, and no rebase or bisect holds
+/// `target`. A failure is one line, never an error.
 pub(crate) fn delete_tracked_branch_after_landing(
     project: &Path,
     run_id: &str,
     head: &str,
     target: &str,
 ) -> TrackedDelete {
-    let reference = tracked_ref(run_id);
-    if ref_commit(project, &reference).as_deref() != Some(head) {
-        return TrackedDelete::Absent;
-    }
     let left =
         |why: &str| TrackedDelete::Left(format!("the tracked branch was not deleted: {why}"));
-    let target_ref = format!("refs/heads/{target}");
-    if !git_in(project, &["merge-base", "--is-ancestor", head, &target_ref]).success {
-        return left(&format!("the run's head is not in {target}"));
+    match ref_commit(project, &tracked_ref(run_id)) {
+        Err(why) => return left(&why),
+        Ok(found) if found.as_deref() != Some(head) => return TrackedDelete::Absent,
+        Ok(_) => {}
     }
-    let name = format!("{BRANCH_PREFIX}{run_id}");
-    let deleted = git_in(project, &["branch", "-D", "--quiet", &name]);
-    if deleted.success {
-        TrackedDelete::Deleted
-    } else {
-        left(&push::redact_urls(&deleted.last_error))
+    let subject = Subject::TrackedBranch {
+        run_id,
+        head,
+        landed_in: Some(target),
+    };
+    match judge(project, subject, Authority::Proof).and_then(Cleared::remove) {
+        Ok(()) => TrackedDelete::Deleted,
+        Err(why) => left(&why),
     }
 }
 
@@ -1398,7 +1745,7 @@ pub(crate) fn clear_tracking_after_landing(
 /// The commit up to which the history of a run is the user's own: where the first
 /// clone of its resume chain started. A resumed run's own `base` is the head of the run
 /// it continues, whose commits an agent wrote.
-fn scan_base(record: &RunRecord) -> Option<&str> {
+pub(crate) fn scan_base(record: &RunRecord) -> Option<&str> {
     record.dispatch_tip.as_deref().or(record.base.as_deref())
 }
 
@@ -1530,58 +1877,130 @@ fn push_locked(
     }
 }
 
-/// Delete the run's directory, clone included, once the run is not live.
+/// How long after its start a run folder without a readable record is taken for a run that
+/// is still starting: the folder is there before its lock.
+const START_GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
+
+/// Delete the run's folder, clone included, and its branch, once the run is not live: the
+/// owner's word is the authority, so nothing has to be in the project. A folder whose record
+/// is missing or cannot be read goes too; its branch then stays, because nobody knows the
+/// head it should be at.
 pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
-    let (project_dir, first_view) = view_of(project, run_id)?;
-    let canonical = super::recycle::checked_run_dir(&project_dir, run_id)?;
+    if !super::store::valid_oneoff_run_id(run_id) {
+        return Err(format!("{run_id:?} is not a one-off run id"));
+    }
+    let project_dir = project_dir_for(project)
+        .ok_or_else(|| "no one-off directory for this project".to_owned())?;
+    let run_dir = project_dir.join(run_id);
+    if let Err(pick @ RunPick::NotFound(_)) = load_view(&project_dir, run_id) {
+        // A discard that was cut short left the rest under another name.
+        let (finished, failed) =
+            finish_run_removals(&project_dir, |dir, id| take_land_lock(dir, id).ok());
+        if finished.iter().any(|id| id == run_id) {
+            return Ok(format!("discarded {run_id}"));
+        }
+        let failed = failed.into_iter().find(|line| line.starts_with(run_id));
+        return Err(failed.unwrap_or_else(|| pick.detail()));
+    }
+    let subject = Subject::RunDir {
+        project_dir: &project_dir,
+        id: run_id,
+        record: None,
+    };
+    let cleared = judge(project, subject, Authority::Discard)?;
     // Held through the removal; its drop copes with the vanished file.
-    let _land_lock = take_land_lock(&first_view.run_dir, run_id)?;
-    let (_, view) = view_of(project, run_id)?;
+    let _land_lock = take_land_lock(&run_dir, run_id)?;
+    // The branch goes first, and its fate is recorded before the folder goes, so a removal
+    // that fails half-way leaves no stale ref in run.json.
+    let mut lines = match load_view(&project_dir, run_id) {
+        Ok(view) => discard_branch(project, &view)?,
+        Err(RunPick::Unreadable(..)) => {
+            refuse_a_starting_run(&project_dir, run_id)?;
+            branch_left_behind(project, run_id)
+        }
+        Err(pick) => return Err(pick.detail()),
+    };
+    cleared.remove()?;
+    lines.insert(0, format!("discarded {run_id}"));
+    Ok(lines.join("\n"))
+}
+
+/// Delete the tracked branch of a run that is discarded, while it still points at the
+/// recorded head, and record what became of it. Returns the lines to print; an error means
+/// nothing was discarded.
+fn discard_branch(project: &Path, view: &OneoffView) -> Result<Vec<String>, String> {
     if view.live.may_be_live() {
         return Err("the run is still live; stop it first".to_owned());
     }
-    // C-08, I-09: the tracked branch goes first, by an atomic compare-and-delete that
-    // only succeeds while it still points at the recorded head.
-    let mut lines = Vec::new();
-    if let Some(head) = &view.record.head {
-        let reference = tracked_ref(run_id);
-        if ref_commit(project, &reference).is_some() {
-            // `update-ref -d` has none of `git branch -D`'s protection: deleting the
-            // branch HEAD names would leave that checkout on an unborn branch.
-            let branch = format!("{BRANCH_PREFIX}{run_id}");
-            if let Some(path) = checked_out_at(project, &branch)?.first() {
-                return Err(format!(
-                    "the run's branch {branch} is checked out in {}; check out another branch \
-                     there first; nothing was discarded",
-                    path.display()
-                ));
-            }
-            let deleted = git_in(project, &["update-ref", "-d", &reference, head]);
-            // klf I-07: record the branch's fate BEFORE the directory goes, so a removal
-            // that fails half-way leaves no stale ref in run.json.
-            let mut updated = view.record.clone();
-            if deleted.success {
-                updated.tracked_branch = None;
-                updated.tracking_note = Some(NOTE_DELETED_BY_DISCARD.to_owned());
-                lines.push(format!("deleted branch {BRANCH_PREFIX}{run_id}"));
-            } else {
-                updated.tracking_note =
-                    Some("left by discard: it no longer points at the run's head".to_owned());
-                lines.push(format!(
-                    "left branch {BRANCH_PREFIX}{run_id}: it no longer points at the run's head"
-                ));
-            }
-            lines.extend(write_or_say(
-                &view.run_dir,
-                &updated,
-                "could not record the branch's fate",
-            ));
+    let run_id = view.record.run_id.as_str();
+    let Some(head) = view.record.head.as_deref() else {
+        return Ok(branch_left_behind(project, run_id));
+    };
+    let found = ref_commit(project, &tracked_ref(run_id))
+        .map_err(|why| format!("{why}; nothing was discarded"))?;
+    let Some(found) = found else {
+        return Ok(Vec::new());
+    };
+    let subject = Subject::TrackedBranch {
+        run_id,
+        head,
+        landed_in: None,
+    };
+    let cleared = judge(project, subject, Authority::Discard)
+        .map_err(|why| format!("the run's branch {why}; nothing was discarded"))?;
+    let mut updated = view.record.clone();
+    let line = match cleared.remove() {
+        Ok(()) => {
+            updated.tracked_branch = None;
+            updated.tracking_note = Some(NOTE_DELETED_BY_DISCARD.to_owned());
+            format!("deleted branch {BRANCH_PREFIX}{run_id}")
         }
+        Err(why) => {
+            let why = if found == head {
+                why
+            } else {
+                "it no longer points at the run's head".to_owned()
+            };
+            updated.tracking_note = Some(format!("left by discard: {why}"));
+            format!("left branch {BRANCH_PREFIX}{run_id}: {why}")
+        }
+    };
+    let mut lines = vec![line];
+    lines.extend(write_or_say(
+        &view.run_dir,
+        &updated,
+        "could not record the branch's fate",
+    ));
+    Ok(lines)
+}
+
+/// What is said of the branch of a run whose head nobody recorded: it stays.
+fn branch_left_behind(project: &Path, run_id: &str) -> Vec<String> {
+    let name = format!("{BRANCH_PREFIX}{run_id}");
+    match ref_commit(project, &tracked_ref(run_id)) {
+        Ok(None) => Vec::new(),
+        Ok(Some(_)) => vec![format!(
+            "left branch {name}: the run's head is not recorded; delete it in the project with \
+             `git branch -D {name}`"
+        )],
+        Err(why) => vec![format!("could not look for the branch {name}: {why}")],
     }
-    super::recycle::remove_entry(&canonical)
-        .map_err(|e| format!("remove {}: {e}", canonical.display()))?;
-    lines.insert(0, format!("discarded {run_id}"));
-    Ok(lines.join("\n"))
+}
+
+/// Refuse a run folder without a readable record while its run may be live or starting.
+fn refuse_a_starting_run(project_dir: &Path, run_id: &str) -> Result<(), String> {
+    let run_dir = project_dir.join(run_id);
+    if super::store::live_seen(project_dir, &run_dir) != LockSeen::Free {
+        return Err("the run is still live; stop it first".to_owned());
+    }
+    let started = run_id
+        .get("oneoff-".len().."oneoff-YYYYMMDD-HHMMSS".len())
+        .and_then(|stamp| chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok());
+    let old = started.is_some_and(|at| Utc::now() - at.and_utc() > START_GRACE);
+    if !old {
+        return Err("the run may still be starting; try again in two minutes".to_owned());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1902,10 +2321,11 @@ mod tests {
     #[test]
     fn a_recorded_heads_prefix_goes_unless_a_branch_has_that_name() {
         let (_root, repo, _) = two_branch_repo();
-        assert_eq!(recorded_branch(&repo, "main"), "main");
-        assert_eq!(recorded_branch(&repo, "heads/main"), "main");
+        let recorded = |name: &str| recorded_branch(&repo, name).unwrap();
+        assert_eq!(recorded("main"), "main");
+        assert_eq!(recorded("heads/main"), "main");
         tgit(&repo, &["branch", "heads/main"]);
-        assert_eq!(recorded_branch(&repo, "heads/main"), "heads/main");
+        assert_eq!(recorded("heads/main"), "heads/main");
     }
 
     #[test]
@@ -2087,6 +2507,7 @@ mod tests {
                 landing: false,
                 land_attempts: Vec::new(),
                 summary_file: None,
+                clones: Vec::new(),
                 successor_blocks: false,
             }
         };
@@ -2111,5 +2532,371 @@ mod tests {
             chain_changed_files(&last.record, &looped),
             ["c.txt", "shared", "b.txt"]
         );
+    }
+
+    use crate::oneoff::removal::stops;
+    use crate::oneoff::testing::{self, World, RUN};
+
+    #[test]
+    fn discard_with_a_git_that_fails_changes_nothing() {
+        let world = World::new();
+        let (work, head) = world.finished_run(RUN);
+        let config = world.project.join(".git/config");
+        let good = fs::read_to_string(&config).unwrap();
+        fs::write(&config, "[broken").unwrap();
+        let why = discard(&world.project, RUN).expect_err("the branch cannot be read");
+        fs::write(&config, good).unwrap();
+        assert!(why.contains("nothing was discarded"), "{why}");
+        assert!(work.is_dir());
+        assert_eq!(world.tracked(RUN), Some(head));
+    }
+
+    #[test]
+    fn a_ref_is_read_by_its_exact_name_and_a_broken_one_is_an_error() {
+        let world = World::new();
+        testing::git(&world.project, &["branch", "side/x"]);
+        let read = |name: &str| ref_commit(&world.project, name);
+        assert_eq!(read("refs/heads/main"), Ok(Some(world.main())));
+        assert_eq!(read("refs/heads/side"), Ok(None), "only side/x exists");
+        fs::write(world.project.join(".git/refs/heads/broken"), "xx\n").unwrap();
+        let why = read("refs/heads/broken").unwrap_err();
+        assert!(why.contains("refs/heads/broken"), "{why}");
+    }
+
+    fn land(world: &World) -> Result<String, String> {
+        merge(&world.project, RUN, &LandOptions::new(Vec::new()))
+    }
+
+    /// Put `dir`, which has `branch` checked out, into a rebase that stopped half-way.
+    fn stop_in_a_rebase(dir: &Path) {
+        let run = testing::try_git(dir, &["rebase", "-q", "--exec", "false", "HEAD~1"]);
+        assert!(!run.success, "the rebase stops at the failing command");
+    }
+
+    fn start_a_bisect(dir: &Path) {
+        testing::git(dir, &["bisect", "start"]);
+        testing::git(dir, &["bisect", "bad", "HEAD"]);
+        testing::git(dir, &["bisect", "good", "HEAD~2"]);
+    }
+
+    #[test]
+    fn a_landing_on_a_branch_that_a_rebase_or_bisect_holds_is_refused() {
+        type Hold = fn(&Path);
+        let holds: [(&str, Hold); 2] = [("rebase", stop_in_a_rebase), ("bisect", start_a_bisect)];
+        for (what, hold) in holds {
+            for linked in [false, true] {
+                let world = World::new();
+                testing::commit(&world.project, "b.txt", "two\n");
+                testing::commit(&world.project, "c.txt", "three\n");
+                let (work, head) = world.finished_run(RUN);
+                let holder = if linked {
+                    let other = world.root.path().join("other");
+                    testing::git(&world.project, &["switch", "-q", "-c", "side"]);
+                    let path = other.to_str().unwrap();
+                    testing::git(&world.project, &["worktree", "add", "-q", path, "main"]);
+                    other
+                } else {
+                    world.project.clone()
+                };
+                hold(&holder);
+                let main = world.main();
+                let why = land(&world).expect_err(what);
+                assert!(why.contains(what), "{what}, linked {linked}: {why}");
+                assert_eq!(world.main(), main, "{what}: the target moved");
+                assert_eq!(world.tracked(RUN), Some(head), "{what}: the run's branch");
+                assert!(work.is_dir(), "{what}: the clone went");
+                assert!(world.record(RUN).landed.is_empty(), "{what}: recorded");
+            }
+        }
+    }
+
+    #[test]
+    fn a_branch_that_a_rebase_of_another_branch_updates_is_in_use() {
+        let world = World::new();
+        testing::commit(&world.project, "b.txt", "two\n");
+        world.finished_run(RUN);
+        testing::git(&world.project, &["switch", "-q", "-c", "top"]);
+        testing::commit(&world.project, "c.txt", "three\n");
+        let run = testing::try_git(
+            &world.project,
+            &["rebase", "-q", "--update-refs", "--exec", "false", "HEAD~2"],
+        );
+        assert!(!run.success, "the rebase stops at the failing command");
+        let main = world.main();
+        let why = land(&world).expect_err("the rebase will move main");
+        assert!(why.contains("rebase"), "{why}");
+        assert_eq!(world.main(), main);
+    }
+
+    #[test]
+    fn a_rebase_state_that_cannot_be_read_refuses_a_landing() {
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        testing::git(&world.project, &["switch", "-q", "-c", "side"]);
+        fs::create_dir_all(world.project.join(".git/rebase-merge/head-name")).unwrap();
+        let main = world.main();
+        let why = land(&world).expect_err("nobody knows what the rebase holds");
+        assert!(why.contains("head-name"), "{why}");
+        assert_eq!(world.main(), main);
+        assert!(work.is_dir());
+    }
+
+    /// A record that says "landed" needs the target at the landed commit.
+    fn landed_only_at_the_target(world: &World, head: &str) {
+        let landed = &world.record(RUN).landed;
+        if landed.is_empty() {
+            assert!(
+                world.clone_of(RUN).is_dir(),
+                "not landed, but the clone went"
+            );
+        } else {
+            assert_eq!(landed[0].merge_sha, Some(world.main()), "{landed:?}");
+            assert!(
+                world.has(head),
+                "recorded as landed, but not in the project"
+            );
+        }
+    }
+
+    #[test]
+    fn the_merge_options_of_the_branch_do_not_change_what_a_landing_does() {
+        for diverged in [false, true] {
+            let world = World::new();
+            let (_, head) = world.finished_run(RUN);
+            if diverged {
+                testing::commit(&world.project, "b.txt", "two\n");
+            }
+            let args = ["config", "branch.main.mergeoptions", "--squash --no-commit"];
+            testing::git(&world.project, &args);
+            let said = land(&world);
+            landed_only_at_the_target(&world, &head);
+            assert!(said.is_ok(), "diverged {diverged}: {said:?}");
+            let status = testing::git(&world.project, &["status", "--porcelain"]);
+            assert_eq!(status, "", "diverged {diverged}");
+        }
+    }
+
+    #[test]
+    fn a_landing_leaves_an_ignored_file_of_the_owner_alone() {
+        for diverged in [false, true] {
+            let world = World::new();
+            let work = world.dead_run(RUN);
+            testing::put(&work, "conf/app.local", "from the run\n");
+            testing::git(&work, &["add", "-f", "conf/app.local"]);
+            testing::git(&work, &["commit", "-qm", "conf"]);
+            world.finish(RUN);
+            if diverged {
+                testing::commit(&world.project, "b.txt", "two\n");
+            }
+            testing::put(&world.project, "conf/app.local", "the owner's\n");
+            let main = world.main();
+            let why = land(&world).expect_err("the file is in the way");
+            assert!(why.contains("conf/app.local"), "diverged {diverged}: {why}");
+            let kept = fs::read_to_string(world.project.join("conf/app.local")).unwrap();
+            assert_eq!(kept, "the owner's\n", "diverged {diverged}");
+            assert_eq!(world.main(), main);
+            assert!(work.is_dir());
+        }
+    }
+
+    #[test]
+    fn only_files_that_git_does_not_track_are_in_the_way() {
+        let world = World::with_ignore("mine\n");
+        testing::commit(&world.project, "tool", "a file\n");
+        testing::commit(&world.project, "lib/x.txt", "x\n");
+        let tip = world.main();
+        testing::git(&world.project, &["switch", "-q", "-c", "next"]);
+        // A tracked file turns into a directory, and a tracked directory into a file.
+        testing::git(&world.project, &["rm", "-q", "-r", "tool", "lib"]);
+        testing::put(&world.project, "tool/new.txt", "new\n");
+        testing::put(&world.project, "lib", "now a file\n");
+        testing::put(&world.project, "mine/a.txt", "from the run\n");
+        testing::git(&world.project, &["add", "-f", "."]);
+        testing::git(&world.project, &["commit", "-qm", "next"]);
+        let next = testing::git(&world.project, &["rev-parse", "HEAD"]);
+        testing::git(&world.project, &["switch", "-q", "main"]);
+        let found = || files_in_the_way(&world.project, &tip, &next).unwrap();
+        assert_eq!(found(), Vec::<String>::new());
+        // An ignored file of the owner's stands where the landing needs a directory.
+        testing::put(&world.project, "mine", "the owner's\n");
+        assert_eq!(found(), ["mine"]);
+        let none = || None;
+        let why = fast_forward_checkout(&world.project, "main", &tip, &next, &none).unwrap_err();
+        assert!(why.contains("mine"), "{why}");
+        assert_eq!(world.main(), tip);
+    }
+
+    #[test]
+    fn a_checkout_that_switches_branches_before_the_merge_is_no_landing() {
+        for diverged in [false, true] {
+            let world = World::new();
+            let (work, head) = world.finished_run(RUN);
+            if diverged {
+                testing::commit(&world.project, "b.txt", "two\n");
+            }
+            testing::git(&world.project, &["branch", "side"]);
+            let main = world.main();
+            let project = world.project.clone();
+            let switch = move |step: &str| {
+                if step == "fast-forward the checkout" {
+                    testing::git(&project, &["switch", "-q", "side"]);
+                }
+            };
+            let why = stops::during(switch, || land(&world)).expect_err("main did not move");
+            assert!(why.contains("main"), "diverged {diverged}: {why}");
+            assert_eq!(world.main(), main);
+            assert!(world.record(RUN).landed.is_empty(), "diverged {diverged}");
+            assert_eq!(world.tracked(RUN), Some(head));
+            assert!(work.is_dir());
+        }
+    }
+
+    #[test]
+    fn a_stop_before_the_fast_forward_ends_the_landing() {
+        for checked_out in [true, false] {
+            let world = World::new();
+            let (work, head) = world.finished_run(RUN);
+            if !checked_out {
+                testing::git(&world.project, &["switch", "-q", "-c", "side"]);
+            }
+            let opts = LandOptions::new(Vec::new());
+            opts.user_stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let main = world.main();
+            let why = merge(&world.project, RUN, &opts).expect_err("stopped");
+            assert!(why.contains("the landing was stopped"), "{why}");
+            assert_eq!(world.main(), main);
+            assert_eq!(world.tracked(RUN), Some(head));
+            assert!(work.is_dir());
+            let failure = world
+                .record(RUN)
+                .land_failure
+                .expect("the stop is recorded");
+            assert_eq!(failure.stop, Some(StopKind::Hard));
+        }
+    }
+
+    #[test]
+    fn discard_removes_an_orphan_and_a_run_with_an_unreadable_record() {
+        for record in [None, Some("{ not json")] {
+            let world = World::new();
+            let (_, head) = world.finished_run(RUN);
+            let file = world.dir(RUN).join(crate::oneoff::RUN_FILE);
+            match record {
+                None => fs::remove_file(&file).unwrap(),
+                Some(text) => fs::write(&file, text).unwrap(),
+            }
+            let said = discard(&world.project, RUN).unwrap();
+            assert!(!world.dir(RUN).exists(), "{said}");
+            assert_eq!(world.tracked(RUN), Some(head), "no recorded head: it stays");
+            assert!(
+                said.contains(&format!("git branch -D {BRANCH_PREFIX}{RUN}")),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_discard_that_is_killed_at_any_step_never_comes_back() {
+        let mut seen: Vec<String> = Vec::new();
+        for n in 0.. {
+            let world = World::new();
+            let (work, head) = world.finished_run(RUN);
+            let project = world.project.clone();
+            let killed = stops::before(n, || {
+                discard(&project, RUN).unwrap();
+            });
+            let run_dir = world.dir(RUN);
+            let whole = run_dir.is_dir();
+            if whole {
+                // Not begun: still a listed run with everything in it.
+                assert_eq!(world.record(RUN).head, Some(head), "{killed:?}");
+                assert_eq!(testing::git(&work, &["status", "--porcelain"]), "");
+            }
+            for _ in 0..2 {
+                let report = crate::oneoff::recycle::recycle_project(&world.project);
+                assert!(report.warnings.len() < 2, "{killed:?}: {report:?}");
+            }
+            assert_eq!(work.is_dir(), whole, "{killed:?}");
+            assert_eq!(run_dir.is_dir(), whole, "{killed:?}");
+            if !whole {
+                assert_eq!(world.tracked(RUN), None, "{killed:?}: the branch is back");
+                let left: Vec<_> = fs::read_dir(&world.runs).unwrap().collect();
+                assert!(left.is_empty(), "{killed:?}: {left:?}");
+            }
+            match killed {
+                Some(step) => seen.push(step),
+                None => break,
+            }
+        }
+        for step in [
+            "delete the run's branch",
+            "write run.json",
+            "set the run folder aside",
+            "delete .git",
+            "delete run.json",
+        ] {
+            assert!(
+                seen.iter().any(|s| s == step),
+                "{step} not reached: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn discard_finishes_one_that_was_cut_short() {
+        let world = World::new();
+        world.finished_run(RUN);
+        let aside = world.runs.join(format!("{RUN}.removing"));
+        fs::rename(world.dir(RUN), &aside).unwrap();
+        assert_eq!(discard(&world.project, RUN), Ok(format!("discarded {RUN}")));
+        assert!(!aside.exists());
+        assert!(discard(&world.project, RUN).is_err(), "nothing is left");
+    }
+
+    #[test]
+    fn discard_leaves_a_run_without_a_record_alone_while_it_may_be_starting() {
+        let world = World::new();
+        let id = crate::oneoff::store::mint_run_id(Utc::now());
+        fs::create_dir(world.dir(&id)).unwrap();
+        let why = discard(&world.project, &id).unwrap_err();
+        assert!(why.contains("starting"), "{why}");
+        assert!(world.dir(&id).is_dir());
+    }
+
+    #[test]
+    fn a_tracked_branch_stays_while_its_target_lacks_the_head() {
+        let world = World::new();
+        let (_, head) = world.finished_run(RUN);
+        let delete = || delete_tracked_branch_after_landing(&world.project, RUN, &head, "main");
+        let TrackedDelete::Left(why) = delete() else {
+            panic!("the only branch with the run's work went");
+        };
+        assert!(why.contains("not in main"), "{why}");
+        assert_eq!(world.tracked(RUN), Some(head.clone()));
+        testing::git(&world.project, &["merge", "-q", "--ff-only", &head]);
+        assert_eq!(delete(), TrackedDelete::Deleted);
+        assert_eq!(world.tracked(RUN), None);
+    }
+
+    #[test]
+    fn a_lock_on_a_file_that_was_replaced_is_taken_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = land_lock_path(dir.path());
+        let mut takes = 0;
+        let held = take_lock_with(dir.path(), |path| {
+            let lock = acquire_at(path, "oneoff-x", std::process::id())?;
+            takes += 1;
+            if takes == 1 {
+                // The holder before removed its file after this one was opened.
+                fs::remove_file(path).unwrap();
+                fs::write(path, b"").unwrap();
+            }
+            Ok(lock)
+        })
+        .unwrap();
+        assert_eq!(takes, 2);
+        assert!(held.lock.is_at(&path));
+        assert!(landing_in_progress(dir.path()), "the lock excludes others");
     }
 }
