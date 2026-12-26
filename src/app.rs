@@ -7331,11 +7331,7 @@ mod tests {
         let Some(Action::LauncherStopped { report, .. }) = next_action(&mut rx).await else {
             panic!("a failed stop is still reported");
         };
-        assert!(
-            report.starts_with("invalid run") || report.contains("run"),
-            "{report}"
-        );
-        assert_ne!(report, "the run is not running");
+        assert!(report.starts_with("invalid run: "), "{report}");
     }
 
     #[tokio::test]
@@ -10923,11 +10919,10 @@ mod tests {
         );
     }
 
-    /// `R` on a run that is running, whose liveness is unknown, or that is done opens no
-    /// form and says why; a run that was never launched opens the form with the defaults.
+    /// `R` on a run that is running opens no form and says why.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
-    async fn launcher_launch_r_refuses_a_running_run_and_opens_the_defaults_for_a_new_one() {
+    async fn launcher_launch_r_refuses_a_running_run() {
         use crate::driver::lock::{acquire_at, run_lock_path};
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut app, mut rx, run_dir) = launch_fixture(dir.path()).await;
