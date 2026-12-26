@@ -3414,6 +3414,7 @@ impl App {
                     .into_iter()
                     .map(crate::text::Untrusted::from_untrusted_source)
                     .collect();
+                cache.archive_listed = true;
                 // Replaced, never merged: a deleted map must drop its badge.
                 cache.archive_release_maps = release_maps;
                 // An in-place refresh (`schedule_archive_refresh`) can shrink
@@ -8359,6 +8360,31 @@ mod tests {
         let after = render_top_screen(&app);
         assert!(after.contains("v1.3"), "{after}");
         assert!(!after.contains("Loading..."), "{after}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_archive_tab_picks_up_the_first_milestone() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let planning = dir.path().join(".planning");
+        std::fs::create_dir(&planning).expect("planning dir");
+        let (mut app, mut rx) = obs_app(dir.path());
+        open_docs_milestones(&mut app, OBS_ALIAS);
+        assert!(pump_archive_until(&mut app, &mut rx, is_discovery_for(OBS_ALIAS)).await);
+        let before = render_top_screen(&app);
+        assert!(before.contains("No archived milestones found."), "{before}");
+
+        std::fs::create_dir(planning.join("milestones")).expect("milestones dir");
+        std::fs::write(planning.join("milestones/v1.0-ROADMAP.md"), "# v1.0\n").expect("v1.0");
+        app.update(Action::FileChanged {
+            project_path: dir.path().to_path_buf(),
+            changed_path: planning.join("STATE.md"),
+        });
+        assert!(
+            pump_archive_until(&mut app, &mut rx, is_discovery_for(OBS_ALIAS)).await,
+            "a planning change scheduled no discovery for the open, empty tab"
+        );
+        let after = render_top_screen(&app);
+        assert!(after.contains("v1.0"), "{after}");
     }
 
     /// The rendered Docs › Milestones row (a line) that contains `version`.

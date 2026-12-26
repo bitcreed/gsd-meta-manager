@@ -41713,6 +41713,7 @@ mod tests {
                     .into_iter()
                     .map(Untrusted::from_untrusted_source)
                     .collect();
+                cache.archive_listed = true;
                 cache.archive_release_maps = release_maps;
                 cache.archive_loading = false;
             }
@@ -41865,6 +41866,7 @@ mod tests {
         // A visited Archive tab: a non-empty list and one loaded workstream key.
         let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
         cache.archive_milestones = vec![Untrusted::from_untrusted_source("stale".to_string())];
+        cache.archive_listed = true;
         ctx.archive_cache.insert(
             TEST_ALIAS.to_string(),
             "v0-13-public-beta/".to_string(),

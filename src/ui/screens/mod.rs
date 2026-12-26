@@ -1142,6 +1142,8 @@ pub struct ProjectViewCache {
     /// closed — which is the shape that let one of three `display_identity`
     /// call sites be dead for four rounds.
     pub archive_milestones: Vec<crate::text::Untrusted>,
+    /// Whether a listing of the milestones has arrived, an empty one included.
+    pub archive_listed: bool,
     /// The release-map badge per milestone key (`<version>-RELEASE-MAP.json`,
     /// quick task 261201-89k), replaced wholesale by each discovery so a deleted
     /// map drops its badge. Plain counts and authored words, so not `Untrusted`
@@ -1795,7 +1797,7 @@ impl AppContext {
         let rediscover = self
             .view_cache
             .get(alias)
-            .is_some_and(|cache| !cache.archive_milestones.is_empty());
+            .is_some_and(|cache| cache.archive_listed);
         let loaded = self.archive_cache.loaded_milestones(alias);
         if !rediscover && loaded.is_empty() {
             return;
