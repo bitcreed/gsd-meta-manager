@@ -331,6 +331,15 @@ pub trait Screen: RenderAdjudicated {
     fn captures_text(&self, _ctx: &AppContext) -> bool {
         false
     }
+    /// What the user has selected here: the tab, the row, an open menu, whatever a key acts
+    /// on, by identity. Two texts are only compared, so that an answer of the background can
+    /// tell whether he has moved on ([`crate::background::Place`]). An open text field is
+    /// told apart by [`Screen::captures_text`].
+    ///
+    /// A screen that gives nothing counts as left at the next key or click.
+    fn spot(&self, _ctx: &AppContext) -> Option<String> {
+        None
+    }
     /// Whether this screen draws `ctx.error_message`.
     ///
     /// `App` clears the error at a key only when the top screen draws it. An error can

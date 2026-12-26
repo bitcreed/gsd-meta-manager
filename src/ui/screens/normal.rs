@@ -934,6 +934,10 @@ impl Screen for NormalScreen {
         !self.searching
     }
 
+    fn spot(&self, ctx: &AppContext) -> Option<String> {
+        Some(ctx.selected_alias().unwrap_or_default())
+    }
+
     fn name(&self) -> &str {
         "normal"
     }

@@ -864,7 +864,9 @@ pub(crate) fn settle_open(
     item: Option<&str>,
     host: AckHost,
 ) -> Result<KeyJob, String> {
-    const PREPARE: Job = Job::read("prepare settle").one_at_a_time("Still preparing the last one");
+    const PREPARE: Job = Job::read("prepare settle")
+        .one_at_a_time("Still preparing the last one")
+        .answers_in_place("Preparing to settle");
     // What no file can change is said at once.
     draft_with_pointer(ctx, alias, key, item, false)?;
     let draft = resolve_draft(ctx, alias, key, item);

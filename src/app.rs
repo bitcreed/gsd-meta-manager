@@ -1,5 +1,5 @@
 use crate::action::Action;
-use crate::background::{spawn_detached, Job};
+use crate::background::{spawn_detached, Job, Spot};
 use crate::change_tracker::ChangeTracker;
 use crate::config::{self, Config};
 use crate::registry;
@@ -725,6 +725,8 @@ pub struct App {
     pub mouse_capture: bool,
     /// Double-click detection (I-6); reset by every key press.
     click_tracker: crate::ui::mouse::ClickTracker,
+    /// The keys and clicks so far ([`Spot::Inputs`]).
+    inputs: u64,
 }
 
 /// The argv (after the program name) that opens `path` in `editor`, positioned
@@ -1175,6 +1177,7 @@ impl App {
             oneoff_seams: OneoffSeams::default(),
             mouse_capture,
             click_tracker: crate::ui::mouse::ClickTracker::default(),
+            inputs: 0,
         }
     }
 
@@ -2931,13 +2934,32 @@ impl App {
         self.process_screen_action(action);
     }
 
+    /// Tell the background where the user is, while an answer is awaited.
+    fn note_where_the_user_is(&mut self) {
+        if !self.ctx.background.is_awaiting() {
+            return;
+        }
+        let top = self.screen_stack.last();
+        let spot = top.and_then(|top| top.spot(&self.ctx));
+        let spot = spot.map_or(Spot::Inputs(self.inputs), Spot::Named);
+        let text_field = self.captures_text();
+        self.ctx.background.user_is_at(spot, text_field);
+    }
+
     pub fn update(&mut self, action: Action) {
+        // Before anything moves: whatever the message before asked for was asked here.
+        self.note_where_the_user_is();
         match action {
             Action::Tick => {
                 if let Some((text, instant)) = &self.ctx.status_message {
                     if instant.elapsed() > status_lifetime(text) {
                         self.ctx.status_message = None;
                         self.needs_redraw = true;
+                    }
+                }
+                if self.ctx.status_message.is_none() {
+                    if let Some(waiting) = self.ctx.background.waiting() {
+                        self.show_status(waiting);
                     }
                 }
 
@@ -3256,8 +3278,9 @@ impl App {
                     let still_there = move |ctx: &AppContext| {
                         selected.is_none() || ctx.selected_alias() == selected
                     };
-                    let untouched = self.top_screen_name() == "normal" && still_there(&self.ctx);
-                    let screens = self.ctx.background.screen_changes();
+                    let untouched = self.top_screen_name() == "normal"
+                        && !self.captures_text()
+                        && still_there(&self.ctx);
                     let action = self.ctx.update_registry(
                         REGISTER,
                         move |config| {
@@ -3271,9 +3294,8 @@ impl App {
                             ));
                             ctx.recompute_filtered_aliases();
                             let row = ctx.filtered_aliases.iter().position(|a| *a == name);
-                            let stayed = untouched
-                                && ctx.background.screen_changes() == screens
-                                && still_there(ctx);
+                            let stayed =
+                                untouched && !ctx.background.answer_is_late() && still_there(ctx);
                             if let (Some(row), true) = (row, stayed) {
                                 ctx.table_state.select(Some(row));
                             }
@@ -4077,6 +4099,7 @@ impl App {
             Some(Routed::Wheel { column, row, down }) => MouseInput::Wheel { column, row, down },
             None => return,
         };
+        self.inputs += 1;
         if let Some(screen) = self.screen_stack.last_mut() {
             let action = screen.handle_mouse(input, &mut self.ctx);
             self.process_screen_action(action);
@@ -4145,6 +4168,7 @@ impl App {
     fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         // A key between two presses means they are not a double-click (I-6).
         self.click_tracker.reset();
+        self.inputs += 1;
         // Ctrl+C always quits regardless of mode
         if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
             self.should_quit = true;
@@ -6649,6 +6673,251 @@ mod tests {
         .await;
         assert_eq!(inbox_phases(&app), ["01"]);
         assert_eq!(cursor_phase(&app).as_deref(), Some("01"));
+    }
+
+    /// A project with two phases that wait for the owner, a plan in each, and two backlog
+    /// items, all loaded. The dashboard is on screen.
+    async fn row_key_app(
+        root: &std::path::Path,
+    ) -> (App, tokio::sync::mpsc::UnboundedReceiver<Action>) {
+        copy_owner_fixture("stale-fold", root);
+        let planning = root.join(".planning");
+        let plans = planning.join("phases/01-ledger");
+        std::fs::copy(plans.join("01-01-PLAN.md"), plans.join("01-02-PLAN.md")).unwrap();
+        let state = "---\nstatus: in_progress\nmilestone: v1.0\n---\n\n# State\n";
+        std::fs::write(planning.join("STATE.md"), state).unwrap();
+        let mut roadmap = std::fs::read_to_string(planning.join("ROADMAP.md")).unwrap();
+        roadmap.push_str("\n## Backlog\n");
+        for (number, name) in [("999.1", "one"), ("999.2", "two")] {
+            roadmap.push_str(&format!(
+                "\n### Phase {number}: {name} (BACKLOG)\n\nThe goal.\n"
+            ));
+            let folder = planning.join(format!("phases/{number}-{name}"));
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(planning.join("ROADMAP.md"), roadmap).unwrap();
+
+        let (mut app, mut rx) = app_on_the_driver_tab(root);
+        app.update(planning_change(root));
+        deliver_reparse(&mut app, &mut rx).await;
+        app.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
+        update_until(&mut app, &mut rx, |app| backlog_len(app) == 2).await;
+        app.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
+        assert_eq!(app.top_screen_name(), "normal");
+        (app, rx)
+    }
+
+    /// What a row key has led to: the screen over `screens` others, the editor, a copy or a
+    /// run.
+    fn did(
+        app: &mut App,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
+        screens: usize,
+    ) -> Option<String> {
+        if app.screen_stack.len() > screens {
+            return Some(app.top_screen_name().to_owned());
+        }
+        if app.pending_editor.take().is_some() {
+            return Some("editor".to_owned());
+        }
+        if app.pending_osc52.take().is_some() {
+            return Some("copy".to_owned());
+        }
+        while let Ok(action) = rx.try_recv() {
+            if matches!(action, Action::OneoffRunRequested { .. }) {
+                return Some("run".to_owned());
+            }
+        }
+        None
+    }
+
+    /// The cursor moves on, or the menu of the row opens, before the answer is there: the
+    /// answer is dropped and the status line says so. Without a move, and after moving back,
+    /// it does what the key is for.
+    #[tokio::test]
+    async fn a_late_answer_of_a_row_key_opens_nothing_and_says_so() {
+        use crate::ui::screens::detail::DetailScreen;
+        use crate::ui::screens::inbox::{visible_rows, InboxScreen};
+        use KeyCode::{Char, Enter, Esc};
+        type Open = fn(&mut App);
+        let inbox: Open = |app| {
+            app.screen_stack.push(Box::new(InboxScreen::new()));
+            cursor_on(app, "01");
+        };
+        let owner: Open = |app| {
+            let key = visible_rows(&app.ctx)[0].src.key.clone();
+            let screen = DetailScreen::opened_on_owner(OBS_ALIAS.to_owned(), &key, &mut app.ctx);
+            assert!(screen.owner_focused());
+            app.screen_stack.push(Box::new(screen));
+        };
+        let plans: Open = |app| {
+            let screen = DetailScreen::opened_on(
+                OBS_ALIAS.to_owned(),
+                DetailSubView::Pipeline,
+                &mut app.ctx,
+            );
+            app.screen_stack.push(Box::new(screen));
+            app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        };
+        let backlog: Open = |app| {
+            let screen =
+                DetailScreen::opened_on(OBS_ALIAS.to_owned(), DetailSubView::Backlog, &mut app.ctx);
+            app.screen_stack.push(Box::new(screen));
+        };
+        let item: Open = |app| {
+            let screen =
+                DetailScreen::opened_on(OBS_ALIAS.to_owned(), DetailSubView::Backlog, &mut app.ctx);
+            app.screen_stack.push(Box::new(screen));
+            app.handle_key(Enter, KeyModifiers::NONE);
+        };
+        // The keys that move away, and those that move away and back.
+        type Moves<'a> = (&'a [&'a [KeyCode]], &'a [KeyCode]);
+        let row: Moves = (
+            &[&[Char('j')], &[Enter], &[Char('?')]],
+            &[Char('j'), Char('k')],
+        );
+        let plain: Moves = (&[&[Char('j')], &[Char('?')]], &[Char('j'), Char('k')]);
+        let pane: Moves = (&[&[Esc], &[Char('?')]], &[Esc, Enter]);
+        let cases: [(&str, Open, Moves, char, &str, &str); 12] = [
+            (
+                "inbox",
+                inbox,
+                row,
+                'o',
+                "Opening the file",
+                "owner_file_view",
+            ),
+            (
+                "inbox",
+                inbox,
+                row,
+                'A',
+                "Preparing to acknowledge",
+                "ack_confirm",
+            ),
+            (
+                "inbox",
+                inbox,
+                row,
+                'x',
+                "Preparing to settle",
+                "settle_chooser",
+            ),
+            ("inbox", inbox, row, 'y', "Copying", "copy"),
+            (
+                "owner",
+                owner,
+                row,
+                'o',
+                "Opening the file",
+                "owner_file_view",
+            ),
+            (
+                "owner",
+                owner,
+                row,
+                'A',
+                "Preparing to acknowledge",
+                "ack_confirm",
+            ),
+            (
+                "owner",
+                owner,
+                row,
+                'x',
+                "Preparing to settle",
+                "settle_chooser",
+            ),
+            ("owner", owner, row, 'y', "Copying", "copy"),
+            (
+                "plans",
+                plans,
+                plain,
+                'e',
+                "Looking for the file to edit",
+                "editor",
+            ),
+            (
+                "item",
+                item,
+                pane,
+                'e',
+                "Looking for the file to edit",
+                "editor",
+            ),
+            ("item", item, pane, 't', "Reading the backlog item", "run"),
+            (
+                "backlog",
+                backlog,
+                plain,
+                't',
+                "Reading the backlog item",
+                "run",
+            ),
+        ];
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, mut rx) = row_key_app(dir.path()).await;
+        for (place, open, (leaves, back), key, waiting, does) in cases {
+            if key == 't' && !crate::ui::screens::driver_steer::can_steer() {
+                continue;
+            }
+            let away = leaves.iter().map(|keys| (*keys, false));
+            for (moves, stays) in away.chain([(&[][..], true), (back, true)]) {
+                let case = format!("{place} {key} {moves:?}");
+                app.screen_stack.truncate(1);
+                app.ctx.inbox_view = Default::default();
+                let cache = app.ctx.view_cache.get_mut(OBS_ALIAS).unwrap();
+                cache.backlog_selected = 0;
+                cache.backlog_expanded = false;
+                cache.waves_cursor = None;
+                while rx.try_recv().is_ok() {}
+                open(&mut app);
+                // The Owner block learns its rows from a draw.
+                render_top_screen(&app);
+                app.ctx.status_message = None;
+
+                press_key(&mut app, Char(key));
+                let line = format!("{waiting}...");
+                assert_eq!(said(&app), Some(line.as_str()), "{case}");
+                for code in moves {
+                    press_key(&mut app, *code);
+                }
+                let screens = app.screen_stack.len();
+                while app.ctx.background.waiting().is_some() {
+                    let done = crate::background::testing::next_done(&mut rx).await;
+                    app.update(Action::BackgroundDone(done));
+                }
+
+                let did = did(&mut app, &mut rx, screens);
+                let late = format!("{waiting}: you moved on, nothing was done");
+                if !stays {
+                    assert_eq!(did, None, "{case}");
+                    assert_eq!(said(&app), Some(late.as_str()), "{case}");
+                    continue;
+                }
+                assert_ne!(said(&app), Some(late.as_str()), "{case}");
+                // The answer looks for gsd-tools on its own thread, where a test cannot
+                // give it one.
+                if key == 'A' && did.is_none() {
+                    let said = said(&app).unwrap_or_default();
+                    assert!(said.contains("gsd-tools"), "{case}: {said}");
+                    continue;
+                }
+                assert_eq!(did.as_deref(), Some(does), "{case}: {:?}", said(&app));
+            }
+        }
+    }
+
+    fn press_key(app: &mut App, code: KeyCode) {
+        app.update(Action::RawKey(crossterm::event::KeyEvent::new(
+            code,
+            KeyModifiers::NONE,
+        )));
+    }
+
+    fn said(app: &App) -> Option<&str> {
+        let status = app.ctx.status_message.as_ref();
+        status.map(|(text, _)| text.as_str())
     }
 
     /// SC3: a file that gains a matching `audit_acknowledged` marker leaves the

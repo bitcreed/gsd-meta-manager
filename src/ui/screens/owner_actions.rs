@@ -287,7 +287,9 @@ fn read_capped(source: impl std::io::Read, cap: u64) -> Option<Vec<u8>> {
 /// answer opens a screen.
 pub(crate) type KeyJob = Box<dyn FnOnce(&mut AppContext) -> ScreenAction>;
 
-const READ_FILE: Job = Job::read("read owner file").one_at_a_time("Still opening a file");
+const READ_FILE: Job = Job::read("read owner file")
+    .one_at_a_time("Still opening a file")
+    .answers_in_place("Opening the file");
 
 /// The job that opens the viewer on `file` of project `alias`, or the status line that
 /// says why not. The text is read through [`read_owner_file`] (containment to
@@ -972,8 +974,9 @@ pub(crate) fn fold_copy(
 /// an OSC 52 sequence handed to the main loop. The OSC 52 status says what is
 /// true: the sequence was sent and the terminal must allow it.
 pub(crate) fn copy(ctx: &mut AppContext, text: String, lines: usize) -> ScreenAction {
-    const FIND_TOOL: Job =
-        Job::read("find clipboard tool").one_at_a_time("Already copying; wait for it to finish");
+    const FIND_TOOL: Job = Job::read("find clipboard tool")
+        .one_at_a_time("Already copying; wait for it to finish")
+        .answers_in_place("Copying");
     ctx.run_in_background(FIND_TOOL, move || {
         let tool = crate::clipboard::pick_tool(&clipboard_probes());
         Box::new(move |ctx| {
@@ -1209,8 +1212,9 @@ pub(crate) fn ack_open(
     group: &OwnerGroup,
     host: AckHost,
 ) -> Result<KeyJob, String> {
-    const PREPARE: Job =
-        Job::read("prepare acknowledge").one_at_a_time("Still preparing the last one");
+    const PREPARE: Job = Job::read("prepare acknowledge")
+        .one_at_a_time("Still preparing the last one")
+        .answers_in_place("Preparing to acknowledge");
     let request = ack_request(ctx, alias, group)?;
     Ok(Box::new(move |ctx| {
         ctx.run_in_background(PREPARE, move || {

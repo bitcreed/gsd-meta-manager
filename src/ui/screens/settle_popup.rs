@@ -132,6 +132,11 @@ impl Screen for SettleChooserScreen {
         );
     }
 
+    /// There is nothing to move to on it.
+    fn spot(&self, _ctx: &AppContext) -> Option<String> {
+        Some(String::new())
+    }
+
     fn name(&self) -> &str {
         "settle_chooser"
     }
@@ -190,7 +195,9 @@ impl SettlePhaseScreen {
     /// Replace the chooser with the step for `draft`, once the scope's backlog directory
     /// was listed.
     fn open(ctx: &mut AppContext, host: AckHost, draft: SettleDraft) -> ScreenAction {
-        const LIST: Job = Job::read("list phases to move to").one_at_a_time("Still listing phases");
+        const LIST: Job = Job::read("list phases to move to")
+            .one_at_a_time("Still listing phases")
+            .answers_in_place("Listing phases");
         ctx.run_in_background(LIST, move || {
             let workstream = draft.target.command.workstream.as_deref();
             let backlog = owner_settle::backlog_for(&draft.cwd, workstream);
@@ -1144,11 +1151,15 @@ impl Screen for SettleStopScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::Action;
+    use crate::app::App;
+    use crate::background::testing::{connect, next_done};
     use crate::ui::screens::inbox::stop_rows;
     use crate::ui::screens::owner_settle::take_settle_launches;
     use crate::ui::screens::owner_settle::test_support::{fixture_ctx, temp_fixture, tree};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+    use tokio::sync::mpsc::UnboundedReceiver;
 
     const ALIAS: &str = "alder-api";
 
@@ -3075,5 +3086,74 @@ mod tests {
             }
         }
         assert_eq!(cells, 12);
+    }
+
+    /// The settle chooser on phase 01, asked for from the inbox or from the Owner block, in
+    /// an `App` whose jobs run in the background.
+    fn app_on_the_chooser(over_inbox: bool) -> (App, UnboundedReceiver<Action>, tempfile::TempDir) {
+        let (dir, root) = temp_fixture("heuristic-labels");
+        let mut app = App::new_for_test();
+        app.ctx = fixture_ctx(&root, ALIAS);
+        let row = stop_rows(&app.ctx).remove(0);
+        let draft = owner_settle::resolve_draft(&app.ctx, ALIAS, &row.src.key, None)().unwrap();
+        let (host, below): (AckHost, Box<dyn Screen>) = if over_inbox {
+            (AckHost::Inbox, Box::new(InboxScreen::new()))
+        } else {
+            let screen = crate::ui::screens::detail::DetailScreen::opened_on_owner(
+                ALIAS.to_owned(),
+                &row.src.key,
+                &mut app.ctx,
+            );
+            (AckHost::Detail(ALIAS.to_owned()), Box::new(screen))
+        };
+        app.screen_stack.push(below);
+        app.screen_stack
+            .push(Box::new(SettleChooserScreen::new(host, draft)));
+        let rx = connect(&mut app.ctx);
+        (app, rx, dir)
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        let key = crossterm::event::KeyEvent::new(code, KeyModifiers::NONE);
+        app.update(Action::RawKey(key));
+    }
+
+    fn frame(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let top = app.screen_stack.last().unwrap();
+        terminal
+            .draw(|f| top.render(f, f.area(), &app.ctx))
+            .unwrap();
+        dump(&terminal, 100, 30)
+    }
+
+    #[tokio::test]
+    async fn the_chooser_says_that_it_lists_the_phases_and_a_closed_one_is_not_replaced() {
+        for over_inbox in [true, false] {
+            for close in [false, true] {
+                let (mut app, mut rx, _dir) = app_on_the_chooser(over_inbox);
+                press(&mut app, KeyCode::Char('m'));
+                assert_eq!(app.top_screen_name(), "settle_chooser");
+                let text = frame(&app);
+                assert!(text.contains("Listing phases..."), "{text}");
+                if close {
+                    press(&mut app, KeyCode::Esc);
+                }
+                let depth = app.screen_stack.len();
+                let done = next_done(&mut rx).await;
+                app.update(Action::BackgroundDone(done));
+                assert_eq!(app.screen_stack.len(), depth);
+                if close {
+                    let below = if over_inbox { "inbox" } else { "detail" };
+                    assert_eq!(app.top_screen_name(), below);
+                    let late = "Listing phases: you moved on, nothing was done";
+                    assert_eq!(status(&app.ctx), late);
+                    assert!(frame(&app).contains(late), "{}", frame(&app));
+                } else {
+                    assert_eq!(app.top_screen_name(), "settle_phase");
+                    assert_eq!(status(&app.ctx), "");
+                }
+            }
+        }
     }
 }
