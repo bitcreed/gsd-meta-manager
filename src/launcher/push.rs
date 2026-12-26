@@ -1297,7 +1297,7 @@ fn leads_back_to(
     Ok(history::is_reached(mirror, tip, &[there], temp_dir).unwrap_or(false))
 }
 
-/// Scan the commits and blobs the push adds. Returns the report and how many refs of the
+/// Scan the commits, blobs and names the push adds. Returns the report and how many refs of the
 /// remote were still missing when that mattered.
 ///
 /// The commits after `scan_base` are the run's own and are read in any case. So nothing is
@@ -2171,12 +2171,14 @@ mod tests {
             line,
             rule,
         };
-        let mut tip = ScanReport::default();
-        tip.findings = vec![
-            finding("docs/a-home-page.png", 7, "aws"),
-            finding("src/API_KEY", 12, "env"),
-            finding(&format!("cache-{token}/x.txt"), 3, "gh"),
-        ];
+        let mut tip = ScanReport {
+            findings: vec![
+                finding("docs/a-home-page.png", 7, "aws"),
+                finding("src/API_KEY", 12, "env"),
+                finding(&format!("cache-{token}/x.txt"), 3, "gh"),
+            ],
+            ..ScanReport::default()
+        };
         let binary = crate::envelope::scan::SkipReason::Binary;
         tip.skip(format!("{token}.bin").into(), binary);
         let found = SecretFound::of(&tip, &ScanReport::default(), 0);

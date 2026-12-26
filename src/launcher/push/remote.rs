@@ -406,7 +406,7 @@ mod tests {
         let mirror = setup.path("mirror.git");
         assert!(!git_mirror(&mirror, &["cat-file", "-e", &tag], GIT_QUICK).success);
         assert_eq!(remote.missing(), 0, "the tag's commit is there");
-        assert_eq!(remote.known_ids(), [commit.clone()]);
+        assert_eq!(remote.known_ids(), [commit.as_str()]);
         assert_eq!(remote.id_of("refs/tags/v1"), Some(commit.as_str()));
         assert_eq!(remote.id_of("refs/heads/v1"), None);
     }
