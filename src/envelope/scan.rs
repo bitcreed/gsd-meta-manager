@@ -61,6 +61,10 @@ const NUL_PROBE_BYTES: usize = 8 * 1024;
 /// fired without the report having to explain itself.
 pub const GITLEAKS_RULE: &str = "gitleaks-external";
 
+/// The most declined paths a rendered report lists. The scan of a long history can
+/// decline thousands of objects; the count above the list is always the whole number.
+const MAX_LISTED_SKIPS: usize = 50;
+
 /// The external scanner this project deliberately does not depend on.
 const GITLEAKS_BIN: &str = "gitleaks";
 
@@ -191,7 +195,7 @@ impl ScanReport {
     }
 
     /// The whole report as text, with the skip list printed on **both**
-    /// outcomes (D-14).
+    /// outcomes (D-14), up to [`MAX_LISTED_SKIPS`] paths of it.
     ///
     /// It cannot contain a matched secret: [`Finding`] has nowhere to hold one,
     /// and [`ExternalScanner`] deliberately never carries the external tool's
@@ -242,12 +246,16 @@ impl ScanReport {
                 "  declined to read: {} paths\n",
                 self.skipped.len()
             ));
-            for (path, reason) in &self.skipped {
+            for (path, reason) in self.skipped.iter().take(MAX_LISTED_SKIPS) {
                 out.push_str(&format!(
                     "    {}  {}\n",
                     printable(&path.to_string_lossy()),
                     reason
                 ));
+            }
+            let more = self.skipped.len().saturating_sub(MAX_LISTED_SKIPS);
+            if more > 0 {
+                out.push_str(&format!("    +{more} more\n"));
             }
         }
 
@@ -758,6 +766,31 @@ mod tests {
             rendered.contains("blob.bin"),
             "and so must a blocking one:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn a_long_skip_list_is_cut_and_says_by_how_much() {
+        let mut report = ScanReport::default();
+        let line = |i: usize| format!("    file-{i:04}  total byte budget exhausted\n");
+        for i in 0..MAX_LISTED_SKIPS {
+            report.skip(format!("file-{i:04}").into(), SkipReason::BudgetExhausted);
+        }
+        let rendered = report.render();
+        assert!(rendered.contains(&format!("declined to read: {MAX_LISTED_SKIPS} paths\n")));
+        assert!(rendered.contains(&line(MAX_LISTED_SKIPS - 1)) && !rendered.contains("more"));
+
+        for i in MAX_LISTED_SKIPS..MAX_LISTED_SKIPS + 7 {
+            report.skip(format!("file-{i:04}").into(), SkipReason::BudgetExhausted);
+        }
+        let rendered = report.render();
+        let total = MAX_LISTED_SKIPS + 7;
+        assert!(
+            rendered.contains(&format!("declined to read: {total} paths\n")),
+            "{rendered}"
+        );
+        assert!(rendered.contains(&line(MAX_LISTED_SKIPS - 1)), "{rendered}");
+        assert!(!rendered.contains(&line(MAX_LISTED_SKIPS)), "{rendered}");
+        assert!(rendered.ends_with("    +7 more\n"), "{rendered}");
     }
 
     #[test]

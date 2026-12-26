@@ -19,8 +19,11 @@
 //!    no `+`, and the destination is checked with [`classify_push_ref`] first.
 //! 3. **Scanned.** Two SAFE-03 credential scans run in the mirror: one over the full
 //!    tree of the tip, one over every commit and blob the push adds ([`history`]),
-//!    since a push sends those too. A hit in either pushes nothing and parks the
-//!    run. What a scan left unread is counted, shown and recorded; it does not block.
+//!    since a push sends those too. What it adds is what the remote does not have,
+//!    whoever committed it and in whichever run, so the remote is asked for its
+//!    branches and tags first ([`fetch_remote_refs`]). When it cannot be asked,
+//!    nothing is pushed. A hit in either scan pushes nothing and parks the run. What a
+//!    scan left unread is counted, shown and recorded; it does not block.
 //! 4. **Only when the run is finished** (`done`, `parked` or `stopped`) and nobody
 //!    holds its lock. The launcher runs [`push_run`] once at run end while it still
 //!    holds the lock; `driver push` is the same step for a finished run.
@@ -68,7 +71,8 @@ pub const MIRROR_DIR: &str = "mirror.git";
 /// The `state.json` key holding the branch the first launch recorded.
 pub const KEY_LAUNCH_BRANCH: &str = "launch_branch";
 
-/// The `state.json` key holding the commit the first launch started from.
+/// The `state.json` key holding the commit the first launch started from. Not set when the
+/// project had none.
 pub const KEY_LAUNCH_START_SHA: &str = "launch_start_sha";
 
 /// The reason a push is refused, and the run parked, when the driver planted
@@ -77,6 +81,17 @@ pub const REASON_PLANTED_GIT: &str = "planted_git_config";
 
 /// The mirror config key that pins the push URL.
 const PUSH_URL_KEY: &str = "gsdmm.pushUrl";
+
+/// The remote of the mirror that [`fetch_remote_refs`] asks, and the key of its URL.
+const REMOTE_NAME: &str = "gsdmm";
+const REMOTE_URL_KEY: &str = "remote.gsdmm.url";
+
+/// Where the mirror keeps the branches and tags the push destination named, below
+/// `heads/` and `tags/`. They stay there between pushes, so only new objects are fetched.
+const REMOTE_REFS: &str = "refs/gsdmm-remote";
+
+/// Carries the URL [`fetch_remote_refs`] reads from into git's configuration.
+const DESTINATION_ENV: &str = "GSDMM_PUSH_DESTINATION";
 
 /// The most characters of one captured child stderr line that are persisted.
 const MAX_CAPTURED_LINE_CHARS: usize = 512;
@@ -103,7 +118,7 @@ pub enum PushOutcome {
     Pushed { dest: String, sha: String },
     /// The tip is the one the last push already sent: nothing was done.
     AlreadyPushed,
-    /// The branch is still at the commit the run started from.
+    /// The branch is still at the commit the run started from, or it still has none.
     NothingToPush,
     /// The step declined. `reason` is a stable identifier (a SAFE-03 / SAFE-01
     /// reason where one exists).
@@ -605,6 +620,26 @@ pub(crate) fn no_push_remote_detail(mirror: &Path) -> String {
     )
 }
 
+/// The checked-out branch of a project without a commit, if the branch may be pushed.
+/// `None` also when git could not say whether there is one.
+pub(crate) fn unborn_branch(canonical_project: &Path) -> Option<String> {
+    head_branch(canonical_project)
+        .filter(|name| plausible_branch(name))
+        .filter(|name| branch_is_absent(canonical_project, name))
+}
+
+/// Whether git says that `branch` does not exist in `checkout`. `false` when it could not
+/// say.
+fn branch_is_absent(checkout: &Path, branch: &str) -> bool {
+    let reference = format!("refs/heads/{branch}");
+    let listed = git_in(
+        checkout,
+        &["for-each-ref", "--format=%(refname)", &reference],
+        GIT_QUICK,
+    );
+    listed.success && !listed.stdout.lines().any(|name| name == reference)
+}
+
 /// The branch and commit to record at the first launch: `(branch, sha)`. The
 /// branch is `None` on a detached `HEAD`; the whole pair is `None` when the project
 /// has no commit.
@@ -679,10 +714,10 @@ fn remove_scan_dir(mirror: &Path, scan_dir: &Path) {
 /// Send the finished run's recorded branch tip to its reserved branch.
 ///
 /// The order is the decision; each step refuses before the next one can act:
-/// finished status, recorded branch, mirror and pinned URL, fetch of the tip into a
-/// private mirror ref, "nothing new" / "already sent", destination check, credential
-/// scan of the tip's whole tree and of every added commit, then the push itself, then
-/// the record.
+/// finished status, recorded branch, mirror and pinned URL, destination check, fetch of
+/// the tip into a private mirror ref, "nothing new" / "already sent", the remote's own
+/// branches and tags, credential scan of the tip's whole tree and of every commit the
+/// remote lacks, then the push itself, then the record.
 ///
 /// `store` is the run's store, held by the caller together with the run lock.
 pub fn push_run(ctx: &PushContext, store: &mut RunStore) -> PushOutcome {
@@ -798,6 +833,12 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         }
     }
 
+    // The first launch found a branch without a commit, and it still has none.
+    if start_sha.is_none() && branch_is_absent(&ctx.project, &branch) {
+        lift_park(store);
+        return PushOutcome::NothingToPush;
+    }
+
     let scan_dir = mirror
         .parent()
         .unwrap_or(&ctx.driver_root)
@@ -911,10 +952,11 @@ pub(crate) struct TipPush<'a> {
     pub dest: &'a str,
     /// The commit the run started from: a tip equal to it is nothing to push.
     pub start_sha: Option<&'a str>,
-    /// The commit up to which the history is the user's own and is not scanned.
-    /// Without it, every commit reachable from the tip is.
+    /// The commit the work of the run started from. What came after it is scanned first,
+    /// so that a long history cannot use up the budget before it. It excludes nothing.
     pub scan_base: Option<&'a str>,
-    /// The sha the last successful push sent, if any.
+    /// The sha the last successful push sent, if any: a tip equal to it is already
+    /// pushed. It excludes nothing from the scan either.
     pub prior_pushed_sha: Option<&'a str>,
     /// Where the SAFE-03 scan materializes the tip.
     pub scan_dir: &'a Path,
@@ -938,7 +980,8 @@ pub(crate) enum TipPushed {
     FetchFailed { detail: String },
     /// The tip or its commits could not be read for the scan (the full message).
     ScanFailed { detail: String },
-    /// `git push` failed; `detail` is git's last line with URL userinfo removed.
+    /// `git push` failed, or the remote could not be asked what it has; `detail` ends in
+    /// git's last line with URL userinfo removed.
     PushFailed { detail: String },
 }
 
@@ -1015,10 +1058,11 @@ impl SecretFound {
 
 /// The store-free core of a push: fetch the tip of `branch` from the checkout into
 /// the mirror's private ref, stop when it is the start commit or what was already
-/// pushed, scan the tip's whole tree and every commit and blob the push adds (SAFE-03),
-/// then push it to `dest` from the
-/// mirror to the pinned URL, one fixed refspec, no force. The planted-file gate and
-/// the destination checks are the caller's and come first.
+/// pushed, ask the remote what it has ([`fetch_remote_refs`]), scan the tip's whole tree
+/// and every commit and blob the remote lacks (SAFE-03), then push it to `dest` from the
+/// mirror to the pinned URL, one fixed refspec, no force. A remote that cannot be asked
+/// ends in [`TipPushed::PushFailed`], with nothing scanned or sent. The planted-file gate
+/// and the destination checks are the caller's and come first.
 pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
     let branch = req.branch;
     let refspec = format!("+refs/heads/{branch}:{}", req.private_ref);
@@ -1068,8 +1112,16 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
         return TipPushed::AlreadyPushed;
     }
 
-    // SAFE-03: the whole tree of the tip first, then what leads up to it.
     let mirror = req.mirror;
+    if let Err(detail) = fetch_remote_refs(mirror, req.url) {
+        return TipPushed::PushFailed {
+            detail: format!(
+                "the remote could not be asked what it already has (nothing was pushed): {detail}"
+            ),
+        };
+    }
+
+    // SAFE-03: the whole tree of the tip first, then what leads up to it.
     let scan_dir = req.scan_dir;
     remove_scan_dir(mirror, scan_dir);
     // WR-06: the checkout of driver-written content runs with the host's global and
@@ -1100,13 +1152,9 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
     let report = scan_with_external(scan_dir, ScanLimits::default());
     remove_scan_dir(mirror, scan_dir);
     // Also with findings in the tip, so one refusal names everything there is to fix.
-    let exclude: Vec<&str> = [req.scan_base, req.prior_pushed_sha]
-        .into_iter()
-        .flatten()
-        .collect();
     let temp_dir = scan_dir.parent().unwrap_or(mirror);
     let commits =
-        match history::scan_commits(mirror, &tip, &exclude, ScanLimits::default(), temp_dir) {
+        match history::scan_commits(mirror, &tip, req.scan_base, ScanLimits::default(), temp_dir) {
             Ok(commits) => commits,
             Err(detail) => {
                 return TipPushed::ScanFailed {
@@ -1146,6 +1194,97 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
             commits: commits.skip_counts(),
         },
     }
+}
+
+/// Copy the branches and tags of the push destination into [`REMOTE_REFS`], replacing what
+/// an earlier push found there. They say what the remote already has, so an `Err` means
+/// that this is not known and nothing may be pushed. It names the failed step and git's
+/// last line, both without URL userinfo.
+///
+/// The destination is the one `git push <url>` resolves to: the host's `pushInsteadOf`
+/// and `insteadOf` rules apply to it, once. git reads those for a configured remote only,
+/// so the pinned URL is written into the mirror's own configuration for the question; the
+/// push itself still names the pinned URL.
+fn fetch_remote_refs(mirror: &Path, url: &str) -> Result<(), String> {
+    let done = |step: &str, run: GitRun| {
+        if run.success {
+            Ok(run.stdout)
+        } else {
+            Err(format!("{step}: {}", run.last_error))
+        }
+    };
+    let quick = |step: &str, args: &[&str]| done(step, git_mirror(mirror, args, GIT_QUICK));
+
+    let asked_last = quick(
+        "read the remote that was asked last",
+        &[
+            "config",
+            "--local",
+            "--default",
+            "",
+            "--get",
+            REMOTE_URL_KEY,
+        ],
+    )?;
+    if asked_last != url {
+        // What another remote has says nothing about this one. Gone before the new URL is
+        // on record, so an interruption between the two is made up for by the next push.
+        let refs = quick(
+            "list the refs of the remote that was asked last",
+            &["for-each-ref", "--format=%(refname)", REMOTE_REFS],
+        )?;
+        for name in refs.lines() {
+            quick(
+                "drop a ref of the remote that was asked last",
+                &["update-ref", "--no-deref", "-d", name],
+            )?;
+        }
+        quick(
+            "record the remote",
+            &["config", "--local", "--replace-all", REMOTE_URL_KEY, url],
+        )?;
+    }
+    let destination = quick(
+        "resolve the push URL",
+        &["remote", "get-url", "--push", REMOTE_NAME],
+    )?;
+    if !plausible_url(&destination) {
+        return Err("the push URL does not resolve to a usable one".to_owned());
+    }
+
+    // The rewrite rules have been applied, and reading from the result would apply the
+    // `insteadOf` ones once more. The longest match wins, so a rule for the whole URL that
+    // changes nothing keeps it.
+    let keep = format!("--config-env=url.{destination}.insteadOf={DESTINATION_ENV}");
+    let env = [(DESTINATION_ENV, destination.as_str())];
+    let at_destination = |args: &[&str], budget: Duration| {
+        let mut full = os(&[&keep, "--git-dir"]);
+        full.push(mirror.as_os_str().to_owned());
+        full.extend(os(args));
+        git_with_env(full, budget, &env)
+    };
+    // Except against another rule for exactly this URL.
+    let read_from = done(
+        "resolve the URL to read from",
+        at_destination(&["ls-remote", "--get-url", &destination], GIT_QUICK),
+    )?;
+    if read_from != destination {
+        return Err("git reads from another repository than it pushes to".to_owned());
+    }
+    let fetch = at_destination(
+        &[
+            "fetch",
+            "--quiet",
+            "--prune",
+            "--no-tags",
+            "--no-recurse-submodules",
+            &destination,
+            &format!("+refs/heads/*:{REMOTE_REFS}/heads/*"),
+            &format!("+refs/tags/*:{REMOTE_REFS}/tags/*"),
+        ],
+        GIT_PUSH,
+    );
+    done("fetch its branches and tags", fetch).map(drop)
 }
 
 /// The push URL pinned in `mirror`, if it is a usable one.

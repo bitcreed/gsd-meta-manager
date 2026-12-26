@@ -3,9 +3,12 @@
 //!
 //! The tip scan of [`super::push_tip`] reads the final tree. A push also sends the
 //! commits before it, so a credential that a later commit removed again would leave
-//! with them. This scan lists the objects between the commits known to be out of scope
-//! and the tip, and runs the same matcher over each whole object.
+//! with them. This scan lists every object reachable from the tip that the remote does
+//! not have, and runs the same matcher over each whole object.
 //!
+//! * What the remote has is what [`super::push_tip`] fetched from it into
+//!   [`super::REMOTE_REFS`] just before. Nothing else narrows the scan, so it does not
+//!   matter who made a commit, or in which run.
 //! * It reads the launcher-owned mirror only, never the checkout, with the host's git
 //!   configuration off.
 //! * It matches whole objects, never diff text: the prefix of each diff line would
@@ -13,6 +16,7 @@
 //! * An object it declines to read is counted in the report. A git call that fails is
 //!   an error, never a clean result.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -20,7 +24,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{git_mirror_files, git_mirror_only, is_hex_sha, GitRun, GIT_FETCH, GIT_QUICK};
+use super::{
+    git_mirror_files, git_mirror_only, is_hex_sha, GitRun, GIT_FETCH, GIT_QUICK, REMOTE_REFS,
+};
 use crate::envelope::scan::{printable, scan_object, ScanLimits, ScanReport, SkipReason};
 
 /// How many blobs with a finding get their commit looked up. Each lookup walks the
@@ -67,62 +73,56 @@ fn label(id: &str, what: &str) -> PathBuf {
     PathBuf::from(format!("{short}:{what}"))
 }
 
-/// Scan every commit and blob reachable from `tip` but not from `exclude`.
+/// Scan every commit and blob reachable from `tip` that is not reachable from a ref below
+/// [`REMOTE_REFS`].
 ///
-/// A commit of `exclude` that the mirror does not have is left out of the exclusion,
-/// which can only make the scan read more. `temp_dir` is a private directory for
-/// unnamed temporary files.
+/// `own_work_after` only sets the order: what was added after that commit is read before
+/// the older history, so the budget goes to it first. A commit the mirror does not have
+/// changes nothing. `temp_dir` is a private directory for unnamed temporary files.
 ///
 /// The total budget is applied to the sizes before anything is read, so binary objects
 /// count toward it here.
 pub(super) fn scan_commits(
     mirror: &Path,
     tip: &str,
-    exclude: &[&str],
+    own_work_after: Option<&str>,
     limits: ScanLimits,
     temp_dir: &Path,
 ) -> Result<ScanReport, String> {
-    let range = range_of(mirror, tip, exclude);
+    let added = [
+        tip.to_owned(),
+        "--not".to_owned(),
+        format!("--glob={REMOTE_REFS}/*"),
+    ];
     let mut report = ScanReport::default();
-    let picked = pick_objects(mirror, &range, limits, temp_dir, &mut report)?;
-    let hits = read_objects(mirror, &picked, temp_dir, &mut report)?;
-    name_the_commits(mirror, &range, &hits, &mut report);
+    let mut plan = Plan::new(limits);
+    if let Some(start) = own_work_after.filter(|sha| mirror_has(mirror, sha)) {
+        let mut own_work = added.to_vec();
+        own_work.push(start.to_owned());
+        let listed = list_objects(mirror, &own_work, temp_dir)?;
+        plan.pick(listed, true, &mut report)?;
+    }
+    // The whole range, whatever was listed before: the order decides nothing else.
+    let listed = list_objects(mirror, &added, temp_dir)?;
+    plan.pick(listed, false, &mut report)?;
+    let hits = read_objects(mirror, &plan.picked, temp_dir, &mut report)?;
+    name_the_commits(mirror, &added, &hits, &mut report);
     report.sort();
     Ok(report)
 }
 
-/// `<tip> [--not <commit>...]`.
-fn range_of(mirror: &Path, tip: &str, exclude: &[&str]) -> Vec<String> {
-    let known: Vec<String> = exclude
-        .iter()
-        .filter(|sha| is_hex_sha(sha))
-        .filter(|sha| {
-            let commit = format!("{sha}^{{commit}}");
-            mirror_git(mirror, &["cat-file", "-e", &commit], GIT_QUICK).success
-        })
-        .map(|sha| (*sha).to_owned())
-        .collect();
-    let mut range = vec![tip.to_owned()];
-    if !known.is_empty() {
-        range.push("--not".to_owned());
-        range.extend(known);
-    }
-    range
+/// Whether `sha` is a commit of the mirror.
+fn mirror_has(mirror: &Path, sha: &str) -> bool {
+    let commit = format!("{sha}^{{commit}}");
+    is_hex_sha(sha) && mirror_git(mirror, &["cat-file", "-e", &commit], GIT_QUICK).success
 }
 
-/// List the objects of `range` and choose the ones to read, in listing order. What the
-/// limits leave out goes into the report; trees are neither read nor counted.
-fn pick_objects(
-    mirror: &Path,
-    range: &[String],
-    limits: ScanLimits,
-    temp_dir: &Path,
-    report: &mut ScanReport,
-) -> Result<Vec<Picked>, String> {
+/// List the objects of `range`, one `<type> <id> <size> <path>` line each.
+fn list_objects(mirror: &Path, range: &[String], temp_dir: &Path) -> Result<File, String> {
     let mut args = vec!["rev-list", "--objects"];
     args.extend(range.iter().map(String::as_str));
     let listed = run_into_temp(mirror, &args, None, temp_dir, "list the added objects")?;
-    let sized = run_into_temp(
+    run_into_temp(
         mirror,
         &[
             "cat-file",
@@ -131,52 +131,97 @@ fn pick_objects(
         Some(listed),
         temp_dir,
         "size the added objects",
-    )?;
+    )
+}
 
-    let mut picked = Vec::new();
-    let mut planned = 0u64;
-    let mut reader = BufReader::new(sized);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let read = reader
-            .read_until(b'\n', &mut line)
-            .map_err(|e| format!("read the list of added objects: {e}"))?;
-        if read == 0 {
-            return Ok(picked);
+/// The objects to read, under one budget over every list.
+struct Plan {
+    limits: ScanLimits,
+    picked: Vec<Picked>,
+    /// The bytes of the picked objects.
+    planned: u64,
+    /// The commits and blobs of the lists a later one can repeat.
+    listed: HashSet<String>,
+}
+
+impl Plan {
+    fn new(limits: ScanLimits) -> Plan {
+        Plan {
+            limits,
+            picked: Vec::new(),
+            planned: 0,
+            listed: HashSet::new(),
         }
-        let text = String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(&line));
-        let mut fields = text.splitn(4, ' ');
-        let (kind, id) = (
-            fields.next().unwrap_or_default(),
-            fields.next().unwrap_or_default(),
-        );
-        if is_hex_sha(kind) && id == "missing" {
-            report.skip(label(kind, "(object)"), missing());
-            continue;
-        }
-        let is_commit = match kind {
-            "commit" => true,
-            "blob" => false,
-            "tree" => continue,
-            _ => return Err("the list of added objects has an unknown line".to_owned()),
-        };
-        let size = fields.next().and_then(|size| size.parse::<u64>().ok());
-        let (true, Some(size)) = (is_hex_sha(id), size) else {
-            return Err("the list of added objects has an unknown line".to_owned());
-        };
-        let object = Picked {
-            id: id.to_owned(),
-            is_commit,
-            size,
-            path: printable(fields.next().unwrap_or_default()),
-        };
-        match limits.declines(planned, size) {
-            Some(reason) => report.skip(object.label(), reason),
-            None => {
-                planned += size;
-                picked.push(object);
+    }
+
+    /// Choose from a list of [`list_objects`] the objects to read, in its order. What the
+    /// limits leave out goes into the report; trees are neither read nor counted, and an
+    /// object of an earlier list is passed over. `more_follow` says that another list
+    /// comes after this one.
+    fn pick(
+        &mut self,
+        list: impl Read,
+        more_follow: bool,
+        report: &mut ScanReport,
+    ) -> Result<(), String> {
+        let mut reader = BufReader::new(list);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = reader
+                .read_until(b'\n', &mut line)
+                .map_err(|e| format!("read the list of added objects: {e}"))?;
+            if read == 0 {
+                return Ok(());
             }
+            let text = String::from_utf8_lossy(line.strip_suffix(b"\n").unwrap_or(&line));
+            let mut fields = text.splitn(4, ' ');
+            let (kind, id) = (
+                fields.next().unwrap_or_default(),
+                fields.next().unwrap_or_default(),
+            );
+            if is_hex_sha(kind) && id == "missing" {
+                if self.is_new(kind, more_follow) {
+                    report.skip(label(kind, "(object)"), missing());
+                }
+                continue;
+            }
+            let is_commit = match kind {
+                "commit" => true,
+                "blob" => false,
+                "tree" => continue,
+                _ => return Err("the list of added objects has an unknown line".to_owned()),
+            };
+            let size = fields.next().and_then(|size| size.parse::<u64>().ok());
+            let (true, Some(size)) = (is_hex_sha(id), size) else {
+                return Err("the list of added objects has an unknown line".to_owned());
+            };
+            if !self.is_new(id, more_follow) {
+                continue;
+            }
+            let object = Picked {
+                id: id.to_owned(),
+                is_commit,
+                size,
+                path: printable(fields.next().unwrap_or_default()),
+            };
+            match self.limits.declines(self.planned, size) {
+                Some(reason) => report.skip(object.label(), reason),
+                None => {
+                    self.planned += size;
+                    self.picked.push(object);
+                }
+            }
+        }
+    }
+
+    /// Whether no earlier list had `id`. Remembers it when another list follows; within
+    /// one list git names an object once.
+    fn is_new(&mut self, id: &str, more_follow: bool) -> bool {
+        if more_follow {
+            self.listed.insert(id.to_owned())
+        } else {
+            !self.listed.contains(id)
         }
     }
 }
@@ -202,7 +247,15 @@ fn read_objects<'a>(
         "read the added objects",
     )?;
 
-    let mut reader = BufReader::new(bodies);
+    match_bodies(BufReader::new(bodies), picked, report)
+}
+
+/// [`read_objects`] on the output of `git cat-file --batch` for `picked`.
+fn match_bodies<'a>(
+    mut reader: impl BufRead,
+    picked: &'a [Picked],
+    report: &mut ScanReport,
+) -> Result<Vec<(&'a Picked, Range<usize>)>, String> {
     let mut hits = Vec::new();
     for object in picked {
         let mut header = String::new();
@@ -344,21 +397,26 @@ mod tests {
             self.git(&["rev-parse", "HEAD"])
         }
 
-        fn scan(&self, tip: &str, exclude: &[&str], limits: ScanLimits) -> ScanReport {
-            self.try_scan(tip, exclude, limits).expect("scan")
+        /// Record that the remote has `object`, as the fetch before a push does.
+        fn remote_has(&self, name: &str, object: &str) {
+            self.git(&["update-ref", &format!("{REMOTE_REFS}/{name}"), object]);
+        }
+
+        fn scan(&self, tip: &str, limits: ScanLimits) -> ScanReport {
+            self.try_scan(tip, None, limits).expect("scan")
         }
 
         fn try_scan(
             &self,
             tip: &str,
-            exclude: &[&str],
+            own_work_after: Option<&str>,
             limits: ScanLimits,
         ) -> Result<ScanReport, String> {
             let temp = tempfile::tempdir().expect("temp");
             scan_commits(
                 &self.0.path().join(".git"),
                 tip,
-                exclude,
+                own_work_after,
                 limits,
                 temp.path(),
             )
@@ -390,8 +448,9 @@ mod tests {
         let adding = repo.commit("work", &[("my key.pem", key().as_bytes())]);
         repo.git(&["rm", "--quiet", "my key.pem"]);
         let tip = repo.commit("clean", &[]);
+        repo.remote_has("heads/work", &base);
 
-        let report = repo.scan(&tip, &[&base], ScanLimits::default());
+        let report = repo.scan(&tip, ScanLimits::default());
         assert_eq!(labels(&report), [format!("{}:my key.pem", &adding[..12])]);
         assert_eq!(report.findings[0].rule, "pem");
         assert_eq!(report.findings[0].line, 1);
@@ -403,7 +462,8 @@ mod tests {
         let repo = Repo::new();
         let base = repo.commit("base", &[]);
         let tip = repo.commit(&format!("use {}", token()), &[]);
-        let report = repo.scan(&tip, &[&base], ScanLimits::default());
+        repo.remote_has("heads/work", &base);
+        let report = repo.scan(&tip, ScanLimits::default());
         assert_eq!(
             labels(&report),
             [format!("{}:(commit message)", &tip[..12])]
@@ -417,28 +477,104 @@ mod tests {
         let pushed = repo.commit("pushed", &[("pushed.txt", (token() + "x").as_bytes())]);
         let tip = repo.commit("new", &[("new.txt", b"clean\n")]);
 
-        assert!(repo
-            .scan(&tip, &[&pushed], ScanLimits::default())
-            .is_clean());
-        let since_base = repo.scan(&tip, &[&old], ScanLimits::default());
+        // Naming a commit to start with excludes nothing, whether the mirror has it or not.
+        let unknown = "1".repeat(40);
+        for start in [None, Some(unknown.as_str()), Some(old.as_str()), Some(&tip)] {
+            let everything = repo
+                .try_scan(&tip, start, ScanLimits::default())
+                .expect("scan");
+            assert_eq!(
+                everything.findings.len(),
+                2,
+                "everything reachable is read with {start:?}"
+            );
+        }
+        // Nor does a ref the remote did not name.
+        repo.git(&["update-ref", "refs/remotes/origin/work", &pushed]);
+        assert_eq!(repo.scan(&tip, ScanLimits::default()).findings.len(), 2);
+
+        repo.remote_has("heads/old", &old);
         assert_eq!(
-            labels(&since_base),
+            labels(&repo.scan(&tip, ScanLimits::default())),
             [format!("{}:pushed.txt", &pushed[..12])]
         );
         // Excluding both is excluding the later one.
-        assert!(repo
-            .scan(&tip, &[&old, &pushed], ScanLimits::default())
-            .is_clean());
-        let unknown = "1".repeat(40);
-        for exclude in [&[][..], &[unknown.as_str()][..]] {
-            assert_eq!(
-                repo.scan(&tip, exclude, ScanLimits::default())
-                    .findings
-                    .len(),
-                2,
-                "everything reachable is read"
-            );
-        }
+        repo.remote_has("heads/work", &pushed);
+        assert!(repo.scan(&tip, ScanLimits::default()).is_clean());
+    }
+
+    #[test]
+    fn commits_reachable_only_from_a_tag_of_the_remote_are_excluded() {
+        let repo = Repo::new();
+        let old = repo.commit("old", &[("old.txt", token().as_bytes())]);
+        let tip = repo.commit("new", &[("new.txt", b"clean\n")]);
+        repo.git(&["tag", "-a", "-m", "release", "v1", &old]);
+        let tag = repo.git(&["rev-parse", "refs/tags/v1"]);
+        assert_ne!(tag, old, "an annotated tag is an object of its own");
+        // A tag need not lead to a commit.
+        let blob = repo.git(&["rev-parse", &format!("{tip}:new.txt")]);
+
+        let found = [format!("{}:old.txt", &old[..12])];
+        assert_eq!(labels(&repo.scan(&tip, ScanLimits::default())), found);
+        repo.remote_has("tags/a-file", &blob);
+        assert_eq!(labels(&repo.scan(&tip, ScanLimits::default())), found);
+        repo.remote_has("tags/v1", &tag);
+        assert!(repo.scan(&tip, ScanLimits::default()).is_clean());
+    }
+
+    #[test]
+    fn the_budget_goes_to_the_runs_own_work_first() {
+        let repo = Repo::new();
+        repo.commit("older", &[("older.txt", &[b'o'; 3000])]);
+        let start = repo.commit("start", &[("start.txt", &[b's'; 3000])]);
+        let work = format!("{}\n{}\n", token(), "w".repeat(3000));
+        let adding = repo.commit("work", &[("work.txt", work.as_bytes())]);
+        let tip = repo.commit("more work", &[("more.txt", &[b'm'; 3000])]);
+        // Either of the two files after the start still begins below the budget, and
+        // both together use it up.
+        let limits = ScanLimits {
+            max_file_bytes: 10_000,
+            max_total_bytes: 5000,
+        };
+
+        let report = repo.try_scan(&tip, Some(&start), limits).expect("scan");
+        assert_eq!(labels(&report), [format!("{}:work.txt", &adding[..12])]);
+        let left: Vec<String> = report
+            .skipped
+            .iter()
+            .map(|(path, _)| path.display().to_string())
+            .collect();
+        assert_eq!(
+            report.files_scanned, 4,
+            "two commits and two files: {left:?}"
+        );
+        assert_eq!(report.skip_counts().over_budget, 4, "{left:?}");
+        assert!(
+            left.iter().any(|path| path.ends_with(":older.txt"))
+                && left.iter().any(|path| path.ends_with(":start.txt")),
+            "the older files are named as not scanned: {left:?}"
+        );
+    }
+
+    #[test]
+    fn an_object_in_both_lists_is_read_once() {
+        let repo = Repo::new();
+        let start = repo.commit("start", &[("start.txt", b"start\n")]);
+        let tip = repo.commit(
+            "work",
+            &[("work.txt", b"work\n"), ("big.txt", &[b'b'; 3000])],
+        );
+        let limits = ScanLimits {
+            max_file_bytes: 1000,
+            ..ScanLimits::default()
+        };
+        let plain = repo.scan(&tip, limits);
+        assert_eq!(plain.files_scanned, 4, "two commits and two files");
+        assert_eq!(plain.skipped.len(), 1);
+        let ordered = repo.try_scan(&tip, Some(&start), limits).expect("scan");
+        assert_eq!(ordered.files_scanned, plain.files_scanned);
+        assert_eq!(ordered.bytes_scanned, plain.bytes_scanned);
+        assert_eq!(ordered.skipped, plain.skipped, "nor is it counted twice");
     }
 
     #[test]
@@ -456,7 +592,7 @@ mod tests {
             max_file_bytes: 1000,
             max_total_bytes: 100_000,
         };
-        let counts = repo.scan(&tip, &[], limits).skip_counts();
+        let counts = repo.scan(&tip, limits).skip_counts();
         assert_eq!(
             (counts.too_large, counts.binary, counts.over_budget),
             (1, 1, 0)
@@ -468,10 +604,54 @@ mod tests {
             max_total_bytes: 1,
             ..limits
         };
-        let report = repo.scan(&tip, &[], limits);
+        let report = repo.scan(&tip, limits);
         assert_eq!(report.files_scanned, 1);
         assert_eq!(report.skip_counts().over_budget, 3);
         assert_eq!(report.skipped.len(), 3);
+    }
+
+    /// git exits 0 for such an object and says so in its place.
+    #[test]
+    fn a_missing_object_is_counted_as_unreadable() {
+        let (listed, gone) = ("a".repeat(40), "b".repeat(40));
+        let mut report = ScanReport::default();
+        let mut plan = Plan::new(ScanLimits::default());
+        let list = format!("blob {listed} 4 a.txt\n{gone} missing\n");
+        plan.pick(list.as_bytes(), false, &mut report)
+            .expect("list");
+        assert_eq!(plan.picked.len(), 1);
+        assert_eq!(report.skip_counts().unreadable, 1);
+
+        let hits = match_bodies(
+            format!("{listed} missing\n").as_bytes(),
+            &plan.picked,
+            &mut report,
+        )
+        .expect("bodies");
+        assert!(hits.is_empty());
+        assert_eq!(report.skip_counts().unreadable, 2);
+        assert_eq!(report.files_scanned, 0);
+    }
+
+    #[test]
+    fn a_body_that_is_not_all_there_is_an_error() {
+        let id = "a".repeat(40);
+        let picked = [Picked {
+            id: id.clone(),
+            is_commit: false,
+            size: 10,
+            path: "a.txt".to_owned(),
+        }];
+        let read = |body: &str| {
+            let output = format!("{id} blob 10\n{body}");
+            let mut report = ScanReport::default();
+            match_bodies(output.as_bytes(), &picked, &mut report).map(|_| report.files_scanned)
+        };
+        assert_eq!(read("0123456789\n"), Ok(1));
+        for part in ["", "0123", "0123456789", "0123456789x"] {
+            let err = read(part).expect_err(part);
+            assert!(err.contains("returned only a part of"), "{part:?}: {err}");
+        }
     }
 
     #[test]
@@ -480,7 +660,7 @@ mod tests {
         repo.commit("base", &[]);
         let absent = "2".repeat(40);
         let err = repo
-            .try_scan(&absent, &[], ScanLimits::default())
+            .try_scan(&absent, None, ScanLimits::default())
             .expect_err("no such tip");
         assert!(err.contains("list the added objects"), "{err}");
     }

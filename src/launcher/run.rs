@@ -892,24 +892,27 @@ fn push_at_run_end(session: &Session, ctx: &LaunchContext) {
 /// created) and, at the run's first launch only, record the branch and commit the
 /// run starts from (`launch_branch`, `launch_start_sha`; D-25).
 ///
-/// The first launch is told by `launch_start_sha` being present, not by
-/// `launch_branch`: a detached `HEAD` records no branch, and a later launch must not
-/// then record whatever branch the driver left checked out. Failures are reported
+/// The first launch is told by the count of launches, not by the keys alone: a detached
+/// `HEAD` records no branch and a project without a commit no start commit, and a later
+/// launch must not then record what the driver left behind as the start. A start commit
+/// recorded by an attempt that ended before its launch stays. Failures are reported
 /// and leave the keys unset: the push step then refuses (`no_recorded_branch`,
 /// `no_push_remote`) rather than guessing. `[inferred — audit]`
 fn record_push_basis(session: &Session, project: &Path, root: &Path) {
     if let Err(e) = push::prepare_mirror(root, project) {
         eprintln!("driver launch: the push mirror is unavailable ({e}); a push of this run will be refused");
     }
-    if lock_store(&session.store)
-        .state()
-        .extra
-        .contains_key(push::KEY_LAUNCH_START_SHA)
-    {
+    let recorded = {
+        let store = lock_store(&session.store);
+        let state = store.state();
+        state.launches > 0 || state.extra.contains_key(push::KEY_LAUNCH_START_SHA)
+    };
+    if recorded {
         return;
     }
-    let Some((branch, sha)) = push::current_branch_and_sha(project) else {
-        return;
+    let (branch, sha) = match push::current_branch_and_sha(project) {
+        Some((branch, sha)) => (branch, Some(sha)),
+        None => (push::unborn_branch(project), None),
     };
     let mut store = lock_store(&session.store);
     if let Some(branch) = branch {
@@ -917,8 +920,10 @@ fn record_push_basis(session: &Session, project: &Path, root: &Path) {
             eprintln!("driver launch: could not record the launch branch: {e}");
         }
     }
-    if let Err(e) = store.set_launcher_key(push::KEY_LAUNCH_START_SHA, Value::String(sha)) {
-        eprintln!("driver launch: could not record the launch commit: {e}");
+    if let Some(sha) = sha {
+        if let Err(e) = store.set_launcher_key(push::KEY_LAUNCH_START_SHA, Value::String(sha)) {
+            eprintln!("driver launch: could not record the launch commit: {e}");
+        }
     }
 }
 
@@ -1279,22 +1284,20 @@ fn display_minutes(active_secs: f64) -> f64 {
     (active_secs / 60.0 * 10.0).round() / 10.0
 }
 
-/// Refuse a launch whose run has no active wall clock or no dispatch left, before
-/// anything is written (D-13): the driver would cost a session and could do nothing.
-/// Reads `state.json` directly, without the lock or the store.
+/// Refuse a launch whose run has no active wall clock left, or no dispatch left although
+/// it needs one, before anything is written (D-13): the driver would cost a session and
+/// could do nothing. A run that is known to need no further dispatch
+/// ([`needs_a_dispatch`]) passes, so that it can be closed. Reads `state.json` directly,
+/// without the lock or the store.
 pub(crate) fn check_caps_left(run_dir: &Path, limits: &CapLimits) -> Result<(), LauncherError> {
     // Through the guarded read (27-REVIEW WR-03): a FIFO or symlink at `state.json`
     // counts as nothing used here, and the store's open then refuses it
     // [inferred — cleanup 2026-10-28].
     let state = read_run_file_capped(&run_dir.join(STATE_FILE))
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<RunState>(&bytes).ok())
         .unwrap_or_default();
-    let active = state
-        .get(EXTRA_ACTIVE_SECONDS)
-        .and_then(Value::as_f64)
-        .filter(|secs| secs.is_finite() && *secs > 0.0)
-        .unwrap_or(0.0);
+    let active = active_seconds(&state);
     if let Some(minutes) = limits.wall_clock_min {
         if exhausted(wall_clock_remaining(Some(minutes), active)) {
             return Err(LauncherError::CapExhausted {
@@ -1306,20 +1309,51 @@ pub(crate) fn check_caps_left(run_dir: &Path, limits: &CapLimits) -> Result<(), 
             });
         }
     }
-    let dispatched = state
-        .get("hook_dispatches")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if let Some(limit) = limits.dispatches {
-        // The gate's own comparison (`gate::decide_dispatch`).
-        if dispatched >= u64::from(limit) {
+    if let Some((used, limit)) = dispatches_used_up(&state, limits) {
+        if needs_a_dispatch(run_dir, &state) != Some(false) {
             return Err(LauncherError::CapExhausted {
                 cap: SpentCap::Dispatches,
-                detail: format!("the run has used {dispatched} of its {limit} dispatches"),
+                detail: format!("the run has used {used} of its {limit} dispatches"),
             });
         }
     }
     Ok(())
+}
+
+/// `(used, limit)` when every dispatch the cap allows is used up: the gate's own
+/// comparison (`gate::decide_dispatch`).
+fn dispatches_used_up(state: &RunState, limits: &CapLimits) -> Option<(u32, u32)> {
+    let used = state.hook_dispatches;
+    let limit = limits.dispatches.filter(|limit| used >= *limit)?;
+    Some((used, limit))
+}
+
+/// Whether the run cannot go on without another dispatch.
+///
+/// `Some(false)` when a driver has something to do without one: an item left `running`
+/// needs its recovery decision, and with nothing open the driver closes the run
+/// (`all-done` or `all-parked`). `None` when DIRECTION.md cannot be read, so it is not
+/// known whether an item is open.
+fn needs_a_dispatch(run_dir: &Path, state: &RunState) -> Option<bool> {
+    if state
+        .items
+        .values()
+        .any(|record| record.state == ItemState::Running)
+    {
+        return Some(false);
+    }
+    let body = read_run_file_capped(&run_dir.join("DIRECTION.md")).ok()?;
+    let is_settled = |id: &str| {
+        state
+            .items
+            .get(id)
+            .is_some_and(|record| matches!(record.state, ItemState::Done | ItemState::Parked))
+    };
+    Some(
+        read_items(&String::from_utf8_lossy(&body))
+            .iter()
+            .any(|item| !item.is_on_hold() && !is_settled(&item.id)),
+    )
 }
 
 /// Which cap the run has crossed, if any: `(cap, used, limit)` as the
@@ -1447,36 +1481,15 @@ fn trip_between_launches(
 }
 
 /// `(used, limit)` when the next launch could only park what is left, because every
-/// dispatch is used up and an item still needs one.
-///
-/// `None` leaves the launch to a driver that has something to do without a dispatch:
-/// an item left `running` needs its recovery decision, and with nothing open the
-/// driver closes the run (`all-done` or `all-parked`). An unreadable DIRECTION.md
-/// shows no open item, so it is `None` too.
+/// dispatch is used up and the run is known to need one ([`needs_a_dispatch`]). `None`
+/// leaves the launch to the driver.
 fn stranded_by_dispatches(
     run_dir: &Path,
     state: &RunState,
     limits: &CapLimits,
 ) -> Option<(u32, u32)> {
-    let used = state.hook_dispatches;
-    let limit = limits.dispatches.filter(|limit| used >= *limit)?;
-    if state
-        .items
-        .values()
-        .any(|record| record.state == ItemState::Running)
-    {
-        return None;
-    }
-    let body = read_run_file_capped(&run_dir.join("DIRECTION.md")).ok()?;
-    let open = read_items(&String::from_utf8_lossy(&body))
-        .iter()
-        .any(|item| {
-            !item.is_on_hold()
-                && !state.items.get(&item.id).is_some_and(|record| {
-                    matches!(record.state, ItemState::Done | ItemState::Parked)
-                })
-        });
-    open.then_some((used, limit))
+    let used_up = dispatches_used_up(state, limits)?;
+    (needs_a_dispatch(run_dir, state) == Some(true)).then_some(used_up)
 }
 
 // ---------------------------------------------------------------- detached mode

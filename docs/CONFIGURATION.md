@@ -547,9 +547,10 @@ files of the run and of the runs it continues. A `resolved` landing also prints
 `review it: git diff <merge>^1 <merge>`. `push` sends the head
 only to `refs/heads/gsd-auto/<alias>/<run-id>` from the launcher's pinned mirror after
 the credential scan; no pull request is opened, and a planted file refuses it too. The
-scan covers the files of the head and every commit since the first run of the resume
-chain started, so a credential that a later commit removed still refuses the push, until
-the run's branch is rewritten. Objects over 1 MiB and what comes after 64 MiB are not
+scan covers the files of the head and every commit the remote does not have yet, your own
+included, so a credential that a later commit removed still refuses the push, until the
+run's branch is rewritten. The remote is asked for its branches and tags first; when it
+does not answer, nothing is pushed. Objects over 1 MiB and what comes after 64 MiB are not
 read; the output then has a `not scanned: ...` line with the counts.
 
 The mirror (`<data dir>/gsd-meta-manager/driver/<hash>/mirror.git`, where the data dir is

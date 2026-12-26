@@ -233,6 +233,18 @@ impl Drop for Planted {
     }
 }
 
+/// Removes the two socket files of a test, also when an assertion fails. They lie next to
+/// those of real runs, so nothing else in that folder is touched.
+struct SocketFiles([PathBuf; 2]);
+
+impl Drop for SocketFiles {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs bwrap, a user systemd and network; run with -- --ignored --nocapture"]
 fn sandbox_isolates_host_credentials_and_services() {
@@ -336,11 +348,12 @@ fn sandbox_isolates_host_credentials_and_services() {
     })
     .expect("seed the per-run config dir");
 
+    let egress_sock = egress_socket_path_for(&sock, &run_dir);
+    let _socket_files = SocketFiles([sock.clone(), egress_sock.clone()]);
     let _ = fs::remove_file(&sock);
     let _listener = UnixListener::bind(&sock).expect("bind the probe socket");
     // The egress socket is re-bound next to it, so it must exist (a dummy listener:
     // the egress path itself is proved by `launcher_live_egress`).
-    let egress_sock = egress_socket_path_for(&sock, &run_dir);
     let _ = fs::remove_file(&egress_sock);
     let _egress_listener = UnixListener::bind(&egress_sock).expect("bind the egress socket");
 
@@ -860,9 +873,10 @@ fn the_final_profile_closes_every_audited_channel() {
 
     // The run's two sockets: a dummy driverctl listener and a real egress server.
     let driverctl_sock = socket_path(&run_name, &run_dir).expect("the run's driverctl socket");
+    let egress_sock = egress_socket_path_for(&driverctl_sock, &run_dir);
+    let _socket_files = SocketFiles([driverctl_sock.clone(), egress_sock.clone()]);
     let _ = fs::remove_file(&driverctl_sock);
     let _driverctl = UnixListener::bind(&driverctl_sock).expect("bind the driverctl socket");
-    let egress_sock = egress_socket_path_for(&driverctl_sock, &run_dir);
     let _ = fs::remove_file(&egress_sock);
     let egress_listener = UnixListener::bind(&egress_sock).expect("bind the egress socket");
     // A plain upstream nobody connects to: the sweep only needs the server on its path.

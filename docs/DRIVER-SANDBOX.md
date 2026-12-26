@@ -197,13 +197,16 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
 or changed nested `.git` entries and worktree pointers outside the known worktrees, for new or changed
 `.git/commondir`, `.git/config.worktree` and `.git/objects/info/alternates` files (a `.git/commondir`
 is a finding even without earlier hashes to compare with), for a changed `config`,
-`config.worktree`, `commondir` or hook in the git directory of the project itself, of a nested
-repository or of a submodule (those of linked worktrees included), for a project folder that has
-become laid out as a repository itself, and greps every git config it finds for keys that execute
-programs (`fsmonitor`, `hooksPath`, `sshCommand`, `pager`, `editor`, `alias`, `filter.`, `textconv`,
-`credential`, `include`). It never runs a repository's own
-git configuration to do so. Findings are recorded on the run as `planted`, logged, and shown on the
-Driver tab as `PLANTED <n>` in the warning style.
+`config.worktree`, `commondir` or hook in the git directory of the project itself, of a linked
+worktree, of a nested repository or of a submodule (those of linked worktrees included), for a
+worktree's git directory that does not lead to the project's own (also without earlier hashes), for a
+project folder that has become laid out as a repository itself, and greps every git config it finds
+for keys that execute programs (`fsmonitor`, `hooksPath`, `sshCommand`, `pager`, `editor`, `alias`,
+`filter.`, `textconv`, `credential`, `include` and the like). It never runs a repository's own git
+configuration to do so. Findings are recorded on the run as `planted`, logged, and shown on the
+Driver tab as `PLANTED <n>` in the warning style. What is only gone is listed, but does not stop the
+push. The `config` git writes for a new submodule stops it only for a key that runs a program, or
+when it cannot be read in full.
 
 Nothing is ever reverted automatically. Your files stay as the agent left them.
 
@@ -225,9 +228,13 @@ activate a filter driver you defined there (git-lfs, for example).
 
 **The push step scans for credentials.** Before anything is sent, two scans run in a mirror the
 launcher owns: one over the files of the tip, one over every commit and blob the push adds, commit
-messages included. A push sends every commit, so a credential that a later commit removed again
-still stops it. The refusal names the commit and the path, and only rewriting the run's branch
-without that commit clears it. Each scan reads objects of up to 1 MiB and 64 MiB in all. What it
+messages included. What it adds is everything the remote does not have yet, whoever committed it and
+in whichever run, so commits of your own that you never pushed are scanned as well. The launcher
+therefore fetches the remote's branches and tags into the mirror first; a remote that does not
+answer gets no push, and the push is reported as failed. A push sends every commit, so a credential
+that a later commit removed again still stops it. The refusal names the commit and the path, and
+only rewriting the branch without that commit clears it. Each scan reads objects of up to 1 MiB and
+64 MiB in all, the history scan the commits of the run first and older ones after them. What a scan
 leaves unread does not block the push; it is reported as `not scanned: ...` with a count per
 reason, and recorded in `state.json` and in the `push` line of `LOG.md` (where binary files are
 counted too).
@@ -277,11 +284,9 @@ keep the driver usable on arbitrary projects. Each is its own entry.
   flags them after the run and push refuses on git-relevant ones. Nested repositories under
   skipped build directories (`target`, `node_modules`, `.venv`, `venv`, `__pycache__`) are not
   scanned.
-- **Commits from before the run are not scanned as history.** What was on the branch when the run
-  started is your own, and a push sends whatever the remote lacks of it. The scan of the tip's files
-  still covers what is left of those commits in the tree.
 - **The credential scan has limits.** An object over 1 MiB, a binary one and whatever comes after the
-  64 MiB budget are not read. The push goes on and says how much was left out.
+  64 MiB budget are not read. The push goes on and says how much was left out. The first push of a
+  long history to an empty remote is the usual case for the budget.
 - **The inference and CONNECT proxy runs in the launcher, outside the sandbox's cgroup.** Its
   memory, connections and time are bounded by the proxy itself, not by the scope's `MemoryMax` and
   `TasksMax`: at most 64 connections; request bodies in flight share a 512 MiB weighted budget (a

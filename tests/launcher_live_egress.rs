@@ -274,6 +274,18 @@ fn run_bounded(
     )
 }
 
+/// Removes the two socket files of a test, also when an assertion fails. They lie next to
+/// those of real runs, so nothing else in that folder is touched.
+struct SocketFiles([PathBuf; 2]);
+
+impl Drop for SocketFiles {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
 /// One sandboxed fixture: project, run dir, config dir, home, the driverctl socket
 /// (a dummy listener) and the run's egress socket served by a real `EgressServer`.
 struct Rig {
@@ -283,6 +295,7 @@ struct Rig {
     egress_sock: PathBuf,
     egress: Option<gsd_meta_manager::launcher::egress::EgressHandle>,
     _driverctl: UnixListener,
+    _socket_files: SocketFiles,
     _stub: Stub,
 }
 
@@ -327,9 +340,10 @@ impl Rig {
 
         // `socket_path` creates the private 0700 directory when it is absent.
         let driverctl_sock = socket_path(name, &run_dir).expect("the run's driverctl socket path");
+        let egress_sock = socket_path_for(&driverctl_sock, &run_dir);
+        let socket_files = SocketFiles([driverctl_sock.clone(), egress_sock.clone()]);
         let _ = fs::remove_file(&driverctl_sock);
         let driverctl = UnixListener::bind(&driverctl_sock).expect("bind the driverctl socket");
-        let egress_sock = socket_path_for(&driverctl_sock, &run_dir);
         let _ = fs::remove_file(&egress_sock);
         let egress_listener = UnixListener::bind(&egress_sock).expect("bind the egress socket");
 
@@ -372,6 +386,7 @@ impl Rig {
             egress_sock,
             egress: Some(egress),
             _driverctl: driverctl,
+            _socket_files: socket_files,
             _stub: stub,
         })
     }

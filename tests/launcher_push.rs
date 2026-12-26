@@ -966,6 +966,56 @@ fn ack_planted_pushes_and_logs_the_ack() {
     assert!(state.get("status_before_push_refusal").is_none(), "{state}");
 }
 
+/// `driver push --ack-planted` on a parked run that has nothing left to send says `said`
+/// and gives the run its status back.
+fn assert_ack_lifts_the_park(fx: &Fixture, said: &str) {
+    let parked = fx.state_json();
+    assert_eq!(parked["status"], "parked", "{parked}");
+    assert_eq!(
+        parked["status_reason"], "push-refused:planted_git_config",
+        "{parked}"
+    );
+    let acked = push_command(fx)
+        .arg("--ack-planted")
+        .output()
+        .expect("spawn driver push");
+    assert!(acked.status.success(), "{}", stderr(&acked));
+    assert!(stdout(&acked).contains(said), "{}", stdout(&acked));
+    let state = fx.state_json();
+    assert_eq!(state["status"], "done", "{state}");
+    assert_eq!(state["status_reason"], "driver:all-done", "{state}");
+    assert!(state.get("status_before_push_refusal").is_none(), "{state}");
+}
+
+#[test]
+fn an_acknowledged_push_of_an_already_pushed_run_lifts_the_park() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    fx.write_scenario(COMMIT_AND_END);
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert!(origin.branch("gsd-auto/p28/r28").is_some(), "pushed");
+
+    git(fx.project(), &["config", "alias.st", "status"]);
+    let refused = run_push(&fx);
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout(&refused));
+    assert_ack_lifts_the_park(&fx, "already pushed");
+}
+
+#[test]
+fn an_acknowledged_push_with_nothing_to_push_lifts_the_park() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let plant = "git config alias.st status\ndriverctl log end";
+    fx.write_scenario(&ONLY_END.replace("driverctl log end", plant));
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert_ack_lifts_the_park(&fx, "nothing to push");
+    assert_eq!(origin.refs(), "");
+}
+
 #[test]
 fn a_missing_push_remote_names_the_mirror_and_the_remedy() {
     let fx = Fixture::new();
@@ -1045,4 +1095,503 @@ fn non_git_findings_do_not_block_the_push() {
         fx.log()
     );
     assert!(lines_of(&fx.log(), "push-ack-planted").is_empty());
+}
+
+// ---------------------------------------------------------------- what the push adds
+
+/// The run after [`RUN_ID`] in the same project.
+const NEXT_RUN: &str = "r29";
+
+/// Launch [`NEXT_RUN`] with a driver that commits something clean and ends the run.
+fn launch_next_run(fx: &Fixture) -> std::process::Output {
+    let run_dir = next_run_dir(fx);
+    fs::create_dir_all(&run_dir).expect("run dir");
+    fs::write(run_dir.join("DIRECTION.md"), launcher_support::BODY).expect("DIRECTION.md");
+    fx.write_scenario(&COMMIT_AND_END.replace("feature.txt", "next.txt"));
+    let launched = fx
+        .launch_command(NEXT_RUN, &[])
+        .output()
+        .expect("spawn driver launch");
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    launched
+}
+
+fn next_run_dir(fx: &Fixture) -> PathBuf {
+    fx.run_dir.with_file_name(NEXT_RUN)
+}
+
+fn next_run_state(fx: &Fixture) -> serde_json::Value {
+    let text = fs::read_to_string(next_run_dir(fx).join("state.json")).expect("state.json");
+    serde_json::from_str(&text).expect("state.json parses")
+}
+
+/// The next run was refused over the key that `adding` committed, and nothing was sent.
+fn assert_next_run_refused(
+    fx: &Fixture,
+    origin: &Remote,
+    launched: &std::process::Output,
+    adding: &str,
+) {
+    assert_eq!(origin.refs(), "", "nothing reached the remote");
+    let state = next_run_state(fx);
+    assert_eq!(state["status"], "parked", "{state}");
+    assert_eq!(
+        state["status_reason"], "push-refused:secret_detected",
+        "{state}"
+    );
+    let label = format!("{}:id_rsa", &adding[..12]);
+    let said = stderr(launched);
+    assert!(said.contains(&label), "commit and path are named: {said}");
+    assert!(!said.contains(KEY_BODY), "{said}");
+}
+
+#[test]
+fn a_credential_of_a_refused_run_also_stops_the_next_run() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    fx.write_scenario(&commit_and_remove_a_secret_scenario());
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert_eq!(
+        fx.state_json()["status_reason"],
+        "push-refused:secret_detected"
+    );
+    let adding = git(fx.project(), &["rev-parse", "work~1"]);
+
+    let next = launch_next_run(&fx);
+    assert_next_run_refused(&fx, &origin, &next, &adding);
+}
+
+/// `scenario` ending in a pause instead of the end of the run.
+fn paused(scenario: &str) -> String {
+    scenario.replace("--reason all-done", "--reason pause")
+}
+
+/// A driver that changes nothing and ends the run.
+const ONLY_END: &str = r#"
+driverctl log start --mode headless --loop-mode loop
+driverctl log end --reason all-done
+printf '%s\n' '{"type":"result","subtype":"success"}'
+"#;
+
+#[test]
+fn a_credential_of_a_paused_run_stops_the_next_run() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    fx.write_scenario(&paused(&commit_and_remove_a_secret_scenario()));
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert_eq!(fx.state_json()["status"], "paused");
+    let adding = git(fx.project(), &["rev-parse", "work~1"]);
+
+    let next = launch_next_run(&fx);
+    assert_next_run_refused(&fx, &origin, &next, &adding);
+}
+
+/// [`init_project`] without its commit: `HEAD` names a branch that does not exist yet.
+fn init_unborn_project(fx: &Fixture, origin_url: &str) {
+    init_project(fx, origin_url);
+    git(fx.project(), &["update-ref", "-d", "refs/heads/work"]);
+}
+
+#[test]
+fn a_project_without_a_commit_is_scanned_from_its_first_commit_on() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_unborn_project(&fx, &origin.url());
+    fx.write_scenario(&paused(&commit_and_remove_a_secret_scenario()));
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let adding = git(fx.project(), &["rev-parse", "work~1"]);
+
+    fx.write_scenario(COMMIT_AND_END);
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert_eq!(origin.refs(), "", "nothing reached the remote");
+    let state = fx.state_json();
+    assert_eq!(state["launches"], 2, "{state}");
+    assert_eq!(state["launch_branch"], "work", "{state}");
+    assert!(state.get("launch_start_sha").is_none(), "{state}");
+    assert_eq!(
+        state["status_reason"], "push-refused:secret_detected",
+        "{state}"
+    );
+    let label = format!("{}:id_rsa", &adding[..12]);
+    assert!(stderr(&launched).contains(&label), "{}", stderr(&launched));
+}
+
+#[test]
+fn the_work_of_the_first_launch_is_pushed_when_the_second_adds_nothing() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_unborn_project(&fx, &origin.url());
+    fx.write_scenario(&paused(COMMIT_AND_END));
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert_eq!(origin.refs(), "", "a paused run is not pushed");
+
+    fx.write_scenario(ONLY_END);
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(
+        origin.branch("gsd-auto/p28/r28").as_deref(),
+        Some(tip.as_str()),
+        "{}",
+        stderr(&launched)
+    );
+}
+
+#[test]
+fn a_run_that_leaves_its_project_without_a_commit_has_nothing_to_push() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_unborn_project(&fx, &origin.url());
+    fx.write_scenario(ONLY_END);
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert!(
+        !stderr(&launched).contains("driver launch: push:"),
+        "{}",
+        stderr(&launched)
+    );
+
+    let pushed = run_push(&fx);
+    assert!(pushed.status.success(), "{}", stderr(&pushed));
+    assert!(
+        stdout(&pushed).contains("nothing to push"),
+        "{}",
+        stdout(&pushed)
+    );
+    assert_eq!(origin.refs(), "");
+}
+
+/// A private key, committed and removed again on the project's branch by the test itself.
+/// Returns the commit that added it.
+fn commit_and_remove_a_key(fx: &Fixture) -> String {
+    let kind = "PRIVATE KEY";
+    let key =
+        format!("-----BEGIN RSA {kind}-----\n{KEY_BODY}\nabcdefgh\n-----END RSA {kind}-----\n");
+    fs::write(fx.project().join("id_rsa"), key).expect("id_rsa");
+    git(fx.project(), &["add", "id_rsa"]);
+    git(fx.project(), &["commit", "--quiet", "-m", "add a key"]);
+    let adding = git(fx.project(), &["rev-parse", "HEAD"]);
+    git(fx.project(), &["rm", "--quiet", "id_rsa"]);
+    git(fx.project(), &["commit", "--quiet", "-m", "remove the key"]);
+    adding
+}
+
+#[test]
+fn a_commit_made_before_the_run_and_never_pushed_is_scanned() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let adding = commit_and_remove_a_key(&fx);
+    fx.write_scenario(COMMIT_AND_END);
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert_eq!(origin.refs(), "", "nothing reached the remote");
+    let said = stderr(&launched);
+    let label = format!("{}:id_rsa", &adding[..12]);
+    assert!(said.contains(&label), "commit and path are named: {said}");
+    assert_eq!(
+        fx.state_json()["status_reason"],
+        "push-refused:secret_detected"
+    );
+}
+
+/// Another clone of `remote`, on its branch `work`, ready to commit in.
+fn clone_of(fx: &Fixture, remote: &Remote) -> PathBuf {
+    let other = fx.scratch.path().join("other");
+    let to = other.display().to_string();
+    git(
+        fx.scratch.path(),
+        &["clone", "--quiet", "-b", "work", &remote.url(), &to],
+    );
+    git(&other, &["config", "user.name", "Other"]);
+    git(&other, &["config", "user.email", "other@example.invalid"]);
+    git(&other, &["config", "commit.gpgsign", "false"]);
+    other
+}
+
+#[test]
+fn a_commit_the_remote_has_does_not_stop_the_push() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    commit_and_remove_a_key(&fx);
+    git(fx.project(), &["push", "--quiet", "origin", "work"]);
+    // Another clone moves the branch on, so the project does not know its tip.
+    let other = clone_of(&fx, &origin);
+    git(&other, &["commit", "--quiet", "--allow-empty", "-m", "on"]);
+    git(&other, &["push", "--quiet", "origin", "work"]);
+    fx.write_scenario(COMMIT_AND_END);
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(
+        origin.branch("gsd-auto/p28/r28").as_deref(),
+        Some(tip.as_str()),
+        "{}",
+        stderr(&launched)
+    );
+}
+
+#[test]
+fn a_remote_that_cannot_be_asked_gets_no_push() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let away = origin.path.with_file_name("away.git");
+    fs::rename(&origin.path, &away).expect("move the remote away");
+    fx.write_scenario(COMMIT_AND_END);
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let push = run_push(&fx);
+    assert_eq!(push.status.code(), Some(1), "{}", stdout(&push));
+    for said in [stderr(&launched), stderr(&push)] {
+        assert!(
+            said.contains("the remote could not be asked what it already has"),
+            "{said}"
+        );
+    }
+    let log = fx.log();
+    let failed = lines_of(&log, "push-failed");
+    assert_eq!(failed.len(), 2, "{log}");
+    assert!(failed[0].contains("could not be asked"), "{log}");
+    assert!(lines_of(&log, "push").is_empty(), "{log}");
+    assert!(fx.state_json().get("push").is_none(), "no push is recorded");
+
+    // Once the remote answers, the same push goes through.
+    fs::rename(&away, &origin.path).expect("bring the remote back");
+    let push = run_push(&fx);
+    assert!(push.status.success(), "{}", stderr(&push));
+    assert!(origin.branch("gsd-auto/p28/r28").is_some());
+}
+
+/// `[url "<base>"] <rule> = <prefix>` for each of `rules`, as the user's global git
+/// configuration.
+fn write_url_rules(fx: &Fixture, rules: &[(&str, &str, &str)]) {
+    let text: String = rules
+        .iter()
+        .map(|(base, rule, prefix)| format!("[url \"{base}\"]\n\t{rule} = {prefix}\n"))
+        .collect();
+    fs::write(fx.scratch.path().join("gitconfig"), text).expect("gitconfig");
+}
+
+/// The two repositories differ only when the user's own git configuration sends pushes
+/// elsewhere. The second rule would lead from the push destination back to the first
+/// repository; a push does not apply it, so the question must not either.
+#[test]
+fn the_repository_that_is_asked_is_the_one_pushed_to() {
+    let fx = Fixture::new();
+    let fetched = Remote::new(&fx, "fetched.git");
+    let pushed_to = Remote::new(&fx, "pushed-to.git");
+    init_project(&fx, &fetched.url());
+    let adding = commit_and_remove_a_key(&fx);
+    git(fx.project(), &["push", "--quiet", "origin", "work"]);
+    write_url_rules(
+        &fx,
+        &[
+            (&pushed_to.url(), "pushInsteadOf", &fetched.url()),
+            (
+                fetched.url().trim_end_matches(".git"),
+                "insteadOf",
+                pushed_to.url().trim_end_matches(".git"),
+            ),
+        ],
+    );
+    fx.write_scenario(COMMIT_AND_END);
+
+    let launched = launch_tuned(&fx, &[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert_eq!(pushed_to.refs(), "", "nothing reached the push destination");
+    let said = stderr(&launched);
+    let label = format!("{}:id_rsa", &adding[..12]);
+    assert!(said.contains(&label), "commit and path are named: {said}");
+
+    // With the history there as well, the push goes to that repository.
+    git(
+        fx.project(),
+        &[
+            "push",
+            "--quiet",
+            &pushed_to.url(),
+            "work~1:refs/heads/work",
+        ],
+    );
+    let push = push_tuned(&fx);
+    assert!(push.status.success(), "{}", stderr(&push));
+    assert!(pushed_to.branch("gsd-auto/p28/r28").is_some());
+    assert_eq!(fetched.refs(), "refs/heads/work");
+}
+
+/// A rule for exactly the push destination cannot be switched off for the question, so
+/// the answer would come from another repository.
+#[test]
+fn a_push_destination_that_is_read_from_elsewhere_gets_no_push() {
+    let fx = Fixture::new();
+    let fetched = Remote::new(&fx, "fetched.git");
+    let pushed_to = Remote::new(&fx, "pushed-to.git");
+    init_project(&fx, &fetched.url());
+    git(fx.project(), &["push", "--quiet", "origin", "work"]);
+    write_url_rules(
+        &fx,
+        &[
+            (&pushed_to.url(), "pushInsteadOf", &fetched.url()),
+            (&fetched.url(), "insteadOf", &pushed_to.url()),
+        ],
+    );
+    fx.write_scenario(COMMIT_AND_END);
+
+    let launched = launch_tuned(&fx, &[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let said = stderr(&launched);
+    assert!(
+        said.contains("the remote could not be asked what it already has"),
+        "{said}"
+    );
+    assert_eq!(pushed_to.refs(), "");
+    assert_eq!(fetched.refs(), "refs/heads/work");
+}
+
+/// The second remote is shallow and its branch starts at a commit the mirror does not
+/// know, so the fetch stores no ref for it. What the first remote had under that name
+/// would stay on record if it were not dropped.
+#[test]
+fn what_another_remote_had_does_not_narrow_the_scan() {
+    let fx = Fixture::new();
+    let first = Remote::new(&fx, "first.git");
+    init_project(&fx, &first.url());
+    let adding = commit_and_remove_a_key(&fx);
+    git(fx.project(), &["push", "--quiet", "origin", "work"]);
+    fx.write_scenario(COMMIT_AND_END);
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert!(first.branch("gsd-auto/p28/r28").is_some());
+
+    let other = clone_of(&fx, &first);
+    for message in ["one", "two"] {
+        git(
+            &other,
+            &["commit", "--quiet", "--allow-empty", "-m", message],
+        );
+    }
+    let shallow = fx.scratch.path().join("shallow.git");
+    let (from, to) = (
+        format!("file://{}", other.display()),
+        shallow.display().to_string(),
+    );
+    git(
+        fx.scratch.path(),
+        &["clone", "--quiet", "--bare", "--depth=1", &from, &to],
+    );
+    let second = Remote { path: shallow };
+    let before = second.refs();
+    let root = fx.scratch.path().join("data/gsd-meta-manager/driver");
+    let mirror = mirror_path(&root, &fs::canonicalize(fx.project()).expect("canonical"));
+    git(&mirror, &["config", "gsdmm.pushUrl", &second.url()]);
+    git(
+        fx.project(),
+        &["commit", "--quiet", "--allow-empty", "-m", "more"],
+    );
+
+    let push = run_push(&fx);
+    assert_eq!(push.status.code(), Some(1), "{}", stdout(&push));
+    let label = format!("{}:id_rsa", &adding[..12]);
+    assert!(stderr(&push).contains(&label), "{}", stderr(&push));
+    assert_eq!(second.refs(), before, "nothing was sent");
+}
+
+// ---------------------------------------------------------------- ordinary git work
+
+/// The findings that would stop a push of `project`, compared with `base`.
+fn blocking_findings(base: &planted::Snapshot, project: &Path) -> Vec<String> {
+    planted::findings(Some(base), &planted::snapshot(project), project)
+        .iter()
+        .filter(|finding| finding.is_git_relevant())
+        .map(planted::Finding::render)
+        .collect()
+}
+
+#[test]
+fn ordinary_work_with_worktrees_and_clones_does_not_stop_a_push() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let root = fs::canonicalize(scratch.path()).expect("canonical");
+    let identity = |dir: &Path| {
+        git(dir, &["config", "user.name", "Test"]);
+        git(dir, &["config", "user.email", "test@example.invalid"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+    };
+    let library = root.join("library");
+    fs::create_dir(&library).expect("library");
+    git(&library, &["init", "--quiet", "-b", "main"]);
+    identity(&library);
+    git(
+        &library,
+        &["commit", "--quiet", "--allow-empty", "-m", "one"],
+    );
+    let library_url = format!("file://{}", library.display());
+
+    let project = root.join("project");
+    fs::create_dir(&project).expect("project");
+    git(&project, &["init", "--quiet", "-b", "work"]);
+    identity(&project);
+    let add = [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+    ];
+    git(&project, &[&add[..], &[&library_url, "lib"]].concat());
+    git(&project, &["commit", "--quiet", "-m", "with a submodule"]);
+    git(&project, &["clone", "--quiet", &library_url, "nested"]);
+    let hook = project.join("nested/.git/hooks/post-checkout");
+    fs::write(&hook, "#!/bin/sh\n").expect("hook");
+
+    // A worktree, with its submodule checked out.
+    let before = planted::snapshot(&project);
+    git(
+        &project,
+        &["worktree", "add", "--quiet", "-b", "side", "trees/side"],
+    );
+    assert_eq!(blocking_findings(&before, &project), [""; 0]);
+    let side = project.join("trees/side");
+    git(
+        &side,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "update",
+            "--init",
+        ],
+    );
+    assert!(
+        project
+            .join(".git/worktrees/side/modules/lib/config")
+            .is_file(),
+        "the submodule's git directory lies below the worktree's"
+    );
+    assert_eq!(blocking_findings(&before, &project), [""; 0]);
+
+    // The worktree is removed again, and the nested clone loses its hook and is deleted.
+    let with = planted::snapshot(&project);
+    git(
+        &project,
+        &["worktree", "remove", "--force", "--force", "trees/side"],
+    );
+    assert!(!project.join(".git/worktrees/side").exists());
+    assert_eq!(blocking_findings(&with, &project), [""; 0]);
+    fs::remove_file(&hook).expect("remove the hook");
+    assert_eq!(blocking_findings(&with, &project), [""; 0]);
+    fs::remove_dir_all(project.join("nested")).expect("remove the clone");
+    assert_eq!(blocking_findings(&with, &project), [""; 0]);
 }

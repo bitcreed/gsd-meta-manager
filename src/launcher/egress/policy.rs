@@ -1136,6 +1136,8 @@ mod tests {
             ("2002:a00:1::", "private"),
             ("2002:7f00:1::1", "loopback"),
             ("::10.0.0.1", "private"),
+            // Such a form with a public address is refused as well.
+            ("::8.8.8.8", "reserved"),
             // Refused whole, whatever address they carry.
             ("64:ff9b:1::a00:1", "reserved"),
             ("64:ff9b:1::101:101", "reserved"),
