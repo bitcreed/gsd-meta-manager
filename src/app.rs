@@ -670,14 +670,16 @@ pub struct App {
     /// next frame, then clears (37-07, D-09). Never written from `render` or a
     /// key handler.
     pub pending_osc52: Option<String>,
-    /// The stop flag of every landing this App started, by `<alias>/<run-id>` (quick
-    /// 261103-klf, C-13): a stop of such a landing sets it, and the landing removes its
-    /// entry when it ends.
+    /// The stop flag of every landing this App started, by `<alias>/<run-id>`. A stop of
+    /// such a landing sets it, and so does quitting ([`App::stop_oneoff_work`]). The
+    /// landing removes its entry when it ends.
     pub oneoff_landings: std::sync::Arc<
         std::sync::Mutex<
             std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
         >,
     >,
+    /// Ends the cleanup scan ([`App::start_oneoff_recycle`]) before its next project.
+    recycle_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The DIRECTION.md edit sessions awaiting their editor's exit, keyed by the temp's
     /// path (30-04, D-17). A path here is what makes [`App::after_editor`] apply it.
     pub edit_sessions: HashMap<PathBuf, EditSession>,
@@ -1160,6 +1162,7 @@ impl App {
             pending_editor: None,
             pending_osc52: None,
             oneoff_landings: Default::default(),
+            recycle_stop: Default::default(),
             edit_sessions: HashMap::new(),
             new_run_flow: std::collections::HashSet::new(),
             reparse_pending: std::collections::HashSet::new(),
@@ -1956,7 +1959,8 @@ impl App {
     /// at TUI start: dead runs are finished as `crashed` and their work preserved, landed
     /// runs lose their clone, orphan dirs and old records go. Off the render thread on
     /// `spawn_blocking`, answered by ONE [`Action::OneoffRecycled`]. It does nothing with
-    /// the experimental flag off or without an event channel.
+    /// the experimental flag off or without an event channel. Quitting stops it between two
+    /// projects.
     pub fn start_oneoff_recycle(&self) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -1976,11 +1980,12 @@ impl App {
             if projects.is_empty() {
                 return;
             }
+            let stop = std::sync::Arc::clone(&self.recycle_stop);
             tokio::task::spawn_blocking(move || {
                 let mut total = crate::oneoff::recycle::RecycleReport::default();
-                for project in projects {
-                    total.absorb(crate::oneoff::recycle::recycle_project(&project));
-                }
+                for_each_until_stopped(&projects, &stop, |project| {
+                    total.absorb(crate::oneoff::recycle::recycle_project(project));
+                });
                 let _ = tx.send(Action::OneoffRecycled {
                     summary: total.summary(),
                     warnings: total.warnings,
@@ -1989,6 +1994,20 @@ impl App {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = self;
+    }
+
+    /// The app ends: stop the landings this App started and the cleanup scan, which the
+    /// runtime would otherwise wait for. Returns whether a landing runs; it still needs a
+    /// moment to end its resolver.
+    pub fn stop_oneoff_work(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.recycle_stop.store(true, Ordering::SeqCst);
+        let landings = self.oneoff_landings.lock();
+        let landings = landings.unwrap_or_else(std::sync::PoisonError::into_inner);
+        for flag in landings.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        !landings.is_empty()
     }
 
     /// `b` / `M` after `u` (quick 261103-klf, C-01, I-17): resume the named run as a new,
@@ -2120,9 +2139,10 @@ impl App {
             let alias_for_task = alias.to_string();
             let landings = std::sync::Arc::clone(&self.oneoff_landings);
             let landing_key = format!("{alias}/{}", run_id.clone().unwrap_or_default());
-            // klf C-13: a landing this App starts gets a stop flag the App can set; a
-            // stop of the landing sets it and writes the request file. If the TUI exits,
-            // bwrap's `--die-with-parent` still ends the resolver.
+            // A landing this App starts gets a stop flag the App can set; a stop of the
+            // landing sets it and writes the request file. Quitting sets it too and waits
+            // until the landing has stopped. When the process is ended during that wait,
+            // bwrap's `--die-with-parent` ends the resolver with it.
             let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             if command == OneoffCommand::Merge {
                 if let Ok(mut map) = self.oneoff_landings.lock() {
@@ -4324,6 +4344,21 @@ impl App {
                 self.needs_redraw = true;
             }
         }
+    }
+}
+
+/// Call `visit` for one project after the other until `stop` is set.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn for_each_until_stopped(
+    projects: &[PathBuf],
+    stop: &std::sync::atomic::AtomicBool,
+    mut visit: impl FnMut(&Path),
+) {
+    for project in projects {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        visit(project);
     }
 }
 
@@ -12781,5 +12816,34 @@ mod tests {
         ] {
             assert_eq!(classify_status(status), category, "{status}");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Launches and what ends with the app
+    // -----------------------------------------------------------------------
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn quitting_stops_every_landing_and_the_cleanup_scan() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let projects = [PathBuf::from("/a"), PathBuf::from("/b")];
+        let app = App::new_for_test();
+        let mut visited = Vec::new();
+        for_each_until_stopped(&projects, &app.recycle_stop, |project| {
+            visited.push(project.to_path_buf());
+            app.stop_oneoff_work();
+        });
+        assert_eq!(visited, projects[..1], "it ends with the project it is at");
+        for_each_until_stopped(&projects, &app.recycle_stop, |_| panic!("stopped"));
+
+        assert!(!app.stop_oneoff_work(), "no landing runs");
+        let flags = ["a/run", "b/run"].map(|key| {
+            let flag = std::sync::Arc::new(AtomicBool::new(false));
+            let mut landings = app.oneoff_landings.lock().unwrap();
+            landings.insert(key.to_owned(), std::sync::Arc::clone(&flag));
+            flag
+        });
+        assert!(app.stop_oneoff_work());
+        assert!(flags.iter().all(|flag| flag.load(Ordering::SeqCst)));
     }
 }

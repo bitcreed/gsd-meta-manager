@@ -557,6 +557,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let mut sources = event_bus.into_sources();
 
             let result = run_tui_loop(&mut terminal, &mut app, &mut sources, &input).await;
+            // The runtime waits for a landing that has started, and that can take long.
+            let stopping = app.stop_oneoff_work();
             #[cfg(unix)]
             tui::stop_creations_when_interrupted();
 
@@ -581,6 +583,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             // Dropping it would only show the cursor, which `restore` did, and print
             // when that fails.
             std::mem::forget(terminal);
+            if stopping && lost.is_none() {
+                err_line("Stopping the running merge... (Ctrl-C to leave now)");
+            }
             if let Some(reason) = &lost {
                 tui::limit_exit();
                 tracing::warn!("the terminal went away, ending: {reason}");
