@@ -193,20 +193,35 @@ its parent so it cannot be renamed away): `.git/config`, `.git/hooks/`, `.claude
 `.claude/settings.local.json` and `.claude/{hooks,agents,commands}/`. Paths GSD itself writes
 during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
 
-**After every launch**, the launcher compares hashes taken before the launch, and re-scans for new
-or changed nested `.git` entries and worktree pointers outside the known worktrees, for new or changed
-`.git/commondir`, `.git/config.worktree` and `.git/objects/info/alternates` files (a `.git/commondir`
-is a finding even without earlier hashes to compare with), for a changed `config`,
-`config.worktree`, `commondir` or hook in the git directory of the project itself, of a linked
-worktree, of a nested repository or of a submodule (those of linked worktrees included), for a
-worktree's git directory that does not lead to the project's own (also without earlier hashes), for a
-project folder that has become laid out as a repository itself, and greps every git config it finds
-for keys that execute programs (`fsmonitor`, `hooksPath`, `sshCommand`, `pager`, `editor`, `alias`,
-`filter.`, `textconv`, `credential`, `include` and the like). It never runs a repository's own git
-configuration to do so. Findings are recorded on the run as `planted`, logged, and shown on the
-Driver tab as `PLANTED <n>` in the warning style. What is only gone is listed, but does not stop the
-push. The `config` git writes for a new submodule stops it only for a key that runs a program, or
-when it cannot be read in full.
+**After every launch**, the launcher compares the checkout with what it recorded before the launch.
+
+- **Git directories, in full:** the project's own, and those of its linked worktrees, of nested
+  repositories and of submodules at any depth, whether they were cloned before the run or during it.
+  Everything new or changed there is a finding unless it is **plain data**: what git, git-lfs, GSD and
+  Claude Code write in the course of ordinary work, each at its own place, a regular file or folder of
+  the expected type, and with content that fits. Examples are objects, refs, logs, the index, `HEAD`,
+  `packed-refs`, `FETCH_HEAD`, lock and temporary files, git-lfs's objects and GSD's notes. A `config`,
+  a hook, a pointer that leads out of the repository it belongs to, a link, an entry that cannot be
+  read and any name the launcher does not know are findings.
+- **A new submodule or worktree:** the `config` git writes for a submodule, and the `config.worktree` of
+  a linked worktree, stop the push only for a key that is not known to be harmless, or when the file
+  cannot be read in full. `core.worktree` is accepted only when it names the submodule's own folder in
+  the project, reached without links.
+- **The rest of the checkout:** new or changed nested `.git` entries, a folder that can no longer be
+  listed, a project folder that has become laid out as a repository itself, and the files named above
+  that lie outside the git directories. Changed files in a folder that `core.hooksPath` names inside
+  the project are listed and do not stop the push, because such hooks are often tracked files.
+- **Keys that run programs:** every git config that is new or changed is searched for keys that execute
+  programs (`fsmonitor`, `hooksPath`, `sshCommand`, `pager`, `editor`, `alias`, `filter.`, `textconv`,
+  `credential`, `include` and the like).
+
+The comparison reads files only and never runs git. Findings are recorded on the run as `planted`,
+logged, and shown on the Driver tab as `PLANTED <n>` in the warning style. What is only gone is listed,
+but does not stop the push. Without earlier records to compare with, every config is searched, and a
+pointer that leaves the project's own git directory is a finding.
+
+A run that ends in the middle of a rebase, a bisect or a series of picks leaves files that are not plain
+data, so its push waits for you.
 
 Nothing is ever reverted automatically. Your files stay as the agent left them.
 
@@ -244,10 +259,11 @@ own git directory and the worktree has no git configuration of its own (`config.
 reads only in a repository that sets `extensions.worktreeConfig`). Otherwise its commit and change
 counts show `?`.
 
-**Large checkouts.** The nested-repository walk visits at most 1,000,000 directory entries. A
-checkout that exceeds it is scanned only in part. That is reported as `scan-truncated` and parks
-the push when the walk was complete at launch (the agent made the checkout that large). When the
-launch-time walk was already incomplete, the finding is `scan-incomplete`: it is listed, but it does
+**Large checkouts.** The walk of the checkout visits at most 1,000,000 directory entries, and the walk of
+its git directories has a budget of its own of the same size. What exceeds one of them is scanned only
+in part. That is reported as `scan-truncated` and parks
+the push when the same walk was complete at launch (the agent made the checkout that large). When that
+walk was already incomplete at launch, the finding is `scan-incomplete`: it is listed, but it does
 not block the push, because every push of such a project would otherwise need `--ack-planted` and
 the flag would become routine. A plant in the unvisited part of such a checkout is not detected.
 
