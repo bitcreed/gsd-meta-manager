@@ -550,11 +550,12 @@ pub enum Action {
         alias: String,
         result: Result<String, String>,
     },
-    /// The project's newest one-off runs (newest first, at most
-    /// `store::ONEOFF_RUNS_LISTED`), read by the Driver tab's refresh.
+    /// The project's listed one-off runs, newest first, and its run folders without a
+    /// readable record (`store::read_listed`), read by the Driver tab's refresh.
     OneoffStatusRefreshed {
         alias: String,
         runs: Vec<crate::oneoff::store::OneoffView>,
+        folders: Vec<crate::oneoff::store::RunFolder>,
     },
     /// Work handed off with [`AppContext::run_in_background`] is done.
     ///

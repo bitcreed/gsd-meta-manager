@@ -2507,6 +2507,7 @@ mod tests {
                 landing: false,
                 land_attempts: Vec::new(),
                 summary_file: None,
+                clones: Vec::new(),
                 successor_blocks: false,
             }
         };

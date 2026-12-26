@@ -37,8 +37,9 @@ mod unix {
     use gsd_meta_manager::oneoff::resume::{self, ResumeFrom, ResumeSpec, ResumeStarted};
     use gsd_meta_manager::oneoff::session::validate_soft_cap;
     use gsd_meta_manager::oneoff::store::{
-        project_dir_for, read_runs_in, resolve_run, BranchState, LandingKind, LiveState, MergeHow,
-        OneoffView, ReportSource, RunPick,
+        discard_command, folder_without_a_record, folders_without_a_record, project_dir_for,
+        read_runs_in, resolve_run, status_command, BranchState, LandingKind, LiveState, MergeHow,
+        OneoffView, ReportSource, RunFolder, RunPick,
     };
     use gsd_meta_manager::oneoff::stream::{
         meter_of_file, meter_text, rate_text, soft_cap_text, Follower, Meter,
@@ -313,8 +314,34 @@ mod unix {
         }
     }
 
+    /// The clones the run of `view` still has, why, and what shows and removes them.
+    fn kept_lines(view: &OneoffView, alias: &str) -> Vec<String> {
+        let kept = view.kept_clones();
+        let id = &view.record.run_id;
+        let mut lines: Vec<String> = Vec::new();
+        for clone in &kept {
+            let path = view.run_dir.join(&clone.clone);
+            lines.push(format!("kept:      {}", shown(&path.display().to_string())));
+            lines.push(format!("           why: {}", shown(&clone.reason)));
+        }
+        if !kept.is_empty() {
+            lines.push(format!("           show:   {}", status_command(alias, id)));
+            lines.push(format!("           remove: {}", discard_command(alias, id)));
+        }
+        lines
+    }
+
+    /// A run folder without a readable record: where it is, why it stays, what removes it.
+    fn folder_lines(folder: &RunFolder, alias: &str) -> Vec<String> {
+        vec![
+            format!("{}  {}", shown(&folder.id), shown(&folder.reason)),
+            format!("  folder: {}", shown(&folder.path.display().to_string())),
+            format!("  remove: {}", discard_command(alias, &folder.id)),
+        ]
+    }
+
     /// The ~8-line summary (I-18): the agent's report and the host's facts, labelled.
-    fn summary_lines(view: &OneoffView, live: Option<&Meter>) -> Vec<String> {
+    fn summary_lines(view: &OneoffView, alias: &str, live: Option<&Meter>) -> Vec<String> {
         let record = &view.record;
         let mut lines = vec![format!(
             "run:       {} ({}, {} {})",
@@ -417,6 +444,7 @@ mod unix {
                 shown(&pruned.at)
             ));
         }
+        lines.extend(kept_lines(view, alias));
         lines.push(match record.branch_state() {
             BranchState::Tracked { name, head, note } => format!(
                 "branch:    {}{}{}",
@@ -558,7 +586,7 @@ mod unix {
     }
 
     fn status_main(target: &str, run_id: Option<&str>, json: bool, config: Option<PathBuf>) -> i32 {
-        let (_, project, _) = match resolve_project(target, config) {
+        let (alias, project, _) = match resolve_project(target, config) {
             Ok(resolved) => resolved,
             Err(message) => {
                 err_line(&format!("task status: {message}"));
@@ -567,7 +595,21 @@ mod unix {
         };
         let view = match pick("status", &project, run_id, true) {
             Ok(view) => view,
-            Err(code) => return code,
+            Err(code) => {
+                let folders = match (project_dir_for(&project), run_id) {
+                    (Some(dir), Some(id)) => Vec::from_iter(folder_without_a_record(&dir, id)),
+                    // Without an id only a project without any readable run gets here, or one
+                    // with several live runs, whose ids were printed.
+                    (Some(dir), None) if read_runs_in(&dir, Some(1)).is_empty() => {
+                        folders_without_a_record(&dir)
+                    }
+                    _ => Vec::new(),
+                };
+                for line in folders.iter().flat_map(|f| folder_lines(f, &alias)) {
+                    err_line(&line);
+                }
+                return code;
+            }
         };
         let live = live_meter(&view);
         if json {
@@ -592,7 +634,7 @@ mod unix {
             }
             out_line(&value.to_string());
         } else {
-            for line in summary_lines(&view, live.as_ref()) {
+            for line in summary_lines(&view, &alias, live.as_ref()) {
                 out_line(&line);
             }
         }
@@ -619,6 +661,16 @@ mod unix {
             "record": view.record,
             "live": view.live,
             "run_dir": view.run_dir,
+            "clones": view
+                .kept_clones()
+                .iter()
+                .map(|kept| {
+                    serde_json::json!({
+                        "path": view.run_dir.join(&kept.clone),
+                        "reason": kept.reason,
+                    })
+                })
+                .collect::<Vec<_>>(),
         })
     }
 
@@ -662,8 +714,9 @@ mod unix {
     }
 
     /// Run the cleanup scan of `project` (quick 261103-o2r, D-B) and say on stderr what it
-    /// did: stdout, and `--json`, stay untouched.
-    fn recycle(project: &Path, verb: &str) {
+    /// did: stdout, and `--json`, stay untouched. Returns the folders without a record that
+    /// it kept: the id and why.
+    fn recycle(project: &Path, verb: &str) -> Vec<(String, String)> {
         let report = gsd_meta_manager::oneoff::recycle::recycle_project(project);
         if let Some(summary) = report.summary() {
             err_line(&format!("{verb}: {}", shown(&summary)));
@@ -671,10 +724,11 @@ mod unix {
         for warning in &report.warnings {
             err_line(&format!("{verb}: {}", shown(warning)));
         }
+        report.kept_folders
     }
 
     fn list_main(target: &str, json: bool, config: Option<PathBuf>) -> i32 {
-        let (_, project, _) = match resolve_project(target, config) {
+        let (alias, project, _) = match resolve_project(target, config) {
             Ok(resolved) => resolved,
             Err(message) => {
                 err_line(&format!("task list: {message}"));
@@ -686,16 +740,36 @@ mod unix {
             return 1;
         };
         // o2r D-B: put the project's run directories in order before listing them.
-        recycle(&project, "task list");
+        let looked_at = recycle(&project, "task list");
         let views = read_runs_in(&project_dir, None);
+        let mut folders = folders_without_a_record(&project_dir);
+        for folder in &mut folders {
+            if let Some((_, why)) = looked_at.iter().find(|(id, _)| *id == folder.id) {
+                folder.reason.push_str(&format!(", and it was kept: {why}"));
+            }
+        }
         if json {
-            let all: Vec<serde_json::Value> = views.iter().map(view_json).collect();
+            let mut all: Vec<serde_json::Value> = views.iter().map(view_json).collect();
+            all.extend(folders.iter().map(|folder| {
+                serde_json::json!({
+                    "record": null,
+                    "id": folder.id,
+                    "path": folder.path,
+                    "reason": folder.reason,
+                })
+            }));
             out_line(&serde_json::Value::Array(all).to_string());
-        } else if views.is_empty() {
+        } else if views.is_empty() && folders.is_empty() {
             out_line("task list: no one-off runs");
         } else {
             for view in &views {
                 out_line(&list_line(view));
+                for line in kept_lines(view, &alias) {
+                    out_line(&format!("  {line}"));
+                }
+            }
+            for line in folders.iter().flat_map(|f| folder_lines(f, &alias)) {
+                out_line(&line);
             }
         }
         0
@@ -1253,9 +1327,10 @@ mod unix {
                 landing: false,
                 land_attempts: Vec::new(),
                 summary_file: None,
+                clones: Vec::new(),
                 successor_blocks: false,
             };
-            summary_lines(&view, None)
+            summary_lines(&view, "a", None)
         }
 
         fn landing(how: &str, sha: &str) -> serde_json::Value {

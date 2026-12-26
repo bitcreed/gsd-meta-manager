@@ -3647,9 +3647,15 @@ impl App {
                     self.needs_redraw = true;
                 }
             }
-            Action::OneoffStatusRefreshed { alias, runs } => {
+            Action::OneoffStatusRefreshed {
+                alias,
+                runs,
+                folders,
+            } => {
                 if self.ctx.experimental {
-                    self.ctx.view_cache.entry(alias).or_default().oneoff_runs = runs;
+                    let cache = self.ctx.view_cache.entry(alias).or_default();
+                    cache.oneoff_runs = runs;
+                    cache.oneoff_folders = folders;
                     self.needs_redraw = true;
                 }
             }
@@ -11805,11 +11811,18 @@ mod tests {
         });
         assert_eq!(app.ctx.view_cache[OBS_ALIAS].oneoff_todos, Some(Ok(todos)));
         let view = crate::ui::screens::oneoff::tests::finished_view("x");
+        let folder = crate::oneoff::store::RunFolder {
+            id: "oneoff-20260101-100000".to_owned(),
+            path: PathBuf::from("/runs/oneoff-20260101-100000"),
+            reason: "it has no record".to_owned(),
+        };
         app.update(Action::OneoffStatusRefreshed {
             alias: OBS_ALIAS.to_string(),
+            folders: vec![folder.clone()],
             runs: vec![view.clone()],
         });
         assert_eq!(app.ctx.view_cache[OBS_ALIAS].oneoff_runs, vec![view]);
+        assert_eq!(app.ctx.view_cache[OBS_ALIAS].oneoff_folders, vec![folder]);
     }
 
     /// A run with a resolved merge landing, in the project's cache.

@@ -1262,10 +1262,13 @@ pub struct ProjectViewCache {
     /// The pending todos the one-off picker lists (quick 261103-f5y): `None` while
     /// the listing is in flight, filled by `Action::OneoffTodosListed`.
     pub oneoff_todos: Option<Result<crate::oneoff::todos::PendingTodos, String>>,
-    /// The project's newest one-off runs, newest first, read by the Driver tab's
+    /// The project's listed one-off runs, newest first, read by the Driver tab's
     /// slow-tick refresh (`Action::OneoffStatusRefreshed`). Empty when the project has
     /// none (quick 261103-hx7, C-27).
     pub oneoff_runs: Vec<crate::oneoff::store::OneoffView>,
+    /// The one-off run folders whose record is missing or cannot be read, from the same
+    /// refresh.
+    pub oneoff_folders: Vec<crate::oneoff::store::RunFolder>,
     /// The merge diff the `T` list's `d` asked for, keyed by the run it belongs to
     /// (`Action::OneoffDiffLoaded`); never shown for another run (I-22).
     pub oneoff_diff: Option<(String, Result<Vec<String>, String>)>,
@@ -1923,7 +1926,7 @@ impl AppContext {
         let had_oneoff = self
             .view_cache
             .get(alias)
-            .is_some_and(|cache| !cache.oneoff_runs.is_empty());
+            .is_some_and(|cache| !cache.oneoff_runs.is_empty() || !cache.oneoff_folders.is_empty());
         let alias = alias.to_string();
         // Listings that run at once share the mark.
         let mark = &mut self
@@ -1976,14 +1979,15 @@ impl AppContext {
             // Quick 261103-f5y: the one-offs ride the same slow-tick rescan (quick
             // 261103-hx7: the newest runs, not only the latest).
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let runs = crate::oneoff::store::read_runs(
-                &project,
-                Some(crate::oneoff::store::ONEOFF_RUNS_LISTED),
-            );
+            let (runs, folders) = crate::oneoff::store::read_listed(&project);
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let runs: Vec<crate::oneoff::store::OneoffView> = Vec::new();
-            if !runs.is_empty() || had_oneoff {
-                let _ = tx.send(crate::action::Action::OneoffStatusRefreshed { alias, runs });
+            let (runs, folders) = Default::default();
+            if !Vec::is_empty(&runs) || !Vec::is_empty(&folders) || had_oneoff {
+                let _ = tx.send(crate::action::Action::OneoffStatusRefreshed {
+                    alias,
+                    runs,
+                    folders,
+                });
             }
         });
     }

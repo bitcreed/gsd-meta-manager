@@ -2896,7 +2896,18 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                 let mut live = super::oneoff::tests::finished_view(identity);
                 live.record.run_id = format!("{identity}-2");
                 live.live = crate::oneoff::store::LiveState::Running;
+                view.clones = vec!["work".to_string()];
+                view.run_dir = std::path::PathBuf::from(identity);
+                view.record.kept = vec![crate::oneoff::store::KeptClone {
+                    clone: "work".to_string(),
+                    reason: identity.to_string(),
+                }];
                 cache.oneoff_runs = vec![live, view];
+                cache.oneoff_folders = vec![crate::oneoff::store::RunFolder {
+                    id: identity.to_string(),
+                    path: std::path::PathBuf::from(identity),
+                    reason: identity.to_string(),
+                }];
             };
             let mut states = states_over_sub_views(identity, &|identity, ctx| {
                 seed(identity, ctx);

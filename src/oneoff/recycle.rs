@@ -41,8 +41,9 @@ use super::removal::{
 use super::report::read_validated;
 use super::store::{
     project_dir_for, read_record, read_runs_in, read_view, resume_predecessors, resume_successors,
-    rfc3339, run_ids_newest_first, synthesize, verified_summary, write_record, LandingKind,
-    LiveState, OneoffView, Pruned, RecordStatus, ReportSource, NOTE_DELETED_AFTER_LANDING,
+    rfc3339, run_ids_newest_first, synthesize, verified_summary, write_record, KeptClone,
+    LandingKind, LiveState, OneoffView, Pruned, RecordStatus, ReportSource,
+    NOTE_DELETED_AFTER_LANDING,
 };
 use super::stream::spend_of_file;
 use super::{
@@ -253,12 +254,58 @@ pub fn slim_run(project: &Path, run_id: &str, note: &str) -> SlimOutcome {
         Err(why) => return SlimOutcome::Skipped(why),
     };
     let outcome = match read_view(&project_dir, run_id) {
-        Some(view) => slim_locked(project, &view, note, true),
+        Some(view) => slim_or_note(project, &view, note, true),
         None => SlimOutcome::Skipped("the run's record could not be read".to_owned()),
     };
     // Dropping the guard unlinks the lock file, only while it is held (I-15).
     drop(lock);
     outcome
+}
+
+/// [`slim_locked`], and a clone that stays is written down with its reason.
+fn slim_or_note(
+    project: &Path,
+    view: &OneoffView,
+    note: &str,
+    require_landing: bool,
+) -> SlimOutcome {
+    let outcome = slim_locked(project, view, note, require_landing);
+    let SlimOutcome::Kept(why) = outcome else {
+        return outcome;
+    };
+    // Nobody looked at the clones of the attempts: what is known of them still holds.
+    let mut kept = view.record.kept.clone();
+    kept.retain(|kept| kept.clone != WORK_DIR);
+    kept.push(kept_clone(WORK_DIR, &why));
+    SlimOutcome::Kept(match note_kept(&view.run_dir, &view.record.kept, kept) {
+        Ok(()) => why,
+        Err(e) => format!("{why}; {e}"),
+    })
+}
+
+fn kept_clone(clone: &str, reason: &str) -> KeptClone {
+    KeptClone {
+        clone: clone.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+/// Record the clones that were `kept` in `run_dir`, unless its record says so already
+/// (`recorded`). The caller holds the land lock.
+fn note_kept(
+    run_dir: &Path,
+    recorded: &[KeptClone],
+    mut kept: Vec<KeptClone>,
+) -> Result<(), String> {
+    // The attempts were found in no particular order.
+    kept.sort_by(|a, b| a.clone.cmp(&b.clone));
+    if kept == recorded {
+        return Ok(());
+    }
+    let failed = |why: String| format!("could not record why a clone was kept: {why}");
+    let mut record = read_record(run_dir).map_err(failed)?;
+    record.kept = kept;
+    write_record(run_dir, &record).map_err(|e| failed(e.to_string()))
 }
 
 /// Whether slimming keeps the top-level entry `name` of a run dir (I-02).
@@ -330,11 +377,13 @@ pub(crate) fn slim_locked(
             note: note.to_owned(),
         });
     }
+    updated.kept.clear();
     if let Err(e) = write_record(run_dir, &updated) {
         return SlimOutcome::Skipped(format!("could not write run.json: {e}"));
     }
 
     let mut notes: Vec<String> = Vec::new();
+    let mut kept: Vec<KeptClone> = Vec::new();
     let failed = |what: &str, e: io::Error| SlimOutcome::Skipped(format!("{what}: {e}"));
     if let Err(e) = finish_clone_removal(run_dir) {
         return failed("remove the clone", e);
@@ -373,6 +422,7 @@ pub(crate) fn slim_locked(
             if is_attempt {
                 if let Err(why) = remove_clone_in(project, &path, base) {
                     notes.push(format!("kept the resolver clone {LAND_DIR}/{name}: {why}"));
+                    kept.push(kept_clone(&format!("{LAND_DIR}/{name}/{WORK_DIR}"), &why));
                     continue;
                 }
             }
@@ -386,6 +436,10 @@ pub(crate) fn slim_locked(
                 return failed(&format!("clean {LAND_DIR}/{name}"), e);
             }
         }
+    }
+
+    if !kept.is_empty() {
+        notes.extend(note_kept(run_dir, &updated.kept, kept).err());
     }
 
     // The top level is an allowlist (I-02), an older interrupted slim's leftovers included.
@@ -545,6 +599,8 @@ pub struct RecycleReport {
     /// Finished runs found already contained in their target branch and recorded as
     /// landed (quick 261103-pd7, D-03).
     pub already_landed: usize,
+    /// The run folders without a record that were looked at and kept: the id and why.
+    pub kept_folders: Vec<(String, String)>,
     /// Runs whose clone was kept because something in it is not in a project branch.
     pub kept_clones: usize,
     /// Orphan run dirs removed (their work, if any, preserved first).
@@ -610,6 +666,7 @@ impl RecycleReport {
         self.recovered += other.recovered;
         self.slimmed += other.slimmed;
         self.slimmed_crashed += other.slimmed_crashed;
+        self.kept_folders.extend(other.kept_folders);
         self.already_landed += other.already_landed;
         self.kept_clones += other.kept_clones;
         self.orphans_removed += other.orphans_removed;
@@ -864,7 +921,7 @@ fn tend_contained(
     ));
     if let Some(view) = read_view(project_dir, id) {
         let note = format!("removed after landing in {target}");
-        report.note_slim(id, true, slim_locked(project, &view, &note, true));
+        report.note_slim(id, true, slim_or_note(project, &view, &note, true));
     }
     drop(lock);
     true
@@ -962,6 +1019,8 @@ fn tidy_finished(project: &Path, view: &OneoffView, report: &mut RecycleReport) 
         super::cancel::clear_request(&land);
         removed.set(removed.get() + 1);
     }
+    let mut kept: Vec<KeptClone> = view.record.kept.clone();
+    kept.retain(|kept| kept.clone == WORK_DIR);
     for entry in fs::read_dir(&land).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.parse::<u32>().is_err() || !is_real_dir(&entry.path()) {
@@ -970,10 +1029,16 @@ fn tidy_finished(project: &Path, view: &OneoffView, report: &mut RecycleReport) 
         match remove_clone_in(project, &entry.path(), scan_base(&view.record)) {
             Ok(true) => removed.set(removed.get() + 1),
             Ok(false) => {}
-            Err(why) => report
-                .warnings
-                .push(format!("{id}: kept the resolver clone {name}: {why}")),
+            Err(why) => {
+                kept.push(kept_clone(&format!("{LAND_DIR}/{name}/{WORK_DIR}"), &why));
+                report
+                    .warnings
+                    .push(format!("{id}: kept the resolver clone {name}: {why}"));
+            }
         }
+    }
+    if let Err(why) = note_kept(run_dir, &view.record.kept, kept) {
+        report.warnings.push(format!("{id}: {why}"));
     }
     report.stale_files += removed.get();
 }
@@ -1041,7 +1106,7 @@ fn recover_dead(project: &Path, project_dir: &Path, id: &str, report: &mut Recyc
     let Some(view) = read_view(project_dir, id) else {
         return;
     };
-    let slim = slim_locked(project, &view, "removed after crash recovery", false);
+    let slim = slim_or_note(project, &view, "removed after crash recovery", false);
     report.note_slim(id, false, slim);
     drop(lock);
 }
@@ -1115,6 +1180,7 @@ fn tend_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recycl
 fn remove_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut RecycleReport) {
     let dir = project_dir.join(id);
     let mut keep = |why: &str| {
+        report.kept_folders.push((id.to_owned(), why.to_owned()));
         report
             .warnings
             .push(format!("{id}: kept the orphan dir: {why}"));
@@ -1553,6 +1619,7 @@ mod tests {
             landing: false,
             land_attempts: Vec::new(),
             summary_file: None,
+            clones: Vec::new(),
             successor_blocks: false,
         }
     }

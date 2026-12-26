@@ -1839,6 +1839,7 @@ mod tests {
             landing: true,
             land_attempts: Vec::new(),
             summary_file: None,
+            clones: Vec::new(),
             successor_blocks: false,
             record,
         };
@@ -2065,6 +2066,7 @@ mod tests {
             landing: true,
             land_attempts: Vec::new(),
             summary_file: None,
+            clones: Vec::new(),
             successor_blocks: false,
         };
         let stopped = |landed: Option<LandingKind>, hold: bool| {

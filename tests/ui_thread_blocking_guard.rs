@@ -101,6 +101,7 @@ const HELPERS: &[&str] = &[
     "read_capped(",
     "read_documents(",
     "read_job(",
+    "read_listed(",
     "read_log_delta(",
     "read_md_file(",
     "read_owner_digest(",
