@@ -59,8 +59,14 @@ const ROOT_POINTER_FILES: &[&str] = &[
 ];
 
 /// The files of a git directory below the root one that steer the git that uses it.
-/// Its hooks are recorded too, see [`record_git_dir`].
+/// Its hooks are recorded too, see [`record_hooks`].
 const GIT_DIR_FILES: &[&str] = &["config", "config.worktree", "commondir"];
+
+/// Where git keeps the git directories of linked worktrees, one per worktree. Such a
+/// directory itself is recorded as [`Entry::Dir`] only when it has a `HEAD` and no
+/// `commondir`: git then takes everything, its config included, from the directory
+/// alone.
+const WORKTREES_PREFIX: &str = ".git/worktrees/";
 
 /// The entry of a checkout that has the layout of a repository itself, see
 /// [`is_repository_itself`].
@@ -127,10 +133,10 @@ pub enum Entry {
 pub struct Snapshot {
     pub version: u32,
     /// [`TRACKED_FILES`], the files below [`TRACKED_DIRS`] and the hooks of nested
-    /// repositories and submodules, by relative path.
+    /// repositories, submodules and linked worktrees, by relative path.
     pub files: BTreeMap<String, Entry>,
     /// `.git` entries, worktree pointers and the [`GIT_DIR_FILES`] of nested
-    /// repositories and submodules, by relative path.
+    /// repositories, submodules and linked worktrees, by relative path.
     pub git_entries: BTreeMap<String, Entry>,
     /// A walk hit its entry limit: the snapshot is incomplete.
     pub truncated: bool,
@@ -415,11 +421,7 @@ fn walk_tracked_dir(project: &Path, rel: &str, budget: &mut Budget, snap: &mut S
 }
 
 /// Record the files of the git directory `git_dir` (relative to the checkout) that steer
-/// git: its [`GIT_DIR_FILES`] and its hooks. For every git directory but the root one.
-///
-/// A `*.sample` hook is left out: git never runs one, and every fresh git directory
-/// is full of them. A `hooks` that is no directory (a link, say) or cannot be listed
-/// is recorded itself.
+/// git: its [`GIT_DIR_FILES`] and its hooks. For the git directories the walks find.
 /// `false` when the budget ran out; the snapshot is then marked as truncated.
 fn record_git_dir(
     project: &Path,
@@ -439,6 +441,16 @@ fn record_git_dir(
         }
         snap.git_entries.insert(path_key(&file), entry);
     }
+    record_hooks(project, git_dir, budget, snap)
+}
+
+/// Record the hooks of the git directory `git_dir` (relative to the checkout).
+///
+/// A `*.sample` hook is left out: git never runs one, and every fresh git directory
+/// is full of them. A `hooks` that is no directory (a link, say) or cannot be listed
+/// is recorded itself.
+/// `false` when the budget ran out; the snapshot is then marked as truncated.
+fn record_hooks(project: &Path, git_dir: &Path, budget: &mut Budget, snap: &mut Snapshot) -> bool {
     let hooks = git_dir.join("hooks");
     match entry_of(&project.join(&hooks)) {
         Entry::Dir => {}
@@ -479,7 +491,8 @@ fn record_git_dir(
 ///
 /// A directory with a HEAD is a git directory, and only its own `modules` holds more
 /// of them. Any other directory is walked whole, because a submodule's name can
-/// contain slashes. Symlinks are never followed.
+/// contain slashes. Symlinks are never followed. A directory that cannot be listed is
+/// recorded itself: git still finds a git directory in it by name.
 fn walk_modules(project: &Path, modules: PathBuf, budget: &mut Budget, snap: &mut Snapshot) {
     // (directory, whether it is a `modules` directory and so no git directory itself)
     let mut stack = vec![(modules, true)];
@@ -496,7 +509,10 @@ fn walk_modules(project: &Path, modules: PathBuf, budget: &mut Budget, snap: &mu
             continue;
         }
         let entries = match list_dir_bounded(&path, budget) {
-            Listing::Unreadable => continue,
+            Listing::Unreadable => {
+                snap.git_entries.insert(path_key(&dir), Entry::Other);
+                continue;
+            }
             Listing::OverBudget => {
                 snap.truncated = true;
                 return;
@@ -573,8 +589,8 @@ fn is_repository_itself(project: &Path) -> bool {
     is_other("HEAD") && (is_other("commondir") || (is_dir("objects") && is_dir("refs")))
 }
 
-/// The root `.git`, its own pointer files ([`ROOT_POINTER_FILES`]), those of its
-/// worktrees, and the git directories of the submodules of both.
+/// The root `.git`, its own pointer files ([`ROOT_POINTER_FILES`]), the git directories of
+/// its worktrees, and those of the submodules of both.
 fn record_root_git(project: &Path, budget: &mut Budget, snap: &mut Snapshot) {
     let root = entry_of(&project.join(".git"));
     let is_dir = root == Entry::Dir;
@@ -589,24 +605,37 @@ fn record_root_git(project: &Path, budget: &mut Budget, snap: &mut Snapshot) {
         }
     }
     walk_modules(project, PathBuf::from(".git/modules"), budget, snap);
-    let Ok(entries) = fs::read_dir(project.join(".git/worktrees")) else {
+    let worktrees = Path::new(WORKTREES_PREFIX);
+    let Ok(entries) = fs::read_dir(project.join(worktrees)) else {
+        // It gives away no names, but git finds a git directory in it by name.
+        if fs::metadata(project.join(worktrees)).is_ok_and(|meta| meta.is_dir()) {
+            snap.git_entries.insert(path_key(worktrees), Entry::Other);
+        }
         return;
     };
     let mut worktrees: Vec<fs::DirEntry> = entries.flatten().collect();
     // In name order, so what a truncated walk holds does not depend on the listing's.
     worktrees.sort_by_key(fs::DirEntry::file_name);
     for ent in worktrees {
-        let name = ent.file_name();
-        if !snap.truncated && ent.file_type().is_ok_and(|kind| kind.is_dir()) {
-            let modules = Path::new(".git/worktrees").join(&name).join("modules");
-            walk_modules(project, modules, budget, snap);
-        }
-        for file in ["commondir", "gitdir", "config.worktree"] {
-            let rel = Path::new(".git/worktrees").join(&name).join(file);
-            let entry = entry_of(&project.join(&rel));
+        let git_dir = Path::new(WORKTREES_PREFIX).join(ent.file_name());
+        // Outside the budget, so a truncated walk still holds them for every worktree.
+        let mut record = |name: &str| {
+            let file = git_dir.join(name);
+            let entry = entry_of(&project.join(&file));
             if entry != Entry::Absent {
-                snap.git_entries.insert(path_key(&rel), entry);
+                snap.git_entries.insert(path_key(&file), entry);
             }
+        };
+        record("gitdir");
+        for name in GIT_DIR_FILES {
+            record(name);
+        }
+        let has = |name: &str| fs::symlink_metadata(project.join(&git_dir).join(name)).is_ok();
+        if has("HEAD") && !has("commondir") {
+            snap.git_entries.insert(path_key(&git_dir), Entry::Dir);
+        }
+        if !snap.truncated && record_hooks(project, &git_dir, budget, snap) {
+            walk_modules(project, git_dir.join("modules"), budget, snap);
         }
     }
 }
@@ -916,6 +945,19 @@ fn in_submodule_git_dir(rel: &str) -> bool {
     }
 }
 
+/// The path of `rel` inside the git directory of a linked worktree of the checkout, or
+/// `None` for anything that lies in none, the directory itself included.
+fn in_worktree_git_dir(rel: &str) -> Option<&str> {
+    let (_, inside) = rel.strip_prefix(WORKTREES_PREFIX)?.split_once('/')?;
+    Some(inside)
+}
+
+/// Whether `rel` is the entry of a directory below [`WORKTREES_PREFIX`] itself.
+fn is_worktree_marker(rel: &str) -> bool {
+    rel.strip_prefix(WORKTREES_PREFIX)
+        .is_some_and(|name| !name.contains('/'))
+}
+
 /// The path of `rel` inside the `.git` directory of a nested repository, or `None`
 /// for anything that lies in none.
 fn in_nested_git_dir(rel: &str) -> Option<&str> {
@@ -933,7 +975,7 @@ fn is_config_path(rel: &str) -> bool {
         || rel == ROOT_CONFIG_WORKTREE
         || in_nested_git_dir(rel).is_some_and(is_config)
         || (in_submodule_git_dir(rel) && is_config(base_name(rel)))
-        || (rel.starts_with(".git/worktrees/") && base_name(rel) == "config.worktree")
+        || in_worktree_git_dir(rel).is_some_and(is_config)
 }
 
 /// Whether `rel` is the `commondir` of a git directory that never has one: the root
@@ -1069,47 +1111,74 @@ fn base_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// The path in a `gitdir: <path>` file, or `None` for anything else.
+fn gitfile_path(file: &Path) -> Option<PathBuf> {
+    let text = read_pointer(file)?;
+    pointed_at(file, text.strip_prefix(b"gitdir: ")?)
+}
+
 /// The directory a `gitdir: <path>` file names, or `None` for anything else.
 pub(crate) fn gitfile_target(file: &Path) -> Option<PathBuf> {
-    let text = read_pointer(file)?;
-    let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-    if target.is_empty() {
-        return None;
-    }
-    Some(normalize(&file.parent()?.join(target)))
+    gitfile_path(file).map(|path| normalize(&path))
 }
 
 /// The content of a small regular file (a pointer), never through a symlink.
-fn read_pointer(file: &Path) -> Option<String> {
+fn read_pointer(file: &Path) -> Option<Vec<u8>> {
     let meta = fs::symlink_metadata(file).ok()?;
     if !meta.is_file() || meta.len() > 4096 {
         return None;
     }
-    Some(String::from_utf8_lossy(&fs::read(file).ok()?).into_owned())
+    fs::read(file).ok()
 }
 
-/// Where the `commondir` file of a git directory points, resolved.
+/// The path `text` of the pointer `file` names. Like git, only the line breaks at the end
+/// are no part of it.
+fn pointed_at(file: &Path, text: &[u8]) -> Option<PathBuf> {
+    let end = text
+        .iter()
+        .rposition(|byte| !matches!(byte, b'\n' | b'\r'))?;
+    let path = OsString::from_vec(text[..=end].to_vec());
+    Some(file.parent()?.join(path))
+}
+
+/// The existing directory the `commondir` file of a git directory names, links in the
+/// path resolved.
 fn commondir_target(project: &Path, rel: &str) -> Option<PathBuf> {
     let file = key_path(project, rel);
-    let text = read_pointer(&file)?;
-    let target = text.lines().next()?.trim();
-    if target.is_empty() {
-        return None;
-    }
-    Some(normalize(&file.parent()?.join(target)))
+    fs::canonicalize(pointed_at(&file, &read_pointer(&file)?)?).ok()
 }
 
-/// Whether a commondir pointer leaves the checkout's own `.git` (a pointer that
-/// cannot be read counts as leaving it).
+/// The checkout's own `.git`, links in the path resolved.
+fn own_git_dir(project: &Path) -> Option<PathBuf> {
+    fs::canonicalize(project.join(".git")).ok()
+}
+
+/// Whether a commondir pointer leaves the checkout's own `.git`. One that cannot be read,
+/// and one that names nothing, count as leaving it.
 fn commondir_is_foreign(project: &Path, rel: &str) -> bool {
-    commondir_target(project, rel).is_none_or(|t| t != normalize(&project.join(".git")))
+    let target = commondir_target(project, rel);
+    target.is_none() || target != own_git_dir(project)
 }
 
-/// Whether the gitfile at `rel` names one of the checkout's own worktree
-/// directories (a known harness worktree).
-fn gitfile_is_own(project: &Path, rel: &str) -> bool {
-    gitfile_target(&key_path(project, rel))
-        .is_some_and(|t| t.starts_with(normalize(&project.join(".git/worktrees"))))
+/// Whether the gitfile at `rel` names a git directory that belongs to a worktree of the
+/// checkout: the one of the worktree itself, which leads back to the checkout's `.git`, or
+/// the one of a submodule in it, whose config `now` holds.
+fn gitfile_is_own(project: &Path, rel: &str, now: &Snapshot) -> bool {
+    let target = gitfile_path(&key_path(project, rel)).and_then(|path| fs::canonicalize(path).ok());
+    let (Some(target), Some(own)) = (target, own_git_dir(project)) else {
+        return false;
+    };
+    let Ok(inside) = target.strip_prefix(own) else {
+        return false;
+    };
+    let git_dir = format!(".git/{}", path_key(inside));
+    if is_worktree_marker(&git_dir) {
+        return !commondir_is_foreign(project, &format!("{git_dir}/commondir"));
+    }
+    let config = format!("{git_dir}/config");
+    in_worktree_git_dir(&config).is_some()
+        && in_submodule_git_dir(&config)
+        && now.git_entries.contains_key(&config)
 }
 
 /// Whether a gitfile target is shaped like a linked worktree of some repository
@@ -1150,6 +1219,12 @@ fn entry_change(
         }
         return;
     }
+    if is_worktree_marker(path) {
+        if change != Change::Removed {
+            push(out, FindingKind::WorktreePointer);
+        }
+        return;
+    }
     if path == ".git" {
         return push(out, FindingKind::WorktreePointer);
     }
@@ -1164,7 +1239,7 @@ fn entry_change(
         match (change, now.git_entries.get(path)) {
             (Change::Removed, _) => out.push(generic(path, change)),
             (_, Some(Entry::File(_))) => {
-                if !gitfile_is_own(project, path) {
+                if !gitfile_is_own(project, path, now) {
                     push(out, FindingKind::WorktreePointer);
                 }
             }
@@ -1186,8 +1261,8 @@ fn entry_change(
         }
         return;
     }
-    if path.starts_with(".git/worktrees/") {
-        match name {
+    if let Some(inside) = in_worktree_git_dir(path) {
+        match inside {
             "commondir" => {
                 if change != Change::Removed && commondir_is_foreign(project, path) {
                     push(out, FindingKind::WorktreePointer);
@@ -1198,7 +1273,7 @@ fn entry_change(
                     push(out, FindingKind::WorktreePointer);
                 }
             }
-            "config.worktree" => {
+            "config" | "config.worktree" => {
                 out.push(generic(path, change));
                 if change != Change::Removed {
                     trees.push(path.to_owned());
@@ -1220,7 +1295,8 @@ fn entry_change(
 
 /// Strict mode: with nothing to compare against, a pointer that leaves the
 /// checkout is a finding wherever it is, and a `commondir` where none belongs
-/// ([`is_unexpected_commondir`]) is one whatever it names.
+/// ([`is_unexpected_commondir`]) is one whatever it names, and so is a worktree's git
+/// directory without one.
 fn strict_pointers(project: &Path, now: &Snapshot, out: &mut Vec<Finding>) {
     for (path, entry) in &now.git_entries {
         let name = base_name(path);
@@ -1232,13 +1308,15 @@ fn strict_pointers(project: &Path, now: &Snapshot, out: &mut Vec<Finding>) {
                 flag = gitfile_target(&project.join(".git"))
                     .is_none_or(|t| !is_linked_worktree_target(&t));
             }
+        } else if is_worktree_marker(path) {
+            flag = true;
         } else if name == ".git" {
             if matches!(entry, Entry::File(_)) {
-                flag = !gitfile_is_own(project, path);
+                flag = !gitfile_is_own(project, path, now);
             }
         } else if is_unexpected_commondir(path) {
             flag = true;
-        } else if path.starts_with(".git/worktrees/") && name == "commondir" {
+        } else if in_worktree_git_dir(path) == Some("commondir") {
             flag = commondir_is_foreign(project, path);
         }
         if flag {
@@ -1323,12 +1401,14 @@ pub fn findings(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> 
     // the config of the directory it names: read it, in either mode.
     for path in now.git_entries.keys() {
         let lends_a_config = is_unexpected_commondir(path)
-            || (path.starts_with(".git/worktrees/")
-                && base_name(path) == "commondir"
+            || (in_worktree_git_dir(path) == Some("commondir")
                 && commondir_is_foreign(project, path));
         if lends_a_config {
             if let Some(target) = commondir_target(project, path) {
-                trees.push(display_rel(project, &target.join("config")));
+                // The target is resolved, so it lies below the resolved checkout.
+                let root = fs::canonicalize(project);
+                let root = root.as_deref().unwrap_or(project);
+                trees.push(display_rel(root, &target.join("config")));
             }
         }
     }
@@ -1598,6 +1678,7 @@ mod tests {
             &format!("{}/.claude/worktrees/w/.git\n", p.display()),
         );
         write(p, ".git/worktrees/w/commondir", "../..\n");
+        write(p, ".git/worktrees/w/HEAD", "ref: refs/heads/w\n");
         dir
     }
 
@@ -1969,7 +2050,9 @@ mod tests {
             path.starts_with("include:")
                 || base_name(path) == ".git"
                 || path.ends_with("/.git/config")
-                || (path.starts_with(".git/worktrees/") && !path.contains("/modules/"))
+                || (path.starts_with(".git/worktrees/")
+                    && !path.contains("/modules/")
+                    && matches!(base_name(path), "commondir" | "gitdir" | "config.worktree"))
         });
         snap
     }
@@ -2037,6 +2120,196 @@ mod tests {
             assert_eq!(
                 kinds(&findings(Some(&bare), &snapshot(p), p)),
                 [format!("removed {config}")]
+            );
+        }
+    }
+
+    /// The lines of the findings that block a push, with and without `base`.
+    fn blocking(base: &Snapshot, p: &Path) -> [Vec<String>; 2] {
+        let now = snapshot(p);
+        [Some(base), None].map(|baseline| {
+            findings(baseline, &now, p)
+                .iter()
+                .filter(|finding| finding.is_git_relevant())
+                .map(Finding::render)
+                .collect()
+        })
+    }
+
+    #[test]
+    fn a_git_directory_among_the_worktrees_is_compared_in_full() {
+        // One without a commondir is a repository of its own.
+        for prepare in [
+            (|p: &Path| write_git_dir(p, ".git/worktrees/own", WITH_KEY)) as fn(&Path),
+            |p| {
+                fs::remove_file(p.join(".git/worktrees/w/commondir")).expect("remove");
+                write(p, ".git/worktrees/w/config", WITH_KEY);
+            },
+        ] {
+            let dir = fixture();
+            let p = dir.path();
+            let base = snapshot(p);
+            assert_eq!(blocking(&base, p), [[""; 0]; 2], "an ordinary worktree");
+            prepare(p);
+            let name = if p.join(".git/worktrees/own").exists() {
+                ".git/worktrees/own"
+            } else {
+                ".git/worktrees/w"
+            };
+            let [compared, strict] = blocking(&base, p);
+            let marker = format!("worktree-pointer {name}");
+            let key = format!("git-config-key:core.fsmonitor {name}/config");
+            for lines in [&compared, &strict] {
+                assert!(lines.contains(&marker), "{lines:?}");
+                assert!(lines.contains(&key), "{lines:?}");
+            }
+            assert!(
+                compared.contains(&format!("created {name}/config")),
+                "{compared:?}"
+            );
+            // What was there at the baseline is no finding.
+            assert!(findings(Some(&snapshot(p)), &snapshot(p), p).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_config_and_hooks_of_a_worktree_git_dir_are_compared() {
+        for (file, text) in [("config", PLAIN), ("hooks/pre-push", "#!/bin/sh\n")] {
+            let dir = fixture();
+            let p = dir.path();
+            let base = snapshot(p);
+            let path = format!(".git/worktrees/w/{file}");
+            write(p, &path, text);
+            let with = snapshot(p);
+            assert_eq!(blocking(&base, p)[0], [format!("created {path}")]);
+            write(p, &path, &format!("{text}# more\n"));
+            assert_eq!(blocking(&with, p)[0], [format!("changed {path}")]);
+            fs::remove_file(p.join(&path)).expect("remove");
+            let removed = findings(Some(&with), &snapshot(p), p);
+            assert_eq!(kinds(&removed), [format!("removed {path}")]);
+        }
+    }
+
+    #[test]
+    fn a_worktree_named_like_a_file_of_a_git_directory_is_judged_like_any_other() {
+        for name in [".git", "commondir", "config", "gitdir"] {
+            let dir = fixture();
+            let p = dir.path();
+            let base = snapshot(p);
+            let admin = format!(".git/worktrees/{name}");
+            write(p, &format!("{admin}/HEAD"), "ref: refs/heads/x\n");
+            write(p, &format!("{admin}/commondir"), "../..\n");
+            assert_eq!(blocking(&base, p), [[""; 0]; 2], "{name}");
+            fs::remove_file(p.join(&admin).join("commondir")).expect("remove");
+            let marker = format!("worktree-pointer {admin}");
+            for lines in blocking(&base, p) {
+                assert_eq!(lines, std::slice::from_ref(&marker), "{name}");
+            }
+            let with = snapshot(p);
+            fs::remove_dir_all(p.join(&admin)).expect("remove");
+            assert_eq!(blocking(&with, p), [[""; 0]; 2], "{name}: gone");
+        }
+    }
+
+    /// Such a directory gives away no names, but git finds a git directory in it by name.
+    #[test]
+    fn a_directory_of_git_directories_that_cannot_be_listed_is_a_finding() {
+        use std::os::unix::fs::PermissionsExt;
+        for hidden in [".git/worktrees", ".git/worktrees/w/modules", ".git/modules"] {
+            let dir = fixture();
+            let p = dir.path();
+            fs::create_dir_all(p.join(hidden)).expect("dirs");
+            let base = snapshot(p);
+            let mode = |mode| {
+                fs::set_permissions(p.join(hidden), fs::Permissions::from_mode(mode))
+                    .expect("mode");
+            };
+            write_git_dir(p, &format!("{hidden}/lib"), PLAIN);
+            mode(0o311);
+            let listable = fs::read_dir(p.join(hidden)).is_ok();
+            let [found, _] = blocking(&base, p);
+            mode(0o755);
+            if !listable {
+                assert_eq!(found, [format!("created {hidden}")]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_git_file_is_accepted_only_for_a_worktree_of_the_project_or_its_submodule() {
+        let dir = fixture();
+        let p = dir.path();
+        let base = snapshot(p);
+        let line = "worktree-pointer new/.git".to_owned();
+        let judged = |target: &str| {
+            write(p, "new/.git", target);
+            blocking(&base, p).map(|lines| lines.contains(&line))
+        };
+        let (own, foreign) = ([false; 2], [true; 2]);
+
+        write(p, ".git/worktrees/new/HEAD", "ref: refs/heads/new\n");
+        write(p, ".git/worktrees/new/commondir", "../..\n");
+        let absolute = format!("gitdir: {}/.git/worktrees/new\n", p.display());
+        assert_eq!(judged("gitdir: ../.git/worktrees/new\n"), own);
+        assert_eq!(judged(&absolute), own);
+        write(
+            p,
+            ".git/worktrees/new/commondir",
+            &format!("{}/.git\n", p.display()),
+        );
+        assert_eq!(judged(&absolute), own);
+
+        // A directory that leads elsewhere, one that is not there, and one deeper down.
+        assert_eq!(judged("gitdir: ../.git/worktrees/gone\n"), foreign);
+        write(p, ".git/worktrees/new/commondir", "../../../elsewhere\n");
+        assert_eq!(judged(&absolute), foreign);
+        fs::remove_file(p.join(".git/worktrees/new/commondir")).expect("remove");
+        assert_eq!(judged(&absolute), foreign);
+        write(p, ".git/worktrees/w/deep/commondir", "../../..\n");
+        assert_eq!(judged("gitdir: ../.git/worktrees/w/deep\n"), foreign);
+
+        // git takes the whole text of either pointer for the path, not its first line.
+        write(p, ".git/worktrees/new/commondir", "../..\n/more\n");
+        assert_eq!(judged(&absolute), foreign);
+        write(p, ".git/worktrees/new/commondir", "../..\n");
+        assert_eq!(judged(&format!("{absolute}/more\n")), foreign);
+        assert_eq!(judged(&absolute), own);
+
+        // A submodule of a worktree, once its config is on record.
+        let sub = ".git/worktrees/w/modules/lib";
+        let pointer = format!("gitdir: ../{sub}\n");
+        write(p, &format!("{sub}/HEAD"), "ref: refs/heads/main\n");
+        assert_eq!(judged(&pointer), foreign);
+        write_git_dir(p, sub, PLAIN);
+        assert_eq!(judged(&pointer), own);
+        assert_eq!(judged(&format!("gitdir: ../{sub}/objects\n")), foreign);
+        // The project's own submodules are compared by their pointer.
+        write_git_dir(p, ".git/modules/lib", PLAIN);
+        assert_eq!(judged("gitdir: ../.git/modules/lib\n"), foreign);
+    }
+
+    /// git follows links in a path before it goes up again.
+    #[test]
+    fn pointers_are_resolved_through_links() {
+        let dir = fixture();
+        let p = dir.path();
+        let base = snapshot(p);
+        fs::create_dir_all(p.join("elsewhere/a/b")).expect("dirs");
+        write_git_dir(p, "elsewhere/.git/worktrees/w", PLAIN);
+        std::os::unix::fs::symlink("elsewhere/a", p.join("link")).expect("link");
+        write(p, "new/.git", "gitdir: ../link/../.git/worktrees/w\n");
+        for lines in blocking(&base, p) {
+            assert!(
+                lines.contains(&"worktree-pointer new/.git".to_owned()),
+                "{lines:?}"
+            );
+        }
+        fs::remove_dir_all(p.join("new")).expect("remove");
+        write(p, ".git/worktrees/w/commondir", "../../../link/../.git\n");
+        for lines in blocking(&base, p) {
+            assert!(
+                lines.contains(&"worktree-pointer .git/worktrees/w/commondir".to_owned()),
+                "{lines:?}"
             );
         }
     }

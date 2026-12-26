@@ -197,12 +197,13 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
 or changed nested `.git` entries and worktree pointers outside the known worktrees, for new or changed
 `.git/commondir`, `.git/config.worktree` and `.git/objects/info/alternates` files (a `.git/commondir`
 is a finding even without earlier hashes to compare with), for a changed `config`,
-`config.worktree`, `commondir` or hook in the git directory of the project itself, of a nested
-repository or of a submodule (those of linked worktrees included), for a project folder that has
-become laid out as a repository itself, and greps every git config it finds for keys that execute
-programs (`fsmonitor`, `hooksPath`, `sshCommand`, `pager`, `editor`, `alias`, `filter.`, `textconv`,
-`credential`, `include`). It never runs a repository's own
-git configuration to do so. Findings are recorded on the run as `planted`, logged, and shown on the
+`config.worktree`, `commondir` or hook in the git directory of the project itself, of a linked
+worktree, of a nested repository or of a submodule (those of linked worktrees included), for a
+worktree's git directory that does not lead to the project's own (also without earlier hashes), for a
+project folder that has become laid out as a repository itself, and greps every git config it finds
+for keys that execute programs (`fsmonitor`, `hooksPath`, `sshCommand`, `pager`, `editor`, `alias`,
+`filter.`, `textconv`, `credential`, `include` and the like). It never runs a repository's own git
+configuration to do so. Findings are recorded on the run as `planted`, logged, and shown on the
 Driver tab as `PLANTED <n>` in the warning style.
 
 Nothing is ever reverted automatically. Your files stay as the agent left them.
