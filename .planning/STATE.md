@@ -265,6 +265,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261224-jhh | Fix the 19 verified review findings in src/app.rs (review findings set 03) | 2026-12-25 | 874126c7 | .planning/quick/261224-jhh-fix-the-19-verified-review-findings-in-src-app-rs-review-fin |
 | 261224-jhi | Fix the 15 verified review findings in src (review findings set 04) | 2026-12-25 | 57e43083 | .planning/quick/261224-jhi-fix-the-15-verified-review-findings-in-src-review-findings-s |
 | 261224-jhn | Fix the 15 verified review findings in src/state_reader (review findings set 21) | 2026-12-25 | 383198d8 | .planning/quick/261224-jhn-fix-the-15-verified-review-findings-in-src-state-reader-revi |
+| 261226-1hs | Review findings round 2, set 1: push scan against the pinned remote, planted git files below worktrees, run caps, missing tests | 2026-12-26 | 8f4423c9 | .planning/quick/261226-1hs-review-findings-round-2-set-1-push-scan-against-the-pinned-r |
 
 ## Deferred Items
 
