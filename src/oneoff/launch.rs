@@ -61,7 +61,9 @@ use super::cancel::{
     write_request, Cancel, CancelStep, CutEnd, StopBy, StopKind, StopRecord, StopRequest,
 };
 use super::inbox::{ensure_inbox, pause_outcome_since, InjectionKind, InjectionOutcome};
-use super::land::{git_relevant_planted, landing_in_progress, push_in_progress, track_branch};
+use super::land::{
+    git_relevant_planted, landing_in_progress, push_in_progress, take_land_lock, track_branch,
+};
 use super::merge::{clean_text, MIN_RESOLVER_BUDGET_USD};
 use super::removal::{judge, Authority, Cleared, Subject};
 use super::report::{read_validated, ReportStatus};
@@ -1387,8 +1389,10 @@ pub fn run_detached(opts: &OneoffOptions, config: Option<&Path>) -> Result<Start
                         record: None,
                     };
                     // One that cannot go is an orphan: the scan looks after it.
-                    let _ = judge(&absolute.project, subject, Authority::Proof)
-                        .and_then(Cleared::remove);
+                    if let Ok(_lock) = take_land_lock(&run_dir, &run_id) {
+                        let _ = judge(&absolute.project, subject, Authority::Proof)
+                            .and_then(Cleared::remove);
+                    }
                 }
                 return Err(LauncherError::DaemonExited {
                     code: status.code().unwrap_or(1),

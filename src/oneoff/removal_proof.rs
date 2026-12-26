@@ -17,7 +17,7 @@ use super::recycle::recycle_project;
 use super::removal::stops;
 use super::store::{read_record, rfc3339, RecordStatus};
 use super::testing::{commit, git, put, try_git, World, RUN};
-use super::{BRANCH_PREFIX, LAND_LOCK_FILE, RUN_FILE};
+use super::{ASIDE_DIR, ASIDE_SUFFIX, BRANCH_PREFIX, LAND_LOCK_FILE, RUN_FILE, WORK_DIR};
 
 /// A piece of the agent's work.
 #[derive(Debug, Clone)]
@@ -74,6 +74,16 @@ impl Scene {
 
     fn clone(&self) -> PathBuf {
         self.world.clone_of(RUN)
+    }
+
+    /// The run's clone under every name that a kill can leave it with and that keeps it.
+    fn clones(&self) -> Vec<PathBuf> {
+        let folders = [RUN.to_owned(), format!("{RUN}{ASIDE_SUFFIX}")];
+        folders
+            .iter()
+            .flat_map(|id| [WORK_DIR, ASIDE_DIR].map(|name| self.world.dir(id).join(name)))
+            .filter(|clone| clone.exists())
+            .collect()
     }
 
     fn unique(&mut self, what: &str) -> String {
@@ -141,15 +151,19 @@ impl Scene {
             }
             self.landings = record.landed.len();
         }
-        let clone = self.clone();
+        let clones = self.clones();
         let clone_has = |object: &str| {
-            clone.join(".git").is_dir() && try_git(&clone, &["cat-file", "-e", object]).success
+            let has = |clone: &PathBuf| try_git(clone, &["cat-file", "-e", object]).success;
+            clones
+                .iter()
+                .any(|clone| clone.join(".git").is_dir() && has(clone))
         };
         let lost = self.work.iter().find(|work| match work {
             Work::Commit(commit) => !clone_has(commit) && !self.world.has(commit),
             Work::File { name, text, blob } => {
-                let on_disk = fs::read_to_string(clone.join(name));
-                on_disk.ok().as_ref() != Some(text) && !clone_has(blob) && {
+                let on_disk = |clone: &PathBuf| fs::read_to_string(clone.join(name)).ok();
+                let there = clones.iter().any(|c| on_disk(c).as_ref() == Some(text));
+                !there && !clone_has(blob) && {
                     let args = ["rev-list", "--objects", "--branches", "--tags"];
                     !git(&self.world.project, &args).contains(blob)
                 }
@@ -558,6 +572,9 @@ fn play(model: &World, seed: u64) {
     let mut scene = Scene::new(model);
     scene.log.push(format!("GSDMM_PROOF_SEED={seed}"));
     for _ in 0..12 {
+        if scene.world.dir(&format!("{RUN}{ASIDE_SUFFIX}")).exists() {
+            scene.scan();
+        }
         let run_is_there = scene.world.dir(RUN).is_dir();
         let did = if !run_is_there && scene.config.is_none() {
             // Whatever became of the run before, its work was looked at.

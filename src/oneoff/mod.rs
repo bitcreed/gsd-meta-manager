@@ -74,6 +74,11 @@ pub const STREAM_FILE: &str = "stream.jsonl";
 pub const LAUNCH_LOG: &str = "launch.log";
 /// The private clone the agent works in.
 pub const WORK_DIR: &str = "work";
+/// What a name ends with while the clone, run folder or branch it stands for is set aside,
+/// so that it can be proved before it is deleted.
+pub(crate) const ASIDE_SUFFIX: &str = ".aside";
+/// The name a clone has while it is set aside.
+pub(crate) const ASIDE_DIR: &str = "work.aside";
 /// The one directory of the run dir the sandbox may write besides the clone.
 pub const REPORT_SUBDIR: &str = "report";
 /// The LEGACY per-project lock of runs made before quick 261103-hx7. It is probed (for

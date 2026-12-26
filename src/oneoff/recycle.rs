@@ -8,8 +8,8 @@
 //!
 //! One rule decides about every deletion of a clone, a run folder and a run's branch:
 //! [`super::removal`]. A clone that holds anything the project does not have is kept, and
-//! the user is told why. `pruned` is written to `run.json` before anything is deleted
-//! (I-03), so a record with it set always lands from the tracked branch.
+//! the user is told why. `pruned` is written to `run.json` after the clone was proved and
+//! before anything is deleted, so a record with it set lands from the tracked branch.
 //!
 //! Slimming is an allowlist (I-02): everything not named below is deleted, a symlink as a
 //! link and never followed.
@@ -35,8 +35,9 @@ use super::land::{
 };
 use super::launch::settle_work;
 use super::removal::{
-    finish_clone_removal, finish_run_removals, is_real_dir, judge, remove_host_file, remove_litter,
-    step, Authority, Cleared, Subject, REMOVING_DIR,
+    finish_clone_removal, finish_run_removals, give_branches_back, is_real_dir, judge,
+    remove_host_file, remove_litter, run_branch, step, written_meanwhile, Authority, Cleared,
+    Subject, REMOVING_DIR,
 };
 use super::report::read_validated;
 use super::store::{
@@ -47,9 +48,9 @@ use super::store::{
 };
 use super::stream::spend_of_file;
 use super::{
-    AgentOutcome, INBOX_CLOSED_DIR, INBOX_DIR, INJECTIONS_FILE, KEPT_SUMMARY_FILE, LAND_DIR,
-    LAND_LOCK_FILE, LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, RUN_FILE, RUN_LOCK_FILE, STREAM_FILE,
-    WORK_DIR,
+    AgentOutcome, ASIDE_DIR, INBOX_CLOSED_DIR, INBOX_DIR, INJECTIONS_FILE, KEPT_SUMMARY_FILE,
+    LAND_DIR, LAND_LOCK_FILE, LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, RUN_FILE, RUN_LOCK_FILE,
+    STREAM_FILE, WORK_DIR,
 };
 
 /// How much of `stream.jsonl` a slimmed run keeps (D-A).
@@ -184,15 +185,24 @@ fn slim_report_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether there is a clone in `holder`, also one that could not get its name back after it
+/// was set aside.
+fn has_clone_in(holder: &Path) -> bool {
+    [WORK_DIR, ASIDE_DIR]
+        .iter()
+        .any(|name| fs::symlink_metadata(holder.join(name)).is_ok())
+}
+
 /// Remove the clone of the run folder or attempt dir `holder`, if there is one and it may
 /// go ([`judge`]). Returns whether there was one; `Err` says why it stays.
 fn remove_clone_in(project: &Path, holder: &Path, base: Option<&str>) -> Result<bool, String> {
     let had_rest = finish_clone_removal(holder)
         .map_err(|e| format!("remove {}: {e}", holder.join(REMOVING_DIR).display()))?;
-    if fs::symlink_metadata(holder.join(WORK_DIR)).is_err() {
+    if !has_clone_in(holder) {
         return Ok(had_rest);
     }
     judge(project, Subject::Clone { holder, base }, Authority::Proof)?.remove()?;
+    written_meanwhile(holder)?;
     Ok(true)
 }
 
@@ -216,9 +226,10 @@ fn slim_attempt(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Copy the run's SUMMARY from its clone to `<run-dir>/summary.md` (at most 256 KiB,
-/// 0600, temp file + rename), unless a copy is already there.
-fn keep_summary(view: &OneoffView) -> io::Result<()> {
+/// Copy the run's SUMMARY from its clone, which is at `clone` now, to
+/// `<run-dir>/summary.md` (at most 256 KiB, 0600, temp file + rename), unless a copy is
+/// already there.
+fn keep_summary(view: &OneoffView, clone: &Path) -> io::Result<()> {
     let target = view.run_dir.join(KEPT_SUMMARY_FILE);
     if fs::symlink_metadata(&target).is_ok() {
         return Ok(());
@@ -227,7 +238,7 @@ fn keep_summary(view: &OneoffView) -> io::Result<()> {
         return Ok(());
     };
     // `verified_summary` falls back to the kept copy, which does not exist yet.
-    let Some(source) = verified_summary(&view.run_dir, rel) else {
+    let Some(source) = verified_summary(&view.run_dir, clone, rel) else {
         return Ok(());
     };
     let mut bytes = Vec::new();
@@ -308,9 +319,11 @@ fn note_kept(
     write_record(run_dir, &record).map_err(|e| failed(e.to_string()))
 }
 
-/// Whether slimming keeps the top-level entry `name` of a run dir (I-02).
+/// Whether slimming leaves the top-level entry `name` of a run dir to others (I-02): the
+/// files it keeps, and a clone under any of its names, which only [`super::removal`] deletes.
 fn slim_keeps(run_dir: &Path, name: &str) -> bool {
     match name {
+        WORK_DIR | ASIDE_DIR | REMOVING_DIR => true,
         REPORT_SUBDIR | RUN_FILE | LAND_DIR | LAND_LOCK_FILE | RUN_LOCK_FILE => true,
         INJECTIONS_FILE | KEPT_SUMMARY_FILE | STREAM_FILE | LAUNCH_LOG => {
             fs::symlink_metadata(run_dir.join(name)).is_ok_and(|m| m.file_type().is_file())
@@ -321,11 +334,13 @@ fn slim_keeps(run_dir: &Path, name: &str) -> bool {
 
 /// Whether the run dir holds anything a finished slim would have removed.
 fn has_leftovers(run_dir: &Path) -> bool {
-    fs::read_dir(run_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|entry| !slim_keeps(run_dir, &entry.file_name().to_string_lossy()))
+    has_clone_in(run_dir)
+        || fs::symlink_metadata(run_dir.join(REMOVING_DIR)).is_ok()
+        || fs::read_dir(run_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| !slim_keeps(run_dir, &entry.file_name().to_string_lossy()))
 }
 
 /// [`slim_run`]'s work. The caller holds the run's land lock. `require_landing` demands a
@@ -347,11 +362,15 @@ pub(crate) fn slim_locked(
     }
     let run_dir = &view.run_dir;
 
-    // I-04: the run's clone is deleted only when nothing in it is lost.
+    let failed = |what: &str, e: io::Error| SlimOutcome::Skipped(format!("{what}: {e}"));
+    if let Err(e) = finish_clone_removal(run_dir) {
+        return failed("remove the clone", e);
+    }
+    // The run's clone is deleted only when nothing in it is lost. It is set aside first, and
+    // gets its name back when anything before the deletion fails.
     let base = scan_base(record);
     let holder = run_dir.as_path();
-    let has_clone = fs::symlink_metadata(run_dir.join(WORK_DIR)).is_ok();
-    let cleared = if has_clone {
+    let cleared = if has_clone_in(holder) {
         match judge(project, Subject::Clone { holder, base }, Authority::Proof) {
             Ok(cleared) => Some(cleared),
             Err(why) => return SlimOutcome::Kept(why),
@@ -359,18 +378,24 @@ pub(crate) fn slim_locked(
     } else {
         None
     };
+    let give_up = |cleared: Option<Cleared>, why: String| {
+        SlimOutcome::Skipped(match cleared {
+            Some(cleared) => cleared.keep(why),
+            None => why,
+        })
+    };
 
     // Nothing is derived from the stream after the cut: fold the spend first (T-o2r-10).
     let mut updated = record.clone();
     if updated.spend_usd.is_none() {
         updated.spend_usd = Some(spend_of_file(&run_dir.join(STREAM_FILE)));
     }
-    if has_clone {
-        if let Err(e) = keep_summary(view) {
-            return SlimOutcome::Skipped(format!("could not keep the SUMMARY: {e}"));
+    if let Some(clone) = cleared.as_ref().map(Cleared::path) {
+        if let Err(e) = keep_summary(view, &clone) {
+            return give_up(cleared, format!("could not keep the SUMMARY: {e}"));
         }
     }
-    // I-03: `pruned` first, then the deletions.
+    // I-03: `pruned` first, then the deletion.
     if updated.pruned.is_none() {
         updated.pruned = Some(Pruned {
             at: rfc3339(Utc::now()),
@@ -379,17 +404,19 @@ pub(crate) fn slim_locked(
     }
     updated.kept.clear();
     if let Err(e) = write_record(run_dir, &updated) {
-        return SlimOutcome::Skipped(format!("could not write run.json: {e}"));
+        return give_up(cleared, format!("could not write run.json: {e}"));
     }
 
     let mut notes: Vec<String> = Vec::new();
     let mut kept: Vec<KeptClone> = Vec::new();
-    let failed = |what: &str, e: io::Error| SlimOutcome::Skipped(format!("{what}: {e}"));
-    if let Err(e) = finish_clone_removal(run_dir) {
-        return failed("remove the clone", e);
-    }
-    if let Some(Err(why)) = cleared.map(Cleared::remove) {
-        return SlimOutcome::Skipped(why);
+    if let Some(cleared) = cleared {
+        if let Err(why) = cleared.remove() {
+            return SlimOutcome::Skipped(why);
+        }
+        if let Err(why) = written_meanwhile(holder) {
+            notes.push(format!("kept {}: {why}", run_dir.join(WORK_DIR).display()));
+            kept.push(kept_clone(WORK_DIR, &why));
+        }
     }
     for (file, keep) in [
         (STREAM_FILE, STREAM_KEEP_BYTES),
@@ -708,7 +735,14 @@ pub fn recycle_project(project: &Path) -> RecycleReport {
             .map(|id| format!("{id}: finished its removal")),
     );
     report.warnings.extend(failed);
-    for id in run_ids_newest_first(&project_dir) {
+    let ids = run_ids_newest_first(&project_dir);
+    if !ids.is_empty() {
+        let lock = |dir: &Path, id: &str| try_land_lock(dir, id);
+        report
+            .warnings
+            .extend(give_branches_back(&project, &project_dir, lock));
+    }
+    for id in ids {
         match read_view(&project_dir, &id) {
             Some(view) => tend_run(&project, &project_dir, &view, &mut report),
             None => tend_orphan(&project, &project_dir, &id, &mut report),
@@ -1245,7 +1279,7 @@ fn in_a_branch(project: &Path, commit: &str) -> bool {
 fn age_out(project: &Path, project_dir: &Path, report: &mut RecycleReport) {
     let now = Utc::now();
     // A branch that cannot be read may be there: the record stays.
-    let has_no_branch = |id: &str| matches!(ref_commit(project, &tracked_ref(id)), Ok(None));
+    let has_no_branch = |id: &str| matches!(run_branch(project, id), Ok(None));
     let agings: Vec<Aging> = read_runs_in(project_dir, None)
         .into_iter()
         .filter(|v| v.live == LiveState::Finished)
@@ -1259,7 +1293,7 @@ fn age_out(project: &Path, project_dir: &Path, report: &mut RecycleReport) {
             // git is asked last, and only about a record that could go.
             let clean = past_retention(age_days, rank)
                 && !v.landing
-                && fs::symlink_metadata(v.run_dir.join(WORK_DIR)).is_err()
+                && !has_clone_in(&v.run_dir)
                 && has_no_branch(&id);
             Aging {
                 run_id: id,
