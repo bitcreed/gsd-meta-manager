@@ -3234,6 +3234,80 @@ fn recycle_a_crashed_run_is_finished_tracked_and_slimmed() {
     assert_eq!(git_text(fx.project(), &["rev-parse", "main"]), head);
 }
 
+/// A `sleep` a test started, which ends with it.
+struct Sleeper(std::process::Child);
+
+impl Sleeper {
+    fn in_dir(dir: &Path) -> Sleeper {
+        let mut sleep = Command::new("sleep");
+        Sleeper(sleep.arg("300").current_dir(dir).spawn().unwrap())
+    }
+
+    fn pid(&self) -> String {
+        self.0.id().to_string()
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn discard_changes_nothing_while_the_run_may_still_be_at_work() {
+    for crashed in [true, false] {
+        let fx = fixture();
+        let id = if crashed {
+            crashed_run(&fx).0
+        } else {
+            quick_run(&fx).0
+        };
+        let dir = run_dir(&fx, &id);
+        let record = fs::read(dir.join("run.json")).unwrap();
+        let unit = serde_json::from_slice::<Value>(&record).unwrap()["scope_unit"].clone();
+        let unit = unit.as_str().unwrap().to_owned();
+        let branch = branch_head(fx.project(), &id);
+        assert_eq!(branch.is_some(), !crashed);
+        let refused = |why: &str| {
+            let out = run(&fx, &["land", "discard", ALIAS, &id]);
+            assert_eq!(out.status.code(), Some(1), "{why}: {out:?}");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(said.contains(why), "{why}: {said}");
+            assert!(said.contains("nothing was discarded"), "{said}");
+            assert_eq!(fs::read(dir.join("run.json")).unwrap(), record, "{why}");
+            assert!(dir.join("work/.git").is_dir(), "{why}");
+            assert_eq!(branch_head(fx.project(), &id), branch, "{why}");
+        };
+
+        // The stand-in for systemctl takes a scope for active while this process lives.
+        let of_scope = fx
+            .shims()
+            .join(format!("{}.pid", unit.trim_end_matches(".scope")));
+        let before = fs::read(&of_scope).unwrap();
+        let sleeper = Sleeper::in_dir(fx.scratch.path());
+        fs::write(&of_scope, sleeper.pid()).unwrap();
+        refused(&format!("the run's scope {unit} is still active"));
+        drop(sleeper);
+        fs::write(&of_scope, before).unwrap();
+
+        let systemctl = fx.shims().join("systemctl");
+        let whole = fs::read(&systemctl).unwrap();
+        fs::write(&systemctl, "#!/bin/sh\nexit 1\n").unwrap();
+        refused(&format!("cannot tell whether the run's scope {unit}"));
+        fs::write(&systemctl, whole).unwrap();
+
+        let sleeper = Sleeper::in_dir(&dir.join("work"));
+        refused(&format!("sleep (pid {}) works in", sleeper.pid()));
+        drop(sleeper);
+        let out = run(&fx, &["land", "discard", ALIAS, &id]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(!dir.exists());
+        assert_eq!(branch_head(fx.project(), &id), None);
+    }
+}
+
 #[test]
 fn recycle_an_interrupted_slim_is_finished_by_the_next_scan() {
     let fx = fixture();

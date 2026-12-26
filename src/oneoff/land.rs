@@ -51,8 +51,8 @@ use crate::launcher::push::{
 use super::cancel::StopKind;
 use super::occupants::Run;
 use super::removal::{
-    finish_run_removals, give_names_back, judge, may_ask_git, own_branch, refuse_a_used_branch,
-    remove_host_file, step, Authority, Cleared, Subject,
+    finish_run_removals, give_names_back, judge, may_ask_git, nobody_works_in, own_branch,
+    refuse_a_used_branch, remove_host_file, step, Authority, Cleared, Subject,
 };
 use super::runtime::AgentRuntime;
 use super::store::{
@@ -1931,6 +1931,8 @@ pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
         id: run_id,
         record: view.as_ref().map(|view| &view.record),
     };
+    let in_the_way = |why| format!("{why}; nothing was discarded. Try again once it has ended");
+    nobody_works_in(project, run, &run_dir).map_err(in_the_way)?;
     let subject = Subject::RunDir {
         project_dir: &project_dir,
         run,
