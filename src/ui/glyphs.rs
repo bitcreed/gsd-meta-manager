@@ -343,32 +343,43 @@ mod tests {
     }
 
     /// The production lines of `src` with their 1-based numbers: everything
-    /// before the first `#[cfg(test)] mod`, minus comment lines and trailing
-    /// comments (unless the `//` sits inside a string).
+    /// outside the `#[cfg(test)]` modules, minus comment lines and trailing
+    /// comments (unless the `//` sits inside a string). `mod x;` is two lines; an
+    /// inline module ends at the next line that is only `}` in column zero.
     fn production_lines(src: &str) -> Vec<(usize, &str)> {
         let lines: Vec<&str> = src.lines().collect();
-        let cut = (0..lines.len())
-            .find(|&i| i + 1 < lines.len() && is_cfg_test_mod_decl(lines[i], lines[i + 1]))
-            .unwrap_or(lines.len());
         let mut out = Vec::new();
-        for (idx, raw) in lines[..cut].iter().enumerate() {
+        let mut idx = 0;
+        while idx < lines.len() {
+            if let Some(decl) = lines.get(idx + 1) {
+                if is_cfg_test_mod_decl(lines[idx], decl) {
+                    idx += 2;
+                    if decl.trim_end().ends_with('{') {
+                        let close = lines[idx..].iter().position(|line| *line == "}");
+                        idx = close.map_or(lines.len(), |at| idx + at + 1);
+                    }
+                    continue;
+                }
+            }
+            let raw = lines[idx];
+            idx += 1;
             if raw.trim_start().starts_with("//") {
                 continue;
             }
-            let mut line = *raw;
+            let mut line = raw;
             if let Some(pos) = line.rfind("//") {
                 if !line[pos + 2..].contains('"') {
                     line = &line[..pos];
                 }
             }
-            out.push((idx + 1, line));
+            out.push((idx, line));
         }
         out
     }
 
     /// The `(line, char)` pairs production code draws: `\u{HEX}` escapes and
-    /// literal non-ASCII chars, outside comments and outside the first
-    /// `#[cfg(test)] mod`, minus the Cc and Cf sanitizer data.
+    /// literal non-ASCII chars, outside comments and outside every
+    /// `#[cfg(test)]` module, minus the Cc and Cf sanitizer data.
     fn drawn_codepoints(src: &str) -> Vec<(usize, char)> {
         let category = CodePointMapData::<GeneralCategory>::new();
         let mut out = Vec::new();
@@ -600,6 +611,40 @@ mod tests {
     }
 
     #[test]
+    fn the_scanners_go_on_after_a_test_module() {
+        // Built line by line for the reason given above. U+2717 before `1` is a stray
+        // draw for the flush scan, U+25C6 a stray glyph for the other one.
+        let draw = r#"let _ = "\u{25C6}\u{2717}1";"#;
+        let src = [
+            draw,
+            "#[cfg(test)]",
+            "mod guard;",
+            draw,
+            "#[cfg(test)]",
+            "pub(crate) mod fixtures {",
+            draw,
+            "    }",
+            "}",
+            draw,
+            "#[cfg(test)]",
+            "mod unclosed {",
+            draw,
+        ]
+        .join("\n");
+        let stray: Vec<usize> = drawn_codepoints(&src)
+            .into_iter()
+            .filter(|(_, c)| *c == '\u{25C6}')
+            .map(|(line, _)| line)
+            .collect();
+        assert_eq!(stray, [1, 4, 10]);
+        let flush: Vec<usize> = flush_draws(&src)
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect();
+        assert_eq!(flush, [1, 4, 10]);
+    }
+
+    #[test]
     fn glyphs_defined_outside_ui_are_registry_glyphs() {
         assert_eq!(crate::agents::unmerged::GLYPH_UNMERGED, INCREMENT);
         assert_eq!(
@@ -609,6 +654,10 @@ mod tests {
         assert_eq!(
             crate::state_reader::git_ops::GRAPH_MERGE.to_string(),
             CIRCLE_OPEN
+        );
+        assert_eq!(
+            crate::state_reader::config_secrets::MASKED_SECRET,
+            format!("{} (set)", BULLET_OPERATOR.repeat(8))
         );
     }
 

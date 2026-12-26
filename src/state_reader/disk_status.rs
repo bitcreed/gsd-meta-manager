@@ -2,7 +2,7 @@ use super::owner_items::markdown::split_table_row;
 use super::phase_identity::{
     bracket_dir_token, bracket_key, custom_fold, is_custom_shaped, IdentityConfig, IdentityContext,
 };
-use super::phase_num::{PhaseIdConvention, PhaseNum};
+use super::phase_num::{letter_phase_key, PhaseIdConvention, PhaseNum};
 use super::plan_waves;
 use super::roadmap_md::{parse_roadmap_phases, parse_shipped_phases, RoadmapPhase};
 use std::cell::OnceCell;
@@ -2061,7 +2061,8 @@ fn plan_id_order(a: &str, b: &str) -> std::cmp::Ordering {
 /// lookup is therefore the legacy matcher, and this predicate is its primary
 /// pass only. The #2528 bare-integer fallback is a SET rule and lives in
 /// [`select_phase_dir`]. A phase that does not parse (`AB-29`, `12A`) uses the
-/// legacy body here too.
+/// legacy body here too, where a letter id is compared by its key, as gsd-core
+/// does: `04A-x` and `4a-x` are both phase `4A` ([`letter_phase_key`]).
 ///
 /// Measured against the installed oracle (1.20.1, 2026-11-05): a bare `3` with
 /// a lone `03-02-beta` reads that directory; `14-2026-photos` is phase `14`;
@@ -2100,6 +2101,9 @@ fn phase_dir_matches(dir_name: &str, phase_number: &str, convention: PhaseIdConv
         };
         candidates.push(canonical);
         candidates.push(padded);
+    } else if let Some(key) = letter_phase_key(phase_number) {
+        let head = dir_name.split('-').next().unwrap_or_default();
+        return letter_phase_key(head) == Some(key);
     }
     candidates
         .iter()
@@ -5698,6 +5702,51 @@ actuals:
                 want,
                 "{dirs:?} ~ {query}"
             );
+        }
+    }
+
+    #[test]
+    fn a_padded_letter_directory_is_its_phase() {
+        let legacy = PhaseIdConvention::Legacy;
+        for (dir, phase) in [
+            ("04A-demo", "4A"),
+            ("4a-demo", "4A"),
+            ("4A-demo", "04a"),
+            ("04A", "4A"),
+            ("04A.1-demo", "4A.1"),
+        ] {
+            assert!(phase_dir_matches(dir, phase, legacy), "{dir} ~ {phase}");
+        }
+        for dir in ["04B-x", "4AB-x", "04A.1-x", "4-x", "4", "x"] {
+            assert!(!phase_dir_matches(dir, "4A", legacy), "{dir}");
+        }
+    }
+
+    #[test]
+    fn a_coded_directory_has_the_status_of_its_phase() {
+        let tmp = tempdir().unwrap();
+        let planning = tmp.path().join(".planning");
+        let write = |rel: &str, text: &str| {
+            let path = planning.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("config.json", r#"{"project_code":"XR"}"#);
+        write(
+            "ROADMAP.md",
+            "# Roadmap\n\n### Phase 3: Demo\n\n**Goal**: a\n\n### Phase 4A: Letter\n\n**Goal**: b\n",
+        );
+        write("STATE.md", "---\nstatus: in_progress\n---\n");
+        write("phases/XR-03-demo/03-01-PLAN.md", "# plan\n");
+        write("phases/XR-04A-demo/04A-01-PLAN.md", "# plan\n");
+        assert_eq!(
+            find_phase_dir(&planning, "4A"),
+            Some(planning.join("phases/XR-04A-demo"))
+        );
+        let state = crate::state_reader::parse_project_state(&planning);
+        for phase in ["3", "4A"] {
+            let disk = state.disk_status_for(phase).expect("a disk status");
+            assert_eq!(disk.status, DiskStatus::Planned, "{phase}");
         }
     }
 

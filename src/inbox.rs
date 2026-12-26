@@ -283,7 +283,7 @@ pub fn build_document(entries: &[ProjectEntry], filters: &Filters, fold_days: u3
             })
         })
         .collect();
-    let stale = stale_totals(triaged.iter().flatten());
+    let stale: StaleTotals = triaged.iter().map(stale_totals).sum();
     let read = || entries.iter().filter(|entry| entry.error.is_none());
     let sum =
         |count: fn(&OwnerDigest) -> usize| read().map(|entry| count(&entry.digest)).sum::<usize>();
@@ -1000,16 +1000,6 @@ struct LaneRow<'a> {
     entry: TriageEntry,
 }
 
-/// A single group as an entry of its own, for the sections that are not merged.
-fn lone_entry(group: &OwnerGroup) -> TriageEntry {
-    TriageEntry {
-        group: group.clone(),
-        parts: vec![group.clone()],
-        indices: Vec::new(),
-        folded: false,
-    }
-}
-
 /// `inbox --lane L` over several projects (Phase 38, D-05, D-06): the totals line,
 /// the legacy sections of the selected lanes with one collapsed line per phase, the
 /// `--include` sections as collapsed lines, then the fold lines (`Stale:` counting
@@ -1020,22 +1010,21 @@ pub fn render_lanes(entries: &[ProjectEntry], filters: &Filters, fold_days: u32)
     let mut out = vec![totals_line(entries)];
 
     let mut rows: Vec<LaneRow> = Vec::new();
-    let mut folded: Vec<TriageEntry> = Vec::new();
+    let mut stale: Vec<StaleTotals> = Vec::new();
     for project in &read {
-        for entry in triage_entries(&project.digest, fold_days) {
-            if !is_owner_row(&entry.group) || !filters.lists_group(&entry.group) {
-                continue;
-            }
-            if entry.folded {
-                folded.push(entry);
-            } else {
-                rows.push(LaneRow {
+        let mut listed = triage_entries(&project.digest, fold_days);
+        listed.retain(|entry| is_owner_row(&entry.group) && filters.lists_group(&entry.group));
+        stale.push(stale_totals(&listed));
+        rows.extend(
+            listed
+                .into_iter()
+                .filter(|entry| !entry.folded)
+                .map(|entry| LaneRow {
                     project,
                     alias: alias_of(project),
                     entry,
-                });
-            }
-        }
+                }),
+        );
     }
     let location = |a: &LaneRow, b: &LaneRow| {
         (
@@ -1110,7 +1099,7 @@ pub fn render_lanes(entries: &[ProjectEntry], filters: &Filters, fold_days: u32)
             extra.push(LaneRow {
                 project,
                 alias: alias_of(project),
-                entry: lone_entry(group),
+                entry: TriageEntry::lone(group.clone()),
             });
         }
     }
@@ -1157,7 +1146,7 @@ pub fn render_lanes(entries: &[ProjectEntry], filters: &Filters, fold_days: u32)
         }
     }
 
-    let stale = stale_totals(folded.iter());
+    let stale: StaleTotals = stale.into_iter().sum();
     let folds = fold_lines(&read, filters, Some((&stale, fold_days)));
     if !folds.is_empty() {
         out.push(String::new());
@@ -1420,7 +1409,7 @@ fn collapsed_of_in(
         phrase.push("\u{2192} closes phase".to_owned());
     }
     if entry.is_merged() {
-        phrase.push(plural(entry.parts.len(), "file", "files"));
+        phrase.push(plural(entry.parts().len(), "file", "files"));
     }
     let labels = label_counts(&group.items, group.lane).text();
     if !labels.is_empty() {
@@ -1567,7 +1556,7 @@ pub(crate) fn entry_line(
     if entry.is_merged() {
         tail.push_str(&format!(
             " \u{b7} {}",
-            plural(entry.parts.len(), "file", "files")
+            plural(entry.parts().len(), "file", "files")
         ));
     }
     let labels = label_counts(&entry.group.items, entry.group.lane).text();
@@ -1588,7 +1577,7 @@ pub(crate) fn entry_checklist(
     entry: &TriageEntry,
 ) -> Vec<String> {
     let mut out = vec![format!("  {}", entry_line(alias, convention, entry))];
-    for part in &entry.parts {
+    for part in entry.parts() {
         if entry.is_merged() {
             let name = part.file.rsplit('/').next().unwrap_or(&part.file);
             out.push(format!("    file {}", terminal_capped(name)));
@@ -1734,7 +1723,7 @@ pub fn render_digest(entries: &[ProjectEntry], fold_days: u32) -> String {
         block.extend(collapsed_block(&rows));
         block
     };
-    let stale = stale_totals(triaged.iter().flat_map(|(_, list)| list.iter()));
+    let stale: StaleTotals = triaged.iter().map(|(_, list)| stale_totals(list)).sum();
     let mut folds = fold_lines(&read, &Filters::default(), Some((&stale, fold_days)));
     let failed: Vec<String> = entries
         .iter()
@@ -2230,6 +2219,26 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("test 1"), "{text}");
+    }
+
+    #[test]
+    fn the_same_stale_phase_in_two_projects_is_two_phases() {
+        // Work in two lanes, so that neither the entries (4) nor the phase numbers (1)
+        // give the right count.
+        let old = || {
+            let stale = |lane| fresh(group(lane), "3", Some(200));
+            vec![stale(Lane::Test), stale(Lane::Fix)]
+        };
+        let fleet = [named("alpha", old()), named("beta", old())];
+        let filters = Filters::default();
+        for text in [
+            render_digest(&fleet, 90),
+            render_lanes(&fleet, &filters, 90),
+        ] {
+            assert!(text.contains("in 2 phases older than 90 d"), "{text}");
+        }
+        let document = build_document(&fleet, &filters, 90);
+        assert_eq!(document["summary"]["stale_folded"]["entries"], 2);
     }
 
     #[test]

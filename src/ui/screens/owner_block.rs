@@ -607,7 +607,7 @@ fn current_order_key(src: &RowSrc) -> (u8, u8, u8) {
 /// The key of the row `entry` is drawn as: the BLOCKED aggregate, a merged row's
 /// `GroupKey::entry`, or the one group's own identity.
 pub(crate) fn entry_key(entry: &TriageEntry) -> GroupKey {
-    let first = &entry.parts[0];
+    let first = &entry.parts()[0];
     if first.lane == Lane::Blocked {
         GroupKey::aggregate(first)
     } else if entry.is_merged() {
@@ -657,7 +657,7 @@ pub(crate) fn inbox_sources(digest: &OwnerDigest, fold_days: u32) -> (Vec<RowSrc
                 }
                 let siblings: Vec<&OwnerGroup> = blocked_entries
                     .iter()
-                    .flat_map(|e| e.parts.iter())
+                    .flat_map(|e| e.parts().iter())
                     .collect();
                 let mut merged = group.clone();
                 merged.items = siblings
@@ -684,10 +684,10 @@ pub(crate) fn inbox_sources(digest: &OwnerDigest, fold_days: u32) -> (Vec<RowSrc
                     merged: None,
                     files: entry.files().iter().map(|f| (*f).to_owned()).collect(),
                     key: entry_key(entry),
-                    parts: entry.parts.clone(),
+                    parts: entry.parts().to_vec(),
                 });
             } else {
-                half.push(RowSrc::single(&entry.parts[0]));
+                half.push(RowSrc::single(group));
             }
         }
         half.sort_by_key(current_order_key);
@@ -757,7 +757,8 @@ pub(crate) fn files_for(digest: &OwnerDigest, key: &GroupKey) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Archived plus acknowledged totals behind the Old debt fold (matches the CLI).
+/// The archived lanes summed, behind the Old debt fold (matches the CLI).
+/// Acknowledged groups are not in it.
 fn old_debt_total(digest: &OwnerDigest) -> usize {
     digest.archived.total()
 }
@@ -2787,6 +2788,27 @@ mod tests {
                 .unwrap(),
         );
         assert!(fold.contains("Acknowledged (1 file)"), "{fold}");
+    }
+
+    #[test]
+    fn old_debt_without_items_can_be_opened() {
+        use crate::state_reader::owner_items::read_owner_digest;
+        let tmp = tempfile::tempdir().unwrap();
+        let planning = tmp.path().join(".planning");
+        let dir = planning.join("milestones/v0.9-phases/01-x");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Frontmatter that never ends: the report cannot be read.
+        std::fs::write(dir.join("01-VERIFICATION.md"), "---\nstatus: gaps_found\n").unwrap();
+        let state = crate::state_reader::parse_project_state(&planning);
+        let digest = read_owner_digest(&planning, &state, chrono::Utc::now(), 30);
+        assert_eq!(selectable_folds(&digest), [Fold::OldDebt]);
+        let mut view = OwnerBlockState::default();
+        view.open_folds.insert(Fold::OldDebt);
+        let model = block_model("s", "m", &digest, &view, 120);
+        let fold = text(model.fold_line.as_ref().expect("a fold line"));
+        assert!(fold.contains("Old debt (1)"), "{fold}");
+        let lines = lines_of(&model);
+        assert!(lines.iter().any(|l| l.contains("ph 01")), "{lines:#?}");
     }
 
     #[test]

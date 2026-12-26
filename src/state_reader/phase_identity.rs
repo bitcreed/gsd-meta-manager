@@ -396,7 +396,7 @@ fn numeric_scope_phase(head: &str, convention: PhaseIdConvention) -> Option<Stri
 
 /// Leading zeros stripped as text, never through an integer parse, so a digit
 /// run of any length neither wraps nor panics. An all-zero run is `0`.
-fn depad(digits: &str) -> &str {
+pub(crate) fn depad(digits: &str) -> &str {
     let stripped = digits.trim_start_matches('0');
     if stripped.is_empty() {
         "0"
@@ -1289,7 +1289,10 @@ impl IdentityContext {
     /// - **Legacy** (and a custom project's non-custom names): exactly the token
     ///   `owner_items::scan::dir_token` returns, `^(\d+[A-Z]?(?:\.\d+)*)`, as
     ///   written (`07.1-alpha` is `07.1`, `03-01-alpha` is `03`), and `None` for a
-    ///   name with no leading digit.
+    ///   name with no leading digit. The configured project code is stripped first,
+    ///   in either letter case (`XR-03-demo` is `03`); any other prefix is part of
+    ///   the name (`AB-29-x` is `None`). A custom project strips nothing here:
+    ///   there the code names a directory whose id nobody declared.
     /// - **Milestone-prefixed**: the whole `M-NN` token upstream's
     ///   `extractPhaseToken` reads (`03-01-alpha` is `03-01`, `03-alpha` is `03`,
     ///   `14-2026-photos` is `14`: a continuation of three or more digits is a slug
@@ -1327,7 +1330,13 @@ impl IdentityContext {
                     .starts_with(|c: char| c.is_ascii_digit())
                     .then_some(token)
             }
-            PhaseIdConvention::Legacy | PhaseIdConvention::Bracket => legacy_dir_token(dir_name),
+            PhaseIdConvention::Legacy | PhaseIdConvention::Bracket => {
+                legacy_dir_token(if self.is_custom() {
+                    dir_name
+                } else {
+                    self.strip_code_prefix(dir_name)
+                })
+            }
         }
     }
 
@@ -2421,6 +2430,32 @@ mod tests {
         ] {
             assert_eq!(ctx.dir_phase_id(dir).as_deref(), expected, "{dir}");
         }
+    }
+
+    #[test]
+    fn a_legacy_directory_reads_past_the_configured_project_code_only() {
+        let coded = IdentityContext {
+            config: IdentityConfig {
+                project_code: Some("XR".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (dir, expected) in [
+            ("XR-03-demo", Some("03")),
+            ("xr-03-demo", Some("03")),
+            ("XR-12A.1-x", Some("12A.1")),
+            ("03-demo", Some("03")),
+            ("XR-demo", None),
+            ("AB-29-x", None),
+        ] {
+            assert_eq!(coded.dir_phase_id(dir).as_deref(), expected, "{dir}");
+        }
+        let custom = IdentityContext {
+            config: custom_config(Some("CCM")),
+            ..Default::default()
+        };
+        assert_eq!(custom.dir_phase_id("CCM-2024-x"), None);
     }
 
     #[test]

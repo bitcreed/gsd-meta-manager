@@ -1028,6 +1028,16 @@ mod tests {
     }
 
     #[test]
+    fn a_coded_archive_dir_is_its_phase() {
+        let (_td, archive) = archive_project(
+            r#"{"project_code":"XR"}"#,
+            "",
+            &[("XR-01-setup", None), ("ZZ-02-other", None)],
+        );
+        assert_eq!(labels(&archive), ["Phase 01: Setup"]);
+    }
+
+    #[test]
     fn a_bracket_archive_dir_lists_under_its_display_form() {
         let (_td, archive) = archive_project(
             r#"{"phase_id_convention":"bracket","project_code":"GSD"}"#,

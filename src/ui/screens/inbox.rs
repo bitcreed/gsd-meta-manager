@@ -31,9 +31,7 @@ use super::settle_pending;
 use super::settle_popup::SettleStopScreen;
 use super::{AppContext, Screen, ScreenAction};
 use crate::inbox::phase_key;
-use crate::state_reader::owner_items::{
-    is_owner_row, stale_totals, triage_entries, Lane, StaleTotals,
-};
+use crate::state_reader::owner_items::{stale_totals, triage_entries, Lane, StaleTotals};
 use crate::ui::glyphs;
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -244,35 +242,60 @@ fn alias_progress(ctx: &AppContext, alias: &str) -> (u32, u32) {
         .unwrap_or((0, 0))
 }
 
-/// Every current row of every registered project that has a digest, unsorted.
+/// Every current row, unsorted.
+#[cfg(test)]
+pub(crate) fn inbox_rows(ctx: &AppContext) -> Vec<InboxRow> {
+    inbox_halves(ctx).0
+}
+
+/// The current rows and the rows of the Stale fold, of every registered project that
+/// has a digest, both unsorted. Together, because building either one triages every
+/// project's digest.
 ///
 /// Built from [`owner_block::inbox_sources`] (the triage model the CLI uses): a
 /// same-phase UAT and VERIFICATION pair is one row (D-08) and a phase older than
-/// `preferences.owner.fold_days` is left to the Stale fold (D-09). A project with no digest yet (or whose folder is gone) has no
-/// rows: absent data is not clean data, and the loading copy is 37-04's.
-pub(crate) fn inbox_rows(ctx: &AppContext) -> Vec<InboxRow> {
+/// `preferences.owner.fold_days` is in the Stale fold (D-09). A project with no digest
+/// yet (or whose folder is gone) has no rows: absent data is not clean data.
+fn inbox_halves(ctx: &AppContext) -> (Vec<InboxRow>, Vec<InboxRow>) {
     let fold_days = ctx.config.preferences.owner_fold_days();
     let mut aliases: Vec<&String> = ctx.config.projects.keys().collect();
     aliases.sort();
     let mut rows = Vec::new();
+    let mut stale = Vec::new();
     for alias in aliases {
         let Some(digest) = ctx.owner_digest(alias) else {
             continue;
         };
         let progress = alias_progress(ctx, alias);
         let phases_open = digest.closes_after.phases_open.len();
-        for src in owner_block::inbox_sources(digest, fold_days).0 {
-            rows.push(InboxRow {
-                alias: alias.clone(),
-                section: Section::of(&src),
-                src,
-                progress,
-                phases_open,
-                fold: None,
-            });
-        }
+        let (current, folded) = owner_block::inbox_sources(digest, fold_days);
+        rows.extend(current.into_iter().map(|src| InboxRow {
+            alias: alias.clone(),
+            section: Section::of(&src),
+            src,
+            progress,
+            phases_open,
+            fold: None,
+        }));
+        stale.extend(
+            folded
+                .into_iter()
+                .map(|src| fold_row(alias, src, Fold::Stale)),
+        );
     }
-    rows
+    (rows, stale)
+}
+
+/// The row of `src` in the open `fold`.
+fn fold_row(alias: &str, src: RowSrc, fold: Fold) -> InboxRow {
+    InboxRow {
+        alias: alias.to_owned(),
+        section: Section::of(&src),
+        src,
+        progress: (0, 0),
+        phases_open: 0,
+        fold: Some(fold),
+    }
 }
 
 /// Oldest first, a row with no age after every row with one.
@@ -331,42 +354,31 @@ fn row_order(a: &InboxRow, b: &InboxRow) -> Ordering {
         .then_with(|| a.src.key.scope_label.cmp(&b.src.key.scope_label))
 }
 
-/// The rows the screen lists, sorted and filtered: BLOCKED is not shown by
-/// default (D-03).
+/// The rows the screen lists, sorted and filtered.
+#[cfg(test)]
 pub(crate) fn visible_rows(ctx: &AppContext) -> Vec<InboxRow> {
-    let mut rows = inbox_rows(ctx);
+    listed_rows(ctx, inbox_halves(ctx).0)
+}
+
+/// The current `rows` as the screen lists them, sorted and filtered: BLOCKED is not
+/// shown by default (D-03).
+fn listed_rows(ctx: &AppContext, mut rows: Vec<InboxRow>) -> Vec<InboxRow> {
     sort_groups(&mut rows);
     let filter = ctx.inbox_view.filter;
     rows.retain(|row| filter.shows(row.section));
     rows
 }
 
-/// The folds the fold line offers, in line order (D-02, D-19): Old debt and
-/// Acknowledged when they have content, Triage when todos were counted or could
-/// not be read (it is a stop so a refusal can reach it, but it never opens).
+/// The folds the fold line offers now ([`FoldTotals::folds`]).
 pub(crate) fn fleet_folds(ctx: &AppContext) -> Vec<Fold> {
-    let t = fold_totals(ctx);
-    let mut folds = Vec::new();
-    if t.old_debt > 0 {
-        folds.push(Fold::OldDebt);
-    }
-    if t.stale.entries > 0 {
-        folds.push(Fold::Stale);
-    }
-    if t.acknowledged > 0 {
-        folds.push(Fold::Acknowledged);
-    }
-    if t.todos > 0 || t.todos_unreadable > 0 {
-        folds.push(Fold::Todos);
-    }
-    folds
+    fold_totals(ctx).folds()
 }
 
-/// The rows an open `fold` lists over every project that has a digest: Old debt
-/// by milestone (rank, then label) with each project's lane order inside, the
-/// Acknowledged rows by project. Triage lists nothing.
+/// The rows an open Old debt or Acknowledged `fold` lists over every project that has
+/// a digest: Old debt by milestone (rank, then label) with each project's lane order
+/// inside, the Acknowledged rows by project. Triage lists nothing, and the Stale rows
+/// come from [`inbox_halves`].
 fn fold_rows(ctx: &AppContext, fold: Fold) -> Vec<InboxRow> {
-    let fold_days = ctx.config.preferences.owner_fold_days();
     let mut aliases: Vec<&String> = ctx.config.projects.keys().collect();
     aliases.sort();
     let mut rows = Vec::new();
@@ -376,24 +388,10 @@ fn fold_rows(ctx: &AppContext, fold: Fold) -> Vec<InboxRow> {
         };
         let sources = match fold {
             Fold::OldDebt => owner_block::old_debt_sources(digest),
-            Fold::Stale => owner_block::inbox_sources(digest, fold_days).1,
             Fold::Acknowledged => owner_block::acknowledged_sources(digest),
-            Fold::Todos => Vec::new(),
+            Fold::Stale | Fold::Todos => Vec::new(),
         };
-        let progress = (0, 0);
-        for src in sources {
-            rows.push(InboxRow {
-                alias: alias.clone(),
-                section: Section::of(&src),
-                src,
-                progress,
-                phases_open: 0,
-                fold: Some(fold),
-            });
-        }
-    }
-    if fold == Fold::Stale {
-        sort_groups(&mut rows);
+        rows.extend(sources.into_iter().map(|src| fold_row(alias, src, fold)));
     }
     if fold == Fold::OldDebt {
         // Stable: the alias and lane order inside one milestone label survives.
@@ -410,12 +408,26 @@ fn fold_rows(ctx: &AppContext, fold: Fold) -> Vec<InboxRow> {
 /// Every cursor stop that is a group row, in body order: the listed current rows,
 /// then the rows of the open folds (D-02).
 pub(crate) fn stop_rows(ctx: &AppContext) -> Vec<InboxRow> {
-    let mut rows = visible_rows(ctx);
-    let folds = fleet_folds(ctx);
-    for fold in [Fold::OldDebt, Fold::Stale, Fold::Acknowledged] {
-        if ctx.inbox_view.open_folds.contains(&fold) && folds.contains(&fold) {
-            rows.extend(fold_rows(ctx, fold));
-        }
+    stop_rows_of(ctx, inbox_halves(ctx), &fleet_folds(ctx))
+}
+
+/// [`stop_rows`] from the two halves of [`inbox_halves`] and the offered `folds`.
+fn stop_rows_of(
+    ctx: &AppContext,
+    (current, mut stale): (Vec<InboxRow>, Vec<InboxRow>),
+    folds: &[Fold],
+) -> Vec<InboxRow> {
+    let open = |fold| ctx.inbox_view.open_folds.contains(&fold) && folds.contains(&fold);
+    let mut rows = listed_rows(ctx, current);
+    if open(Fold::OldDebt) {
+        rows.extend(fold_rows(ctx, Fold::OldDebt));
+    }
+    if open(Fold::Stale) {
+        sort_groups(&mut stale);
+        rows.extend(stale);
+    }
+    if open(Fold::Acknowledged) {
+        rows.extend(fold_rows(ctx, Fold::Acknowledged));
     }
     rows
 }
@@ -425,7 +437,11 @@ pub(crate) fn stop_rows(ctx: &AppContext) -> Vec<InboxRow> {
 /// identity falls to the row that took its index, else the one before (D-10); no
 /// cursor yet is the first stop. `None` when there is no stop at all.
 pub(crate) fn cursor_pos(ctx: &AppContext, rows: &[InboxRow]) -> Option<usize> {
-    let has_fold = !fleet_folds(ctx).is_empty();
+    cursor_pos_of(ctx, rows, !fleet_folds(ctx).is_empty())
+}
+
+/// [`cursor_pos`], told whether a fold is offered.
+fn cursor_pos_of(ctx: &AppContext, rows: &[InboxRow], has_fold: bool) -> Option<usize> {
     let count = rows.len() + usize::from(has_fold);
     if count == 0 {
         return None;
@@ -478,7 +494,11 @@ fn set_cursor(ctx: &mut AppContext, rows: &[InboxRow], to: usize) {
 /// The fold the sub-cursor rests on: the stored one when it is still offered,
 /// else the first.
 fn sub_cursor(ctx: &AppContext) -> Option<Fold> {
-    let folds = fleet_folds(ctx);
+    sub_cursor_of(ctx, &fleet_folds(ctx))
+}
+
+/// [`sub_cursor`] over the offered `folds`.
+fn sub_cursor_of(ctx: &AppContext, folds: &[Fold]) -> Option<Fold> {
     ctx.inbox_view
         .fold_cursor
         .filter(|fold| folds.contains(fold))
@@ -489,8 +509,9 @@ fn sub_cursor(ctx: &AppContext) -> Option<Fold> {
 /// lists any more leaves the set (even one a filter or a closed fold hides now,
 /// which stays expanded while it exists); a fold with no content is closed.
 fn prune_view(ctx: &mut AppContext) {
-    let mut live: HashSet<InboxKey> = inbox_rows(ctx).iter().map(InboxRow::key).collect();
-    for fold in [Fold::OldDebt, Fold::Stale, Fold::Acknowledged] {
+    let (current, stale) = inbox_halves(ctx);
+    let mut live: HashSet<InboxKey> = current.iter().chain(&stale).map(InboxRow::key).collect();
+    for fold in [Fold::OldDebt, Fold::Acknowledged] {
         live.extend(fold_rows(ctx, fold).iter().map(InboxRow::key));
     }
     ctx.inbox_view.expanded.retain(|key| live.contains(key));
@@ -1447,18 +1468,31 @@ fn empty_copy(ctx: &AppContext) -> String {
     }
 }
 
-/// The footer: the status message while one is live, else the hints of the row
-/// the cursor rests on (quick 261119-f5b): only keys that act on it, from the
-/// shared row action model, cut to `width` by its fit order. With no stop at all
-/// (an empty inbox) only `[Esc]` and `[?]` remain.
+/// [`footer_line_at`] for the view as it is now.
+#[cfg(test)]
 fn footer_line(ctx: &AppContext, width: usize) -> Line<'static> {
+    let (rows, folds) = (stop_rows(ctx), fleet_folds(ctx));
+    let cursor = cursor_pos(ctx, &rows);
+    footer_line_at(ctx, width, &rows, &folds, cursor)
+}
+
+/// The footer: the status message while one is live, else the hints of the row
+/// the cursor rests on: only keys that act on it, from the shared row action model,
+/// cut to `width` by its fit order. With no stop at all (an empty inbox) only `[Esc]`
+/// and `[?]` remain. `rows`, `folds` and `cursor` are the frame's.
+fn footer_line_at(
+    ctx: &AppContext,
+    width: usize,
+    rows: &[InboxRow],
+    folds: &[Fold],
+    cursor: Option<usize>,
+) -> Line<'static> {
     if let Some((message, _)) = &ctx.status_message {
         // The status line is composed from authored copy and project text in one
         // string, so the escape happens here, at the consumer (as on the dashboard).
         return Line::from(Span::raw(fit_cells(&shown(message), width)));
     }
-    let rows = stop_rows(ctx);
-    let Some(at) = cursor_pos(ctx, &rows) else {
+    let Some(at) = cursor else {
         return Line::from(vec![
             Span::raw("  "),
             Span::styled("[Esc]", Style::default().add_modifier(Modifier::BOLD)),
@@ -1469,7 +1503,7 @@ fn footer_line(ctx: &AppContext, width: usize) -> Line<'static> {
     };
     let Some(row) = rows.get(at) else {
         // The fold line.
-        let fold = sub_cursor(ctx);
+        let fold = sub_cursor_of(ctx, folds);
         let open = fold.is_some_and(|fold| ctx.inbox_view.open_folds.contains(&fold));
         let enter = match fold {
             Some(Fold::Todos) | None => Enter::Nothing,
@@ -1527,6 +1561,7 @@ struct FoldTotals {
 fn fold_totals(ctx: &AppContext) -> FoldTotals {
     let fold_days = ctx.config.preferences.owner_fold_days();
     let mut totals = FoldTotals::default();
+    let mut stale = Vec::new();
     for alias in ctx.config.projects.keys() {
         let Some(digest) = ctx.owner_digest(alias) else {
             continue;
@@ -1535,49 +1570,51 @@ fn fold_totals(ctx: &AppContext) -> FoldTotals {
         totals.old_debt += old;
         totals.old_projects += usize::from(old > 0);
         totals.old_unit_items |= digest.archived.decide > 0;
-        let stale = stale_totals(
-            triage_entries(digest, fold_days)
-                .iter()
-                .filter(|entry| is_owner_row(&entry.group)),
-        );
-        totals.stale.entries += stale.entries;
-        totals.stale.items += stale.items;
-        totals.stale.non_check |= stale.non_check;
+        stale.push(stale_totals(&triage_entries(digest, fold_days)));
         totals.acknowledged += owner_block::acknowledged_files(digest);
         totals.todos += digest.hidden.todos;
         totals.todo_projects += usize::from(digest.hidden.todos > 0);
         totals.todos_unreadable += usize::from(digest.hidden.todos_unreadable);
     }
+    totals.stale = stale.into_iter().sum();
     totals
 }
 
 impl FoldTotals {
-    fn is_empty(&self) -> bool {
-        self.old_debt == 0
-            && self.stale.entries == 0
-            && self.acknowledged == 0
-            && self.todos == 0
-            && self.todos_unreadable == 0
+    /// The folds with content, in line order (D-02, D-19): Triage when todos were
+    /// counted or could not be read (it is a stop so a refusal can reach it, but it
+    /// never opens). Empty means there is no fold line.
+    fn folds(&self) -> Vec<Fold> {
+        [
+            (Fold::OldDebt, self.old_debt > 0),
+            (Fold::Stale, self.stale.entries > 0),
+            (Fold::Acknowledged, self.acknowledged > 0),
+            (Fold::Todos, self.todos > 0 || self.todos_unreadable > 0),
+        ]
+        .into_iter()
+        .filter_map(|(fold, offered)| offered.then_some(fold))
+        .collect()
     }
+}
+
+/// [`fold_line_at`] without the cursor.
+#[cfg(test)]
+fn fold_line(ctx: &AppContext, width: usize) -> Option<Line<'static>> {
+    fold_line_at(ctx, width, &fold_totals(ctx), None)
 }
 
 /// The pinned fold line (UI-SPEC "Fold-line ladder"): the first of three rungs
 /// that fits, folds without content omitted, then `fit_cells` on the shortest.
-/// `None` when no fold has content. An open fold's marker is the down triangle.
-#[cfg(test)]
-fn fold_line(ctx: &AppContext, width: usize) -> Option<Line<'static>> {
-    fold_line_at(ctx, width, None)
-}
-
-/// [`fold_line`], and when the cursor rests on it (`cursor` is the sub-cursor's
-/// fold) the `>` gutter and the sub-cursor's fold in Cyan + BOLD.
+/// `None` when no fold has content. An open fold's marker is the down triangle. When
+/// the cursor rests on the line (`cursor` is the sub-cursor's fold) it has the `>`
+/// gutter and the sub-cursor's fold is Cyan + BOLD.
 fn fold_line_at(
     ctx: &AppContext,
     width: usize,
+    t: &FoldTotals,
     cursor: Option<Option<Fold>>,
 ) -> Option<Line<'static>> {
-    let t = fold_totals(ctx);
-    if t.is_empty() {
+    if t.folds().is_empty() {
         return None;
     }
     let plural = crate::inbox::plural;
@@ -1719,6 +1756,24 @@ pub struct InboxScreen {
     anchor: Cell<Option<Rect>>,
 }
 
+/// What a frame draws from the digests. `render` computes it once and every part
+/// reads it from here: building it copies every project's groups.
+struct Drawn {
+    totals: FoldTotals,
+    folds: Vec<Fold>,
+    /// The cursor stops ([`stop_rows`]).
+    rows: Vec<InboxRow>,
+    /// [`cursor_pos`] over `rows`.
+    cursor: Option<usize>,
+}
+
+impl Drawn {
+    /// The row under the cursor; `None` on the fold line and without a stop.
+    fn cursor_row(&self) -> Option<&InboxRow> {
+        self.cursor.and_then(|at| self.rows.get(at))
+    }
+}
+
 /// The rows under the body.
 #[derive(Clone)]
 struct Pinned {
@@ -1733,17 +1788,24 @@ struct Pinned {
 
 impl InboxScreen {
     /// The open action menu, on top of everything else (drawn last).
-    fn render_menu(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
+    fn render_menu(&self, frame: &mut Frame, area: Rect, ctx: &AppContext, drawn: &Drawn) {
         let actions = self
             .menu
             .borrow()
             .as_ref()
-            .and_then(|menu| Self::menu_actions(menu, ctx));
+            .and_then(|menu| Self::menu_actions_on(menu, ctx, drawn.cursor_row()));
         owner_row_actions::render_open_menu(frame, area, self.anchor.get(), &self.menu, actions);
     }
 
     /// The rule row, the pinned fold line and the footer under the body.
-    fn render_pinned(&self, frame: &mut Frame, ctx: &AppContext, pinned: Pinned, width: usize) {
+    fn render_pinned(
+        &self,
+        frame: &mut Frame,
+        ctx: &AppContext,
+        pinned: Pinned,
+        drawn: &Drawn,
+        width: usize,
+    ) {
         if pinned.rule.height > 0 {
             let mut spans = Vec::new();
             let mut rule_w = width;
@@ -1756,12 +1818,21 @@ impl InboxScreen {
             }
             frame.render_widget(Paragraph::new(Line::from(spans)), pinned.rule);
         }
-        let cursor = pinned.on_fold.then(|| sub_cursor(ctx));
-        if let (Some(fold), true) = (fold_line_at(ctx, width, cursor), pinned.fold.height > 0) {
-            frame.render_widget(Paragraph::new(fold), pinned.fold);
+        if pinned.fold.height > 0 {
+            let cursor = pinned.on_fold.then(|| sub_cursor_of(ctx, &drawn.folds));
+            if let Some(fold) = fold_line_at(ctx, width, &drawn.totals, cursor) {
+                frame.render_widget(Paragraph::new(fold), pinned.fold);
+            }
         }
-        let footer =
-            super::error_footer(ctx).unwrap_or_else(|| Paragraph::new(footer_line(ctx, width)));
+        let footer = super::error_footer(ctx).unwrap_or_else(|| {
+            Paragraph::new(footer_line_at(
+                ctx,
+                width,
+                &drawn.rows,
+                &drawn.folds,
+                drawn.cursor,
+            ))
+        });
         frame.render_widget(footer, pinned.footer);
     }
 
@@ -1778,7 +1849,17 @@ impl InboxScreen {
     /// cursor left it (a refresh dropped it, I-9): the menu is then dropped.
     fn menu_actions(menu: &ActionMenu, ctx: &AppContext) -> Option<Vec<RowAction>> {
         let rows = stop_rows(ctx);
-        let row = cursor_pos(ctx, &rows).and_then(|at| rows.get(at))?;
+        let row = cursor_pos(ctx, &rows).and_then(|at| rows.get(at));
+        Self::menu_actions_on(menu, ctx, row)
+    }
+
+    /// [`Self::menu_actions`] with the `row` under the cursor.
+    fn menu_actions_on(
+        menu: &ActionMenu,
+        ctx: &AppContext,
+        row: Option<&InboxRow>,
+    ) -> Option<Vec<RowAction>> {
+        let row = row?;
         if row.alias != menu.alias || row.src.key != menu.key {
             return None;
         }
@@ -2422,9 +2503,11 @@ impl Screen for InboxScreen {
         let width = usize::from(area.width);
         self.width.set(width);
         self.anchor.set(None);
+        let totals = fold_totals(ctx);
+        let folds = totals.folds();
         let spacer = u16::from(area.height >= 7);
         // The spacer goes first on a short screen, then the fold line (UI-SPEC).
-        let fold_height = u16::from(area.height >= 6 && !fold_totals(ctx).is_empty());
+        let fold_height = u16::from(area.height >= 6 && !folds.is_empty());
         let [header, _, body, rule, fold, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(spacer),
@@ -2439,8 +2522,21 @@ impl Screen for InboxScreen {
             header,
         );
 
-        let rows = stop_rows(ctx);
-        let cursor = cursor_pos(ctx, &rows);
+        let halves = inbox_halves(ctx);
+        // The grid counts every current row, also one the lane filter hides.
+        let mut every: Vec<Cells> = halves
+            .0
+            .iter()
+            .filter_map(|row| cells_of(ctx, row))
+            .collect();
+        let rows = stop_rows_of(ctx, halves, &folds);
+        let drawn = Drawn {
+            cursor: cursor_pos_of(ctx, &rows, !folds.is_empty()),
+            totals,
+            folds,
+            rows,
+        };
+        let (rows, cursor) = (&drawn.rows, drawn.cursor);
         let on_fold = cursor.is_some_and(|at| at >= rows.len());
         let ghosts = ghost_rows(ctx);
         if rows.is_empty() && ghosts.is_empty() {
@@ -2459,15 +2555,15 @@ impl Screen for InboxScreen {
                 on_fold,
                 hint: None,
             };
-            self.render_pinned(frame, ctx, pinned, width);
-            self.render_menu(frame, area, ctx);
+            self.render_pinned(frame, ctx, pinned, &drawn, width);
+            self.render_menu(frame, area, ctx, &drawn);
             return;
         }
-        let mut every: Vec<Cells> = inbox_rows(ctx)
-            .iter()
-            .chain(rows.iter().filter(|row| row.fold.is_some()))
-            .filter_map(|row| cells_of(ctx, row))
-            .collect();
+        every.extend(
+            rows.iter()
+                .filter(|row| row.fold.is_some())
+                .filter_map(|row| cells_of(ctx, row)),
+        );
         // The grid ignores lingering rows so nothing reflows when one goes; with no
         // other row to size it they size it themselves.
         if every.is_empty() {
@@ -2475,13 +2571,13 @@ impl Screen for InboxScreen {
         }
         every.shrink_to_fit();
         let grid = grid_for_inbox(&every, width);
-        let plan = full_plan_with(ctx, &rows, &ghosts, width);
+        let plan = full_plan_with(ctx, rows, &ghosts, width);
         let height = usize::from(body.height);
         self.viewport.set(height);
         let offset = match cursor.filter(|at| *at < rows.len()) {
             Some(at) => {
                 let offset = scroll_for(ctx.inbox_view.offset, &plan, at, height);
-                scroll_to_item(offset, ctx, &plan, &rows, at, width, height)
+                scroll_to_item(offset, ctx, &plan, rows, at, width, height)
             }
             None => ctx
                 .inbox_view
@@ -2561,8 +2657,8 @@ impl Screen for InboxScreen {
             on_fold,
             hint,
         };
-        self.render_pinned(frame, ctx, pinned, width);
-        self.render_menu(frame, area, ctx);
+        self.render_pinned(frame, ctx, pinned, &drawn, width);
+        self.render_menu(frame, area, ctx, &drawn);
     }
 
     fn shows_error(&self) -> bool {
@@ -5651,6 +5747,30 @@ mod tests {
             !fleet_folds(&wide).contains(&Fold::Stale),
             "no stale entry, no Stale fold"
         );
+    }
+
+    #[test]
+    fn a_frame_triages_each_project_twice() {
+        use crate::state_reader::owner_items::TRIAGE_CALLS;
+        let calls = |projects: usize| {
+            let aliases: Vec<String> = (0..projects).map(|n| format!("p{n:02}")).collect();
+            let aliases: Vec<&str> = aliases.iter().map(String::as_str).collect();
+            let mut ctx = ctx_with_aliases(&aliases);
+            for alias in &aliases {
+                let groups = vec![
+                    test_group("1", "alpha", 1, false, 5, false),
+                    test_group("2", "beta", 1, false, 200, true),
+                ];
+                owe(&mut ctx, alias, digest(groups));
+            }
+            ctx.inbox_view.open_folds.insert(Fold::Stale);
+            let before = TRIAGE_CALLS.with(Cell::get);
+            let text = render_inbox_text(&ctx, 120, 40);
+            assert!(text.iter().any(|l| l.contains("beta")), "the open fold");
+            TRIAGE_CALLS.with(Cell::get) - before
+        };
+        // The difference leaves out what the selected row costs.
+        assert_eq!(calls(10) - calls(5), 2 * 5);
     }
 
     #[test]

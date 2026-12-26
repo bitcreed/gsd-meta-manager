@@ -15,7 +15,7 @@
 //!   next: those that close a phase first, then the fewest checks, then the newest.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{gate, Kind, Lane, OwnerDigest, OwnerGroup, Scope};
 use crate::state_reader::phase_num::{phase_key, same_phase};
@@ -37,25 +37,54 @@ pub fn is_owner_row(group: &OwnerGroup) -> bool {
 /// One entry the owner reads: a single group, or the merge of several (D-08).
 #[derive(Debug, Clone)]
 pub struct TriageEntry {
-    /// The entry as one group: a clone of the only part, or the synthetic merge.
+    /// The entry as one group: the only part itself, or the synthetic merge.
     pub group: OwnerGroup,
-    /// The digest groups the entry stands for, in digest order.
-    pub parts: Vec<OwnerGroup>,
-    /// The positions of `parts` in `digest.groups`.
+    /// The groups of a merge, in digest order; empty for a single group, which is
+    /// held once, in `group`. Read through [`Self::parts`].
+    merged: Vec<OwnerGroup>,
+    /// The positions of the parts in `digest.groups`.
     pub indices: Vec<usize>,
     /// Older than `fold_days` (D-09).
     pub folded: bool,
 }
 
 impl TriageEntry {
+    /// `group` as an entry of its own, outside any digest: no `indices`, not folded.
+    pub fn lone(group: OwnerGroup) -> Self {
+        Self {
+            group,
+            merged: Vec::new(),
+            indices: Vec::new(),
+            folded: false,
+        }
+    }
+
+    /// The digest groups the entry stands for, in digest order: never empty.
+    pub fn parts(&self) -> &[OwnerGroup] {
+        if self.merged.is_empty() {
+            std::slice::from_ref(&self.group)
+        } else {
+            &self.merged
+        }
+    }
+
+    /// [`Self::parts`], owned.
+    pub fn into_parts(self) -> Vec<OwnerGroup> {
+        if self.merged.is_empty() {
+            vec![self.group]
+        } else {
+            self.merged
+        }
+    }
+
     /// The file of every part, in part order.
     pub fn files(&self) -> Vec<&str> {
-        self.parts.iter().map(|part| part.file.as_str()).collect()
+        self.parts().iter().map(|part| part.file.as_str()).collect()
     }
 
     /// Whether the entry stands for more than one group.
     pub fn is_merged(&self) -> bool {
-        self.parts.len() > 1
+        self.merged.len() > 1
     }
 }
 
@@ -63,12 +92,9 @@ fn mergeable(group: &OwnerGroup) -> bool {
     is_owner_row(group) && matches!(group.kind, Kind::Uat | Kind::Verification)
 }
 
-/// The entry group of a merge (D-08).
+/// The entry group of a merge of two or more groups (D-08).
 fn merged_group(parts: &[OwnerGroup]) -> OwnerGroup {
     let mut group = parts[0].clone();
-    if parts.len() == 1 {
-        return group;
-    }
     group.counts.checks = parts.iter().map(|p| p.counts.checks).sum();
     group.counts.failed = parts.iter().map(|p| p.counts.failed).sum();
     group.counts.gaps = parts.iter().map(|p| p.counts.gaps).sum();
@@ -99,10 +125,19 @@ fn merged_group(parts: &[OwnerGroup]) -> OwnerGroup {
     group
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread called [`triage_entries`]: it copies every group, so a
+    /// frame may do it only a fixed number of times per project.
+    pub(crate) static TRIAGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The digest's groups as entries: same-phase merge (D-08), then the stale fold
 /// (D-09). Every group belongs to exactly one entry; entries keep the digest order
 /// of their first group.
 pub fn triage_entries(digest: &OwnerDigest, fold_days: u32) -> Vec<TriageEntry> {
+    #[cfg(test)]
+    TRIAGE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let mut slots: Vec<Vec<usize>> = Vec::new();
     let mut by_key: HashMap<(Option<String>, String, u8), usize> = HashMap::new();
     for (index, group) in digest.groups.iter().enumerate() {
@@ -123,18 +158,23 @@ pub fn triage_entries(digest: &OwnerDigest, fold_days: u32) -> Vec<TriageEntry> 
     slots
         .into_iter()
         .map(|indices| {
-            let parts: Vec<OwnerGroup> = indices
-                .iter()
-                .map(|&index| digest.groups[index].clone())
-                .collect();
-            let group = merged_group(&parts);
+            let (group, merged) = match indices.as_slice() {
+                [only] => (digest.groups[*only].clone(), Vec::new()),
+                _ => {
+                    let parts: Vec<OwnerGroup> = indices
+                        .iter()
+                        .map(|&index| digest.groups[index].clone())
+                        .collect();
+                    (merged_group(&parts), parts)
+                }
+            };
             let folded = is_owner_row(&group)
                 && group
                     .age_days
                     .is_some_and(|days| days > i64::from(fold_days));
             TriageEntry {
                 group,
-                parts,
+                merged,
                 indices,
                 folded,
             }
@@ -145,23 +185,42 @@ pub fn triage_entries(digest: &OwnerDigest, fold_days: u32) -> Vec<TriageEntry> 
 /// What the folded entries hold.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StaleTotals {
+    /// Phases with stale UAT or VERIFICATION work, each once over its lanes, plus
+    /// every other entry.
     pub entries: usize,
+    /// The work items of the entries; a file that cannot be read is one.
     pub items: usize,
     /// A folded entry is not a UAT or VERIFICATION one, so its count is not checks.
     pub non_check: bool,
 }
 
-/// The totals of the folded entries among `entries`.
+/// The totals of the folded entries among `entries`, which belong to **one project**:
+/// two projects can both have a phase 3, so several projects are summed.
 pub fn stale_totals<'a>(entries: impl IntoIterator<Item = &'a TriageEntry>) -> StaleTotals {
     let mut totals = StaleTotals::default();
+    let mut phases: HashSet<(Option<&str>, String)> = HashSet::new();
     for entry in entries.into_iter().filter(|entry| entry.folded) {
-        totals.entries += 1;
-        totals.items += entry.group.counts.checks;
-        if !matches!(entry.group.kind, Kind::Uat | Kind::Verification) {
+        let group = &entry.group;
+        totals.items += gate::lane_items(group);
+        if matches!(group.kind, Kind::Uat | Kind::Verification) {
+            phases.insert((group.workstream.as_deref(), phase_key(&group.phase)));
+        } else {
+            totals.entries += 1;
             totals.non_check = true;
         }
     }
+    totals.entries += phases.len();
     totals
+}
+
+impl std::iter::Sum for StaleTotals {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::default(), |sum, one| Self {
+            entries: sum.entries + one.entries,
+            items: sum.items + one.items,
+            non_check: sum.non_check || one.non_check,
+        })
+    }
 }
 
 /// Whether the entry ranks among the ones that close a phase.
@@ -191,7 +250,7 @@ fn age_key(age: Option<i64>) -> (bool, i64) {
 }
 
 fn first_file(entry: &TriageEntry) -> &str {
-    entry.parts.first().map_or("", |part| part.file.as_str())
+    entry.parts().first().map_or("", |part| part.file.as_str())
 }
 
 fn rank(a: &NextAction, b: &NextAction) -> Ordering {
@@ -365,7 +424,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         let entry = &entries[0];
         assert_eq!(entry.group.counts.checks, 3);
-        assert_eq!(entry.parts.len(), 2);
+        assert_eq!(entry.parts().len(), 2);
         assert_eq!(entry.indices, [0, 1]);
         assert_eq!(entry.group.age_days, Some(4));
         assert!(entry.group.stale, "the stale flag of the newest part");
@@ -476,6 +535,47 @@ mod tests {
             Some(200),
         )]);
         assert!(stale_totals(&triage_entries(&d, 90)).non_check);
+    }
+
+    #[test]
+    fn a_single_group_is_the_only_part_of_its_entry() {
+        let one = group(Lane::Test, Kind::Uat, None, "1", 2);
+        let entry = triage_entries(&digest(vec![one.clone()]), 90).remove(0);
+        assert_eq!(entry.parts(), std::slice::from_ref(&one));
+        assert_eq!(entry.files(), [one.file.as_str()]);
+        assert!(!entry.is_merged());
+        assert_eq!(entry.into_parts(), [one]);
+    }
+
+    #[test]
+    fn a_stale_phase_counts_once_over_its_lanes() {
+        let old = |lane, kind, ws, phase| aged(group(lane, kind, ws, phase, 1), Some(200));
+        let entries = |groups| stale_totals(&triage_entries(&digest(groups), 90)).entries;
+        let mut groups = vec![
+            old(Lane::Test, Kind::Uat, None, "7"),
+            old(Lane::Fix, Kind::Verification, None, "07"),
+        ];
+        assert_eq!(entries(groups.clone()), 1);
+        groups.push(old(Lane::Test, Kind::Uat, Some("market"), "7"));
+        assert_eq!(
+            entries(groups.clone()),
+            2,
+            "a workstream has its own phases"
+        );
+        groups.push(old(Lane::Decide, Kind::Debug, None, ""));
+        groups.push(old(Lane::Decide, Kind::Debug, None, ""));
+        assert_eq!(entries(groups), 4, "each debug session is one");
+    }
+
+    #[test]
+    fn a_stale_file_that_cannot_be_read_counts_as_one_check() {
+        let mut broken = aged(
+            group(Lane::Fix, Kind::Verification, None, "1", 0),
+            Some(200),
+        );
+        broken.counts.unreadable = 1;
+        let totals = stale_totals(&triage_entries(&digest(vec![broken]), 90));
+        assert_eq!((totals.items, totals.entries), (1, 1));
     }
 
     fn actions(projects: &[(&str, Vec<OwnerGroup>)], limit: usize) -> Vec<(String, String)> {

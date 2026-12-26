@@ -26,9 +26,12 @@
 //! **Otherwise pure numeric.** A letter-prefixed id (`M-2`, `AB-29`) or one
 //! with a trailing letter (`4a`) does not parse — it has no defined place in a
 //! numeric order, and every caller already treats "no number" as "abstain",
-//! never as 0.
+//! never as 0. Identity is wider than order: [`phase_key`] gives the spellings
+//! of one letter id (`4A`, `04A`, `04a`) one key.
 
 use std::fmt;
+
+use super::phase_identity::depad;
 
 /// Which text a ROADMAP / directory scanner reads as a phase id. It decides
 /// what counts as an id, never identity: [`PhaseNum`] is convention-free.
@@ -172,13 +175,40 @@ impl fmt::Display for PhaseNum {
     }
 }
 
+/// The one key of a letter-suffixed phase id: digits, one letter, then decimals.
+/// Leading zeros are dropped and the letter is upper case (`04a` → `4A`); the
+/// decimals stay as written, because gsd-core does not match `04A.01` to `4A.1`.
+/// `None` for any other text. Scans bytes: [`phase_key`] runs on the render path.
+pub(crate) fn letter_phase_key(id: &str) -> Option<String> {
+    let id = id.trim();
+    let digits_end = id.bytes().take_while(u8::is_ascii_digit).count();
+    let letter = *id.as_bytes().get(digits_end)?;
+    if digits_end == 0 || !letter.is_ascii_alphabetic() {
+        return None;
+    }
+    let decimals = &id[digits_end + 1..];
+    let well_formed = decimals.is_empty()
+        || decimals.strip_prefix('.').is_some_and(|tail| {
+            tail.split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        });
+    well_formed.then(|| {
+        format!(
+            "{}{}{decimals}",
+            depad(&id[..digits_end]),
+            char::from(letter.to_ascii_uppercase())
+        )
+    })
+}
+
 /// The identity key two spellings of one phase share: the canonical
 /// [`PhaseNum`] spelling when the id is numeric (`07.1` → `7.1`, `05` → `5`),
-/// the raw trimmed text otherwise (`M-2` stays `M-2`).
+/// [`letter_phase_key`] when it has a letter suffix (`04a` → `4A`), the raw
+/// trimmed text otherwise (`M-2` stays `M-2`). The key of a key is itself.
 pub fn phase_key(id: &str) -> String {
     match PhaseNum::parse(id) {
         Some(n) => n.to_string(),
-        None => id.trim().to_string(),
+        None => letter_phase_key(id).unwrap_or_else(|| id.trim().to_string()),
     }
 }
 
@@ -248,6 +278,33 @@ mod tests {
             assert_eq!(PhaseNum::parse(bad), None, "{bad:?}");
         }
         assert_eq!(phase_key("M-2"), "M-2");
+    }
+
+    #[test]
+    fn a_letter_id_has_one_key() {
+        for (spellings, key) in [
+            (&["4A", "04A", "04a", "4a", " 4A "][..], "4A"),
+            (&["12a", "12A"], "12A"),
+            (&["04A.1", "4A.1", "4a.1"], "4A.1"),
+            (&["00b"], "0B"),
+        ] {
+            for id in spellings {
+                assert_eq!(phase_key(id), key, "{id:?}");
+                assert_eq!(phase_key(key), key, "the key of a key");
+            }
+        }
+        let ids = ["4A", "4", "4B", "4A.1", "4A.01"];
+        for (i, a) in ids.iter().enumerate() {
+            for b in &ids[i + 1..] {
+                assert!(!same_phase(a, b), "{a} and {b}");
+            }
+        }
+        for text in [
+            "4AB", "A4", "4A.", "4A-1", "3-01a", "M-2", "4A..1", "4é", "",
+        ] {
+            assert_eq!(phase_key(text), text);
+            assert_eq!(letter_phase_key(text), None, "{text:?}");
+        }
     }
 
     #[test]

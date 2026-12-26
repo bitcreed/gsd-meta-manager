@@ -310,11 +310,11 @@ Schema version 1:
 | `summary.fix_debug` | integer | open debug investigations (root-scoped, not counted as phases) |
 | `summary.blocked` | integer | checks waiting on a device, server, build or third party |
 | `summary.closeable_phases` | integer | phases whose only open work is checks to run |
-| `summary.archived` | object | open checks of archived milestones, by lane |
+| `summary.archived` | object | open checks of archived milestones, by lane; in `fix` and `decide` a file that lists nothing still counts as one |
 | `summary.archived.test` | integer | archived checks waiting to be run |
 | `summary.archived.blocked` | integer | archived checks that are blocked |
-| `summary.archived.fix` | integer | archived checks that failed |
-| `summary.archived.decide` | integer | archived open CONTEXT questions |
+| `summary.archived.fix` | integer | archived checks that failed; a file that cannot be read, or a failed report without entries, counts as one |
+| `summary.archived.decide` | integer | archived open CONTEXT questions; a CONTEXT file that cannot be read counts as one |
 | `summary.deferred` | integer | items in `deferred-items.md` files |
 | `summary.acknowledged_files` | integer | files hidden because the owner acknowledged them: UAT and VERIFICATION files, debug sessions and CONTEXT files |
 | `summary.planned_questions` | integer | CONTEXT open questions of phases that already have plans; counted, never listed |
@@ -330,8 +330,8 @@ Schema version 1:
 | `summary.next_actions[].command` | string | the command that handles the entry |
 | `summary.next_actions[].age_days` | integer or null | days since the entry's file was updated |
 | `summary.stale_folded` | object | work the digest folds into its `Stale:` line because it is older than `preferences.owner.fold_days`; still counted in every other total |
-| `summary.stale_folded.entries` | integer | folded phases (a UAT and VERIFICATION pair of one phase is one) |
-| `summary.stale_folded.items` | integer | checks in the folded phases |
+| `summary.stale_folded.entries` | integer | folded phases, each once per project and workstream over all its lanes; any other folded entry (a debug session, a handoff, a CONTEXT file) counts as one |
+| `summary.stale_folded.items` | integer | checks in the folded entries; a file that cannot be read counts as one |
 | `projects` | array | registry order, or the order named |
 | `projects[].target` | string or null | the name you passed (escaped); null when listing the registry |
 | `projects[].alias` | string or null | registry alias (escaped) |

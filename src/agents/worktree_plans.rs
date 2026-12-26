@@ -34,17 +34,16 @@ use super::worktree_phases::split_dir_marked;
 use super::worktrees;
 use crate::state_reader::disk_status::{infer_disk_status, DiskInference};
 use crate::state_reader::phase_identity::IdentityContext;
-use crate::state_reader::phase_num::{phase_key, PhaseNum};
+use crate::state_reader::phase_num::phase_key;
 use crate::text::Untrusted;
 
 /// One phase whose plans only a linked worktree holds, with that worktree's
 /// own disk inference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreePlans {
-    /// The phase key of the directory's id: the `phase_key` of a numeric id
-    /// (`15`, `11.1`), the declared id of a custom phase (`AUTH`), the qualified
-    /// key of a bracket one (`GSD.02-05`); reader generated, never third-party
-    /// text.
+    /// The `phase_key` of the directory's id (`15`, `11.1`, `4A`); a declared
+    /// custom id (`AUTH`) and a qualified bracket key (`GSD.02-05`) are their own
+    /// key. Reader generated, never third-party text.
     pub key: String,
     /// The holder worktree's root.
     pub worktree: PathBuf,
@@ -196,11 +195,7 @@ pub fn detect_in(
 
     let mut out = Vec::new();
     for (_, id, mut candidates) in by_key {
-        let key = if PhaseNum::parse(&id).is_some() {
-            phase_key(&id)
-        } else {
-            id
-        };
+        let key = phase_key(&id);
         // `live` is path-sorted and the sort is stable, so equal mtimes keep
         // ascending path order.
         candidates.sort_by(|a, b| {
@@ -344,6 +339,17 @@ mod tests {
         touch(&wt, ".planning/phases/11.1-c/11.1-01-PLAN.md");
         let found = detect(&core(&main, &[&wt]), &main);
         assert_eq!(keys(&found), ["9", "11.1", "15"]);
+    }
+
+    #[test]
+    fn a_declared_letter_id_is_stored_under_the_key_it_is_looked_up_by() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        let wt = tmp.path().join("wt");
+        project(&main, CUSTOM, "### Phase 4a: Letter\n");
+        touch(&wt, ".planning/phases/4a-letter/4a-01-PLAN.md");
+        let found = detect(&core(&main, &[&wt]), &main);
+        assert_eq!(keys(&found), [phase_key("4a")]);
     }
 
     #[test]

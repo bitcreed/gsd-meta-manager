@@ -716,19 +716,20 @@ pub fn ack_target_for(
 /// token, else the **whole directory name**, never the identity). So a numeric group
 /// keeps its token, a milestone-prefixed `03-01-alpha` is `03`, a custom
 /// `CCM-AUTH-login` and a bracket `GSD.02-05-real-work` are their directory names;
-/// `AUTH` and `GSD.02-05` find no directory. Re-validated with
+/// `AUTH` and `GSD.02-05` find no directory. `XR-03-demo`, with a project code, is
+/// its directory name as well: `03` would name a `03-…` directory beside it.
+/// Re-validated with
 /// [`is_phase_argument`]; `Err` carries the value to name in the refusal. Two
 /// directories can share a token, which [`phase_dir_is_unique`] refuses.
 fn ack_phase_token(state: &ProjectState, group: &OwnerGroup) -> Result<String, String> {
     if !is_phase_argument(&group.phase) {
         return Err(group.phase.clone());
     }
-    if is_command_token(&group.phase) {
-        return Ok(group.phase.clone());
-    }
     let identity = &scope_state(state, group.workstream.as_deref()).identity;
-    let recognized =
-        identity.is_custom() || identity.is_bracket() || PhaseNum::parse(&group.phase).is_some();
+    let recognized = identity.is_custom()
+        || identity.is_bracket()
+        || is_command_token(&group.phase)
+        || PhaseNum::parse(&group.phase).is_some();
     // `<root>/<tree>/<dir>/<file>`: the directory is the file's parent.
     let dir = group.file.rsplit('/').nth(1).unwrap_or_default();
     let token = dir_token(dir);
@@ -893,7 +894,7 @@ pub(crate) fn copy_entry_text(
 ) -> Result<(String, usize), String> {
     finish_copy_text(
         crate::inbox::entry_checklist(alias, convention, entry),
-        &list_command(&entry.parts),
+        &list_command(entry.parts()),
     )
 }
 
@@ -2127,6 +2128,19 @@ mod tests {
             ".planning/phases/03-01-alpha/HUMAN-UAT.md",
         );
         assert_eq!(phase_arg(&prefixed, &m), "03");
+        // A project code: the directory name, so that a `03-…` directory beside it
+        // is never the one that is marked.
+        let coded = with(PhaseIdConvention::Legacy, PhaseNaming::Sequential);
+        for (phase, dir, want) in [
+            ("03", "XR-03-demo", "XR-03-demo"),
+            ("04A", "XR-04A-demo", "XR-04A-demo"),
+            ("03", "03-demo", "03"),
+            ("04A", "04A-demo", "04A"),
+        ] {
+            let file = format!(".planning/phases/{dir}/{phase}-UAT.md");
+            let group = ack_group(Kind::Uat, phase, &file);
+            assert_eq!(phase_arg(&coded, &group), want, "{dir}");
+        }
         // Nothing unsafe becomes a flag value, in the phase or in the directory name.
         let digest = OwnerDigest::default();
         for (state, group) in [

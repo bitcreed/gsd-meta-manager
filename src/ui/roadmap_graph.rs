@@ -2413,6 +2413,20 @@ mod tests {
     }
 
     #[test]
+    fn list_letter_ids_match_in_either_case_and_padding() {
+        let model = plain(&[
+            ("7A", "", &[], F),
+            ("12A", "", &["07A"], F),
+            ("13", "", &["12a"], F),
+            ("14", "", &["12B"], F),
+        ]);
+        assert_eq!(ids(&model, &facts(&model, "12A").needs), vec!["7A"]);
+        assert_eq!(ids(&model, &facts(&model, "13").needs), vec!["12A"]);
+        assert_eq!(facts(&model, "13").status, PhaseStatus::Blocked);
+        assert_eq!(facts(&model, "14").external, vec!["12B".to_string()]);
+    }
+
+    #[test]
     fn list_padded_and_decimal_ids_match() {
         let model = plain(&[
             ("6", "", &[], F),

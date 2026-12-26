@@ -310,7 +310,7 @@ impl WorkstreamState {
 ///
 /// The `/` cannot occur in a directory name and is never part of a numeric
 /// phase id, so a scoped key is never mistaken for a bare one — nor changed by
-/// a second trip through [`phase_key`], which leaves a non-numeric id as it is.
+/// a second trip through [`phase_key`], which leaves such a text as it is.
 pub fn scoped_phase_key(workstream: Option<&str>, number: &str) -> String {
     let key = super::phase_num::phase_key(number);
     match workstream {

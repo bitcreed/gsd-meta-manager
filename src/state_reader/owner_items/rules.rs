@@ -31,7 +31,7 @@ use super::{
     OpenScan, Origin, OwnerDigest, OwnerGap, OwnerGroup, OwnerItem, RunCommand, RunVerb, Scope,
     AUTOPAUSE_PENDING_RESULT, CONTINUE_HERE_RESULT,
 };
-use crate::state_reader::disk_status::{DiskStatus, VerificationStatus};
+use crate::state_reader::disk_status::{strip_project_code_prefix, DiskStatus, VerificationStatus};
 use crate::state_reader::phase_num::{phase_key, same_phase, PhaseNum};
 use crate::state_reader::session_handoffs::{KeyedHandoff, AUTOPAUSE_PENDING_TTL_MINUTES};
 use crate::state_reader::ProjectState;
@@ -301,10 +301,12 @@ fn owner_item(item: &AuditItem, id: String) -> OwnerItem {
     }
 }
 
-/// The directory name after its token: `alpha` for `01-alpha`.
+/// The directory name after its token: `alpha` for `01-alpha`, and for
+/// `XR-01-alpha` with its project code.
 fn slug_after_token(phase_dir: &str, phase: &str) -> String {
     phase_dir
         .strip_prefix(phase)
+        .or_else(|| strip_project_code_prefix(phase_dir).strip_prefix(phase))
         .unwrap_or(phase_dir)
         .trim_start_matches(['-', '_'])
         .to_owned()
@@ -438,8 +440,16 @@ fn uat_entries<'a>(file: &'a AuditFile, ids: &mut Ids) -> Vec<Entry<'a>> {
     entries
 }
 
-/// The roadmap name and number of a file's phase.
+/// The roadmap name and number of a file's phase. An archived phase is named after its
+/// own directory: phase numbers can restart per milestone, so the roadmap's phase of the
+/// same number may be another one.
 fn phase_labels(state: &ProjectState, file: &AuditFile) -> (String, String) {
+    if matches!(file.scope, Scope::Archived { .. }) {
+        return (
+            slug_after_token(&file.phase_dir, &file.phase),
+            file.phase.clone(),
+        );
+    }
     let roadmap_phase = scope_state(state, file.workstream.as_deref()).roadmap_phase(&file.phase);
     (
         roadmap_phase.map_or_else(
@@ -1288,16 +1298,17 @@ pub(super) fn build_digest_with(
     };
     let (superseded, supersedes) = supersession(&files);
     for (at, file) in files.iter().enumerate() {
+        if superseded[at] {
+            // R2: the UAT lists these checks; counting them twice is the bug. An
+            // acknowledged file is no exception: it counts only as superseded.
+            digest.superseded += file.items.len();
+            continue;
+        }
         // R4: an acknowledged file counts once in `hidden.acknowledged_files` and in no
         // other tally. Its groups are still built, flagged, so a request to include
         // acknowledged work can list them; the default listing and every count skip them.
         if file.acknowledged {
             digest.hidden.acknowledged_files += 1;
-        }
-        if superseded[at] {
-            // R2: the UAT lists these checks; counting them twice is the bug.
-            digest.superseded += file.items.len();
-            continue;
         }
         let labels = phase_labels(state, file);
         let group_ctx = GroupContext {
@@ -1363,8 +1374,12 @@ pub(super) fn build_digest_with(
             }
             (Scope::Archived { .. }, Lane::Test) => digest.archived.test += group.items.len(),
             (Scope::Archived { .. }, Lane::Blocked) => digest.archived.blocked += group.items.len(),
-            (Scope::Archived { .. }, Lane::Fix) => digest.archived.fix += group.items.len(),
-            (Scope::Archived { .. }, Lane::Decide) => digest.archived.decide += group.items.len(),
+            (Scope::Archived { .. }, Lane::Fix) => {
+                digest.archived.fix += super::gate::lane_items(group);
+            }
+            (Scope::Archived { .. }, Lane::Decide) => {
+                digest.archived.decide += super::gate::lane_items(group);
+            }
             _ => {}
         }
     }
@@ -1625,6 +1640,67 @@ mod tests {
     }
 
     #[test]
+    fn an_archived_phase_is_named_after_its_own_directory() {
+        let current = file(vec![row("1", "pending", Category::Pending)]);
+        let mut old = current.clone();
+        old.rel_path = ".planning/milestones/v0.9-phases/01-x/01-UAT.md".to_owned();
+        old.phase_dir = "01-x".to_owned();
+        old.scope = Scope::Archived {
+            label: "v0.9".to_owned(),
+            rank: 0,
+        };
+        let d = digest(vec![current, old]);
+        let name = |archived: bool| {
+            let is_archived = |g: &&OwnerGroup| matches!(g.scope, Scope::Archived { .. });
+            let group = d.groups.iter().find(|g| is_archived(g) == archived);
+            group.expect("a group").phase_name.clone()
+        };
+        assert_eq!((name(false), name(true)), ("Alpha".into(), "x".into()));
+    }
+
+    #[test]
+    fn an_archived_file_without_items_counts_as_one() {
+        let old = Scope::Archived {
+            label: "v1".to_owned(),
+            rank: 0,
+        };
+        let empty = |status: &str| {
+            let mut f = verification_file("01", status, Vec::new());
+            f.scope = old.clone();
+            f
+        };
+        let mut unreadable = empty("unknown");
+        unreadable.unreadable = Some(Unreadable::TooLarge);
+        let mut acknowledged = unreadable.clone();
+        acknowledged.acknowledged = true;
+        let mut two = empty("gaps_found");
+        two.items = vec![human("1"), human("2")];
+        let fix = [unreadable, empty("gaps_found"), two, acknowledged].map(|f| {
+            let d = digest(vec![f]);
+            assert_eq!(d.groups.len(), 1);
+            assert_eq!(d.archived.total(), d.archived.fix);
+            d.archived.fix
+        });
+        let mut context = context_file(CONTEXT, old, &[]);
+        context.unreadable = Some(Unreadable::Io);
+        let decide = digest_of_context(vec![context]).archived.decide;
+        assert_eq!((fix, decide), ([1, 1, 2, 0], 1));
+    }
+
+    #[test]
+    fn an_acknowledged_file_that_a_uat_replaces_is_only_superseded() {
+        let mut v = verification_file("20", "human_needed", vec![human("1"), human("2")]);
+        v.acknowledged = true;
+        let u = uat_for(
+            "20",
+            &["20-VERIFICATION.md"],
+            vec![row("1", "pending", Category::Pending)],
+        );
+        let d = digest(vec![u, v]);
+        assert_eq!((d.superseded, d.hidden.acknowledged_files), (2, 0));
+    }
+
+    #[test]
     fn ids_follow_the_schema_and_repeats_get_a_suffix() {
         let mut gap = row("", "failed", Category::Unknown);
         gap.origin = Origin::Gap;
@@ -1703,8 +1779,14 @@ mod tests {
         assert_eq!(d.groups[0].phase_name, "Alpha");
         let mut f = file(vec![row("1", "pending", Category::Pending)]);
         f.phase = "07".to_owned();
-        f.phase_dir = "07-gamma-ray".to_owned();
-        assert_eq!(digest(vec![f]).groups[0].phase_name, "gamma-ray");
+        for dir in ["07-gamma-ray", "XR-07-gamma-ray"] {
+            f.phase_dir = dir.to_owned();
+            assert_eq!(
+                digest(vec![f.clone()]).groups[0].phase_name,
+                "gamma-ray",
+                "{dir}"
+            );
+        }
     }
 
     /// `command` is `run` spelled out, on every group of `d`.

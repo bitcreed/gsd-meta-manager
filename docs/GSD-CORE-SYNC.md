@@ -560,13 +560,13 @@ git -C "$CORE" show "$REF:docs/CONFIGURATION.md" \
 ```
 
 **The masking format diverges from upstream on purpose (INFERRED I-1).** A set
-secret renders as `•••••••• (set)` — always eight bullets, no suffix, no
+secret renders as `∙∙∙∙∙∙∙∙ (set)` — always eight bullets, no suffix, no
 length. null, missing and `""` render `(unset)`; a boolean renders `true` /
 `false`. Upstream's `maskSecret` renders `****<last-4>` (and `****` below 8
 characters). This build drops the last four because the README ships
 screenshots of this TUI: four characters leak 16-24 bits of key entropy, the
 length reveals the provider's key format, and nothing in the TUI needs to tell
-two keys apart. Editing opens an empty prompt that echoes one `•` per typed
+two keys apart. Editing opens an empty prompt that echoes one `∙` per typed
 character; an empty Enter keeps the key; `x` clears.
 
 Detection is by NAME only. A secret stored under an innocent name, or embedded

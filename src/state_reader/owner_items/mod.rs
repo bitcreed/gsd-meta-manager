@@ -88,6 +88,8 @@ pub(crate) fn handoff_no_command_reason(group: &OwnerGroup) -> Option<&'static s
 }
 
 pub use labels::{label_counts, labels_of, Label, LabelCounts};
+#[cfg(test)]
+pub(crate) use triage::TRIAGE_CALLS;
 pub use triage::{
     is_owner_row, next_actions, outside_gate, ranked_checks, ranks_as_closing, stale_totals,
     triage_entries, LaneCounts, NextAction, StaleTotals, TriageEntry, NEXT_LIMIT,
@@ -633,7 +635,8 @@ pub struct Hidden {
     pub planned_questions: usize,
 }
 
-/// Item counts of archived groups.
+/// Item counts of archived groups. In `fix` and `decide` a file that cannot be read,
+/// or a failed report that lists nothing, counts as one: it is never clean.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ArchivedCounts {
     pub test: usize,
