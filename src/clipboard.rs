@@ -22,14 +22,10 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::bounded_output::wait_until;
+
 /// The most bytes `y` copies (D-09): a checklist is a phone note, not a log.
 pub const MAX_COPY_BYTES: usize = 64 * 1024;
-
-/// The first `try_wait` poll comes this soon; each later gap doubles.
-const FIRST_POLL: Duration = Duration::from_millis(1);
-
-/// The widest gap between two polls.
-const MAX_POLL: Duration = Duration::from_millis(25);
 
 /// The facts the tool choice is made from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,30 +158,20 @@ pub(crate) fn copy_with_argv(argv: &[&str], text: &str, budget: Duration) -> Res
         });
     }
     let deadline = Instant::now() + budget;
-    let mut poll = FIRST_POLL;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(match status.code() {
-                        Some(code) => format!("exited {code}"),
-                        None => "exited by a signal".to_owned(),
-                    })
-                };
-            }
-            Ok(None) => {}
-            Err(e) => return Err(format!("could not wait: {e}")),
-        }
-        let now = Instant::now();
-        if now >= deadline {
+    match wait_until(&mut child, deadline) {
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(status)) => Err(match status.code() {
+            Some(code) => format!("exited {code}"),
+            None => "exited by a signal".to_owned(),
+        }),
+        unfinished => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("did not finish".to_owned());
+            Err(match unfinished {
+                Err(e) => format!("could not wait: {e}"),
+                Ok(_) => "did not finish".to_owned(),
+            })
         }
-        std::thread::sleep(poll.min(deadline - now));
-        poll = (poll * 2).min(MAX_POLL);
     }
 }
 

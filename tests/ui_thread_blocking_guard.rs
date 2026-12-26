@@ -97,7 +97,6 @@ const HELPERS: &[&str] = &[
     "phase_dir_is_unique(",
     "planning_dir_gitignored(",
     "prune_worktree_entries(",
-    "read_archive_file(",
     "read_bounded(",
     "read_capped(",
     "read_documents(",

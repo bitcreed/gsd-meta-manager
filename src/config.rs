@@ -26,6 +26,10 @@ pub struct Config {
     pub projects: HashMap<String, RegisteredProject>,
     #[serde(default)]
     pub preferences: Preferences,
+    /// Every top-level key this build does not model, for the reason
+    /// [`RegisteredProject::extra`] gives.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -330,11 +334,10 @@ pub struct DriverOptIn {
     /// `refs/heads/gsd-auto/<alias>/` (`launcher::push::dest_ref`).
     #[serde(default)]
     pub branch_namespace: Option<String>,
-    /// Where this project's driven runs get their git credential (D-18).
-    ///
-    /// `None` — the default — means **no credential**, which means every push
-    /// fails closed with a legible reason. See [`CredentialSource`] for why
-    /// there is deliberately no ambient fallback.
+    /// Legacy: the git credential an older version was to push with. Kept so that an
+    /// old config loads and round-trips; nothing reads it. The launcher pushes from
+    /// outside the sandbox with the host's own git credentials (`launcher::push`),
+    /// whether this key is set or not.
     #[serde(default)]
     pub credential: Option<CredentialSource>,
     /// How many pull requests a driven run of this project may open in a
@@ -396,7 +399,8 @@ pub struct PromptInput {
     pub extra: Map<String, Value>,
 }
 
-/// Where a driven run's git credential comes from (D-18).
+/// Legacy: the value of [`DriverOptIn::credential`], kept so that an old config
+/// loads and round-trips. Nothing reads it, so it confines no push.
 ///
 /// Exactly two variants, and **the absent third one is the decision**: there is
 /// deliberately no literal-token variant. `config.json` lives in the registry
@@ -404,14 +408,6 @@ pub struct PromptInput {
 /// kind of file that gets synced, backed up and pasted into a bug report. It has
 /// no protection posture at all, so it is not a secret store and this type will
 /// not pretend otherwise by offering a field that invites one.
-///
-/// **The default is no credential, and no credential means every push fails
-/// closed with a legible reason.** There is no ambient fallback, and that
-/// absence is the requirement rather than an omission: SAFE-05 says a driven run
-/// must not inherit the user's credentials, and "unconfigured" silently meaning
-/// "the user's credentials" is the exact failure it names. A project with no
-/// configured credential can still be driven, can read and can commit; it cannot
-/// push, and it says so up front rather than at minute 90.
 ///
 /// Tagged (`{"source": "env", …}`) so the JSON is self-describing — a registry
 /// file two binary versions may share should not need a schema to be read.
@@ -440,15 +436,10 @@ pub enum CredentialSource {
 pub struct HooksConfig {
     pub pre_create: Option<String>,
     pub post_create: Option<String>,
-}
-
-/// The default number of driver processes that may run at once: **1**.
-///
-/// A free function rather than a literal because `#[serde(default = "…")]` needs
-/// one, and because the value has a reason that belongs next to it — see
-/// [`Preferences::driver_max_concurrent`].
-fn default_driver_max_concurrent() -> usize {
-    1
+    /// Every hook this build does not model, for the reason
+    /// [`RegisteredProject::extra`] gives.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// Mouse capture is ON unless the user says otherwise (quick 260926-dyf, D-06):
@@ -457,38 +448,14 @@ fn default_mouse() -> bool {
     true
 }
 
-/// **`Default` is deliberately NOT derived on this struct.**
-///
-/// A derived `Default` would yield `usize::default()` for
-/// [`Preferences::driver_max_concurrent`], which is `0`, which means "no run may
-/// ever start" — a silent, total denial of service dressed up as a default. This
-/// is the one place D-18's "almost free" costs more than a field, and the
-/// two-armed test
-/// `driver_max_concurrent_defaults_to_one_from_default_and_from_empty_json`
-/// exists to fail on the derived version.
+/// **`Default` is deliberately NOT derived on this struct.** A derived one would
+/// start the TUI without mouse capture: [`Preferences::mouse`] is on by default.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Preferences {
     #[serde(default)]
     pub hooks: HooksConfig,
     #[serde(default)]
     pub gsd_integration: bool,
-    /// How many driver processes may run concurrently across the whole fleet.
-    ///
-    /// **The fleet dimension enters v2.0 as a count, never as a second run
-    /// identity (D-18).** One driver per project is what makes the kill switch
-    /// simple — one pgid, one project, one run record — and fleet-level driving
-    /// is deferred past v2.0. What Phase 20 will actually want is a global
-    /// concurrency cap, and this field is its seam.
-    ///
-    /// The default is **1** because the 5h/7d Claude quota is shared across every
-    /// surface the user has: N concurrently driven projects burn it N times over
-    /// (PITFALLS:329). Phase 20 inherits a working cap instead of building one.
-    ///
-    /// **Enforcement is not here.** The count is compared against live runs at
-    /// the spawn seam in plan 17-05; this plan ships the preference and its
-    /// default, so nobody should look for the policy in this file.
-    #[serde(default = "default_driver_max_concurrent")]
-    pub driver_max_concurrent: usize,
     /// The startup default for terminal mouse capture (quick 260926-dyf, D-06).
     ///
     /// `M` toggles capture at runtime on the dashboard and in the detail view,
@@ -503,7 +470,8 @@ pub struct Preferences {
     ///
     /// **The legacy `default_runtime` key lives in here** ([`DEFAULT_RUNTIME_KEY`]):
     /// kept and written back unchanged, it selects nothing and is not validated,
-    /// like the entry's `runtime` key.
+    /// like the entry's `runtime` key. So does the legacy `driver_max_concurrent`
+    /// key, which caps nothing.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -564,7 +532,6 @@ impl Default for Preferences {
         Preferences {
             hooks: HooksConfig::default(),
             gsd_integration: false,
-            driver_max_concurrent: default_driver_max_concurrent(),
             mouse: default_mouse(),
             extra: Map::new(),
         }
@@ -590,6 +557,7 @@ impl Config {
             version: CONFIG_SCHEMA_VERSION,
             projects: HashMap::new(),
             preferences: Preferences::default(),
+            extra: Map::new(),
         }
     }
 
@@ -657,18 +625,23 @@ pub fn load_config(path: &Path) -> anyhow::Result<Config> {
 }
 
 /// Save config atomically using tempfile + rename.
+///
+/// A symlinked config stays a link: the file it points to is replaced, and the
+/// temp file sits beside that file, so the rename stays on one filesystem. A link
+/// whose target does not exist has nothing to keep and is replaced by a file.
 pub fn save_config(config: &Config, path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
     }
 
-    let dir = path.parent().unwrap_or(Path::new("."));
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let dir = target.parent().unwrap_or(Path::new("."));
     let mut tmp = NamedTempFile::new_in(dir).context("Failed to create temp file for config")?;
     let json = serde_json::to_string_pretty(config).context("Failed to serialize config")?;
     tmp.write_all(json.as_bytes())
         .context("Failed to write config to temp file")?;
-    tmp.persist(path)
+    tmp.persist(&target)
         .with_context(|| format!("Failed to persist config to {}", path.display()))?;
 
     Ok(())
@@ -754,8 +727,9 @@ mod tests {
 
     /// A config written by a binary from this build's future.
     ///
-    /// Two invented keys — one on a registry entry, one on preferences — plus a
-    /// schema version well above [`CONFIG_SCHEMA_VERSION`].
+    /// An invented key on every level this build models (the top level, a registry
+    /// entry, the preferences, a third hook) plus a schema version well above
+    /// [`CONFIG_SCHEMA_VERSION`].
     const FUTURE_CONFIG: &str = r#"{
   "version": 99,
   "projects": {
@@ -768,10 +742,14 @@ mod tests {
   "preferences": {
     "hooks": {
       "pre_create": null,
-      "post_create": null
+      "post_create": null,
+      "pre_remove": "echo bye"
     },
     "gsd_integration": false,
     "driver_nice_level": 7
+  },
+  "fleet": {
+    "groups": ["home", "work"]
   }
 }"#;
 
@@ -867,6 +845,23 @@ mod tests {
         path
     }
 
+    fn read_json(path: &Path) -> Value {
+        let text = std::fs::read_to_string(path).expect("the saved config is readable");
+        serde_json::from_str(&text).expect("the saved config is JSON")
+    }
+
+    /// Register `/p/<alias>` the way every writer does: through [`update_config`].
+    fn add_project(path: &Path, alias: &str) {
+        let (_, outcome) = update_config(path, |config| {
+            config
+                .projects
+                .insert(alias.to_owned(), entry(&format!("/p/{alias}"), "now"));
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .expect("the config is updated");
+        outcome.expect("the project is added");
+    }
+
     #[test]
     fn a_pre_phase_17_config_loads_with_every_project_not_opted_in() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -889,10 +884,6 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            config.preferences.driver_max_concurrent, 1,
-            "a preferences object with no such key defaults to one, not zero"
-        );
         assert!(
             config.preferences.gsd_integration,
             "the pre-existing preference is carried through unchanged"
@@ -938,9 +929,7 @@ mod tests {
         );
         assert!(
             opt_in.credential.is_none(),
-            "an old config must not acquire a credential source by being read; no credential \
-             is the default, and it fails closed rather than reaching for the user's own \
-             (SAFE-05, D-18)"
+            "an old config must not acquire a credential source by being read"
         );
         assert!(
             opt_in.pr_cap_per_24h.is_none(),
@@ -1226,22 +1215,92 @@ mod tests {
              the newer binary its own migration had already run"
         );
 
-        save_config(&config, &path).expect("the round-tripped config saves");
-        let text = std::fs::read_to_string(&path).expect("the saved config is readable");
+        add_project(&path, "delta");
+        let saved = read_json(&path);
 
-        assert!(
-            text.contains("driver_quarantine_until"),
-            "an unknown registry-entry field must survive a save by this build; \
-             deleting it would be a destructive rewrite by omission. Got:\n{text}"
+        assert_eq!(saved["version"], 99, "the recorded version is kept");
+        assert_eq!(saved["projects"]["delta"]["path"], "/p/delta");
+        assert_eq!(
+            saved["projects"]["gamma"]["driver_quarantine_until"], "2027-04-01T00:00:00+00:00",
+            "an unknown key of a registry entry must survive a save"
         );
-        assert!(
-            text.contains("driver_nice_level"),
-            "an unknown preferences field must survive a save by this build. Got:\n{text}"
+        assert_eq!(
+            saved["preferences"]["driver_nice_level"], 7,
+            "an unknown preference must survive a save"
         );
-        assert!(
-            text.contains("\"version\": 99"),
-            "the recorded version survives the save verbatim. Got:\n{text}"
+        assert_eq!(
+            saved["fleet"],
+            serde_json::json!({"groups": ["home", "work"]}),
+            "an unknown top-level key must survive a save"
         );
+        assert_eq!(
+            saved["preferences"]["hooks"]["pre_remove"], "echo bye",
+            "an unknown hook must survive a save"
+        );
+    }
+
+    /// A concurrency key of an old config is not modeled: it keeps its value, and a
+    /// config without it does not get one.
+    #[test]
+    fn a_legacy_concurrency_key_is_written_back_as_it_was() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write_config(
+            dir.path(),
+            r#"{"version":2,"projects":{},"preferences":{"driver_max_concurrent":3}}"#,
+        );
+        add_project(&path, "a");
+        assert_eq!(read_json(&path)["preferences"]["driver_max_concurrent"], 3);
+
+        let path = write_config(dir.path(), r#"{"version":2,"projects":{}}"#);
+        add_project(&path, "a");
+        let saved = read_json(&path);
+        assert_eq!(saved["projects"]["a"]["path"], "/p/a");
+        assert!(
+            saved["preferences"].get("driver_max_concurrent").is_none(),
+            "a save must not add the key: {saved}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_config_stays_a_link_and_its_target_is_updated() {
+        use std::os::unix::fs::symlink;
+
+        fn names(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .expect("the folder is readable")
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (real, linked) = (dir.path().join("real"), dir.path().join("linked"));
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&linked).unwrap();
+        let target = write_config(&real, r#"{"version":2,"projects":{}}"#);
+        let link = linked.join("config.json");
+        symlink("../real/config.json", &link).unwrap();
+        let link_to_link = linked.join("second.json");
+        symlink("config.json", &link_to_link).unwrap();
+
+        for (path, alias) in [(&link, "a"), (&link_to_link, "b")] {
+            add_project(path, alias);
+            for path in [&link, &link_to_link] {
+                assert!(
+                    std::fs::symlink_metadata(path).unwrap().is_symlink(),
+                    "{} must stay a link after adding {alias}",
+                    path.display()
+                );
+            }
+            assert_eq!(
+                read_json(&target)["projects"][alias]["path"],
+                format!("/p/{alias}")
+            );
+        }
+        assert_eq!(names(&real), ["config.json"]);
+        assert_eq!(names(&linked), ["config.json", "second.json"]);
     }
 
     #[test]
@@ -1336,29 +1395,6 @@ mod tests {
                  must re-confirm rather than read as a match or as an error. Got: {drift:?}"
             );
         }
-    }
-
-    #[test]
-    fn driver_max_concurrent_defaults_to_one_from_default_and_from_empty_json() {
-        // Two arms because there are two independent ways to reach a zero, and
-        // each arm catches exactly one of them. This one fails if `Default` is
-        // derived: `usize::default()` is 0.
-        assert_eq!(
-            Preferences::default().driver_max_concurrent,
-            1,
-            "a derived `Default` would make this 0, which means 'no run may ever \
-             start' (D-18)"
-        );
-        // And this one fails if the serde attribute is a bare
-        // `#[serde(default)]` rather than the named function — the half that only
-        // shows up when a real config predating the field is loaded.
-        assert_eq!(
-            serde_json::from_str::<Preferences>("{}")
-                .expect("an empty preferences object parses")
-                .driver_max_concurrent,
-            1,
-            "an absent key must default to one via `default_driver_max_concurrent`"
-        );
     }
 
     /// quick-260926-dyf D-06 / I-1: mouse capture defaults ON from both `Default`

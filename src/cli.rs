@@ -451,7 +451,8 @@ pub struct LaunchArgs {
     /// One context for the run, or a fresh one per item
     #[arg(long, value_enum, default_value_t = DriverLoopMode::Loop)]
     pub loop_mode: DriverLoopMode,
-    /// The driver's spend ceiling, passed to `claude --max-budget-usd`
+    /// Spend ceiling of each driver session in US dollars (claude --max-budget-usd); a
+    /// fresh-per-item run or a relaunch starts a new session with the full amount
     #[arg(long, default_value_t = 10.0, value_parser = positive_finite_usd)]
     pub max_budget_usd: f64,
     /// Dispatch cap recorded on the run

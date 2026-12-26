@@ -636,6 +636,7 @@ mod tests {
             config.preferences.hooks = HooksConfig {
                 pre_create: pre,
                 post_create: post,
+                ..HooksConfig::default()
             };
             config
         }
