@@ -186,6 +186,9 @@ Move the slow part into `AppContext::run_in_background` (`src/background.rs`; se
 that blocks without handing it off. A new helper that
 blocks belongs in the list `HELPERS` of that test.
 
+If the answer of the job opens a screen or does something, mark the job with
+`answers_in_place`, and give every new request a row in `tests/late_answer_guard.rs`.
+
 ### Panics and error reports
 
 `color-eyre` is installed as the panic/report handler before the TUI starts. A

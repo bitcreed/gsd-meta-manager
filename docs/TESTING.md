@@ -52,7 +52,7 @@ Integration test files, grouped by area (counts are deliberately not listed; the
 | Safety envelope | `envelope_pr_cap.rs` | The pull-request cap enforced through the ledger, with injected timestamps |
 | Acceptance harness | `prompt_acceptance.rs`, `launcher_acceptance.rs` | Offline proofs about `scripts/prompt-acceptance.sh` and `scripts/launcher-acceptance.sh` (selftest, pre-spend refusals, evidence-tree invariants) |
 | Release rehearsal | `pre_tag_check.rs` | `scripts/pre-tag-check.sh` on a fake container runtime and fake tools: stopping a container run, its logs, the toolchains it accepts |
-| Mechanical guards | `spawn_seam_guard.rs`, `async_blocking_guard.rs`, `oneoff_runtime_seam_guard.rs` | Source-scanning tests: the process-spawn allowlist, blocking calls inside `async fn`, agent naming outside `src/oneoff/runtime.rs` |
+| Mechanical guards | `spawn_seam_guard.rs`, `async_blocking_guard.rs`, `ui_thread_blocking_guard.rs`, `late_answer_guard.rs`, `oneoff_runtime_seam_guard.rs` | Source-scanning tests: the process-spawn allowlist, blocking calls inside `async fn`, blocking calls on the UI thread and in the answers of its jobs, what every background answer may do when it is late, agent naming outside `src/oneoff/runtime.rs` |
 | Misc | `bounded_output.rs`, `editor_command.rs`, `next_cli.rs` | `stdout_within` timeouts, editor command resolution, the `next` CLI |
 
 The guard tests read the source tree and fail if a listed file is missing, so a rename cannot

@@ -260,9 +260,24 @@ first is still running.
 A few places answer with an `Action` of their own instead of an effect. They follow the same rule:
 `background::spawn_detached` for what only reads, `spawn_blocking` for what acts.
 
-**Late answers.** The user goes on while the work runs. An effect checks that what it changes is
-still shown; a cache that is kept per project may always be filled. If a screen was opened or closed
-since the request, the effect can no longer open or close one, or start the editor.
+**Late answers.** The user goes on while the work runs. An answer opens a question or does something
+only if the user is still where the request was made: the same screen, tab, project and selected row,
+and no text field open. A screen says where the user is through `Screen::spot`; on a screen that says
+nothing, any key or click counts as having moved on.
+
+A job whose answer opens or does something is marked with `Job::answers_in_place`. Until the answer
+comes the status line says what the app is waiting for (`Looking at the projects...`). An answer that
+comes too late is dropped as a whole, and the status line says so. All other answers are applied
+wherever the user is: a cache that is kept per project may always be filled, and the outcome of a
+write or a launch is always said. If a part of such an answer moves or closes something, it asks
+`Background::answer_is_late` first.
+
+The driver, one-off and steering work answers with an `Action` instead, and the handlers in
+`src/app.rs` check for themselves, for example with `run_is_on_screen`. A text that was being edited
+is kept then, and the status line names the key that goes on.
+
+`tests/late_answer_guard.rs` lists every request with what its answer does, and every place where the
+app itself opens a screen or the editor. A new one fails the test until it is listed.
 
 **Stale input.** If the app does stall, keys pile up that were meant for what was on the screen
 before. A key that waited more than 750ms (`input::STALE_AFTER`) is dropped, and so is every stale
@@ -272,7 +287,8 @@ characters and Backspace are always kept.
 **Finding a stall.** An update or a draw that takes more than 100ms (`main_loop::SLOW`) is logged as
 a warning that names the action or screen. `tests/ui_thread_blocking_guard.rs` reads the source of
 `src/app.rs`, `src/loader.rs`, `src/startup.rs`, `src/state_reader/summary.rs` and `src/ui/`, and
-fails on a blocking call outside a hand-off.
+fails on a blocking call outside a hand-off. It reads the answer of a job, too, because that runs on
+the UI thread again.
 
 ## What Quitting Waits For
 
@@ -447,7 +463,7 @@ The split between `state_reader/` (read-only `.planning/` parsing), `ui/screens/
 render), and the top-level orchestration modules (`app.rs`, `event.rs`, `watcher.rs`)
 keeps each layer independently testable. `lib.rs` exposes every module publicly so the
 integration test suite under `tests/` can drive the same code paths the binary uses. Source-walking
-guard tests (`async_blocking_guard`, `ui_thread_blocking_guard`, `spawn_seam_guard`, `oneoff_runtime_seam_guard`,
+guard tests (`async_blocking_guard`, `ui_thread_blocking_guard`, `late_answer_guard`, `spawn_seam_guard`, `oneoff_runtime_seam_guard`,
 `agents_scan`) enforce the architectural boundaries above mechanically.
 
 ## Concurrency Model
