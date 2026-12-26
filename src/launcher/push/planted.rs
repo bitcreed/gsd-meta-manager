@@ -34,6 +34,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::launcher::sandbox::GUARD_RO_REL;
 use crate::text::render_for_terminal;
 
 mod plain;
@@ -864,7 +865,10 @@ impl<'a> Checkout<'a> {
     }
 
     /// The folder in which the submodule with the git directory `git_dir` is checked out,
-    /// when `value` of its `core.worktree` is a plain path inside the checkout.
+    /// when `value` of its `core.worktree` names the submodule's own place: a plain path to
+    /// a folder below the project that is reached without links, in no git directory, and
+    /// that neither holds nor lies in a path the sandbox protects. Its `.git` file names
+    /// `git_dir`, or nothing is checked out there.
     ///
     /// A value with a quote, an escape or a comment in it is not judged by this parser and
     /// counts as another one.
@@ -872,8 +876,30 @@ impl<'a> Checkout<'a> {
         if value.is_empty() || value.contains(['"', '\\', '#', ';']) {
             return None;
         }
-        let place = normalize(&fs::canonicalize(git_dir).ok()?.join(value));
-        place.starts_with(&self.root).then_some(place)
+        let place = self.without_links(git_dir, Path::new(value))?;
+        // Some file systems take both cases for one name.
+        let at = path_key(place.strip_prefix(&self.root).ok()?).to_ascii_lowercase();
+        let is_in = |path: &str, folder: &str| {
+            path.strip_prefix(folder)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        if at.is_empty()
+            || at.split('/').any(|name| name == ".git")
+            || GUARD_RO_REL
+                .iter()
+                .any(|(guarded, _)| is_in(guarded, &at) || is_in(&at, guarded))
+        {
+            return None;
+        }
+        let names_it = || {
+            let target = self.pointer_target(&place.join(".git"), b"gitdir: ");
+            target.is_some() && target == fs::canonicalize(git_dir).ok()
+        };
+        let is_free = match fs::read_dir(&place) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(e) => e.kind() == ErrorKind::NotFound,
+        };
+        (is_free || names_it()).then_some(place)
     }
 
     /// [`Self::submodule_place`] for the value git reads from the config of `git_dir`.
@@ -1378,6 +1404,9 @@ struct Judge<'a> {
     now: &'a Snapshot,
     /// The git directories there are now.
     git_dirs: BTreeMap<PathBuf, &'a str>,
+    /// Those of them that a `.git` leads to from elsewhere. Their path has no `.git` in it,
+    /// so git would write files of a commit into them.
+    stores: BTreeSet<PathBuf>,
     out: Vec<Finding>,
     /// The configs whose keys are still to be read.
     trees: Vec<String>,
@@ -1385,11 +1414,18 @@ struct Judge<'a> {
 
 impl<'a> Judge<'a> {
     fn new(base: Option<&'a Snapshot>, now: &'a Snapshot, project: &'a Path) -> Judge<'a> {
+        let git_dirs = real_git_dirs(project, now);
+        let is_store = |key: &str| base_name(key) == ".git" && now.git_dirs[key].at.is_some();
         Judge {
             checkout: Checkout::new(project),
             base,
             now,
-            git_dirs: real_git_dirs(project, now),
+            stores: git_dirs
+                .iter()
+                .filter(|(_, key)| is_store(key))
+                .map(|(path, _)| path.clone())
+                .collect(),
+            git_dirs,
             out: Vec::new(),
             trees: Vec::new(),
         }
@@ -1575,6 +1611,13 @@ impl<'a> Judge<'a> {
         })
     }
 
+    /// Whether `place` lies in one of the [`Self::stores`] or holds one.
+    fn overlaps_a_store(&self, place: &Path) -> bool {
+        let below = self.stores.range(place.to_path_buf()..).next();
+        below.is_some_and(|store| store.starts_with(place))
+            || place.ancestors().any(|dir| self.stores.contains(dir))
+    }
+
     /// Whether `key` of the config at `place` is the `core.worktree` git itself writes for a
     /// submodule.
     fn is_own_worktree_key(&self, place: Option<&InGitDir>, key: &ConfigKey) -> bool {
@@ -1585,7 +1628,7 @@ impl<'a> Judge<'a> {
                     && self
                         .checkout
                         .submodule_place(&self.path_of(place.key), &key.value)
-                        .is_some()
+                        .is_some_and(|folder| !self.overlaps_a_store(&folder))
             })
     }
 
@@ -3881,6 +3924,115 @@ mod tests {
     }
 
     // ------------------------------------------------ pointers and config values
+
+    /// A submodule at `at`, with its git directory at `git_dir`, as git leaves both.
+    fn write_submodule(root: &Path, git_dir: &str, at: &str) {
+        let up = |path: &str| "../".repeat(path.split('/').count());
+        let config = format!("[core]\n\tworktree = {}{at}\n", up(git_dir));
+        write_git_dir(root, git_dir, &config);
+        write(
+            root,
+            &format!("{at}/.git"),
+            &format!("gitdir: {}{git_dir}\n", up(at)),
+        );
+        write(root, &format!("{at}/README"), "x\n");
+    }
+
+    #[test]
+    fn a_new_submodule_at_its_own_place_is_no_finding() {
+        for (sub, at) in [
+            (".git/modules/lib", "lib"),
+            (".git/worktrees/w/modules/lib", ".claude/worktrees/w/lib"),
+        ] {
+            let dir = fixture();
+            let p = dir.path();
+            let base = snapshot(p);
+            write_submodule(p, sub, at);
+            assert_eq!(
+                kinds(&findings(Some(&base), &snapshot(p), p)),
+                [""; 0],
+                "{sub}"
+            );
+            assert_eq!(blocking(&base, p)[1], [""; 0], "{sub}: without a baseline");
+
+            // The folder is gone, or empty.
+            remove(&p.join(at));
+            assert_eq!(blocking(&base, p)[0], [""; 0], "{sub}: gone");
+            fs::create_dir(p.join(at)).expect("folder");
+            assert_eq!(blocking(&base, p)[0], [""; 0], "{sub}: empty");
+        }
+    }
+
+    #[test]
+    fn a_new_submodule_config_names_no_place_but_its_own() {
+        for (sub, at) in [
+            (".git/modules/lib", "lib"),
+            (".git/worktrees/w/modules/lib", ".claude/worktrees/w/lib"),
+        ] {
+            let up = "../".repeat(sub.split('/').count());
+            let dir = fixture();
+            let p = dir.path();
+            let base = snapshot(p);
+            write_submodule(p, sub, at);
+            write(p, "other/README", "x\n");
+            write(p, "foreign/.git", "gitdir: ../.git/worktrees/w\n");
+            fs::create_dir_all(p.join("real/lib")).expect("dirs");
+            symlink("real", p.join("inside")).expect("link");
+            symlink("/tmp", p.join("outside")).expect("link");
+            let key = format!("git-config-key:core.worktree {sub}/config");
+            for value in [
+                format!("{up}.git/hooks"),
+                format!("{up}.git/new"),
+                format!("{up}.GIT/new"),
+                format!("{up}lib/.git/x"),
+                up.trim_end_matches('/').to_owned(),
+                format!("{up}.claude"),
+                format!("{up}.claude/hooks"),
+                format!("{up}.claude/commands/x"),
+                format!("{up}other"),
+                format!("{up}foreign"),
+                format!("{up}inside/lib"),
+                format!("{up}inside"),
+                format!("{up}outside/lib"),
+                format!("{up}gone/../lib"),
+                format!("{up}../lib"),
+                "/tmp/lib".to_owned(),
+                format!("{up}{at} # x"),
+                String::new(),
+            ] {
+                write(
+                    p,
+                    &format!("{sub}/config"),
+                    &format!("[core]\n\tworktree = {value}\n"),
+                );
+                for (mode, found) in ["compared", "strict"].iter().zip(blocking(&base, p)) {
+                    assert!(found.contains(&key), "{mode} {value}: {found:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_submodule_is_not_placed_in_or_above_a_git_directory_of_another_name() {
+        const SUB: &str = ".git/modules/lib";
+        for (at, is_own) in [("lib", true), ("data/store/hooks", false), ("data", false)] {
+            let dir = tempfile::tempdir().expect("dir");
+            let p = dir.path();
+            write_git_dir(p, "data/store", PLAIN);
+            write(p, ".git", "gitdir: data/store\n");
+            let base = snapshot(p);
+            let up = "../".repeat(4);
+            let config = format!("[core]\n\tworktree = {up}{at}\n");
+            write_git_dir(p, "data/store/modules/lib", &config);
+            let back = "../".repeat(at.split('/').count());
+            let pointer = format!("gitdir: {back}data/store/modules/lib\n");
+            write(p, &format!("{at}/.git"), &pointer);
+            let found = blocking(&base, p)[0].clone();
+            let key = format!("git-config-key:core.worktree {SUB}/config");
+            assert_eq!(found.contains(&key), !is_own, "{at}: {found:?}");
+            assert_eq!(found.is_empty(), is_own, "{at}: {found:?}");
+        }
+    }
 
     /// Every key git and its companions write into such a file.
     const EVERY_PLAIN_KEY: &str = "[core]\n\trepositoryFormatVersion = 1\n\tfileMode = true\n\
