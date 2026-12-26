@@ -56,6 +56,42 @@ pub(crate) fn commit_gitlink(dir: &Path, at: &str) -> String {
     git(dir, &["rev-parse", "HEAD"])
 }
 
+/// Write `text` to `name` in `dir` and stage `blob` for it, as a clean filter does. The file
+/// is old enough that git trusts its time and size. The attributes of the name have to say
+/// `filter=lfs`.
+pub(crate) fn add_through_a_filter(dir: &Path, name: &str, text: &str, blob: &str) {
+    put(dir, name, text);
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    let file = fs::File::options().write(true).open(dir.join(name));
+    file.unwrap().set_modified(old).unwrap();
+    let mut said = tempfile::NamedTempFile::new().unwrap();
+    std::io::Write::write_all(&mut said, blob.as_bytes()).unwrap();
+    let clean = format!(
+        "filter.lfs.clean=cat >/dev/null; cat '{}'",
+        said.path().display()
+    );
+    let required = "filter.lfs.required=true";
+    git(dir, &["-c", &clean, "-c", required, "add", name]);
+}
+
+/// Write `name` in `dir` and stage it as git-lfs does: the bytes go to the LFS objects of
+/// `git_dir`, git gets the pointer. Returns the place of the object below `lfs/objects`.
+pub(crate) fn add_with_lfs(dir: &Path, git_dir: &Path, name: &str, text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let id: String = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let object = format!("{}/{}/{id}", &id[..2], &id[2..4]);
+    put(&git_dir.join("lfs/objects"), &object, text);
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{id}\nsize {}\n",
+        text.len()
+    );
+    add_through_a_filter(dir, name, text, &pointer);
+    object
+}
+
 /// Write `name` in `dir`, its directories included.
 pub(crate) fn put(dir: &Path, name: &str, text: &str) {
     let path = dir.join(name);

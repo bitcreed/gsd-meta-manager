@@ -700,9 +700,10 @@ fn clones_in(dir: &Path) -> Result<Vec<(PathBuf, &'static str)>, String> {
 ///    no merge, rebase or the like is unfinished in any of them, and no other repository is
 ///    inside. Their git directories hold no file but git's own plain data.
 /// 2. The planted-file check finds nothing git-relevant against the baseline in
-///    `baseline_dir`, and saw the whole tree. Everything up to here reads files only: no git
+///    `holder`, and saw the whole tree. Everything up to here reads files only: no git
 ///    runs in the clone before it.
-/// 3. No directory that git takes for a submodule holds a file: git lists none of them.
+/// 3. No directory that git takes for a submodule holds a file: git lists none of them. The
+///    project has every LFS object of the clone.
 /// 4. Every commit that a ref, a detached HEAD, a worktree's HEAD, a stash or a reflog of the
 ///    clone reaches, above `base`, is in a branch or tag of the project. A branch that a
 ///    rebase or bisect holds does not count. Tags and remote-tracking refs came with the
@@ -710,9 +711,11 @@ fn clones_in(dir: &Path) -> Result<Vec<(PathBuf, &'static str)>, String> {
 /// 5. The clone and its linked worktrees have no change, no untracked file and no index entry
 ///    that hides one. Files a committed `.gitignore` ignores may go, except those under a
 ///    `.planning/` folder.
+/// 6. Every tracked file has the bytes that the project can give back: those git writes for
+///    the commit, those of the committed blob, or those of an LFS object the project has.
 fn prove_clone(
     project: &Path,
-    baseline_dir: &Path,
+    holder: &Path,
     clone: &Moved,
     base: Option<&str>,
 ) -> Result<(), String> {
@@ -739,7 +742,7 @@ fn prove_clone(
     refuse_other_repositories(&clone.now, &worktrees)?;
     unshown::refuse_files_in_git_dirs(&clone.now)?;
     let snapshot = planted::snapshot(&clone.now);
-    let findings = planted_findings(baseline_dir, &clone.now, &snapshot)
+    let findings = planted_findings(holder, &clone.now, &snapshot)
         .iter()
         .filter(|finding| !names_an_own_worktree(finding, &clone.now, &worktrees))
         .count();
@@ -754,9 +757,11 @@ fn prove_clone(
     let (main, linked, gone) = trees_of(&clone.now, &worktrees)?;
     let trees = || std::iter::once(&main).chain(&linked);
     trees().try_for_each(unshown::refuse_files_of_submodules)?;
+    unshown::refuse_lfs_objects(project, &clone.now)?;
     commits_are_in_the_project(project, &main, base)?;
     trees().try_for_each(nothing_uncommitted)?;
-    gone.iter().try_for_each(nothing_staged)
+    gone.iter().try_for_each(nothing_staged)?;
+    trees().try_for_each(|tree| unshown::refuse_contents(project, tree, holder))
 }
 
 fn refuse_partial(snapshot: &planted::Snapshot) -> Result<(), String> {
@@ -897,7 +902,11 @@ fn run_in_project(project: &Path, args: &[&str], budget: Duration) -> Result<pus
 }
 
 /// What git answers in the project. A failure, and a warning beside an answer, are errors.
-fn ask_project(project: &Path, args: &[&str], budget: Duration) -> Result<String, String> {
+pub(super) fn ask_project(
+    project: &Path,
+    args: &[&str],
+    budget: Duration,
+) -> Result<String, String> {
     clear_answer(run_in_project(project, args, budget)?, args, "the project")
 }
 
@@ -1286,6 +1295,12 @@ pub(super) fn refuse_files(names: &[&str], what: &str, place: &str) -> Result<()
     if names.is_empty() {
         return Ok(());
     }
+    let (count, shown) = (names.len(), some_of(names));
+    Err(format!("{count} {what} in {place}: {shown}"))
+}
+
+/// The first of `names`, and how many more there are.
+pub(super) fn some_of(names: &[&str]) -> String {
     let mut shown: Vec<String> = names
         .iter()
         .take(NAMED)
@@ -1294,11 +1309,7 @@ pub(super) fn refuse_files(names: &[&str], what: &str, place: &str) -> Result<()
     if names.len() > NAMED {
         shown.push(format!("+{} more", names.len() - NAMED));
     }
-    Err(format!(
-        "{} {what} in {place}: {}",
-        names.len(),
-        shown.join(", ")
-    ))
+    shown.join(", ")
 }
 
 /// Refuse files that only an uncommitted `.gitignore` ignores (one that ignores itself is in
@@ -1369,6 +1380,30 @@ fn nothing_staged(worktree: &Tree) -> Result<(), String> {
 }
 
 // ------------------------------------------------------------------------- the deleting
+
+/// How the name of a folder of [`with_private_folder`] begins. A scan tidies `.tmp*`.
+const PRIVATE_PREFIX: &str = ".tmp-proof-";
+
+/// Let `work` write into a new folder beside the clone in `holder`, which is gone
+/// afterwards. The caller holds the land lock, so one that is there already is a leftover.
+pub(super) fn with_private_folder<T>(
+    holder: &Path,
+    work: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    let failed = |e: io::Error| format!("could not make a folder in {}: {e}", holder.display());
+    for entry in fs::read_dir(holder).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(PRIVATE_PREFIX) && is_real_dir(&entry.path()) {
+            gone(fs::remove_dir_all(entry.path())).map_err(failed)?;
+        }
+    }
+    let folder = tempfile::Builder::new()
+        .prefix(PRIVATE_PREFIX)
+        .tempdir_in(holder)
+        .map_err(failed)?;
+    work(folder.path())
+}
 
 /// Finish a removal of the clone in `holder` that was cut short. Returns whether there was
 /// one.

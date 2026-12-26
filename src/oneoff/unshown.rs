@@ -3,14 +3,18 @@
 //! [`super::removal`] asks these questions of a clone that it has set aside. Nothing here
 //! changes the clone, and no link in it is followed.
 
-use std::fs;
-use std::io;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use crate::launcher::push;
 use crate::launcher::push::planted::plain::{self, Kind};
 
 use super::merge::clean_text;
-use super::removal::{fields, read_tree, refuse_files, tree_of, Tree};
+use super::removal::{
+    ask_project, fields, read_tree, refuse_files, some_of, tree_of, with_private_folder, Tree,
+};
 
 /// Refuse files in the git directory of `clone`, and in those of its linked worktrees, that
 /// are not git's own plain data ([`plain`]) or may be the only copy of something. Folders
@@ -95,6 +99,7 @@ fn is_compared_with_the_launch(kind: Kind, inside: &Path) -> bool {
 /// An entry of the index of a working tree.
 struct Entry {
     mode: String,
+    id: String,
     name: String,
 }
 
@@ -107,9 +112,11 @@ fn index_of(tree: &Tree) -> Result<Vec<Entry>, String> {
     // `<mode> <id> <stage><TAB><name>`
     let entry = |line: &str| {
         let (facts, name) = line.split_once('\t')?;
-        let (mode, _) = facts.split_once(' ')?;
+        let (mode, facts) = facts.split_once(' ')?;
+        let (id, _) = facts.split_once(' ')?;
         Some(Entry {
             mode: mode.to_owned(),
+            id: id.to_owned(),
             name: name.to_owned(),
         })
     };
@@ -144,14 +151,7 @@ pub(super) fn refuse_files_of_submodules(tree: &Tree) -> Result<(), String> {
         let files = match fs::symlink_metadata(&dir) {
             Ok(meta) if meta.is_dir() => tree_of(&dir).map_err(unreadable)?.0,
             Ok(_) => vec![entry.name.clone()],
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                continue
-            }
+            Err(e) if is_absent(&e) => continue,
             Err(e) => return Err(unreadable(e)),
         };
         let files: Vec<&str> = files
@@ -165,11 +165,255 @@ pub(super) fn refuse_files_of_submodules(tree: &Tree) -> Result<(), String> {
     Ok(())
 }
 
+// ------------------------------------------------------------------------ LFS objects
+
+/// Where the project keeps its LFS objects.
+fn lfs_store(project: &Path) -> Result<PathBuf, String> {
+    let args = ["rev-parse", "--git-common-dir"];
+    let common = ask_project(project, &args, push::GIT_QUICK)?;
+    Ok(project.join(common).join("lfs/objects"))
+}
+
+/// Whether `file` is in `store` at the place `inside`, with the same bytes.
+fn store_has(store: &Path, inside: &str, file: &Path) -> Result<bool, String> {
+    let stored = store.join(inside);
+    match fs::metadata(&stored) {
+        Ok(meta) if meta.is_file() => same_bytes(&stored, file),
+        Ok(_) => Ok(false),
+        Err(e) if is_absent(&e) => Ok(false),
+        Err(e) => Err(format!("could not look at {}: {e}", stored.display())),
+    }
+}
+
+/// Refuse LFS objects of `clone` that the project does not have. [`refuse_files_in_git_dirs`]
+/// has seen that nothing else is in their folder.
+pub(super) fn refuse_lfs_objects(project: &Path, clone: &Path) -> Result<(), String> {
+    let dir = clone.join(".git/lfs/objects");
+    let objects = match tree_of(&dir) {
+        Ok((objects, _)) => objects,
+        Err(e) if is_absent(&e) => return Ok(()),
+        Err(e) => return Err(format!("could not read {}: {e}", dir.display())),
+    };
+    if objects.is_empty() {
+        return Ok(());
+    }
+    let store = lfs_store(project)?;
+    let mut missing = Vec::new();
+    for object in &objects {
+        if !store_has(&store, object, &dir.join(object))? {
+            missing.push(object.rsplit('/').next().unwrap_or(object));
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} LFS object(s) are not in the project: {}",
+        missing.len(),
+        some_of(&missing)
+    ))
+}
+
+/// The place below `lfs/objects` of the object that the LFS pointer `text` names.
+fn object_of(text: &str) -> Option<String> {
+    const VERSIONS: [&str; 2] = [
+        "version https://git-lfs.github.com/spec/v1",
+        "version https://hawser.github.com/spec/v1",
+    ];
+    let mut lines = text.lines();
+    lines.next().filter(|line| VERSIONS.contains(line))?;
+    let id = lines.find_map(|line| line.strip_prefix("oid sha256:"))?;
+    let is_hex = id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    is_hex.then(|| format!("{}/{}/{id}", &id[..2], &id[2..4]))
+}
+
+// ---------------------------------------------------------- contents of tracked files
+
+/// The largest file that is read as an LFS pointer.
+const MAX_POINTER: u64 = 1024;
+
+/// How many files one git call is asked about.
+const FILES_PER_CALL: usize = 200;
+
+/// Refuse tracked files of `tree` whose bytes the project cannot give back. git calls a file
+/// clean while its time and size are those in the index, or while it stores the same blob
+/// for it; neither says that the committed blob has the file's bytes. So the commit is
+/// written out once more, into a folder in `holder`, and compared. A file that differs
+/// passes when it is the blob itself, or the content of an LFS object the project has.
+///
+/// This comes last, when git has said that no tracked file was changed.
+pub(super) fn refuse_contents(project: &Path, tree: &Tree, holder: &Path) -> Result<(), String> {
+    let place = &tree.place;
+    let mut tracked = index_of(tree)?;
+    tracked.retain(|entry| entry.mode != Entry::SUBMODULE);
+    let (written, differ) = with_private_folder(holder, |export| {
+        let Some(prefix) = export.to_str().map(|path| format!("--prefix={path}/")) else {
+            return Err(format!("the path of {place} is not text"));
+        };
+        read_tree(tree, &["checkout-index", "--all", &prefix])?;
+        let mut written = 0_usize;
+        let mut differ = Vec::new();
+        let mut folders = vec![PathBuf::new()];
+        while let Some(folder) = folders.pop() {
+            let at = export.join(&folder);
+            let unreadable = |e: io::Error| format!("could not read {}: {e}", at.display());
+            for entry in fs::read_dir(&at).map_err(unreadable)? {
+                let entry = entry.map_err(unreadable)?;
+                let inside = folder.join(entry.file_name());
+                if entry.file_type().map_err(unreadable)?.is_dir() {
+                    folders.push(inside);
+                    continue;
+                }
+                written += 1;
+                let (git_writes, file) = (entry.path(), tree.path.join(&inside));
+                if !same_entry(&git_writes, &file)? {
+                    let object = lfs_object_at(&git_writes)?;
+                    differ.push((inside, object));
+                }
+            }
+        }
+        Ok((written, differ))
+    })?;
+    if written != tracked.len() {
+        return Err(format!(
+            "git wrote {written} of the {} tracked files of {place}",
+            tracked.len()
+        ));
+    }
+    if differ.is_empty() {
+        return Ok(());
+    }
+
+    let index: HashMap<&str, &str> = tracked
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.id.as_str()))
+        .collect();
+    let mut store: Option<PathBuf> = None;
+    let mut lost = Vec::new();
+    // A name that is no text is in the index under another one, so it is not looked up.
+    let mut asked: Vec<(&str, &str, Option<String>)> = Vec::new();
+    for (inside, object) in &differ {
+        let is_file = fs::symlink_metadata(tree.path.join(inside)).is_ok_and(|m| m.is_file());
+        let name = inside.to_str().filter(|name| is_file && !is_garbled(name));
+        match name.and_then(|name| Some((name, index.get(name)?))) {
+            Some((name, id)) => asked.push((name, id, object.clone())),
+            None => lost.push(inside.to_string_lossy()),
+        }
+    }
+    for chunk in asked.chunks(FILES_PER_CALL) {
+        let mut args = vec!["hash-object", "--no-filters", "--"];
+        args.extend(chunk.iter().map(|(name, ..)| *name));
+        let answer = read_tree(tree, &args)?;
+        let ids: Vec<&str> = answer.lines().collect();
+        if ids.len() != chunk.len() {
+            return Err(format!("git hash-object gave no clear answer in {place}"));
+        }
+        for ((name, id, object), found) in chunk.iter().zip(ids) {
+            if *id == found {
+                continue;
+            }
+            if let Some(object) = object {
+                let at = match store.take() {
+                    Some(at) => at,
+                    None => lfs_store(project)?,
+                };
+                let is_there = store_has(&at, object, &tree.path.join(name))?;
+                store = Some(at);
+                if is_there {
+                    continue;
+                }
+            }
+            lost.push((*name).into());
+        }
+    }
+    if lost.is_empty() {
+        return Ok(());
+    }
+    lost.sort();
+    let names: Vec<&str> = lost.iter().map(|name| &**name).collect();
+    Err(format!(
+        "{} tracked file(s) in {place} differ from what is committed: {}",
+        names.len(),
+        some_of(&names)
+    ))
+}
+
+/// The LFS object that the file `path`, as git writes it, is a pointer to.
+fn lfs_object_at(path: &Path) -> Result<Option<String>, String> {
+    let unreadable = |e: io::Error| format!("could not read {}: {e}", path.display());
+    let meta = fs::symlink_metadata(path).map_err(unreadable)?;
+    if !meta.is_file() || meta.len() > MAX_POINTER {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).map_err(unreadable)?;
+    Ok(std::str::from_utf8(&bytes).ok().and_then(object_of))
+}
+
+/// Whether `file` is what git wrote at `written`: a file with the same bytes, or a link with
+/// the same target.
+fn same_entry(written: &Path, file: &Path) -> Result<bool, String> {
+    let look = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(e) if is_absent(&e) => Ok(None),
+        Err(e) => Err(format!("could not look at {}: {e}", path.display())),
+    };
+    let (Some(one), Some(other)) = (look(written)?, look(file)?) else {
+        return Ok(false);
+    };
+    if one.is_symlink() && other.is_symlink() {
+        let target = |path: &Path| {
+            fs::read_link(path).map_err(|e| format!("could not read {}: {e}", path.display()))
+        };
+        return Ok(target(written)? == target(file)?);
+    }
+    Ok(one.is_file() && other.is_file() && same_bytes(written, file)?)
+}
+
+/// Whether two regular files have the same bytes.
+fn same_bytes(one: &Path, other: &Path) -> Result<bool, String> {
+    const BLOCK: usize = 64 * 1024;
+    let compare = || -> io::Result<bool> {
+        let (mut one, mut other) = (File::open(one)?, File::open(other)?);
+        if one.metadata()?.len() != other.metadata()?.len() {
+            return Ok(false);
+        }
+        let (mut block, mut second) = (Vec::with_capacity(BLOCK), Vec::with_capacity(BLOCK));
+        loop {
+            block.clear();
+            second.clear();
+            (&mut one).take(BLOCK as u64).read_to_end(&mut block)?;
+            (&mut other).take(BLOCK as u64).read_to_end(&mut second)?;
+            if block != second {
+                return Ok(false);
+            }
+            if block.is_empty() {
+                return Ok(true);
+            }
+        }
+    };
+    compare().map_err(|e| {
+        format!(
+            "could not compare {} with {}: {e}",
+            one.display(),
+            other.display()
+        )
+    })
+}
+
+/// Whether the error says that nothing is there.
+fn is_absent(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::oneoff::land::{merge, LandOptions};
-    use crate::oneoff::testing::{commit, commit_gitlink, git, put, World, RUN};
+    use crate::oneoff::removal::stops;
+    use crate::oneoff::testing::{add_with_lfs, commit, commit_gitlink, git, put, World, RUN};
     use crate::oneoff::BRANCH_PREFIX;
 
     fn land(world: &World) -> String {
@@ -298,5 +542,197 @@ mod tests {
         fs::create_dir_all(work.join("vendor/lib/empty")).unwrap();
         let said = land(&world);
         assert!(!work.exists(), "{said}");
+    }
+    // -------------------------------------------------------------------- LFS objects
+
+    /// A project whose `*.bin` files are LFS files, and a branch `elsewhere`.
+    fn lfs_world() -> World {
+        let world = World::new();
+        commit(&world.project, ".gitattributes", "*.bin filter=lfs -text\n");
+        git(&world.project, &["branch", "elsewhere"]);
+        world
+    }
+
+    /// The clone of a finished run with one image in LFS, and where its object is.
+    fn with_an_image(world: &World) -> (PathBuf, String) {
+        let work = world.dead_run(RUN);
+        let object = add_with_lfs(&work, &work.join(".git"), "img.bin", "an image\n");
+        git(&work, &["commit", "-qm", "image"]);
+        world.finish(RUN);
+        assert_eq!(git(&work, &["status", "--porcelain"]), "");
+        (work, object)
+    }
+
+    #[test]
+    fn an_lfs_object_the_project_lacks_keeps_the_clone() {
+        for elsewhere in [false, true] {
+            let world = lfs_world();
+            let (work, object) = with_an_image(&world);
+            if elsewhere {
+                git(&world.project, &["switch", "-q", "elsewhere"]);
+            }
+            let said = land(&world);
+            assert!(work.is_dir(), "gone: {said}");
+            let id = object.rsplit('/').next().unwrap();
+            let reason = format!("1 LFS object(s) are not in the project: {id}");
+            assert!(said.contains(&reason), "{said}");
+            assert_eq!(fs::read(work.join("img.bin")).unwrap(), b"an image\n");
+        }
+    }
+
+    #[test]
+    fn an_lfs_object_the_project_has_lets_the_clone_go_unless_its_bytes_differ() {
+        let world = lfs_world();
+        let (work, object) = with_an_image(&world);
+        let stored = format!(".git/lfs/objects/{object}");
+        put(&world.project, &stored, "an imagE\n");
+        let said = land(&world);
+        assert!(work.is_dir(), "gone: {said}");
+        assert!(said.contains("1 LFS object(s) are not"), "{said}");
+        put(&world.project, &stored, "an image\n");
+        crate::oneoff::recycle::recycle_project(&world.project);
+        assert!(!work.exists());
+    }
+
+    #[test]
+    fn a_file_of_an_lfs_object_that_neither_has_keeps_the_clone() {
+        let world = lfs_world();
+        let (work, _) = with_an_image(&world);
+        fs::remove_dir_all(work.join(".git/lfs")).unwrap();
+        let said = land(&world);
+        assert!(work.is_dir(), "gone: {said}");
+        let reason = "1 tracked file(s) in the clone differ from what is committed: img.bin";
+        assert!(said.contains(reason), "{said}");
+    }
+
+    // -------------------------------------------------------- contents of tracked files
+
+    #[test]
+    fn a_tracked_file_whose_bytes_the_project_cannot_give_back_keeps_the_clone() {
+        let world = World::new();
+        commit(&world.project, ".gitattributes", "*.txt text\n");
+        let work = world.dead_run(RUN);
+        commit(&work, "crlf.txt", "x\r\n");
+        git(&work, &["worktree", "add", "-q", "--detach", "build/wt"]);
+        world.finish(RUN);
+        assert_eq!(git(&work, &["status", "--porcelain"]), "");
+        let said = land(&world);
+        assert!(work.is_dir(), "gone: {said}");
+        let reason = "1 tracked file(s) in the clone differ from what is committed: crlf.txt";
+        assert!(said.contains(reason), "{said}");
+        let left = fs::read_dir(world.dir(RUN)).unwrap().flatten();
+        let left = left.filter(|e| e.file_name().to_string_lossy().starts_with(".tmp"));
+        assert_eq!(left.count(), 0, "the comparison leaves nothing");
+    }
+
+    #[test]
+    fn a_file_in_a_worktree_with_other_bytes_than_git_writes_keeps_the_clone() {
+        let world = World::new();
+        commit(&world.project, ".gitattributes", "*.txt text\n");
+        let (work, _) = world.finished_run(RUN);
+        git(&work, &["worktree", "add", "-q", "--detach", "build/wt"]);
+        let text = fs::read_to_string(work.join("a.txt")).unwrap();
+        put(&work, "build/wt/a.txt", &text.replace('\n', "\r\n"));
+        git(&work.join("build/wt"), &["add", "a.txt"]);
+        let said = land(&world);
+        assert!(work.is_dir(), "gone: {said}");
+        let reason = "1 tracked file(s) in the clone's worktree wt differ from what is";
+        assert!(said.contains(reason), "{said}");
+    }
+
+    #[test]
+    fn files_the_project_can_give_back_do_not_keep_the_clone() {
+        use std::os::unix::ffi::OsStrExt;
+        let world = World::new();
+        let rules = "*.dos text eol=crlf\n*.id ident\n";
+        commit(&world.project, ".gitattributes", rules);
+        let work = world.dead_run(RUN);
+        // As git writes it, and as the blob is.
+        commit(&work, "written.dos", "x\r\n");
+        commit(&work, "blob.dos", "x\n");
+        commit(&work, "blob.id", "$Id$\n");
+        put(&work, " blank ", "x\n");
+        put(&work, "empty", "");
+        std::os::unix::fs::symlink("no/such/place", work.join("link")).unwrap();
+        // Not every file system takes such a name.
+        let odd = work.join(std::ffi::OsStr::from_bytes(b"\xff\xfe.txt"));
+        let _ = fs::write(odd, "x\n");
+        git(&work, &["add", "-A"]);
+        git(&work, &["commit", "-qm", "names"]);
+        world.finish(RUN);
+        let said = land(&world);
+        assert!(!work.exists(), "{said}");
+    }
+
+    #[test]
+    fn a_comparison_that_fails_keeps_the_clone() {
+        for failing in ["checkout-index", "ls-files"] {
+            let world = World::new();
+            let (work, _) = world.finished_run(RUN);
+            let fails = move |command: &str| command == failing;
+            let said = stops::failing(fails, || land(&world));
+            assert!(work.is_dir(), "gone: {said}");
+            assert!(said.contains(&format!("git {failing} failed")), "{said}");
+        }
+        let world = World::new();
+        commit(&world.project, ".gitattributes", "*.txt text\n");
+        let work = world.dead_run(RUN);
+        commit(&work, "crlf.txt", "x\r\n");
+        world.finish(RUN);
+        let said = stops::failing(|c| c == "hash-object", || land(&world));
+        assert!(work.is_dir(), "gone: {said}");
+        assert!(said.contains("git hash-object failed"), "{said}");
+    }
+
+    #[test]
+    fn a_folder_left_by_a_comparison_that_was_killed_goes_with_the_next() {
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        put(&work, "keeps.txt", "x\n");
+        let left = world.dir(RUN).join(".tmp-proof-abc");
+        put(&left, "deep/a.txt", "a\n");
+        let used = with_private_folder(&world.dir(RUN), |folder| {
+            assert!(!left.exists() && folder.is_dir());
+            Ok(folder.to_path_buf())
+        });
+        assert!(!used.unwrap().exists());
+        assert!(work.join("keeps.txt").is_file());
+    }
+
+    #[test]
+    fn files_are_compared_whole() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (one, other) = (dir.path().join("one"), dir.path().join("other"));
+        let mut bytes = vec![7_u8; 200_000];
+        fs::write(&one, &bytes).unwrap();
+        fs::write(&other, &bytes).unwrap();
+        assert_eq!(same_bytes(&one, &other), Ok(true));
+        bytes[199_999] = 8;
+        fs::write(&other, &bytes).unwrap();
+        assert_eq!(same_bytes(&one, &other), Ok(false));
+        fs::write(&other, &bytes[..65_536]).unwrap();
+        assert_eq!(same_bytes(&one, &other), Ok(false));
+        assert!(same_bytes(&one, &dir.path().join("none")).is_err());
+    }
+
+    #[test]
+    fn an_lfs_pointer_is_read_strictly() {
+        let id = "ab".repeat(32);
+        let head = "version https://git-lfs.github.com/spec/v1";
+        let place = Some(format!("ab/ab/{id}"));
+        assert_eq!(
+            object_of(&format!("{head}\noid sha256:{id}\nsize 3\n")),
+            place
+        );
+        assert_eq!(object_of(&format!("{head}\r\noid sha256:{id}\r\n")), place);
+        for text in [
+            format!("oid sha256:{id}\n"),
+            format!("{head}\noid sha256:{}\n", &id[1..]),
+            format!("{head}\noid sha256:../../{}\n", &id[6..]),
+            format!("version x\noid sha256:{id}\n"),
+            String::new(),
+        ] {
+            assert_eq!(object_of(&text), None, "{text}");
+        }
     }
 }
