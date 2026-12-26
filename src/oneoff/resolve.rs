@@ -26,24 +26,24 @@
 //! `land_failure` in `run.json` (D-07, I-15). Agent facts come only from
 //! [`AgentRuntime`]; this file names none.
 
-use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
 
 use crate::launcher::host::{detect, Posture};
-use crate::launcher::process::run_bounded_with_stderr;
 use crate::launcher::push::{self, planted};
 use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
 use super::cancel::{read_request, StopKind};
 use super::land::{
-    clear_tracking_after_landing, git_relevant_planted, landed_warning, record_already_landed,
-    ref_commit, tracked_ref, update_target, write_or_say, LandOptions, Target,
+    clear_tracking_after_landing, fast_forward_checkout, git_relevant_planted, landed_warning,
+    record_already_landed, ref_commit, tracked_ref, update_target, write_or_say, Forwarded,
+    LandOptions, Target,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
 use super::merge::{
@@ -63,8 +63,8 @@ use super::{LAND_DIR, LAUNCH_LOG, REPORT_FILE, REPORT_SUBDIR, STREAM_FILE, WORK_
 /// The clone of a large repository may take a while.
 const CLONE_BUDGET: Duration = Duration::from_secs(600);
 
-/// The steps that write a working tree: the checkout of the target tip in the land clone,
-/// the merge itself, and the user's final fast-forward.
+/// The steps that write a working tree in the land clone: the checkout of the target tip
+/// and the merge itself.
 const MERGE_BUDGET: Duration = Duration::from_secs(300);
 
 /// The most conflicted files the host will check and the resolver be asked to resolve.
@@ -82,6 +82,8 @@ enum Step {
         conflicted: Vec<String>,
         /// The target tip the attempt merged onto: the landed range starts here.
         tip: String,
+        /// What git complained about although the target moved.
+        complaint: Option<String>,
     },
     /// The run's head is already an ancestor of the target's tip (the target moved onto
     /// it while the landing ran): record it as landed instead of merging (quick
@@ -99,16 +101,12 @@ enum Step {
 /// The stop the user asked of this landing, if any (klf, I-15): the request file in
 /// `<run-dir>/land/`, or a hard stop when the caller's own stop flag is set (Ctrl-C or
 /// TERM of `task land merge`, the TUI's per-run flag).
-fn stop_wanted(land: &Land<'_>) -> Option<StopKind> {
-    let from_file = read_request(&land.run_dir.join(LAND_DIR))
+pub(crate) fn stop_wanted(run_dir: &Path, user_stop: &AtomicBool) -> Option<StopKind> {
+    let from_file = read_request(&run_dir.join(LAND_DIR))
         .ok()
         .flatten()
         .map(|r| r.kind);
-    let from_flag = land
-        .opts
-        .user_stop
-        .load(std::sync::atomic::Ordering::SeqCst)
-        .then_some(StopKind::Hard);
+    let from_flag = user_stop.load(Ordering::SeqCst).then_some(StopKind::Hard);
     match (from_file, from_flag) {
         (Some(a), Some(b)) => Some(a.stronger(b)),
         (a, b) => a.or(b),
@@ -116,12 +114,24 @@ fn stop_wanted(land: &Land<'_>) -> Option<StopKind> {
 }
 
 /// The `land_failure` reason of a landing the user ended (klf, C-13, C-14).
-fn stop_reason(kind: StopKind) -> &'static str {
+pub(crate) fn stop_reason(kind: StopKind) -> &'static str {
     match kind {
         StopKind::Hard => "stopped by user",
         StopKind::Kill => "killed by user",
         StopKind::Pause => "paused",
     }
+}
+
+/// What a landing the user ended prints.
+pub(crate) fn stopped_line(kind: StopKind) -> String {
+    format!(
+        "the landing was {}; nothing was merged",
+        match kind {
+            StopKind::Pause => "paused",
+            StopKind::Hard => "stopped",
+            StopKind::Kill => "killed",
+        }
+    )
 }
 
 /// `git -C <project> <args>` (hardened, the user's configuration on).
@@ -254,14 +264,6 @@ fn persist(run_dir: &Path, record: &RunRecord) -> Option<String> {
     write_or_say(run_dir, record, "could not update run.json")
 }
 
-/// How the final step ended when it did not fail.
-enum Forwarded {
-    /// The user's `git merge --ff-only` advanced the checkout.
-    Landed,
-    /// The target branch moved before the fast-forward: redo the merge.
-    Moved,
-}
-
 /// Which way a conflicted merge runs (klf, C-11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Direction {
@@ -287,7 +289,7 @@ pub(crate) struct ResolveJob<'a> {
     pub head: &'a str,
     pub direction: Direction,
     pub egress_allow: &'a [String],
-    pub user_stop: &'a std::sync::atomic::AtomicBool,
+    pub user_stop: &'a AtomicBool,
     /// Where a stop request is read from while the resolver runs.
     pub control: &'a Path,
 }
@@ -307,6 +309,13 @@ struct Land<'a> {
     /// the clone was removed and `gsd-oneoff/<id>` holds the work (o2r, D-A).
     source: &'a Path,
     opts: &'a LandOptions,
+}
+
+impl Land<'_> {
+    /// [`stop_wanted`] for this landing.
+    fn stop_wanted(&self) -> Option<StopKind> {
+        stop_wanted(self.run_dir, &self.opts.user_stop)
+    }
 }
 
 /// Land the run's `head` into `target_branch` of `project` with a merge commit, a
@@ -347,8 +356,9 @@ pub(crate) fn land_by_merge(
                     how,
                     conflicted,
                     tip,
+                    complaint,
                 } => {
-                    return Ok(landed(
+                    let mut said = landed(
                         &land,
                         &mut record,
                         attempts,
@@ -356,7 +366,11 @@ pub(crate) fn land_by_merge(
                         how,
                         conflicted,
                         &tip,
-                    ))
+                    );
+                    if let Some(line) = complaint {
+                        said = format!("{said}\n{line}");
+                    }
+                    return Ok(said);
                 }
                 Step::AlreadyLanded { tip } => {
                     match record_already_landed(
@@ -372,19 +386,7 @@ pub(crate) fn land_by_merge(
                 }
                 Step::Moved => {}
                 Step::Failed(reason) => break 'tries (reason, None),
-                Step::Stopped(kind) => {
-                    break 'tries (
-                        format!(
-                            "the landing was {}; nothing was merged",
-                            match kind {
-                                StopKind::Pause => "paused",
-                                StopKind::Hard => "stopped",
-                                StopKind::Kill => "killed",
-                            }
-                        ),
-                        Some(kind),
-                    )
-                }
+                Step::Stopped(kind) => break 'tries (stopped_line(kind), Some(kind)),
             }
         }
         (
@@ -496,7 +498,7 @@ fn attempt(
     let fail = |why: String| Step::Failed(why);
 
     // klf I-15: a stop between attempts ends the landing here.
-    if let Some(kind) = stop_wanted(land) {
+    if let Some(kind) = land.stop_wanted() {
         return Step::Stopped(kind);
     }
 
@@ -681,7 +683,7 @@ fn attempt(
         };
         if let Err(why) = resolve_conflicts(&job, record, n, &dir, &work, &found) {
             // A stop the user asked for explains the failure better than the session's.
-            return match stop_wanted(land) {
+            return match land.stop_wanted() {
                 Some(kind) => Step::Stopped(kind),
                 None => fail(why),
             };
@@ -722,16 +724,18 @@ fn attempt(
 
     // klf I-15: nothing lands once a stop was asked, even a merge that resolved or was
     // clean; the attempt dir is kept.
-    if let Some(kind) = stop_wanted(land) {
+    if let Some(kind) = land.stop_wanted() {
         return Step::Stopped(kind);
     }
     match fast_forward(land, &work, &label, &tip, &merge_sha) {
-        Ok(Forwarded::Landed) => Step::Landed {
+        Ok(Forwarded::Landed(complaint)) => Step::Landed {
             merge_sha,
             how,
             conflicted: recorded_names(&names),
             tip,
+            complaint,
         },
+        Ok(Forwarded::Stopped(kind)) => Step::Stopped(kind),
         Ok(Forwarded::Moved) => {
             log_line(&dir, "the target moved; starting a new attempt");
             Step::Moved
@@ -754,7 +758,7 @@ pub(crate) struct ResumeMergeJob<'a> {
     pub branch: &'a str,
     pub tip: &'a str,
     pub egress_allow: &'a [String],
-    pub user_stop: &'a std::sync::atomic::AtomicBool,
+    pub user_stop: &'a AtomicBool,
 }
 
 /// Merge the checkout's tip into the old head inside the new run's clone, with parents
@@ -1103,7 +1107,7 @@ fn resolve_conflicts(
 }
 
 /// The final step (C-17, C-19, I-14): fetch the merge commit into the project, re-check
-/// the checkout, and run the user's own `git merge --ff-only`.
+/// the checkout, and fast-forward it ([`fast_forward_checkout`]).
 ///
 /// `Err` means nothing landed and no retry helps.
 fn fast_forward(
@@ -1155,10 +1159,7 @@ fn fast_forward(
         // A tip that changed, or a worktree that took the branch, refuses with nothing
         // changed; there is no retry.
         return update_target(project, land.target_branch, merge_sha, tip, land.run_id)
-            .map(|()| Forwarded::Landed);
-    }
-    if push::head_branch(project).as_deref() != Some(land.target_branch) {
-        return Err("the checkout switched branches; nothing was merged".to_owned());
+            .map(|()| Forwarded::Landed(None));
     }
     let status = pgit(project, &["status", "--porcelain"]);
     if !status.success {
@@ -1169,49 +1170,9 @@ fn fast_forward(
             "the checkout has uncommitted changes; the merge is kept in {label}"
         ));
     }
-    let head_of = || {
-        rev_of(&pgit(
-            project,
-            &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-        ))
-    };
-    if head_of().as_deref() != Some(tip) {
-        return Ok(Forwarded::Moved);
-    }
-
-    // C-17: the user's own git, hooks included.
-    let args: Vec<OsString> = [
-        "-C",
-        &project.to_string_lossy(),
-        "merge",
-        "--ff-only",
-        "--quiet",
-        merge_sha,
-    ]
-    .iter()
-    .map(OsString::from)
-    .collect();
-    match run_bounded_with_stderr(
-        "git",
-        &args,
-        None,
-        &[("GIT_TERMINAL_PROMPT", "0")],
-        MERGE_BUDGET,
-    ) {
-        Some((out, _)) if out.status.success() => Ok(Forwarded::Landed),
-        Some((_, line)) => {
-            // I-14: a failed fast-forward after which HEAD moved counts as a move.
-            if head_of().as_deref() == Some(tip) {
-                Err(format!(
-                    "git merge --ff-only failed: {}",
-                    push::redact_urls(&line)
-                ))
-            } else {
-                Ok(Forwarded::Moved)
-            }
-        }
-        None => Err("git merge did not finish".to_owned()),
-    }
+    fast_forward_checkout(project, land.target_branch, tip, merge_sha, &|| {
+        land.stop_wanted()
+    })
 }
 
 #[cfg(test)]

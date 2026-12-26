@@ -964,14 +964,7 @@ const HOST_GIT_STARTS: &[(&str, &str, GitStart)] = &[
     ("src/launcher/push.rs", "git_files", GitStart::Hardened),
     (
         "src/oneoff/land.rs",
-        "merge_locked",
-        GitStart::Exception(
-            "the user's own `git merge --ff-only` in the user's own project, hooks wanted",
-        ),
-    ),
-    (
-        "src/oneoff/resolve.rs",
-        "fast_forward",
+        "fast_forward_checkout",
         GitStart::Exception(
             "the user's own `git merge --ff-only` in the user's own project, hooks wanted",
         ),

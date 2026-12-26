@@ -45,11 +45,13 @@ use crate::launcher::push::{
     TipPushed,
 };
 
+use super::cancel::StopKind;
 use super::runtime::AgentRuntime;
 use super::store::{
-    load_view, project_dir_for, resume_predecessors, rfc3339, write_record, LandTarget, Landing,
-    LandingKind, MergeHow, OneoffView, RecordStatus, RunRecord, MAX_CHANGED_FILES,
-    MAX_RESUME_CHAIN, NOTE_ALREADY_GONE, NOTE_DELETED_AFTER_LANDING, NOTE_DELETED_BY_DISCARD,
+    load_view, project_dir_for, resume_predecessors, rfc3339, write_record, LandFailure,
+    LandTarget, Landing, LandingKind, MergeHow, OneoffView, RecordStatus, RunRecord,
+    MAX_CHANGED_FILES, MAX_RESUME_CHAIN, NOTE_ALREADY_GONE, NOTE_DELETED_AFTER_LANDING,
+    NOTE_DELETED_BY_DISCARD,
 };
 use super::BRANCH_PREFIX;
 use super::LAND_LOCK_FILE;
@@ -68,7 +70,7 @@ const SENSITIVE_FILES: &[&str] = &[
     "AGENTS.md",
 ];
 
-/// The plain `git merge --ff-only` budget.
+/// The budget of the user's own `git merge --ff-only`.
 const MERGE_BUDGET: Duration = Duration::from_secs(300);
 
 /// How long a second landing of the same run waits for the land lock before refusing.
@@ -1024,15 +1026,179 @@ pub(crate) fn update_target(
         });
     }
     let message = format!("gsd-meta-manager: land {run_id}");
-    let updated = git_in(
+    let _ = git_in(
         project,
         &["update-ref", "-m", &message, &reference, new, old],
     );
-    if updated.success {
-        Ok(())
-    } else {
-        Err(moved())
+    // The branch itself says whether the landing happened, not git's exit status.
+    match ref_commit(project, &reference) {
+        Ok(found) if found.as_deref() == Some(new) => Ok(()),
+        Ok(_) => Err(moved()),
+        Err(why) => Err(format!("{why}; the landing was not recorded")),
     }
+}
+
+/// How [`fast_forward_checkout`] ended when it did not fail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Forwarded {
+    /// The branch was read at the new commit. The line says what git complained about.
+    Landed(Option<String>),
+    /// The branch was not at its expected tip any more; nothing was merged.
+    Moved,
+    /// The user asked for a stop before the merge began; nothing was merged.
+    Stopped(StopKind),
+}
+
+/// The most files in the way that a refusal names.
+const NAMED_OBSTACLES: usize = 5;
+
+/// The untracked and ignored files of the checkout `project` at paths that `new` adds to
+/// `tip`. git's own check calls an ignored file expendable.
+fn files_in_the_way(project: &Path, tip: &str, new: &str) -> Result<Vec<String>, String> {
+    let mut args = diff_args(project, &["--name-only", "-z", "--diff-filter=A"], tip, new);
+    args.insert(2, "--literal-pathspecs".into());
+    let added = push::git(args, DIFF_BUDGET);
+    if !added.success {
+        return Err(format!(
+            "could not list the files the landing adds: {}",
+            added.last_error
+        ));
+    }
+    let mut suspects: Vec<String> = Vec::new();
+    for path in added.stdout.split('\0').filter(|p| !p.is_empty()) {
+        // The path itself, or the file that stands where one of its directories goes.
+        let taken = Path::new(path)
+            .ancestors()
+            .filter(|a| !a.as_os_str().is_empty())
+            .find_map(|a| match fs::symlink_metadata(project.join(a)) {
+                Ok(meta) if a == Path::new(path) || !meta.is_dir() => Some(Ok(a)),
+                Ok(_) => None,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    None
+                }
+                Err(e) => Some(Err(format!("could not look at {path}: {e}"))),
+            })
+            .transpose()?;
+        if let Some(taken) = taken.and_then(Path::to_str) {
+            if !suspects.iter().any(|s| s == taken) {
+                suspects.push(taken.to_owned());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for path in &suspects {
+        // Empty for a path that git tracks: the merge replaces or removes that one.
+        let others = git_in(
+            project,
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                "--others",
+                "-z",
+                "--",
+                path,
+            ],
+        );
+        if !others.success {
+            return Err(format!("could not look at {path}: {}", others.last_error));
+        }
+        found.extend(
+            others
+                .stdout
+                .split('\0')
+                .filter(|p| !p.is_empty())
+                .map(|p| super::merge::clean_text(p, 200)),
+        );
+    }
+    Ok(found)
+}
+
+/// Fast-forward the checkout of `project`, which has `branch` checked out at `tip`, to its
+/// descendant `new` with the user's own git, hooks included. The branch's merge options
+/// cannot turn it into a merge that leaves the branch where it was.
+///
+/// Afterwards the branch alone decides: it is read, and unless it is at `new` nothing
+/// landed, whatever git's exit status was. `Err` says why trying again cannot help.
+pub(crate) fn fast_forward_checkout(
+    project: &Path,
+    branch: &str,
+    tip: &str,
+    new: &str,
+    stop: &dyn Fn() -> Option<StopKind>,
+) -> Result<Forwarded, String> {
+    let reference = format!("refs/heads/{branch}");
+    if push::head_branch(project).as_deref() != Some(branch) {
+        return Err("the checkout switched branches; nothing was merged".to_owned());
+    }
+    refuse_a_used_target(project, branch)?;
+    if ref_commit(project, &reference)?.as_deref() != Some(tip) {
+        return Ok(Forwarded::Moved);
+    }
+    let in_the_way = files_in_the_way(project, tip, new)?;
+    if !in_the_way.is_empty() {
+        let more = in_the_way.len().saturating_sub(NAMED_OBSTACLES);
+        let mut named = in_the_way;
+        named.truncate(NAMED_OBSTACLES);
+        let more = match more {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        return Err(format!(
+            "the landing would overwrite files in the checkout that git does not track: \
+             {}{more}; move them away first; nothing was merged",
+            named.join(", ")
+        ));
+    }
+    if let Some(kind) = stop() {
+        return Ok(Forwarded::Stopped(kind));
+    }
+    let args: Vec<OsString> = [
+        "-C",
+        &project.to_string_lossy(),
+        "merge",
+        "--ff-only",
+        "--no-squash",
+        "--commit",
+        "--no-overwrite-ignore",
+        "--quiet",
+        new,
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    let complaint = match run_bounded_with_stderr(
+        "git",
+        &args,
+        None,
+        &[("GIT_TERMINAL_PROMPT", "0")],
+        MERGE_BUDGET,
+    ) {
+        Some((out, _)) if out.status.success() => None,
+        Some((_, line)) => Some(format!("failed: {}", push::redact_urls(&line))),
+        None => Some("did not finish".to_owned()),
+    };
+    let found = ref_commit(project, &reference)
+        .map_err(|why| format!("{why}; it may have landed, and nothing was recorded"))?;
+    if found.as_deref() == Some(new) {
+        return Ok(Forwarded::Landed(complaint.map(|why| {
+            format!("warning: {branch} was advanced, but git merge {why}")
+        })));
+    }
+    if found.as_deref() != Some(tip) {
+        return Ok(Forwarded::Moved);
+    }
+    Err(match complaint {
+        Some(why) => format!("git merge --ff-only {why}"),
+        None => format!(
+            "git merge --ff-only did not advance {branch} (did the checkout switch branches?); \
+             nothing was recorded"
+        ),
+    })
 }
 
 /// Where a landing takes the run's work from (quick 261103-o2r, D-A).
@@ -1266,52 +1432,35 @@ fn merge_locked(
         return Ok((message, branch));
     }
 
-    // klf I-08: the target's tip before the fast-forward starts the landed range.
-    let old_head = Some(tip.clone());
+    let stop = || super::resolve::stop_wanted(&view.run_dir, &opts.user_stop);
+    let mut complaint = None;
     if target.checked_out {
-        // C-19: the user's own git, hooks included.
-        let args: Vec<OsString> = [
-            "-C",
-            &project.to_string_lossy(),
-            "merge",
-            "--ff-only",
-            "--quiet",
-            &head,
-        ]
-        .iter()
-        .map(OsString::from)
-        .collect();
-        match run_bounded_with_stderr(
-            "git",
-            &args,
-            None,
-            &[("GIT_TERMINAL_PROMPT", "0")],
-            MERGE_BUDGET,
-        ) {
-            Some((out, _)) if out.status.success() => {}
-            Some((_, line)) => {
+        match fast_forward_checkout(project, &branch, &tip, &head, &stop)? {
+            Forwarded::Landed(line) => complaint = line,
+            Forwarded::Moved => {
                 return Err(format!(
-                    "git merge --ff-only failed: {}",
-                    push::redact_urls(&line)
+                    "the target branch {branch} moved during the landing; nothing was recorded; \
+                     land it again"
                 ))
             }
-            None => return Err("git merge did not finish".to_owned()),
+            Forwarded::Stopped(kind) => return Err(record_stop(&view, kind)),
         }
     } else {
+        if let Some(kind) = stop() {
+            return Err(record_stop(&view, kind));
+        }
         // D-C, I-05: not checked out, so nothing but the ref moves.
         update_target(project, &target.branch, &head, &tip, run_id)?;
     }
-    // mnr D-04: name what actually landed. The target advanced from `old_head` to
+    // mnr D-04: name what actually landed. The target advanced from `tip` to
     // `head`, which can be more than the agent's own commits: a resumed run carries the
     // commits of the runs it continued (the agent's too, qqm I-05) and a host merge commit
     // (not the agent's).
-    let landed = old_head.as_deref().and_then(|old| {
-        let counted = git_in(project, &["rev-list", "--count", &format!("{old}..{head}")]);
-        counted
-            .success
-            .then(|| counted.stdout.trim().parse::<u32>().ok())
-            .flatten()
-    });
+    let counted = git_in(project, &["rev-list", "--count", &format!("{tip}..{head}")]);
+    let landed = counted
+        .success
+        .then(|| counted.stdout.trim().parse::<u32>().ok())
+        .flatten();
     let agent = chain_agent_commits(project, record, &tip);
     let mut lines = vec![landed_message(
         landed,
@@ -1320,6 +1469,7 @@ fn merge_locked(
         &branch,
         &head[..head.len().min(12)],
     )];
+    lines.extend(complaint);
     if !target.checked_out {
         lines.push(super::resolve::not_checked_out_line(&branch));
     }
@@ -1328,7 +1478,7 @@ fn merge_locked(
     updated.landed.push(Landing {
         how: Some(MergeHow::Ff),
         merge_sha: Some(head.clone()),
-        range: old_head.map(|old| format!("{old}..{head}")),
+        range: Some(format!("{tip}..{head}")),
         ..Landing::plain(LandingKind::Merged, rfc3339(Utc::now()), branch.clone())
     });
     updated.land_failure = None;
@@ -1339,6 +1489,26 @@ fn merge_locked(
     lines.extend(write_or_say(&view.run_dir, &updated, LANDING_NOT_RECORDED));
     lines.extend(landed_warning(project, record, &tip, &head));
     Ok((lines.join("\n"), branch))
+}
+
+/// Record that the user ended the landing before anything was merged. Returns the lines to
+/// print.
+fn record_stop(view: &OneoffView, kind: StopKind) -> String {
+    let mut record = view.record.clone();
+    record.land_failure = Some(LandFailure {
+        at: rfc3339(Utc::now()),
+        reason: super::resolve::stop_reason(kind).to_owned(),
+        conflicted: Vec::new(),
+        attempts: Vec::new(),
+        stop: Some(kind),
+    });
+    let mut lines = vec![super::resolve::stopped_line(kind)];
+    lines.extend(write_or_say(
+        &view.run_dir,
+        &record,
+        "the stop could not be recorded",
+    ));
+    lines.join("\n")
 }
 
 /// The agent's commits in this landing (quick 261103-qqm, I-05): the sum, over the landed
@@ -2380,5 +2550,115 @@ mod tests {
         assert!(why.contains("head-name"), "{why}");
         assert_eq!(world.main(), main);
         assert!(work.is_dir());
+    }
+
+    /// A record that says "landed" needs the target at the landed commit.
+    fn landed_only_at_the_target(world: &World, head: &str) {
+        let landed = &world.record(RUN).landed;
+        if landed.is_empty() {
+            assert!(
+                world.clone_of(RUN).is_dir(),
+                "not landed, but the clone went"
+            );
+        } else {
+            assert_eq!(landed[0].merge_sha, Some(world.main()), "{landed:?}");
+            assert!(
+                world.has(head),
+                "recorded as landed, but not in the project"
+            );
+        }
+    }
+
+    #[test]
+    fn the_merge_options_of_the_branch_do_not_change_what_a_landing_does() {
+        for diverged in [false, true] {
+            let world = World::new();
+            let (_, head) = world.finished_run(RUN);
+            if diverged {
+                testing::commit(&world.project, "b.txt", "two\n");
+            }
+            let args = ["config", "branch.main.mergeoptions", "--squash --no-commit"];
+            testing::git(&world.project, &args);
+            let said = land(&world);
+            landed_only_at_the_target(&world, &head);
+            assert!(said.is_ok(), "diverged {diverged}: {said:?}");
+            let status = testing::git(&world.project, &["status", "--porcelain"]);
+            assert_eq!(status, "", "diverged {diverged}");
+        }
+    }
+
+    #[test]
+    fn a_landing_leaves_an_ignored_file_of_the_owner_alone() {
+        for diverged in [false, true] {
+            let world = World::new();
+            let work = world.dead_run(RUN);
+            testing::put(&work, "conf/app.local", "from the run\n");
+            testing::git(&work, &["add", "-f", "conf/app.local"]);
+            testing::git(&work, &["commit", "-qm", "conf"]);
+            world.finish(RUN);
+            if diverged {
+                testing::commit(&world.project, "b.txt", "two\n");
+            }
+            testing::put(&world.project, "conf/app.local", "the owner's\n");
+            let main = world.main();
+            let why = land(&world).expect_err("the file is in the way");
+            assert!(why.contains("conf/app.local"), "diverged {diverged}: {why}");
+            let kept = fs::read_to_string(world.project.join("conf/app.local")).unwrap();
+            assert_eq!(kept, "the owner's\n", "diverged {diverged}");
+            assert_eq!(world.main(), main);
+            assert!(work.is_dir());
+        }
+    }
+
+    #[test]
+    fn only_files_that_git_does_not_track_are_in_the_way() {
+        let world = World::with_ignore("mine\n");
+        testing::commit(&world.project, "tool", "a file\n");
+        testing::commit(&world.project, "lib/x.txt", "x\n");
+        let tip = world.main();
+        testing::git(&world.project, &["switch", "-q", "-c", "next"]);
+        // A tracked file turns into a directory, and a tracked directory into a file.
+        testing::git(&world.project, &["rm", "-q", "-r", "tool", "lib"]);
+        testing::put(&world.project, "tool/new.txt", "new\n");
+        testing::put(&world.project, "lib", "now a file\n");
+        testing::put(&world.project, "mine/a.txt", "from the run\n");
+        testing::git(&world.project, &["add", "-f", "."]);
+        testing::git(&world.project, &["commit", "-qm", "next"]);
+        let next = testing::git(&world.project, &["rev-parse", "HEAD"]);
+        testing::git(&world.project, &["switch", "-q", "main"]);
+        let found = || files_in_the_way(&world.project, &tip, &next).unwrap();
+        assert_eq!(found(), Vec::<String>::new());
+        // An ignored file of the owner's stands where the landing needs a directory.
+        testing::put(&world.project, "mine", "the owner's\n");
+        assert_eq!(found(), ["mine"]);
+        let none = || None;
+        let why = fast_forward_checkout(&world.project, "main", &tip, &next, &none).unwrap_err();
+        assert!(why.contains("mine"), "{why}");
+        assert_eq!(world.main(), tip);
+    }
+
+    #[test]
+    fn a_stop_before_the_fast_forward_ends_the_landing() {
+        for checked_out in [true, false] {
+            let world = World::new();
+            let (work, head) = world.finished_run(RUN);
+            if !checked_out {
+                testing::git(&world.project, &["switch", "-q", "-c", "side"]);
+            }
+            let opts = LandOptions::new(Vec::new());
+            opts.user_stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let main = world.main();
+            let why = merge(&world.project, RUN, &opts).expect_err("stopped");
+            assert!(why.contains("the landing was stopped"), "{why}");
+            assert_eq!(world.main(), main);
+            assert_eq!(world.tracked(RUN), Some(head));
+            assert!(work.is_dir());
+            let failure = world
+                .record(RUN)
+                .land_failure
+                .expect("the stop is recorded");
+            assert_eq!(failure.stop, Some(StopKind::Hard));
+        }
     }
 }
