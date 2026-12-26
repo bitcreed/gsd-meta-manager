@@ -81,6 +81,11 @@ impl ChangeTracker {
         }
     }
 
+    /// Drop the changes of `alias`.
+    pub(crate) fn forget(&mut self, alias: &str) {
+        self.changes.remove(alias);
+    }
+
     /// Get the most recent change event for a project.
     pub fn latest_change(&self, alias: &str) -> Option<&ChangeEvent> {
         self.changes.get(alias).and_then(|events| events.last())

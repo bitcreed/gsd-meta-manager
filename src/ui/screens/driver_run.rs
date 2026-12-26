@@ -2030,7 +2030,6 @@ pub fn apply_log_read(cache: &mut ProjectViewCache, read: LogRead) -> bool {
         }
         cache.launcher_log = LauncherLogTail {
             run_id: read.run_id.clone(),
-            ring: DriverOutput::for_run(&read.run_id),
             ..LauncherLogTail::default()
         };
         cache.driver_follow = true;
@@ -2038,7 +2037,7 @@ pub fn apply_log_read(cache: &mut ProjectViewCache, read: LogRead) -> bool {
     }
     let tail = &mut cache.launcher_log;
     if read.reset {
-        tail.ring = DriverOutput::for_run(&read.run_id);
+        tail.ring = DriverOutput::default();
         tail.park_rules.clear();
         tail.reset_notice = true;
     }
@@ -2103,7 +2102,7 @@ fn log_body_lines(tail: &LauncherLogTail) -> Vec<Line<'static>> {
                     Span::raw(rest.to_owned()),
                 ]));
             }
-            _ => lines.push(Line::from(Span::styled(
+            DriverLineKind::Stderr => lines.push(Line::from(Span::styled(
                 format!("      {text}"),
                 label_style(),
             ))),

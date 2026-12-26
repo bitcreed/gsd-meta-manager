@@ -4782,7 +4782,8 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
                 // covers the root's archives AND each workstream's milestones
                 // (quick 261023-05h). Keys are resolved by
                 // `archive::parse_milestone_key`, never as raw path segments.
-                let planning_dir = project.path.join(".planning");
+                let root = project.path.clone();
+                let planning_dir = root.join(".planning");
                 let alias_owned = alias.to_string();
                 cache.archive_loading = spawn_detached("archive", move || {
                     let milestones = crate::archive::discover_all_milestones(&planning_dir);
@@ -4790,6 +4791,7 @@ fn switch_to_sub_view(alias: &str, new_view: DetailSubView, ctx: &mut AppContext
                         crate::archive::release_map_badges(&planning_dir, &milestones);
                     let _ = tx.send(Action::ArchiveMilestonesDiscovered {
                         alias: alias_owned,
+                        root,
                         milestones,
                         release_maps,
                     });
@@ -4824,6 +4826,7 @@ fn load_git_log(ctx: &mut AppContext, alias: &str) {
             });
         let _ = tx.send(Action::GitLogLoaded {
             alias,
+            root: project_path,
             log,
             planning_only,
         });
@@ -5172,7 +5175,7 @@ impl Screen for DetailScreen {
                 // If the commit pane is showing on Git tab, dismiss it first
                 if current_view == DetailSubView::GitHistory {
                     let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                    if cache.git_commit_detail.is_some() {
+                    if cache.commit_pane_on_screen() {
                         cache.close_git_commit_detail();
                         ctx.needs_redraw = true;
                         return ScreenAction::None;
@@ -5377,7 +5380,7 @@ impl Screen for DetailScreen {
                             // is a lookup, not something a human reads, and an
                             // escaped hash would name no commit.
                             let hash = entry.hash.as_raw_for_logic_only().to_string();
-                            cache.loading_commit_detail = true;
+                            cache.pending_commit_detail = Some(hash.clone());
                             if let (Some(project), Some(tx)) =
                                 (ctx.config.projects.get(&self.alias), &ctx.event_tx)
                             {
@@ -5402,6 +5405,7 @@ impl Screen for DetailScreen {
                                         });
                                     let _ = tx.send(Action::GitCommitDetailLoaded {
                                         alias,
+                                        root: project_path,
                                         hash,
                                         detail,
                                     });
@@ -5479,7 +5483,8 @@ impl Screen for DetailScreen {
                                         cache.archive_loading = true;
                                         if let Some(project) = ctx.config.projects.get(&self.alias)
                                         {
-                                            let planning_dir = project.path.join(".planning");
+                                            let root = project.path.clone();
+                                            let planning_dir = root.join(".planning");
                                             if let Some(tx) = &ctx.event_tx {
                                                 let tx = tx.clone();
                                                 let alias = self.alias.clone();
@@ -5493,6 +5498,7 @@ impl Screen for DetailScreen {
                                                             );
                                                         let _ = tx.send(Action::ArchiveLoaded {
                                                             alias,
+                                                            root,
                                                             milestone: ms,
                                                             data,
                                                         });
@@ -7509,7 +7515,7 @@ impl DetailScreen {
         // pane). The split is 40/60 in the pane's favour — today's 60/40
         // INVERTED (QD-05), because a commit message is the half a reader came
         // for and the log rows above it stay recognisable at 40%.
-        let has_detail = cache.git_commit_detail.is_some() || cache.loading_commit_detail;
+        let has_detail = cache.commit_pane_on_screen();
         let content_chunks = if has_detail {
             Layout::vertical([
                 Constraint::Length(1),
@@ -7624,7 +7630,7 @@ impl DetailScreen {
             // The wheel over the message AND the Files pane scrolls the
             // message ([inferred I-9]).
             self.record_scroll_pane(detail_area, ScrollPane::GitCommit);
-            if cache.loading_commit_detail {
+            if cache.pending_commit_detail.is_some() {
                 let block = Block::default()
                     .borders(Borders::ALL)
                     .title(" Commit: loading... ");
@@ -23331,10 +23337,29 @@ mod tests {
     }
 
     #[test]
+    fn esc_closes_the_commit_pane_while_it_loads() {
+        let (mut screen, mut ctx) = git_rows_fixture(&[("a subject", None)]);
+        screen.focus = DetailFocus::Content;
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        let drawn = render_detail_to_text(&screen, &ctx);
+        assert!(drawn.contains("Loading commit..."), "{drawn}");
+
+        press(&mut screen, &mut ctx, KeyCode::Esc);
+        let drawn = render_detail_to_text(&screen, &ctx);
+        assert!(!drawn.contains("Loading commit..."), "{drawn}");
+        assert!(drawn.contains("a subject"), "{drawn}");
+        assert_eq!(screen.focus, DetailFocus::Content);
+
+        press(&mut screen, &mut ctx, KeyCode::Esc);
+        assert_eq!(screen.focus, DetailFocus::TabBar);
+    }
+
+    #[test]
     fn a_commit_git_cannot_show_says_why() {
         let (screen, mut ctx) = git_rows_fixture(&[("a subject", None)]);
         let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
         let reason = Untrusted::from_untrusted_source("fatal: bad object".into());
+        cache.pending_commit_detail = Some("hash000".to_string());
         cache.apply_loaded_commit_detail("hash000", Err(reason));
         let drawn = render_detail_to_text(&screen, &ctx);
         assert!(
@@ -37573,7 +37598,8 @@ mod tests {
         let list = mouse_list(&screen);
         mouse_click_twice(&mut screen, &mut ctx, list.rect.x + 4, list.rect.y + 3);
         assert_eq!(ctx.view_cache[TEST_ALIAS].git_selected, 3);
-        assert!(ctx.view_cache[TEST_ALIAS].loading_commit_detail);
+        let pending = ctx.view_cache[TEST_ALIAS].pending_commit_detail.as_deref();
+        assert_eq!(pending, Some("hash003"));
     }
 
     #[test]
@@ -37724,7 +37750,7 @@ mod tests {
         cache.launcher_selected = 0;
         cache.launcher_selected_id = cache.launcher_runs.first().map(|(id, _)| id.clone());
         cache.driver_follow = true;
-        let mut ring = super::super::DriverOutput::for_run("20261019-run00");
+        let mut ring = super::super::DriverOutput::default();
         for i in 0..100 {
             ring.push_record(
                 super::super::DriverLineKind::Output,
@@ -41683,12 +41709,14 @@ mod tests {
                 alias,
                 milestones,
                 release_maps,
+                ..
             } => {
                 let cache = ctx.view_cache.entry(alias).or_default();
                 cache.archive_milestones = milestones
                     .into_iter()
                     .map(Untrusted::from_untrusted_source)
                     .collect();
+                cache.archive_listed = true;
                 cache.archive_release_maps = release_maps;
                 cache.archive_loading = false;
             }
@@ -41696,6 +41724,7 @@ mod tests {
                 alias,
                 milestone,
                 data,
+                ..
             } => {
                 let cache = ctx.view_cache.entry(alias.clone()).or_default();
                 cache.archive_loading = false;
@@ -41838,10 +41867,9 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         ctx.event_tx = Some(tx);
         // A visited Archive tab: a non-empty list and one loaded workstream key.
-        ctx.view_cache
-            .entry(TEST_ALIAS.to_string())
-            .or_default()
-            .archive_milestones = vec![Untrusted::from_untrusted_source("stale".to_string())];
+        let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+        cache.archive_milestones = vec![Untrusted::from_untrusted_source("stale".to_string())];
+        cache.archive_listed = true;
         ctx.archive_cache.insert(
             TEST_ALIAS.to_string(),
             "v0-13-public-beta/".to_string(),

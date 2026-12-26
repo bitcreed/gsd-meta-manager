@@ -277,11 +277,7 @@ mod tests {
             !ctx.owner_digests.contains_key(ALIAS),
             "a removed project's digest must not wait for the prune"
         );
-        if let Some(cache) = ctx.view_cache.get(ALIAS) {
-            assert!(cache.owner_block.cursor.is_none());
-            assert!(cache.owner_block.open_folds.is_empty());
-            assert_eq!(cache.owner_block.cursor_index, 0);
-        }
+        assert!(!ctx.view_cache.contains_key(ALIAS));
     }
 
     /// A view cache entry carrying only the given launcher marker.

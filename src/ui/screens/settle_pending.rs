@@ -222,6 +222,11 @@ impl PendingSettles {
         self.entries.len() != before
     }
 
+    /// Drop every settle of `alias`.
+    pub(crate) fn forget(&mut self, alias: &str) {
+        self.entries.retain(|entry| entry.alias != alias);
+    }
+
     /// Drop the settles of aliases that are no longer registered.
     pub(crate) fn retain_registered<V>(&mut self, registered: &HashMap<String, V>) {
         self.entries

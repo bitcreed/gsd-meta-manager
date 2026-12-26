@@ -1,8 +1,9 @@
 //! What the tabs of the detail view read from disk, off the UI thread.
 //!
 //! An answer goes into the view cache of the project it was read for, also when another
-//! tab or project is shown by then. Where a tab shows one directory or file at a time,
-//! the answer is dropped if the user has gone on to another one.
+//! tab or project is shown by then, unless the alias stands for another folder by then.
+//! Where a tab shows one directory or file at a time, the answer is dropped if the user
+//! has gone on to another one.
 
 use super::{AppContext, DefaultsEditTarget, ProjectViewCache, ScreenAction};
 use crate::archive::ArchiveDepth;
@@ -22,8 +23,14 @@ const FILE: Job = Job::read("read file to show");
 /// answer replaces theirs.
 pub(super) const CONFIG: Job = Job::read_in_order("read settings");
 
+/// The folder `alias` stands for. An answer is dropped when this is no longer what it was
+/// at the request.
+fn folder(ctx: &AppContext, alias: &str) -> Option<PathBuf> {
+    Some(ctx.config.projects.get(alias)?.path.clone())
+}
+
 fn planning_dir(ctx: &AppContext, alias: &str) -> Option<PathBuf> {
-    Some(ctx.config.projects.get(alias)?.path.join(".planning"))
+    Some(folder(ctx, alias)?.join(".planning"))
 }
 
 /// Whether `alias` has a `.planning/` directory, as far as its last read knows.
@@ -55,10 +62,14 @@ fn fill<T: Send + 'static>(
     read: impl FnOnce() -> T + Send + 'static,
     put: impl FnOnce(&mut ProjectViewCache, T) + Send + 'static,
 ) {
+    let asked = folder(ctx, alias);
     let alias = alias.to_string();
     let _ = ctx.run_in_background(job, move || {
         let found = read();
         Box::new(move |ctx| {
+            if folder(ctx, &alias) != asked {
+                return ScreenAction::None;
+            }
             if let Some(cache) = ctx.view_cache.get_mut(&alias) {
                 put(cache, found);
                 ctx.needs_redraw = true;
@@ -80,10 +91,14 @@ pub(super) fn load_backlog(ctx: &mut AppContext, alias: &str) {
     if std::mem::replace(&mut cache.loading_backlog, true) {
         return;
     }
+    let asked = folder(ctx, alias);
     let project = alias.to_string();
     let refused = ctx.run_in_background(BACKLOG, move || {
         let items = backlog::parse_backlog_items(&planning);
         Box::new(move |ctx| {
+            if folder(ctx, &project) != asked {
+                return ScreenAction::None;
+            }
             let Some(cache) = ctx.view_cache.get_mut(&project) else {
                 return ScreenAction::None;
             };
@@ -325,11 +340,15 @@ fn open_settings_with(
     // it writes.
     cache.defaults_user_path = user.clone();
     let had_user = cache.defaults_user_config.is_some();
+    let asked = folder(ctx, alias);
     let alias = alias.to_string();
     let _ = ctx.run_in_background(CONFIG, move || {
         let project = project.map(|path| config_json::load_config_file(&path));
         let user = user.map_or(Ok(None), |path| config_json::load_config_file(&path));
         Box::new(move |ctx| {
+            if folder(ctx, &alias) != asked {
+                return ScreenAction::None;
+            }
             if let Some(cache) = ctx.view_cache.get_mut(&alias) {
                 super::detail::adopt_config(cache, |cache| {
                     if let Some(project) = project {
@@ -538,6 +557,54 @@ mod tests {
         assert_eq!(cache.browser_depth, BrowserDepth::View);
         assert_eq!(cache.browser_current_dir, Some(planning));
         assert_eq!(cache.browser_file_content.as_deref(), Some("first"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_read_at_the_old_path_is_dropped() {
+        let (mut ctx, planning, _dir) = project();
+        let state = crate::state_reader::parse_project_state(&planning);
+        ctx.project_states.insert(ALIAS.to_string(), state);
+        ctx.view_cache.clear();
+        let mut rx = connect(&mut ctx);
+        let mut late = Vec::new();
+        open_docs(&mut ctx, ALIAS);
+        late.push(next_done(&mut rx).await);
+        open_docs_file(&mut ctx, ALIAS, file(&planning, "one.md"));
+        late.push(next_done(&mut rx).await);
+        load_backlog(&mut ctx, ALIAS);
+        late.push(next_done(&mut rx).await);
+        open_settings_with(&mut ctx, ALIAS, None, Some("Config reloaded"));
+        late.push(next_done(&mut rx).await);
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        let there = elsewhere.path().join(".planning");
+        std::fs::create_dir(&there).unwrap();
+        std::fs::write(there.join("config.json"), r#"{"mode":"interactive"}"#).unwrap();
+        let mut fresh = ctx.config.clone();
+        fresh.projects.get_mut(ALIAS).unwrap().path = elsewhere.path().to_path_buf();
+        ctx.adopt_config(fresh);
+        let cache = ctx.view_cache.entry(ALIAS.to_string()).or_default();
+        // As when the same file is asked for again and the backlog is being read.
+        cache.browser_depth = BrowserDepth::View;
+        cache.browser_file_path = Some(planning.join("one.md"));
+        cache.loading_backlog = true;
+
+        for answer in late {
+            answer.apply(&mut ctx);
+            let cache = &ctx.view_cache[ALIAS];
+            assert_eq!(cache.browser_current_dir, None);
+            assert!(cache.browser_entries.is_empty());
+            assert_eq!(cache.browser_file_content, None);
+            assert!(cache.backlog_items.is_empty() && cache.loading_backlog);
+            assert!(cache.defaults_config.is_none());
+            assert!(ctx.status_message.is_none(), "{:?}", ctx.status_message);
+        }
+
+        open_settings_with(&mut ctx, ALIAS, None, Some("Config reloaded"));
+        next_done(&mut rx).await.apply(&mut ctx);
+        let config = ctx.view_cache[ALIAS].defaults_config.as_ref().unwrap();
+        assert_eq!(config.mode, "interactive");
+        assert_eq!(ctx.status_message.as_ref().unwrap().0, "Config reloaded");
     }
 
     #[test]

@@ -96,6 +96,9 @@ pub enum Action {
     /// The Git tab's log arrived, or the reason it could not be read.
     GitLogLoaded {
         alias: String,
+        /// The project path the answer was read from. The handler refuses it when the alias
+        /// stands for another folder by then.
+        root: std::path::PathBuf,
         log: Result<Vec<GitLogEntry>, crate::text::Untrusted>,
         planning_only: bool,
     },
@@ -119,6 +122,8 @@ pub enum Action {
     /// under two different selections.
     GitCommitDetailLoaded {
         alias: String,
+        /// As in [`Action::GitLogLoaded`].
+        root: std::path::PathBuf,
         hash: String,
         detail: Result<GitCommitDetail, crate::text::Untrusted>,
     },
@@ -133,6 +138,8 @@ pub enum Action {
     },
     ArchiveMilestonesDiscovered {
         alias: String,
+        /// As in [`Action::GitLogLoaded`].
+        root: std::path::PathBuf,
         milestones: Vec<String>,
         /// The release-map badge per milestone key (quick task 261201-89k);
         /// a key with no entry has no map on disk.
@@ -140,6 +147,8 @@ pub enum Action {
     },
     ArchiveLoaded {
         alias: String,
+        /// As in [`Action::GitLogLoaded`].
+        root: std::path::PathBuf,
         milestone: String,
         data: crate::archive::MilestoneArchive,
     },
