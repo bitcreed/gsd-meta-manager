@@ -1811,9 +1811,7 @@ impl AppContext {
     /// A parked launcher run is not in it: that one reaches the dashboard through the
     /// launcher marker ([`needs_attention_for`](Self::needs_attention_for)).
     pub fn needs_human_for(&self, alias: &str) -> bool {
-        self.project_states
-            .get(alias)
-            .is_some_and(|state| needs_human(state))
+        self.project_states.get(alias).is_some_and(needs_human)
     }
 
     /// Whether `alias` needs attention: the shipped needs-a-human predicate **or** a
