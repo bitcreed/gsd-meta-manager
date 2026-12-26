@@ -5,6 +5,7 @@ pub mod config_set;
 pub mod config_write;
 pub mod disk_status;
 pub mod driver_frontmatter;
+mod fence;
 pub mod git_ops;
 pub mod gsd_install;
 pub mod owner_items;

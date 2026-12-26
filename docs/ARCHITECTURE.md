@@ -394,6 +394,7 @@ src/
 │   ├── mod.rs               ProjectState struct + parse_project_state aggregator
 │   ├── summary.rs           STATE.md + ROADMAP.md step: early row values, start of the full parse
 │   ├── state_md.rs          Parse STATE.md YAML frontmatter
+│   ├── fence.rs             Where frontmatter starts and ends, for every reader here
 │   ├── roadmap_md.rs        Parse ROADMAP.md phase list
 │   ├── queue_md.rs          Parse QUEUE.md queued actions
 │   ├── backlog.rs           Enumerate 999*-prefixed backlog phase dirs

@@ -1,3 +1,4 @@
+use gsd_meta_manager::app::format_phase_display;
 use gsd_meta_manager::state_reader::backlog::parse_backlog_items;
 use gsd_meta_manager::state_reader::config_json::parse_gsd_config;
 use gsd_meta_manager::state_reader::phase_num::PhaseIdConvention;
@@ -2088,4 +2089,66 @@ fn milestone_falls_back_to_the_roadmaps_in_progress_milestone() {
     )
     .unwrap();
     assert_eq!(parse_project_state(tmp.path()).milestone, "v1.0");
+}
+
+// ============================================================================
+// STATE.md as gsd-core reads it: byte order mark, empty last key, bare decimals
+// ============================================================================
+
+#[test]
+fn a_byte_order_mark_and_an_empty_last_key_do_not_hide_the_state() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("STATE.md"),
+        "\u{feff}---\nstatus: executing\ncurrent_phase: 4\nmilestone:\n---\n# State\n",
+    )
+    .unwrap();
+    let state = parse_project_state(tmp.path());
+    assert!(!state.state_md_unreadable);
+    assert!(!state.state_md_recovered);
+    assert_eq!(state.status, "executing");
+    assert_eq!(state.state_md_phase_number, Some(4.into()));
+    assert_eq!(state.milestone, "");
+}
+
+#[test]
+fn a_bare_decimal_phase_is_the_phase_as_it_is_written() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("STATE.md"),
+        "---\nstatus: executing\ncurrent_phase: 15.10\n---\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("ROADMAP.md"),
+        "# Roadmap\n\n- [ ] **Phase 15.1: First** - a\n- [ ] **Phase 15.10: Tenth** - b\n",
+    )
+    .unwrap();
+    let state = parse_project_state(tmp.path());
+    assert_eq!(state.active_phase_id(), "15.10");
+    assert_eq!(format_phase_display(&state), "P15.10: Tenth");
+}
+
+#[test]
+fn a_bare_decimal_milestone_finds_its_rows_in_the_progress_table() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("STATE.md"),
+        "---\nstatus: executing\nmilestone: 1.0\n---\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("ROADMAP.md"),
+        "# Roadmap\n\n## Progress\n\n\
+         | Phase | Milestone | Plans Complete | Status | Completed |\n\
+         |-------|-----------|----------------|--------|-----------|\n\
+         | 1. One | 1.0 | 2/2 | Complete | 2026-09-09 |\n\
+         | 2. Two | 1.0 | 1/3 | In Progress |  |\n\
+         | 3. Three | 2.0 | 0/4 | Not started | - |\n",
+    )
+    .unwrap();
+    let state = parse_project_state(tmp.path());
+    assert_eq!(state.milestone, "1.0");
+    assert_eq!((state.completed_phases, state.total_phases), (1, 2));
+    assert_eq!((state.completed_plans, state.total_plans), (3, 5));
 }

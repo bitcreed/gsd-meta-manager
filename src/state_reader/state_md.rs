@@ -1,3 +1,4 @@
+use super::fence;
 use serde_yml::{Mapping, Value};
 
 /// GSD's STATE.md frontmatter, read field-by-field rather than all-or-nothing.
@@ -170,6 +171,34 @@ fn scalar_string(value: &Value) -> Option<String> {
     }
 }
 
+/// [`opt_string_field`] for an identifier that can look like a number: a phase, a plan
+/// or a milestone. YAML reads a bare `15.10` as the number `15.1`, which is another
+/// phase, and gsd-core reads every scalar as text, so a number is taken as `block`
+/// writes it ([`written_number`]).
+fn identifier_field(map: &Mapping, block: &str, key: &str) -> Option<String> {
+    match field(map, key)? {
+        Value::Number(number) => Some(
+            written_number(block, key, number).map_or_else(|| number.to_string(), str::to_string),
+        ),
+        other => scalar_string(other),
+    }
+}
+
+/// How `block` spells the number at the top-level `key`: the first token behind the last
+/// `key:` line at column zero (of duplicate keys YAML keeps the last), with nothing or a
+/// comment after it. `None` unless it is digits and dots of the same value.
+fn written_number<'a>(block: &'a str, key: &str, number: &serde_yml::Number) -> Option<&'a str> {
+    let value = block
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))?;
+    let mut tokens = value.split_whitespace();
+    let token = tokens.next()?;
+    let alone = tokens.next().is_none_or(|next| next.starts_with('#'));
+    let plain = token.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    (alone && plain && token.parse() == Ok(number.as_f64())).then_some(token)
+}
+
 /// Read any YAML scalar as a `u32` count.
 ///
 /// Accepts integers, integral-valued floats (`4.0`), and numeric strings
@@ -226,8 +255,8 @@ fn is_yaml_null_scalar(value: &str) -> bool {
 /// and used to become a `Phase null` label and an empty phase. Only
 /// `current_phase` is scoped by the rule, as upstream scopes it
 /// (`current_phase_name` and the other fields keep their text).
-fn current_phase_field(map: &Mapping) -> Option<String> {
-    let raw = opt_string_field(map, "current_phase")?;
+fn current_phase_field(map: &Mapping, block: &str) -> Option<String> {
+    let raw = identifier_field(map, block, "current_phase")?;
     let value = raw.trim();
     (!value.is_empty() && !is_yaml_null_scalar(value)).then(|| value.to_string())
 }
@@ -343,23 +372,25 @@ impl ProgressInfo {
     }
 }
 
-/// Extract YAML frontmatter from a GSD STATE.md file.
-/// Returns None if the file doesn't start with `---`.
-pub fn extract_frontmatter(content: &str) -> Option<&str> {
-    let content = content.trim_start();
-    if !content.starts_with("---") {
-        return None;
-    }
-    // Skip the opening ---
-    let after_open = &content[3..];
-    let after_open = after_open.trim_start_matches(['\r', '\n']);
+/// The frontmatter block of a STATE.md and whether it closes, by the crate's one fence
+/// rule ([`fence::locate`]). Blank lines in front of the opening `---` are accepted here
+/// and only here: gsd-core does not accept them, but such a file would otherwise read as
+/// `unknown` without a marker.
+///
+/// The block is a slice of `content`, which [`yaml_fault_position`] relies on.
+fn state_block(content: &str) -> Option<(&str, bool)> {
+    let text = content
+        .strip_prefix('\u{feff}')
+        .unwrap_or(content)
+        .trim_start();
+    fence::locate(text).map(|fence| (&text[fence.body], fence.closed))
+}
 
-    // Find closing --- (must be on its own line)
-    if let Some(end) = after_open.find("\n---") {
-        Some(&after_open[..end])
-    } else {
-        None
-    }
+/// Extract YAML frontmatter from a GSD STATE.md file, without the line ending in front
+/// of the closing `---`. An empty block is an empty text; `None` when no block opens or
+/// it never closes.
+pub fn extract_frontmatter(content: &str) -> Option<&str> {
+    state_block(content).and_then(|(block, closed)| closed.then_some(block))
 }
 
 /// What reading a STATE.md's frontmatter produced.
@@ -374,7 +405,7 @@ pub enum FrontmatterOutcome {
     /// Frontmatter read. Individual fields may have degraded to their defaults;
     /// the document as a whole was understood.
     Parsed(Box<StateFrontmatter>),
-    /// No frontmatter block at all — the file does not open with `---`.
+    /// No frontmatter block at all: the file does not open with a `---` line.
     Absent,
     /// Frontmatter read, but only after [`repair_frontmatter_block`] rewrote
     /// `repaired_lines` of it **in memory**. The file on disk is unchanged.
@@ -505,6 +536,10 @@ fn file_relative_position(
 /// that prefix and adding 1 gives the FILE line that body line 1 occupies.
 /// (`content.len() - body.len()` would NOT do: it also counts the document
 /// body after the closing `---`, which is most of the file.)
+///
+/// The parser was handed the body plus a newline, so a fault at the end of the block
+/// is reported on the line right behind it. That line is not in the block: the fault
+/// is at the end of the block's last line.
 fn yaml_fault_position(
     content: &str,
     body: &str,
@@ -516,13 +551,17 @@ fn yaml_fault_position(
     let first_body_file_line = u64::try_from(prefix.chars().filter(|&c| c == '\n').count())
         .ok()?
         .checked_add(1)?;
-    let body_lines = u64::try_from(body.lines().count()).ok()?;
-    file_relative_position(
-        first_body_file_line,
-        body_lines,
-        u64::try_from(location.line()).ok()?,
-        u64::try_from(location.column()).ok()?,
-    )
+    let last_line = body.rsplit('\n').next().unwrap_or(body);
+    let body_lines = u64::try_from(body.split('\n').count()).ok()?;
+    let mut line = u64::try_from(location.line()).ok()?;
+    let mut column = u64::try_from(location.column()).ok()?;
+    if line == body_lines.checked_add(1)? {
+        line = body_lines;
+        column = u64::try_from(last_line.chars().count())
+            .ok()?
+            .checked_add(1)?;
+    }
+    file_relative_position(first_body_file_line, body_lines, line, column)
 }
 
 /// One conservative quote-in-place pass over a frontmatter block that failed to
@@ -587,40 +626,6 @@ pub(crate) fn repair_frontmatter_block(yaml: &str) -> Option<(String, u32)> {
         }
     }
     (repaired_lines > 0).then_some((out, repaired_lines))
-}
-
-/// Whether the text BETWEEN a closed leading frontmatter block's fences parses
-/// as YAML — the one `serde_yml` parse site `disk_status` uses to tell gsd-core
-/// 1.15.0's `unparseable` verification report (#4806) from a readable one.
-///
-/// Mirrors upstream's `loadWithAmbiguousColonRepair` (`src/frontmatter.cts`):
-/// a raw parse, then ONE [`repair_frontmatter_block`] rewrite and ONE reparse —
-/// the same single attempt [`read_frontmatter`] makes, never a loop. So
-/// `score: 5/5: all verified`, which the raw parse refuses, still reads as
-/// parseable here exactly as it does upstream.
-///
-/// **Any** value counts, including `Null` for an empty block: upstream treats a
-/// non-mapping root as an empty mapping (`missing`), not as unparseable.
-///
-/// Two named residuals, both accepted rather than modelled:
-///
-/// - Anchors/aliases (`&x`, `*x`) and the U+E000 sentinel are refused upstream
-///   (`refuseAnchorsAndAliases`) and accepted here, so an anchor-bearing
-///   `status: passed` reads Passed where upstream reads `unparseable`. There is
-///   no security delta: whoever can plant that file can write a clean
-///   `status: passed`.
-/// - A YAML alias bomb is bounded by `serde_yml`'s "alias expansion limit
-///   exceeded" (~2.4 s in release, measured). The caller runs on the refresh
-///   `spawn_blocking` thread, never the render loop — the same exposure
-///   STATE.md parsing already has.
-pub(crate) fn frontmatter_block_parses(yaml: &str) -> bool {
-    if serde_yml::from_str::<Value>(yaml).is_ok() {
-        return true;
-    }
-    match repair_frontmatter_block(yaml) {
-        Some((repaired, _)) => serde_yml::from_str::<Value>(&repaired).is_ok(),
-        None => false,
-    }
 }
 
 /// The candidate rule for a single line. `None` means "leave it alone".
@@ -689,11 +694,13 @@ fn yaml_double_quoted(value: &str) -> String {
     out
 }
 
-/// Build a [`StateFrontmatter`] from a frontmatter mapping.
+/// Build a [`StateFrontmatter`] from a frontmatter mapping and the block it was read
+/// from. A line the in-memory repair rewrote is a string, never a number, so the block
+/// as written is the right source for both.
 ///
 /// One construction site for both the clean and the repaired path, so a field
 /// added to one cannot go missing from the other.
-fn frontmatter_from_mapping(map: &Mapping) -> StateFrontmatter {
+fn frontmatter_from_mapping(map: &Mapping, block: &str) -> StateFrontmatter {
     let progress = match field(map, "progress") {
         Some(Value::Mapping(m)) => ProgressInfo::from_mapping(m),
         _ => ProgressInfo::default(),
@@ -702,16 +709,16 @@ fn frontmatter_from_mapping(map: &Mapping) -> StateFrontmatter {
         gsd_state_version: opt_string_field(map, "gsd_state_version")
             .as_deref()
             .map(StateVersion::parse),
-        milestone: string_field(map, "milestone"),
+        milestone: identifier_field(map, block, "milestone").unwrap_or_default(),
         milestone_name: string_field(map, "milestone_name"),
         status: string_field(map, "status"),
         stopped_at: string_field(map, "stopped_at"),
         last_updated: string_field(map, "last_updated"),
         last_activity: opt_string_field(map, "last_activity"),
         paused_at: opt_string_field(map, "paused_at"),
-        current_phase: current_phase_field(map),
+        current_phase: current_phase_field(map, block),
         current_phase_name: opt_string_field(map, "current_phase_name"),
-        current_plan: opt_string_field(map, "current_plan"),
+        current_plan: identifier_field(map, block, "current_plan"),
         progress,
     }
 }
@@ -724,18 +731,10 @@ fn frontmatter_from_mapping(map: &Mapping) -> StateFrontmatter {
 /// an unexpected shape, a version from a newer GSD — degrades the individual
 /// field and leaves the rest intact.
 pub fn read_frontmatter(content: &str) -> FrontmatterOutcome {
-    let trimmed = content.trim_start();
-    if !trimmed.starts_with("---") {
+    let Some((yaml, closed)) = state_block(content) else {
         return FrontmatterOutcome::Absent;
-    }
-    // `---\n---` is a *closed but empty* block. `extract_frontmatter` cannot see
-    // it (it searches for a `\n---` that an empty body never contains), and
-    // "empty" must not be reported as "broken" — nothing failed to be read.
-    let body = trimmed[3..].trim_start_matches(['\r', '\n']);
-    if body == "---" || body.starts_with("---\n") || body.starts_with("---\r\n") {
-        return FrontmatterOutcome::Parsed(Box::default());
-    }
-    let Some(yaml) = extract_frontmatter(content) else {
+    };
+    if !closed {
         let fault = FrontmatterFault::Unterminated;
         tracing::warn!("Unreadable STATE.md frontmatter: {}", fault);
         // No parser ran, so there is nothing to locate.
@@ -743,31 +742,21 @@ pub fn read_frontmatter(content: &str) -> FrontmatterOutcome {
             fault,
             position: None,
         };
-    };
+    }
 
-    let (value, repaired_lines): (Value, u32) = match serde_yml::from_str(yaml) {
-        Ok(v) => (v, 0),
+    // One repair attempt inside, never a loop: every further rewrite would widen what
+    // this tool can silently change in a document it failed to understand.
+    let (value, repaired_lines) = match fence::parse(yaml) {
+        Ok(parsed) => parsed,
         Err(e) => {
-            // The parser's message quotes the document, so it goes to the log
-            // and stops there; the caller gets the classification.
+            // The parser's message quotes the document, so it goes to the log and stops
+            // there; the caller gets the classification and where the document as
+            // written broke.
             tracing::warn!("Unreadable STATE.md frontmatter: {}", e);
-            // Taken from the FIRST error, so the position names where the
-            // document as written broke — not where the rewritten one did.
-            let unreadable = FrontmatterOutcome::Unreadable {
+            return FrontmatterOutcome::Unreadable {
                 fault: FrontmatterFault::InvalidYaml,
                 position: yaml_fault_position(content, yaml, &e),
             };
-            // ONE repair attempt and ONE reparse. Not a loop: a second pass
-            // would be this tool arguing with a document it already failed to
-            // understand, and every additional rewrite widens what it can
-            // silently change.
-            match repair_frontmatter_block(yaml) {
-                Some((repaired, count)) => match serde_yml::from_str::<Value>(&repaired) {
-                    Ok(v @ Value::Mapping(_)) => (v, count),
-                    _ => return unreadable,
-                },
-                None => return unreadable,
-            }
         }
     };
 
@@ -787,7 +776,7 @@ pub fn read_frontmatter(content: &str) -> FrontmatterOutcome {
         }
     };
 
-    let frontmatter = Box::new(frontmatter_from_mapping(&map));
+    let frontmatter = Box::new(frontmatter_from_mapping(&map, yaml));
     if repaired_lines > 0 {
         FrontmatterOutcome::Recovered {
             frontmatter,
@@ -1001,6 +990,100 @@ mod tests {
         ));
     }
 
+    fn parsed(content: &str) -> StateFrontmatter {
+        match read_frontmatter(content) {
+            FrontmatterOutcome::Parsed(fm) => *fm,
+            other => panic!("expected Parsed for {content:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_last_key_leaves_the_other_values_readable() {
+        let fm = parsed("---\nstatus: executing\nmilestone:\n---\n");
+        assert_eq!(
+            (fm.status.as_str(), fm.milestone.as_str()),
+            ("executing", "")
+        );
+        let fm = parsed(
+            "---\r\nstatus: executing\r\nprogress:\r\n  total_phases: 4\r\n  percent:\r\n---\r\n",
+        );
+        assert_eq!((fm.progress.total_phases, fm.progress.percent), (4, 0));
+    }
+
+    #[test]
+    fn a_byte_order_mark_and_leading_blank_lines_are_accepted() {
+        for lead in ["\u{feff}", "\n\n", "\u{feff}\n\n"] {
+            let fm = parsed(&format!("{lead}---\nstatus: executing\n---\n"));
+            assert_eq!(fm.status, "executing", "{lead:?}");
+        }
+        assert_eq!(
+            fault_position("\u{feff}---\nstatus: [unclosed\n---\n"),
+            fault_position("---\nstatus: [unclosed\n---\n")
+        );
+        assert_eq!(
+            fault_position("\u{feff}\n\n---\nstatus: [unclosed\n---\n").map(|p| p.line),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn bare_numbers_of_a_phase_a_plan_and_a_milestone_keep_their_spelling() {
+        for (value, expected) in [
+            ("15.10", "15.10"),
+            ("15.10 # the tenth", "15.10"),
+            ("05", "05"),
+            ("1.0", "1.0"),
+            ("\"15.10\"", "15.10"),
+            ("14", "14"),
+        ] {
+            for end in ["\n", "\r\n"] {
+                let content = [
+                    "---",
+                    &format!("current_phase: {value}"),
+                    &format!("current_plan: {value}"),
+                    &format!("milestone: {value}"),
+                    "status: a",
+                    "---",
+                    "",
+                ]
+                .join(end);
+                let fm = parsed(&content);
+                assert_eq!(fm.current_phase.as_deref(), Some(expected), "{content:?}");
+                assert_eq!(fm.current_plan.as_deref(), Some(expected), "{content:?}");
+                assert_eq!(fm.milestone, expected, "{content:?}");
+            }
+        }
+        // YAML keeps the last of two equal keys, and an indented key is another one.
+        let fm = parsed(
+            "---\ncurrent_phase: 2.10\ncurrent_phase: 3.10\nx:\n  current_phase: 4.10\n---\n",
+        );
+        assert_eq!(fm.current_phase.as_deref(), Some("3.10"));
+        // A spelling that is not digits and dots reads as the number it is.
+        let number = parsed("---\nmilestone: 1e3\n---\n").milestone;
+        assert_eq!(number.parse::<f64>(), Ok(1000.0), "{number}");
+    }
+
+    #[test]
+    fn dashes_with_text_behind_them_do_not_close_the_block() {
+        let block = "note: |\n  x\n# rule\n---foo: 1\nstatus: executing";
+        assert_eq!(
+            extract_frontmatter(&format!("---\n{block}\n---\n")),
+            Some(block)
+        );
+        assert_eq!(extract_frontmatter("---\n---\n"), Some(""));
+    }
+
+    #[test]
+    fn a_fault_at_the_end_of_the_block_is_on_its_last_line() {
+        assert_eq!(
+            fault_position("---\na: 1\nstatus: [unclosed\n---\n"),
+            Some(FrontmatterFaultPosition {
+                line: 3,
+                column: 18
+            })
+        );
+    }
+
     #[test]
     fn state_versions_order_component_wise() {
         assert!(StateVersion::parse("1.10") > StateVersion::parse("1.9"));
@@ -1025,11 +1108,7 @@ mod tests {
             return; // not a checkout with planning artifacts; nothing to assert
         };
         let fm = parse_state_md(&content).expect("this repo's own STATE.md must parse");
-        assert!(
-            fm.current_phase.is_some() || fm.current_phase_name.is_some(),
-            "a real STATE.md carries a current phase; got status={:?}",
-            fm.status
-        );
+        // No assertion on the current phase: GSD writes a new milestone's file without one.
         assert!(!fm.status.is_empty(), "a real STATE.md carries a status");
     }
 

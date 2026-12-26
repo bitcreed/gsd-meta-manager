@@ -1,3 +1,4 @@
+use super::fence;
 use super::owner_items::markdown::split_table_row;
 use super::phase_identity::{
     bracket_dir_token, bracket_key, custom_fold, is_custom_shaped, IdentityConfig, IdentityContext,
@@ -691,9 +692,9 @@ pub struct DiskInference {
 /// [`plan_title`] reads free text through this function. A reader that compares or
 /// parses the value uses [`leading_frontmatter_scalar`].
 ///
-/// **The byte-zero anchor is load-bearing, not stylistic.** The block must open
-/// on the very first line with a bare `---`, and the scan stops at the closing
-/// `---`. GSD's own verification library records the defect this prevents
+/// **The byte-zero anchor is load-bearing, not stylistic.** Only the lines of the
+/// leading block are scanned ([`fence::leading_lines`]; of a block that never closes,
+/// the rest of the file). GSD's own verification library records the defect this prevents
 /// (`verification.cjs`'s `DEFECT.FRONTMATTER-SCALAR-BROAD-GREP`): a broad search
 /// for `status:` false-matched the key inside a fenced code block further down
 /// the file, so a document *describing* a status was read as *having* one.
@@ -717,16 +718,7 @@ pub struct DiskInference {
 /// `status: passed` is a false `Decision::GoalMet` and a nested
 /// `status: human_needed` a spurious park. A *nested* key is a different key.
 pub(crate) fn leading_frontmatter_value(content: &str, key: &str) -> Option<String> {
-    let mut lines = content.lines();
-    // Frontmatter must open on the very first line with a bare `---`.
-    if lines.next().map(str::trim) != Some("---") {
-        return None;
-    }
-    for line in lines {
-        if line.trim() == "---" {
-            // End of the leading block. Nothing below it is frontmatter.
-            return None;
-        }
+    for line in fence::leading_lines(content)? {
         // Column zero or it is somebody else's key. (List items were already
         // safe by accident — `- status` does not equal `status` — but a plain
         // indented mapping key was not.)
@@ -825,10 +817,9 @@ pub(crate) fn plan_pair_key(stem: &str, owner: &str) -> Option<u32> {
 /// Read a scalar key nested ONE LEVEL inside a block of the **leading** YAML
 /// frontmatter — `parent:` at column zero, `key:` as its direct child.
 ///
-/// Same byte-zero anchor as [`leading_frontmatter_value`], for the same reason:
-/// the block must open on the very first line with a bare `---`, and the scan
-/// stops at the closing `---`. See that function's WR-05 paragraph — this is its
-/// doctrine INVERTED rather than an exception beside it. There, a nested key had
+/// Scans the same lines as [`leading_frontmatter_value`], for the same reason. See that
+/// function's WR-05 paragraph — this is its doctrine INVERTED rather than an exception
+/// beside it. There, a nested key had
 /// to be refused because a column-zero key was wanted; here a column-zero key is
 /// refused because the nested one is wanted. Both readings say the same thing: a
 /// key one level in is a DIFFERENT key, and whichever one is asked for, the
@@ -856,18 +847,10 @@ pub(crate) fn leading_frontmatter_nested_value(
     parent: &str,
     key: &str,
 ) -> Option<String> {
-    let mut lines = content.lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return None;
-    }
     let mut in_block = false;
     let mut block_indent: Option<usize> = None;
-    for line in lines {
+    for line in fence::leading_lines(content)? {
         let trimmed = line.trim();
-        if trimmed == "---" {
-            // End of the leading block. Nothing below it is frontmatter.
-            return None;
-        }
         // Blank lines and comments end nothing, at any indentation.
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -1006,25 +989,21 @@ const MAX_DEPENDS_ON_TOKENS: usize = 256;
 /// leading `---` block; an inline flow list `[a, b]`; an empty value (or only a
 /// comment) followed by `- item` lines, indented or at column zero; or a bare scalar
 /// (one token). Blank and comment lines between the items are skipped; the list ends
-/// at the closing `---` or the next column-zero line that is no item. Each token loses
+/// with the block or at the next column-zero line that is no item. Each token loses
 /// a trailing comment and one quote pair; empties are dropped; at most
 /// [`MAX_DEPENDS_ON_TOKENS`] are kept. A flow list that spans lines is not read
 /// (the first line's items only). A `depends_on` that is indented, sits below
 /// the closing `---`, or has no leading block reads as no dependencies.
 fn plan_depends_on(content: &str) -> Vec<String> {
-    let mut lines = content.lines();
-    if lines.next().map(str::trim) != Some("---") {
+    let Some(mut lines) = fence::leading_lines(content) else {
         return Vec::new();
-    }
+    };
     let clean = |raw: &str| -> Option<String> {
         let token = frontmatter_scalar(raw);
         (!token.is_empty()).then(|| token.to_string())
     };
     let mut tokens: Vec<String> = Vec::new();
     while let Some(line) = lines.next() {
-        if line.trim() == "---" {
-            break;
-        }
         if line.starts_with(char::is_whitespace) {
             continue;
         }
@@ -1046,7 +1025,7 @@ fn plan_depends_on(content: &str) -> Vec<String> {
                     continue;
                 }
                 let entry = item.strip_prefix("- ");
-                if item == "---" || (!indented && entry.is_none()) {
+                if !indented && entry.is_none() {
                     break;
                 }
                 if let Some(rest) = entry {
@@ -1270,49 +1249,24 @@ fn select_phase_report<'a>(
 
 /// The verification status one document's content expresses. Split out of
 /// [`read_verification_status`] so the classification is testable on strings.
+///
+/// Any YAML value counts as readable, as upstream reads a root that is no mapping as an
+/// empty one. gsd-core refuses anchors and aliases here (`refuseAnchorsAndAliases`) and
+/// this reader accepts them, so a `status: passed` beside an anchor reads as passed.
+/// That gives nothing away: who can plant such a file can write a clean one. An alias
+/// bomb ends at `serde_yml`'s expansion limit, off the render loop.
 fn verification_status_of(content: &str) -> VerificationStatus {
-    match leading_block(content) {
-        LeadingBlock::Absent | LeadingBlock::Unterminated => VerificationStatus::Missing,
-        LeadingBlock::Closed(yaml) => {
-            if !super::state_md::frontmatter_block_parses(&yaml) {
+    match fence::locate(content) {
+        Some(block) if block.closed => {
+            if fence::parse(&content[block.body]).is_err() {
                 return VerificationStatus::Unparseable;
             }
             leading_frontmatter_value(content, "status")
                 .map(|raw| VerificationStatus::from_raw(&raw))
                 .unwrap_or_default()
         }
+        _ => VerificationStatus::Missing,
     }
-}
-
-/// How a document's leading frontmatter block is shaped.
-#[derive(Debug, PartialEq, Eq)]
-enum LeadingBlock {
-    /// The first line is not a bare `---`.
-    Absent,
-    /// The first line opens a block that no later line closes.
-    Unterminated,
-    /// A closed block, carrying the text of the lines strictly between the
-    /// fences joined by `\n`.
-    Closed(String),
-}
-
-/// Classify a document's leading block by exactly
-/// [`leading_frontmatter_value`]'s byte-zero rule: the first line trimmed is
-/// `---`, and the block ends at the first later line whose trimmed form is
-/// `---`. `str::lines` strips a `\r`, so a CRLF document classifies the same.
-fn leading_block(content: &str) -> LeadingBlock {
-    let mut lines = content.lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return LeadingBlock::Absent;
-    }
-    let mut inner: Vec<&str> = Vec::new();
-    for line in lines {
-        if line.trim() == "---" {
-            return LeadingBlock::Closed(inner.join("\n"));
-        }
-        inner.push(line);
-    }
-    LeadingBlock::Unterminated
 }
 
 /// Read the `status` out of the phase directory's own UAT artifact.
@@ -3679,14 +3633,38 @@ mod tests {
     }
 
     #[test]
-    fn test_leading_block_classification() {
-        assert_eq!(leading_block("# no block\n"), LeadingBlock::Absent);
-        assert_eq!(leading_block("---\na: 1\n"), LeadingBlock::Unterminated);
+    fn a_report_with_an_empty_last_key_or_a_byte_order_mark_keeps_its_status() {
+        for content in [
+            "---\nstatus: passed\ngaps:\n---\n",
+            "\u{feff}---\nstatus: passed\n---\n",
+        ] {
+            assert_eq!(
+                verification_status_of(content),
+                VerificationStatus::Passed,
+                "{content:?}"
+            );
+        }
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("19-UAT.md"),
+            "\u{feff}---\nstatus: partial\n---\n",
+        )
+        .unwrap();
+        assert_eq!(infer_disk_status(dir.path()).uat_status.as_str(), "partial");
+    }
+
+    #[test]
+    fn a_block_that_never_closes_is_scanned_to_the_end() {
+        let open = "---\nstatus: halted\nestimate:\n  tokens: 5\ndepends_on: [16-01]\n";
         assert_eq!(
-            leading_block("---\na: 1\nb: 2\n---\nbody\n---\n"),
-            LeadingBlock::Closed("a: 1\nb: 2".to_string())
+            leading_frontmatter_value(open, "status").as_deref(),
+            Some("halted")
         );
-        assert_eq!(leading_block(""), LeadingBlock::Absent);
+        assert_eq!(
+            leading_frontmatter_nested_value(open, "estimate", "tokens").as_deref(),
+            Some("5")
+        );
+        assert_eq!(plan_depends_on(open), ["16-01"]);
     }
 
     // ── Plan 20-03 Task 2: the rest of the disk-observable gate set ──
