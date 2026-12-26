@@ -20,7 +20,9 @@
 //!
 //! Quick 261103-hx7: the daemon tracks every finished run that made commits as
 //! `refs/heads/gsd-oneoff/<run-id>` in the project ([`track_branch`], after the same
-//! planted-file gate), and a landing deletes that branch with a safe `git branch -d`.
+//! planted-file gate). After a landing the branch is deleted, once the target branch
+//! contains its head and no worktree uses it, and only while it still points at that head
+//! ([`delete_tracked_branch_after_landing`]).
 //!
 //! Every refusal changes nothing in the checkout.
 //!
