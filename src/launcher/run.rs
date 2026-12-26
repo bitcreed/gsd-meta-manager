@@ -892,24 +892,27 @@ fn push_at_run_end(session: &Session, ctx: &LaunchContext) {
 /// created) and, at the run's first launch only, record the branch and commit the
 /// run starts from (`launch_branch`, `launch_start_sha`; D-25).
 ///
-/// The first launch is told by `launch_start_sha` being present, not by
-/// `launch_branch`: a detached `HEAD` records no branch, and a later launch must not
-/// then record whatever branch the driver left checked out. Failures are reported
+/// The first launch is told by the count of launches, not by the keys alone: a detached
+/// `HEAD` records no branch and a project without a commit no start commit, and a later
+/// launch must not then record what the driver left behind as the start. A start commit
+/// recorded by an attempt that ended before its launch stays. Failures are reported
 /// and leave the keys unset: the push step then refuses (`no_recorded_branch`,
 /// `no_push_remote`) rather than guessing. `[inferred — audit]`
 fn record_push_basis(session: &Session, project: &Path, root: &Path) {
     if let Err(e) = push::prepare_mirror(root, project) {
         eprintln!("driver launch: the push mirror is unavailable ({e}); a push of this run will be refused");
     }
-    if lock_store(&session.store)
-        .state()
-        .extra
-        .contains_key(push::KEY_LAUNCH_START_SHA)
-    {
+    let recorded = {
+        let store = lock_store(&session.store);
+        let state = store.state();
+        state.launches > 0 || state.extra.contains_key(push::KEY_LAUNCH_START_SHA)
+    };
+    if recorded {
         return;
     }
-    let Some((branch, sha)) = push::current_branch_and_sha(project) else {
-        return;
+    let (branch, sha) = match push::current_branch_and_sha(project) {
+        Some((branch, sha)) => (branch, Some(sha)),
+        None => (push::unborn_branch(project), None),
     };
     let mut store = lock_store(&session.store);
     if let Some(branch) = branch {
@@ -917,8 +920,10 @@ fn record_push_basis(session: &Session, project: &Path, root: &Path) {
             eprintln!("driver launch: could not record the launch branch: {e}");
         }
     }
-    if let Err(e) = store.set_launcher_key(push::KEY_LAUNCH_START_SHA, Value::String(sha)) {
-        eprintln!("driver launch: could not record the launch commit: {e}");
+    if let Some(sha) = sha {
+        if let Err(e) = store.set_launcher_key(push::KEY_LAUNCH_START_SHA, Value::String(sha)) {
+            eprintln!("driver launch: could not record the launch commit: {e}");
+        }
     }
 }
 
