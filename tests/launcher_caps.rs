@@ -479,6 +479,24 @@ fn a_used_up_dispatch_cap_refuses_the_launch() {
     assert!(raised.status.success(), "{}", stderr(&raised));
 }
 
+/// The refusal comes from the command itself, so it reaches the caller's terminal and
+/// leaves no state directory of a detached launcher behind.
+#[test]
+fn a_used_up_cap_refuses_a_detached_launch_before_it_detaches() {
+    let fx = Fixture::new();
+    let state_bytes = seed_state(&fx, "hook_dispatches", 10.into());
+    fx.write_scenario(WELL_MANNERED_SCENARIO);
+
+    // No `--foreground`: the launcher would detach. The default cap is 10.
+    let out = fx
+        .launch_command_raw(launcher_support::ALIAS, RUN_ID, &[])
+        .output()
+        .expect("spawn driver launch");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("cap exhausted"), "{}", stderr(&out));
+    assert_nothing_started(&fx, &state_bytes);
+}
+
 /// An item left running needs its recovery decision, and then nothing is open: the driver
 /// has work to do without a dispatch.
 #[test]

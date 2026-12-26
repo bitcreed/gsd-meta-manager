@@ -247,7 +247,15 @@ fn read_objects<'a>(
         "read the added objects",
     )?;
 
-    let mut reader = BufReader::new(bodies);
+    match_bodies(BufReader::new(bodies), picked, report)
+}
+
+/// [`read_objects`] on the output of `git cat-file --batch` for `picked`.
+fn match_bodies<'a>(
+    mut reader: impl BufRead,
+    picked: &'a [Picked],
+    report: &mut ScanReport,
+) -> Result<Vec<(&'a Picked, Range<usize>)>, String> {
     let mut hits = Vec::new();
     for object in picked {
         let mut header = String::new();
@@ -600,6 +608,50 @@ mod tests {
         assert_eq!(report.files_scanned, 1);
         assert_eq!(report.skip_counts().over_budget, 3);
         assert_eq!(report.skipped.len(), 3);
+    }
+
+    /// git exits 0 for such an object and says so in its place.
+    #[test]
+    fn a_missing_object_is_counted_as_unreadable() {
+        let (listed, gone) = ("a".repeat(40), "b".repeat(40));
+        let mut report = ScanReport::default();
+        let mut plan = Plan::new(ScanLimits::default());
+        let list = format!("blob {listed} 4 a.txt\n{gone} missing\n");
+        plan.pick(list.as_bytes(), false, &mut report)
+            .expect("list");
+        assert_eq!(plan.picked.len(), 1);
+        assert_eq!(report.skip_counts().unreadable, 1);
+
+        let hits = match_bodies(
+            format!("{listed} missing\n").as_bytes(),
+            &plan.picked,
+            &mut report,
+        )
+        .expect("bodies");
+        assert!(hits.is_empty());
+        assert_eq!(report.skip_counts().unreadable, 2);
+        assert_eq!(report.files_scanned, 0);
+    }
+
+    #[test]
+    fn a_body_that_is_not_all_there_is_an_error() {
+        let id = "a".repeat(40);
+        let picked = [Picked {
+            id: id.clone(),
+            is_commit: false,
+            size: 10,
+            path: "a.txt".to_owned(),
+        }];
+        let read = |body: &str| {
+            let output = format!("{id} blob 10\n{body}");
+            let mut report = ScanReport::default();
+            match_bodies(output.as_bytes(), &picked, &mut report).map(|_| report.files_scanned)
+        };
+        assert_eq!(read("0123456789\n"), Ok(1));
+        for part in ["", "0123", "0123456789", "0123456789x"] {
+            let err = read(part).expect_err(part);
+            assert!(err.contains("returned only a part of"), "{part:?}: {err}");
+        }
     }
 
     #[test]

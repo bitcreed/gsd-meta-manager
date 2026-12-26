@@ -966,6 +966,56 @@ fn ack_planted_pushes_and_logs_the_ack() {
     assert!(state.get("status_before_push_refusal").is_none(), "{state}");
 }
 
+/// `driver push --ack-planted` on a parked run that has nothing left to send says `said`
+/// and gives the run its status back.
+fn assert_ack_lifts_the_park(fx: &Fixture, said: &str) {
+    let parked = fx.state_json();
+    assert_eq!(parked["status"], "parked", "{parked}");
+    assert_eq!(
+        parked["status_reason"], "push-refused:planted_git_config",
+        "{parked}"
+    );
+    let acked = push_command(fx)
+        .arg("--ack-planted")
+        .output()
+        .expect("spawn driver push");
+    assert!(acked.status.success(), "{}", stderr(&acked));
+    assert!(stdout(&acked).contains(said), "{}", stdout(&acked));
+    let state = fx.state_json();
+    assert_eq!(state["status"], "done", "{state}");
+    assert_eq!(state["status_reason"], "driver:all-done", "{state}");
+    assert!(state.get("status_before_push_refusal").is_none(), "{state}");
+}
+
+#[test]
+fn an_acknowledged_push_of_an_already_pushed_run_lifts_the_park() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    fx.write_scenario(COMMIT_AND_END);
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert!(origin.branch("gsd-auto/p28/r28").is_some(), "pushed");
+
+    git(fx.project(), &["config", "alias.st", "status"]);
+    let refused = run_push(&fx);
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout(&refused));
+    assert_ack_lifts_the_park(&fx, "already pushed");
+}
+
+#[test]
+fn an_acknowledged_push_with_nothing_to_push_lifts_the_park() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let plant = "git config alias.st status\ndriverctl log end";
+    fx.write_scenario(&ONLY_END.replace("driverctl log end", plant));
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    assert_ack_lifts_the_park(&fx, "nothing to push");
+    assert_eq!(origin.refs(), "");
+}
+
 #[test]
 fn a_missing_push_remote_names_the_mirror_and_the_remedy() {
     let fx = Fixture::new();
