@@ -617,16 +617,29 @@ impl Default for OneoffSeams {
     }
 }
 
-/// How much longer a [`lasting_status`] stays on the status line than the usual 3 s
-/// (37 UI review #7).
-const LASTING_STATUS_EXTRA: std::time::Duration = std::time::Duration::from_secs(9);
+/// The start of the line that says that a project's state has changed. It is news and not
+/// an answer to the user, so it only replaces another one of its kind.
+const UPDATED: &str = "Updated: ";
 
-/// A status line for the outcome of work that ran on for a while and that nothing else
-/// explains: an acknowledge, a failed project creation. It outlives the usual 3 s,
-/// because its stamp is ahead of now (`elapsed` reads zero until then).
+/// The longest a message stays on the status line.
+const LONGEST_STATUS: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// How long `text` stays on the status line: 3 s, and a second more for every 15
+/// characters beyond 40, because a long line takes longer to read.
+fn status_lifetime(text: &str) -> std::time::Duration {
+    let extra = text.chars().count().saturating_sub(40) / 15;
+    let secs = u64::try_from(extra).unwrap_or(u64::MAX).saturating_add(3);
+    std::time::Duration::from_secs(secs).min(LONGEST_STATUS)
+}
+
+/// A status line for the outcome of work that ran on for a while: a merge, a stop, an
+/// acknowledge, a failed project creation. Nothing else tells the user, who may look
+/// elsewhere when it comes, so it stays [`LONGEST_STATUS`] whatever its length: its stamp
+/// is ahead of now (`elapsed` reads zero until then).
 fn lasting_status(text: String) -> Option<(String, std::time::Instant)> {
     let now = std::time::Instant::now();
-    Some((text, now.checked_add(LASTING_STATUS_EXTRA).unwrap_or(now)))
+    let extra = LONGEST_STATUS.saturating_sub(status_lifetime(&text));
+    Some((text, now.checked_add(extra).unwrap_or(now)))
 }
 
 pub struct App {
@@ -1517,10 +1530,8 @@ impl App {
     /// Show a one-off outcome and re-read the project's Driver tab (and so its
     /// one-off status line).
     fn finish_oneoff(&mut self, alias: &str, message: &str) {
-        self.ctx.status_message = Some((
-            crate::text::render_for_terminal(message).to_string(),
-            std::time::Instant::now(),
-        ));
+        self.ctx.status_message =
+            lasting_status(crate::text::render_for_terminal(message).to_string());
         if let Some(path) = self.ctx.config.projects.get(alias).map(|p| p.path.clone()) {
             self.ctx.schedule_launcher_refresh(alias, &path);
         }
@@ -2959,9 +2970,8 @@ impl App {
     pub fn update(&mut self, action: Action) {
         match action {
             Action::Tick => {
-                // Expire status messages after 3 seconds
-                if let Some((_, instant)) = &self.ctx.status_message {
-                    if instant.elapsed() > std::time::Duration::from_secs(3) {
+                if let Some((text, instant)) = &self.ctx.status_message {
+                    if instant.elapsed() > status_lifetime(text) {
                         self.ctx.status_message = None;
                         self.needs_redraw = true;
                     }
@@ -3279,9 +3289,10 @@ impl App {
                     crate::ui::screens::inbox::reanchor(&mut self.ctx);
                     self.needs_redraw = true;
                 }
-                if changed && !first {
-                    self.ctx.status_message =
-                        Some((format!("Updated: {}", alias), std::time::Instant::now()));
+                let status = self.ctx.status_message.as_ref();
+                let free = status.is_none_or(|(text, _)| text.starts_with(UPDATED));
+                if changed && !first && free {
+                    self.show_status(format!("{UPDATED}{alias}"));
                 }
             }
             // Startup answers (quick 261222-ih3): `src/startup.rs`.
@@ -3541,7 +3552,7 @@ impl App {
                 // launcher read back out of `state.json`, which is run-dir content.
                 let line =
                     crate::text::render_for_terminal(&format!("{alias}: {report}")).to_string();
-                self.ctx.status_message = Some((line, std::time::Instant::now()));
+                self.ctx.status_message = lasting_status(line);
                 if let Some(path) = self.ctx.config.projects.get(&alias).map(|p| p.path.clone()) {
                     self.ctx.schedule_launcher_refresh(&alias, &path);
                 }
@@ -3787,9 +3798,9 @@ impl App {
                 match result {
                     Ok(path) => self.pending_editor = Some((path, None)),
                     Err(why) => {
-                        self.ctx.status_message = Some((
-                            format!("merge diff export failed: {why}"),
-                            std::time::Instant::now(),
+                        self.ctx.status_message = lasting_status(format!(
+                            "merge diff export failed: {}",
+                            crate::text::render_for_terminal(&why)
                         ));
                     }
                 }
@@ -12331,5 +12342,116 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         let frame = joined_frame(&app);
         assert!(frame.contains("the disk is full"), "{frame}");
+    }
+
+    // -----------------------------------------------------------------------
+    // The status line: how long a message stays, and what may replace it
+    // -----------------------------------------------------------------------
+
+    /// Let `secs` pass for the status line, up to and with the next tick.
+    fn pass(app: &mut App, secs: u64) {
+        if let Some((_, stamp)) = app.ctx.status_message.as_mut() {
+            *stamp -= std::time::Duration::from_secs(secs);
+        }
+        app.update(Action::Tick);
+    }
+
+    fn status_text(app: &App) -> &str {
+        let status = app.ctx.status_message.as_ref();
+        status.map_or("", |(text, _)| text.as_str())
+    }
+
+    /// A re-parse of `alias` that answers with something new.
+    fn changed_state(alias: &str, status: &str) -> Action {
+        Action::ProjectStateLoaded {
+            alias: alias.to_owned(),
+            state: Box::new(ProjectState {
+                status: status.to_owned(),
+                ..Default::default()
+            }),
+            digest: None,
+        }
+    }
+
+    #[test]
+    fn the_result_of_a_merge_outlives_the_news_of_other_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = obs_app(dir.path());
+        for alias in ["other", "third"] {
+            let entry = registered(&dir.path().join(alias), "2026-01-01");
+            app.ctx.config.projects.insert(alias.to_owned(), entry);
+            let state = ProjectState::default();
+            app.ctx.project_states.insert(alias.to_owned(), state);
+        }
+        app.ctx.recompute_filtered_aliases();
+
+        let why = "merge refused: the checkout has uncommitted changes";
+        app.update(Action::OneoffCommandDone {
+            alias: OBS_ALIAS.to_owned(),
+            message: why.to_owned(),
+        });
+        app.update(changed_state("other", "executing"));
+        pass(&mut app, 5);
+        let frame = render_top_screen(&app);
+        assert!(frame.contains(why), "{frame}");
+        pass(&mut app, 8);
+        let frame = render_top_screen(&app);
+        assert!(!frame.contains(why), "{frame}");
+
+        app.update(changed_state("other", "verifying"));
+        assert_eq!(status_text(&app), "Updated: other");
+        app.update(changed_state("third", "executing"));
+        assert_eq!(status_text(&app), "Updated: third");
+    }
+
+    #[test]
+    fn a_status_line_stays_longer_the_longer_it_is() {
+        for (chars, secs) in [(0, 3), (40, 3), (54, 3), (55, 4), (175, 12), (400, 12)] {
+            // Two bytes each: characters count, not bytes.
+            let text = "\u{e4}".repeat(chars);
+            let expected = std::time::Duration::from_secs(secs);
+            assert_eq!(status_lifetime(&text), expected, "{chars} characters");
+        }
+
+        let mut app = App::new_for_test();
+        app.show_status("x".repeat(150));
+        pass(&mut app, 9);
+        assert_eq!(status_text(&app).len(), 150);
+        pass(&mut app, 2);
+        assert_eq!(status_text(&app), "");
+
+        app.ctx.status_message = lasting_status("x".repeat(400));
+        pass(&mut app, 11);
+        assert_eq!(status_text(&app).len(), 400);
+        pass(&mut app, 2);
+        assert_eq!(status_text(&app), "", "no message stays longer than 12 s");
+    }
+
+    #[test]
+    fn the_result_of_a_stop_and_a_failed_export_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = obs_app(dir.path());
+        for (action, text) in [
+            (
+                Action::LauncherStopped {
+                    alias: OBS_ALIAS.to_owned(),
+                    run_id: LAUNCHER_RUN.to_owned(),
+                    report: "stopped".to_owned(),
+                },
+                "proj: stopped",
+            ),
+            (
+                Action::OneoffDiffExported {
+                    alias: OBS_ALIAS.to_owned(),
+                    run_id: "oneoff-20261103-142233".to_owned(),
+                    result: Err("disk full".to_owned()),
+                },
+                "merge diff export failed: disk full",
+            ),
+        ] {
+            app.update(action);
+            pass(&mut app, 10);
+            assert_eq!(status_text(&app), text);
+        }
     }
 }
