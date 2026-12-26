@@ -450,53 +450,20 @@ pub struct HooksConfig {
     pub extra: Map<String, Value>,
 }
 
-/// The default number of driver processes that may run at once: **1**.
-///
-/// A free function rather than a literal because `#[serde(default = "…")]` needs
-/// one, and because the value has a reason that belongs next to it — see
-/// [`Preferences::driver_max_concurrent`].
-fn default_driver_max_concurrent() -> usize {
-    1
-}
-
 /// Mouse capture is ON unless the user says otherwise (quick 260926-dyf, D-06):
 /// an absent key, like a missing file, must still give the mouse-driven TUI.
 fn default_mouse() -> bool {
     true
 }
 
-/// **`Default` is deliberately NOT derived on this struct.**
-///
-/// A derived `Default` would yield `usize::default()` for
-/// [`Preferences::driver_max_concurrent`], which is `0`, which means "no run may
-/// ever start" — a silent, total denial of service dressed up as a default. This
-/// is the one place D-18's "almost free" costs more than a field, and the
-/// two-armed test
-/// `driver_max_concurrent_defaults_to_one_from_default_and_from_empty_json`
-/// exists to fail on the derived version.
+/// **`Default` is deliberately NOT derived on this struct.** A derived one would
+/// start the TUI without mouse capture: [`Preferences::mouse`] is on by default.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Preferences {
     #[serde(default)]
     pub hooks: HooksConfig,
     #[serde(default)]
     pub gsd_integration: bool,
-    /// How many driver processes may run concurrently across the whole fleet.
-    ///
-    /// **The fleet dimension enters v2.0 as a count, never as a second run
-    /// identity (D-18).** One driver per project is what makes the kill switch
-    /// simple — one pgid, one project, one run record — and fleet-level driving
-    /// is deferred past v2.0. What Phase 20 will actually want is a global
-    /// concurrency cap, and this field is its seam.
-    ///
-    /// The default is **1** because the 5h/7d Claude quota is shared across every
-    /// surface the user has: N concurrently driven projects burn it N times over
-    /// (PITFALLS:329). Phase 20 inherits a working cap instead of building one.
-    ///
-    /// **Enforcement is not here.** The count is compared against live runs at
-    /// the spawn seam in plan 17-05; this plan ships the preference and its
-    /// default, so nobody should look for the policy in this file.
-    #[serde(default = "default_driver_max_concurrent")]
-    pub driver_max_concurrent: usize,
     /// The startup default for terminal mouse capture (quick 260926-dyf, D-06).
     ///
     /// `M` toggles capture at runtime on the dashboard and in the detail view,
@@ -511,7 +478,8 @@ pub struct Preferences {
     ///
     /// **The legacy `default_runtime` key lives in here** ([`DEFAULT_RUNTIME_KEY`]):
     /// kept and written back unchanged, it selects nothing and is not validated,
-    /// like the entry's `runtime` key.
+    /// like the entry's `runtime` key. So does the legacy `driver_max_concurrent`
+    /// key, which caps nothing.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -572,7 +540,6 @@ impl Default for Preferences {
         Preferences {
             hooks: HooksConfig::default(),
             gsd_integration: false,
-            driver_max_concurrent: default_driver_max_concurrent(),
             mouse: default_mouse(),
             extra: Map::new(),
         }
@@ -925,10 +892,6 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            config.preferences.driver_max_concurrent, 1,
-            "a preferences object with no such key defaults to one, not zero"
-        );
         assert!(
             config.preferences.gsd_integration,
             "the pre-existing preference is carried through unchanged"
@@ -1286,6 +1249,28 @@ mod tests {
         );
     }
 
+    /// A concurrency key of an old config is not modeled: it keeps its value, and a
+    /// config without it does not get one.
+    #[test]
+    fn a_legacy_concurrency_key_is_written_back_as_it_was() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write_config(
+            dir.path(),
+            r#"{"version":2,"projects":{},"preferences":{"driver_max_concurrent":3}}"#,
+        );
+        add_project(&path, "a");
+        assert_eq!(read_json(&path)["preferences"]["driver_max_concurrent"], 3);
+
+        let path = write_config(dir.path(), r#"{"version":2,"projects":{}}"#);
+        add_project(&path, "a");
+        let saved = read_json(&path);
+        assert_eq!(saved["projects"]["a"]["path"], "/p/a");
+        assert!(
+            saved["preferences"].get("driver_max_concurrent").is_none(),
+            "a save must not add the key: {saved}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_symlinked_config_stays_a_link_and_its_target_is_updated() {
@@ -1420,29 +1405,6 @@ mod tests {
                  must re-confirm rather than read as a match or as an error. Got: {drift:?}"
             );
         }
-    }
-
-    #[test]
-    fn driver_max_concurrent_defaults_to_one_from_default_and_from_empty_json() {
-        // Two arms because there are two independent ways to reach a zero, and
-        // each arm catches exactly one of them. This one fails if `Default` is
-        // derived: `usize::default()` is 0.
-        assert_eq!(
-            Preferences::default().driver_max_concurrent,
-            1,
-            "a derived `Default` would make this 0, which means 'no run may ever \
-             start' (D-18)"
-        );
-        // And this one fails if the serde attribute is a bare
-        // `#[serde(default)]` rather than the named function — the half that only
-        // shows up when a real config predating the field is loaded.
-        assert_eq!(
-            serde_json::from_str::<Preferences>("{}")
-                .expect("an empty preferences object parses")
-                .driver_max_concurrent,
-            1,
-            "an absent key must default to one via `default_driver_max_concurrent`"
-        );
     }
 
     /// quick-260926-dyf D-06 / I-1: mouse capture defaults ON from both `Default`

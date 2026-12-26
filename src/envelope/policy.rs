@@ -178,11 +178,9 @@ pub const DEFAULT_PR_CAP_PER_RUN: u32 = 1;
 
 /// The pull-request caps of one project, with every default already decided.
 ///
-/// **`Default` is deliberately NOT derived**, following the lesson
-/// `config.rs:109-117` records for `Preferences::driver_max_concurrent`: a
-/// derived `Default` would make each cap `u32::default()`, which is `0`, which
-/// here means *"no PR may ever be opened"* — a total denial of service wearing
-/// the costume of a default. The constants above are the defaults, and
+/// **`Default` is deliberately NOT derived**: a derived one would make each cap
+/// `0`, so no pull request could ever be opened. The constants above are the
+/// defaults, and
 /// [`EnvelopePolicy::resolve`] is the only place they are applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvelopePolicy {
@@ -232,17 +230,15 @@ mod tests {
 
         assert_eq!(
             policy.pr_cap_per_24h, DEFAULT_PR_CAP_PER_24H,
-            "a derived `Default` would make this 0, which means no PR may ever be opened \
-             (config.rs:109-117's lesson, applied to a cap)"
+            "a derived `Default` would make this 0, which means no PR may ever be opened"
         );
         assert_eq!(policy.pr_cap_per_run, DEFAULT_PR_CAP_PER_RUN);
     }
 
     #[test]
     fn pr_caps_default_to_three_and_one_from_an_absent_key_and_from_an_explicit_none() {
-        // The two arms `driver_max_concurrent_defaults_to_one_from_default_and_from_empty_json`
-        // established: the struct path and the JSON path can disagree, and only
-        // exercising both catches it.
+        // The struct path and the JSON path can disagree, and only exercising both
+        // catches it.
         let from_none = EnvelopePolicy::resolve(&bare_opt_in());
         assert_eq!(from_none.pr_cap_per_24h, 3);
         assert_eq!(from_none.pr_cap_per_run, 1);
