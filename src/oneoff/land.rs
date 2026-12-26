@@ -2707,7 +2707,7 @@ mod tests {
         let tip = world.main();
         testing::git(&world.project, &["switch", "-q", "-c", "next"]);
         // A tracked file turns into a directory, and a tracked directory into a file.
-        testing::git(&world.project, &["rm", "-q", "-r", "tool", "lib"]);
+        testing::git(&world.project, &["rm", "-qr", "tool", "lib"]);
         testing::put(&world.project, "tool/new.txt", "new\n");
         testing::put(&world.project, "lib", "now a file\n");
         testing::put(&world.project, "mine/a.txt", "from the run\n");
