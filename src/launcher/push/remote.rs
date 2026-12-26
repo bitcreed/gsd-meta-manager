@@ -1,18 +1,27 @@
-//! What the push destination has already: the answer to the question ([`Remote::ask`]) and
-//! the refs that are fetched from it.
+//! What the push destination has already.
+//!
+//! The remote is asked for its branches and tags first ([`Remote::ask`]). The mirror often
+//! holds the commits they lead to, and then nothing has to be fetched. What is missing is
+//! fetched only when the scan needs it, and only to make the scan shorter: a commit the
+//! remote has is not sent, so it need not be read.
+//!
+//! * What the remote has is what it named in this push, by commit id. The refs the fetches
+//!   store below [`REMOTE_REFS`] only keep the fetched objects for the next push. They say
+//!   nothing about the remote, which may have been emptied or replaced since.
+//! * A fetch that fails or is cut off is not an error. It leaves refs missing, and the
+//!   scan reads more.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::history::{lines_file, run_into_temp};
 use super::{
     git_mirror, git_with_env, is_hex_sha, os, plausible_branch, plausible_url, GitRun, GIT_FETCH,
-    GIT_PUSH, GIT_QUICK,
+    GIT_QUICK,
 };
 
-/// Where the mirror keeps the branches and tags the push destination named, below
-/// `heads/` and `tags/`. They stay there between pushes, so only new objects are fetched.
+/// Where the mirror keeps the fetched branches and tags, below `heads/` and `tags/`.
 pub(super) const REMOTE_REFS: &str = "refs/gsdmm-remote";
 
 /// The remote of the mirror that is asked, and the key of its URL.
@@ -42,6 +51,8 @@ pub(super) struct Remote {
     mirror: PathBuf,
     /// Where `git push <url>` goes.
     destination: String,
+    /// The full name of the branch the remote's `HEAD` points to.
+    default_branch: Option<String>,
     listed: Vec<Listed>,
 }
 
@@ -68,18 +79,6 @@ impl Remote {
             ],
         )?;
         if recorded != url {
-            // What another remote has says nothing about this one. Gone before the new URL is
-            // on record, so an interruption between the two is made up for by the next push.
-            let refs = quick(
-                "list the refs of the remote that was asked last",
-                &["for-each-ref", "--format=%(refname)", REMOTE_REFS],
-            )?;
-            for name in refs.lines() {
-                quick(
-                    "drop a ref of the remote that was asked last",
-                    &["update-ref", "--no-deref", "-d", name],
-                )?;
-            }
             quick(
                 "record the remote",
                 &["config", "--local", "--replace-all", REMOTE_URL_KEY, url],
@@ -95,6 +94,7 @@ impl Remote {
         let mut remote = Remote {
             mirror: mirror.to_owned(),
             destination,
+            default_branch: None,
             listed: Vec::new(),
         };
         // The rule that keeps the destination loses against another one for exactly this URL.
@@ -110,14 +110,16 @@ impl Remote {
             remote.git(
                 &[
                     "ls-remote",
+                    "--symref",
                     &remote.destination,
+                    "HEAD",
                     "refs/heads/*",
                     "refs/tags/*",
                 ],
                 GIT_FETCH,
             ),
         )?;
-        remote.listed = parse_answer(&answer)?;
+        (remote.default_branch, remote.listed) = parse_answer(&answer)?;
         Ok(remote)
     }
 
@@ -154,42 +156,95 @@ impl Remote {
         self.listed.iter().find(|listed| listed.name == name)
     }
 
+    /// The full name of the remote's default branch, when it has said.
+    pub(super) fn default_branch(&self) -> Option<&str> {
+        self.default_branch.as_deref()
+    }
+
+    /// The ids the remote named and the mirror holds, each once.
+    pub(super) fn known_ids(&self) -> Vec<String> {
+        let held = self.listed.iter().filter(|listed| listed.held);
+        let mut ids: Vec<String> = held.map(|listed| listed.id.clone()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// How many of the listed refs lead to an id the mirror lacks.
+    pub(super) fn missing(&self) -> usize {
+        self.listed.iter().filter(|listed| !listed.held).count()
+    }
+
     /// Fetch the ref `name` when the remote has it and the mirror lacks it.
-    /// A fetch that fails leaves it missing.
-    pub(super) fn fetch_one(&mut self, name: &str, temp_dir: &Path) -> Result<(), String> {
+    pub(super) fn fetch_one(
+        &mut self,
+        name: &str,
+        deadline: Instant,
+        temp_dir: &Path,
+    ) -> Result<(), String> {
         let lacking = self.get(name).is_some_and(|listed| !listed.held);
         let short = NAMESPACES.iter().find_map(|ns| name.strip_prefix(ns));
         if !lacking || !short.is_some_and(plausible_branch) {
             return Ok(());
         }
         let kept = name.replacen("refs", REMOTE_REFS, 1);
-        self.fetch(&[&format!("+{name}:{kept}")], GIT_PUSH);
+        self.fetch(&[&format!("+{name}:{kept}")], deadline);
         self.look_up(temp_dir)
     }
 
-    /// Copy the branches and tags of the remote into [`REMOTE_REFS`], replacing what an
-    /// earlier push found there.
-    pub(super) fn fetch_all(&self) -> Result<(), String> {
-        let fetched = self.fetch(
+    /// Fetch everything that is missing: in one call, and when that does not succeed, one
+    /// ref per call, so that whatever arrives stays.
+    pub(super) fn fetch_rest(&mut self, deadline: Instant, temp_dir: &Path) -> Result<(), String> {
+        if self.missing() == 0 {
+            return Ok(());
+        }
+        // `--prune` also drops a stored ref whose name is in the way of a new one.
+        let complete = self.fetch(
             &[
                 "--prune",
                 &format!("+refs/heads/*:{REMOTE_REFS}/heads/*"),
                 &format!("+refs/tags/*:{REMOTE_REFS}/tags/*"),
             ],
-            GIT_PUSH,
+            deadline,
         );
-        done("fetch its branches and tags", fetched).map(drop)
+        self.look_up(temp_dir)?;
+        if complete || self.missing() < 2 {
+            return Ok(());
+        }
+        let names: Vec<String> = self.listed.iter().map(|r| r.name.clone()).collect();
+        for name in &names {
+            self.fetch_one(name, deadline, temp_dir)?;
+        }
+        Ok(())
     }
 
-    /// One `git fetch` from the destination: `args` are options and refspecs.
-    fn fetch(&self, args: &[&str], budget: Duration) -> GitRun {
+    /// One `git fetch` from the destination: `args` are options and refspecs. Returns
+    /// whether it succeeded, which says nothing about what arrived.
+    ///
+    /// It gets half of the time that is left, so that one large branch cannot use up the
+    /// time of the others, and all of it when nothing else is missing. What arrives is
+    /// stored as a pack, which is there as a whole or not at all: single objects could
+    /// make a branch look complete whose fetch was cut off.
+    fn fetch(&self, args: &[&str], deadline: Instant) -> bool {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let budget = if self.missing() > 1 { left / 2 } else { left };
+        if budget.is_zero() {
+            return false;
+        }
         let (options, refspecs): (Vec<&str>, Vec<&str>) =
             args.iter().partition(|arg| arg.starts_with('-'));
-        let mut full = vec!["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"];
+        let mut full = vec![
+            "-c",
+            "fetch.unpackLimit=1",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+        ];
         full.extend(options);
         full.push(&self.destination);
         full.extend(refspecs);
-        self.git(&full, budget)
+        self.git(&full, budget).success
     }
 
     /// `git --git-dir <mirror> <args...>` that reads from the destination when `args` name
@@ -216,12 +271,19 @@ fn done(step: &str, run: GitRun) -> Result<String, String> {
     }
 }
 
-/// The branches and tags in the output of `git ls-remote`.
-fn parse_answer(answer: &str) -> Result<Vec<Listed>, String> {
+/// The default branch and the branches and tags in the output of `git ls-remote --symref`.
+fn parse_answer(answer: &str) -> Result<(Option<String>, Vec<Listed>), String> {
     let unknown = || "its list of branches and tags has an unknown line".to_owned();
+    let mut default_branch = None;
     let mut listed: Vec<Listed> = Vec::new();
     for line in answer.lines() {
         let (value, name) = line.split_once('\t').ok_or_else(unknown)?;
+        if let Some(target) = value.strip_prefix("ref: ") {
+            if name == "HEAD" && target.starts_with(NAMESPACES[0]) {
+                default_branch = Some(target.to_owned());
+            }
+            continue;
+        }
         if !is_hex_sha(value) || name.is_empty() {
             return Err(unknown());
         }
@@ -240,7 +302,7 @@ fn parse_answer(answer: &str) -> Result<Vec<Listed>, String> {
             });
         }
     }
-    Ok(listed)
+    Ok((default_branch, listed))
 }
 
 /// For each of `listed` whether git found its id, from the output of `git cat-file
@@ -310,12 +372,20 @@ mod tests {
             git(&source, &["rev-parse", "HEAD"])
         }
 
-        /// Ask and look up.
         fn ask(&self) -> Remote {
-            let mut remote = Remote::ask(&self.path("mirror.git"), &self.url()).expect("ask");
+            self.ask_at(&self.url())
+        }
+
+        /// Ask and look up.
+        fn ask_at(&self, url: &str) -> Remote {
+            let mut remote = Remote::ask(&self.path("mirror.git"), url).expect("ask");
             remote.look_up(self.0.path()).expect("look up");
             remote
         }
+    }
+
+    fn in_a_minute() -> Instant {
+        Instant::now() + Duration::from_secs(60)
     }
 
     #[test]
@@ -328,17 +398,15 @@ mod tests {
         git(&source, &["push", "--quiet", &setup.url(), "v1"]);
 
         let mut remote = setup.ask();
-        assert_eq!(remote.listed.len(), 2, "a branch and a tag");
-        assert!(remote.listed.iter().all(|listed| !listed.held));
+        assert_eq!(remote.missing(), 2, "a branch and a tag");
+        assert!(remote.known_ids().is_empty());
         remote
-            .fetch_one("refs/heads/main", setup.0.path())
+            .fetch_one("refs/heads/main", in_a_minute(), setup.0.path())
             .expect("fetch");
         let mirror = setup.path("mirror.git");
         assert!(!git_mirror(&mirror, &["cat-file", "-e", &tag], GIT_QUICK).success);
-        assert!(
-            remote.listed.iter().all(|listed| listed.held),
-            "the tag's commit is there"
-        );
+        assert_eq!(remote.missing(), 0, "the tag's commit is there");
+        assert_eq!(remote.known_ids(), [commit.clone()]);
         assert_eq!(remote.id_of("refs/tags/v1"), Some(commit.as_str()));
         assert_eq!(remote.id_of("refs/heads/v1"), None);
     }
@@ -346,7 +414,10 @@ mod tests {
     #[test]
     fn an_empty_remote_has_nothing_and_one_that_is_gone_is_an_error() {
         let setup = Setup::new();
-        assert!(setup.ask().listed.is_empty());
+        let remote = setup.ask();
+        assert_eq!((remote.missing(), remote.listed.len()), (0, 0));
+        assert_eq!(remote.default_branch(), None);
+        assert!(remote.known_ids().is_empty());
 
         fs::remove_dir_all(setup.path("remote.git")).expect("remove the remote");
         let err = Remote::ask(&setup.path("mirror.git"), &setup.url()).expect_err("gone");
@@ -357,10 +428,11 @@ mod tests {
     fn the_answer_is_read_strictly() {
         let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
         let answer = format!(
-            "{a}\tHEAD\n{a}\trefs/heads/main\n\
+            "ref: refs/heads/main\tHEAD\n{a}\tHEAD\n{a}\trefs/heads/main\n\
              {a}\trefs/other/refs/heads/x\n{b}\trefs/tags/v1\n{c}\trefs/tags/v1^{{}}"
         );
-        let listed = parse_answer(&answer).expect("an answer");
+        let (default_branch, listed) = parse_answer(&answer).expect("an answer");
+        assert_eq!(default_branch.as_deref(), Some("refs/heads/main"));
         let names: Vec<(&str, &str)> = listed
             .iter()
             .map(|r| (r.name.as_str(), r.id.as_str()))
@@ -408,5 +480,66 @@ mod tests {
         ] {
             assert!(parse_held(&bad, &listed).is_err(), "{bad:?}");
         }
+    }
+
+    /// The remote sends everything but the branch `film`, which hangs for as long as the
+    /// file `hold` exists. The mirror reaches it over a stand-in for ssh, because a local
+    /// transport does not read the setting that holds the branch back.
+    #[test]
+    fn a_branch_that_hangs_costs_neither_the_others_nor_what_arrived() {
+        let setup = Setup::new();
+        let first = setup.branch("early");
+        let film = setup.branch("film");
+        let last = setup.branch("late");
+        let hold = setup.path("hold");
+        fs::write(&hold, "").expect("hold");
+        let hook = setup.path("hook");
+        fs::write(
+            &hook,
+            format!(
+                "wanted=\"$0.$$\"\ncat > \"$wanted\"\nif grep -qx {film} \"$wanted\"; then\n  \
+                 while [ -e '{}' ]; do sleep 0.1; done\nfi\nexec \"$@\" < \"$wanted\"\n",
+                hold.display()
+            ),
+        )
+        .expect("hook");
+        let ssh = setup.path("ssh");
+        fs::write(
+            &ssh,
+            format!(
+                "exec git -c uploadpack.packObjectsHook='sh {}' upload-pack '{}'\n",
+                hook.display(),
+                setup.path("remote.git").display()
+            ),
+        )
+        .expect("ssh");
+        let mirror = setup.path("mirror.git");
+        let command = format!("sh {}", ssh.display());
+        git(&mirror, &["config", "core.sshCommand", &command]);
+        git(&mirror, &["config", "ssh.variant", "simple"]);
+        let url = "ssh://example.invalid/remote.git";
+
+        let mut remote = setup.ask_at(url);
+        assert_eq!(remote.missing(), 3);
+        let (began, limit) = (Instant::now(), Duration::from_secs(16));
+        remote
+            .fetch_rest(began + limit, setup.0.path())
+            .expect("fetch");
+        assert!(began.elapsed() < limit, "it ends before its deadline");
+        let mut arrived = [first, last];
+        arrived.sort_unstable();
+        assert_eq!(remote.known_ids(), arrived);
+        assert_eq!(remote.missing(), 1);
+
+        // The next push starts with what arrived.
+        let mut remote = setup.ask_at(url);
+        assert_eq!(remote.known_ids(), arrived);
+        assert_eq!(remote.missing(), 1);
+        fs::remove_file(&hold).expect("release");
+        remote
+            .fetch_rest(in_a_minute(), setup.0.path())
+            .expect("fetch");
+        assert_eq!(remote.missing(), 0);
+        assert_eq!(remote.id_of("refs/heads/film"), Some(film.as_str()));
     }
 }

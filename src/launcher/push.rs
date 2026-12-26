@@ -22,8 +22,9 @@
 //!    since a push sends those too. What it adds is what the remote does not have,
 //!    whoever committed it and in whichever run, so the remote is asked for its
 //!    branches and tags first ([`remote`]). When it cannot be asked, nothing is pushed.
-//!    A hit in either scan pushes nothing and parks the run. What a scan left unread is
-//!    counted, shown and recorded; it does not block.
+//!    From the remote is fetched only what makes the scan shorter, and a fetch that does
+//!    not finish means that more is scanned. A hit in either scan pushes nothing and parks
+//!    the run. What a scan left unread is counted, shown and recorded; it does not block.
 //! 4. **Only when the run is finished** (`done`, `parked` or `stopped`) and nobody
 //!    holds its lock. The launcher runs [`push_run`] once at run end while it still
 //!    holds the lock; `driver push` is the same step for a finished run.
@@ -41,7 +42,7 @@ use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
@@ -96,7 +97,7 @@ pub(crate) const GIT_QUICK: Duration = Duration::from_secs(30);
 /// Fetching the tip from the checkout into the mirror, and asking the remote what it has.
 pub(crate) const GIT_FETCH: Duration = Duration::from_secs(120);
 
-/// The push to the remote (D-25: 300 s).
+/// The push to the remote (D-25: 300 s), and all fetches from it before that together.
 const GIT_PUSH: Duration = Duration::from_secs(300);
 
 /// `gh pr create` (D-26).
@@ -1014,15 +1015,19 @@ pub(crate) struct SecretFound {
     pub in_tip: usize,
     /// Findings in the commits and blobs the push would add.
     pub in_commits: usize,
+    /// The branches and tags of the remote that the scan of the commits had to do
+    /// without, because they could not be fetched.
+    pub not_fetched: usize,
     /// Both scan reports (they cannot hold a secret).
     pub rendered: String,
 }
 
 impl SecretFound {
-    fn of(tip: &ScanReport, commits: &ScanReport) -> SecretFound {
+    fn of(tip: &ScanReport, commits: &ScanReport, not_fetched: usize) -> SecretFound {
         SecretFound {
             in_tip: tip.findings.len(),
             in_commits: commits.findings.len(),
+            not_fetched,
             rendered: format!(
                 "{}{}",
                 tip.render(),
@@ -1043,6 +1048,13 @@ impl SecretFound {
                 "; a later commit that removes them does not clear this, because the push \
                  sends every commit: rewrite the run's branch without them, then push again",
             );
+            if self.not_fetched > 0 {
+                text.push_str(&format!(
+                    "; {} of the remote's branches and tags could not be fetched, so it may \
+                     have some of these commits already, and the next push goes on fetching",
+                    self.not_fetched
+                ));
+            }
         }
         text
     }
@@ -1072,14 +1084,16 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
     }
 
     let mirror = req.mirror;
-    let not_asked = |detail: String| TipPushed::PushFailed {
-        detail: format!(
-            "the remote could not be asked what it already has (nothing was pushed): {detail}"
-        ),
-    };
     let mut remote = match Remote::ask(mirror, req.url) {
         Ok(remote) => remote,
-        Err(detail) => return not_asked(detail),
+        Err(detail) => {
+            return TipPushed::PushFailed {
+                detail: format!(
+                    "the remote could not be asked what it already has (nothing was pushed): \
+                     {detail}"
+                ),
+            }
+        }
     };
     let sent_before = req.prior_pushed_sha == Some(tip.as_str());
     if sent_before && remote.id_of(req.dest) == Some(tip.as_str()) {
@@ -1089,6 +1103,7 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
         return TipPushed::FetchFailed { detail };
     }
 
+    let deadline = Instant::now() + GIT_PUSH;
     let temp_dir = req.scan_dir.parent().unwrap_or(mirror);
     let commits_unread = |detail: String| TipPushed::ScanFailed {
         detail: format!(
@@ -1099,15 +1114,11 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
         return commits_unread(detail);
     }
     if sent_before {
-        match leads_back_to(&mut remote, req.dest, &tip, mirror, temp_dir) {
+        match leads_back_to(&mut remote, req.dest, &tip, mirror, deadline, temp_dir) {
             Ok(true) => return TipPushed::AlreadyPushed,
             Ok(false) => {}
             Err(detail) => return commits_unread(detail),
         }
-    }
-
-    if let Err(detail) = remote.fetch_all() {
-        return not_asked(detail);
     }
 
     // SAFE-03: the whole tree of the tip first, then what leads up to it.
@@ -1141,13 +1152,12 @@ pub(crate) fn push_tip(req: &TipPush<'_>) -> TipPushed {
     let report = scan_with_external(scan_dir, ScanLimits::default());
     remove_scan_dir(mirror, scan_dir);
     // Also with findings in the tip, so one refusal names everything there is to fix.
-    let limits = ScanLimits::default();
-    let commits = match history::scan_commits(mirror, &tip, req.scan_base, limits, temp_dir) {
-        Ok(commits) => commits,
+    let (commits, not_fetched) = match scan_added(req, &tip, &mut remote, deadline, temp_dir) {
+        Ok(scanned) => scanned,
         Err(detail) => return commits_unread(detail),
     };
     if !report.is_clean() || !commits.is_clean() {
-        return TipPushed::SecretFound(SecretFound::of(&report, &commits));
+        return TipPushed::SecretFound(SecretFound::of(&report, &commits, not_fetched));
     }
 
     // The one push: a fixed refspec, no force, from the mirror, to the pinned URL.
@@ -1266,14 +1276,75 @@ fn leads_back_to(
     dest: &str,
     tip: &str,
     mirror: &Path,
+    deadline: Instant,
     temp_dir: &Path,
 ) -> Result<bool, String> {
     let Some(there) = remote.id_of(dest).map(str::to_owned) else {
         return Ok(false);
     };
-    remote.fetch_one(dest, temp_dir)?;
+    remote.fetch_one(dest, deadline, temp_dir)?;
     // An `Err` also says that the commit did not arrive. The push then finds out.
     Ok(history::is_reached(mirror, tip, &[there], temp_dir).unwrap_or(false))
+}
+
+/// Scan the commits and blobs the push adds. Returns the report and how many refs of the
+/// remote were still missing when that mattered.
+///
+/// The commits after `scan_base` are the run's own and are read in any case. So nothing is
+/// fetched when `scan_base` is known to be on the remote already. Otherwise the run's branch
+/// and the default branch of the remote usually show it. Everything else is fetched only
+/// when the result could change with it: for a finding, which may be in a commit the remote
+/// has, and for older history that was not read.
+fn scan_added(
+    req: &TipPush<'_>,
+    tip: &str,
+    remote: &mut Remote,
+    deadline: Instant,
+    temp_dir: &Path,
+) -> Result<(ScanReport, usize), String> {
+    let mirror = req.mirror;
+    let base_is_there = |remote: &Remote| {
+        req.scan_base.is_some_and(|base| {
+            history::is_reached(mirror, base, &remote.known_ids(), temp_dir).unwrap_or(false)
+        })
+    };
+    let mut covered = base_is_there(remote);
+    let likely = [
+        Some(format!("refs/heads/{}", req.branch)),
+        remote.default_branch().map(str::to_owned),
+    ];
+    for name in likely.iter().flatten() {
+        if !covered {
+            remote.fetch_one(name, deadline, temp_dir)?;
+            covered = base_is_there(remote);
+        }
+    }
+
+    let scan = |remote: &Remote| {
+        let known = remote.known_ids();
+        history::scan_commits(
+            mirror,
+            tip,
+            req.scan_base,
+            &known,
+            ScanLimits::default(),
+            temp_dir,
+        )
+    };
+    let mut commits = scan(remote);
+    let enough = match &commits {
+        Ok(report) => report.is_clean() && (covered || report.skip_counts().warning().is_none()),
+        Err(_) => false,
+    };
+    let missing = remote.missing();
+    if enough || missing == 0 {
+        return Ok((commits?, 0));
+    }
+    remote.fetch_rest(deadline, temp_dir)?;
+    if remote.missing() < missing {
+        commits = scan(remote);
+    }
+    Ok((commits?, remote.missing()))
 }
 
 /// The push URL pinned in `mirror`, if it is a usable one.
@@ -2057,10 +2128,28 @@ mod tests {
         let found = |in_tip, in_commits| SecretFound {
             in_tip,
             in_commits,
+            not_fetched: 0,
             rendered: String::new(),
         };
         assert!(!found(1, 0).refusal().contains("rewrite"));
         assert!(found(0, 1).refusal().contains("rewrite the run's branch"));
+    }
+
+    #[test]
+    fn a_refusal_names_missing_branches_only_when_they_could_change_it() {
+        let refusal = |in_tip, in_commits, not_fetched| {
+            SecretFound {
+                in_tip,
+                in_commits,
+                not_fetched,
+                rendered: String::new(),
+            }
+            .refusal()
+        };
+        let missing = "2 of the remote's branches and tags could not be fetched";
+        assert!(refusal(1, 1, 2).contains(missing), "{}", refusal(1, 1, 2));
+        assert!(!refusal(1, 0, 2).contains("could not be fetched"));
+        assert!(!refusal(0, 1, 0).contains("could not be fetched"));
     }
 
     #[test]

@@ -1461,8 +1461,8 @@ fn a_push_destination_that_is_read_from_elsewhere_gets_no_push() {
 }
 
 /// The second remote is shallow and its branch starts at a commit the mirror does not
-/// know, so the fetch stores no ref for it. What the first remote had under that name
-/// would stay on record if it were not dropped.
+/// know, so the fetch stores no ref for it. What was fetched from the first remote under
+/// that name is still there.
 #[test]
 fn what_another_remote_had_does_not_narrow_the_scan() {
     let fx = Fixture::new();
@@ -1470,10 +1470,13 @@ fn what_another_remote_had_does_not_narrow_the_scan() {
     init_project(&fx, &first.url());
     let adding = commit_and_remove_a_key(&fx);
     git(fx.project(), &["push", "--quiet", "origin", "work"]);
+    // The project does not know the branch's tip, so the first push fetches it.
+    move_on(&fx, &first, "work");
     fx.write_scenario(COMMIT_AND_END);
     let launched = fx.launch(&[]);
     assert!(launched.status.success(), "{}", stderr(&launched));
     assert!(first.branch("gsd-auto/p28/r28").is_some());
+    assert!(in_mirror(&fx, &["rev-parse", "refs/gsdmm-remote/heads/work"]).is_some());
 
     let other = clone_of(&fx, &first);
     for message in ["one", "two"] {
@@ -1600,6 +1603,61 @@ fn ordinary_work_with_worktrees_and_clones_does_not_stop_a_push() {
 
 /// The branch the fixture run is pushed to.
 const RUN_BRANCH: &str = "gsd-auto/p28/r28";
+
+/// Another repository with an identity, on `branch` of `remote`.
+fn clone_on(fx: &Fixture, remote: &Remote, name: &str, branch: &str) -> PathBuf {
+    let dir = fx.scratch.path().join(name);
+    let to = dir.display().to_string();
+    git(
+        fx.scratch.path(),
+        &["clone", "--quiet", "-b", branch, &remote.url(), &to],
+    );
+    git(&dir, &["config", "user.name", "Other"]);
+    git(&dir, &["config", "user.email", "other@example.invalid"]);
+    git(&dir, &["config", "commit.gpgsign", "false"]);
+    dir
+}
+
+/// Another clone adds a commit to `branch` of `remote`, so the project does not know the
+/// branch's tip.
+fn move_on(fx: &Fixture, remote: &Remote, branch: &str) {
+    let other = clone_on(fx, remote, &format!("moves-{branch}"), branch);
+    git(&other, &["commit", "--quiet", "--allow-empty", "-m", "on"]);
+    git(&other, &["push", "--quiet", "origin", branch]);
+}
+
+/// Give `remote` a branch `media` with a history of its own. Returns its tip.
+fn add_media(fx: &Fixture, remote: &Remote) -> String {
+    let dir = fx.scratch.path().join("media");
+    fs::create_dir(&dir).expect("media");
+    git(&dir, &["init", "--quiet", "-b", "media"]);
+    git(&dir, &["config", "user.name", "Other"]);
+    git(&dir, &["config", "user.email", "other@example.invalid"]);
+    git(&dir, &["config", "commit.gpgsign", "false"]);
+    fs::write(dir.join("film"), "a film\n").expect("film");
+    git(&dir, &["add", "film"]);
+    git(&dir, &["commit", "--quiet", "-m", "media"]);
+    git(&dir, &["push", "--quiet", &remote.url(), "media"]);
+    git(&dir, &["rev-parse", "HEAD"])
+}
+
+/// What `git <args>` prints in the launcher's mirror of the project, `None` when it fails.
+fn in_mirror(fx: &Fixture, args: &[&str]) -> Option<String> {
+    let root = fx.scratch.path().join("data/gsd-meta-manager/driver");
+    let mirror = mirror_path(&root, &fs::canonicalize(fx.project()).expect("canonical"));
+    assert!(mirror.join("HEAD").is_file(), "the mirror exists");
+    let out = Command::new("git")
+        .arg("--git-dir")
+        .arg(&mirror)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("git runs");
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
 
 /// A complete repository whose branch `work` has five commits.
 fn long_repository(fx: &Fixture) -> PathBuf {
@@ -1738,5 +1796,236 @@ fn a_branch_deleted_on_the_remote_is_sent_again() {
         Some(tip.as_str()),
         "{}",
         stdout(&push)
+    );
+}
+
+#[test]
+fn a_branch_nobody_needs_is_not_downloaded() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    git(fx.project(), &["push", "--quiet", "origin", "work"]);
+    let media = add_media(&fx, &origin);
+    fx.write_scenario(COMMIT_AND_END);
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(
+        origin.branch(RUN_BRANCH).as_deref(),
+        Some(tip.as_str()),
+        "{}",
+        stderr(&launched)
+    );
+    assert_eq!(
+        in_mirror(&fx, &["cat-file", "-e", &format!("{tip}^{{commit}}")]).as_deref(),
+        Some(""),
+        "the mirror has the tip"
+    );
+    assert_eq!(
+        in_mirror(&fx, &["cat-file", "-e", &media]),
+        None,
+        "nothing of the branch was fetched"
+    );
+}
+
+/// Make every git the launcher starts unable to send `id` from a remote, as a branch does
+/// that is too large to arrive in time.
+fn hold_back(fx: &Fixture, id: &str) {
+    let hook = fx.scratch.path().join("hold-back");
+    fs::write(
+        &hook,
+        format!(
+            "wanted=\"$0.$$\"\ncat > \"$wanted\"\nif grep -qx {id} \"$wanted\"; then\n  \
+             rm \"$wanted\"\n  exit 1\nfi\n\"$@\" < \"$wanted\"\nstatus=$?\nrm \"$wanted\"\n\
+             exit $status\n"
+        ),
+    )
+    .expect("hook");
+    fs::write(
+        fx.scratch.path().join("gitconfig"),
+        format!("[uploadpack]\n\tpackObjectsHook = sh {}\n", hook.display()),
+    )
+    .expect("gitconfig");
+}
+
+#[test]
+fn a_branch_that_does_not_arrive_does_not_stop_the_push() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    commit_and_remove_a_key(&fx);
+    git(
+        fx.project(),
+        &["push", "--quiet", "origin", "work:refs/heads/release"],
+    );
+    move_on(&fx, &origin, "release");
+    let release = origin.branch("release").expect("release");
+    let media = add_media(&fx, &origin);
+    hold_back(&fx, &media);
+    fx.write_scenario(COMMIT_AND_END);
+
+    let launched = launch_tuned(&fx, &[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(
+        origin.branch(RUN_BRANCH).as_deref(),
+        Some(tip.as_str()),
+        "{}",
+        stderr(&launched)
+    );
+    assert_eq!(
+        in_mirror(&fx, &["rev-parse", "refs/gsdmm-remote/heads/release"]).as_deref(),
+        Some(release.as_str()),
+        "what arrived is kept for the next push"
+    );
+    assert_eq!(in_mirror(&fx, &["cat-file", "-e", &media]), None);
+}
+
+/// The run merges a branch of the remote as the project knows it. The remote moved it on
+/// since, and the project's own history is known to be on the remote.
+#[test]
+fn merged_history_of_the_remote_does_not_stop_the_push() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let start = git(fx.project(), &["rev-parse", "HEAD"]);
+    commit_and_remove_a_key(&fx);
+    git(
+        fx.project(),
+        &["push", "--quiet", "origin", "work:refs/heads/release"],
+    );
+    git(fx.project(), &["reset", "--quiet", "--hard", &start]);
+    git(fx.project(), &["push", "--quiet", "origin", "work"]);
+    move_on(&fx, &origin, "release");
+    fx.write_scenario(&COMMIT_AND_END.replace(
+        "driverctl log end",
+        "git merge --quiet --no-edit origin/release\ndriverctl log end",
+    ));
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(
+        git(fx.project(), &["rev-list", "--count", "--merges", &tip]),
+        "1",
+        "the run merged"
+    );
+    assert_eq!(
+        origin.branch(RUN_BRANCH).as_deref(),
+        Some(tip.as_str()),
+        "{}",
+        stderr(&launched)
+    );
+}
+
+/// Make the fixture's project a repository whose branch `work` has 2,000 commits. The
+/// first adds three text files over the scan's limit per file, the second removes them.
+fn init_project_with_a_long_history(fx: &Fixture, origin_url: &str) {
+    init_unborn_project(fx, origin_url);
+    let mut stream = String::new();
+    let commit = |stream: &mut String, n: usize| {
+        let message = format!("change {n}\n");
+        stream.push_str(&format!(
+            "commit refs/heads/work\ncommitter Other <other@example.invalid> {} +0000\n\
+             data {}\n{message}",
+            1_700_000_000 + n,
+            message.len()
+        ));
+    };
+    let file = |stream: &mut String, name: &str, content: &str| {
+        stream.push_str(&format!(
+            "M 100644 inline {name}\ndata {}\n{content}\n",
+            content.len()
+        ));
+    };
+    commit(&mut stream, 1);
+    for n in 1..=3 {
+        let line = format!("table {n}\n");
+        file(
+            &mut stream,
+            &format!("table-{n}.txt"),
+            &line.repeat(1_200_000 / line.len()),
+        );
+    }
+    commit(&mut stream, 2);
+    for n in 1..=3 {
+        stream.push_str(&format!("D table-{n}.txt\n"));
+    }
+    for n in 3..=2000 {
+        commit(&mut stream, n);
+        file(
+            &mut stream,
+            &format!("src/part-{}/file-{}.txt", n % 7, n % 90),
+            &format!("version {n}\n"),
+        );
+    }
+    let path = fx.scratch.path().join("stream");
+    fs::write(&path, stream).expect("stream");
+    let imported = Command::new("git")
+        .arg("-C")
+        .arg(fx.project())
+        .args(["fast-import", "--quiet"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(fs::File::open(&path).expect("stream"))
+        .output()
+        .expect("git runs");
+    assert!(imported.status.success(), "{}", stderr(&imported));
+    git(fx.project(), &["reset", "--quiet", "--hard", "work"]);
+}
+
+#[test]
+fn a_long_history_is_pushed_to_an_empty_remote() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project_with_a_long_history(&fx, &origin.url());
+    fx.write_scenario(COMMIT_AND_END);
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(
+        origin.branch(RUN_BRANCH).as_deref(),
+        Some(tip.as_str()),
+        "{}",
+        stderr(&launched)
+    );
+    assert_eq!(
+        git(&origin.path, &["rev-list", "--count", RUN_BRANCH]),
+        "2001"
+    );
+    assert!(
+        stderr(&launched).contains("not scanned: in the commits 3 too large"),
+        "{}",
+        stderr(&launched)
+    );
+    let push = run_push(&fx);
+    assert!(push.status.success(), "{}", stderr(&push));
+    assert!(stdout(&push).contains("already pushed"));
+}
+
+#[test]
+fn a_long_history_the_remote_has_is_not_scanned_again() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project_with_a_long_history(&fx, &origin.url());
+    git(fx.project(), &["push", "--quiet", "origin", "work"]);
+    move_on(&fx, &origin, "work");
+    fx.write_scenario(COMMIT_AND_END);
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(
+        origin.branch(RUN_BRANCH).as_deref(),
+        Some(tip.as_str()),
+        "{}",
+        stderr(&launched)
+    );
+    assert!(
+        !stderr(&launched).contains("not scanned"),
+        "{}",
+        stderr(&launched)
     );
 }

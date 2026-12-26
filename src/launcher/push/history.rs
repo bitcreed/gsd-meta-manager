@@ -6,9 +6,9 @@
 //! with them. This scan lists every object reachable from the tip that the remote does
 //! not have, and runs the same matcher over each whole object.
 //!
-//! * What the remote has is what [`super::push_tip`] fetched from it into
-//!   [`REMOTE_REFS`] just before. Nothing else narrows the scan, so it does not
-//!   matter who made a commit, or in which run.
+//! * What the remote has is what it named in this push and the mirror holds
+//!   ([`super::remote`]), given by commit id. Nothing else narrows the scan, no ref of
+//!   the mirror either, so it does not matter who made a commit, or in which run.
 //! * It reads the launcher-owned mirror only, never the checkout, with the host's git
 //!   configuration off.
 //! * It matches whole objects, never diff text: the prefix of each diff line would
@@ -24,7 +24,6 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::remote::REMOTE_REFS;
 use super::{git_mirror_files, git_mirror_only, is_hex_sha, GitRun, GIT_FETCH, GIT_QUICK};
 use crate::envelope::scan::{printable, scan_object, ScanLimits, ScanReport, SkipReason};
 
@@ -72,8 +71,8 @@ fn label(id: &str, what: &str) -> PathBuf {
     PathBuf::from(format!("{short}:{what}"))
 }
 
-/// Scan every commit and blob reachable from `tip` that is not reachable from a ref below
-/// [`REMOTE_REFS`].
+/// Scan every commit and blob reachable from `tip` that is not reachable from one of
+/// `known`: ids the remote named and the mirror holds.
 ///
 /// `own_work_after` only sets the order: what was added after that commit is read before
 /// the older history, so the budget goes to it first. A commit the mirror does not have
@@ -85,19 +84,16 @@ pub(super) fn scan_commits(
     mirror: &Path,
     tip: &str,
     own_work_after: Option<&str>,
+    known: &[String],
     limits: ScanLimits,
     temp_dir: &Path,
 ) -> Result<ScanReport, String> {
-    let added = [
-        tip.to_owned(),
-        "--not".to_owned(),
-        format!("--glob={REMOTE_REFS}/*"),
-    ];
+    let added = range(tip, known);
     let mut report = ScanReport::default();
     let mut plan = Plan::new(limits);
     if let Some(start) = own_work_after.filter(|sha| mirror_has(mirror, sha)) {
-        let mut own_work = added.to_vec();
-        own_work.push(start.to_owned());
+        let mut own_work = added.clone();
+        own_work.push(format!("^{start}"));
         let listed = list_objects(mirror, &own_work, temp_dir)?;
         plan.pick(listed, true, &mut report)?;
     }
@@ -105,7 +101,7 @@ pub(super) fn scan_commits(
     let listed = list_objects(mirror, &added, temp_dir)?;
     plan.pick(listed, false, &mut report)?;
     let hits = read_objects(mirror, &plan.picked, temp_dir, &mut report)?;
-    name_the_commits(mirror, &added, &hits, &mut report);
+    name_the_commits(mirror, &added, &hits, temp_dir, &mut report);
     report.sort();
     Ok(report)
 }
@@ -154,9 +150,13 @@ fn mirror_has(mirror: &Path, sha: &str) -> bool {
 
 /// List the objects of `range`, one `<type> <id> <size> <path>` line each.
 fn list_objects(mirror: &Path, range: &[String], temp_dir: &Path) -> Result<File, String> {
-    let mut args = vec!["rev-list", "--objects"];
-    args.extend(range.iter().map(String::as_str));
-    let listed = run_into_temp(mirror, &args, None, temp_dir, "list the added objects")?;
+    let listed = run_into_temp(
+        mirror,
+        &["rev-list", "--objects", "--stdin"],
+        Some(lines_file(temp_dir, range)?),
+        temp_dir,
+        "list the added objects",
+    )?;
     run_into_temp(
         mirror,
         &[
@@ -326,12 +326,14 @@ fn name_the_commits(
     mirror: &Path,
     range: &[String],
     hits: &[(&Picked, Range<usize>)],
+    temp_dir: &Path,
     report: &mut ScanReport,
 ) {
     for (blob, findings) in hits.iter().take(MAX_COMMIT_LOOKUPS) {
         let find = format!("--find-object={}", blob.id);
-        let mut args = vec![
+        let args = [
             "log",
+            "--stdin",
             "--no-ext-diff",
             "--no-textconv",
             "-m",
@@ -339,19 +341,26 @@ fn name_the_commits(
             "--format=%H",
             &find,
         ];
-        args.extend(range.iter().map(String::as_str));
-        let log = mirror_git(mirror, &args, GIT_FETCH);
+        let commits = lines_file(temp_dir, range).and_then(|range| {
+            run_into_temp(mirror, &args, Some(range), temp_dir, "look up a commit")
+        });
         // Newest first: the last line is the commit that added the blob.
-        let Some(commit) = log.stdout.lines().last().map(str::trim) else {
+        let Some(commit) = commits.ok().and_then(last_line) else {
             return;
         };
-        if !log.success || !is_hex_sha(commit) {
+        if !is_hex_sha(&commit) {
             return;
         }
         for finding in &mut report.findings[findings.clone()] {
-            finding.path = label(commit, &blob.path);
+            finding.path = label(&commit, &blob.path);
         }
     }
+}
+
+/// The last line of `file`, `None` when it is empty or cannot be read to its end.
+fn last_line(file: File) -> Option<String> {
+    let lines: Result<Vec<String>, _> = BufReader::new(file).lines().collect();
+    lines.ok()?.pop()
 }
 
 fn missing() -> SkipReason {
@@ -411,16 +420,18 @@ pub(super) fn run_into_temp(
 
 #[cfg(test)]
 mod tests {
-    use super::super::git_in;
+    use super::super::{git_in, remote::REMOTE_REFS};
     use super::*;
+    use std::cell::RefCell;
     use std::fs;
 
-    /// A repository whose own `.git` stands in for the mirror.
-    struct Repo(tempfile::TempDir);
+    /// A repository whose own `.git` stands in for the mirror, and the ids its remote
+    /// named.
+    struct Repo(tempfile::TempDir, RefCell<Vec<String>>);
 
     impl Repo {
         fn new() -> Repo {
-            let repo = Repo(tempfile::tempdir().expect("repo"));
+            let repo = Repo(tempfile::tempdir().expect("repo"), RefCell::default());
             repo.git(&["init", "--quiet", "-b", "work"]);
             repo.git(&["config", "user.name", "t"]);
             repo.git(&["config", "user.email", "t@example.invalid"]);
@@ -444,9 +455,9 @@ mod tests {
             self.git(&["rev-parse", "HEAD"])
         }
 
-        /// Record that the remote has `object`, as the fetch before a push does.
-        fn remote_has(&self, name: &str, object: &str) {
-            self.git(&["update-ref", &format!("{REMOTE_REFS}/{name}"), object]);
+        /// The remote names `object`, and the mirror holds it.
+        fn remote_has(&self, object: &str) {
+            self.1.borrow_mut().push(object.to_owned());
         }
 
         fn scan(&self, tip: &str, limits: ScanLimits) -> ScanReport {
@@ -464,6 +475,7 @@ mod tests {
                 &self.0.path().join(".git"),
                 tip,
                 own_work_after,
+                &self.1.borrow(),
                 limits,
                 temp.path(),
             )
@@ -495,7 +507,7 @@ mod tests {
         let adding = repo.commit("work", &[("my key.pem", key().as_bytes())]);
         repo.git(&["rm", "--quiet", "my key.pem"]);
         let tip = repo.commit("clean", &[]);
-        repo.remote_has("heads/work", &base);
+        repo.remote_has(&base);
 
         let report = repo.scan(&tip, ScanLimits::default());
         assert_eq!(labels(&report), [format!("{}:my key.pem", &adding[..12])]);
@@ -509,7 +521,7 @@ mod tests {
         let repo = Repo::new();
         let base = repo.commit("base", &[]);
         let tip = repo.commit(&format!("use {}", token()), &[]);
-        repo.remote_has("heads/work", &base);
+        repo.remote_has(&base);
         let report = repo.scan(&tip, ScanLimits::default());
         assert_eq!(
             labels(&report),
@@ -536,17 +548,19 @@ mod tests {
                 "everything reachable is read with {start:?}"
             );
         }
-        // Nor does a ref the remote did not name.
-        repo.git(&["update-ref", "refs/remotes/origin/work", &pushed]);
-        assert_eq!(repo.scan(&tip, ScanLimits::default()).findings.len(), 2);
+        // Nor does a ref the caller did not name, whatever a fetch stored it for.
+        for name in ["refs/remotes/origin", &format!("{REMOTE_REFS}/heads")] {
+            repo.git(&["update-ref", &format!("{name}/work"), &pushed]);
+            assert_eq!(repo.scan(&tip, ScanLimits::default()).findings.len(), 2);
+        }
 
-        repo.remote_has("heads/old", &old);
+        repo.remote_has(&old);
         assert_eq!(
             labels(&repo.scan(&tip, ScanLimits::default())),
             [format!("{}:pushed.txt", &pushed[..12])]
         );
         // Excluding both is excluding the later one.
-        repo.remote_has("heads/work", &pushed);
+        repo.remote_has(&pushed);
         assert!(repo.scan(&tip, ScanLimits::default()).is_clean());
     }
 
@@ -563,9 +577,9 @@ mod tests {
 
         let found = [format!("{}:old.txt", &old[..12])];
         assert_eq!(labels(&repo.scan(&tip, ScanLimits::default())), found);
-        repo.remote_has("tags/a-file", &blob);
+        repo.remote_has(&blob);
         assert_eq!(labels(&repo.scan(&tip, ScanLimits::default())), found);
-        repo.remote_has("tags/v1", &tag);
+        repo.remote_has(&tag);
         assert!(repo.scan(&tip, ScanLimits::default()).is_clean());
     }
 

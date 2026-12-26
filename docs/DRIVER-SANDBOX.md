@@ -228,16 +228,21 @@ activate a filter driver you defined there (git-lfs, for example).
 
 **The push step scans for credentials.** Before anything is sent, two scans run in a mirror the
 launcher owns: one over the files of the tip, one over every commit and blob the push adds, commit
-messages included. What it adds is everything the remote does not have yet, whoever committed it and
-in whichever run, so commits of your own that you never pushed are scanned as well. The launcher
-therefore fetches the remote's branches and tags into the mirror first; a remote that does not
-answer gets no push, and the push is reported as failed. A push sends every commit, so a credential
-that a later commit removed again still stops it. The refusal names the commit and the path, and
-only rewriting the branch without that commit clears it. Each scan reads objects of up to 1 MiB and
-64 MiB in all, the history scan the commits of the run first and older ones after them. What a scan
-leaves unread does not block the push; it is reported as `not scanned: ...` with a count per
-reason, and recorded in `state.json` and in the `push` line of `LOG.md` (where binary files are
-counted too).
+messages included. What the push adds is everything the remote does not have yet, whoever committed
+it and in whichever run, so commits of your own that you never pushed are scanned as well. The launcher therefore asks the remote for its
+branches and tags first; a remote that does not answer gets no push, and the push is reported as
+failed. When the mirror does not show that the remote has the history before the run, the launcher
+fetches the branch the run worked on and the default branch from the remote. It fetches the other
+branches and tags only when the scan found something or left older history unread. All these
+downloads together may take 5 minutes. One that fails or is cut off does not stop the push: the
+scan reads more instead, and what did arrive stays for the next push.
+
+A push sends every commit, so a credential that a later commit removed again still stops it. The
+refusal names the commit and the path, and only rewriting the branch without that commit clears it.
+Each scan reads objects of up to 1 MiB and 64 MiB in all, the history scan the commits of the run first
+and older ones after them. What a scan leaves unread does not block the push; it is reported as
+`not scanned: ...` with a count per reason, and recorded in `state.json` and in the `push` line of
+`LOG.md` (where binary files are counted too).
 
 A project that is a shallow clone can be pushed when the remote has the history the clone leaves
 out, or accepts shallow history (`receive.shallowUpdate`). Otherwise the push fails and says how to
