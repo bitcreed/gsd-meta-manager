@@ -2369,8 +2369,8 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// A launch request reached a build that cannot launch (not Linux): say so and
-    /// start nothing.
+    /// A launch request reached a build that cannot launch (neither Linux nor
+    /// macOS): say so and start nothing.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn refuse_unsupported_launch(&mut self) {
         self.ctx.error_message = Some(format!(
@@ -2381,9 +2381,9 @@ impl App {
     }
 
     /// What every Driver-tab DIRECTION.md write needs before it can start: the
-    /// experimental gate, a build that can write (Linux), a registered project, a run
-    /// id that names a plain directory, and a channel to report back on. Each failure
-    /// is refused visibly (S4) except the gate, which is silent like the stop path.
+    /// experimental gate, a build that can write (Linux and macOS), a registered project,
+    /// a run id that names a plain directory, and a channel to report back on. Each
+    /// failure is refused visibly (S4) except the gate, which is silent like the stop path.
     fn steering_target(
         &mut self,
         alias: &str,
@@ -2421,8 +2421,9 @@ impl App {
     /// **One of two DIRECTION.md writes the Driver tab makes** (the other is the editor
     /// apply): `steer::steer_run`, a `write_body` closure under `DIRECTION.lock` that
     /// keeps the `---` tool block byte-identical, on `spawn_blocking`. The key handler
-    /// that asked for it touched no file. On a build that cannot steer (not Linux) the
-    /// request is refused here with the read-only copy, whatever reached this arm.
+    /// that asked for it touched no file. On a build that cannot steer (neither Linux nor
+    /// macOS) the request is refused here with the read-only copy, whatever reached this
+    /// arm.
     fn request_steer(&mut self, alias: &str, run_id: &str, op: crate::driver::steer::SteerOp) {
         let Some((run_dir, tx)) = self.steering_target(alias, run_id) else {
             return;
@@ -2976,28 +2977,17 @@ impl App {
                     // synchronous fs work.
                     self.scan_launcher_markers();
 
-                    // The Driver tab's run list, inbox and journal ride the SAME
-                    // counter, for the same reason everything above does — and
-                    // the comment at the head of this block forbidding a second
-                    // timer governs this too (CR-04). Without it the tab is
-                    // frozen at the moment it was entered: a run started from it
-                    // stays invisible, a queued injection never reaches the
-                    // four-state widget, and a run that ends while you watch
-                    // swaps its live output for a stale snapshot.
-                    //
-                    // Gated on the tab being on screen, because unlike the probe
-                    // above this is three blocking reads for ONE project rather
-                    // than a `/proc` glance across the fleet.
+                    // One listing of the open project's launcher runs, off the UI thread.
+                    // On this counter and no timer of its own, because a lock released by
+                    // a kill makes no file event.
                     self.rescan_driver_tab_if_open();
 
-                    // The running-agents scan rides THIS counter too and must
-                    // never get a timer of its own, for the reason the comment
-                    // on the reconciliation probe above gives (D-C01). Nor does
-                    // it add a `notify` watcher on `~/.claude` or on any agent
-                    // worktree: this poll already bounds staleness at about
-                    // five seconds, and a watcher per worktree would turn a
-                    // thirteen-agent wave into thirteen more inotify trees for
-                    // no extra freshness (D-B04).
+                    // The running-agents scan rides this counter too: a timer of its own
+                    // would add a second answer to "how old is what I see". Nor does it add
+                    // a watcher on `~/.claude` or on any agent worktree: this poll already
+                    // bounds the staleness at about five seconds, and one watcher per
+                    // worktree would turn a wave of thirteen agents into thirteen more
+                    // inotify trees for no extra freshness.
                     //
                     // Off the UI thread, because the scan runs `git worktree
                     // list`, `git status` and small reads per project, and on a
@@ -3047,10 +3037,8 @@ impl App {
                     // like everything in the block, never a timer of its own.
                     self.reload_config_if_changed();
 
-                    // The prune rides the SAME counter, for the same reason the
-                    // reconciliation probe above does (D-27 says so explicitly).
-                    // It is pure in-memory map work — no syscall, no file read —
-                    // so it runs inline rather than on a blocking task.
+                    // The prune is work on maps in memory, without a syscall or a file
+                    // read, so it runs here and not on a thread.
                     self.prune_driver_maps();
 
                     // The hourly owner-age sweep rides this counter too (WR-07):
@@ -3416,7 +3404,7 @@ impl App {
                 }
             }
             // 28-07, D-11: stop a launcher run through the library function the
-            // `driver stop` CLI calls. Linux-only like the launcher itself.
+            // `driver stop` CLI calls. On Linux and macOS, like the launcher itself.
             Action::LauncherStopRequested { alias, run_id } => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 self.stop_launcher_run(&alias, &run_id);
@@ -3598,7 +3586,7 @@ impl App {
                 self.needs_redraw = true;
             }
             // 30-05, D-19, D-20: the launch form's host check, and the launch itself
-            // through the launcher library's detached start. Linux-only, like the
+            // through the launcher library's detached start. On Linux and macOS, like the
             // launcher; the other arms say so and start nothing.
             Action::DriverLaunchPreflightRequested { alias, run_id } => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4024,17 +4012,8 @@ impl App {
         self.ctx
             .view_cache
             .retain(|alias, _| registered.contains_key(alias));
-        // The last two alias-keyed maps on `AppContext`, added by plan 18-11 so
-        // that "every per-alias map is pruned" is literally true rather than
-        // true of the driver maps and quietly false of two neighbours.
-        //
-        // Neither predates this pass by accident: `last_refresh` holds one
-        // `Instant` per alias ever watched and `archive_cache` holds a whole
-        // parsed milestone archive per alias ever browsed, and neither has a
-        // removal site. They are small and slow-growing rather than harmless —
-        // "small leak" is how the Phase 16 leak was described before it was
-        // measured. Both are caches, so dropping an entry costs at most one
-        // re-derivation for a project that no longer exists.
+        // The caches of unregistered aliases go here as the backstop for
+        // `AppContext::forget_project`.
         self.ctx
             .last_refresh
             .retain(|alias, _| registered.contains_key(alias));
@@ -4056,11 +4035,7 @@ impl App {
         self.ctx
             .owner_digest_failed
             .retain(|alias| registered.contains_key(alias));
-        // `archive_cache` was keyed by MILESTONE when this line first retained
-        // it by alias, so every archive went on every pass and the Archive
-        // tab's drill-in flipped to `Loading...` five seconds after it loaded
-        // (debug session `archive-milestone-view-loading`). It is now an
-        // `ArchiveCache`, keyed alias first, whose only prune names aliases.
+        // Keyed by alias first, then by milestone.
         self.ctx
             .archive_cache
             .retain_aliases(|alias| registered.contains_key(alias));
@@ -9582,8 +9557,8 @@ mod tests {
     // ── 30-04: steering a launcher run from the Driver tab ──────────────────
 
     /// Wait for the next action `pick` accepts, skipping the others (refreshes the
-    /// earlier steps scheduled arrive in between). Linux-only with every caller, so
-    /// it is not dead code under `-D warnings` elsewhere.
+    /// earlier steps scheduled arrive in between). On Linux and macOS, like every caller,
+    /// so it is not dead code under `-D warnings` elsewhere.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn next_matching(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
