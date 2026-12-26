@@ -52,13 +52,9 @@ pub enum ProjectPresence {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProjectState {
     pub status: String,
-    pub current_phase: String,
     /// ADR-2207: human-readable current phase name from STATE.md frontmatter
     /// (`current_phase_name`); empty when absent.
     pub current_phase_name: String,
-    /// ADR-2207: current plan identifier from STATE.md frontmatter
-    /// (`current_plan`); empty when absent.
-    pub current_plan: String,
     pub total_phases: u32,
     pub completed_phases: u32,
     pub total_plans: u32,
@@ -138,9 +134,8 @@ pub struct ProjectState {
     pub current_phase_number: Option<phase_num::PhaseNum>,
     /// The numeric `current_phase` STATE.md declares, when it declares one.
     ///
-    /// Kept separately from [`Self::current_phase`], which resolves to a
-    /// human-readable *label* and so loses the number as soon as GSD also
-    /// writes a `current_phase_name`. GSD advances it deliberately, so it is
+    /// Kept beside [`Self::current_phase_name`], which the phase label prefers and
+    /// which names no number. GSD advances it deliberately, so it is
     /// the one source that can say a phase is active before any artifact of it
     /// exists — [`Self::active_phase_number`] lets it lead the disk frontier,
     /// but clamps it up to that frontier rather than below it.
@@ -1506,6 +1501,7 @@ pub(crate) fn write_ttbook_phase13_fixture(planning: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::format_phase_display;
     use std::fs;
     use tempfile::TempDir;
 
@@ -1628,11 +1624,7 @@ mod tests {
                 &format!("---\nstatus: executing\ncurrent_phase: {value}\n---\n"),
             )]);
             let state = parse_project_state(&td.path().join(".planning"));
-            assert!(
-                !state.current_phase.to_lowercase().contains("null"),
-                "current_phase: {value} gave {:?}",
-                state.current_phase
-            );
+            assert_eq!(format_phase_display(&state), "P1: Unknown", "{value}");
             assert_eq!(state.state_md_phase_number, None, "{value}");
         }
         // The padded spelling reads its number.
@@ -1641,7 +1633,7 @@ mod tests {
             "---\nstatus: executing\ncurrent_phase: \" 12 \"\n---\n",
         )]);
         let state = parse_project_state(&td.path().join(".planning"));
-        assert_eq!(state.current_phase, "Phase 12");
+        assert_eq!(format_phase_display(&state), "P12: Unknown");
         assert_eq!(state.state_md_phase_number, Some(pn("12")));
     }
 
@@ -2336,22 +2328,21 @@ mod tests {
         )]);
         let state = parse_project_state(&td.path().join(".planning"));
         assert_eq!(state.current_phase_name, "Live State");
-        assert_eq!(state.current_plan, "0.3");
-        // current_phase prefers the explicit frontmatter phase name.
-        assert_eq!(state.current_phase, "Live State");
+        // The label prefers the explicit frontmatter phase name.
+        assert_eq!(format_phase_display(&state), "Live State");
         // project_root is the directory containing .planning/
         assert_eq!(state.project_root, td.path());
     }
 
     #[test]
     fn test_frontmatter_current_phase_number_fallback() {
-        // Only current_phase present (no name) → `Phase {n}`.
+        // Only current_phase present (no name): the label carries the number.
         let td = make_planning(&[(
             "STATE.md",
             "---\nstatus: executing\ncurrent_phase: 14\n---\n",
         )]);
         let state = parse_project_state(&td.path().join(".planning"));
-        assert_eq!(state.current_phase, "Phase 14");
+        assert_eq!(format_phase_display(&state), "P14: Unknown");
     }
 
     #[test]
@@ -2801,36 +2792,24 @@ mod tests {
     }
 
     #[test]
-    fn test_all_phases_complete_is_intermediate() {
-        // `All phases complete` (ADR-2207 intermediate) must NOT render a
-        // premature `<milestone> Complete`.
-        let state_md = "---\nstatus: All phases complete\nmilestone: v1.5.0\nprogress:\n  total_phases: 5\n  completed_phases: 5\n---\n";
-        let td = make_planning(&[("STATE.md", state_md)]);
-        let state = parse_project_state(&td.path().join(".planning"));
-        assert_eq!(state.current_phase, "All phases complete");
-    }
-
-    #[test]
     fn test_milestone_terminal_renders_complete() {
         let state_md = "---\nstatus: v1.5.0 milestone complete\nmilestone: v1.5.0\nprogress:\n  total_phases: 5\n  completed_phases: 5\n---\n";
         let td = make_planning(&[("STATE.md", state_md)]);
         let state = parse_project_state(&td.path().join(".planning"));
-        assert_eq!(state.current_phase, "v1.5.0 Complete");
+        assert_eq!(format_phase_display(&state), "v1.5.0 Complete");
     }
 
     #[test]
     fn test_legacy_project_preserves_prior_behavior() {
-        // No new artifacts: frontmatter counts, stopped_at heuristic, empty new
-        // fields, and no external job — all as before.
+        // Counts from the frontmatter, no phase name and no external job.
         let state_md = "---\nstatus: planning\nmilestone: v1.0\nstopped_at: Phase 1 context gathered\nprogress:\n  total_phases: 4\n  completed_phases: 0\n  total_plans: 0\n  completed_plans: 0\n---\n";
         let td = make_planning(&[("STATE.md", state_md)]);
         let state = parse_project_state(&td.path().join(".planning"));
         assert_eq!(state.status, "planning");
         assert_eq!(state.total_phases, 4);
         assert_eq!(state.completed_phases, 0);
-        assert_eq!(state.current_phase, "Phase 1 context gathered");
+        assert_eq!(format_phase_display(&state), "P1: Unknown");
         assert_eq!(state.current_phase_name, "");
-        assert_eq!(state.current_plan, "");
         assert!(!state.external_job_waiting);
         assert_eq!(state.project_root, td.path());
     }

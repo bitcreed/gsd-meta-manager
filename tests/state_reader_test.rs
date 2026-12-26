@@ -515,7 +515,7 @@ progress:
     assert!(state.phases[0].completed);
     assert!(!state.phases[1].completed);
     assert_eq!(state.backlog_count, 1);
-    assert_eq!(state.current_phase, "Phase 1 context gathered");
+    assert_eq!(format_phase_display(&state), "P1: Core Infrastructure");
 }
 
 #[test]
@@ -628,7 +628,7 @@ progress:
 
     let state = parse_project_state(tmp.path());
     assert_eq!(state.status, "active");
-    assert_eq!(state.current_phase, "Phase 3"); // completed_phases + 1
+    assert_eq!(format_phase_display(&state), "P3: Unknown"); // completed_phases + 1
 }
 
 // ============================================================================
@@ -1127,7 +1127,7 @@ fn a_repairable_state_md_reads_and_reports_that_it_was_repaired() {
     assert!(state.state_md_fault_position.is_none());
     // And the values the unreadable path would have lost:
     assert_eq!(state.status, "planning");
-    assert_eq!(state.current_phase, "Routine Event Logging");
+    assert_eq!(format_phase_display(&state), "~ Routine Event Logging");
     assert_eq!(state.state_md_phase_number, Some(9.into()));
 }
 
@@ -1237,7 +1237,7 @@ fn the_quoted_state_version_no_longer_blanks_the_phase() {
     let state = parse_project_state(tmp.path());
     assert!(!state.state_md_unreadable);
     assert_eq!(state.status, "executing");
-    assert_eq!(state.current_phase, "Pixel over ADB");
+    assert_eq!(format_phase_display(&state), "Pixel over ADB");
     assert_eq!(state.current_phase_name, "Pixel over ADB");
 }
 

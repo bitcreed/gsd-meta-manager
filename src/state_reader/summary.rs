@@ -107,8 +107,6 @@ pub(super) fn read_documents(planning_dir: &Path) -> Documents {
             state.completed_plans = fm.progress.completed_plans;
 
             // ADR-2207 frontmatter keys (empty when absent).
-            // The NUMBER is kept before `current_phase` is resolved to a label,
-            // because that resolution discards it whenever a name is present.
             state.state_md_phase_number = fm
                 .current_phase
                 .as_deref()
@@ -118,40 +116,6 @@ pub(super) fn read_documents(planning_dir: &Path) -> Documents {
                 .ok()
                 .map(|t| t.with_timezone(&chrono::Utc));
             state.current_phase_name = fm.current_phase_name.clone().unwrap_or_default();
-            state.current_plan = fm.current_plan.clone().unwrap_or_default();
-
-            // Derive current_phase. Preference order:
-            //   1. explicit `current_phase_name` frontmatter,
-            //   2. explicit `current_phase` frontmatter (as `Phase {n}`),
-            //   3. ADR-2207 status: milestone-terminal renders `<milestone> Complete`,
-            //      but the intermediate `All phases complete` must NOT (the milestone
-            //      is not done — it awaits `/gsd:complete-milestone`),
-            //   4. the legacy stopped_at / count-based completion heuristic.
-            if let Some(name) = fm.current_phase_name.as_deref().filter(|s| !s.is_empty()) {
-                state.current_phase = name.to_string();
-            } else if let Some(ph) = fm.current_phase.as_deref().filter(|s| !s.is_empty()) {
-                state.current_phase = format!("Phase {}", ph);
-            } else if state_md::is_milestone_terminal(&state.status) {
-                state.current_phase = if !fm.milestone.is_empty() {
-                    format!("{} Complete", fm.milestone)
-                } else {
-                    "Complete".to_string()
-                };
-            } else if state_md::is_all_phases_complete(&state.status) {
-                state.current_phase = "All phases complete".to_string();
-            } else if !fm.stopped_at.is_empty() {
-                state.current_phase = fm.stopped_at.clone();
-            } else if fm.progress.completed_phases >= fm.progress.total_phases
-                && fm.progress.total_phases > 0
-            {
-                state.current_phase = if !fm.milestone.is_empty() {
-                    format!("{} Complete", fm.milestone)
-                } else {
-                    "Complete".to_string()
-                };
-            } else {
-                state.current_phase = format!("Phase {}", fm.progress.completed_phases + 1);
-            }
 
             state.pause_recorded = fm
                 .paused_at
