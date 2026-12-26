@@ -3331,9 +3331,8 @@ impl App {
                 }
                 let cache = self.ctx.view_cache.entry(alias).or_default();
                 // The hash guard lives on the cache, beside the three fields it
-                // touches, so the pane's state has exactly one writer (QD-07,
-                // QD-09). A detail for an unselected commit is dropped; the
-                // loading flag clears either way.
+                // touches, so the pane's state has exactly one writer. A detail the
+                // pane does not wait for changes nothing.
                 cache.apply_loaded_commit_detail(&hash, detail);
                 self.needs_redraw = true;
             }
@@ -8146,7 +8145,7 @@ mod tests {
         let cache = app.ctx.view_cache.entry(OBS_ALIAS.to_string()).or_default();
         cache.git_entries = git_log_of(&["a"]);
         cache.loading_git = true;
-        cache.loading_commit_detail = true;
+        cache.pending_commit_detail = Some("a".to_string());
         cache.archive_loading = true;
         cache.archive_depth = ArchiveDepth::MilestoneList;
 
@@ -8157,7 +8156,8 @@ mod tests {
             assert!(cache.git_commit_detail.is_none());
             assert!(cache.archive_milestones.is_empty());
             assert!(!app.ctx.archive_cache.has_alias(OBS_ALIAS));
-            assert!(cache.loading_git && cache.loading_commit_detail && cache.archive_loading);
+            assert!(cache.loading_git && cache.archive_loading);
+            assert!(cache.pending_commit_detail.is_some());
         }
         for current in answers(OBS_ALIAS, new.path()) {
             app.update(current);
@@ -8167,7 +8167,8 @@ mod tests {
         assert!(cache.git_commit_detail.is_some());
         assert_eq!(cache.archive_milestones.len(), 1);
         assert!(app.ctx.archive_cache.has_alias(OBS_ALIAS));
-        assert!(!cache.loading_git && !cache.loading_commit_detail && !cache.archive_loading);
+        assert!(!cache.loading_git && !cache.archive_loading);
+        assert!(cache.pending_commit_detail.is_none());
 
         for unknown in answers("gone", old.path()) {
             app.update(unknown);

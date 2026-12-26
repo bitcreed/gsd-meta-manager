@@ -1085,7 +1085,9 @@ pub struct ProjectViewCache {
     /// last one is dropped.
     pub backlog_text_reads: u64,
     pub loading_git: bool,
-    pub loading_commit_detail: bool,
+    /// The raw hash of the commit the pane waits for, while its load runs. It is only
+    /// compared, never drawn.
+    pub pending_commit_detail: Option<String>,
     pub pipeline_selected: usize,
     /// The Phases tab's Waves-pane cursor (quick 260926-2l4, [inferred I-6]):
     /// a row IDENTITY, never an index, so it survives refreshes and folds.
@@ -1430,15 +1432,15 @@ impl ProjectViewCache {
     /// Open the Git tab's commit pane on `detail`.
     ///
     /// The ONE place the pane opens (QD-09): it sets the Option, zeroes the
-    /// scroll offset so the new commit starts at its first line, and clears the
-    /// loading flag, because the thing that was loading has just arrived.
+    /// scroll offset so the new commit starts at its first line, and ends the
+    /// waiting, because the thing that was loading has just arrived.
     pub fn open_git_commit_detail(
         &mut self,
         detail: Result<GitCommitDetail, crate::text::Untrusted>,
     ) {
         self.git_commit_detail = Some(detail);
         self.git_commit_scroll = 0;
-        self.loading_commit_detail = false;
+        self.pending_commit_detail = None;
     }
 
     /// Put a newly read log on the Git tab, with the cursor on the commit it was on. When
@@ -1469,30 +1471,30 @@ impl ProjectViewCache {
     pub fn close_git_commit_detail(&mut self) {
         self.git_commit_detail = None;
         self.git_commit_scroll = 0;
-        self.loading_commit_detail = false;
+        self.pending_commit_detail = None;
     }
 
-    /// Apply a commit detail that has just finished loading — **if it is still
-    /// the one being looked at** (QD-07, T-vr1-04).
+    /// Whether the commit pane is on screen: a commit is open, or one is loading.
+    pub(crate) fn commit_pane_on_screen(&self) -> bool {
+        self.git_commit_detail.is_some() || self.pending_commit_detail.is_some()
+    }
+
+    /// Apply a commit detail that has just finished loading.
     ///
-    /// `hash` is the raw hash the load was ASKED for. An answer whose hash no
-    /// longer matches the selected row is dropped: the selection moved while
-    /// the subprocess ran, and rendering this body under that row's title would
-    /// attribute one commit's message and files to another.
-    ///
-    /// The loading flag clears either way. The load did finish; it simply
-    /// answered a question nobody is asking any more, and leaving the flag set
-    /// would strand the pane in `Loading...` forever.
-    ///
-    /// The guard lives here rather than inline in `app.rs`'s action arm so it
-    /// is exercisable without constructing an `App` — and so the three fields
-    /// it touches are still only ever written by this impl.
+    /// `hash` is the raw hash the load was asked for. Only the answer the pane waits for
+    /// counts: any other one belongs to a commit the user has left, or to a pane he has
+    /// closed, and changes nothing. The awaited answer ends the waiting, and opens the pane
+    /// if its row is still selected, so one commit's text never stands under the row of
+    /// another.
     pub fn apply_loaded_commit_detail(
         &mut self,
         hash: &str,
         detail: Result<GitCommitDetail, crate::text::Untrusted>,
     ) {
-        self.loading_commit_detail = false;
+        if self.pending_commit_detail.as_deref() != Some(hash) {
+            return;
+        }
+        self.pending_commit_detail = None;
 
         let selected_hash = self
             .git_entries
@@ -4016,35 +4018,46 @@ mod tests {
         }
     }
 
+    /// Two commits, `selected` under the cursor, and the pane waiting for `b`.
+    fn waiting_for_b(selected: usize) -> ProjectViewCache {
+        ProjectViewCache {
+            git_entries: vec![log_entry("a"), log_entry("b")],
+            git_selected: selected,
+            pending_commit_detail: Some("b".to_string()),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn a_commit_detail_for_an_unselected_hash_is_discarded() {
-        // The latent bug this closes (QD-07): a slow load used to re-open the
-        // pane for WHATEVER row was selected when it landed, so one commit's
-        // files rendered under another commit's title (T-vr1-04).
-        let mut cache = ProjectViewCache {
-            git_entries: vec![log_entry("aaaaaaa"), log_entry("bbbbbbb")],
-            git_selected: 0,
-            loading_commit_detail: true,
-            ..Default::default()
-        };
+        let mut cache = waiting_for_b(1);
 
-        cache.apply_loaded_commit_detail("bbbbbbb", Ok(commit_detail("bbbbbbb")));
-
+        cache.apply_loaded_commit_detail("a", Ok(commit_detail("a")));
         assert!(
             cache.git_commit_detail.is_none(),
             "a detail for the UNSELECTED commit must not open the pane"
         );
-        assert!(
-            !cache.loading_commit_detail,
-            "the loading flag still clears — the load DID finish, it just \
-             answered a question nobody is asking any more"
-        );
+        assert_eq!(cache.pending_commit_detail.as_deref(), Some("b"));
 
-        // The selected commit's own detail opens it.
-        cache.loading_commit_detail = true;
-        cache.apply_loaded_commit_detail("aaaaaaa", Ok(commit_detail("aaaaaaa")));
+        cache.apply_loaded_commit_detail("b", Ok(commit_detail("b")));
         assert!(cache.git_commit_detail.is_some());
-        assert!(!cache.loading_commit_detail);
+        assert_eq!(cache.pending_commit_detail, None);
+    }
+
+    #[test]
+    fn a_commit_whose_row_lost_the_selection_ends_the_waiting() {
+        let mut cache = waiting_for_b(0);
+        cache.apply_loaded_commit_detail("b", Ok(commit_detail("b")));
+        assert!(cache.git_commit_detail.is_none());
+        assert_eq!(cache.pending_commit_detail, None);
+    }
+
+    #[test]
+    fn an_answer_after_the_pane_was_closed_leaves_it_closed() {
+        let mut cache = waiting_for_b(1);
+        cache.close_git_commit_detail();
+        cache.apply_loaded_commit_detail("b", Ok(commit_detail("b")));
+        assert!(cache.git_commit_detail.is_none());
     }
 
     #[test]
@@ -4077,7 +4090,7 @@ mod tests {
     fn opening_and_closing_the_commit_pane_reset_the_scroll_offset() {
         let mut cache = ProjectViewCache {
             git_commit_scroll: 42,
-            loading_commit_detail: true,
+            pending_commit_detail: Some("aaaaaaa".to_string()),
             ..Default::default()
         };
 
@@ -4088,7 +4101,7 @@ mod tests {
             "a new commit's pane starts at its first line, never at the \
              previous commit's offset"
         );
-        assert!(!cache.loading_commit_detail);
+        assert_eq!(cache.pending_commit_detail, None);
 
         cache.git_commit_scroll = 17;
         cache.close_git_commit_detail();
@@ -4098,7 +4111,7 @@ mod tests {
             "the offset has no meaning while the Option is None, so it is not \
              left holding a stale number for the next open to inherit"
         );
-        assert!(!cache.loading_commit_detail);
+        assert_eq!(cache.pending_commit_detail, None);
     }
 
     // -----------------------------------------------------------------------

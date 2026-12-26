@@ -5175,7 +5175,7 @@ impl Screen for DetailScreen {
                 // If the commit pane is showing on Git tab, dismiss it first
                 if current_view == DetailSubView::GitHistory {
                     let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-                    if cache.git_commit_detail.is_some() {
+                    if cache.commit_pane_on_screen() {
                         cache.close_git_commit_detail();
                         ctx.needs_redraw = true;
                         return ScreenAction::None;
@@ -5380,7 +5380,7 @@ impl Screen for DetailScreen {
                             // is a lookup, not something a human reads, and an
                             // escaped hash would name no commit.
                             let hash = entry.hash.as_raw_for_logic_only().to_string();
-                            cache.loading_commit_detail = true;
+                            cache.pending_commit_detail = Some(hash.clone());
                             if let (Some(project), Some(tx)) =
                                 (ctx.config.projects.get(&self.alias), &ctx.event_tx)
                             {
@@ -7515,7 +7515,7 @@ impl DetailScreen {
         // pane). The split is 40/60 in the pane's favour — today's 60/40
         // INVERTED (QD-05), because a commit message is the half a reader came
         // for and the log rows above it stay recognisable at 40%.
-        let has_detail = cache.git_commit_detail.is_some() || cache.loading_commit_detail;
+        let has_detail = cache.commit_pane_on_screen();
         let content_chunks = if has_detail {
             Layout::vertical([
                 Constraint::Length(1),
@@ -7630,7 +7630,7 @@ impl DetailScreen {
             // The wheel over the message AND the Files pane scrolls the
             // message ([inferred I-9]).
             self.record_scroll_pane(detail_area, ScrollPane::GitCommit);
-            if cache.loading_commit_detail {
+            if cache.pending_commit_detail.is_some() {
                 let block = Block::default()
                     .borders(Borders::ALL)
                     .title(" Commit: loading... ");
@@ -23337,10 +23337,29 @@ mod tests {
     }
 
     #[test]
+    fn esc_closes_the_commit_pane_while_it_loads() {
+        let (mut screen, mut ctx) = git_rows_fixture(&[("a subject", None)]);
+        screen.focus = DetailFocus::Content;
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        let drawn = render_detail_to_text(&screen, &ctx);
+        assert!(drawn.contains("Loading commit..."), "{drawn}");
+
+        press(&mut screen, &mut ctx, KeyCode::Esc);
+        let drawn = render_detail_to_text(&screen, &ctx);
+        assert!(!drawn.contains("Loading commit..."), "{drawn}");
+        assert!(drawn.contains("a subject"), "{drawn}");
+        assert_eq!(screen.focus, DetailFocus::Content);
+
+        press(&mut screen, &mut ctx, KeyCode::Esc);
+        assert_eq!(screen.focus, DetailFocus::TabBar);
+    }
+
+    #[test]
     fn a_commit_git_cannot_show_says_why() {
         let (screen, mut ctx) = git_rows_fixture(&[("a subject", None)]);
         let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
         let reason = Untrusted::from_untrusted_source("fatal: bad object".into());
+        cache.pending_commit_detail = Some("hash000".to_string());
         cache.apply_loaded_commit_detail("hash000", Err(reason));
         let drawn = render_detail_to_text(&screen, &ctx);
         assert!(
@@ -37576,7 +37595,8 @@ mod tests {
         let list = mouse_list(&screen);
         mouse_click_twice(&mut screen, &mut ctx, list.rect.x + 4, list.rect.y + 3);
         assert_eq!(ctx.view_cache[TEST_ALIAS].git_selected, 3);
-        assert!(ctx.view_cache[TEST_ALIAS].loading_commit_detail);
+        let pending = ctx.view_cache[TEST_ALIAS].pending_commit_detail.as_deref();
+        assert_eq!(pending, Some("hash003"));
     }
 
     #[test]
@@ -41843,10 +41863,8 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         ctx.event_tx = Some(tx);
         // A visited Archive tab: a non-empty list and one loaded workstream key.
-        ctx.view_cache
-            .entry(TEST_ALIAS.to_string())
-            .or_default()
-            .archive_milestones = vec![Untrusted::from_untrusted_source("stale".to_string())];
+        let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+        cache.archive_milestones = vec![Untrusted::from_untrusted_source("stale".to_string())];
         ctx.archive_cache.insert(
             TEST_ALIAS.to_string(),
             "v0-13-public-beta/".to_string(),
