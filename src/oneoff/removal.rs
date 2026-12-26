@@ -1327,7 +1327,7 @@ mod tests {
             match name.as_str() {
                 "removal.rs" => assert!(found.len() > 3, "the scan sees no delete: {found:?}"),
                 // Test support.
-                "testing.rs" => {}
+                "testing.rs" | "removal_proof.rs" => {}
                 // The queue of messages to a running agent; it holds no work.
                 "inbox.rs" => {}
                 // The atomic write of a stop request.

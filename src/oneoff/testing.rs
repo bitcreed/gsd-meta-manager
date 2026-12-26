@@ -74,6 +74,30 @@ impl World {
         }
         put(&project, ".gitignore", ignore);
         commit(&project, "a.txt", "one\n");
+        World::around(root, project)
+    }
+
+    /// A world whose project is a copy of `project`.
+    pub(crate) fn copy_of(project: &Path) -> World {
+        fn copy(from: &Path, to: &Path) {
+            fs::create_dir(to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let to = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy(&entry.path(), &to);
+                } else {
+                    fs::copy(entry.path(), to).unwrap();
+                }
+            }
+        }
+        let root = tempfile::TempDir::new().unwrap();
+        let to = fs::canonicalize(root.path()).unwrap().join("project");
+        copy(project, &to);
+        World::around(root, to)
+    }
+
+    fn around(root: tempfile::TempDir, project: PathBuf) -> World {
         set_test_root(Some(root.path().join("oneoff")));
         let runs = project_dir_for(&project).unwrap();
         fs::create_dir_all(&runs).unwrap();

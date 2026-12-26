@@ -2180,6 +2180,47 @@ mod tests {
     }
 
     #[test]
+    fn the_record_says_why_each_clone_was_kept() {
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        let holder = world.dir(RUN).join("land/1");
+        fs::create_dir_all(&holder).unwrap();
+        let attempt = holder.join("work");
+        let (from, to) = (work.to_str().unwrap(), attempt.to_str().unwrap());
+        testing::git(&holder, &["clone", "-q", "--no-hardlinks", from, to]);
+        testing::put(&attempt, "half.txt", "half resolved\n");
+        testing::put(&work, "extra.txt", "extra\n");
+        let kept = || -> Vec<(String, String)> {
+            let kept = world.record(RUN).kept;
+            kept.into_iter().map(|k| (k.clone, k.reason)).collect()
+        };
+        let named = |found: &(String, String), clone: &str, file: &str| {
+            assert!(found.0 == clone && found.1.contains(file), "{found:?}");
+        };
+
+        // Not landed: only the resolver's clone is looked at.
+        recycle_project(&world.project);
+        assert_eq!(kept().len(), 1, "{:?}", kept());
+        named(&kept()[0], "land/1/work", "half.txt");
+        // Landed: the run's own is, and what is known of the other stays.
+        let opts = super::super::land::LandOptions::new(Vec::new());
+        super::super::land::merge(&world.project, RUN, &opts).unwrap();
+        assert_eq!(kept().len(), 2, "{:?}", kept());
+        named(&kept()[0], "land/1/work", "half.txt");
+        named(&kept()[1], "work", "extra.txt");
+        // The run's own is gone, the other is not.
+        fs::remove_file(work.join("extra.txt")).unwrap();
+        recycle_project(&world.project);
+        assert!(!work.exists());
+        assert_eq!(kept().len(), 1, "{:?}", kept());
+        named(&kept()[0], "land/1/work", "half.txt");
+        fs::remove_file(attempt.join("half.txt")).unwrap();
+        recycle_project(&world.project);
+        assert!(!attempt.exists());
+        assert_eq!(kept(), []);
+    }
+
+    #[test]
     fn an_old_record_is_looked_at_again_under_its_lock() {
         type Change = fn(&World);
         let changes: [(&str, Change); 2] = [
