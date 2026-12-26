@@ -280,12 +280,11 @@ pub trait RenderAdjudicated: sealed::Sealed {
     fn adjudication_reason(&self) -> &'static str;
 }
 
-/// The only route to an adjudication.
+/// Adjudicates a screen: it writes the [`sealed::Sealed`] impl and the
+/// [`RenderAdjudicated`] impl together.
 ///
-/// It emits the [`sealed::Sealed`] impl and the [`RenderAdjudicated`] impl
-/// together, so a screen inside this crate cannot hand-write an adjudication
-/// that skips the two-constant vocabulary, and a crate outside cannot write one
-/// at all.
+/// A crate outside cannot write one at all. Inside this crate a hand-written one
+/// compiles, and the census in `render_escape_guard` reports it; see [`sealed`].
 ///
 /// Invoked once per screen, beside that screen's `impl Screen`.
 macro_rules! adjudicate_screen {
@@ -407,8 +406,7 @@ pub enum ScreenAction {
     /// second field is set and the editor is one `editor_args` knows how to
     /// position (quick-260924-drx).
     SuspendAndEdit(std::path::PathBuf, Option<usize>),
-    /// Used by archive browser (Phase 12) to dispatch async load actions.
-    #[allow(dead_code)]
+    /// Put an action onto the app's channel. The one-off screens use it.
     DispatchAction(Box<Action>),
     /// Flip terminal mouse capture (the `M` key, quick 260926-dyf D-06).
     ///
@@ -556,32 +554,19 @@ pub struct DriverOutputLine {
     pub text: crate::text::Untrusted,
 }
 
-/// One alias's bounded live-output ring (D-18).
+/// The bounded lines of one launcher run's log.
 ///
-/// * A **sibling map value** on [`AppContext`], shaped like `last_refresh`.
-///   It deliberately does NOT live on `ProjectState`: that
-///   type derives `PartialEq`, and `app.rs` uses the derived equality to
-///   suppress the "Updated: {alias}" status message. Live output changes every
-///   few seconds, so a field there would flood the status bar for an entire
-///   multi-hour run — defeating a deliberate v1.4 feature for the whole duration
-///   of the thing it is meant to report (ARCHITECTURE AP1).
-/// * It holds owned `String`s, an enum and two counters — **never a file handle
-///   and never a join handle**. `Action` derives `Clone` and a handle is not
-///   `Clone` (D-20).
-/// * **The map is pruned**, on the same 20-tick block as the reconciliation
-///   probe, in `App::prune_driver_maps`. A new per-alias map that is not pruned
-///   reintroduces the Phase 16 leak under a new name; this is the phase's only
-///   remaining carry-forward obligation and it is a negative one.
+/// * It lives in [`LauncherLogTail::ring`], in the project's [`ProjectViewCache`], and
+///   goes with it. It deliberately does NOT live on `ProjectState`: that type derives
+///   `PartialEq`, and `app.rs` uses the derived equality to suppress the "Updated:
+///   {alias}" status message. A log grows every few seconds, so a field there would flood
+///   the status bar for an entire multi-hour run.
+/// * It holds owned `String`s, an enum and two counters — **never a file handle and never
+///   a join handle** — so a clone copies data and nothing else.
 ///
 /// The inner collection is **private on purpose**: the cap is enforced in
-/// [`push_record`](DriverOutput::push_record) and a caller able to push directly
-/// could bypass it, which is exactly the "a `Vec` that grows" failure the phase
-/// context names.
-///
-/// `Clone` because one of these travels as an `Action` payload from the
-/// background scan that read a selected run's journal off disk. It holds
-/// owned strings, an enum and two counters — **never a file handle and never a
-/// join handle** — so cloning it copies data and nothing else (D-20).
+/// [`push_record`](DriverOutput::push_record), and a caller able to push directly could
+/// bypass it.
 #[derive(Debug, Default, Clone)]
 pub struct DriverOutput {
     lines: VecDeque<DriverOutputLine>,
@@ -1527,8 +1512,7 @@ pub struct AppContext {
     pub settle_pending: settle_pending::PendingSettles,
     /// Per-alias running-agents view, from the agents scan (AGENT-05, D-C01).
     ///
-    /// * A **sibling map**, shaped like `driver_output` above, for the same
-    ///   reason: it must not live on `ProjectState`. That type derives
+    /// * A map of its own, because it must not live on `ProjectState`. That type derives
     ///   `PartialEq` and `app.rs` uses the derived equality to suppress the
     ///   "Updated: {alias}" status message; agent state moves on every scan, so
     ///   a field there would flood the status bar for as long as a wave runs
@@ -2259,7 +2243,7 @@ impl AppContext {
     /// This alias's [`attention_rank`], from the state this context holds.
     ///
     /// **`driven_and_live` is gated here as well as in `row_badge`, and the
-    /// duplication is deliberate** (260917-fko). Rank 1 is derived from the
+    /// duplication is deliberate** (260917-fko). Rank 2 is derived from the
     /// launcher marker on this path, not from the badge, so gating only the badge
     /// would have left the attention-first sort floating driven projects to the
     /// top of the dashboard — an ordering that discloses "something is driving
@@ -3043,9 +3027,8 @@ mod tests {
         }
     }
 
-    /// An `AppContext` with `aliases` registered, default state, nothing driven: the
-    /// one full literal for the tests of the screens, which take what they do not set
-    /// from here with struct update syntax.
+    /// An `AppContext` with `aliases` registered, default state, nothing driven. The tests
+    /// of the screens take what they do not set from here with struct update syntax.
     pub(super) fn ctx_with_aliases(aliases: &[&str]) -> AppContext {
         use crate::config::{Config, RegisteredProject};
         use ratatui::widgets::TableState;
@@ -3160,7 +3143,7 @@ mod tests {
 
     /// Mark `alias` as driven by a live launcher run: its dashboard marker is
     /// `Driven` and holds the run lock (the Phase 30 source of the driven badge and
-    /// of attention rank 1).
+    /// of attention rank 2).
     fn drive(ctx: &mut AppContext, alias: &str) {
         ctx.view_cache
             .entry(alias.to_string())

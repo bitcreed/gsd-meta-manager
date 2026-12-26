@@ -205,9 +205,9 @@ A typical update cycle proceeds as follows:
   are reported.
 - **`ChangeTracker` (`src/change_tracker.rs`)** — In-memory log of status transitions and
   phase completions since launch. Not persisted (per design decision D-07).
-- **`ScreenAction::DispatchAction`** — Allows screens to enqueue arbitrary `Action`s back onto
-  the bus. Used by long-running views (archive browser, git history, one-off popups) to request
-  async data loads without blocking the render path.
+- **`ScreenAction::DispatchAction`** — Lets a screen put an `Action` onto the app's channel. Used
+  by the one-off screens to open their viewer, read or export a merge diff and send a message or a
+  soft cap to a run.
 - **`RunStore` (`src/driverctl/store.rs`)** — The single writer of a driver run's `state.json`,
   `LOG.md` and `DIRECTION.md` frontmatter; opening it requires holding the run lock.
 - **`oneoff::store::RunRecord` (`src/oneoff/store.rs`)** — The host-written `run.json` of a
