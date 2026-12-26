@@ -1595,3 +1595,115 @@ fn ordinary_work_with_worktrees_and_clones_does_not_stop_a_push() {
     fs::remove_dir_all(project.join("nested")).expect("remove the clone");
     assert_eq!(blocking_findings(&with, &project), [""; 0]);
 }
+
+// ---------------------------------------------------------------- plain data in git directories
+
+const FILE_PROTOCOL: [&str; 2] = ["-c", "protocol.file.allow=always"];
+
+/// `git` in `dir`, allowed to clone from a path.
+fn git_with_files(dir: &Path, args: &[&str]) -> String {
+    git(dir, &[&FILE_PROTOCOL, args].concat())
+}
+
+fn set_identity(dir: &Path) {
+    git(dir, &["config", "user.name", "Test"]);
+    git(dir, &["config", "user.email", "test@example.invalid"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+}
+
+/// A repository `name` in `root` with one commit, to be a submodule somewhere.
+fn library(root: &Path, name: &str) -> (PathBuf, String) {
+    let path = root.join(name);
+    fs::create_dir_all(&path).expect("library");
+    git(&path, &["init", "--quiet", "-b", "main"]);
+    set_identity(&path);
+    fs::write(path.join("lib.txt"), "one\n").expect("file");
+    git(&path, &["add", "."]);
+    git(&path, &["commit", "--quiet", "-m", "one"]);
+    let url = format!("file://{}", path.display());
+    (path, url)
+}
+
+/// Add the submodule `at` with the address `url` to `dir` and commit it.
+fn add_submodule(dir: &Path, url: &str, at: &str) {
+    git_with_files(dir, &["submodule", "--quiet", "add", url, at]);
+    git(dir, &["commit", "--quiet", "-m", "add a submodule"]);
+}
+
+/// A driver that runs `work` in the checkout, commits one file and ends the run. git gets a
+/// name for the commits it makes in clones of the driver's own.
+fn working_scenario(work: &str) -> String {
+    let identity = "export GIT_AUTHOR_NAME=D GIT_AUTHOR_EMAIL=d@example.invalid\n\
+                    export GIT_COMMITTER_NAME=D GIT_COMMITTER_EMAIL=d@example.invalid\nset -e\n";
+    COMMIT_AND_END.replace(
+        "echo \"driver work\"",
+        &format!("{identity}{work}\necho \"driver work\""),
+    )
+}
+
+/// Launch: the run is done, its commit is at the remote, and nothing was found.
+fn assert_pushed_with_nothing_listed(fx: &Fixture, origin: &Remote) {
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let state = fx.state_json();
+    assert_eq!(state["status"], "done", "{state}\n{}", stderr(&launched));
+    let listed = state.get("planted").and_then(|list| list.as_array());
+    assert!(listed.is_none_or(Vec::is_empty), "{state}");
+    assert_eq!(state["push"]["outcome"], "pushed", "{state}");
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(
+        git(fx.project(), &["log", "-1", "--format=%s", "work"]),
+        "driver work"
+    );
+    assert_eq!(
+        origin.branch("gsd-auto/p28/r28").as_deref(),
+        Some(tip.as_str())
+    );
+}
+
+#[test]
+fn a_link_where_a_submodule_s_git_directory_was_parks_the_run() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let (_, url) = library(fx.scratch.path(), "library");
+    add_submodule(fx.project(), &url, "lib");
+    let hook = format!("#!/bin/sh\ntouch {}\n", marker(&fx).display());
+    launcher_support::write_executable(fx.scratch.path(), "hook", &hook);
+    let hook = fx.scratch.path().join("hook");
+    // After the commit nothing starts git any more.
+    fx.write_scenario(&COMMIT_AND_END.replace(
+        "driverctl log end",
+        &format!(
+            "mkdir kept\nmv .git/modules/lib kept/lib\ncp {} kept/lib/hooks/post-checkout\n\
+             ln -s ../../kept/lib .git/modules/lib\ndriverctl log end",
+            hook.display()
+        ),
+    ));
+
+    let launched = fx.launch(&[]);
+    assert!(launched.status.success(), "{}", stderr(&launched));
+    let state = fx.state_json();
+    let listed = state["planted"].to_string();
+    assert!(listed.contains("created .git/modules/lib"), "{state}");
+    assert!(
+        listed.contains("changed .git/modules/lib/config"),
+        "{state}"
+    );
+    let push = run_push(&fx);
+    assert_planted_refusal(&fx, &origin, &push);
+}
+
+#[test]
+fn a_run_that_commits_in_a_submodule_is_pushed() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let (_, url) = library(fx.scratch.path(), "library");
+    add_submodule(fx.project(), &url, "lib");
+    fx.write_scenario(&working_scenario(
+        "echo two > lib/lib.txt\ngit -C lib checkout --quiet -b more\n\
+         git -C lib commit --quiet -am two\ngit add lib",
+    ));
+    assert_pushed_with_nothing_listed(&fx, &origin);
+}
