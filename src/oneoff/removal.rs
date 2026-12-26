@@ -27,7 +27,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -59,6 +59,10 @@ const COMMITS_PER_CALL: usize = 100;
 
 /// The most remote-tracking refs of a clone that are looked up one by one.
 const MAX_SINGLE_LOOKUPS: usize = 200;
+
+/// How much is read of a file that marks a folder as a cache. The `.gitignore` in one has a
+/// line or two.
+const MAX_MARKER: u64 = 4096;
 
 /// The most directories one `git check-ignore` call is asked about.
 const DIRS_PER_CALL: usize = 200;
@@ -709,8 +713,8 @@ fn clones_in(dir: &Path) -> Result<Vec<(PathBuf, &'static str)>, String> {
 ///    rebase or bisect holds does not count. The project has every tag of the clone, under
 ///    its name and at its object, and the object of every remote-tracking ref.
 /// 5. The clone and its linked worktrees have no change, no untracked file and no index entry
-///    that hides one. Files a committed `.gitignore` ignores may go, except those under a
-///    `.planning/` folder.
+///    that hides one. Files a committed `.gitignore` ignores may go, and so may those in a
+///    cache folder ([`Caches`]), except those under a `.planning/` folder.
 /// 6. Every tracked file has the bytes that the project can give back: those git writes for
 ///    the commit, those of the committed blob, or those of an LFS object the project has.
 fn prove_clone(
@@ -1240,7 +1244,9 @@ fn nothing_uncommitted(tree: &Tree) -> Result<(), String> {
     refuse_files(&status_names(&changed), "uncommitted change(s)", place)?;
 
     let listed = list_files(tree, &["--others", "--exclude-per-directory=.gitignore"])?;
-    refuse_files(&own_names(tree, &listed), "untracked file(s)", place)?;
+    let mut caches = Caches::of(tree);
+    let untracked = caches.leave_out(own_names(tree, &listed))?;
+    refuse_files(&untracked, "untracked file(s)", place)?;
 
     // A lowercase letter is an entry assumed unchanged, `S` one kept out of the working tree.
     let flags = read_tree(tree, &["ls-files", "-v", "-z"])?;
@@ -1261,7 +1267,7 @@ fn nothing_uncommitted(tree: &Tree) -> Result<(), String> {
     )?;
     let planning = own_names(tree, &planning);
     refuse_files(&planning, "ignored planning file(s)", place)?;
-    refuse_private_ignores(tree)
+    refuse_private_ignores(tree, &mut caches)
 }
 
 /// The names in a listing of `tree` that are not in one of the clone's worktrees below it:
@@ -1340,14 +1346,98 @@ pub(super) fn some_of(names: &[&str]) -> String {
     shown.join(", ")
 }
 
+/// The cache folders of a tree, which a tool makes anew: untracked, with a `.gitignore` that
+/// ignores everything and nothing else, and with a valid `CACHEDIR.TAG`.
+struct Caches<'a> {
+    tree: &'a Tree,
+    /// What was found out about each folder that was asked about.
+    judged: HashMap<String, bool>,
+    /// The folders with a tracked file below them, once they were needed.
+    tracked: Option<HashSet<String>>,
+}
+
+impl<'a> Caches<'a> {
+    fn of(tree: &'a Tree) -> Caches<'a> {
+        Caches {
+            tree,
+            judged: HashMap::new(),
+            tracked: None,
+        }
+    }
+
+    /// `names` without the files below a cache folder.
+    fn leave_out<'n>(&mut self, names: Vec<&'n str>) -> Result<Vec<&'n str>, String> {
+        let mut left = Vec::new();
+        for name in names {
+            let mut in_cache = false;
+            for folder in folders_above(name) {
+                in_cache = in_cache || self.is_cache(folder)?;
+            }
+            if !in_cache {
+                left.push(name);
+            }
+        }
+        Ok(left)
+    }
+
+    fn is_cache(&mut self, folder: &str) -> Result<bool, String> {
+        if let Some(judged) = self.judged.get(folder) {
+            return Ok(*judged);
+        }
+        let judged = is_marked_as_cache(&self.tree.path.join(folder)) && !self.tracks(folder)?;
+        self.judged.insert(folder.to_owned(), judged);
+        Ok(judged)
+    }
+
+    fn tracks(&mut self, folder: &str) -> Result<bool, String> {
+        if self.tracked.is_none() {
+            let files = list_files(self.tree, &[])?;
+            let above = files.iter().flat_map(|file| folders_above(file));
+            self.tracked = Some(above.map(str::to_owned).collect());
+        }
+        Ok(self.tracked.as_ref().is_some_and(|t| t.contains(folder)))
+    }
+}
+
+/// The folders the file `name` is in, from the top down.
+fn folders_above(name: &str) -> impl Iterator<Item = &str> {
+    name.match_indices('/').map(|(end, _)| &name[..end])
+}
+
+/// Whether `dir` is a directory with the two files that mark a cache. A link never counts,
+/// and neither does a file that cannot be read.
+fn is_marked_as_cache(dir: &Path) -> bool {
+    const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    let start_of = |name: &str| -> Option<Vec<u8>> {
+        let path = dir.join(name);
+        let meta = fs::symlink_metadata(&path).ok()?;
+        let mut text = Vec::new();
+        let file = meta.is_file().then(|| fs::File::open(&path))?.ok()?;
+        file.take(MAX_MARKER).read_to_end(&mut text).ok()?;
+        Some(text)
+    };
+    let ignores_all = |text: Vec<u8>| {
+        let is_whole = (text.len() as u64) < MAX_MARKER;
+        let text = String::from_utf8_lossy(&text);
+        let mut patterns = text
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'));
+        is_whole && patterns.next() == Some("*") && patterns.next().is_none()
+    };
+    is_real_dir(dir)
+        && start_of("CACHEDIR.TAG").is_some_and(|text| text.starts_with(TAG))
+        && start_of(".gitignore").is_some_and(ignores_all)
+}
+
 /// Refuse files that only an uncommitted `.gitignore` ignores (one that ignores itself is in
 /// no listing). A `.gitignore` inside a directory that a committed one ignores is part of
 /// that directory's content.
-fn refuse_private_ignores(tree: &Tree) -> Result<(), String> {
+fn refuse_private_ignores(tree: &Tree, caches: &mut Caches<'_>) -> Result<(), String> {
     let place = &tree.place;
     const IGNORES: &str = ":(glob)**/.gitignore";
     let private = list_files(tree, &["--others", "--", IGNORES])?;
-    let mut pending = own_names(tree, &private);
+    let mut pending = caches.leave_out(own_names(tree, &private))?;
     if pending.is_empty() {
         return Ok(());
     }
@@ -2198,6 +2288,90 @@ mod tests {
         assert!(work.join(" ").is_file(), "gone: {said}");
         let reason = "1 untracked file(s) in the clone: \" \"";
         assert!(said.contains(reason), "{said}");
+    }
+
+    const TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# A cache.\n";
+
+    /// Make `dir` in the clone `work` a cache with one file in it.
+    fn put_cache(work: &Path, dir: &str) {
+        put(work, &format!("{dir}/.gitignore"), "*\n");
+        put(work, &format!("{dir}/CACHEDIR.TAG"), TAG);
+        put(work, &format!("{dir}/v/data.json"), "{}\n");
+    }
+
+    #[test]
+    fn cache_folders_do_not_keep_a_clone() {
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        put_cache(&work, ".tool_cache");
+        put_cache(&work, "sub/deeper/.tool_cache");
+        put(
+            &work,
+            "sub/deeper/.tool_cache/.gitignore",
+            "# Made by a tool.\n\n*\n",
+        );
+        put(&work, ".tool_cache/v/.gitignore", "!data.json\n");
+        add_worktree(&work, &work.join("build/wt"));
+        put_cache(&work.join("build/wt"), "sub/.tool_cache");
+        assert_eq!(verdict(&world), Ok(()));
+        let said = land(&world);
+        assert!(!work.exists(), "{said}");
+    }
+
+    #[test]
+    fn a_folder_that_only_looks_like_a_cache_keeps_the_clone() {
+        type Change = fn(&Path);
+        let rows: [(&str, &str, Change); 8] = [
+            ("another pattern", ".gitignore file(s)", |w| {
+                put(w, "c/.gitignore", "*\n!notes.md\n");
+            }),
+            ("a pattern for some files", "untracked file(s)", |w| {
+                put(w, "c/.gitignore", "*.json\n");
+            }),
+            ("no tag file", ".gitignore file(s)", |w| {
+                fs::remove_file(w.join("c/CACHEDIR.TAG")).unwrap();
+            }),
+            ("a wrong signature", ".gitignore file(s)", |w| {
+                put(w, "c/CACHEDIR.TAG", "Signature: 0\n");
+            }),
+            ("the tag is a link", ".gitignore file(s)", |w| {
+                fs::rename(w.join("c/CACHEDIR.TAG"), w.join("c/tag")).unwrap();
+                std::os::unix::fs::symlink("tag", w.join("c/CACHEDIR.TAG")).unwrap();
+            }),
+            ("the .gitignore is a link", "gave no clear answer", |w| {
+                fs::rename(w.join("c/.gitignore"), w.join("c/ignore")).unwrap();
+                std::os::unix::fs::symlink("ignore", w.join("c/.gitignore")).unwrap();
+            }),
+            (
+                "a planning file",
+                "1 ignored planning file(s) in the clone: c/.planning/PLAN.md",
+                |w| put(w, "c/.planning/PLAN.md", "the plan\n"),
+            ),
+            ("a tracked file", "uncommitted change(s)", |w| {
+                git(w, &["add", "-f", "c/v/data.json"]);
+            }),
+        ];
+        for (what, reason, change) in rows {
+            let world = World::new();
+            let (work, _) = world.finished_run(RUN);
+            put_cache(&work, "c");
+            assert_eq!(verdict(&world), Ok(()), "{what}: a cache before");
+            change(&work);
+            let why = verdict(&world).expect_err(what);
+            assert!(why.contains(reason), "{what}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_marked_folder_with_a_tracked_file_is_no_cache() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        put_cache(&work, "c");
+        git(&work, &["add", "-f", "c/v/data.json"]);
+        git(&work, &["commit", "-qm", "data"]);
+        world.finish(RUN);
+        let why = verdict(&world).expect_err("the folder is tracked");
+        assert!(why.contains("uncommitted .gitignore file(s)"), "{why}");
     }
 
     // ------------------------------------------------------- rename, then prove, then delete
