@@ -2723,6 +2723,31 @@ mod tests {
     }
 
     #[test]
+    fn a_checkout_that_switches_branches_before_the_merge_is_no_landing() {
+        for diverged in [false, true] {
+            let world = World::new();
+            let (work, head) = world.finished_run(RUN);
+            if diverged {
+                testing::commit(&world.project, "b.txt", "two\n");
+            }
+            testing::git(&world.project, &["branch", "side"]);
+            let main = world.main();
+            let project = world.project.clone();
+            let switch = move |step: &str| {
+                if step == "fast-forward the checkout" {
+                    testing::git(&project, &["switch", "-q", "side"]);
+                }
+            };
+            let why = stops::during(switch, || land(&world)).expect_err("main did not move");
+            assert!(why.contains("main"), "diverged {diverged}: {why}");
+            assert_eq!(world.main(), main);
+            assert!(world.record(RUN).landed.is_empty(), "diverged {diverged}");
+            assert_eq!(world.tracked(RUN), Some(head));
+            assert!(work.is_dir());
+        }
+    }
+
+    #[test]
     fn a_stop_before_the_fast_forward_ends_the_landing() {
         for checked_out in [true, false] {
             let world = World::new();
@@ -2833,5 +2858,41 @@ mod tests {
         let why = discard(&world.project, &id).unwrap_err();
         assert!(why.contains("starting"), "{why}");
         assert!(world.dir(&id).is_dir());
+    }
+
+    #[test]
+    fn a_tracked_branch_stays_while_its_target_lacks_the_head() {
+        let world = World::new();
+        let (_, head) = world.finished_run(RUN);
+        let delete = || delete_tracked_branch_after_landing(&world.project, RUN, &head, "main");
+        let TrackedDelete::Left(why) = delete() else {
+            panic!("the only branch with the run's work went");
+        };
+        assert!(why.contains("not in main"), "{why}");
+        assert_eq!(world.tracked(RUN), Some(head.clone()));
+        testing::git(&world.project, &["merge", "-q", "--ff-only", &head]);
+        assert_eq!(delete(), TrackedDelete::Deleted);
+        assert_eq!(world.tracked(RUN), None);
+    }
+
+    #[test]
+    fn a_lock_on_a_file_that_was_replaced_is_taken_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = land_lock_path(dir.path());
+        let mut takes = 0;
+        let held = take_lock_with(dir.path(), |path| {
+            let lock = acquire_at(path, "oneoff-x", std::process::id())?;
+            takes += 1;
+            if takes == 1 {
+                // The holder before removed its file after this one was opened.
+                fs::remove_file(path).unwrap();
+                fs::write(path, b"").unwrap();
+            }
+            Ok(lock)
+        })
+        .unwrap();
+        assert_eq!(takes, 2);
+        assert!(held.lock.is_at(&path));
+        assert!(landing_in_progress(dir.path()), "the lock excludes others");
     }
 }

@@ -2111,4 +2111,50 @@ mod tests {
         );
         assert!(!said.contains("landed"), "{said}");
     }
+
+    #[test]
+    fn an_old_record_is_looked_at_again_under_its_lock() {
+        type Change = fn(&World);
+        let changes: [(&str, Change); 2] = [
+            ("its branch is back", |world| {
+                let name = format!("{BRANCH_PREFIX}{RUN}");
+                testing::git(&world.project, &["branch", &name, "main"]);
+            }),
+            ("it runs again", |world| {
+                world.edit(RUN, |r| r.status = RecordStatus::Running);
+            }),
+        ];
+        for (what, change) in changes {
+            let world = World::new();
+            let work = world.dead_run(RUN);
+            world.finish(RUN);
+            fs::remove_dir_all(&work).unwrap();
+            world.edit(RUN, |r| {
+                r.ended_at = Some("2020-01-01T00:00:00Z".to_owned());
+                r.pruned = Some(Pruned {
+                    at: "2020-01-01T00:00:00Z".to_owned(),
+                    note: "removed".to_owned(),
+                });
+            });
+            let world = std::rc::Rc::new(world);
+            let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+            let hook = {
+                let (world, changed) = (world.clone(), changed.clone());
+                move |step: &str| {
+                    if step == "take the lock of an old record" {
+                        changed.set(true);
+                        change(&world);
+                    }
+                }
+            };
+            let report = stops::during(hook, || {
+                let mut report = RecycleReport::default();
+                age_out(&world.project, &world.runs, &mut report);
+                report
+            });
+            assert!(changed.get(), "{what}: the record was not old enough");
+            assert!(world.dir(RUN).is_dir(), "{what}: {report:?}");
+            assert_eq!(report.aged_out, 0, "{what}");
+        }
+    }
 }
