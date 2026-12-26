@@ -466,7 +466,7 @@ fn remove_empty(dir: &Path) -> io::Result<Option<Vec<String>>> {
 
 /// Everything below `dir` that is no folder, by its path in there, and the folders, `dir`
 /// first and each before what is in it. Links are not followed.
-fn tree_of(dir: &Path) -> io::Result<(Vec<String>, Vec<PathBuf>)> {
+pub(super) fn tree_of(dir: &Path) -> io::Result<(Vec<String>, Vec<PathBuf>)> {
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     let mut stack = vec![dir.to_path_buf()];
     while let Some(folder) = stack.pop() {
@@ -702,11 +702,12 @@ fn clones_in(dir: &Path) -> Result<Vec<(PathBuf, &'static str)>, String> {
 /// 2. The planted-file check finds nothing git-relevant against the baseline in
 ///    `baseline_dir`, and saw the whole tree. Everything up to here reads files only: no git
 ///    runs in the clone before it.
-/// 3. Every commit that a ref, a detached HEAD, a worktree's HEAD, a stash or a reflog of the
+/// 3. No directory that git takes for a submodule holds a file: git lists none of them.
+/// 4. Every commit that a ref, a detached HEAD, a worktree's HEAD, a stash or a reflog of the
 ///    clone reaches, above `base`, is in a branch or tag of the project. A branch that a
 ///    rebase or bisect holds does not count. Tags and remote-tracking refs came with the
 ///    clone and are fine while the project has their object.
-/// 4. The clone and its linked worktrees have no change, no untracked file and no index entry
+/// 5. The clone and its linked worktrees have no change, no untracked file and no index entry
 ///    that hides one. Files a committed `.gitignore` ignores may go, except those under a
 ///    `.planning/` folder.
 fn prove_clone(
@@ -751,10 +752,10 @@ fn prove_clone(
     refuse_partial(&snapshot)?;
 
     let (main, linked, gone) = trees_of(&clone.now, &worktrees)?;
+    let trees = || std::iter::once(&main).chain(&linked);
+    trees().try_for_each(unshown::refuse_files_of_submodules)?;
     commits_are_in_the_project(project, &main, base)?;
-    for tree in std::iter::once(&main).chain(&linked) {
-        nothing_uncommitted(tree)?;
-    }
+    trees().try_for_each(nothing_uncommitted)?;
     gone.iter().try_for_each(nothing_staged)
 }
 
@@ -790,15 +791,22 @@ fn names_an_own_worktree(finding: &planted::Finding, clone: &Path, worktrees: &[
 /// A working tree of the clone. git is told where its git directory is, because the
 /// pointers of a renamed clone lead to its old path, and because git would otherwise look
 /// for a repository above it.
-struct Tree {
+pub(super) struct Tree {
     /// Canonical.
-    path: PathBuf,
+    pub path: PathBuf,
     /// Its git directory, relative to `path`.
     git_dir: String,
     /// What a reason calls it.
-    place: String,
+    pub place: String,
     /// The clone's worktrees below it. Each is a tree of its own.
     inside: Vec<PathBuf>,
+}
+
+impl Tree {
+    /// Whether `path` is in one of the clone's worktrees below this tree.
+    pub(super) fn has_worktree_at(&self, path: &Path) -> bool {
+        self.inside.iter().any(|tree| path.starts_with(tree))
+    }
 }
 
 /// The working tree of `clone`, those of its worktrees, and for each worktree that is gone
@@ -878,7 +886,7 @@ fn run_in_tree(tree: &Tree, args: &[&str]) -> Result<push::GitRun, String> {
 
 /// What git answers in a working tree of the clone. A failure, and a warning beside an
 /// answer, are errors.
-fn read_tree(tree: &Tree, args: &[&str]) -> Result<String, String> {
+pub(super) fn read_tree(tree: &Tree, args: &[&str]) -> Result<String, String> {
     clear_answer(run_in_tree(tree, args)?, args, "the clone")
 }
 
@@ -1054,7 +1062,7 @@ fn refuse_other_repositories(clone: &Path, worktrees: &[Linked]) -> Result<(), S
     Ok(())
 }
 
-/// Point 3 of [`prove_clone`].
+/// Point 4 of [`prove_clone`].
 fn commits_are_in_the_project(
     project: &Path,
     clone: &Tree,
@@ -1198,7 +1206,7 @@ fn commit_tips(clone: &Tree, base: Option<&str>) -> Result<Vec<String>, String> 
     Ok(tips)
 }
 
-/// Point 4 of [`prove_clone`] for one working tree.
+/// Point 5 of [`prove_clone`] for one working tree.
 fn nothing_uncommitted(tree: &Tree) -> Result<(), String> {
     let place = &tree.place;
     let changed = read_tree(
@@ -1254,18 +1262,12 @@ fn nothing_uncommitted(tree: &Tree) -> Result<(), String> {
 /// listings have those files.
 fn own_names<'a>(tree: &Tree, listing: &'a str) -> Vec<&'a str> {
     fields(listing)
-        .filter(|name| {
-            let path = tree.path.join(name);
-            !tree
-                .inside
-                .iter()
-                .any(|worktree| path.starts_with(worktree))
-        })
+        .filter(|name| !tree.has_worktree_at(&tree.path.join(name)))
         .collect()
 }
 
 /// The NUL-separated fields of a git listing.
-fn fields(text: &str) -> impl Iterator<Item = &str> {
+pub(super) fn fields(text: &str) -> impl Iterator<Item = &str> {
     text.split('\0').filter(|field| !field.is_empty())
 }
 
@@ -1635,7 +1637,7 @@ pub(crate) mod stops {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::oneoff::testing::{commit, git, put, try_git, World, RUN};
+    use crate::oneoff::testing::{commit, commit_gitlink, git, put, try_git, World, RUN};
 
     /// What the rule says about the clone of the finished run of `world`.
     fn verdict(world: &World) -> Result<(), String> {
@@ -1867,6 +1869,36 @@ mod tests {
                 put(w, ".git/ADD_EDIT.patch", "+x\n");
             },
         ),
+        (
+            "a file in a submodule",
+            "1 file(s) in the submodule vendor/lib of the clone: fix.c",
+            |_, w| {
+                put(w, "vendor/lib/fix.c", "x\n");
+            },
+        ),
+        (
+            "a planning file in a submodule",
+            "1 file(s) in the submodule vendor/lib of the clone: .planning/STATE.md",
+            |_, w| {
+                put(w, "vendor/lib/.planning/STATE.md", "x\n");
+            },
+        ),
+        (
+            "a link in a submodule",
+            "1 file(s) in the submodule vendor/lib of the clone: deep/link",
+            |_, w| {
+                fs::create_dir(w.join("vendor/lib/deep")).unwrap();
+                std::os::unix::fs::symlink("x", w.join("vendor/lib/deep/link")).unwrap();
+            },
+        ),
+        (
+            "a file in a submodule of a worktree",
+            "1 file(s) in the submodule vendor/lib of the clone's worktree wt: fix.c",
+            |_, w| {
+                add_worktree(w, &w.join("build/wt"));
+                put(w, "build/wt/vendor/lib/fix.c", "x\n");
+            },
+        ),
         ("a directory nobody can read", "could not read", |_, w| {
             ignored_build(w, "node_modules/x");
             let none = fs::Permissions::from_mode(0o000);
@@ -1878,6 +1910,7 @@ mod tests {
     fn a_clone_with_anything_the_project_lacks_is_kept_and_says_what() {
         for (what, reason, leave) in KEPT {
             let world = World::new();
+            commit_gitlink(&world.project, "vendor/lib");
             let (work, _) = world.finished_run(RUN);
             assert_eq!(verdict(&world), Ok(()), "{what}: clean before");
             leave(&world, &work);

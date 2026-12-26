@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use crate::launcher::push::planted::plain::{self, Kind};
 
-use super::removal::refuse_files;
+use super::merge::clean_text;
+use super::removal::{fields, read_tree, refuse_files, tree_of, Tree};
 
 /// Refuse files in the git directory of `clone`, and in those of its linked worktrees, that
 /// are not git's own plain data ([`plain`]) or may be the only copy of something. Folders
@@ -91,11 +92,84 @@ fn is_compared_with_the_launch(kind: Kind, inside: &Path) -> bool {
     }
 }
 
+/// An entry of the index of a working tree.
+struct Entry {
+    mode: String,
+    name: String,
+}
+
+impl Entry {
+    /// The mode git gives a submodule.
+    const SUBMODULE: &str = "160000";
+}
+
+fn index_of(tree: &Tree) -> Result<Vec<Entry>, String> {
+    // `<mode> <id> <stage><TAB><name>`
+    let entry = |line: &str| {
+        let (facts, name) = line.split_once('\t')?;
+        let (mode, _) = facts.split_once(' ')?;
+        Some(Entry {
+            mode: mode.to_owned(),
+            name: name.to_owned(),
+        })
+    };
+    let listed = read_tree(tree, &["ls-files", "--stage", "-z"])?;
+    let entries = fields(&listed).map(entry).collect::<Option<_>>();
+    entries.ok_or_else(|| format!("the index of {} could not be read", tree.place))
+}
+
+/// Whether `name`, read from git, is not what the file is called: git's answers are read as
+/// text, and a byte that is none was replaced.
+fn is_garbled(name: &str) -> bool {
+    name.contains(char::REPLACEMENT_CHARACTER)
+}
+
+/// Refuse files in a directory of `tree` that git takes for a submodule: it never looks into
+/// one without a repository, and one with a repository keeps the clone before this. The
+/// files of the clone's own worktrees are looked at with those.
+pub(super) fn refuse_files_of_submodules(tree: &Tree) -> Result<(), String> {
+    for entry in index_of(tree)? {
+        if entry.mode != Entry::SUBMODULE {
+            continue;
+        }
+        let shown = clean_text(&entry.name, 100);
+        if is_garbled(&entry.name) {
+            let place = &tree.place;
+            return Err(format!(
+                "the name of the submodule {shown} of {place} cannot be read"
+            ));
+        }
+        let dir = tree.path.join(&entry.name);
+        let unreadable = |e: io::Error| format!("could not read {}: {e}", dir.display());
+        let files = match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => tree_of(&dir).map_err(unreadable)?.0,
+            Ok(_) => vec![entry.name.clone()],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(unreadable(e)),
+        };
+        let files: Vec<&str> = files
+            .iter()
+            .map(String::as_str)
+            .filter(|file| !tree.has_worktree_at(&dir.join(file)))
+            .collect();
+        let place = format!("the submodule {shown} of {}", tree.place);
+        refuse_files(&files, "file(s)", &place)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::oneoff::land::{merge, LandOptions};
-    use crate::oneoff::testing::{commit, git, put, World, RUN};
+    use crate::oneoff::testing::{commit, commit_gitlink, git, put, World, RUN};
     use crate::oneoff::BRANCH_PREFIX;
 
     fn land(world: &World) -> String {
@@ -184,5 +258,45 @@ mod tests {
         world.finish(RUN);
         let said = land(&world);
         assert!(!w.exists(), "{said}");
+    }
+    #[test]
+    fn files_in_the_directory_of_a_submodule_keep_the_clone() {
+        for name in ["fix.c", ".planning/PLAN.md"] {
+            let world = World::new();
+            commit_gitlink(&world.project, "vendor/lib");
+            let (work, _) = world.finished_run(RUN);
+            put(&work, &format!("vendor/lib/{name}"), "x\n");
+            assert_eq!(git(&work, &["status", "--porcelain"]), "");
+            let said = land(&world);
+            assert!(work.is_dir(), "gone: {said}");
+            let reason = format!("1 file(s) in the submodule vendor/lib of the clone: {name}");
+            assert!(said.contains(&reason), "{said}");
+        }
+    }
+
+    #[test]
+    fn files_of_a_nested_repository_whose_git_directory_is_gone_keep_the_clone() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        git(&work, &["init", "-q", "nested"]);
+        commit(&work.join("nested"), "n.txt", "n\n");
+        git(&work, &["add", "nested"]);
+        git(&work, &["commit", "-qm", "nested"]);
+        fs::remove_dir_all(work.join("nested/.git")).unwrap();
+        world.finish(RUN);
+        let said = land(&world);
+        assert!(work.is_dir(), "gone: {said}");
+        let reason = "1 file(s) in the submodule nested of the clone: n.txt";
+        assert!(said.contains(reason), "{said}");
+    }
+
+    #[test]
+    fn the_empty_directory_of_a_submodule_does_not_keep_the_clone() {
+        let world = World::new();
+        commit_gitlink(&world.project, "vendor/lib");
+        let (work, _) = world.finished_run(RUN);
+        fs::create_dir_all(work.join("vendor/lib/empty")).unwrap();
+        let said = land(&world);
+        assert!(!work.exists(), "{said}");
     }
 }

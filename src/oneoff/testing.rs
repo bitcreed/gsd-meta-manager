@@ -46,6 +46,16 @@ pub(crate) fn try_git(dir: &Path, args: &[&str]) -> push::GitRun {
     push::git_in_clone(dir, &full, push::GIT_QUICK)
 }
 
+/// Make `at` in the working tree `dir` a submodule whose commit nobody has, and commit that.
+/// Its directory is there and empty, as in a clone that was made without its submodules.
+pub(crate) fn commit_gitlink(dir: &Path, at: &str) -> String {
+    let entry = format!("160000,{},{at}", "1".repeat(40));
+    git(dir, &["update-index", "--add", "--cacheinfo", &entry]);
+    fs::create_dir_all(dir.join(at)).unwrap();
+    git(dir, &["commit", "-qm", at]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
 /// Write `name` in `dir`, its directories included.
 pub(crate) fn put(dir: &Path, name: &str, text: &str) {
     let path = dir.join(name);
