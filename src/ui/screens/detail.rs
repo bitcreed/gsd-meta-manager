@@ -37747,7 +37747,7 @@ mod tests {
         cache.launcher_selected = 0;
         cache.launcher_selected_id = cache.launcher_runs.first().map(|(id, _)| id.clone());
         cache.driver_follow = true;
-        let mut ring = super::super::DriverOutput::for_run("20261019-run00");
+        let mut ring = super::super::DriverOutput::default();
         for i in 0..100 {
             ring.push_record(
                 super::super::DriverLineKind::Output,

@@ -509,14 +509,10 @@ const ELLIPSIS: char = '\u{2026}';
 /// and plain data, never a borrow of the journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverLineKind {
-    /// An event on the assistant / user / turn streams — the common case.
+    /// The header line of a log event: its time, item, name and values.
     Output,
-    /// An event on the `stderr` stream: present but secondary.
+    /// Any other line of the log, such as the detail of a worker's report.
     Stderr,
-    /// `Diagnostic`, `EventsDropped`, `JournalTruncated` — never silently swallowed.
-    Diagnostic,
-    /// The terminal record (`RunEnded` / `ExecFinished`): the visual full stop.
-    Terminal,
 }
 
 /// One line of live driver output, control-stripped and capped at append time,
@@ -588,57 +584,12 @@ pub struct DriverOutputLine {
 /// join handle** — so cloning it copies data and nothing else (D-20).
 #[derive(Debug, Default, Clone)]
 pub struct DriverOutput {
-    /// **Which run this ring is speaking for** (CR-02).
-    ///
-    /// The map is keyed by alias alone, so without this field the buffer
-    /// outlives the run it was filled for: run A finishes, run B starts in the
-    /// same project, and B's pane paints A's assistant output, A's diagnostics
-    /// and — worst — A's `run ended: succeeded_with_changes` terminal record,
-    /// which [`crate::ui::screens::driver`] deliberately renders **last** and in
-    /// the *currently selected* run's terminal colour. A live run would display
-    /// a previous run's success as its own visual full stop, which is the
-    /// display disagreeing with the disk in the direction that flatters the run.
-    /// `DriverRunTally` and `DriverRunJournal` both carry a run id for exactly
-    /// this reason; this is the one map that needed it and did not have it.
-    ///
-    /// Empty on a freshly defaulted buffer, which is a run id nothing can equal
-    /// — so the first [`retarget`](DriverOutput::retarget) always adopts.
-    run_id: String,
     lines: VecDeque<DriverOutputLine>,
     dropped: u64,
     record_truncated: bool,
 }
 
 impl DriverOutput {
-    /// A buffer that already knows which run it speaks for.
-    ///
-    /// The scan builds one of these off disk for a *named* run; the live tail
-    /// reaches its run id through [`retarget`](DriverOutput::retarget).
-    pub fn for_run(run_id: &str) -> Self {
-        Self {
-            run_id: run_id.to_string(),
-            ..Self::default()
-        }
-    }
-
-    /// Which run this buffer's lines came from.
-    pub fn run_id(&self) -> &str {
-        &self.run_id
-    }
-
-    /// Point the buffer at `run_id`, **clearing it if that is a different run**.
-    ///
-    /// Called before the first push of every tail batch, mirroring what
-    /// [`crate::app::update_driver_tally`] already does for the tally. Both
-    /// overflow signals reset with the lines: `dropped` and `record_truncated`
-    /// describe *this* buffer's shortfall, and carrying run A's dropped-line
-    /// count into run B reports one run's loss as another's.
-    pub fn retarget(&mut self, run_id: &str) {
-        if self.run_id != run_id {
-            self.clear();
-            self.run_id = run_id.to_string();
-        }
-    }
     /// Sanitise one journal record's text and append it, dropping the oldest
     /// lines while over [`DRIVER_OUTPUT_RING_LINES`].
     ///
@@ -672,7 +623,7 @@ impl DriverOutput {
         self.lines.iter()
     }
 
-    /// How many lines the ring has dropped over this alias's whole session.
+    /// How many lines the ring has dropped since it was made.
     ///
     /// Monotonic: it counts drops, not the current shortfall, so the rendered
     /// notice reads "{N} earlier lines dropped" truthfully after any number of
@@ -701,19 +652,6 @@ impl DriverOutput {
     /// Whether nothing has been buffered yet.
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
-    }
-
-    /// Drop every buffered line and reset both overflow signals.
-    ///
-    /// **Private, and reached only through [`retarget`](DriverOutput::retarget)**
-    /// (CR-02, WR-09). While this was `pub` it had zero call sites in the whole
-    /// tree, and that absence *was* the stale-output defect. A public `clear`
-    /// invites a caller that empties the ring without moving the run id, which
-    /// leaves the buffer claiming a run whose lines it no longer holds.
-    fn clear(&mut self) {
-        self.lines.clear();
-        self.dropped = 0;
-        self.record_truncated = false;
     }
 }
 
@@ -1631,7 +1569,6 @@ pub struct AppContext {
     /// through [`AppContext::load_phase`]; the per-alias entries go with the
     /// project in [`AppContext::forget_project`] and `App::prune_driver_maps`.
     pub loads: crate::loader::Loads,
-    pub detail_scroll_offset: u16,
     pub suggestion_index: usize,
     pub input_buffer: String,
     pub needs_redraw: bool,
@@ -1691,7 +1628,6 @@ pub enum SortMode {
 ///   already badged elsewhere. A stale HANDOFF is not `paused` (the parser
 ///   decides, quick 260926-16t), so it does not summon anyone.
 /// * `state.external_job_waiting` — an external job the project is blocked on.
-/// * `parked`, a launcher run stopped for a human.
 ///
 /// The finished-run-outcome source (a legacy `drive` run that ended
 /// `PermissionDenied`, `Failed`, `Stalled` or `TimedOut`) went with the legacy
@@ -1706,13 +1642,7 @@ pub enum SortMode {
 /// alias with no workstream identity and stay project-level.
 ///
 /// Pure, and that is what makes it testable at all.
-pub fn needs_human(state: &ProjectState, parked: bool) -> bool {
-    parked || state_has_attention_evidence(state)
-}
-
-/// Whether the project's root, or any of its workstreams, is paused (a live,
-/// non-stale HANDOFF) or waiting on an external job. Typed flags only; no text.
-pub(crate) fn state_has_attention_evidence(state: &ProjectState) -> bool {
+pub fn needs_human(state: &ProjectState) -> bool {
     state.paused
         || state.external_job_waiting
         || state
@@ -1884,14 +1814,12 @@ impl AppContext {
 
     /// Whether `alias` is waiting on a human, from the state this context holds.
     ///
-    /// The `parked` argument is `false` because nothing parks
-    /// a legacy journal run on this path: a parked launcher run reaches the
-    /// dashboard through the launcher marker ([`needs_attention_for`](Self::needs_attention_for)),
-    /// not through here.
+    /// A parked launcher run is not in it: that one reaches the dashboard through the
+    /// launcher marker ([`needs_attention_for`](Self::needs_attention_for)).
     pub fn needs_human_for(&self, alias: &str) -> bool {
         self.project_states
             .get(alias)
-            .is_some_and(|state| needs_human(state, false))
+            .is_some_and(|state| needs_human(state))
     }
 
     /// Whether `alias` needs attention: the shipped needs-a-human predicate **or** a
@@ -2545,16 +2473,6 @@ impl AppContext {
 
         if !vanished.is_empty() || !added.is_empty() {
             self.recompute_filtered_aliases();
-            if self.filtered_aliases.is_empty() {
-                self.table_state.select(None);
-            } else {
-                let selected = self
-                    .table_state
-                    .selected()
-                    .unwrap_or(0)
-                    .min(self.filtered_aliases.len() - 1);
-                self.table_state.select(Some(selected));
-            }
         }
         self.needs_redraw = true;
     }
@@ -3174,7 +3092,6 @@ mod tests {
             watcher: None,
             last_refresh: HashMap::new(),
             loads: Default::default(),
-            detail_scroll_offset: 0,
             suggestion_index: 0,
             input_buffer: String::new(),
             needs_redraw: false,
@@ -3597,24 +3514,24 @@ mod tests {
             paused: true,
             ..Default::default()
         });
-        assert!(needs_human(&paused, false));
+        assert!(needs_human(&paused));
 
         let waiting = with_ws(ProjectState {
             external_job_waiting: true,
             ..Default::default()
         });
-        assert!(needs_human(&waiting, false));
+        assert!(needs_human(&waiting));
 
         let quiet = with_ws(ProjectState::default());
-        assert!(!needs_human(&quiet, false));
-        assert!(!needs_human(&ProjectState::default(), false));
+        assert!(!needs_human(&quiet));
+        assert!(!needs_human(&ProjectState::default()));
     }
 
     #[test]
     fn needs_human_is_true_for_each_of_the_evidence_sources() {
         let quiet = ProjectState::default();
         assert!(
-            !needs_human(&quiet, false),
+            !needs_human(&quiet),
             "a registered project with no evidence at all is not waiting on \
              anyone — a predicate that is always true is not a predicate"
         );
@@ -3624,7 +3541,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            needs_human(&paused, false),
+            needs_human(&paused),
             "a non-empty HANDOFF is the existing v1.4 signal and must count"
         );
 
@@ -3633,14 +3550,8 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            needs_human(&waiting, false),
+            needs_human(&waiting),
             "an external job the phase is blocked on needs a human"
-        );
-
-        assert!(
-            needs_human(&quiet, true),
-            "the forward-compatible Parked arm must fire when something \
-             eventually sets it (Phase 20 owns the producer)"
         );
     }
 
@@ -4199,7 +4110,7 @@ mod tests {
         {
             let state = ctx.project_states.get_mut("sentriq").unwrap();
             assert!(
-                state_has_attention_evidence(state),
+                needs_human(state),
                 "premise: the fixture's HANDOFF workstream flags the project"
             );
             state.paused = false;

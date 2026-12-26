@@ -805,7 +805,6 @@ impl Screen for NormalScreen {
             KeyCode::Char('M') => ScreenAction::ToggleMouseCapture,
             KeyCode::Enter => {
                 if let Some(alias) = ctx.selected_alias() {
-                    ctx.detail_scroll_offset = 0;
                     ctx.needs_redraw = true;
                     ScreenAction::Push(Box::new(DetailScreen::new(alias)))
                 } else {
@@ -835,7 +834,6 @@ impl Screen for NormalScreen {
             // "instead of whatever tab was last active".
             KeyCode::Char('b') => {
                 if let Some(alias) = ctx.selected_alias() {
-                    ctx.detail_scroll_offset = 0;
                     ctx.needs_redraw = true;
                     ScreenAction::Push(Box::new(DetailScreen::opened_on(
                         alias,
@@ -1903,7 +1901,7 @@ mod tests {
         // its four sources (D-14), so the same project renders the red
         // flag — the stronger "waiting on you" signal OBS-02 asks for. Asserted
         // here so the supersession is a stated behaviour, not a surprise.
-        assert!(crate::ui::screens::needs_human(&state, false));
+        assert!(crate::ui::screens::needs_human(&state));
         assert_eq!(
             alias_badge(BadgeInputs {
                 needs_human: true,
@@ -1946,7 +1944,7 @@ mod tests {
             }),
             Some(PAUSE_BADGE)
         );
-        assert!(crate::ui::screens::needs_human(&state, false));
+        assert!(crate::ui::screens::needs_human(&state));
         assert_eq!(
             alias_badge(BadgeInputs {
                 needs_human: true,
@@ -1975,7 +1973,7 @@ mod tests {
         };
         assert!(!inputs.is_paused);
         assert_eq!(alias_badge(inputs), None);
-        assert!(!crate::ui::screens::needs_human(&state, false));
+        assert!(!crate::ui::screens::needs_human(&state));
     }
 
     // --- UIFIX-01: badge priority (flag -> badge) -------------------------

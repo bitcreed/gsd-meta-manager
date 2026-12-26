@@ -256,7 +256,7 @@ pub(super) fn pane_header_line(
 #[cfg(test)]
 mod tests {
     use super::super::detail::ViewportMetrics;
-    use super::super::{DriverLineKind, DriverOutput, ProjectViewCache};
+    use super::super::ProjectViewCache;
     use super::*;
     use ratatui::Frame;
     use std::cell::Cell;
@@ -1017,61 +1017,6 @@ mod tests {
             detail.width >= DRIVER_DETAIL_MIN_CELLS,
             "the detail pane fell below its floor at 60 columns: {}",
             detail.width
-        );
-    }
-
-    // ── The ring belongs to ONE run (CR-02, WR-07) ─────────────────────────
-
-    /// A ring holding `lines` rows already attributed to `run_id`.
-    fn ring_for(run_id: &str, lines: &[&str]) -> DriverOutput {
-        let mut output = DriverOutput::for_run(run_id);
-        for line in lines {
-            output.push_record(DriverLineKind::Output, line);
-        }
-        output
-    }
-
-    /// CR-02, at the buffer.
-    ///
-    /// The map is keyed by alias, so the ring outlives every run in a project.
-    /// Retargeting must empty it — **including both overflow counters**, because
-    /// `dropped` and `record_truncated` describe this buffer's own shortfall and
-    /// carrying run A's into run B reports one run's loss as another's.
-    #[test]
-    fn retargeting_the_ring_at_a_new_run_drops_the_previous_runs_lines_and_counters() {
-        let mut output = ring_for("run-a", &[]);
-        for n in 0..(DRIVER_OUTPUT_RING_LINES + 5) {
-            output.push_record(DriverLineKind::Output, &format!("line {n}"));
-        }
-        output.push_record(
-            DriverLineKind::Output,
-            &"row\n".repeat(super::super::DRIVER_OUTPUT_RECORD_MAX_LINES + 10),
-        );
-        output.push_record(
-            DriverLineKind::Terminal,
-            "run ended: succeeded_with_changes",
-        );
-        assert!(output.dropped() > 0 && output.record_truncated() && !output.is_empty());
-
-        output.retarget("run-b");
-
-        assert_eq!(output.run_id(), "run-b");
-        assert!(
-            output.is_empty(),
-            "run A's lines — its terminal record above all, which renders LAST \
-             and in run B's colour — must not survive into run B's pane"
-        );
-        assert_eq!(output.dropped(), 0, "run B has dropped nothing");
-        assert!(!output.record_truncated(), "and truncated nothing");
-
-        // Retargeting at the SAME run is not a reset: the tail arrives in
-        // batches and each batch retargets before its first push.
-        output.push_record(DriverLineKind::Output, "run B says something");
-        output.retarget("run-b");
-        assert_eq!(
-            output.len(),
-            1,
-            "an unchanged run id must not clear the ring"
         );
     }
 
