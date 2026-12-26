@@ -1581,6 +1581,13 @@ impl Screen for OneoffScreen {
         matches!(self.mode, OneoffMode::Input { .. })
     }
 
+    /// `d` sets `run_id` when it opens the diff.
+    fn shows_merge_diff(&self, alias: &str, run_id: &str) -> bool {
+        matches!(self.mode, OneoffMode::Diff { .. })
+            && self.alias == alias
+            && self.run_id.as_deref() == Some(run_id)
+    }
+
     fn name(&self) -> &str {
         "oneoff"
     }

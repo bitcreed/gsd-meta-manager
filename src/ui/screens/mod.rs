@@ -339,6 +339,16 @@ pub trait Screen: RenderAdjudicated {
     fn shows_error(&self) -> bool {
         false
     }
+    /// The project this screen shows, for a screen that shows exactly one.
+    fn project_alias(&self) -> Option<&str> {
+        None
+    }
+    /// Whether this screen shows the merge diff of the one-off run `run_id` of `alias`.
+    ///
+    /// Only then does the exported diff open in the editor when it is ready.
+    fn shows_merge_diff(&self, _alias: &str, _run_id: &str) -> bool {
+        false
+    }
     /// One mouse input, already filtered and double-click-classified by `App`
     /// (quick 260926-dyf).
     ///
@@ -2387,11 +2397,13 @@ impl AppContext {
 
     /// Stop tracking a project that left the registry: unwatch its `.planning/`
     /// directory and drop every per-alias map entry.
+    ///
+    /// The watch belongs to the folder and not to the alias, so it stays while another
+    /// alias in the registry, which is the new one by now, has the same folder.
     pub(crate) fn forget_project(&mut self, alias: &str, path: &std::path::Path) {
-        // Unwatch the project's .planning/ directory
-        if let Some(ref mut watcher) = self.watcher {
-            let planning_dir = path.join(".planning");
-            let _ = watcher.unwatch(&planning_dir);
+        let still_used = self.config.projects.values().any(|p| p.path == path);
+        if let (Some(watcher), false) = (&mut self.watcher, still_used) {
+            let _ = watcher.unwatch(&path.join(".planning"));
         }
 
         self.loads.forget(alias);

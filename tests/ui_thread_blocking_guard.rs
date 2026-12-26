@@ -180,6 +180,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "the lock of a small map that is never held across file access or a process",
     ),
     (
+        "src/app.rs",
+        "stop_oneoff_work",
+        "the lock of the same small map, after the main loop has ended",
+    ),
+    (
         "src/ui/screens/detail.rs",
         "waves_edit",
         "in a closure that the job a few lines below calls",

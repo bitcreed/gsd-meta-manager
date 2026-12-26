@@ -278,8 +278,11 @@ fails on a blocking call outside a hand-off.
 `q` restores the terminal at once and then waits for two things: writes the user asked for
 (`background::PendingWrites`), and actions outside the app that have started (tokio's blocking
 pool). There is no limit on a write, because each one has its own (a settings write: 3s) or is plain
-file work. Everything that only reads ends with the process, even when a disk or a child process
-does not answer: the loader, the polls, open files. `tests/quit.rs` checks this on the real binary.
+file work. A running landing of a one-off gets a stop: its conflict resolver is ended, no further
+attempt starts, and a line in the shell says what the app waits for. The cleanup scan of the
+one-off runs ends with the project it is at. Everything that only reads ends with the process, even
+when a disk or a child process does not answer: the loader, the polls, open files. `tests/quit.rs`
+checks this on the real binary.
 
 ## Losing the Terminal
 

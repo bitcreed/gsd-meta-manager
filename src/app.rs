@@ -196,6 +196,9 @@ pub fn launcher_markers_for(
         .collect()
 }
 
+/// The category of a status from STATE.md: one of gsd-core's canonical values
+/// (`STATUS_LIFECYCLE_ENUM`) or free text. The checks go from the most to the least
+/// important one, because free text can name several.
 pub fn classify_status(status: &str) -> StatusCategory {
     // ADR-2207 status vocabulary takes precedence over the generic keyword
     // matching below. Milestone-terminal statuses are truly Complete; the
@@ -209,15 +212,26 @@ pub fn classify_status(status: &str) -> StatusCategory {
         return StatusCategory::Idle;
     }
     let s = status.to_lowercase();
-    if s.contains("executing") || s.contains("active") || s.contains("in progress") {
-        StatusCategory::Active
-    } else if s.contains("blocked") {
+    // For what is also part of a word that says the opposite: `unblocked`, `inactive`.
+    let has_word = |word: &str| s.split(|c: char| !c.is_alphanumeric()).any(|w| w == word);
+    if has_word("blocked") {
         StatusCategory::Blocked
-    } else if s.contains("ready for verification") || s.contains("verifying") {
+    } else if has_word("paused") {
+        // Before the rest, which can name what was paused.
+        StatusCategory::Idle
+    } else if s.contains("executing") || has_word("active") || s.contains("in progress") {
+        StatusCategory::Active
+    } else if has_word("discussing")
+        || s.contains("human_needed")
+        || s.contains("human needed")
+        || s.contains("ready for verification")
+        || s.contains("verifying")
+    {
         // gsd-core's awaiting-verification status, in both forms: the upstream
         // body wording (`Phase complete — ready for verification`) and the
         // normalized frontmatter token (`verifying`). Neither may fall through
-        // to the `complete` branch below (or to Unknown). Ranks below
+        // to the `complete` branch below (or to Unknown). The same goes for a
+        // discussion and for a verification that waits for a human. Ranks below
         // Active/Blocked and above Complete (upstream: "verif outranks
         // complete"). Idle = a user step is next, as for `ready to plan`.
         StatusCategory::Idle
@@ -617,16 +631,29 @@ impl Default for OneoffSeams {
     }
 }
 
-/// How much longer a [`lasting_status`] stays on the status line than the usual 3 s
-/// (37 UI review #7).
-const LASTING_STATUS_EXTRA: std::time::Duration = std::time::Duration::from_secs(9);
+/// The start of the line that says that a project's state has changed. It is news and not
+/// an answer to the user, so it only replaces another one of its kind.
+const UPDATED: &str = "Updated: ";
 
-/// A status line for the outcome of work that ran on for a while and that nothing else
-/// explains: an acknowledge, a failed project creation. It outlives the usual 3 s,
-/// because its stamp is ahead of now (`elapsed` reads zero until then).
+/// The longest a message stays on the status line.
+const LONGEST_STATUS: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// How long `text` stays on the status line: 3 s, and a second more for every 15
+/// characters beyond 40, because a long line takes longer to read.
+fn status_lifetime(text: &str) -> std::time::Duration {
+    let extra = text.chars().count().saturating_sub(40) / 15;
+    let secs = u64::try_from(extra).unwrap_or(u64::MAX).saturating_add(3);
+    std::time::Duration::from_secs(secs).min(LONGEST_STATUS)
+}
+
+/// A status line for the outcome of work that ran on for a while: a merge, a stop, an
+/// acknowledge, a failed project creation. Nothing else tells the user, who may look
+/// elsewhere when it comes, so it stays [`LONGEST_STATUS`] whatever its length: its stamp
+/// is ahead of now (`elapsed` reads zero until then).
 fn lasting_status(text: String) -> Option<(String, std::time::Instant)> {
     let now = std::time::Instant::now();
-    Some((text, now.checked_add(LASTING_STATUS_EXTRA).unwrap_or(now)))
+    let extra = LONGEST_STATUS.saturating_sub(status_lifetime(&text));
+    Some((text, now.checked_add(extra).unwrap_or(now)))
 }
 
 pub struct App {
@@ -643,14 +670,16 @@ pub struct App {
     /// next frame, then clears (37-07, D-09). Never written from `render` or a
     /// key handler.
     pub pending_osc52: Option<String>,
-    /// The stop flag of every landing this App started, by `<alias>/<run-id>` (quick
-    /// 261103-klf, C-13): a stop of such a landing sets it, and the landing removes its
-    /// entry when it ends.
+    /// The stop flag of every landing this App started, by `<alias>/<run-id>`. A stop of
+    /// such a landing sets it, and so does quitting ([`App::stop_oneoff_work`]). The
+    /// landing removes its entry when it ends.
     pub oneoff_landings: std::sync::Arc<
         std::sync::Mutex<
             std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
         >,
     >,
+    /// Ends the cleanup scan ([`App::start_oneoff_recycle`]) before its next project.
+    recycle_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The DIRECTION.md edit sessions awaiting their editor's exit, keyed by the temp's
     /// path (30-04, D-17). A path here is what makes [`App::after_editor`] apply it.
     pub edit_sessions: HashMap<PathBuf, EditSession>,
@@ -1133,6 +1162,7 @@ impl App {
             pending_editor: None,
             pending_osc52: None,
             oneoff_landings: Default::default(),
+            recycle_stop: Default::default(),
             edit_sessions: HashMap::new(),
             new_run_flow: std::collections::HashSet::new(),
             reparse_pending: std::collections::HashSet::new(),
@@ -1250,12 +1280,22 @@ impl App {
         }
     }
 
-    /// Gather the facts [`launcher_heartbeat_redraw_wanted`] decides on (30-02, D-08).
+    /// The project the user looks at: that of the topmost screen that shows one, else the
+    /// selected row. An open project view keeps its project when the dashboard behind it
+    /// selects another row, for example because its project has left the filter.
+    fn project_on_screen(&self) -> Option<String> {
+        let mut screens = self.screen_stack.iter().rev();
+        let open = screens.find_map(|screen| screen.project_alias());
+        open.map(str::to_owned)
+            .or_else(|| self.ctx.selected_alias())
+    }
+
+    /// Gather the facts [`launcher_heartbeat_redraw_wanted`] decides on.
     fn launcher_heartbeat_redraw_due(&self) -> bool {
         let Some(top) = self.screen_stack.last() else {
             return false;
         };
-        let Some(alias) = self.ctx.selected_alias() else {
+        let Some(alias) = self.project_on_screen() else {
             return false;
         };
         launcher_heartbeat_redraw_wanted(
@@ -1275,8 +1315,8 @@ impl App {
             })
     }
 
-    /// Re-list the selected project's launcher runs **if the Driver tab is the
-    /// surface on screen** (CR-04).
+    /// Re-list the launcher runs of the project on screen **if the Driver tab is the
+    /// surface on screen**.
     ///
     /// The launcher rows are refreshed by watcher events under a run's directory, but a
     /// lock released by `SIGKILL` emits no file event, so without this the tab is
@@ -1293,7 +1333,7 @@ impl App {
         let Some(top) = self.screen_stack.last() else {
             return;
         };
-        let Some(alias) = self.ctx.selected_alias() else {
+        let Some(alias) = self.project_on_screen() else {
             return;
         };
         if !driver_tab_is_on_top(top.name(), self.ctx.detail_sub_view_per_project.get(&alias)) {
@@ -1374,12 +1414,10 @@ impl App {
             });
         });
 
-        self.ctx.status_message = Some((
+        self.show_status(
             crate::text::render_for_terminal(&format!("Stopping launcher run {run_id} on {alias}"))
                 .to_string(),
-            std::time::Instant::now(),
-        ));
-        self.needs_redraw = true;
+        );
     }
 
     /// What a launch needs before it can start: the experimental gate, a registered
@@ -1410,6 +1448,21 @@ impl App {
             return None;
         };
         Some((project, run_dir, tx))
+    }
+
+    /// The hosts a run of `alias` may reach, from `driver.egress` in the registry. A
+    /// malformed entry refuses the launch: the status line says `refusal`, which is safe to
+    /// draw, and why, and the caller must start nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn egress_allow_for(&mut self, alias: &str, refusal: &str) -> Option<Vec<String>> {
+        match self.ctx.config.egress_allowlist_for(alias) {
+            Ok(hosts) => Some(hosts),
+            Err(error) => {
+                let error = crate::text::render_for_terminal(&error);
+                self.show_status(format!("{refusal}: {error}"));
+                None
+            }
+        }
     }
 
     /// The launch form opened: run the host check and the `driver check` lint off the
@@ -1457,30 +1510,11 @@ impl App {
             .projects
             .get(alias)
             .and_then(|project| project.driver_opt_in.clone());
-        // D-07: resolved here, on this thread, so a malformed `driver.egress` refuses the
-        // launch with the reason in the status line and starts nothing.
-        let egress_allow = match self
-            .ctx
-            .config
-            .projects
-            .get(alias)
-            .map(crate::config::RegisteredProject::driver_egress_allowlist)
-            .transpose()
-        {
-            Ok(hosts) => hosts.unwrap_or_default(),
-            Err(error) => {
-                self.ctx.status_message = Some((
-                    format!(
-                        "Not launching {}: projects.{}.{}",
-                        crate::text::render_for_terminal(run_id),
-                        crate::text::render_for_terminal(alias),
-                        crate::text::render_for_terminal(&error.to_string())
-                    ),
-                    std::time::Instant::now(),
-                ));
-                self.needs_redraw = true;
-                return;
-            }
+        let Some(egress_allow) = self.egress_allow_for(
+            alias,
+            &format!("Not launching {}", crate::text::render_for_terminal(run_id)),
+        ) else {
+            return;
         };
         let config_path = self.ctx.config_path.clone();
         let launch = self.launch_seams.launch;
@@ -1503,24 +1537,18 @@ impl App {
                 result,
             });
         });
-        self.ctx.status_message = Some((
-            format!(
-                "Launching {} on {}",
-                crate::text::render_for_terminal(run_id),
-                crate::text::render_for_terminal(alias)
-            ),
-            std::time::Instant::now(),
+        self.show_status(format!(
+            "Launching {} on {}",
+            crate::text::render_for_terminal(run_id),
+            crate::text::render_for_terminal(alias)
         ));
-        self.needs_redraw = true;
     }
 
     /// Show a one-off outcome and re-read the project's Driver tab (and so its
     /// one-off status line).
     fn finish_oneoff(&mut self, alias: &str, message: &str) {
-        self.ctx.status_message = Some((
-            crate::text::render_for_terminal(message).to_string(),
-            std::time::Instant::now(),
-        ));
+        self.ctx.status_message =
+            lasting_status(crate::text::render_for_terminal(message).to_string());
         if let Some(path) = self.ctx.config.projects.get(alias).map(|p| p.path.clone()) {
             self.ctx.schedule_launcher_refresh(alias, &path);
         }
@@ -1551,20 +1579,12 @@ impl App {
             .and_then(|cache| cache.oneoff_runs.iter().find(|v| v.record.run_id == run_id))
             .cloned()
         else {
-            self.ctx.status_message = Some((
-                "No such one-off run to view; press T to list the runs".to_owned(),
-                std::time::Instant::now(),
-            ));
-            self.needs_redraw = true;
+            self.show_status("No such one-off run to view; press T to list the runs".to_owned());
             return;
         };
         if let Some(n) = attempt {
             if !view.land_attempts.contains(&n) {
-                self.ctx.status_message = Some((
-                    "That run has no such resolver session".to_owned(),
-                    std::time::Instant::now(),
-                ));
-                self.needs_redraw = true;
+                self.show_status("That run has no such resolver session".to_owned());
                 return;
             }
         }
@@ -1798,11 +1818,9 @@ impl App {
             return None;
         }
         if !crate::ui::screens::driver_steer::can_steer() {
-            self.ctx.status_message = Some((
+            self.show_status(
                 crate::ui::screens::driver_steer::STEERING_UNSUPPORTED_PLATFORM.to_string(),
-                std::time::Instant::now(),
-            ));
-            self.needs_redraw = true;
+            );
             return None;
         }
         let path = self.project_path_for(alias)?;
@@ -1847,27 +1865,8 @@ impl App {
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let egress_allow = match self
-                .ctx
-                .config
-                .projects
-                .get(alias)
-                .map(crate::config::RegisteredProject::driver_egress_allowlist)
-                .transpose()
-            {
-                Ok(hosts) => hosts.unwrap_or_default(),
-                Err(error) => {
-                    self.ctx.status_message = Some((
-                        format!(
-                            "Not starting a one-off: projects.{}.{}",
-                            crate::text::render_for_terminal(alias),
-                            crate::text::render_for_terminal(&error.to_string())
-                        ),
-                        std::time::Instant::now(),
-                    ));
-                    self.needs_redraw = true;
-                    return;
-                }
+            let Some(egress_allow) = self.egress_allow_for(alias, "Not starting a one-off") else {
+                return;
             };
             let defaults = crate::cli::task_run_defaults();
             // Quick 261103-ubn: a backlog dispatch names its item (the number has passed
@@ -1910,8 +1909,7 @@ impl App {
                     result,
                 });
             });
-            self.ctx.status_message = Some((starting, std::time::Instant::now()));
-            self.needs_redraw = true;
+            self.show_status(starting);
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (project, tx);
@@ -1921,7 +1919,8 @@ impl App {
     /// at TUI start: dead runs are finished as `crashed` and their work preserved, landed
     /// runs lose their clone, orphan dirs and old records go. Off the render thread on
     /// `spawn_blocking`, answered by ONE [`Action::OneoffRecycled`]. It does nothing with
-    /// the experimental flag off or without an event channel.
+    /// the experimental flag off or without an event channel. Quitting stops it between two
+    /// projects.
     pub fn start_oneoff_recycle(&self) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -1941,11 +1940,12 @@ impl App {
             if projects.is_empty() {
                 return;
             }
+            let stop = std::sync::Arc::clone(&self.recycle_stop);
             tokio::task::spawn_blocking(move || {
                 let mut total = crate::oneoff::recycle::RecycleReport::default();
-                for project in projects {
-                    total.absorb(crate::oneoff::recycle::recycle_project(&project));
-                }
+                for_each_until_stopped(&projects, &stop, |project| {
+                    total.absorb(crate::oneoff::recycle::recycle_project(project));
+                });
                 let _ = tx.send(Action::OneoffRecycled {
                     summary: total.summary(),
                     warnings: total.warnings,
@@ -1954,6 +1954,20 @@ impl App {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = self;
+    }
+
+    /// The app ends: stop the landings this App started and the cleanup scan, which the
+    /// runtime would otherwise wait for. Returns whether a landing runs; it still needs a
+    /// moment to end its resolver.
+    pub fn stop_oneoff_work(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.recycle_stop.store(true, Ordering::SeqCst);
+        let landings = self.oneoff_landings.lock();
+        let landings = landings.unwrap_or_else(std::sync::PoisonError::into_inner);
+        for flag in landings.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        !landings.is_empty()
     }
 
     /// `b` / `M` after `u` (quick 261103-klf, C-01, I-17): resume the named run as a new,
@@ -1973,27 +1987,8 @@ impl App {
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let egress_allow = match self
-                .ctx
-                .config
-                .projects
-                .get(alias)
-                .map(crate::config::RegisteredProject::driver_egress_allowlist)
-                .transpose()
-            {
-                Ok(hosts) => hosts.unwrap_or_default(),
-                Err(error) => {
-                    self.ctx.status_message = Some((
-                        format!(
-                            "Not resuming: projects.{}.{}",
-                            crate::text::render_for_terminal(alias),
-                            crate::text::render_for_terminal(&error.to_string())
-                        ),
-                        std::time::Instant::now(),
-                    ));
-                    self.needs_redraw = true;
-                    return;
-                }
+            let Some(egress_allow) = self.egress_allow_for(alias, "Not resuming") else {
+                return;
             };
             let config_path = self.ctx.config_path.clone();
             let alias_for_task = alias.to_string();
@@ -2024,14 +2019,10 @@ impl App {
                     message,
                 });
             });
-            self.ctx.status_message = Some((
-                format!(
-                    "Resuming a one-off on {}...",
-                    crate::text::render_for_terminal(alias)
-                ),
-                std::time::Instant::now(),
+            self.show_status(format!(
+                "Resuming a one-off on {}...",
+                crate::text::render_for_terminal(alias)
             ));
-            self.needs_redraw = true;
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (project, tx, run_id, from);
@@ -2057,27 +2048,9 @@ impl App {
             // A merge landing may need a conflict-resolver session, which runs with the
             // project's egress allowlist as a run does (quick 261103-hx7, C-20, I-12).
             let egress_allow = if command == OneoffCommand::Merge {
-                match self
-                    .ctx
-                    .config
-                    .projects
-                    .get(alias)
-                    .map(crate::config::RegisteredProject::driver_egress_allowlist)
-                    .transpose()
-                {
-                    Ok(hosts) => hosts.unwrap_or_default(),
-                    Err(error) => {
-                        self.ctx.status_message = Some((
-                            format!(
-                                "Not merging: projects.{}.{}",
-                                crate::text::render_for_terminal(alias),
-                                crate::text::render_for_terminal(&error.to_string())
-                            ),
-                            std::time::Instant::now(),
-                        ));
-                        self.needs_redraw = true;
-                        return;
-                    }
+                match self.egress_allow_for(alias, "Not merging") {
+                    Some(hosts) => hosts,
+                    None => return,
                 }
             } else {
                 Vec::new()
@@ -2085,9 +2058,10 @@ impl App {
             let alias_for_task = alias.to_string();
             let landings = std::sync::Arc::clone(&self.oneoff_landings);
             let landing_key = format!("{alias}/{}", run_id.clone().unwrap_or_default());
-            // klf C-13: a landing this App starts gets a stop flag the App can set; a
-            // stop of the landing sets it and writes the request file. If the TUI exits,
-            // bwrap's `--die-with-parent` still ends the resolver.
+            // A landing this App starts gets a stop flag the App can set; a stop of the
+            // landing sets it and writes the request file. Quitting sets it too and waits
+            // until the landing has stopped. When the process is ended during that wait,
+            // bwrap's `--die-with-parent` ends the resolver with it.
             let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             if command == OneoffCommand::Merge {
                 if let Ok(mut map) = self.oneoff_landings.lock() {
@@ -2166,15 +2140,11 @@ impl App {
                     message,
                 });
             });
-            self.ctx.status_message = Some((
-                format!(
-                    "One-off {} on {}...",
-                    command.verb(),
-                    crate::text::render_for_terminal(alias)
-                ),
-                std::time::Instant::now(),
+            self.show_status(format!(
+                "One-off {} on {}...",
+                command.verb(),
+                crate::text::render_for_terminal(alias)
             ));
-            self.needs_redraw = true;
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (project, tx);
@@ -2282,7 +2252,7 @@ impl App {
                 if let Some(path) = self.ctx.config.projects.get(alias).map(|p| p.path.clone()) {
                     self.ctx.schedule_launcher_refresh(alias, &path);
                 }
-                self.ctx.status_message = Some((created_copy(&run_id), std::time::Instant::now()));
+                self.show_status(created_copy(&run_id));
                 self.request_edit(alias, &run_id);
             }
         }
@@ -2367,13 +2337,10 @@ impl App {
             Ok(_pid) => {
                 self.new_run_flow
                     .remove(&(alias.to_string(), run_id.to_string()));
-                self.ctx.status_message = Some((
-                    format!(
-                        "{}: launched {}. It runs detached and keeps running if you close this TUI.",
-                        crate::text::render_for_terminal(alias),
-                        crate::text::render_for_terminal(run_id)
-                    ),
-                    std::time::Instant::now(),
+                self.show_status(format!(
+                    "{}: launched {}. It runs detached and keeps running if you close this TUI.",
+                    crate::text::render_for_terminal(alias),
+                    crate::text::render_for_terminal(run_id)
                 ));
             }
             Err(copy) => self.ctx.error_message = Some(copy),
@@ -2402,8 +2369,8 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// A launch request reached a build that cannot launch (not Linux): say so and
-    /// start nothing.
+    /// A launch request reached a build that cannot launch (neither Linux nor
+    /// macOS): say so and start nothing.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn refuse_unsupported_launch(&mut self) {
         self.ctx.error_message = Some(format!(
@@ -2414,9 +2381,9 @@ impl App {
     }
 
     /// What every Driver-tab DIRECTION.md write needs before it can start: the
-    /// experimental gate, a build that can write (Linux), a registered project, a run
-    /// id that names a plain directory, and a channel to report back on. Each failure
-    /// is refused visibly (S4) except the gate, which is silent like the stop path.
+    /// experimental gate, a build that can write (Linux and macOS), a registered project,
+    /// a run id that names a plain directory, and a channel to report back on. Each
+    /// failure is refused visibly (S4) except the gate, which is silent like the stop path.
     fn steering_target(
         &mut self,
         alias: &str,
@@ -2454,8 +2421,9 @@ impl App {
     /// **One of two DIRECTION.md writes the Driver tab makes** (the other is the editor
     /// apply): `steer::steer_run`, a `write_body` closure under `DIRECTION.lock` that
     /// keeps the `---` tool block byte-identical, on `spawn_blocking`. The key handler
-    /// that asked for it touched no file. On a build that cannot steer (not Linux) the
-    /// request is refused here with the read-only copy, whatever reached this arm.
+    /// that asked for it touched no file. On a build that cannot steer (neither Linux nor
+    /// macOS) the request is refused here with the read-only copy, whatever reached this
+    /// arm.
     fn request_steer(&mut self, alias: &str, run_id: &str, op: crate::driver::steer::SteerOp) {
         let Some((run_dir, tx)) = self.steering_target(alias, run_id) else {
             return;
@@ -2617,7 +2585,7 @@ impl App {
                     if is_error {
                         self.ctx.error_message = Some(text);
                     } else {
-                        self.ctx.status_message = Some((text, std::time::Instant::now()));
+                        self.show_status(text);
                     }
                 }
                 if !matches!(other, EditOutcome::Failed(_)) {
@@ -2689,7 +2657,7 @@ impl App {
                     let written = (run_id.to_string(), item.clone());
                     cache.answer_drafts.remove(&written);
                 }
-                self.ctx.status_message = Some((text, std::time::Instant::now()));
+                self.show_status(text);
             }
         }
         if let Some(path) = self.ctx.config.projects.get(alias).map(|p| p.path.clone()) {
@@ -2716,7 +2684,7 @@ impl App {
         use crate::ui::screens::driver_run::{steer_target, SteerTarget};
         let sub_view = self.ctx.detail_sub_view_per_project.get(alias);
         let still_there = driver_tab_is_on_top(self.top_screen_name(), sub_view)
-            && self.ctx.selected_alias().as_deref() == Some(alias)
+            && self.project_on_screen().as_deref() == Some(alias)
             && matches!(
                 steer_target(self.ctx.view_cache.get(alias)),
                 SteerTarget::Run { run_id: shown, .. } if shown == run_id
@@ -2781,8 +2749,7 @@ impl App {
                 tracing::info!(summary = %text, "no global gsd-core install found")
             }
         }
-        self.ctx.status_message = Some((text, std::time::Instant::now()));
-        self.needs_redraw = true;
+        self.show_status(text);
     }
 
     /// Resolve where every detected session lives in a terminal multiplexer, off
@@ -2959,9 +2926,8 @@ impl App {
     pub fn update(&mut self, action: Action) {
         match action {
             Action::Tick => {
-                // Expire status messages after 3 seconds
-                if let Some((_, instant)) = &self.ctx.status_message {
-                    if instant.elapsed() > std::time::Duration::from_secs(3) {
+                if let Some((text, instant)) = &self.ctx.status_message {
+                    if instant.elapsed() > status_lifetime(text) {
                         self.ctx.status_message = None;
                         self.needs_redraw = true;
                     }
@@ -3011,28 +2977,17 @@ impl App {
                     // synchronous fs work.
                     self.scan_launcher_markers();
 
-                    // The Driver tab's run list, inbox and journal ride the SAME
-                    // counter, for the same reason everything above does — and
-                    // the comment at the head of this block forbidding a second
-                    // timer governs this too (CR-04). Without it the tab is
-                    // frozen at the moment it was entered: a run started from it
-                    // stays invisible, a queued injection never reaches the
-                    // four-state widget, and a run that ends while you watch
-                    // swaps its live output for a stale snapshot.
-                    //
-                    // Gated on the tab being on screen, because unlike the probe
-                    // above this is three blocking reads for ONE project rather
-                    // than a `/proc` glance across the fleet.
+                    // One listing of the open project's launcher runs, off the UI thread.
+                    // On this counter and no timer of its own, because a lock released by
+                    // a kill makes no file event.
                     self.rescan_driver_tab_if_open();
 
-                    // The running-agents scan rides THIS counter too and must
-                    // never get a timer of its own, for the reason the comment
-                    // on the reconciliation probe above gives (D-C01). Nor does
-                    // it add a `notify` watcher on `~/.claude` or on any agent
-                    // worktree: this poll already bounds staleness at about
-                    // five seconds, and a watcher per worktree would turn a
-                    // thirteen-agent wave into thirteen more inotify trees for
-                    // no extra freshness (D-B04).
+                    // The running-agents scan rides this counter too: a timer of its own
+                    // would add a second answer to "how old is what I see". Nor does it add
+                    // a watcher on `~/.claude` or on any agent worktree: this poll already
+                    // bounds the staleness at about five seconds, and one watcher per
+                    // worktree would turn a wave of thirteen agents into thirteen more
+                    // inotify trees for no extra freshness.
                     //
                     // Off the UI thread, because the scan runs `git worktree
                     // list`, `git status` and small reads per project, and on a
@@ -3082,10 +3037,8 @@ impl App {
                     // like everything in the block, never a timer of its own.
                     self.reload_config_if_changed();
 
-                    // The prune rides the SAME counter, for the same reason the
-                    // reconciliation probe above does (D-27 says so explicitly).
-                    // It is pure in-memory map work — no syscall, no file read —
-                    // so it runs inline rather than on a blocking task.
+                    // The prune is work on maps in memory, without a syscall or a file
+                    // read, so it runs here and not on a thread.
                     self.prune_driver_maps();
 
                     // The hourly owner-age sweep rides this counter too (WR-07):
@@ -3112,93 +3065,14 @@ impl App {
                 project_path,
                 changed_path,
             } => {
-                // Find the alias matching this project path
-                let alias = self
-                    .ctx
-                    .config
-                    .projects
-                    .iter()
-                    .find(|(_, proj)| proj.path == project_path)
-                    .map(|(alias, _)| alias.clone());
-
-                if let Some(alias) = alias {
-                    // Classify BEFORE the dedup check. D-14 is explicit that
-                    // the two routes must not share `last_refresh`: if the
-                    // driver route went through the 500ms map, one journal
-                    // append could suppress a genuine STATE.md re-parse for
-                    // half a second — a performance bug traded for a
-                    // correctness bug.
-                    match crate::journal::classify_change(&project_path, &changed_path) {
-                        // A launcher run's own files (30-01, D-24). Refreshes the
-                        // launcher list for the alias whose Driver tab is open and
-                        // does NOTHING ELSE: no re-parse (OBS-06), no `last_refresh`
-                        // entry, so a heartbeat-rate stream of these cannot starve
-                        // a genuine STATE.md re-parse of its 500 ms window.
-                        crate::journal::ChangeKind::DriverRun { run_id } => {
-                            let on_top = self.screen_stack.last().is_some_and(|top| {
-                                driver_tab_is_on_top(
-                                    top.name(),
-                                    self.ctx.detail_sub_view_per_project.get(&alias),
-                                )
-                            });
-                            if on_top && self.ctx.selected_alias().as_deref() == Some(&alias) {
-                                // The selected run: one DIRECTION.md read and one lock
-                                // probe replace just that run (D-24, D-25). Any other
-                                // run changes only its list row, so the whole listing
-                                // is refreshed instead.
-                                let selected = self
-                                    .ctx
-                                    .view_cache
-                                    .get(&alias)
-                                    .and_then(|cache| cache.launcher_selected_id.as_deref());
-                                if selected == Some(run_id.as_str()) {
-                                    self.ctx.schedule_selected_run_refresh(
-                                        &alias,
-                                        &project_path,
-                                        &run_id,
-                                    );
-                                } else {
-                                    self.ctx.schedule_launcher_refresh(&alias, &project_path);
-                                }
-                            } else {
-                                // The Driver tab is not open for this project: its
-                                // dashboard marker is refreshed by a one-project
-                                // listing instead (30-03, D-13). When the tab IS on
-                                // top the refresh handlers recompute the marker from
-                                // the rows they just stored.
-                                self.ctx.schedule_launcher_marker(&alias, &project_path);
-                            }
-                        }
-                        // The splice temps, `state.json`, the locks, editor swap
-                        // files: nothing reads them, so nothing refreshes (T-30-03).
-                        crate::journal::ChangeKind::Ignored => {}
-                        crate::journal::ChangeKind::Planning => {
-                            // The Archive tab reloads in place, and AHEAD of the
-                            // dedup below rather than behind it: the dedup drops
-                            // the last write of a burst that lands inside 500 ms
-                            // of the previous refresh, and for a milestone being
-                            // archived that last write is the one that matters.
-                            // The reload is a few `read_dir`s bounded by the
-                            // archives this alias has open — nothing at all for
-                            // an alias whose Archive tab was never visited — so
-                            // it does not need the throttle `parse_project_state`
-                            // does.
-                            self.ctx.schedule_archive_refresh(&alias, &project_path);
-                            // For the same reasons; only for an opened Backlog tab.
-                            self.ctx.schedule_backlog_refresh(&alias);
-
-                            // Dedup: skip if last refresh was less than 500ms ago,
-                            // but remember the skipped write: the tick re-parses
-                            // the alias once the window has passed (WR-06).
-                            if self.reparse_window_open(&alias, std::time::Instant::now()) {
-                                self.reparse_pending.insert(alias);
-                                return;
-                            }
-
-                            self.reparse_pending.remove(&alias);
-                            self.schedule_reparse(&alias, &project_path);
-                        }
-                    }
+                // One folder can be registered under several aliases.
+                let projects = self.ctx.config.projects.iter();
+                let aliases: Vec<String> = projects
+                    .filter(|(_, project)| project.path == project_path)
+                    .map(|(alias, _)| alias.clone())
+                    .collect();
+                for alias in aliases {
+                    self.on_file_change(&alias, &project_path, &changed_path);
                 }
             }
             Action::WatchFailed {
@@ -3279,9 +3153,10 @@ impl App {
                     crate::ui::screens::inbox::reanchor(&mut self.ctx);
                     self.needs_redraw = true;
                 }
-                if changed && !first {
-                    self.ctx.status_message =
-                        Some((format!("Updated: {}", alias), std::time::Instant::now()));
+                let status = self.ctx.status_message.as_ref();
+                let free = status.is_none_or(|(text, _)| text.starts_with(UPDATED));
+                if changed && !first && free {
+                    self.show_status(format!("{UPDATED}{alias}"));
                 }
             }
             // Startup answers (quick 261222-ih3): `src/startup.rs`.
@@ -3355,6 +3230,7 @@ impl App {
             Action::CreateProjectResult {
                 alias,
                 path,
+                selected,
                 success,
                 error,
             } => {
@@ -3366,6 +3242,14 @@ impl App {
                     // meanwhile is kept. `.planning/` may not exist yet; the watcher
                     // reports it when it appears.
                     const REGISTER: Job = Job::write("register created project");
+                    // The hooks of a creation can run for minutes. A cursor that moves
+                    // by then lets the next key act on a project the user never chose
+                    // (`AppContext::pin_selection_to_alias`).
+                    let still_there = move |ctx: &AppContext| {
+                        selected.is_none() || ctx.selected_alias() == selected
+                    };
+                    let untouched = self.top_screen_name() == "normal" && still_there(&self.ctx);
+                    let screens = self.ctx.background.screen_changes();
                     let action = self.ctx.update_registry(
                         REGISTER,
                         move |config| {
@@ -3378,9 +3262,12 @@ impl App {
                                 std::time::Instant::now(),
                             ));
                             ctx.recompute_filtered_aliases();
-                            if let Some(pos) = ctx.filtered_aliases.iter().position(|a| *a == name)
-                            {
-                                ctx.table_state.select(Some(pos));
+                            let row = ctx.filtered_aliases.iter().position(|a| *a == name);
+                            let stayed = untouched
+                                && ctx.background.screen_changes() == screens
+                                && still_there(ctx);
+                            if let (Some(row), true) = (row, stayed) {
+                                ctx.table_state.select(Some(row));
                             }
                             ScreenAction::None
                         },
@@ -3517,7 +3404,7 @@ impl App {
                 }
             }
             // 28-07, D-11: stop a launcher run through the library function the
-            // `driver stop` CLI calls. Linux-only like the launcher itself.
+            // `driver stop` CLI calls. On Linux and macOS, like the launcher itself.
             Action::LauncherStopRequested { alias, run_id } => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 self.stop_launcher_run(&alias, &run_id);
@@ -3541,7 +3428,7 @@ impl App {
                 // launcher read back out of `state.json`, which is run-dir content.
                 let line =
                     crate::text::render_for_terminal(&format!("{alias}: {report}")).to_string();
-                self.ctx.status_message = Some((line, std::time::Instant::now()));
+                self.ctx.status_message = lasting_status(line);
                 if let Some(path) = self.ctx.config.projects.get(&alias).map(|p| p.path.clone()) {
                     self.ctx.schedule_launcher_refresh(&alias, &path);
                 }
@@ -3565,11 +3452,7 @@ impl App {
             // status line composed off the render thread.
             Action::ClipboardCopied { outcome } => {
                 self.ctx.owner_copy_busy = false;
-                self.ctx.status_message = Some((
-                    crate::text::render_for_terminal(&outcome).to_string(),
-                    std::time::Instant::now(),
-                ));
-                self.needs_redraw = true;
+                self.show_status(crate::text::render_for_terminal(&outcome).to_string());
             }
             // 30-04, D-14, D-15: a steering key asked for one edit to the selected
             // launcher run's DIRECTION.md body. The key handler touched no file; the
@@ -3636,10 +3519,12 @@ impl App {
                 self.needs_redraw = true;
             }
             Action::DriverEditFailed {
-                alias: _,
-                run_id: _,
+                alias,
+                run_id,
                 error,
             } => {
+                // No editor opens, so the new-run flow ends here.
+                self.new_run_flow.remove(&(alias, run_id));
                 self.ctx.error_message = Some(format!(
                     "Could not start the edit: {}. DIRECTION.md was not changed.",
                     crate::text::render_for_terminal(&error)
@@ -3687,10 +3572,9 @@ impl App {
             } => {
                 match error {
                     None => {
-                        self.ctx.status_message = Some((
+                        self.show_status(
                             "Discarded your edit. DIRECTION.md was not changed.".to_string(),
-                            std::time::Instant::now(),
-                        ));
+                        );
                     }
                     Some(error) => {
                         self.ctx.error_message = Some(format!(
@@ -3702,7 +3586,7 @@ impl App {
                 self.needs_redraw = true;
             }
             // 30-05, D-19, D-20: the launch form's host check, and the launch itself
-            // through the launcher library's detached start. Linux-only, like the
+            // through the launcher library's detached start. On Linux and macOS, like the
             // launcher; the other arms say so and start nothing.
             Action::DriverLaunchPreflightRequested { alias, run_id } => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3783,13 +3667,30 @@ impl App {
             Action::OneoffDiffExportRequested { alias, run_id } => {
                 self.request_oneoff_diff_export(&alias, &run_id)
             }
-            Action::OneoffDiffExported { result, .. } => {
+            Action::OneoffDiffExported {
+                alias,
+                run_id,
+                result,
+            } => {
+                // The export can take minutes. An editor that opens over something else
+                // would take the keys meant for that.
+                let still_shown = self
+                    .screen_stack
+                    .last()
+                    .is_some_and(|top| top.shows_merge_diff(&alias, &run_id));
                 match result {
-                    Ok(path) => self.pending_editor = Some((path, None)),
+                    Ok(path) if still_shown => self.pending_editor = Some((path, None)),
+                    Ok(path) => {
+                        self.ctx.status_message = lasting_status(format!(
+                            "The merge diff of {} is in {}",
+                            crate::text::render_for_terminal(&run_id),
+                            crate::text::render_for_terminal(&path.display().to_string())
+                        ));
+                    }
                     Err(why) => {
-                        self.ctx.status_message = Some((
-                            format!("merge diff export failed: {why}"),
-                            std::time::Instant::now(),
+                        self.ctx.status_message = lasting_status(format!(
+                            "merge diff export failed: {}",
+                            crate::text::render_for_terminal(&why)
                         ));
                     }
                 }
@@ -3815,11 +3716,7 @@ impl App {
                         Ok(done) => done,
                         Err(why) => format!("Not sent to {alias}: {why}"),
                     };
-                    self.ctx.status_message = Some((
-                        crate::text::render_for_terminal(&message).to_string(),
-                        std::time::Instant::now(),
-                    ));
-                    self.needs_redraw = true;
+                    self.show_status(crate::text::render_for_terminal(&message).to_string());
                 }
             }
             Action::OneoffRunRequested {
@@ -3860,8 +3757,7 @@ impl App {
                     );
                 }
                 if let (true, Some(text)) = (self.ctx.experimental, summary) {
-                    self.ctx.status_message = Some((text, std::time::Instant::now()));
-                    self.needs_redraw = true;
+                    self.show_status(text);
                 }
             }
             // 30-05, D-18: `s` minted a slug; create the run, edit it, check it, then
@@ -3885,11 +3781,9 @@ impl App {
             }
             Action::DriverNewRunLeft { alias, run_id } => {
                 self.new_run_flow.remove(&(alias, run_id.clone()));
-                self.ctx.status_message = Some((
-                    crate::ui::screens::driver_launch::left_unlaunched_copy(&run_id),
-                    std::time::Instant::now(),
+                self.show_status(crate::ui::screens::driver_launch::left_unlaunched_copy(
+                    &run_id,
                 ));
-                self.needs_redraw = true;
             }
             // The launcher rows have exactly one producer
             // (`AppContext::schedule_launcher_refresh`) and are replaced, never
@@ -4026,6 +3920,65 @@ impl App {
         }
     }
 
+    /// `changed_path` changed below the folder `project_path` of `alias`.
+    fn on_file_change(&mut self, alias: &str, project_path: &Path, changed_path: &Path) {
+        // Before the check of the re-parse window: a write of a running driver must not
+        // open that window, or it would hold back the re-parse for a change of STATE.md.
+        match crate::journal::classify_change(project_path, changed_path) {
+            // A launcher run's own files: only what shows the run is read again.
+            crate::journal::ChangeKind::DriverRun { run_id } => {
+                let on_top = self.screen_stack.last().is_some_and(|top| {
+                    driver_tab_is_on_top(
+                        top.name(),
+                        self.ctx.detail_sub_view_per_project.get(alias),
+                    )
+                });
+                if on_top && self.project_on_screen().as_deref() == Some(alias) {
+                    // The selected run: one DIRECTION.md read and one lock probe
+                    // replace just that run. Any other run changes only its list row,
+                    // so the whole listing is refreshed instead.
+                    let selected = self
+                        .ctx
+                        .view_cache
+                        .get(alias)
+                        .and_then(|cache| cache.launcher_selected_id.as_deref());
+                    if selected == Some(run_id.as_str()) {
+                        self.ctx
+                            .schedule_selected_run_refresh(alias, project_path, &run_id);
+                    } else {
+                        self.ctx.schedule_launcher_refresh(alias, project_path);
+                    }
+                } else {
+                    // The tab is not open for this project, so only its dashboard
+                    // marker is refreshed. With the tab on top the refresh handlers
+                    // compute the marker from the rows they stored.
+                    self.ctx.schedule_launcher_marker(alias, project_path);
+                }
+            }
+            // The splice temps, `state.json`, the locks, editor swap files: nothing
+            // reads them.
+            crate::journal::ChangeKind::Ignored => {}
+            crate::journal::ChangeKind::Planning => {
+                // Ahead of the window below, which holds back the last write of a
+                // burst: for a milestone being archived that is the one that matters.
+                // It reads a few directories, and only for an opened Archive tab.
+                self.ctx.schedule_archive_refresh(alias, project_path);
+                // For the same reasons; only for an opened Backlog tab.
+                self.ctx.schedule_backlog_refresh(alias);
+
+                // Remembered, so that the tick re-parses the alias once the window
+                // has passed.
+                if self.reparse_window_open(alias, std::time::Instant::now()) {
+                    self.reparse_pending.insert(alias.to_string());
+                    return;
+                }
+
+                self.reparse_pending.remove(alias);
+                self.schedule_reparse(alias, project_path);
+            }
+        }
+    }
+
     /// Drop driver state the registry no longer justifies (D-27).
     ///
     /// **The leak this closes.** The alias-keyed maps are keyed by alias and
@@ -4059,17 +4012,8 @@ impl App {
         self.ctx
             .view_cache
             .retain(|alias, _| registered.contains_key(alias));
-        // The last two alias-keyed maps on `AppContext`, added by plan 18-11 so
-        // that "every per-alias map is pruned" is literally true rather than
-        // true of the driver maps and quietly false of two neighbours.
-        //
-        // Neither predates this pass by accident: `last_refresh` holds one
-        // `Instant` per alias ever watched and `archive_cache` holds a whole
-        // parsed milestone archive per alias ever browsed, and neither has a
-        // removal site. They are small and slow-growing rather than harmless —
-        // "small leak" is how the Phase 16 leak was described before it was
-        // measured. Both are caches, so dropping an entry costs at most one
-        // re-derivation for a project that no longer exists.
+        // The caches of unregistered aliases go here as the backstop for
+        // `AppContext::forget_project`.
         self.ctx
             .last_refresh
             .retain(|alias, _| registered.contains_key(alias));
@@ -4091,11 +4035,7 @@ impl App {
         self.ctx
             .owner_digest_failed
             .retain(|alias| registered.contains_key(alias));
-        // `archive_cache` was keyed by MILESTONE when this line first retained
-        // it by alias, so every archive went on every pass and the Archive
-        // tab's drill-in flipped to `Loading...` five seconds after it loaded
-        // (debug session `archive-milestone-view-loading`). It is now an
-        // `ArchiveCache`, keyed alias first, whose only prune names aliases.
+        // Keyed by alias first, then by milestone.
         self.ctx
             .archive_cache
             .retain_aliases(|alias| registered.contains_key(alias));
@@ -4124,7 +4064,7 @@ impl App {
             let action = screen.handle_mouse(input, &mut self.ctx);
             self.process_screen_action(action);
         }
-        self.ctx.load_selected_first();
+        self.load_shown_first();
         self.needs_redraw = true;
     }
 
@@ -4202,7 +4142,14 @@ impl App {
             let action = screen.handle_key(code, modifiers, &mut self.ctx);
             self.process_screen_action(action);
         }
-        self.ctx.load_selected_first();
+        self.load_shown_first();
+    }
+
+    /// Have the project the user looks at loaded before the others.
+    fn load_shown_first(&mut self) {
+        if let Some(alias) = self.project_on_screen() {
+            self.ctx.load_first(&alias);
+        }
     }
 
     /// Type a pasted text into the open text field as one line. Without a field it does
@@ -4245,8 +4192,7 @@ impl App {
                 self.should_quit = true;
             }
             ScreenAction::SetStatusMessage(msg) => {
-                self.ctx.status_message = Some((msg, std::time::Instant::now()));
-                self.needs_redraw = true;
+                self.show_status(msg);
             }
             ScreenAction::SuspendAndEdit(path, line) => {
                 self.pending_editor = Some((path, line));
@@ -4264,13 +4210,26 @@ impl App {
             // Runtime only: nothing is written to `config.json` (D-06, I-2).
             ScreenAction::ToggleMouseCapture => {
                 self.mouse_capture = !self.mouse_capture;
-                self.ctx.status_message = Some((
+                self.show_status(
                     crate::ui::mouse::mouse_status_text(self.mouse_capture).to_string(),
-                    std::time::Instant::now(),
-                ));
-                self.needs_redraw = true;
+                );
             }
         }
+    }
+}
+
+/// Call `visit` for one project after the other until `stop` is set.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn for_each_until_stopped(
+    projects: &[PathBuf],
+    stop: &std::sync::atomic::AtomicBool,
+    mut visit: impl FnMut(&Path),
+) {
+    for project in projects {
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        visit(project);
     }
 }
 
@@ -7372,11 +7331,7 @@ mod tests {
         let Some(Action::LauncherStopped { report, .. }) = next_action(&mut rx).await else {
             panic!("a failed stop is still reported");
         };
-        assert!(
-            report.starts_with("invalid run") || report.contains("run"),
-            "{report}"
-        );
-        assert_ne!(report, "the run is not running");
+        assert!(report.starts_with("invalid run: "), "{report}");
     }
 
     #[tokio::test]
@@ -7511,6 +7466,7 @@ mod tests {
         app.update(Action::CreateProjectResult {
             alias: registry::Alias::new("demo").unwrap(),
             path: PathBuf::from("/tmp/demo"),
+            selected: None,
             success: false,
             error: Some("Pre-create hook failed: exit status: 3: exit 3".to_string()),
         });
@@ -9597,8 +9553,8 @@ mod tests {
     // ── 30-04: steering a launcher run from the Driver tab ──────────────────
 
     /// Wait for the next action `pick` accepts, skipping the others (refreshes the
-    /// earlier steps scheduled arrive in between). Linux-only with every caller, so
-    /// it is not dead code under `-D warnings` elsewhere.
+    /// earlier steps scheduled arrive in between). On Linux and macOS, like every caller,
+    /// so it is not dead code under `-D warnings` elsewhere.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn next_matching(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
@@ -10963,11 +10919,10 @@ mod tests {
         );
     }
 
-    /// `R` on a run that is running, whose liveness is unknown, or that is done opens no
-    /// form and says why; a run that was never launched opens the form with the defaults.
+    /// `R` on a run that is running opens no form and says why.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
-    async fn launcher_launch_r_refuses_a_running_run_and_opens_the_defaults_for_a_new_one() {
+    async fn launcher_launch_r_refuses_a_running_run() {
         use crate::driver::lock::{acquire_at, run_lock_path};
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut app, mut rx, run_dir) = launch_fixture(dir.path()).await;
@@ -11946,30 +11901,48 @@ mod tests {
         assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_exported_diff_opens_in_the_editor_and_a_failed_export_only_says_so() {
+        use crate::ui::screens::oneoff::OneoffScreen;
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _rx) = app_on_the_driver_tab(dir.path());
-        app.update(Action::OneoffDiffExported {
-            alias: OBS_ALIAS.to_string(),
-            run_id: "oneoff-20261103-142233".to_owned(),
-            result: Err("disk full".to_owned()),
-        });
-        assert!(app.pending_editor.is_none(), "no editor opens on a failure");
-        let message = app
-            .ctx
-            .status_message
-            .as_ref()
-            .map(|(m, _)| m.clone())
-            .unwrap_or_default();
-        assert!(message.contains("disk full"), "{message}");
+        let id = cached_resolved_run(&mut app);
         let path = dir.path().join("merge-0123456789ab.diff");
-        app.update(Action::OneoffDiffExported {
-            alias: OBS_ALIAS.to_string(),
-            run_id: "oneoff-20261103-142233".to_owned(),
-            result: Ok(path.clone()),
-        });
-        assert_eq!(app.pending_editor, Some((path, None)));
+        let export = |app: &mut App, run_id: &str, result: Result<PathBuf, String>| {
+            app.ctx.status_message = None;
+            app.update(Action::OneoffDiffExported {
+                alias: OBS_ALIAS.to_string(),
+                run_id: run_id.to_owned(),
+                result,
+            });
+            app.pending_editor.take()
+        };
+        let runs = || Box::new(OneoffScreen::list(OBS_ALIAS.to_owned()));
+
+        app.open_screen(runs());
+        app.handle_key(KeyCode::Char('d'), KeyModifiers::NONE);
+        assert_eq!(export(&mut app, &id, Err("disk full".to_owned())), None);
+        assert!(status_text(&app).contains("disk full"));
+        let opened = export(&mut app, &id, Ok(path.clone()));
+        assert_eq!(opened, Some((path.clone(), None)));
+        assert_eq!(status_text(&app), "");
+
+        let only_says_where = |app: &mut App, run_id: &str, case: &str| {
+            assert_eq!(export(app, run_id, Ok(path.clone())), None, "{case}");
+            let text = status_text(app);
+            assert!(text.contains(run_id), "{case}: {text}");
+            assert!(text.contains(&path.display().to_string()), "{case}: {text}");
+        };
+        only_says_where(&mut app, "oneoff-20261103-000001", "another run's diff");
+        app.open_screen(runs());
+        only_says_where(&mut app, &id, "a screen above the diff");
+        app.close_screen();
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.top_screen_name(), "oneoff");
+        only_says_where(&mut app, &id, "the summary of the run");
+        app.close_screen();
+        only_says_where(&mut app, &id, "no popup");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -12331,5 +12304,480 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         let frame = joined_frame(&app);
         assert!(frame.contains("the disk is full"), "{frame}");
+    }
+
+    // -----------------------------------------------------------------------
+    // The status line: how long a message stays, and what may replace it
+    // -----------------------------------------------------------------------
+
+    /// Let `secs` pass for the status line, up to and with the next tick.
+    fn pass(app: &mut App, secs: u64) {
+        if let Some((_, stamp)) = app.ctx.status_message.as_mut() {
+            *stamp -= std::time::Duration::from_secs(secs);
+        }
+        app.update(Action::Tick);
+    }
+
+    fn status_text(app: &App) -> &str {
+        let status = app.ctx.status_message.as_ref();
+        status.map_or("", |(text, _)| text.as_str())
+    }
+
+    /// A re-parse of `alias` that answers with something new.
+    fn changed_state(alias: &str, status: &str) -> Action {
+        Action::ProjectStateLoaded {
+            alias: alias.to_owned(),
+            state: Box::new(ProjectState {
+                status: status.to_owned(),
+                ..Default::default()
+            }),
+            digest: None,
+        }
+    }
+
+    #[test]
+    fn the_result_of_a_merge_outlives_the_news_of_other_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = obs_app(dir.path());
+        for alias in ["other", "third"] {
+            let entry = registered(&dir.path().join(alias), "2026-01-01");
+            app.ctx.config.projects.insert(alias.to_owned(), entry);
+            let state = ProjectState::default();
+            app.ctx.project_states.insert(alias.to_owned(), state);
+        }
+        app.ctx.recompute_filtered_aliases();
+
+        let why = "merge refused: the checkout has uncommitted changes";
+        app.update(Action::OneoffCommandDone {
+            alias: OBS_ALIAS.to_owned(),
+            message: why.to_owned(),
+        });
+        app.update(changed_state("other", "executing"));
+        pass(&mut app, 5);
+        let frame = render_top_screen(&app);
+        assert!(frame.contains(why), "{frame}");
+        pass(&mut app, 8);
+        let frame = render_top_screen(&app);
+        assert!(!frame.contains(why), "{frame}");
+
+        app.update(changed_state("other", "verifying"));
+        assert_eq!(status_text(&app), "Updated: other");
+        app.update(changed_state("third", "executing"));
+        assert_eq!(status_text(&app), "Updated: third");
+    }
+
+    #[test]
+    fn a_status_line_stays_longer_the_longer_it_is() {
+        for (chars, secs) in [(0, 3), (40, 3), (54, 3), (55, 4), (175, 12), (400, 12)] {
+            // Two bytes each: characters count, not bytes.
+            let text = "\u{e4}".repeat(chars);
+            let expected = std::time::Duration::from_secs(secs);
+            assert_eq!(status_lifetime(&text), expected, "{chars} characters");
+        }
+
+        let mut app = App::new_for_test();
+        app.show_status("x".repeat(150));
+        pass(&mut app, 9);
+        assert_eq!(status_text(&app).len(), 150);
+        pass(&mut app, 2);
+        assert_eq!(status_text(&app), "");
+
+        app.ctx.status_message = lasting_status("x".repeat(400));
+        pass(&mut app, 11);
+        assert_eq!(status_text(&app).len(), 400);
+        pass(&mut app, 2);
+        assert_eq!(status_text(&app), "", "no message stays longer than 12 s");
+    }
+
+    #[test]
+    fn the_result_of_a_stop_and_a_failed_export_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = obs_app(dir.path());
+        for (action, text) in [
+            (
+                Action::LauncherStopped {
+                    alias: OBS_ALIAS.to_owned(),
+                    run_id: LAUNCHER_RUN.to_owned(),
+                    report: "stopped".to_owned(),
+                },
+                "proj: stopped",
+            ),
+            (
+                Action::OneoffDiffExported {
+                    alias: OBS_ALIAS.to_owned(),
+                    run_id: "oneoff-20261103-142233".to_owned(),
+                    result: Err("disk full".to_owned()),
+                },
+                "merge diff export failed: disk full",
+            ),
+        ] {
+            app.update(action);
+            pass(&mut app, 10);
+            assert_eq!(status_text(&app), text);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Two aliases for one folder
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_change_reaches_every_alias_of_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".planning")).unwrap();
+        let (mut app, _rx) = obs_app(dir.path());
+        let projects = &mut app.ctx.config.projects;
+        projects.insert("twin".to_owned(), registered(dir.path(), "2026-01-01"));
+        projects.insert(
+            "other".to_owned(),
+            registered(&dir.path().join("other"), "2026-01-01"),
+        );
+        let both = || std::collections::HashSet::from([OBS_ALIAS.to_owned(), "twin".to_owned()]);
+
+        app.update(planning_change(dir.path()));
+        assert_eq!(app.ctx.reparse_dispatches, 2);
+        let parsed: std::collections::HashSet<String> =
+            app.ctx.last_refresh.keys().cloned().collect();
+        assert_eq!(parsed, both());
+
+        // Inside the window whatever the machine does: it starts now.
+        for stamp in app.ctx.last_refresh.values_mut() {
+            *stamp = std::time::Instant::now();
+        }
+        app.update(planning_change(dir.path()));
+        assert_eq!(app.ctx.reparse_dispatches, 2);
+        assert_eq!(app.reparse_pending, both());
+    }
+
+    /// Wait until the watcher reports a change of `root`.
+    async fn change_of(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>, root: &Path) {
+        while let Some(action) = rx.recv().await {
+            let here = |path: &Path| path == root;
+            if matches!(&action, Action::FileChanged { project_path, .. } if here(project_path)) {
+                return;
+            }
+        }
+    }
+
+    /// Change `root` until the watcher says so.
+    async fn wait_for_change(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
+        root: &Path,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut n = 0;
+        while std::time::Instant::now() < deadline {
+            n += 1;
+            std::fs::write(root.join(".planning/STATE.md"), n.to_string()).unwrap();
+            let limit = std::time::Duration::from_secs(1);
+            if tokio::time::timeout(limit, change_of(rx, root))
+                .await
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn removing_one_alias_keeps_the_watch_of_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        // The watcher reports the paths it was given; a link in the temp path stays out.
+        let root = dir.path().canonicalize().unwrap();
+        let [shared, later, last] = ["shared", "later", "last"].map(|name| root.join(name));
+        for project in [&shared, &later, &last] {
+            std::fs::create_dir_all(project.join(".planning")).unwrap();
+        }
+        let registry = |entries: &[(&str, &PathBuf)]| {
+            let mut config = Config::new();
+            for (alias, path) in entries {
+                let entry = registered(path, "2026-01-01");
+                config.projects.insert((*alias).to_owned(), entry);
+            }
+            config
+        };
+        let mut app = App::new_for_test();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.ctx.watcher = Some(crate::watcher::FileWatcher::new(tx).unwrap());
+        app.ctx
+            .adopt_config(registry(&[("one", &shared), ("two", &shared)]));
+        assert!(wait_for_change(&mut rx, &shared).await);
+
+        // The watcher works in order: when it reports `later`, it has done all that the
+        // removal asked for.
+        app.ctx
+            .adopt_config(registry(&[("one", &shared), ("later", &later)]));
+        assert!(wait_for_change(&mut rx, &later).await);
+        while rx.try_recv().is_ok() {}
+        assert!(wait_for_change(&mut rx, &shared).await, "the watch is gone");
+
+        // The last alias takes the watch with it.
+        app.ctx.adopt_config(registry(&[("last", &last)]));
+        assert!(wait_for_change(&mut rx, &last).await);
+        while rx.try_recv().is_ok() {}
+        std::fs::write(shared.join(".planning/STATE.md"), "x").unwrap();
+        let limit = std::time::Duration::from_secs(1);
+        let reported = tokio::time::timeout(limit, change_of(&mut rx, &shared)).await;
+        assert!(reported.is_err(), "nobody has this folder any more");
+    }
+
+    // -----------------------------------------------------------------------
+    // The project on screen is not always the selected row
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn the_open_driver_tab_stays_live_when_its_project_leaves_the_filter() {
+        use crate::state_reader::driver_frontmatter::{DerivedStatus, RunStatus};
+        let dir = tempfile::tempdir().unwrap();
+        write_items_run(dir.path(), "");
+        let (mut app, mut rx) = app_on_the_driver_tab(dir.path());
+        let other = registered(&dir.path().join("other"), "2026-01-01");
+        app.ctx.config.projects.insert("other".to_owned(), other);
+        app.update(run_file_change(dir.path(), "DIRECTION.md"));
+        deliver_launcher_refresh(&mut app, &mut rx).await;
+        app.ctx.filter_text = "other/n".to_owned();
+        app.ctx.recompute_filtered_aliases();
+        assert_eq!(app.ctx.selected_alias().as_deref(), Some("other"));
+
+        app.update(run_file_change(dir.path(), "DIRECTION.md"));
+        loop {
+            match next_action(&mut rx).await.expect("the run is read again") {
+                Action::LauncherRunRefreshed { alias, .. } => {
+                    assert_eq!(alias, OBS_ALIAS);
+                    break;
+                }
+                Action::LauncherMarkerScanned { .. } => panic!("only the marker was read"),
+                _ => {}
+            }
+        }
+
+        let cache = app.ctx.view_cache.get_mut(OBS_ALIAS).unwrap();
+        let view = cache.launcher_runs[0].1.as_mut().unwrap();
+        view.derived = DerivedStatus::AsWritten(RunStatus::Running);
+        app.needs_redraw = false;
+        app.update(Action::Tick);
+        assert!(app.needs_redraw, "the age of the heartbeat moves");
+
+        for _ in 0..19 {
+            app.update(Action::Tick);
+        }
+        let listed = launcher_listing_reported(&mut rx).await;
+        assert!(listed.is_some(), "the slow tick lists the runs");
+    }
+
+    #[test]
+    fn a_failed_edit_start_ends_the_new_run_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _rx) = obs_app(dir.path());
+        for run_id in ["20261020-a", "20261020-b"] {
+            app.new_run_flow
+                .insert((OBS_ALIAS.to_owned(), run_id.to_owned()));
+        }
+        app.update(Action::DriverEditFailed {
+            alias: OBS_ALIAS.to_owned(),
+            run_id: "20261020-a".to_owned(),
+            error: "disk full".to_owned(),
+        });
+        for (run_id, then_launch) in [("20261020-a", false), ("20261020-b", true)] {
+            let temp = dir.path().join(run_id);
+            app.update(Action::DriverEditReady {
+                alias: OBS_ALIAS.to_owned(),
+                run_id: run_id.to_owned(),
+                temp: temp.clone(),
+                base: String::new(),
+            });
+            assert_eq!(
+                app.edit_sessions[&temp].then_launch, then_launch,
+                "{run_id}"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Answers that come when the user has moved on
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_created_project_is_selected_only_where_it_was_asked_for() {
+        type Step = fn(&mut App);
+        let nothing: Step = |_| {};
+        let down: Step = |app| press(app, KeyCode::Char('j'));
+        let open: Step = |app| press(app, KeyCode::Enter);
+        let help: Step = |app| press(app, KeyCode::Char('?'));
+        let two: &[(&str, &str)] = &[("a", "2026-01-01"), ("b", "2026-01-01")];
+        // What the user does while the project is created, and while it is registered.
+        for (case, rows, creating, registering, selected) in [
+            ("nothing", two, nothing, nothing, "new"),
+            ("an empty registry", &[][..], nothing, nothing, "new"),
+            ("another row", two, down, nothing, "b"),
+            ("another row, late", two, nothing, down, "b"),
+            ("a project view", two, open, nothing, "a"),
+            ("a screen, late", two, nothing, help, "a"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = App::new(seed_registry(dir.path(), rows)).unwrap();
+            let mut rx = connect(&mut app);
+            let path = dir.path().join("new");
+            std::fs::create_dir_all(&path).unwrap();
+            let asked_at = app.ctx.selected_alias();
+            creating(&mut app);
+            app.update(Action::CreateProjectResult {
+                alias: registry::Alias::new("new").unwrap(),
+                path,
+                selected: asked_at,
+                success: true,
+                error: None,
+            });
+            registering(&mut app);
+            update_until(&mut app, &mut rx, |app| {
+                app.ctx.config.projects.contains_key("new")
+            })
+            .await;
+            assert_eq!(
+                app.ctx.selected_alias().as_deref(),
+                Some(selected),
+                "{case}"
+            );
+            assert_eq!(status_text(&app), "Created project \"new\"", "{case}");
+        }
+    }
+
+    #[test]
+    fn classify_status_knows_every_canonical_status() {
+        for (status, category) in [
+            // gsd-core's STATUS_LIFECYCLE_ENUM.
+            ("unknown", StatusCategory::Unknown),
+            ("paused", StatusCategory::Idle),
+            ("executing", StatusCategory::Active),
+            ("planning", StatusCategory::Idle),
+            ("discussing", StatusCategory::Idle),
+            ("verifying", StatusCategory::Idle),
+            ("completed", StatusCategory::Complete),
+            ("human_needed", StatusCategory::Idle),
+            ("Human needed: phase 4 complete", StatusCategory::Idle),
+            ("Paused after phase 3 complete", StatusCategory::Idle),
+        ] {
+            assert_eq!(classify_status(status), category, "{status}");
+        }
+    }
+
+    #[test]
+    fn blocked_and_active_are_matched_as_words() {
+        for (status, category) in [
+            (
+                "Blocked: active phase needs a decision",
+                StatusCategory::Blocked,
+            ),
+            (
+                "Executing phase 4 (blocked on API key)",
+                StatusCategory::Blocked,
+            ),
+            (
+                "Executing phase 5, phase 4 unblocked",
+                StatusCategory::Active,
+            ),
+            ("active", StatusCategory::Active),
+            ("inactive", StatusCategory::Unknown),
+        ] {
+            assert_eq!(classify_status(status), category, "{status}");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Launches and what ends with the app
+    // -----------------------------------------------------------------------
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn quitting_stops_every_landing_and_the_cleanup_scan() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let projects = [PathBuf::from("/a"), PathBuf::from("/b")];
+        let app = App::new_for_test();
+        let mut visited = Vec::new();
+        for_each_until_stopped(&projects, &app.recycle_stop, |project| {
+            visited.push(project.to_path_buf());
+            app.stop_oneoff_work();
+        });
+        assert_eq!(visited, projects[..1], "it ends with the project it is at");
+        for_each_until_stopped(&projects, &app.recycle_stop, |_| panic!("stopped"));
+
+        assert!(!app.stop_oneoff_work(), "no landing runs");
+        let flags = ["a/run", "b/run"].map(|key| {
+            let flag = std::sync::Arc::new(AtomicBool::new(false));
+            let mut landings = app.oneoff_landings.lock().unwrap();
+            landings.insert(key.to_owned(), std::sync::Arc::clone(&flag));
+            flag
+        });
+        assert!(app.stop_oneoff_work());
+        assert!(flags.iter().all(|flag| flag.load(Ordering::SeqCst)));
+    }
+
+    /// Every kind of launch takes the project's egress list, and none starts with a
+    /// malformed one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_malformed_egress_list_refuses_every_launch() {
+        use crate::oneoff::resume::ResumeFrom;
+        const ONEOFF: &str = "oneoff-20261103-142233";
+        let alias = || OBS_ALIAS.to_owned();
+        for (request, refusal) in [
+            (
+                Action::DriverLaunchRequested {
+                    alias: alias(),
+                    run_id: LAUNCHER_RUN.to_owned(),
+                    args: crate::cli::launch_defaults(),
+                },
+                format!("Not launching {LAUNCHER_RUN}"),
+            ),
+            (
+                Action::OneoffRunRequested {
+                    alias: alias(),
+                    mode: crate::oneoff::Mode::Fast,
+                    task: crate::oneoff::TaskSpec::Text("fix x".to_owned()),
+                    model: "sonnet".to_owned(),
+                },
+                "Not starting a one-off".to_owned(),
+            ),
+            (
+                Action::OneoffResumeRequested {
+                    alias: alias(),
+                    run_id: ONEOFF.to_owned(),
+                    from: ResumeFrom::Branch,
+                },
+                "Not resuming".to_owned(),
+            ),
+            (
+                Action::OneoffCommandRequested {
+                    alias: alias(),
+                    run_id: Some(ONEOFF.to_owned()),
+                    command: crate::oneoff::OneoffCommand::Merge,
+                },
+                "Not merging".to_owned(),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, mut rx) = app_on_the_driver_tab(dir.path());
+            app.launch_seams.launch = fake_launch;
+            app.oneoff_seams = OneoffSeams { run: fake_oneoff };
+            let project = app.ctx.config.projects.get_mut(OBS_ALIAS).unwrap();
+            let malformed = serde_json::json!("api.example.com");
+            project.extra.insert("driver".to_owned(), malformed);
+
+            app.needs_redraw = false;
+            app.update(request);
+            let text = status_text(&app);
+            let expected = format!("{refusal}: projects.{OBS_ALIAS}.");
+            assert!(text.starts_with(&expected), "{text}");
+            assert!(text.ends_with("must be an object"), "{text}");
+            assert!(app.needs_redraw);
+            assert!(app.oneoff_landings.lock().unwrap().is_empty());
+
+            // Work that had started would hold a sender and answer.
+            drop(app);
+            let limit = std::time::Duration::from_secs(20);
+            let answer = tokio::time::timeout(limit, rx.recv()).await;
+            assert!(matches!(answer, Ok(None)), "{refusal}: {answer:?}");
+        }
     }
 }

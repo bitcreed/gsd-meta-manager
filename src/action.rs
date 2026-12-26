@@ -49,6 +49,8 @@ pub enum Action {
     CreateProjectResult {
         alias: crate::registry::Alias,
         path: std::path::PathBuf,
+        /// The dashboard row that was selected when the user confirmed the creation.
+        selected: Option<String>,
         success: bool,
         error: Option<String>,
     },
