@@ -3840,7 +3840,7 @@ fn disk_badge(
 ///   workstream's own roadmap entries, each node scoped to it
 ///   ([`roadmap_graph::Scope`]) so a workstream's `Phase 16` is not the
 ///   project's and its dependencies resolve inside it. A workstream's current
-///   phase is [`state_reader::workstreams::WorkstreamState::focus_phase_number`]
+///   phase is [`state_reader::workstreams::WorkstreamState::focus_phase_id`]
 ///   (a live `milestone.lock` claim, else its most advanced real unfinished
 ///   phase, else the established rule), the same phase
 ///   the dashboard names, so `◉` marks the phase the owner is working. Each

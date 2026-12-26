@@ -506,7 +506,7 @@ pub fn workstream_tag(ws: &crate::state_reader::workstreams::WorkstreamState) ->
 ///   so on disk there often is none.)
 /// - The milestone is STATE.md's `milestone`; a workstream whose STATE.md names
 ///   none shows its directory name instead.
-/// - The phase is [`WorkstreamState::focus_phase_number`]: a live
+/// - The phase is [`WorkstreamState::focus_phase_id`]: a live
 ///   `milestone.lock` claim, else the workstream's most advanced real
 ///   unfinished phase, else the established active-phase rule.
 /// - An unreadable STATE.md says so rather than guess a phase, exactly as
@@ -515,7 +515,7 @@ pub fn workstream_tag(ws: &crate::state_reader::workstreams::WorkstreamState) ->
 ///
 /// The result is third-party text: the caller escapes it for the terminal.
 ///
-/// [`WorkstreamState::focus_phase_number`]: crate::state_reader::workstreams::WorkstreamState::focus_phase_number
+/// [`WorkstreamState::focus_phase_id`]: crate::state_reader::workstreams::WorkstreamState::focus_phase_id
 pub fn format_workstream_display(
     ws: &crate::state_reader::workstreams::WorkstreamState,
     now: chrono::DateTime<chrono::Utc>,
