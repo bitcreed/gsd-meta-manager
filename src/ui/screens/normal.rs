@@ -118,46 +118,46 @@ fn prev_status(threshold: DiskStatus) -> DiskStatus {
 // the Alias column aligned at all three dashboard width tiers on any terminal
 // and font. `badge_glyphs_are_width_stable` pins the membership.
 
-/// Rank 1 — an agent is driving this repo *right now*. `⧫` U+29EB BLACK LOZENGE.
+/// Rank 3 — an agent is driving this repo *right now*. `⧫` U+29EB BLACK LOZENGE.
 ///
 /// Shape-distinct from every other badge at a glance. `▲` (up triangle) was
 /// rejected: it is the session `►` rotated, and two glyphs that differ only by
 /// rotation fail the at-a-glance test that is this badge's whole purpose.
 pub(super) const BADGE_DRIVEN: &str = "\u{29EB} ";
 
-/// Rank 2 — this project is waiting on a human. `❢` U+2762 HEAVY EXCLAMATION MARK ORNAMENT.
+/// Rank 4, and rank 2 for a parked launcher run — this project is waiting on a human. `❢` U+2762 HEAVY EXCLAMATION MARK ORNAMENT.
 ///
 /// An exclamation mark is the conventional "come look" mark and shares no
 /// outline with the lozenge, the two pause bars, the clock or the pointer.
 pub(super) const BADGE_NEEDS_HUMAN: &str = "\u{2762} ";
 
-/// A launcher run of this project crashed: its run lock is free while the file says
-/// it was running (30-03, D-12). `✗` BALLOT X, U+2717.
-/// Dashboard rank 1: a false crash invites a relaunch over a live run, so only the
-/// lock probe raises it (never a stale heartbeat, never an unknown probe).
+/// Rank 1 — a launcher run of this project crashed: its run lock is free while the file
+/// says it was running. `✗` BALLOT X, U+2717. A false crash invites a relaunch over a
+/// live run, so only the lock probe raises it (never a stale heartbeat, never an unknown
+/// probe).
 pub(super) const BADGE_CRASHED: &str = "\u{2717} ";
 
-/// A launcher run is live but its heartbeat is older than the file's own threshold
-/// (30-03, D-12). `⬖` U+2B16 DIAMOND WITH LEFT HALF BLACK: filled = live, half = stale,
+/// Rank 5 — a launcher run is live but its heartbeat is older than the file's own
+/// threshold. `⬖` U+2B16 DIAMOND WITH LEFT HALF BLACK: filled = live, half = stale,
 /// open = unknown, and shape-distinct from both.
 pub(super) const BADGE_STALE: &str = "\u{2B16} ";
 
-/// Whether a launcher run is alive could not be established: the lock probe failed
-/// (30-03, D-12). `◊` U+25CA LOZENGE, the run list's own liveness-unknown glyph.
+/// Rank 6 — whether a launcher run is alive could not be established: the lock probe
+/// failed. `◊` U+25CA LOZENGE, the run list's own liveness-unknown glyph.
 pub(super) const BADGE_UNKNOWN: &str = "\u{25CA} ";
 
-/// Rank 3 — a non-empty HANDOFF. `ǁ` U+01C1 LATIN LETTER LATERAL CLICK, which draws as two bars. Shipped
+/// Rank 7 — a non-empty HANDOFF. `ǁ` U+01C1 LATIN LETTER LATERAL CLICK, which draws as two bars. Shipped
 /// in v1.4 as U+2016.
 /// Was `⏸` U+23F8, which several terminals draw emoji-wide (2 cells) while
 /// `unicode-width` reports 1 — see `badge_glyphs_are_width_stable`.
 pub(super) const BADGE_PAUSED: &str = "\u{01C1} ";
 
-/// Rank 4 — blocked on an external/async job, not stuck. `◷` clock face (WHITE
+/// Rank 8 — blocked on an external/async job, not stuck. `◷` clock face (WHITE
 /// CIRCLE WITH UPPER RIGHT QUADRANT). Was `⏳` U+23F3, East-Asian-Width Wide.
 /// Shipped in GSD 1.8.0.
 pub(super) const BADGE_EXTERNAL_JOB: &str = "\u{25F7} ";
 
-/// Rank 5 — an active Claude or Codex session in this project's directory. `►` U+25BA BLACK RIGHT-POINTING POINTER.
+/// Rank 9 — an active Claude or Codex session in this project's directory. `►` U+25BA BLACK RIGHT-POINTING POINTER.
 /// Shipped in v1.0 as U+25B6.
 pub(super) const BADGE_SESSION: &str = "\u{25BA} ";
 
@@ -226,25 +226,17 @@ struct BadgeInputs {
 /// fixed `&'static str`, which is the mechanism enforcing that no HANDOFF body
 /// or agent prose can leak onto a dashboard row (D-13, D-24).
 ///
-/// **No meaning is carried by colour alone.** Every badge is a glyph whose shape
-/// differs from every other badge's shape, so the five ranks remain
-/// distinguishable in a monochrome terminal or to a colour-blind reader. The two
-/// new badges are additionally the only ones carrying `BOLD`, which lifts them
-/// above the three shipped badges without needing a second cell. Magenta for
-/// rank 1 because Cyan, Yellow and Green are taken by ranks 3–5, Red by rank 2,
-/// DarkGray means inert and Blue means directory — Magenta is this codebase's
-/// "this is not one of the ordinary states" colour, which an autonomous agent
-/// driving the user's repo precisely is.
+/// **No meaning is carried by color alone.** Every badge has its own shape, so they stay
+/// distinguishable in a monochrome terminal or to a color-blind reader. The crashed,
+/// needs-human, driven and stale badges are additionally `BOLD`, which lifts them above
+/// the others without needing a second cell. Magenta is the color of "not one of the
+/// ordinary states", which an agent driving the user's repo is.
 ///
-/// **Rank 3 is reachable but production-superseded, and that is intentional.**
-/// `needs_human` (rank 2) counts `state.paused` among its four sources (D-14),
-/// so a paused project on the live dashboard renders the red flag rather than
-/// the cyan pause bars — the stronger "waiting on you" signal, which is what
-/// OBS-02 asks for. The rank-3 arm stays because this function is pure over its
-/// inputs: a caller passing a narrower predicate still gets the shipped v1.4
-/// badge, and deleting the arm would make that impossible without noticing.
-/// The external-job arm is superseded in the same way: `needs_human` counts a
-/// waiting external job too, so the help's legend lists neither badge.
+/// **The paused and the external-job arm are never reached from the dashboard.**
+/// `needs_human` (rank 4) counts a paused project and a waiting external job among its
+/// sources, so both show the red flag, the stronger "waiting on you" signal, and the
+/// help's legend lists neither badge. The arms stay because this function is pure over
+/// its inputs: a caller with a narrower predicate still gets them.
 fn alias_badge(inputs: BadgeInputs) -> Option<AliasBadge> {
     let BadgeInputs {
         needs_human,
@@ -369,9 +361,9 @@ pub(crate) fn row_badge(ctx: &AppContext, alias: &str) -> Option<AliasBadge> {
         has_session,
         // **The single gate for the whole driven surface on this screen**
         // (260917-fko D2): with the flag off no launcher marker reaches the badge,
-        // whatever an earlier scan cached. That removes the driven badge, its
-        // rank-1 slot in `alias_badge`, and therefore the attention-first sort's
-        // driver-first ordering, without touching any consumer. Gating each
+        // whatever an earlier scan cached. That removes the launcher badges from
+        // `alias_badge`, and therefore the attention-first sort's driver-first
+        // ordering, without touching any consumer. Gating each
         // consumer instead is the version that gets half-applied.
         launcher: ctx
             .experimental
@@ -388,40 +380,41 @@ pub(super) fn no_active_session_status(alias: &str) -> String {
     format!("No active Claude or Codex session for {alias}")
 }
 
-/// Render the compact D-R-P-E-V pipeline for unfocused dashboard rows.
+/// The five stages of a phase, for the Status cell: a stage that is reached is a
+/// capital, the next one a small letter, a later one a bullet. The text carries the
+/// meaning and the color repeats it.
 fn compact_pipeline(status: &DiskStatus) -> Line<'static> {
-    let stages: [(&str, DiskStatus); 5] = [
-        ("D", DiskStatus::Discussed),
-        ("R", DiskStatus::Researched),
-        ("P", DiskStatus::Planned),
-        ("E", DiskStatus::Partial),
-        ("V", DiskStatus::Complete),
+    let stages: [(&str, &str, DiskStatus); 5] = [
+        ("D", "d", DiskStatus::Discussed),
+        ("R", "r", DiskStatus::Researched),
+        ("P", "p", DiskStatus::Planned),
+        ("E", "e", DiskStatus::Partial),
+        ("V", "v", DiskStatus::Complete),
     ];
 
-    // Build `D  R  P  E  V` with the two-cell inter-stage gap only *between*
-    // stages — never before `D` or after `V`, so the cell aligns with sibling
-    // Status values such as `executing` and `v1.0 Complete` (UIFIX-02).
-    // Each stage letter stays its own span so per-letter color survives.
+    // The two-cell gap goes only *between* stages, so the cell aligns with sibling
+    // Status values such as `executing` and `v1.0 Complete`. Each stage is its own
+    // span, so it keeps its own color.
     let mut spans: Vec<Span> = Vec::with_capacity(stages.len() * 2 - 1);
-    for (i, (label, threshold)) in stages.iter().enumerate() {
+    for (i, (reached, next, threshold)) in stages.into_iter().enumerate() {
         if i > 0 {
             spans.push(Span::raw("  "));
         }
-        let color = if *status >= *threshold {
-            Color::Green
-        } else if *status == prev_status(*threshold) {
-            Color::Yellow
+        let (text, color) = if *status >= threshold {
+            (reached, Color::Green)
+        } else if *status == prev_status(threshold) {
+            (next, Color::Yellow)
         } else {
-            Color::DarkGray
+            (crate::ui::glyphs::BULLET_OPERATOR, Color::DarkGray)
         };
-        spans.push(Span::styled(*label, Style::default().fg(color)));
+        spans.push(Span::styled(text, Style::default().fg(color)));
     }
 
     Line::from(spans)
 }
 
 /// The exact number of terminal cells `compact_pipeline` produces:
-/// five one-cell stage letters plus four two-cell inter-stage gaps
+/// five one-cell stages plus four two-cell inter-stage gaps
 /// (`D  R  P  E  V`). The Status column must never be allocated fewer
 /// cells than this, or the trailing `V` is clipped and a fully-verified
 /// project renders identically to a mid-pipeline one (UIFIX-02 / CR-01).
@@ -686,27 +679,17 @@ crate::ui::screens::adjudicate_screen!(
     crate::ui::screens::RENDERS_ATTACKER_INFLUENCED_IDENTITY,
     "The dashboard. Draws every registered key in the name column together \
      with the phase, status and milestone parsed from each project's \
-     `.planning/`, echoes the filter text in its search footer, and — the \
-     surface no row named until 21-25 — draws `ctx.status_message` in its \
-     STATUS FOOTER, or `ctx.error_message` in its place, wrapped, through \
-     `super::error_footer`. The status message is built by six `status_message = Some(..)` \
-     sites in `src/app.rs`; four of them interpolate a registry key or a run \
-     id into a sentence this build wrote (`Auto-registered: {alias}`, \
-     `Created project \"{alias}\"`, `Driving {alias} — run {run_id}`, \
-     `Stopping {alias} — run {run_id}`), one is a literal, and the sixth \
-     forwards whatever any screen handed to `ScreenAction::SetStatusMessage` \
-     — so the producer set is not closed. **THE ESCAPE FOR THIS SURFACE \
-     LIVES AT THE RENDER SITE, NOT AT THE PRODUCER**, and a reader who \
-     assumes round 9's producer rule holds everywhere will look for it in \
-     the wrong file: the trust boundary runs through the middle of a \
-     `format!`, so there is no field a carrier could type. The argument, its \
-     residual and what would remove it are written at \
-     `src/ui/screens/normal.rs`'s status branch. `row_badge`'s lookup keys \
-     off the RAW alias while the cell beside it goes through \
-     `render_for_terminal` — the worked example of the split. Fixture states: the dashboard, the dashboard with \
-     a status message, the dashboard with an error, the dashboard with the filter \
-     footer active, and the \
-     dashboard with owner work (a hostile digest behind the hostile alias).",
+     `.planning/`, the filter text in its search footer, in its normal footer \
+     and in the table when nothing matches, and `ctx.status_message` in its \
+     status footer or `ctx.error_message` in its place, wrapped, through \
+     `super::error_footer`. The status message mixes this build's words with \
+     values from projects, and any screen can set it, so it goes through \
+     `render_for_terminal` where it is drawn. `row_badge`'s lookup keys off \
+     the RAW alias while the cell beside it goes through \
+     `render_for_terminal`. Fixture states: the dashboard, with owner work (a \
+     hostile digest behind the hostile alias), with an error, with a status \
+     message, with a kept filter, with a filter that matches nothing, and with \
+     the search footer active.",
 );
 
 /// The summary row appears from this width (D-10).
@@ -781,19 +764,13 @@ impl Screen for NormalScreen {
             }
             // ── The dashboard sort toggle (D-25, OBS-07) ──────────────────
             //
-            // One key, one indicator, no new screen. `s` is free on this
-            // screen: the match above claims `q`, `j`, `k`, `a`, `c`, `d`,
-            // `b`, `M`, `/`, `?`, `i`, `Tab`, `Enter`, `Up` and `Down`, and the
-            // search sub-mode is entered by `/` and handled separately. (`b`
-            // is bound below, beside `Enter`.) The dashboard's `r`, `x` and `o`
-            // were the legacy driver start, stop and opt-in keys; Phase 31
-            // (D-03) retired them, and the Driver tab keeps `o` and `x`.
+            // One key, one indicator, no new screen.
             //
             // **Alphabetical stays the default and that is load-bearing.** A
             // dashboard whose row order changes under the cursor while a run
             // progresses is a usability regression a demo will not catch, so
             // the alternative ordering is opt-in, announced in the status
-            // message, and shown in the summary row for as long as it is on.
+            // message, and shown first in the footer for as long as it is on.
             //
             // The recompute is what applies the new order, and it is also what
             // re-pins the selection to the previously selected **alias** — so
@@ -843,11 +820,10 @@ impl Screen for NormalScreen {
             // backlog count in its Backlog column, so one-key access to the
             // items behind that number belongs where the number is.
             //
-            // Collision check, performed before this was written: this match
-            // claims `q`, `j`, `k`, `a`, `c`, `d`, `r`, `x`, `o`, `s`, `M`,
-            // `/`, `?`, `Tab`, `Enter`, `Up` and `Down`, and the search sub-mode is
-            // entered by `/` and short-circuits at the top of this handler, so
-            // a `b` typed into the filter never reaches here. `b` was free.
+            // The other keys of this match are `q`, `j`, `k`, `a`, `c`, `d`, `s`,
+            // `i`, `M`, `G`, `/`, `?`, `Tab`, `Enter`, `Esc`, `Up` and `Down`. The
+            // search short-circuits at the top of this handler, so a `b` typed into
+            // the filter never reaches here.
             //
             // The binding is DASHBOARD-SCOPED: `b` on the detail screen is that
             // screen's own business and this arm cannot claim it.
@@ -873,6 +849,13 @@ impl Screen for NormalScreen {
             KeyCode::Char('/') => {
                 self.searching = true;
                 ctx.input_buffer.clear();
+                ctx.filter_text.clear();
+                ctx.recompute_filtered_aliases();
+                ctx.needs_redraw = true;
+                ScreenAction::None
+            }
+            // A filter that was kept with Enter.
+            KeyCode::Esc if !ctx.filter_text.is_empty() => {
                 ctx.filter_text.clear();
                 ctx.recompute_filtered_aliases();
                 ctx.needs_redraw = true;
@@ -1021,12 +1004,8 @@ impl NormalScreen {
             KeyCode::Esc => {
                 self.searching = false;
                 ctx.filter_text.clear();
+                // Keeps the cursor on the selected project.
                 ctx.recompute_filtered_aliases();
-                if !ctx.filtered_aliases.is_empty() {
-                    ctx.table_state.select(Some(0));
-                } else {
-                    ctx.table_state.select(None);
-                }
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
@@ -1249,8 +1228,13 @@ impl NormalScreen {
                             Style::default().fg(Color::DarkGray),
                         ))
                     } else {
-                        // All rows: show compact pipeline
-                        match state.and_then(|s| s.current_phase_status.as_ref()) {
+                        // The stages of the phase the label names. A phase the
+                        // roadmap does not know has none, so the first unfinished
+                        // phase on disk stands in.
+                        match state.and_then(|s| {
+                            s.disk_status_for(&s.active_phase_id())
+                                .or(s.current_phase_status.as_ref())
+                        }) {
                             Some(inference) => compact_pipeline(&inference.status),
                             None => Line::from(Span::styled(
                                 crate::text::render_for_terminal(&status_str),
@@ -1372,6 +1356,9 @@ impl NormalScreen {
                 len: ctx.filtered_aliases.len(),
             }));
             self.table_area.set(Some(area));
+            if ctx.filtered_aliases.is_empty() && !ctx.config.projects.is_empty() {
+                render_no_match(frame, body, ctx);
+            }
         }
     }
 
@@ -1389,48 +1376,8 @@ impl NormalScreen {
             } else {
                 Color::default()
             };
-            // ── WR-03: THE ONE PLACE ROUND 9 ESCAPES AT THE CONSUMER ─────────
-            //
-            // Everywhere else in this round the escape lives at the PRODUCER:
-            // the value gets a `crate::text::Untrusted` field, and the compiler
-            // then names every site that draws it. That is not available here,
-            // and the reason is structural rather than a matter of effort.
-            //
-            // `ctx.status_message` is built by six `status_message = Some(..)`
-            // sites in `src/app.rs` (measured at the time this landed).
-            // `:943` builds `format!("Auto-registered: {}", alias)`, `:1218`
-            // `format!("Created project \"{}\"", alias)`, `:1870`
-            // `format!("Driving {alias} — run {run_id}")` and `:2007`
-            // `format!("Stopping {alias} — run {run_id}")`. Each of those is
-            // half a sentence THIS BUILD WROTE and half a registry key or run
-            // id it did not: **the trust boundary runs through the middle of a
-            // format string.** There is no field to give a carrier, because the
-            // thing that reaches this render is one already-composed `String`.
-            //
-            // Escaping at those producers would be wrong in two directions. It
-            // would escape the authored half too — `display_identity` is a
-            // no-op on ASCII, so that is harmless today and becomes wrong the
-            // moment a producer writes a non-ASCII sentence. And it would still
-            // miss a seventh producer, because `:2054` forwards whatever ANY
-            // screen handed to `ScreenAction::SetStatusMessage`, so the
-            // producer set is not closed and cannot be closed by inspection.
-            //
-            // WHAT THIS COSTS, stated so it is not inherited as a full closure.
-            // A seventh producer of `status_message` inherits this escape for
-            // free. A producer that puts a registry key somewhere OTHER than
-            // `status_message` does NOT — it gets whatever its own render site
-            // does. **Direction: under-protection, silent, outside this field.**
-            //
-            // WHAT WOULD REMOVE THE RESIDUAL: a `StatusMessage` type carrying
-            // its authored and untrusted halves separately, so the composition
-            // happens at the render and the carrier survives to it. That is the
-            // real answer and it is deliberately not built here (D-21-21,
-            // accepted debt). What would force it is a seventh producer, or a
-            // second untrusted value in this footer.
-            //
-            // Covered by `render_escape_guard`'s `NormalScreen` fixture state
-            // "dashboard with a status message", which was observed RED against
-            // this exact line before the escape landed.
+            // Escaped here and not where it is built: the message mixes our own words
+            // with values from projects, and any screen can set it.
             let line = Line::from(Span::styled(
                 crate::text::render_for_terminal(msg),
                 Style::default().fg(color),
@@ -1442,6 +1389,19 @@ impl NormalScreen {
     }
 }
 
+/// Say in the table's `body` that the filter matches nothing.
+fn render_no_match(frame: &mut Frame, body: Rect, ctx: &AppContext) {
+    const LEAD: &str = "No project matches ";
+    let filter = crate::text::render_for_terminal(&ctx.filter_text).to_string();
+    let room = usize::from(body.width).saturating_sub(LEAD.len());
+    let lines = vec![
+        Line::from(""),
+        Line::from(format!("{LEAD}{}", super::detail::fit_cells(&filter, room))),
+        Line::from("Press [Esc] to clear the filter"),
+    ];
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), body);
+}
+
 /// What a cell shows while the project state that fills it is still loading.
 const PENDING_GLYPH: &str = crate::ui::glyphs::MIDLINE_ELLIPSIS;
 
@@ -1450,11 +1410,15 @@ const PENDING_GLYPH: &str = crate::ui::glyphs::MIDLINE_ELLIPSIS;
 /// There is deliberately no constant for the default mode: it renders nothing.
 const SORT_INDICATOR: &str = "sort: attention";
 
-/// Build the dashboard summary row — the left half of the footer.
+/// Build the left half of the footer: a kept filter, the sort indicator, then the
+/// counts, so that what changes the list is the last thing a narrow row loses.
 ///
 /// Split out of [`render_normal_footer`] so the sort indicator is assertable on
 /// the spans themselves rather than only through a rendered buffer, where a
 /// missing indicator and a clipped one look identical.
+///
+/// Every count has the color of the rows it counts. The categories, the failed projects
+/// and the loading ones without a summary add up to the total.
 ///
 /// **Nothing here is derived from an agent's prose (D-13).** Every count comes
 /// from `project_status_category` over `ProjectState` (the aggregate of the root
@@ -1471,10 +1435,8 @@ const SORT_INDICATOR: &str = "sort: attention";
 /// assume (UI-SPEC Surface 7, mitigation 2). Do not add an `else` branch here.
 fn summary_spans(ctx: &AppContext) -> Vec<Span<'static>> {
     let all_count = ctx.config.projects.len();
-    let mut active = 0u32;
-    let mut blocked = 0u32;
-    let mut idle = 0u32;
-    let mut complete = 0u32;
+    let (mut active, mut blocked, mut idle, mut complete, mut unknown) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
 
     // A project without a full state counts as loading, and in the category of its
     // summary's status once that is there (quick 261222-ih3).
@@ -1501,81 +1463,138 @@ fn summary_spans(ctx: &AppContext) -> Vec<Span<'static>> {
             StatusCategory::Blocked => blocked += 1,
             StatusCategory::Idle => idle += 1,
             StatusCategory::Complete => complete += 1,
-            StatusCategory::Unknown => {}
+            StatusCategory::Unknown => unknown += 1,
         }
     }
 
-    let mut left_spans: Vec<Span> = vec![Span::raw(format!("{} projects ", all_count))];
-    if active > 0 {
-        left_spans.push(Span::styled(
-            format!("{} active ", active),
-            Style::default().fg(Color::Green),
+    let failed = ctx
+        .config
+        .projects
+        .keys()
+        .filter(|alias| ctx.load_phase(alias) == LoadPhase::Failed)
+        .count();
+
+    let accent = Style::default().fg(Color::Cyan);
+    let mut spans: Vec<Span> = Vec::new();
+    if !ctx.filter_text.is_empty() {
+        // Escaped before it is measured, so the cut counts what is drawn.
+        let shown = crate::text::render_for_terminal(&ctx.filter_text).to_string();
+        spans.push(Span::styled(
+            format!(
+                "filter: {} ({} of {all_count})",
+                super::detail::fit_cells(&shown, FILTER_CELLS),
+                ctx.filtered_aliases.len()
+            ),
+            accent,
         ));
-    }
-    if blocked > 0 {
-        left_spans.push(Span::styled(
-            format!("{} blocked ", blocked),
-            Style::default().fg(Color::Red),
-        ));
-    }
-    if idle > 0 {
-        left_spans.push(Span::styled(
-            format!("{} idle ", idle),
-            Style::default().fg(Color::DarkGray),
-        ));
-    }
-    if complete > 0 {
-        left_spans.push(Span::styled(
-            format!("{} done ", complete),
-            Style::default().fg(Color::Cyan),
-        ));
-    }
-    if loading > 0 {
-        left_spans.push(Span::styled(
-            format!("{} loading ", loading),
-            Style::default().fg(Color::DarkGray),
-        ));
+        spans.push(Span::raw("  "));
     }
     if ctx.sort_mode == SortMode::AttentionFirst {
-        left_spans.push(Span::styled(
-            SORT_INDICATOR,
-            Style::default().fg(Color::Cyan),
-        ));
+        spans.push(Span::styled(SORT_INDICATOR, accent));
+        spans.push(Span::raw("  "));
     }
-
-    left_spans
+    spans.push(Span::raw(format!("{all_count} projects ")));
+    let of = |category| category_color(&category);
+    for (count, word, color) in [
+        (active, "active", of(StatusCategory::Active)),
+        (blocked, "blocked", of(StatusCategory::Blocked)),
+        (idle, "idle", of(StatusCategory::Idle)),
+        (complete, "done", of(StatusCategory::Complete)),
+        (unknown, "unknown", of(StatusCategory::Unknown)),
+        (failed, "failed", Color::Red),
+        (loading, "loading", Color::DarkGray),
+    ] {
+        if count > 0 {
+            spans.push(Span::styled(
+                format!("{count} {word} "),
+                Style::default().fg(color),
+            ));
+        }
+    }
+    spans
 }
 
-fn render_normal_footer(frame: &mut Frame, area: Rect, ctx: &AppContext) {
-    let left_spans = summary_spans(ctx);
+/// The cells of the filter text in the footer.
+const FILTER_CELLS: usize = 20;
 
+/// The dashboard's key hints in drawing order. When the row is too narrow the hint with
+/// the lowest number goes first; `None` always stays.
+const KEY_HINTS: [(&str, &str, Option<u8>); 7] = [
+    ("[/]", "search", Some(4)),
+    ("[Tab]", "session", Some(3)),
+    ("[?]", "help", None),
+    ("[a]", "dd", Some(2)),
+    ("[c]", "reate", Some(1)),
+    ("[d]", "el", Some(0)),
+    ("[q]", "uit", None),
+];
+
+/// The hints left after the `dropped` least needed ones.
+fn key_hint_spans(dropped: u8) -> Vec<Span<'static>> {
     let bold = Style::default().add_modifier(Modifier::BOLD);
-    let right_spans = vec![
-        Span::styled("[/]", bold),
-        Span::raw("search  "),
-        Span::styled("[Tab]", bold),
-        Span::raw("session  "),
-        Span::styled("[?]", bold),
-        Span::raw("help  "),
-        Span::styled("[a]", bold),
-        Span::raw("dd  "),
-        Span::styled("[c]", bold),
-        Span::raw("reate  "),
-        Span::styled("[d]", bold),
-        Span::raw("el  "),
-        Span::styled("[q]", bold),
-        Span::raw("uit"),
-    ];
-    let right_len: u16 = right_spans.iter().map(|s| s.width() as u16).sum();
+    let mut spans = Vec::new();
+    for (key, rest, rank) in KEY_HINTS {
+        if rank.is_some_and(|rank| rank < dropped) {
+            continue;
+        }
+        if !spans.is_empty() {
+            spans.push(Span::raw("  "));
+        }
+        spans.push(Span::styled(key, bold));
+        spans.push(Span::raw(rest));
+    }
+    spans
+}
 
-    let footer_chunks =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(right_len + 1)]).split(area);
+fn cells(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(Span::width).sum()
+}
 
-    let left = Paragraph::new(Line::from(left_spans));
-    let right = Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right);
+/// `spans` in at most `room` cells: whole spans leave from the end, with `…` in their
+/// place. A first span that is wider than the room is cut instead.
+fn fit_spans(mut spans: Vec<Span<'static>>, room: usize) -> Vec<Span<'static>> {
+    if cells(&spans) <= room {
+        return spans;
+    }
+    while spans.len() > 1 && cells(&spans) >= room {
+        spans.pop();
+    }
+    if cells(&spans) >= room {
+        if let Some(first) = spans.first_mut() {
+            *first = Span::styled(super::detail::fit_cells(&first.content, room), first.style);
+        }
+    } else {
+        spans.push(Span::raw("\u{2026}"));
+    }
+    spans
+}
 
-    frame.render_widget(left, footer_chunks[0]);
-    frame.render_widget(right, footer_chunks[1]);
+/// The footer without a message: the summary gets its width first and the key hints the
+/// rest.
+fn render_normal_footer(frame: &mut Frame, area: Rect, ctx: &AppContext) {
+    let width = usize::from(area.width);
+    let left = summary_spans(ctx);
+    let needed = cells(&left) + 1;
+    let most = KEY_HINTS
+        .iter()
+        .filter(|(_, _, rank)| rank.is_some())
+        .count() as u8;
+    let right = (0..most)
+        .map(key_hint_spans)
+        .find(|hints| needed + cells(hints) <= width)
+        .unwrap_or_else(|| key_hint_spans(most));
+    let left = fit_spans(left, width.saturating_sub(cells(&right) + 1));
+
+    frame.render_widget(Paragraph::new(Line::from(left)), area);
+    let hints = u16::try_from(cells(&right))
+        .unwrap_or(u16::MAX)
+        .min(area.width);
+    let right_area = Rect {
+        x: area.right() - hints,
+        width: hints,
+        ..area
+    };
+    frame.render_widget(Paragraph::new(Line::from(right)), right_area);
 }
 
 fn render_search_footer(frame: &mut Frame, area: Rect, ctx: &AppContext) {
@@ -1650,12 +1669,12 @@ mod tests {
     use crate::state_reader::owner_items::OwnerDigest;
     use crate::state_reader::{parse_project_state, ProjectState};
     use crate::ui::screens::driver_run::LauncherMarker;
-    use std::collections::HashMap;
+    use crate::ui::screens::tests::ctx_with_aliases;
     use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
 
-    /// The five badges, as `(glyph, color, modifier)` expectations.
+    /// The badges, as `(glyph, color, modifier)` expectations.
     ///
     /// Spelled out here rather than reusing the production constants for the
     /// glyph *and* the colour together: an assertion built entirely from the
@@ -1779,77 +1798,6 @@ mod tests {
     };
     const LAUNCHER_BADGES: [AliasBadge; 3] = [CRASHED_BADGE, STALE_BADGE, UNKNOWN_BADGE];
 
-    /// An `AppContext` with `aliases` registered, default state, nothing driven.
-    ///
-    /// The sixth full-field `AppContext` construction in the tree. It lives here
-    /// rather than being borrowed from `screens::tests` because that module is a
-    /// sibling of this one, not an ancestor, so its private fixture is
-    /// unreachable — and because the behaviour under test (badges, the `s`
-    /// toggle, the dashboard's filter wiring) is this screen's.
-    fn ctx_with_aliases(aliases: &[&str]) -> AppContext {
-        use crate::change_tracker::ChangeTracker;
-        use crate::config::{Config, RegisteredProject};
-        use ratatui::widgets::TableState;
-
-        let mut config = Config::new();
-        for alias in aliases {
-            config.projects.insert(
-                (*alias).to_string(),
-                RegisteredProject {
-                    path: PathBuf::from("/nonexistent").join(alias),
-                    added: "2026-07-29".to_string(),
-                    driver_opt_in: None,
-                    extra: Default::default(),
-                },
-            );
-        }
-
-        let mut ctx = AppContext {
-            config,
-            config_path: PathBuf::from("/nonexistent/config.json"),
-            project_states: aliases
-                .iter()
-                .map(|a| ((*a).to_string(), ProjectState::default()))
-                .collect(),
-            table_state: TableState::default(),
-            filtered_aliases: Vec::new(),
-            filter_text: String::new(),
-            change_tracker: ChangeTracker::new(),
-            detail_sub_view_per_project: HashMap::new(),
-            view_cache: HashMap::new(),
-            status_message: None,
-            error_message: None,
-            event_tx: None,
-            reparse_dispatches: 0,
-            owner_digests: HashMap::new(),
-            owner_digest_failed: Default::default(),
-            owner_ack_busy: Default::default(),
-            owner_copy_busy: false,
-            inbox_view: Default::default(),
-            settle_pending: Default::default(),
-            agent_views: HashMap::new(),
-            agents_scan_in_flight: false,
-            sort_mode: crate::ui::screens::SortMode::default(),
-            watcher: None,
-            last_refresh: HashMap::new(),
-            loads: Default::default(),
-            detail_scroll_offset: 0,
-            suggestion_index: 0,
-            input_buffer: String::new(),
-            needs_redraw: false,
-            active_sessions: Vec::new(),
-            session_locations: Default::default(),
-            archive_cache: crate::archive::ArchiveCache::default(),
-            // Fixtures default the experimental flag ON, so every driver test
-            // written before 260917-fko keeps asserting what it always did;
-            // the flag-off tests call `with_experimental(false)`.
-            experimental: true,
-            background: Default::default(),
-        };
-        ctx.recompute_filtered_aliases();
-        ctx
-    }
-
     /// Mark `alias` as being driven right now by a live launcher run: its dashboard
     /// marker is `Driven` and holds the run lock.
     fn drive(ctx: &mut AppContext, alias: &str) {
@@ -1914,7 +1862,9 @@ mod tests {
         let planning = td.path().join(".planning");
         fs::create_dir_all(&planning).unwrap();
         for (rel, content) in files {
-            fs::write(planning.join(rel), content).unwrap();
+            let path = planning.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
         }
         td
     }
@@ -1950,7 +1900,7 @@ mod tests {
         );
 
         // On the live dashboard the needs-human predicate counts `paused` among
-        // its four sources (D-14), so the same project renders the *rank 2* red
+        // its four sources (D-14), so the same project renders the red
         // flag — the stronger "waiting on you" signal OBS-02 asks for. Asserted
         // here so the supersession is a stated behaviour, not a surprise.
         assert!(crate::ui::screens::needs_human(&state, false));
@@ -2092,7 +2042,7 @@ mod tests {
         assert!(alias_badge(BadgeInputs::default()).is_none());
     }
 
-    // --- OBS-02 / D-24: the five-rank badge table ------------------------
+    // --- OBS-02 / D-24: the badge table ------------------------
 
     #[test]
     fn each_badge_rank_selects_its_own_glyph_in_isolation() {
@@ -2147,8 +2097,8 @@ mod tests {
 
     #[test]
     fn the_driven_badge_outranks_every_other_condition() {
-        // D-24's top rank exists because the user must never be unsure whether
-        // something is driving their repo. Every lower condition set at once
+        // The user must never be unsure whether something is driving his repo. Every
+        // lower condition set at once
         // must still yield exactly the driven badge.
         assert_eq!(
             alias_badge(BadgeInputs {
@@ -2157,7 +2107,7 @@ mod tests {
                 ..Default::default()
             }),
             Some(DRIVEN_BADGE),
-            "ranks 1 and 3 together must yield rank 1"
+            "driven outranks paused"
         );
         assert_eq!(
             alias_badge(BadgeInputs {
@@ -2168,14 +2118,13 @@ mod tests {
                 launcher: Some(MarkerClass::Driven),
             }),
             Some(DRIVEN_BADGE),
-            "every condition at once must still yield rank 1"
+            "driven outranks every condition below it at once"
         );
     }
 
     #[test]
     fn the_needs_human_badge_outranks_an_active_session() {
-        // Ranks 2 and 5 together yield rank 2 only: a project waiting on the
-        // user must not be reported as merely "has a session open".
+        // A project waiting on the user (rank 4) must not be reported as merely "has a session open".
         assert_eq!(
             alias_badge(BadgeInputs {
                 needs_human: true,
@@ -2332,7 +2281,7 @@ mod tests {
     #[test]
     fn every_badge_shape_is_distinct_so_no_meaning_rides_on_colour_alone() {
         // A monochrome terminal, or a colour-blind reader, must still be able to
-        // tell the five ranks apart (UI-SPEC `## Colour`).
+        // tell the badges apart (UI-SPEC `## Colour`).
         let mut glyphs: Vec<&str> = ALL_BADGES.iter().map(|b| b.glyph).collect();
         glyphs.sort_unstable();
         let distinct = glyphs.len();
@@ -2348,14 +2297,13 @@ mod tests {
         colors.dedup();
         assert_eq!(colors.len(), distinct_colors, "two badges share a colour");
 
-        // Only the two new badges carry BOLD, which is what lifts them above the
-        // three shipped badges without needing a second cell.
+        // BOLD lifts these two above the other three without needing a second cell.
         assert!(DRIVEN_BADGE.modifier.contains(Modifier::BOLD));
         assert!(NEEDS_HUMAN_BADGE.modifier.contains(Modifier::BOLD));
         for badge in [PAUSE_BADGE, ASYNC_BADGE, SESSION_BADGE] {
             assert!(
                 !badge.modifier.contains(Modifier::BOLD),
-                "{badge:?} must not compete with the two new ranks"
+                "{badge:?} must not compete with the bold badges"
             );
         }
     }
@@ -2602,75 +2550,64 @@ mod tests {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    /// Collect the (letter, color) pairs of the stage spans, located by content
-    /// rather than by index so separator spans cannot shift the assertion.
+    /// The `(text, color)` pairs of the stage spans, without the gaps between them.
     fn stage_colors(line: &Line<'_>) -> Vec<(String, Option<Color>)> {
         line.spans
             .iter()
-            .filter(|s| matches!(s.content.as_ref(), "D" | "R" | "P" | "E" | "V"))
+            .filter(|s| !s.content.trim().is_empty())
             .map(|s| (s.content.to_string(), s.style.fg))
             .collect()
     }
 
+    /// Every state has its own text at the same width, so a capture without color still
+    /// tells a finished phase from one that is not started.
     #[test]
-    fn test_compact_pipeline_has_no_leading_blank() {
-        for status in ALL_DISK_STATUSES {
-            let text = rendered(&compact_pipeline(&status));
-            // Assert on the first *char*, not a byte index, so a multi-byte
-            // glyph elsewhere in the row cannot invalidate the check.
-            let first = text.chars().next().expect("pipeline cell is never empty");
-            assert_eq!(first, 'D', "status {:?} rendered {:?}", status, text);
-            assert!(
-                !first.is_whitespace(),
-                "status {:?} rendered a leading blank: {:?}",
-                status,
-                text
-            );
+    fn every_stage_state_has_its_own_text_and_its_colors() {
+        let (green, yellow, gray) = (Color::Green, Color::Yellow, Color::DarkGray);
+        let expected = [
+            (
+                "\u{2219}  \u{2219}  \u{2219}  \u{2219}  \u{2219}",
+                [gray; 5],
+            ),
+            (
+                "d  \u{2219}  \u{2219}  \u{2219}  \u{2219}",
+                [yellow, gray, gray, gray, gray],
+            ),
+            (
+                "D  r  \u{2219}  \u{2219}  \u{2219}",
+                [green, yellow, gray, gray, gray],
+            ),
+            (
+                "D  R  p  \u{2219}  \u{2219}",
+                [green, green, yellow, gray, gray],
+            ),
+            ("D  R  P  e  \u{2219}", [green, green, green, yellow, gray]),
+            ("D  R  P  E  \u{2219}", [green, green, green, green, gray]),
+            ("D  R  P  E  v", [green, green, green, green, yellow]),
+            ("D  R  P  E  V", [green; 5]),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (status, (text, colors)) in ALL_DISK_STATUSES.iter().zip(expected) {
+            let line = compact_pipeline(status);
+            assert_eq!(rendered(&line), text, "{status:?}");
+            assert_eq!(line.width(), usize::from(STATUS_COLUMN_MIN_CELLS));
+            let drawn: Vec<Option<Color>> =
+                stage_colors(&line).into_iter().map(|(_, fg)| fg).collect();
+            assert_eq!(drawn, colors.map(Some), "{status:?}");
+            assert!(seen.insert(text), "{status:?} looks like another state");
         }
-    }
-
-    #[test]
-    fn test_compact_pipeline_exact_cells_and_width() {
-        for status in ALL_DISK_STATUSES {
-            let line = compact_pipeline(&status);
-            let text = rendered(&line);
-            assert_eq!(text, "D  R  P  E  V", "status {:?}", status);
-            assert_eq!(line.width(), 13, "status {:?}", status);
-            assert_eq!(text.chars().next_back(), Some('V'), "status {:?}", status);
-        }
-    }
-
-    #[test]
-    fn test_compact_pipeline_stage_colors_preserved() {
-        // Planned: D, R, P reached (Green); E is next up (Yellow); V not started.
-        let line = compact_pipeline(&DiskStatus::Planned);
-        assert_eq!(
-            stage_colors(&line),
-            vec![
-                ("D".to_string(), Some(Color::Green)),
-                ("R".to_string(), Some(Color::Green)),
-                ("P".to_string(), Some(Color::Green)),
-                ("E".to_string(), Some(Color::Yellow)),
-                ("V".to_string(), Some(Color::DarkGray)),
-            ]
-        );
     }
 
     #[test]
     fn test_compact_pipeline_executed_lights_v_as_next_up() {
-        // The state this whole vocabulary change exists for: implementation is
-        // done, verification is not. `E` must read as reached and `V` as the
-        // next step — never as reached, which is what `Complete` claimed before
-        // `Executed` existed.
+        // Implementation is done, verification is not: `E` reads as reached and `V` as
+        // the next step, never as reached.
         let line = compact_pipeline(&DiskStatus::Executed);
         assert_eq!(
-            stage_colors(&line),
-            vec![
-                ("D".to_string(), Some(Color::Green)),
-                ("R".to_string(), Some(Color::Green)),
-                ("P".to_string(), Some(Color::Green)),
+            stage_colors(&line)[3..],
+            [
                 ("E".to_string(), Some(Color::Green)),
-                ("V".to_string(), Some(Color::Yellow)),
+                ("v".to_string(), Some(Color::Yellow)),
             ],
             "an executed phase renders V green only if `prev_status` was left \
              pointing at Partial — which would also mean the dashboard shows a \
@@ -2678,22 +2615,40 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_compact_pipeline_no_workflow_data_still_renders_five_stages() {
-        // A project with no workflow data on disk never yields a short cell.
-        let none = compact_pipeline(&DiskStatus::NoDirectory);
-        assert_eq!(rendered(&none), "D  R  P  E  V");
-        assert!(stage_colors(&none)
-            .iter()
-            .all(|(_, fg)| *fg == Some(Color::DarkGray)));
+    /// A project with phases 4 to 6 where phase 4 is planned and phase 6 discussed, and
+    /// STATE.md names `current`.
+    fn state_ahead_of_disk(current: &str) -> ProjectState {
+        let state_md = format!("---\nstatus: executing\ncurrent_phase: {current}\n---\n");
+        let td = make_planning(&[
+            ("STATE.md", state_md.as_str()),
+            (
+                "ROADMAP.md",
+                "# Roadmap\n\n- [ ] **Phase 4: Four** - a\n- [ ] **Phase 5: Five** - b\n\
+                 - [ ] **Phase 6: Six** - c\n",
+            ),
+            ("phases/04-four/04-01-PLAN.md", "# Plan\n"),
+            ("phases/06-six/06-CONTEXT.md", "# Context\n"),
+        ]);
+        parse_project_state(&td.path().join(".planning"))
+    }
 
-        let empty = compact_pipeline(&DiskStatus::Empty);
-        assert_eq!(rendered(&empty), "D  R  P  E  V");
-        let empty_colors = stage_colors(&empty);
-        assert_eq!(empty_colors[0], ("D".to_string(), Some(Color::Yellow)));
-        assert!(empty_colors[1..]
-            .iter()
-            .all(|(_, fg)| *fg == Some(Color::DarkGray)));
+    #[test]
+    fn the_status_cell_is_about_the_phase_the_row_names() {
+        for (current, label, letters) in [
+            ("6", "P6: Six", "D  r  \u{2219}  \u{2219}  \u{2219}"),
+            // Not on the roadmap: nothing is known about it but the frontier.
+            ("9", "P9:", "D  R  P  e  \u{2219}"),
+        ] {
+            let mut ctx = ctx_with_aliases(&["orbit"]);
+            ctx.project_states
+                .insert("orbit".to_string(), state_ahead_of_disk(current));
+            for width in [80, 120] {
+                let rows = render_dashboard_cells(&ctx, width, 12);
+                let row = row_with(&rows, "orbit");
+                assert!(find_in_row(row, label).is_some(), "{width}: {row:?}");
+                assert!(find_in_row(row, letters).is_some(), "{width}: {row:?}");
+            }
+        }
     }
 
     // --- UIFIX-02: rendered-frame regression (gap closure, 14-04) ----------
@@ -4758,6 +4713,196 @@ mod tests {
         assert_eq!(ctx.filter_text, "");
         assert_eq!(ctx.filtered_aliases, ["alpha", "beta"]);
         assert_eq!(ctx.table_state.selected(), Some(0));
+    }
+
+    fn type_text(screen: &mut NormalScreen, ctx: &mut AppContext, text: &str) {
+        for c in text.chars() {
+            press(screen, ctx, KeyCode::Char(c));
+        }
+    }
+
+    /// The drawn rows as text, borders included.
+    fn drawn_at(ctx: &AppContext, width: u16, height: u16) -> Vec<String> {
+        rendered_text(&render_dashboard_cells(ctx, width, height))
+    }
+
+    #[test]
+    fn esc_in_the_search_keeps_the_selected_project() {
+        let mut ctx = ctx_with_aliases(&["alpha", "bravo", "charlie"]);
+        let mut screen = NormalScreen::new();
+        ctx.table_state.select(Some(2));
+        press(&mut screen, &mut ctx, KeyCode::Char('/'));
+        press(&mut screen, &mut ctx, KeyCode::Esc);
+        assert!(!screen.searching);
+        assert_eq!(ctx.selected_alias().as_deref(), Some("charlie"));
+
+        press(&mut screen, &mut ctx, KeyCode::Char('/'));
+        type_text(&mut screen, &mut ctx, "brav");
+        assert_eq!(ctx.selected_alias().as_deref(), Some("bravo"));
+        press(&mut screen, &mut ctx, KeyCode::Esc);
+        assert_eq!(ctx.filtered_aliases.len(), 3);
+        assert_eq!(ctx.selected_alias().as_deref(), Some("bravo"));
+    }
+
+    #[test]
+    fn a_kept_filter_is_named_in_the_footer_and_esc_clears_it() {
+        let mut ctx = ctx_with_aliases(&["alpha", "bravo", "charlie"]);
+        let mut screen = NormalScreen::new();
+        search(&mut screen, &mut ctx, "charl");
+        let rows = drawn_at(&ctx, 80, 12);
+        assert!(rows[11].starts_with("filter: charl (1 of 3)"), "{rows:#?}");
+        assert!(!rows.join("").contains("No project matches"), "{rows:#?}");
+
+        press(&mut screen, &mut ctx, KeyCode::Esc);
+        assert_eq!(ctx.filter_text, "");
+        assert_eq!(ctx.filtered_aliases.len(), 3);
+        assert_eq!(ctx.selected_alias().as_deref(), Some("charlie"));
+        assert!(!drawn_at(&ctx, 80, 12)[11].contains("filter"));
+
+        // Without a filter Esc does nothing.
+        ctx.needs_redraw = false;
+        let action = screen.handle_key(KeyCode::Esc, KeyModifiers::NONE, &mut ctx);
+        assert!(matches!(action, ScreenAction::None));
+        assert!(!ctx.needs_redraw);
+    }
+
+    #[test]
+    fn a_filter_without_a_match_says_so() {
+        let mut ctx = ctx_with_aliases(&["alpha", "bravo"]);
+        let mut screen = NormalScreen::new();
+        press(&mut screen, &mut ctx, KeyCode::Char('/'));
+        type_text(&mut screen, &mut ctx, "zz");
+        let typing = mouse_render(&screen, &ctx, 80, 12).join("\n");
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        let kept = mouse_render(&screen, &ctx, 80, 12).join("\n");
+        for text in [&typing, &kept] {
+            assert!(text.contains("No project matches zz"), "{text}");
+            assert!(text.contains("[Esc]"), "{text}");
+        }
+        assert!(kept.contains("filter: zz (0 of 2)"), "{kept}");
+        press(&mut screen, &mut ctx, KeyCode::Esc);
+        assert_eq!(ctx.filtered_aliases.len(), 2);
+        assert!(ctx.selected_alias().is_some());
+
+        // Nothing registered is not a filter that matches nothing.
+        let mut empty = ctx_with_aliases(&[]);
+        press(&mut screen, &mut empty, KeyCode::Char('/'));
+        type_text(&mut screen, &mut empty, "zz");
+        let text = mouse_render(&screen, &empty, 80, 12).join("\n");
+        assert!(!text.contains("No project matches"), "{text}");
+    }
+
+    #[test]
+    fn a_long_or_hostile_filter_is_escaped_and_cut_in_the_footer() {
+        let mut ctx = ctx_with_aliases(&["alpha"]);
+        ctx.filter_text = format!("\u{1b}[31m\u{202e}{}", "x".repeat(60));
+        ctx.recompute_filtered_aliases();
+        let rows = drawn_at(&ctx, 100, 12);
+        let text = rows.join("\n");
+        assert!(!text.contains('\u{1b}') && !text.contains('\u{202e}'));
+        let shown = rows[11]
+            .strip_prefix("filter: ")
+            .and_then(|rest| rest.split(" (0 of 1)").next())
+            .expect("the filter");
+        assert_eq!(Span::raw(shown).width(), 20, "{shown:?}");
+        assert!(shown.ends_with('\u{2026}'), "{shown:?}");
+    }
+
+    /// 15 projects: 5 active, 3 blocked, 2 idle and 5 done.
+    fn footer_fleet() -> AppContext {
+        let names: Vec<String> = (0..15).map(|n| format!("proj-{n:02}")).collect();
+        let mut ctx = ctx_with_aliases(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        for (n, name) in names.iter().enumerate() {
+            ctx.project_states.get_mut(name).unwrap().status = match n {
+                0..5 => "executing",
+                5..8 => "blocked",
+                8..10 => "ready to plan",
+                _ => "complete",
+            }
+            .to_string();
+        }
+        ctx
+    }
+
+    #[test]
+    fn the_footer_shows_the_sort_the_filter_and_the_help_at_every_width() {
+        let mut ctx = footer_fleet();
+        ctx.sort_mode = SortMode::AttentionFirst;
+        let footer = |ctx: &AppContext, width| drawn_at(ctx, width, 24).pop().unwrap();
+        for filter in ["", "proj"] {
+            ctx.filter_text = filter.to_string();
+            ctx.recompute_filtered_aliases();
+            for width in [80, 100, 160] {
+                let row = footer(&ctx, width);
+                for part in ["sort: attention", "[?]help", "[q]uit"] {
+                    assert!(row.contains(part), "{width} {filter:?}: {row}");
+                }
+                assert_eq!(
+                    row.starts_with("filter: proj (15 of 15)"),
+                    !filter.is_empty(),
+                    "{width}: {row}"
+                );
+            }
+        }
+        ctx.filter_text.clear();
+        ctx.recompute_filtered_aliases();
+        let row = footer(&ctx, 100);
+        for part in ["15 projects", "5 active", "3 blocked", "2 idle", "5 done"] {
+            assert!(row.contains(part), "{row}");
+        }
+        assert!(
+            footer(&ctx, 160)
+                .ends_with("[/]search  [Tab]session  [?]help  [a]dd  [c]reate  [d]el  [q]uit"),
+            "a wide terminal keeps every key"
+        );
+        // The keys go one by one, the least needed first.
+        assert!(
+            footer(&ctx, 115).contains("[a]dd  [q]uit"),
+            "{}",
+            footer(&ctx, 115)
+        );
+        // What does not fit even then is left out whole, with a mark.
+        let narrow = footer(&ctx, 50);
+        assert!(
+            narrow.starts_with("sort: attention  15 projects \u{2026}"),
+            "{narrow}"
+        );
+        assert!(narrow.ends_with("[?]help  [q]uit"), "{narrow}");
+    }
+
+    #[test]
+    fn the_footer_counts_have_the_colors_of_their_rows_and_add_up() {
+        let mut ctx = footer_fleet();
+        for alias in ["proj-03", "proj-04"] {
+            ctx.project_states.get_mut(alias).unwrap().status = "whatever".to_string();
+        }
+        ctx.project_states.remove("proj-00");
+        ctx.loads.failed.insert("proj-00".to_string());
+        for alias in ["proj-01", "proj-02"] {
+            ctx.project_states.remove(alias);
+            ctx.loads.pending.insert(alias.to_string());
+        }
+        ctx.project_states.get_mut("proj-05").unwrap().status = "executing".to_string();
+        let spans = summary_spans(&ctx);
+        let mut sum = 0;
+        for (word, number, color) in [
+            ("active", 1, category_color(&StatusCategory::Active)),
+            ("blocked", 2, category_color(&StatusCategory::Blocked)),
+            ("idle", 2, category_color(&StatusCategory::Idle)),
+            ("done", 5, category_color(&StatusCategory::Complete)),
+            ("unknown", 2, category_color(&StatusCategory::Unknown)),
+            ("failed", 1, Color::Red),
+            ("loading", 2, Color::DarkGray),
+        ] {
+            let span = spans
+                .iter()
+                .find(|span| span.content.contains(word))
+                .unwrap_or_else(|| panic!("no {word}: {:?}", spans_text(&spans)));
+            assert_eq!(span.content.trim(), format!("{number} {word}"));
+            assert_eq!(span.style.fg, Some(color), "{word}");
+            sum += number;
+        }
+        assert_eq!(sum, ctx.config.projects.len());
     }
 
     #[test]

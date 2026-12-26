@@ -1260,8 +1260,9 @@ pub fn parse_project_state_with(
         // threshold and the ROADMAP checkbox that stands in for a missing directory live
         // in `phase_is_done`.
         //
-        // Implementation, not verification: the dashboard draws this phase's D-R-P-E-V
-        // cell beside STATE.md's `current_phase`, which GSD advances on execution. The
+        // Implementation, not verification: GSD advances STATE.md's `current_phase` on
+        // execution. The dashboard draws the stages of the phase its label names and
+        // falls back to this one when the roadmap does not know that phase. The
         // needs-human badge and the driver's gates read the verification from the
         // per-phase inference.
         if current_phase_inference.is_none()

@@ -359,7 +359,8 @@ fn row(key: &str, description: &str) -> Line<'static> {
 /// dashboard does not paint then. With the flag on, the Driver
 /// section's heading carries the EXPERIMENTAL marker (D3).
 pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = vec![
+    let mut lines: Vec<Line<'static>> =
+        vec![
         heading("Keybindings"),
         Line::from(""),
         row("j / Down", "Move down"),
@@ -370,7 +371,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         // to any other row in this body: the whole-row assertions below cannot
         // tell two identical rows apart, which the `o` rows' comment records.
         row("b", "Open project detail on the backlog tab"),
-        row("/", "Filter projects"),
+        row("/", "Filter projects: Enter keeps the filter, Esc clears it"),
         row("s", SORT_ROW),
         row(
             "i",
@@ -618,7 +619,7 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
             ),
             row(
                 "T",
-                "One-off runs: j/k select, Enter details; m merge, p push, D discard, x stop (TERM, then KILL), X kill now, z pause, u resume (b from its branch, M merge master first), e SUMMARY, d merge diff (o: full diff in $EDITOR)",
+                "One-off runs: j/k select, Enter details; m merge, p push, D discard, x stop (TERM, then KILL), X kill now, z pause, u resume (b from its branch, M merge checkout's branch first), e SUMMARY, d merge diff (o: full diff in $EDITOR)",
             ),
             row(
                 "v",
@@ -723,6 +724,16 @@ pub(super) fn help_lines(experimental: bool) -> Vec<Line<'static>> {
         row("", "decision?       the text reads like a ruling"),
         row("", "looks resolved  the text says it is fixed"),
         row("Esc / q", "Back to the dashboard (the dashboard selection is unchanged)"),
+        Line::from(""),
+        heading("Status Column"),
+        Line::from(""),
+        row(
+            "D R P E V",
+            &format!(
+                "Discuss, Research, Plan, Execute, Verify of the phase the row names: capital = reached, small = next, {} = later",
+                crate::ui::glyphs::BULLET_OPERATOR
+            ),
+        ),
         Line::from(""),
         // ── The badge legend. Glyph plus text label on every row, so nothing
         // is carried by color alone.
@@ -1010,9 +1021,10 @@ impl HelpKey {
 
 /// The headings whose rows never name a key: their first column holds filter
 /// syntax, a counter label or a glyph. Every other heading is a key section.
-const NON_KEY_SECTIONS: [&str; 6] = [
+const NON_KEY_SECTIONS: [&str; 7] = [
     "Filter Syntax",
     "Owner Work",
+    "Status Column",
     "Dashboard Badges",
     "Work State",
     "Driver Run States",
@@ -1791,6 +1803,19 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn the_status_column_section_explains_the_stage_letters() {
+        for experimental in [true, false] {
+            let text = body_with(experimental);
+            let mut rows = text.lines().skip_while(|line| *line != "Status Column");
+            let row = rows.nth(2).expect("the stage row");
+            assert!(row.starts_with("  D R P E V "), "{row}");
+            for part in ["capital = reached", "small = next", "\u{2219} = later"] {
+                assert!(row.contains(part), "{row}");
+            }
+        }
+    }
+
     /// A paused project and one that waits on an external job show the
     /// needs-a-human badge, so the legend names both causes there and has no row
     /// for a badge the dashboard never paints.
@@ -2196,7 +2221,7 @@ mod tests {
             ),
             (
                 "T",
-                "One-off runs: j/k select, Enter details; m merge, p push, D discard, x stop (TERM, then KILL), X kill now, z pause, u resume (b from its branch, M merge master first), e SUMMARY, d merge diff (o: full diff in $EDITOR)",
+                "One-off runs: j/k select, Enter details; m merge, p push, D discard, x stop (TERM, then KILL), X kill now, z pause, u resume (b from its branch, M merge checkout's branch first), e SUMMARY, d merge diff (o: full diff in $EDITOR)",
             ),
             (
                 "v",

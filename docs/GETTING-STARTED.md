@@ -166,7 +166,7 @@ keystrokes:
   (it does not cycle tabs)
 - On the Phases tab, `→` or `Enter` focuses the **Waves pane** (see below);
   `←` / `Esc` go back to the phase list
-- `/` — filter projects
+- `/` — filter projects: `Enter` keeps the filter, `Esc` clears it
 - `c` — create a new project (name, path, confirm)
 - The mouse works too: click a tab, a sub-tab or a row on any tab, double-click
   a row to open it (the same as `Enter`; on a Roadmap milestone band it folds

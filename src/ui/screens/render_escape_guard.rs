@@ -2053,6 +2053,12 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             let mut filtering = probe_ctx(identity);
             filtering.filter_text = identity.to_string();
             filtering.recompute_filtered_aliases();
+            let mut kept_filter = probe_ctx(identity);
+            kept_filter.filter_text = identity.to_string();
+            kept_filter.recompute_filtered_aliases();
+            let mut no_match = probe_ctx(identity);
+            no_match.filter_text = format!("{identity} matches nothing");
+            no_match.recompute_filtered_aliases();
             // OWN-11: a hostile digest behind the hostile alias. At 200x60 the
             // `You` column and the summary row both draw.
             let mut with_owner = probe_ctx(identity);
@@ -2093,12 +2099,20 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                     with_status,
                     Box::new(super::normal::NormalScreen::new()),
                 ),
+                one_state(
+                    "dashboard with a kept filter",
+                    kept_filter,
+                    Box::new(super::normal::NormalScreen::new()),
+                ),
+                one_state(
+                    "dashboard with a filter that matches nothing",
+                    no_match,
+                    Box::new(super::normal::NormalScreen::new()),
+                ),
                 // `searching: true` is not decoration. `render_footer`
                 // dispatches on that field, so a state that sets `filter_text`
-                // without it renders the NORMAL footer and never looks at the
-                // filter at all — the assertion would have passed by silence.
-                // It did, until this line was added; the search footer was
-                // drawing `ctx.filter_text` raw the whole time.
+                // without it draws the filter as the normal footer does and
+                // never reaches the search footer.
                 one_state(
                     "dashboard with filter footer",
                     filtering,
@@ -4314,8 +4328,8 @@ mod tests {
     /// `status_message` — so the branch is asserted rather than assumed.
     ///
     /// [`STATUS_BRANCH_TOKEN`] is drawn by nothing else on this screen: the
-    /// alternative branch, `render_normal_footer`, paints counts, a sort
-    /// indicator and keybinding hints.
+    /// alternative branch, `render_normal_footer`, paints a kept filter, counts, a
+    /// sort indicator and keybinding hints.
     ///
     /// **The `searching: true` direction is asserted too**, because a token that
     /// arrives under BOTH branches would prove nothing. With `searching` set,
@@ -4361,6 +4375,26 @@ mod tests {
              branch and the assertion above proves nothing about which branch \
              ran. Find a token only `render_footer`'s status arm can produce."
         );
+    }
+
+    /// The two states with a kept filter draw it: the clean text is on the footer row,
+    /// and the empty result names it in the table.
+    #[test]
+    fn the_kept_filter_states_reach_the_footer_and_the_empty_result() {
+        let clean = clean_identity();
+        let build = fixture_for("NormalScreen").expect("a fixture");
+        for (label, matches) in [
+            ("dashboard with a kept filter", true),
+            ("dashboard with a filter that matches nothing", false),
+        ] {
+            let state = build(&clean)
+                .into_iter()
+                .find(|state| state.label == label)
+                .expect("the state");
+            let text = render_to_text(state.screen.as_ref(), &state.ctx);
+            assert!(text.contains("filter: "), "{label}:\n{text}");
+            assert_eq!(text.contains("No project matches "), !matches, "{text}");
+        }
     }
 
     /// The probe states with an error draw it: the token is there with the error and
