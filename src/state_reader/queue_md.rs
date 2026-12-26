@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use super::disk_status::read_document;
 use super::gsd_install::{install_candidates, InstallRoots};
-use crate::atomic_file::write_atomic;
+use crate::atomic_file::write_atomic_keeping_mode;
 use std::process::Command;
 
 use serde::Deserialize;
@@ -334,7 +334,8 @@ pub fn load_queue(planning_dir: &Path) -> Vec<QueuedAction> {
 
 /// Save queued actions to `.planning/meta-manager/QUEUE.md`.
 ///
-/// The file is replaced as a whole, and the `meta-manager/` subdir created if needed.
+/// The file is replaced as a whole and keeps its permission bits; a new one has those of
+/// any new file. The `meta-manager/` subdir is created if needed.
 /// After a successful write a lingering legacy root `.planning/QUEUE.md` is removed
 /// (one-shot migration on first write). An empty queue has no file: both are removed,
 /// and one that cannot be is an error.
@@ -359,7 +360,7 @@ pub fn save_queue(planning_dir: &Path, actions: &[QueuedAction]) -> anyhow::Resu
         return Ok(());
     }
     std::fs::create_dir_all(meta_dir)?;
-    write_atomic(&canonical, write_queue_md(actions).as_bytes(), 0o644)?;
+    write_atomic_keeping_mode(&canonical, write_queue_md(actions).as_bytes())?;
     // One-shot migration: remove the legacy root queue now that the canonical
     // location holds the current queue.
     let _ = std::fs::remove_file(&legacy);
@@ -967,6 +968,31 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn mode_of(file: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_keeps_the_mode_of_the_queue_file() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o600, 0o640, 0o664] {
+            let td = tempfile::tempdir().unwrap();
+            let file = td.path().join("meta-manager/QUEUE.md");
+            save_queue(td.path(), &queued("/gsd-quick")).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            save_queue(td.path(), &queued("/gsd-debug")).unwrap();
+            assert_eq!(mode_of(&file), mode, "{mode:o}");
+            assert_eq!(try_load_queue(td.path()).unwrap(), queued("/gsd-debug"));
+        }
+    }
+
     #[test]
     fn a_save_leaves_only_the_queue_file() {
         let td = tempfile::tempdir().unwrap();
@@ -975,12 +1001,9 @@ mod tests {
         assert_eq!(names_in(&meta), ["QUEUE.md"]);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(meta.join("QUEUE.md"))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o644);
+            let beside = td.path().join("beside");
+            std::fs::write(&beside, "").unwrap();
+            assert_eq!(mode_of(&meta.join("QUEUE.md")), mode_of(&beside));
         }
 
         let td = tempfile::tempdir().unwrap();

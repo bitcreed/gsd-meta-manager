@@ -2152,3 +2152,37 @@ fn a_bare_decimal_milestone_finds_its_rows_in_the_progress_table() {
     assert_eq!((state.completed_phases, state.total_phases), (1, 2));
     assert_eq!((state.completed_plans, state.total_plans), (3, 5));
 }
+
+/// The umask belongs to the whole process, so each value gets a process of its own: this
+/// test binary again, for this test alone, where [`SAVE_IN`] names the folder to save in.
+#[cfg(unix)]
+#[test]
+fn a_new_queue_file_gets_the_mode_the_umask_leaves() {
+    use gsd_meta_manager::state_reader::queue_md::{save_queue, QueuedAction};
+    use std::os::unix::fs::PermissionsExt;
+    const SAVE_IN: &str = "GSD_META_MANAGER_TEST_SAVE_QUEUE_IN";
+
+    if let Some(planning) = std::env::var_os(SAVE_IN) {
+        let command = "/gsd-quick".to_string();
+        save_queue(planning.as_ref(), &[QueuedAction { command }]).unwrap();
+        return;
+    }
+    for (umask, wanted) in [("077", 0o600), ("002", 0o664)] {
+        let planning = TempDir::new().unwrap();
+        let status = std::process::Command::new("sh")
+            .args(["-c", r#"umask "$1" && exec "$2" --exact "$3""#, "sh", umask])
+            .arg(std::env::current_exe().unwrap())
+            .arg("a_new_queue_file_gets_the_mode_the_umask_leaves")
+            .env(SAVE_IN, planning.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "umask {umask}: {status}");
+        let saved = fs::metadata(planning.path().join("meta-manager/QUEUE.md")).unwrap();
+        assert_eq!(
+            saved.permissions().mode() & 0o777,
+            wanted,
+            "umask {umask}: {:o}",
+            saved.permissions().mode()
+        );
+    }
+}
