@@ -222,7 +222,7 @@ pub struct ProjectState {
     /// Empty for flat projects. Bounded to one level: a workstream's own
     /// sub-state carries an empty `workstreams` vec (recursion guard below).
     pub workstreams: Vec<workstreams::WorkstreamState>,
-    /// `STATE.md` exists on disk but its frontmatter could not be read.
+    /// `STATE.md` exists on disk but the file or its frontmatter could not be read.
     ///
     /// **Distinct from "no STATE.md" on purpose.** Every field this reader
     /// takes from STATE.md is defaulted when the read fails, so an unreadable
@@ -232,7 +232,8 @@ pub struct ProjectState {
     /// opens is what let that ship for every registered project at once; this
     /// flag is what lets the render path say so instead.
     pub state_md_unreadable: bool,
-    /// Why the frontmatter could not be read, when [`Self::state_md_unreadable`].
+    /// Why the file or its frontmatter could not be read, when
+    /// [`Self::state_md_unreadable`].
     ///
     /// A classification this crate authored, never the parser's message — see
     /// [`state_md::FrontmatterFault`]. Every `String` on this struct is

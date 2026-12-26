@@ -9,6 +9,7 @@
 use super::phase_identity::IdentityConfig;
 use super::state_md::FrontmatterFaultPosition;
 use super::{phase_num, roadmap_md, state_md, ProjectPresence, ProjectState};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// The result of [`read_documents`].
@@ -60,7 +61,16 @@ pub(super) fn read_documents(planning_dir: &Path) -> Documents {
 
     // Parse STATE.md
     let state_md_path = planning_dir.join("STATE.md");
-    if let Ok(content) = super::disk_status::read_document(&state_md_path) {
+    let state_md_text = super::disk_status::read_document(&state_md_path);
+    if let Err(error) = &state_md_text {
+        // Only a missing file is an absent one; without `.planning/` nothing is there.
+        if state.presence == ProjectPresence::Present && error.kind() != ErrorKind::NotFound {
+            tracing::warn!("Unreadable {}: {}", state_md_path.display(), error);
+            state.state_md_unreadable = true;
+            state.state_md_fault = Some(state_md::FrontmatterFault::FileNotReadable);
+        }
+    }
+    if let Ok(content) = state_md_text {
         // ONE exhaustive match with no wildcard arm, deliberately. The two
         // sequential `if let`s this replaced classified `Parsed` and
         // `Unreadable` and would have skipped a third outcome in silence —
@@ -164,7 +174,16 @@ pub(super) fn read_documents(planning_dir: &Path) -> Documents {
     // progress counts when present, read for the current milestone (#5165);
     // otherwise STATE.md frontmatter stands.
     let identity_config = super::phase_identity_config(planning_dir);
-    let roadmap_text = super::disk_status::read_document(planning_dir.join("ROADMAP.md")).ok();
+    let roadmap_path = planning_dir.join("ROADMAP.md");
+    let roadmap_text = match super::disk_status::read_document(&roadmap_path) {
+        Ok(text) => Some(text),
+        Err(error) => {
+            if state.presence == ProjectPresence::Present && error.kind() != ErrorKind::NotFound {
+                tracing::warn!("Unreadable {}: {}", roadmap_path.display(), error);
+            }
+            None
+        }
+    };
     if let Some(content) = &roadmap_text {
         // STATE.md is the milestone's primary source; a project whose STATE.md
         // carries no `milestone:` key still names it in ROADMAP's
@@ -309,6 +328,60 @@ mod tests {
             }
         }
         assert!(trees > 40, "only {trees} trees were compared");
+    }
+
+    #[test]
+    fn a_state_md_that_cannot_be_read_is_unreadable_and_a_missing_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = |name: &str| {
+            let planning = dir.path().join(name).join(".planning");
+            std::fs::create_dir_all(&planning).unwrap();
+            planning
+        };
+        let bytes = project("bytes");
+        std::fs::write(bytes.join("STATE.md"), b"---\nstatus: \xff\n---\n").unwrap();
+        let folder = project("folder");
+        std::fs::create_dir(folder.join("STATE.md")).unwrap();
+        for planning in [bytes, folder] {
+            let full = parse_project_state(&planning);
+            assert!(full.state_md_unreadable, "{}", planning.display());
+            assert_eq!(
+                full.state_md_fault,
+                Some(state_md::FrontmatterFault::FileNotReadable)
+            );
+            assert_eq!(full.state_md_fault_position, None);
+            assert_eq!(
+                format_phase_display(&full),
+                crate::app::UNREADABLE_STATE_LABEL
+            );
+            assert!(assert_agrees(&planning));
+        }
+
+        let absent = project("absent");
+        std::fs::create_dir(dir.path().join("bare")).unwrap();
+        for planning in [
+            absent,
+            dir.path().join("bare/.planning"),
+            dir.path().join("gone/.planning"),
+        ] {
+            assert!(!parse_project_state(&planning).state_md_unreadable);
+            assert_agrees(&planning);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_roadmap_leaves_the_counts_of_state_md() {
+        let dir = tempfile::tempdir().unwrap();
+        let planning = dir.path().join(".planning");
+        std::fs::create_dir_all(planning.join("ROADMAP.md")).unwrap();
+        std::fs::write(
+            planning.join("STATE.md"),
+            "---\nstatus: executing\nprogress:\n  total_phases: 4\n  completed_phases: 1\n---\n",
+        )
+        .unwrap();
+        let summary = ProjectSummary::read_summary(&planning);
+        assert_eq!((summary.completed_phases, summary.total_phases), (1, 4));
+        assert!(!summary.state_md_unreadable);
     }
 
     #[test]

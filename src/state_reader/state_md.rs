@@ -453,7 +453,7 @@ pub struct FrontmatterFaultPosition {
     pub column: u32,
 }
 
-/// Why a present frontmatter block could not be read.
+/// Why a STATE.md that is there could not be read: the file itself, or its frontmatter.
 ///
 /// **A classification rather than the parser's message, deliberately.** A
 /// serde error quotes the document that produced it, and that document is
@@ -470,6 +470,9 @@ pub enum FrontmatterFault {
     NotAMapping,
     /// Not valid YAML at all.
     InvalidYaml,
+    /// The file itself could not be read: no permission, not a regular file, over the
+    /// read cap or not UTF-8.
+    FileNotReadable,
 }
 
 impl FrontmatterFault {
@@ -479,6 +482,7 @@ impl FrontmatterFault {
             Self::Unterminated => "frontmatter block is never closed by a `---` line",
             Self::NotAMapping => "frontmatter is not a YAML mapping",
             Self::InvalidYaml => "frontmatter is not valid YAML",
+            Self::FileNotReadable => "the file could not be read",
         }
     }
 }
