@@ -331,6 +331,14 @@ pub trait Screen: RenderAdjudicated {
     fn captures_text(&self, _ctx: &AppContext) -> bool {
         false
     }
+    /// Take the pasted `line` in a way of its own. `false` types it character by character,
+    /// which is right wherever a character is only text.
+    ///
+    /// Asked only while [`Screen::captures_text`] says yes. A screen whose text field shares
+    /// a key with a command has to answer: what is pasted is never a command.
+    fn paste(&mut self, _line: &str, _ctx: &mut AppContext) -> bool {
+        false
+    }
     /// What the user has selected here: the tab, the row, an open menu, whatever a key acts
     /// on, by identity. Two texts are only compared, so that an answer of the background can
     /// tell whether he has moved on ([`crate::background::Place`]). An open text field is

@@ -4285,9 +4285,21 @@ impl App {
     }
 
     /// Type a pasted text into the open text field as one line. Without a field it does
-    /// nothing: what is pasted is never a command.
+    /// nothing: what is pasted is never a command. A screen can take the line in a way of its
+    /// own ([`Screen::paste`]).
     fn paste(&mut self, text: &str) {
-        for c in crate::input::pasted_line(text).chars() {
+        let line = crate::input::pasted_line(text);
+        if line.is_empty() || !self.captures_text() {
+            return;
+        }
+        if let Some(screen) = self.screen_stack.last_mut() {
+            if screen.paste(&line, &mut self.ctx) {
+                self.inputs += 1;
+                self.needs_redraw = true;
+                return;
+            }
+        }
+        for c in line.chars() {
             // Asked every time: a character could close the field, and the rest must not
             // reach the screen behind it.
             if !self.captures_text() {

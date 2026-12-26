@@ -177,6 +177,13 @@ fn input_row(prompt: String, typed: &str, hint: &'static str, width: usize) -> L
 /// letter and `.digits` groups).
 const TYPED_PHASE_MAX: usize = 16;
 
+/// Whether `c` goes on with the phase number `typed` so far. A phase token starts with a
+/// digit, so a letter first is not text.
+fn continues_phase(typed: &str, c: char) -> bool {
+    (c.is_ascii_digit() || (!typed.is_empty() && (c.is_ascii_alphabetic() || c == '.')))
+        && typed.chars().count() < TYPED_PHASE_MAX
+}
+
 /// `m` in the chooser: pick the phase the checks move to (D-01, D-06). The
 /// candidates are the scope's open roadmap phases after the source, then its
 /// backlog phases. A typed number overrides the pick until Up or Down is pressed, which
@@ -293,13 +300,7 @@ impl Screen for SettlePhaseScreen {
         modifiers: KeyModifiers,
         ctx: &mut AppContext,
     ) -> ScreenAction {
-        // A phase token starts with a digit, so a letter first is not text: `j` and `k`
-        // move the list then.
-        let accept = |typed: &str, c: char| {
-            (c.is_ascii_digit() || (!typed.is_empty() && (c.is_ascii_alphabetic() || c == '.')))
-                && typed.chars().count() < TYPED_PHASE_MAX
-        };
-        if edit_text(&mut self.typed, code, modifiers, accept) {
+        if edit_text(&mut self.typed, code, modifiers, continues_phase) {
             self.error = None;
             ctx.needs_redraw = true;
             return ScreenAction::None;
@@ -388,10 +389,24 @@ impl Screen for SettlePhaseScreen {
         frame.render_widget(Paragraph::new(rows), chunks[1]);
     }
 
+    /// Always: the prompt is a text field from the start. While it is empty `j` and `k` are
+    /// list keys, but only as key presses.
     fn captures_text(&self, _ctx: &AppContext) -> bool {
-        // While nothing is typed `j` and `k` move the list, so only a started phase
-        // number is text.
-        !self.typed.is_empty()
+        true
+    }
+
+    /// Take what continues the phase number, so `Phase 3` gives `3`, and say so when nothing
+    /// does.
+    fn paste(&mut self, line: &str, ctx: &mut AppContext) -> bool {
+        let before = self.typed.len();
+        for c in line.chars() {
+            if continues_phase(&self.typed, c) {
+                self.typed.push(c);
+            }
+        }
+        self.error = (self.typed.len() == before).then(|| owner_settle::not_a_phase_number(line));
+        ctx.needs_redraw = true;
+        true
     }
 
     fn name(&self) -> &str {
@@ -3155,5 +3170,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The empty phase prompt, with 02 picked and 03 below it.
+    async fn app_on_the_phase_prompt() -> (App, UnboundedReceiver<Action>, tempfile::TempDir) {
+        let (mut app, mut rx, dir) = app_on_the_chooser(true);
+        press(&mut app, KeyCode::Char('m'));
+        let done = next_done(&mut rx).await;
+        app.update(Action::BackgroundDone(done));
+        assert_eq!(app.top_screen_name(), "settle_phase");
+        let text = frame(&app);
+        assert!(
+            text.contains("> 02  Sync") && text.contains("to phase> _"),
+            "{text}"
+        );
+        (app, rx, dir)
+    }
+
+    #[tokio::test]
+    async fn a_paste_fills_the_empty_phase_field() {
+        let refused = "Not a phase number: jk";
+        // Typed before, pasted, and what the field holds then.
+        for (typed, pasted, held, error) in [
+            ("", "3", "3", None),
+            ("", "Phase 3\n", "3", None),
+            ("", "02.1a", "02.1a", None),
+            ("1", "2", "12", None),
+            ("", "jk", "", Some(refused)),
+            ("3", "/", "3", Some("Not a phase number: /")),
+            ("", "\n", "", None),
+        ] {
+            let (mut app, _rx, _dir) = app_on_the_phase_prompt().await;
+            for c in typed.chars() {
+                press(&mut app, KeyCode::Char(c));
+            }
+            app.update(Action::Paste(pasted.to_owned()));
+            let text = frame(&app);
+            assert!(
+                text.contains(&format!("to phase> {held}_")),
+                "{pasted:?}:\n{text}"
+            );
+            assert!(
+                text.contains("> 02  Sync"),
+                "{pasted:?} moved the list:\n{text}"
+            );
+            assert_eq!(
+                text.contains("Not a phase number"),
+                error.is_some(),
+                "{pasted:?}:\n{text}"
+            );
+            assert!(
+                text.contains(error.unwrap_or_default()),
+                "{pasted:?}:\n{text}"
+            );
+        }
+
+        // Typed, `j` and `k` still move the list while the field is empty.
+        let (mut app, _rx, _dir) = app_on_the_phase_prompt().await;
+        press(&mut app, KeyCode::Char('j'));
+        assert!(frame(&app).contains("> 03  Plans"), "{}", frame(&app));
+        press(&mut app, KeyCode::Char('k'));
+        assert!(frame(&app).contains("> 02  Sync"), "{}", frame(&app));
+    }
+
+    #[tokio::test]
+    async fn a_digit_typed_during_a_stall_stays_in_the_empty_phase_field() {
+        let (mut app, _rx, _dir) = app_on_the_phase_prompt().await;
+        let mut gate = crate::input::StaleGate::default();
+        let waited = crate::input::STALE_AFTER * 2;
+        for (code, kept) in [(KeyCode::Char('3'), true), (KeyCode::Enter, false)] {
+            let key = crossterm::event::KeyEvent::new(code, KeyModifiers::NONE);
+            let action = Action::RawKey(key);
+            let admitted = gate.admits(waited, &action, app.captures_text());
+            assert_eq!(admitted, kept, "{code:?}");
+            if admitted {
+                app.update(action);
+            }
+        }
+        assert!(frame(&app).contains("to phase> 3_"), "{}", frame(&app));
     }
 }
