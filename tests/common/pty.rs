@@ -23,6 +23,8 @@ pub struct Setup {
     projects: Vec<String>,
     /// Shell command that runs before a project is created.
     pub pre_create: Option<String>,
+    /// Start the app with its experimental features on.
+    pub experimental: bool,
 }
 
 pub struct App {
@@ -54,6 +56,7 @@ impl Setup {
             home: assert_fs::TempDir::new().unwrap(),
             projects: Vec::new(),
             pre_create: None,
+            experimental: false,
         }
     }
 
@@ -147,6 +150,10 @@ impl Setup {
             .env("XDG_STATE_HOME", self.dir("state"))
             .env("XDG_CACHE_HOME", self.dir("cache"))
             .env("GSDMM_PROC_DIR", self.processes())
+            .env(
+                "GSDMM_EXPERIMENTAL_FEATURES",
+                if self.experimental { "1" } else { "0" },
+            )
             .stdin(terminal())
             .stdout(terminal())
             .stderr(terminal())
@@ -258,6 +265,28 @@ impl App {
             }
         }
         self.seen.clear();
+    }
+
+    /// Type `keys` again and again until `text` was in the output.
+    pub fn type_until_seen(&mut self, keys: &[&str], text: &[u8]) {
+        let deadline = Instant::now() + LIMIT;
+        'typing: loop {
+            for keys in keys {
+                self.type_keys(keys);
+                let again = Instant::now() + Duration::from_millis(300);
+                while let Ok(bytes) = self
+                    .output
+                    .recv_timeout(again.saturating_duration_since(Instant::now()))
+                {
+                    self.seen.extend(bytes);
+                    if self.seen.windows(text.len()).any(|seen| seen == text) {
+                        break 'typing;
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(text);
+            assert!(Instant::now() < deadline, "no {text:?} from the app");
+        }
     }
 
     /// The first frame is on the screen and input is being read.

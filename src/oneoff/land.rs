@@ -89,8 +89,9 @@ pub struct LandOptions {
     pub egress_allow: Vec<String>,
     /// Set by the caller to stop a resolver session: by the CLI's signal handlers, and by
     /// the TUI for a hard stop or a kill, through the flag it keeps per landing in
-    /// `App::oneoff_landings`. Quitting the TUI sets it too and waits for the landing to
-    /// stop; when the TUI is ended during that wait, the resolver ends with it.
+    /// `App::oneoff_landings`. Quitting the TUI sets it too and waits for the answer: a
+    /// landing stops before the target moves, and finishes once it is being moved. When
+    /// the TUI is ended during that wait, the resolver ends with it.
     pub user_stop: Arc<AtomicBool>,
     /// `--into <branch>`: land into this existing local branch instead of the run's
     /// recorded dispatch branch (quick 261103-o2r, D-C).
