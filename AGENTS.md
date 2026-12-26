@@ -27,6 +27,7 @@ cargo fmt --check
 These read the source and fail when a rule is broken. Fix the code; extend a guard's list only on purpose, in the same commit.
 
 - `ui_thread_blocking_guard`: blocking work goes through `AppContext::run_in_background`; a new helper that blocks goes into its `HELPERS`.
+- `late_answer_guard`: a background answer that opens a screen or does something counts only where the user asked for it (`Job::answers_in_place`); list every new request.
 - `async_blocking_guard`: no blocking call inside an `async fn` without a hand-off such as `spawn_blocking`.
 - `spawn_seam_guard`: a file that starts processes is on its allowlist; a function that starts git is hardened or lists its reason.
 - `oneoff_runtime_seam_guard`: in `src/oneoff/` and its screens, only `src/oneoff/runtime.rs` names the agent.

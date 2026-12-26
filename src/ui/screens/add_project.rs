@@ -73,6 +73,11 @@ impl Screen for AddProjectScreen {
         true
     }
 
+    /// There is nothing to move to on it.
+    fn spot(&self, _ctx: &AppContext) -> Option<String> {
+        Some(String::new())
+    }
+
     fn name(&self) -> &str {
         "add_project"
     }
@@ -136,7 +141,6 @@ fn do_add_project(ctx: &mut AppContext, alias: registry::Alias, path: PathBuf) -
     ctx.error_message = None;
     let name = alias.as_str().to_string();
     ctx.status_message = Some((format!("Adding \"{name}\""), std::time::Instant::now()));
-    let screens = ctx.background.screen_changes();
     // Applied to `config.json` as it is on disk now, then adopted (quick
     // 261125-kfc): an entry another process added or removed meanwhile is kept,
     // and the new project's state is loaded and its `.planning/` watched.
@@ -147,12 +151,14 @@ fn do_add_project(ctx: &mut AppContext, alias: registry::Alias, path: PathBuf) -
             registry::add_project(config, &alias, &canonical)
         },
         move |ctx, ()| {
-            // Otherwise the field belongs to another prompt by now.
-            if ctx.background.screen_changes() == screens {
-                ctx.input_buffer.clear();
-            }
             ctx.status_message = Some((format!("Added \"{name}\""), std::time::Instant::now()));
             ctx.recompute_filtered_aliases();
+            // The field belongs to another prompt by now, and the next key acts on the row
+            // the user is on.
+            if ctx.background.answer_is_late() {
+                return ScreenAction::None;
+            }
+            ctx.input_buffer.clear();
             if let Some(pos) = ctx.filtered_aliases.iter().position(|a| *a == name) {
                 ctx.table_state.select(Some(pos));
             }
@@ -276,6 +282,39 @@ mod tests {
             assert_eq!(app.ctx.input_buffer, "other");
             assert_eq!(app.ctx.config.projects.contains_key("foo"), added);
             assert_eq!(status(&app) == Some("Added \"foo\""), added);
+        }
+    }
+
+    /// The dashboard has two projects, and the user is on the second one when the third is
+    /// added.
+    #[tokio::test]
+    async fn an_add_that_answers_late_leaves_the_cursor_where_it_is() {
+        for left in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            for folder in ["one", "two", "good"] {
+                std::fs::create_dir_all(tmp.path().join(folder).join(".planning")).unwrap();
+            }
+            let mut app = App::new(tmp.path().join("config.json")).unwrap();
+            for folder in ["one", "two"] {
+                let _ = do_add_project(&mut app.ctx, alias(folder), tmp.path().join(folder));
+            }
+            assert_eq!(app.ctx.selected_alias().as_deref(), Some("two"));
+            press(&mut app, KeyCode::Char('a'));
+            type_text(&mut app, "zero");
+            press(&mut app, KeyCode::Enter);
+            let mut rx = connect(&mut app.ctx);
+            type_text(&mut app, &tmp.path().join("good").display().to_string());
+            press(&mut app, KeyCode::Enter);
+            if left {
+                press(&mut app, KeyCode::Esc);
+            }
+
+            let done = next_done(&mut rx).await;
+            app.update(Action::BackgroundDone(done));
+            assert_eq!(app.top_screen_name(), "normal");
+            assert_eq!(status(&app), Some("Added \"zero\""));
+            let row = if left { "two" } else { "zero" };
+            assert_eq!(app.ctx.selected_alias().as_deref(), Some(row));
         }
     }
 

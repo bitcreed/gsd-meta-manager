@@ -815,6 +815,11 @@ fn names_phase(scope: &ProjectState, number: &str, token: &str) -> bool {
             .is_some_and(|phase| phase.number == number)
 }
 
+/// The refusal of a typed or pasted text that is no phase number.
+pub(super) fn not_a_phase_number(text: &str) -> String {
+    format!("Not a phase number: {}", clean(text.trim(), 16))
+}
+
 /// The target a typed phase number names (D-06): a candidate when one has that
 /// number (pad-insensitively), else an unknown phase the popup warns about. A
 /// token that is not a phase number and the source phase itself are refused.
@@ -836,9 +841,7 @@ pub(crate) fn move_target(
         let spelled = candidates.iter().find(|candidate| {
             is_phase_argument(typed) && candidate.number.eq_ignore_ascii_case(typed)
         });
-        return spelled
-            .cloned()
-            .ok_or_else(|| format!("Not a phase number: {}", clean(typed, 16)));
+        return spelled.cloned().ok_or_else(|| not_a_phase_number(typed));
     }
     if same_phase(typed, source) {
         return Err("That is the source phase; pick another".to_owned());
@@ -864,7 +867,9 @@ pub(crate) fn settle_open(
     item: Option<&str>,
     host: AckHost,
 ) -> Result<KeyJob, String> {
-    const PREPARE: Job = Job::read("prepare settle").one_at_a_time("Still preparing the last one");
+    const PREPARE: Job = Job::read("prepare settle")
+        .one_at_a_time("Still preparing the last one")
+        .answers_in_place("Preparing to settle");
     // What no file can change is said at once.
     draft_with_pointer(ctx, alias, key, item, false)?;
     let draft = resolve_draft(ctx, alias, key, item);

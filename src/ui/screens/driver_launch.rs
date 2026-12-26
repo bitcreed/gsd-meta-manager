@@ -1323,6 +1323,28 @@ pub fn left_unlaunched_copy(run_id: &str) -> String {
     format!("{} created, not launched: [R] launches it.", shown(run_id))
 }
 
+/// `{run id} created, not opened: [e] edits it.`: the user had left the slug input when the
+/// run was there. Like the next two, it fits the 62 cells of the status line with an
+/// 18-character id.
+pub fn late_created_copy(run_id: &str) -> String {
+    format!("{} created, not opened: [e] edits it.", shown(run_id))
+}
+
+/// `{run id} exists already, nothing was created.`: the user had left the slug input.
+pub fn late_exists_copy(run_id: &str) -> String {
+    format!("{} exists already, nothing was created.", shown(run_id))
+}
+
+/// What the check of a new run found while the user was elsewhere, and the key that goes on.
+pub fn late_check_copy(run_id: &str, problems: usize) -> String {
+    let run_id = shown(run_id);
+    match problems {
+        0 => format!("{run_id}: no problems found, not launched: [R]"),
+        1 => format!("{run_id}: check found 1 problem, not launched: [e]"),
+        n => format!("{run_id}: check found {n} problems, not launched: [e]"),
+    }
+}
+
 /// `Could not create the run: {err}`
 pub fn create_failed_copy(error: &str) -> String {
     format!("Could not create the run: {}", shown(error))
@@ -1495,6 +1517,10 @@ impl Screen for SlugInputScreen {
 
     fn captures_text(&self, _ctx: &AppContext) -> bool {
         true
+    }
+
+    fn waits_for_new_run(&self, alias: &str, slug: &str) -> bool {
+        self.pending && self.alias == alias && self.buffer == slug
     }
 
     fn name(&self) -> &str {

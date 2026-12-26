@@ -3380,6 +3380,7 @@ const TEXT_ENTRY_SCREENS: &[&str] = &[
     "AnswerScreen",
     "CreateProjectScreen",
     "EnqueueScreen",
+    "SettlePhaseScreen",
     "SettleReasonScreen",
     "SlugInputScreen",
 ];
@@ -3389,8 +3390,6 @@ const TEXT_ENTRY_STATES: &[(&str, &str)] = &[
     ("NormalScreen", "dashboard with filter footer"),
     ("OneoffScreen", "task input"),
     ("OneoffViewerScreen", "composer"),
-    ("SettlePhaseScreen", "refused entry with its error row"),
-    ("SettlePhaseScreen", "typed entry over the detail view"),
 ];
 
 fn expects_text(name: &str, label: &str) -> bool {

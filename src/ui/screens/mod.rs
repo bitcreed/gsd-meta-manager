@@ -331,6 +331,23 @@ pub trait Screen: RenderAdjudicated {
     fn captures_text(&self, _ctx: &AppContext) -> bool {
         false
     }
+    /// Take the pasted `line` in a way of its own. `false` types it character by character,
+    /// which is right wherever a character is only text.
+    ///
+    /// Asked only while [`Screen::captures_text`] says yes. A screen whose text field shares
+    /// a key with a command has to answer: what is pasted is never a command.
+    fn paste(&mut self, _line: &str, _ctx: &mut AppContext) -> bool {
+        false
+    }
+    /// What the user has selected here: the tab, the row, an open menu, whatever a key acts
+    /// on, by identity. Two texts are only compared, so that an answer of the background can
+    /// tell whether he has moved on ([`crate::background::Place`]). An open text field is
+    /// told apart by [`Screen::captures_text`].
+    ///
+    /// A screen that gives nothing counts as left at the next key or click.
+    fn spot(&self, _ctx: &AppContext) -> Option<String> {
+        None
+    }
     /// Whether this screen draws `ctx.error_message`.
     ///
     /// `App` clears the error at a key only when the top screen draws it. An error can
@@ -347,6 +364,12 @@ pub trait Screen: RenderAdjudicated {
     ///
     /// Only then does the exported diff open in the editor when it is ready.
     fn shows_merge_diff(&self, _alias: &str, _run_id: &str) -> bool {
+        false
+    }
+    /// Whether this screen waits for the new run it asked for with `slug` in `alias`.
+    ///
+    /// Only then does the answer close it and go on with the run.
+    fn waits_for_new_run(&self, _alias: &str, _slug: &str) -> bool {
         false
     }
     /// One mouse input, already filtered and double-click-classified by `App`

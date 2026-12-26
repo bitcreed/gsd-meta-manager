@@ -2496,6 +2496,16 @@ impl Screen for InboxScreen {
         }
     }
 
+    fn spot(&self, ctx: &AppContext) -> Option<String> {
+        let rows = stop_rows(ctx);
+        let stop = cursor_pos(ctx, &rows).map(|at| match rows.get(at) {
+            Some(row) => format!("{:?} {:?}", row.key(), ctx.inbox_view.sub_stop()),
+            None => format!("{:?}", sub_cursor(ctx)),
+        });
+        let menu = self.menu.borrow().is_some();
+        Some(format!("{:?} {stop:?} {menu}", ctx.inbox_view.filter))
+    }
+
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &AppContext) {
         if area.width == 0 || area.height == 0 {
             return;
@@ -7465,5 +7475,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every way to move on gives another spot, and moving back gives the same one again.
+    #[test]
+    fn the_spot_changes_with_what_the_keys_act_on() {
+        use KeyCode::{Char, Enter, Esc, Left, Right};
+        let mut ctx = inbox_fleet_ctx_with_milestones();
+        let mut screen = InboxScreen::new();
+        let mut check = |ctx: &mut AppContext, away: &[KeyCode], back: &[KeyCode]| {
+            let here = screen.spot(ctx).expect("a spot");
+            for (keys, same) in [(away, false), (back, true)] {
+                for code in keys {
+                    screen.handle_key(*code, KeyModifiers::NONE, ctx);
+                }
+                let now = screen.spot(ctx).expect("a spot");
+                assert_eq!(now == here, same, "{keys:?}: {here} and {now}");
+            }
+        };
+        // The row, the lane and the menu.
+        check(&mut ctx, &[Char('j')], &[Char('k')]);
+        check(&mut ctx, &[Char('2')], &[Char('2'), KeyCode::Home]);
+        check(&mut ctx, &[Enter], &[Esc]);
+        // A check of an open row, and the fold line at the end.
+        check(&mut ctx, &[Right, Char('j')], &[Char('k')]);
+        check(&mut ctx, &[KeyCode::End], &[KeyCode::Home]);
+        check(&mut ctx, &[Char('j')], &[Left]);
     }
 }

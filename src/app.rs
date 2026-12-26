@@ -1,5 +1,5 @@
 use crate::action::Action;
-use crate::background::{spawn_detached, Job};
+use crate::background::{spawn_detached, Job, Spot};
 use crate::change_tracker::ChangeTracker;
 use crate::config::{self, Config};
 use crate::registry;
@@ -656,6 +656,12 @@ fn lasting_status(text: String) -> Option<(String, std::time::Instant)> {
     Some((text, now.checked_add(extra).unwrap_or(now)))
 }
 
+/// What the status line says while the Driver tab waits for an answer. The answer removes it.
+const OPENING_EDIT: &str = "Opening DIRECTION.md...";
+const APPLYING_EDIT: &str = "Applying the edit...";
+const CREATING_RUN: &str = "Creating the run...";
+const WRITING_DIFF: &str = "Writing the merge diff...";
+
 pub struct App {
     pub should_quit: bool,
     pub needs_redraw: bool,
@@ -683,6 +689,9 @@ pub struct App {
     /// The DIRECTION.md edit sessions awaiting their editor's exit, keyed by the temp's
     /// path (30-04, D-17). A path here is what makes [`App::after_editor`] apply it.
     pub edit_sessions: HashMap<PathBuf, EditSession>,
+    /// The temps in [`App::edit_sessions`] whose editor did not open, because the user was
+    /// elsewhere when they were ready. The next `e` on the run opens it.
+    prepared_edits: std::collections::HashSet<PathBuf>,
     /// The runs `(alias, run id)` whose next editor session is the new-run flow's
     /// (30-05, D-18): inserted when `s` creates the run, read when the edit temp is
     /// ready (it becomes [`EditSession::then_launch`]), and removed when the flow ends:
@@ -725,6 +734,8 @@ pub struct App {
     pub mouse_capture: bool,
     /// Double-click detection (I-6); reset by every key press.
     click_tracker: crate::ui::mouse::ClickTracker,
+    /// The keys and clicks so far ([`Spot::Inputs`]).
+    inputs: u64,
 }
 
 /// The argv (after the program name) that opens `path` in `editor`, positioned
@@ -1051,6 +1062,7 @@ impl App {
             ));
             return;
         };
+        self.say_waiting(APPLYING_EDIT);
         let session = session.clone();
         tokio::task::spawn_blocking(move || {
             let outcome = crate::driver::steer::apply_edit(
@@ -1163,6 +1175,7 @@ impl App {
             oneoff_landings: Default::default(),
             recycle_stop: Default::default(),
             edit_sessions: HashMap::new(),
+            prepared_edits: Default::default(),
             new_run_flow: std::collections::HashSet::new(),
             reparse_pending: std::collections::HashSet::new(),
             owner_age_hour: None,
@@ -1175,6 +1188,7 @@ impl App {
             oneoff_seams: OneoffSeams::default(),
             mouse_capture,
             click_tracker: crate::ui::mouse::ClickTracker::default(),
+            inputs: 0,
         }
     }
 
@@ -1729,6 +1743,7 @@ impl App {
         {
             let alias = alias.to_owned();
             let run_id = run_id.to_owned();
+            self.say_waiting(WRITING_DIFF);
             tokio::task::spawn_blocking(move || {
                 let result = crate::oneoff::land::export_merge_diff(&project, &run_dir, &sha);
                 let _ = tx.send(Action::OneoffDiffExported {
@@ -2174,28 +2189,15 @@ impl App {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            use crate::action::NewRunFailure;
-            // A request refused before it starts goes through the one answer path, so
-            // the slug input closes and says why instead of waiting for a creation that
-            // never began (IN-02).
             let Some(project) = self.ctx.config.projects.get(alias).map(|p| p.path.clone()) else {
-                self.finish_new_run(
-                    alias,
-                    Err(NewRunFailure::Other(
-                        "this project is no longer registered. Nothing was created.".to_string(),
-                    )),
-                );
+                self.refuse_new_run("this project is no longer registered. Nothing was created.");
                 return;
             };
             let Some(tx) = self.ctx.event_tx.clone() else {
-                self.finish_new_run(
-                    alias,
-                    Err(NewRunFailure::Other(
-                        "this session has no event channel. Nothing was created.".to_string(),
-                    )),
-                );
+                self.refuse_new_run("this session has no event channel. Nothing was created.");
                 return;
             };
+            self.say_waiting(CREATING_RUN);
             let (alias, slug) = (alias.to_string(), slug.to_string());
             tokio::task::spawn_blocking(move || {
                 use crate::action::NewRunFailure;
@@ -2219,52 +2221,71 @@ impl App {
         let _ = (alias, slug);
     }
 
-    /// A run was created (30-05, D-18): leave the slug input, select the new run, say so,
-    /// mark the run's next editor session as the flow's, and open the editor on its body
-    /// through the same temp-and-apply path `e` uses. An id that exists keeps the input
-    /// open with the buffer; any other failure closes it and says why.
+    /// A new run cannot be asked for: close the slug input, which would wait for an answer
+    /// that never comes, and say why.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn refuse_new_run(&mut self, why: &str) {
+        if self.top_screen_name() == "driver_slug_input" {
+            self.close_screen();
+        }
+        self.ctx.error_message = Some(crate::ui::screens::driver_launch::create_failed_copy(why));
+        self.needs_redraw = true;
+    }
+
+    /// The answer to the slug input. While it still waits for `slug`: a created run closes
+    /// it, is selected, and its body opens in the editor through the same temp-and-apply path
+    /// `e` uses, as the new-run flow; an id that exists keeps it open with the buffer; any
+    /// other failure closes it and says why. Otherwise the user is at something else, and the
+    /// answer is only said.
     fn finish_new_run(
         &mut self,
         alias: &str,
+        slug: &str,
         result: Result<String, crate::action::NewRunFailure>,
     ) {
         use crate::action::NewRunFailure;
-        use crate::ui::screens::driver_launch::{create_failed_copy, created_copy, NewRunStatus};
-        let slug_on_top = self
-            .screen_stack
-            .last()
-            .is_some_and(|screen| screen.name() == "driver_slug_input");
+        use crate::ui::screens::driver_launch::{
+            create_failed_copy, created_copy, late_created_copy, late_exists_copy, NewRunStatus,
+        };
+        self.ctx.stop_saying(CREATING_RUN);
+        self.needs_redraw = true;
+        let top = self.screen_stack.last();
+        let waited = top.is_some_and(|top| top.waits_for_new_run(alias, slug));
         match result {
-            Err(NewRunFailure::Exists(run_id)) => {
+            Err(NewRunFailure::Exists(run_id)) if waited => {
                 self.ctx
                     .view_cache
                     .entry(alias.to_string())
                     .or_default()
                     .new_run_status = Some(NewRunStatus::Exists(run_id));
             }
+            Err(NewRunFailure::Exists(run_id)) => {
+                self.ctx.status_message = lasting_status(late_exists_copy(&run_id));
+            }
             Err(NewRunFailure::Other(error)) => {
-                if slug_on_top {
+                if waited {
                     self.close_screen();
                 }
                 self.ctx.error_message = Some(create_failed_copy(&error));
             }
             Ok(run_id) => {
-                if slug_on_top {
-                    self.close_screen();
+                if let Some(path) = self.ctx.config.projects.get(alias).map(|p| p.path.clone()) {
+                    self.ctx.schedule_launcher_refresh(alias, &path);
                 }
+                if !waited {
+                    self.ctx.status_message = lasting_status(late_created_copy(&run_id));
+                    return;
+                }
+                self.close_screen();
                 self.new_run_flow
                     .insert((alias.to_string(), run_id.clone()));
                 let cache = self.ctx.view_cache.entry(alias.to_string()).or_default();
                 cache.new_run_status = None;
                 cache.launcher_selected_id = Some(run_id.clone());
-                if let Some(path) = self.ctx.config.projects.get(alias).map(|p| p.path.clone()) {
-                    self.ctx.schedule_launcher_refresh(alias, &path);
-                }
                 self.show_status(created_copy(&run_id));
                 self.request_edit(alias, &run_id);
             }
         }
-        self.needs_redraw = true;
     }
 
     /// `driver check` over the new run's edited DIRECTION.md, on a background thread
@@ -2304,11 +2325,20 @@ impl App {
 
     /// The check finished: problems open the `Check DIRECTION.md` popup (launch stays
     /// blocked), a clean body opens the launch form with the CLI defaults and asks for
-    /// its host check. The warnings are listed by the form's own preflight.
+    /// its host check. The warnings are listed by the form's own preflight. While the run is
+    /// not on screen neither opens: the flow ends, and the status line names the key that
+    /// goes on.
     fn finish_new_run_check(&mut self, alias: &str, run_id: &str, problems: Vec<String>) {
         use crate::ui::screens::driver_launch::{
-            LaunchForm, LaunchFormScreen, LaunchKind, LintPopupScreen,
+            late_check_copy, LaunchForm, LaunchFormScreen, LaunchKind, LintPopupScreen,
         };
+        if !self.run_is_on_screen(alias, run_id) {
+            self.new_run_flow
+                .remove(&(alias.to_string(), run_id.to_string()));
+            self.ctx.status_message = lasting_status(late_check_copy(run_id, problems.len()));
+            self.needs_redraw = true;
+            return;
+        }
         if !problems.is_empty() {
             self.open_screen(Box::new(LintPopupScreen::new(
                 alias.to_string(),
@@ -2453,10 +2483,19 @@ impl App {
     /// (an earlier temp is there; it is never overwritten) or
     /// [`Action::DriverEditFailed`]. `DIRECTION.lock` is not held: the lock exists for
     /// single writes, not for an editor session.
-    fn request_edit(&mut self, alias: &str, run_id: &str) {
+    ///
+    /// A temp that is ready since an earlier `e` opens at once. Returns whether an answer
+    /// will come.
+    fn request_edit(&mut self, alias: &str, run_id: &str) -> bool {
         let Some((run_dir, tx)) = self.steering_target(alias, run_id) else {
-            return;
+            return false;
         };
+        let temp = run_dir.join(crate::driver::steer::EDIT_TEMP_NAME);
+        if self.prepared_edits.remove(&temp) && self.edit_sessions.contains_key(&temp) {
+            self.pending_editor = Some((temp, None));
+            self.needs_redraw = true;
+            return false;
+        }
         let (alias, run_id) = (alias.to_string(), run_id.to_string());
         tokio::task::spawn_blocking(move || {
             use crate::driver::steer::{prepare_edit, PrepareError};
@@ -2482,6 +2521,7 @@ impl App {
             };
             let _ = tx.send(action);
         });
+        true
     }
 
     /// `r` in the edit chooser: read the live body NOW and answer
@@ -2492,7 +2532,7 @@ impl App {
             return;
         };
         let (alias, run_id) = (alias.to_string(), run_id.to_string());
-        let _ = spawn_detached("reopen", move || {
+        let started = spawn_detached("reopen", move || {
             let temp = run_dir.join(crate::driver::steer::EDIT_TEMP_NAME);
             let kept = std::fs::symlink_metadata(&temp).is_ok_and(|m| m.file_type().is_file());
             let action = if !kept {
@@ -2518,6 +2558,9 @@ impl App {
             };
             let _ = tx.send(action);
         });
+        if started {
+            self.say_waiting(OPENING_EDIT);
+        }
     }
 
     /// `d` in the edit chooser: remove the kept temp. The path comes from the run
@@ -2528,6 +2571,8 @@ impl App {
         };
         self.edit_sessions
             .retain(|_, session| !(session.alias == alias && session.run_id == run_id));
+        self.prepared_edits
+            .remove(&run_dir.join(crate::driver::steer::EDIT_TEMP_NAME));
         self.new_run_flow
             .remove(&(alias.to_string(), run_id.to_string()));
         let (alias, run_id) = (alias.to_string(), run_id.to_string());
@@ -2544,7 +2589,8 @@ impl App {
     /// Show a finished edit apply (30-04, D-17): a status line for the outcomes that
     /// need no screen, the chooser for a conflict or an insane body, and the lint
     /// confirmation for `driver check` problems. Only an applied or unchanged edit ends
-    /// the session and re-reads the run; the others keep the temp.
+    /// the session and re-reads the run; the others keep the temp. While the run is not on
+    /// screen no screen opens: the session ends, and the next `e` finds the kept text.
     fn finish_edit(
         &mut self,
         alias: &str,
@@ -2554,14 +2600,26 @@ impl App {
     ) {
         use crate::driver::steer::EditOutcome;
         use crate::ui::screens::driver_steer::{
-            edit_done_message, ChooserReason, EditChooserScreen, EditLintConfirmScreen,
+            edit_done_message, edit_kept_copy, ChooserReason, EditChooserScreen,
+            EditLintConfirmScreen,
         };
+        self.ctx.stop_saying(APPLYING_EDIT);
         // Read before the session is dropped: the new-run flow checks the body once the
         // edit is applied or found unchanged.
         let then_launch = self
             .edit_sessions
             .get(&temp)
             .is_some_and(|session| session.then_launch);
+        let asks = matches!(
+            outcome,
+            EditOutcome::Conflict | EditOutcome::Insane | EditOutcome::LintProblems(_)
+        );
+        if asks && !self.run_is_on_screen(alias, run_id) {
+            self.edit_sessions.remove(&temp);
+            self.ctx.status_message = lasting_status(edit_kept_copy(run_id));
+            self.needs_redraw = true;
+            return;
+        }
         match &outcome {
             EditOutcome::Conflict | EditOutcome::Insane => {
                 self.edit_sessions.remove(&temp);
@@ -2618,6 +2676,25 @@ impl App {
             .and_then(|cache| cache.launcher_runs.iter().find(|(id, _)| id == run_id))
             .and_then(|(_, entry)| entry.as_ref().ok())
             .is_some_and(|view| crate::ui::screens::driver_run::is_live(&view.derived))
+    }
+
+    /// Whether the user looks at launcher run `run_id` of `alias`: its Driver tab is on top
+    /// with the run selected and nothing over it. An answer about the run may open a screen
+    /// or the editor only then. The selection counts and not the listing, because a run that
+    /// was just created is not listed yet.
+    fn run_is_on_screen(&self, alias: &str, run_id: &str) -> bool {
+        let sub_view = self.ctx.detail_sub_view_per_project.get(alias);
+        let cache = self.ctx.view_cache.get(alias);
+        driver_tab_is_on_top(self.top_screen_name(), sub_view)
+            && self.project_on_screen().as_deref() == Some(alias)
+            && !self.captures_text()
+            && cache.and_then(|cache| cache.launcher_selected_id.as_deref()) == Some(run_id)
+    }
+
+    /// Put `line` on the status line until the answer it speaks of, which removes it.
+    fn say_waiting(&mut self, line: &str) {
+        self.ctx.status_message = lasting_status(line.to_string());
+        self.needs_redraw = true;
     }
 
     /// Show a finished steering write and schedule the re-read that makes the header
@@ -2690,9 +2767,7 @@ impl App {
         error: String,
     ) {
         use crate::ui::screens::driver_run::{steer_target, SteerTarget};
-        let sub_view = self.ctx.detail_sub_view_per_project.get(alias);
-        let still_there = driver_tab_is_on_top(self.top_screen_name(), sub_view)
-            && self.project_on_screen().as_deref() == Some(alias)
+        let still_there = self.run_is_on_screen(alias, run_id)
             && matches!(
                 steer_target(self.ctx.view_cache.get(alias)),
                 SteerTarget::Run { run_id: shown, .. } if shown == run_id
@@ -2931,13 +3006,32 @@ impl App {
         self.process_screen_action(action);
     }
 
+    /// Tell the background where the user is, while an answer is awaited.
+    fn note_where_the_user_is(&mut self) {
+        if !self.ctx.background.is_awaiting() {
+            return;
+        }
+        let top = self.screen_stack.last();
+        let spot = top.and_then(|top| top.spot(&self.ctx));
+        let spot = spot.map_or(Spot::Inputs(self.inputs), Spot::Named);
+        let text_field = self.captures_text();
+        self.ctx.background.user_is_at(spot, text_field);
+    }
+
     pub fn update(&mut self, action: Action) {
+        // Before anything moves: whatever the message before asked for was asked here.
+        self.note_where_the_user_is();
         match action {
             Action::Tick => {
                 if let Some((text, instant)) = &self.ctx.status_message {
                     if instant.elapsed() > status_lifetime(text) {
                         self.ctx.status_message = None;
                         self.needs_redraw = true;
+                    }
+                }
+                if self.ctx.status_message.is_none() {
+                    if let Some(waiting) = self.ctx.background.waiting() {
+                        self.show_status(waiting);
                     }
                 }
 
@@ -3256,8 +3350,9 @@ impl App {
                     let still_there = move |ctx: &AppContext| {
                         selected.is_none() || ctx.selected_alias() == selected
                     };
-                    let untouched = self.top_screen_name() == "normal" && still_there(&self.ctx);
-                    let screens = self.ctx.background.screen_changes();
+                    let untouched = self.top_screen_name() == "normal"
+                        && !self.captures_text()
+                        && still_there(&self.ctx);
                     let action = self.ctx.update_registry(
                         REGISTER,
                         move |config| {
@@ -3271,9 +3366,8 @@ impl App {
                             ));
                             ctx.recompute_filtered_aliases();
                             let row = ctx.filtered_aliases.iter().position(|a| *a == name);
-                            let stayed = untouched
-                                && ctx.background.screen_changes() == screens
-                                && still_there(ctx);
+                            let stayed =
+                                untouched && !ctx.background.answer_is_late() && still_there(ctx);
                             if let (Some(row), true) = (row, stayed) {
                                 ctx.table_state.select(Some(row));
                             }
@@ -3481,7 +3575,9 @@ impl App {
             // rule. Every arm that reaches a write has its unsupported-platform refusal in
             // `steering_target`.
             Action::DriverEditRequested { alias, run_id } => {
-                self.request_edit(&alias, &run_id);
+                if self.request_edit(&alias, &run_id) {
+                    self.say_waiting(OPENING_EDIT);
+                }
             }
             Action::DriverEditReady {
                 alias,
@@ -3489,6 +3585,7 @@ impl App {
                 temp,
                 base,
             } => {
+                self.ctx.stop_saying(OPENING_EDIT);
                 let run_dir = self
                     .ctx
                     .config
@@ -3496,6 +3593,8 @@ impl App {
                     .get(&alias)
                     .and_then(|project| Self::launcher_run_dir(&project.path, &run_id));
                 if let Some(run_dir) = run_dir {
+                    let on_screen = self.run_is_on_screen(&alias, &run_id);
+                    let late = crate::ui::screens::driver_steer::editor_not_opened_copy(&run_id);
                     let then_launch = self.new_run_flow.contains(&(alias.clone(), run_id.clone()));
                     self.edit_sessions.insert(
                         temp.clone(),
@@ -3507,7 +3606,13 @@ impl App {
                             then_launch,
                         },
                     );
-                    self.pending_editor = Some((temp, None));
+                    if on_screen {
+                        self.prepared_edits.remove(&temp);
+                        self.pending_editor = Some((temp, None));
+                    } else {
+                        self.prepared_edits.insert(temp);
+                        self.ctx.status_message = lasting_status(late);
+                    }
                     self.needs_redraw = true;
                 }
             }
@@ -3516,14 +3621,20 @@ impl App {
                 run_id,
                 temp,
             } => {
-                self.open_screen(Box::new(
-                    crate::ui::screens::driver_steer::EditChooserScreen::new(
+                use crate::ui::screens::driver_steer::{
+                    edit_kept_copy, ChooserReason, EditChooserScreen,
+                };
+                self.ctx.stop_saying(OPENING_EDIT);
+                if self.run_is_on_screen(&alias, &run_id) {
+                    self.open_screen(Box::new(EditChooserScreen::new(
                         alias,
                         run_id,
                         temp,
-                        crate::ui::screens::driver_steer::ChooserReason::Stale,
-                    ),
-                ));
+                        ChooserReason::Stale,
+                    )));
+                } else {
+                    self.ctx.status_message = lasting_status(edit_kept_copy(&run_id));
+                }
                 self.needs_redraw = true;
             }
             Action::DriverEditFailed {
@@ -3531,6 +3642,7 @@ impl App {
                 run_id,
                 error,
             } => {
+                self.ctx.stop_saying(OPENING_EDIT);
                 // No editor opens, so the new-run flow ends here.
                 self.new_run_flow.remove(&(alias, run_id));
                 self.ctx.error_message = Some(format!(
@@ -3686,6 +3798,7 @@ impl App {
                 run_id,
                 result,
             } => {
+                self.ctx.stop_saying(WRITING_DIFF);
                 // The export can take minutes. An editor that opens over something else
                 // would take the keys meant for that.
                 let still_shown = self
@@ -3781,10 +3894,10 @@ impl App {
             }
             Action::DriverNewRunCreated {
                 alias,
-                slug: _,
+                slug,
                 result,
             } => {
-                self.finish_new_run(&alias, result);
+                self.finish_new_run(&alias, &slug, result);
             }
             Action::DriverNewRunChecked {
                 alias,
@@ -4077,6 +4190,7 @@ impl App {
             Some(Routed::Wheel { column, row, down }) => MouseInput::Wheel { column, row, down },
             None => return,
         };
+        self.inputs += 1;
         if let Some(screen) = self.screen_stack.last_mut() {
             let action = screen.handle_mouse(input, &mut self.ctx);
             self.process_screen_action(action);
@@ -4145,6 +4259,7 @@ impl App {
     fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         // A key between two presses means they are not a double-click (I-6).
         self.click_tracker.reset();
+        self.inputs += 1;
         // Ctrl+C always quits regardless of mode
         if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
             self.should_quit = true;
@@ -4170,9 +4285,21 @@ impl App {
     }
 
     /// Type a pasted text into the open text field as one line. Without a field it does
-    /// nothing: what is pasted is never a command.
+    /// nothing: what is pasted is never a command. A screen can take the line in a way of its
+    /// own ([`Screen::paste`]).
     fn paste(&mut self, text: &str) {
-        for c in crate::input::pasted_line(text).chars() {
+        let line = crate::input::pasted_line(text);
+        if line.is_empty() || !self.captures_text() {
+            return;
+        }
+        if let Some(screen) = self.screen_stack.last_mut() {
+            if screen.paste(&line, &mut self.ctx) {
+                self.inputs += 1;
+                self.needs_redraw = true;
+                return;
+            }
+        }
+        for c in line.chars() {
             // Asked every time: a character could close the field, and the rest must not
             // reach the screen behind it.
             if !self.captures_text() {
@@ -6649,6 +6776,251 @@ mod tests {
         .await;
         assert_eq!(inbox_phases(&app), ["01"]);
         assert_eq!(cursor_phase(&app).as_deref(), Some("01"));
+    }
+
+    /// A project with two phases that wait for the owner, a plan in each, and two backlog
+    /// items, all loaded. The dashboard is on screen.
+    async fn row_key_app(
+        root: &std::path::Path,
+    ) -> (App, tokio::sync::mpsc::UnboundedReceiver<Action>) {
+        copy_owner_fixture("stale-fold", root);
+        let planning = root.join(".planning");
+        let plans = planning.join("phases/01-ledger");
+        std::fs::copy(plans.join("01-01-PLAN.md"), plans.join("01-02-PLAN.md")).unwrap();
+        let state = "---\nstatus: in_progress\nmilestone: v1.0\n---\n\n# State\n";
+        std::fs::write(planning.join("STATE.md"), state).unwrap();
+        let mut roadmap = std::fs::read_to_string(planning.join("ROADMAP.md")).unwrap();
+        roadmap.push_str("\n## Backlog\n");
+        for (number, name) in [("999.1", "one"), ("999.2", "two")] {
+            roadmap.push_str(&format!(
+                "\n### Phase {number}: {name} (BACKLOG)\n\nThe goal.\n"
+            ));
+            let folder = planning.join(format!("phases/{number}-{name}"));
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(planning.join("ROADMAP.md"), roadmap).unwrap();
+
+        let (mut app, mut rx) = app_on_the_driver_tab(root);
+        app.update(planning_change(root));
+        deliver_reparse(&mut app, &mut rx).await;
+        app.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
+        update_until(&mut app, &mut rx, |app| backlog_len(app) == 2).await;
+        app.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
+        assert_eq!(app.top_screen_name(), "normal");
+        (app, rx)
+    }
+
+    /// What a row key has led to: the screen over `screens` others, the editor, a copy or a
+    /// run.
+    fn did(
+        app: &mut App,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Action>,
+        screens: usize,
+    ) -> Option<String> {
+        if app.screen_stack.len() > screens {
+            return Some(app.top_screen_name().to_owned());
+        }
+        if app.pending_editor.take().is_some() {
+            return Some("editor".to_owned());
+        }
+        if app.pending_osc52.take().is_some() {
+            return Some("copy".to_owned());
+        }
+        while let Ok(action) = rx.try_recv() {
+            if matches!(action, Action::OneoffRunRequested { .. }) {
+                return Some("run".to_owned());
+            }
+        }
+        None
+    }
+
+    /// The cursor moves on, or the menu of the row opens, before the answer is there: the
+    /// answer is dropped and the status line says so. Without a move, and after moving back,
+    /// it does what the key is for.
+    #[tokio::test]
+    async fn a_late_answer_of_a_row_key_opens_nothing_and_says_so() {
+        use crate::ui::screens::detail::DetailScreen;
+        use crate::ui::screens::inbox::{visible_rows, InboxScreen};
+        use KeyCode::{Char, Enter, Esc};
+        type Open = fn(&mut App);
+        let inbox: Open = |app| {
+            app.screen_stack.push(Box::new(InboxScreen::new()));
+            cursor_on(app, "01");
+        };
+        let owner: Open = |app| {
+            let key = visible_rows(&app.ctx)[0].src.key.clone();
+            let screen = DetailScreen::opened_on_owner(OBS_ALIAS.to_owned(), &key, &mut app.ctx);
+            assert!(screen.owner_focused());
+            app.screen_stack.push(Box::new(screen));
+        };
+        let plans: Open = |app| {
+            let screen = DetailScreen::opened_on(
+                OBS_ALIAS.to_owned(),
+                DetailSubView::Pipeline,
+                &mut app.ctx,
+            );
+            app.screen_stack.push(Box::new(screen));
+            app.handle_key(KeyCode::Right, KeyModifiers::NONE);
+        };
+        let backlog: Open = |app| {
+            let screen =
+                DetailScreen::opened_on(OBS_ALIAS.to_owned(), DetailSubView::Backlog, &mut app.ctx);
+            app.screen_stack.push(Box::new(screen));
+        };
+        let item: Open = |app| {
+            let screen =
+                DetailScreen::opened_on(OBS_ALIAS.to_owned(), DetailSubView::Backlog, &mut app.ctx);
+            app.screen_stack.push(Box::new(screen));
+            app.handle_key(Enter, KeyModifiers::NONE);
+        };
+        // The keys that move away, and those that move away and back.
+        type Moves<'a> = (&'a [&'a [KeyCode]], &'a [KeyCode]);
+        let row: Moves = (
+            &[&[Char('j')], &[Enter], &[Char('?')]],
+            &[Char('j'), Char('k')],
+        );
+        let plain: Moves = (&[&[Char('j')], &[Char('?')]], &[Char('j'), Char('k')]);
+        let pane: Moves = (&[&[Esc], &[Char('?')]], &[Esc, Enter]);
+        let cases: [(&str, Open, Moves, char, &str, &str); 12] = [
+            (
+                "inbox",
+                inbox,
+                row,
+                'o',
+                "Opening the file",
+                "owner_file_view",
+            ),
+            (
+                "inbox",
+                inbox,
+                row,
+                'A',
+                "Preparing to acknowledge",
+                "ack_confirm",
+            ),
+            (
+                "inbox",
+                inbox,
+                row,
+                'x',
+                "Preparing to settle",
+                "settle_chooser",
+            ),
+            ("inbox", inbox, row, 'y', "Copying", "copy"),
+            (
+                "owner",
+                owner,
+                row,
+                'o',
+                "Opening the file",
+                "owner_file_view",
+            ),
+            (
+                "owner",
+                owner,
+                row,
+                'A',
+                "Preparing to acknowledge",
+                "ack_confirm",
+            ),
+            (
+                "owner",
+                owner,
+                row,
+                'x',
+                "Preparing to settle",
+                "settle_chooser",
+            ),
+            ("owner", owner, row, 'y', "Copying", "copy"),
+            (
+                "plans",
+                plans,
+                plain,
+                'e',
+                "Looking for the file to edit",
+                "editor",
+            ),
+            (
+                "item",
+                item,
+                pane,
+                'e',
+                "Looking for the file to edit",
+                "editor",
+            ),
+            ("item", item, pane, 't', "Reading the backlog item", "run"),
+            (
+                "backlog",
+                backlog,
+                plain,
+                't',
+                "Reading the backlog item",
+                "run",
+            ),
+        ];
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, mut rx) = row_key_app(dir.path()).await;
+        for (place, open, (leaves, back), key, waiting, does) in cases {
+            if key == 't' && !crate::ui::screens::driver_steer::can_steer() {
+                continue;
+            }
+            let away = leaves.iter().map(|keys| (*keys, false));
+            for (moves, stays) in away.chain([(&[][..], true), (back, true)]) {
+                let case = format!("{place} {key} {moves:?}");
+                app.screen_stack.truncate(1);
+                app.ctx.inbox_view = Default::default();
+                let cache = app.ctx.view_cache.get_mut(OBS_ALIAS).unwrap();
+                cache.backlog_selected = 0;
+                cache.backlog_expanded = false;
+                cache.waves_cursor = None;
+                while rx.try_recv().is_ok() {}
+                open(&mut app);
+                // The Owner block learns its rows from a draw.
+                render_top_screen(&app);
+                app.ctx.status_message = None;
+
+                press_key(&mut app, Char(key));
+                let line = format!("{waiting}...");
+                assert_eq!(said(&app), Some(line.as_str()), "{case}");
+                for code in moves {
+                    press_key(&mut app, *code);
+                }
+                let screens = app.screen_stack.len();
+                while app.ctx.background.waiting().is_some() {
+                    let done = crate::background::testing::next_done(&mut rx).await;
+                    app.update(Action::BackgroundDone(done));
+                }
+
+                let did = did(&mut app, &mut rx, screens);
+                let late = format!("{waiting}: you moved on, nothing was done");
+                if !stays {
+                    assert_eq!(did, None, "{case}");
+                    assert_eq!(said(&app), Some(late.as_str()), "{case}");
+                    continue;
+                }
+                assert_ne!(said(&app), Some(late.as_str()), "{case}");
+                // The answer looks for gsd-tools on its own thread, where a test cannot
+                // give it one.
+                if key == 'A' && did.is_none() {
+                    let said = said(&app).unwrap_or_default();
+                    assert!(said.contains("gsd-tools"), "{case}: {said}");
+                    continue;
+                }
+                assert_eq!(did.as_deref(), Some(does), "{case}: {:?}", said(&app));
+            }
+        }
+    }
+
+    fn press_key(app: &mut App, code: KeyCode) {
+        app.update(Action::RawKey(crossterm::event::KeyEvent::new(
+            code,
+            KeyModifiers::NONE,
+        )));
+    }
+
+    fn said(app: &App) -> Option<&str> {
+        let status = app.ctx.status_message.as_ref();
+        status.map(|(text, _)| text.as_str())
     }
 
     /// SC3: a file that gains a matching `audit_acknowledged` marker leaves the
@@ -9974,14 +10346,12 @@ mod tests {
         assert_eq!(items[0].answer.as_deref(), Some("use the second socket"));
     }
 
-    /// Whatever the user is doing when the answer fails stays as it is. The text waits
-    /// for the next `a` on that item of that run, and only there.
+    type Move = fn(&mut App);
+
+    /// The ways to leave the selected run of the Driver tab, each with the way back.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[tokio::test]
-    async fn launcher_steer_a_failed_answer_waits_while_the_user_is_elsewhere() {
-        use crate::driver::steer::SteerOutcome;
-        type Move = fn(&mut App);
-        let elsewhere: [(&str, Move, Move); 3] = [
+    fn elsewhere() -> [(&'static str, Move, Move); 3] {
+        [
             (
                 "another tab",
                 |app| {
@@ -10014,8 +10384,16 @@ mod tests {
                 |app| app.handle_key(KeyCode::Char('c'), KeyModifiers::NONE),
                 |app| app.handle_key(KeyCode::Esc, KeyModifiers::NONE),
             ),
-        ];
-        for (place, leave, come_back) in elsewhere {
+        ]
+    }
+
+    /// Whatever the user is doing when the answer fails stays as it is. The text waits
+    /// for the next `a` on that item of that run, and only there.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn launcher_steer_a_failed_answer_waits_while_the_user_is_elsewhere() {
+        use crate::driver::steer::SteerOutcome;
+        for (place, leave, come_back) in elsewhere() {
             let dir = tempfile::tempdir().expect("temp dir");
             let extra = "\n### I-03 third thing\n\n- hold: true\n";
             let (mut app, mut rx, _) = answer_fixture(dir.path(), extra).await;
@@ -10332,6 +10710,238 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every answer that would open the editor, a chooser or a popup for a run, while the
+    /// user is on another tab, another run or another screen. The kept text stays, and the
+    /// next `e` on the run offers it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn launcher_edit_a_late_answer_opens_nothing_and_says_so() {
+        use crate::driver::steer::EditOutcome;
+        type Answer = fn(PathBuf) -> Action;
+        fn done(temp: PathBuf, outcome: EditOutcome) -> Action {
+            Action::DriverEditDone {
+                alias: OBS_ALIAS.to_string(),
+                run_id: LAUNCHER_RUN.to_string(),
+                temp,
+                outcome,
+            }
+        }
+        fn checked(problems: &[&str]) -> Action {
+            Action::DriverNewRunChecked {
+                alias: OBS_ALIAS.to_string(),
+                run_id: LAUNCHER_RUN.to_string(),
+                problems: problems.iter().map(ToString::to_string).collect(),
+            }
+        }
+        const KEPT: &str = "your edit is kept, not applied: [e]";
+        // The answer, its line, and what it opens when the run is on screen.
+        let answers: [(&str, Answer, &str, &str); 8] = [
+            (
+                "ready",
+                |temp| Action::DriverEditReady {
+                    alias: OBS_ALIAS.to_string(),
+                    run_id: LAUNCHER_RUN.to_string(),
+                    temp,
+                    base: crate::driver::steer::tests::clean_body(),
+                },
+                "editor not opened, you moved on: [e]",
+                "detail",
+            ),
+            (
+                "stale",
+                |temp| Action::DriverEditStale {
+                    alias: OBS_ALIAS.to_string(),
+                    run_id: LAUNCHER_RUN.to_string(),
+                    temp,
+                },
+                KEPT,
+                "driver_edit_chooser",
+            ),
+            (
+                "conflict",
+                |temp| done(temp, EditOutcome::Conflict),
+                KEPT,
+                "driver_edit_chooser",
+            ),
+            (
+                "insane",
+                |temp| done(temp, EditOutcome::Insane),
+                KEPT,
+                "driver_edit_chooser",
+            ),
+            (
+                "problems",
+                |temp| done(temp, EditOutcome::LintProblems(vec!["one".to_string()])),
+                KEPT,
+                "driver_edit_confirm",
+            ),
+            (
+                "checked",
+                |_| checked(&[]),
+                "no problems found, not launched: [R]",
+                "driver_launch_form",
+            ),
+            (
+                "checked with one problem",
+                |_| checked(&["one"]),
+                "check found 1 problem, not launched: [e]",
+                "driver_lint_popup",
+            ),
+            (
+                "checked with problems",
+                |_| checked(&["one", "two"]),
+                "check found 2 problems, not launched: [e]",
+                "driver_lint_popup",
+            ),
+        ];
+        for (answer, action, line, opens) in answers {
+            let stay: (&str, Move, Move) = ("the same run", |_| {}, |_| {});
+            for (at, (place, leave, _)) in [stay].into_iter().chain(elsewhere()).enumerate() {
+                let case = format!("{answer}, {place}");
+                let dir = tempfile::tempdir().expect("temp dir");
+                let (mut app, mut rx, _, _) = edit_fixture(dir.path()).await;
+                let temp = edit_temp(dir.path());
+                std::fs::write(&temp, "my text").unwrap();
+                let flow = (OBS_ALIAS.to_string(), LAUNCHER_RUN.to_string());
+                if answer.starts_with("checked") {
+                    app.new_run_flow.insert(flow);
+                }
+                leave(&mut app);
+                let (screens, top) = (app.screen_stack.len(), top_screen_name(&app));
+                app.update(action(temp.clone()));
+                if at == 0 {
+                    assert_eq!(top_screen_name(&app), opens, "{case}");
+                    assert_eq!(app.pending_editor.is_some(), answer == "ready", "{case}");
+                    continue;
+                }
+                assert_eq!(app.pending_editor, None, "{case}");
+                assert_eq!(app.screen_stack.len(), screens, "{case}");
+                assert_eq!(top_screen_name(&app), top, "{case}");
+                let line = format!("{LAUNCHER_RUN}: {line}");
+                assert_eq!(said(&app), Some(line.as_str()), "{case}");
+                assert!(line.chars().count() <= 62, "{line}");
+                assert!(app.new_run_flow.is_empty(), "{case}");
+                assert_eq!(std::fs::read_to_string(&temp).unwrap(), "my text");
+                if answer == "ready" {
+                    continue;
+                }
+
+                // Back on the run, `e` finds the text.
+                app.screen_stack.truncate(2);
+                let tabs = &mut app.ctx.detail_sub_view_per_project;
+                tabs.insert(OBS_ALIAS.to_string(), DetailSubView::Driver);
+                let cache = app.ctx.view_cache.get_mut(OBS_ALIAS).unwrap();
+                cache.launcher_selected = 0;
+                cache.launcher_selected_id = Some(LAUNCHER_RUN.to_string());
+                app.handle_key(KeyCode::Char('e'), KeyModifiers::NONE);
+                for _ in 0..2 {
+                    let next = next_matching(&mut rx, |a| {
+                        matches!(
+                            a,
+                            Action::DriverEditRequested { .. } | Action::DriverEditStale { .. }
+                        )
+                    });
+                    let next = next.await;
+                    app.update(next);
+                }
+                assert_eq!(top_screen_name(&app), "driver_edit_chooser", "{case}");
+            }
+        }
+    }
+
+    /// The body was ready while the user was elsewhere. The next `e` opens that text and does
+    /// not take it for an edit of an earlier session, and its save is checked against the
+    /// body it was made from.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn launcher_edit_an_editor_that_did_not_open_opens_with_the_next_e() {
+        for (place, leave, come_back) in elsewhere() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (mut app, mut rx, run_dir, block) = edit_fixture(dir.path()).await;
+            app.handle_key(KeyCode::Char('e'), KeyModifiers::NONE);
+            let request =
+                next_matching(&mut rx, |a| matches!(a, Action::DriverEditRequested { .. })).await;
+            app.update(request);
+            leave(&mut app);
+            let ready =
+                next_matching(&mut rx, |a| matches!(a, Action::DriverEditReady { .. })).await;
+            app.update(ready);
+            assert_eq!(app.pending_editor, None, "{place}");
+
+            come_back(&mut app);
+            app.handle_key(KeyCode::Char('e'), KeyModifiers::NONE);
+            let request =
+                next_matching(&mut rx, |a| matches!(a, Action::DriverEditRequested { .. })).await;
+            app.update(request);
+            let (temp, line) = app.pending_editor.take().expect("the editor is requested");
+            assert_eq!((&temp, line), (&edit_temp(dir.path()), None), "{place}");
+            assert_eq!(app.top_screen_name(), "detail", "{place}");
+
+            // The run was edited elsewhere since.
+            let clean = crate::driver::steer::tests::clean_body();
+            let theirs = clean.replace("Prove the edit flow.", "Something else.");
+            std::fs::write(run_dir.join("DIRECTION.md"), format!("{block}{theirs}")).unwrap();
+            let mine = clean.replace("Prove the edit flow.", "Mine.");
+            std::fs::write(&temp, &mine).unwrap();
+            app.after_editor(&temp, EditorExit::Success);
+            let done = next_matching(&mut rx, |a| matches!(a, Action::DriverEditDone { .. })).await;
+            app.update(done);
+            assert_eq!(app.top_screen_name(), "driver_edit_chooser", "{place}");
+            let direction = std::fs::read_to_string(run_dir.join("DIRECTION.md")).unwrap();
+            assert!(direction.ends_with(&theirs), "{place}: {direction}");
+            assert_eq!(std::fs::read_to_string(&temp).unwrap(), mine, "{place}");
+        }
+    }
+
+    /// From the key to the answer the status line says what the Driver tab waits for.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn launcher_edit_the_status_line_says_what_is_awaited() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, mut rx) = new_run_app(dir.path());
+        app.handle_key(KeyCode::Char('s'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('x'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        let request = next_matching(&mut rx, |a| {
+            matches!(a, Action::DriverNewRunRequested { .. })
+        });
+        let request = request.await;
+        app.update(request);
+        assert_eq!(said(&app), Some("Creating the run..."));
+        let created =
+            next_matching(&mut rx, |a| matches!(a, Action::DriverNewRunCreated { .. })).await;
+        app.update(created);
+        let line = said(&app).unwrap_or_default().to_owned();
+        assert!(line.starts_with("Created run "), "{line}");
+        let ready = next_matching(&mut rx, |a| matches!(a, Action::DriverEditReady { .. })).await;
+        app.update(ready);
+        assert_eq!(said(&app), Some(line.as_str()), "the run is still named");
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, mut rx, _, _) = edit_fixture(dir.path()).await;
+        app.handle_key(KeyCode::Char('e'), KeyModifiers::NONE);
+        let request =
+            next_matching(&mut rx, |a| matches!(a, Action::DriverEditRequested { .. })).await;
+        app.update(request);
+        assert_eq!(said(&app), Some("Opening DIRECTION.md..."));
+        let ready = next_matching(&mut rx, |a| matches!(a, Action::DriverEditReady { .. })).await;
+        app.update(ready);
+        assert_eq!(said(&app), None, "the answer removes it");
+        let (temp, _) = app.pending_editor.take().expect("the editor is requested");
+        std::fs::write(&temp, "no sections").unwrap();
+        app.after_editor(&temp, EditorExit::Success);
+        assert_eq!(said(&app), Some("Applying the edit..."));
+        let done = next_matching(&mut rx, |a| matches!(a, Action::DriverEditDone { .. })).await;
+        app.update(done);
+        assert_eq!(app.top_screen_name(), "driver_edit_chooser");
+        assert_eq!(said(&app), None, "the answer removes it");
+        app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
+        let request =
+            next_matching(&mut rx, |a| matches!(a, Action::DriverEditReopen { .. })).await;
+        app.update(request);
+        assert_eq!(said(&app), Some("Opening DIRECTION.md..."));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -11336,6 +11946,8 @@ mod tests {
         let (mut app, _rx) = new_run_app(dir.path());
         app.handle_key(KeyCode::Char('s'), KeyModifiers::NONE);
         assert_eq!(top_screen_name(&app), "driver_slug_input");
+        app.handle_key(KeyCode::Char('x'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
         app.update(Action::DriverNewRunCreated {
             alias: OBS_ALIAS.to_string(),
             slug: "x".to_string(),
@@ -11347,6 +11959,90 @@ mod tests {
             Some("Could not create the run: disk full")
         );
         assert!(app.new_run_flow.is_empty());
+    }
+
+    /// The slug input that asked is closed, or open again for another slug, when the answer
+    /// comes: it touches neither the input nor the selection, and starts no editor.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn launcher_new_run_a_late_answer_leaves_the_input_and_the_selection_alone() {
+        use crate::action::NewRunFailure;
+        use KeyCode::{Char, Enter, Esc};
+        let places: [(&str, &[KeyCode], &str); 4] = [
+            ("closed", &[Esc], "detail"),
+            (
+                "another slug",
+                &[Esc, Char('s'), Char('y')],
+                "driver_slug_input",
+            ),
+            (
+                "another slug asked for",
+                &[Esc, Char('s'), Char('y'), Enter],
+                "driver_slug_input",
+            ),
+            ("the dashboard", &[Esc, Char('q')], "normal"),
+        ];
+        let run = LAUNCHER_RUN.to_string();
+        let answers = [
+            (
+                Ok(run.clone()),
+                Some(format!("{run} created, not opened: [e] edits it.")),
+                None,
+            ),
+            (
+                Err(NewRunFailure::Exists(run.clone())),
+                Some(format!("{run} exists already, nothing was created.")),
+                None,
+            ),
+            (
+                Err(NewRunFailure::Other("disk full".to_string())),
+                None,
+                Some("Could not create the run: disk full"),
+            ),
+        ];
+        for (place, keys, top) in places {
+            for (result, status, error) in answers.clone() {
+                let case = format!("{place}, {result:?}");
+                let dir = tempfile::tempdir().expect("temp dir");
+                let (mut app, mut rx) = new_run_app(dir.path());
+                let cache = app.ctx.view_cache.entry(OBS_ALIAS.to_string());
+                cache.or_default().launcher_selected_id = Some("before".to_string());
+                for code in [Char('s'), Char('x'), Enter] {
+                    app.handle_key(code, KeyModifiers::NONE);
+                }
+                for code in keys {
+                    app.handle_key(*code, KeyModifiers::NONE);
+                }
+                let shown = render_top_screen(&app);
+                app.update(Action::DriverNewRunCreated {
+                    alias: OBS_ALIAS.to_string(),
+                    slug: "x".to_string(),
+                    result,
+                });
+                assert_eq!(top_screen_name(&app), top, "{case}");
+                let cache = &app.ctx.view_cache[OBS_ALIAS];
+                assert_eq!(
+                    cache.launcher_selected_id.as_deref(),
+                    Some("before"),
+                    "{case}"
+                );
+                assert_eq!(cache.new_run_status, None, "{case}");
+                assert_eq!(said(&app), status.as_deref(), "{case}");
+                assert!(said(&app).unwrap_or_default().len() <= 62, "{case}");
+                assert_eq!(app.ctx.error_message.as_deref(), error, "{case}");
+                assert!(app.new_run_flow.is_empty(), "{case}");
+                if top == "driver_slug_input" {
+                    let row = |text: &str| {
+                        let row = text.lines().find(|line| line.contains("New run slug> "));
+                        row.expect("the input").to_owned()
+                    };
+                    assert_eq!(row(&render_top_screen(&app)), row(&shown), "{case}");
+                }
+                while let Ok(action) = rx.try_recv() {
+                    assert!(!matches!(action, Action::DriverEditReady { .. }), "{case}");
+                }
+            }
+        }
     }
 
     /// IN-02: a new-run request the App refuses before it starts (an alias that is no
@@ -11978,6 +12674,24 @@ mod tests {
         ask(&mut app, OneoffCommand::KillLanding);
         next_matching(&mut rx, |a| matches!(a, Action::OneoffCommandDone { .. })).await;
         assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn the_status_line_says_that_the_diff_is_written_until_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut rx) = app_on_the_driver_tab(dir.path());
+        let run_id = cached_resolved_run(&mut app);
+        app.update(Action::OneoffDiffExportRequested {
+            alias: OBS_ALIAS.to_string(),
+            run_id,
+        });
+        assert_eq!(said(&app), Some("Writing the merge diff..."));
+        let exported = next_matching(&mut rx, |a| matches!(a, Action::OneoffDiffExported { .. }));
+        let exported = exported.await;
+        app.update(exported);
+        let line = said(&app).expect("the folder is no repository");
+        assert!(line.contains("export failed"), "{line}");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

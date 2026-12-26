@@ -674,6 +674,19 @@ pub fn editor_failed_message(status: &str, temp: &Path) -> String {
     )
 }
 
+/// The body is ready to edit, and the user is elsewhere. Fits the 62 cells of the status
+/// line with an 18-character run id, like the next one.
+pub fn editor_not_opened_copy(run_id: &str) -> String {
+    let run_id = crate::text::render_for_terminal(run_id);
+    format!("{run_id}: editor not opened, you moved on: [e]")
+}
+
+/// An edit needs a decision, and the user is elsewhere.
+pub fn edit_kept_copy(run_id: &str) -> String {
+    let run_id = crate::text::render_for_terminal(run_id);
+    format!("{run_id}: your edit is kept, not applied: [e]")
+}
+
 /// Why the edit chooser is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChooserReason {

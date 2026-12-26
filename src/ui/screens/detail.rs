@@ -1464,6 +1464,76 @@ impl DetailScreen {
             .is_some_and(|c| c.defaults_filter_typing && c.defaults_editing.is_none())
     }
 
+    /// What the keys act on in the tab `view`, for [`Screen::spot`]: an identity where the
+    /// tab has one, so that a list that was read again does not look like a move.
+    fn row_spot(&self, view: &DetailSubView, ctx: &AppContext) -> String {
+        let row = selected_row(view, &self.alias, ctx);
+        // A cache that comes to be is no move.
+        let empty = super::ProjectViewCache::default();
+        let cache = ctx.view_cache.get(&self.alias).unwrap_or(&empty);
+        match view {
+            DetailSubView::Defaults => {
+                let rows = entries_for_cache(cache);
+                format!(
+                    "{:?} {:?} {:?}",
+                    cache.defaults_edit_target,
+                    cache.defaults_editing,
+                    rows.get(cache.defaults_selected).map(|row| &row.key),
+                )
+            }
+            DetailSubView::Pipeline => {
+                let state = ctx.project_states.get(&self.alias);
+                let phase = state.and_then(|state| Some(state.scoped_phases().get(row)?.key()));
+                let inner = match self.focus {
+                    DetailFocus::Pane => {
+                        let waves = self.selected_waves(ctx);
+                        let target = waves.and_then(|(model, rows)| {
+                            let cursor = cache.waves_cursor.as_ref();
+                            let at = waves_cursor_index(&model, &rows, cursor);
+                            Some(rows.get(at)?.target.clone())
+                        });
+                        format!("{target:?}")
+                    }
+                    DetailFocus::Owner => {
+                        let stop = self.owner_stop(ctx).map(|(digest, view, stop)| match stop {
+                            owner_block::Stop::Row(key) => {
+                                format!("{key:?} {:?}", view.sub_stop())
+                            }
+                            owner_block::Stop::FoldLine => {
+                                format!("{:?}", owner_fold(digest, &view))
+                            }
+                        });
+                        format!("{stop:?}")
+                    }
+                    _ => String::new(),
+                };
+                format!("{phase:?} {inner}")
+            }
+            DetailSubView::Backlog => {
+                let item = cache.backlog_items.get(cache.backlog_selected);
+                let dir = item.map(|item| item.dir_name.as_raw_for_logic_only());
+                format!("{dir:?} {}", cache.backlog_expanded)
+            }
+            DetailSubView::RoadmapViz => {
+                let cursor = self.roadmap_model_and_cursor(ctx).map(|(_, cursor)| cursor);
+                format!("{cursor:?}")
+            }
+            DetailSubView::Driver => format!(
+                "{:?} {:?}",
+                cache.launcher_selected_id, cache.launcher_item_cursor
+            ),
+            DetailSubView::Browse => format!(
+                "{:?} {:?} {row}",
+                cache.browser_depth, cache.browser_current_dir
+            ),
+            DetailSubView::Archive => format!("{:?} {row}", cache.archive_depth),
+            DetailSubView::GitHistory
+            | DetailSubView::Queue
+            | DetailSubView::Sessions
+            | DetailSubView::Agents => row.to_string(),
+        }
+    }
+
     /// Whether text is being typed on the Config tab: exactly the condition of
     /// `handle_key`'s two intercepts, through the same two helpers, so the
     /// mouse guard cannot drift from them (quick 260926-dyf, [inferred I-13]).
@@ -6558,6 +6628,14 @@ impl Screen for DetailScreen {
 
     fn shows_error(&self) -> bool {
         true
+    }
+
+    fn spot(&self, ctx: &AppContext) -> Option<String> {
+        let stored = ctx.detail_sub_view_per_project.get(&self.alias);
+        let view = effective_sub_view(stored.cloned().unwrap_or_default(), ctx.experimental);
+        let menu = self.menu.borrow().is_some();
+        let row = self.row_spot(&view, ctx);
+        Some(format!("{view:?} {:?} {menu} {row}", self.focus))
     }
 
     fn name(&self) -> &str {
@@ -15186,9 +15264,12 @@ enum PersistOutcome {
     Failed,
 }
 
-const FIND_FILE: Job = Job::read("find file to edit").one_at_a_time("Still looking for the file");
-const BACKLOG_SPEC: Job =
-    Job::read("read backlog task").one_at_a_time("Still starting the last one-off run");
+const FIND_FILE: Job = Job::read("find file to edit")
+    .one_at_a_time("Still looking for the file")
+    .answers_in_place("Looking for the file to edit");
+const BACKLOG_SPEC: Job = Job::read("read backlog task")
+    .one_at_a_time("Still starting the last one-off run")
+    .answers_in_place("Reading the backlog item");
 
 /// `t` on the Backlog tab, once the task of item `number` was read: start the run, or say
 /// why there is nothing to run.
@@ -40311,6 +40392,131 @@ mod tests {
         );
         let model = waves_model("BILLING", &inf, Some(&view), false);
         assert!(model.plans().all(|p| p.state != PaneState::Running));
+    }
+
+    /// Every way to move on gives another spot, and moving back gives the same one again.
+    #[test]
+    fn the_spot_changes_with_what_the_keys_act_on() {
+        use super::super::owner_settle::test_support::{fixture_ctx, temp_fixture};
+        use KeyCode::{Char, Enter, Esc, Left, Right};
+        let spot = |screen: &DetailScreen, ctx: &AppContext| screen.spot(ctx).expect("a spot");
+        // `away` and `back` for each place, each given as keys.
+        let check = |screen: &mut DetailScreen,
+                     ctx: &mut AppContext,
+                     place: &str,
+                     moves: &[(&[KeyCode], &[KeyCode])]| {
+            for (away, back) in moves {
+                render_detail_to_text(screen, ctx);
+                let here = spot(screen, ctx);
+                for code in *away {
+                    press(screen, ctx, *code);
+                }
+                assert_ne!(spot(screen, ctx), here, "{place} {away:?}");
+                for code in *back {
+                    press(screen, ctx, *code);
+                }
+                assert_eq!(spot(screen, ctx), here, "{place} {back:?}");
+            }
+        };
+
+        // Phases: the phase, the Waves pane and its row, the Owner block with its row, its
+        // sub-row and its menu. Roadmap: the cursor.
+        let (_dir, root) = temp_fixture("stale-fold");
+        let plans = root.join(".planning/phases/01-ledger");
+        std::fs::copy(plans.join("01-01-PLAN.md"), plans.join("01-02-PLAN.md")).unwrap();
+        let mut ctx = fixture_ctx(&root, TEST_ALIAS);
+        let tab = |ctx: &mut AppContext, view| {
+            ctx.detail_sub_view_per_project
+                .insert(TEST_ALIAS.to_string(), view);
+        };
+        tab(&mut ctx, DetailSubView::Pipeline);
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        let phases: [(&[KeyCode], &[KeyCode]); 3] = [
+            (&[Char('j')], &[Char('k')]),
+            (&[Right], &[Esc]),
+            (&[Char('1')], &[Char('2')]),
+        ];
+        check(&mut screen, &mut ctx, "phases", &phases);
+        press(&mut screen, &mut ctx, Right);
+        check(
+            &mut screen,
+            &mut ctx,
+            "waves",
+            &[(&[Char('j')], &[Char('k')])],
+        );
+        let key = crate::ui::screens::inbox::visible_rows(&ctx)[0]
+            .src
+            .key
+            .clone();
+        let mut screen = DetailScreen::opened_on_owner(TEST_ALIAS.to_string(), &key, &mut ctx);
+        assert!(screen.owner_focused());
+        let owner: [(&[KeyCode], &[KeyCode]); 2] =
+            [(&[Char('j')], &[Char('k')]), (&[Enter], &[Esc])];
+        check(&mut screen, &mut ctx, "owner", &owner);
+        press(&mut screen, &mut ctx, Right);
+        check(
+            &mut screen,
+            &mut ctx,
+            "owner check",
+            &[(&[Char('j')], &[Char('k')])],
+        );
+        press(&mut screen, &mut ctx, Left);
+        tab(&mut ctx, DetailSubView::RoadmapViz);
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        check(
+            &mut screen,
+            &mut ctx,
+            "roadmap",
+            &[(&[Char('j')], &[Char('k')])],
+        );
+
+        // Config: the row, the chooser and the scope.
+        let config = crate::state_reader::config_json::parse_gsd_config("{}").unwrap();
+        let (mut ctx, _) = ctx_on_config_row(config, "commit_docs");
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        let rows: [(&[KeyCode], &[KeyCode]); 2] =
+            [(&[Char('j')], &[Char('k')]), (&[Enter], &[Esc])];
+        check(&mut screen, &mut ctx, "config", &rows);
+        let here = spot(&screen, &ctx);
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.defaults_edit_target = super::super::DefaultsEditTarget::Global;
+        assert_ne!(spot(&screen, &ctx), here, "the global scope");
+
+        // Backlog: the item and its pane. The same item on another row is the same spot.
+        let (mut screen, mut ctx, td) = backlog_content_fixture();
+        std::fs::create_dir_all(td.path().join(".planning/phases/999.2-second")).unwrap();
+        press(&mut screen, &mut ctx, Char('3'));
+        assert_eq!(ctx.view_cache[TEST_ALIAS].backlog_items.len(), 2);
+        let items: [(&[KeyCode], &[KeyCode]); 2] =
+            [(&[Char('j')], &[Char('k')]), (&[Enter], &[Esc])];
+        check(&mut screen, &mut ctx, "backlog", &items);
+        let here = spot(&screen, &ctx);
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.backlog_items.rotate_right(1);
+        assert_ne!(spot(&screen, &ctx), here, "another item on the row");
+        ctx.view_cache.get_mut(TEST_ALIAS).unwrap().backlog_selected = 1;
+        assert_eq!(spot(&screen, &ctx), here, "the item on another row");
+
+        // Driver: the run and the item. Docs: the folder.
+        let (screen, mut ctx) = driver_fixture(100, 30, 0, true);
+        type Change = fn(&mut super::super::ProjectViewCache);
+        let changes: [(DetailSubView, Change); 3] = [
+            (DetailSubView::Driver, |cache| {
+                cache.launcher_selected_id = Some("run".to_string());
+            }),
+            (DetailSubView::Driver, |cache| {
+                cache.launcher_item_cursor = Some("I-01".to_string());
+            }),
+            (DetailSubView::Browse, |cache| {
+                cache.browser_current_dir = Some(std::path::PathBuf::from("phases"));
+            }),
+        ];
+        for (view, change) in changes {
+            tab(&mut ctx, view.clone());
+            let here = spot(&screen, &ctx);
+            change(ctx.view_cache.get_mut(TEST_ALIAS).unwrap());
+            assert_ne!(spot(&screen, &ctx), here, "{view:?}");
+        }
     }
 
     /// `e` on the first plan row of the selected phase: the file it opens.

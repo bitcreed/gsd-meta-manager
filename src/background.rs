@@ -35,11 +35,22 @@
 //!
 //! # Late answers
 //!
-//! The user goes on while the work runs. An effect must check that what it changes is
-//! still what is shown: a cache keyed by project may always be filled, the visible tab
-//! may not be switched. What an effect returns is filtered: once a screen was opened or
-//! closed since the request, its [`ScreenAction`] no longer opens or closes another one
-//! ([`Done::apply`]).
+//! The user goes on while the work runs, and the keys he types meanwhile are meant for
+//! what he sees. So an answer opens a question or does something only while he is still
+//! where he asked: the same screen, tab, project and row, and no text field open
+//! ([`Place`]). A screen says where he is through [`Screen::spot`].
+//!
+//! * A job whose answer opens or does something gets [`Job::answers_in_place`]. The status
+//!   line says what it waits for. An answer that comes too late is not applied at all, and
+//!   the status line says so.
+//! * Any other answer is applied wherever the user is: a cache keyed by project may always
+//!   be filled, and the outcome of a write has to be said. A part of it that needs the user
+//!   to be there asks [`Background::answer_is_late`]. What a late one returns is still
+//!   filtered: it opens, closes and starts nothing ([`Done::apply`]).
+//!
+//! The test `late_answer_guard` lists every request with what its answer does.
+//!
+//! [`Screen::spot`]: crate::ui::screens::Screen::spot
 //!
 //! # Without an event channel
 //!
@@ -51,7 +62,7 @@ use crate::ui::screens::{AppContext, ScreenAction};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What the answer does on the UI thread.
 pub type Effect = Box<dyn FnOnce(&mut AppContext) -> ScreenAction + Send>;
@@ -74,7 +85,15 @@ pub struct Job {
     /// What a second request says while one of this kind is running. `None` lets them
     /// run side by side.
     busy: Option<&'static str>,
+    /// What the user waits for, when the answer counts only where he asked for it.
+    waiting: Option<&'static str>,
 }
+
+/// What the status line says when an answer came too late, after what was waited for.
+const MOVED_ON: &str = ": you moved on, nothing was done";
+
+/// The cells the status line has beside the tabs of a project at 80 columns.
+const STATUS_CELLS: usize = 62;
 
 impl Job {
     const fn new(name: &'static str, kind: Kind) -> Job {
@@ -82,6 +101,7 @@ impl Job {
             name,
             kind,
             busy: None,
+            waiting: None,
         }
     }
 
@@ -110,6 +130,17 @@ impl Job {
     pub const fn one_at_a_time(self, busy: &'static str) -> Job {
         Job {
             busy: Some(busy),
+            ..self
+        }
+    }
+
+    /// Apply the answer only while the user is where he asked for it (see "Late answers" in
+    /// the module text). `waiting` is what the app is doing, without punctuation:
+    /// `Looking at the projects`.
+    pub const fn answers_in_place(self, waiting: &'static str) -> Job {
+        assert!(waiting.len() + MOVED_ON.len() <= STATUS_CELLS);
+        Job {
+            waiting: Some(waiting),
             ..self
         }
     }
@@ -185,10 +216,53 @@ pub fn exit_after(limit: Duration, writes: &PendingWrites, exit: impl FnOnce()) 
     exit();
 }
 
+/// Where the user is: which screen is on top, what is selected on it, and whether a text
+/// field is open. It is only compared. It holds text of a project, so it has no `Debug` and
+/// is never logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Place {
+    /// How many times a screen was opened or closed. A screen that was closed and opened
+    /// again is another one.
+    screens: u64,
+    spot: Spot,
+    text_field: bool,
+}
+
+/// What is selected on the top screen.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Spot {
+    /// What the screen says about itself.
+    Named(String),
+    /// The screen says nothing. Then every key and click counts as having moved on, and
+    /// this is how many there were.
+    Inputs(u64),
+}
+
+/// A request that has not answered.
+struct Request {
+    id: u64,
+    waiting: Option<&'static str>,
+    /// Where the user asked. Empty until the next message: only then is everything done that
+    /// the key with the request does.
+    place: Option<Place>,
+}
+
+/// The status line while an answer is awaited.
+fn waiting_line(waiting: &str) -> String {
+    format!("{waiting}...")
+}
+
 /// The work under way, and the write lane. One per [`AppContext`].
 #[derive(Default)]
 pub struct Background {
     running: HashMap<&'static str, usize>,
+    /// In the order they were made.
+    requests: Vec<Request>,
+    last_request: u64,
+    /// Where the user is now.
+    here: Option<Place>,
+    /// The answer that is being applied is late.
+    late: bool,
     lane: Option<mpsc::Sender<LaneJob>>,
     writes: PendingWrites,
     /// Moves whenever a screen is opened or closed.
@@ -221,10 +295,40 @@ impl Background {
         self.screen_changes += 1;
     }
 
-    /// How many times a screen was opened or closed so far. An effect that writes to a
-    /// field of one screen compares it with the count at the request.
+    /// How many times a screen was opened or closed so far. An effect that fills a text
+    /// field compares it with the count at the request, beside the text of the field.
     pub fn screen_changes(&self) -> u64 {
         self.screen_changes
+    }
+
+    /// Whether an answer is awaited, so that it matters where the user is.
+    pub fn is_awaiting(&self) -> bool {
+        !self.requests.is_empty()
+    }
+
+    /// The user is at `spot` of the top screen. Told before every message, so a request
+    /// that has no place yet was made by the message before and gets this one.
+    pub fn user_is_at(&mut self, spot: Spot, text_field: bool) {
+        let here = Place {
+            screens: self.screen_changes,
+            spot,
+            text_field,
+        };
+        for request in &mut self.requests {
+            request.place.get_or_insert_with(|| here.clone());
+        }
+        self.here = Some(here);
+    }
+
+    /// The status line of the newest request the user waits for.
+    pub fn waiting(&self) -> Option<String> {
+        let mut newest = self.requests.iter().rev();
+        newest.find_map(|request| request.waiting).map(waiting_line)
+    }
+
+    /// Whether the answer whose effect runs now came after the user had moved on.
+    pub fn answer_is_late(&self) -> bool {
+        self.late
     }
 
     /// The writes that are not done, for whoever ends the app. Their effects are not
@@ -267,7 +371,8 @@ impl Background {
 #[derive(Clone)]
 pub struct Done {
     name: &'static str,
-    screen_changes: u64,
+    /// The [`Request`] it answers.
+    request: u64,
     effect: Arc<Mutex<Option<Effect>>>,
 }
 
@@ -284,37 +389,70 @@ impl Done {
         self.name
     }
 
-    /// Run the effect and return what the app still has to do. When a screen was opened
-    /// or closed since the request, that no longer includes opening, closing or leaving
-    /// for the editor: it was meant for another screen.
+    /// Run the effect and return what the app still has to do. When the user is no longer
+    /// where he asked, the effect of a job that [answers in place](Job::answers_in_place)
+    /// does not run, and what another one returns is reduced to a status line: anything else
+    /// was meant for where he was.
     pub fn apply(self, ctx: &mut AppContext) -> ScreenAction {
-        ctx.background.ended(self.name);
+        let background = &mut ctx.background;
+        background.ended(self.name);
+        let requests = &mut background.requests;
+        let at = requests.iter().position(|made| made.id == self.request);
+        let request = at.map(|at| requests.remove(at));
         let effect = self
             .effect
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let Some(effect) = effect else {
+        let (Some(effect), Some(request)) = (effect, request) else {
             return ScreenAction::None;
         };
+        let moved = request.place.is_some() && request.place != background.here;
+        let typing = background.here.as_ref().is_some_and(|at| at.text_field);
+        let late = moved || (request.waiting.is_some() && typing);
+        if let Some(waiting) = request.waiting {
+            ctx.stop_saying(&waiting_line(waiting));
+            if late {
+                return ScreenAction::SetStatusMessage(format!("{waiting}{MOVED_ON}"));
+            }
+        }
+        ctx.background.late = late;
         let action = effect(ctx);
-        let late = self.screen_changes != ctx.background.screen_changes;
+        ctx.background.late = false;
+        // Without a wildcard, so that a new action does not compile until it is sorted.
         match action {
-            ScreenAction::Push(_)
+            action @ (ScreenAction::None | ScreenAction::SetStatusMessage(_)) => action,
+            action @ (ScreenAction::Push(_)
             | ScreenAction::Replace(_)
             | ScreenAction::Pop
             | ScreenAction::Quit
             | ScreenAction::SuspendAndEdit(..)
-                if late =>
-            {
-                ScreenAction::None
+            | ScreenAction::DispatchAction(_)
+            | ScreenAction::ToggleMouseCapture
+            | ScreenAction::WriteOsc52(_)) => {
+                if late {
+                    ScreenAction::None
+                } else {
+                    action
+                }
             }
-            action => action,
         }
     }
 }
 
 impl AppContext {
+    /// Remove `line` from the status line, unless something else was said since.
+    pub(crate) fn stop_saying(&mut self, line: &str) {
+        if self
+            .status_message
+            .as_ref()
+            .is_some_and(|(text, _)| text == line)
+        {
+            self.status_message = None;
+            self.needs_redraw = true;
+        }
+    }
+
     /// Do `work` off the UI thread and apply the effect it returns when it is done.
     ///
     /// The result is for the caller to return: normally [`ScreenAction::None`], the
@@ -345,11 +483,17 @@ impl AppContext {
             return ScreenAction::SetStatusMessage(busy.to_string());
         }
         *self.background.running.entry(name).or_default() += 1;
-        let screen_changes = self.background.screen_changes;
+        self.background.last_request += 1;
+        let request = self.background.last_request;
+        self.background.requests.push(Request {
+            id: request,
+            waiting: job.waiting,
+            place: None,
+        });
         let run = move || {
             let _ = tx.send(Action::BackgroundDone(Done {
                 name,
-                screen_changes,
+                request,
                 effect: Arc::new(Mutex::new(Some(guarded()))),
             }));
         };
@@ -357,6 +501,7 @@ impl AppContext {
             Kind::Read => {
                 if !spawn_detached("read", run) {
                     self.background.ended(name);
+                    self.background.requests.pop();
                     let text = format!("Could not start \"{name}\", see the log");
                     return ScreenAction::SetStatusMessage(text);
                 }
@@ -370,6 +515,10 @@ impl AppContext {
                 }));
             }
             Kind::ReadInOrder => self.background.in_lane(Box::new(run)),
+        }
+        if let Some(waiting) = job.waiting {
+            self.status_message = Some((waiting_line(waiting), Instant::now()));
+            self.needs_redraw = true;
         }
         ScreenAction::None
     }
@@ -411,7 +560,6 @@ mod tests {
     use super::testing::{connect, next_done};
     use super::*;
     use crate::app::App;
-    use std::time::Instant;
 
     const READ: Job = Job::read("test read");
     const WRITE: Job = Job::write("test write");
@@ -557,6 +705,90 @@ mod tests {
         }
     }
 
+    /// The dashboard, a job of each kind, and what the user did before it answered.
+    #[tokio::test]
+    async fn an_answer_in_place_is_not_applied_anywhere_else() {
+        let dashboard = || Spot::Named("the first row".to_string());
+        let other = || Spot::Named("the second row".to_string());
+        let screen = |ctx: &mut AppContext| ctx.background.screens_changed();
+        let nothing = |_: &mut AppContext| {};
+        type Change = fn(&mut AppContext);
+        let places: [(&str, Change, Spot, bool, bool); 5] = [
+            ("the same place", nothing, dashboard(), false, true),
+            ("another row", nothing, other(), false, false),
+            ("another screen", screen, dashboard(), false, false),
+            ("a text field", nothing, dashboard(), true, false),
+            (
+                "a key on a silent screen",
+                nothing,
+                Spot::Inputs(1),
+                false,
+                false,
+            ),
+        ];
+        for job in [READ, ACT, WRITE, IN_ORDER] {
+            for (place, change, spot, typing, applied) in &places {
+                let mut ctx = new_ctx();
+                let mut rx = connect(&mut ctx);
+                let _ = ctx.run_in_background(job.answers_in_place("Looking"), || {
+                    Box::new(|ctx| {
+                        ctx.error_message = Some("applied".to_string());
+                        ScreenAction::Pop
+                    })
+                });
+                let said = |ctx: &AppContext| ctx.status_message.as_ref().map(|s| s.0.clone());
+                assert_eq!(said(&ctx).as_deref(), Some("Looking..."));
+                assert_eq!(ctx.background.waiting().as_deref(), Some("Looking..."));
+                assert!(ctx.background.is_awaiting());
+                ctx.background.user_is_at(dashboard(), false);
+                change(&mut ctx);
+                ctx.background.user_is_at(spot.clone(), *typing);
+
+                let action = next_done(&mut rx).await.apply(&mut ctx);
+                assert_eq!(matches!(action, ScreenAction::Pop), *applied, "{place}");
+                assert_eq!(ctx.error_message.is_some(), *applied, "{place}");
+                let late = "Looking: you moved on, nothing was done";
+                assert_eq!(status(&action), (!applied).then_some(late), "{place}");
+                assert_eq!(said(&ctx), None, "the waiting line is gone: {place}");
+                assert!(!ctx.background.is_awaiting(), "{place}");
+                assert!(!ctx.background.is_running(job), "{place}");
+            }
+        }
+    }
+
+    /// A field that was open when the job was asked for says nothing about where the user
+    /// is, but a question would still be answered by what he types.
+    #[tokio::test]
+    async fn a_question_never_opens_over_a_text_field() {
+        for (job, applied) in [(READ, true), (READ.answers_in_place("Looking"), false)] {
+            let mut ctx = new_ctx();
+            let mut rx = connect(&mut ctx);
+            let _ = ctx.run_in_background(job, || Box::new(|_| ScreenAction::Pop));
+            for _ in 0..2 {
+                ctx.background.user_is_at(Spot::Inputs(0), true);
+            }
+            let action = next_done(&mut rx).await.apply(&mut ctx);
+            assert_eq!(matches!(action, ScreenAction::Pop), applied);
+        }
+    }
+
+    /// Something else on the status line stays, and a job that is refused leaves neither a
+    /// line nor a request behind.
+    #[tokio::test]
+    async fn the_waiting_line_belongs_to_the_job_that_runs() {
+        const ASK: Job = ONCE.answers_in_place("Looking");
+        let mut ctx = new_ctx();
+        let mut rx = connect(&mut ctx);
+        let _ = ctx.run_in_background(ASK, || says("done"));
+        ctx.status_message = Some(("something else".to_string(), Instant::now()));
+        let action = ctx.run_in_background(ASK, || says("twice"));
+        assert_eq!(status(&action), Some("Still at it"));
+        next_done(&mut rx).await.apply(&mut ctx);
+        let line = ctx.status_message.as_ref().map(|(text, _)| text.as_str());
+        assert_eq!(line, Some("something else"));
+        assert!(!ctx.background.is_awaiting());
+    }
+
     /// Runs `wait` on a thread; the receiver hears when it is over.
     fn waiting(wait: impl FnOnce() + Send + 'static) -> mpsc::Receiver<()> {
         let (over, heard) = mpsc::channel();
@@ -673,7 +905,7 @@ mod tests {
     fn the_answer_shows_only_its_name() {
         let done = Done {
             name: "test read",
-            screen_changes: 0,
+            request: 0,
             effect: Arc::new(Mutex::new(Some(says("private")))),
         };
         assert_eq!(format!("{done:?}"), "test read");

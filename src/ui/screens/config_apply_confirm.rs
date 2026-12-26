@@ -17,8 +17,9 @@ use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
 /// Takes its turn after the saves, so it sees one that is still under way.
-const LOOK: Job =
-    Job::read_in_order("look at all configs").one_at_a_time("Still looking at the projects");
+const LOOK: Job = Job::read_in_order("look at all configs")
+    .one_at_a_time("Still looking at the projects")
+    .answers_in_place("Looking at the projects");
 const APPLY: Job = Job::write("apply config to all projects");
 
 /// The popup cannot be confirmed when it is cut off, so what it names is kept short.
@@ -249,7 +250,8 @@ impl Screen for ConfigApplyScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::DetailSubView;
+    use crate::action::Action;
+    use crate::app::{App, DetailSubView};
     use crate::background::testing::{connect, next_done};
     use crate::state_reader::config_json::parse_gsd_config;
     use crate::state_reader::queue_md::GsdToolsCmd;
@@ -258,6 +260,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use std::path::PathBuf;
+    use tokio::sync::mpsc::UnboundedReceiver;
 
     /// A gsd-tools that notes its arguments in `argv.log`, runs `first`, and stores
     /// `after.json`, all in its working directory.
@@ -533,6 +536,125 @@ mod tests {
         next_done(&mut rx).await.apply(&mut fixture.ctx);
         assert!(fixture.shown_status().contains("1 changed"));
         assert_eq!(fixture.config("differs"), OFF);
+    }
+
+    /// The Config tab of `open` in an `App`, on the row `key`, with the folder of the
+    /// projects. The open project has a value for a text row, too.
+    fn app_on(key: &str) -> (App, UnboundedReceiver<Action>, tempfile::TempDir) {
+        let config = r#"{"commit_docs":false,"response_language":"en"}"#;
+        let mut fixture = Fixture::new(&[("open", Some(config)), ("differs", Some(ON))]);
+        fixture.will_store("differs", OFF);
+        fixture.select(key);
+        let mut app = App::new_for_test();
+        app.ctx = fixture.ctx;
+        app.screen_stack.push(Box::new(fixture.detail));
+        let rx = connect(&mut app.ctx);
+        (app, rx, fixture._dir)
+    }
+
+    fn press(app: &mut App, keys: &[KeyCode]) {
+        for code in keys {
+            let key = crossterm::event::KeyEvent::new(*code, KeyModifiers::NONE);
+            app.update(Action::RawKey(key));
+        }
+    }
+
+    fn status_of(app: &App) -> &str {
+        let status = app.ctx.status_message.as_ref();
+        status.map(|(text, _)| text.as_str()).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn apply_to_all_asks_only_while_the_user_is_where_he_pressed_a() {
+        use KeyCode::{Char, Enter, Esc};
+        let filter = [Char('/'), Char('c'), Char('o'), Char('m')];
+        // What is typed after `a`, and whether the question still belongs there.
+        let cases: [(&str, &str, &[KeyCode], bool); 13] = [
+            ("nothing", "commit_docs", &[], true),
+            ("a again", "commit_docs", &[Char('a')], true),
+            (
+                "away and back",
+                "commit_docs",
+                &[Char('j'), Char('k')],
+                true,
+            ),
+            ("a filter", "commit_docs", &filter, false),
+            ("a field", "response_language", &[Enter], false),
+            ("a chooser", "commit_docs", &[Enter], false),
+            ("a row further", "commit_docs", &[Char('j')], false),
+            ("the global scope", "commit_docs", &[Char('g')], false),
+            ("another tab", "commit_docs", &[Char('1')], false),
+            ("help", "commit_docs", &[Char('?')], false),
+            ("help and back", "commit_docs", &[Char('?'), Esc], false),
+            ("the dashboard", "commit_docs", &[Char('q')], false),
+            ("a filter again", "response_language", &filter[..1], false),
+        ];
+        for (case, row, keys, asks) in cases {
+            let (mut app, mut rx, dir) = app_on(row);
+            press(&mut app, &[Char('a')]);
+            press(&mut app, keys);
+            let top = app.top_screen_name().to_owned();
+            let done = next_done(&mut rx).await;
+            app.update(Action::BackgroundDone(done));
+            if asks {
+                assert_eq!(app.top_screen_name(), "config_apply_confirm", "{case}");
+                let again = "Still looking at the projects";
+                let said = if case == "a again" { again } else { "" };
+                assert_eq!(status_of(&app), said, "{case}");
+                continue;
+            }
+            assert_eq!(app.top_screen_name(), top, "{case}");
+            assert_eq!(
+                status_of(&app),
+                "Looking at the projects: you moved on, nothing was done",
+                "{case}"
+            );
+
+            press(&mut app, &[Char('y')]);
+            assert_ne!(app.top_screen_name(), "config_apply_confirm", "{case}");
+            let cache = &app.ctx.view_cache["open"];
+            if case == "a filter" {
+                assert_eq!(cache.defaults_filter, "comy");
+            }
+            assert!(!app.ctx.background.is_running(APPLY), "{case}");
+            assert!(!dir.path().join("differs/argv.log").exists(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_screen_says_it_is_looking_at_the_projects_until_the_answer() {
+        const LINE: &str = "Looking at the projects...";
+        let (mut app, mut rx, _dir) = app_on("commit_docs");
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let save = Job::write("a slow save");
+        let _ = app.ctx.run_in_background(save, move || {
+            gate.recv().unwrap();
+            Box::new(|_| ScreenAction::None)
+        });
+        press(&mut app, &[KeyCode::Char('a')]);
+        assert_eq!(status_of(&app), LINE);
+        let top = app.screen_stack.last().unwrap();
+        let frame = crate::ui::screens::tests::drawn(top.as_ref(), &app.ctx).0;
+        assert!(frame.join("\n").contains(LINE), "{}", frame.join("\n"));
+
+        let long_ago = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .unwrap();
+        for text in [LINE, "something else"] {
+            app.ctx.status_message = Some((text.to_owned(), long_ago));
+            app.update(Action::Tick);
+            assert_eq!(status_of(&app), LINE, "after {text}");
+        }
+
+        open.send(()).unwrap();
+        for _ in 0..2 {
+            let done = next_done(&mut rx).await;
+            app.update(Action::BackgroundDone(done));
+        }
+        assert_eq!(app.top_screen_name(), "config_apply_confirm");
+        assert_eq!(status_of(&app), "");
+        app.update(Action::Tick);
+        assert_eq!(status_of(&app), "");
     }
 
     #[test]
