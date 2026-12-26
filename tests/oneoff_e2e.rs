@@ -2640,6 +2640,8 @@ fn a_failing_resume_merge_ends_the_run_failed_and_never_strands_its_predecessor(
         ],
     );
     assert_eq!(again.status.code(), Some(0), "{again:?}");
+    // Its daemon works in the fixture's folder, so it has to end before the folder goes.
+    wait_run_finished(&fx, &resumed_id(&again));
 }
 
 #[test]
@@ -2676,6 +2678,8 @@ fn a_resume_that_fails_before_its_session_does_not_strand_the_old_run() {
         ],
     );
     assert_eq!(again.status.code(), Some(0), "{again:?}");
+    // Its daemon works in the fixture's folder, so it has to end before the folder goes.
+    wait_run_finished(&fx, &resumed_id(&again));
 }
 
 // ---------------------------------------------------------------- o2r: land target, slim
