@@ -48,7 +48,7 @@ use crate::state_reader::session_handoffs::{
     autopause_pending_records, classify_keyed_handoff_name, keyed_handoff_names,
     read_keyed_handoff, AutopausePending, KeyedHandoff,
 };
-use crate::state_reader::ProjectState;
+use crate::state_reader::{first_content_line, ProjectState};
 
 /// The most entries read from one `human_actions_pending` or `blockers` list.
 const MAX_ENTRIES: usize = 200;
@@ -246,11 +246,7 @@ fn parse_markdown(
         rel_path,
         workstream,
         status: "unknown".to_owned(),
-        next_action: text
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(str::to_owned),
+        next_action: first_content_line(text).map(str::to_owned),
         phase: String::new(),
         actions: Vec::new(),
         blockers: Vec::new(),
@@ -543,6 +539,22 @@ mod tests {
         let planning = root.join(".planning");
         let state = parse_project_state(&planning);
         read_checkpoints(&planning, &state)
+    }
+
+    #[test]
+    fn the_next_action_of_a_markdown_handoff_is_behind_its_frontmatter() {
+        let next = |text: &str| parse_markdown(text, String::new(), None, None).next_action;
+        for (text, expected) in [
+            (
+                "---\nstatus: paused\n---\n\n# Handoff\n\n  Resume at step 3\n",
+                Some("Resume at step 3"),
+            ),
+            ("---\nstatus: paused\n---\n", None),
+            ("---\nstatus: paused\n", Some("---")),
+            ("Do it\n---\n", Some("Do it")),
+        ] {
+            assert_eq!(next(text).as_deref(), expected, "{text:?}");
+        }
     }
 
     #[test]

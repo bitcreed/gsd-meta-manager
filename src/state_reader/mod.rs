@@ -921,6 +921,18 @@ fn keyed_handoffs(
         .collect()
 }
 
+/// The first line of a Markdown handoff that says something: trimmed, not empty and not
+/// a heading, behind a closed leading frontmatter block. `None` when there is none.
+pub(super) fn first_content_line(text: &str) -> Option<&str> {
+    let start = fence::locate(text)
+        .filter(|block| block.closed)
+        .map_or(0, |block| block.after);
+    text[start..]
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
 /// Detect HANDOFF.md or HANDOFF.json in a planning directory.
 ///
 /// `None` when neither exists non-empty (after trim) -- not considered
@@ -929,8 +941,7 @@ fn keyed_handoffs(
 /// - HANDOFF.json: context is the `next_action` field; `phase` and
 ///   `timestamp` feed [`handoff_staleness`]. Non-empty invalid JSON is still
 ///   a handoff, with no context and no phase.
-/// - HANDOFF.md: context is the first non-empty line after any `#` heading,
-///   or the first non-empty line.
+/// - HANDOFF.md: context is its [`first_content_line`].
 ///
 /// The written time falls back to the file's mtime whenever no parseable
 /// `timestamp` is declared (always, for HANDOFF.md). The declared timestamp is
@@ -965,15 +976,8 @@ fn detect_handoff(
     let md_path = planning_dir.join("HANDOFF.md");
     if let Ok(content) = disk_status::read_text_file(&md_path) {
         if !content.trim().is_empty() {
-            // Extract first non-empty line after any # heading line, or first
-            // non-empty line. A file of only headings has no context.
-            let context = content
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty() && !line.starts_with('#'))
-                .map(str::to_string);
             return Some(HandoffFile {
-                context,
+                context: first_content_line(&content).map(str::to_string),
                 phase: None,
                 phase_id: None,
                 written: file_mtime(&md_path),
@@ -2742,6 +2746,25 @@ mod tests {
             state.pause_context.as_deref(),
             Some("Run /gsd-execute-phase 14")
         );
+    }
+
+    #[test]
+    fn a_handoff_md_with_frontmatter_pauses_with_its_first_line() {
+        for (text, context) in [
+            (
+                "---\nstatus: paused\n---\n\n# Handoff\n\nResume at step 3\n",
+                Some("Resume at step 3"),
+            ),
+            ("---\nstatus: paused\n---\n", None),
+        ] {
+            let td = make_planning(&[
+                ("STATE.md", "---\nstatus: executing\n---\n"),
+                ("HANDOFF.md", text),
+            ]);
+            let state = parse_project_state(&td.path().join(".planning"));
+            assert!(state.paused, "{text:?}");
+            assert_eq!(state.pause_context.as_deref(), context, "{text:?}");
+        }
     }
 
     #[test]
