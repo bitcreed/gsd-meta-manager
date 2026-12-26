@@ -1457,3 +1457,91 @@ fn what_another_remote_had_does_not_narrow_the_scan() {
     assert!(stderr(&push).contains(&label), "{}", stderr(&push));
     assert_eq!(second.refs(), before, "nothing was sent");
 }
+
+// ---------------------------------------------------------------- ordinary git work
+
+/// The findings that would stop a push of `project`, compared with `base`.
+fn blocking_findings(base: &planted::Snapshot, project: &Path) -> Vec<String> {
+    planted::findings(Some(base), &planted::snapshot(project), project)
+        .iter()
+        .filter(|finding| finding.is_git_relevant())
+        .map(planted::Finding::render)
+        .collect()
+}
+
+#[test]
+fn ordinary_work_with_worktrees_and_clones_does_not_stop_a_push() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let root = fs::canonicalize(scratch.path()).expect("canonical");
+    let identity = |dir: &Path| {
+        git(dir, &["config", "user.name", "Test"]);
+        git(dir, &["config", "user.email", "test@example.invalid"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+    };
+    let library = root.join("library");
+    fs::create_dir(&library).expect("library");
+    git(&library, &["init", "--quiet", "-b", "main"]);
+    identity(&library);
+    git(
+        &library,
+        &["commit", "--quiet", "--allow-empty", "-m", "one"],
+    );
+    let library_url = format!("file://{}", library.display());
+
+    let project = root.join("project");
+    fs::create_dir(&project).expect("project");
+    git(&project, &["init", "--quiet", "-b", "work"]);
+    identity(&project);
+    let add = [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+    ];
+    git(&project, &[&add[..], &[&library_url, "lib"]].concat());
+    git(&project, &["commit", "--quiet", "-m", "with a submodule"]);
+    git(&project, &["clone", "--quiet", &library_url, "nested"]);
+    let hook = project.join("nested/.git/hooks/post-checkout");
+    fs::write(&hook, "#!/bin/sh\n").expect("hook");
+
+    // A worktree, with its submodule checked out.
+    let before = planted::snapshot(&project);
+    git(
+        &project,
+        &["worktree", "add", "--quiet", "-b", "side", "trees/side"],
+    );
+    assert_eq!(blocking_findings(&before, &project), [""; 0]);
+    let side = project.join("trees/side");
+    git(
+        &side,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "--quiet",
+            "update",
+            "--init",
+        ],
+    );
+    assert!(
+        project
+            .join(".git/worktrees/side/modules/lib/config")
+            .is_file(),
+        "the submodule's git directory lies below the worktree's"
+    );
+    assert_eq!(blocking_findings(&before, &project), [""; 0]);
+
+    // The worktree is removed again, and the nested clone loses its hook and is deleted.
+    let with = planted::snapshot(&project);
+    git(
+        &project,
+        &["worktree", "remove", "--force", "--force", "trees/side"],
+    );
+    assert!(!project.join(".git/worktrees/side").exists());
+    assert_eq!(blocking_findings(&with, &project), [""; 0]);
+    fs::remove_file(&hook).expect("remove the hook");
+    assert_eq!(blocking_findings(&with, &project), [""; 0]);
+    fs::remove_dir_all(project.join("nested")).expect("remove the clone");
+    assert_eq!(blocking_findings(&with, &project), [""; 0]);
+}

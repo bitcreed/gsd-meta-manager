@@ -204,7 +204,9 @@ project folder that has become laid out as a repository itself, and greps every 
 for keys that execute programs (`fsmonitor`, `hooksPath`, `sshCommand`, `pager`, `editor`, `alias`,
 `filter.`, `textconv`, `credential`, `include` and the like). It never runs a repository's own git
 configuration to do so. Findings are recorded on the run as `planted`, logged, and shown on the
-Driver tab as `PLANTED <n>` in the warning style.
+Driver tab as `PLANTED <n>` in the warning style. What is only gone is listed, but does not stop the
+push. The `config` git writes for a new submodule stops it only for a key that runs a program, or
+when it cannot be read in full.
 
 Nothing is ever reverted automatically. Your files stay as the agent left them.
 

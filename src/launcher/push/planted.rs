@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, ErrorKind, Read};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -183,15 +183,16 @@ pub struct Finding {
 
 impl Finding {
     /// Whether this finding blocks the push (D-23): anything that can make the
-    /// host's own git run something, or that hides that it could.
+    /// host's own git run something, or that hides that it could. What is only gone
+    /// can do neither.
     pub fn is_git_relevant(&self) -> bool {
         match &self.kind {
             FindingKind::NestedGit
             | FindingKind::WorktreePointer
             | FindingKind::GitConfigKey(_)
             | FindingKind::ScanTruncated => true,
-            FindingKind::ScanIncomplete => false,
-            FindingKind::Changed | FindingKind::Created | FindingKind::Removed => {
+            FindingKind::ScanIncomplete | FindingKind::Removed => false,
+            FindingKind::Changed | FindingKind::Created => {
                 self.path.starts_with(".git/")
                     || self.path.contains("/.git/")
                     || self.path == ".gitattributes"
@@ -741,37 +742,50 @@ impl ConfigKey {
         }
     }
 
-    /// Whether this key can make git run a program or load more configuration
-    /// (the D-22 list and RESEARCH Pattern 7's extension of it `[ASSUMED]`, RESEARCH
-    /// A5: a key missed here is still caught by the base rule that any change to a
-    /// tracked git config is itself a git-relevant finding).
+    /// Whether this key can make git, or a program that reads git's configuration, run a
+    /// program or load more configuration: every such key of git-config(1), and the
+    /// git-lfs ones. The config of a new submodule is judged by this alone, see
+    /// [`is_plain_new_submodule_config`]. A key that only chooses among programs git
+    /// knows (`diff.tool`, `web.browser`) is none; the key that names the program is.
     fn runs_something(&self) -> bool {
         let (section, name) = (self.section.as_str(), self.name.as_str());
-        matches!(
-            name,
-            "fsmonitor"
-                | "hookspath"
-                | "sshcommand"
-                | "pager"
-                | "editor"
-                | "textconv"
-                | "command"
-                | "cmd"
-                | "program"
-                | "external"
-                | "driver"
-                | "helper"
-                | "uploadpack"
-                | "receivepack"
-                | "packobjectshook"
-                | "templatedir"
-                | "proxy"
-                | "worktreeconfig"
-                | "gitproxy"
-                | "askpass"
-                | "alternaterefscommand"
-        ) || (name == "worktree" && section == "core")
-            || (name == "update" && section == "submodule")
+        // `core.sshCommand`, `mergetool.x.cmd`, `gc.recentObjectsHook`, `gpg.program`.
+        ["command", "cmd", "hook", "program"]
+            .iter()
+            .any(|end| name.ends_with(end))
+            || matches!(
+                name,
+                "fsmonitor"
+                    | "hookspath"
+                    | "pager"
+                    | "editor"
+                    | "textconv"
+                    | "external"
+                    | "driver"
+                    | "helper"
+                    | "uploadpack"
+                    | "receivepack"
+                    | "templatedir"
+                    | "proxy"
+                    | "worktreeconfig"
+                    | "gitproxy"
+                    | "askpass"
+                    | "attributesfile"
+            )
+            || matches!(
+                (section, name),
+                ("core", "worktree")
+                    | ("submodule", "update")
+                    | ("browser" | "difftool" | "mergetool" | "man" | "lfs", "path")
+                    | ("lfs", "clean" | "smudge")
+                    | ("imap", "tunnel")
+                    | ("instaweb", "httpd")
+                    | ("interactive", "difffilter")
+                    // It can admit the transport that runs a command.
+                    | ("protocol", "allow")
+                    | ("remote", "vcs")
+                    | ("sendemail", "smtpserver")
+            )
             || matches!(
                 section,
                 "alias" | "filter" | "credential" | "include" | "includeif" | "pager"
@@ -820,7 +834,13 @@ fn parse_header(line: &str) -> Option<(String, Option<String>, &str)> {
     if let Some((name, quoted)) = header.split_once(char::is_whitespace) {
         let quoted = quoted.trim();
         let quoted = quoted.strip_prefix('"')?.strip_suffix('"')?;
-        return Some((name.to_ascii_lowercase(), Some(unquote_sub(quoted)), rest));
+        let name = name.to_ascii_lowercase();
+        let sub = unquote_sub(quoted);
+        // The section ends at the first dot, also in front of a quoted subsection.
+        return Some(match name.split_once('.') {
+            Some((section, dotted)) => (section.to_owned(), Some(format!("{dotted}.{sub}")), rest),
+            None => (name, Some(sub), rest),
+        });
     }
     match header.split_once('.') {
         Some((name, sub)) => Some((
@@ -835,7 +855,13 @@ fn parse_header(line: &str) -> Option<(String, Option<String>, &str)> {
 /// Every key of a git config text. A line that does not parse is skipped: this is
 /// a detector, not git.
 fn parse_config(text: &str) -> Vec<ConfigKey> {
+    parse_config_lines(text).0
+}
+
+/// [`parse_config`], and whether every line parsed.
+fn parse_config_lines(text: &str) -> (Vec<ConfigKey>, bool) {
     let mut keys = Vec::new();
+    let mut all_parsed = true;
     let mut current: Option<(String, Option<String>)> = None;
     // git skips one leading UTF-8 BOM; without this it glues itself to `[core]`.
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
@@ -848,25 +874,33 @@ fn parse_config(text: &str) -> Vec<ConfigKey> {
             if line.starts_with('[') {
                 match parse_header(line) {
                     Some((section, sub, rest)) => {
+                        all_parsed &= is_section_name(&section);
                         current = Some((section, sub));
                         line = rest.trim();
                         continue;
                     }
-                    None => break,
+                    None => {
+                        all_parsed = false;
+                        break;
+                    }
                 }
             }
             let Some((section, sub)) = &current else {
+                all_parsed = false;
                 break;
             };
             let name_end = line
                 .find(|c: char| c == '=' || c.is_whitespace())
                 .unwrap_or(line.len());
             let name = line[..name_end].to_ascii_lowercase();
-            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            if !is_section_name(&name) {
+                all_parsed = false;
                 break;
             }
-            let value = line[name_end..]
-                .trim_start()
+            all_parsed &= name.starts_with(|c: char| c.is_ascii_alphabetic());
+            let rest = line[name_end..].trim_start();
+            all_parsed &= rest.is_empty() || rest.starts_with('=');
+            let value = rest
                 .strip_prefix('=')
                 .map(|v| v.trim().trim_matches('"').to_owned())
                 .unwrap_or_default();
@@ -879,7 +913,20 @@ fn parse_config(text: &str) -> Vec<ConfigKey> {
             break;
         }
     }
-    keys
+    (keys, all_parsed)
+}
+
+/// Whether `name` has only the characters git allows in the name of a section or key.
+fn is_section_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Whether [`parse_config`] is sure to see every key of `text` that git sees: each line
+/// parsed, and none holds an escape, a continuation or a character the two could read
+/// differently.
+fn is_fully_understood(text: &str) -> bool {
+    let odd = |c: char| (c.is_control() && c != '\t') || matches!(c, '\\' | '\u{FFFD}');
+    parse_config_lines(text).1 && !text.lines().any(|line| line.contains(odd))
 }
 
 /// The keys of a git config text that can run a program or pull in more
@@ -910,6 +957,18 @@ fn is_own_submodule_worktree(project: &Path, config: &Path, key: &ConfigKey) -> 
         && config
             .parent()
             .is_some_and(|dir| normalize(&dir.join(&key.value)).starts_with(normalize(project)))
+}
+
+/// Whether the new submodule config at `rel` may be judged by its keys alone: git writes
+/// such a file for every submodule it checks out, and it is only a finding when a key in
+/// it is one.
+fn is_plain_new_submodule_config(project: &Path, rel: &str) -> bool {
+    in_submodule_git_dir(rel)
+        && base_name(rel) == "config"
+        && matches!(
+            read_config(&key_path(project, rel)),
+            Some(Ok(text)) if is_fully_understood(&text)
+        )
 }
 
 /// The text of a config file, or `None` when it cannot be read as one: absent, a
@@ -1088,6 +1147,36 @@ fn diff(base: &BTreeMap<String, Entry>, now: &BTreeMap<String, Entry>) -> Vec<(S
         .collect()
 }
 
+/// [`diff`], with every path that `now` lacks looked at once more. A walk that was cut short
+/// or met a directory it could not list also lacks what is still there, and only what is
+/// not there any more is [`Change::Removed`].
+fn changes(
+    project: &Path,
+    base: &BTreeMap<String, Entry>,
+    now: &BTreeMap<String, Entry>,
+) -> Vec<(String, Change)> {
+    let look_again = |key: &str| {
+        let path = key_path(project, key.strip_prefix("include:").unwrap_or(key));
+        match fs::symlink_metadata(&path) {
+            Ok(_) if base.get(key) == Some(&entry_of(&path)) => None,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Some(Change::Removed)
+            }
+            _ => Some(Change::Changed),
+        }
+    };
+    diff(base, now)
+        .into_iter()
+        .filter_map(|(path, change)| {
+            let change = match change {
+                Change::Removed => look_again(&path)?,
+                other => other,
+            };
+            Some((path, change))
+        })
+        .collect()
+}
+
 fn generic(path: &str, change: Change) -> Finding {
     Finding {
         path: path.to_owned(),
@@ -1210,13 +1299,14 @@ fn entry_change(
         });
     };
     if let Some(included) = path.strip_prefix("include:") {
+        if change == Change::Removed {
+            return out.push(generic(included, change));
+        }
         out.push(Finding {
             path: included.to_owned(),
             kind: FindingKind::GitConfigKey("included-file-changed".to_owned()),
         });
-        if change != Change::Removed {
-            trees.push(included.to_owned());
-        }
+        trees.push(included.to_owned());
         return;
     }
     if is_worktree_marker(path) {
@@ -1255,7 +1345,9 @@ fn entry_change(
         return;
     }
     if in_submodule_git_dir(path) {
-        out.push(generic(path, change));
+        if change != Change::Created || !is_plain_new_submodule_config(project, path) {
+            out.push(generic(path, change));
+        }
         if is_config_path(path) && change != Change::Removed {
             trees.push(path.to_owned());
         }
@@ -1363,7 +1455,7 @@ pub fn findings(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> 
             } else {
                 Cow::Borrowed(&now.files)
             };
-            for (path, change) in diff(&base.files, &files) {
+            for (path, change) in changes(project, &base.files, &files) {
                 // The tracked directories were recorded whole, a `.git` in them included.
                 if unrecorded(&path, change) && !in_tracked_dir(&path) {
                     continue;
@@ -1373,7 +1465,7 @@ pub fn findings(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> 
                 }
                 out.push(generic(&path, change));
             }
-            for (path, change) in diff(&base.git_entries, &now.git_entries) {
+            for (path, change) in changes(project, &base.git_entries, &now.git_entries) {
                 if unrecorded(&path, change) {
                     if is_config_path(&path) {
                         trees.push(path);
@@ -1638,6 +1730,33 @@ mod tests {
             ("extensions", None, "worktreeConfig"),
             ("x", Some("y"), "command"),
             ("x", None, "cmd"),
+            ("browser", Some("x"), "path"),
+            ("difftool", Some("x"), "path"),
+            ("mergetool", Some("x"), "path"),
+            ("man", Some("x"), "path"),
+            ("core", None, "attributesFile"),
+            ("filter", Some("x"), "process"),
+            ("filter.x", Some("y"), "clean"),
+            ("alias.x", None, "y"),
+            ("gc", None, "recentObjectsHook"),
+            ("gpg", Some("ssh"), "defaultKeyCommand"),
+            ("hook", Some("x"), "command"),
+            ("imap", None, "tunnel"),
+            ("instaweb", None, "httpd"),
+            ("interactive", None, "diffFilter"),
+            ("pager", None, "log"),
+            ("protocol", None, "allow"),
+            ("protocol", Some("ext"), "allow"),
+            ("remote", Some("origin"), "vcs"),
+            ("sendemail", None, "toCmd"),
+            ("sendemail", None, "ccCmd"),
+            ("sendemail", None, "headerCmd"),
+            ("sendemail", None, "sendmailCmd"),
+            ("sendemail", Some("x"), "smtpServer"),
+            ("tar", Some("x"), "command"),
+            ("trailer", Some("x"), "cmd"),
+            ("lfs", Some("customtransfer.x"), "path"),
+            ("lfs", Some("extension.x"), "clean"),
         ];
         for (section, sub, key) in table {
             let header = match sub {
@@ -1655,6 +1774,8 @@ mod tests {
             "[user]\n\tname = a\n",
             "[core]\n\tbare = false\n",
             "[remote \"o\"]\n\turl = u\n",
+            "[protocol]\n\tversion = 2\n",
+            "[lfs]\n\trepositoryformatversion = 0\n",
         ] {
             assert!(exec_keys_in(harmless).is_empty(), "{harmless:?}");
         }
@@ -2105,7 +2226,7 @@ mod tests {
                 fs::remove_file(p.join(&path)).expect("remove");
                 let removed = findings(Some(&with), &snapshot(p), p);
                 assert_eq!(kinds(&removed), [format!("removed {path}")]);
-                assert!(removed.iter().all(Finding::is_git_relevant), "{removed:?}");
+                assert!(!removed.iter().any(Finding::is_git_relevant), "{removed:?}");
             }
             let config = format!("{sub}/config");
             write(p, &config, WITH_KEY);
@@ -2187,6 +2308,7 @@ mod tests {
             fs::remove_file(p.join(&path)).expect("remove");
             let removed = findings(Some(&with), &snapshot(p), p);
             assert_eq!(kinds(&removed), [format!("removed {path}")]);
+            assert!(!removed[0].is_git_relevant());
         }
     }
 
@@ -2312,6 +2434,167 @@ mod tests {
                 "{lines:?}"
             );
         }
+    }
+
+    #[test]
+    fn what_is_gone_is_listed_and_does_not_block() {
+        let dir = fixture();
+        let p = dir.path();
+        write_git_dir(p, ".git/worktrees/w/modules/lib", PLAIN);
+        write_git_dir(p, "nested/.git", PLAIN);
+        write(p, "nested/.git/hooks/post-checkout", "#!/bin/sh\n");
+        write(p, "extra.cfg", "[user]\n\tname = a\n");
+        let including = "[include]\n\tpath = ../extra.cfg\n";
+        write(p, ".git/config", including);
+        let base = snapshot(p);
+        fs::remove_dir_all(p.join(".git/worktrees/w/modules")).expect("remove");
+        fs::remove_dir_all(p.join("nested")).expect("remove");
+        fs::remove_file(p.join("extra.cfg")).expect("remove");
+        let found = findings(Some(&base), &snapshot(p), p);
+        assert_eq!(
+            kinds(&found),
+            [
+                "removed .git/worktrees/w/modules/lib/config",
+                "removed extra.cfg",
+                "removed nested/.git",
+                "removed nested/.git/hooks/post-checkout",
+            ]
+        );
+        assert!(!found.iter().any(Finding::is_git_relevant), "{found:?}");
+    }
+
+    #[test]
+    fn what_a_walk_did_not_reach_is_not_gone() {
+        const SUB: &str = ".git/worktrees/w/modules/lib";
+        let dir = fixture();
+        let p = dir.path();
+        write_git_dir(p, SUB, PLAIN);
+        write(p, &format!("{SUB}/hooks/pre-push"), "#!/bin/sh\n");
+        write_git_dir(p, "nested/.git", PLAIN);
+        let base = snapshot(p);
+        let cut_short = |p: &Path| {
+            let now = snapshot_with_limit(p, 2);
+            assert!(now.truncated);
+            assert!(!now.git_entries.contains_key(&format!("{SUB}/config")));
+            kinds(&findings(Some(&base), &now, p))
+        };
+        assert_eq!(cut_short(p), ["scan-truncated ."], "nothing changed");
+        write(p, &format!("{SUB}/config"), WITH_KEY);
+        write(p, &format!("{SUB}/hooks/pre-push"), "#!/bin/sh\n# more\n");
+        assert_eq!(
+            cut_short(p),
+            [
+                "scan-truncated .".to_owned(),
+                format!("changed {SUB}/config"),
+                format!("git-config-key:core.fsmonitor {SUB}/config"),
+                format!("changed {SUB}/hooks/pre-push"),
+            ]
+        );
+        fs::remove_dir_all(p.join(SUB)).expect("remove");
+        assert_eq!(
+            cut_short(p),
+            [
+                "scan-truncated .".to_owned(),
+                format!("removed {SUB}/config"),
+                format!("removed {SUB}/hooks/pre-push"),
+            ]
+        );
+    }
+
+    /// The config of a submodule checked out in `.git/worktrees/w`, as git writes it.
+    const AS_GIT_WRITES: &str = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\t\
+        bare = false\n\tlogallrefupdates = true\n\t\
+        worktree = ../../../../../.claude/worktrees/w/lib\n\
+        [remote \"origin\"]\n\turl = https://example.invalid/lib.git\n\t\
+        fetch = +refs/heads/*:refs/remotes/origin/*\n\
+        [branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n";
+
+    #[test]
+    fn a_new_submodule_config_blocks_only_with_a_key_that_runs_a_program() {
+        for sub in [".git/worktrees/w/modules/lib", ".git/modules/lib"] {
+            let path = format!("{sub}/config");
+            let text = AS_GIT_WRITES.replace(
+                "../../../../../.claude/worktrees/w/lib",
+                if sub.starts_with(".git/modules") {
+                    "../../../lib"
+                } else {
+                    "../../../../../.claude/worktrees/w/lib"
+                },
+            );
+            let dir = fixture();
+            let p = dir.path();
+            let base = snapshot(p);
+            write_git_dir(p, sub, &text);
+            let found = findings(Some(&base), &snapshot(p), p);
+            assert_eq!(kinds(&found), [""; 0], "{sub}: as git writes it");
+
+            write(p, &path, &format!("# note\n; note\n\n{text}"));
+            assert_eq!(blocking(&base, p)[0], [""; 0], "{sub}: with comments");
+
+            write(p, &path, &format!("{text}[core]\n\tfsmonitor = x\n"));
+            assert_eq!(
+                blocking(&base, p)[0],
+                [format!("git-config-key:core.fsmonitor {path}")]
+            );
+            // The same file later on is compared as before.
+            let with = snapshot(p);
+            write(p, &path, &text);
+            assert_eq!(blocking(&with, p)[0], [format!("changed {path}")]);
+        }
+    }
+
+    #[test]
+    fn a_new_submodule_config_that_is_not_understood_in_full_blocks() {
+        const SUB: &str = ".git/worktrees/w/modules/lib";
+        let path = format!("{SUB}/config");
+        let created = format!("created {path}");
+        for more in [
+            "\tdescription = a \\\n\tb\n",
+            "\tdescription = \"a \\\" b\"\n",
+            "\tname value\n",
+            "\t1name = value\n",
+            "\tna_me = value\n",
+            "\t= value\n",
+            "[open\n",
+            "[open \"quote]\n",
+            "[in valid]\n",
+            "[]\n",
+            "\tname = a\u{b}b\n",
+            "\tname = a\rb\n",
+            "\tname = a\0b\n",
+        ] {
+            let dir = fixture();
+            let p = dir.path();
+            let base = snapshot(p);
+            write_git_dir(p, SUB, &format!("{AS_GIT_WRITES}{more}"));
+            assert!(blocking(&base, p)[0].contains(&created), "{more:?}");
+        }
+        for (what, bytes) in [
+            ("a key before any section", b"name = value\n".to_vec()),
+            ("not UTF-8", b"[core]\n\tname = \xff\n".to_vec()),
+        ] {
+            let dir = fixture();
+            let p = dir.path();
+            let base = snapshot(p);
+            write_git_dir(p, SUB, "");
+            fs::write(p.join(&path), bytes).expect("write");
+            assert!(blocking(&base, p)[0].contains(&created), "{what}");
+        }
+        // Not a file that can be read at all.
+        let dir = fixture();
+        let p = dir.path();
+        let base = snapshot(p);
+        write_git_dir(p, SUB, "");
+        fs::remove_file(p.join(&path)).expect("remove");
+        std::os::unix::fs::symlink("elsewhere", p.join(&path)).expect("link");
+        assert!(blocking(&base, p)[0].contains(&created), "a link");
+        // Only `config` is judged by its keys.
+        fs::remove_file(p.join(&path)).expect("remove");
+        write(p, &format!("{SUB}/config.worktree"), PLAIN);
+        assert_eq!(
+            blocking(&base, p)[0],
+            [format!("created {SUB}/config.worktree")]
+        );
     }
 
     #[test]
