@@ -269,6 +269,8 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261226-1hv | Review findings round 2, set 4: one-off tasks never delete work that exists nowhere else | 2026-12-26 | b0f99e8e | .planning/quick/261226-1hv-review-findings-round-2-set-4-one-off-tasks-never-delete-wor |
 | 261226-1ht | Review findings round 2, set 2: project state readers, config unset, frontmatter fences and queue file mode | 2026-12-26 | a76aae36 | .planning/quick/261226-1ht-review-findings-round-2-set-2-project-state-readers-config-u |
 | 261226-1hu | Review findings round 2, set 3: late job answers, paste into the move-phase prompt, UI-thread guard | 2026-12-26 | 3d6d731a | .planning/quick/261226-1hu-review-findings-round-2-set-3-late-job-answers-paste-into-th |
+| 261226-l5p | Review findings round 3, set 1: planted-file check compares the whole writable git directory against the baseline and reports everything but plain data | 2026-12-26 | de85ca06 | .planning/quick/261226-l5p-review-findings-round-3-set-1-planted-file-check-compares-th |
+| 261226-l5q | Review findings round 3, set 2: push asks the remote first, handles shallow clones, keeps a cut-off fetch, checks file names for credentials | 2026-12-26 | ffc8388f | .planning/quick/261226-l5q-review-findings-round-3-set-2-push-asks-the-remote-first-han |
 
 ## Deferred Items
 
