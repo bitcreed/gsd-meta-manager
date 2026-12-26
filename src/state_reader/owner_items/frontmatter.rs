@@ -191,12 +191,9 @@ pub(super) fn source(map: &Mapping) -> Vec<String> {
         .collect()
 }
 
-/// The `updated` value as an RFC 3339 instant, or `None`.
+/// The `updated` value: an RFC 3339 instant or a bare date ([`moment`]), else `None`.
 pub(super) fn updated(map: &Mapping) -> Option<DateTime<Utc>> {
-    let text = fm_str(map, "updated")?;
-    DateTime::parse_from_rfc3339(text.trim())
-        .ok()
-        .map(|moment| moment.with_timezone(&Utc))
+    moment(&fm_str(map, "updated")?)
 }
 
 /// A frontmatter moment: RFC 3339 (an offset or milliseconds are read exactly) or a
@@ -403,11 +400,17 @@ mod tests {
     }
 
     #[test]
-    fn updated_parses_rfc_3339_only() {
+    fn updated_is_an_instant_or_a_bare_date() {
         let map = extract("---\nupdated: 2026-01-10T12:00:00Z\n---\n");
         assert_eq!(
             updated(&map).unwrap().to_rfc3339(),
             "2026-01-10T12:00:00+00:00"
+        );
+        assert_eq!(
+            updated(&extract("---\nupdated: 2026-08-01\n---\n"))
+                .unwrap()
+                .to_rfc3339(),
+            "2026-08-01T00:00:00+00:00"
         );
         assert_eq!(updated(&extract("---\nupdated: yesterday\n---\n")), None);
         assert_eq!(updated(&extract("---\nstatus: x\n---\n")), None);
