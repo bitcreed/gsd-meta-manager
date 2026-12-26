@@ -55,6 +55,8 @@ pub mod launch;
 pub mod recycle;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod resolve;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) mod testing;
 
 /// The environment variable that names the report directory inside the sandbox.
 pub const REPORT_DIR_ENV: &str = "GSDMM_ONEOFF_REPORT_DIR";

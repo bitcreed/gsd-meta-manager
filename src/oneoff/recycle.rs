@@ -971,9 +971,18 @@ fn tend_contained(
     let Some(head) = view.record.head.clone() else {
         return false;
     };
-    let target = recorded_branch(project, branch);
-    let Some(tip) = ref_commit(project, &format!("refs/heads/{target}")) else {
-        return false;
+    let read = recorded_branch(project, branch).and_then(|target| {
+        let tip = ref_commit(project, &format!("refs/heads/{target}"))?;
+        Ok((target, tip))
+    });
+    let (target, tip) = match read {
+        Ok((target, Some(tip))) => (target, tip),
+        Ok((_, None)) => return false,
+        // Nothing is known about the project's branches: this run waits for the next scan.
+        Err(why) => {
+            report.warnings.push(format!("{id}: {why}"));
+            return true;
+        }
     };
     if !push::git_in(
         project,
@@ -991,7 +1000,9 @@ fn tend_contained(
     let Some(view) = read_view(project_dir, id) else {
         return true;
     };
-    let tip = ref_commit(project, &format!("refs/heads/{target}")).unwrap_or(tip);
+    let Ok(Some(tip)) = ref_commit(project, &format!("refs/heads/{target}")) else {
+        return true;
+    };
     if view.live != LiveState::Finished
         || contained_candidate(project_dir, &view.record).as_deref() != Some(branch)
     {
@@ -1042,7 +1053,13 @@ fn clear_leftover_branch(project: &Path, view: &OneoffView, report: &mut Recycle
     else {
         return;
     };
-    let target = recorded_branch(project, &landing.detail);
+    let target = match recorded_branch(project, &landing.detail) {
+        Ok(target) => target,
+        Err(why) => {
+            report.warnings.push(format!("{id}: {why}"));
+            return;
+        }
+    };
     let mut record = before.clone();
     let left = clear_tracking_after_landing(project, id, head, &target, &mut record);
     if record == before {
@@ -1297,6 +1314,8 @@ fn tend_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recycl
 /// [`RETENTION_DAYS`] days or beyond the newest [`RETENTION_MAX_FINISHED`].
 fn age_out(project: &Path, project_dir: &Path, report: &mut RecycleReport) {
     let now = Utc::now();
+    // A branch that cannot be read may be there: the record stays.
+    let has_no_branch = |id: &str| matches!(ref_commit(project, &tracked_ref(id)), Ok(None));
     let agings: Vec<Aging> = read_runs_in(project_dir, None)
         .into_iter()
         .filter(|v| v.live == LiveState::Finished)
@@ -1311,7 +1330,7 @@ fn age_out(project: &Path, project_dir: &Path, report: &mut RecycleReport) {
             let clean = past_retention(age_days, rank)
                 && !v.landing
                 && fs::symlink_metadata(v.run_dir.join(WORK_DIR)).is_err()
-                && ref_commit(project, &tracked_ref(&id)).is_none();
+                && has_no_branch(&id);
             Aging {
                 run_id: id,
                 clean,
@@ -1326,9 +1345,7 @@ fn age_out(project: &Path, project_dir: &Path, report: &mut RecycleReport) {
         };
         // Judged again under the lock: nothing may have appeared since the listing.
         let still_clean = read_view(project_dir, &id).is_some_and(|v| {
-            v.live == LiveState::Finished
-                && !run_dir.join(WORK_DIR).exists()
-                && ref_commit(project, &tracked_ref(&id)).is_none()
+            v.live == LiveState::Finished && !run_dir.join(WORK_DIR).exists() && has_no_branch(&id)
         });
         if still_clean {
             match remove_run_dir(project_dir, &id) {
@@ -1483,7 +1500,7 @@ mod tests {
         assert_eq!(record.commits, None);
         assert!(record.changed_files.is_empty(), "{record:?}");
         assert_eq!(record.tracked_branch, None);
-        assert_eq!(ref_commit(&project, &tracked_ref(&id)), None);
+        assert_eq!(ref_commit(&project, &tracked_ref(&id)), Ok(None));
         let note = record.tracking_note.clone().unwrap_or_default();
         assert!(note.contains("planted"), "{note}");
         // The same clone without the finding is read and tracked.
@@ -2096,5 +2113,28 @@ mod tests {
             candidate(&|r| r.resumed_by = Some("oneoff-x".to_owned())),
             None
         );
+    }
+
+    use crate::oneoff::testing::{World, RUN};
+
+    #[test]
+    fn a_git_that_fails_ages_nothing_out() {
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        fs::remove_dir_all(&work).unwrap();
+        world.edit(RUN, |r| {
+            r.ended_at = Some("2020-01-01T00:00:00Z".to_owned());
+            r.pruned = Some(Pruned {
+                at: "2020-01-01T00:00:00Z".to_owned(),
+                note: "removed after push".to_owned(),
+            });
+        });
+        let config = world.project.join(".git/config");
+        let good = fs::read_to_string(&config).unwrap();
+        fs::write(&config, "[broken").unwrap();
+        let report = recycle_project(&world.project);
+        fs::write(&config, good).unwrap();
+        assert!(world.dir(RUN).is_dir(), "{report:?}");
+        assert_eq!(report.aged_out, 0);
     }
 }

@@ -792,7 +792,23 @@ mod fs_store {
     /// `dirs::data_local_dir()/gsd-meta-manager/oneoff`, or `None` without a data dir.
     /// Never a `/tmp` fallback.
     pub fn oneoff_root() -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(root) = TEST_ROOT.with_borrow(Clone::clone) {
+            return Some(root);
+        }
         dirs::data_local_dir().map(|d| d.join("gsd-meta-manager").join("oneoff"))
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static TEST_ROOT: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Point [`oneoff_root`] at a scratch directory for the calls of this thread.
+    #[cfg(test)]
+    pub(crate) fn set_test_root(root: Option<PathBuf>) {
+        TEST_ROOT.set(root);
     }
 
     /// `<root>/<hash8(canonical project)>`.

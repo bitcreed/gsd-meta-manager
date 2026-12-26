@@ -43,7 +43,7 @@ use crate::state_reader::driver_frontmatter::read_run_file_capped;
 use super::cancel::{read_request, StopKind};
 use super::land::{
     clear_tracking_after_landing, git_relevant_planted, landed_warning, record_already_landed,
-    tracked_ref, update_target, write_or_say, LandOptions, Target,
+    ref_commit, tracked_ref, update_target, write_or_say, LandOptions, Target,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
 use super::merge::{
@@ -515,21 +515,16 @@ fn attempt(
         tip
     } else {
         let reference = format!("refs/heads/{}", land.target_branch);
-        let Some(tip) = rev_of(&pgit(
-            project,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{reference}^{{commit}}"),
-            ],
-        )) else {
-            return fail(format!(
-                "the target branch {} no longer exists; nothing was merged",
-                land.target_branch
-            ));
-        };
-        tip
+        match ref_commit(project, &reference) {
+            Ok(Some(tip)) => tip,
+            Ok(None) => {
+                return fail(format!(
+                    "the target branch {} no longer exists; nothing was merged",
+                    land.target_branch
+                ))
+            }
+            Err(why) => return fail(why),
+        }
     };
     // pd7 D-02: the target moved onto the head while the landing ran.
     if pgit(project, &["merge-base", "--is-ancestor", land.head, &tip]).success {

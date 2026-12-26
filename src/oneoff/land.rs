@@ -430,18 +430,27 @@ pub(crate) fn tracked_ref(run_id: &str) -> String {
     format!("refs/heads/{BRANCH_PREFIX}{run_id}")
 }
 
-/// The commit `reference` names in `project`, if it exists.
-pub(crate) fn ref_commit(project: &Path, reference: &str) -> Option<String> {
-    let found = git_in(
+/// The commit the full ref `reference` points at in `project`; `None` when git says there
+/// is no such ref. A git that fails, or prints a warning instead of an answer (a broken
+/// ref), is an error: whoever asks keeps or refuses, and never takes it for "no such ref".
+pub(crate) fn ref_commit(project: &Path, reference: &str) -> Result<Option<String>, String> {
+    let listed = git_in(
         project,
         &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{reference}^{{commit}}"),
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            reference,
         ],
     );
-    (found.success && push::is_hex_sha(&found.stdout)).then_some(found.stdout)
+    // The pattern also matches refs below `<reference>/`.
+    let found = listed.stdout.lines().find_map(|line| {
+        let (sha, name) = line.split_once(' ')?;
+        (name == reference && push::is_hex_sha(sha)).then(|| sha.to_owned())
+    });
+    if !listed.success || (found.is_none() && !listed.last_error.is_empty()) {
+        return Err(format!("could not read {reference}: {}", listed.last_error));
+    }
+    Ok(found)
 }
 
 /// Track the run's `head` in `project` as `refs/heads/gsd-oneoff/<run-id>` so that
@@ -457,7 +466,7 @@ pub(crate) fn track_branch(
     head: &str,
 ) -> Result<String, String> {
     let reference = tracked_ref(run_id);
-    if let Some(existing) = ref_commit(project, &reference) {
+    if let Some(existing) = ref_commit(project, &reference)? {
         return if existing == head {
             Ok(reference)
         } else {
@@ -486,7 +495,7 @@ pub(crate) fn track_branch(
             push::redact_urls(&fetch.last_error)
         ));
     }
-    match ref_commit(project, &reference) {
+    match ref_commit(project, &reference)? {
         Some(sha) if sha == head => Ok(reference),
         Some(sha) => Err(format!(
             "the fetched branch is at {}, not the recorded head; not tracked",
@@ -719,13 +728,13 @@ pub(crate) fn choose_target(
 /// The branch a record names, as a name below `refs/heads/`. Runs dispatched while a tag had
 /// the branch's name recorded git's lengthened short form `heads/<name>`: that prefix goes
 /// unless a branch of the recorded name exists.
-pub(crate) fn recorded_branch(project: &Path, name: &str) -> String {
-    match name.strip_prefix("heads/") {
-        Some(rest) if ref_commit(project, &format!("refs/heads/{name}")).is_none() => {
+pub(crate) fn recorded_branch(project: &Path, name: &str) -> Result<String, String> {
+    Ok(match name.strip_prefix("heads/") {
+        Some(rest) if ref_commit(project, &format!("refs/heads/{name}"))?.is_none() => {
             rest.to_owned()
         }
         _ => name.to_owned(),
-    }
+    })
 }
 
 /// One entry of `git worktree list --porcelain`.
@@ -819,7 +828,7 @@ fn resolve_target(
                     checked_out: true,
                 });
             }
-            if ref_commit(project, &format!("refs/heads/{name}")).is_none() {
+            if ref_commit(project, &format!("refs/heads/{name}"))?.is_none() {
                 return Err(if explicit {
                     format!("there is no local branch {name:?} to land into")
                 } else {
@@ -857,7 +866,7 @@ pub(crate) fn update_target(
 ) -> Result<(), String> {
     let reference = format!("refs/heads/{branch}");
     let moved = || format!("the target branch {branch} moved during the landing; nothing changed");
-    if ref_commit(project, &reference).as_deref() != Some(old) {
+    if ref_commit(project, &reference)?.as_deref() != Some(old) {
         return Err(moved());
     }
     if push::head_branch(project).as_deref() == Some(branch) {
@@ -948,7 +957,7 @@ fn run_source(project: &Path, view: &OneoffView, head: &str) -> Result<RunSource
             run_id: &record.run_id,
             pruned_note: record.pruned.as_ref().map(|p| p.note.as_str()),
             clone_present,
-            tracked_at_head: ref_commit(project, &tracked_ref(&record.run_id)).as_deref()
+            tracked_at_head: ref_commit(project, &tracked_ref(&record.run_id))?.as_deref()
                 == Some(head),
             merged_into,
         },
@@ -1012,7 +1021,7 @@ fn merge_locked(
             name,
             explicit: false,
         } => TargetChoice::Branch {
-            name: recorded_branch(project, &name),
+            name: recorded_branch(project, &name)?,
             explicit: false,
         },
         other => other,
@@ -1032,12 +1041,7 @@ fn merge_locked(
             .iter()
             .any(|l| l.kind.puts_work_on_target())
     {
-        let tip_ref = if target.checked_out {
-            "HEAD".to_owned()
-        } else {
-            format!("refs/heads/{}", target.branch)
-        };
-        if let Some(tip) = ref_commit(project, &tip_ref) {
+        if let Some(tip) = ref_commit(project, &format!("refs/heads/{}", target.branch))? {
             if git_in(project, &["merge-base", "--is-ancestor", &head, &tip]).success {
                 let mut updated = view.record.clone();
                 let message = record_already_landed(
@@ -1100,13 +1104,8 @@ fn merge_locked(
     if !fetched.success || fetched.stdout != head {
         return Err("the fetched tip is not the recorded head; nothing was merged".to_owned());
     }
-    let tip_ref = if target.checked_out {
-        "HEAD".to_owned()
-    } else {
-        format!("refs/heads/{}", target.branch)
-    };
-    let Some(tip) = ref_commit(project, &tip_ref) else {
-        return Err(format!("could not read {}", target.branch));
+    let Some(tip) = ref_commit(project, &format!("refs/heads/{}", target.branch))? else {
+        return Err(format!("the branch {:?} no longer exists", target.branch));
     };
     let ancestor = git_in(project, &["merge-base", "--is-ancestor", &tip, &head]);
     facts.ancestor = ancestor.success;
@@ -1345,12 +1344,13 @@ pub(crate) fn delete_tracked_branch_after_landing(
     head: &str,
     target: &str,
 ) -> TrackedDelete {
-    let reference = tracked_ref(run_id);
-    if ref_commit(project, &reference).as_deref() != Some(head) {
-        return TrackedDelete::Absent;
-    }
     let left =
         |why: &str| TrackedDelete::Left(format!("the tracked branch was not deleted: {why}"));
+    match ref_commit(project, &tracked_ref(run_id)) {
+        Err(why) => return left(&why),
+        Ok(found) if found.as_deref() != Some(head) => return TrackedDelete::Absent,
+        Ok(_) => {}
+    }
     let target_ref = format!("refs/heads/{target}");
     if !git_in(project, &["merge-base", "--is-ancestor", head, &target_ref]).success {
         return left(&format!("the run's head is not in {target}"));
@@ -1545,7 +1545,9 @@ pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
     let mut lines = Vec::new();
     if let Some(head) = &view.record.head {
         let reference = tracked_ref(run_id);
-        if ref_commit(project, &reference).is_some() {
+        let tracked = ref_commit(project, &reference)
+            .map_err(|why| format!("{why}; nothing was discarded"))?;
+        if tracked.is_some() {
             // `update-ref -d` has none of `git branch -D`'s protection: deleting the
             // branch HEAD names would leave that checkout on an unborn branch.
             let branch = format!("{BRANCH_PREFIX}{run_id}");
@@ -1902,10 +1904,11 @@ mod tests {
     #[test]
     fn a_recorded_heads_prefix_goes_unless_a_branch_has_that_name() {
         let (_root, repo, _) = two_branch_repo();
-        assert_eq!(recorded_branch(&repo, "main"), "main");
-        assert_eq!(recorded_branch(&repo, "heads/main"), "main");
+        let recorded = |name: &str| recorded_branch(&repo, name).unwrap();
+        assert_eq!(recorded("main"), "main");
+        assert_eq!(recorded("heads/main"), "main");
         tgit(&repo, &["branch", "heads/main"]);
-        assert_eq!(recorded_branch(&repo, "heads/main"), "heads/main");
+        assert_eq!(recorded("heads/main"), "heads/main");
     }
 
     #[test]
@@ -2111,5 +2114,33 @@ mod tests {
             chain_changed_files(&last.record, &looped),
             ["c.txt", "shared", "b.txt"]
         );
+    }
+
+    use crate::oneoff::testing::{self, World, RUN};
+
+    #[test]
+    fn discard_with_a_git_that_fails_changes_nothing() {
+        let world = World::new();
+        let (work, head) = world.finished_run(RUN);
+        let config = world.project.join(".git/config");
+        let good = fs::read_to_string(&config).unwrap();
+        fs::write(&config, "[broken").unwrap();
+        let why = discard(&world.project, RUN).expect_err("the branch cannot be read");
+        fs::write(&config, good).unwrap();
+        assert!(why.contains("nothing was discarded"), "{why}");
+        assert!(work.is_dir());
+        assert_eq!(world.tracked(RUN), Some(head));
+    }
+
+    #[test]
+    fn a_ref_is_read_by_its_exact_name_and_a_broken_one_is_an_error() {
+        let world = World::new();
+        testing::git(&world.project, &["branch", "side/x"]);
+        let read = |name: &str| ref_commit(&world.project, name);
+        assert_eq!(read("refs/heads/main"), Ok(Some(world.main())));
+        assert_eq!(read("refs/heads/side"), Ok(None), "only side/x exists");
+        fs::write(world.project.join(".git/refs/heads/broken"), "xx\n").unwrap();
+        let why = read("refs/heads/broken").unwrap_err();
+        assert!(why.contains("refs/heads/broken"), "{why}");
     }
 }
