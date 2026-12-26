@@ -1754,6 +1754,24 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_is_absent_only_when_git_says_so() {
+        let setup = PushSetup::new();
+        let project = setup.project();
+        assert!(!branch_is_absent(&project, "work"));
+        assert!(branch_is_absent(&project, "gone"));
+        // Not even a prefix of an existing name is taken for it.
+        git_ok(&project, &["branch", "topic/one"]);
+        assert!(branch_is_absent(&project, "topic"));
+        let nowhere = setup.dir.path().join("no-repository");
+        fs::create_dir(&nowhere).expect("folder");
+        assert!(!git_in(&nowhere, &["rev-parse", "HEAD"], GIT_QUICK).success);
+        assert!(
+            !branch_is_absent(&nowhere, "work"),
+            "a git that fails has not said that the branch is absent"
+        );
+    }
+
+    #[test]
     fn every_launcher_git_call_is_hardened() {
         assert_eq!(
             hardened_git_args(os(&["fetch"])),
