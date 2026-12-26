@@ -12,6 +12,7 @@
 //! Entries that are only sound in relation to the project (a `config`, a `commondir`, the
 //! alternates, a hook) are never plain data; [`super::findings`] judges them.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, FileType};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -662,6 +663,11 @@ fn is_ordinary_address(value: &str) -> bool {
         && !value
             .split_once("::")
             .is_some_and(|(helper, _)| helper.chars().all(is_scheme))
+}
+
+/// Whether `name` is one of a hook git never starts.
+pub(super) fn is_sample(name: &OsStr) -> bool {
+    name.as_bytes().ends_with(b".sample")
 }
 
 #[cfg(test)]

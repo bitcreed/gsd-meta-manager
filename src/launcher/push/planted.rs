@@ -162,7 +162,8 @@ struct InGitDir<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub version: u32,
-    /// [`TRACKED_FILES`] and the files below [`TRACKED_DIRS`], by relative path.
+    /// [`TRACKED_FILES`], the files below [`TRACKED_DIRS`] and those in a folder that
+    /// `core.hooksPath` names, by relative path.
     pub files: BTreeMap<String, Entry>,
     /// `.git` entries, everything in the git directories that is not plain data, included
     /// config files and folders of the checkout that cannot be listed, by relative path.
@@ -913,6 +914,126 @@ impl<'a> Checkout<'a> {
     }
 }
 
+/// Record the files directly in the folders that the `core.hooksPath` of a repository's
+/// config, or of a file it includes, names: for the repositories whose key `wanted` picks.
+///
+/// Like git, a relative path starts at the checkout of the repository. A folder outside the
+/// project and a `~` path are not read, and one in a git directory is walked with that. A
+/// link on the way is recorded, and so is a folder that cannot be listed.
+fn record_hook_folders(
+    checkout: &Checkout,
+    wanted: impl Fn(&str) -> bool,
+    budget: &mut Budget,
+    snap: &mut Snapshot,
+) {
+    let mut folders = BTreeSet::new();
+    for (key, dir) in snap.git_dirs.iter().filter(|(key, _)| wanted(key)) {
+        let git_dir = snap.path_of(checkout.project, key);
+        let mut values = Vec::new();
+        hooks_paths(&git_dir.join("config"), 0, &mut values);
+        if values.is_empty() {
+            continue;
+        }
+        let place = match dir.owner {
+            Owner::Project => Some(checkout.root.clone()),
+            Owner::Nested => checkout
+                .root
+                .join(key_path(Path::new(""), key))
+                .parent()
+                .map(Path::to_path_buf),
+            Owner::Submodule => checkout.submodule_place_in(&git_dir),
+            Owner::Worktree => None,
+        };
+        let Some(place) = place else { continue };
+        for value in values {
+            let path = normalize(&place.join(value));
+            let inside = [checkout.root.as_path(), checkout.project]
+                .iter()
+                .find_map(|root| path.strip_prefix(root).ok().map(Path::to_path_buf));
+            folders.extend(inside);
+        }
+    }
+    if folders.is_empty() {
+        return;
+    }
+    let git_dirs: BTreeSet<PathBuf> = real_git_dirs(checkout.project, snap).into_keys().collect();
+    for folder in folders {
+        record_hook_folder(checkout, &git_dirs, &folder, budget, snap);
+    }
+}
+
+/// [`record_hook_folders`] for one folder, relative to the checkout. What lies in one of
+/// `git_dirs` was walked with that.
+fn record_hook_folder(
+    checkout: &Checkout,
+    git_dirs: &BTreeSet<PathBuf>,
+    folder: &Path,
+    budget: &mut Budget,
+    snap: &mut Snapshot,
+) {
+    let mut on_the_way = PathBuf::new();
+    for part in folder.components() {
+        on_the_way.push(part);
+        let entry = entry_of(&checkout.root.join(&on_the_way));
+        if matches!(entry, Entry::Symlink(_)) {
+            snap.files.insert(path_key(&on_the_way), entry);
+        }
+    }
+    let Ok(path) = fs::canonicalize(checkout.root.join(folder)) else {
+        return;
+    };
+    let is_walked = path.ancestors().any(|dir| git_dirs.contains(dir));
+    if is_walked || !path.starts_with(&checkout.root) || !path.is_dir() {
+        return;
+    }
+    let entries = match list_dir_bounded(&path, budget) {
+        Listing::Unreadable => {
+            snap.files.insert(path_key(folder), Entry::Other);
+            return;
+        }
+        Listing::OverBudget => return snap.cut_checkout_walk(),
+        Listing::Entries(entries) => entries,
+    };
+    for ent in entries {
+        if !budget.take() {
+            return snap.cut_checkout_walk();
+        }
+        let name = ent.file_name();
+        let is_dir = ent.file_type().is_ok_and(|kind| kind.is_dir());
+        if !is_dir && !plain::is_sample(&name) {
+            snap.files
+                .insert(path_key(&folder.join(name)), entry_of(&ent.path()));
+        }
+    }
+}
+
+/// The values of `core.hooksPath` in `config` and, followed to [`MAX_INCLUDE_DEPTH`], in
+/// the files it includes.
+fn hooks_paths(config: &Path, depth: usize, out: &mut Vec<String>) {
+    let Some(Ok(text)) = read_config(config) else {
+        return;
+    };
+    out.extend(
+        parse_config(&text)
+            .into_iter()
+            .filter(|key| key.sub.is_none() && key.section == "core" && key.name == "hookspath")
+            .flat_map(|key| [without_comment(&key.value).to_owned(), key.value])
+            .filter(|value| !value.is_empty() && !value.starts_with('~')),
+    );
+    if depth < MAX_INCLUDE_DEPTH {
+        for target in include_targets(config, &text) {
+            hooks_paths(&target, depth + 1, out);
+        }
+    }
+}
+
+/// `value` up to a comment behind it. Only the reader of the whole line could tell a
+/// comment from a quoted `#` or `;`, so a caller looks at the whole value as well.
+fn without_comment(value: &str) -> &str {
+    let end = value.find(['#', ';']).unwrap_or(value.len());
+    value[..end].trim_end().trim_end_matches('"')
+}
+
 /// Whether `key` is the project's own git directory or lies in it.
 fn is_below_own_git_dir(key: &str) -> bool {
     key.strip_prefix(".git")
@@ -1008,12 +1129,20 @@ pub fn snapshot_with_limit(project: &Path, limit: usize) -> Snapshot {
         snap.git_entries
             .insert(PROJECT_AS_REPOSITORY.to_owned(), Entry::Dir);
     }
+    // Before the walk of the checkout, which may use up the budget.
+    record_hook_folders(&checkout, is_below_own_git_dir, &mut budget, &mut snap);
     if !snap.checkout_truncated {
         walk_checkout(
             &checkout,
             own.as_deref(),
             &mut budget,
             &mut git_budget,
+            &mut snap,
+        );
+        record_hook_folders(
+            &checkout,
+            |key| !is_below_own_git_dir(key),
+            &mut budget,
             &mut snap,
         );
     }
@@ -4216,5 +4345,114 @@ mod tests {
             };
             assert_eq!(blocking(&base, p)[0], want, "{text:?}");
         }
+    }
+
+    // ------------------------------------------------ the folder core.hooksPath names
+
+    #[test]
+    fn changed_files_in_the_project_s_own_hooks_folder_are_listed() {
+        for (config, value, folder) in [
+            (".git/config", ".githooks", ".githooks"),
+            (".git/config", "./.husky/_/", ".husky/_"),
+            (".git/config", ".githooks # ours", ".githooks"),
+            (".git/config", "\"my # hooks\"", "my # hooks"),
+            (".git/config", "{root}/tools/hooks", "tools/hooks"),
+            ("nested/.git/config", ".githooks", "nested/.githooks"),
+        ] {
+            let dir = fixture();
+            let p = dir.path();
+            write_git_dir(p, "nested/.git", PLAIN);
+            let value = value.replace("{root}", &p.display().to_string());
+            write(p, config, &format!("[core]\n\thooksPath = {value}\n"));
+            for name in ["changed", "removed", "same", "x.sample"] {
+                write(p, &format!("{folder}/{name}"), "#!/bin/sh\n");
+            }
+            let base = snapshot(p);
+            assert_eq!(kinds(&findings(Some(&base), &snapshot(p), p)), [""; 0]);
+            write(p, &format!("{folder}/changed"), "#!/bin/sh\n# more\n");
+            write(p, &format!("{folder}/new"), "#!/bin/sh\n");
+            write(p, &format!("{folder}/x.sample"), "#!/bin/sh\n# more\n");
+            remove(&p.join(folder).join("removed"));
+            let found = findings(Some(&base), &snapshot(p), p);
+            assert_eq!(
+                kinds(&found),
+                [
+                    format!("changed {folder}/changed"),
+                    format!("created {folder}/new"),
+                    format!("removed {folder}/removed"),
+                ],
+                "{value}"
+            );
+            assert!(!found.iter().any(Finding::is_git_relevant), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_hooks_folder_is_listed() {
+        for folder in [".githooks", "tools/hooks"] {
+            let dir = fixture();
+            let p = dir.path();
+            write(
+                p,
+                ".git/config",
+                &format!("[core]\n\thooksPath = {folder}\n"),
+            );
+            write(p, &format!("{folder}/pre-commit"), "#!/bin/sh\n");
+            let base = snapshot(p);
+            let top = folder.split('/').next().expect("a name");
+            move_to(p, top, "elsewhere");
+            symlink("elsewhere", p.join(top)).expect("link");
+            let found = findings(Some(&base), &snapshot(p), p);
+            assert_eq!(kinds(&found), [format!("created {top}")]);
+            assert!(!found[0].is_git_relevant());
+        }
+    }
+
+    #[test]
+    fn a_hooks_folder_elsewhere_is_not_read_and_one_in_a_git_directory_blocks() {
+        let outside = tempfile::tempdir().expect("outside");
+        write(outside.path(), "pre-commit", "#!/bin/sh\n");
+        for value in [outside.path().display().to_string(), "~/hooks".to_owned()] {
+            let dir = fixture();
+            let p = dir.path();
+            write(
+                p,
+                ".git/config",
+                &format!("[core]\n\thooksPath = {value}\n"),
+            );
+            write(p, "~/hooks/pre-commit", "#!/bin/sh\n");
+            let snap = snapshot(p);
+            assert!(
+                !snap
+                    .files
+                    .keys()
+                    .any(|key| { key.ends_with("pre-commit") && key != ".git/hooks/pre-commit" }),
+                "{:?}",
+                snap.files
+            );
+        }
+        let dir = fixture();
+        let p = dir.path();
+        write(p, ".git/config", "[core]\n\thooksPath = .git/own\n");
+        write(p, ".git/own/pre-commit", "#!/bin/sh\n");
+        let base = snapshot(p);
+        write(p, ".git/own/pre-commit", "#!/bin/sh\n# more\n");
+        assert_eq!(blocking(&base, p)[0], ["changed .git/own/pre-commit"]);
+    }
+
+    #[test]
+    fn the_hooks_folder_of_an_included_config_is_compared_too() {
+        let dir = fixture();
+        let p = dir.path();
+        write(p, ".git/config", "[include]\n\tpath = ../team.cfg\n");
+        write(p, "team.cfg", "[core]\n\thooksPath = .githooks\n");
+        write(p, ".githooks/pre-commit", "#!/bin/sh\n");
+        let base = snapshot(p);
+        write(p, ".githooks/pre-commit", "#!/bin/sh\n# more\n");
+        let found = kinds(&findings(Some(&base), &snapshot(p), p));
+        assert_eq!(found, ["changed .githooks/pre-commit"]);
+        // Version 1 did not look there.
+        let old = as_version_1(base);
+        assert_eq!(kinds(&findings(Some(&old), &snapshot(p), p)), [""; 0]);
     }
 }
