@@ -150,6 +150,18 @@ impl Scene {
         self.work.push(Work::Tag { name, object });
     }
 
+    /// The agent makes a commit in a new worktree that nothing but a ref of that worktree
+    /// names.
+    fn commit_in_a_ref_of_a_worktree(&mut self) {
+        let at = self.clone().join("build").join(self.unique("wt"));
+        let place = at.to_str().unwrap();
+        git(&self.clone(), &["worktree", "add", "-q", "--detach", place]);
+        let tree = git(&at, &["rev-parse", "HEAD^{tree}"]);
+        let made = git(&at, &["commit-tree", "-p", "HEAD", "-m", place, &tree]);
+        git(&at, &["update-ref", "refs/worktree/keep", &made]);
+        self.did_commit(made);
+    }
+
     /// Do `operation`, and write a file by the clone's path right before its step `n`.
     /// Returns that step.
     fn write_during(&mut self, n: usize, operation: impl FnOnce(&Scene)) -> Option<String> {
@@ -214,7 +226,7 @@ impl Scene {
             into: into.map(str::to_owned),
             ..LandOptions::new(Vec::new())
         };
-        let said = merge(project, RUN, &opts);
+        let said = merge(project, RUN, &opts).map_err(String::from);
         assert!(
             !was_clean || said.is_err() || is_clean(),
             "the checkout did not follow a landing in {into:?}: {:#?}",
@@ -385,6 +397,10 @@ const UNSHOWN: &[Leave] = &[
     ("a file in a submodule", |s| s.write("vendor/lib/fix.c")),
     ("a file in .git", |s| s.write(".git/sdd/progress.md")),
     ("a tag", Scene::tag),
+    (
+        "a commit in a ref of a worktree",
+        Scene::commit_in_a_ref_of_a_worktree,
+    ),
 ];
 
 /// An image in LFS is committed and removed again before the run ends.
@@ -663,7 +679,7 @@ fn a_killed_discard_loses_nothing_of_the_other_runs() {
         scene
     };
     let discard_other = |scene: &Scene| {
-        discard(&scene.world.project, OTHER).unwrap();
+        discard(&scene.world.project, OTHER, &[]).unwrap();
     };
     let scene = prepared();
     let steps = steps_of(|| discard_other(&scene));
@@ -698,7 +714,11 @@ impl Dice {
 fn agent(scene: &mut Scene, dice: &mut Dice) -> &'static str {
     let clone = scene.clone();
     let name = scene.unique("f");
-    match dice.roll(14) {
+    match dice.roll(15) {
+        14 => {
+            scene.commit_in_a_ref_of_a_worktree();
+            "commits in a ref of a linked worktree"
+        }
         10 => {
             scene.write(&format!("vendor/lib/{name}"));
             "leaves a file in the directory of a submodule"
@@ -907,8 +927,8 @@ fn program(scene: &mut Scene, dice: &mut Dice) -> String {
             format!("a landing during a switch: {said:?}")
         }
         _ => {
-            let mut said = Err(String::new());
-            let killed = stops::before(n, || said = discard(&scene.world.project, RUN));
+            let mut said = Err(String::new().into());
+            let killed = stops::before(n, || said = discard(&scene.world.project, RUN, &[]));
             if killed.is_some() || said.is_ok() {
                 // The owner gave it up.
                 scene.work.clear();

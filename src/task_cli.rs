@@ -37,9 +37,10 @@ mod unix {
     use gsd_meta_manager::oneoff::resume::{self, ResumeFrom, ResumeSpec, ResumeStarted};
     use gsd_meta_manager::oneoff::session::validate_soft_cap;
     use gsd_meta_manager::oneoff::store::{
-        discard_command, folder_without_a_record, folders_without_a_record, project_dir_for,
-        read_runs_in, resolve_run, status_command, BranchState, LandingKind, LiveState, MergeHow,
-        OneoffView, ReportSource, RunFolder, RunPick,
+        discard_command, discard_despite_command, folder_without_a_record,
+        folders_without_a_record, project_dir_for, read_runs_in, resolve_run, status_command,
+        BranchState, LandingKind, LiveState, MergeHow, OneoffView, ReportSource, RunFolder,
+        RunPick,
     };
     use gsd_meta_manager::oneoff::stream::{
         meter_of_file, meter_text, rate_text, soft_cap_text, Follower, Meter,
@@ -1146,7 +1147,9 @@ mod unix {
                 project, run_id, ..
             } => ("merge", project, run_id),
             LandAction::Push { project, run_id } => ("push", project, run_id),
-            LandAction::Discard { project, run_id } => ("discard", project, run_id),
+            LandAction::Discard {
+                project, run_id, ..
+            } => ("discard", project, run_id),
         };
         let (alias, project, registry) = match resolve_project(target, config) {
             Ok(resolved) => resolved,
@@ -1170,7 +1173,7 @@ mod unix {
                 match land::LandOptions::with_signal_handlers(egress_allow) {
                     Ok(mut opts) => {
                         opts.into = into.clone();
-                        land::merge(&project, run_id, &opts)
+                        land::merge(&project, run_id, &opts).map_err(String::from)
                     }
                     Err(e) => Err(e),
                 }
@@ -1181,7 +1184,20 @@ mod unix {
                     None => Err("no per-user data directory is available".to_owned()),
                 }
             }
-            LandAction::Discard { .. } => land::discard(&project, run_id),
+            LandAction::Discard {
+                ref unrelated_process,
+                ..
+            } => land::discard(&project, run_id, unrelated_process).map_err(|refused| {
+                if refused.unreadable.is_empty() {
+                    return refused.why;
+                }
+                let command = discard_despite_command(&alias, run_id, &refused.unreadable);
+                format!(
+                    "{}\nif none of these processes has anything to do with the run, discard it \
+                     with: {command}",
+                    refused.why
+                )
+            }),
         };
         match result {
             Ok(message) => {

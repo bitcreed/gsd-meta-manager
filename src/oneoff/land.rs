@@ -56,7 +56,7 @@ use crate::launcher::push::{
 
 use super::cancel::StopKind;
 use super::hooks::{ForMerge, MERGE_ENV};
-use super::occupants::Run;
+use super::occupants::{InUse, Run};
 use super::removal::{
     finish_run_removals, give_names_back, has_clone, is_garbled, is_there, judge, may_ask_git,
     nobody_works_in, own_branch, refuse_a_used_branch, remove_host_file, status_names, step,
@@ -1186,6 +1186,38 @@ fn refuse_a_used_target(project: &Path, branch: &str) -> Result<(), String> {
     ))
 }
 
+/// Why [`merge`] did not end with a recorded landing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotLanded {
+    /// The reason, for the user.
+    pub why: String,
+    /// git was asked to move the target branch and the branch could not be read at the new
+    /// commit: it has the run's work or may have it, and nothing was recorded. For every
+    /// other reason the branch is known not to have moved.
+    pub is_unrecorded: bool,
+}
+
+impl From<String> for NotLanded {
+    fn from(why: String) -> Self {
+        NotLanded {
+            why,
+            is_unrecorded: false,
+        }
+    }
+}
+
+impl From<NotLanded> for String {
+    fn from(not_landed: NotLanded) -> Self {
+        not_landed.why
+    }
+}
+
+/// What is said when git was asked to move the target branch, did not say that it did, and
+/// the branch could not be read afterwards because of `why`.
+fn may_have_landed(why: &str) -> String {
+    format!("{why}; it may have landed, and nothing was recorded")
+}
+
 /// Move `branch` of `project` from `old` to `new` with `git update-ref` and the expected
 /// old value, never touching a working tree or an index (quick 261103-o2r, D-C, I-05).
 /// The tip and the uses of the branch are read again right before; any change refuses
@@ -1196,7 +1228,7 @@ pub(crate) fn update_target(
     new: &str,
     old: &str,
     run_id: &str,
-) -> Result<(), String> {
+) -> Result<Forwarded, String> {
     let reference = format!("refs/heads/{branch}");
     let moved = || format!("the target branch {branch} moved during the landing; nothing changed");
     if ref_commit(project, &reference)?.as_deref() != Some(old) {
@@ -1217,17 +1249,25 @@ pub(crate) fn update_target(
     }
     step("move the target branch");
     let message = format!("gsd-meta-manager: land {run_id}");
-    let _ = super::hooks::git_for_run(
+    let updated = super::hooks::git_for_run(
         project,
         run_id,
         &["update-ref", "-m", &message, &reference, new, old],
         push::GIT_QUICK,
     );
-    // The branch itself says whether the landing happened, not git's exit status.
+    // The branch itself says whether the landing happened, not git's exit status. That only
+    // tells what to say when the branch cannot be read.
     match ref_commit(project, &reference) {
-        Ok(found) if found.as_deref() == Some(new) => Ok(()),
+        Ok(found) if found.as_deref() == Some(new) => Ok(Forwarded::Landed {
+            complaint: None,
+            hooks_not_run: Vec::new(),
+        }),
         Ok(_) => Err(moved()),
-        Err(why) => Err(format!("{why}; the landing was not recorded")),
+        Err(why) if updated.success => Ok(Forwarded::Unrecorded(format!(
+            "the branch {branch} was updated and has the run's work; only reading it back \
+             failed: {why}; the landing was not recorded; land the run again to record it"
+        ))),
+        Err(why) => Ok(Forwarded::Unrecorded(may_have_landed(&why))),
     }
 }
 
@@ -1238,7 +1278,8 @@ pub(crate) fn status_in(project: &Path, run_id: &str) -> push::GitRun {
     super::hooks::git_for_run(project, run_id, &args, push::GIT_QUICK)
 }
 
-/// How [`fast_forward_checkout`] ended when it did not fail before it touched the checkout.
+/// How [`fast_forward_checkout`] or [`update_target`] ended when it did not fail before it
+/// asked git to move the branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Forwarded {
     /// The branch was read at the new commit.
@@ -1248,6 +1289,9 @@ pub(crate) enum Forwarded {
         /// The hooks of the project that did not run, each with the reason.
         hooks_not_run: Vec<String>,
     },
+    /// The branch has the run's work, or may have it or get it, and it could not be read at
+    /// the new commit. The text says which.
+    Unrecorded(String),
     /// The branch was not at its expected tip any more; nothing was merged.
     Moved,
     /// The user asked for a stop before the merge began; nothing was merged.
@@ -1420,13 +1464,16 @@ pub(crate) fn fast_forward_checkout(
     }
     // Whatever the branch says now, git may still move it.
     if is_left {
-        return Err(format!(
+        return Ok(Forwarded::Unrecorded(format!(
             "git merge is still at work on {branch}, so the landing is not recorded yet. The \
              next `task list` or landing records it once {branch} has the run's work"
-        ));
+        )));
     }
-    let found =
-        found.map_err(|why| format!("{why}; it may have landed, and nothing was recorded"))?;
+    let found = match found {
+        Ok(found) => found,
+        // A git that ended well is no proof here: the checkout may have switched branches.
+        Err(why) => return Ok(Forwarded::Unrecorded(may_have_landed(&why))),
+    };
     if found.as_deref() != Some(tip) {
         return Ok(Forwarded::Moved);
     }
@@ -1724,7 +1771,7 @@ fn run_source(project: &Path, view: &OneoffView, head: &str) -> Result<RunSource
 /// expected old value; the working tree is never touched (quick 261103-o2r, D-C). When
 /// the landing succeeds the run's clone and bulky files are removed (D-A); a cleanup
 /// problem is a line of the output, never a failure.
-pub fn merge(project: &Path, run_id: &str, opts: &LandOptions) -> Result<String, String> {
+pub fn merge(project: &Path, run_id: &str, opts: &LandOptions) -> Result<String, NotLanded> {
     let project = fs::canonicalize(project).map_err(|e| format!("project: {e}"))?;
     // The land lock is released when `merge_locked` returns; the slim takes it again.
     let (message, branch) = merge_locked(&project, run_id, opts)?;
@@ -1744,7 +1791,7 @@ fn merge_locked(
     project: &Path,
     run_id: &str,
     opts: &LandOptions,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), NotLanded> {
     let (_, first_view) = view_of(project, run_id)?;
     // I-13: one landing of a run at a time; the view is read again under the lock.
     let _land_lock = take_land_lock(&first_view.run_dir, run_id)?;
@@ -1833,7 +1880,7 @@ fn merge_locked(
     if target.checked_out {
         let status = status_in(project, run_id);
         if !status.success {
-            return Err(format!("git status failed: {}", status.last_error));
+            return Err(format!("git status failed: {}", status.last_error).into());
         }
         facts.dirty = !status.stdout.is_empty();
     }
@@ -1858,20 +1905,18 @@ fn merge_locked(
         push::GIT_FETCH,
     );
     if !fetch.success {
-        return Err(format!(
-            "could not fetch the run's branch: {}",
-            fetch.last_error
-        ));
+        return Err(format!("could not fetch the run's branch: {}", fetch.last_error).into());
     }
     let fetched = git_in(
         project,
         &["rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"],
     );
     if !fetched.success || fetched.stdout != head {
-        return Err("the fetched tip is not the recorded head; nothing was merged".to_owned());
+        let why = "the fetched tip is not the recorded head; nothing was merged";
+        return Err(why.to_owned().into());
     }
     let Some(tip) = ref_commit(project, &format!("refs/heads/{}", target.branch))? else {
-        return Err(format!("the branch {:?} no longer exists", target.branch));
+        return Err(format!("the branch {:?} no longer exists", target.branch).into());
     };
     facts.ancestor = is_in(project, &tip, &head)?;
     merge_decision(&facts)?;
@@ -1880,38 +1925,42 @@ fn merge_locked(
         // I-24: a head the target already contains would make a `--no-ff` merge that
         // creates nothing.
         if is_in(project, &head, &tip)? {
-            return Err(format!(
-                "the run already landed in {branch}; nothing to merge"
-            ));
+            return Err(format!("the run already landed in {branch}; nothing to merge").into());
         }
         let message = super::resolve::land_by_merge(project, &view, &target, &source_path, opts)?;
         return Ok((said(message), branch));
     }
 
     let stop = || super::resolve::stop_wanted(&view.run_dir, &opts.user_stop);
-    let (mut complaint, mut hooks_not_run) = (None, Vec::new());
-    if target.checked_out {
-        match fast_forward_checkout(project, &view.run_dir, &branch, &tip, &head, &stop)? {
-            Forwarded::Landed {
-                complaint: line,
-                hooks_not_run: hooks,
-            } => (complaint, hooks_not_run) = (line, hooks),
-            Forwarded::Moved => {
-                return Err(format!(
-                    "the target branch {branch} moved during the landing; nothing was recorded; \
-                     land it again"
-                ))
-            }
-            Forwarded::Stopped(kind) => return Err(record_stop(&view, kind)),
-            Forwarded::HalfDone(text) => return Err(record_half_done(&view, &text)),
-        }
+    let forwarded = if target.checked_out {
+        fast_forward_checkout(project, &view.run_dir, &branch, &tip, &head, &stop)?
+    } else if let Some(kind) = stop() {
+        Forwarded::Stopped(kind)
     } else {
-        if let Some(kind) = stop() {
-            return Err(record_stop(&view, kind));
-        }
         // D-C, I-05: not checked out, so nothing but the ref moves.
-        update_target(project, &target.branch, &head, &tip, run_id)?;
-    }
+        update_target(project, &target.branch, &head, &tip, run_id)?
+    };
+    let (complaint, hooks_not_run) = match forwarded {
+        Forwarded::Landed {
+            complaint,
+            hooks_not_run,
+        } => (complaint, hooks_not_run),
+        Forwarded::Unrecorded(why) => {
+            return Err(NotLanded {
+                why,
+                is_unrecorded: true,
+            })
+        }
+        Forwarded::Moved => {
+            let why = format!(
+                "the target branch {branch} moved during the landing; nothing was recorded; \
+                 land it again"
+            );
+            return Err(why.into());
+        }
+        Forwarded::Stopped(kind) => return Err(record_stop(&view, kind).into()),
+        Forwarded::HalfDone(text) => return Err(record_half_done(&view, &text).into()),
+    };
     // mnr D-04: name what actually landed. The target advanced from `tip` to
     // `head`, which can be more than the agent's own commits: a resumed run carries the
     // commits of the runs it continued (the agent's too, qqm I-05) and a host merge commit
@@ -2343,13 +2392,37 @@ fn push_locked(
 /// is still starting: the folder is there before its lock.
 const START_GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
 
+/// Why [`discard`] deleted nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotDiscarded {
+    /// The reason, for the user.
+    pub why: String,
+    /// When nothing but processes that cannot be looked at is in the way: all of them, each
+    /// by its name and pid. A discard that is given these goes on, when the owner says that
+    /// none of them has anything to do with the run. Empty for every other reason.
+    pub unreadable: Vec<String>,
+}
+
+impl From<String> for NotDiscarded {
+    fn from(why: String) -> Self {
+        NotDiscarded {
+            why,
+            unreadable: Vec::new(),
+        }
+    }
+}
+
 /// Delete the run's folder, clone included, and its branch, once the run is not live: the
 /// owner's word is the authority, so nothing has to be in the project. A folder whose record
 /// is missing or cannot be read goes too; its branch then stays, because nobody knows the
 /// head it should be at.
-pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
+///
+/// `unrelated` are processes that a refusal named ([`NotDiscarded::unreadable`]) and that have
+/// nothing to do with the run by the owner's word. A scope or a process that certainly works
+/// in a clone is in the way whatever is in it.
+pub fn discard(project: &Path, run_id: &str, unrelated: &[String]) -> Result<String, NotDiscarded> {
     if !super::store::valid_oneoff_run_id(run_id) {
-        return Err(format!("{run_id:?} is not a one-off run id"));
+        return Err(format!("{run_id:?} is not a one-off run id").into());
     }
     let project_dir = project_dir_for(project)
         .ok_or_else(|| "no one-off directory for this project".to_owned())?;
@@ -2362,10 +2435,10 @@ pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
             return Ok(format!("discarded {run_id}"));
         }
         if let Some(failed) = failed.into_iter().find(|line| line.starts_with(run_id)) {
-            return Err(failed);
+            return Err(failed.into());
         }
         if fs::symlink_metadata(&run_dir).is_err() {
-            return Err(pick.detail());
+            return Err(pick.detail().into());
         }
     }
     // Held through the removal; its drop copes with the vanished file. Declared before the
@@ -2373,36 +2446,47 @@ pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
     let _land_lock = take_land_lock(&run_dir, run_id)?;
     let view = match load_view(&project_dir, run_id) {
         Ok(view) if view.live.may_be_live() => {
-            return Err("the run is still live; stop it first".to_owned());
+            return Err("the run is still live; stop it first".to_owned().into());
         }
         Ok(view) => Some(view),
         Err(RunPick::Unreadable(..)) => {
             refuse_a_starting_run(&project_dir, run_id)?;
             None
         }
-        Err(pick) => return Err(pick.detail()),
+        Err(pick) => return Err(pick.detail().into()),
     };
     let run = Run {
         id: run_id,
         record: view.as_ref().map(|view| &view.record),
     };
-    let in_the_way = |why| format!("{why}; nothing was discarded. Try again once it has ended");
-    nobody_works_in(project, run, &run_dir).map_err(in_the_way)?;
+    nobody_works_in(project, run, &run_dir, unrelated).map_err(|in_use| {
+        let InUse { why, unreadable } = in_use;
+        let then = if unreadable.is_empty() {
+            ". Try again once it has ended"
+        } else {
+            ""
+        };
+        NotDiscarded {
+            why: format!("{why}; nothing was discarded{then}"),
+            unreadable,
+        }
+    })?;
+    let authority = Authority::Discard { unrelated };
     let subject = Subject::RunDir {
         project_dir: &project_dir,
         run,
     };
     let nothing = |why: String| format!("{why}; nothing was discarded");
-    let cleared = judge(project, subject, Authority::Discard).map_err(nothing)?;
+    let cleared = judge(project, subject, authority).map_err(nothing)?;
     // The branch goes first, and its fate is recorded before the folder goes, so a removal
     // that fails half-way leaves no stale ref in run.json.
     let branch = match &view {
-        Some(view) => discard_branch(project, &view.record, &cleared.path()),
+        Some(view) => discard_branch(project, &view.record, &cleared.path(), authority),
         None => Ok(branch_left_behind(project, run_id)),
     };
     let mut lines = match branch {
         Ok(lines) => lines,
-        Err(why) => return Err(nothing(cleared.keep(why))),
+        Err(why) => return Err(nothing(cleared.keep(why)).into()),
     };
     cleared.remove()?;
     lines.insert(0, format!("discarded {run_id}"));
@@ -2416,6 +2500,7 @@ fn discard_branch(
     project: &Path,
     record: &RunRecord,
     run_dir: &Path,
+    authority: Authority<'_>,
 ) -> Result<Vec<String>, String> {
     let run_id = record.run_id.as_str();
     let Some(head) = record.head.as_deref() else {
@@ -2432,7 +2517,7 @@ fn discard_branch(
             head,
             landed_in: None,
         };
-        judge(project, subject, Authority::Discard).and_then(Cleared::remove)
+        judge(project, subject, authority).and_then(Cleared::remove)
     } else {
         Err("it no longer points at the run's head".to_owned())
     };
@@ -3023,6 +3108,7 @@ mod tests {
         );
     }
 
+    use crate::oneoff::occupants::stand_in;
     use crate::oneoff::removal::stops;
     use crate::oneoff::testing::{self, World, OF_ANOTHER_RUN, RUN};
 
@@ -3033,7 +3119,9 @@ mod tests {
         let config = world.project.join(".git/config");
         let good = fs::read_to_string(&config).unwrap();
         fs::write(&config, "[broken").unwrap();
-        let why = discard(&world.project, RUN).expect_err("the branch cannot be read");
+        let why = discard(&world.project, RUN, &[])
+            .expect_err("the branch cannot be read")
+            .why;
         fs::write(&config, good).unwrap();
         assert!(why.contains("nothing was discarded"), "{why}");
         assert!(work.is_dir());
@@ -3053,7 +3141,7 @@ mod tests {
     }
 
     fn land(world: &World) -> Result<String, String> {
-        merge(&world.project, RUN, &LandOptions::new(Vec::new()))
+        merge(&world.project, RUN, &LandOptions::new(Vec::new())).map_err(String::from)
     }
 
     /// Put `dir`, which has `branch` checked out, into a rebase that stopped half-way.
@@ -3242,6 +3330,90 @@ mod tests {
         }
     }
 
+    /// Land the run of `world` with a git that lists no ref any more once it is asked to move
+    /// the target branch. `before` is called right before that.
+    fn land_and_do_not_read_back(world: &World, before: impl Fn() + 'static) -> NotLanded {
+        let is_moving = std::rc::Rc::new(std::cell::Cell::new(false));
+        let moves = is_moving.clone();
+        let hook = move |step: &str| {
+            if ["move the target branch", "fast-forward the checkout"].contains(&step) {
+                before();
+                moves.set(true);
+            }
+        };
+        let fails = move |command: &str| is_moving.get() && command == "for-each-ref";
+        let opts = LandOptions::new(Vec::new());
+        let landing = || merge(&world.project, RUN, &opts);
+        stops::failing(fails, || stops::during(hook, landing)).expect_err("nobody read the branch")
+    }
+
+    #[test]
+    fn a_landing_that_is_not_read_back_says_what_the_branch_has() {
+        let no_answer = "git for-each-ref failed because a test wants it to";
+        let updated = format!(
+            "the branch main was updated and has the run's work; only reading it back failed: \
+             {no_answer}; the landing was not recorded; land the run again to record it"
+        );
+        let unknown = format!("{no_answer}; it may have landed, and nothing was recorded");
+        for (diverged, fails, checked_out) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            let case = format!("{diverged}, {fails}, {checked_out}");
+            let world = World::new();
+            let (_, head) = world.finished_run(RUN);
+            if diverged {
+                testing::commit(&world.project, "b.txt", "two\n");
+            }
+            if !checked_out {
+                testing::git(&world.project, &["switch", "-q", "-c", "side"]);
+            }
+            let main = world.main();
+            let lock = world.project.join(".git/refs/heads/main.lock");
+            let in_the_way = lock.clone();
+            let refused = land_and_do_not_read_back(&world, move || {
+                if fails {
+                    fs::write(&in_the_way, "").unwrap();
+                }
+            });
+            let mut said = match fails || checked_out {
+                true => unknown.clone(),
+                false => updated.clone(),
+            };
+            if diverged {
+                said.push_str(" (land/1 kept under land/)");
+            }
+            assert_eq!(refused.why, said, "{case}");
+            assert!(refused.is_unrecorded, "{case}");
+            let has_the_work = is_in(&world.project, &head, "refs/heads/main");
+            assert_eq!(has_the_work, Ok(!fails), "{case}");
+            assert_eq!(world.main() == main, fails, "{case}");
+            assert_eq!(world.record(RUN).landed, [], "{case}");
+
+            if fails {
+                fs::remove_file(&lock).unwrap();
+            }
+            let again = land(&world);
+            assert!(again.is_ok(), "{case}: {again:?}");
+            assert_eq!(world.record(RUN).landed.len(), 1, "{case}");
+            assert_eq!(world.record(RUN).landed[0].detail, "main", "{case}");
+        }
+    }
+
+    #[test]
+    fn a_landing_that_moved_nothing_is_not_called_unrecorded() {
+        let world = World::new();
+        world.finished_run(RUN);
+        testing::put(&world.project, "a.txt", "edited\n");
+        let refused = merge(&world.project, RUN, &LandOptions::new(Vec::new())).unwrap_err();
+        assert!(refused.why.contains("uncommitted"), "{refused:?}");
+        assert!(!refused.is_unrecorded, "{refused:?}");
+    }
+
     #[test]
     fn a_stop_before_the_fast_forward_ends_the_landing() {
         for checked_out in [true, false] {
@@ -3254,7 +3426,7 @@ mod tests {
             opts.user_stop
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             let main = world.main();
-            let why = merge(&world.project, RUN, &opts).expect_err("stopped");
+            let why = merge(&world.project, RUN, &opts).expect_err("stopped").why;
             assert!(why.contains("the landing was stopped"), "{why}");
             assert_eq!(world.main(), main);
             assert_eq!(world.tracked(RUN), Some(head));
@@ -3277,7 +3449,7 @@ mod tests {
                 None => fs::remove_file(&file).unwrap(),
                 Some(text) => fs::write(&file, text).unwrap(),
             }
-            let said = discard(&world.project, RUN).unwrap();
+            let said = discard(&world.project, RUN, &[]).unwrap();
             assert!(!world.dir(RUN).exists(), "{said}");
             assert_eq!(world.tracked(RUN), Some(head), "no recorded head: it stays");
             assert!(
@@ -3295,7 +3467,7 @@ mod tests {
             let (work, head) = world.finished_run(RUN);
             let project = world.project.clone();
             let killed = stops::before(n, || {
-                discard(&project, RUN).unwrap();
+                discard(&project, RUN, &[]).unwrap();
             });
             let run_dir = world.dir(RUN);
             // Not begun: at most set aside, so it is a listed run again after the scan.
@@ -3354,7 +3526,7 @@ mod tests {
                 mode(&runs, 0o500);
             }
         };
-        let discarded = stops::during(lock_up, || discard(&world.project, RUN));
+        let discarded = stops::during(lock_up, || discard(&world.project, RUN, &[]));
         mode(&world.runs, 0o700);
         if discarded.is_ok() {
             return; // a superuser is not stopped by a read-only folder
@@ -3367,7 +3539,7 @@ mod tests {
             record.tracking_note.as_deref(),
             Some(NOTE_DELETED_BY_DISCARD)
         );
-        assert!(discard(&world.project, RUN).is_ok());
+        assert!(discard(&world.project, RUN, &[]).is_ok());
         assert!(!world.dir(RUN).exists());
     }
 
@@ -3377,9 +3549,63 @@ mod tests {
         world.finished_run(RUN);
         let aside = world.runs.join(format!("{RUN}.removing"));
         fs::rename(world.dir(RUN), &aside).unwrap();
-        assert_eq!(discard(&world.project, RUN), Ok(format!("discarded {RUN}")));
+        let said = discard(&world.project, RUN, &[]);
+        assert_eq!(said, Ok(format!("discarded {RUN}")));
         assert!(!aside.exists());
-        assert!(discard(&world.project, RUN).is_err(), "nothing is left");
+        let again = discard(&world.project, RUN, &[]);
+        assert!(again.is_err(), "nothing is left");
+    }
+
+    #[test]
+    fn discard_goes_on_when_every_process_nobody_can_look_at_is_named() {
+        let world = World::new();
+        let (work, head) = world.finished_run(RUN);
+        let file = world.dir(RUN).join(crate::oneoff::RUN_FILE);
+        let record = fs::read(&file).unwrap();
+        let (one, other) = ("agent (pid 21)", "my shell (pid 22)");
+        let with = |unrelated: &[&str]| {
+            let unrelated: Vec<String> = unrelated.iter().map(|&name| name.to_owned()).collect();
+            stand_in::unreadable(&[one, other], || discard(&world.project, RUN, &unrelated))
+        };
+        for (unrelated, who) in [
+            (&[][..], format!("{one} and {other} work")),
+            (&[other], format!("{one} works")),
+            (&["agent (pid 22)", other], format!("{one} works")),
+        ] {
+            let why =
+                format!("cannot tell whether {who} in the run's clone; nothing was discarded");
+            let unreadable = vec![one.to_owned(), other.to_owned()];
+            assert_eq!(with(unrelated), Err(NotDiscarded { why, unreadable }));
+            assert!(work.is_dir());
+            assert_eq!(fs::read(&file).unwrap(), record);
+            assert_eq!(world.tracked(RUN), Some(head.clone()));
+        }
+        with(&[other, one]).unwrap();
+        assert!(!world.dir(RUN).exists());
+        assert_eq!(world.tracked(RUN), None);
+    }
+
+    /// The owner's word is as good after the folder was set aside as before, and covers
+    /// nobody who came in between.
+    #[test]
+    fn a_process_that_comes_during_a_discard_is_in_the_way_unless_it_is_named() {
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        let word = ["agent (pid 21)".to_owned()];
+        let discarded = stand_in::unreadable(&["agent (pid 21)"], || {
+            let comes = |step: &str| {
+                if step == "set the run folder aside" {
+                    stand_in::add_unreadable("new (pid 23)");
+                }
+            };
+            stops::during(comes, || discard(&world.project, RUN, &word))
+        });
+        let refused = discarded.unwrap_err();
+        assert_eq!(
+            refused.why,
+            "cannot tell whether new (pid 23) works in the run's clone; nothing was discarded"
+        );
+        assert!(work.is_dir(), "it has its name back");
     }
 
     #[test]
@@ -3387,7 +3613,7 @@ mod tests {
         let world = World::new();
         let id = crate::oneoff::store::mint_run_id(Utc::now());
         fs::create_dir(world.dir(&id)).unwrap();
-        let why = discard(&world.project, &id).unwrap_err();
+        let why = discard(&world.project, &id, &[]).unwrap_err().why;
         assert!(why.contains("starting"), "{why}");
         assert!(world.dir(&id).is_dir());
     }
@@ -3541,7 +3767,7 @@ mod tests {
             into,
             ..LandOptions::new(Vec::new())
         };
-        merge(&world.project, RUN, &opts)
+        merge(&world.project, RUN, &opts).map_err(String::from)
     }
 
     /// Make `name` below `refs/heads/` of the project a symbolic ref to `target`.
@@ -3730,7 +3956,7 @@ mod tests {
             testing::git(&world.project, &["branch", "work", &head]);
             alias(&world, &own, "refs/heads/work");
             if discards {
-                let said = discard(&world.project, RUN).unwrap();
+                let said = discard(&world.project, RUN, &[]).unwrap();
                 assert!(said.contains(&format!("left branch {own}")), "{said}");
             } else {
                 let done = delete_tracked_branch_after_landing(&world.project, RUN, &head, "main");

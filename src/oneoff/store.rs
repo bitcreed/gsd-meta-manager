@@ -795,6 +795,17 @@ pub fn discard_command(alias: &str, run_id: &str) -> String {
     )
 }
 
+/// [`discard_command`] with the owner's word that the processes `unrelated`, each by its name
+/// and pid as the refusal named it, have nothing to do with the run.
+pub fn discard_despite_command(alias: &str, run_id: &str, unrelated: &[String]) -> String {
+    let mut command = discard_command(alias, run_id);
+    for process in unrelated {
+        command.push_str(" --unrelated-process ");
+        command.push_str(&crate::launch_target::shell_word(process));
+    }
+    command
+}
+
 /// The newest runs the Driver tab reads and lists. An older run is listed too while it
 /// still has a clone.
 pub const ONEOFF_RUNS_LISTED: usize = 20;
@@ -1974,6 +1985,14 @@ pub(crate) mod tests {
         assert_eq!(
             discard_command("p", id),
             format!("gsd-meta-manager task land discard p {id}")
+        );
+        let processes = ["bash (pid 7)", "it's (pid 8)"].map(str::to_owned);
+        assert_eq!(
+            discard_despite_command("p", id, &processes),
+            format!(
+                "gsd-meta-manager task land discard p {id} --unrelated-process 'bash (pid 7)' \
+                 --unrelated-process 'it'\\''s (pid 8)'"
+            )
         );
         assert_eq!(
             status_command("my app", id),

@@ -213,7 +213,9 @@ the popup), `e` opens its SUMMARY.md from the clone in `$EDITOR`, `m` merges it,
 pushes it, `D` discards it (a capital D: `d` is the merge diff now), `x` stops it
 (SIGTERM, then SIGKILL after 10 s), `X` kills it at once and `z` pauses it (a live run);
 each of those asks first, and a merge is refused while a landing of the same run is
-already in progress. The same three keys work in the run's summary and in both live
+already in progress. When a discard was refused because of processes that cannot be looked at, a
+second `D` on that run names each of them, and `y` then declares that none of them has anything
+to do with it. The same three keys work in the run's summary and in both live
 views (the run's and its resolver's); on a run that is not live but whose landing is
 running they act on the landing's conflict resolver instead, and the confirmation says
 so. When the state of a run could not be read, they say that instead of asking. `u` resumes a paused, stopped or killed run (it asks `b` to start from its branch
@@ -262,7 +264,7 @@ branch|master] [--budget <usd>] [--detach] [--unsandboxed]`; `task send <project
 `task attach <project> [--run-id <id>] [--no-input]` (prints the same rendered lines as the live
 view, follows until the run is finished and drained, and turns each line you type
 into a message; `--no-input` only follows); `task land merge|push|discard <project>
-<run-id>`.
+<run-id>`, with `[--unrelated-process <process>]...` for `discard`.
 The defaults are the ones shown above (the same as `driver launch`). `task` is not
 gated by this variable: the flag is a discovery gate, as it is for `driver`.
 
@@ -495,7 +497,9 @@ pass `--into`), when the branch is checked out in another linked worktree of the
 project (`git worktree list` names it), when a rebase or a bisect in any worktree has yet
 to put the branch back (finish or abort it first), and when the branch's tip changed during
 the landing. A landing is recorded only once the branch was read back at the new commit.
-When git gives no
+When git updated a branch that is not checked out and only reading it back failed, the message
+says that the branch has the run's work and why it could not be read; landing the run again
+records it. When git gives no
 answer to one of these questions, the landing refuses with git's reason. A `run.json` written before the target was recorded (a legacy record) lands
 into the checked-out branch exactly as before. `task list` shows the target as `→
 <branch>`, `→ detached @<sha7>` or `→ checked-out branch (legacy)`, `task status` as a
@@ -641,7 +645,13 @@ out in the project or in a linked worktree, or a rebase or a bisect has yet to p
 nothing. The same goes while the run may still be at work: when its systemd scope is active or
 does not answer, or when a process works in one of its clones, `discard` says which scope or
 which process (`sleep (pid 4711) works in the run's clone`) and that nothing was discarded; end
-it and discard again. The folder is set aside (see "Cleanup and recovery") before the branch
+it and discard again. A process that cannot be looked at may work there as well, unless it was
+started before the run or the run had a scope that is gone. When only such processes are in the
+way, `discard` names up to three of them, says how many more there are, and prints a command with
+`--unrelated-process '<name> (pid <n>)'` for each one. With that flag you declare that the process
+has nothing to do with the run. It covers exactly the processes it names: `discard` still refuses
+because of a scope, a process that certainly works in a clone, a look at the processes that is not
+whole, or a process that cannot be looked at and is not named. The folder is set aside (see "Cleanup and recovery") before the branch
 goes, so a discard that cannot begin leaves both. It also removes a run dir whose record is missing or cannot be read, once no lock
 in it is held and its run id is more than two minutes old; a `gsd-oneoff/<run-id>` branch
 then stays, because its head was not recorded, and the output names the command that deletes
@@ -801,6 +811,8 @@ deletes a clone, a resolver clone or a run dir only when all of this holds:
 - No scope of the run is active, each one that was recorded answers, and no process of yours
   works in the clone, runs from it or has a file in it open. A process that is gone within two
   seconds is waited for. This is asked before the clone is set aside and once more after that.
+  A process that cannot be looked at and may be of the run counts as one that works in the
+  clone. Only an explicit discard can carry your word that it has nothing to do with the run.
 - The planted-file gate is clean, and no other git repository and no worktree outside the
   clone hangs on it.
 - The clone's `.git`, and that of each worktree in it, has no file but what git, git-lfs and
@@ -809,7 +821,9 @@ deletes a clone, a resolver clone or a run dir only when all of this holds:
 - No directory that git takes for a submodule has a file in it: git lists none of those.
 - Every commit in the clone is in a branch or tag of the project: those of every branch, tag,
   detached HEAD, linked worktree and stash, and also those only a reflog still names, such
-  as an amended commit. A project branch that a rebase or a bisect has yet to put back does
+  as an amended commit. The refs that belong to one worktree alone count for every worktree of
+  the clone, also for one whose folder is gone: `refs/worktree`, `refs/bisect` and
+  `refs/rewritten`. A project branch that a rebase or a bisect has yet to put back does
   not count.
 - The project has every tag of the clone, under the same name and at the same object.
 - Every LFS object of the clone is in `lfs/objects` of the project's git directory, with the

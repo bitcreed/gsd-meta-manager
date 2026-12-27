@@ -1295,6 +1295,10 @@ pub struct ProjectViewCache {
     /// The merge diff the `T` list's `d` asked for, keyed by the run it belongs to
     /// (`Action::OneoffDiffLoaded`); never shown for another run (I-22).
     pub oneoff_diff: Option<(String, Result<Vec<String>, String>)>,
+    /// The run whose last discard was refused because of nothing but processes that cannot
+    /// be looked at, and those processes (`Action::OneoffDiscardRefused`). `D` on that run
+    /// names them and asks whether they have anything to do with it.
+    pub oneoff_unreadable: Option<(String, Vec<String>)>,
     /// The live viewer's bounded line buffer (quick 261103-gt1), filled by
     /// `Action::OneoffStreamBatch` from the background tail.
     pub oneoff_stream: Option<oneoff_viewer::OneoffStream>,

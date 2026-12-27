@@ -9,7 +9,8 @@
 //! `task land discard`.
 //!
 //! For both, no scope or process of the run may still work in a clone ([`refuse_occupants`]):
-//! that is asked before the rename, and after it once more.
+//! that is asked before the rename, and after it once more. Only the owner's discard can say
+//! that a process nobody can look at has nothing to do with the run.
 //!
 //! What counts as proof for a clone is in [`prove_clone`]. Whatever cannot be answered (a
 //! git that fails, a timeout, a warning in place of an answer, an unreadable file) keeps the
@@ -42,7 +43,7 @@ use super::land::{
     scan_base, tracked_ref, BranchUse, UseKind,
 };
 use super::merge::clean_text;
-use super::occupants::{refuse_occupants, Run};
+use super::occupants::{refuse_occupants, InUse, Run};
 use super::store::valid_oneoff_run_id;
 use super::unshown;
 use super::{ASIDE_DIR, ASIDE_SUFFIX, BRANCH_PREFIX, LAND_DIR, LAND_LOCK_FILE, RUN_FILE, WORK_DIR};
@@ -95,11 +96,15 @@ pub(crate) enum Subject<'a> {
 
 /// Why something may be deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Authority {
+pub(crate) enum Authority<'a> {
     /// Everything in it must be proved to be in the project.
     Proof,
     /// The owner asked for exactly this deletion.
-    Discard,
+    Discard {
+        /// The processes nobody can look at that have nothing to do with the run, by the
+        /// owner's word: each by its name and pid, as a refusal named it.
+        unrelated: &'a [String],
+    },
 }
 
 /// Something that was set aside and that [`judge`] allowed to delete.
@@ -202,8 +207,14 @@ fn aside_of(name: &Path) -> PathBuf {
 }
 
 /// `Err` with the reason when a scope or a process of `run` may still work in one of the
-/// clones of the run folder `dir`.
-pub(crate) fn nobody_works_in(project: &Path, run: Run<'_>, dir: &Path) -> Result<(), String> {
+/// clones of the run folder `dir`. `unrelated` is the owner's word, as in
+/// [`Authority::Discard`].
+pub(crate) fn nobody_works_in(
+    project: &Path,
+    run: Run<'_>,
+    dir: &Path,
+    unrelated: &[String],
+) -> Result<(), InUse> {
     let clones: Vec<(PathBuf, PathBuf)> = clones_in(dir)?
         .into_iter()
         .map(|(holder, name)| {
@@ -211,7 +222,7 @@ pub(crate) fn nobody_works_in(project: &Path, run: Run<'_>, dir: &Path) -> Resul
             (holder, clone)
         })
         .collect();
-    refuse_occupants(project, run, &clones)
+    refuse_occupants(project, run, &clones, unrelated)
 }
 
 /// Set `subject` aside and decide whether it may be deleted. `Err` is the reason to keep it;
@@ -219,8 +230,12 @@ pub(crate) fn nobody_works_in(project: &Path, run: Run<'_>, dir: &Path) -> Resul
 pub(crate) fn judge(
     project: &Path,
     subject: Subject<'_>,
-    authority: Authority,
+    authority: Authority<'_>,
 ) -> Result<Cleared, String> {
+    let unrelated = match authority {
+        Authority::Proof => &[][..],
+        Authority::Discard { unrelated } => unrelated,
+    };
     let cleared = |what| Cleared {
         what,
         settled: false,
@@ -233,7 +248,8 @@ pub(crate) fn judge(
                 return Err("the run's clone is not a directory".to_owned());
             }
             let nobody_works_at = |clone: &Path| {
-                refuse_occupants(project, run, &[(holder.to_path_buf(), clone.to_path_buf())])
+                let clones = [(holder.to_path_buf(), clone.to_path_buf())];
+                refuse_occupants(project, run, &clones, unrelated).map_err(|in_use| in_use.why)
             };
             nobody_works_at(&name)?;
             let set_aside = SetAside::take(name, "set the clone aside")?;
@@ -242,7 +258,7 @@ pub(crate) fn judge(
                 nobody_works_at(&clone.now)?;
                 match authority {
                     Authority::Proof => prove_clone(project, holder, &clone, base),
-                    Authority::Discard => Ok(()),
+                    Authority::Discard { .. } => Ok(()),
                 }
             })
         }
@@ -253,7 +269,10 @@ pub(crate) fn judge(
                 give_back(&name)?;
             }
             check_run_dir(project_dir, id)?;
-            nobody_works_in(project, run, &name)?;
+            let nobody_works_below = |dir: &Path| {
+                nobody_works_in(project, run, dir, unrelated).map_err(|in_use| in_use.why)
+            };
+            nobody_works_below(&name)?;
             let set_aside = SetAside::take(name, "set the run folder aside")?;
             let now = set_aside.now();
             let moved = |inside: &Path| set_aside.moved(inside);
@@ -268,9 +287,10 @@ pub(crate) fn judge(
             });
             cleared(What::RunDir(set_aside)).when(|| {
                 let clones = clones?;
-                nobody_works_in(project, run, &now)?;
-                if authority == Authority::Discard {
-                    return Ok(());
+                nobody_works_below(&now)?;
+                match authority {
+                    Authority::Discard { .. } => return Ok(()),
+                    Authority::Proof => {}
                 }
                 if record.is_some() && run_branch(project, id)?.is_some() {
                     return Err(format!("{BRANCH_PREFIX}{id} is still in the project"));
@@ -287,7 +307,7 @@ pub(crate) fn judge(
             landed_in,
         } => {
             let target = match (authority, landed_in) {
-                (Authority::Discard, _) => None,
+                (Authority::Discard { .. }, _) => None,
                 (Authority::Proof, None) => {
                     return Err("no branch is known that has its work".to_owned())
                 }
@@ -756,9 +776,11 @@ fn clones_in(dir: &Path) -> Result<Vec<(PathBuf, &'static str)>, String> {
 /// 3. No directory that git takes for a submodule holds a file: git lists none of them. The
 ///    project has every LFS object of the clone.
 /// 4. Every commit that a ref, a detached HEAD, a worktree's HEAD, a stash or a reflog of the
-///    clone reaches, above `base`, is in a branch or tag of the project. A branch that a
-///    rebase or bisect holds does not count. The project has every tag of the clone, under
-///    its name and at its object, and the object of every remote-tracking ref.
+///    clone reaches, above `base`, is in a branch or tag of the project. That includes the
+///    refs that belong to one worktree alone ([`PER_WORKTREE`]), for every linked worktree,
+///    also one whose folder is gone. A branch that a rebase or bisect holds does not count.
+///    The project has every tag of the clone, under its name and at its object, and the
+///    object of every remote-tracking ref.
 /// 5. The clone and its linked worktrees have no change, no untracked file and no index entry
 ///    that hides one. Files a committed `.gitignore` ignores may go, and so may those in a
 ///    cache folder ([`Caches`]), except those under a `.planning/` folder.
@@ -809,7 +831,8 @@ fn prove_clone(
     let trees = || std::iter::once(&main).chain(&linked);
     trees().try_for_each(unshown::refuse_files_of_submodules)?;
     unshown::refuse_lfs_objects(project, &clone.now)?;
-    commits_are_in_the_project(project, &main, base)?;
+    let others: Vec<&Tree> = linked.iter().chain(&gone).collect();
+    commits_are_in_the_project(project, &main, &others, base)?;
     trees().try_for_each(nothing_uncommitted)?;
     gone.iter().try_for_each(nothing_staged)?;
     trees().try_for_each(|tree| unshown::refuse_contents(project, tree, holder))
@@ -1122,10 +1145,42 @@ fn refuse_other_repositories(clone: &Path, worktrees: &[Linked]) -> Result<(), S
     Ok(())
 }
 
-/// Point 4 of [`prove_clone`].
+/// The namespaces of refs that git keeps for each worktree apart. It lists them only when it
+/// is asked with the git directory of that worktree.
+const PER_WORKTREE: [&str; 3] = ["refs/worktree", "refs/bisect", "refs/rewritten"];
+
+/// The commits that the refs of the linked worktree `tree` alone name.
+fn commits_of_a_worktree(tree: &Tree) -> Result<Vec<String>, String> {
+    let mut args = vec![
+        "for-each-ref",
+        "--format=%(objectname) %(objecttype) %(refname)",
+    ];
+    args.extend(PER_WORKTREE);
+    let listed = read_tree(tree, &args)?;
+    let mut commits = Vec::new();
+    for line in listed.lines() {
+        let mut fields = line.splitn(3, ' ');
+        let (Some(sha), Some(kind), Some(name)) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(format!("the refs of {} could not be read", tree.place));
+        };
+        if kind != "commit" {
+            return Err(format!(
+                "{} in {} does not point at a commit",
+                clean_text(name, 120),
+                clean_text(&tree.place, 120)
+            ));
+        }
+        commits.push(sha.to_owned());
+    }
+    Ok(commits)
+}
+
+/// Point 4 of [`prove_clone`]. `others` are the linked worktrees of `clone`.
 fn commits_are_in_the_project(
     project: &Path,
     clone: &Tree,
+    others: &[&Tree],
     base: Option<&str>,
 ) -> Result<(), String> {
     let refs = read_tree(
@@ -1174,7 +1229,11 @@ fn commits_are_in_the_project(
         }
     }
 
-    let tips = commit_tips(clone, base)?;
+    let mut named = BTreeSet::new();
+    for tree in others {
+        named.extend(commits_of_a_worktree(tree)?);
+    }
+    let tips = commit_tips(clone, &named, base)?;
     if tips.is_empty() {
         return Ok(());
     }
@@ -1231,8 +1290,13 @@ fn commits_are_in_the_project(
 
 /// The commits of `clone` that no other commit in the listing descends from: of everything
 /// its refs, HEADs, stashes and reflogs reach, without the tags and remote-tracking refs it
-/// was made with, above `base`.
-fn commit_tips(clone: &Tree, base: Option<&str>) -> Result<Vec<String>, String> {
+/// was made with, and of what the commits `named` reach, above `base`. git leaves the refs
+/// that belong to one linked worktree alone out of `--all`: they come in `named`.
+fn commit_tips(
+    clone: &Tree,
+    named: &BTreeSet<String>,
+    base: Option<&str>,
+) -> Result<Vec<String>, String> {
     const REACH: [&str; 4] = [
         "--exclude=refs/remotes/*",
         "--exclude=refs/tags/*",
@@ -1246,6 +1310,7 @@ fn commit_tips(clone: &Tree, base: Option<&str>) -> Result<Vec<String>, String> 
     let Some(base) = base else {
         let mut args = vec!["rev-list", "--no-walk=unsorted"];
         args.extend(REACH);
+        args.extend(named.iter().map(String::as_str));
         let listed = read_tree(clone, &args)?;
         let tips: BTreeSet<String> = listed.lines().map(str::to_owned).collect();
         return Ok(tips.into_iter().collect());
@@ -1253,6 +1318,7 @@ fn commit_tips(clone: &Tree, base: Option<&str>) -> Result<Vec<String>, String> 
     let below = format!("^{base}");
     let mut args = vec!["rev-list", "--parents"];
     args.extend(REACH);
+    args.extend(named.iter().map(String::as_str));
     args.push(&below);
     let listed = read_tree(clone, &args)?;
     let mut has_child: HashMap<&str, bool> = HashMap::new();
@@ -1890,6 +1956,13 @@ mod tests {
         );
     }
 
+    /// A commit on top of HEAD that nothing but `reference` of the worktree `at` names.
+    fn commit_in_ref(at: &Path, reference: &str) {
+        let tree = git(at, &["rev-parse", "HEAD^{tree}"]);
+        let made = git(at, &["commit-tree", "-p", "HEAD", "-m", reference, &tree]);
+        git(at, &["update-ref", reference, &made]);
+    }
+
     /// What a clone can hold that the project does not have, and the words that say so.
     const KEPT: &[(&str, &str, Leave)] = &[
         (
@@ -2013,6 +2086,59 @@ mod tests {
             |_, w| {
                 add_worktree(w, &w.join("build/wt"));
                 commit(&w.join("build/wt"), "w.txt", "w\n");
+            },
+        ),
+        (
+            "a commit in refs/worktree of a worktree",
+            "not in any branch of the project",
+            |_, w| {
+                add_worktree(w, &w.join("build/wt"));
+                commit_in_ref(&w.join("build/wt"), "refs/worktree/keep");
+            },
+        ),
+        (
+            "a commit in refs/bisect of a worktree",
+            "not in any branch of the project",
+            |_, w| {
+                add_worktree(w, &w.join("build/wt"));
+                commit_in_ref(&w.join("build/wt"), "refs/bisect/bad");
+            },
+        ),
+        (
+            "a commit in refs/rewritten of a worktree",
+            "not in any branch of the project",
+            |_, w| {
+                add_worktree(w, &w.join("build/wt"));
+                commit_in_ref(&w.join("build/wt"), "refs/rewritten/onto");
+            },
+        ),
+        (
+            "a commit in a ref of a worktree that is gone",
+            "not in any branch of the project",
+            |world, w| {
+                let at = world.root.path().join("gone");
+                add_worktree(w, &at);
+                commit_in_ref(&at, "refs/worktree/keep");
+                fs::remove_dir_all(&at).unwrap();
+            },
+        ),
+        (
+            "a ref of a worktree at a file's content",
+            "refs/worktree/blob in the clone's worktree wt does not point at a commit",
+            |_, w| {
+                let at = w.join("build/wt");
+                add_worktree(w, &at);
+                let blob = git(&at, &["rev-parse", "HEAD:a.txt"]);
+                git(&at, &["update-ref", "refs/worktree/blob", &blob]);
+            },
+        ),
+        (
+            "a ref of a worktree that git leaves out of its answer",
+            "gave no clear answer",
+            |_, w| {
+                add_worktree(w, &w.join("build/wt"));
+                let zero = format!("{}\n", "0".repeat(40));
+                put(w, ".git/worktrees/wt/refs/worktree/zero", &zero);
             },
         ),
         (
@@ -2212,9 +2338,20 @@ mod tests {
         // A tool's cache that ignores itself, inside a directory the project ignores.
         put(&work, "build/cache/.gitignore", "*\n");
         put(&work, "app.local", "x\n");
-        add_worktree(&work, &work.join("build/wt"));
         let gone = world.root.path().join("gone");
-        add_worktree(&work, &gone);
+        let base = world.record(RUN).base.unwrap();
+        for at in [&work.join("build/wt"), &gone] {
+            add_worktree(&work, at);
+            // At the head of the run, and at the commit the clone was made from.
+            for (reference, commit) in [
+                ("refs/worktree/head", "HEAD"),
+                ("refs/worktree/base", &base),
+                ("refs/bisect/good", &base),
+                ("refs/rewritten/onto", "HEAD"),
+            ] {
+                git(at, &["update-ref", reference, commit]);
+            }
+        }
         fs::remove_dir_all(&gone).unwrap();
         assert_eq!(verdict(&world), Ok(()));
         let said = super::super::recycle::slim_run(&world.project, RUN, "removed");
@@ -2320,6 +2457,34 @@ mod tests {
         assert!(listed.success && !listed.last_error.is_empty());
         let why = verdict(&world).expect_err("a ref was left out");
         assert!(why.contains("gave no clear answer"), "{why}");
+    }
+
+    #[test]
+    fn a_failing_listing_of_the_refs_of_any_worktree_keeps_the_clone() {
+        let listings = |world: &World, failing: usize| {
+            let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = asked.clone();
+            let fails = move |command: &str| {
+                let is_listing = command == "for-each-ref";
+                count.set(count.get() + usize::from(is_listing));
+                is_listing && count.get() == failing
+            };
+            let said = stops::failing(fails, || verdict(world));
+            (said, asked.get())
+        };
+        let world = World::new();
+        world.finished_run(RUN);
+        let (said, without) = listings(&world, 0);
+        assert_eq!(said, Ok(()));
+        let world = World::new();
+        with_worktrees(&world);
+        let (said, with) = listings(&world, 0);
+        assert_eq!(said, Ok(()));
+        assert_eq!(with, without + 3, "one for each worktree");
+        for failing in 1..=with {
+            let (said, _) = listings(&world, failing);
+            assert!(said.is_err(), "listing {failing} of {with}");
+        }
     }
 
     #[test]
@@ -2690,7 +2855,7 @@ mod tests {
             ("a landing", land),
             ("a scan", |world| format!("{:?}", scan(world))),
             ("a discard", |world| {
-                super::super::land::discard(&world.project, RUN).unwrap()
+                super::super::land::discard(&world.project, RUN, &[]).unwrap()
             }),
         ];
         for (what, next) in next {
@@ -2752,7 +2917,7 @@ mod tests {
         assert!(!names.contains(&LAND_LOCK_FILE.to_owned()), "{names:?}");
 
         fs::rename(world.dir(RUN), &aside).unwrap();
-        let said = super::super::land::discard(&world.project, RUN).unwrap();
+        let said = super::super::land::discard(&world.project, RUN, &[]).unwrap();
         assert!(said.contains("discarded"), "{said}");
         assert_eq!(fs::read_dir(&world.runs).unwrap().count(), 0);
         assert_eq!(world.tracked(RUN), None);
@@ -2819,7 +2984,7 @@ mod tests {
             ("a landing", |world| drop(land(world)), false),
             (
                 "a discard",
-                |world| drop(super::super::land::discard(&world.project, RUN).unwrap()),
+                |world| drop(super::super::land::discard(&world.project, RUN, &[]).unwrap()),
                 false,
             ),
         ];

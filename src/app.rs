@@ -1932,7 +1932,8 @@ impl App {
     /// The cleanup scan of the one-off run directories (quick 261103-o2r, D-B), run once
     /// at TUI start: dead runs are finished as `crashed` and their work preserved, landed
     /// runs lose their clone, orphan dirs and old records go. Off the render thread on
-    /// `spawn_blocking`, answered by ONE [`Action::OneoffRecycled`]. It does nothing with
+    /// `spawn_blocking`, answered by ONE [`Action::OneoffRecycled`], and before that by an
+    /// [`Action::OneoffScanned`] for each project that has run folders. It does nothing with
     /// the experimental flag off or without an event channel. Quitting stops it between two
     /// projects.
     pub fn start_oneoff_recycle(&self) {
@@ -1944,25 +1945,20 @@ impl App {
             let Some(tx) = self.ctx.event_tx.clone() else {
                 return;
             };
-            let projects: Vec<PathBuf> = self
+            let projects: Vec<(String, PathBuf)> = self
                 .ctx
                 .config
                 .projects
-                .values()
-                .map(|p| p.path.clone())
+                .iter()
+                .map(|(alias, p)| (alias.clone(), p.path.clone()))
                 .collect();
             if projects.is_empty() {
                 return;
             }
             let stop = std::sync::Arc::clone(&self.recycle_stop);
             tokio::task::spawn_blocking(move || {
-                let mut total = crate::oneoff::recycle::RecycleReport::default();
-                for_each_until_stopped(&projects, &stop, |project| {
-                    total.absorb(crate::oneoff::recycle::recycle_project(project));
-                });
-                let _ = tx.send(Action::OneoffRecycled {
-                    summary: total.summary(),
-                    warnings: total.warnings,
+                scan_oneoffs(&projects, &stop, |action| {
+                    let _ = tx.send(action);
                 });
             });
         }
@@ -2053,6 +2049,7 @@ impl App {
         alias: &str,
         run_id: Option<String>,
         command: crate::oneoff::OneoffCommand,
+        unrelated: Vec<String>,
     ) {
         let Some((project, tx)) = self.oneoff_target(alias) else {
             return;
@@ -2142,7 +2139,10 @@ impl App {
                     OneoffCommand::Merge => {
                         let mut opts = crate::oneoff::land::LandOptions::new(egress_allow);
                         opts.user_stop = std::sync::Arc::clone(&flag);
-                        crate::oneoff::land::merge(&project, &id, &opts)
+                        answer.send(landing_answer(crate::oneoff::land::merge(
+                            &project, &id, &opts,
+                        )));
+                        return;
                     }
                     OneoffCommand::Push => match crate::launcher::config_dir::driver_root() {
                         Some(root) => {
@@ -2150,7 +2150,9 @@ impl App {
                         }
                         None => Err("no per-user data directory is available".to_owned()),
                     },
-                    OneoffCommand::Discard => crate::oneoff::land::discard(&project, &id),
+                    OneoffCommand::Discard => {
+                        discard_and_tell(&project, &alias_for_task, &id, &unrelated, &answer.tx)
+                    }
                     OneoffCommand::Stop => stop_with(StopKind::Hard, StopTarget::Run),
                     OneoffCommand::Kill => stop_with(StopKind::Kill, StopTarget::Run),
                     OneoffCommand::Pause => stop_with(StopKind::Pause, StopTarget::Run),
@@ -3856,7 +3858,23 @@ impl App {
                 alias,
                 run_id,
                 command,
-            } => self.request_oneoff_command(&alias, run_id, command),
+                unrelated,
+            } => self.request_oneoff_command(&alias, run_id, command, unrelated),
+            Action::OneoffDiscardRefused {
+                alias,
+                run_id,
+                unreadable,
+            } => {
+                if self.ctx.experimental {
+                    let cache = self.ctx.view_cache.entry(alias).or_default();
+                    let is_of_run = |(run, _): &(String, _)| *run == run_id;
+                    if !unreadable.is_empty() {
+                        cache.oneoff_unreadable = Some((run_id, unreadable));
+                    } else if cache.oneoff_unreadable.as_ref().is_some_and(is_of_run) {
+                        cache.oneoff_unreadable = None;
+                    }
+                }
+            }
             Action::OneoffResumeRequested {
                 alias,
                 run_id,
@@ -3874,6 +3892,15 @@ impl App {
             Action::OneoffCommandDone { alias, message } => {
                 if self.ctx.experimental {
                     self.finish_oneoff(&alias, &format!("{alias}: {message}"));
+                }
+            }
+            Action::OneoffScanned { alias } => {
+                // Not only when the cached list shows a landing: a listing that is still on
+                // its way may have been read during the scan.
+                let project = self.ctx.config.projects.get(&alias);
+                let path = project.map(|project| project.path.clone());
+                if let (true, Some(path)) = (self.ctx.experimental, path) {
+                    self.ctx.schedule_launcher_refresh(&alias, &path);
                 }
             }
             Action::OneoffRecycled { summary, warnings } => {
@@ -4405,12 +4432,88 @@ impl Drop for OneoffAnswer {
     }
 }
 
+/// What the status line says of a landing. One that moved the branch, or may have, was not
+/// refused.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn landing_answer(landed: Result<String, crate::oneoff::land::NotLanded>) -> String {
+    match landed {
+        Ok(done) => done.replace('\n', "; "),
+        Err(not_landed) => {
+            let ended = match not_landed.is_unrecorded {
+                true => "not recorded",
+                false => "refused",
+            };
+            format!("merge {ended}: {}", not_landed.why.replace('\n', "; "))
+        }
+    }
+}
+
+/// Discard the run `run_id` of `project` with the owner's word about the processes
+/// `unrelated`, and send which processes nobody can look at were in the way. Blocks.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn discard_and_tell(
+    project: &Path,
+    alias: &str,
+    run_id: &str,
+    unrelated: &[String],
+    tx: &tokio::sync::mpsc::UnboundedSender<Action>,
+) -> Result<String, String> {
+    let ended = crate::oneoff::land::discard(project, run_id, unrelated);
+    let (ended, unreadable) = match ended {
+        Ok(done) => (Ok(done), Vec::new()),
+        Err(refused) if refused.unreadable.is_empty() => (Err(refused.why), Vec::new()),
+        Err(refused) => {
+            let why = format!(
+                "{}; press D on the run again to answer for them",
+                refused.why
+            );
+            (Err(why), refused.unreadable)
+        }
+    };
+    let _ = tx.send(Action::OneoffDiscardRefused {
+        alias: alias.to_owned(),
+        run_id: run_id.to_owned(),
+        unreadable,
+    });
+    ended
+}
+
+/// The cleanup scan of `projects`, each with its alias, until `stop` is set. Hands `tell` an
+/// [`Action::OneoffScanned`] once it is done with a project that has run folders, and at the
+/// end one [`Action::OneoffRecycled`]. Blocks.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn scan_oneoffs(
+    projects: &[(String, PathBuf)],
+    stop: &std::sync::atomic::AtomicBool,
+    mut tell: impl FnMut(Action),
+) {
+    use crate::oneoff::store::{project_dir_for, run_ids_newest_first};
+    let has_runs = |project: &Path| {
+        project_dir_for(project).is_some_and(|dir| !run_ids_newest_first(&dir).is_empty())
+    };
+    let mut total = crate::oneoff::recycle::RecycleReport::default();
+    for_each_until_stopped(projects, stop, |(alias, project)| {
+        let had_runs = has_runs(project);
+        total.absorb(crate::oneoff::recycle::recycle_project(project));
+        // The scan can also give a run folder its name back.
+        if had_runs || has_runs(project) {
+            tell(Action::OneoffScanned {
+                alias: alias.clone(),
+            });
+        }
+    });
+    tell(Action::OneoffRecycled {
+        summary: total.summary(),
+        warnings: total.warnings,
+    });
+}
+
 /// Call `visit` for one project after the other until `stop` is set.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn for_each_until_stopped(
-    projects: &[PathBuf],
+fn for_each_until_stopped<T>(
+    projects: &[T],
     stop: &std::sync::atomic::AtomicBool,
-    mut visit: impl FnMut(&Path),
+    mut visit: impl FnMut(&T),
 ) {
     for project in projects {
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -12645,6 +12748,72 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_scan_answers_for_each_project_that_has_runs() {
+        use crate::oneoff::testing::{World, RUN};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let world = World::new();
+        world.finished_run(RUN);
+        let without = tempfile::tempdir().unwrap();
+        let project = |alias: &str, path: &Path| (alias.to_owned(), path.to_path_buf());
+        let projects = [
+            project("none", without.path()),
+            project("one", &world.project),
+            project("other", &world.project),
+        ];
+        let scan = |stop_after_one: bool| {
+            let stop = AtomicBool::new(false);
+            let mut told = Vec::new();
+            scan_oneoffs(&projects, &stop, |action| {
+                told.push(match action {
+                    Action::OneoffScanned { alias } => {
+                        stop.store(stop_after_one, Ordering::SeqCst);
+                        alias
+                    }
+                    Action::OneoffRecycled { .. } => "the end".to_owned(),
+                    other => panic!("{other:?}"),
+                });
+            });
+            told
+        };
+        assert_eq!(scan(false), ["one", "other", "the end"]);
+        assert_eq!(scan(true), ["one", "the end"]);
+    }
+
+    /// A list that was read while the scan held the lock of a run shows a landing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn the_list_is_read_again_when_the_scan_is_done_with_a_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut rx) = app_on_the_driver_tab(dir.path());
+        let mut view = crate::ui::screens::oneoff::tests::finished_view("x");
+        view.landing = true;
+        let cache = app.ctx.view_cache.entry(OBS_ALIAS.to_owned()).or_default();
+        cache.oneoff_runs = vec![view];
+        let scanned = |app: &mut App, alias: &str| {
+            app.update(Action::OneoffScanned {
+                alias: alias.to_owned(),
+            });
+        };
+        let mark = |app: &App| app.ctx.view_cache[OBS_ALIAS].launcher_listing.clone();
+        let before = mark(&app);
+        app.ctx.experimental = false;
+        scanned(&mut app, OBS_ALIAS);
+        app.ctx.experimental = true;
+        scanned(&mut app, "not registered");
+        assert!(before.ptr_eq(&mark(&app)), "nothing is read");
+        assert!(!app.ctx.view_cache.contains_key("not registered"));
+
+        scanned(&mut app, OBS_ALIAS);
+        assert!(!before.ptr_eq(&mark(&app)), "the list is read");
+        let is_list = |a: &Action| matches!(a, Action::OneoffStatusRefreshed { .. });
+        let list = next_matching(&mut rx, is_list).await;
+        app.update(list);
+        let runs = &app.ctx.view_cache[OBS_ALIAS].oneoff_runs;
+        assert!(runs.iter().all(|run| !run.landing), "{runs:?}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn stopping_a_landing_this_app_started_sets_its_flag_but_a_pause_does_not() {
         use crate::oneoff::OneoffCommand;
@@ -12662,6 +12831,7 @@ mod tests {
                 alias: OBS_ALIAS.to_string(),
                 run_id: Some(id.to_owned()),
                 command,
+                unrelated: Vec::new(),
             });
         };
         // A pause waits for the attempt to end: the flag stays down.
@@ -12676,6 +12846,90 @@ mod tests {
         ask(&mut app, OneoffCommand::KillLanding);
         next_matching(&mut rx, |a| matches!(a, Action::OneoffCommandDone { .. })).await;
         assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Every discard says before its answer which processes were in the way.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_discard_answers_twice_and_the_message_comes_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut rx) = app_on_the_driver_tab(dir.path());
+        app.ctx.experimental = true;
+        app.update(Action::OneoffCommandRequested {
+            alias: OBS_ALIAS.to_string(),
+            run_id: Some("no run id".to_owned()),
+            command: crate::oneoff::OneoffCommand::Discard,
+            unrelated: Vec::new(),
+        });
+        let is_answer = |a: &Action| {
+            matches!(
+                a,
+                Action::OneoffDiscardRefused { .. } | Action::OneoffCommandDone { .. }
+            )
+        };
+        let first = next_matching(&mut rx, is_answer).await;
+        assert!(
+            matches!(&first, Action::OneoffDiscardRefused { run_id, unreadable, .. }
+                if run_id == "no run id" && unreadable.is_empty()),
+            "{first:?}"
+        );
+        let second = next_matching(&mut rx, is_answer).await;
+        assert!(
+            matches!(second, Action::OneoffCommandDone { .. }),
+            "{second:?}"
+        );
+    }
+
+    /// What a discard was refused for stays known until that run has another answer. The
+    /// answer opens nothing, wherever the user is.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_refused_discard_is_remembered_for_its_run_until_the_next_one() {
+        use crate::oneoff::occupants::stand_in;
+        use crate::oneoff::testing::{World, RUN};
+        let world = World::new();
+        world.finished_run(RUN);
+        let (mut app, _rx) = app_on_the_driver_tab(&world.project);
+        app.ctx.experimental = true;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let there = ["agent (pid 7)", "my shell (pid 8)"];
+        let mut discard = |run: &str, unrelated: &[String]| {
+            let discard = || discard_and_tell(&world.project, OBS_ALIAS, run, unrelated, &tx);
+            let ended = stand_in::unreadable(&there, discard);
+            (ended, rx.try_recv().expect("it says who was in the way"))
+        };
+        let known = |app: &App| {
+            let cache = app.ctx.view_cache.get(OBS_ALIAS);
+            cache.and_then(|cache| cache.oneoff_unreadable.clone())
+        };
+
+        let (ended, told) = discard(RUN, &[]);
+        let why = ended.unwrap_err();
+        assert!(why.contains("nothing was discarded"), "{why}");
+        assert!(
+            why.ends_with("press D on the run again to answer for them"),
+            "{why}"
+        );
+        let screens = app.screen_stack.len();
+        app.ctx.experimental = false;
+        app.update(told.clone());
+        assert_eq!(known(&app), None, "without the flag nothing is kept");
+        app.ctx.experimental = true;
+        app.update(told);
+        assert_eq!(app.screen_stack.len(), screens, "it opens nothing");
+        let there = there.map(str::to_owned).to_vec();
+        assert_eq!(known(&app), Some((RUN.to_owned(), there.clone())));
+
+        // An answer for another run changes nothing.
+        let (ended, told) = discard("oneoff-20260101-090000", &[]);
+        assert!(!ended.unwrap_err().contains("press D"));
+        app.update(told);
+        assert_eq!(known(&app), Some((RUN.to_owned(), there.clone())));
+
+        let (ended, told) = discard(RUN, &there);
+        assert!(ended.unwrap().contains("discarded"));
+        app.update(told);
+        assert_eq!(known(&app), None);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -13161,6 +13415,25 @@ mod tests {
         assert_eq!(status_text(&app), "Updated: third");
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_landing_is_called_refused_only_when_the_branch_did_not_move() {
+        use crate::oneoff::land::NotLanded;
+        let answer = |why: &str, is_unrecorded| {
+            let why = why.to_owned();
+            landing_answer(Err(NotLanded { why, is_unrecorded }))
+        };
+        assert_eq!(
+            answer("the branch main was updated\nland it again", true),
+            "merge not recorded: the branch main was updated; land it again"
+        );
+        assert_eq!(
+            answer("the checkout has uncommitted changes", false),
+            "merge refused: the checkout has uncommitted changes"
+        );
+        assert_eq!(landing_answer(Ok("a\nb".to_owned())), "a; b");
+    }
+
     #[test]
     fn a_status_line_stays_longer_the_longer_it_is() {
         for (chars, secs) in [(0, 3), (40, 3), (54, 3), (55, 4), (175, 12), (400, 12)] {
@@ -13555,6 +13828,7 @@ mod tests {
             alias: OBS_ALIAS.to_owned(),
             run_id: Some(RUN.to_owned()),
             command: crate::oneoff::OneoffCommand::Merge,
+            unrelated: Vec::new(),
         });
         assert_eq!(status_text(&app), "This one-off is being merged already");
         let landings = landings.lock().unwrap();
@@ -13600,6 +13874,7 @@ mod tests {
                     alias: alias(),
                     run_id: Some(ONEOFF.to_owned()),
                     command: crate::oneoff::OneoffCommand::Merge,
+                    unrelated: Vec::new(),
                 },
                 "Not merging".to_owned(),
             ),

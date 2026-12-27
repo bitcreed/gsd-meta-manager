@@ -2909,6 +2909,9 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                     path: std::path::PathBuf::from(identity),
                     reason: identity.to_string(),
                 }];
+                // A process that a discard was refused for: anybody can name one.
+                cache.oneoff_unreadable =
+                    Some((identity.to_string(), vec![format!("{identity} (pid 7)")]));
             };
             let mut states = states_over_sub_views(identity, &|identity, ctx| {
                 seed(identity, ctx);
@@ -2983,6 +2986,14 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
             merge_ask.handle_key(KeyCode::Char('j'), KeyModifiers::NONE, &mut merge_ctx);
             merge_ask.handle_key(KeyCode::Char('m'), KeyModifiers::NONE, &mut merge_ctx);
             states.push(one_state("merge ask", merge_ctx, Box::new(merge_ask)));
+            // The question of a discard names the process.
+            let mut discard_ctx = probe_ctx(identity);
+            seed(identity, &mut discard_ctx);
+            let mut discard_ask = OneoffScreen::list(identity.to_string());
+            for key in ['j', 'D'] {
+                discard_ask.handle_key(KeyCode::Char(key), KeyModifiers::NONE, &mut discard_ctx);
+            }
+            states.push(one_state("discard ask", discard_ctx, Box::new(discard_ask)));
             // klf: the stop / kill / pause confirmations name the hostile run id.
             for (key, name) in [('x', "ask stop"), ('X', "ask kill"), ('z', "ask pause")] {
                 let mut ask_ctx = probe_ctx(identity);
