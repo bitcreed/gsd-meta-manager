@@ -590,7 +590,8 @@ agent may have changed the checkout since. So after a change of remote, or when 
 refused with `no push URL was pinned`, set the remote, delete that directory and launch
 again. The next launch reads the URL from the checkout, so look at `git remote -v` first.
 A driver run that was launched before the change then reports the edited `.git/config` as
-planted; look at it and push with `driver push <alias> <run-id> --ack-planted`.
+planted; look at it and push once with `driver push <alias> <run-id> --ack-planted`, which
+accepts the change for that run and the ones after it.
 
 After a push the run's clone is removed when `gsd-oneoff/<run-id>` (or any branch of the
 project) holds its commits and nothing else in it is lost;

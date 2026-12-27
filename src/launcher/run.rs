@@ -80,7 +80,11 @@ use super::process::{
     respawn_detached, run_bounded, spawn_launch_child, CAPTURE_FINISH_BUDGET, MAX_STREAM_LINE,
 };
 use super::prompt::{self, ResolvedPrompt};
-use super::push::{self, planted};
+use super::push;
+use super::push::planted::{
+    self,
+    across_runs::{self, Begun},
+};
 use super::sandbox::{
     bridged_command, bwrap_argv_masking, child_env, claude_argv, common_env_sets, egress_env_sets,
     render_prompt, scope_unit_name, systemd_run_argv, LaunchPaths, RunDirMode, SandboxSpec,
@@ -799,10 +803,15 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
         return Err(io_error("seed the per-run config directory", e));
     }
 
-    // D-22: the planted-file baseline of the checkout, once, before any driver of this
-    // run exists. An error leaves no baseline, so the push runs in strict mode.
-    if let Err(e) = planted::save_baseline_if_absent(&state_dir, &planted::snapshot(&project)) {
-        eprintln!("driver launch: could not record the planted-file baseline ({e}); the push will run in strict mode");
+    // What the push at the end of the run is compared with, before any driver of this run
+    // exists. When the project's record cannot be written, the next run could not be compared
+    // with the state before this one, so this one does not start.
+    match across_runs::begin(&root, &project, &run_id) {
+        Ok(begun) => report_begun(&begun, &opts.alias, &run_id),
+        Err(e) => {
+            session.close();
+            return Err(io_error("record the state of the project", e));
+        }
     }
 
     // D-24, D-25 (RESEARCH §4): pin the push mirror and record the branch and start
@@ -842,6 +851,12 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
         match run_one_launch(&mut session, &mut ctx) {
             Ok(AfterLaunch::Relaunch) => {}
             Ok(AfterLaunch::Finished) => {
+                if let Err(e) = across_runs::settle(&ctx.driver_root, &ctx.project, &ctx.run_id) {
+                    eprintln!(
+                        "driver launch: could not record the state of the project after the run \
+                         ({e}); the next launch does it"
+                    );
+                }
                 // D-24: once, with the lock still held and the final status on record.
                 push_at_run_end(&session, &ctx);
                 return Ok(session.close());
@@ -851,6 +866,30 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
                 return Err(e);
             }
         }
+    }
+}
+
+/// Say what [`across_runs::begin`] found that the owner has to know.
+fn report_begun(begun: &Begun, alias: &str, run_id: &str) {
+    if let Some(why) = &begun.unusable {
+        eprintln!(
+            "driver launch: the record of what is normal in this project cannot be used ({why}); \
+             everything the planted-file check looks at counts as new"
+        );
+    }
+    if begun.open > 0 {
+        eprintln!(
+            "driver launch: {} planted finding(s) that an earlier run left are not accepted yet, \
+             and the push of this run waits for them; inspect them, then accept them after the \
+             run with `gsd-meta-manager driver push {alias} {run_id} --ack-planted`",
+            begun.open
+        );
+    }
+    if let Err(e) = &begun.baseline {
+        eprintln!(
+            "driver launch: could not record the planted-file baseline ({e}); the push will run \
+             in strict mode"
+        );
     }
 }
 

@@ -220,6 +220,14 @@ logged, and shown on the Driver tab as `PLANTED <n>` in the warning style. What 
 but does not stop the push. Without earlier records to compare with, every config is searched, and a
 pointer that leaves the project's own git directory is a finding.
 
+**The comparison holds across runs.** What a run left in a git directory stays a finding for the runs
+after it, so their pushes wait for it as well, also when the launcher of that run was killed before it
+could compare. It is settled when you accept it (see below) or when the entry is as it was before the
+run. What you change yourself while no run is open is normal for the next run. The launcher keeps the
+project's normal state, and what is still open, in `planted-known.json` beside the push mirror, outside
+every sandbox. When that file cannot be read, everything that is not plain data counts as new and is
+listed once more; when it cannot be written, the launch ends before the agent starts.
+
 A run that ends in the middle of a rebase, a bisect or a series of picks leaves files that are not plain
 data, so its push waits for you.
 
@@ -234,7 +242,10 @@ explicitly:
 gsd-meta-manager driver push <project> <run-id> --ack-planted
 ```
 
-A push that then goes through gives the run the status and reason it had before the refusal.
+That accepts what is listed, as it is at that moment, for good: neither a second push, nor a relaunch,
+nor a later run asks about it again, and an entry that changes once more is a new finding. It also
+counts when there is nothing to push or no remote to push to. A push that then goes through gives the
+run the status and reason it had before the refusal.
 
 Push also runs its own git commands with `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
 The steps that check out the agent's commits (the credential-scan worktree) additionally run with

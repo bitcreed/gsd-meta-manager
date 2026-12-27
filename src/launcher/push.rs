@@ -719,7 +719,10 @@ pub fn push_run(ctx: &PushContext, store: &mut RunStore) -> PushOutcome {
 
 /// [`push_run`] with the operator's `--ack-planted` decision.
 ///
-/// The planted-file gate (D-23) sits after the destination check and **before** the
+/// The decision is recorded first ([`accept_planted`]), so it also counts when nothing can be
+/// pushed. The planted-file gate then compares again and lists only what is newer than that.
+///
+/// The gate (D-23) sits after the destination check and **before** the
 /// tip is looked up and fetched: both start `git-upload-pack` inside the driver-written
 /// repository, so a planted config must be found by reading files first (RESEARCH
 /// Pitfall 10).
@@ -751,6 +754,11 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         });
         (text(KEY_LAUNCH_BRANCH), text(KEY_LAUNCH_START_SHA), prior)
     };
+    if ack_planted {
+        if let Err(detail) = accept_planted(ctx, store) {
+            return PushOutcome::Failed { detail };
+        }
+    }
     let Some(branch) = branch.filter(|b| plausible_branch(b)) else {
         return refused(
             "no_recorded_branch",
@@ -793,37 +801,27 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
 
     let planted = planted_findings(ctx);
     if !planted.is_empty() {
-        for line in planted::render_bounded(&planted) {
-            eprintln!("driver push: planted: {line}");
-        }
-        if ack_planted {
-            log_event(
-                store,
-                "push-ack-planted",
-                vec![("findings", Some(planted.len().to_string()))],
-            );
-        } else {
-            park(store, REASON_PLANTED_GIT);
-            log_event(
-                store,
-                "push-refused",
-                vec![
-                    ("reason", Some(REASON_PLANTED_GIT.to_owned())),
-                    ("findings", Some(planted.len().to_string())),
-                ],
-            );
-            return refused(
-                REASON_PLANTED_GIT,
-                format!(
-                    "{} git-relevant planted finding(s) in the checkout; nothing was fetched or \
-                     pushed and the run is parked; inspect them, then run `gsd-meta-manager \
-                     driver push {} {} --ack-planted`",
-                    planted.len(),
-                    ctx.alias,
-                    ctx.run_id
-                ),
-            );
-        }
+        show_planted(&planted);
+        park(store, REASON_PLANTED_GIT);
+        log_event(
+            store,
+            "push-refused",
+            vec![
+                ("reason", Some(REASON_PLANTED_GIT.to_owned())),
+                ("findings", Some(planted.len().to_string())),
+            ],
+        );
+        return refused(
+            REASON_PLANTED_GIT,
+            format!(
+                "{} git-relevant planted finding(s) in the checkout; nothing was fetched or \
+                 pushed and the run is parked; inspect them, then run `gsd-meta-manager \
+                 driver push {} {} --ack-planted`",
+                planted.len(),
+                ctx.alias,
+                ctx.run_id
+            ),
+        );
     }
 
     // The first launch found a branch without a commit, and it still has none.
@@ -1376,6 +1374,28 @@ fn planted_findings(ctx: &PushContext) -> Vec<planted::Finding> {
         .into_iter()
         .filter(planted::Finding::is_git_relevant)
         .collect()
+}
+
+fn show_planted(found: &[planted::Finding]) {
+    for line in planted::render_bounded(found) {
+        eprintln!("driver push: planted: {line}");
+    }
+}
+
+/// Accept what stops the push of this run, and what earlier runs left open, for good
+/// ([`planted::across_runs::accept`]), and log it. `Err` says why that could not be saved.
+fn accept_planted(ctx: &PushContext, store: &mut RunStore) -> Result<(), String> {
+    let found = planted::across_runs::accept(&ctx.driver_root, &ctx.project, &ctx.run_id)
+        .map_err(|e| format!("the acknowledgment could not be saved: {e}"))?;
+    if !found.is_empty() {
+        show_planted(&found);
+        log_event(
+            store,
+            "push-ack-planted",
+            vec![("findings", Some(found.len().to_string()))],
+        );
+    }
+    Ok(())
 }
 
 /// A pull-request URL as `gh pr create` prints it: one `https://` word.
