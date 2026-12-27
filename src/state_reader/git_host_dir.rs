@@ -1,0 +1,366 @@
+//! The folder git takes the settings of a read from.
+//!
+//! A read of a project's git data uses the settings of the user and of this program. Of
+//! the repository's own configuration it uses the keys of [`COPIED_KEYS`]: plain data that
+//! an answer depends on. For each read this program makes a folder ([`HostGitDir`]) with a
+//! configuration that holds just these, and names it in `GIT_COMMON_DIR`. git then takes
+//! `config`, `hooks/`, `info/` and `shallow` from the folder and does not open the
+//! repository's own `config` or `config.worktree`. HEAD, the index and the refs still come
+//! from the repository's git directory, and the objects from `GIT_OBJECT_DIRECTORY`.
+//!
+//! A read that gets no folder does not run git. There is no way back to the repository's
+//! own settings.
+//!
+//! This module starts no process. It asks the repository for its settings through
+//! [`git_ops::ask_repository`].
+
+use std::collections::BTreeMap;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use anyhow::Context;
+
+use super::disk_status::open_regular_file;
+use super::git_ops::{self, GitDirs, RepositoryQuestion};
+
+/// The keys of a repository's configuration that a read uses, without regard to case.
+///
+/// The rule: a key is listed when it is plain data and changes an answer shown to the
+/// user. A key that can name a program, a remote or another configuration file is never
+/// listed. A key that is not listed is left out.
+pub(super) const COPIED_KEYS: &[&str] = &[
+    "core.repositoryFormatVersion",
+    "extensions.objectFormat",
+    "extensions.refStorage",
+    "core.fileMode",
+    "core.symlinks",
+    "core.ignoreCase",
+    "core.precomposeUnicode",
+    "core.trustctime",
+    "core.checkStat",
+    "core.autocrlf",
+    "core.eol",
+    "core.quotePath",
+    "core.abbrev",
+    "core.excludesFile",
+    "core.attributesFile",
+    "status.showUntrackedFiles",
+    "status.renames",
+    "diff.renames",
+];
+
+/// The keys of [`COPIED_KEYS`] that say how the repository is stored. Their values are
+/// letters and digits.
+const FORMAT_KEYS: &[&str] = &[
+    "core.repositoryFormatVersion",
+    "extensions.objectFormat",
+    "extensions.refStorage",
+];
+
+/// The files git reads from the folder beside its configuration, copied where they exist.
+const COPIED_FILES: &[&str] = &["shallow", "info/exclude", "info/attributes", "info/grafts"];
+
+/// The most that is read of one file of a git directory.
+const FILE_CAP: u64 = 1 << 20;
+
+/// The folder of one read. It is made for that read, readable by its owner only, and
+/// deleted when the value is dropped, which must not be before git has ended.
+pub(crate) struct HostGitDir {
+    folder: tempfile::TempDir,
+    objects: PathBuf,
+}
+
+impl HostGitDir {
+    /// The folder for a read in the project at `project_root`. Without a repository there
+    /// it is an empty one, and git says what is missing.
+    pub(crate) fn for_project(project_root: &Path) -> anyhow::Result<HostGitDir> {
+        match git_ops::git_dirs(project_root)? {
+            Some(dirs) => Self::for_repository(project_root, &dirs),
+            None => Self::with_config(b""),
+        }
+    }
+
+    /// The folder for a read in the repository `dirs` of the project at `project_root`.
+    pub(super) fn for_repository(
+        project_root: &Path,
+        dirs: &GitDirs,
+    ) -> anyhow::Result<HostGitDir> {
+        let settings = settings_of(project_root, dirs)?;
+        let mut made = Self::with_config(&settings.config)?;
+        for name in COPIED_FILES {
+            if let Some(bytes) = read_if_there(&dirs.common.join(name))? {
+                write(&made.folder.path().join(name), &bytes)?;
+            }
+        }
+        made.objects = dirs.common.join("objects");
+        Ok(made)
+    }
+
+    fn with_config(config: &[u8]) -> anyhow::Result<HostGitDir> {
+        let folder = tempfile::Builder::new()
+            .prefix("gsd-meta-manager-git-")
+            .tempdir()
+            .context("cannot make a folder for a git read")?;
+        for name in ["refs", "objects", "info"] {
+            let path = folder.path().join(name);
+            std::fs::create_dir(&path)
+                .with_context(|| format!("cannot create {}", path.display()))?;
+        }
+        write(&folder.path().join("config"), config)?;
+        let objects = folder.path().join("objects");
+        Ok(HostGitDir { folder, objects })
+    }
+
+    /// The variables that make git use the folder.
+    pub(crate) fn env(&self) -> [(&'static str, &Path); 2] {
+        [
+            ("GIT_COMMON_DIR", self.folder.path()),
+            ("GIT_OBJECT_DIRECTORY", &self.objects),
+        ]
+    }
+}
+
+fn write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    std::fs::write(path, bytes).with_context(|| format!("cannot write {}", path.display()))
+}
+
+/// The bytes of the file at `path`, `None` when there is none. Anything else than a
+/// regular file of at most [`FILE_CAP`] is an error that names it.
+fn read_if_there(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    let read = || {
+        let mut bytes = Vec::new();
+        open_regular_file(path)?
+            .take(FILE_CAP + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > FILE_CAP {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "larger than the read cap",
+            ));
+        }
+        Ok(bytes)
+    };
+    match read() {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+/// What a repository's own configuration comes to for a read.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Settings {
+    /// The configuration of the folder.
+    config: Vec<u8>,
+}
+
+/// The bytes of the two configuration files of a repository. git's answer about its
+/// settings can only change when they do, or when they include another file.
+#[derive(Clone, PartialEq, Eq)]
+struct ConfigFiles {
+    config: Option<Vec<u8>>,
+    of_worktree: Option<Vec<u8>>,
+}
+
+impl ConfigFiles {
+    fn read(dirs: &GitDirs) -> anyhow::Result<ConfigFiles> {
+        Ok(ConfigFiles {
+            config: read_if_there(&dirs.common.join("config"))?,
+            of_worktree: read_if_there(&dirs.git_dir.join("config.worktree"))?,
+        })
+    }
+
+    /// Whether another file may decide too.
+    fn may_include(&self) -> bool {
+        const INCLUDE: &[u8] = b"include";
+        [&self.config, &self.of_worktree]
+            .into_iter()
+            .flatten()
+            .any(|bytes| {
+                bytes
+                    .windows(INCLUDE.len())
+                    .any(|part| part.eq_ignore_ascii_case(INCLUDE))
+            })
+    }
+}
+
+/// The settings of the repositories read so far, each with the files they came from.
+static KNOWN: Mutex<BTreeMap<GitDirs, (ConfigFiles, Arc<Settings>)>> = Mutex::new(BTreeMap::new());
+
+/// The settings of the repository `dirs`. git is asked once for as long as the
+/// configuration files keep their bytes, and every time when they include another file.
+pub(super) fn settings_of(project_root: &Path, dirs: &GitDirs) -> anyhow::Result<Arc<Settings>> {
+    let known = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let files = ConfigFiles::read(dirs)?;
+    if let Some((from, settings)) = known().get(dirs) {
+        if *from == files {
+            return Ok(settings.clone());
+        }
+    }
+    let settings = Arc::new(ask_settings(project_root, &files)?);
+    if !files.may_include() && ConfigFiles::read(dirs)? == files {
+        known().insert(dirs.clone(), (files, settings.clone()));
+    }
+    Ok(settings)
+}
+
+fn ask_settings(project_root: &Path, files: &ConfigFiles) -> anyhow::Result<Settings> {
+    let ask = |question| git_ops::ask_repository(project_root, question);
+    let mut answer = ask(RepositoryQuestion::Settings).map_err(|error| {
+        // git says here why it does not read the repository at all, if that is the reason.
+        ask(RepositoryQuestion::GitDir).err().unwrap_or(error)
+    })?;
+    let on = |entry: &(String, Option<&[u8]>)| {
+        entry.0.eq_ignore_ascii_case("extensions.worktreeConfig") && is_true(entry.1)
+    };
+    if files.of_worktree.is_some() && entries(&answer).iter().any(on) {
+        answer.extend(ask(RepositoryQuestion::WorktreeSettings)?);
+    }
+    settings_from(&entries(&answer))
+}
+
+/// The keys and values of `git config --null --list`, in git's order. A key without a
+/// value has none.
+fn entries(answer: &[u8]) -> Vec<(String, Option<&[u8]>)> {
+    answer
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut halves = part.splitn(2, |byte| *byte == b'\n');
+            let key = String::from_utf8_lossy(halves.next().unwrap_or_default());
+            (key.into_owned(), halves.next())
+        })
+        .collect()
+}
+
+/// Whether git takes a value for true. A key without a value is.
+fn is_true(value: Option<&[u8]>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let value = String::from_utf8_lossy(value).trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "false" | "no" | "off" => false,
+        number => number.parse::<i64>() != Ok(0),
+    }
+}
+
+fn settings_from(entries: &[(String, Option<&[u8]>)]) -> anyhow::Result<Settings> {
+    let mut config = Vec::new();
+    for (key, value) in entries {
+        let same = |listed: &&&str| listed.eq_ignore_ascii_case(key);
+        let Some(key) = COPIED_KEYS.iter().find(same) else {
+            continue;
+        };
+        if FORMAT_KEYS.contains(key) {
+            let plain = value.is_some_and(|value| {
+                !value.is_empty() && value.iter().all(u8::is_ascii_alphanumeric)
+            });
+            anyhow::ensure!(
+                plain,
+                "the repository's {key} is {:?}, which is not a name or a number",
+                String::from_utf8_lossy(value.unwrap_or_default())
+            );
+        }
+        let (section, name) = key.split_once('.').unwrap_or(("", key));
+        config.extend_from_slice(format!("[{section}]\n\t{name}").as_bytes());
+        if let Some(value) = value {
+            config.extend_from_slice(b" = ");
+            config.extend(quoted(value));
+        }
+        config.push(b'\n');
+    }
+    Ok(Settings { config })
+}
+
+/// `value` as git's configuration parser reads it back unchanged.
+fn quoted(value: &[u8]) -> Vec<u8> {
+    let mut text = vec![b'"'];
+    for byte in value {
+        match byte {
+            b'\\' => text.extend_from_slice(b"\\\\"),
+            b'"' => text.extend_from_slice(b"\\\""),
+            b'\n' => text.extend_from_slice(b"\\n"),
+            b'\t' => text.extend_from_slice(b"\\t"),
+            byte => text.push(*byte),
+        }
+    }
+    text.push(b'"');
+    text
+}
+
+// Pure tests only: this file is not on the spawn allowlist, and that holds for test code
+// too. The tests that ask git are in `git_ops`.
+#[cfg(test)]
+pub(super) use tests::config_from;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The configuration made from a `git config --null --list` answer.
+    pub(in crate::state_reader) fn config_from(answer: &[u8]) -> anyhow::Result<Vec<u8>> {
+        settings_from(&entries(answer)).map(|settings| settings.config)
+    }
+
+    #[test]
+    fn only_listed_keys_are_copied() {
+        let answer = b"core.repositoryformatversion\n1\0core.filemode\0core.pager\nless\0\
+            filter.x.clean\ncat\0remote.origin.url\n/\0include.path\nother\0\
+            extensions.objectformat\nsha256\0core.excludesfile\na \"b\"\0";
+        let config = String::from_utf8(config_from(answer).unwrap()).unwrap();
+        assert_eq!(
+            config,
+            "[core]\n\trepositoryFormatVersion = \"1\"\n[core]\n\tfileMode\n\
+             [extensions]\n\tobjectFormat = \"sha256\"\n\
+             [core]\n\texcludesFile = \"a \\\"b\\\"\"\n"
+        );
+    }
+
+    #[test]
+    fn a_format_value_is_a_name_or_a_number() {
+        for value in ["", "a b", "files\nx", "../x", "a\"b"] {
+            for key in FORMAT_KEYS {
+                let error = config_from(format!("{key}\n{value}\0").as_bytes()).unwrap_err();
+                assert!(error.to_string().contains(key), "{error}");
+            }
+        }
+        assert!(
+            config_from(b"extensions.objectformat\0").is_err(),
+            "no value"
+        );
+        assert!(config_from(b"extensions.objectformat\nsha256\0").is_ok());
+    }
+
+    #[test]
+    fn values_that_git_takes_for_false() {
+        for (value, wanted) in [
+            (None, true),
+            (Some("true"), true),
+            (Some("On"), true),
+            (Some("1"), true),
+            (Some("no"), false),
+            (Some("0"), false),
+            (Some(""), false),
+        ] {
+            assert_eq!(is_true(value.map(str::as_bytes)), wanted, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_regular_or_too_large_is_an_error_that_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_if_there(&dir.path().join("none")).unwrap(), None);
+        let error = read_if_there(dir.path()).unwrap_err();
+        let name = dir.path().display().to_string();
+        assert!(error.to_string().contains(&name), "{error}");
+
+        let file = dir.path().join("large");
+        std::fs::write(&file, vec![b'x'; FILE_CAP as usize]).unwrap();
+        assert!(read_if_there(&file).unwrap().is_some(), "at the cap");
+        std::fs::write(&file, vec![b'x'; FILE_CAP as usize + 1]).unwrap();
+        let error = format!("{:#}", read_if_there(&file).unwrap_err());
+        assert!(error.contains("large") && error.contains("cap"), "{error}");
+    }
+}

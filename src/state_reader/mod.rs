@@ -6,6 +6,7 @@ pub mod config_write;
 pub mod disk_status;
 pub mod driver_frontmatter;
 mod fence;
+pub(crate) mod git_host_dir;
 pub mod git_ops;
 pub mod gsd_install;
 pub mod owner_items;

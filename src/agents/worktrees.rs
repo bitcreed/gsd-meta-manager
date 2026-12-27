@@ -7,7 +7,7 @@
 //! [`git_ops::commits_ahead`], [`git_ops::dirty_count`] and
 //! [`git_ops::worktree_log_subjects`]. All of them carry `--no-optional-locks` plus
 //! `GIT_OPTIONAL_LOCKS=0` (D-B02), and the last three read only a worktree that belongs
-//! to the project's own repository (`git_ops::git_worktree_command`). A live agent owns these worktrees; a read
+//! to the project's own repository (`git_ops::git_worktree_read`). A live agent owns these worktrees; a read
 //! that refreshed one of their indexes would be the observer perturbing the run
 //! it observes.
 //!
