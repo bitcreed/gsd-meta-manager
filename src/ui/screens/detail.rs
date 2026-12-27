@@ -12823,7 +12823,7 @@ fn build_defaults_entries(
     // command, and never edit one of these from memory.
     let (v, k) = opt_bool(pwf.and_then(|w| w.context_coverage_gate));
     push(cat, "workflow.context_coverage_gate", v, k, false, ConfigHelp::new(
-        "Requires each recorded decision to be traceable into a plan and then into built work; off skips both gates silently.",
+        "Requires each recorded decision to be traceable into a plan and then built work; off skips both gates and discuss-phase's decision-format check.",
     ).since("v1.01.0"));
     let (v, k) = opt_bool(pwf.and_then(|w| w.context_drift_precheck));
     push(cat, "workflow.context_drift_precheck", v, k, false, ConfigHelp::new(
@@ -13018,6 +13018,17 @@ fn build_defaults_entries(
     push(cat, "workflow.test_gate_timeout", v, k, false, ConfigHelp::new(
         "Seconds the regression test gate may run before it aborts; the default is 600, and watch mode trips it.",
     ));
+    let (v, k) = opt_enum(
+        pwf.and_then(|w| w.post_merge_gate.as_deref()),
+        &["always", "on_merge"],
+    );
+    push(cat, "workflow.post_merge_gate", v, k, false, ConfigHelp::with_choices(
+        "When execute-phase runs the build and test gate after a wave; a gate it skips prints one line that names the reason.",
+        &[
+            ("always", "after every wave, the default"),
+            ("on_merge", "not when worktrees are off and the wave merged nothing"),
+        ],
+    ).since("v1.26.0"));
     let (v, k) = opt_str(pwf.and_then(|w| w.code_review_command.as_deref()));
     push(cat, "workflow.code_review_command", v, k, false, ConfigHelp::new(
         "External review command fed the diff on stdin; it must print JSON with a verdict of APPROVED or REVISE.",
@@ -13242,6 +13253,10 @@ fn build_defaults_entries(
     push(cat, "serply_search", v, k, false, ConfigHelp::new(
         "Serply web-search API key for research (hidden), or true/false to override detecting SERPLY_API_KEY / $GSD_HOME/.gsd/serply_api_key; x unsets.",
     ).since("v1.24.0"));
+    let (v, k) = opt_secret(config.keenable_search.as_ref());
+    push(cat, "keenable_search", v, k, false, ConfigHelp::new(
+        "Keenable web-search API key for research (hidden), or true/false to override detecting KEENABLE_API_KEY / $GSD_HOME/.gsd/keenable_api_key; x unsets.",
+    ).since("v1.26.0"));
     // gsd-core v1.25.0 (#7005, 455f1a639, quick task 261212-fpx, I-fpx-2): a
     // keyless provider toggle, NOT a secret slot (WebRouter needs no API key).
     let (v, k) = opt_bool(config.webrouter_search);
@@ -14263,6 +14278,7 @@ fn builtin_default_for_key(key: &str) -> Option<&'static str> {
         "workflow.security_asvs_level" => "1",
         "context_window" => "200000",
         "workflow.context_guard_mode" => "warn",
+        "workflow.post_merge_gate" => "always",
         "plan_review.source_grounding_authority" => "grep",
         "code_review_depth" | "granularity" => "standard",
         "workflow.security_block_on" => "high",
@@ -16348,6 +16364,13 @@ fn set_config_value(
                 .human_verify_mode = Some(value.to_string());
             true
         }
+        "workflow.post_merge_gate" => {
+            config
+                .workflow
+                .get_or_insert_with(WorkflowConfig::default)
+                .post_merge_gate = Some(value.to_string());
+            true
+        }
         "plan_review.source_grounding_authority" => {
             config
                 .plan_review
@@ -16587,6 +16610,7 @@ fn set_secret_value(
         "perplexity" => &mut config.perplexity,
         "jina" => &mut config.jina,
         "serply_search" => &mut config.serply_search,
+        "keenable_search" => &mut config.keenable_search,
         _ => return false,
     };
     *slot = Some(match trimmed {
@@ -16688,6 +16712,10 @@ fn clear_setting(config: &mut crate::state_reader::config_json::GsdConfig, key: 
         }
         "serply_search" => {
             config.serply_search = None;
+            true
+        }
+        "keenable_search" => {
+            config.keenable_search = None;
             true
         }
         "runtime" => {
@@ -17000,6 +17028,13 @@ fn clear_setting(config: &mut crate::state_reader::config_json::GsdConfig, key: 
                 .workflow
                 .get_or_insert_with(WorkflowConfig::default)
                 .test_gate_timeout = None;
+            true
+        }
+        "workflow.post_merge_gate" => {
+            config
+                .workflow
+                .get_or_insert_with(WorkflowConfig::default)
+                .post_merge_gate = None;
             true
         }
         "workflow.code_review_command" => {
@@ -18008,6 +18043,7 @@ mod tests {
             "perplexity": false,
             "jina": true,
             "serply_search": false,
+            "keenable_search": false,
             "webrouter_search": false,
             "runtime": "claude",
             "context_profile": "dev",
@@ -18086,6 +18122,7 @@ mod tests {
                 "specless_probe_fallback": true,
                 "assumption_delta": true,
                 "test_gate_timeout": 600,
+                "post_merge_gate": "always",
                 "context_guard_mode": "warn",
                 "plan_drift_precheck": true,
                 "plan_chunked": false,
@@ -18215,7 +18252,7 @@ mod tests {
     /// carrying such a key would make this number a property of the fixture
     /// rather than of the tab. [`populated_gsd_config`] is therefore kept free
     /// of unmodelled keys, and the pass-through rows have their own fixture.
-    const DEFAULTS_OPTION_COUNT: usize = 173;
+    const DEFAULTS_OPTION_COUNT: usize = 175;
 
     #[test]
     fn every_config_entry_carries_a_non_empty_summary() {
@@ -19707,6 +19744,15 @@ mod tests {
         ("autopause.context_command", "string"),
     ];
 
+    /// MEASURED key-cell diff v1.25.0..v1.26.0 of upstream `docs/CONFIGURATION.md`
+    /// (+2 / -0 cells, both `validKeys` entries): 2e111d42a (#5822 / PR #6671),
+    /// `workflow.post_merge_gate`, an enum; and 9f523b404 (#6563 / PR #6649),
+    /// `keenable_search`, a search-provider slot that holds an API key.
+    const RESYNCED_KEYS_1_26_0: &[(&str, &str)] = &[
+        ("workflow.post_merge_gate", "enum"),
+        ("keenable_search", "secret"),
+    ];
+
     /// The real top-level gsd-core keys that were still pass-through after the
     /// release-1.15.0 re-sync, promoted to typed rows by quick task
     /// 260926-jnf — MEASURED against `upstream/release-1.15.0` (the 260926-gtk
@@ -19931,6 +19977,12 @@ mod tests {
             RESYNCED_KEYS_1_25_0.len(),
             10,
             "the v1.25.0 delta was MEASURED at +10 / -0 keys; re-measure against \
+             gsd-core and update docs/GSD-CORE-SYNC.md in the SAME commit"
+        );
+        assert_eq!(
+            RESYNCED_KEYS_1_26_0.len(),
+            2,
+            "the v1.26.0 delta was MEASURED at +2 / -0 keys; re-measure against \
              gsd-core and update docs/GSD-CORE-SYNC.md in the SAME commit"
         );
         assert_eq!(
@@ -20322,6 +20374,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn post_merge_gate_and_keenable_search_are_typed_rows() {
+        use crate::state_reader::config_json::{parse_gsd_config, serialize_gsd_config};
+        use crate::state_reader::config_secrets::MASKED_SECRET;
+        const GATE: &str = "workflow.post_merge_gate";
+        const KEENABLE: &str = "keenable_search";
+        let mut config = parse_gsd_config(
+            r#"{"workflow":{"post_merge_gate":"on_merge"},"keenable_search":"KNB-SECRET-M6N7"}"#,
+        )
+        .unwrap();
+        let entries = build_defaults_entries(&config);
+        let pos = |key: &str| {
+            let mut at = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.key.as_ref() == key)
+                .map(|(i, _)| i);
+            let found = at.next().unwrap_or_else(|| panic!("no {key} row"));
+            assert_eq!(at.next(), None, "more than one {key} row");
+            found
+        };
+        let gate = &entries[pos(GATE)];
+        assert!(
+            matches!(gate.kind, ConfigValueKind::Enum(options) if options == ["always", "on_merge"]),
+            "{:?}",
+            gate.kind
+        );
+        assert_eq!(
+            (gate.category, gate.value.as_str()),
+            ("Execution", "on_merge")
+        );
+        assert_eq!(gate.help.since, "v1.26.0");
+        assert_eq!(pos(GATE), pos("workflow.test_gate_timeout") + 1);
+
+        let keenable = &entries[pos(KEENABLE)];
+        assert!(matches!(keenable.kind, ConfigValueKind::Secret));
+        assert_eq!(
+            (keenable.category, keenable.value.as_str()),
+            ("Features", MASKED_SECRET)
+        );
+        assert_eq!(keenable.help.since, "v1.26.0");
+        assert_eq!(pos(KEENABLE), pos("serply_search") + 1);
+        assert_eq!(pos("webrouter_search"), pos(KEENABLE) + 1);
+
+        assert!(set_config_value(&mut config, GATE, "always"));
+        assert!(set_secret_value(&mut config, KEENABLE, "NEW-KEY"));
+        let saved: serde_json::Value =
+            serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
+        assert_eq!(
+            saved.pointer("/workflow/post_merge_gate").unwrap(),
+            "always"
+        );
+        assert_eq!(saved[KEENABLE], "NEW-KEY");
+        assert!(clear_config_value(&mut config, GATE));
+        assert!(clear_config_value(&mut config, KEENABLE));
+        let entries = build_defaults_entries(&config);
+        let row = |key: &str| entries.iter().find(|e| e.key.as_ref() == key).unwrap();
+        for (key, default) in [(GATE, Some("always")), (KEENABLE, None)] {
+            assert!(matches!(row(key).kind, ConfigValueKind::Unset(_)), "{key}");
+            assert_eq!(row(key).builtin_default, default, "{key}");
+        }
+    }
+
     /// gsd-core v1.25.0 (quick task 261212-fpx): `git.commit_timeout_ms`,
     /// `webrouter_search` and the eight `autopause.*` keys are typed rows with
     /// every set / clear / step arm, none of them secret.
@@ -20382,7 +20497,7 @@ mod tests {
         let web = &entries[pos("webrouter_search")];
         assert!(matches!(web.kind, ConfigValueKind::Bool));
         assert_eq!(web.category, "Features");
-        assert_eq!(pos("webrouter_search"), pos("serply_search") + 1);
+        assert_eq!(pos("webrouter_search"), pos("keenable_search") + 1);
 
         let first = pos("autopause.enabled");
         assert_eq!(first, pos("refactor.trigger_strict") + 1);
@@ -20643,6 +20758,7 @@ mod tests {
         RESYNCED_KEYS_1_23_0,
         RESYNCED_KEYS_1_24_0,
         RESYNCED_KEYS_1_25_0,
+        RESYNCED_KEYS_1_26_0,
         PROMOTED_TOP_LEVEL_KEYS,
         PROMOTED_SMALL_BLOCK_KEYS,
     ];
@@ -29624,6 +29740,15 @@ mod tests {
         config.jina = Some(ApiKeySetting::Key("JNA-SECRET-G7H8".to_string()));
         // gsd-core v1.24.0 (quick task 261130-mh5): the serply_search slot.
         config.serply_search = Some(ApiKeySetting::Key("SRP-SECRET-I9J0".to_string()));
+        config.keenable_search = Some(ApiKeySetting::Key("KNB-SECRET-R1S2".to_string()));
+        // Rows this build does not model, spelled as paths below a search key.
+        for (key, value) in [
+            ("keenable_search.value", "KNV-SECRET-T3U4"),
+            ("jina.0", "JNZ-SECRET-V5W6"),
+        ] {
+            config.extra.insert(key.to_string(), value.into());
+        }
+        assert!(!format!("{:?}", config.keenable_search).contains("SECRET"));
         let entries = build_defaults_entries(&config);
         for key in [
             "tavily_search",
@@ -29631,6 +29756,9 @@ mod tests {
             "perplexity",
             "jina",
             "serply_search",
+            "keenable_search",
+            "keenable_search.value",
+            "jina.0",
         ] {
             let row = entries
                 .iter()
@@ -29657,7 +29785,13 @@ mod tests {
             text.contains("perplexity"),
             "ARRIVAL: a promoted row was not drawn:\n{text}"
         );
-        for leak in ["SECRET-", "Q7Z9", "A1B2", "C3D4", "E5F6", "G7H8", "I9J0"] {
+        assert!(
+            text.contains("keenable_search.value"),
+            "ARRIVAL: a pass-through row was not drawn:\n{text}"
+        );
+        for leak in [
+            "SECRET-", "Q7Z9", "A1B2", "C3D4", "E5F6", "G7H8", "I9J0", "R1S2", "T3U4", "V5W6",
+        ] {
             assert!(!text.contains(leak), "the render leaked {leak:?}:\n{text}");
         }
     }

@@ -1,16 +1,15 @@
 use serde::{Deserialize, Serialize};
 
 /// The latest gsd-core release PUBLISHED ON NPM at or below
-/// [`GSD_CORE_SYNCED_COMMIT`] — MEASURED rather than remembered (quick tasks
-/// 260916-vqw ID-1/ID-4, 260926-gtk, 261012-kee, 261016-dx3, 261019-foc, 261027-184, 261103-f5i, 261105-e7u, 261113-fi0, 261119-ikn, 261124-fox, 261130-mh5, 261212-fpx).
+/// [`GSD_CORE_SYNCED_COMMIT`] — MEASURED rather than remembered.
 ///
 /// **It is the conformance-oracle pin.** `scripts/install-conformance-oracle.sh`
 /// greps this declaration and npm-installs `@opengsd/gsd-core@<this>` — in the
 /// publish job (`.github/workflows/release.yml`) and in
 /// `./scripts/pre-tag-check.sh --container`. It can only name a version that is
 /// on npm, so it lags [`GSD_CORE_SYNCED_TREE_VERSION`] whenever a sync targets
-/// an unpublished, untagged tree. At the v1.25.0 sync (261212-fpx) the target is
-/// a published tag, so all three constants name the same release.
+/// an unpublished, untagged tree. Here the target is a published tag, so all three
+/// constants name the same release.
 ///
 /// **What a future syncer does with the trio.** gsd-core adds config keys every
 /// release, and a key this build does not model is a key the Defaults tab
@@ -24,23 +23,23 @@ use serde::{Deserialize, Serialize};
 /// the local checkout's working-tree HEAD is not necessarily the sync target:
 ///
 /// ```text
-/// CORE=~/projects/oss/gsd-core REF=v1.25.0
+/// CORE=~/projects/oss/gsd-core REF=v1.26.0
 /// git -C "$CORE" describe --tags --always "$REF"   # -> GSD_CORE_SYNCED_COMMIT
 /// git -C "$CORE" show "$REF:package.json"          # -> GSD_CORE_SYNCED_TREE_VERSION
 /// npm view @opengsd/gsd-core version               # -> GSD_CORE_SYNCED_VERSION
 /// ```
-pub const GSD_CORE_SYNCED_VERSION: &str = "1.25.0";
+pub const GSD_CORE_SYNCED_VERSION: &str = "1.26.0";
 
 /// The exact gsd-core revision this build's config surface was synced
 /// against, as `git describe --tags --always` spells it.
 ///
-/// The `v1.25.0` release tag, full sha
-/// `5365a9354b15c454167748b730aa17e7079d4d76`. Because the target is a tag, the
+/// The `v1.26.0` release tag, full sha
+/// `c155d2a20a4fab25fece28eb36655259b918cd8d`. Because the target is a tag, the
 /// describe is the bare tag name and contains [`GSD_CORE_SYNCED_VERSION`]. A
 /// future sync to an untagged tree past the last published release gets a
 /// `vX.Y.Z-N-g<sha>` describe that names the older tag — still containing the
 /// oracle pin, which is what `the_gsd_core_sync_baseline_is_recorded` checks.
-pub const GSD_CORE_SYNCED_COMMIT: &str = "v1.25.0";
+pub const GSD_CORE_SYNCED_COMMIT: &str = "v1.26.0";
 
 /// The `package.json` version of the gsd-core tree at
 /// [`GSD_CORE_SYNCED_COMMIT`], measured with `git -C "$CORE" show
@@ -55,7 +54,7 @@ pub const GSD_CORE_SYNCED_COMMIT: &str = "v1.25.0";
 /// Named so that the declaration regex `scripts/install-conformance-oracle.sh`
 /// greps for [`GSD_CORE_SYNCED_VERSION`] cannot match it: that grep must keep
 /// matching exactly one line, the oracle pin.
-pub const GSD_CORE_SYNCED_TREE_VERSION: &str = "1.25.0";
+pub const GSD_CORE_SYNCED_TREE_VERSION: &str = "1.26.0";
 
 /// Every key of a parsed block that this build has no typed field for.
 ///
@@ -80,9 +79,8 @@ pub type ExtraKeys = serde_json::Map<String, serde_json::Value>;
 
 /// The value of one gsd-core search-provider slot (`brave_search`,
 /// `firecrawl`, `exa_search`, `tavily_search`, `ref_search`, `perplexity`,
-/// `jina`, `serply_search`) — upstream types each `string | boolean | null`
-/// (quick task 260926-jnf; `serply_search` since gsd-core v1.24.0, quick task
-/// 261130-mh5).
+/// `jina`, `serply_search`, `keenable_search`) — upstream types each
+/// `string | boolean | null`.
 ///
 /// - `Key(s)` — the provider's API KEY itself. SECRET.
 /// - `Flag(b)` — the legacy sentinel overriding auto-detection from the
@@ -289,6 +287,11 @@ pub struct GsdConfig {
     /// `$GSD_HOME/.gsd/serply_api_key` when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serply_search: Option<ApiKeySetting>,
+    /// A search-provider slot — see [`ApiKeySetting`]. May hold an API key.
+    /// gsd-core auto-detects it from `KEENABLE_API_KEY` or
+    /// `$GSD_HOME/.gsd/keenable_api_key` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keenable_search: Option<ApiKeySetting>,
     // --- gsd-core v1.25.0 (#7005, quick task 261212-fpx) ---
     /// The keyless WebRouter research provider toggle; off until true. It holds
     /// no API key, so it is NOT an [`ApiKeySetting`] and not secret (I-fpx-2).
@@ -981,6 +984,9 @@ pub struct WorkflowConfig {
     pub assumption_delta: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_gate_timeout: Option<u32>,
+    /// When the build and test gate runs after a wave: `always` or `on_merge`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_merge_gate: Option<String>,
     // --- GSD 1.4–1.6 gates ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_guard_mode: Option<String>,
@@ -1231,10 +1237,11 @@ pub fn serialize_gsd_config(config: &GsdConfig) -> Result<String, serde_json::Er
     serde_json::to_string_pretty(&value)
 }
 
-/// The 26 top-level names gsd-core v1.23.0's `GLOBAL_DEFAULTS_RESOLUTION_KEYS`
-/// merges per key from `$GSD_HOME/.gsd/defaults.json` beneath a project config
-/// (unchanged at v1.24.0, `src/config-loader.cts:563`; unchanged at v1.25.0
-/// too, now `src/config-loader.cts:586`).
+/// The 26 top-level names gsd-core's `GLOBAL_DEFAULTS_RESOLUTION_KEYS`
+/// (`src/config-loader.cts:622` at v1.26.0) merges per key from
+/// `$GSD_HOME/.gsd/defaults.json` beneath a project config. A global
+/// `parallelization` that is neither a boolean nor an object is no setting
+/// there (`isUnreadGlobalDefault`).
 const GLOBAL_DEFAULTS_RESOLUTION_KEYS: &[&str] = &[
     "model_profile",
     "commit_docs",
@@ -2951,6 +2958,32 @@ mod tests {
             !empty.contains("serply_search"),
             "an unset `serply_search` was invented on save"
         );
+    }
+
+    #[test]
+    fn post_merge_gate_and_keenable_search_are_typed_not_extra() {
+        let raw =
+            r#"{"keenable_search":"K-SECRET-P3P3","workflow":{"post_merge_gate":"on_merge"}}"#;
+        let config = parse_gsd_config(raw).expect("both keys parse");
+        assert_eq!(
+            config.keenable_search,
+            Some(ApiKeySetting::Key("K-SECRET-P3P3".to_string()))
+        );
+        let workflow = config.workflow.as_ref().unwrap();
+        assert_eq!(workflow.post_merge_gate.as_deref(), Some("on_merge"));
+        assert!(config.extra.is_empty() && workflow.extra.is_empty());
+        assert!(!format!("{config:?}").contains("K-SECRET"));
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(saved["keenable_search"], expected["keenable_search"]);
+        assert_eq!(saved["workflow"], expected["workflow"]);
+
+        let empty = serialize_gsd_config(&parse_gsd_config(r#"{"workflow":{}}"#).unwrap()).unwrap();
+        for key in ["keenable_search", "post_merge_gate"] {
+            assert!(!empty.contains(key), "an unset `{key}` was invented");
+        }
     }
 
     /// gsd-core v1.25.0 (quick task 261212-fpx): `git.commit_timeout_ms`,

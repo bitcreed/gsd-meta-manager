@@ -216,6 +216,35 @@ fn config_set_saves_every_edit_kind_exactly() {
             .get_or_insert_with(Default::default)
             .pending_ttl_minutes = Some(serde_json::Number::from(45))
     });
+    let gate = |value: Option<&'static str>| {
+        move |c: &mut GsdConfig| {
+            c.workflow
+                .get_or_insert_with(Default::default)
+                .post_merge_gate = value.map(str::to_owned)
+        }
+    };
+    apply(&oracle, gate(Some("on_merge")));
+    let (keys, saved) = apply_on(
+        &oracle,
+        r#"{"workflow":{"post_merge_gate":"on_merge","research":true}}"#,
+        gate(None),
+    );
+    assert_eq!(keys, ["workflow.post_merge_gate"]);
+    assert_eq!(saved["workflow"], serde_json::json!({"research": true}));
+    let stored = r#"{"mode":"yolo","keenable_search":"sk-test-old"}"#;
+    for setting in [
+        Some(ApiKeySetting::Key("sk-test-keenable".into())),
+        Some(ApiKeySetting::Flag(true)),
+        None,
+    ] {
+        let expected = serde_json::to_value(&setting).unwrap();
+        let (keys, saved) = apply_on(&oracle, stored, |c| c.keenable_search = setting);
+        assert_eq!(keys, ["keenable_search"]);
+        assert_eq!(
+            saved.get("keenable_search").unwrap_or(&Value::Null),
+            &expected
+        );
+    }
     // The cleanup save of an ignored project `*_command` (I-fpx-6): config-set
     // deletes the key and leaves an empty `autopause` section, which the
     // product's diff reads as equal to the edit.
@@ -732,6 +761,21 @@ fn config_set_still_refuses_to_unset_two_keys() {
         let (ok, stdout, _stderr) = oracle.run(&root, &args);
         assert!(!ok, "gsd-core now unsets {key}: {stdout}");
     }
+}
+
+/// The Config tab offers exactly the values gsd-core stores.
+#[test]
+fn config_set_refuses_an_unknown_post_merge_gate() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    let (_dir, root) = temp_project();
+    let args = ["config-set", "workflow.post_merge_gate", "sometimes"].map(str::to_owned);
+    let (ok, stdout, stderr) = oracle.run(&root, &args);
+    assert!(!ok, "{stdout}");
+    assert!(stderr.contains("on_merge"), "{stderr}");
+    let left = std::fs::read_to_string(root.join(".planning/config.json")).unwrap();
+    assert_eq!(left, FIXTURE);
 }
 
 /// What `config unset` asks about a key it does not find and has no field for.
