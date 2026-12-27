@@ -3025,4 +3025,20 @@ mod tests {
         let kept = world.record(RUN).kept;
         assert!(kept.iter().any(|k| k.clone == "land/1/work"), "{kept:?}");
     }
+
+    #[test]
+    fn a_run_in_the_branch_behind_its_recorded_symbolic_ref_is_found() {
+        let world = World::new();
+        let (work, head) = world.finished_run(RUN);
+        let args = ["symbolic-ref", "refs/heads/master", "refs/heads/main"];
+        testing::git(&world.project, &args);
+        world.edit(RUN, |r| r.dispatch_branch = Some("master".to_owned()));
+        testing::git(&world.project, &["merge", "-q", "--ff-only", &head]);
+        recycle_project(&world.project);
+        let landed = world.record(RUN).landed;
+        assert_eq!(landed.len(), 1);
+        assert_eq!(landed[0].detail, "main");
+        assert!(!work.exists());
+        assert_eq!(world.tracked(RUN), None);
+    }
 }

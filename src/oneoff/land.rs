@@ -855,16 +855,51 @@ pub(crate) fn choose_target(
     }
 }
 
-/// The branch a record names, as a name below `refs/heads/`. Runs dispatched while a tag had
-/// the branch's name recorded git's lengthened short form `heads/<name>`: that prefix goes
-/// unless a branch of the recorded name exists.
+/// The branch a record names, as a name below `refs/heads/`, or the one it stands for
+/// ([`real_branch`]). Runs dispatched while a tag had the branch's name recorded git's
+/// lengthened short form `heads/<name>`: that prefix goes unless a branch of the recorded
+/// name exists.
 pub(crate) fn recorded_branch(project: &Path, name: &str) -> Result<String, String> {
-    Ok(match name.strip_prefix("heads/") {
+    match name.strip_prefix("heads/") {
         Some(rest) if ref_commit(project, &format!("refs/heads/{name}"))?.is_none() => {
-            rest.to_owned()
+            real_branch(project, rest)
         }
-        _ => name.to_owned(),
-    })
+        _ => real_branch(project, name),
+    }
+}
+
+/// The branch `name` stands for: where a symbolic ref below `refs/heads/` ends, and `name`
+/// itself for anything else, a branch that does not exist included. git moves the branch a
+/// symbolic ref ends at, so everything that is checked of a target, and everything that is
+/// recorded of it, is about that one.
+pub(crate) fn real_branch(project: &Path, name: &str) -> Result<String, String> {
+    may_ask_git("symbolic-ref")?;
+    let reference = format!("refs/heads/{name}");
+    let question = format!("{name} is a symbolic ref");
+    let ends_at = git_in(project, &["symbolic-ref", "-q", &reference]);
+    if ends_at.success {
+        let branch = ends_at.stdout.strip_prefix("refs/heads/");
+        return branch.map(str::to_owned).ok_or_else(|| {
+            format!(
+                "{name:?} stands for {}, which is not a branch",
+                ends_at.stdout
+            )
+        });
+    }
+    if !ends_at.last_error.is_empty() {
+        return Err(no_answer(&question, &ends_at));
+    }
+    // A git that a signal ended is as silent as one that says no.
+    let args = ["for-each-ref", "--format=%(refname) %(symref)", &*reference];
+    let listed = git_in(project, &args);
+    let points_on = |line: &str| {
+        let (found, target) = line.split_once(' ').unwrap_or((line, ""));
+        found == reference && !target.is_empty()
+    };
+    if !listed.success || listed.stdout.lines().any(points_on) {
+        return Err(no_answer(&question, &listed));
+    }
+    Ok(name.to_owned())
 }
 
 /// One entry of `git worktree list --porcelain`.
@@ -1060,49 +1095,45 @@ fn check_branch_name(project: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Look the chosen target up in `project` (D-C): the name is validated, a branch that
-/// is gone refuses with the `--into` hint, and a branch that another worktree has checked
-/// out, or that a rebase or bisect in any worktree holds, refuses naming that worktree.
+/// Look the chosen target up in `project` (D-C): the name is validated and followed to its
+/// branch ([`real_branch`]), a branch that is gone refuses with the `--into` hint, and a
+/// branch that another worktree has checked out, or that a rebase or bisect in any worktree
+/// holds, refuses naming that worktree.
 fn resolve_target(
     project: &Path,
     choice: TargetChoice,
     checkout_branch: Option<&str>,
 ) -> Result<Target, String> {
-    match choice {
-        TargetChoice::Checkout => {
-            let branch = checkout_branch.unwrap_or_default().to_owned();
-            refuse_a_used_target(project, &branch)?;
-            Ok(Target {
-                branch,
-                checked_out: true,
-            })
-        }
+    let (branch, explicit) = match choice {
+        TargetChoice::Checkout => (checkout_branch.unwrap_or_default().to_owned(), false),
         TargetChoice::Branch { name, explicit } => {
             check_branch_name(project, &name)?;
-            if checkout_branch == Some(name.as_str()) {
-                refuse_a_used_target(project, &name)?;
-                return Ok(Target {
-                    branch: name,
-                    checked_out: true,
-                });
-            }
-            if ref_commit(project, &format!("refs/heads/{name}"))?.is_none() {
-                return Err(if explicit {
-                    format!("there is no local branch {name:?} to land into")
-                } else {
-                    format!(
-                        "the branch {name:?} the run was dispatched from no longer exists; pass \
-                         --into <branch>"
-                    )
-                });
-            }
-            refuse_a_used_target(project, &name)?;
-            Ok(Target {
-                branch: name,
-                checked_out: false,
-            })
+            (real_branch(project, &name)?, explicit)
         }
+    };
+    // An empty name is a detached HEAD, which the merge decision refuses.
+    let checked_out = branch.is_empty() || checkout_branch == Some(branch.as_str());
+    if !checked_out && ref_commit(project, &format!("refs/heads/{branch}"))?.is_none() {
+        return Err(if explicit {
+            format!("there is no local branch {branch:?} to land into")
+        } else {
+            format!(
+                "the branch {branch:?} the run was dispatched from no longer exists; pass \
+                 --into <branch>"
+            )
+        });
     }
+    refuse_a_used_target(project, &branch)?;
+    Ok(Target {
+        branch,
+        checked_out,
+    })
+}
+
+/// The line that says which branch a landing went into when its target was named `given`.
+fn stands_for(given: Option<&str>, branch: &str) -> Option<String> {
+    let given = given.filter(|given| *given != branch)?;
+    Some(format!("{given} stands for {branch}"))
 }
 
 /// Refuse a landing target that anything but the project's own plain checkout uses.
@@ -1459,17 +1490,27 @@ fn merge_locked(
 
     // D-C: where to land, looked up in the project.
     let checkout_branch = checked_out_branch(project)?.filter(|name| push::plausible_branch(name));
+    let mut given = opts.into.clone();
     let choice = match choose_target(opts.into.as_deref(), &record.land_target())? {
         TargetChoice::Branch {
             name,
             explicit: false,
-        } => TargetChoice::Branch {
-            name: recorded_branch(project, &name)?,
-            explicit: false,
-        },
+        } => {
+            let branch = recorded_branch(project, &name)?;
+            given = Some(name);
+            TargetChoice::Branch {
+                name: branch,
+                explicit: false,
+            }
+        }
         other => other,
     };
     let target = resolve_target(project, choice, checkout_branch.as_deref())?;
+    let stands_for = stands_for(given.as_deref(), &target.branch);
+    let said = |message: String| match &stands_for {
+        Some(line) => format!("{message}\n{line}"),
+        None => message,
+    };
     facts.target_checked_out = target.checked_out;
     facts.branch = checkout_branch;
 
@@ -1494,7 +1535,7 @@ fn merge_locked(
                     &target.branch,
                     &tip,
                 )?;
-                return Ok((message, target.branch));
+                return Ok((said(message), target.branch));
             }
         }
     }
@@ -1562,7 +1603,7 @@ fn merge_locked(
             ));
         }
         let message = super::resolve::land_by_merge(project, &view, &target, &source_path, opts)?;
-        return Ok((message, branch));
+        return Ok((said(message), branch));
     }
 
     let stop = || super::resolve::stop_wanted(&view.run_dir, &opts.user_stop);
@@ -1621,7 +1662,7 @@ fn merge_locked(
     }
     lines.extend(write_or_say(&view.run_dir, &updated, LANDING_NOT_RECORDED));
     lines.extend(landed_warning(project, record, &tip, &head));
-    Ok((lines.join("\n"), branch))
+    Ok((said(lines.join("\n")), branch))
 }
 
 /// Record that the user ended the landing before anything was merged. Returns the lines to
@@ -3173,5 +3214,110 @@ mod tests {
         });
         assert_eq!(done, TrackedDelete::Deleted);
         assert_eq!(world.tracked(RUN), None);
+    }
+
+    fn land_into(world: &World, branch: &str) -> Result<String, String> {
+        let into = Some(branch.to_owned());
+        let opts = LandOptions {
+            into,
+            ..LandOptions::new(Vec::new())
+        };
+        merge(&world.project, RUN, &opts)
+    }
+
+    /// Make `name` below `refs/heads/` of the project a symbolic ref to `target`.
+    fn alias(world: &World, name: &str, target: &str) {
+        let name = format!("refs/heads/{name}");
+        testing::git(&world.project, &["symbolic-ref", &name, target]);
+    }
+
+    /// `main` was landed in under another name: the checkout went with it, and the record
+    /// says `main`.
+    fn landed_in_main_as(world: &World, head: &str, said: &str) {
+        assert_eq!(world.main(), head, "{said}");
+        let status = testing::git(&world.project, &["status", "--porcelain"]);
+        assert_eq!(status, "", "{said}");
+        let landed = &world.record(RUN).landed;
+        assert_eq!(landed.len(), 1, "{said}");
+        assert_eq!(landed[0].detail, "main", "{said}");
+        assert!(said.contains("master stands for main"), "{said}");
+    }
+
+    #[test]
+    fn a_symbolic_ref_is_landed_in_as_the_branch_it_points_to() {
+        for recorded in [false, true] {
+            for diverged in [false, true] {
+                let world = World::new();
+                let (_, head) = world.finished_run(RUN);
+                if diverged {
+                    testing::commit(&world.project, "b.txt", "two\n");
+                }
+                alias(&world, "master", "refs/heads/main");
+                let said = if recorded {
+                    world.edit(RUN, |r| r.dispatch_branch = Some("master".to_owned()));
+                    land(&world)
+                } else {
+                    land_into(&world, "master")
+                };
+                let said = said.unwrap();
+                let head = if diverged { world.main() } else { head };
+                landed_in_main_as(&world, &head, &said);
+            }
+        }
+    }
+
+    #[test]
+    fn a_landing_in_a_symbolic_ref_to_a_branch_a_rebase_holds_is_refused() {
+        let world = World::new();
+        testing::commit(&world.project, "b.txt", "two\n");
+        let (_, head) = world.finished_run(RUN);
+        alias(&world, "master", "refs/heads/main");
+        stop_in_a_rebase(&world.project);
+        let main = world.main();
+        let why = land_into(&world, "master").expect_err("the rebase holds main");
+        assert!(why.contains("rebase"), "{why}");
+        assert_eq!(world.main(), main);
+        assert_eq!(world.tracked(RUN), Some(head));
+    }
+
+    #[test]
+    fn a_symbolic_ref_that_ends_at_no_branch_is_no_target() {
+        let world = World::new();
+        let (_, head) = world.finished_run(RUN);
+        let main = world.main();
+        testing::git(&world.project, &["tag", "v1"]);
+        testing::git(&world.project, &["update-ref", "refs/remotes/o/x", &main]);
+        alias(&world, "to-a-tag", "refs/tags/v1");
+        alias(&world, "to-a-remote", "refs/remotes/o/x");
+        for (from, to) in [("round", "about"), ("about", "round")] {
+            let file = world.project.join(".git/refs/heads").join(from);
+            fs::write(file, format!("ref: refs/heads/{to}\n")).unwrap();
+        }
+        for (name, wanted) in [
+            ("to-a-tag", "refs/tags/v1"),
+            ("to-a-remote", "refs/remotes/o/x"),
+            ("round", "round"),
+        ] {
+            let why = land_into(&world, name).expect_err(name);
+            assert!(why.contains(wanted), "{name}: {why}");
+        }
+        assert_eq!(world.main(), main);
+        assert_eq!(testing::git(&world.project, &["rev-parse", "v1"]), main);
+        assert_eq!(world.tracked(RUN), Some(head));
+        assert!(world.record(RUN).landed.is_empty());
+    }
+
+    #[test]
+    fn a_chain_of_symbolic_refs_ends_at_a_branch() {
+        let world = World::new();
+        alias(&world, "master", "refs/heads/main");
+        alias(&world, "old", "refs/heads/master");
+        let ends_at = |name: &str| real_branch(&world.project, name);
+        for name in ["main", "master", "old"] {
+            assert_eq!(ends_at(name), Ok("main".to_owned()), "{name}");
+        }
+        assert_eq!(ends_at("nowhere"), Ok("nowhere".to_owned()));
+        let fails = |command: &str| command == "symbolic-ref";
+        assert!(stops::failing(fails, || ends_at("main")).is_err());
     }
 }

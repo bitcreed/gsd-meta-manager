@@ -476,7 +476,9 @@ host. A run without a valid report gets one synthesized from its outcome.
 was dispatched (`dispatch_branch` in `run.json`, with `dispatch_tip` and
 `dispatch_detached`; a resume inherits them), not in whatever is checked out now.
 `task land merge ... --into <branch>` lands into another existing local branch
-instead. When that branch is the one your checkout has checked out, the checkout must
+instead. A name that is a symbolic ref (`master` for `main`) counts as the branch it ends at:
+that branch is checked, moved and recorded, and the output says which one it is. A symbolic
+ref that ends at a tag or a remote branch is refused. When that branch is the one your checkout has checked out, the checkout must
 be clean (a detached HEAD, a dirty tree, a file of yours, ignored or not, where the landing
 would add one, a live run, no head, no commits or a
 git-relevant planted file in the clone each refuse and change nothing; `discard` is the
@@ -489,7 +491,8 @@ no `--into` is given, when the recorded branch was deleted since (the message sa
 pass `--into`), when the branch is checked out in another linked worktree of the
 project (`git worktree list` names it), when a rebase or a bisect in any worktree has yet
 to put the branch back (finish or abort it first), and when the branch's tip changed during
-the landing. A landing is recorded only once the branch was read back at the new commit. A `run.json` written before the target was recorded (a legacy record) lands
+the landing. A landing is recorded only once the branch was read back at the new commit. When git gives no
+answer to one of these questions, the landing refuses with git's reason. A `run.json` written before the target was recorded (a legacy record) lands
 into the checked-out branch exactly as before. `task list` shows the target as `→
 <branch>`, `→ detached @<sha7>` or `→ checked-out branch (legacy)`, `task status` as a
 `target:` line, and the TUI as a `Target:` line and in the merge question. There are
