@@ -79,10 +79,19 @@ pub(super) fn contained(root_real: &Path, phase_dir: &Path, file: &Path) -> Opti
     (real_dir.starts_with(root_real) && real_file.starts_with(&real_dir)).then_some(real_file)
 }
 
-/// The canonical path of an active phase's `deferred-items.md`, which may be a link to
-/// another file of the planning tree `root_real`; the phase directory itself stays in
-/// the tree as in [`contained`].
-fn contained_in_tree(root_real: &Path, phase_dir: &Path, file: &Path) -> Option<PathBuf> {
+/// The canonical path of a file of `scope` that `audit-open` reads by its wider rule
+/// (`deferred-items.md`, CONTEXT documents): in an active phase it may be a link to
+/// another file of the planning tree `root_real`, while the phase directory itself stays
+/// in the tree. An archived one is [`contained`] in its phase directory.
+pub(super) fn contained_by_scope(
+    root_real: &Path,
+    scope: &Scope,
+    phase_dir: &Path,
+    file: &Path,
+) -> Option<PathBuf> {
+    if *scope != Scope::Current {
+        return contained(root_real, phase_dir, file);
+    }
     let real_dir = phase_dir.canonicalize().ok()?;
     let real_file = file.canonicalize().ok()?;
     (real_dir.starts_with(root_real) && real_file.starts_with(root_real)).then_some(real_file)
@@ -334,8 +343,8 @@ fn read_audit(
     kind: AuditKind,
 ) -> Option<AuditFile> {
     let path = target.path.join(file_name);
-    let real = if kind == AuditKind::Deferred && target.scope == Scope::Current {
-        contained_in_tree(root_real, &target.path, &path)?
+    let real = if kind == AuditKind::Deferred {
+        contained_by_scope(root_real, &target.scope, &target.path, &path)?
     } else {
         contained(root_real, &target.path, &path)?
     };
@@ -451,10 +460,9 @@ fn compare_versions_desc(a: &[f64], b: &[f64]) -> std::cmp::Ordering {
 }
 
 /// `listArchiveVersionDirs` for one planning tree: `(label, directory holding the
-/// phase directories)`, flat `vX.Y-phases` directories (suffixed ones
-/// included) newest first, then
-/// `ws-*` directories (their phase directories one level down, under `phases/`) by
-/// name, descending.
+/// phase directories)`, flat `vX.Y-phases` directories (suffixed ones included)
+/// newest first, then `ws-*` directories (their phase directories one level down, under
+/// `phases/`) by name, descending.
 fn archive_dirs(tree: &Path) -> Vec<(String, PathBuf)> {
     let milestones = tree.join("milestones");
     if std::fs::symlink_metadata(&milestones).is_ok_and(|meta| meta.file_type().is_symlink()) {
