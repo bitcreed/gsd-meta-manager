@@ -466,6 +466,20 @@ pub(crate) fn write_or_say(run_dir: &Path, record: &RunRecord, what: &str) -> Op
 /// What is said of a landing whose record could not be written.
 const LANDING_NOT_RECORDED: &str = "the landing succeeded but could not be recorded";
 
+/// Whether `branch` is one of the branches this program keeps for its runs. They are deleted
+/// once their work is elsewhere, so none of them counts as elsewhere: none is the target of a
+/// landing, and none is a reason to delete another.
+pub(crate) fn is_run_branch(branch: &str) -> bool {
+    branch.starts_with(BRANCH_PREFIX)
+}
+
+/// Why nothing lands in the run's branch `branch`.
+fn no_target(branch: &str) -> String {
+    format!(
+        "{branch:?} is a run's branch, which is never a target; name another with --into <branch>"
+    )
+}
+
 /// The full ref a run's work is tracked under in the user's project.
 pub(crate) fn tracked_ref(run_id: &str) -> String {
     format!("refs/heads/{BRANCH_PREFIX}{run_id}")
@@ -1096,8 +1110,8 @@ fn check_branch_name(project: &Path, name: &str) -> Result<(), String> {
 }
 
 /// Look the chosen target up in `project` (D-C): the name is validated and followed to its
-/// branch ([`real_branch`]), a branch that is gone refuses with the `--into` hint, and a
-/// branch that another worktree has checked out, or that a rebase or bisect in any worktree
+/// branch ([`real_branch`]), a run's own branch and one that is gone refuse with the
+/// `--into` hint, and a branch that another worktree has checked out, or that a rebase or bisect in any worktree
 /// holds, refuses naming that worktree.
 fn resolve_target(
     project: &Path,
@@ -1111,6 +1125,9 @@ fn resolve_target(
             (real_branch(project, &name)?, explicit)
         }
     };
+    if is_run_branch(&branch) {
+        return Err(no_target(&branch));
+    }
     // An empty name is a detached HEAD, which the merge decision refuses.
     let checked_out = branch.is_empty() || checkout_branch == Some(branch.as_str());
     if !checked_out && ref_commit(project, &format!("refs/heads/{branch}"))?.is_none() {
@@ -1751,6 +1768,9 @@ pub(crate) fn record_already_landed(
         .head
         .clone()
         .ok_or_else(|| "the run has no recorded head".to_owned())?;
+    if is_run_branch(branch) {
+        return Err(no_target(branch));
+    }
     if !is_in(project, &head, tip)? {
         return Err(format!("the run's head is not in {branch}"));
     }
@@ -1829,8 +1849,8 @@ pub(crate) enum TrackedDelete {
 /// After a landing the tracked branch's work is reachable from `target`, the branch the
 /// run landed in, so the branch goes (C-07). Only a branch that points at `head` is
 /// touched, and only when the rule for deletions allows it ([`super::removal`]): no
-/// worktree uses the branch, `target` contains `head`, and no rebase or bisect holds
-/// `target`. A failure is one line, never an error.
+/// worktree uses the branch, `target` is no run's branch and contains `head`, and no rebase
+/// or bisect holds `target`. A failure is one line, never an error.
 pub(crate) fn delete_tracked_branch_after_landing(
     project: &Path,
     run_id: &str,
@@ -3319,5 +3339,97 @@ mod tests {
         assert_eq!(ends_at("nowhere"), Ok("nowhere".to_owned()));
         let fails = |command: &str| command == "symbolic-ref";
         assert!(stops::failing(fails, || ends_at("main")).is_err());
+    }
+
+    /// The clone of a crashed run went when the run was recovered: its work is in its branch
+    /// and nowhere else. Returns the head.
+    fn recovered(world: &World) -> String {
+        let work = world.dead_run(RUN);
+        let head = testing::commit(&work, "agent.txt", "agent\n");
+        crate::oneoff::recycle::recycle_project(&world.project);
+        assert!(!work.exists(), "the clone went");
+        assert_eq!(world.tracked(RUN), Some(head.clone()));
+        head
+    }
+
+    /// The branch of a run that is not there any more.
+    const OF_ANOTHER_RUN: &str = "gsd-oneoff/oneoff-20260101-090000";
+
+    #[test]
+    fn a_runs_branch_is_never_the_target_of_a_landing() {
+        let own = format!("{BRANCH_PREFIX}{RUN}");
+        for case in ["own", "another run's", "alias", "recorded", "checked out"] {
+            let world = World::new();
+            let head = recovered(&world);
+            let project = &world.project;
+            let said = match case {
+                "own" => land_into(&world, &own),
+                "another run's" => {
+                    testing::git(project, &["branch", OF_ANOTHER_RUN, &head]);
+                    land_into(&world, OF_ANOTHER_RUN)
+                }
+                "alias" => {
+                    let to = format!("refs/heads/{own}");
+                    testing::git(project, &["symbolic-ref", "refs/heads/mine", &to]);
+                    land_into(&world, "mine")
+                }
+                "recorded" => {
+                    world.edit(RUN, |r| r.dispatch_branch = Some(own.clone()));
+                    land(&world)
+                }
+                _ => {
+                    world.edit(RUN, |r| r.dispatch_branch = None);
+                    testing::git(project, &["switch", "-q", &own]);
+                    let said = land(&world);
+                    testing::git(project, &["switch", "-q", "main"]);
+                    said
+                }
+            };
+            let why = said.expect_err(case);
+            assert!(why.contains("--into"), "{case}: {why}");
+            assert!(world.record(RUN).landed.is_empty(), "{case}: recorded");
+            assert_eq!(world.tracked(RUN), Some(head.clone()), "{case}");
+            let said = land_into(&world, "main");
+            assert!(said.is_ok(), "{case}, then in main: {said:?}");
+            assert_eq!(world.main(), head, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_runs_branch_stays_when_only_another_runs_branch_has_its_head() {
+        let world = World::new();
+        let head = recovered(&world);
+        testing::git(&world.project, &["branch", OF_ANOTHER_RUN, &head]);
+        let own = format!("{BRANCH_PREFIX}{RUN}");
+        for landed_in in [own.as_str(), OF_ANOTHER_RUN] {
+            let done = delete_tracked_branch_after_landing(&world.project, RUN, &head, landed_in);
+            let TrackedDelete::Left(why) = done else {
+                panic!("{landed_in}: {done:?}");
+            };
+            assert!(why.contains("a run's branch"), "{landed_in}: {why}");
+            assert_eq!(world.tracked(RUN), Some(head.clone()), "{landed_in}");
+        }
+    }
+
+    #[test]
+    fn a_symbolic_ref_with_the_name_of_a_runs_branch_never_costs_the_branch_behind_it() {
+        for discards in [false, true] {
+            let world = World::new();
+            let (_, head) = world.finished_run(RUN);
+            let own = format!("{BRANCH_PREFIX}{RUN}");
+            testing::git(&world.project, &["merge", "-q", "--ff-only", &own]);
+            testing::git(&world.project, &["branch", "-D", &own]);
+            testing::git(&world.project, &["branch", "work", &head]);
+            alias(&world, &own, "refs/heads/work");
+            if discards {
+                let said = discard(&world.project, RUN).unwrap();
+                assert!(said.contains(&format!("left branch {own}")), "{said}");
+            } else {
+                let done = delete_tracked_branch_after_landing(&world.project, RUN, &head, "main");
+                assert!(matches!(done, TrackedDelete::Left(_)), "{done:?}");
+            }
+            let work = testing::try_git(&world.project, &["rev-parse", "refs/heads/work"]);
+            assert_eq!(work.stdout, head, "discards: {discards}");
+        }
     }
 }

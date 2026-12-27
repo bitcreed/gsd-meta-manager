@@ -478,7 +478,9 @@ was dispatched (`dispatch_branch` in `run.json`, with `dispatch_tip` and
 `task land merge ... --into <branch>` lands into another existing local branch
 instead. A name that is a symbolic ref (`master` for `main`) counts as the branch it ends at:
 that branch is checked, moved and recorded, and the output says which one it is. A symbolic
-ref that ends at a tag or a remote branch is refused. When that branch is the one your checkout has checked out, the checkout must
+ref that ends at a tag or a remote branch is refused, and so is a branch below `gsd-oneoff/`,
+named or recorded or checked out: those are the runs' own, and they go once their work is in
+another branch. When that branch is the one your checkout has checked out, the checkout must
 be clean (a detached HEAD, a dirty tree, a file of yours, ignored or not, where the landing
 would add one, a live run, no head, no commits or a
 git-relevant planted file in the clone each refuse and change nothing; `discard` is the
@@ -596,7 +598,8 @@ in it is held and its run id is more than two minutes old; a `gsd-oneoff/<run-id
 then stays, because its head was not recorded, and the output names the command that deletes
 it. A discard that was cut short is finished by the next one or the next scan. A landing that succeeds
 deletes the tracked branch, whatever is checked out, once it has checked that the branch
-the run landed in contains the run's head: the work is then reachable from there. A branch
+the run landed in is not below `gsd-oneoff/` and contains the run's head: the work is then
+reachable from there. A branch
 that a worktree has checked out, or that a rebase or a bisect has yet to put back, stays.
 
 Every landing records the git range it advanced your branch over, as `range` in

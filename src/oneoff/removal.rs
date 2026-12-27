@@ -38,8 +38,8 @@ use std::time::Duration;
 use crate::launcher::push::{self, planted};
 
 use super::land::{
-    branches_in_use, is_in, planted_findings, ref_commits, scan_base, tracked_ref, BranchUse,
-    UseKind,
+    branches_in_use, is_in, is_run_branch, planted_findings, real_branch, ref_commit, ref_commits,
+    scan_base, tracked_ref, BranchUse, UseKind,
 };
 use super::merge::clean_text;
 use super::occupants::{refuse_occupants, Run};
@@ -85,7 +85,7 @@ pub(crate) enum Subject<'a> {
     /// The run folder `<project_dir>/<run-id>`.
     RunDir { project_dir: &'a Path, run: Run<'a> },
     /// The run's branch in the project, at `head`. With proof, `landed_in` names the branch
-    /// that must contain it.
+    /// that must contain it, or a symbolic ref to it. That is never a run's branch.
     TrackedBranch {
         run_id: &'a str,
         head: &'a str,
@@ -291,8 +291,14 @@ pub(crate) fn judge(
                 (Authority::Proof, None) => {
                     return Err("no branch is known that has its work".to_owned())
                 }
-                (Authority::Proof, target) => target,
+                (Authority::Proof, Some(name)) => Some(real_branch(project, name)?),
             };
+            let target = target.as_deref();
+            if let Some(target) = target.filter(|target| is_run_branch(target)) {
+                return Err(format!(
+                    "{target} is a run's branch, and those do not keep another's work"
+                ));
+            }
             if own_branch(project, run_id)?.is_none() {
                 return Err(format!("{BRANCH_PREFIX}{run_id} is not in the project"));
             }
@@ -309,6 +315,9 @@ pub(crate) fn judge(
                     return Err(format!("{BRANCH_PREFIX}{run_id} is not at the run's head"));
                 }
                 if let Some(target) = target {
+                    if ref_commit(project, &format!("refs/heads/{target}"))?.is_none() {
+                        return Err(format!("{target} is not in the project"));
+                    }
                     if !is_in(project, head, &format!("refs/heads/{target}"))? {
                         return Err(format!("the run's head is not in {target}"));
                     }
@@ -369,7 +378,8 @@ impl Cleared {
             } => {
                 step("delete the run's branch");
                 let reference = format!("{}{ASIDE_SUFFIX}", tracked_ref(run_id));
-                let args = ["update-ref", "-d", &reference, head];
+                // Without `--no-deref` the branch that a symbolic ref ends at would go.
+                let args = ["update-ref", "--no-deref", "-d", &reference, head];
                 let deleted = push::git_in(project, &args, push::GIT_QUICK);
                 // git can fail after it deleted a ref: the refs say whether it is gone.
                 if deleted.success || branch_names(project, run_id) == Ok([None, None]) {

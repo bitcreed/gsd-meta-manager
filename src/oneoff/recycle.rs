@@ -27,9 +27,9 @@ use crate::driver::lock::{probe_at, LockProbe};
 use crate::launcher::push;
 
 use super::land::{
-    clear_tracking_after_landing, git_relevant_planted, held_by, is_in, land_lock_path,
-    record_already_landed, recorded_branch, ref_commit, ref_commits_with, scan_base,
-    take_land_lock, track_branch, tracked_ref, try_land_lock,
+    clear_tracking_after_landing, git_relevant_planted, held_by, is_in, is_run_branch,
+    land_lock_path, record_already_landed, recorded_branch, ref_commit, ref_commits_with,
+    scan_base, take_land_lock, track_branch, tracked_ref, try_land_lock,
 };
 use super::launch::settle_work;
 use super::occupants::{probe_scope, refuse_scope, Run, ScopeState};
@@ -877,7 +877,8 @@ fn settle_again(
 /// The branch a finished run's head may already be in, if the scan should look (pure,
 /// quick 261103-pd7, D-03): a finished run with commits and a recorded head, not paused,
 /// not continued by another run, with no landing that put its work on the target, and a
-/// recorded target branch. A detached or legacy target has no branch to look in.
+/// recorded target branch that is no run's own. A detached or legacy target has no branch to
+/// look in.
 pub(crate) fn already_landed_candidate(record: &RunRecord) -> Option<String> {
     if record.status != RecordStatus::Finished
         || record.head.is_none()
@@ -890,7 +891,7 @@ pub(crate) fn already_landed_candidate(record: &RunRecord) -> Option<String> {
         return None;
     }
     match record.land_target() {
-        super::store::LandTarget::Branch(branch) => Some(branch),
+        super::store::LandTarget::Branch(branch) => Some(branch).filter(|b| !is_run_branch(b)),
         super::store::LandTarget::Detached { .. } | super::store::LandTarget::Legacy => None,
     }
 }
@@ -903,7 +904,7 @@ pub(crate) fn already_landed_candidate(record: &RunRecord) -> Option<String> {
 /// confirmed from both sides. A pause and a commit count of 0 do not disqualify the run: once
 /// the chain has landed, its clone is as dead as any landed run's. One that git has yet to
 /// tell about does not qualify. A push puts nothing on a
-/// project branch and so never qualifies.
+/// project branch and so never qualifies, nor does a landing in a run's own branch.
 pub(crate) fn successor_landing_branch(
     record: &RunRecord,
     successors: &[RunRecord],
@@ -925,7 +926,7 @@ pub(crate) fn successor_landing_branch(
             .landed
             .iter()
             .rev()
-            .find(|l| l.kind.puts_work_on_target())
+            .find(|l| l.kind.puts_work_on_target() && !is_run_branch(&l.detail))
         {
             return push::plausible_branch(&landing.detail).then(|| landing.detail.clone());
         }
@@ -993,8 +994,8 @@ fn tend_contained(
         Ok((target, tip))
     });
     let (target, tip) = match read {
-        Ok((target, Some(tip))) => (target, tip),
-        Ok((_, None)) => return false,
+        Ok((target, Some(tip))) if !is_run_branch(&target) => (target, tip),
+        Ok(_) => return false,
         // Nothing is known about the project's branches: this run waits for the next scan.
         Err(why) => {
             report.warnings.push(format!("{id}: {why}"));
