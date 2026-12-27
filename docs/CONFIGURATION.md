@@ -819,7 +819,9 @@ deletes a clone, a resolver clone or a run dir only when all of this holds:
 - No directory that git takes for a submodule has a file in it: git lists none of those.
 - Every commit in the clone is in a branch or tag of the project: those of every branch, tag,
   detached HEAD, linked worktree and stash, and also those only a reflog still names, such
-  as an amended commit. A project branch that a rebase or a bisect has yet to put back does
+  as an amended commit. The refs that belong to one worktree alone count for every worktree of
+  the clone, also for one whose folder is gone: `refs/worktree`, `refs/bisect` and
+  `refs/rewritten`. A project branch that a rebase or a bisect has yet to put back does
   not count.
 - The project has every tag of the clone, under the same name and at the same object.
 - Every LFS object of the clone is in `lfs/objects` of the project's git directory, with the

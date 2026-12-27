@@ -150,6 +150,18 @@ impl Scene {
         self.work.push(Work::Tag { name, object });
     }
 
+    /// The agent makes a commit in a new worktree that nothing but a ref of that worktree
+    /// names.
+    fn commit_in_a_ref_of_a_worktree(&mut self) {
+        let at = self.clone().join("build").join(self.unique("wt"));
+        let place = at.to_str().unwrap();
+        git(&self.clone(), &["worktree", "add", "-q", "--detach", place]);
+        let tree = git(&at, &["rev-parse", "HEAD^{tree}"]);
+        let made = git(&at, &["commit-tree", "-p", "HEAD", "-m", place, &tree]);
+        git(&at, &["update-ref", "refs/worktree/keep", &made]);
+        self.did_commit(made);
+    }
+
     /// Do `operation`, and write a file by the clone's path right before its step `n`.
     /// Returns that step.
     fn write_during(&mut self, n: usize, operation: impl FnOnce(&Scene)) -> Option<String> {
@@ -385,6 +397,10 @@ const UNSHOWN: &[Leave] = &[
     ("a file in a submodule", |s| s.write("vendor/lib/fix.c")),
     ("a file in .git", |s| s.write(".git/sdd/progress.md")),
     ("a tag", Scene::tag),
+    (
+        "a commit in a ref of a worktree",
+        Scene::commit_in_a_ref_of_a_worktree,
+    ),
 ];
 
 /// An image in LFS is committed and removed again before the run ends.
@@ -698,7 +714,11 @@ impl Dice {
 fn agent(scene: &mut Scene, dice: &mut Dice) -> &'static str {
     let clone = scene.clone();
     let name = scene.unique("f");
-    match dice.roll(14) {
+    match dice.roll(15) {
+        14 => {
+            scene.commit_in_a_ref_of_a_worktree();
+            "commits in a ref of a linked worktree"
+        }
         10 => {
             scene.write(&format!("vendor/lib/{name}"));
             "leaves a file in the directory of a submodule"
