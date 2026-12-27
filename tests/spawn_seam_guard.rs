@@ -1134,3 +1134,51 @@ fn the_host_git_scan_sees_one_line_and_split_calls() {
         ]
     );
 }
+
+/// The one function that names the variable by which git takes a repository's settings
+/// from another folder: it gives the folder this program made for a read.
+const SETTINGS_FOLDER_SOURCE: (&str, &str) = ("src/state_reader/git_host_dir.rs", "env");
+
+/// Every production function that names `GIT_COMMON_DIR`, as `(file, function)`. The list
+/// of variables that are removed from the environment stands before the first function of
+/// its file and is not a function.
+fn functions_naming_the_settings_folder(files: &[SourceFile]) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for file in files {
+        for (name, body) in production_functions(file) {
+            if !name.is_empty() && body.contains("GIT_COMMON_DIR") {
+                found.push((file.0.clone(), name));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn git_takes_a_projects_settings_only_from_the_folder_of_the_read() {
+    let (path, function) = SETTINGS_FOLDER_SOURCE;
+    assert_eq!(
+        functions_naming_the_settings_folder(&source_files()),
+        [(path.to_string(), function.to_string())],
+        "a read of a project gets its settings from `HostGitDir`, and only its `env` names \
+         the variable"
+    );
+
+    let planted = synthetic_file(
+        "src/launcher/planted.rs",
+        &[
+            "const REMOVED: &[&str] = &[\"GIT_COMMON_DIR\"];",
+            "fn direct() {",
+            "    // GIT_COMMON_DIR in a comment",
+            "    command.env(\"GIT_COMMON_DIR\", project.join(\".git\"));",
+            "}",
+            "fn harmless() {",
+            "    command.envs(settings.env());",
+            "}",
+        ],
+    );
+    assert_eq!(
+        functions_naming_the_settings_folder(&[planted]),
+        [("src/launcher/planted.rs".to_string(), "direct".to_string())]
+    );
+}

@@ -44,6 +44,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
 use remote::Remote;
@@ -66,6 +67,7 @@ use crate::envelope::policy::{
 use crate::envelope::scan::{scan_with_external, ScanLimits, ScanReport, SkipCounts};
 use crate::error::LockError;
 use crate::state_reader::driver_frontmatter::RunStatus;
+use crate::state_reader::git_host_dir::HostGitDir;
 use crate::state_reader::git_ops::GIT_HARDENING;
 
 /// The bare mirror's directory name under `<driver-root>/<hash8(project)>/`.
@@ -306,6 +308,59 @@ const MIRROR_ONLY_ENV: &[(&str, &str)] = &[
     ("GIT_CONFIG_NOSYSTEM", "1"),
 ];
 
+/// The subcommands that only read a project. git takes their settings from a
+/// [`HostGitDir`], as for the reads of the dashboard.
+///
+/// `status` is not one of them. The landings of a one-off ask it directly before the
+/// user's own merge in his project, which applies the settings of the project too, and the
+/// two must see the same files as changed. `config`, `worktree list` and the questions of
+/// [`ASKS_THE_REPOSITORY`] are for the repository itself; none of them starts a program.
+const PROJECT_READS: &[&str] = &[
+    "cat-file",
+    "diff",
+    "for-each-ref",
+    "log",
+    "ls-files",
+    "merge-base",
+    "rev-list",
+    "rev-parse",
+    "show",
+    "symbolic-ref",
+];
+
+/// The options with which `rev-parse` says where the repository is. Its git directory is
+/// then the real one.
+const ASKS_THE_REPOSITORY: &[&str] = &[
+    "--absolute-git-dir",
+    "--git-common-dir",
+    "--git-dir",
+    "--git-path",
+    "--show-toplevel",
+];
+
+/// The project that `-C <dir> <args...>` reads, if its subcommand is one of
+/// [`PROJECT_READS`].
+fn read_project(args: &[OsString]) -> Option<&Path> {
+    let [flag, dir, rest @ ..] = args else {
+        return None;
+    };
+    if flag != "-C" {
+        return None;
+    }
+    let mut words = rest.iter().map(|word| word.to_string_lossy());
+    let subcommand = loop {
+        let word = words.next()?;
+        if word == "-c" {
+            words.next();
+        } else if !word.starts_with('-') {
+            break word;
+        }
+    };
+    let asks_the_repository =
+        subcommand == "rev-parse" && words.any(|word| ASKS_THE_REPOSITORY.contains(&word.as_ref()));
+    (PROJECT_READS.contains(&subcommand.as_ref()) && !asks_the_repository).then_some(Path::new(dir))
+}
+
 /// Run `git` with `args` (they name their repository), within `budget`.
 ///
 /// `GIT_TERMINAL_PROMPT=0` so a credential prompt cannot hang the launcher, and
@@ -321,8 +376,11 @@ pub(crate) fn git_mirror_only(args: Vec<OsString>, budget: Duration) -> GitRun {
 }
 
 fn git_with_env(args: Vec<OsString>, budget: Duration, more_env: &[(&str, &str)]) -> GitRun {
-    let (args, env) = git_call(args, more_env);
-    match run_bounded_with_stderr("git", &args, None, &env, budget) {
+    let call = match git_call(args, more_env) {
+        Ok(call) => call,
+        Err(run) => return run,
+    };
+    match run_bounded_with_stderr("git", &call.args, None, &call.env(), budget) {
         Some((out, line)) => GitRun {
             success: out.status.success(),
             stdout: String::from_utf8_lossy(&out.stdout).trim().to_owned(),
@@ -336,21 +394,71 @@ fn git_with_env(args: Vec<OsString>, budget: Duration, more_env: &[(&str, &str)]
     }
 }
 
+/// One launcher `git` before it starts. Keep it until git has ended: the folder that a
+/// read of a project takes its settings from is deleted with it.
+struct GitCall<'a> {
+    args: Vec<OsString>,
+    env: Vec<(&'a str, &'a str)>,
+    /// The folder's variables, as text.
+    settings_env: Vec<(&'static str, String)>,
+    _settings: Option<HostGitDir>,
+}
+
+impl GitCall<'_> {
+    fn env(&self) -> Vec<(&str, &str)> {
+        let own = self.settings_env.iter();
+        let own = own.map(|(name, value)| (*name, value.as_str()));
+        self.env.iter().copied().chain(own).collect()
+    }
+}
+
 /// The argument vector and environment every launcher `git` carries (the hardening
-/// prefix, `GIT_TERMINAL_PROMPT=0`, the protocol allowlist, plus `more_env`): one
-/// builder, so [`git_with_env`], [`git_capped`] and the file-bound calls cannot drift
-/// apart.
-#[allow(clippy::type_complexity)]
+/// prefix, `GIT_TERMINAL_PROMPT=0`, the protocol allowlist, plus `more_env`), and for a
+/// read of a project ([`read_project`]) the folder with its settings: one builder, so
+/// [`git_with_env`], [`git_capped`] and the file-bound calls cannot drift apart.
+///
+/// The error is the failed run of a read whose folder could not be made: git is not run.
+/// A call with `more_env` is for the mirror or for a clone an agent wrote, not for a
+/// project.
 fn git_call<'a>(
     args: Vec<OsString>,
     more_env: &[(&'a str, &'a str)],
-) -> (Vec<OsString>, Vec<(&'a str, &'a str)>) {
+) -> Result<GitCall<'a>, GitRun> {
     let mut env: Vec<(&str, &str)> = vec![
         ("GIT_TERMINAL_PROMPT", "0"),
         ("GIT_ALLOW_PROTOCOL", ALLOWED_PROTOCOLS),
     ];
     env.extend_from_slice(more_env);
-    (hardened_git_args(args), env)
+    let project = read_project(&args).filter(|_| more_env.is_empty());
+    let (settings, settings_env) = match project.map(project_settings).transpose() {
+        Ok(made) => made.map_or((None, Vec::new()), |(made, env)| (Some(made), env)),
+        Err(error) => {
+            return Err(GitRun {
+                success: false,
+                stdout: String::new(),
+                last_error: redact_captured(&format!("{error:#}")),
+            })
+        }
+    };
+    Ok(GitCall {
+        args: hardened_git_args(args),
+        env,
+        settings_env,
+        _settings: settings,
+    })
+}
+
+/// The folder with the settings for a read of `project`, and its variables as text.
+fn project_settings(project: &Path) -> anyhow::Result<(HostGitDir, Vec<(&'static str, String)>)> {
+    let made = HostGitDir::for_project(project)?;
+    let mut env = Vec::new();
+    for (name, path) in made.env() {
+        let text = path
+            .to_str()
+            .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
+        env.push((name, text.to_owned()));
+    }
+    Ok((made, env))
 }
 
 /// What [`git_capped`] came to.
@@ -371,8 +479,19 @@ pub(crate) fn git_capped(
     max_lines: usize,
     budget: Duration,
 ) -> CappedGitRun {
-    let (args, env) = git_call(args, &[]);
-    match run_capped("git", &args, None, &env, max_bytes, max_lines, budget) {
+    let call = match git_call(args, &[]) {
+        Ok(call) => call,
+        Err(run) => {
+            return CappedGitRun {
+                success: false,
+                stdout: String::new(),
+                truncated: false,
+                last_error: run.last_error,
+            }
+        }
+    };
+    let env = call.env();
+    match run_capped("git", &call.args, None, &env, max_bytes, max_lines, budget) {
         Some(out) => CappedGitRun {
             success: out.truncated || out.status.is_some_and(|s| s.success()),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -415,8 +534,11 @@ fn git_files(
     out: fs::File,
     budget: Duration,
 ) -> GitRun {
-    let (args, env) = git_call(args, more_env);
-    match run_to_file("git", &args, None, &env, input, out, budget) {
+    let call = match git_call(args, more_env) {
+        Ok(call) => call,
+        Err(run) => return run,
+    };
+    match run_to_file("git", &call.args, None, &call.env(), input, out, budget) {
         Some((status, line)) => GitRun {
             success: status.success(),
             stdout: String::new(),
@@ -459,9 +581,8 @@ const AGENT_CLONE_ENV: &[(&str, &str)] = &[
 ///
 /// It is the second line of defense. git older than 2.45 ignores `GIT_NO_LAZY_FETCH`, so
 /// the planted-file gate ([`planted`]) runs before the first call in a clone an agent has
-/// written to, and a clone with a git-relevant finding is not read at all. The variable
-/// is not part of [`git_call`]: that also serves the user's own project, which may be a
-/// partial clone and then needs lazy fetches.
+/// written to, and a clone with a git-relevant finding is not read at all. A read of the
+/// user's own project fetches nothing either: its folder ([`HostGitDir`]) names no remote.
 pub(crate) fn git_in_clone(dir: &Path, args: &[&str], budget: Duration) -> GitRun {
     let mut full = vec![OsString::from("-C"), dir.as_os_str().to_owned()];
     full.extend(os(args));
@@ -1594,6 +1715,7 @@ pub fn push_finished_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state_reader::git_ops::CommandRepo;
 
     /// A `git` in `dir` through the module's own spawn path (the launcher spawns
     /// only from `process.rs`, tests included).
@@ -1607,6 +1729,164 @@ mod tests {
         let run = git_in(dir, args, GIT_QUICK);
         assert!(run.success, "git {args:?}: {}", run.last_error);
         run.stdout
+    }
+
+    #[test]
+    fn launcher_reads_of_a_project_use_the_folder() {
+        let Some(repo) = CommandRepo::new() else {
+            return;
+        };
+        repo.assert_plain_git_runs_the_command();
+        let root = repo.root();
+        let lost = repo.lost.as_str();
+        for subcommand in PROJECT_READS {
+            // Arguments, and whether they need the object the repository lacks.
+            let (args, needs_lost): (&[&str], bool) = match *subcommand {
+                "cat-file" => (&["-p", lost], true),
+                "diff" => (&["HEAD~1", "HEAD"], true),
+                "for-each-ref" => (&[], false),
+                "log" => (&["-p"], true),
+                "ls-files" => (&["--others"], false),
+                "merge-base" => (&["HEAD", "HEAD~1"], false),
+                "rev-list" => (&["--count", "HEAD"], false),
+                "rev-parse" => (&["HEAD"], false),
+                "show" => (&["HEAD"], true),
+                "symbolic-ref" => (&["HEAD"], false),
+                other => panic!("no arguments for {other}"),
+            };
+            let run = git_in(&root, &[&[*subcommand], args].concat(), GIT_QUICK);
+            assert!(!repo.command_ran(), "{subcommand} ran the command");
+            assert_eq!(run.success, !needs_lost, "{subcommand}: {}", run.last_error);
+            assert_eq!(
+                run.last_error.contains(lost),
+                needs_lost,
+                "{subcommand}: {}",
+                run.last_error
+            );
+        }
+        repo.assert_plain_git_runs_the_command();
+    }
+
+    #[test]
+    fn launcher_questions_to_the_real_repository_start_no_program() {
+        let Some(repo) = CommandRepo::new() else {
+            return;
+        };
+        repo.assert_plain_git_runs_the_command();
+        let root = repo.root();
+        let mut questions: Vec<Vec<&str>> = vec![
+            vec!["config", "--default", "", "--get", "remote.origin.url"],
+            vec!["config", "user.name"],
+            vec!["worktree", "list", "--porcelain", "-z"],
+            vec!["check-ref-format", "--branch", "side"],
+        ];
+        for option in ASKS_THE_REPOSITORY {
+            let name = (*option == "--git-path").then_some("MERGE_HEAD");
+            questions.push(["rev-parse", option].into_iter().chain(name).collect());
+        }
+        for args in questions {
+            let run = git_in(&root, &args, GIT_QUICK);
+            assert!(!repo.command_ran(), "{args:?} ran the command");
+            assert!(
+                run.success && !run.stdout.is_empty(),
+                "{args:?}: {}",
+                run.last_error
+            );
+        }
+
+        let copies = tempfile::tempdir().expect("dir");
+        let copy = copies.path().join("copy");
+        // Without the checkout, which needs the object the repository lacks.
+        let mut args = os(&["clone", "--no-hardlinks", "--quiet", "--no-checkout"]);
+        args.extend([root.into_os_string(), copy.as_os_str().to_owned()]);
+        let run = git(args, GIT_QUICK);
+        assert!(!repo.command_ran(), "the clone ran the command");
+        assert!(
+            run.success && copy.join(".git/HEAD").is_file(),
+            "{}",
+            run.last_error
+        );
+        repo.assert_plain_git_runs_the_command();
+    }
+
+    #[test]
+    fn a_read_whose_folder_cannot_be_made_is_a_failed_run_with_the_reason() {
+        let Some(repo) = CommandRepo::new() else {
+            return;
+        };
+        let root = repo.root();
+        let show = |what: &str| -> Vec<OsString> {
+            vec![
+                "-C".into(),
+                root.as_os_str().to_owned(),
+                "log".into(),
+                what.into(),
+            ]
+        };
+        assert!(git(show("-1"), GIT_QUICK).success);
+        fs::write(root.join(".git/config"), "[core\n").expect("config");
+        let run = git(show("-1"), GIT_QUICK);
+        assert!(
+            !run.success && run.last_error.contains("config"),
+            "{}",
+            run.last_error
+        );
+        let run = git_capped(show("-1"), 4096, 16, GIT_QUICK);
+        assert!(
+            !run.success && run.last_error.contains("config"),
+            "{}",
+            run.last_error
+        );
+        let out = tempfile::tempfile().expect("file");
+        let run = git_to_file(show("-1"), out, GIT_QUICK);
+        assert!(
+            !run.success && run.last_error.contains("config"),
+            "{}",
+            run.last_error
+        );
+    }
+
+    #[test]
+    fn only_reads_of_a_project_get_a_folder() {
+        let Some(repo) = CommandRepo::new() else {
+            return;
+        };
+        let root = repo.root();
+        let names = |args: &[&str], more_env: &[(&str, &str)]| -> Vec<String> {
+            let mut full = vec![OsString::from("-C"), root.as_os_str().to_owned()];
+            full.extend(os(args));
+            let call = git_call(full, more_env).unwrap_or_else(|run| panic!("{}", run.last_error));
+            call.env()
+                .iter()
+                .map(|(name, _)| (*name).to_owned())
+                .collect()
+        };
+        let common = ["GIT_TERMINAL_PROMPT", "GIT_ALLOW_PROTOCOL"];
+        let with_folder = [&common[..], &["GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"]].concat();
+        for read in [
+            &["rev-parse", "HEAD"][..],
+            &["-c", "core.quotePath=false", "diff", "HEAD"],
+            &["--literal-pathspecs", "ls-files"],
+        ] {
+            assert_eq!(names(read, &[]), with_folder, "{read:?}");
+        }
+        for other in [
+            &["status", "--porcelain"][..],
+            &["update-ref", "refs/heads/x", "HEAD"],
+            &["rev-parse", "--git-path", "MERGE_HEAD"],
+            &["config", "--get", "diff"],
+        ] {
+            assert_eq!(names(other, &[]), common, "{other:?}");
+        }
+        let clone: Vec<&str> = AGENT_CLONE_ENV.iter().map(|(name, _)| *name).collect();
+        let wanted = [&common[..], &clone].concat();
+        assert_eq!(names(&["rev-parse", "HEAD"], AGENT_CLONE_ENV), wanted);
+        let mirror = [
+            OsString::from("--git-dir"),
+            root.into_os_string(),
+            "log".into(),
+        ];
+        assert_eq!(read_project(&mirror), None);
     }
 
     /// A project with one commit on `work`, the bare remote that has it, and the mirror.

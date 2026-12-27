@@ -45,6 +45,7 @@ use crate::bounded_output::{
     stdout_within, try_stdout_within_with_stderr, wait_until, BoundedFailure, BoundedOutput,
 };
 use crate::journal::redact::{redact, redact_value};
+use crate::state_reader::git_ops::GIT_REPO_ENV;
 
 /// A stream-json line longer than this is skipped when looking for the result, and is
 /// never copied into the capture file ([`pump_redacted`]). One constant for both
@@ -384,20 +385,6 @@ const STDERR_TAIL_BYTES: u64 = 4096;
 /// inside the read-back window (WR-05): a fixed note, never a fragment of the line.
 const OVERLONG_STDERR_NOTE: &str = "(the last stderr line was too long to keep and is not shown)";
 
-/// The `GIT_*` variables that would point a host `git` at a repository other than
-/// the one the argv names. Removed from every `git` this module starts: the push
-/// step names its repositories explicitly (`--git-dir`, `-C`), and an inherited
-/// `GIT_DIR` would silently override both.
-const GIT_REPO_ENV: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_NAMESPACE",
-];
-
 /// The last non-empty trimmed line of `tail`, the final bytes of a command's stderr.
 ///
 /// `window_cut` says the read-back window began inside the stream. Its first line
@@ -506,7 +493,8 @@ pub struct CappedOutput {
 }
 
 /// The one builder of the short host commands. The environment is inherited; `git` loses
-/// the repository-selecting [`GIT_REPO_ENV`], then every name in `remove_env` is
+/// the repository-selecting [`GIT_REPO_ENV`] (the push step names its repositories
+/// explicitly, with `--git-dir` or `-C`), then every name in `remove_env` is
 /// removed, then `extra_env` is set, so an entry there wins over a removal.
 fn host_command(
     program: &str,

@@ -489,7 +489,7 @@ pub fn scan_project_with_probe(
             let plan = waves::attribute_with(identity, description, branch_plan, None, None)
                 .or_else(|| {
                     let scope = base_sha
-                        .map(|base| worktrees::commit_subjects(project_root, wt, base))
+                        .and_then(|base| worktrees::commit_subjects(project_root, wt, base))
                         .and_then(|subjects| waves::commit_scope_plan_with(identity, &subjects));
                     waves::attribute_with(
                         identity,
