@@ -213,7 +213,9 @@ the popup), `e` opens its SUMMARY.md from the clone in `$EDITOR`, `m` merges it,
 pushes it, `D` discards it (a capital D: `d` is the merge diff now), `x` stops it
 (SIGTERM, then SIGKILL after 10 s), `X` kills it at once and `z` pauses it (a live run);
 each of those asks first, and a merge is refused while a landing of the same run is
-already in progress. The same three keys work in the run's summary and in both live
+already in progress. When a discard was refused because of processes that cannot be looked at, a
+second `D` on that run names each of them, and `y` then declares that none of them has anything
+to do with it. The same three keys work in the run's summary and in both live
 views (the run's and its resolver's); on a run that is not live but whose landing is
 running they act on the landing's conflict resolver instead, and the confirmation says
 so. When the state of a run could not be read, they say that instead of asking. `u` resumes a paused, stopped or killed run (it asks `b` to start from its branch

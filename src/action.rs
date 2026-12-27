@@ -475,6 +475,17 @@ pub enum Action {
         alias: String,
         run_id: Option<String>,
         command: crate::oneoff::OneoffCommand,
+        /// For a discard: the processes nobody can look at that have nothing to do with the
+        /// run, by the owner's word. Empty for every other command.
+        unrelated: Vec<String>,
+    },
+    /// A discard ended, sent before its [`Action::OneoffCommandDone`]: the processes nobody
+    /// can look at that it was refused for, empty when there were none. The next `D` on the
+    /// run asks about them.
+    OneoffDiscardRefused {
+        alias: String,
+        run_id: String,
+        unreadable: Vec<String>,
     },
     /// `u` then `b` or `M` (quick 261103-klf, C-01): continue a paused, stopped or killed
     /// run as a NEW run, from its branch or after merging the checkout's branch in.
@@ -625,6 +636,7 @@ impl Action {
             Self::OneoffRunRequested { .. } => "OneoffRunRequested",
             Self::OneoffRunStarted { .. } => "OneoffRunStarted",
             Self::OneoffCommandRequested { .. } => "OneoffCommandRequested",
+            Self::OneoffDiscardRefused { .. } => "OneoffDiscardRefused",
             Self::OneoffResumeRequested { .. } => "OneoffResumeRequested",
             Self::OneoffRecycled { .. } => "OneoffRecycled",
             Self::OneoffCommandDone { .. } => "OneoffCommandDone",
