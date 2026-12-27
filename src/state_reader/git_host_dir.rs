@@ -58,6 +58,21 @@ const FORMAT_KEYS: &[&str] = &[
     "extensions.refStorage",
 ];
 
+/// The extensions of a repository's format that a read can leave out: git gives the same
+/// answers without them.
+///
+/// `partialClone` names a remote. Without it an object that is not there is an error, and
+/// nothing is fetched. `worktreeConfig` is followed by [`ask_settings`].
+const EXTENSIONS_LEFT_OUT: &[&str] = &[
+    "noop",
+    "noop-v1",
+    "preciousObjects",
+    "partialClone",
+    "worktreeConfig",
+    "relativeWorktrees",
+    "submodulePathConfig",
+];
+
 /// The files git reads from the folder beside its configuration, copied where they exist.
 const COPIED_FILES: &[&str] = &["shallow", "info/exclude", "info/attributes", "info/grafts"];
 
@@ -76,6 +91,7 @@ impl HostGitDir {
     /// The folder for a read in the project at `project_root`. Without a repository there
     /// it is an empty one, and git says what is missing.
     pub(crate) fn for_project(project_root: &Path) -> anyhow::Result<HostGitDir> {
+        refuse_platform(cfg!(windows))?;
         match git_ops::git_dirs(project_root)? {
             Some(dirs) => Self::for_repository(project_root, &dirs),
             None => Self::with_settings(Arc::default()),
@@ -87,6 +103,7 @@ impl HostGitDir {
         project_root: &Path,
         dirs: &GitDirs,
     ) -> anyhow::Result<HostGitDir> {
+        refuse_platform(cfg!(windows))?;
         let mut made = Self::with_settings(settings_of(project_root, dirs)?)?;
         for name in COPIED_FILES {
             if let Some(bytes) = read_if_there(&dirs.common.join(name))? {
@@ -135,6 +152,15 @@ impl HostGitDir {
     pub(super) fn is_partial_clone(&self) -> bool {
         self.settings.is_partial_clone
     }
+}
+
+/// An error where this way of reading a project was not tested.
+fn refuse_platform(windows: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !windows,
+        "a project's git data is not read on Windows, because this has not been tested there"
+    );
+    Ok(())
 }
 
 fn write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -279,6 +305,12 @@ fn settings_from(entries: &[(String, Option<&[u8]>)]) -> anyhow::Result<Settings
                 && is_true(*value));
 
         let Some(key) = listed(COPIED_KEYS, key) else {
+            anyhow::ensure!(
+                !section.eq_ignore_ascii_case("extensions")
+                    || listed(EXTENSIONS_LEFT_OUT, name).is_some(),
+                "the repository uses the extension {name:?}, which gsd-meta-manager does not \
+                 know, so its git data is not read"
+            );
             continue;
         };
         if FORMAT_KEYS.contains(&key) {
@@ -370,6 +402,17 @@ mod tests {
     }
 
     #[test]
+    fn an_extension_that_is_not_known_is_an_error_that_names_it() {
+        for name in EXTENSIONS_LEFT_OUT {
+            let name = name.to_ascii_lowercase();
+            let config = config_from(format!("extensions.{name}\ntrue\0").as_bytes());
+            assert!(config.unwrap().is_empty(), "{name}");
+        }
+        let error = config_from(b"extensions.nosuch\ntrue\0").unwrap_err();
+        assert!(error.to_string().contains("nosuch"), "{error}");
+    }
+
+    #[test]
     fn filters_and_partial_clones_are_noticed() {
         let facts = |answer: &str| {
             let settings = settings_from(&entries(answer.as_bytes())).unwrap();
@@ -380,6 +423,13 @@ mod tests {
         assert_eq!(facts("extensions.partialclone\no\0"), (false, true));
         assert_eq!(facts("remote.O.x.promisor\0"), (false, true));
         assert_eq!(facts("remote.o.promisor\nfalse\0"), (false, false));
+    }
+
+    #[test]
+    fn projects_are_refused_on_windows_only() {
+        assert!(refuse_platform(false).is_ok());
+        let error = refuse_platform(true).unwrap_err().to_string();
+        assert!(error.contains("not read on Windows"), "{error}");
     }
 
     #[test]

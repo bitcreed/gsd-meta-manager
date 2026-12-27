@@ -439,6 +439,18 @@ agent() {
 }
 "#;
 
+/// What git says about a project, asked by us or by plain git.
+#[derive(Debug, PartialEq, Eq)]
+struct Answers {
+    /// Abbreviated commit and subject, newest first.
+    log: Vec<(String, String)>,
+    /// The lines of the stat of each commit of the log.
+    details: Vec<Vec<String>>,
+    changed: Vec<String>,
+    untracked: Vec<String>,
+    dirty: bool,
+}
+
 /// What plain git prints for `args` in `dir`.
 fn git_says(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -458,6 +470,71 @@ fn lines(text: &str) -> Vec<String> {
     lines.filter(|line| !line.is_empty()).collect()
 }
 
+const STAT: &[&str] = &[
+    "show",
+    "--root",
+    "-m",
+    "--first-parent",
+    "--stat",
+    "--format=",
+];
+
+impl Answers {
+    fn of_plain_git(project: &Path) -> Answers {
+        let born = common::git(project, &["rev-parse", "--verify", "-q", "HEAD"]);
+        let read = |args: &[&str]| match born {
+            true => lines(&git_says(project, args)),
+            false => Vec::new(),
+        };
+        let log: Vec<(String, String)> = read(&["log", "--topo-order", "--format=%h %s"])
+            .iter()
+            .map(|line| line.split_once(' ').unwrap())
+            .map(|(id, subject)| (id.to_owned(), subject.to_owned()))
+            .collect();
+        let detail = |(id, _): &(String, String)| {
+            // The last line is the sum of the others.
+            let mut stat = read(&[STAT, &[id.as_str()]].concat());
+            stat.pop();
+            stat
+        };
+        let status = git_says(project, &["status", "--porcelain"]);
+        let others = ["ls-files", "--others", "--exclude-standard"];
+        Answers {
+            details: log.iter().map(detail).collect(),
+            log,
+            changed: read(&["diff", "--stat", "HEAD"]),
+            untracked: lines(&git_says(project, &others)),
+            dirty: !status.is_empty(),
+        }
+    }
+
+    fn of_ours(project: &Path) -> Answers {
+        let raw = |text: &gsd_meta_manager::text::Untrusted| {
+            text.as_raw_for_logic_only().trim_end().to_owned()
+        };
+        let stat = working_tree_stat(project).expect("git can say");
+        block_on(async {
+            let log = load_git_log(project, false, 50).await.expect("the log");
+            let mut details = Vec::new();
+            for entry in &log {
+                let id = entry.hash.as_raw_for_logic_only();
+                let detail = load_commit_detail(project, id).await.expect("the detail");
+                details.push(detail.stat.file_stats.iter().map(raw).collect());
+            }
+            Answers {
+                log: log
+                    .iter()
+                    .map(|e| (raw(&e.hash), raw(&e.message)))
+                    .collect(),
+                details,
+                changed: stat.stat_lines,
+                untracked: stat.untracked,
+                dirty: is_dirty(project).expect("git can say"),
+            }
+        })
+    }
+}
+
 /// Commits ahead and changed files of the agent worktree at `worktree`, by plain git.
 fn plain_counts(project: &Path, worktree: &Path) -> (Option<u32>, Option<u32>) {
     let base = git_says(project, &["rev-parse", "HEAD"]);
@@ -473,6 +550,239 @@ fn scanned_counts(project: &Path) -> (Option<u32>, Option<u32>) {
     assert_eq!(scan.rows.len(), 1, "{:?}", scan.rows);
     (scan.rows[0].commits_ahead, scan.rows[0].dirty)
 }
+
+/// One layout: its name, how it is made in the project's folder, and which counts of its
+/// agent worktree are read.
+type Layout = (&'static str, &'static str, Counts);
+
+/// Whether the commits ahead and the changed files are known.
+type Counts = (bool, bool);
+const BOTH_COUNTS: Counts = (true, true);
+
+const LAYOUTS: &[Layout] = &[
+    ("plain", "new; commits; agent; changes", BOTH_COUNTS),
+    (
+        "packed refs",
+        "new; commits; agent; changes; git gc -q; git pack-refs --all",
+        BOTH_COUNTS,
+    ),
+    (
+        "a commit-graph",
+        "new; commits; agent; changes; git commit-graph write --reachable",
+        BOTH_COUNTS,
+    ),
+    (
+        "a split index",
+        "new; commits; agent; changes; git update-index --split-index",
+        BOTH_COUNTS,
+    ),
+    (
+        "a separate git directory",
+        "new --separate-git-dir=../store; commits; agent; changes",
+        BOTH_COUNTS,
+    ),
+    (
+        "a repository with a submodule",
+        r#"new; commits; agent
+        (mkdir ../lib; cd ../lib; new; commits)
+        git -c protocol.file.allow=always submodule --quiet add ../lib sub 2>/dev/null
+        git commit -q -m sub; changes"#,
+        BOTH_COUNTS,
+    ),
+    (
+        "a submodule",
+        r#"(mkdir ../lib ../super; cd ../lib; new; commits)
+        cd ../super; new; commits
+        git -c protocol.file.allow=always submodule --quiet add ../lib sub 2>/dev/null
+        rmdir ../project; ln -s super/sub ../project; cd ../project; agent; changes"#,
+        BOTH_COUNTS,
+    ),
+    (
+        "relative alternates",
+        r#"(mkdir ../lib; cd ../lib; new; commits)
+        git clone -q -s ../lib .; echo ../../../lib/.git/objects > .git/objects/info/alternates
+        agent; changes"#,
+        BOTH_COUNTS,
+    ),
+    (
+        "a shallow clone",
+        r#"(mkdir ../lib; cd ../lib; new; commits)
+        git clone -q --depth 2 "file://$(cd ../lib; pwd)" .; agent; changes"#,
+        BOTH_COUNTS,
+    ),
+    // The commits ahead are counted from the main worktree, and a bare repository has none.
+    (
+        "a worktree of a bare repository",
+        r#"(mkdir ../lib; cd ../lib; new; commits; git checkout -q --detach)
+        git clone -q --bare ../lib ../bare; git -C ../bare worktree add -q "$PWD" main
+        agent; changes"#,
+        (false, true),
+    ),
+    (
+        "a linked worktree",
+        r#"(mkdir ../lib; cd ../lib; new; commits; git checkout -q --detach
+        git worktree add -q ../project main); agent; changes"#,
+        BOTH_COUNTS,
+    ),
+    (
+        "replaced commits",
+        r#"new; commits; agent; changes
+        git replace HEAD~1 "$(git commit-tree -m other -p HEAD~2 'HEAD~1^{tree}')""#,
+        BOTH_COUNTS,
+    ),
+    // git keeps the patterns in a configuration of the worktree, and an agent worktree is
+    // read only where it can have none.
+    (
+        "a sparse checkout",
+        "new; commits; mkdir more; echo m > more/m; git add more; git commit -q -m more
+        git sparse-checkout set --cone dir; agent; changes",
+        (false, false),
+    ),
+    (
+        "a sparse index",
+        "new; commits; mkdir more; echo m > more/m; git add more; git commit -q -m more
+        git sparse-checkout set --cone --sparse-index dir; agent; changes",
+        (false, false),
+    ),
+    (
+        "sha256",
+        "new --object-format=sha256; commits; agent; changes",
+        BOTH_COUNTS,
+    ),
+    (
+        "reftable",
+        "new --ref-format=reftable; commits; agent; changes",
+        BOTH_COUNTS,
+    ),
+    (
+        "reftable with sha256",
+        "new --ref-format=reftable --object-format=sha256; commits; agent; changes",
+        BOTH_COUNTS,
+    ),
+    (
+        "a linked worktree of a reftable repository",
+        r#"(mkdir ../lib; cd ../lib; new --ref-format=reftable; commits
+        git checkout -q --detach; git worktree add -q ../project main); agent; changes"#,
+        BOTH_COUNTS,
+    ),
+    (
+        "a path through a symlink",
+        "mkdir ../real; rmdir ../project; ln -s real ../project; cd ../project
+        new; commits; agent; changes",
+        BOTH_COUNTS,
+    ),
+];
+
+#[test]
+fn reads_give_gits_own_answers_in_every_layout() {
+    let name = "reads_give_gits_own_answers_in_every_layout";
+    let Some(folder) = in_an_environment_of_its_own(name) else {
+        return;
+    };
+    let tools = Tools::new(&folder);
+    let mut not_made = Vec::new();
+    for (number, (name, code, counts)) in LAYOUTS.iter().enumerate() {
+        let project = folder.join(format!("layout-{number}/project"));
+        std::fs::create_dir_all(&project).unwrap();
+        let code = format!("{LAYOUT_FUNCTIONS}\n{code}");
+        if !shell(&["env".to_owned()], &project, &tools, &code) {
+            println!("this git cannot make the layout: {name}");
+            not_made.push(*name);
+            continue;
+        }
+        let plain = Answers::of_plain_git(&project);
+        assert!(plain.log.len() >= 2 && plain.dirty, "{name}: {plain:?}");
+        assert!(
+            !plain.changed.is_empty() && !plain.untracked.is_empty(),
+            "{name}"
+        );
+        assert_eq!(Answers::of_ours(&project), plain, "{name}");
+
+        let of_worktree = plain_counts(&project, &project.join(WORKTREE));
+        assert_eq!(of_worktree, (Some(1), Some(3)), "{name}");
+        let (ahead, changed) = of_worktree;
+        let wanted = (ahead.filter(|_| counts.0), changed.filter(|_| counts.1));
+        assert_eq!(scanned_counts(&project), wanted, "{name}");
+    }
+    assert!(
+        !not_made.contains(&"sha256"),
+        "every supported git makes it"
+    );
+}
+
+#[test]
+fn a_branch_without_a_commit_and_a_subfolder_are_read() {
+    let name = "a_branch_without_a_commit_and_a_subfolder_are_read";
+    let Some(folder) = in_an_environment_of_its_own(name) else {
+        return;
+    };
+    let tools = Tools::new(&folder);
+    let unborn = folder.join("unborn");
+    prepare(&unborn, &tools, "git init -q; echo new > untracked.txt");
+    let ours = Answers::of_ours(&unborn);
+    assert_eq!(ours, Answers::of_plain_git(&unborn));
+    assert_eq!(ours.untracked, ["untracked.txt"]);
+
+    let code = format!("{LAYOUT_FUNCTIONS}\nnew; commits; changes; echo new > dir/new.txt");
+    prepare(&folder.join("top"), &tools, &code);
+    let sub = folder.join("top/dir");
+    let ours = Answers::of_ours(&sub);
+    assert_eq!(ours, Answers::of_plain_git(&sub));
+    assert_eq!(ours.untracked, ["new.txt"]);
+}
+
+/// A key of the project's configuration that changes an answer here: its name, how the
+/// project is made, and the value.
+const KEYS: &[(&str, &str, &str)] = &[
+    ("core.fileMode", "chmod +x a.txt", "false"),
+    ("core.symlinks", "rm link; printf a.txt > link", "false"),
+    ("core.autocrlf", r"printf 'one\r\ntwo\r\n' > a.txt", "true"),
+    ("core.quotePath", "", "false"),
+    (
+        "core.excludesFile",
+        "echo new > b.txt; echo b.txt > ../list",
+        "../list",
+    ),
+    (
+        "core.attributesFile",
+        "echo more >> a.txt; echo '*.txt -diff' > ../list",
+        "../list",
+    ),
+    ("core.abbrev", "", "13"),
+    ("status.showUntrackedFiles", "echo new > b.txt", "no"),
+    ("diff.renames", "", "false"),
+];
+
+#[test]
+fn a_copied_key_gives_gits_own_answer() {
+    let Some(folder) = in_an_environment_of_its_own("a_copied_key_gives_gits_own_answer") else {
+        return;
+    };
+    let tools = Tools::new(&folder);
+    for (number, (key, code, value)) in KEYS.iter().enumerate() {
+        let project = folder.join(format!("key-{number}/project"));
+        let made = format!(
+            "git init -q; printf 'one\ntwo\n' > a.txt; ln -s a.txt link; seq 1 40 > ü.txt
+             git add .; git commit -q -m one; git mv ü.txt ö.txt; git commit -q -m two
+             {code}"
+        );
+        prepare(&project, &tools, &made);
+        let without = Answers::of_ours(&project);
+        // git reads a relative path from the folder it runs in.
+        let value = match value.strip_prefix("../") {
+            Some(name) => project.parent().unwrap().join(name).display().to_string(),
+            None => (*value).to_owned(),
+        };
+        git_says(&project, &["config", key, &value]);
+        let with = Answers::of_ours(&project);
+        assert_eq!(with, Answers::of_plain_git(&project), "{key}");
+        assert_ne!(with, without, "{key} changes no answer here");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What cannot be answered
+// ---------------------------------------------------------------------------
 
 /// The names below `folder`, sorted.
 fn files_below(folder: &Path) -> Vec<PathBuf> {
@@ -597,4 +907,72 @@ fn a_filter_of_the_project_makes_the_change_count_unknown() {
         working_tree_stat(&project).unwrap().stat_lines,
         Vec::<String>::new()
     );
+}
+
+#[test]
+fn a_repository_that_is_not_read_is_an_error_with_the_reason() {
+    let name = "a_repository_that_is_not_read_is_an_error_with_the_reason";
+    let Some(folder) = in_an_environment_of_its_own(name) else {
+        return;
+    };
+    let tools = Tools::new(&folder);
+    let rows = [
+        ("an unchanged repository", ":", ""),
+        (
+            "an extension git does not know",
+            "git config core.repositoryFormatVersion 1
+            git config extensions.nosuch x",
+            "nosuch",
+        ),
+        (
+            "an extension git leaves to us",
+            "git config extensions.nosuch x",
+            "nosuch",
+        ),
+        ("no config file", "rm .git/config", ".git/config"),
+        (
+            "a config that is no configuration",
+            "echo '[core' > .git/config",
+            "config",
+        ),
+        (
+            "a config that is a folder",
+            "rm .git/config; mkdir .git/config",
+            ".git/config",
+        ),
+        (
+            "a list of excluded files that is a pipe",
+            "rm -f .git/info/exclude
+            mkfifo .git/info/exclude",
+            "info/exclude: not a regular file",
+        ),
+        (
+            "a `.git` file that names nothing",
+            "mv .git store; echo nothing > .git",
+            ".git",
+        ),
+    ];
+    for (number, (name, code, reason)) in rows.iter().enumerate() {
+        let project = folder.join(format!("{number}/project"));
+        prepare(
+            &project,
+            &tools,
+            &format!("{LAYOUT_FUNCTIONS}\nnew; commits; agent\n{code}"),
+        );
+        let log = block_on(load_git_log(&project, false, 50));
+        let scan = scan_project_with(&project, &[], SystemTime::now());
+        let counted = |row: &gsd_meta_manager::agents::AgentRow| {
+            row.commits_ahead.is_some() || row.dirty.is_some()
+        };
+        if reason.is_empty() {
+            assert_eq!(log.expect(name).len(), 4, "{name}");
+            assert!(scan.rows.iter().any(counted), "{name}: {:?}", scan.rows);
+            continue;
+        }
+        let error = log.expect_err(name).to_string();
+        assert!(error.contains(reason), "{name}: {error}");
+        assert!(!scan.rows.iter().any(counted), "{name}: {:?}", scan.rows);
+        assert_eq!(is_dirty(&project), None, "{name}");
+        assert_eq!(working_tree_stat(&project), None, "{name}");
+    }
 }
