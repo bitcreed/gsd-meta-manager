@@ -721,7 +721,7 @@ impl IdentityContext {
                 .collect();
             roots.sort();
             for (name, path) in roots {
-                let found = read_markers(&path);
+                let found = read_markers(&super::disk_status::archive_phases_root(&path, &name));
                 if !found.is_empty() {
                     ctx.archive_markers.insert(name, found);
                 }

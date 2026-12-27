@@ -3052,15 +3052,17 @@ mod tests {
     }
 
     #[test]
-    fn the_default_convention_reads_a_milestone_prefixed_tree_as_before() {
+    fn the_default_convention_reads_a_milestone_prefixed_tree_as_phase_numbers() {
         let td = mp_tree(None);
         let state = parse_project_state(&td.path().join(".planning"));
         let numbers: Vec<&str> = state.phases.iter().map(|p| p.number.as_str()).collect();
         assert_eq!(numbers, ["3"]);
-        // The legacy candidate-prefix rule lends phase 3 a `03-*` directory.
+        // Both `03-*` directories claim phase 3, so it has neither; gsd-core refuses
+        // the number as well.
+        let three = &state.phase_disk_statuses["3"];
         assert_eq!(
-            state.phase_disk_statuses["3"].status,
-            disk_status::DiskStatus::Planned
+            (three.status, three.ambiguous_dirs),
+            (disk_status::DiskStatus::NoDirectory, 2)
         );
     }
 

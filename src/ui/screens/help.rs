@@ -316,7 +316,7 @@ fn work_state_legend() -> Vec<(String, String)> {
         ),
         (
             format!("{WAVES_GLYPH_BLOCKED} blocked"),
-            "waits on a halted plan upstream through depends_on".to_string(),
+            "waits on a halted plan (depends_on), or its SUMMARY says status: blocked".to_string(),
         ),
         (
             "@a0973c1".to_string(),
@@ -1910,7 +1910,7 @@ mod tests {
                 ),
                 (
                     format!("{WAVES_GLYPH_BLOCKED} blocked"),
-                    "waits on a halted plan upstream through depends_on".to_string(),
+                    "waits on a halted plan (depends_on), or its SUMMARY says status: blocked".to_string(),
                 ),
                 (
                     "@a0973c1".to_string(),
