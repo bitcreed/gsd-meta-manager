@@ -182,16 +182,29 @@ fn a_quick_summary_is_flagged_until_main_holds_it() {
     assert_eq!(scan1.unmerged.len(), 1, "{:?}", scan1.unmerged);
     assert_eq!(
         scan1.unmerged[0].key,
-        UnmergedKey::Quick("260929-abc".to_string())
+        UnmergedKey::Quick("260929-abc-slug".to_string())
     );
 
+    // Two sessions can draw one id: main's own task of that id clears nothing.
     put(
         &root,
         ".planning/quick/260929-abc-other-slug/260929-abc-SUMMARY.md",
         "summary\n",
         true,
     );
-    assert!(scan(&root).unmerged.is_empty());
+    let scan2 = scan(&root);
+    assert_eq!(scan2.unmerged.len(), 1, "{:?}", scan2.unmerged);
+
+    put(
+        &root,
+        ".planning/milestones/v1.0-quick/260929-abc-slug/260929-abc-SUMMARY.md",
+        "summary\n",
+        true,
+    );
+    assert!(
+        scan(&root).unmerged.is_empty(),
+        "archived under the same name"
+    );
 }
 
 #[test]
