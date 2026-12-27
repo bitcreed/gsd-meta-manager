@@ -435,6 +435,7 @@ src/
 │   ├── config_json.rs       Parse `.planning/config.json` (GSD project config)
 │   ├── config_set.rs        Plan the gsd-tools `config-set` calls for a Config-tab save
 │   ├── config_write.rs, config_secrets.rs, gsd_install.rs
+│   ├── git_host_dir.rs      The folder a git read takes its settings from
 │   └── git_ops.rs           Shell out to git for history, diffs and worktree facts
 ├── launcher/                sandboxed driver launcher: run, sandbox, egress/, auth, push, stop, ...
 ├── driverctl/               run store, socket server, LOG grammar, counters, stop guard
@@ -472,6 +473,19 @@ keeps each layer independently testable. `lib.rs` exposes every module publicly 
 integration test suite under `tests/` can drive the same code paths the binary uses. Source-walking
 guard tests (`async_blocking_guard`, `ui_thread_blocking_guard`, `late_answer_guard`, `spawn_seam_guard`, `oneoff_runtime_seam_guard`,
 `agents_scan`) enforce the architectural boundaries above mechanically.
+
+**Git reads use the settings of the user and of the program.** For each read of a project or of
+one of its worktrees, `git_host_dir.rs` makes a folder in the temporary directory and names it in
+`GIT_COMMON_DIR`; it is deleted when git has ended. Its configuration holds only the project's keys
+that are on the list `COPIED_KEYS`: plain data that an answer depends on, such as the object format,
+`core.fileMode` or `core.excludesFile`. Beside it are copies of `shallow` and of `info/exclude`,
+`info/attributes` and `info/grafts`. HEAD, the index, the refs and the objects are the project's own.
+The launcher and the one-offs read a project the same way (`PROJECT_READS` in `launcher/push.rs`).
+Four commands ask the repository itself: `worktree list`, `rev-parse` for its directories, `config`
+and `remote`. None of them starts a program, and `git_ops.rs` lists its questions in one closed enum.
+A read that gets no folder does not run git: an unknown repository extension, an unreadable file in
+the git directory and any project on Windows give an error in the Git tab and `?` as a count. The
+steps that land a one-off are the user's own git in his project, with the project's settings.
 
 ## Concurrency Model
 

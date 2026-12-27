@@ -271,6 +271,16 @@ own git directory and the worktree has no git configuration of its own (`config.
 reads only in a repository that sets `extensions.worktreeConfig`). Otherwise its commit and change
 counts show `?`.
 
+The dashboard's git reads use your git settings, those of the program, and a fixed list of
+plain-data keys of the project's configuration. Two things follow:
+
+- A filter that only the project's own configuration defines (`filter.<name>.*`, as
+  `git lfs install --local` writes it) is not run, so the change count is `~?`. Define the filter in
+  your own configuration instead (`git config --global`, `git lfs install`), and remove it from the
+  project's, to get the count.
+- Nothing is fetched. In a partial clone, a commit whose objects are not there is an error in the Git
+  tab. `git show <commit>` in a shell fetches them.
+
 **Large checkouts.** The walk of the checkout visits at most 1,000,000 directory entries, and the walk of
 its git directories has a budget of its own of the same size. What exceeds one of them is scanned only
 in part. That is reported as `scan-truncated` and parks
