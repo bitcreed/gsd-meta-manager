@@ -14,13 +14,14 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File, FileType};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
-use super::ConfigKey;
+use super::{is_absence, ConfigKey};
 
 /// The two layouts of a git directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +38,8 @@ pub(crate) enum Kind {
 enum Content {
     /// It is only shown or stored, or git checks it itself.
     Any,
+    /// The same, in a file without an execute bit.
+    NotExecutable,
     Empty,
     /// One line: `ref: refs/<name>` or an id.
     Ref,
@@ -220,13 +223,13 @@ const PLAIN: &[Row] = &[
     file("lfs/objects/<2hex>/<2hex>/<64hex>", R, Content::Any),
     folder("lfs/tmp", R),
     folder("lfs/tmp/**", R),
-    file("lfs/tmp/**", R, Content::Any),
+    file("lfs/tmp/**", R, Content::NotExecutable),
     folder("lfs/incomplete", R),
     folder("lfs/incomplete/**", R),
-    file("lfs/incomplete/**", R, Content::Any),
+    file("lfs/incomplete/**", R, Content::NotExecutable),
     folder("lfs/cache", R),
     folder("lfs/cache/**", R),
-    file("lfs/cache/**", R, Content::Any),
+    file("lfs/cache/**", R, Content::NotExecutable),
     folder("lfs/logs", R),
     file("lfs/logs/<name>.log", R, Content::Any),
     file("lfs/lockcache.db", R, Content::Any),
@@ -254,7 +257,7 @@ const MAX_WHOLE: u64 = 1024 * 1024;
 /// Whether the entry at `inside` of the git directory `git_dir` is plain data.
 ///
 /// No link is followed, neither the entry nor a folder above it in the git directory. An
-/// entry of a git directory further down (a submodule's, a worktree's) belongs to that one
+/// entry of a git directory further down, whatever its name and place, belongs to that one
 /// and is judged with its path and kind.
 pub(crate) fn is_plain(git_dir: &Path, kind: Kind, inside: &Path) -> bool {
     let mut path = git_dir.to_path_buf();
@@ -262,21 +265,18 @@ pub(crate) fn is_plain(git_dir: &Path, kind: Kind, inside: &Path) -> bool {
     if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
         return false;
     }
-    let mut depth = 0;
-    let below_modules = inside.starts_with("modules");
     while let Some(part) = parts.next() {
         let Component::Normal(name) = part else {
             return false;
         };
         path.push(name);
-        depth += 1;
         let Ok(meta) = fs::symlink_metadata(&path) else {
             return false;
         };
         if parts.peek().is_none() {
             return is_plain_entry(kind, inside, meta.file_type(), &path);
         }
-        if !meta.is_dir() || (below_modules && depth > 1 && is_git_directory(&path)) {
+        if !meta.is_dir() || is_git_directory(&path).unwrap_or(true) {
             return false;
         }
     }
@@ -301,7 +301,8 @@ pub(super) fn is_plain_entry(kind: Kind, inside: &Path, is: FileType, path: &Pat
         .filter(is_file_row)
         .filter(|row| fits(row, &names))
         .any(|row| matches!(row.what, What::File(content) if is_sound(content, path)));
-    // git writes a lock and renames it, and never reads one.
+    // git writes a lock and renames it, and never reads one. A row that asks for the execute
+    // bit takes any name, so it has judged such a file already.
     let is_lock = || {
         let (last, above) = names.split_last()?;
         let mut locked = above.to_vec();
@@ -309,19 +310,54 @@ pub(super) fn is_plain_entry(kind: Kind, inside: &Path, is: FileType, path: &Pat
         PLAIN
             .iter()
             .filter(is_file_row)
+            .filter(|row| row.what != What::File(Content::NotExecutable))
             .any(|row| fits(&row, &locked))
             .then_some(())
     };
     listed || is_lock().is_some()
 }
 
-/// Whether `path` has the layout by which git takes a directory for a git directory: a
-/// HEAD, and `objects` and `refs` in it or in the directory a `commondir` names.
-pub(crate) fn is_git_directory(path: &Path) -> bool {
-    let is_dir = |name: &str| fs::metadata(path.join(name)).is_ok_and(|meta| meta.is_dir());
-    let is_other =
-        |name: &str| fs::symlink_metadata(path.join(name)).is_ok_and(|meta| !meta.is_dir());
-    is_other("HEAD") && (is_other("commondir") || (is_dir("objects") && is_dir("refs")))
+/// Whether git takes the directory `path` for a git directory. This is the only place that
+/// decides it, and neither the name of the directory nor its place counts.
+///
+/// It has a `HEAD` that is no folder, and `objects` and `refs` that git may enter, in it or
+/// in the directory a `commondir` names. git also reads what `HEAD` and `commondir` say;
+/// both are one write away from saying it, so that is not asked. The names are looked up and
+/// not compared with a listing, so a file system that ignores case answers as it answers
+/// git. For an ordinary folder `HEAD` is the only one that is looked up.
+///
+/// An error when one of them cannot be looked at: nobody can say then.
+pub(crate) fn is_git_directory(path: &Path) -> io::Result<bool> {
+    let asked = |found: io::Result<fs::Metadata>, test: fn(&fs::Metadata) -> bool| match found {
+        Ok(meta) => Ok(test(&meta)),
+        Err(e) if is_absence(&e) => Ok(false),
+        Err(e) => Err(e),
+    };
+    let is_no_folder =
+        |name: &str| asked(fs::symlink_metadata(path.join(name)), |meta| !meta.is_dir());
+    let may_be_entered = |name: &str| {
+        asked(fs::metadata(path.join(name)), |meta| {
+            meta.is_dir() || is_executable(meta)
+        })
+    };
+    Ok(is_no_folder("HEAD")?
+        && (is_no_folder("commondir")? || (may_be_entered("objects")? && may_be_entered("refs")?)))
+}
+
+fn is_executable(meta: &fs::Metadata) -> bool {
+    meta.permissions().mode() & 0o111 != 0
+}
+
+/// Whether a git directory has a place for an entry with this name directly in it: one on the
+/// list, or one that is judged in relation to the project. Names that differ only in case
+/// count as one, as on some file systems.
+pub(super) fn has_a_place(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["config", "config.worktree", "commondir", "gitdir"].contains(&&*name)
+        || PLAIN.iter().any(|row| {
+            let first = row.place.split('/').next().unwrap_or(row.place);
+            name_fits(&first.to_ascii_lowercase(), name.as_bytes())
+        })
 }
 
 // ---------------------------------------------------------------- names
@@ -429,6 +465,9 @@ fn is_table(name: &[u8]) -> bool {
 fn is_sound(content: Content, path: &Path) -> bool {
     match content {
         Content::Any => true,
+        Content::NotExecutable => {
+            fs::symlink_metadata(path).is_ok_and(|meta| !is_executable(&meta))
+        }
         Content::Empty => fs::symlink_metadata(path).is_ok_and(|meta| meta.len() == 0),
         Content::IdAndTab => starts(path, |text| {
             text.is_empty() || id_at_start(text).is_some_and(|rest| rest.starts_with(b"\t"))
@@ -1112,6 +1151,217 @@ pub(super) mod tests {
         }
         for other in ["ext::x", "fd::3", "a+b::x", "::x", "-x", "ex\"t::\"x"] {
             assert!(!is_ordinary_address(other), "{other}");
+        }
+    }
+
+    /// The answer of git itself, for a folder in which it is started.
+    fn git_takes_it_for_one(path: &Path) -> bool {
+        let args = [
+            "-C",
+            &path.to_string_lossy(),
+            "rev-parse",
+            "--absolute-git-dir",
+        ];
+        let args = args.iter().map(Into::into).collect();
+        let budget = std::time::Duration::from_secs(60);
+        let run = crate::launcher::push::git_mirror_only(args, budget);
+        run.success && Path::new(&run.stdout) == fs::canonicalize(path).expect("canonical")
+    }
+
+    #[test]
+    fn the_layout_is_the_one_git_goes_by() {
+        type Make = fn(&Path);
+        const HEAD: &str = "ref: refs/heads/main\n";
+        fn all(p: &Path) {
+            put(p, "HEAD", Some(HEAD));
+            put(p, "objects", None);
+            put(p, "refs", None);
+        }
+        fn file_as_objects(p: &Path, mode: u32) {
+            put(p, "HEAD", Some(HEAD));
+            put(p, "refs", None);
+            put(p, "objects", Some(""));
+            fs::set_permissions(p.join("objects"), fs::Permissions::from_mode(mode)).expect("mode");
+        }
+        fn link(target: &str, at: &Path) {
+            std::os::unix::fs::symlink(target, at).expect("link");
+        }
+        // The answer here, and that of git.
+        let layouts: [(&str, Make, bool, bool); 14] = [
+            ("nothing", |_| {}, false, false),
+            ("all three", all, true, true),
+            (
+                "no HEAD",
+                |p| {
+                    put(p, "objects", None);
+                    put(p, "refs", None);
+                },
+                false,
+                false,
+            ),
+            (
+                "no refs",
+                |p| {
+                    put(p, "HEAD", Some(HEAD));
+                    put(p, "objects", None);
+                },
+                false,
+                false,
+            ),
+            (
+                "a folder as HEAD",
+                |p| {
+                    all(p);
+                    fs::remove_file(p.join("HEAD")).expect("remove");
+                    put(p, "HEAD", None);
+                },
+                false,
+                false,
+            ),
+            (
+                "a link as HEAD",
+                |p| {
+                    all(p);
+                    fs::remove_file(p.join("HEAD")).expect("remove");
+                    link("refs/heads/gone", &p.join("HEAD"));
+                },
+                true,
+                true,
+            ),
+            (
+                "a link as objects",
+                |p| {
+                    all(p);
+                    fs::rename(p.join("objects"), p.join("elsewhere")).expect("move");
+                    link("elsewhere", &p.join("objects"));
+                },
+                true,
+                true,
+            ),
+            (
+                "a link to nothing as objects",
+                |p| {
+                    all(p);
+                    fs::remove_dir(p.join("objects")).expect("remove");
+                    link("elsewhere", &p.join("objects"));
+                },
+                false,
+                false,
+            ),
+            (
+                "an executable as objects",
+                |p| file_as_objects(p, 0o755),
+                true,
+                true,
+            ),
+            (
+                "a file as objects",
+                |p| file_as_objects(p, 0o644),
+                false,
+                false,
+            ),
+            (
+                "a commondir",
+                |p| {
+                    put(p, "HEAD", Some(HEAD));
+                    put(p, "commondir", Some("elsewhere\n"));
+                    put(p, "elsewhere/objects", None);
+                    put(p, "elsewhere/refs", None);
+                },
+                true,
+                true,
+            ),
+            // What the files say is not asked, so here the answer is the wider one.
+            (
+                "a commondir that leads nowhere",
+                |p| {
+                    put(p, "HEAD", Some(HEAD));
+                    put(p, "commondir", Some("elsewhere\n"));
+                },
+                true,
+                false,
+            ),
+            (
+                "an empty HEAD",
+                |p| {
+                    all(p);
+                    put(p, "HEAD", Some(""));
+                },
+                true,
+                false,
+            ),
+            (
+                "a link to elsewhere as HEAD",
+                |p| {
+                    all(p);
+                    fs::remove_file(p.join("HEAD")).expect("remove");
+                    link("elsewhere", &p.join("HEAD"));
+                },
+                true,
+                false,
+            ),
+        ];
+        for (what, make, here, of_git) in layouts {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("x");
+            fs::create_dir(&path).expect("folder");
+            make(&path);
+            assert_eq!(is_git_directory(&path).ok(), Some(here), "{what}");
+            assert_eq!(git_takes_it_for_one(&path), of_git, "{what}: git");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_asked_is_an_error() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("x");
+        fs::create_dir(&path).expect("folder");
+        std::os::unix::fs::symlink("HEAD", path.join("objects")).expect("link");
+        std::os::unix::fs::symlink("objects", path.join("HEAD")).expect("link");
+        assert!(
+            is_git_directory(&path).is_err(),
+            "links that lead in a circle"
+        );
+    }
+
+    #[test]
+    fn an_entry_of_a_repository_further_down_is_not_judged_by_the_folders_above_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let p = dir.path();
+        for at in ["lfs/tmp/x", "modules/x", "refs/heads/x"] {
+            put(p, &format!("{at}/HEAD"), Some("ref: refs/heads/main\n"));
+            put(p, &format!("{at}/refs/heads/a"), Some(&format!("{ID}\n")));
+            put(p, &format!("{at}/objects"), None);
+            let judged = |inside: &str| is_plain(p, Kind::Repository, Path::new(inside));
+            assert!(!judged(&format!("{at}/refs/heads/a")), "{at}");
+            assert!(judged(at), "{at}: the folder itself");
+        }
+    }
+
+    #[test]
+    fn a_name_has_a_place_in_a_git_directory_whatever_its_case() {
+        for name in [
+            "HEAD",
+            "head",
+            "hooks",
+            "Hooks",
+            "config",
+            "CONFIG",
+            "modules",
+            "commondir",
+        ] {
+            assert!(has_a_place(name), "{name}");
+        }
+        for name in [
+            "",
+            "src",
+            "HEAD2",
+            "README.md",
+            ".git",
+            "config.toml",
+            "tests",
+        ] {
+            assert!(!has_a_place(name), "{name}");
         }
     }
 }

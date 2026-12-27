@@ -823,10 +823,12 @@ mod tests {
         assert_eq!(w.begin("r2").open, 0);
         assert_eq!(w.stops("r2"), [""; 0]);
         w.write("config", &OTHER_CONFIG.replace("status", "log"));
-        assert_eq!(w.stops("r2"), ["git-config-key:alias.st config"]);
+        // The keys once for the entry and once for what git reads whatever has changed.
+        let key = "git-config-key:alias.st config";
+        assert_eq!(w.stops("r2"), ["changed config", key, key]);
         w.settle("r2");
         w.begin("r3");
-        assert_eq!(w.stops("r3"), ["git-config-key:alias.st config"]);
+        assert_eq!(w.stops("r3"), ["changed config", key, key]);
     }
 
     #[test]

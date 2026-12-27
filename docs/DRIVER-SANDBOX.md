@@ -195,12 +195,14 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
 
 **After every launch**, the launcher compares the checkout with what it recorded before the launch.
 
-- **Git directories, in full:** the project's own, and those of its linked worktrees, of nested
-  repositories and of submodules at any depth, whether they were cloned before the run or during it.
-  Everything new or changed there is a finding unless it is **plain data**: what git, git-lfs, GSD and
+- **Git directories, in full:** the project's own, those of its linked worktrees and submodules, and
+  every other folder in the project that git would take for a repository, whatever its name and at any
+  depth: a nested repository, a bare one, or one kept as a test fixture. They are all judged by one
+  rule. Everything new or changed there is a finding unless it is **plain data**: what git, git-lfs, GSD and
   Claude Code write in the course of ordinary work, each at its own place, a regular file or folder of
   the expected type, and with content that fits. Examples are objects, refs, logs, the index, `HEAD`,
-  `packed-refs`, `FETCH_HEAD`, lock and temporary files, git-lfs's objects and GSD's notes. A `config`,
+  `packed-refs`, `FETCH_HEAD`, lock and temporary files, git-lfs's objects and GSD's notes. The files
+  git-lfs keeps for a while may have any name, but not an execute bit. A `config`,
   a hook, a pointer that leads out of the repository it belongs to, a link, an entry that cannot be
   read and any name the launcher does not know are findings. A link is compared by its target. A git
   config that is a link is compared by its content as well, with everything that includes.
@@ -208,9 +210,10 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
   a linked worktree, stop the push only for a key that is not known to be harmless, or when the file
   cannot be read in full. `core.worktree` is accepted only when it names the submodule's own folder in
   the project, reached without links.
-- **The rest of the checkout:** new or changed nested `.git` entries, a folder that can no longer be
-  listed, a project folder that has become laid out as a repository itself, and the files named above
-  that lie outside the git directories. Changed files in a folder that `core.hooksPath` names inside
+- **The rest of the checkout:** new repositories, new or changed nested `.git` entries, a folder that can
+  no longer be listed, and the files named above that lie outside the git directories. When the
+  project's own folder is laid out as a repository, its entries that belong to one are compared like
+  those of any other; the rest of it is the project's own files. Changed files in a folder that `core.hooksPath` names inside
   the project are listed and do not stop the push, because such hooks are often tracked files.
 - **Keys that run programs:** every git config that is new or changed is searched for keys that execute
   programs (`fsmonitor`, `hooksPath`, `sshCommand`, `pager`, `editor`, `alias`, `filter.`, `textconv`,
@@ -218,8 +221,15 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
 
 The comparison reads files only and never runs git. Findings are recorded on the run as `planted`,
 logged, and shown on the Driver tab as `PLANTED <n>` in the warning style. What is only gone is listed,
-but does not stop the push. Without earlier records to compare with, every config is searched, and a
-pointer that leaves the project's own git directory is a finding.
+but does not stop the push.
+
+**Repositories that belong to the project** list nothing. How the launcher knows them:
+
+- One that was there at launch has the same entries as before the launch. Test fixtures that are bare
+  repositories, for example, stay quiet until something in them changes that is not plain data.
+- Without earlier records to compare with, its age is unknown and is not asked for. Every config is
+  searched for keys that run programs, and a pointer that leads out of the repository it belongs to is
+  a finding, as for the project's own git directory. An ordinary config has no such key.
 
 **The comparison holds across runs.** What a run left in a git directory stays a finding for the runs
 after it, so their pushes wait for it as well, also when the launcher of that run was killed before it
