@@ -13,13 +13,18 @@ use std::rc::Rc;
 
 use chrono::{TimeDelta, Utc};
 
-use super::land::{discard, merge, LandOptions};
+use super::land::{discard, git_relevant_planted, merge, LandOptions};
 use super::occupants::stand_in;
 use super::recycle::recycle_project;
 use super::removal::stops;
 use super::store::{read_listed, read_record, rfc3339, RecordStatus};
-use super::testing::{add_with_lfs, commit, commit_gitlink, git, put, try_git, World, RUN};
+use super::testing::{
+    add_with_lfs, commit, commit_gitlink, git, put, try_git, World, OF_ANOTHER_RUN, RUN, UNANSWERED,
+};
 use super::{ASIDE_DIR, ASIDE_SUFFIX, BRANCH_PREFIX, LAND_LOCK_FILE, RUN_FILE, WORK_DIR};
+
+/// A symbolic ref to `main`.
+const ALIAS: &str = "refs/heads/alias";
 
 /// A piece of the agent's work.
 #[derive(Debug, Clone)]
@@ -57,8 +62,8 @@ struct Scene {
 }
 
 /// A project that ignores its planning files, keeps `*.bin` in LFS and has a submodule that
-/// nobody checks out. `main` cannot be rebased onto `side` without a
-/// conflict, so a rebase stops half-way.
+/// nobody checks out. `main` cannot be rebased onto `side` without a conflict, so a rebase
+/// stops half-way. It has a second name, [`ALIAS`], and there is a branch of another run.
 fn model() -> World {
     let world = World::with_ignore("build/\ntarget/\n.planning/\n");
     let project = &world.project;
@@ -70,6 +75,8 @@ fn model() -> World {
     commit(project, ".gitattributes", "*.bin filter=lfs -text\n");
     commit_gitlink(project, "vendor/lib");
     git(project, &["branch", "elsewhere"]);
+    git(project, &["branch", OF_ANOTHER_RUN]);
+    git(project, &["symbolic-ref", ALIAS, "refs/heads/main"]);
     world
 }
 
@@ -190,7 +197,52 @@ impl Scene {
     }
 
     fn land(&self) -> Result<String, String> {
-        merge(&self.world.project, RUN, &LandOptions::new(Vec::new()))
+        self.landing(None)
+    }
+
+    /// Land in `into`, or in the recorded branch. A checkout that was clean is clean after a
+    /// landing.
+    fn landing(&self, into: Option<&str>) -> Result<String, String> {
+        let project = &self.world.project;
+        let is_clean = || {
+            let status = try_git(project, &["status", "--porcelain"]);
+            status.success && status.stdout.is_empty()
+        };
+        let was_clean = is_clean();
+        let opts = LandOptions {
+            into: into.map(str::to_owned),
+            ..LandOptions::new(Vec::new())
+        };
+        let said = merge(project, RUN, &opts);
+        assert!(
+            !was_clean || said.is_err() || is_clean(),
+            "the checkout did not follow a landing in {into:?}: {:#?}",
+            self.log
+        );
+        said
+    }
+
+    /// Do `operation` while git gives no answer about `what` in the run's clone. `None` when
+    /// there is nothing there that could be hidden.
+    fn unanswered(&self, what: &str, operation: impl FnOnce(&Scene)) -> Option<()> {
+        let clone = self.clone();
+        let reference = format!("refs/heads/{BRANCH_PREFIX}{RUN}");
+        let head = try_git(&clone, &["rev-parse", "--verify", "--quiet", &reference]);
+        let base = read_record(&self.world.dir(RUN)).ok()?.base?;
+        let is_loose = |id: &str| {
+            let objects = clone.join(".git/objects");
+            id.len() == 40 && objects.join(&id[..2]).join(&id[2..]).is_file()
+        };
+        if !clone.join(".git").join(&reference).is_file()
+            || !is_loose(&head.stdout)
+            || !is_loose(&base)
+        {
+            return None;
+        }
+        let hidden = self.world.unanswered(what, RUN, &head.stdout);
+        operation(self);
+        hidden.back();
+        Some(())
     }
 
     /// Do `operation`, killed right before its step `n`. Returns that step.
@@ -215,6 +267,9 @@ impl Scene {
         if let Ok(record) = read_record(&self.world.dir(RUN)) {
             for landing in record.landed.iter().skip(self.landings) {
                 let head = record.head.as_deref().unwrap_or("none");
+                if landing.detail.starts_with(BRANCH_PREFIX) {
+                    return Some(format!("landed in the run's branch {}", landing.detail));
+                }
                 let target = format!("refs/heads/{}", landing.detail);
                 let args = ["merge-base", "--is-ancestor", head, &target];
                 if landing.kind.puts_work_on_target()
@@ -282,6 +337,21 @@ impl Scene {
         [WORK_DIR, ASIDE_DIR].into_iter().find(|name| {
             self.world.dir(RUN).join(name).is_dir() && !listed.iter().any(|clone| clone == name)
         })
+    }
+
+    /// What a finished run made that its record does not say, although git answers.
+    fn unsettled(&self) -> Option<String> {
+        let (dir, clone) = (self.world.dir(RUN), self.clone());
+        let record = read_record(&dir).ok()?;
+        let base = record.base.as_ref()?;
+        let range = format!("{base}..refs/heads/{BRANCH_PREFIX}{RUN}");
+        let is_open = record.status == RecordStatus::Finished
+            && clone.join(".git").is_dir()
+            && git_relevant_planted(&dir, &clone).is_empty();
+        let made = is_open.then(|| try_git(&clone, &["rev-list", "--count", &range]))?;
+        let known = record.head.is_some() && record.commits.is_some() && record.unsettled.is_none();
+        (made.success && made.stdout != "0" && !known)
+            .then(|| format!("{} commit(s) are not in {record:?}", made.stdout))
     }
 
     fn check(&mut self, after: &str) {
@@ -707,7 +777,32 @@ fn owner(scene: &mut Scene, dice: &mut Dice) -> &'static str {
         fs::write(config, whole).unwrap();
         return "the owner repairs his git configuration";
     }
-    match dice.roll(11) {
+    match dice.roll(14) {
+        11 => {
+            // A run's branch that is there stays: git makes a symbolic ref of any name.
+            let name = ["alias", &format!("{BRANCH_PREFIX}{RUN}")][dice.roll(2)].to_owned();
+            let to =
+                ["main", "elsewhere", &format!("{BRANCH_PREFIX}{RUN}")][dice.roll(3)].to_owned();
+            let (name, to) = (format!("refs/heads/{name}"), format!("refs/heads/{to}"));
+            let is_there = try_git(&project, &["show-ref", "--verify", "--quiet", &name]);
+            if !is_there.success && name != to {
+                try_git(&project, &["symbolic-ref", &name, &to]);
+            }
+            "the owner gives a branch a second name"
+        }
+        12 => {
+            for name in ["alias", &format!("{BRANCH_PREFIX}{RUN}")] {
+                // This refuses an ordinary branch.
+                let name = format!("refs/heads/{name}");
+                try_git(&project, &["symbolic-ref", "--delete", &name]);
+            }
+            "the owner takes the second names away"
+        }
+        13 => {
+            let branch = format!("refs/heads/{BRANCH_PREFIX}{RUN}");
+            try_git(&project, &["branch", "-f", OF_ANOTHER_RUN, &branch]);
+            "the branch of another run gets the work"
+        }
         9 => {
             for clone in scene.clones() {
                 let tags = "refs/tags/*:refs/tags/*";
@@ -769,7 +864,18 @@ fn program(scene: &mut Scene, dice: &mut Dice) -> String {
         true => scene.scan(),
         false => land(scene),
     };
-    match dice.roll(15) {
+    match dice.roll(19) {
+        15 | 16 => {
+            let own = format!("{BRANCH_PREFIX}{RUN}");
+            let into = [&own, OF_ANOTHER_RUN, "alias", "alias", "elsewhere"][dice.roll(5)];
+            format!("a landing in {into}: {:?}", scene.landing(Some(into)))
+        }
+        17 | 18 => {
+            let what = UNANSWERED[dice.roll(UNANSWERED.len())];
+            let is_scan = dice.roll(3) > 0;
+            let done = scene.unanswered(what, |scene| operation(scene, is_scan));
+            format!("a scan ({is_scan}) or a landing, no answer about {what}: {done:?}")
+        }
         10 | 11 => {
             let (is_scan, at) = (dice.roll(2) == 0, dice.roll(25));
             let failed = fail_at(at, || operation(scene, is_scan));
@@ -819,6 +925,11 @@ fn time(scene: &mut Scene, dice: &mut Dice) -> &'static str {
     };
     match dice.roll(6) {
         0..=2 if record.status != RecordStatus::Finished => {
+            let what = UNANSWERED[dice.roll(UNANSWERED.len())];
+            let finish = |scene: &Scene| scene.world.finish(RUN);
+            if dice.roll(2) == 0 && scene.unanswered(what, finish).is_some() {
+                return "the run finishes while git gives no answer";
+            }
             scene.world.finish(RUN);
             "the run finishes"
         }
@@ -856,6 +967,8 @@ fn play(model: &World, seed: u64) {
             }
             let branch = format!("{BRANCH_PREFIX}{RUN}");
             let old = scene.unique("old");
+            let name = format!("refs/heads/{branch}");
+            try_git(&scene.world.project, &["symbolic-ref", "--delete", &name]);
             try_git(&scene.world.project, &["branch", "-m", &branch, &old]);
             let clone = scene.world.dead_run(RUN);
             let head = commit(&clone, &scene.unique("agent"), "agent\n");
@@ -887,6 +1000,9 @@ fn play(model: &World, seed: u64) {
     for _ in 0..2 {
         scene.scan();
         scene.check("a scan at the end");
+    }
+    if let Some(wrong) = scene.unsettled() {
+        panic!("{wrong}\nat the end\nsequence: {:#?}", scene.log);
     }
 }
 

@@ -108,16 +108,23 @@ pub(crate) fn commit(dir: &Path, name: &str, text: &str) -> String {
 }
 
 /// Something that is out of the way until [`Hidden::back`].
+#[must_use]
 pub(crate) struct Hidden {
     at: PathBuf,
     held: PathBuf,
 }
 
 impl Hidden {
+    /// Put it back, unless the folder it was in is gone.
     pub(crate) fn back(self) {
-        fs::rename(self.held, self.at).unwrap();
+        if self.at.parent().unwrap().is_dir() {
+            fs::rename(self.held, self.at).unwrap();
+        }
     }
 }
+
+/// The branch of a run that is not there.
+pub(crate) const OF_ANOTHER_RUN: &str = "gsd-oneoff/oneoff-20260101-090000";
 
 /// Every way in which git gives no answer about the clone of a run, by what does not answer.
 pub(crate) const UNANSWERED: [&str; 3] = ["the base", "the head", "the work branch"];
@@ -138,11 +145,11 @@ impl World {
     }
 
     /// Take away git's answer about `what` ([`UNANSWERED`]) in the clone of the run `id`,
-    /// which is at `head` and started from the project's `main`.
+    /// which is at `head`.
     pub(crate) fn unanswered(&self, what: &str, id: &str, head: &str) -> Hidden {
         let work = self.clone_of(id);
         match what {
-            "the base" => self.hide_object(&work, &self.main()),
+            "the base" => self.hide_object(&work, &self.record(id).base.unwrap()),
             "the head" => self.hide_object(&work, head),
             _ => {
                 let reference = work.join(format!(".git/refs/heads/{BRANCH_PREFIX}{id}"));

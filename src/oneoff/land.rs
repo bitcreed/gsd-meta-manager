@@ -2727,7 +2727,7 @@ mod tests {
     }
 
     use crate::oneoff::removal::stops;
-    use crate::oneoff::testing::{self, World, RUN};
+    use crate::oneoff::testing::{self, World, OF_ANOTHER_RUN, RUN};
 
     #[test]
     fn discard_with_a_git_that_fails_changes_nothing() {
@@ -3351,9 +3351,6 @@ mod tests {
         assert_eq!(world.tracked(RUN), Some(head.clone()));
         head
     }
-
-    /// The branch of a run that is not there any more.
-    const OF_ANOTHER_RUN: &str = "gsd-oneoff/oneoff-20260101-090000";
 
     #[test]
     fn a_runs_branch_is_never_the_target_of_a_landing() {
