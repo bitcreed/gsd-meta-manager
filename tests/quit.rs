@@ -193,6 +193,11 @@ impl Landing {
         git(&work, &["add", "-A"]);
         git(&work, &["commit", "-qm", "work"]);
         let head = git(&work, &["rev-parse", "HEAD"]);
+        // The project has the branch of the run, so the scan at the start of the app has nothing
+        // to settle: it would hold the lock of the run, and the list would say "landing".
+        let tracked = format!("refs/heads/gsd-oneoff/{RUN}");
+        let fetched = format!("{tracked}:{tracked}");
+        git(&project, &["fetch", "-q", work.to_str().unwrap(), &fetched]);
         let mut record = store::RunRecord::new(
             RUN,
             "a",
@@ -212,6 +217,7 @@ impl Landing {
         record.commits = Some(1);
         record.dispatch_branch = Some("main".to_owned());
         record.dispatch_tip = Some(base);
+        record.tracked_branch = Some(tracked);
         store::write_record(&run_dir, &record).unwrap();
         Landing {
             setup,
@@ -234,8 +240,10 @@ impl Landing {
     fn quit_meanwhile(self) -> (App, PathBuf, String) {
         let (reached, go) = (self.file("reached"), self.file("go"));
         let mut app = self.setup.start(&["a"]);
-        // The Driver tab, its runs, merge the first one, yes.
-        app.type_until(&["D", "T", "m", "y"], "landing a run", || {
+        // The Driver tab, its runs, merge the first one. In the list of runs `D` asks whether to
+        // discard: `n` closes that question, and `y` is typed only after the one about merging.
+        app.type_until_seen(&["D", "n", "T", "m"], b"Merge");
+        app.type_until(&["y", "m"], "landing a run", || {
             reached.exists().then_some(())
         });
         app.type_until_seen(&["\x1b", "q"], b"\x1b[?1049l");
