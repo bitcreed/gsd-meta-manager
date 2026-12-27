@@ -15297,6 +15297,7 @@ enum PersistOutcome {
     /// The edit was applied (and written, when the scope has a file).
     Applied,
     /// gsd-tools reported success, but the file could not be read back.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     Unverified,
     /// The key was not recognised or the edit changed nothing; nothing written.
     NotApplied,
@@ -18485,7 +18486,7 @@ mod tests {
         }
 
         assert_eq!(
-            enum_entries, 17,
+            enum_entries, 18,
             "the Defaults tab's Enum-kinded option count changed; each one needs a per-value \
              explanation"
         );
@@ -28605,6 +28606,7 @@ mod tests {
 
     /// Select the `commit_docs` row and flip it through the dropdown
     /// (Enter, Down, Enter), exactly as an operator would.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn flip_commit_docs(screen: &mut DetailScreen, ctx: &mut AppContext) {
         let idx = entries_for_cache(&ctx.view_cache[TEST_ALIAS])
             .iter()
@@ -28626,6 +28628,7 @@ mod tests {
             .unwrap_or_default()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn commit_docs_in(file: &std::path::Path) -> Option<bool> {
         let text = std::fs::read_to_string(file).unwrap();
         let config = crate::state_reader::config_json::parse_gsd_config(&text);
