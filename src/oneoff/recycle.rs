@@ -26,6 +26,7 @@ use crate::atomic_file::write_atomic;
 use crate::driver::lock::{probe_at, LockProbe};
 use crate::launcher::push;
 
+use super::hooks::{RECORD_FILE as HOOKS_FILE, SCRIPTS_PREFIX};
 use super::land::{
     clear_tracking_after_landing, git_relevant_planted, held_by, is_in, is_run_branch,
     land_lock_path, record_already_landed, recorded_branch, ref_commit, ref_commits_with,
@@ -322,15 +323,23 @@ fn note_kept(
     write_record(run_dir, &record).map_err(|e| failed(e.to_string()))
 }
 
+/// How long the scripts that start the project's hooks are kept for a git that was left
+/// running.
+const HOOK_SCRIPTS_KEPT: Duration = Duration::from_secs(3600);
+
 /// Whether slimming leaves the top-level entry `name` of a run dir to others (I-02): the
 /// files it keeps, and a clone under any of its names, which only [`super::removal`] deletes.
 fn slim_keeps(run_dir: &Path, name: &str) -> bool {
     match name {
         WORK_DIR | ASIDE_DIR | REMOVING_DIR => true,
         REPORT_SUBDIR | RUN_FILE | LAND_DIR | LAND_LOCK_FILE | RUN_LOCK_FILE => true,
-        INJECTIONS_FILE | KEPT_SUMMARY_FILE | STREAM_FILE | LAUNCH_LOG => {
+        INJECTIONS_FILE | KEPT_SUMMARY_FILE | STREAM_FILE | LAUNCH_LOG | HOOKS_FILE => {
             fs::symlink_metadata(run_dir.join(name)).is_ok_and(|m| m.file_type().is_file())
         }
+        // A git that was left running takes its hooks from there.
+        name if name.starts_with(SCRIPTS_PREFIX) => fs::symlink_metadata(run_dir.join(name))
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|made| made.elapsed().is_ok_and(|age| age < HOOK_SCRIPTS_KEPT)),
         _ => false,
     }
 }

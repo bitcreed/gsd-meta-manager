@@ -27,6 +27,7 @@
 //! still at it after a second Ctrl-C. Agent facts come only from
 //! [`AgentRuntime`]; this file names none.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -43,8 +44,8 @@ use crate::state_reader::driver_frontmatter::read_run_file_capped;
 use super::cancel::{read_request, StopKind};
 use super::land::{
     checked_out_branch, clear_tracking_after_landing, fast_forward_checkout, git_relevant_planted,
-    is_ancestor, is_in, landed_warning, one_line, record_already_landed, ref_commit, tracked_ref,
-    update_target, write_or_say, Forwarded, LandOptions, Target,
+    is_ancestor, is_in, landed_warning, one_line, record_already_landed, ref_commit, status_in,
+    tracked_ref, update_target, write_or_say, Forwarded, LandOptions, Target,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
 use super::merge::{
@@ -74,18 +75,23 @@ const MAX_RESOLVABLE_FILES: usize = 1000;
 /// The ref in the land clone that pins the merge commit while it is fetched out.
 const MERGE_REF: &str = "refs/gsdmm/land";
 
+/// A merge that landed.
+struct Merged {
+    merge_sha: String,
+    how: MergeHow,
+    conflicted: Vec<String>,
+    /// The target tip the attempt merged onto: the landed range starts here.
+    tip: String,
+    /// What git complained about although the target moved.
+    complaint: Option<String>,
+    /// The hooks of the project that did not run, each with the reason.
+    hooks_not_run: Vec<String>,
+}
+
 /// What one attempt came to.
 enum Step {
     /// The target branch now points at the merge commit.
-    Landed {
-        merge_sha: String,
-        how: MergeHow,
-        conflicted: Vec<String>,
-        /// The target tip the attempt merged onto: the landed range starts here.
-        tip: String,
-        /// What git complained about although the target moved.
-        complaint: Option<String>,
-    },
+    Landed(Merged),
     /// The run's head is already an ancestor of the target's tip (the target moved onto
     /// it while the landing ran): record it as landed instead of merging (quick
     /// 261103-pd7, D-02).
@@ -358,27 +364,7 @@ pub(crate) fn land_by_merge(
     let failure = 'tries: {
         for _ in 0..MAX_LAND_ATTEMPTS {
             match attempt(&land, &mut record, &mut attempts, &mut conflicted) {
-                Step::Landed {
-                    merge_sha,
-                    how,
-                    conflicted,
-                    tip,
-                    complaint,
-                } => {
-                    let mut said = landed(
-                        &land,
-                        &mut record,
-                        attempts,
-                        &merge_sha,
-                        how,
-                        conflicted,
-                        &tip,
-                    );
-                    if let Some(line) = complaint {
-                        said = format!("{said}\n{line}");
-                    }
-                    return Ok(said);
-                }
+                Step::Landed(merged) => return Ok(landed(&land, &mut record, attempts, merged)),
                 Step::AlreadyLanded { tip } => {
                     match record_already_landed(
                         project,
@@ -441,11 +427,17 @@ fn landed(
     land: &Land<'_>,
     record: &mut RunRecord,
     attempts: Vec<String>,
-    merge_sha: &str,
-    how: MergeHow,
-    conflicted: Vec<String>,
-    tip: &str,
+    merged: Merged,
 ) -> String {
+    let Merged {
+        merge_sha,
+        how,
+        conflicted,
+        tip,
+        complaint,
+        hooks_not_run,
+    } = merged;
+    let hooks = super::hooks::message(&hooks_not_run);
     let mut extra_line = None;
     // klf I-06: the delete runs BEFORE the one write, so the record never says the
     // branch is still there once it is not.
@@ -455,7 +447,7 @@ fn landed(
         at: rfc3339(Utc::now()),
         detail: land.target_branch.to_owned(),
         how: Some(how),
-        merge_sha: Some(merge_sha.to_owned()),
+        merge_sha: Some(merge_sha.clone()),
         conflicted: conflicted.clone(),
         attempts: if how == MergeHow::Resolved {
             attempts.clone()
@@ -463,6 +455,7 @@ fn landed(
             Vec::new()
         },
         range: Some(format!("{tip}..{merge_sha}")),
+        hooks_not_run,
     });
     // A later success clears the latest failure (I-19).
     record.land_failure = None;
@@ -480,7 +473,7 @@ fn landed(
     let mut lines = vec![landed_line(
         land.run_id,
         land.target_branch,
-        merge_sha,
+        &merge_sha,
         how == MergeHow::Resolved,
         &conflicted,
     )];
@@ -495,7 +488,8 @@ fn landed(
     lines.extend(extra_line);
     lines.extend(unrecorded);
     // Everything the merge brought into the branch, the resolver's edits included.
-    lines.extend(landed_warning(land.project, record, tip, merge_sha));
+    lines.extend(landed_warning(land.project, record, &tip, &merge_sha));
+    lines.extend(complaint.into_iter().chain(hooks));
     lines.join("\n")
 }
 
@@ -751,13 +745,17 @@ fn attempt(
         return Step::Stopped(kind);
     }
     match fast_forward(land, &work, &label, &tip, &merge_sha) {
-        Ok(Forwarded::Landed(complaint)) => Step::Landed {
+        Ok(Forwarded::Landed {
+            complaint,
+            hooks_not_run,
+        }) => Step::Landed(Merged {
             merge_sha,
             how,
             conflicted: recorded_names(&names),
             tip,
             complaint,
-        },
+            hooks_not_run,
+        }),
         Ok(Forwarded::Stopped(kind)) => Step::Stopped(kind),
         Ok(Forwarded::HalfDone(text)) => Step::HalfDone(text),
         Ok(Forwarded::Moved) => {
@@ -1148,15 +1146,15 @@ fn fast_forward(
             pinned.last_error
         ));
     }
-    let fetch = push::git(
-        vec![
-            "-C".into(),
-            project.as_os_str().to_owned(),
+    let fetch = super::hooks::git_for_run(
+        project,
+        land.run_id,
+        &[
             "fetch".into(),
             "--quiet".into(),
             "--no-tags".into(),
             "--no-recurse-submodules".into(),
-            work.as_os_str().to_owned(),
+            OsString::from(work),
             MERGE_REF.into(),
         ],
         push::GIT_FETCH,
@@ -1181,10 +1179,14 @@ fn fast_forward(
         // o2r D-C, I-05: the branch is moved by `update-ref` with the expected old value.
         // A tip that changed, or a worktree that took the branch, refuses with nothing
         // changed; there is no retry.
-        return update_target(project, land.target_branch, merge_sha, tip, land.run_id)
-            .map(|()| Forwarded::Landed(None));
+        return update_target(project, land.target_branch, merge_sha, tip, land.run_id).map(|()| {
+            Forwarded::Landed {
+                complaint: None,
+                hooks_not_run: Vec::new(),
+            }
+        });
     }
-    let status = pgit(project, &["status", "--porcelain"]);
+    let status = status_in(project, land.run_id);
     if !status.success {
         return Err(format!("git status failed: {}", status.last_error));
     }
@@ -1193,9 +1195,15 @@ fn fast_forward(
             "the checkout has uncommitted changes; the merge is kept in {label}"
         ));
     }
-    fast_forward_checkout(project, land.target_branch, tip, merge_sha, &|| {
-        land.stop_wanted()
-    })
+    let stop = || land.stop_wanted();
+    fast_forward_checkout(
+        project,
+        land.run_dir,
+        land.target_branch,
+        tip,
+        merge_sha,
+        &stop,
+    )
 }
 
 #[cfg(test)]

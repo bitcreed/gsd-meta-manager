@@ -428,7 +428,8 @@ agent itself and is exact: it stays the real limit.
 **Where runs live.** `<data dir>/gsd-meta-manager/oneoff/<hash8 of the
 project path>/<run-id>/` (`~/.local/share/...` on Linux): `run.lock` (the run's own
 lock, see "Several at once"), `run.json` (the host's record), `stream.jsonl` (the agent's stream-json output, credential-redacted),
-`launch.log`, `injections.jsonl` and `inbox/` (host-only, see above), `report/report.json`, `land/<n>/` (the attempts of a merge landing, see "Landing") with `land.lock`, the per-run config dir and `work/`, a
+`launch.log`, `injections.jsonl` and `inbox/` (host-only, see above), `project-hooks.json` (the
+hooks your project had when the run was started, see "Hooks at a landing"), `report/report.json`, `land/<n>/` (the attempts of a merge landing, see "Landing") with `land.lock`, the per-run config dir and `work/`, a
 `git clone --no-hardlinks` of the project on branch `gsd-oneoff/<run-id>`. The
 clone copies the whole object store, so each run costs about the repository's
 size on disk until it lands (a merge landing or a push) or is discarded: a successful
@@ -436,7 +437,7 @@ landing then removes the clone and the resolver clones, when nothing in them is 
 "What is never deleted unasked"), the per-run config dir and every
 other bulky or temporary file, and keeps a small record (under 1 MB) so `task list` and
 the TUI still show the run. The record keeps `run.json` (with `pruned {at, note}` and
-the spend folded in), `report/report.json`, `injections.jsonl`, a copy of the run's
+the spend folded in), `project-hooks.json`, `report/report.json`, `injections.jsonl`, a copy of the run's
 SUMMARY.md as `summary.md` (the TUI's SUMMARY view opens it), the last 256 KiB of
 `stream.jsonl` cut at a line boundary behind a `{"type":"gsdmm_truncated",...}` marker
 line, the last 64 KiB of `launch.log`, and the small files of the resolver attempts the
@@ -501,8 +502,9 @@ into the checked-out branch exactly as before. `task list` shows the target as `
 `target:` line, and the TUI as a `Target:` line and in the merge question. There are
 three ways it lands, recorded as `how` in `run.json` and shown by `task status`:
 
-- `ff`: your branch is behind the head, so your own `git merge --ff-only` runs, hooks
-  included (see "While the checkout is updated" below). The message counts the commits your branch advanced by, which exceeds the
+- `ff`: your branch is behind the head, so your own `git merge --ff-only` runs, with the
+  hooks your project had when the run was started (see "Hooks at a landing" and "While the
+  checkout is updated" below). The message counts the commits your branch advanced by, which exceeds the
   agent's count for a `--from master` resume (the host's merge commit is the only commit
   the agent did not make). The agent's count spans the whole resume chain, because the runs
   the landed run continued were the agent's too, and the message names it when the two
@@ -531,8 +533,8 @@ planted-file gate on the land clone is clean, the report is a valid `done` with 
 run's head, the tree is clean and no conflict marker (`<<<<<<<` or `>>>>>>>` at the
 start of a line) is left in the conflicted files. Then it fetches the merge commit into
 your project and, while your checkout is still clean, on the same branch and at the
-same tip, runs your own `git merge --ff-only` on it: your tree changes only at that
-last step. If the branch moved in the meantime the whole merge is redone on the new tip
+same tip, runs your own `git merge --ff-only` on it, with the same hooks as for `ff`: your
+tree changes only at that last step. If the branch moved in the meantime the whole merge is redone on the new tip
 in a new attempt dir, at most 3 attempts in total, then it refuses with "the target kept
 moving". A dirty checkout at the last step refuses and keeps the resolved merge in its
 attempt dir. On any failure nothing lands, the tracked branch stays, every attempt dir
@@ -550,6 +552,36 @@ commit that brought the head in, the target's tip when it was found), clears
 `land_failure`, deletes the tracked branch and slims the run like any landing. A second
 `merge` of that run refuses, saying where the work is. Binaries older than this change
 cannot read an `already-landed` record in `run.json`.
+
+**Hooks at a landing.** The final `git merge --ff-only` starts a hook of your project only when
+it is the one the project had when the run was started. `project-hooks.json` in the run dir has
+what is compared: the folder git takes hooks from (`.git/hooks` or `core.hooksPath`), each hook's
+content, its executable bit and the place a link leads to, and the same for the other files in
+that folder, because a hook may use them. When the folder is named `_`, as husky's is, the folder
+above it is compared too. A hook does not run
+
+- when it is new or changed since then, or the planted-file check of a driver run had an open
+  finding for it at that time (see `docs/DRIVER-SANDBOX.md`),
+- when the landed commits add, change or remove it, a link it is reached by, or a file its folder
+  has besides hooks,
+- when its text names another hook that does not run, or
+- when one cannot tell: the run has no usable record (a run started before there was one), the
+  folder is another one, a git config is changed by the landed commits or had an open finding, or
+  the folder has more than 1000 files or 128 MiB.
+
+The landing goes on without it. Its message, `hooks_not_run` in `run.json` and `task status` name
+each hook that a fast-forward starts and that did not run (`post-merge`, `post-index-change`,
+`reference-transaction`, `pre-auto-gc`), with the reason. Look at it, and run it yourself if you
+want what it does. The other hooks run: git then gets a folder in the run dir with one small
+script for each of them that starts the original by its own path. The folder is removed after the
+merge, or an hour later when a hook was left running.
+
+The same holds for hooks that your git config defines (`hook.<name>.command`, git 2.54 and later):
+one starts when its settings and the files its command names are as they were, and the landed
+commits change none of these files. That goes for the final merge and for every other git command
+with which the launcher writes to your project for a run (the fetch of its branch, moving a branch
+that is not checked out, renaming and deleting the run's branch). Those start no hook of the hooks
+folder.
 
 **While the checkout is updated.** The `git merge --ff-only` that updates your checkout runs
 to its end: it has a process group of its own, so Ctrl-C does not reach it, and no time limit

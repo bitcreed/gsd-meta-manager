@@ -352,13 +352,13 @@ struct Found {
 
 // ---------------------------------------------------------------- snapshot
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Open the regular file `path`. When it has become something else, a pipe for example, the
 /// open does not wait and the answer is an error.
-fn open_regular(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let flags = rustix::fs::OFlags::NONBLOCK.bits();
@@ -481,7 +481,7 @@ fn list_dir_bounded(dir: &Path, budget: &Budget) -> Listing {
 ///
 /// A name that is not UTF-8 becomes its lossy text, a NUL and the hex of its bytes. No
 /// path holds a NUL, so two names never share a key, and [`key_path`] leads back.
-fn path_key(path: &Path) -> String {
+pub(crate) fn path_key(path: &Path) -> String {
     let part = |component: Component| match component {
         Component::RootDir => String::new(),
         other => match other.as_os_str().to_str() {

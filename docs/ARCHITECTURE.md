@@ -363,6 +363,13 @@ calls `launcher::run::launch`.
   A per-run `land.lock` admits one landing at a time. `land::fast_forward_checkout` is the one
   function that moves a checked-out branch, for both kinds of merge, and a landing is recorded only
   after the target ref was read back at the commit.
+- *Hooks* (`hooks.rs`): which hooks of the project git may start for a run. `record` writes
+  `<run-dir>/project-hooks.json` before the first sandbox of the run. `ForMerge` compares it with
+  the project right before the final fast-forward: the user's own merge runs unchanged while every
+  hook is proved to be the recorded one and the landed commits touch none, and otherwise with a
+  hooks folder of its own in the run dir. `git_for_run` is the hardened git for everything else
+  that writes to the project; it switches off the hooks of the git config that are not proved. What
+  cannot be proved does not start, is named, and never stops the landing.
 - *Removal* (`removal.rs`): the one rule for deleting a run's work. `judge` takes a clone, a run
   folder or a run's branch, and an authority: proof that nothing in it is lost, or the owner's
   discard. It renames first (`.aside`), then proves, and returns a token that only it can make and
@@ -442,7 +449,7 @@ src/
 ├── driver_templates/        `driver new` templates and the DIRECTION lint
 ├── envelope/                push branch policy, PR ledger, credential-shape scan
 ├── journal/                 identity-path predicate, change classifier, digests, redactor, log tail
-├── oneoff/                  one-off runs: launch, session, inbox, stream, cancel, resume,
+├── oneoff/                  one-off runs: launch, hooks, session, inbox, stream, cancel, resume,
 │                            land, resolve, merge, store, report, runtime, prompt, todos
 └── ui/
     ├── mod.rs               ui::render entry point — delegates to top screen

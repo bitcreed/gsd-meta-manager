@@ -844,6 +844,7 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         mirror: &mirror,
         url: &url,
         checkout: &ctx.project,
+        may_complete_itself: true,
         branch: &branch,
         private_ref: &private_ref,
         dest: &dest,
@@ -935,6 +936,9 @@ pub(crate) struct TipPush<'a> {
     pub url: &'a str,
     /// The repository the tip is fetched from (the driven checkout, or a one-off clone).
     pub checkout: &'a Path,
+    /// Whether that repository may first fetch objects it does not have, as its own config
+    /// says. No matter for git 2.45 and later, where it never does.
+    pub may_complete_itself: bool,
     /// The branch whose tip is pushed (already [`plausible_branch`]).
     pub branch: &'a str,
     /// `refs/gsdmm/<run-id>`: the mirror ref the tip is fetched into.
@@ -1238,20 +1242,22 @@ fn checkout_tip(req: &TipPush<'_>) -> Result<String, String> {
 /// `--update-shallow` git leaves the ref as it was and still exits 0.
 fn fetch_tip(req: &TipPush<'_>, tip: &str) -> Result<(), String> {
     let branch = req.branch;
-    let fetch = git(
-        vec![
-            "--git-dir".into(),
-            req.mirror.as_os_str().to_owned(),
-            "fetch".into(),
-            "--quiet".into(),
-            "--no-tags".into(),
-            "--no-recurse-submodules".into(),
-            "--update-shallow".into(),
-            req.checkout.as_os_str().to_owned(),
-            format!("+refs/heads/{branch}:{}", req.private_ref).into(),
-        ],
-        GIT_FETCH,
-    );
+    let mut args: Vec<OsString> = vec![
+        "--git-dir".into(),
+        req.mirror.as_os_str().to_owned(),
+        "fetch".into(),
+        "--quiet".into(),
+        "--no-tags".into(),
+        "--no-recurse-submodules".into(),
+        "--update-shallow".into(),
+    ];
+    if !req.may_complete_itself {
+        // Without a protocol it may use, that side reaches no other repository.
+        args.push("--upload-pack=GIT_ALLOW_PROTOCOL= git-upload-pack".into());
+    }
+    args.push(req.checkout.as_os_str().to_owned());
+    args.push(format!("+refs/heads/{branch}:{}", req.private_ref).into());
+    let fetch = git(args, GIT_FETCH);
     if !fetch.success {
         return Err(format!(
             "could not fetch branch {branch} from the checkout: {}",
@@ -1693,6 +1699,7 @@ mod tests {
                 mirror: &self.mirror,
                 url: &pinned_push_url(&self.mirror).expect("pinned"),
                 checkout: &self.project(),
+                may_complete_itself: false,
                 branch,
                 private_ref: "refs/gsdmm/r",
                 dest: RUN_REF,
@@ -1741,6 +1748,64 @@ mod tests {
 
         assert_eq!(setup.pushed(Some(&first)), tip);
         assert_eq!(git_says(&setup.remote(), &["rev-parse", RUN_REF]), tip);
+    }
+
+    /// `project` has a remote that has the objects it lacks, and lacks the blob of `file`.
+    /// Returns the file that is there once that remote was asked.
+    fn lack(setup: &PushSetup, project: &Path, file: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = setup.dir.path();
+        let (lender, asked) = (dir.join("lender.git"), dir.join("asked"));
+        let to = lender.to_str().expect("path");
+        git_ok(
+            dir,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                project.to_str().expect("path"),
+                to,
+            ],
+        );
+        git_ok(&lender, &["config", "uploadpack.allowFilter", "true"]);
+        git_ok(
+            &lender,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        let program = dir.join("lend.sh");
+        let text = format!(
+            "#!/bin/sh\necho >'{}'\nexec git-upload-pack \"$@\"\n",
+            asked.display()
+        );
+        fs::write(&program, text).expect("program");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("mode");
+        for (key, value) in [
+            ("core.repositoryFormatVersion", "1"),
+            ("extensions.partialClone", "lender"),
+            ("remote.lender.promisor", "true"),
+            ("remote.lender.url", to),
+            ("remote.lender.uploadpack", program.to_str().expect("path")),
+        ] {
+            git_ok(project, &["config", key, value]);
+        }
+        let blob = git_says(project, &["rev-parse", &format!("HEAD:{file}")]);
+        let objects = project.join(".git/objects");
+        fs::remove_file(objects.join(&blob[..2]).join(&blob[2..])).expect("a loose object");
+        asked
+    }
+
+    #[test]
+    fn a_push_of_a_one_off_has_its_repository_ask_no_other_for_objects() {
+        let setup = PushSetup::new();
+        let project = setup.project();
+        PushSetup::commit(&project, "feature");
+        let asked = lack(&setup, &project, "feature");
+        let pushed = setup.push("work", None);
+        assert!(!asked.exists(), "{pushed:?}");
+        assert!(
+            matches!(pushed, TipPushed::FetchFailed { .. }),
+            "{pushed:?}"
+        );
     }
 
     #[test]

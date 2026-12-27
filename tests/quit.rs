@@ -161,7 +161,12 @@ struct Landing {
 
 impl Landing {
     fn new() -> Landing {
-        use gsd_meta_manager::oneoff::{store, AgentOutcome, Mode, TaskSpec};
+        Landing::with_hook(false)
+    }
+
+    /// With `waits` the project has a `post-merge` hook that does [`wait_in`].
+    fn with_hook(waits: bool) -> Landing {
+        use gsd_meta_manager::oneoff::{hooks, store, AgentOutcome, Mode, TaskSpec};
         let mut setup = Setup::new();
         setup.experimental = true;
         let planning = setup.project("a");
@@ -171,10 +176,15 @@ impl Landing {
         git(&project, &["add", "-A"]);
         git(&project, &["commit", "-qm", "start"]);
         let base = git(&project, &["rev-parse", "HEAD"]);
+        if waits {
+            let hook = project.join(".git/hooks/post-merge");
+            script(&hook, &wait_in(setup.home.path()));
+        }
 
         let root = setup.home.path().join("data/gsd-meta-manager/oneoff");
         let run_dir = store::project_dir_in(&root, &project).join(RUN);
         std::fs::create_dir_all(&run_dir).unwrap();
+        hooks::record(&project, &run_dir, &setup.home.path().join("data/driver")).unwrap();
         let work = run_dir.join("work");
         let (from, to) = (project.to_str().unwrap(), work.to_str().unwrap());
         git(&run_dir, &["clone", "-q", "--no-hardlinks", from, to]);
@@ -215,13 +225,8 @@ impl Landing {
         self.setup.home.path().join(name)
     }
 
-    /// Shell code that says it was reached and then waits for the file `go`.
     fn wait_here(&self) -> String {
-        format!(
-            "touch '{}'; while [ ! -e '{}' ]; do sleep 0.1; done",
-            self.file("reached").display(),
-            self.file("go").display()
-        )
+        wait_in(self.setup.home.path())
     }
 
     /// Start the landing in the app, quit while it waits, and let it go on after the app
@@ -241,6 +246,15 @@ impl Landing {
     }
 }
 
+/// Shell code that says in `home` that it was reached and then waits for the file `go` there.
+fn wait_in(home: &Path) -> String {
+    format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.1; done",
+        home.join("reached").display(),
+        home.join("go").display()
+    )
+}
+
 /// A script git runs for the user.
 fn script(path: &Path, text: &str) {
     use std::os::unix::fs::PermissionsExt;
@@ -252,9 +266,7 @@ fn script(path: &Path, text: &str) {
 /// The merge has begun when the user quits, so it lands, and the user reads that it did.
 #[test]
 fn quitting_during_a_landing_says_that_it_landed() {
-    let landing = Landing::new();
-    let hook = landing.project.join(".git/hooks/post-merge");
-    script(&hook, &landing.wait_here());
+    let landing = Landing::with_hook(true);
     let (mut app, project, head) = landing.quit_meanwhile();
     app.wait_for(b"landed 1 commit(s)");
     assert_eq!(app.exit().code(), Some(0), "{}", app.log());

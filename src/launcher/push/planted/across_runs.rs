@@ -367,6 +367,73 @@ pub(crate) fn settle(driver_root: &Path, project: &Path, run_id: &str) -> io::Re
     record.save(&known)
 }
 
+/// What is open in a project now ([`open_in`]).
+pub(crate) struct Open {
+    look: Snapshot,
+    project: PathBuf,
+    entries: BTreeSet<String>,
+}
+
+impl Open {
+    /// Whether `path` or a folder above it is an open entry.
+    pub(crate) fn has(&self, path: &Path) -> bool {
+        self.places().any(|place| {
+            path.starts_with(&place)
+                || fs::canonicalize(&place).is_ok_and(|place| path.starts_with(place))
+        })
+    }
+
+    /// Whether an open entry may decide what the git config of the project says.
+    pub(crate) fn has_a_config(&self) -> bool {
+        let is_config =
+            |key: &String| key == SCAN || key.starts_with(STANDING) || key.starts_with("include:");
+        let names = [".git", "config", "config.worktree", "commondir", "gitdir"];
+        self.entries.iter().any(is_config)
+            || self.places().any(|place| {
+                self.project.starts_with(&place)
+                    || place
+                        .file_name()
+                        .is_some_and(|name| names.iter().any(|known| name == *known))
+            })
+    }
+
+    fn places(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        let place = |key: &String| place_of(&self.look, &self.project, key);
+        self.entries.iter().map(place)
+    }
+}
+
+/// What the runs of the project left changed and the owner has not accepted, those that are
+/// not compared yet included. Changes nothing. An error when the record cannot be used.
+pub(crate) fn open_in(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<Open> {
+    let nothing = Open {
+        look: Snapshot::new(),
+        project: project.to_path_buf(),
+        entries: BTreeSet::new(),
+    };
+    let path = Record::folder(driver_root, project).join(RECORD_FILE);
+    match fs::symlink_metadata(path) {
+        // No run of the project has a record.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(nothing),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    let record = Record::lock(driver_root, project, run_id)?;
+    let mut known = match record.load() {
+        Loaded::Usable(known) => known,
+        Loaded::Unusable(why) => return Err(io::Error::other(why)),
+        Loaded::Missing => return Ok(nothing),
+    };
+    let look = snapshot(project);
+    let after_a_run = !known.runs.is_empty();
+    known.advance(&look, project, after_a_run);
+    Ok(Open {
+        look,
+        entries: known.open,
+        ..nothing
+    })
+}
+
 /// Accept, for the owner, everything that stops the push of the run `run_id` now, and what
 /// is open in the project. Returns what that is.
 ///

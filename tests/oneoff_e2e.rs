@@ -2714,6 +2714,40 @@ fn assert_tracked_branch_deleted(fx: &Fixture, id: &str, record: &Value) {
 }
 
 #[test]
+fn a_landing_runs_the_hooks_from_the_start_of_the_run_and_names_the_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture();
+    let noted = |name: &str| fx.scratch.path().join(format!("{name}-ran"));
+    let hook = |name: &str| {
+        let path = fx.project().join(".git/hooks").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            format!("#!/bin/sh\n: >'{}'\n", noted(name).display()),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    hook("post-merge");
+    let (id, _) = quick_run(&fx);
+    let record = run_dir(&fx, &id).join("project-hooks.json");
+    let mode = fs::metadata(&record).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    hook("reference-transaction");
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    assert!(noted("post-merge").exists(), "{merged:?}");
+    assert!(!noted("reference-transaction").exists(), "{merged:?}");
+    let why = "reference-transaction: it was not there when the run was started";
+    let said = texts(&merged);
+    assert!(said.contains(&format!("did not run: {why}")), "{said}");
+    assert!(record.exists(), "a slimmed run keeps it");
+    let shown = texts(&run(&fx, &["status", ALIAS, "--run-id", &id]));
+    assert!(shown.contains(&format!("hook not run: {why}")), "{shown}");
+}
+
+#[test]
 fn a_run_lands_into_the_dispatch_branch_and_its_clone_is_slimmed() {
     let fx = fixture();
     let (id, status) = quick_run(&fx);
