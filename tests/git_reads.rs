@@ -42,8 +42,8 @@ repository() {
     git add data.txt .planning
     git commit -q -m two
     git worktree add -q -b worktree-agent-a1b2c3d4e5f600718 "$worktree"
-    echo changed > file.txt
-    echo changed > "$worktree/file.txt"
+    echo uno > file.txt
+    echo uno > "$worktree/file.txt"
     lose HEAD:data.txt
     lose 'HEAD~1^{tree}'
 }
@@ -157,7 +157,7 @@ const ROWS: &[Row] = &[
     Row {
         name: "a repository in the folder of a worktree",
         prepare: r#"cd "$worktree"; rm .git; git init -q; git add .; git commit -q -m own
-            echo again > file.txt; cat "$tools/settings" >> .git/config"#,
+            echo due > file.txt; cat "$tools/settings" >> .git/config"#,
         control: &["filter"],
         control_without_sandbox: &["filter"],
         ..PLAIN
