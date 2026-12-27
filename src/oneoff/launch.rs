@@ -444,6 +444,15 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
     let report_dir = run_dir.join(REPORT_SUBDIR);
     create_private_dir(&report_dir)?;
 
+    // Before any sandbox of the run exists. Without the record the landing starts no hook.
+    let recorded = match driver_root() {
+        Some(root) => super::hooks::record(ctx.project, run_dir, &root),
+        None => Err(std::io::Error::other("the data directory is unknown")),
+    };
+    if let Err(e) = recorded {
+        eprintln!("task run: could not record the project's hooks: {e}");
+    }
+
     // klf C-11, I-20: `--from master` merges the checkout's tip into the old head here,
     // in the new run's own clone, before the agent session.
     if let (Some(old), Some(spec)) = (&old, &opts.resume) {

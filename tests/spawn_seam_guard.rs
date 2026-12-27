@@ -963,10 +963,19 @@ const HOST_GIT_STARTS: &[(&str, &str, GitStart)] = &[
     ("src/launcher/push.rs", "git_capped", GitStart::Hardened),
     ("src/launcher/push.rs", "git_files", GitStart::Hardened),
     (
+        "src/oneoff/hooks.rs",
+        "hooks_folder",
+        GitStart::Exception(
+            "asks which folder that merge takes hooks from, which `GIT_HARDENING` replaces; \
+             `rev-parse --git-path` starts no program",
+        ),
+    ),
+    (
         "src/oneoff/land.rs",
         "fast_forward_checkout",
         GitStart::Exception(
-            "the user's own `git merge --ff-only` in the user's own project, hooks wanted",
+            "the user's own `git merge --ff-only` in the user's own project, with the hooks the \
+             project had when the run was started",
         ),
     ),
     (

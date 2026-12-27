@@ -4,7 +4,8 @@
 //!   clean and on a branch, and only after the planted-file gate found nothing
 //!   git-relevant in the clone (the fetch starts `upload-pack` inside the agent's
 //!   repository). The fetch is hardened. When the checkout's HEAD is an ancestor of the
-//!   head it is the user's own `git merge --ff-only`, hooks included (C-19). Otherwise
+//!   head it is the user's own `git merge --ff-only`, with the hooks the project had when
+//!   the run was started ([`super::hooks`], C-19). Otherwise
 //!   the merge is made in a private clone and, when it conflicts, resolved by a sandboxed
 //!   agent session ([`super::resolve`], quick 261103-hx7, D-04, D-05); the checkout
 //!   changes only at the final fast-forward. A per-run land lock admits one landing of a
@@ -54,6 +55,7 @@ use crate::launcher::push::{
 };
 
 use super::cancel::StopKind;
+use super::hooks::{ForMerge, MERGE_ENV};
 use super::occupants::Run;
 use super::removal::{
     finish_run_removals, give_names_back, has_clone, is_garbled, is_there, judge, may_ask_git,
@@ -631,15 +633,15 @@ pub(crate) fn track_branch(
         };
     }
     step("track the run's branch");
-    let fetch = push::git(
-        vec![
-            "-C".into(),
-            project.as_os_str().to_owned(),
+    let fetch = super::hooks::git_for_run(
+        project,
+        run_id,
+        &[
             "fetch".into(),
             "--quiet".into(),
             "--no-tags".into(),
             "--no-recurse-submodules".into(),
-            work.as_os_str().to_owned(),
+            OsString::from(work),
             format!("{reference}:{reference}").into(),
         ],
         push::GIT_FETCH,
@@ -679,7 +681,7 @@ fn merge_diff_args(project: &Path, flags: &[&str], merge_sha: &str) -> Vec<OsStr
 
 /// `git diff <flags> <from> <to>` in `project`: no external driver, no textconv, no
 /// color, no rename detection.
-fn diff_args(project: &Path, flags: &[&str], from: &str, to: &str) -> Vec<OsString> {
+pub(super) fn diff_args(project: &Path, flags: &[&str], from: &str, to: &str) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["-C".into(), project.as_os_str().to_owned(), "diff".into()];
     args.extend(
         [
@@ -1215,9 +1217,11 @@ pub(crate) fn update_target(
     }
     step("move the target branch");
     let message = format!("gsd-meta-manager: land {run_id}");
-    let _ = git_in(
+    let _ = super::hooks::git_for_run(
         project,
+        run_id,
         &["update-ref", "-m", &message, &reference, new, old],
+        push::GIT_QUICK,
     );
     // The branch itself says whether the landing happened, not git's exit status.
     match ref_commit(project, &reference) {
@@ -1227,11 +1231,23 @@ pub(crate) fn update_target(
     }
 }
 
+/// `git status` in the checkout of `project`, for the run `run_id`: git writes the index anew
+/// when it finds it out of date.
+pub(crate) fn status_in(project: &Path, run_id: &str) -> push::GitRun {
+    let args = ["status", "--porcelain"];
+    super::hooks::git_for_run(project, run_id, &args, push::GIT_QUICK)
+}
+
 /// How [`fast_forward_checkout`] ended when it did not fail before it touched the checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Forwarded {
-    /// The branch was read at the new commit. The line says what git complained about.
-    Landed(Option<String>),
+    /// The branch was read at the new commit.
+    Landed {
+        /// The line that says what git complained about.
+        complaint: Option<String>,
+        /// The hooks of the project that did not run, each with the reason.
+        hooks_not_run: Vec<String>,
+    },
     /// The branch was not at its expected tip any more; nothing was merged.
     Moved,
     /// The user asked for a stop before the merge began; nothing was merged.
@@ -1311,8 +1327,11 @@ fn files_in_the_way(project: &Path, tip: &str, new: &str) -> Result<Vec<String>,
 }
 
 /// Fast-forward the checkout of `project`, which has `branch` checked out at `tip`, to its
-/// descendant `new` with the user's own git, hooks included. The branch's merge options
-/// cannot turn it into a merge that leaves the branch where it was.
+/// descendant `new` with the user's own git. The branch's merge options cannot turn it into a
+/// merge that leaves the branch where it was.
+///
+/// It starts the hooks the project had when the run with the run dir `run_dir` was started
+/// ([`ForMerge`]), and no other.
 ///
 /// git is not cut off half-way: neither Ctrl-C nor a time limit ends it. It is left to itself
 /// when the branch is at `new` and a hook does not end, and after a second Ctrl-C.
@@ -1322,6 +1341,7 @@ fn files_in_the_way(project: &Path, tip: &str, new: &str) -> Result<Vec<String>,
 /// left in the checkout is looked at ([`Leftovers`]). `Err` says why trying again cannot help.
 pub(crate) fn fast_forward_checkout(
     project: &Path,
+    run_dir: &Path,
     branch: &str,
     tip: &str,
     new: &str,
@@ -1343,12 +1363,14 @@ pub(crate) fn fast_forward_checkout(
             some_names(&in_the_way)
         ));
     }
+    let hooks = ForMerge::prepare(project, run_dir, tip, new)
+        .map_err(|why| format!("{why}; nothing was merged"))?;
     if let Some(kind) = stop() {
         return Ok(Forwarded::Stopped(kind));
     }
-    let args: Vec<OsString> = [
-        "-C",
-        &project.to_string_lossy(),
+    let mut args = hooks.args.clone();
+    args.extend(["-C".into(), project.into()]);
+    let merge = [
         "merge",
         "--ff-only",
         "--no-squash",
@@ -1356,10 +1378,8 @@ pub(crate) fn fast_forward_checkout(
         "--no-overwrite-ignore",
         "--quiet",
         new,
-    ]
-    .iter()
-    .map(OsString::from)
-    .collect();
+    ];
+    args.extend(merge.iter().map(OsString::from));
     step("fast-forward the checkout");
     let began = Instant::now();
     let mut look_at = merge_budget();
@@ -1374,9 +1394,9 @@ pub(crate) fn fast_forward_checkout(
         look_at += merge_budget();
         ref_commit(project, &reference).is_ok_and(|at| at.as_deref() == Some(new))
     };
-    let env = [("GIT_TERMINAL_PROMPT", "0")];
-    let ended = run_undisturbed("git", &args, &env, MERGE_POLL, &mut may_leave);
+    let ended = run_undisturbed("git", &args, MERGE_ENV, MERGE_POLL, &mut may_leave);
     let is_left = matches!(ended, Undisturbed::Left);
+    let hooks_not_run = if is_left { hooks.keep() } else { hooks.not_run };
     let complaint = match ended {
         Undisturbed::Ended { status, .. } if status.success() => None,
         Undisturbed::Ended {
@@ -1391,9 +1411,12 @@ pub(crate) fn fast_forward_checkout(
     };
     let found = ref_commit(project, &reference);
     if found.as_ref().is_ok_and(|at| at.as_deref() == Some(new)) {
-        return Ok(Forwarded::Landed(complaint.map(|why| {
-            format!("warning: {branch} was advanced, but git merge {why}")
-        })));
+        let complaint =
+            complaint.map(|why| format!("warning: {branch} was advanced, but git merge {why}"));
+        return Ok(Forwarded::Landed {
+            complaint,
+            hooks_not_run,
+        });
     }
     // Whatever the branch says now, git may still move it.
     if is_left {
@@ -1808,7 +1831,7 @@ fn merge_locked(
     };
     facts.planted = planted_found.len();
     if target.checked_out {
-        let status = git_in(project, &["status", "--porcelain"]);
+        let status = status_in(project, run_id);
         if !status.success {
             return Err(format!("git status failed: {}", status.last_error));
         }
@@ -1821,15 +1844,15 @@ fn merge_locked(
         RunSource::Tracked => project.to_path_buf(),
     };
     let branch_ref = tracked_ref(run_id);
-    let fetch = push::git(
-        vec![
-            "-C".into(),
-            project.as_os_str().to_owned(),
+    let fetch = super::hooks::git_for_run(
+        project,
+        run_id,
+        &[
             "fetch".into(),
             "--quiet".into(),
             "--no-tags".into(),
             "--no-recurse-submodules".into(),
-            source_path.as_os_str().to_owned(),
+            OsString::from(&source_path),
             branch_ref.into(),
         ],
         push::GIT_FETCH,
@@ -1866,10 +1889,13 @@ fn merge_locked(
     }
 
     let stop = || super::resolve::stop_wanted(&view.run_dir, &opts.user_stop);
-    let mut complaint = None;
+    let (mut complaint, mut hooks_not_run) = (None, Vec::new());
     if target.checked_out {
-        match fast_forward_checkout(project, &branch, &tip, &head, &stop)? {
-            Forwarded::Landed(line) => complaint = line,
+        match fast_forward_checkout(project, &view.run_dir, &branch, &tip, &head, &stop)? {
+            Forwarded::Landed {
+                complaint: line,
+                hooks_not_run: hooks,
+            } => (complaint, hooks_not_run) = (line, hooks),
             Forwarded::Moved => {
                 return Err(format!(
                     "the target branch {branch} moved during the landing; nothing was recorded; \
@@ -1904,6 +1930,7 @@ fn merge_locked(
         &head[..head.len().min(12)],
     )];
     lines.extend(complaint);
+    lines.extend(super::hooks::message(&hooks_not_run));
     if !target.checked_out {
         lines.push(super::resolve::not_checked_out_line(&branch));
     }
@@ -1913,6 +1940,7 @@ fn merge_locked(
         how: Some(MergeHow::Ff),
         merge_sha: Some(head.clone()),
         range: Some(format!("{tip}..{head}")),
+        hooks_not_run,
         ..Landing::plain(LandingKind::Merged, rfc3339(Utc::now()), branch.clone())
     });
     updated.land_failure = None;
@@ -2267,6 +2295,7 @@ fn push_locked(
         mirror: &mirror,
         url: &url,
         checkout: &work,
+        may_complete_itself: false,
         branch: &branch,
         private_ref: &private_ref,
         dest: &dest,
@@ -3181,7 +3210,9 @@ mod tests {
         testing::put(&world.project, "mine", "the owner's\n");
         assert_eq!(found(), ["mine"]);
         let none = || None;
-        let why = fast_forward_checkout(&world.project, "main", &tip, &next, &none).unwrap_err();
+        let why =
+            fast_forward_checkout(&world.project, &world.dir(RUN), "main", &tip, &next, &none)
+                .unwrap_err();
         assert!(why.contains("mine"), "{why}");
         assert_eq!(world.main(), tip);
     }
@@ -3769,6 +3800,7 @@ mod tests {
                     fs::create_dir_all(hook.parent().unwrap()).unwrap();
                     fs::write(&hook, text).unwrap();
                     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+                    world.record_hooks(RUN);
                 }
                 if diverged {
                     testing::commit(&world.project, "x.txt", "the owner's\n");
@@ -3859,6 +3891,7 @@ mod tests {
         fs::create_dir_all(hook.parent().unwrap()).unwrap();
         fs::write(&hook, text).unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        world.record_hooks(RUN);
         BUDGET.set(Some(Duration::from_millis(50)));
         let said = land(&world);
         BUDGET.set(None);
@@ -3872,6 +3905,47 @@ mod tests {
         assert!(said.contains("still at work"), "{said}");
         assert_eq!(world.main(), head);
         assert_eq!(world.record(RUN).landed.len(), 1);
+    }
+
+    /// The clone of the run is gone, and the project, a partial clone, lacks an object of its
+    /// history. No step before the user's own merge needs that object.
+    #[test]
+    fn a_landing_from_the_projects_own_branch_asks_no_other_repository() {
+        use std::os::unix::fs::PermissionsExt;
+        for diverged in [false, true] {
+            let world = World::new();
+            let project = &world.project;
+            let first = testing::git(project, &["rev-parse", "HEAD:a.txt"]);
+            testing::commit(project, "a.txt", "two\n");
+            recovered(&world);
+            if diverged {
+                testing::commit(project, "x.txt", "the owner's\n");
+            }
+            let root = world.root.path();
+            let (lender, asked) = (root.join("lender.git"), root.join("asked"));
+            let (from, to) = (project.to_str().unwrap(), lender.to_str().unwrap());
+            testing::git(root, &["clone", "-q", "--bare", from, to]);
+            let program = root.join("lend.sh");
+            let text = format!(
+                "#!/bin/sh\necho >'{}'\nexec git-upload-pack \"$@\"\n",
+                asked.display()
+            );
+            fs::write(&program, text).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            for (key, value) in [
+                ("core.repositoryFormatVersion", "1"),
+                ("extensions.partialClone", "lender"),
+                ("remote.lender.promisor", "true"),
+                ("remote.lender.url", to),
+                ("remote.lender.uploadpack", program.to_str().unwrap()),
+            ] {
+                testing::git(project, &["config", key, value]);
+            }
+            let _hidden = world.hide_object(project, &first);
+            let said = land(&world);
+            assert!(said.is_ok(), "diverged {diverged}: {said:?}");
+            assert!(!asked.exists(), "diverged {diverged}: {said:?}");
+        }
     }
 
     #[test]

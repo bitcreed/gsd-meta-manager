@@ -552,6 +552,9 @@ mod unix {
                         .join(", ")
                 ));
             }
+            for hook in &landing.hooks_not_run {
+                lines.push(format!("           hook not run: {}", shown(hook)));
+            }
             if !landing.attempts.is_empty() {
                 lines.push(format!(
                     "           resolver attempts: {}",

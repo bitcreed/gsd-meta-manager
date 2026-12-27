@@ -377,8 +377,9 @@ pub enum DriverAction {
         project: String,
         /// The run id: `.planning/meta-manager/drivers/<run-id>`
         run_id: String,
-        /// Push even though planted git files were found in the checkout, after
-        /// you inspected them
+        /// Accept the planted git files that were found in the checkout, after you
+        /// inspected them: they stop no push of this run or a later one any more, also
+        /// when nothing can be pushed now
         #[arg(long)]
         ack_planted: bool,
     },

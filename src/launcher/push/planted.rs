@@ -14,7 +14,8 @@
 //! depth. What is new or changed there is a finding unless it is plain data (see
 //! [`plain`]), and nothing a walk meets ends it: not a link, not a file of an unexpected
 //! type, not an entry that cannot be read. Links in and above a git directory are recorded
-//! and never followed.
+//! by their target and never walked through. A git config that is a link is also recorded by
+//! its content, because git reads it.
 //!
 //! Files are never reverted, deleted or rewritten here: the guard reports, the
 //! push refuses, and the operator decides (the non-intrusive constraint).
@@ -37,6 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::launcher::sandbox::GUARD_RO_REL;
 use crate::text::render_for_terminal;
 
+pub(crate) mod across_runs;
 pub(crate) mod plain;
 
 use plain::{is_git_directory, Kind};
@@ -57,6 +59,14 @@ pub const TRACKED_FILES: &[&str] = &[
 /// The entry of a checkout that has the layout of a repository itself, see
 /// [`is_git_directory`].
 const PROJECT_AS_REPOSITORY: &str = ".";
+
+/// The entry a finding about the entry limits of the walks belongs to. No path is written
+/// like this (see [`path_key`]).
+const SCAN: &str = "\0scan";
+
+/// What stands in front of the name of a config that git reads although no entry of the
+/// snapshot is about it, see [`standing_configs`].
+const STANDING: &str = "\0config:";
 
 /// The project's own hooks.
 const HOOKS: &str = ".git/hooks";
@@ -179,6 +189,15 @@ pub struct Snapshot {
     /// The walk of the checkout did.
     #[serde(default)]
     checkout_truncated: bool,
+    /// The git configs that are links, by the key of their entry, with the keys of what was
+    /// recorded because of their content: the file the link leads to and what that includes.
+    /// An older baseline has none.
+    #[serde(default)]
+    linked: BTreeMap<String, BTreeSet<String>>,
+    /// The [`standing_configs`] the owner accepted, with the digest of what they said then
+    /// ([`config_digest`]). A snapshot of a checkout has none.
+    #[serde(default)]
+    accepted: BTreeMap<String, String>,
 }
 
 impl Snapshot {
@@ -194,6 +213,17 @@ impl Snapshot {
             truncated: false,
             git_truncated: false,
             checkout_truncated: false,
+            linked: BTreeMap::new(),
+            accepted: BTreeMap::new(),
+        }
+    }
+
+    /// Whether the walk of the git directories and that of the checkout stopped early.
+    /// Version 1 had one limit for both.
+    fn cuts(&self) -> [bool; 2] {
+        match self.version {
+            1 => [self.truncated; 2],
+            _ => [self.git_truncated, self.checkout_truncated],
         }
     }
 
@@ -311,15 +341,38 @@ impl Finding {
     }
 }
 
+/// A finding and the entry it came from: the key of the entry that changed, also when the
+/// finding is about a key in that config or in a file it includes, [`SCAN`], or a config
+/// after [`STANDING`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Found {
+    finding: Finding,
+    entry: String,
+}
+
 // ---------------------------------------------------------------- snapshot
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Open the regular file `path`. When it has become something else, a pipe for example, the
+/// open does not wait and the answer is an error.
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let flags = rustix::fs::OFlags::NONBLOCK.bits();
+    let flags = i32::try_from(flags).map_err(io::Error::other)?;
+    let file = File::options().read(true).custom_flags(flags).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(file)
 }
 
 /// The sha256 of at most [`MAX_HASH_BYTES`] of `path`.
 fn hash_file(path: &Path) -> io::Result<String> {
-    let file = File::open(path)?;
+    let file = open_regular(path)?;
     let mut hasher = Sha256::new();
     let mut reader = file.take(MAX_HASH_BYTES);
     let mut buf = [0u8; 16 * 1024];
@@ -428,7 +481,7 @@ fn list_dir_bounded(dir: &Path, budget: &Budget) -> Listing {
 ///
 /// A name that is not UTF-8 becomes its lossy text, a NUL and the hex of its bytes. No
 /// path holds a NUL, so two names never share a key, and [`key_path`] leads back.
-fn path_key(path: &Path) -> String {
+pub(crate) fn path_key(path: &Path) -> String {
     let part = |component: Component| match component {
         Component::RootDir => String::new(),
         other => match other.as_os_str().to_str() {
@@ -865,6 +918,24 @@ impl<'a> Checkout<'a> {
         self.without_links(&from, &text)
     }
 
+    /// Whether the `commondir` of the worktree directory `git_dir` leads, without links, to
+    /// the repository the worktree belongs to. One that cannot be read does not.
+    fn is_own_commondir(&self, git_dir: &Path) -> bool {
+        let target = self.pointer_target(&git_dir.join("commondir"), b"");
+        let repository = fs::canonicalize(git_dir)
+            .ok()
+            .and_then(|path| Some(path.parent()?.parent()?.to_path_buf()));
+        target.is_some() && target == repository
+    }
+
+    /// The config of the directory the `commondir` of `git_dir` names, links in the path
+    /// resolved, as the findings name it.
+    fn lent_config(&self, git_dir: &Path) -> Option<String> {
+        let (from, text) = pointer(&git_dir.join("commondir"), b"")?;
+        let target = fs::canonicalize(from.join(text)).ok()?;
+        Some(display_rel(&self.root, &target.join("config")))
+    }
+
     /// The folder in which the submodule with the git directory `git_dir` is checked out,
     /// when `value` of its `core.worktree` names the submodule's own place: a plain path to
     /// a folder below the project that is reached without links, in no git directory, and
@@ -905,7 +976,7 @@ impl<'a> Checkout<'a> {
 
     /// [`Self::submodule_place`] for the value git reads from the config of `git_dir`.
     fn submodule_place_in(&self, git_dir: &Path) -> Option<PathBuf> {
-        let Some(Ok(text)) = read_config(&git_dir.join("config")) else {
+        let Some(Ok(text)) = read_config_through_links(&git_dir.join("config")) else {
             return None;
         };
         let keys = parse_config(&text);
@@ -1010,7 +1081,7 @@ fn record_hook_folder(
 /// The values of `core.hooksPath` in `config` and, followed to [`MAX_INCLUDE_DEPTH`], in
 /// the files it includes.
 fn hooks_paths(config: &Path, depth: usize, out: &mut Vec<String>) {
-    let Some(Ok(text)) = read_config(config) else {
+    let Some(Ok(text)) = read_config_through_links(config) else {
         return;
     };
     out.extend(
@@ -1082,22 +1153,77 @@ fn include_targets(config_path: &Path, text: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Record every include target of the configs the snapshot holds, and of those
-/// targets in turn, so a change to an included file is a finding even when the
-/// config that names it did not change.
-fn record_includes(project: &Path, config: &Path, depth: usize, snap: &mut Snapshot) {
-    let Some(Ok(text)) = read_config(config) else {
-        return;
+/// Records what the content of the configs leads to: every file they include, and the content
+/// of those that are links. So a change to such a file is a finding even when the config that
+/// names it did not change.
+struct ConfigReader<'a> {
+    checkout: &'a Checkout<'a>,
+    /// The configs that were read.
+    seen: BTreeSet<PathBuf>,
+    /// The keys of the links that led to the config that is read.
+    links: Vec<String>,
+}
+
+impl ConfigReader<'_> {
+    /// Read the config `path`, whose entry has the key `key`.
+    fn read(&mut self, path: &Path, key: &str, depth: usize, snap: &mut Snapshot) {
+        if !self.seen.insert(path.to_path_buf()) {
+            return;
+        }
+        let is_link = is_link(path);
+        if is_link {
+            self.links.push(key.to_owned());
+            snap.linked.entry(key.to_owned()).or_default();
+            let (target, entry) = behind_link(path);
+            self.record(display_rel(&self.checkout.root, &target), entry, snap);
+        }
+        if let Some(Ok(text)) = read_config_through_links(path) {
+            // Like git, from the folder of the link, not of the file it leads to.
+            for target in include_targets(path, &text) {
+                let included = display_rel(self.checkout.project, &target);
+                let key = self.record(included, entry_of(&target), snap);
+                if depth < MAX_INCLUDE_DEPTH {
+                    self.read(&target, &key, depth + 1, snap);
+                }
+            }
+        }
+        if is_link {
+            self.links.pop();
+        }
+    }
+
+    /// Record the file `included`. Returns its key.
+    fn record(&self, included: String, entry: Entry, snap: &mut Snapshot) -> String {
+        let key = format!("include:{included}");
+        for link in &self.links {
+            snap.linked
+                .entry(link.clone())
+                .or_default()
+                .insert(key.clone());
+        }
+        snap.git_entries.entry(key.clone()).or_insert(entry);
+        key
+    }
+}
+
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Where the link `link` leads in the end, and what is there: [`Entry::Absent`] when it leads
+/// to nothing, [`Entry::Other`] when it leads nowhere, for example to itself.
+fn behind_link(link: &Path) -> (PathBuf, Entry) {
+    let named = || {
+        let target = fs::read_link(link).unwrap_or_default();
+        normalize(&link.parent().unwrap_or(Path::new(".")).join(target))
     };
-    for target in include_targets(config, &text) {
-        let key = format!("include:{}", display_rel(project, &target));
-        if snap.git_entries.contains_key(&key) {
-            continue;
+    match fs::canonicalize(link) {
+        Ok(target) => {
+            let entry = entry_of(&target);
+            (target, entry)
         }
-        snap.git_entries.insert(key, entry_of(&target));
-        if depth < MAX_INCLUDE_DEPTH {
-            record_includes(project, &target, depth + 1, snap);
-        }
+        Err(e) if is_absence(&e) => (named(), Entry::Absent),
+        Err(_) => (named(), Entry::Other),
     }
 }
 
@@ -1146,9 +1272,14 @@ pub fn snapshot_with_limit(project: &Path, limit: usize) -> Snapshot {
             &mut snap,
         );
     }
-    for rel in config_paths(&snap) {
-        let config = snap.path_of(project, &rel);
-        record_includes(project, &config, 0, &mut snap);
+    let mut reader = ConfigReader {
+        checkout: &checkout,
+        seen: BTreeSet::new(),
+        links: Vec::new(),
+    };
+    for key in config_paths(&snap) {
+        let config = snap.path_of(project, &key);
+        reader.read(&config, &key, 0, &mut snap);
     }
     snap
 }
@@ -1384,14 +1515,17 @@ fn exec_keys_except(config_text: &str, expected: impl Fn(&ConfigKey) -> bool) ->
         .collect()
 }
 
+/// A config that is a link.
+fn symlinked_config() -> FindingKind {
+    FindingKind::GitConfigKey("symlinked-config".to_owned())
+}
+
 /// The text of a config file, or `None` when it cannot be read as one: absent, a
 /// symlink (never followed), too large (the bool says it was) or unreadable.
 fn read_config(path: &Path) -> Option<Result<String, FindingKind>> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
-        return Some(Err(FindingKind::GitConfigKey(
-            "symlinked-config".to_owned(),
-        )));
+        return Some(Err(symlinked_config()));
     }
     if !meta.is_file() {
         return None;
@@ -1399,8 +1533,21 @@ fn read_config(path: &Path) -> Option<Result<String, FindingKind>> {
     if meta.len() > MAX_CONFIG_BYTES {
         return Some(Err(FindingKind::GitConfigKey("oversized".to_owned())));
     }
-    let bytes = fs::read(path).ok()?;
+    let mut bytes = Vec::new();
+    let file = open_regular(path).ok()?.take(MAX_CONFIG_BYTES + 1);
+    { file }.read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Some(Err(FindingKind::GitConfigKey("oversized".to_owned())));
+    }
     Some(Ok(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// [`read_config`] for the file git reads: what `path` leads to when it is a link.
+fn read_config_through_links(path: &Path) -> Option<Result<String, FindingKind>> {
+    if is_link(path) {
+        return read_config(&fs::canonicalize(path).ok()?);
+    }
+    read_config(path)
 }
 
 // ---------------------------------------------------------------- findings
@@ -1537,9 +1684,11 @@ struct Judge<'a> {
     /// Those of them that a `.git` leads to from elsewhere. Their path has no `.git` in it,
     /// so git would write files of a commit into them.
     stores: BTreeSet<PathBuf>,
-    out: Vec<Finding>,
-    /// The configs whose keys are still to be read.
-    trees: Vec<String>,
+    /// The entry that is looked at.
+    at: String,
+    out: Vec<Found>,
+    /// The configs whose keys are still to be read, each with the entry that is the reason.
+    trees: Vec<(String, String)>,
 }
 
 impl<'a> Judge<'a> {
@@ -1556,20 +1705,31 @@ impl<'a> Judge<'a> {
                 .map(|(path, _)| path.clone())
                 .collect(),
             git_dirs,
+            at: String::new(),
             out: Vec::new(),
             trees: Vec::new(),
         }
     }
 
     fn push(&mut self, path: &str, kind: FindingKind) {
-        self.out.push(Finding {
+        self.push_finding(Finding {
             path: path.to_owned(),
             kind,
         });
     }
 
     fn push_change(&mut self, path: &str, change: Change) {
-        self.out.push(generic(path, change));
+        self.push_finding(generic(path, change));
+    }
+
+    fn push_finding(&mut self, finding: Finding) {
+        let entry = self.at.clone();
+        self.out.push(Found { finding, entry });
+    }
+
+    /// Read the keys of the config `rel` later.
+    fn read_later(&mut self, rel: &str) {
+        self.trees.push((rel.to_owned(), self.at.clone()));
     }
 
     fn path_of(&self, key: &str) -> PathBuf {
@@ -1675,23 +1835,9 @@ impl<'a> Judge<'a> {
 
     // ------------------------------------------------ pointers
 
-    /// Whether the `commondir` of the worktree directory `git_dir` leads, without links, to
-    /// the repository the worktree belongs to. One that cannot be read does not.
+    /// [`Checkout::is_own_commondir`] for the git directory with this key.
     fn is_own_commondir(&self, git_dir: &str) -> bool {
-        let path = self.path_of(git_dir);
-        let target = self.checkout.pointer_target(&path.join("commondir"), b"");
-        let repository = fs::canonicalize(&path)
-            .ok()
-            .and_then(|path| Some(path.parent()?.parent()?.to_path_buf()));
-        target.is_some() && target == repository
-    }
-
-    /// The config of the directory the `commondir` of `git_dir` names, links in the path
-    /// resolved, as the findings name it.
-    fn lent_config(&self, git_dir: &str) -> Option<String> {
-        let (from, text) = pointer(&self.path_of(git_dir).join("commondir"), b"")?;
-        let target = fs::canonicalize(from.join(text)).ok()?;
-        Some(display_rel(&self.checkout.root, &target.join("config")))
+        self.checkout.is_own_commondir(&self.path_of(git_dir))
     }
 
     /// Whether the `.git` file at `key` names a git directory of this checkout that is its
@@ -1773,7 +1919,7 @@ impl<'a> Judge<'a> {
             }
             let kind = FindingKind::GitConfigKey("included-file-changed".to_owned());
             self.push(included, kind);
-            self.trees.push(included.to_owned());
+            self.read_later(included);
             return;
         }
         if path == ".git" {
@@ -1845,7 +1991,7 @@ impl<'a> Judge<'a> {
             _ => {
                 self.push_change(path, change);
                 if is_there && is_config(inside) {
-                    self.trees.push(path.to_owned());
+                    self.read_later(path);
                 }
             }
         }
@@ -1854,7 +2000,7 @@ impl<'a> Judge<'a> {
     /// The config git wrote for a new submodule, or for a worktree with settings of its own:
     /// no finding when it is understood in full and holds nothing but plain keys.
     fn new_config(&mut self, path: &str) {
-        self.trees.push(path.to_owned());
+        self.read_later(path);
         let text = match read_config(&self.path_of(path)) {
             Some(Ok(text)) if is_fully_understood(&text) => text,
             _ => return self.push_change(path, Change::Created),
@@ -1942,24 +2088,47 @@ impl<'a> Judge<'a> {
             return;
         }
         let path = self.path_of(rel);
-        match read_config(&path) {
-            Some(Ok(text)) => {
-                let place = self.now.in_git_dir(rel);
-                let keys =
-                    exec_keys_except(&text, |key| self.is_own_worktree_key(place.as_ref(), key));
-                for key in keys {
-                    self.push(rel, FindingKind::GitConfigKey(key));
-                }
-                if depth < MAX_INCLUDE_DEPTH {
-                    for target in include_targets(&path, &text) {
-                        let target = display_rel(self.checkout.project, &target);
-                        self.scan_tree(&target, depth + 1, seen);
-                    }
-                }
+        if is_link(&path) {
+            self.push(rel, symlinked_config());
+            if self.base.is_none() {
+                return;
             }
-            Some(Err(kind)) => self.push(rel, kind),
-            None => {}
         }
+        let text = match read_config_through_links(&path) {
+            Some(Ok(text)) => text,
+            Some(Err(kind)) => return self.push(rel, kind),
+            None => return,
+        };
+        let place = self.now.in_git_dir(rel);
+        let keys = exec_keys_except(&text, |key| self.is_own_worktree_key(place.as_ref(), key));
+        for key in keys {
+            self.push(rel, FindingKind::GitConfigKey(key));
+        }
+        if depth < MAX_INCLUDE_DEPTH {
+            for target in include_targets(&path, &text) {
+                let target = display_rel(self.checkout.project, &target);
+                self.scan_tree(&target, depth + 1, seen);
+            }
+        }
+    }
+
+    /// Report every config that is the same link as in the baseline when the baseline does not
+    /// say what it led to, as without a baseline. Returns the keys that the baseline lacks for
+    /// that reason.
+    fn unread_links(&mut self, base: &Snapshot) -> BTreeSet<&'a str> {
+        let mut unread = BTreeSet::new();
+        for (key, led_to) in &self.now.linked {
+            let is_same = base.entry(key).is_some() && base.entry(key) == self.now.entry(key);
+            if !is_same || base.linked.contains_key(key) {
+                continue;
+            }
+            let new = led_to.iter().filter(|key| base.entry(key).is_none());
+            unread.extend(new.map(String::as_str));
+            self.at.clone_from(key);
+            let path = key.strip_prefix("include:").unwrap_or(key);
+            self.push(path, symlinked_config());
+        }
+        unread
     }
 }
 
@@ -2016,6 +2185,52 @@ fn recorded_by_version_1(base: &Snapshot, now: &Snapshot, path: &str, entry: &En
     }
 }
 
+/// The configs that git would read although no entry of `now` is about them: that of the
+/// checkout when it has the layout of a repository itself, and that of every directory which
+/// a `commondir` names that belongs nowhere or leaves the checkout.
+fn standing_configs(checkout: &Checkout, now: &Snapshot) -> BTreeSet<String> {
+    let mut configs = BTreeSet::new();
+    if now.git_entries.contains_key(PROJECT_AS_REPOSITORY) {
+        configs.insert("config".to_owned());
+    }
+    for path in now.git_entries.keys() {
+        let Some(place) = now.in_git_dir(path) else {
+            continue;
+        };
+        if place.inside != "commondir" {
+            continue;
+        }
+        let git_dir = now.path_of(checkout.project, place.key);
+        if place.owner != Owner::Worktree || !checkout.is_own_commondir(&git_dir) {
+            configs.extend(checkout.lent_config(&git_dir));
+        }
+    }
+    configs
+}
+
+/// A digest of the config `rel` and, followed to [`MAX_INCLUDE_DEPTH`], of the files it
+/// includes.
+fn config_digest(project: &Path, now: &Snapshot, rel: &str) -> String {
+    let mut hasher = Sha256::new();
+    let mut seen = BTreeSet::new();
+    let mut rest = vec![(now.path_of(project, rel), 0)];
+    while let Some((path, depth)) = rest.pop() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let entry = entry_of(&path);
+        let content = is_link(&path).then(|| behind_link(&path).1);
+        hasher.update(format!("{}\n{entry:?}\n{content:?}\n", path_key(&path)));
+        if let Some(Ok(text)) = read_config_through_links(&path) {
+            if depth < MAX_INCLUDE_DEPTH {
+                let targets = include_targets(&path, &text);
+                rest.extend(targets.into_iter().map(|target| (target, depth + 1)));
+            }
+        }
+    }
+    hex(&hasher.finalize())
+}
+
 /// What the checkout holds now that a baseline (or its absence) makes suspect.
 ///
 /// With a baseline: every path whose entry differs, and the exec keys of every
@@ -2024,18 +2239,23 @@ fn recorded_by_version_1(base: &Snapshot, now: &Snapshot, path: &str, entry: &En
 /// pointer that leaves the checkout's own `.git` is a finding. A baseline of version 1 is
 /// compared as far as it goes ([`recorded_by_version_1`]). Sorted by path, then kind.
 pub fn findings(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> Vec<Finding> {
+    let found = found(baseline, now, project).into_iter();
+    let mut out: Vec<Finding> = found.map(|found| found.finding).collect();
+    out.dedup();
+    out
+}
+
+/// [`findings`] with the entries they came from. A finding that several entries lead to is
+/// there once for each.
+fn found(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> Vec<Found> {
     let mut judge = Judge::new(baseline, now, project);
     if now.truncated {
         // A checkout that was too large for the same walk at launch is not a change the
         // driver made, so it does not park every push of the project behind
-        // `--ack-planted`; with no baseline (strict mode) it still does. Version 1 had one
-        // budget for both walks.
-        let cut = |snap: &Snapshot| match snap.version {
-            1 => [snap.truncated; 2],
-            _ => [snap.git_truncated, snap.checkout_truncated],
-        };
-        let before = baseline.map_or([false; 2], cut);
-        let is_new = cut(now)
+        // `--ack-planted`; with no baseline (strict mode) it still does.
+        let before = baseline.map_or([false; 2], Snapshot::cuts);
+        let is_new = now
+            .cuts()
             .iter()
             .zip(before)
             .any(|(now, before)| *now && !before);
@@ -2044,6 +2264,7 @@ pub fn findings(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> 
         } else {
             FindingKind::ScanIncomplete
         };
+        judge.at = SCAN.to_owned();
         judge.push(".", kind);
     }
     match baseline {
@@ -2069,19 +2290,25 @@ pub fn findings(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> 
                 (Cow::Borrowed(&base.files), Cow::Borrowed(&now.files))
             };
             for (path, change) in judge.changes(&was, &is) {
+                judge.at.clone_from(&path);
                 if path == ".git/config" && change != Change::Removed {
-                    judge.trees.push(path.clone());
+                    judge.read_later(&path);
                 }
                 if is_unrecorded(&path, change) {
                     continue;
                 }
                 judge.push_change(&path, change);
             }
+            let unread = judge.unread_links(base);
             for (path, change) in judge.changes(&base.git_entries, &now.git_entries) {
+                if unread.contains(path.as_str()) {
+                    continue;
+                }
+                judge.at.clone_from(&path);
                 let place = now.in_git_dir(&path).map(|place| place.inside.to_owned());
                 if is_unrecorded(&path, change) && place.as_deref() != Some("commondir") {
                     if place.as_deref().is_some_and(is_config) {
-                        judge.trees.push(path);
+                        judge.read_later(&path);
                     } else if judge.is_strict_pointer(&path, &now.git_entries[&path]) {
                         judge.push(&path, FindingKind::WorktreePointer);
                     }
@@ -2091,38 +2318,36 @@ pub fn findings(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> 
             }
         }
         None => {
-            judge.trees.extend(config_paths(now));
+            let configs = config_paths(now).into_iter();
+            judge.trees.extend(configs.map(|path| (path.clone(), path)));
             for (path, entry) in &now.git_entries {
+                judge.at.clone_from(path);
                 if judge.is_strict_pointer(path, entry) {
                     judge.push(path, FindingKind::WorktreePointer);
                 }
             }
             if now.git_entries.contains_key(PROJECT_AS_REPOSITORY) {
+                PROJECT_AS_REPOSITORY.clone_into(&mut judge.at);
                 judge.push(PROJECT_AS_REPOSITORY, FindingKind::NestedGit);
             }
-        }
-    }
-    if now.git_entries.contains_key(PROJECT_AS_REPOSITORY) {
-        judge.trees.push("config".to_owned());
-    }
-    // A commondir where none belongs, or a worktree's that leaves the checkout, lends git
-    // the config of the directory it names: read it, in either mode.
-    for path in now.git_entries.keys() {
-        let Some(place) = now.in_git_dir(path) else {
-            continue;
-        };
-        let is_foreign = || place.owner != Owner::Worktree || !judge.is_own_commondir(place.key);
-        if place.inside == "commondir" && is_foreign() {
-            let config = judge.lent_config(place.key);
-            judge.trees.extend(config);
         }
     }
     let mut trees = std::mem::take(&mut judge.trees);
     trees.sort();
     trees.dedup();
     let mut seen = BTreeSet::new();
-    for rel in &trees {
-        judge.scan_tree(rel, 0, &mut seen);
+    for (rel, entry) in trees {
+        judge.at = entry;
+        judge.scan_tree(&rel, 0, &mut seen);
+    }
+    // In either mode, unless the owner accepted what they say.
+    for rel in standing_configs(&judge.checkout, now) {
+        let accepted = baseline.and_then(|base| base.accepted.get(&rel));
+        if accepted.is_some_and(|digest| *digest == config_digest(project, now, &rel)) {
+            continue;
+        }
+        judge.at = format!("{STANDING}{rel}");
+        judge.scan_tree(&rel, 0, &mut BTreeSet::new());
     }
     let mut out = judge.out;
     out.sort();
@@ -2132,25 +2357,31 @@ pub fn findings(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> 
 
 // ---------------------------------------------------------------- baseline
 
+/// `value` as JSON in a synced file in the folder `dir`, readable by the owner alone. The
+/// caller renames it, so an interrupted write leaves what was there before.
+fn written_in(dir: &Path, value: &impl Serialize) -> io::Result<tempfile::NamedTempFile> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let json = serde_json::to_vec(value).map_err(io::Error::other)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    io::Write::write_all(&mut temp, &json)?;
+    temp.as_file().sync_all()?;
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))?;
+    Ok(temp)
+}
+
 /// Write `planted-baseline.json` into `state_dir` unless one is there.
 ///
 /// Through a temp file in the same directory and a no-clobber rename, so an
 /// interrupted write leaves either no baseline (strict mode) or a complete one.
 /// Returns whether this call wrote it.
 pub fn save_baseline_if_absent(state_dir: &Path, snapshot: &Snapshot) -> io::Result<bool> {
-    use std::os::unix::fs::PermissionsExt;
-
     let target = state_dir.join(BASELINE_FILE);
     if fs::symlink_metadata(&target).is_ok() {
         return Ok(false);
     }
     fs::create_dir_all(state_dir)?;
-    let json = serde_json::to_vec(snapshot).map_err(io::Error::other)?;
-    let mut temp = tempfile::NamedTempFile::new_in(state_dir)?;
-    io::Write::write_all(&mut temp, &json)?;
-    temp.as_file().sync_all()?;
-    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o600))?;
-    match temp.persist_noclobber(&target) {
+    match written_in(state_dir, snapshot)?.persist_noclobber(&target) {
         Ok(_) => Ok(true),
         Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(e) => Err(e.error),
@@ -2783,6 +3014,7 @@ mod tests {
     fn as_version_1(mut snap: Snapshot) -> Snapshot {
         snap.version = 1;
         snap.git_dirs.clear();
+        snap.linked.clear();
         (snap.git_truncated, snap.checkout_truncated) = (false, false);
         snap.files.retain(|path, entry| {
             TRACKED_FILES.contains(&path.as_str())
@@ -4456,5 +4688,190 @@ mod tests {
         // Version 1 did not look there.
         let old = as_version_1(base);
         assert_eq!(kinds(&findings(Some(&old), &snapshot(p), p)), [""; 0]);
+    }
+
+    // ------------------------------------------------ configs that are links
+
+    /// The places a git config can have in a project, each with the folder it is in.
+    const CONFIG_PLACES: [&str; 6] = [
+        ".git/config",
+        ".git/config.worktree",
+        ".git/worktrees/w/config.worktree",
+        ".git/modules/lib/config",
+        "nested/.git/config",
+        "team.cfg",
+    ];
+
+    /// A project with a git directory at each of [`CONFIG_PLACES`]. Its config includes
+    /// `team.cfg`, unless `at` is that config itself. The config `at` is a link to
+    /// `store/shared.cfg` when `is_link`, a regular file otherwise, and says `text`.
+    fn project_with_config(at: &str, is_link: bool, text: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("dir");
+        let p = dir.path();
+        write_git_dir(
+            p,
+            ".git",
+            &format!("{PLAIN}[include]\n\tpath = ../team.cfg\n"),
+        );
+        write_git_dir(p, ".git/modules/lib", PLAIN);
+        write_git_dir(p, "nested/.git", PLAIN);
+        write(p, ".git/worktrees/w/HEAD", "ref: refs/heads/w\n");
+        write(p, ".git/worktrees/w/commondir", "../..\n");
+        write(p, ".git/worktrees/w/gitdir", "/elsewhere/.git\n");
+        write(p, "team.cfg", PLAIN);
+        if is_link {
+            write(p, "store/shared.cfg", text);
+            let at = p.join(at);
+            let _ = fs::remove_file(&at);
+            symlink(p.join("store/shared.cfg"), at).expect("link");
+        } else {
+            write(p, at, text);
+        }
+        dir
+    }
+
+    #[test]
+    fn a_config_that_is_a_link_is_compared_by_what_it_leads_to() {
+        for at in CONFIG_PLACES {
+            for text in [PLAIN, WITH_KEY] {
+                let dir = project_with_config(at, true, text);
+                let p = dir.path();
+                let base = snapshot(p);
+                assert_eq!(
+                    kinds(&findings(Some(&base), &snapshot(p), p)),
+                    [""; 0],
+                    "{at}"
+                );
+            }
+            for more in ["\tfsmonitor = x\n", "\tignoreCase = true\n"] {
+                let text = format!("{PLAIN}{more}");
+                // The same change in a regular file at that place.
+                let dir = project_with_config(at, false, PLAIN);
+                let base = snapshot(dir.path());
+                write(dir.path(), at, &text);
+                let regular = &blocking(&base, dir.path())[0];
+                assert!(!regular.is_empty(), "{at}: {more}");
+                let has_key = |lines: &[String], file: &str| {
+                    lines.contains(&format!("git-config-key:core.fsmonitor {file}"))
+                };
+
+                let dir = project_with_config(at, true, PLAIN);
+                let base = snapshot(dir.path());
+                write(dir.path(), "store/shared.cfg", &text);
+                let linked = &blocking(&base, dir.path())[0];
+                assert!(
+                    linked
+                        .iter()
+                        .any(|line| line.ends_with(" store/shared.cfg")),
+                    "{at}: {more}: {linked:?}"
+                );
+                assert_eq!(
+                    has_key(linked, "store/shared.cfg"),
+                    has_key(regular, at),
+                    "{at}: {more}: {linked:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_linked_config_includes_is_compared_from_the_folder_of_the_link() {
+        let dir = project_with_config(
+            ".git/modules/lib/config",
+            true,
+            "[include]\n\tpath = more.cfg\n",
+        );
+        let p = dir.path();
+        write(p, ".git/modules/lib/more.cfg", PLAIN);
+        let base = snapshot(p);
+        write(p, ".git/modules/lib/more.cfg", WITH_KEY);
+        let found = &blocking(&base, p)[0];
+        let line = "git-config-key:core.fsmonitor .git/modules/lib/more.cfg".to_owned();
+        assert!(found.contains(&line), "{found:?}");
+        assert!(
+            base.git_entries
+                .contains_key("include:.git/modules/lib/more.cfg"),
+            "recorded as included"
+        );
+    }
+
+    #[test]
+    fn a_hooks_folder_that_a_linked_config_names_is_compared() {
+        for is_link in [false, true] {
+            for at in [".git/config", "team.cfg"] {
+                let text = "[core]\n\thooksPath = .githooks\n";
+                let dir = project_with_config(at, is_link, text);
+                let p = dir.path();
+                write(p, ".githooks/pre-commit", "#!/bin/sh\n");
+                let base = snapshot(p);
+                write(p, ".githooks/pre-commit", "#!/bin/sh\n# more\n");
+                let found = kinds(&findings(Some(&base), &snapshot(p), p));
+                assert_eq!(found, ["changed .githooks/pre-commit"], "{at}, {is_link}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_linked_config_leads_to_is_recorded_as_what_it_is() {
+        type Make = fn(&Path);
+        let states: [(&str, Make); 5] = [
+            ("nothing", |_| {}),
+            ("a file", |path| fs::write(path, PLAIN).expect("write")),
+            ("a folder", |path| fs::create_dir(path).expect("folder")),
+            ("itself", |path| symlink("shared.cfg", path).expect("link")),
+            ("a file above the limit", |path| {
+                let file = File::create(path).expect("file");
+                file.set_len(MAX_CONFIG_BYTES + 1).expect("size");
+            }),
+        ];
+        let is_right = |what: &str, entry: &Entry| match what {
+            "nothing" => *entry == Entry::Absent,
+            "a folder" => *entry == Entry::Dir,
+            "itself" => *entry == Entry::Other,
+            _ => matches!(entry, Entry::File(_)),
+        };
+        for (before, make) in &states {
+            for (after, remake) in &states {
+                let dir = project_with_config(".git/config", true, PLAIN);
+                let p = dir.path();
+                let path = p.join("store/shared.cfg");
+                fs::remove_file(&path).expect("remove");
+                make(&path);
+                let base = snapshot(p);
+                let entry = &base.git_entries["include:store/shared.cfg"];
+                assert!(is_right(before, entry), "{before}: {entry:?}");
+                if path.is_dir() {
+                    fs::remove_dir(&path).expect("remove");
+                } else if *before != "nothing" {
+                    fs::remove_file(&path).expect("remove");
+                }
+                remake(&path);
+                let found = kinds(&findings(Some(&base), &snapshot(p), p));
+                assert_eq!(
+                    found.is_empty(),
+                    before == after,
+                    "{before}, {after}: {found:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_linked_config_an_older_baseline_did_not_read_is_reported_as_a_link() {
+        for at in CONFIG_PLACES {
+            let dir = project_with_config(at, true, "[include]\n\tpath = more.cfg\n");
+            let p = dir.path();
+            write(p, &at.replace(base_name(at), "more.cfg"), PLAIN);
+            let mut base = snapshot(p);
+            assert!(!base.linked.is_empty(), "{at}");
+            for led_to in std::mem::take(&mut base.linked).into_values().flatten() {
+                base.git_entries.remove(&led_to);
+            }
+            let now = snapshot(p);
+            let found = kinds(&findings(Some(&base), &now, p));
+            assert_eq!(found, [format!("git-config-key:symlinked-config {at}")]);
+            let strict = kinds(&findings(None, &now, p));
+            assert!(strict.contains(&found[0]), "{at}: {strict:?}");
+        }
     }
 }

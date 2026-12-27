@@ -12538,6 +12538,7 @@ mod tests {
             attempts: vec!["land/1".to_owned()],
             range: None,
             target_tip: None,
+            hooks_not_run: Vec::new(),
         });
         let id = view.record.run_id.clone();
         app.ctx

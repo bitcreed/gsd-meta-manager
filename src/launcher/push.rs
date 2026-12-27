@@ -840,7 +840,10 @@ pub fn push_run(ctx: &PushContext, store: &mut RunStore) -> PushOutcome {
 
 /// [`push_run`] with the operator's `--ack-planted` decision.
 ///
-/// The planted-file gate (D-23) sits after the destination check and **before** the
+/// The decision is recorded first ([`accept_planted`]), so it also counts when nothing can be
+/// pushed. The planted-file gate then compares again and lists only what is newer than that.
+///
+/// The gate (D-23) sits after the destination check and **before** the
 /// tip is looked up and fetched: both start `git-upload-pack` inside the driver-written
 /// repository, so a planted config must be found by reading files first (RESEARCH
 /// Pitfall 10).
@@ -872,6 +875,11 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         });
         (text(KEY_LAUNCH_BRANCH), text(KEY_LAUNCH_START_SHA), prior)
     };
+    if ack_planted {
+        if let Err(detail) = accept_planted(ctx, store) {
+            return PushOutcome::Failed { detail };
+        }
+    }
     let Some(branch) = branch.filter(|b| plausible_branch(b)) else {
         return refused(
             "no_recorded_branch",
@@ -914,37 +922,27 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
 
     let planted = planted_findings(ctx);
     if !planted.is_empty() {
-        for line in planted::render_bounded(&planted) {
-            eprintln!("driver push: planted: {line}");
-        }
-        if ack_planted {
-            log_event(
-                store,
-                "push-ack-planted",
-                vec![("findings", Some(planted.len().to_string()))],
-            );
-        } else {
-            park(store, REASON_PLANTED_GIT);
-            log_event(
-                store,
-                "push-refused",
-                vec![
-                    ("reason", Some(REASON_PLANTED_GIT.to_owned())),
-                    ("findings", Some(planted.len().to_string())),
-                ],
-            );
-            return refused(
-                REASON_PLANTED_GIT,
-                format!(
-                    "{} git-relevant planted finding(s) in the checkout; nothing was fetched or \
-                     pushed and the run is parked; inspect them, then run `gsd-meta-manager \
-                     driver push {} {} --ack-planted`",
-                    planted.len(),
-                    ctx.alias,
-                    ctx.run_id
-                ),
-            );
-        }
+        show_planted(&planted);
+        park(store, REASON_PLANTED_GIT);
+        log_event(
+            store,
+            "push-refused",
+            vec![
+                ("reason", Some(REASON_PLANTED_GIT.to_owned())),
+                ("findings", Some(planted.len().to_string())),
+            ],
+        );
+        return refused(
+            REASON_PLANTED_GIT,
+            format!(
+                "{} git-relevant planted finding(s) in the checkout; nothing was fetched or \
+                 pushed and the run is parked; inspect them, then run `gsd-meta-manager \
+                 driver push {} {} --ack-planted`",
+                planted.len(),
+                ctx.alias,
+                ctx.run_id
+            ),
+        );
     }
 
     // The first launch found a branch without a commit, and it still has none.
@@ -967,6 +965,7 @@ pub fn push_run_with(ctx: &PushContext, store: &mut RunStore, ack_planted: bool)
         mirror: &mirror,
         url: &url,
         checkout: &ctx.project,
+        may_complete_itself: true,
         branch: &branch,
         private_ref: &private_ref,
         dest: &dest,
@@ -1058,6 +1057,9 @@ pub(crate) struct TipPush<'a> {
     pub url: &'a str,
     /// The repository the tip is fetched from (the driven checkout, or a one-off clone).
     pub checkout: &'a Path,
+    /// Whether that repository may first fetch objects it does not have, as its own config
+    /// says. No matter for git 2.45 and later, where it never does.
+    pub may_complete_itself: bool,
     /// The branch whose tip is pushed (already [`plausible_branch`]).
     pub branch: &'a str,
     /// `refs/gsdmm/<run-id>`: the mirror ref the tip is fetched into.
@@ -1361,20 +1363,22 @@ fn checkout_tip(req: &TipPush<'_>) -> Result<String, String> {
 /// `--update-shallow` git leaves the ref as it was and still exits 0.
 fn fetch_tip(req: &TipPush<'_>, tip: &str) -> Result<(), String> {
     let branch = req.branch;
-    let fetch = git(
-        vec![
-            "--git-dir".into(),
-            req.mirror.as_os_str().to_owned(),
-            "fetch".into(),
-            "--quiet".into(),
-            "--no-tags".into(),
-            "--no-recurse-submodules".into(),
-            "--update-shallow".into(),
-            req.checkout.as_os_str().to_owned(),
-            format!("+refs/heads/{branch}:{}", req.private_ref).into(),
-        ],
-        GIT_FETCH,
-    );
+    let mut args: Vec<OsString> = vec![
+        "--git-dir".into(),
+        req.mirror.as_os_str().to_owned(),
+        "fetch".into(),
+        "--quiet".into(),
+        "--no-tags".into(),
+        "--no-recurse-submodules".into(),
+        "--update-shallow".into(),
+    ];
+    if !req.may_complete_itself {
+        // Without a protocol it may use, that side reaches no other repository.
+        args.push("--upload-pack=GIT_ALLOW_PROTOCOL= git-upload-pack".into());
+    }
+    args.push(req.checkout.as_os_str().to_owned());
+    args.push(format!("+refs/heads/{branch}:{}", req.private_ref).into());
+    let fetch = git(args, GIT_FETCH);
     if !fetch.success {
         return Err(format!(
             "could not fetch branch {branch} from the checkout: {}",
@@ -1497,6 +1501,28 @@ fn planted_findings(ctx: &PushContext) -> Vec<planted::Finding> {
         .into_iter()
         .filter(planted::Finding::is_git_relevant)
         .collect()
+}
+
+fn show_planted(found: &[planted::Finding]) {
+    for line in planted::render_bounded(found) {
+        eprintln!("driver push: planted: {line}");
+    }
+}
+
+/// Accept what stops the push of this run, and what earlier runs left open, for good
+/// ([`planted::across_runs::accept`]), and log it. `Err` says why that could not be saved.
+fn accept_planted(ctx: &PushContext, store: &mut RunStore) -> Result<(), String> {
+    let found = planted::across_runs::accept(&ctx.driver_root, &ctx.project, &ctx.run_id)
+        .map_err(|e| format!("the acknowledgment could not be saved: {e}"))?;
+    if !found.is_empty() {
+        show_planted(&found);
+        log_event(
+            store,
+            "push-ack-planted",
+            vec![("findings", Some(found.len().to_string()))],
+        );
+    }
+    Ok(())
 }
 
 /// A pull-request URL as `gh pr create` prints it: one `https://` word.
@@ -1953,6 +1979,7 @@ mod tests {
                 mirror: &self.mirror,
                 url: &pinned_push_url(&self.mirror).expect("pinned"),
                 checkout: &self.project(),
+                may_complete_itself: false,
                 branch,
                 private_ref: "refs/gsdmm/r",
                 dest: RUN_REF,
@@ -2001,6 +2028,64 @@ mod tests {
 
         assert_eq!(setup.pushed(Some(&first)), tip);
         assert_eq!(git_says(&setup.remote(), &["rev-parse", RUN_REF]), tip);
+    }
+
+    /// `project` has a remote that has the objects it lacks, and lacks the blob of `file`.
+    /// Returns the file that is there once that remote was asked.
+    fn lack(setup: &PushSetup, project: &Path, file: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = setup.dir.path();
+        let (lender, asked) = (dir.join("lender.git"), dir.join("asked"));
+        let to = lender.to_str().expect("path");
+        git_ok(
+            dir,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                project.to_str().expect("path"),
+                to,
+            ],
+        );
+        git_ok(&lender, &["config", "uploadpack.allowFilter", "true"]);
+        git_ok(
+            &lender,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        let program = dir.join("lend.sh");
+        let text = format!(
+            "#!/bin/sh\necho >'{}'\nexec git-upload-pack \"$@\"\n",
+            asked.display()
+        );
+        fs::write(&program, text).expect("program");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("mode");
+        for (key, value) in [
+            ("core.repositoryFormatVersion", "1"),
+            ("extensions.partialClone", "lender"),
+            ("remote.lender.promisor", "true"),
+            ("remote.lender.url", to),
+            ("remote.lender.uploadpack", program.to_str().expect("path")),
+        ] {
+            git_ok(project, &["config", key, value]);
+        }
+        let blob = git_says(project, &["rev-parse", &format!("HEAD:{file}")]);
+        let objects = project.join(".git/objects");
+        fs::remove_file(objects.join(&blob[..2]).join(&blob[2..])).expect("a loose object");
+        asked
+    }
+
+    #[test]
+    fn a_push_of_a_one_off_has_its_repository_ask_no_other_for_objects() {
+        let setup = PushSetup::new();
+        let project = setup.project();
+        PushSetup::commit(&project, "feature");
+        let asked = lack(&setup, &project, "feature");
+        let pushed = setup.push("work", None);
+        assert!(!asked.exists(), "{pushed:?}");
+        assert!(
+            matches!(pushed, TipPushed::FetchFailed { .. }),
+            "{pushed:?}"
+        );
     }
 
     #[test]

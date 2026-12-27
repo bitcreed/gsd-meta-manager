@@ -48,6 +48,8 @@ pub mod stream;
 pub mod todos;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod hooks;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod land;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod launch;

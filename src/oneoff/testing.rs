@@ -297,6 +297,7 @@ impl World {
             &["switch", "-q", "-c", &format!("{BRANCH_PREFIX}{id}")],
         );
         planted::save_baseline_if_absent(&dir, &planted::snapshot(&work)).unwrap();
+        self.record_hooks(id);
         let mut record = RunRecord::new(
             id,
             "p",
@@ -316,6 +317,17 @@ impl World {
         record.dispatch_detached = record.dispatch_branch.is_none();
         write_record(&dir, &record).unwrap();
         work
+    }
+
+    /// Have the project's hooks as they are now for those it had when the run `id` was started.
+    pub(crate) fn record_hooks(&self, id: &str) {
+        let _ = fs::remove_file(self.dir(id).join(super::hooks::RECORD_FILE));
+        super::hooks::record(&self.project, &self.dir(id), &self.driver_root()).unwrap();
+    }
+
+    /// Where the driver keeps its records.
+    pub(crate) fn driver_root(&self) -> PathBuf {
+        self.root.path().join("driver")
     }
 
     /// Finish the run `id` as its launcher does: its facts are read and its branch tracked.

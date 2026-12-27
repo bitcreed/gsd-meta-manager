@@ -380,7 +380,7 @@ impl Cleared {
                 let reference = format!("{}{ASIDE_SUFFIX}", tracked_ref(run_id));
                 // Without `--no-deref` the branch that a symbolic ref ends at would go.
                 let args = ["update-ref", "--no-deref", "-d", &reference, head];
-                let deleted = push::git_in(project, &args, push::GIT_QUICK);
+                let deleted = super::hooks::git_for_run(project, run_id, &args, push::GIT_QUICK);
                 // git can fail after it deleted a ref: the refs say whether it is gone.
                 if deleted.success || branch_names(project, run_id) == Ok([None, None]) {
                     self.settled = true;
@@ -605,7 +605,8 @@ fn rename_branch(project: &Path, run_id: &str, way: Way) -> Result<(), String> {
         Way::Aside => (&name, &aside),
         Way::Back => (&aside, &name),
     };
-    let renamed = push::git_in(project, &["branch", "-m", from, to], push::GIT_QUICK);
+    let args = ["branch", "-m", from, to];
+    let renamed = super::hooks::git_for_run(project, run_id, &args, push::GIT_QUICK);
     let [own, aside] = branch_names(project, run_id)?;
     let there = match way {
         Way::Aside => aside.is_some(),

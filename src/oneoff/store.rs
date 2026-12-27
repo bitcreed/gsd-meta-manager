@@ -157,6 +157,10 @@ pub struct Landing {
     /// 261103-pd7); `None` for every other landing.
     #[serde(default)]
     pub target_tip: Option<String>,
+    /// The hooks of the project that a fast-forward of the checkout did not run, each with
+    /// the reason.
+    #[serde(default)]
+    pub hooks_not_run: Vec<String>,
 }
 
 impl Landing {
@@ -172,6 +176,7 @@ impl Landing {
             attempts: Vec::new(),
             range: None,
             target_tip: None,
+            hooks_not_run: Vec::new(),
         }
     }
 }
@@ -2013,6 +2018,7 @@ pub(crate) mod tests {
             attempts: vec!["land/1".to_owned()],
             range: Some("aaa..abc".to_owned()),
             target_tip: None,
+            hooks_not_run: vec!["post-merge: x".to_owned()],
         });
         let text = serde_json::to_string(&full).unwrap();
         assert!(text.contains(r#""how":"resolved""#), "{text}");

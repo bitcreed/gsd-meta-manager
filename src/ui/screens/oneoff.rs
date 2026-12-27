@@ -1737,6 +1737,7 @@ pub(crate) mod tests {
             },
             range: None,
             target_tip: None,
+            hooks_not_run: Vec::new(),
         }
     }
 
