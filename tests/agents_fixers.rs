@@ -75,6 +75,15 @@ fn review_repo(review: Option<&str>) -> Option<(TempDir, PathBuf)> {
     Some((tmp, root))
 }
 
+/// Write `body` as the findings phase 12 carries over from earlier review passes.
+fn write_carried(root: &Path, body: &str) {
+    std::fs::write(
+        root.join(".planning/phases/12-cli/12-REVIEW-CARRIED.md"),
+        body,
+    )
+    .expect("fixture write");
+}
+
 /// `git worktree add -b worktree-<name> .claude/worktrees/<name>`, asserting.
 fn add_agent_worktree(root: &Path, name: &str) -> PathBuf {
     let rel = format!(".claude/worktrees/{name}");
@@ -790,5 +799,82 @@ fn a_fixer_branch_can_name_the_workstream() {
     assert_eq!(
         counts(&scan(&root, Scripted::fixer())),
         Some((1, Some(1), Some(7)))
+    );
+}
+
+// ── findings carried from earlier review passes ─────────────────────────────
+
+const REVIEW_4: &str = "---\nphase: 12\nfindings:\n  total: 4\n---\n\n### CR-08: a\n\n### WR-08: b\n\n### WR-09: c\n\n### IN-08: d\n";
+
+#[test]
+fn carried_findings_count_in_the_total_and_as_fixed() {
+    let Some((_tmp, root)) = review_repo(Some(REVIEW_4)) else {
+        return;
+    };
+    let fixer = add_agent_worktree(&root, FIXER_A);
+    commit(&fixer, "fix(12): CR-08 a finding of this review");
+    commit(&fixer, "fix(12): WR-07 a finding of an earlier pass");
+    assert_eq!(
+        counts(&scan(&root, Scripted::fixer())),
+        Some((1, Some(1), Some(4))),
+        "without a carried file only the review counts"
+    );
+    write_carried(
+        &root,
+        "# Findings carried from earlier review passes\n\n### WR-06: x\n\ntext\n\n### WR-07: y\n\ntext\n",
+    );
+    assert_eq!(
+        counts(&scan(&root, Scripted::fixer())),
+        Some((1, Some(2), Some(6)))
+    );
+    write_carried(&root, "### WR-07: y\n\n### WR-09: c\n");
+    assert_eq!(
+        counts(&scan(&root, Scripted::fixer())),
+        Some((1, Some(2), Some(5))),
+        "an id in both files counts once"
+    );
+}
+
+/// A carried file that cannot be read whole must not pass as one with fewer findings.
+#[test]
+fn an_unreadable_carried_file_leaves_the_count_unknown() {
+    let Some((_tmp, root)) = review_repo(Some(REVIEW_4)) else {
+        return;
+    };
+    add_agent_worktree(&root, FIXER_A);
+    let path = root.join(".planning/phases/12-cli/12-REVIEW-CARRIED.md");
+    let unknown = Some((1, None, None));
+
+    std::fs::create_dir(&path).expect("fixture dir");
+    assert_eq!(
+        counts(&scan(&root, Scripted::fixer())),
+        unknown,
+        "directory"
+    );
+    std::fs::remove_dir(&path).expect("fixture dir");
+
+    let mut large = String::from("### WR-07: y\n");
+    large.push_str(&"x".repeat(fixers::REVIEW_READ_CAP as usize));
+    write_carried(&root, &large);
+    assert_eq!(
+        counts(&scan(&root, Scripted::fixer())),
+        unknown,
+        "too large"
+    );
+    std::fs::remove_file(&path).expect("fixture file");
+
+    #[cfg(unix)]
+    {
+        let elsewhere = root.join("elsewhere.md");
+        std::fs::write(&elsewhere, "### WR-07: y\n").expect("fixture write");
+        std::os::unix::fs::symlink(&elsewhere, &path).expect("fixture link");
+        assert_eq!(counts(&scan(&root, Scripted::fixer())), unknown, "link");
+        std::fs::remove_file(&path).expect("fixture link");
+    }
+
+    assert_eq!(
+        counts(&scan(&root, Scripted::fixer())),
+        Some((1, Some(0), Some(4))),
+        "gone again"
     );
 }

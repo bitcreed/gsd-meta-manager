@@ -2313,7 +2313,7 @@ pub(super) fn atx_heading(line: &str) -> Option<(usize, String)> {
 ///
 /// Every reader of this file that skips fenced code asks this one mask, and so does the
 /// title of a backlog item's `.md` file.
-pub(super) fn fenced_line_mask(lines: &[&str]) -> Vec<bool> {
+pub(crate) fn fenced_line_mask(lines: &[&str]) -> Vec<bool> {
     let mut open: Option<FenceDelimiter<'_>> = None;
     lines
         .iter()
@@ -2330,6 +2330,27 @@ pub(super) fn fenced_line_mask(lines: &[&str]) -> Vec<bool> {
             true
         })
         .collect()
+}
+
+/// The first and last line of every code block that is closed again, by the rules of
+/// [`fenced_line_mask`].
+pub(super) fn closed_fences(lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut blocks = Vec::new();
+    let mut open: Option<(usize, FenceDelimiter<'_>)> = None;
+    for (at, line) in lines.iter().enumerate() {
+        let Some(delimiter) = FenceDelimiter::of(line) else {
+            continue;
+        };
+        match &open {
+            None if delimiter.can_open() => open = Some((at, delimiter)),
+            Some((from, opener)) if delimiter.closes(opener) => {
+                blocks.push((*from, at));
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    blocks
 }
 
 /// A line that is a code-fence delimiter by its shape (see [`fenced_line_mask`]).

@@ -5,6 +5,7 @@ use super::phase_identity::{
 };
 use super::phase_num::{letter_phase_key, PhaseIdConvention, PhaseNum};
 use super::plan_waves;
+use super::review_ledger;
 use super::roadmap_md::{
     active_milestone_index, label_names_milestone, live_milestone_index_of, parse_roadmap_phases,
     parse_shipped_phases, roadmap_milestones_in, RoadmapMilestone, RoadmapPhase,
@@ -410,41 +411,21 @@ impl ReviewDisposition {
 /// depend on `agents` (the dependency runs the other way).
 const REVIEW_DISPOSITION_READ_CAP: u64 = 256 * 1024;
 
-/// A ledger row's finding id: upstream's `(?:CR|BL|WR|IN)-\d+`, the whole cell.
-fn disposition_id_re() -> &'static regex::Regex {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"^(?:CR|BL|WR|IN)-\d+$").expect("static regex"))
-}
-
-/// Count a disposition ledger's TABLE rows — the grammar of upstream's
-/// prior-row regex (`code-review-disposition.md:390`).
+/// Count the findings of a disposition ledger, by the rows of its own table
+/// ([`review_ledger::table_rows`]) and not by its frontmatter, because a person edits the
+/// table.
 ///
-/// A row counts when it starts with `|` outside a fenced block and its first
-/// cell is exactly a finding id. The third cell is the disposition, compared
-/// case-sensitively against `open`/`fixed`/`skipped`/`deferred`; anything else
-/// is `open`, upstream's safe default. A repeated id counts once, first
-/// occurrence winning. Line-linear; `None` when no row counted.
+/// The disposition is one of four words in any letter case. A row of the table with any
+/// other word there counts as open, so a typing error never hides a finding. A repeated
+/// id counts once, first occurrence winning. `None` when no row counted.
 fn parse_review_disposition(content: &str) -> Option<ReviewDisposition> {
     let mut counts = ReviewDisposition::default();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut in_fence = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+    let mut seen: HashSet<&str> = HashSet::new();
+    for row in review_ledger::table_rows(content) {
+        if !review_ledger::row_id(row).is_some_and(|id| seen.insert(id)) {
             continue;
         }
-        if in_fence || !line.starts_with('|') {
-            continue;
-        }
-        let cells = split_table_row(line);
-        let Some(id) = cells.first().map(|c| c.trim()) else {
-            continue;
-        };
-        if !disposition_id_re().is_match(id) || !seen.insert(id.to_string()) {
-            continue;
-        }
-        match cells.get(2).map(|c| c.trim()) {
+        match review_ledger::row_disposition(row) {
             Some("fixed") => counts.fixed += 1,
             Some("skipped") => counts.skipped += 1,
             Some("deferred") => counts.deferred += 1,
@@ -4672,10 +4653,12 @@ mod tests {
                 "# Ledger\n\n| Finding | Severity | Disposition | Source |\n|---|---|---|---|\n{rows}"
             )
         };
-        // Outside the case-sensitive enum falls back to `open` (upstream :390).
+        // The four words count in any letter case; any other word leaves the finding open.
         assert_eq!(
-            parse_review_disposition(&table("| WR-07 | warning | Deferred | x |\n")),
-            Some(disposition(1, 0, 0, 0))
+            parse_review_disposition(&table(
+                "| WR-07 | warning | Deferred | x |\n| WR-08 | warning | FIXED | x |\n| WR-09 | warning | later | x |\n"
+            )),
+            Some(disposition(1, 1, 0, 1))
         );
         // A duplicate id counts once; the first occurrence wins.
         assert_eq!(
@@ -4697,6 +4680,88 @@ mod tests {
             "zero rows is None"
         );
         assert_eq!(parse_review_disposition(""), None);
+    }
+
+    /// Only the ledger's own table counts: what a person writes above the title or below
+    /// the legend, and what a fence quotes, says nothing about a finding.
+    #[test]
+    fn test_review_disposition_reads_only_the_ledger_table() {
+        const FOREIGN: &str = "| Id | Severity | State |\n|---|---|---|\n| CR-01 | critical | fixed |\n| CR-77 | critical | fixed |\n";
+        let counted = Some(disposition(1, 1, 1, 1));
+        let (frontmatter, body) = LEDGER_SAMPLE
+            .split_once("# Phase 05")
+            .expect("the sample has a title");
+        for (case, ledger) in [
+            (
+                "after the legend",
+                format!("{LEDGER_SAMPLE}\n## Notes\n\n{FOREIGN}"),
+            ),
+            (
+                "before the title",
+                format!("{frontmatter}{FOREIGN}\n# Phase 05{body}"),
+            ),
+            (
+                "in a fence between the title and the table",
+                LEDGER_SAMPLE.replace(
+                    "Disposition\n\n| Finding",
+                    &format!("Disposition\n\n```\n{FOREIGN}```\n\n| Finding"),
+                ),
+            ),
+            (
+                "a table without a disposition above the ledger",
+                LEDGER_SAMPLE.replace(
+                    "Disposition\n\n| Finding",
+                    "Disposition\n\n| Id | Owner |\n|---|---|\n| CR-88 | Ann |\n\n| Finding",
+                ),
+            ),
+        ] {
+            assert_ne!(ledger, LEDGER_SAMPLE, "{case}");
+            assert_eq!(parse_review_disposition(&ledger), counted, "{case}");
+            let crlf = ledger.replace('\n', "\r\n");
+            assert_eq!(parse_review_disposition(&crlf), counted, "{case}, CRLF");
+        }
+        assert_eq!(
+            parse_review_disposition("# Notes\n\n| Id | Owner |\n|---|---|\n| CR-01 | Ann |\n"),
+            None,
+            "a person's own table is no ledger"
+        );
+    }
+
+    /// Without its legend a ledger has no end but the file's.
+    #[test]
+    fn test_review_disposition_without_a_legend_is_read_to_the_end() {
+        let (table, _) = LEDGER_SAMPLE
+            .split_once("Dispositions: ")
+            .expect("the sample has a legend");
+        assert_eq!(
+            parse_review_disposition(&format!("{table}| CR-02 | critical | fixed | - |\n")),
+            Some(disposition(1, 2, 1, 1))
+        );
+        // A fence that is opened and never closed hides nothing.
+        assert_eq!(
+            parse_review_disposition(&format!("{table}```\n| CR-02 | critical | fixed | - |\n")),
+            Some(disposition(1, 2, 1, 1))
+        );
+    }
+
+    /// The files gsd-core keeps beside a review: archives of earlier passes, copies of
+    /// earlier iterations, the earlier fix report and the findings carried over.
+    #[test]
+    fn test_review_siblings_are_not_the_review() {
+        let dir = tempdir().unwrap();
+        for name in [
+            "05-REVIEW.pass-1.md",
+            "05-REVIEW.iter2.md",
+            "05-REVIEW-FIX.previous.md",
+            "05-REVIEW-CARRIED.md",
+        ] {
+            fs::write(dir.path().join(name), "# x\n").unwrap();
+        }
+        let result = infer_disk_status(dir.path());
+        assert!(!result.has_review);
+        assert_eq!(result.review_disposition, None);
+        fs::write(dir.path().join("05-REVIEW.md"), "# x\n").unwrap();
+        assert!(infer_disk_status(dir.path()).has_review);
     }
 
     #[test]
