@@ -1795,8 +1795,9 @@ impl AppContext {
     /// [`Action::PlanningGitignoreProbed`] (quick task 261201-89j).
     ///
     /// The probe is [`crate::state_reader::git_ops::planning_dir_gitignored`]
-    /// under its budget; a missing channel (tests) returns silently, so the
-    /// cache keeps `None` and the Project view shows no rung.
+    /// under its budget. Without an answer nothing is sent, and a missing channel
+    /// (tests) returns silently: the cache then keeps `None` and the Project view
+    /// shows no rung.
     pub fn schedule_planning_gitignore_probe(&self, alias: &str, project_root: &std::path::Path) {
         let Some(tx) = &self.event_tx else {
             return;
@@ -1805,8 +1806,9 @@ impl AppContext {
         let alias = alias.to_string();
         let root = project_root.to_path_buf();
         let _ = spawn_detached("gitignore", move || {
-            let ignored = crate::state_reader::git_ops::planning_dir_gitignored(&root);
-            let _ = tx.send(Action::PlanningGitignoreProbed { alias, ignored });
+            if let Some(ignored) = crate::state_reader::git_ops::planning_dir_gitignored(&root) {
+                let _ = tx.send(Action::PlanningGitignoreProbed { alias, ignored });
+            }
         });
     }
 

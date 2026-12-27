@@ -10221,8 +10221,8 @@ impl UnmergedHint {
             fit_cells(item.short_ref.shown().as_ref(), 14),
             agent_count("+", item.commits_ahead)
         );
-        if let Some(d) = item.dirty.filter(|d| *d > 0) {
-            reference.push_str(&format!(" ~{d}"));
+        if item.dirty != Some(0) {
+            reference.push_str(&format!(" {}", agent_count("~", item.dirty)));
         }
         UnmergedHint {
             reference,
@@ -34237,6 +34237,19 @@ mod tests {
             PaneState::from_plan_state(AgentPlanState::Finished),
             PaneState::Unmerged
         );
+    }
+
+    #[test]
+    fn an_unknown_change_count_is_drawn_and_a_known_zero_is_not() {
+        let mut view = mailbot_view(crate::agents::unmerged::UnmergedState::AwaitingMerge);
+        for (dirty, wanted) in [
+            (None, "@a486395 +34 ~?"),
+            (Some(0), "@a486395 +34"),
+            (Some(2), "@a486395 +34 ~2"),
+        ] {
+            view.unmerged[0].dirty = dirty;
+            assert_eq!(UnmergedHint::from_item(&view.unmerged[0]).reference, wanted);
+        }
     }
 
     #[test]

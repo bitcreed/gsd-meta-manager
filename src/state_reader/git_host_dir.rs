@@ -69,6 +69,7 @@ const FILE_CAP: u64 = 1 << 20;
 pub(crate) struct HostGitDir {
     folder: tempfile::TempDir,
     objects: PathBuf,
+    settings: Arc<Settings>,
 }
 
 impl HostGitDir {
@@ -77,7 +78,7 @@ impl HostGitDir {
     pub(crate) fn for_project(project_root: &Path) -> anyhow::Result<HostGitDir> {
         match git_ops::git_dirs(project_root)? {
             Some(dirs) => Self::for_repository(project_root, &dirs),
-            None => Self::with_config(b""),
+            None => Self::with_settings(Arc::default()),
         }
     }
 
@@ -86,8 +87,7 @@ impl HostGitDir {
         project_root: &Path,
         dirs: &GitDirs,
     ) -> anyhow::Result<HostGitDir> {
-        let settings = settings_of(project_root, dirs)?;
-        let mut made = Self::with_config(&settings.config)?;
+        let mut made = Self::with_settings(settings_of(project_root, dirs)?)?;
         for name in COPIED_FILES {
             if let Some(bytes) = read_if_there(&dirs.common.join(name))? {
                 write(&made.folder.path().join(name), &bytes)?;
@@ -97,7 +97,7 @@ impl HostGitDir {
         Ok(made)
     }
 
-    fn with_config(config: &[u8]) -> anyhow::Result<HostGitDir> {
+    fn with_settings(settings: Arc<Settings>) -> anyhow::Result<HostGitDir> {
         let folder = tempfile::Builder::new()
             .prefix("gsd-meta-manager-git-")
             .tempdir()
@@ -107,9 +107,13 @@ impl HostGitDir {
             std::fs::create_dir(&path)
                 .with_context(|| format!("cannot create {}", path.display()))?;
         }
-        write(&folder.path().join("config"), config)?;
+        write(&folder.path().join("config"), &settings.config)?;
         let objects = folder.path().join("objects");
-        Ok(HostGitDir { folder, objects })
+        Ok(HostGitDir {
+            folder,
+            objects,
+            settings,
+        })
     }
 
     /// The variables that make git use the folder.
@@ -118,6 +122,18 @@ impl HostGitDir {
             ("GIT_COMMON_DIR", self.folder.path()),
             ("GIT_OBJECT_DIRECTORY", &self.objects),
         ]
+    }
+
+    /// Whether git can say which files of a checkout changed. It cannot where the
+    /// project's own configuration defines a filter: a read does not run it, so git
+    /// compares such a file in another form than the one that was committed.
+    pub(super) fn can_compare_files(&self) -> bool {
+        !self.settings.has_filter
+    }
+
+    /// Whether the repository may lack objects that its remote has.
+    pub(super) fn is_partial_clone(&self) -> bool {
+        self.settings.is_partial_clone
     }
 }
 
@@ -149,10 +165,14 @@ fn read_if_there(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
 }
 
 /// What a repository's own configuration comes to for a read.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Settings {
     /// The configuration of the folder.
     config: Vec<u8>,
+    /// The repository's own configuration defines a filter.
+    has_filter: bool,
+    /// The repository may lack objects that its remote has.
+    is_partial_clone: bool,
 }
 
 /// The bytes of the two configuration files of a repository. git's answer about its
@@ -247,13 +267,21 @@ fn is_true(value: Option<&[u8]>) -> bool {
 }
 
 fn settings_from(entries: &[(String, Option<&[u8]>)]) -> anyhow::Result<Settings> {
-    let mut config = Vec::new();
+    let mut settings = Settings::default();
     for (key, value) in entries {
-        let same = |listed: &&&str| listed.eq_ignore_ascii_case(key);
-        let Some(key) = COPIED_KEYS.iter().find(same) else {
+        // Between the section and the name stands what the user chose: git gives it as
+        // written, and the rest in lower case.
+        let (section, name) = key.split_once('.').unwrap_or((key, ""));
+        settings.has_filter |= section.eq_ignore_ascii_case("filter");
+        settings.is_partial_clone |= key.eq_ignore_ascii_case("extensions.partialClone")
+            || (section.eq_ignore_ascii_case("remote")
+                && name.to_ascii_lowercase().ends_with(".promisor")
+                && is_true(*value));
+
+        let Some(key) = listed(COPIED_KEYS, key) else {
             continue;
         };
-        if FORMAT_KEYS.contains(key) {
+        if FORMAT_KEYS.contains(&key) {
             let plain = value.is_some_and(|value| {
                 !value.is_empty() && value.iter().all(u8::is_ascii_alphanumeric)
             });
@@ -264,6 +292,7 @@ fn settings_from(entries: &[(String, Option<&[u8]>)]) -> anyhow::Result<Settings
             );
         }
         let (section, name) = key.split_once('.').unwrap_or(("", key));
+        let config = &mut settings.config;
         config.extend_from_slice(format!("[{section}]\n\t{name}").as_bytes());
         if let Some(value) = value {
             config.extend_from_slice(b" = ");
@@ -271,7 +300,14 @@ fn settings_from(entries: &[(String, Option<&[u8]>)]) -> anyhow::Result<Settings
         }
         config.push(b'\n');
     }
-    Ok(Settings { config })
+    Ok(settings)
+}
+
+/// `name` as `list` spells it, if it is there.
+fn listed(list: &[&'static str], name: &str) -> Option<&'static str> {
+    list.iter()
+        .find(|listed| listed.eq_ignore_ascii_case(name))
+        .copied()
 }
 
 /// `value` as git's configuration parser reads it back unchanged.
@@ -331,6 +367,19 @@ mod tests {
             "no value"
         );
         assert!(config_from(b"extensions.objectformat\nsha256\0").is_ok());
+    }
+
+    #[test]
+    fn filters_and_partial_clones_are_noticed() {
+        let facts = |answer: &str| {
+            let settings = settings_from(&entries(answer.as_bytes())).unwrap();
+            (settings.has_filter, settings.is_partial_clone)
+        };
+        assert_eq!(facts("core.bare\nfalse\0remote.o.url\n/\0"), (false, false));
+        assert_eq!(facts("filter.a.b.required\0"), (true, false));
+        assert_eq!(facts("extensions.partialclone\no\0"), (false, true));
+        assert_eq!(facts("remote.O.x.promisor\0"), (false, true));
+        assert_eq!(facts("remote.o.promisor\nfalse\0"), (false, false));
     }
 
     #[test]

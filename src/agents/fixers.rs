@@ -56,8 +56,9 @@ pub const REVIEW_READ_CAP: u64 = 256 * 1024;
 /// One project's fix-run estimate, as of one scan.
 ///
 /// `fixed` and `total` are shown only when BOTH are `Some`; either is `None`
-/// when no phase was determined, when it is unclear which scope's phase it is, or
-/// when the phase has no readable `findings.total`.
+/// when no phase was determined, when it is unclear which scope's phase it is,
+/// when the phase has no readable `findings.total`, or when git could not give the
+/// commits the fixes are counted in.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FixerEstimate {
     /// Active (`Live`, `Idle` or `Finished`) unattributed fixer agents working
@@ -299,7 +300,8 @@ fn phase_dir(
 ///    never switches the estimate on by itself (CR-01, the rule
 ///    [`super::waves::AgentView::is_active`] follows).
 /// 2. Each one's own subjects are `base_sha..HEAD` (at most 200), read only
-///    when `base_sha` is known and the worktree is not prunable.
+///    when `base_sha` is known and the worktree is not prunable. A prunable one has none,
+///    and without a base they are unknown.
 /// 3. The phase is the one most RUNNING fixers yield ([`fixer_phase`]); only
 ///    when no running fixer names a phase do all of them vote. Ties go to the
 ///    higher phase. The run is then the fixers of that phase or of none: a
@@ -319,7 +321,8 @@ fn phase_dir(
 ///    subjects plus the main worktree's last 300 — an id fixed twice, on two
 ///    worktrees or on a worktree and main, counts once — kept to the findings
 ///    that REVIEW.md lists and clamped to `total` ([`fixed_count`], WR-04).
-/// 7. `fixed` and `total` are `Some` only when the total parsed.
+/// 7. `fixed` and `total` are `Some` only when the total parsed, and `fixed` only when
+///    git gave the subjects of every counted fixer and of the main worktree.
 ///
 /// `scopes` holds the identity of the project and of each workstream, as the scan
 /// loaded it.
@@ -342,16 +345,14 @@ pub fn estimate(
     if !fixers.iter().any(|r| r.liveness.is_running()) {
         return None;
     }
-    let own_subjects: Vec<Vec<String>> = fixers
+    let own_subjects: Vec<Option<Vec<String>>> = fixers
         .iter()
-        .map(|row| match base_sha {
-            Some(base) if !row.prunable => git_ops::worktree_log_subjects(
-                project_root,
-                &row.path,
-                &format!("{base}..HEAD"),
-                FIXER_SUBJECTS,
-            ),
-            _ => Vec::new(),
+        .map(|row| {
+            if row.prunable {
+                return Some(Vec::new());
+            }
+            let range = format!("{}..HEAD", base_sha?);
+            git_ops::worktree_log_subjects(project_root, &row.path, &range, FIXER_SUBJECTS)
         })
         .collect();
 
@@ -363,7 +364,7 @@ pub fn estimate(
                 .description
                 .as_ref()
                 .map(Untrusted::as_raw_for_logic_only);
-            fixer_phase(description, subjects)
+            fixer_phase(description, subjects.as_deref().unwrap_or_default())
         })
         .collect();
 
@@ -389,7 +390,7 @@ pub fn estimate(
 
     // WR-06: only the fixers of the chosen phase — or of no known phase — are
     // this run: its size, and the commits whose ids it counts.
-    let (fixers, own_subjects): (Vec<&AgentRow>, Vec<Vec<String>>) = fixers
+    let (fixers, own_subjects): (Vec<&AgentRow>, Vec<Option<Vec<String>>>) = fixers
         .into_iter()
         .zip(own_subjects)
         .zip(&phases)
@@ -416,17 +417,16 @@ pub fn estimate(
         return Some(estimate);
     };
 
-    let mut ids: BTreeSet<String> = BTreeSet::new();
-    for subjects in &own_subjects {
-        ids.extend(finding_ids(subjects, &phase));
-    }
-    if let Some(main) = main_worktree {
-        ids.extend(finding_ids(
-            &git_ops::log_subjects(main, "HEAD", MAIN_SUBJECTS),
-            &phase,
-        ));
-    }
-    estimate.fixed = Some(fixed_count(&ids, &review));
+    let of_main = main_worktree.map(|main| git_ops::log_subjects(main, "HEAD", MAIN_SUBJECTS));
+    let ids: Option<BTreeSet<String>> = own_subjects
+        .iter()
+        .chain(&of_main)
+        .map(|subjects| Some(finding_ids(subjects.as_deref()?, &phase)))
+        .try_fold(BTreeSet::new(), |mut all, ids| {
+            all.extend(ids?);
+            Some(all)
+        });
+    estimate.fixed = ids.map(|ids| fixed_count(&ids, &review));
     estimate.total = Some(review.total);
     Some(estimate)
 }

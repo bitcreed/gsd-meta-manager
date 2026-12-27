@@ -62,10 +62,13 @@ const STATUS_ARGS: &[&str] = &["status", "--porcelain", "--ignore-submodules=all
 /// signal the run delta wants. Changes inside a submodule are not counted.
 ///
 /// Synchronous, and built on [`git_read_raw`], like [`head_sha`]. Returns
-/// `None` — never an error — when the directory is not a git repository or git
-/// is unavailable. Never panics.
+/// `None` — never an error — when the directory is not a git repository, git
+/// is unavailable, or the project's own configuration defines a filter. Never panics.
 pub fn is_dirty(project_root: &Path) -> Option<bool> {
-    git_read_raw(project_root, STATUS_ARGS).map(|out| !out.trim().is_empty())
+    let read = git_project_read(project_root, STATUS_ARGS).ok()?;
+    let output = read.comparing_files()?.output().ok()?;
+    let listed = !output.stdout.trim_ascii().is_empty();
+    output.status.success().then_some(listed)
 }
 
 // ============================================================================
@@ -229,17 +232,20 @@ fn ask_text(project_root: &Path, question: RepositoryQuestion) -> Option<String>
 /// is deleted once git has ended.
 struct GitRead {
     command: std::process::Command,
-    _settings: HostGitDir,
+    settings: HostGitDir,
 }
 
 impl GitRead {
     fn new(dir: &Path, args: &[&str], settings: HostGitDir) -> GitRead {
         let mut command = git_read_command(dir, args);
         command.envs(settings.env());
-        GitRead {
-            command,
-            _settings: settings,
-        }
+        GitRead { command, settings }
+    }
+
+    /// The read, if its answer compares files with the index and git can do that here
+    /// ([`HostGitDir::can_compare_files`]).
+    fn comparing_files(self) -> Option<GitRead> {
+        self.settings.can_compare_files().then_some(self)
     }
 
     fn output(mut self) -> std::io::Result<std::process::Output> {
@@ -255,6 +261,23 @@ impl GitRead {
         }
 
         Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Whether git exits with 0 within `budget`. `None` when it could not be asked.
+    fn exits_with_zero(mut self, budget: Duration) -> Option<bool> {
+        let output = crate::bounded_output::stdout_within(&mut self.command, budget)?;
+        Some(output.status.code()? == 0)
+    }
+
+    /// Why the read failed, for the user, from what git printed. Where the project is a
+    /// partial clone that comes first: a missing object is the usual reason then.
+    fn failure(is_partial_clone: bool, stderr: &[u8]) -> String {
+        let before = if is_partial_clone {
+            "the project is a partial clone; objects it lacks are not fetched: "
+        } else {
+            ""
+        };
+        format!("{before}{}", git_reason(stderr))
     }
 
     /// [`output`](Self::output) for a caller on the runtime.
@@ -527,8 +550,8 @@ pub(crate) fn git_read_raw_within(
         .stdout_within(budget)
 }
 
-/// How long [`planning_dir_gitignored`] may take before it is killed and read
-/// as "not ignored" (quick task 261201-89j) [inferred budget]. `git check-ignore`
+/// How long [`planning_dir_gitignored`] may take before it is killed and the
+/// answer is unknown (quick task 261201-89j) [inferred budget]. `git check-ignore`
 /// reads no index and answers from the ignore files alone, so a healthy run
 /// takes milliseconds; five seconds only bounds a wedged mount.
 pub(crate) const PLANNING_GITIGNORE_BUDGET: Duration = Duration::from_secs(5);
@@ -538,18 +561,17 @@ pub(crate) const PLANNING_GITIGNORE_BUDGET: Duration = Duration::from_secs(5);
 /// A port of upstream's `isGitIgnored(cwd, '.planning/')` (gsd-core v1.24.0
 /// `src/config-loader.cts:403-415`), which the `commit_docs` rung at
 /// `:1226-1233` consults: the path is passed without its trailing slash
-/// (#2206), and exit code 0 means ignored while every other outcome (1 not
-/// ignored, 128 not a repository, git missing, budget exceeded) means not
-/// ignored, as upstream tests `exitCode === 0`. `--no-index` reads no index, and
+/// (#2206), and exit code 0 means ignored while every other one (1 not
+/// ignored, 128 not a repository) means not ignored, as upstream tests
+/// `exitCode === 0`. `None` when git could not be asked: it is missing, it
+/// exceeded the budget, or the read got no settings. `--no-index` reads no index, and
 /// [`git_read_command`] adds `--no-optional-locks`. Synchronous, like the rest
 /// of this section: a caller on the runtime uses `spawn_blocking`.
-pub(crate) fn planning_dir_gitignored(project_root: &Path) -> bool {
-    git_read_raw_within(
-        project_root,
-        &["check-ignore", "-q", "--no-index", "--", ".planning"],
-        PLANNING_GITIGNORE_BUDGET,
-    )
-    .is_some()
+pub(crate) fn planning_dir_gitignored(project_root: &Path) -> Option<bool> {
+    let args = ["check-ignore", "-q", "--no-index", "--", ".planning"];
+    git_project_read(project_root, &args)
+        .ok()?
+        .exits_with_zero(PLANNING_GITIGNORE_BUDGET)
 }
 
 /// `(git_dir, common_dir)` for the repository `root` is in, via
@@ -659,37 +681,47 @@ pub struct WorkingTreeStat {
 /// does `git add -A && git commit`, what goes in?"* Changes inside a submodule are not
 /// listed.
 ///
-/// Both reads are read-only. An empty struct — never an error — for a
-/// non-repository, an empty repository, or an unavailable git. Never panics.
-pub fn working_tree_stat(project_root: &Path) -> WorkingTreeStat {
-    let stat_lines = git_read_raw(
-        project_root,
-        &["diff", "--stat", "--ignore-submodules=all", "HEAD"],
-    )
-    .map(|raw| {
-        raw.lines()
-            .map(|line| line.trim_end().to_string())
-            .filter(|line| !line.trim().is_empty())
-            .collect()
-    })
-    .unwrap_or_default();
-
-    let untracked = git_read_raw(
-        project_root,
-        &["ls-files", "--others", "--exclude-standard"],
-    )
-    .map(|raw| {
-        raw.lines()
-            .map(|line| line.trim_end().to_string())
-            .filter(|line| !line.trim().is_empty())
-            .collect()
-    })
-    .unwrap_or_default();
-
-    WorkingTreeStat {
-        stat_lines,
-        untracked,
+/// Both reads are read-only. The value is empty where there is no repository, and has no
+/// stat lines where there is no commit. `None` when git could not say: a read failed, or
+/// the project's own configuration defines a filter. Never panics.
+pub fn working_tree_stat(project_root: &Path) -> Option<WorkingTreeStat> {
+    if git_dirs(project_root).ok()?.is_none() {
+        return Some(WorkingTreeStat::default());
     }
+    let lines = |raw: String| -> Vec<String> {
+        raw.lines()
+            .map(|line| line.trim_end().to_string())
+            .filter(|line| !line.trim().is_empty())
+            .collect()
+    };
+    let changed = ["diff", "--stat", "--ignore-submodules=all", "HEAD"];
+    let read = git_project_read(project_root, &changed)
+        .ok()?
+        .comparing_files()?;
+    let output = read.output().ok()?;
+    let stat_lines = if output.status.success() {
+        lines(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else if has_no_commit(project_root) {
+        Vec::new()
+    } else {
+        return None;
+    };
+    let others = ["ls-files", "--others", "--exclude-standard"];
+    Some(WorkingTreeStat {
+        stat_lines,
+        untracked: lines(git_read_raw(project_root, &others)?),
+    })
+}
+
+/// Whether HEAD names a branch that git says does not exist yet. `false` when git could
+/// not say.
+fn has_no_commit(project_root: &Path) -> bool {
+    let Some(branch) = git_read(project_root, &["symbolic-ref", "--quiet", "HEAD"]) else {
+        return false;
+    };
+    let args = ["for-each-ref", "--format=%(refname)", &branch];
+    let listed = git_read_raw(project_root, &args);
+    listed.is_some_and(|refs| !refs.lines().any(|name| name == branch))
 }
 
 /// What a push from this repository would send, as far as local config knows.
@@ -838,37 +870,33 @@ pub fn push_refspecs(project_root: &Path) -> PushPreview {
             ));
         }
         "matching" => {
-            let locals = git_read(
-                project_root,
-                &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
-            )
-            .map(|out| {
-                out.lines()
-                    .map(|line| line.trim().to_string())
-                    .filter(|line| !line.is_empty())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-
+            let names = |args: [&str; 3]| -> Option<Vec<String>> {
+                let raw = git_read_raw(project_root, &args)?;
+                let names = raw.lines().map(str::trim).filter(|name| !name.is_empty());
+                Some(names.map(str::to_owned).collect())
+            };
             let remote_prefix = format!("refs/remotes/{remote}/");
-            let tracked = git_read(
-                project_root,
-                &[
-                    "for-each-ref",
-                    "--format=%(refname)",
-                    remote_prefix.trim_end_matches('/'),
-                ],
-            )
-            .map(|out| {
-                out.lines()
-                    .filter_map(|line| line.trim().strip_prefix(&remote_prefix).map(str::to_string))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+            let locals = names(["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+            let tracked = names([
+                "for-each-ref",
+                "--format=%(refname)",
+                remote_prefix.trim_end_matches('/'),
+            ]);
+            let (Some(locals), Some(tracked)) = (locals, tracked) else {
+                preview.note = Some(format!(
+                    "`push.default` is `matching`, and git could not list the branches of \
+                     this repository and of `{remote}`, so what would be pushed is unknown."
+                ));
+                return preview;
+            };
+            let on_remote = |local: &String| {
+                let same = |name: &String| name.strip_prefix(&remote_prefix) == Some(local);
+                tracked.iter().any(same)
+            };
 
             preview.refspecs = locals
                 .iter()
-                .filter(|local| tracked.iter().any(|name| name == *local))
+                .filter(|local| on_remote(local))
                 .map(|local| format!("refs/heads/{local}:refs/heads/{local}"))
                 .collect();
             preview.note = Some(format!(
@@ -992,9 +1020,11 @@ pub(crate) fn commits_ahead(project_root: &Path, worktree: &Path, base_sha: &str
 ///
 /// It takes no optional lock and never refreshes the worktree's index. `None`
 /// when `worktree` is not one of `project_root`'s own ([`git_worktree_read`]),
-/// when git fails or when the count does not fit a `u32`.
+/// when git fails, when the project's own configuration defines a filter
+/// ([`HostGitDir::can_compare_files`]) or when the count does not fit a `u32`.
 pub(crate) fn dirty_count(project_root: &Path, worktree: &Path) -> Option<u32> {
-    let raw = read_in_worktree(project_root, worktree, STATUS_ARGS)?;
+    let read = git_worktree_read(project_root, worktree, STATUS_ARGS)?;
+    let raw = read.comparing_files()?.stdout_within(AGENT_GIT_BUDGET)?;
     let lines = raw.lines().filter(|line| !line.trim().is_empty()).count();
     u32::try_from(lines).ok()
 }
@@ -1008,22 +1038,22 @@ pub(crate) fn dirty_count(project_root: &Path, worktree: &Path) -> Option<u32> {
 /// `--all`, `--output=x` or a ref name must never get there. The count is
 /// bounded by `-n<max>`.
 ///
-/// An empty `Vec` when refused, when git fails, or when the range is empty;
-/// never an error (D-C16). Blank subject lines are dropped.
-pub(crate) fn log_subjects(project_root: &Path, range: &str, max: u32) -> Vec<String> {
+/// `None` when refused and when git fails (D-C16). An empty range is an empty list.
+/// Blank subject lines are dropped.
+pub(crate) fn log_subjects(project_root: &Path, range: &str, max: u32) -> Option<Vec<String>> {
     subjects_with(range, max, |args| {
         git_read_raw_within(project_root, args, AGENT_GIT_BUDGET)
     })
 }
 
-/// [`log_subjects`] in `worktree`, one of `project_root`'s own. Empty when it is not
+/// [`log_subjects`] in `worktree`, one of `project_root`'s own. `None` when it is not
 /// ([`git_worktree_read`]).
 pub(crate) fn worktree_log_subjects(
     project_root: &Path,
     worktree: &Path,
     range: &str,
     max: u32,
-) -> Vec<String> {
+) -> Option<Vec<String>> {
     subjects_with(range, max, |args| {
         read_in_worktree(project_root, worktree, args)
     })
@@ -1034,20 +1064,15 @@ fn subjects_with(
     range: &str,
     max: u32,
     read: impl FnOnce(&[&str]) -> Option<String>,
-) -> Vec<String> {
+) -> Option<Vec<String>> {
     let allowed = range == "HEAD" || range.strip_suffix("..HEAD").is_some_and(is_full_hex_sha);
     if !allowed {
-        return Vec::new();
+        return None;
     }
     let limit = format!("-n{max}");
-    read(&["log", "--format=%s", &limit, range])
-        .map(|raw| {
-            raw.lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+    let raw = read(&["log", "--format=%s", &limit, range])?;
+    let subjects = raw.lines().filter(|line| !line.trim().is_empty());
+    Some(subjects.map(str::to_string).collect())
 }
 
 /// One row of a THIRD-PARTY repository's `git log`, in a type that cannot reach
@@ -1152,7 +1177,7 @@ pub struct GitDiffStat {
 /// If `planning_only` is true, only shows commits touching `.planning/` files.
 ///
 /// A repository without commits and a folder without a repository are an empty log. Every
-/// other failure is an error that carries git's own reason ([`log_failure`]).
+/// other failure is an error that carries git's own reason ([`GitRead::failure`]).
 pub async fn load_git_log(
     project_path: &Path,
     planning_only: bool,
@@ -1185,16 +1210,18 @@ pub async fn load_git_log(
         args.extend(["--parents", "--", ".planning/"]);
     }
 
-    // Untranslated messages, because `log_failure` tells two of them apart.
+    // Untranslated messages, because `nothing_to_list` tells two of them apart.
     let mut read = project_read(project_path, &args).await?;
     read.command.env("LC_ALL", "C");
+    let is_partial_clone = read.settings.is_partial_clone();
     let output = read.output_async().await?;
 
     if !output.status.success() {
-        return match log_failure(&output.stderr) {
-            Some(reason) => Err(anyhow::anyhow!(reason)),
-            None => Ok(Vec::new()),
-        };
+        anyhow::ensure!(
+            nothing_to_list(&output.stderr),
+            GitRead::failure(is_partial_clone, &output.stderr)
+        );
+        return Ok(Vec::new());
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1220,13 +1247,11 @@ pub async fn load_git_log(
     Ok(entries)
 }
 
-/// Why a `git log` that printed `stderr` failed, or `None` when there is only nothing to
-/// list: no commit yet, or no repository.
-fn log_failure(stderr: &[u8]) -> Option<String> {
+/// Whether a `git log` that printed `stderr` failed only because there is nothing to list:
+/// no commit yet, or no repository.
+fn nothing_to_list(stderr: &[u8]) -> bool {
     let text = String::from_utf8_lossy(stderr);
-    let nothing_to_list = text.contains("does not have any commits yet")
-        || text.contains("not a git repository (or any");
-    (!nothing_to_list).then(|| git_reason(stderr))
+    text.contains("does not have any commits yet") || text.contains("not a git repository (or any")
 }
 
 /// What a failed git command printed on stderr, as one line.
@@ -1489,12 +1514,14 @@ pub async fn load_commit_detail(
     hash: &str,
 ) -> anyhow::Result<GitCommitDetail> {
     let args = ["show", "-s", "--format=%B", hash];
-    let output = project_read(project_path, &args)
-        .await?
-        .output_async()
-        .await?;
+    let read = project_read(project_path, &args).await?;
+    let is_partial_clone = read.settings.is_partial_clone();
+    let output = read.output_async().await?;
 
-    anyhow::ensure!(output.status.success(), git_reason(&output.stderr));
+    anyhow::ensure!(
+        output.status.success(),
+        GitRead::failure(is_partial_clone, &output.stderr)
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut lines: Vec<&str> = stdout.lines().collect();
     // `%B` ends with the message's own trailing newline, so `lines()`
@@ -1532,12 +1559,14 @@ pub async fn load_diff_stat(project_path: &Path, hash: &str) -> anyhow::Result<G
         "--no-color",
         hash,
     ];
-    let output = project_read(project_path, &args)
-        .await?
-        .output_async()
-        .await?;
+    let read = project_read(project_path, &args).await?;
+    let is_partial_clone = read.settings.is_partial_clone();
+    let output = read.output_async().await?;
 
-    anyhow::ensure!(output.status.success(), git_reason(&output.stderr));
+    anyhow::ensure!(
+        output.status.success(),
+        GitRead::failure(is_partial_clone, &output.stderr)
+    );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
@@ -1661,7 +1690,8 @@ mod tests {
 
         for (dir, read) in [(root, true), (&*worktree, true), (&*bare, false)] {
             assert_eq!(head_sha(dir).is_some(), read, "{dir:?}");
-            assert_eq!(!log_subjects(dir, "HEAD", 5).is_empty(), read, "{dir:?}");
+            let subjects = log_subjects(dir, "HEAD", 5);
+            assert_eq!(subjects.is_some_and(|s| !s.is_empty()), read, "{dir:?}");
             // A folder that git may not read is a failed log, with git's reason.
             match load_git_log(dir, false, 5).await {
                 Ok(log) => assert!(read && !log.is_empty(), "{dir:?}"),
@@ -1690,7 +1720,7 @@ mod tests {
         }
         std::fs::create_dir(ignored.path().join(".planning")).unwrap();
         std::fs::write(ignored.path().join(".gitignore"), ".planning/\n").unwrap();
-        assert!(planning_dir_gitignored(ignored.path()));
+        assert_eq!(planning_dir_gitignored(ignored.path()), Some(true));
 
         // A repo-level negation outranks any user-level excludes file, so the
         // result does not depend on the developer's machine.
@@ -1698,10 +1728,14 @@ mod tests {
         assert!(init(tracked.path()));
         std::fs::create_dir(tracked.path().join(".planning")).unwrap();
         std::fs::write(tracked.path().join(".gitignore"), "!.planning/\n").unwrap();
-        assert!(!planning_dir_gitignored(tracked.path()));
+        assert_eq!(planning_dir_gitignored(tracked.path()), Some(false));
 
         let not_a_repo = tempfile::tempdir().unwrap();
-        assert!(!planning_dir_gitignored(not_a_repo.path()));
+        assert_eq!(planning_dir_gitignored(not_a_repo.path()), Some(false));
+
+        std::fs::write(ignored.path().join(".git/commondir"), ".\n").unwrap();
+        let answer = planning_dir_gitignored(ignored.path());
+        assert_eq!(answer, None, "git was not asked");
     }
 
     #[test]
@@ -2029,7 +2063,7 @@ mod tests {
         std::fs::write(root.join("file.txt"), "hello, and then some more").unwrap();
         std::fs::write(root.join("untracked.txt"), "brand new").unwrap();
 
-        let stat = working_tree_stat(root);
+        let stat = working_tree_stat(root).expect("git can say");
         let rendered = stat.stat_lines.join("\n");
 
         assert!(
@@ -2055,7 +2089,7 @@ mod tests {
         let stat = working_tree_stat(tmp.path());
         assert_eq!(
             stat,
-            WorkingTreeStat::default(),
+            Some(WorkingTreeStat::default()),
             "a directory that is not a repository has an empty preview, never an error"
         );
         assert!(current_branch(tmp.path()).is_none(), "and no branch either");
@@ -2295,7 +2329,7 @@ mod tests {
         }
 
         /// Commits ahead, dirty count and commit subjects of the worktree.
-        fn read(&self) -> (Option<u32>, Option<u32>, Vec<String>) {
+        fn read(&self) -> (Option<u32>, Option<u32>, Option<Vec<String>>) {
             (
                 commits_ahead(&self.root, &self.worktree, &self.base),
                 dirty_count(&self.root, &self.worktree),
@@ -2310,8 +2344,8 @@ mod tests {
     }
 
     /// What [`WorktreeFixture::read`] gives for the untouched worktree.
-    fn read_in_full() -> (Option<u32>, Option<u32>, Vec<String>) {
-        (Some(1), Some(1), vec!["ahead".to_owned()])
+    fn read_in_full() -> (Option<u32>, Option<u32>, Option<Vec<String>>) {
+        (Some(1), Some(1), Some(vec!["ahead".to_owned()]))
     }
 
     #[test]
@@ -2397,7 +2431,7 @@ mod tests {
             assert_eq!(fx.read(), read_in_full(), "before the change: {name}");
             change(&fx);
             let read = fx.read();
-            if read != (None, None, Vec::new()) {
+            if read != (None, None, None) {
                 read_anyway.push((name, read));
             }
         }
@@ -2423,7 +2457,7 @@ mod tests {
             .expect("git worked a moment ago");
         assert_eq!(
             inside.read(),
-            (None, None, Vec::new()),
+            (None, None, None),
             "inside the project folder"
         );
         assert_eq!(
@@ -2443,7 +2477,8 @@ mod tests {
         std::fs::write(root.join(".git/commondir"), ".\n").unwrap();
         assert_eq!(head_sha(root), None);
         assert_eq!(worktree_list_porcelain(root), None);
-        assert_eq!(log_subjects(root, "HEAD", 50), Vec::<String>::new());
+        assert_eq!(log_subjects(root, "HEAD", 50), None);
+        assert_eq!(working_tree_stat(root), None);
     }
 
     #[test]
@@ -2774,7 +2809,8 @@ mod tests {
         std::fs::write(root.join("sub/file.txt"), "changed").unwrap();
 
         assert_eq!(is_dirty(root), Some(false));
-        assert_eq!(working_tree_stat(root).stat_lines, Vec::<String>::new());
+        let stat = working_tree_stat(root).expect("git can say");
+        assert_eq!(stat.stat_lines, Vec::<String>::new());
     }
 
     #[test]
@@ -2843,12 +2879,12 @@ mod tests {
         ] {
             assert_eq!(
                 log_subjects(repo.path(), range, 50),
-                Vec::<String>::new(),
+                None,
                 "{range} must be refused"
             );
             assert_eq!(
                 worktree_log_subjects(repo.path(), repo.path(), range, 50),
-                Vec::<String>::new(),
+                None,
                 "{range} must be refused in a worktree"
             );
         }
@@ -2871,20 +2907,20 @@ mod tests {
 
         assert_eq!(
             log_subjects(repo.path(), &format!("{first}..HEAD"), 50),
-            vec![
+            Some(vec![
                 "docs(13-17): summary".to_string(),
                 "feat(13-17): add a".to_string()
-            ],
+            ]),
             "the two commits beyond the base, newest first"
         );
         assert_eq!(
             log_subjects(repo.path(), "HEAD", 1),
-            vec!["docs(13-17): summary".to_string()],
+            Some(vec!["docs(13-17): summary".to_string()]),
             "-n bounds the count"
         );
         assert_eq!(
-            log_subjects(repo.path(), "HEAD", 50).len(),
-            3,
+            log_subjects(repo.path(), "HEAD", 50).map(|all| all.len()),
+            Some(3),
             "HEAD reaches the initial commit too"
         );
     }

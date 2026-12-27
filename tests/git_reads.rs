@@ -15,7 +15,9 @@ use common::in_an_environment_of_its_own;
 use gsd_meta_manager::agents::{scan_project_with, ProjectAgents};
 use gsd_meta_manager::config::Config;
 use gsd_meta_manager::registry::{add_project, Alias};
-use gsd_meta_manager::state_reader::git_ops::{load_commit_detail, load_git_log, GitLogEntry};
+use gsd_meta_manager::state_reader::git_ops::{
+    is_dirty, load_commit_detail, load_git_log, working_tree_stat, GitLogEntry,
+};
 
 /// The worktree of each fixture, below the project.
 const WORKTREE: &str = ".claude/worktrees/agent-a1b2c3d4e5f600718";
@@ -214,8 +216,12 @@ impl Tools {
     }
 }
 
-/// Run `code` in `project` after `wrapper`, and require that it came to its end.
-fn shell(wrapper: &[String], project: &Path, tools: &Tools, code: &str) {
+/// How a fixture says that this git cannot make its layout.
+const NOT_WITH_THIS_GIT: i32 = 77;
+
+/// Run `code` in `project` after `wrapper`, and require that it came to its end. `false`
+/// when it ended with [`NOT_WITH_THIS_GIT`].
+fn shell(wrapper: &[String], project: &Path, tools: &Tools, code: &str) -> bool {
     let script = format!("{FUNCTIONS}\n{code}\necho prepared\n");
     let mut full = wrapper.to_vec();
     full.extend(["sh", "-c", &script].map(str::to_owned));
@@ -227,12 +233,22 @@ fn shell(wrapper: &[String], project: &Path, tools: &Tools, code: &str) {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
+    if out.status.code() == Some(NOT_WITH_THIS_GIT) {
+        return false;
+    }
     assert!(
         out.status.success() && stdout.ends_with("prepared\n"),
         "{code}: {}\n{stdout}\n{}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
+    true
+}
+
+/// [`shell`] without a sandbox, for code every git can run.
+fn prepare(project: &Path, tools: &Tools, code: &str) {
+    std::fs::create_dir_all(project).unwrap();
+    assert!(shell(&["env".to_owned()], project, tools, code), "{code}");
 }
 
 /// The command line that runs what follows it in a sandbox with the binds a run has.
@@ -280,12 +296,15 @@ struct Reads {
     log: anyhow::Result<Vec<GitLogEntry>>,
 }
 
+fn block_on<T>(read: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Runtime::new().unwrap().block_on(read)
+}
+
 fn all_reads(project: &Path) -> Reads {
     let mut config = Config::default();
     add_project(&mut config, &Alias::new("p").unwrap(), project).expect("registered");
     let agents = scan_project_with(project, &[], SystemTime::now());
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let log = runtime.block_on(async {
+    let log = block_on(async {
         // The filtered log and the details may fail for the missing objects. What counts
         // here is what they start.
         let _ = load_git_log(project, true, 50).await;
@@ -320,12 +339,12 @@ fn check_every_row(folder: &Path, sandboxed: bool) {
     for (number, row) in ROWS.iter().enumerate() {
         let project = folder.join(format!("{number}/project"));
         std::fs::create_dir_all(project.join(".planning")).unwrap();
-        shell(&["env".to_owned()], &project, &tools, row.before);
+        prepare(&project, &tools, row.before);
         let wrapper = match sandboxed {
             true => sandbox(&project),
             false => vec!["env".to_owned()],
         };
-        shell(&wrapper, &project, &tools, row.prepare);
+        assert!(shell(&wrapper, &project, &tools, row.prepare));
         tools.take_markers();
 
         plain_reads(&project);
@@ -378,4 +397,204 @@ fn project_reads_use_our_settings_in_the_sandbox() {
         return;
     };
     check_every_row(&folder, true);
+}
+
+// ---------------------------------------------------------------------------
+// The answers are git's own
+// ---------------------------------------------------------------------------
+
+/// The shell functions of the layouts, after [`FUNCTIONS`].
+const LAYOUT_FUNCTIONS: &str = r#"
+# new <arguments of git init>: an empty repository here, if this git can make it.
+new() {
+    git init -q "$@" 2>/dev/null || exit 77
+}
+# commits: three commits, the second one a rename and a merge the last.
+commits() {
+    mkdir -p dir
+    seq 1 40 > file.txt
+    echo old > dir/old.txt
+    git add file.txt dir
+    git commit -q -m one
+    git mv file.txt moved.txt
+    git commit -q -m two
+    git checkout -q -b side HEAD~1
+    echo side > dir/side.txt
+    git add dir
+    git commit -q -m side
+    git checkout -q main
+    git merge -q --no-ff -m merge side
+}
+# changes: a changed, a staged and an untracked file here.
+changes() {
+    echo changed >> dir/old.txt
+    echo staged > staged.txt
+    git add staged.txt
+    echo new > untracked.txt
+}
+# agent: an agent worktree that is one commit ahead, with changes of its own.
+agent() {
+    git worktree add -q -b worktree-agent-a1b2c3d4e5f600718 "$worktree"
+    (cd "$worktree"; echo ahead > ahead.txt; git add ahead.txt; git commit -q -m ahead; changes)
+}
+"#;
+
+/// What plain git prints for `args` in `dir`.
+fn git_says(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "git {args:?}: {stderr}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn lines(text: &str) -> Vec<String> {
+    let lines = text.lines().map(|line| line.trim_end().to_owned());
+    lines.filter(|line| !line.is_empty()).collect()
+}
+
+/// Commits ahead and changed files of the agent worktree at `worktree`, by plain git.
+fn plain_counts(project: &Path, worktree: &Path) -> (Option<u32>, Option<u32>) {
+    let base = git_says(project, &["rev-parse", "HEAD"]);
+    let range = format!("{}..HEAD", base.trim());
+    let ahead = git_says(worktree, &["rev-list", "--count", &range]);
+    let changed = lines(&git_says(worktree, &["status", "--porcelain"])).len();
+    (ahead.trim().parse().ok(), u32::try_from(changed).ok())
+}
+
+/// The same from the agents scan, which has to list one agent worktree.
+fn scanned_counts(project: &Path) -> (Option<u32>, Option<u32>) {
+    let scan = scan_project_with(project, &[], SystemTime::now());
+    assert_eq!(scan.rows.len(), 1, "{:?}", scan.rows);
+    (scan.rows[0].commits_ahead, scan.rows[0].dirty)
+}
+
+/// The names below `folder`, sorted.
+fn files_below(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut open = vec![folder.to_path_buf()];
+    while let Some(dir) = open.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => open.push(path),
+                false => found.push(path),
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A partial clone of a repository with [`LAYOUT_FUNCTIONS`]' commits in `folder/project`.
+fn partial_clone(folder: &Path, filter: &str) -> PathBuf {
+    let tools = Tools::new(folder);
+    let project = folder.join("project");
+    let code = format!(
+        r#"{LAYOUT_FUNCTIONS}
+        mkdir ../lib; cd ../lib; new; commits
+        mkdir .planning; echo first > .planning/a; git add .planning; git commit -q -m plan
+        echo second > .planning/a; git commit -q -a -m "plan again"
+        git config uploadpack.allowFilter true; git config uploadpack.allowAnySHA1InWant true
+        cd ../project; git clone -q --filter={filter} "file://$(cd ../lib; pwd)" ."#
+    );
+    prepare(&project, &tools, &code);
+    project
+}
+
+#[test]
+fn an_object_a_partial_clone_lacks_is_an_error_that_says_so() {
+    let name = "an_object_a_partial_clone_lacks_is_an_error_that_says_so";
+    let Some(folder) = in_an_environment_of_its_own(name) else {
+        return;
+    };
+    let project = partial_clone(&folder, "blob:none");
+    let objects = project.join(".git/objects");
+    let before = files_below(&objects);
+
+    let log = block_on(load_git_log(&project, false, 50)).expect("every commit is there");
+    assert_eq!(
+        lines(&git_says(&project, &["log", "--format=%s"])).len(),
+        log.len()
+    );
+    // The commit before HEAD has a file that HEAD does not have.
+    let lacked = git_says(&project, &["rev-parse", "HEAD~1:.planning/a"]);
+    let error = block_on(load_commit_detail(&project, "HEAD~1"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("partial clone"), "{error}");
+    assert!(error.contains(lacked.trim()), "{error}");
+    assert_eq!(files_below(&objects), before, "nothing was fetched");
+
+    git_says(&project, &["show", "--stat", "HEAD~1"]);
+    assert_ne!(files_below(&objects), before, "plain git fetches it");
+    assert!(block_on(load_commit_detail(&project, "HEAD~1")).is_ok());
+}
+
+#[test]
+fn a_tree_a_partial_clone_lacks_is_an_error_of_the_filtered_log() {
+    let name = "a_tree_a_partial_clone_lacks_is_an_error_of_the_filtered_log";
+    let Some(folder) = in_an_environment_of_its_own(name) else {
+        return;
+    };
+    let project = partial_clone(&folder, "tree:0");
+    let objects = project.join(".git/objects");
+    let before = files_below(&objects);
+
+    assert!(block_on(load_git_log(&project, false, 50)).is_ok());
+    let error = block_on(load_git_log(&project, true, 50))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("partial clone"), "{error}");
+    assert_eq!(files_below(&objects), before, "nothing was fetched");
+
+    git_says(&project, &["log", "--", ".planning/"]);
+    assert_ne!(files_below(&objects), before, "plain git fetches it");
+    let log = block_on(load_git_log(&project, true, 50)).expect("now it is there");
+    assert_eq!(subjects(&log), ["plan again", "plan"]);
+}
+
+#[test]
+fn a_filter_of_the_project_makes_the_change_count_unknown() {
+    let name = "a_filter_of_the_project_makes_the_change_count_unknown";
+    let Some(folder) = in_an_environment_of_its_own(name) else {
+        return;
+    };
+    let tools = Tools::new(&folder);
+    let project = folder.join("project");
+    // Committed in upper case and checked out in lower case, as the filter wants it.
+    let code = r#"git init -q; echo '*.txt filter=case' > .gitattributes; echo ABC > a.txt
+        git add .; git commit -q -m one
+        git config filter.case.clean 'tr a-z A-Z'; git config filter.case.smudge 'tr A-Z a-z'
+        git worktree add -q -b worktree-agent-a1b2c3d4e5f600718 "$worktree"
+        for dir in . "$worktree"; do echo abc > "$dir/a.txt"; done
+        echo new > "$worktree/new.txt""#;
+    prepare(&project, &tools, code);
+    let worktree = project.join(WORKTREE);
+    assert_eq!(plain_counts(&project, &worktree), (Some(0), Some(1)));
+
+    assert_eq!(scanned_counts(&project), (Some(0), None));
+    assert_eq!(is_dirty(&project), None);
+    assert_eq!(working_tree_stat(&project), None);
+    let log = block_on(load_git_log(&project, false, 50)).expect("the log needs no filter");
+    assert_eq!(subjects(&log), ["one"]);
+
+    // The same filter in the user's own configuration.
+    for (key, command) in [("clean", "tr a-z A-Z"), ("smudge", "tr A-Z a-z")] {
+        let key = format!("filter.case.{key}");
+        git_says(&project, &["config", "--global", &key, command]);
+    }
+    git_says(&project, &["config", "--remove-section", "filter.case"]);
+    assert_eq!(plain_counts(&project, &worktree), (Some(0), Some(1)));
+    assert_eq!(scanned_counts(&project), (Some(0), Some(1)));
+    // The worktree of the fixture lies in the project's folder.
+    assert_eq!(
+        working_tree_stat(&project).unwrap().stat_lines,
+        Vec::<String>::new()
+    );
 }
