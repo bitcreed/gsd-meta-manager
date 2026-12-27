@@ -87,8 +87,6 @@ Output: a folder the program makes for each read, all reads built on it, a proof
 @AGENTS.md
 @src/state_reader/git_ops.rs
 
-Nothing of it goes into the repository.
-
 Read by function: src/state_reader/disk_status.rs `open_regular_file`; src/bounded_output.rs in full; src/background.rs `spawn_detached`; src/agents/worktrees.rs `scan_worktrees`, `worktree_counts`, `commit_subjects`; src/agents/fixers.rs `estimate`; src/agents/mod.rs at the call of `commit_subjects`; src/ui/screens/detail.rs `UnmergedHint::from_item`, `agent_count`, `load_git_log`; src/ui/screens/mod.rs `schedule_planning_gitignore_probe`; src/launcher/push.rs from `struct GitRun` to `git_in_clone`; src/launcher/process.rs `GIT_REPO_ENV`, `host_command`; src/launcher/sandbox.rs `guard_binds_for`; tests/launcher_live_isolation.rs `bwrap_runs_here`; tests/spawn_seam_guard.rs `HOST_GIT_STARTS`.
 
 src/oneoff/ and src/launcher/process.rs may have changed since this plan was written. Find things by name, not by line.
