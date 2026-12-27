@@ -551,7 +551,7 @@ pub(crate) fn git_read_raw_within(
 }
 
 /// How long [`planning_dir_gitignored`] may take before it is killed and the
-/// answer is unknown (quick task 261201-89j) [inferred budget]. `git check-ignore`
+/// answer is unknown [inferred budget]. `git check-ignore`
 /// reads no index and answers from the ignore files alone, so a healthy run
 /// takes milliseconds; five seconds only bounds a wedged mount.
 pub(crate) const PLANNING_GITIGNORE_BUDGET: Duration = Duration::from_secs(5);
@@ -1038,7 +1038,7 @@ pub(crate) fn dirty_count(project_root: &Path, worktree: &Path) -> Option<u32> {
 /// `--all`, `--output=x` or a ref name must never get there. The count is
 /// bounded by `-n<max>`.
 ///
-/// `None` when refused and when git fails (D-C16). An empty range is an empty list.
+/// `None` when refused and when git fails. An empty range is an empty list.
 /// Blank subject lines are dropped.
 pub(crate) fn log_subjects(project_root: &Path, range: &str, max: u32) -> Option<Vec<String>> {
     subjects_with(range, max, |args| {
