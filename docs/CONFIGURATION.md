@@ -725,14 +725,17 @@ run that needs it) and does the following.
   branch that holds its head; every link of the chain must be confirmed from both sides
   (`resumed_by` and `resumed_from`) and a walk follows at most 32 links. The scan takes the
   land lock without waiting and skips a run whose lock is held. A plain run with a
-  detached or legacy target, a target branch that is gone or no commits is left alone, and
+  detached or legacy target, a target branch that is gone or a run's own, or no commits is
+  left alone, and
   so are a paused run that no landed successor continues and a run whose successors have
   not landed (discarded, failed or only pushed).
-- *Orphans.* A directory named like a run id with no `run.json`, with no lock held
+- *Orphans.* A directory named like a run id with no `run.json`, with no lock held (its own
+  `run.lock` and `land.lock`, and without a `run.lock` also the project's `oneoff.lock`, which
+  older versions used)
   and untouched for more than an hour (the daemon creates its directory before its lock)
-  has its clone's commits preserved as `gsd-oneoff/<dirname>` first (same gate; a finding
-  keeps the directory and warns) and is then removed when nothing else in it is lost. A
-  directory whose `run.json` is
+  has its clone's commits preserved as `gsd-oneoff/<dirname>` first (same gate; a finding, or
+  a branch of the clone that git cannot read, keeps the directory and warns) and is then
+  removed when nothing else in it is lost. A directory whose `run.json` is
   there but cannot be read (damaged, or written by a newer version) is not an orphan: it
   stays until you discard it, with a warning that names the file. Other entries are never
   touched.

@@ -1311,11 +1311,12 @@ fn tend_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recycl
         dir.join(LAND_LOCK_FILE),
         project_dir.join(super::LOCK_FILE),
     ];
-    // The legacy per-project lock judges only a dir without a run lock of its own.
+    // Older versions held one lock per project instead of a run lock: it judges a dir without
+    // a run lock of its own.
     let judged = if fs::symlink_metadata(&locks[0]).is_ok() {
         &locks[..2]
     } else {
-        &locks[1..2]
+        &locks[1..]
     };
     if !judged.iter().all(|l| lock_is_free(l)) {
         return;
@@ -3041,5 +3042,20 @@ mod tests {
         assert_eq!(landed[0].detail, "main");
         assert!(!work.exists());
         assert_eq!(world.tracked(RUN), None);
+    }
+
+    #[test]
+    fn an_orphan_without_a_run_lock_stays_while_the_project_lock_is_held() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        fs::remove_file(world.dir(RUN).join(RUN_FILE)).unwrap();
+        world.make_old(RUN);
+        let path = world.runs.join(super::super::LOCK_FILE);
+        let held = crate::driver::lock::acquire_at(&path, RUN, std::process::id()).unwrap();
+        recycle_project(&world.project);
+        assert!(work.is_dir(), "it went while the lock was held");
+        drop(held);
+        recycle_project(&world.project);
+        assert!(!world.dir(RUN).exists(), "it stays after the lock is free");
     }
 }
