@@ -3138,3 +3138,33 @@ fn a_project_with_repositories_as_test_fixtures_is_pushed_and_landed() {
     assert!(!stderr(&landed).contains("planted"), "{}", stderr(&landed));
     assert!(fx.project().join("one-off.txt").is_file());
 }
+
+#[test]
+fn a_new_worktree_of_a_project_with_fixtures_lists_nothing() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let p = fx.project();
+    let (library_path, url) = library(fx.scratch.path(), "library");
+    track_fixtures(&fx, &library_path, &["fixtures/three.git"]);
+    add_submodule(p, &url, "libs/one");
+    track_fixtures(
+        &fx,
+        p,
+        &["tests/fixtures/one.git", "tests/fixtures/deep/two"],
+    );
+    fx.write_scenario(&leaving(
+        "git worktree add --quiet -b side trees/side\n\
+         (cd trees/side && git -c protocol.file.allow=always submodule --quiet update --init)\n\
+         git -C trees/side/tests/fixtures/one.git log --oneline main",
+    ));
+    assert_pushed_with_nothing_listed(&fx, &origin);
+    for at in [
+        "tests/fixtures/one.git",
+        "tests/fixtures/deep/two",
+        "libs/one/fixtures/three.git",
+    ] {
+        let is_there = |top: &Path| top.join(at).join("HEAD").is_file();
+        assert!(is_there(p) && is_there(&p.join("trees/side")), "{at}");
+    }
+}

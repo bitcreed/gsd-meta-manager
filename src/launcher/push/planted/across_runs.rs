@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     config_digest, entry_of, folders_above, found, is_absence, key_path, load_baseline, lossy_key,
-    save_baseline_if_absent, snapshot, written_in, Entry, Finding, Found, Snapshot, BASELINE_FILE,
-    SCAN, STANDING,
+    save_baseline_if_absent, snapshot, written_in, Entry, Finding, Found, Judge, Snapshot,
+    BASELINE_FILE, SCAN, STANDING,
 };
 use crate::driver::lock::{acquire_at_with_retry, probe_at, run_lock_path, LockProbe, RunLock};
 use crate::driverctl::serve::{hash8, DRIVERS_REL};
@@ -152,7 +152,7 @@ fn entries(found: &[Found]) -> BTreeSet<String> {
 /// Make the entry `key` of `to` what it is in `from`, also when it is not there.
 fn copy_entry(from: &Snapshot, to: &mut Snapshot, key: &str) {
     if key == SCAN {
-        [to.git_truncated, to.checkout_truncated] = from.cuts();
+        [to.git_truncated, to.checkout_truncated, to.build_truncated] = from.cuts();
         to.truncated = from.truncated;
         return;
     }
@@ -195,6 +195,29 @@ fn copy_entry(from: &Snapshot, to: &mut Snapshot, key: &str) {
             }
         }
     }
+}
+
+/// `known` with what `look` has where `known` did not look, when it does not cover
+/// [`Snapshot::every_folder`].
+fn completed(mut known: Snapshot, look: &Snapshot, project: &Path) -> Snapshot {
+    if known.every_folder {
+        return known;
+    }
+    let judge = Judge::new(Some(&known), look, project);
+    let new: Vec<String> = look
+        .entries()
+        .filter(|(key, entry)| {
+            known.entry(key).is_none() && !judge.was_looked_at(&known, key, entry)
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in &new {
+        copy_entry(look, &mut known, key);
+    }
+    known.build_truncated = look.build_truncated;
+    known.truncated |= look.build_truncated;
+    known.every_folder = true;
+    known
 }
 
 /// Add the git directory `key` lies in to those of `to`.
@@ -258,9 +281,10 @@ impl Record {
             Err(e) => return Loaded::Unusable(format!("{}: {e}", self.path.display())),
         };
         match serde_json::from_slice::<Known>(&bytes) {
-            Ok(known)
+            Ok(mut known)
                 if known.version == Known::VERSION && known.normal.version == Snapshot::VERSION =>
             {
+                known.normal = known.normal.named_by_place(&mut known.open);
                 Loaded::Usable(known)
             }
             Ok(_) => Loaded::Unusable(format!("{}: unknown version", self.path.display())),
@@ -467,8 +491,11 @@ pub(crate) fn accept(driver_root: &Path, project: &Path, run_id: &str) -> io::Re
         let digest = config_digest(project, &look, config);
         look.accepted.insert(config.to_owned(), digest);
     }
+    // An older record says nothing about a part of the project. What the comparison above did
+    // not list there is as good as known.
     if let Some(mut known) = known {
         if is_usable {
+            known.normal = completed(known.normal, &look, project);
             for key in &accepted {
                 copy_entry(&look, &mut known.normal, key);
                 known.open.remove(key);
@@ -479,7 +506,8 @@ pub(crate) fn accept(driver_root: &Path, project: &Path, run_id: &str) -> io::Re
         record.save(&known)?;
     }
     let baseline = match baseline {
-        Some(mut baseline) if baseline.version == Snapshot::VERSION => {
+        Some(baseline) if baseline.version == Snapshot::VERSION => {
+            let mut baseline = completed(baseline, &look, project);
             for key in &accepted {
                 copy_entry(&look, &mut baseline, key);
             }
@@ -711,6 +739,83 @@ mod tests {
         w.write(HOOK, "x");
         known.advance(&snapshot(&w.project), &w.project, false);
         assert_eq!(known.open, [HOOK.to_owned()].into());
+    }
+
+    #[test]
+    fn a_walk_of_the_build_folders_cut_short_is_settled_like_the_others() {
+        for is_older in [false, true] {
+            let w = World::new();
+            w.write("target/a", "");
+            let mut before = snapshot(&w.project);
+            before.every_folder = !is_older;
+            for n in 0..50 {
+                w.write(&format!("target/f{n}"), "");
+            }
+            let cut = snapshot_with_limit(&w.project, 20);
+            assert_eq!(cut.cuts(), [false, false, true]);
+            let mut known = Known::new(before);
+            known.advance(&cut, &w.project, true);
+            let lines = |known: &Known| -> Vec<String> {
+                let found = findings(Some(&known.normal), &cut, &w.project);
+                found.iter().map(Finding::render).collect()
+            };
+            if is_older {
+                assert_eq!(known.open, [].into(), "as at launch, for all it says");
+            } else {
+                assert_eq!(known.open, [SCAN.to_owned()].into());
+                assert_eq!(lines(&known), ["scan-truncated ."]);
+                copy_entry(&cut, &mut known.normal, SCAN);
+            }
+            assert_eq!(lines(&known), ["scan-incomplete ."]);
+        }
+    }
+
+    #[test]
+    fn an_older_record_covers_the_whole_project_once_something_is_accepted() {
+        let w = World::new();
+        for at in ["tests/x.git", "target/y"] {
+            w.write(&format!("{at}/HEAD"), "ref: refs/heads/main\n");
+            w.write(&format!("{at}/config"), OTHER_CONFIG);
+            w.write(&format!("{at}/hooks/update"), "x");
+            for folder in ["objects", "refs"] {
+                fs::create_dir_all(w.project.join(at).join(folder)).expect("folder");
+            }
+        }
+        w.begin("r1");
+        // The record and the baseline as they were written before every folder was looked at.
+        let older = |snap: &mut Snapshot| {
+            snap.every_folder = false;
+            let is_new = |key: &str| key.starts_with("tests/") || key.starts_with("target/");
+            snap.git_entries.retain(|key, _| !is_new(key));
+            snap.git_dirs.retain(|key, _| !is_new(key));
+        };
+        let mut known = w.known();
+        older(&mut known.normal);
+        replace(&w.record(), &known).expect("record");
+        let baseline = run_state_dir_in(&w.root(), &w.project, "r1").join(BASELINE_FILE);
+        replace(&baseline, &known.normal).expect("baseline");
+
+        let keys = ["target/y/config", "tests/x.git/config"]
+            .map(|config| format!("git-config-key:alias.st {config}"));
+        assert_eq!(w.stops("r1"), keys);
+        w.settle("r1");
+        w.begin("r1");
+        // The project's record holds neither config, because each is open.
+        let [first, second] = &keys;
+        assert_eq!(
+            w.accept("r1"),
+            [
+                "created target/y/config",
+                first,
+                "created tests/x.git/config",
+                second,
+            ]
+        );
+        assert_eq!(w.stops("r1"), [""; 0]);
+        w.settle("r1");
+        assert_eq!(w.open(), [""; 0]);
+        w.write("tests/x.git/hooks/post-receive", "x");
+        assert_eq!(w.stops("r1"), ["created tests/x.git/hooks/post-receive"]);
     }
 
     #[test]
