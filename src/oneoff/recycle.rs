@@ -27,9 +27,9 @@ use crate::driver::lock::{probe_at, LockProbe};
 use crate::launcher::push;
 
 use super::land::{
-    clear_tracking_after_landing, git_relevant_planted, held_by, land_lock_path,
-    record_already_landed, recorded_branch, ref_commit, scan_base, take_land_lock, track_branch,
-    tracked_ref, try_land_lock,
+    clear_tracking_after_landing, git_relevant_planted, held_by, is_in, land_lock_path,
+    record_already_landed, recorded_branch, ref_commit, ref_commits_with, scan_base,
+    take_land_lock, track_branch, tracked_ref, try_land_lock,
 };
 use super::launch::settle_work;
 use super::occupants::{probe_scope, refuse_scope, Run, ScopeState};
@@ -1001,14 +1001,13 @@ fn tend_contained(
             return true;
         }
     };
-    if !push::git_in(
-        project,
-        &["merge-base", "--is-ancestor", &head, &tip],
-        push::GIT_QUICK,
-    )
-    .success
-    {
-        return false;
+    match is_in(project, &head, &tip) {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(why) => {
+            report.warnings.push(format!("{id}: {why}"));
+            return true;
+        }
     }
     match held_by(project, &target) {
         Ok(None) => {}
@@ -1145,7 +1144,19 @@ fn tidy_finished(project: &Path, view: &OneoffView, report: &mut RecycleReport) 
     }
     let mut kept: Vec<KeptClone> = view.record.kept.clone();
     kept.retain(|kept| kept.clone == WORK_DIR);
-    for entry in fs::read_dir(&land).into_iter().flatten().flatten() {
+    let attempts = match fs::read_dir(&land) {
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            report
+                .warnings
+                .push(format!("{id}: could not read {}: {e}", land.display()));
+            // Nobody knows which resolver clones are there: what was noted of them stands.
+            kept.clone_from(&view.record.kept);
+            None
+        }
+    };
+    for entry in attempts.into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.parse::<u32>().is_err() || !is_real_dir(&entry.path()) {
             continue;
@@ -1237,8 +1248,15 @@ fn recover_dead(project: &Path, project_dir: &Path, id: &str, report: &mut Recyc
     record
         .warnings
         .push("the launcher died before the run finished; recovered by a later scan".to_owned());
-    record.spend_usd =
-        Some(record.spend_usd.unwrap_or(0.0) + spend_of_file(&run_dir.join(STREAM_FILE)));
+    let stream = run_dir.join(STREAM_FILE);
+    if let Some(e) = fs::File::open(&stream).err() {
+        if e.kind() != io::ErrorKind::NotFound {
+            record.warnings.push(format!(
+                "its stream could not be read, so its spend is not counted: {e}"
+            ));
+        }
+    }
+    record.spend_usd = Some(record.spend_usd.unwrap_or(0.0) + spend_of_file(&stream));
     if clone {
         let work = run_dir.join(WORK_DIR);
         settle_work(project, &run_dir, &work, id, record.mode, &mut record);
@@ -1331,7 +1349,11 @@ fn remove_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recy
             .push(format!("{id}: kept the orphan dir: {why}"));
     };
     let work = dir.join(WORK_DIR);
-    if is_real_dir(&work) {
+    let has_clone = match has_clone(&dir) {
+        Ok(has_clone) => has_clone,
+        Err(why) => return keep(&why),
+    };
+    if has_clone {
         let findings = git_relevant_planted(&dir, &work);
         if !findings.is_empty() {
             return keep(&format!(
@@ -1339,19 +1361,13 @@ fn remove_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recy
                 findings.len()
             ));
         }
-        let reference = tracked_ref(id);
-        let tip = push::git_in_clone(
-            &work,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{reference}^{{commit}}"),
-            ],
-            push::GIT_QUICK,
-        );
-        if tip.success && push::is_hex_sha(&tip.stdout) && !in_a_branch(project, &tip.stdout) {
-            match track_branch(project, &work, id, &tip.stdout) {
+        let git = |args: &[&str]| push::git_in_clone(&work, args, push::GIT_QUICK);
+        let tip = match ref_commits_with(&git, &[&tracked_ref(id)]) {
+            Ok(found) => found.into_iter().next().flatten(),
+            Err(why) => return keep(&why),
+        };
+        if let Some(tip) = tip.filter(|tip| !in_a_branch(project, tip)) {
+            match track_branch(project, &work, id, &tip) {
                 Ok(_) => report.orphans_preserved += 1,
                 Err(why) => return keep(&why),
             }
@@ -2939,5 +2955,74 @@ mod tests {
         testing::git(&work, &["switch", "-q", &branch]);
         world.finish(RUN);
         assert_eq!(world.record(RUN).warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_scan_that_git_gives_no_answer_leaves_the_landing_to_the_next_one() {
+        let world = World::new();
+        let (work, head) = world.finished_run(RUN);
+        testing::git(&world.project, &["merge", "-q", "--ff-only", &head]);
+        let fails = |command: &str| command == "merge-base";
+        let report = stops::failing(fails, || recycle_project(&world.project));
+        assert!(
+            report.warnings.iter().any(|w| w.contains("merge-base")),
+            "{report:?}"
+        );
+        assert!(world.record(RUN).landed.is_empty());
+        assert!(work.is_dir());
+        recycle_project(&world.project);
+        assert_eq!(world.record(RUN).landed.len(), 1);
+        assert!(!work.exists());
+    }
+
+    #[test]
+    fn an_orphan_whose_branch_cannot_be_read_is_kept_and_says_why() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        let head = testing::commit(&work, "agent.txt", "agent\n");
+        fs::remove_file(world.dir(RUN).join(RUN_FILE)).unwrap();
+        world.make_old(RUN);
+        let hidden = world.unanswered("the work branch", RUN, &head);
+        let report = recycle_project(&world.project);
+        let (_, why) = &report.kept_folders[0];
+        assert!(!why.is_empty(), "{report:?}");
+        assert!(work.is_dir());
+        assert_eq!(world.tracked(RUN), None);
+        hidden.back();
+        world.make_old(RUN);
+        let report = recycle_project(&world.project);
+        assert_eq!(report.orphans_removed, 1, "{report:?}");
+        assert_eq!(world.tracked(RUN), Some(head));
+    }
+
+    #[test]
+    fn a_stream_that_cannot_be_read_is_no_spend_of_zero() {
+        let world = World::new();
+        world.dead_run(RUN);
+        // A link to itself can neither be opened nor called missing.
+        let stream = world.dir(RUN).join(STREAM_FILE);
+        std::os::unix::fs::symlink(&stream, &stream).unwrap();
+        recycle_project(&world.project);
+        let warnings = world.record(RUN).warnings;
+        assert!(
+            warnings.iter().any(|w| w.contains("spend is not counted")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn what_was_noted_of_resolver_clones_stands_while_their_folder_cannot_be_read() {
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        testing::put(&work, "new.txt", "x\n");
+        fs::write(world.dir(RUN).join(LAND_DIR), "no folder").unwrap();
+        world.edit(RUN, |r| r.kept = vec![kept_clone("land/1/work", "a file")]);
+        let report = recycle_project(&world.project);
+        assert!(
+            report.warnings.iter().any(|w| w.contains("could not read")),
+            "{report:?}"
+        );
+        let kept = world.record(RUN).kept;
+        assert!(kept.iter().any(|k| k.clone == "land/1/work"), "{kept:?}");
     }
 }

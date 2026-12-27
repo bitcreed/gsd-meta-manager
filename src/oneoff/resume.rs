@@ -181,7 +181,9 @@ mod io {
     use std::path::Path;
 
     use super::super::land::{self, take_land_lock, LandOptions};
-    use super::super::launch::{claim_new_run, run_detached, run_foreground, OneoffOptions};
+    use super::super::launch::{
+        branch_and_tip, claim_new_run, run_detached, run_foreground, OneoffOptions,
+    };
     use super::super::store::{
         load_view, project_dir_for, read_view, resolve_run, write_record, RunPick,
     };
@@ -254,12 +256,7 @@ mod io {
                     // from taking it, so what the view reads as "landing" is this lock.
                     old.landing = false;
                     resume_refusal(&old)?;
-                    if from == ResumeFrom::Master
-                        && !matches!(
-                            crate::launcher::push::current_branch_and_sha(&project),
-                            Some((Some(_), _))
-                        )
-                    {
+                    if from == ResumeFrom::Master && branch_and_tip(&project)?.0.is_none() {
                         return Err(
                             "the checkout's HEAD is detached; check out a branch to merge first"
                                 .to_owned(),

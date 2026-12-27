@@ -517,6 +517,71 @@ pub(crate) fn ref_commits_with(
     Ok(found)
 }
 
+/// Says that git did not answer `question`, with its text.
+fn no_answer(question: &str, run: &push::GitRun) -> String {
+    let text = super::merge::clean_text(&push::redact_urls(&run.last_error), 200);
+    let text = match text.as_str() {
+        "" => "it ended without a word",
+        text => text,
+    };
+    format!("git gave no answer to whether {question}: {text}")
+}
+
+/// Whether `new` has the commit `old` in its history, in the repository in which `git` runs.
+/// A commit that is proved missing there is in no history. Whatever else git does not
+/// answer is an error: whoever asks keeps or refuses, and never takes it for a no.
+pub(crate) fn is_ancestor(git: RunsGit<'_>, old: &str, new: &str) -> Result<bool, String> {
+    may_ask_git("merge-base")?;
+    let asked = git(&["merge-base", "--is-ancestor", old, new]);
+    if asked.success {
+        return Ok(true);
+    }
+    let short = |name: &str| match push::is_hex_sha(name) {
+        true => name[..12].to_owned(),
+        false => name.to_owned(),
+    };
+    let question = format!("{} is in {}", short(old), short(new));
+    if asked.last_error.is_empty() {
+        // A git that a signal ended is as silent as one that says no.
+        let outside = git(&["rev-list", "--max-count=1", old, "--not", new]);
+        return match outside.success && !outside.stdout.is_empty() {
+            true => Ok(false),
+            false => Err(no_answer(&question, &outside)),
+        };
+    }
+    if push::is_hex_sha(old) {
+        let there = git(&["cat-file", "-e", old]);
+        if !there.success && there.last_error.is_empty() {
+            return Ok(false);
+        }
+    }
+    Err(no_answer(&question, &asked))
+}
+
+/// [`is_ancestor`] in `project`.
+pub(crate) fn is_in(project: &Path, old: &str, new: &str) -> Result<bool, String> {
+    is_ancestor(&|args| git_in(project, args), old, new)
+}
+
+/// The branch the checkout `project` is on, `None` when its HEAD is detached.
+pub(crate) fn checked_out_branch(project: &Path) -> Result<Option<String>, String> {
+    may_ask_git("symbolic-ref")?;
+    let head = git_in(project, &["symbolic-ref", "-q", "HEAD"]);
+    if head.success {
+        let branch = head.stdout.strip_prefix("refs/heads/");
+        return Ok(branch.map(str::to_owned));
+    }
+    let mut last = head;
+    if last.last_error.is_empty() {
+        // The name of a detached HEAD is `HEAD`.
+        last = git_in(project, &["rev-parse", "--symbolic-full-name", "HEAD"]);
+        if last.success && last.stdout == "HEAD" {
+            return Ok(None);
+        }
+    }
+    Err(no_answer("the checkout is on a branch", &last))
+}
+
 /// Track the run's `head` in `project` as `refs/heads/gsd-oneoff/<run-id>` so that
 /// `git branch --no-merged` shows unmerged work (quick 261103-hx7, D-02, C-06).
 ///
@@ -1197,7 +1262,7 @@ pub(crate) fn fast_forward_checkout(
     stop: &dyn Fn() -> Option<StopKind>,
 ) -> Result<Forwarded, String> {
     let reference = format!("refs/heads/{branch}");
-    if push::head_branch(project).as_deref() != Some(branch) {
+    if checked_out_branch(project)?.as_deref() != Some(branch) {
         return Err("the checkout switched branches; nothing was merged".to_owned());
     }
     refuse_a_used_target(project, branch)?;
@@ -1393,7 +1458,7 @@ fn merge_locked(
     let head = head.unwrap_or_default();
 
     // D-C: where to land, looked up in the project.
-    let checkout_branch = push::head_branch(project).filter(|name| push::plausible_branch(name));
+    let checkout_branch = checked_out_branch(project)?.filter(|name| push::plausible_branch(name));
     let choice = match choose_target(opts.into.as_deref(), &record.land_target())? {
         TargetChoice::Branch {
             name,
@@ -1420,7 +1485,7 @@ fn merge_locked(
             .any(|l| l.kind.puts_work_on_target())
     {
         if let Some(tip) = ref_commit(project, &format!("refs/heads/{}", target.branch))? {
-            if git_in(project, &["merge-base", "--is-ancestor", &head, &tip]).success {
+            if is_in(project, &head, &tip)? {
                 let mut updated = view.record.clone();
                 let message = record_already_landed(
                     project,
@@ -1485,14 +1550,13 @@ fn merge_locked(
     let Some(tip) = ref_commit(project, &format!("refs/heads/{}", target.branch))? else {
         return Err(format!("the branch {:?} no longer exists", target.branch));
     };
-    let ancestor = git_in(project, &["merge-base", "--is-ancestor", &tip, &head]);
-    facts.ancestor = ancestor.success;
+    facts.ancestor = is_in(project, &tip, &head)?;
     merge_decision(&facts)?;
     let branch = target.branch.clone();
     if !facts.ancestor {
         // I-24: a head the target already contains would make a `--no-ff` merge that
         // creates nothing.
-        if git_in(project, &["merge-base", "--is-ancestor", &head, &tip]).success {
+        if is_in(project, &head, &tip)? {
             return Err(format!(
                 "the run already landed in {branch}; nothing to merge"
             ));
@@ -1583,21 +1647,17 @@ fn record_stop(view: &OneoffView, kind: StopKind) -> String {
 /// The agent's commits in this landing (quick 261103-qqm, I-05): the sum, over the landed
 /// run and the runs it continues, of the commits in `<head> ^<base> ^<old_tip>`, so only
 /// what this landing brought in is counted and a host merge commit (the base of a
-/// `--from master` resume) is not. A member whose count fails, or that lacks a base or a
-/// head, contributes its recorded `commits`.
-fn chain_agent_commits(project: &Path, record: &RunRecord, old_tip: &str) -> u32 {
-    let counted = |member: &RunRecord| -> u32 {
-        let recorded = member.commits.unwrap_or(0);
+/// `--from master` resume) is not. A member that lacks a base or a head contributes its
+/// recorded `commits`. `None` when one of them cannot be counted.
+fn chain_agent_commits(project: &Path, record: &RunRecord, old_tip: &str) -> Option<u32> {
+    let counted = |member: &RunRecord| -> Option<u32> {
         let (Some(head), Some(base)) = (member.head.as_deref(), member.base.as_deref()) else {
-            return recorded;
+            return member.commits;
         };
         let base = format!("^{base}");
         let tip = format!("^{old_tip}");
         let out = git_in(project, &["rev-list", "--count", head, &base, &tip]);
-        if !out.success {
-            return recorded;
-        }
-        out.stdout.trim().parse::<u32>().unwrap_or(recorded)
+        out.success.then(|| out.stdout.trim().parse().ok())?
     };
     let predecessors = super::store::project_dir_for(project)
         .map(|dir| resume_predecessors(&dir, record))
@@ -1605,7 +1665,7 @@ fn chain_agent_commits(project: &Path, record: &RunRecord, old_tip: &str) -> u32
     predecessors
         .iter()
         .map(|view| counted(&view.record))
-        .fold(counted(record), u32::saturating_add)
+        .try_fold(counted(record)?, |sum, n| Some(sum.saturating_add(n?)))
 }
 
 /// The commit on `tip`'s first-parent history that brought `head` in: the oldest commit
@@ -1613,6 +1673,7 @@ fn chain_agent_commits(project: &Path, record: &RunRecord, old_tip: &str) -> u32
 /// commit of a `--no-ff` merge). `head` itself when it sits on that line (a fast-forward,
 /// or a head that is the tip). `None` when git cannot say (quick 261103-pd7, D-02).
 pub(crate) fn containing_commit(project: &Path, head: &str, tip: &str) -> Option<String> {
+    may_ask_git("rev-list").ok()?;
     let range = format!("{head}..{tip}");
     let first = git_in(project, &["rev-list", "--first-parent", &range]);
     let path = git_in(project, &["rev-list", "--ancestry-path", &range]);
@@ -1649,7 +1710,7 @@ pub(crate) fn record_already_landed(
         .head
         .clone()
         .ok_or_else(|| "the run has no recorded head".to_owned())?;
-    if !git_in(project, &["merge-base", "--is-ancestor", &head, tip]).success {
+    if !is_in(project, &head, tip)? {
         return Err(format!("the run's head is not in {branch}"));
     }
     if let Some(used) = held_by(project, branch)? {
@@ -1660,9 +1721,14 @@ pub(crate) fn record_already_landed(
             used.remedy()
         ));
     }
-    let merge_sha = containing_commit(project, &head, tip).unwrap_or_else(|| tip.to_owned());
+    let merge_sha = containing_commit(project, &head, tip);
+    let short = |sha: &str| sha[..sha.len().min(7)].to_owned();
+    let place = match &merge_sha {
+        Some(sha) => short(sha),
+        None => format!("whose tip is {}", short(tip)),
+    };
     record.landed.push(Landing {
-        merge_sha: Some(merge_sha.clone()),
+        merge_sha,
         target_tip: Some(tip.to_owned()),
         ..Landing::plain(
             LandingKind::AlreadyLanded,
@@ -1673,8 +1739,7 @@ pub(crate) fn record_already_landed(
     record.land_failure = None;
     let run_id = record.run_id.clone();
     let mut lines = vec![format!(
-        "the run's head is already in {branch} ({}); recorded as landed",
-        &merge_sha[..merge_sha.len().min(7)]
+        "the run's head is already in {branch} ({place}); recorded as landed"
     )];
     if let Some(line) = clear_tracking_after_landing(project, &run_id, &head, branch, record) {
         lines.push(line);
@@ -1689,25 +1754,23 @@ pub(crate) fn record_already_landed(
 
 /// The line a fast-forward landing prints (mnr, D-04): `landed` is what the branch
 /// advanced by (`git rev-list --count old..new`), `agent` the run's own commit count.
-/// Without a count the agent's is all that is known, and the line makes no claim beyond
-/// it.
+/// The line says nothing about a count that is not known.
 pub(crate) fn landed_message(
     landed: Option<u32>,
-    agent: u32,
+    agent: Option<u32>,
     run_id: &str,
     branch: &str,
     short: &str,
 ) -> String {
-    match landed {
-        Some(n) if n == agent => {
-            format!("landed {n} commit(s) of {run_id} on {branch} (now at {short})")
-        }
-        Some(n) => format!(
+    match (landed, agent) {
+        (Some(n), Some(agent)) if n != agent => format!(
             "landed {n} commit(s) of {run_id} on {branch} ({agent} by the agent; now at {short})"
         ),
-        None => format!(
+        (Some(n), _) => format!("landed {n} commit(s) of {run_id} on {branch} (now at {short})"),
+        (None, Some(agent)) => format!(
             "landed {agent} commit(s) by the agent of {run_id} on {branch} (now at {short})"
         ),
+        (None, None) => format!("landed {run_id} on {branch} (now at {short})"),
     }
 }
 
@@ -2070,16 +2133,24 @@ mod tests {
         use super::landed_message;
         let sha = "0123456789ab";
         assert_eq!(
-            landed_message(Some(3), 1, "r", "main", sha),
+            landed_message(Some(3), Some(1), "r", "main", sha),
             "landed 3 commit(s) of r on main (1 by the agent; now at 0123456789ab)"
         );
         assert_eq!(
-            landed_message(Some(2), 2, "r", "main", sha),
+            landed_message(Some(2), Some(2), "r", "main", sha),
             "landed 2 commit(s) of r on main (now at 0123456789ab)"
         );
         assert_eq!(
-            landed_message(None, 4, "r", "main", sha),
+            landed_message(None, Some(4), "r", "main", sha),
             "landed 4 commit(s) by the agent of r on main (now at 0123456789ab)"
+        );
+        assert_eq!(
+            landed_message(Some(4), None, "r", "main", sha),
+            "landed 4 commit(s) of r on main (now at 0123456789ab)"
+        );
+        assert_eq!(
+            landed_message(None, None, "r", "main", sha),
+            "landed r on main (now at 0123456789ab)"
         );
     }
 
@@ -2995,5 +3066,112 @@ mod tests {
         assert_eq!(takes, 2);
         assert!(held.lock.is_at(&path));
         assert!(landing_in_progress(dir.path()), "the lock excludes others");
+    }
+
+    #[test]
+    fn an_ancestor_that_git_cannot_tell_is_no_no() {
+        let world = World::new();
+        let first = world.main();
+        let middle = testing::commit(&world.project, "b.txt", "two\n");
+        let last = testing::commit(&world.project, "c.txt", "three\n");
+        let ask = |old: &str, new: &str| is_in(&world.project, old, new);
+        assert_eq!(ask(&first, &last), Ok(true));
+        assert_eq!(ask(&last, &first), Ok(false));
+        let nowhere = "f".repeat(40);
+        assert_eq!(ask(&nowhere, &last), Ok(false), "in no history");
+        assert!(ask(&last, &nowhere).is_err());
+        let hidden = world.hide_object(&world.project, &middle);
+        let why = ask(&first, &last).unwrap_err();
+        assert!(why.contains("git gave no answer"), "{why}");
+        hidden.back();
+        assert_eq!(ask(&first, &last), Ok(true));
+        // What a signal ended says nothing.
+        let ended = |_: &[&str]| push::GitRun {
+            success: false,
+            stdout: String::new(),
+            last_error: String::new(),
+        };
+        let why = is_ancestor(&ended, &first, &last).unwrap_err();
+        assert!(why.contains("git gave no answer"), "{why}");
+    }
+
+    #[test]
+    fn a_landing_that_git_gives_no_answer_about_refuses_and_merges_nothing() {
+        for (diverged, questions) in [(false, 2_usize), (true, 4)] {
+            for n in 0..questions {
+                let world = World::new();
+                let (work, head) = world.finished_run(RUN);
+                if diverged {
+                    testing::commit(&world.project, "b.txt", "two\n");
+                }
+                let main = world.main();
+                let mut left = n;
+                let nth = move |command: &str| {
+                    let is_it = command == "merge-base" && left == 0;
+                    if command == "merge-base" {
+                        left = left.wrapping_sub(1);
+                    }
+                    is_it
+                };
+                let at = format!("diverged {diverged}, question {n}");
+                let why = stops::failing(nth, || land(&world)).expect_err(&at);
+                assert!(why.contains("merge-base"), "{at}: {why}");
+                assert_eq!(world.main(), main, "{at}");
+                assert!(!world.dir(RUN).join("land/1").exists(), "{at}: an attempt");
+                assert!(world.record(RUN).landed.is_empty(), "{at}");
+                assert_eq!(world.tracked(RUN), Some(head), "{at}");
+                assert!(work.is_dir(), "{at}");
+                assert!(land(&world).is_ok(), "{at}, and again");
+            }
+        }
+    }
+
+    #[test]
+    fn a_checkout_whose_branch_git_does_not_tell_is_not_called_detached() {
+        let world = World::new();
+        world.finished_run(RUN);
+        let on = || checked_out_branch(&world.project);
+        assert_eq!(on(), Ok(Some("main".to_owned())));
+        let fails = |command: &str| command == "symbolic-ref";
+        let why = stops::failing(fails, || land(&world)).unwrap_err();
+        assert!(why.contains("symbolic-ref"), "{why}");
+        testing::git(&world.project, &["switch", "-q", "--detach"]);
+        assert_eq!(on(), Ok(None));
+    }
+
+    #[test]
+    fn a_landing_that_is_found_names_the_tip_when_git_does_not_tell_the_commit() {
+        let world = World::new();
+        let (_, head) = world.finished_run(RUN);
+        testing::git(&world.project, &["merge", "-q", "--ff-only", &head]);
+        let tip = testing::commit(&world.project, "b.txt", "two\n");
+        let fails = |command: &str| command == "rev-list";
+        let said = stops::failing(fails, || land(&world)).unwrap();
+        assert!(
+            said.contains(&format!("whose tip is {}", &tip[..7])),
+            "{said}"
+        );
+        let landed = &world.record(RUN).landed[0];
+        assert_eq!(landed.merge_sha, None);
+        assert_eq!(landed.target_tip, Some(tip));
+    }
+
+    #[test]
+    fn a_branch_that_is_gone_after_a_failed_deletion_counts_as_deleted() {
+        let world = World::new();
+        let (_, head) = world.finished_run(RUN);
+        testing::git(&world.project, &["merge", "-q", "--ff-only", &head]);
+        let project = world.project.clone();
+        let first = move |step: &str| {
+            if step == "delete the run's branch" {
+                let name = format!("refs/heads/{BRANCH_PREFIX}{RUN}.aside");
+                testing::git(&project, &["update-ref", "-d", &name]);
+            }
+        };
+        let done = stops::during(first, || {
+            delete_tracked_branch_after_landing(&world.project, RUN, &head, "main")
+        });
+        assert_eq!(done, TrackedDelete::Deleted);
+        assert_eq!(world.tracked(RUN), None);
     }
 }

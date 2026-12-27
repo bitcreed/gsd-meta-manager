@@ -38,7 +38,8 @@ use std::time::Duration;
 use crate::launcher::push::{self, planted};
 
 use super::land::{
-    branches_in_use, planted_findings, ref_commits, scan_base, tracked_ref, BranchUse, UseKind,
+    branches_in_use, is_in, planted_findings, ref_commits, scan_base, tracked_ref, BranchUse,
+    UseKind,
 };
 use super::merge::clean_text;
 use super::occupants::{refuse_occupants, Run};
@@ -308,13 +309,7 @@ pub(crate) fn judge(
                     return Err(format!("{BRANCH_PREFIX}{run_id} is not at the run's head"));
                 }
                 if let Some(target) = target {
-                    let args = [
-                        "merge-base",
-                        "--is-ancestor",
-                        head,
-                        &format!("refs/heads/{target}"),
-                    ];
-                    if !project_says(project, &args)? {
+                    if !is_in(project, head, &format!("refs/heads/{target}"))? {
                         return Err(format!("the run's head is not in {target}"));
                     }
                 }
@@ -376,7 +371,8 @@ impl Cleared {
                 let reference = format!("{}{ASIDE_SUFFIX}", tracked_ref(run_id));
                 let args = ["update-ref", "-d", &reference, head];
                 let deleted = push::git_in(project, &args, push::GIT_QUICK);
-                if deleted.success {
+                // git can fail after it deleted a ref: the refs say whether it is gone.
+                if deleted.success || branch_names(project, run_id) == Ok([None, None]) {
                     self.settled = true;
                     return Ok(());
                 }

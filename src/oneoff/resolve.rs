@@ -41,9 +41,9 @@ use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
 use super::cancel::{read_request, StopKind};
 use super::land::{
-    clear_tracking_after_landing, fast_forward_checkout, git_relevant_planted, landed_warning,
-    record_already_landed, ref_commit, tracked_ref, update_target, write_or_say, Forwarded,
-    LandOptions, Target,
+    checked_out_branch, clear_tracking_after_landing, fast_forward_checkout, git_relevant_planted,
+    is_ancestor, is_in, landed_warning, record_already_landed, ref_commit, tracked_ref,
+    update_target, write_or_say, Forwarded, LandOptions, Target,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
 use super::merge::{
@@ -180,10 +180,13 @@ pub(crate) fn claim_attempt(run_dir: &Path) -> Result<(u32, PathBuf), String> {
 pub(crate) fn merge_identity(project: &Path) -> Result<(String, String), String> {
     let read = |key: &str| {
         let got = pgit(project, &["config", key]);
-        (got.success && !got.stdout.is_empty() && !got.stdout.chars().any(char::is_control))
-            .then_some(got.stdout)
+        if !got.success && !got.last_error.is_empty() {
+            return Err(format!("could not read {key}: {}", got.last_error));
+        }
+        let usable = !got.stdout.is_empty() && !got.stdout.chars().any(char::is_control);
+        Ok((got.success && usable).then_some(got.stdout))
     };
-    match (read("user.name"), read("user.email")) {
+    match (read("user.name")?, read("user.email")?) {
         (Some(name), Some(email)) => Ok((name, email)),
         _ => Err("git has no user.name/user.email for this project".to_owned()),
     }
@@ -505,8 +508,12 @@ fn attempt(
     // The target branch and its tip, read again for every attempt. A checked-out target
     // is the checkout's current branch; any other is read from its ref (o2r, D-C).
     let tip = if land.checked_out {
-        if push::head_branch(project).as_deref() != Some(land.target_branch) {
-            return fail("the checkout switched branches; nothing was merged".to_owned());
+        match checked_out_branch(project) {
+            Ok(Some(branch)) if branch == land.target_branch => {}
+            Ok(_) => {
+                return fail("the checkout switched branches; nothing was merged".to_owned());
+            }
+            Err(why) => return fail(why),
         }
         let Some(tip) = rev_of(&pgit(
             project,
@@ -529,8 +536,10 @@ fn attempt(
         }
     };
     // pd7 D-02: the target moved onto the head while the landing ran.
-    if pgit(project, &["merge-base", "--is-ancestor", land.head, &tip]).success {
-        return Step::AlreadyLanded { tip };
+    match is_in(project, land.head, &tip) {
+        Ok(true) => return Step::AlreadyLanded { tip },
+        Ok(false) => {}
+        Err(why) => return fail(why),
     }
     let (name, email) = match merge_identity(project) {
         Ok(identity) => identity,
@@ -783,14 +792,11 @@ pub(crate) fn merge_master_into_run(
     let work = job.work;
     let (name, email) =
         merge_identity(job.project).map_err(|why| failed(why, Vec::new(), Vec::new()))?;
-    if push::git_in_clone(
-        work,
-        &["merge-base", "--is-ancestor", job.tip, "HEAD"],
-        push::GIT_QUICK,
-    )
-    .success
-    {
-        return Ok(None);
+    let git = |args: &[&str]| push::git_in_clone(work, args, push::GIT_QUICK);
+    match is_ancestor(&git, job.tip, "HEAD") {
+        Ok(true) => return Ok(None),
+        Ok(false) => {}
+        Err(why) => return Err(failed(why, Vec::new(), Vec::new())),
     }
     let subject = format!(
         "Merge {} into one-off {} (resume {})",

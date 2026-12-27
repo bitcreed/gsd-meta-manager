@@ -62,8 +62,8 @@ use super::cancel::{
 };
 use super::inbox::{ensure_inbox, pause_outcome_since, InjectionKind, InjectionOutcome};
 use super::land::{
-    git_relevant_planted, landing_in_progress, push_in_progress, ref_commits_with, take_land_lock,
-    track_branch, tracked_ref,
+    checked_out_branch, git_relevant_planted, landing_in_progress, push_in_progress,
+    ref_commits_with, take_land_lock, track_branch, tracked_ref,
 };
 use super::merge::{clean_text, MIN_RESOLVER_BUDGET_USD};
 use super::occupants::Run;
@@ -392,11 +392,8 @@ fn run_session(ctx: &Ctx<'_>, record: &mut RunRecord) -> Result<(), LauncherErro
                 })?
         }
         None => {
-            let (branch, sha) = push::current_branch_and_sha(ctx.project).ok_or_else(|| {
-                LauncherError::InvalidRun {
-                    detail: "the project has no commit to start from".to_owned(),
-                }
-            })?;
+            let (branch, sha) = branch_and_tip(ctx.project)
+                .map_err(|detail| LauncherError::InvalidRun { detail })?;
             // o2r D-C: the branch HEAD pointed at and the commit the clone starts from,
             // taken from the one read that yields `base`.
             record.dispatch_detached = branch.is_none();
@@ -606,6 +603,18 @@ fn pending_stop(ctx: &Ctx<'_>) -> Option<StopRequest> {
     from_file
 }
 
+/// The branch and the commit the checkout `project` is at. No branch means that git said so:
+/// a detached HEAD, or a branch whose name is not usable.
+pub(crate) fn branch_and_tip(project: &Path) -> Result<(Option<String>, String), String> {
+    let (branch, tip) = push::current_branch_and_sha(project)
+        .ok_or_else(|| "the project has no commit to start from".to_owned())?;
+    let branch = match branch {
+        Some(branch) => Some(branch),
+        None => checked_out_branch(project)?.filter(|name| push::plausible_branch(name)),
+    };
+    Ok((branch, tip))
+}
+
 /// The `--from master` merge of a resume, in the new run's clone. Returns `true` when
 /// the user stopped the run during it and the run is already finalized (no agent
 /// session follows); `Err` when the merge failed (the run then ends `failed`).
@@ -618,9 +627,9 @@ fn resume_master(
 ) -> Result<bool, LauncherError> {
     let invalid = |detail: String| LauncherError::InvalidRun { detail };
     let old_head = old.record.head.clone().unwrap_or_default();
-    let (branch, tip) = match push::current_branch_and_sha(ctx.project) {
-        Some((Some(branch), tip)) => (branch, tip),
-        _ => {
+    let (branch, tip) = match branch_and_tip(ctx.project).map_err(invalid)? {
+        (Some(branch), tip) => (branch, tip),
+        (None, _) => {
             return Err(invalid(
                 "the checkout's HEAD is detached; check out a branch to merge first".to_owned(),
             ))
@@ -2259,5 +2268,21 @@ mod tests {
         };
         assert!(!delivered.is_refusal());
         assert!(delivered.message().contains("delivered"));
+    }
+
+    #[test]
+    fn a_launch_does_not_take_a_branch_that_git_does_not_tell_for_a_detached_head() {
+        use super::super::removal::stops;
+        use super::super::testing::{git, World};
+        let world = World::new();
+        let main = world.main();
+        let fails = |command: &str| command == "symbolic-ref";
+        assert_eq!(
+            branch_and_tip(&world.project),
+            Ok((Some("main".to_owned()), main.clone()))
+        );
+        git(&world.project, &["switch", "-q", "--detach"]);
+        assert_eq!(branch_and_tip(&world.project), Ok((None, main)));
+        assert!(stops::failing(fails, || branch_and_tip(&world.project)).is_err());
     }
 }
