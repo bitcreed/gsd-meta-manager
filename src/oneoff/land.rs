@@ -3623,7 +3623,15 @@ mod tests {
     #[test]
     fn a_runs_branch_is_never_the_target_of_a_landing() {
         let own = format!("{BRANCH_PREFIX}{RUN}");
-        for case in ["own", "another run's", "alias", "recorded", "checked out"] {
+        let cases = [
+            "own",
+            "another run's",
+            "another run's without the head",
+            "alias",
+            "recorded",
+            "checked out",
+        ];
+        for case in cases {
             let world = World::new();
             let head = recovered(&world);
             let project = &world.project;
@@ -3631,6 +3639,10 @@ mod tests {
                 "own" => land_into(&world, &own),
                 "another run's" => {
                     testing::git(project, &["branch", OF_ANOTHER_RUN, &head]);
+                    land_into(&world, OF_ANOTHER_RUN)
+                }
+                "another run's without the head" => {
+                    testing::git(project, &["branch", OF_ANOTHER_RUN, "main"]);
                     land_into(&world, OF_ANOTHER_RUN)
                 }
                 "alias" => {
