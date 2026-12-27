@@ -6,10 +6,10 @@ current_phase: 39
 current_phase_name: Check actions through GSD
 status: verifying
 stopped_at: v2.7.1 released (release commit + annotated tag v2.7.1, pushed; tag push publishes to crates.io) — Fast startup and responsive UI, interim release inside the Owner Inbox milestone (v2.8.0); Phase 39 ready to verify
-last_updated: "2026-12-26T03:08:07.519Z"
+last_updated: "2026-12-27T19:26:05.948Z"
 last_activity: 2026-12-22
 last_activity_desc: v2.7.1 released — Fast startup and responsive UI (staged loading, non-blocking UI thread, no self-triggered reloads); interim release inside the Owner Inbox milestone (v2.8.0); position stays Phase 39 (verifying)
-state_head: 329ec22e590da8f81336b88ec7d383674162ee79
+state_head: 09dbb9aaf5c7a3e0768a30426ef3bace955e8d59
 progress:
   total_phases: 7
   completed_phases: 1
@@ -271,6 +271,8 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261226-1hu | Review findings round 2, set 3: late job answers, paste into the move-phase prompt, UI-thread guard | 2026-12-26 | 3d6d731a | .planning/quick/261226-1hu-review-findings-round-2-set-3-late-job-answers-paste-into-th |
 | 261226-l5p | Review findings round 3, set 1: planted-file check compares the whole writable git directory against the baseline and reports everything but plain data | 2026-12-26 | de85ca06 | .planning/quick/261226-l5p-review-findings-round-3-set-1-planted-file-check-compares-th |
 | 261226-l5q | Review findings round 3, set 2: push asks the remote first, handles shallow clones, keeps a cut-off fetch, checks file names for credentials | 2026-12-26 | ffc8388f | .planning/quick/261226-l5q-review-findings-round-3-set-2-push-asks-the-remote-first-han |
+| 261226-ljc | Review findings round 3, set 3: every deletion renames first, then proves, then deletes, and the proof counts what git does not show | 2026-12-26 | ccaad962 | .planning/quick/261226-ljc-review-findings-round-3-set-3-every-deletion-renames-first-t |
+| 261226-ljd | Review findings round 3, set 4: a failing git leaves a run unsettled, and landing checks its target and survives an interrupt | 2026-12-27 | 2a994340 | .planning/quick/261226-ljd-review-findings-round-3-set-4-a-failing-git-leaves-a-run-uns |
 
 ## Deferred Items
 
