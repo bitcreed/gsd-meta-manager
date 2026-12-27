@@ -15,9 +15,9 @@
 // workstream directory (`GSD_WORKSTREAM`). For each run the sorted
 // `(archived_milestone or "-", phase, file, question_count)` of its
 // `items.context_questions`, and its `acknowledged.context_questions`, must equal ours
-// over what that run can see: the active phases of its own tree plus the archived ones
-// (every archive in the root run; only the workstream's own, under its bare label, in a
-// workstream run). Debug sessions are root-scoped and compared from the root run only.
+// over what that run can see: the active phases of its own tree plus every archive,
+// which gsd-core 1.26.0 lists under the same labels whichever workstream is active
+// (gsd-core #7419). Debug sessions are root-scoped and compared from the root run only.
 //
 // **A missing oracle FAILS; skipping is opt-in.** As in `owner_audit_conformance.rs`:
 // the default is to fail with the install hint, an environment that cannot run Node
@@ -227,14 +227,7 @@ fn visible_context<'a>(
                 Some(("-".to_owned(), file))
             }
             Scope::Current => None,
-            Scope::Archived { label, .. } => match workstream {
-                None => Some((label.clone(), file)),
-                Some(stream) if file.workstream.as_deref() == Some(stream) => {
-                    let bare = label.strip_prefix(&format!("{stream}/")).unwrap_or(label);
-                    Some((bare.to_owned(), file))
-                }
-                Some(_) => None,
-            },
+            Scope::Archived { label, .. } => Some((label.clone(), file)),
         })
         .collect()
 }

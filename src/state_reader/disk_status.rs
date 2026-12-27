@@ -5,6 +5,7 @@ use super::phase_identity::{
 };
 use super::phase_num::{letter_phase_key, PhaseIdConvention, PhaseNum};
 use super::plan_waves;
+use super::review_ledger;
 use super::roadmap_md::{
     active_milestone_index, label_names_milestone, live_milestone_index_of, parse_roadmap_phases,
     parse_shipped_phases, roadmap_milestones_in, RoadmapMilestone, RoadmapPhase,
@@ -410,41 +411,21 @@ impl ReviewDisposition {
 /// depend on `agents` (the dependency runs the other way).
 const REVIEW_DISPOSITION_READ_CAP: u64 = 256 * 1024;
 
-/// A ledger row's finding id: upstream's `(?:CR|BL|WR|IN)-\d+`, the whole cell.
-fn disposition_id_re() -> &'static regex::Regex {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"^(?:CR|BL|WR|IN)-\d+$").expect("static regex"))
-}
-
-/// Count a disposition ledger's TABLE rows — the grammar of upstream's
-/// prior-row regex (`code-review-disposition.md:390`).
+/// Count the findings of a disposition ledger, by the rows of its own table
+/// ([`review_ledger::table_rows`]) and not by its frontmatter, because a person edits the
+/// table.
 ///
-/// A row counts when it starts with `|` outside a fenced block and its first
-/// cell is exactly a finding id. The third cell is the disposition, compared
-/// case-sensitively against `open`/`fixed`/`skipped`/`deferred`; anything else
-/// is `open`, upstream's safe default. A repeated id counts once, first
-/// occurrence winning. Line-linear; `None` when no row counted.
+/// The disposition is one of four words in any letter case. A row of the table with any
+/// other word there counts as open, so a typing error never hides a finding. A repeated
+/// id counts once, first occurrence winning. `None` when no row counted.
 fn parse_review_disposition(content: &str) -> Option<ReviewDisposition> {
     let mut counts = ReviewDisposition::default();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut in_fence = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+    let mut seen: HashSet<&str> = HashSet::new();
+    for row in review_ledger::table_rows(content) {
+        if !review_ledger::row_id(row).is_some_and(|id| seen.insert(id)) {
             continue;
         }
-        if in_fence || !line.starts_with('|') {
-            continue;
-        }
-        let cells = split_table_row(line);
-        let Some(id) = cells.first().map(|c| c.trim()) else {
-            continue;
-        };
-        if !disposition_id_re().is_match(id) || !seen.insert(id.to_string()) {
-            continue;
-        }
-        match cells.get(2).map(|c| c.trim()) {
+        match review_ledger::row_disposition(row) {
             Some("fixed") => counts.fixed += 1,
             Some("skipped") => counts.skipped += 1,
             Some("deferred") => counts.deferred += 1,
@@ -546,11 +527,23 @@ const MAX_WAVES_MANIFEST_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiskInference {
     pub status: DiskStatus,
+    /// How many directories hold this phase's number when there is more than one,
+    /// else 0. GSD refuses such a number (gsd-core #2237, #7252), and so does this
+    /// scan: nothing was read from any of them.
+    ///
+    /// Several live directories leave [`DiskStatus::NoDirectory`]. Several archived
+    /// ones leave [`DiskStatus::Complete`], because every candidate shipped.
+    pub ambiguous_dirs: u32,
     pub plan_count: u32,
     pub summary_count: u32,
     pub has_plans: bool,
     pub has_summaries: bool,
     pub has_context: bool,
+    /// The phase has its own `*-CONTEXT-DRAFT.md` and no CONTEXT.md: a discussion
+    /// that was set aside before it was decided (gsd-core #4882). GSD sends such a
+    /// phase back to discuss-phase, also when research or plans are on disk. It
+    /// changes neither `has_context` nor [`DiskStatus`].
+    pub has_context_draft: bool,
     pub has_research: bool,
     pub has_verification: bool,
     /// The `status` read from the phase's `*-VERIFICATION.md` frontmatter.
@@ -664,6 +657,11 @@ pub struct DiskInference {
     /// `completed_plans` do. Sorted like every per-plan vector, for the same
     /// reason as [`DiskInference::plan_tokens`].
     pub halted_plans: Vec<String>,
+    /// The plans whose only paired SUMMARYs declare `status: blocked` (gsd-core
+    /// #7392, `planCompletion`): the run stopped on a failure, so the plan is still
+    /// open. Never in [`DiskInference::summarized_plans`] and in no count. Sorted
+    /// like every per-plan vector.
+    pub blocked_plans: Vec<String>,
     /// Plans downstream of a halted plan through `depends_on`, gsd-core #2830's
     /// `blocked_by` (`planning inspect` `blocked_by`): non-empty entries only,
     /// each naming surviving plan ids (never raw `depends_on` text), entries and
@@ -1485,6 +1483,7 @@ pub(crate) fn infer_disk_status_owned(
         plan_index(stem).or_else(|| bracket_plan_index(stem, dir_bracket_key.as_deref()))
     };
     let mut has_context = false;
+    let mut has_draft = false;
     let mut has_research = false;
     let mut has_patterns = false;
     let mut has_plan_check = false;
@@ -1681,6 +1680,9 @@ pub(crate) fn infer_disk_status_owned(
         if (name == "CONTEXT.md" || name.ends_with("-CONTEXT.md")) && is_own(&name) {
             has_context = true;
         }
+        if (name == "CONTEXT-DRAFT.md" || name.ends_with("-CONTEXT-DRAFT.md")) && is_own(&name) {
+            has_draft = true;
+        }
 
         // Match RESEARCH.md or *-RESEARCH.md
         if (name == "RESEARCH.md" || name.ends_with("-RESEARCH.md")) && is_own(&name) {
@@ -1754,6 +1756,7 @@ pub(crate) fn infer_disk_status_owned(
     let mut plan_actuals: HashMap<String, u64> = HashMap::new();
     // Whether the last counted summary of a plan declares a halt (#2830).
     let mut halted_verdict: HashMap<String, bool> = HashMap::new();
+    let mut blocked_verdict: HashSet<String> = HashSet::new();
     // Byte order, so "the last paired summary wins" is the same on every read.
     summary_names.sort();
     for name in &summary_names {
@@ -1783,11 +1786,13 @@ pub(crate) fn infer_disk_status_owned(
         // once-per-refresh scan that already reads every `*-PLAN.md`. An
         // unreadable summary records nothing and disturbs no count.
         // A `status: blocked` summary is a failure record, not a completion
-        // record (#3345): it pairs with nothing. An unreadable one still counts
-        // and is not halted (fail-open, as upstream's `isSummaryFileBlocked`).
+        // record (#3345): it counts for nothing and only names its plan as
+        // blocked. An unreadable one still counts and is not halted (fail-open,
+        // as upstream's `isSummaryFileBlocked`).
         match read_text_file(phase_dir.join(name)) {
             Ok(content) => {
                 if summary_is_blocked(&content) {
+                    blocked_verdict.insert(plan_id);
                     continue;
                 }
                 if let Some(actual) = frontmatter_token_count(&content, "actuals") {
@@ -1822,6 +1827,12 @@ pub(crate) fn infer_disk_status_owned(
         })
         .collect();
     plan_tokens.sort_by(|a, b| plan_id_order(&a.id, &b.id));
+
+    let mut blocked_plans: Vec<String> = blocked_verdict
+        .into_iter()
+        .filter(|id| !matched_plans.contains(id))
+        .collect();
+    blocked_plans.sort_by(|a, b| plan_id_order(a, b));
 
     // The paired plans themselves, in the same numeric order — see the field's
     // doc comment. Collected from the pairing above, never re-derived.
@@ -1940,7 +1951,9 @@ pub(crate) fn infer_disk_status_owned(
         summary_count,
         has_plans: plan_count > 0,
         has_summaries: summary_count > 0,
+        ambiguous_dirs: 0,
         has_context,
+        has_context_draft: has_draft && !has_context,
         has_research,
         has_verification,
         verification_status,
@@ -1967,6 +1980,7 @@ pub(crate) fn infer_disk_status_owned(
         plan_waves,
         summarized_plans,
         halted_plans,
+        blocked_plans,
         blocked_by,
         plans,
         waves_manifest,
@@ -2028,12 +2042,7 @@ fn plan_id_order(a: &str, b: &str) -> std::cmp::Ordering {
 fn phase_dir_matches(dir_name: &str, phase_number: &str, convention: PhaseIdConvention) -> bool {
     if convention == PhaseIdConvention::MilestonePrefixed && PhaseNum::parse(phase_number).is_some()
     {
-        let want = upstream_normalize_phase_name(phase_number);
-        if upstream_dir_token(dir_name).eq_ignore_ascii_case(&want) {
-            return true;
-        }
-        let stripped = strip_project_code_prefix(dir_name);
-        return stripped != dir_name && upstream_dir_token(stripped).eq_ignore_ascii_case(&want);
+        return dir_token_is_phase(dir_name, phase_number);
     }
     let mut candidates: Vec<String> = vec![phase_number.to_string()];
     if !phase_number.is_empty() && phase_number.chars().all(|c| c.is_ascii_digit()) {
@@ -2066,6 +2075,17 @@ fn phase_dir_matches(dir_name: &str, phase_number: &str, convention: PhaseIdConv
     candidates
         .iter()
         .any(|c| dir_name == c || dir_name.starts_with(&format!("{c}-")))
+}
+
+/// gsd-core's `phaseTokenMatches` outside the bracket convention: the directory's
+/// phase token, with or without its project code, is the normalized phase.
+fn dir_token_is_phase(dir_name: &str, phase_number: &str) -> bool {
+    let want = upstream_normalize_phase_name(phase_number);
+    if upstream_dir_token(dir_name).eq_ignore_ascii_case(&want) {
+        return true;
+    }
+    let stripped = strip_project_code_prefix(dir_name);
+    stripped != dir_name && upstream_dir_token(stripped).eq_ignore_ascii_case(&want)
 }
 
 /// Left-pad an all-digit string with `'0'` to at least two characters (JS
@@ -2338,22 +2358,35 @@ fn unpad(digits: &str) -> &str {
 #[derive(Debug, PartialEq, Eq)]
 enum DirSelection {
     One(String),
-    /// Two or more directories claim the phase (`searchPhaseInDir`,
-    /// `phase-locator.cts:529`): upstream refuses, and so does the caller.
-    Ambiguous,
+    /// This many directories, two or more, claim the phase: upstream refuses
+    /// (`searchPhaseInDir`), and so does the caller.
+    Ambiguous(u32),
     Missing,
+}
+
+impl DirSelection {
+    /// One hit is the directory, several are ambiguous.
+    fn of(hits: &[&String]) -> Self {
+        match hits {
+            [] => Self::Missing,
+            [one] => Self::One((*one).clone()),
+            _ => Self::Ambiguous(hits.len() as u32),
+        }
+    }
 }
 
 /// Resolve `phase_number` against the directory names of ONE listing.
 ///
 /// [`PhaseIdConvention::Legacy`], or milestone-prefixed with a phase that does
-/// not parse: the first name in the given order for which [`phase_dir_matches`]
-/// holds. When there is none, the first name whose project-code-stripped form
-/// ([`strip_project_code_prefix`]) matches: a `project_code` names the directory
-/// `CK-01-foundation` while the ROADMAP still says `Phase 1`. That pass comes
-/// second so that an unprefixed directory wins, and a query that carries a prefix
-/// itself (`AB-29`) skips it, because there the prefix is part of the name. Never
-/// yields [`DirSelection::Ambiguous`].
+/// not parse: every name for which [`phase_dir_matches`] holds, as written or, for a
+/// query without a project code of its own, with its code stripped
+/// ([`strip_project_code_prefix`]). A `project_code` names the directory
+/// `CK-01-foundation` while the ROADMAP still says `Phase 1`, so both spellings claim
+/// the phase; in the query `AB-29` the prefix is part of the name. One hit is the
+/// directory. Among several, those whose token is the phase itself
+/// ([`dir_token_is_phase`]) go before a name whose slug only starts with digits
+/// (`03-02-beta` for phase 3), as in `matchPhaseDirs`' primary pass. Several that are
+/// left are [`DirSelection::Ambiguous`].
 ///
 /// Milestone-prefixed with a parseable phase follows `matchPhaseDirs`
 /// (`phase-id.cts:2021-2093`) as `findPhaseInternal` drives it. The query
@@ -2375,31 +2408,32 @@ fn select_phase_dir(
     let m_nn = convention == PhaseIdConvention::MilestonePrefixed
         && PhaseNum::parse(phase_number).is_some();
     if !m_nn {
-        let as_written = names
+        let own_code = strip_project_code_prefix(phase_number) != phase_number;
+        let hits: Vec<&String> = names
             .iter()
-            .find(|n| phase_dir_matches(n, phase_number, convention));
-        let found = as_written.or_else(|| {
-            if strip_project_code_prefix(phase_number) != phase_number {
-                return None;
-            }
-            names.iter().find(|n| {
+            .filter(|n| {
+                if phase_dir_matches(n, phase_number, convention) {
+                    return true;
+                }
                 let stripped = strip_project_code_prefix(n);
-                stripped != n.as_str() && phase_dir_matches(stripped, phase_number, convention)
+                !own_code
+                    && stripped != n.as_str()
+                    && phase_dir_matches(stripped, phase_number, convention)
             })
-        });
-        return found.map_or(DirSelection::Missing, |n| DirSelection::One(n.clone()));
+            .collect();
+        let exact: Vec<&String> = hits
+            .iter()
+            .copied()
+            .filter(|n| dir_token_is_phase(n, phase_number))
+            .collect();
+        return DirSelection::of(if exact.is_empty() { &hits } else { &exact });
     }
-    let pick = |hits: Vec<&String>| match hits.as_slice() {
-        [] => DirSelection::Missing,
-        [one] => DirSelection::One((*one).clone()),
-        _ => DirSelection::Ambiguous,
-    };
     let primary: Vec<&String> = names
         .iter()
         .filter(|n| phase_dir_matches(n, phase_number, convention))
         .collect();
     if !primary.is_empty() {
-        return pick(primary);
+        return DirSelection::of(&primary);
     }
     let want = upstream_normalize_phase_name(phase_number);
     if want.is_empty() || !want.bytes().all(|b| b.is_ascii_digit()) {
@@ -2408,28 +2442,52 @@ fn select_phase_dir(
     let want = unpad(&want);
     static LEADING_RUN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let leading = LEADING_RUN.get_or_init(|| regex::Regex::new(r"^([0-9]+)(?:-|$)").unwrap());
-    pick(
-        names
-            .iter()
-            .filter(|n| {
-                leading
-                    .captures(strip_project_code_prefix(n))
-                    .is_some_and(|caps| unpad(&caps[1]) == want)
-            })
-            .collect(),
-    )
+    let leading_run: Vec<&String> = names
+        .iter()
+        .filter(|n| {
+            leading
+                .captures(strip_project_code_prefix(n))
+                .is_some_and(|caps| unpad(&caps[1]) == want)
+        })
+        .collect();
+    DirSelection::of(&leading_run)
 }
 
-/// The UTF-8 names of the subdirectories of `dir`, in `read_dir` order.
+/// The UTF-8 names of the subdirectories of `dir`, sorted, so that no reader depends
+/// on the order of the file system.
 fn subdir_names(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    entries
+    let mut names: Vec<String> = entries
         .flatten()
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
         .filter_map(|e| e.file_name().to_str().map(str::to_string))
-        .collect()
+        .collect();
+    names.sort();
+    names
+}
+
+/// The directory below the archived milestone `archive` (named `name`) that holds its
+/// phase directories: a closed workstream's `ws-<name>-<date>` keeps them in
+/// `phases/`, every other archive holds them itself (gsd-core `listArchiveVersionDirs`).
+pub(super) fn archive_phases_root(archive: &Path, name: &str) -> PathBuf {
+    if name.starts_with("ws-") {
+        archive.join("phases")
+    } else {
+        archive.to_path_buf()
+    }
+}
+
+/// One archived milestone (`milestones/<name>/`) and its phase directories.
+struct ArchiveListing {
+    /// The archive's own name, `v1.0-phases` or `ws-api-2026-01-02`. It says whose
+    /// milestone this is and keys the `.phase-id` markers.
+    name: String,
+    /// Where the phase directories are ([`archive_phases_root`]).
+    root: PathBuf,
+    /// The phase directories' names, sorted.
+    dirs: Vec<String>,
 }
 
 /// The phase directories of one planning directory: `phases/` and every archived
@@ -2447,7 +2505,7 @@ fn subdir_names(dir: &Path) -> Vec<String> {
 pub struct PhaseListings<'a> {
     planning_dir: &'a Path,
     live: OnceCell<Vec<String>>,
-    archived: OnceCell<Vec<(PathBuf, Vec<String>)>>,
+    archived: OnceCell<Vec<ArchiveListing>>,
     roadmap: OnceCell<RoadmapNumbers>,
 }
 
@@ -2474,6 +2532,18 @@ struct LocatedDir {
     archived: bool,
 }
 
+/// The answer of [`PhaseListings::locate`].
+enum Located {
+    Found(LocatedDir),
+    /// `count` directories, two or more, claim the phase: live ones, or archived ones
+    /// when no live one does.
+    Ambiguous {
+        count: u32,
+        archived: bool,
+    },
+    Missing,
+}
+
 impl<'a> PhaseListings<'a> {
     pub fn new(planning_dir: &'a Path) -> Self {
         Self {
@@ -2484,26 +2554,22 @@ impl<'a> PhaseListings<'a> {
         }
     }
 
-    /// The subdirectory names of `phases/`, in `read_dir` order.
+    /// The subdirectory names of `phases/`, sorted.
     fn live(&self) -> &[String] {
         self.live
             .get_or_init(|| subdir_names(&self.planning_dir.join("phases")))
     }
 
-    /// The archived milestones (`milestones/*/`), in `read_dir` order, as
-    /// `(directory, subdirectory names)`.
-    fn archived(&self) -> &[(PathBuf, Vec<String>)] {
+    /// The archived milestones (`milestones/*/`), sorted by name.
+    fn archived(&self) -> &[ArchiveListing] {
         self.archived.get_or_init(|| {
-            let Ok(entries) = std::fs::read_dir(self.planning_dir.join("milestones")) else {
-                return Vec::new();
-            };
-            entries
-                .flatten()
-                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                .map(|e| {
-                    let path = e.path();
-                    let names = subdir_names(&path);
-                    (path, names)
+            let milestones = self.planning_dir.join("milestones");
+            subdir_names(&milestones)
+                .into_iter()
+                .map(|name| {
+                    let root = archive_phases_root(&milestones.join(&name), &name);
+                    let dirs = subdir_names(&root);
+                    ArchiveListing { name, root, dirs }
                 })
                 .collect()
         })
@@ -2522,7 +2588,7 @@ impl<'a> PhaseListings<'a> {
             || self
                 .archived()
                 .iter()
-                .any(|(milestone, dirs)| holds(milestone, dirs))
+                .any(|archive| holds(&archive.root, &archive.dirs))
     }
 
     /// What the roadmap and STATE.md say, read once and only when a lookup asks.
@@ -2554,6 +2620,15 @@ impl<'a> PhaseListings<'a> {
         })
     }
 
+    /// Whether the archived milestone named `archive` is the current one: gsd-core
+    /// names it `<version>-phases`, and STATE.md keeps the version until the next
+    /// milestone starts.
+    fn is_current_archive(&self, archive: &str, identity: &IdentityContext) -> bool {
+        let current = &self.roadmap(identity).current;
+        let milestone = archive.strip_suffix("-phases").unwrap_or(archive);
+        !current.trim().is_empty() && label_names_milestone(milestone, current)
+    }
+
     /// Whether the directory for `phase_number` in the archived milestone `archive`
     /// belongs to another phase than the live one with that number.
     ///
@@ -2568,9 +2643,8 @@ impl<'a> PhaseListings<'a> {
     /// 2. A number listed as shipped and as live was reused.
     /// 3. Bracket, milestone-prefixed and custom ids name their milestone or phase
     ///    themselves and never restart: not reused.
-    /// 4. The archive of the current milestone holds the phases the roadmap still lists:
-    ///    gsd-core names it `<version>-phases`, and STATE.md keeps the version until the
-    ///    next milestone starts.
+    /// 4. The archive of the current milestone holds the phases the roadmap still lists
+    ///    ([`Self::is_current_archive`]).
     /// 5. When the current milestone declares its phases, a phase of it was reused and a
     ///    phase of another milestone was not.
     /// 6. Otherwise the tick decides: a flat roadmap lists as done old phases whose only
@@ -2578,7 +2652,7 @@ impl<'a> PhaseListings<'a> {
     fn number_was_reused(
         &self,
         phase_number: &str,
-        archive: &Path,
+        archive: &str,
         identity: &IdentityContext,
     ) -> bool {
         let numbers = self.roadmap(identity);
@@ -2601,13 +2675,7 @@ impl<'a> PhaseListings<'a> {
         {
             return false;
         }
-        let archived_milestone = archive
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.strip_suffix("-phases").unwrap_or(name));
-        if !numbers.current.trim().is_empty()
-            && archived_milestone.is_some_and(|name| label_names_milestone(name, &numbers.current))
-        {
+        if self.is_current_archive(archive, identity) {
             return false;
         }
         if let Some(active) = numbers
@@ -2622,45 +2690,69 @@ impl<'a> PhaseListings<'a> {
         !phase.completed
     }
 
-    /// The phase's directory: `phases/` first, then each archived milestone. An
-    /// ambiguous listing ends the search, as findPhaseInternal's does
-    /// (`phase-locator.cts:703`). An archive whose directory is another phase's
-    /// ([`Self::number_was_reused`]) is passed over: the phase's own one may come
-    /// later, as the listing has no fixed order.
-    fn locate(&self, phase_number: &str, identity: &IdentityContext) -> Option<LocatedDir> {
+    /// The phase's directory: `phases/` first, then the archived milestones, which count
+    /// together and not in an order (gsd-core `resolvePhaseRecord`, #7252).
+    ///
+    /// An archive whose directory is another phase's ([`Self::number_was_reused`]) is
+    /// passed over. One hit in the rest is the directory. Among several it is the one
+    /// in the current milestone's own archive, when there is exactly one such: the
+    /// roadmap that asks is that milestone's. Else the number does not say which.
+    fn locate(&self, phase_number: &str, identity: &IdentityContext) -> Located {
         match select_dir(self.live(), None, phase_number, identity) {
             DirSelection::One(name) => {
-                return Some(LocatedDir {
+                return Located::Found(LocatedDir {
                     path: self.planning_dir.join("phases").join(&name),
                     name,
                     archived: false,
                 });
             }
-            DirSelection::Ambiguous => return None,
+            DirSelection::Ambiguous(count) => {
+                return Located::Ambiguous {
+                    count,
+                    archived: false,
+                }
+            }
             DirSelection::Missing => {}
         }
-        for (dir, names) in self.archived() {
-            match select_dir(names, Some(dir), phase_number, identity) {
-                DirSelection::One(name) => {
-                    if self.number_was_reused(phase_number, dir, identity) {
-                        continue;
-                    }
-                    return Some(LocatedDir {
-                        path: dir.join(&name),
-                        name,
-                        archived: true,
-                    });
-                }
-                DirSelection::Ambiguous => return None,
-                DirSelection::Missing => {}
+        // The archive of each hit, with its directory when it is a single one.
+        let mut hits: Vec<(&ArchiveListing, Option<String>)> = Vec::new();
+        let mut count = 0;
+        for archive in self.archived() {
+            let (name, claims) =
+                match select_dir(&archive.dirs, Some(&archive.name), phase_number, identity) {
+                    DirSelection::One(name) => (Some(name), 1),
+                    DirSelection::Ambiguous(claims) => (None, claims),
+                    DirSelection::Missing => continue,
+                };
+            if !self.number_was_reused(phase_number, &archive.name, identity) {
+                hits.push((archive, name));
+                count += claims;
             }
         }
-        None
+        if count > 1 {
+            hits.retain(|(archive, _)| self.is_current_archive(&archive.name, identity));
+        }
+        match hits.as_slice() {
+            [(archive, Some(name))] => Located::Found(LocatedDir {
+                path: archive.root.join(name),
+                name: name.clone(),
+                archived: true,
+            }),
+            _ if count == 0 => Located::Missing,
+            _ => Located::Ambiguous {
+                count,
+                archived: true,
+            },
+        }
     }
 
-    /// Where the phase lives, by [`Self::locate`].
+    /// Where the phase lives, by [`Self::locate`]; `None` also when several
+    /// directories claim it.
     fn find(&self, phase_number: &str, identity: &IdentityContext) -> Option<PathBuf> {
-        self.locate(phase_number, identity).map(|dir| dir.path)
+        match self.locate(phase_number, identity) {
+            Located::Found(dir) => Some(dir.path),
+            Located::Ambiguous { .. } | Located::Missing => None,
+        }
     }
 
     /// The phase's status, read from the directory [`Self::locate`] finds.
@@ -2669,32 +2761,37 @@ impl<'a> PhaseListings<'a> {
     /// re-derived through the verification conjunct: a phase archived into a
     /// milestone shipped, and the milestone archive is the corroboration. Its
     /// `verification_status` stays `Missing` because nothing was read, which is the
-    /// honest value, not a claim it passed.
+    /// honest value, not a claim it passed. That holds for several archived candidates
+    /// too: whichever it is, it shipped, and `NoDirectory` would offer it again.
     fn infer(&self, phase_number: &str, identity: &IdentityContext) -> DiskInference {
-        match self.locate(phase_number, identity) {
-            Some(dir) if dir.archived => DiskInference {
-                status: DiskStatus::Complete,
-                ..Default::default()
+        let unread = |archived: bool, ambiguous_dirs: u32| DiskInference {
+            status: if archived {
+                DiskStatus::Complete
+            } else {
+                DiskStatus::NoDirectory
             },
-            Some(dir) => infer_disk_status_owned(
+            ambiguous_dirs,
+            ..Default::default()
+        };
+        match self.locate(phase_number, identity) {
+            Located::Found(dir) if dir.archived => unread(true, 0),
+            Located::Found(dir) => infer_disk_status_owned(
                 &dir.path,
                 identity.config.convention,
                 identity.dir_owner(&dir.name).as_deref(),
             ),
-            None => DiskInference {
-                status: DiskStatus::NoDirectory,
-                ..Default::default()
-            },
+            Located::Ambiguous { count, archived } => unread(archived, count),
+            Located::Missing => unread(false, 0),
         }
     }
 }
 
 /// Resolve `phase_number` against the directory names of ONE listing under the
-/// snapshot's identity. `archive` is the milestone directory of an archived
-/// listing, `None` for `phases/`.
+/// snapshot's identity. `archive` is the name of an archived listing's milestone
+/// directory, `None` for `phases/`.
 fn select_dir(
     names: &[String],
-    archive: Option<&Path>,
+    archive: Option<&str>,
     phase_number: &str,
     identity: &IdentityContext,
 ) -> DirSelection {
@@ -2706,7 +2803,7 @@ fn select_dir(
         return select_phase_dir(names, phase_number, convention);
     }
     let markers = match archive {
-        Some(root) => archive_markers(identity, root),
+        Some(name) => archive_markers(identity, name),
         None => &identity.markers,
     };
     select_custom_dir(names, phase_number, identity, markers, convention)
@@ -2720,6 +2817,9 @@ fn select_dir(
 ///    another phase's: `--reset-phase-numbers` reuses numbers, so a phase the roadmap
 ///    lists as live gets an archived directory only when the roadmap, its tick or the
 ///    archive's milestone says that it is its own
+///
+/// `None` also when several directories hold the number: GSD refuses it, and so does
+/// this search ([`DiskInference::ambiguous_dirs`] has the count).
 ///
 /// Resolves the project's phase identity itself
 /// ([`super::phase_identity::IdentityContext::load`]), so every caller reads
@@ -2781,10 +2881,8 @@ fn select_bracket_dir(
             .iter()
             .filter(|name| bracket_key(name).as_deref() == Some(want.as_str()))
             .collect();
-        match hits.as_slice() {
-            [] => {}
-            [one] => return DirSelection::One((*one).clone()),
-            _ => return DirSelection::Ambiguous,
+        if !hits.is_empty() {
+            return DirSelection::of(&hits);
         }
     }
     let query = phase_number.trim();
@@ -2803,16 +2901,13 @@ fn select_bracket_dir(
     select_phase_dir(&legacy, &token, PhaseIdConvention::Bracket)
 }
 
-/// The snapshot's markers of one archive root (`milestones/<root>/`).
+/// The snapshot's markers of one archive, by the archive's own name.
 fn archive_markers<'a>(
     identity: &'a IdentityContext,
-    root: &Path,
+    archive: &str,
 ) -> &'a std::collections::BTreeMap<String, String> {
     static NONE: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    root.file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| identity.archive_markers.get(n))
-        .unwrap_or(&NONE)
+    identity.archive_markers.get(archive).unwrap_or(&NONE)
 }
 
 /// Resolve `phase_number` against the directory names of ONE listing under
@@ -2828,13 +2923,16 @@ fn select_custom_dir(
     let shaped = is_custom_shaped(phase_number.trim());
     let recorded = markers.values().any(|m| custom_fold(m) == want);
     if shaped || recorded {
-        let owned = names.iter().find(|name| {
-            identity
-                .dir_owner_marked(name, markers.get(name.as_str()).map(String::as_str))
-                .is_some_and(|owner| custom_fold(&owner) == want)
-        });
-        if let Some(name) = owned {
-            return DirSelection::One(name.clone());
+        let owned: Vec<&String> = names
+            .iter()
+            .filter(|name| {
+                identity
+                    .dir_owner_marked(name, markers.get(name.as_str()).map(String::as_str))
+                    .is_some_and(|owner| custom_fold(&owner) == want)
+            })
+            .collect();
+        if !owned.is_empty() {
+            return DirSelection::of(&owned);
         }
         if shaped {
             // A complete directory basename names that directory when no
@@ -4291,21 +4389,26 @@ mod tests {
             format!("## Milestones\n\n{V1_BULLET}{V2_RESTARTED}\n## Phases\n\n{TWO_OPEN_PHASES}");
         let (_td, planning) = archived_v1("v2.0", &roadmap);
         let identity = IdentityContext::default();
-        let old = (
-            planning.join("milestones/v1.0-phases"),
-            vec!["01-old".to_string()],
-        );
-        let own = (
-            planning.join("milestones/v2.0-phases"),
-            vec!["01-new".to_string()],
-        );
-        for order in [[old.clone(), own.clone()], [own.clone(), old]] {
+        let own = planning.join("milestones/v2.0-phases/01-new");
+        let listing = |name: &str, dir: &str| ArchiveListing {
+            name: name.to_string(),
+            root: planning.join("milestones").join(name),
+            dirs: vec![dir.to_string()],
+        };
+        for own_first in [false, true] {
+            let mut archives = vec![
+                listing("v1.0-phases", "01-old"),
+                listing("v2.0-phases", "01-new"),
+            ];
+            if own_first {
+                archives.reverse();
+            }
             let listings = PhaseListings::new(&planning);
-            listings.archived.set(order.to_vec()).unwrap();
+            assert!(listings.archived.set(archives).is_ok());
             assert_eq!(
                 listings.find("1", &identity),
-                Some(own.0.join("01-new")),
-                "{order:?}"
+                Some(own.clone()),
+                "own first: {own_first}"
             );
         }
     }
@@ -4550,10 +4653,12 @@ mod tests {
                 "# Ledger\n\n| Finding | Severity | Disposition | Source |\n|---|---|---|---|\n{rows}"
             )
         };
-        // Outside the case-sensitive enum falls back to `open` (upstream :390).
+        // The four words count in any letter case; any other word leaves the finding open.
         assert_eq!(
-            parse_review_disposition(&table("| WR-07 | warning | Deferred | x |\n")),
-            Some(disposition(1, 0, 0, 0))
+            parse_review_disposition(&table(
+                "| WR-07 | warning | Deferred | x |\n| WR-08 | warning | FIXED | x |\n| WR-09 | warning | later | x |\n"
+            )),
+            Some(disposition(1, 1, 0, 1))
         );
         // A duplicate id counts once; the first occurrence wins.
         assert_eq!(
@@ -4575,6 +4680,88 @@ mod tests {
             "zero rows is None"
         );
         assert_eq!(parse_review_disposition(""), None);
+    }
+
+    /// Only the ledger's own table counts: what a person writes above the title or below
+    /// the legend, and what a fence quotes, says nothing about a finding.
+    #[test]
+    fn test_review_disposition_reads_only_the_ledger_table() {
+        const FOREIGN: &str = "| Id | Severity | State |\n|---|---|---|\n| CR-01 | critical | fixed |\n| CR-77 | critical | fixed |\n";
+        let counted = Some(disposition(1, 1, 1, 1));
+        let (frontmatter, body) = LEDGER_SAMPLE
+            .split_once("# Phase 05")
+            .expect("the sample has a title");
+        for (case, ledger) in [
+            (
+                "after the legend",
+                format!("{LEDGER_SAMPLE}\n## Notes\n\n{FOREIGN}"),
+            ),
+            (
+                "before the title",
+                format!("{frontmatter}{FOREIGN}\n# Phase 05{body}"),
+            ),
+            (
+                "in a fence between the title and the table",
+                LEDGER_SAMPLE.replace(
+                    "Disposition\n\n| Finding",
+                    &format!("Disposition\n\n```\n{FOREIGN}```\n\n| Finding"),
+                ),
+            ),
+            (
+                "a table without a disposition above the ledger",
+                LEDGER_SAMPLE.replace(
+                    "Disposition\n\n| Finding",
+                    "Disposition\n\n| Id | Owner |\n|---|---|\n| CR-88 | Ann |\n\n| Finding",
+                ),
+            ),
+        ] {
+            assert_ne!(ledger, LEDGER_SAMPLE, "{case}");
+            assert_eq!(parse_review_disposition(&ledger), counted, "{case}");
+            let crlf = ledger.replace('\n', "\r\n");
+            assert_eq!(parse_review_disposition(&crlf), counted, "{case}, CRLF");
+        }
+        assert_eq!(
+            parse_review_disposition("# Notes\n\n| Id | Owner |\n|---|---|\n| CR-01 | Ann |\n"),
+            None,
+            "a person's own table is no ledger"
+        );
+    }
+
+    /// Without its legend a ledger has no end but the file's.
+    #[test]
+    fn test_review_disposition_without_a_legend_is_read_to_the_end() {
+        let (table, _) = LEDGER_SAMPLE
+            .split_once("Dispositions: ")
+            .expect("the sample has a legend");
+        assert_eq!(
+            parse_review_disposition(&format!("{table}| CR-02 | critical | fixed | - |\n")),
+            Some(disposition(1, 2, 1, 1))
+        );
+        // A fence that is opened and never closed hides nothing.
+        assert_eq!(
+            parse_review_disposition(&format!("{table}```\n| CR-02 | critical | fixed | - |\n")),
+            Some(disposition(1, 2, 1, 1))
+        );
+    }
+
+    /// The files gsd-core keeps beside a review: archives of earlier passes, copies of
+    /// earlier iterations, the earlier fix report and the findings carried over.
+    #[test]
+    fn test_review_siblings_are_not_the_review() {
+        let dir = tempdir().unwrap();
+        for name in [
+            "05-REVIEW.pass-1.md",
+            "05-REVIEW.iter2.md",
+            "05-REVIEW-FIX.previous.md",
+            "05-REVIEW-CARRIED.md",
+        ] {
+            fs::write(dir.path().join(name), "# x\n").unwrap();
+        }
+        let result = infer_disk_status(dir.path());
+        assert!(!result.has_review);
+        assert_eq!(result.review_disposition, None);
+        fs::write(dir.path().join("05-REVIEW.md"), "# x\n").unwrap();
+        assert!(infer_disk_status(dir.path()).has_review);
     }
 
     #[test]
@@ -5203,14 +5390,16 @@ mod tests {
         assert_eq!(found("1"), None);
         assert_eq!(status("1"), DiskStatus::NoDirectory);
 
-        // An unprefixed directory wins, whatever the listing order.
+        // The code does not tell two directories of one number apart.
         let select = |names: &[&str], id: &str| {
             let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
             select_phase_dir(&names, id, PhaseIdConvention::Legacy)
         };
         let one = |name: &str| DirSelection::One(name.to_string());
-        assert_eq!(select(&["CK-01-a", "01-b"], "1"), one("01-b"));
-        assert_eq!(select(&["01-b", "CK-01-a"], "1"), one("01-b"));
+        let two = DirSelection::Ambiguous(2);
+        assert_eq!(select(&["CK-01-a", "01-b"], "1"), two);
+        assert_eq!(select(&["01-b", "CK-01-a"], "1"), two);
+        assert_eq!(select(&["CK-01-a"], "1"), one("CK-01-a"));
         // A prefix in the query is part of the phase's name.
         assert_eq!(
             select(&["29-slug", "AB-29-slug"], "AB-29"),
@@ -5954,7 +6143,7 @@ actuals:
             (
                 &["03-01-alpha", "03-02-beta"][..],
                 "3",
-                DirSelection::Ambiguous,
+                DirSelection::Ambiguous(2),
             ),
             (&["03-alpha", "03-02-beta"][..], "3", one("03-alpha")),
             (&["3-alpha"][..], "3", one("3-alpha")),
@@ -5965,7 +6154,11 @@ actuals:
             (&["07.1-x"][..], "7.1", one("07.1-x")),
             (&["03-01"][..], "3-01", one("03-01")),
             (&["03-01-alpha"][..], "3-02", DirSelection::Missing),
-            (&["03-alpha", "03-beta"][..], "3", DirSelection::Ambiguous),
+            (
+                &["03-alpha", "03-beta"][..],
+                "3",
+                DirSelection::Ambiguous(2),
+            ),
             (&["AB-29-slug"][..], "AB-29", one("AB-29-slug")),
             (&["CK-03-02-beta"][..], "3", one("CK-03-02-beta")),
         ] {
@@ -6026,16 +6219,232 @@ actuals:
     fn milestone_prefixed_dir_rule_is_off_by_default() {
         let legacy = PhaseIdConvention::Legacy;
         assert!(phase_dir_matches("03-02-beta", "3", legacy));
-        // Today's first-match behaviour, characterized; Legacy never refuses.
-        let a = vec!["03-01-alpha".to_string(), "03-02-beta".to_string()];
-        let b = vec!["03-02-beta".to_string(), "03-01-alpha".to_string()];
         assert_eq!(
-            select_phase_dir(&a, "3", legacy),
-            DirSelection::One("03-01-alpha".into())
+            legacy_pick(&["03-02-beta"], "3"),
+            DirSelection::One("03-02-beta".into())
         );
         assert_eq!(
-            select_phase_dir(&b, "3", legacy),
-            DirSelection::One("03-02-beta".into())
+            legacy_pick(&["03-01-alpha", "03-02-beta"], "3"),
+            DirSelection::Ambiguous(2)
+        );
+    }
+
+    fn legacy_pick(names: &[&str], id: &str) -> DirSelection {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        select_phase_dir(&names, id, PhaseIdConvention::Legacy)
+    }
+
+    /// The directory whose token is the phase itself beats one whose slug starts with
+    /// digits, as `matchPhaseDirs`' primary pass does; two such directories are refused.
+    #[test]
+    fn legacy_selection_refuses_two_directories_of_one_number() {
+        let one = |name: &str| DirSelection::One(name.to_string());
+        for (names, id, want) in [
+            (
+                &["01-alpha", "01-beta"][..],
+                "1",
+                DirSelection::Ambiguous(2),
+            ),
+            (
+                &["01-a", "01-b", "CK-01-c"][..],
+                "1",
+                DirSelection::Ambiguous(3),
+            ),
+            (&["01-a", "01.1-b"][..], "1", one("01-a")),
+            (
+                &["01.1-a", "CK-01.1-b"][..],
+                "1.1",
+                DirSelection::Ambiguous(2),
+            ),
+            (&["04A-a", "04A-b"][..], "4A", DirSelection::Ambiguous(2)),
+            (&["03-alpha", "03-02-beta"][..], "3", one("03-alpha")),
+            (&["1-a", "01-b"][..], "1", one("01-b")),
+            (
+                &["AB-29-a", "AB-29-b"][..],
+                "AB-29",
+                DirSelection::Ambiguous(2),
+            ),
+            (&["29-x"][..], "AB-29", DirSelection::Missing),
+        ] {
+            assert_eq!(legacy_pick(names, id), want, "{names:?} ~ {id}");
+            let reversed: Vec<&str> = names.iter().rev().copied().collect();
+            assert_eq!(legacy_pick(&reversed, id), want, "{reversed:?} ~ {id}");
+        }
+    }
+
+    #[test]
+    fn a_number_that_two_live_directories_hold_has_no_directory() {
+        for pair in [["01-alpha", "01-beta"], ["CK-01-a", "01-b"]] {
+            for order in [[pair[0], pair[1]], [pair[1], pair[0]]] {
+                let dir = tempdir().unwrap();
+                for name in order {
+                    let phase = dir.path().join("phases").join(name);
+                    fs::create_dir_all(&phase).unwrap();
+                    fs::write(phase.join("01-01-PLAN.md"), "plan").unwrap();
+                }
+                // A live match wins over an archive, also when it is refused.
+                fs::create_dir_all(dir.path().join("milestones/v1.0-phases/01-old")).unwrap();
+                for id in ["1", "01"] {
+                    assert_eq!(find_phase_dir(dir.path(), id), None, "{order:?} {id}");
+                    let inf = infer_phase_status(dir.path(), id, PhaseIdConvention::Legacy);
+                    assert_eq!(
+                        (inf.status, inf.ambiguous_dirs, inf.plan_count),
+                        (DiskStatus::NoDirectory, 2, 0),
+                        "{order:?} {id}"
+                    );
+                }
+            }
+        }
+        // One directory: no count.
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("phases/CK-01-a")).unwrap();
+        fs::create_dir_all(dir.path().join("milestones/v1.0-phases/01-old")).unwrap();
+        let inf = infer_phase_status(dir.path(), "1", PhaseIdConvention::Legacy);
+        assert_eq!((inf.status, inf.ambiguous_dirs), (DiskStatus::Empty, 0));
+        assert_eq!(
+            find_phase_dir(dir.path(), "1"),
+            Some(dir.path().join("phases/CK-01-a"))
+        );
+    }
+
+    #[test]
+    fn every_convention_counts_the_directories_it_refuses() {
+        let dir = tempdir().unwrap();
+        for name in ["03-01-a", "03-01-b"] {
+            fs::create_dir_all(dir.path().join("phases").join(name)).unwrap();
+        }
+        let inf = infer_phase_status(dir.path(), "3-01", PhaseIdConvention::MilestonePrefixed);
+        assert_eq!(
+            (inf.status, inf.ambiguous_dirs),
+            (DiskStatus::NoDirectory, 2)
+        );
+
+        let (_td, planning, identity) = bracket_tree(&[
+            ("phases/GSD.02-05-a/x.md", ""),
+            ("phases/GSD.02-05-b/x.md", ""),
+        ]);
+        let inf = infer_phase_status_with(&planning, "GSD.02-05", &identity);
+        assert_eq!(
+            (inf.status, inf.ambiguous_dirs),
+            (DiskStatus::NoDirectory, 2)
+        );
+
+        for marked in [false, true] {
+            let mut files = vec![
+                ("phases/CCM-AUTH-login/x.md", ""),
+                ("phases/CCM-AUTH-logout/x.md", ""),
+            ];
+            if marked {
+                files.push(("phases/CCM-AUTH-login/.phase-id", "AUTH\n"));
+                files.push(("phases/CCM-AUTH-logout/.phase-id", "AUTH\n"));
+            }
+            let (_td, planning, identity) = custom_tree("### Phase AUTH: A\n", Some("CCM"), &files);
+            let inf = infer_phase_status_with(&planning, "AUTH", &identity);
+            assert_eq!(
+                (inf.status, inf.ambiguous_dirs),
+                (DiskStatus::NoDirectory, 2),
+                "marked: {marked}"
+            );
+            assert_eq!(find_phase_dir_with(&planning, "AUTH", &identity), None);
+        }
+    }
+
+    #[test]
+    fn a_phase_is_found_in_a_suffixed_and_in_a_workstream_archive() {
+        for archive in [
+            "milestones/v1.0-rc1-phases",
+            "milestones/ws-api-2026-01-02/phases",
+        ] {
+            let td = tempdir().unwrap();
+            let planning = td.path().join(".planning");
+            let own = planning.join(archive).join("01-x");
+            fs::create_dir_all(&own).unwrap();
+            fs::write(
+                planning.join("ROADMAP.md"),
+                "# Roadmap\n\n- [x] **Phase 1: X** - done\n- [ ] **Phase 2: Y** - open\n",
+            )
+            .unwrap();
+            assert_eq!(find_phase_dir(&planning, "1"), Some(own), "{archive}");
+            let inf = infer_phase_status(&planning, "1", PhaseIdConvention::Legacy);
+            assert_eq!(
+                (inf.status, inf.ambiguous_dirs),
+                (DiskStatus::Complete, 0),
+                "{archive}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_marker_below_a_workstream_archive_names_its_phase() {
+        let archived = "milestones/ws-api-2026-01-02/phases/CCM-AUTH-2-login";
+        let (_td, planning, identity) = custom_tree(
+            "### Phase AUTH: A\n\n### Phase AUTH-2: B\n",
+            Some("CCM"),
+            &[(&format!("{archived}/.phase-id"), "AUTH\n")],
+        );
+        assert_eq!(
+            find_phase_dir_with(&planning, "AUTH", &identity),
+            Some(planning.join(archived)),
+            "without the marker the directory would be AUTH-2's"
+        );
+        assert_eq!(find_phase_dir_with(&planning, "AUTH-2", &identity), None);
+    }
+
+    #[test]
+    fn among_several_archives_the_current_milestones_wins_else_none() {
+        let build = |milestone: &str, dirs: &[&str]| {
+            let td = tempdir().unwrap();
+            let planning = td.path().join(".planning");
+            for dir in dirs {
+                fs::create_dir_all(planning.join("milestones").join(dir)).unwrap();
+            }
+            fs::write(
+                planning.join("ROADMAP.md"),
+                "# Roadmap\n\n- [x] **Phase 1: X** - done\n- [ ] **Phase 2: Y** - open\n",
+            )
+            .unwrap();
+            fs::write(
+                planning.join("STATE.md"),
+                format!("---\nmilestone: {milestone}\nstatus: executing\n---\n"),
+            )
+            .unwrap();
+            (td, planning)
+        };
+        let dirs = ["v1.0-phases/01-old", "v1.1-phases/01-newer"];
+        for order in [dirs, [dirs[1], dirs[0]]] {
+            let (_td, planning) = build("v1.0", &order);
+            assert_eq!(
+                find_phase_dir(&planning, "1"),
+                Some(planning.join("milestones/v1.0-phases/01-old")),
+                "{order:?}"
+            );
+            let (_td, planning) = build("v2.0", &order);
+            assert_eq!(find_phase_dir(&planning, "1"), None, "{order:?}");
+            let inf = infer_phase_status(&planning, "1", PhaseIdConvention::Legacy);
+            assert_eq!(
+                (inf.status, inf.ambiguous_dirs),
+                (DiskStatus::Complete, 2),
+                "{order:?}"
+            );
+        }
+        // Two directories in the current milestone's archive settle nothing.
+        let (_td, planning) = build(
+            "v1.0",
+            &["v1.0-phases/01-a", "v1.0-phases/01-b", "v1.1-phases/01-c"],
+        );
+        let inf = infer_phase_status(&planning, "1", PhaseIdConvention::Legacy);
+        assert_eq!((inf.status, inf.ambiguous_dirs), (DiskStatus::Complete, 3));
+        assert_eq!(find_phase_dir(&planning, "1"), None);
+    }
+
+    #[test]
+    fn an_archive_of_a_reused_number_is_no_candidate() {
+        let (_td, planning) = renumbered_project();
+        fs::create_dir_all(planning.join("milestones/v0.9-phases/01-older")).unwrap();
+        let inf = infer_phase_status(&planning, "1", PhaseIdConvention::Legacy);
+        assert_eq!(
+            (inf.status, inf.ambiguous_dirs),
+            (DiskStatus::NoDirectory, 0)
         );
     }
 
@@ -6576,7 +6985,7 @@ actuals:
         let two = names(&["GSD.02-05-a", "GSD.02-05-b"]);
         assert_eq!(
             select_bracket_dir(&two, "05", &identity),
-            DirSelection::Ambiguous
+            DirSelection::Ambiguous(2)
         );
     }
 
@@ -6631,7 +7040,97 @@ actuals:
         );
     }
 
+    // ---- an unfinished discussion (gsd-core #4882) ----
+
+    #[test]
+    fn a_context_draft_counts_only_as_the_phases_own_unfinished_discussion() {
+        for (files, draft, context, status) in [
+            (&["01-CONTEXT-DRAFT.md"][..], true, false, DiskStatus::Empty),
+            (&["CONTEXT-DRAFT.md"][..], true, false, DiskStatus::Empty),
+            (
+                &["01-CONTEXT-DRAFT.md", "01-RESEARCH.md"][..],
+                true,
+                false,
+                DiskStatus::Researched,
+            ),
+            (
+                &["01-CONTEXT-DRAFT.md", "01-01-PLAN.md"][..],
+                true,
+                false,
+                DiskStatus::Planned,
+            ),
+            (
+                &["01-CONTEXT-DRAFT.md", "01-CONTEXT.md"][..],
+                false,
+                true,
+                DiskStatus::Discussed,
+            ),
+            // Phase 2's draft and phase 2's context say nothing about phase 1.
+            (
+                &["02-CONTEXT-DRAFT.md"][..],
+                false,
+                false,
+                DiskStatus::Empty,
+            ),
+            (
+                &["01-CONTEXT-DRAFT.md", "02-CONTEXT.md"][..],
+                true,
+                false,
+                DiskStatus::Empty,
+            ),
+            (&["01-DRAFT.md"][..], false, false, DiskStatus::Empty),
+        ] {
+            let dir = tempdir().unwrap();
+            let phase = dir.path().join("01-x");
+            fs::create_dir(&phase).unwrap();
+            for file in files {
+                fs::write(phase.join(file), "# x\n").unwrap();
+            }
+            let inf = infer_disk_status(&phase);
+            assert_eq!(
+                (inf.has_context_draft, inf.has_context, inf.status),
+                (draft, context, status),
+                "{files:?}"
+            );
+        }
+    }
+
     // ---- halted and blocked plans (gsd-core #5823 / #2830 / #3345) ----
+
+    #[test]
+    fn a_plan_is_blocked_until_a_summary_completes_it() {
+        let dir = tempdir().unwrap();
+        for stem in ["16-01-setup", "16-02", "16-03", "16-04", "16-10"] {
+            write_plan(dir.path(), stem, "[]");
+        }
+        write_summary(dir.path(), "16-10", "blocked");
+        write_summary(dir.path(), "16-02", "blocked");
+        // Paired by its index with the slugged plan, and by the exact stem below.
+        write_summary(dir.path(), "16-01", "blocked");
+        write_summary(dir.path(), "16-01-setup", "complete");
+        write_summary(dir.path(), "16-03", "complete");
+        // Pairs with no plan.
+        write_summary(dir.path(), "16-09", "blocked");
+
+        let inf = infer_disk_status(dir.path());
+
+        assert_eq!(inf.blocked_plans, ["16-02", "16-10"]);
+        assert_eq!(inf.summarized_plans, ["16-01-setup", "16-03"]);
+        assert_eq!((inf.plan_count, inf.summary_count), (5, 2));
+        assert_eq!(inf.status, DiskStatus::Partial);
+        assert!(inf.halted_plans.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_summary_is_a_summary_and_not_a_blocked_one() {
+        let dir = tempdir().unwrap();
+        write_plan(dir.path(), "16-01", "[]");
+        std::os::unix::fs::symlink("gone.md", dir.path().join("16-01-SUMMARY.md")).unwrap();
+        let inf = infer_disk_status(dir.path());
+        assert_eq!(inf.summarized_plans, ["16-01"]);
+        assert!(inf.blocked_plans.is_empty());
+    }
 
     #[test]
     fn plan_depends_on_reads_every_frontmatter_spelling() {

@@ -3790,10 +3790,32 @@ fn halted_marker(inf: &DiskInference) -> String {
     }
 }
 
+/// What keeps a phase open that its stage does not tell: several directories hold its
+/// number, so GSD refuses it and nothing was read, or its discussion is only a draft,
+/// which GSD finishes first even when research or plans are there. `None` for every
+/// other phase. Authored words and an integer only, never a directory name.
+fn phase_notice(inf: &DiskInference) -> Option<String> {
+    match inf.status {
+        DiskStatus::NoDirectory if inf.ambiguous_dirs > 0 => {
+            Some(format!("Ambiguous: {} directories", inf.ambiguous_dirs))
+        }
+        DiskStatus::Empty | DiskStatus::Researched | DiskStatus::Planned
+            if inf.has_context_draft =>
+        {
+            Some("Discussion draft".to_string())
+        }
+        _ => None,
+    }
+}
+
 /// The bracket-less stage label [`disk_suffix_spans`] prints for an inference:
-/// `Executing 1/2`, `Planned (2 plans)`, `Executed`, `Complete`, ... Shared with
-/// the worktree-held `[<stage> @<ref>]` badge (quick 261014-0jv).
+/// `Executing 1/2`, `Planned (2 plans)`, `Executed`, `Complete`, ..., or the
+/// [`phase_notice`] in its place. Shared with the worktree-held `[<stage> @<ref>]`
+/// badge (quick 261014-0jv).
 fn disk_stage_label(inf: &DiskInference) -> String {
+    if let Some(notice) = phase_notice(inf) {
+        return notice;
+    }
     // The halted marker rides every Execute fraction drawn from the disk scan.
     let word = match inf.status {
         DiskStatus::NoDirectory => "Not started",
@@ -8142,6 +8164,15 @@ impl DetailScreen {
         if let Some(ws) = entry.workstream {
             head.push(fit_spans(workstream_line_spans(ws), cols));
         }
+        if let Some(notice) = phase_notice(inf) {
+            head.push(fit_spans(
+                vec![Span::styled(
+                    format!("  {notice}"),
+                    Style::default().fg(Color::Yellow),
+                )],
+                cols,
+            ));
+        }
         head.push(build_pipeline_line(inf, &stage_statuses));
         head.extend(stage_block_lines(inf, &stage_statuses, cols));
         // The Verify line (quick 260926-gtn): present only when the report is
@@ -10424,8 +10455,9 @@ impl WavesModel {
 /// * **State** (D-02): from `view.plan_state` when the view's active phase is
 ///   this phase; otherwise `Done` for a summarized plan, else `Unmerged` for a
 ///   plan the view's unmerged list names (on ANY phase, I-8 — mailbot's
-///   finished phase 05 is not its active phase), else `Queued` on the active
-///   phase and `Planned` on any other. An `Unmerged` plan carries its
+///   finished phase 05 is not its active phase), else `Blocked` for a plan whose
+///   own SUMMARY says `status: blocked` or that waits on a halted plan, else
+///   `Queued` on the active phase and `Planned` on any other. An `Unmerged` plan carries its
 ///   [`UnmergedHint`].
 ///
 /// `identity` is that of the scope the phase belongs to: the manifest's ids and the
@@ -10458,10 +10490,11 @@ fn waves_model_with(
         let halted = inf.halted_plans.iter().any(|h| h == id);
         let summarized = inf.summarized_plans.iter().any(|s| s == id);
         let blocked = !summarized
-            && inf
-                .blocked_by
-                .iter()
-                .any(|b| b.id == id && !b.blocked_by.is_empty());
+            && (inf.blocked_plans.iter().any(|b| b == id)
+                || inf
+                    .blocked_by
+                    .iter()
+                    .any(|b| b.id == id && !b.blocked_by.is_empty()));
         if let Some(state) = view.and_then(|v| v.plan_state(id)) {
             use crate::agents::waves::PlanState;
             return match state {
@@ -34670,7 +34703,7 @@ echo "Error: Saved $GSD_HOME/.gsd/defaults.json, but: cannot remove $GSD_HOME/.g
                 PaneState::Halted,
                 PaneState::Blocked,
                 PaneState::Blocked,
-                PaneState::Queued,
+                PaneState::Blocked,
             ]
         );
         assert!(waves_pane_title(&model, 120).contains("1 halted"));
@@ -34678,6 +34711,135 @@ echo "Error: Saved $GSD_HOME/.gsd/defaults.json, but: cannot remove $GSD_HOME/.g
             disk_stage_label(&inf),
             format!("Executing 2/5 {WAVES_GLYPH_HALTED}1")
         );
+    }
+
+    #[test]
+    fn a_plan_with_a_blocked_summary_reads_blocked_unless_an_agent_says_more() {
+        let mut inf = waves_inference(
+            &[
+                ("16-01", Some("one"), Some(1)),
+                ("16-02", Some("two"), Some(1)),
+            ],
+            &[],
+        );
+        let states = |inf: &DiskInference, view: Option<&AgentView>, active: bool| {
+            pane_states(&waves_model("16", inf, view, active))
+                .into_iter()
+                .map(|(_, s)| s)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            states(&inf, None, true),
+            [PaneState::Queued, PaneState::Queued]
+        );
+        inf.blocked_plans = vec!["16-02".to_string()];
+        assert_eq!(
+            states(&inf, None, true),
+            [PaneState::Queued, PaneState::Blocked]
+        );
+        assert_eq!(
+            states(&inf, None, false),
+            [PaneState::Planned, PaneState::Blocked]
+        );
+        for (state, want) in [
+            (AgentPlanState::Queued, PaneState::Blocked),
+            (AgentPlanState::Running, PaneState::Running),
+            (AgentPlanState::Stalled, PaneState::Stalled),
+            (AgentPlanState::Done, PaneState::Done),
+            (AgentPlanState::Finished, PaneState::Unmerged),
+        ] {
+            let view = AgentView {
+                active_phase: crate::state_reader::phase_num::PhaseNum::parse("16"),
+                waves: vec![WaveRow {
+                    wave: Some(1),
+                    plans: vec![PlanStatus {
+                        id: "16-02".to_string(),
+                        state,
+                    }],
+                    ..WaveRow::default()
+                }],
+                ..Default::default()
+            };
+            assert_eq!(states(&inf, Some(&view), true)[1], want, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn the_stage_label_names_an_ambiguous_number_and_an_unfinished_discussion() {
+        let label = |status, ambiguous_dirs, has_context_draft| {
+            disk_stage_label(&DiskInference {
+                status,
+                plan_count: 2,
+                summary_count: 1,
+                ambiguous_dirs,
+                has_context_draft,
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            label(DiskStatus::NoDirectory, 2, false),
+            "Ambiguous: 2 directories"
+        );
+        for status in [
+            DiskStatus::Empty,
+            DiskStatus::Researched,
+            DiskStatus::Planned,
+        ] {
+            assert_eq!(label(status, 0, true), "Discussion draft", "{status:?}");
+        }
+        for (status, text) in [
+            (DiskStatus::NoDirectory, "Not started"),
+            (DiskStatus::Empty, "Empty"),
+            (DiskStatus::Discussed, "Discussed"),
+            (DiskStatus::Researched, "Researched"),
+            (DiskStatus::Planned, "Planned (2 plans)"),
+            (DiskStatus::Partial, "Executing 1/2"),
+            (DiskStatus::Executed, "Executed"),
+            (DiskStatus::Complete, "Complete"),
+        ] {
+            assert_eq!(label(status, 0, false), text);
+        }
+        // Work has begun, or every candidate shipped: the stage says more.
+        assert_eq!(label(DiskStatus::Partial, 0, true), "Executing 1/2");
+        assert_eq!(label(DiskStatus::Complete, 2, false), "Complete");
+    }
+
+    #[test]
+    fn an_ambiguous_phase_and_a_draft_show_on_the_phases_and_the_roadmap_tab() {
+        let td = tempfile::tempdir().unwrap();
+        let planning = td.path().join(".planning");
+        for dir in ["01-alpha", "01-beta", "02-gamma"] {
+            std::fs::create_dir_all(planning.join("phases").join(dir)).unwrap();
+        }
+        let write = |rel: &str, text: &str| std::fs::write(planning.join(rel), text).unwrap();
+        write("phases/02-gamma/02-CONTEXT-DRAFT.md", "# Draft\n");
+        write("phases/02-gamma/02-01-PLAN.md", "plan\n");
+        write(
+            "ROADMAP.md",
+            "# Roadmap\n\n- [ ] **Phase 1: Alpha** - a\n- [ ] **Phase 2: Gamma** - b\n",
+        );
+        write("STATE.md", "---\nstatus: executing\n---\n");
+        let mut ctx = test_ctx();
+        ctx.project_states.insert(
+            TEST_ALIAS.to_string(),
+            crate::state_reader::parse_project_state(&planning),
+        );
+        ctx.detail_sub_view_per_project
+            .insert(TEST_ALIAS.to_string(), DetailSubView::Pipeline);
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        for want in ["Ambiguous: 2 directories", "Discussion draft"] {
+            let text = render_detail_to_text(&screen, &ctx);
+            assert!(text.contains(want), "Phases: {text}");
+            press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        }
+        ctx.detail_sub_view_per_project
+            .insert(TEST_ALIAS.to_string(), DetailSubView::RoadmapViz);
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        for want in ["[Discussion draft]", "[Ambiguous: 2 directories]"] {
+            let text = render_detail_to_text_at(&screen, &ctx, 200, 40);
+            assert!(text.contains(want), "Roadmap: {text}");
+            press(&mut screen, &mut ctx, KeyCode::Char('k'));
+        }
     }
 
     #[test]

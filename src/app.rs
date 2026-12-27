@@ -202,9 +202,9 @@ pub fn launcher_markers_for(
 pub fn classify_status(status: &str) -> StatusCategory {
     // ADR-2207 status vocabulary takes precedence over the generic keyword
     // matching below. Milestone-terminal statuses are truly Complete; the
-    // intermediate `All phases complete` is NOT (the milestone awaits
-    // `/gsd:complete-milestone`) — classify it as Idle so it doesn't fall
-    // through to the `contains("complete")` branch.
+    // intermediate `All phases complete` is NOT (the milestone awaits its audit,
+    // `/gsd-audit-milestone`, then `/gsd-complete-milestone`) — classify it as
+    // Idle so it doesn't fall through to the `contains("complete")` branch.
     if state_reader::state_md::is_milestone_terminal(status) {
         return StatusCategory::Complete;
     }
@@ -13445,6 +13445,8 @@ mod tests {
             ("paused", StatusCategory::Idle),
             ("executing", StatusCategory::Active),
             ("planning", StatusCategory::Idle),
+            ("planned", StatusCategory::Idle),
+            ("Planned", StatusCategory::Idle),
             ("discussing", StatusCategory::Idle),
             ("verifying", StatusCategory::Idle),
             ("completed", StatusCategory::Complete),

@@ -6,7 +6,7 @@
 //! 1. **Process-free.** Nothing in this module spawns a process: gsd-core, gsd-tools
 //!    and every other binary are out of reach of the reader. The `audit-uat` oracle
 //!    runs only inside `tests/`.
-//! 2. **Layer A is a port.** [`scan`] ports gsd-core 1.21.0's `cmdAuditUat`: which
+//! 2. **Layer A is a port.** [`scan`] ports gsd-core 1.26.0's `cmdAuditUat`: which
 //!    files it reads, how it parses their rows, how it categorizes them.
 //!    `tests/owner_audit_conformance.rs` pins the port against the real oracle on
 //!    committed fixtures.
@@ -54,6 +54,32 @@ pub(crate) use rules::{
     scope_state,
 };
 pub(crate) use scan::{dir_token, subdirectories};
+
+/// `leadingStatusKeyword`: the first word of an entry's status, lower-cased, so that a
+/// closure with its provenance (`resolved 2026-11-27`, `resolved: see 3`) still closes
+/// (gsd-core #7046). Only white space, `,`, `;`, `:`, `(` and the two long dashes end
+/// the word: `resolved-pending`, `resolved.`, `**resolved**` and `not resolved` are open.
+fn leading_status_keyword(raw: &str) -> String {
+    uat::js_trim(raw)
+        .split(|c: char| {
+            uat::js_space(c) || matches!(c, ',' | ';' | ':' | '(' | '\u{2014}' | '\u{2013}')
+        })
+        .next()
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+/// The column of a table whose header names the row's status: `Status`, `Result` or
+/// `State`, bold or not. Only that column is read by [`leading_status_keyword`]; any
+/// other cell closes a row only when it holds the closing word alone.
+fn status_column(header: &[String]) -> Option<usize> {
+    header.iter().position(|cell| {
+        let name = uat::js_trim(cell).replace('*', "");
+        ["status", "result", "state"]
+            .iter()
+            .any(|word| name.eq_ignore_ascii_case(word))
+    })
+}
 
 /// The `result` of an item that names a role handoff's continue-here file: the item's
 /// name is that file's path, not a check (quick task 261201-nhe, I-nhe-6).
@@ -943,5 +969,31 @@ mod tests {
         lanes.sort_by_key(Lane::order);
         let names: Vec<&str> = lanes.iter().map(Lane::as_str).collect();
         assert_eq!(names, ["test", "decide", "fix", "blocked", "deferred"]);
+    }
+
+    #[test]
+    fn the_leading_status_keyword_ends_at_upstreams_delimiters_only() {
+        for closed in [
+            "resolved",
+            "Resolved 2026-11-27 \u{2014} abc",
+            "resolved, see 3",
+            "resolved; done",
+            "resolved: x",
+            "resolved(x)",
+            "resolved\u{2013}x",
+            "  resolved\u{a0}later",
+        ] {
+            assert_eq!(leading_status_keyword(closed), "resolved", "{closed:?}");
+        }
+        for open in [
+            "resolved-pending",
+            "resolved.",
+            "resolved/x",
+            "**resolved**",
+            "not resolved",
+            "",
+        ] {
+            assert_ne!(leading_status_keyword(open), "resolved", "{open:?}");
+        }
     }
 }
