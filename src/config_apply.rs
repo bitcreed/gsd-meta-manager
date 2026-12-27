@@ -24,7 +24,7 @@ use crate::text::terminal_capped;
 use crate::ui::screens::owner_actions::active_workstream_is_set;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::ui::screens::detail::{read_project_config, run_config_calls};
+use crate::ui::screens::detail::{read_config_file, run_config_calls};
 
 /// How long gsd-tools may take in one project. One call takes about 150 ms, but much
 /// longer on a loaded machine.
@@ -49,7 +49,7 @@ const PARALLELIZATION_MEMBERS: [&str; 6] = [
 const UNSUPPORTED: &str = "running gsd-tools is not supported on this platform";
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn read_project_config(_path: &Path) -> Result<Option<GsdConfig>, String> {
+fn read_config_file(_path: &Path) -> Result<Option<GsdConfig>, String> {
     Err(UNSUPPORTED.to_owned())
 }
 
@@ -58,7 +58,7 @@ fn run_config_calls(
     _root: &Path,
     _plan: &[ConfigSetCall],
     _budget: Duration,
-) -> Result<(), (usize, String)> {
+) -> Result<Option<String>, (usize, String)> {
     Err((0, UNSUPPORTED.to_owned()))
 }
 
@@ -575,7 +575,7 @@ fn read_config(root: &Path) -> Result<GsdConfig, String> {
         }
         Err(e) => return Err(format!("the project folder cannot be read: {}", e.kind())),
     }
-    match read_project_config(&root.join(".planning").join("config.json")) {
+    match read_config_file(&root.join(".planning").join("config.json")) {
         Ok(Some(config)) => Ok(config),
         Ok(None) => Err(".planning/config.json does not exist".to_owned()),
         Err(reason) => Err(format!(
@@ -587,7 +587,6 @@ fn read_config(root: &Path) -> Result<GsdConfig, String> {
 
 /// A reason written for the status line of the Config tab, without what only fits there.
 fn without_tab_words(reason: &str) -> &str {
-    let reason = reason.strip_prefix("Config NOT saved: ").unwrap_or(reason);
     reason
         .strip_suffix(" — press r to reload")
         .unwrap_or(reason)

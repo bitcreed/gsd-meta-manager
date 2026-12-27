@@ -533,8 +533,8 @@ const ACK_LINE_CAP: usize = 120;
 /// value would send a root-scoped write into a workstream's file. `GSD_PROJECT`
 /// is removed as well: the child's cwd is the project, never an inherited path.
 ///
-/// The Config tab's `config-set` children (quick 261116-kft) run with the same
-/// removals, through [`run_gsd_tools`]: a project save must land in the root
+/// The Config tab's children run with the same removals, through
+/// [`run_gsd_tools`]: a project save must land in the root
 /// `.planning/config.json`, never in a workstream's.
 pub const ACK_ENV_REMOVE: &[&str] = &[
     "GSD_WORKSTREAM",
@@ -1115,7 +1115,7 @@ pub(crate) const GSD_TOOLS_NOT_FOUND: &str = "gsd-tools not found in your user i
 /// The launcher the acknowledge writer runs: the user's own gsd-core install
 /// only, never one the registered project ships (WR-05: the project is untrusted
 /// input, and the child runs with the TUI's environment). The Config tab's
-/// project saves resolve through here too (quick 261116-kft).
+/// saves resolve through here too.
 ///
 /// Under `cfg(test)` an unforced call resolves nothing, so no unit test can run
 /// this machine's gsd-core ([INFERRED I-kft-11]).
@@ -1299,8 +1299,8 @@ pub(crate) fn ack_outcome(name: &str, success: bool, stdout: &[u8], stderr_line:
 pub(crate) type GsdToolsExit = (bool, Vec<u8>, String);
 
 /// Run `program argv` as a bounded direct child in `cwd`, with every
-/// [`ACK_ENV_REMOVE`] variable removed (37 D-15). Shared by the acknowledge
-/// writer and the Config tab's `config-set` saves (quick 261116-kft, D-10).
+/// [`ACK_ENV_REMOVE`] variable removed (37 D-15) and those of `env` set. Shared by
+/// the acknowledge writer and the Config tab's saves.
 /// Returns the child's result, or why there is none: it could not start, it did
 /// not finish within `budget` (it was killed), or waiting for it failed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1308,6 +1308,7 @@ pub(crate) fn run_gsd_tools(
     program: &str,
     argv: &[String],
     cwd: &Path,
+    env: &[(&str, &str)],
     budget: std::time::Duration,
 ) -> Result<GsdToolsExit, crate::bounded_output::BoundedFailure> {
     let args: Vec<std::ffi::OsString> = argv.iter().map(std::ffi::OsString::from).collect();
@@ -1316,7 +1317,7 @@ pub(crate) fn run_gsd_tools(
         &args,
         Some(cwd),
         ACK_ENV_REMOVE,
-        &[],
+        env,
         budget,
     )?;
     Ok((output.status.success(), output.stdout, stderr_line))
@@ -1329,6 +1330,7 @@ pub(crate) fn run_gsd_tools(
     _program: &str,
     _argv: &[String],
     cwd: &Path,
+    _env: &[(&str, &str)],
     _budget: std::time::Duration,
 ) -> Result<GsdToolsExit, crate::bounded_output::BoundedFailure> {
     tracing::warn!(cwd = %cwd.display(), "running gsd-tools is not supported here");
@@ -1344,7 +1346,7 @@ fn spawn_ack(
     req: &AckRequest,
     budget: std::time::Duration,
 ) -> Result<GsdToolsExit, crate::bounded_output::BoundedFailure> {
-    run_gsd_tools(&req.program, &req.argv, &req.cwd, budget)
+    run_gsd_tools(&req.program, &req.argv, &req.cwd, &[], budget)
 }
 
 /// The status line for an acknowledge that produced no exit status (WR-02): a

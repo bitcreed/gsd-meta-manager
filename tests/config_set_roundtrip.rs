@@ -1,9 +1,10 @@
 //! The Config tab's project save round trip against gsd-core's own writer
 //! (quick 261116-kft, D-08).
 //!
-//! The product never writes `.planning/config.json`; a project-scope save runs
-//! `gsd-tools config-set` / `config-set-model-profile`. This test plans the
-//! calls with the **product's own** `plan_config_set`, runs each call's argv
+//! The product never writes `.planning/config.json` or the global
+//! `$GSD_HOME/.gsd/defaults.json`; a project-scope save runs `gsd-tools config-set`
+//! / `config-set-model-profile`, a global one `config-save-defaults`. This test plans
+//! the calls with the **product's own** planners, runs each call's argv
 //! through the real `gsd-tools` exactly as the product does (cwd = the project
 //! root, every `ACK_ENV_REMOVE` variable removed), re-reads the file and asks
 //! the product's own diff whether the intended config is now on disk. A second
@@ -22,8 +23,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gsd_meta_manager::state_reader::config_json::{parse_gsd_config, ApiKeySetting, GsdConfig};
+use gsd_meta_manager::state_reader::config_secrets::SECRET_CONFIG_KEYS;
 use gsd_meta_manager::state_reader::config_set::{
-    cli_parse, json_equal, plan_config_set, ConfigSetCall, RefusalReason,
+    cli_parse, json_equal, plan_config_set, plan_save_defaults, ConfigSetCall, RefusalReason,
+    SAVE_DEFAULTS,
 };
 use gsd_meta_manager::state_reader::gsd_install::{install_candidates, InstallRoots};
 use gsd_meta_manager::ui::screens::owner_actions::ACK_ENV_REMOVE;
@@ -84,14 +87,16 @@ impl Oracle {
     /// Run `args` as the product's save does: cwd = the project root, every
     /// selector variable removed. Returns success and stdout.
     fn run(&self, root: &Path, args: &[String]) -> (bool, String, String) {
+        self.run_at_home(root, self.home.path(), args)
+    }
+
+    /// [`Oracle::run`] with `home` as the GSD home.
+    fn run_at_home(&self, root: &Path, home: &Path, args: &[String]) -> (bool, String, String) {
         let mut command = Command::new(&self.program);
         if let Some(script) = &self.script {
             command.arg(script);
         }
-        command
-            .args(args)
-            .current_dir(root)
-            .env("GSD_HOME", self.home.path());
+        command.args(args).current_dir(root).env("GSD_HOME", home);
         for name in ACK_ENV_REMOVE {
             command.env_remove(name);
         }
@@ -692,14 +697,11 @@ fn holds_null(value: &Value) -> bool {
     }
 }
 
-/// gsd-core deletes each key: a stored `null` would not read like an absent one.
-#[test]
-fn config_set_unsets_every_key_gsd_core_works_without() {
-    let Some(oracle) = Oracle::resolve() else {
-        return;
-    };
-    type Edit = fn(&mut GsdConfig);
-    let keys: [(&str, Edit); 12] = [
+type Edit = fn(&mut GsdConfig);
+
+/// How the product clears each key of [`UNSETTABLE`].
+fn unsetting_edits() -> [(&'static str, Edit); 12] {
+    [
         ("mode", |c| c.mode.clear()),
         ("granularity", |c| c.granularity.clear()),
         ("model_profile", |c| c.model_profile.clear()),
@@ -728,9 +730,17 @@ fn config_set_unsets_every_key_gsd_core_works_without() {
         ("workflow.security_block_on", |c| {
             c.workflow.as_mut().unwrap().security_block_on = None
         }),
-    ];
+    ]
+}
+
+/// gsd-core deletes each key: a stored `null` would not read like an absent one.
+#[test]
+fn config_set_unsets_every_key_gsd_core_works_without() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
     let before: Value = serde_json::from_str(UNSETTABLE).unwrap();
-    for (key, edit) in keys {
+    for (key, edit) in unsetting_edits() {
         let pointer = format!("/{}", key.replace('.', "/"));
         assert!(
             before.pointer(&pointer).is_some(),
@@ -803,5 +813,199 @@ fn the_question_about_an_unset_key_is_answered_and_changes_nothing() {
             "{key}: {stderr}"
         );
         assert_eq!(std::fs::read(&file).unwrap(), before, "{key}");
+    }
+}
+
+/// Global defaults holding `stored`, changed by `edit` as the product saves it. Returns the
+/// file afterwards.
+fn save_defaults_on(oracle: &Oracle, stored: &str, edit: impl FnOnce(&mut GsdConfig)) -> Value {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join(".gsd/defaults.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, stored).unwrap();
+    let before = parse_gsd_config(stored).unwrap();
+    let mut after = before.clone();
+    edit(&mut after);
+    let plan = plan_save_defaults(&before, &after).expect("the edit can be sent");
+    let [call] = plan.as_slice() else {
+        panic!("one call per edit: {plan:?}");
+    };
+    let (ok, stdout, stderr) = oracle.run_at_home(home.path(), home.path(), &call.args());
+    assert!(ok, "{stored}: {stderr}");
+    let answer: Value = serde_json::from_str(&stdout).expect("the answer is JSON");
+    assert_eq!(answer["saved"], true, "{answer}");
+    assert_eq!(answer["skipped"], serde_json::json!([]), "{answer}");
+    let created: Vec<_> = std::fs::read_dir(home.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(created, [".gsd"], "gsd-tools made something else");
+    serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap()
+}
+
+/// Each edit reads back as planned, and what it did not touch survives, a key this build
+/// does not model included.
+#[test]
+fn config_save_defaults_saves_every_kind_of_global_edit() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    let cases: [(&str, Edit, &str); 11] = [
+        (
+            r#""commit_docs":true"#,
+            |c| c.commit_docs = Some(false),
+            r#""commit_docs":false"#,
+        ),
+        (
+            r#""response_language":"de""#,
+            |c| c.response_language = Some("12".into()),
+            r#""response_language":"12""#,
+        ),
+        (
+            r#""response_language":"de""#,
+            |c| c.response_language = Some("--cwd".into()),
+            r#""response_language":"--cwd""#,
+        ),
+        (
+            r#""context_window":1"#,
+            |c| c.context_window = Some(400_000),
+            r#""context_window":400000"#,
+        ),
+        (
+            r#""workflow":{"research":true}"#,
+            |c| c.workflow.as_mut().unwrap().post_merge_gate = Some("on_merge".into()),
+            r#""workflow":{"research":true,"post_merge_gate":"on_merge"}"#,
+        ),
+        (
+            r#""parallelization":false"#,
+            |c| c.parallelization_block_mut().unwrap().task_level = Some(true),
+            r#""parallelization":{"enabled":false,"task_level":true}"#,
+        ),
+        (
+            r#""parallelization":{"enabled":true,"plan_level":true}"#,
+            |c| assert!(c.set_parallelization_enabled(Some(false))),
+            r#""parallelization":{"enabled":false,"plan_level":true}"#,
+        ),
+        (
+            r#""workflow":{"research":true,"verifier":true}"#,
+            |c| c.workflow.as_mut().unwrap().research = None,
+            r#""workflow":{"verifier":true}"#,
+        ),
+        (
+            r#""workflow":{"research":null,"verifier":true}"#,
+            |c| c.explicit_nulls.clear(),
+            r#""workflow":{"verifier":true}"#,
+        ),
+        (
+            r#""agent_skills":{"gsd-planner":["skills/x"],"-x":[]}"#,
+            |c| c.agent_skills = None,
+            "",
+        ),
+        (
+            r#""review":{"parallel_lanes":true,"reviewer_instances":{"a":{"cli":"codex"}}}"#,
+            |c| c.review.as_mut().unwrap().reviewer_instances = None,
+            r#""review":{"parallel_lanes":true}"#,
+        ),
+    ];
+    for (stored, edit, expected) in cases {
+        let with_others = |part: &str| {
+            let comma = if part.is_empty() { "" } else { "," };
+            format!(r#"{{"brand_new":{{"a":[1,null]}},"mode":"yolo"{comma}{part}}}"#)
+        };
+        let saved = save_defaults_on(&oracle, &with_others(stored), edit);
+        let expected: Value = serde_json::from_str(&with_others(expected)).unwrap();
+        assert!(json_equal(&saved, &expected), "{stored}: {saved}");
+    }
+}
+
+/// The keys gsd-core works without go from the global defaults too.
+#[test]
+fn config_save_defaults_unsets_every_key_gsd_core_works_without() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    for (key, edit) in unsetting_edits() {
+        let saved = save_defaults_on(&oracle, UNSETTABLE, edit);
+        let mut expected: Value = serde_json::from_str(UNSETTABLE).unwrap();
+        let top = expected.as_object_mut().unwrap();
+        let gone = match key.split_once('.') {
+            None => top.remove(key),
+            Some((section, field)) => {
+                let members = top[section].as_object_mut().unwrap();
+                let gone = members.remove(field);
+                if members.is_empty() {
+                    top.remove(section);
+                }
+                gone
+            }
+        };
+        assert!(gone.is_some(), "{key} is in the fixture");
+        assert!(json_equal(&saved, &expected), "{key}: {saved}");
+    }
+}
+
+/// The row of one spelling wins over a stored other one.
+#[test]
+fn config_save_defaults_leaves_one_spelling_of_a_setting() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    let saved = save_defaults_on(&oracle, r#"{"planning":{"commit_docs":true}}"#, |c| {
+        c.commit_docs = Some(false)
+    });
+    assert_eq!(saved, serde_json::json!({"commit_docs": false}));
+}
+
+/// The Config tab keeps these rows read-only in the Global view. When this fails, gsd-core
+/// skips other keys than the ones listed here.
+#[test]
+fn config_save_defaults_skips_exactly_the_search_keys() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    for value in [Value::from("sk-test"), Value::Null] {
+        let mut patch: serde_json::Map<String, Value> = SECRET_CONFIG_KEYS
+            .iter()
+            .map(|key| (key.to_string(), value.clone()))
+            .collect();
+        patch.insert("mode".into(), "yolo".into());
+        let args = [SAVE_DEFAULTS.to_owned(), Value::Object(patch).to_string()];
+        let (ok, stdout, stderr) = oracle.run_at_home(home.path(), home.path(), &args);
+        assert!(ok, "{stderr}");
+        let answer: Value = serde_json::from_str(&stdout).unwrap();
+        let mut skipped: Vec<_> = answer["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| key.as_str().unwrap())
+            .collect();
+        skipped.sort_unstable();
+        let mut listed = SECRET_CONFIG_KEYS.to_vec();
+        listed.sort_unstable();
+        assert_eq!(skipped, listed);
+        let file = std::fs::read_to_string(home.path().join(".gsd/defaults.json")).unwrap();
+        let saved: Value = serde_json::from_str(&file).unwrap();
+        assert_eq!(saved, serde_json::json!({"mode": "yolo"}));
+    }
+}
+
+/// The refusals the Config tab forestalls in the Global view.
+#[test]
+fn config_save_defaults_refuses_what_the_tab_refuses() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    for patch in [
+        r#"{"sub_repos":null}"#,
+        r#"{"agent_skills":null}"#,
+        r#"{"agent_skills":{"a b":null}}"#,
+        r#"{"review":{"reviewer_instances":null}}"#,
+        r#"{"review":{"reviewer_instances":{"a":null}}}"#,
+    ] {
+        let args = [SAVE_DEFAULTS.to_owned(), patch.to_owned()];
+        let (ok, stdout, _stderr) = oracle.run_at_home(home.path(), home.path(), &args);
+        assert!(!ok, "gsd-core now takes {patch}: {stdout}");
     }
 }
