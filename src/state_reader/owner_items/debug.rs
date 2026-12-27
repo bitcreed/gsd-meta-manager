@@ -1,5 +1,5 @@
-//! Layer A for debug sessions: a port of gsd-core 1.21.0's `scanDebugSessions`
-//! (`audit.cjs` 272-340) for the `audit-open` oracle (Phase 35, D-02, D-10).
+//! Layer A for debug sessions: a port of gsd-core 1.26.0's `scanDebugSessions`
+//! (`audit.cts`) for the `audit-open` oracle (Phase 35, D-02, D-10).
 //!
 //! # Numbered facts
 //!
@@ -8,8 +8,9 @@
 //!    its own and none is listed twice.
 //! 2. **Which files.** Regular files by `lstat` (a symlink and `resolved/` are
 //!    skipped), named `*.md` (case-sensitive), never exactly `knowledge-base.md`.
-//! 3. **Status.** The frontmatter `status` as a FAILSAFE string, `unknown` when absent
-//!    or empty, lower-cased and **not trimmed** (`resolved ` stays open upstream).
+//! 3. **Status.** The frontmatter `status` as a FAILSAFE string, `unknown` when absent,
+//!    empty or no text (a bare line, a list, a mapping), lower-cased and **not trimmed**
+//!    (`resolved ` stays open upstream, `deriveArtifactStatus`).
 //!    `resolved` and `complete` are dropped before the acknowledgment check.
 //! 4. **Acknowledgment.** `audit_acknowledged` with a `status` snapshot equal to the
 //!    status above ([`frontmatter::is_acknowledged`]).
@@ -287,6 +288,8 @@ mod tests {
             ("b.md", "---\nstatus: \"resolved \"\n---\n"),
             ("c.md", "---\nstatus: 7\n---\n"),
             ("d.md", "no frontmatter at all\n"),
+            ("e.md", "---\nstatus:\n---\n"),
+            ("f.md", "---\nstatus: [resolved]\n---\n"),
         ]);
         let by_slug: Vec<(&str, String)> = scan(&planning)
             .iter()
@@ -294,7 +297,14 @@ mod tests {
             .collect();
         assert_eq!(
             by_slug.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
-            ["awaiting-user", "resolved ", "7", "unknown"]
+            [
+                "awaiting-user",
+                "resolved ",
+                "7",
+                "unknown",
+                "unknown",
+                "unknown"
+            ]
         );
     }
 

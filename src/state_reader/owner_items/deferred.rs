@@ -921,6 +921,62 @@ mod tests {
     }
 
     #[test]
+    fn a_table_reads_its_status_column_by_the_first_word_and_other_cells_whole() {
+        for head in ["Status", "Result", "State", "**Status**"] {
+            let text = format!(
+                "| Item | {head} | Notes |\n|--|--|--|\n| a | done in 03-02 | x |\n| b | resolved-pending | x |\n| c | not resolved | x |\n| d | open | Done when X lands |\n| e | open | done |\n"
+            );
+            let names = parse(&text);
+            assert_eq!(names.len(), 3, "{head}: {names:?}");
+            for (name, item) in names.iter().zip(["b", "c", "d"]) {
+                assert!(name.starts_with(item), "{head}: {name}");
+            }
+        }
+        let no_column = "| Item | Notes |\n|--|--|\n| a | done in 03-02 |\n| b | Resolved |\n";
+        assert_eq!(parse(no_column), ["a \u{2014} done in 03-02"]);
+    }
+
+    #[test]
+    fn a_lone_title_over_items_with_their_own_status_is_no_entry() {
+        let split = "# Phase 1 deferred items\n\n- first\n  - **Status:** open\n- second\n  - status: resolved, see 3\n- third\n  - **Status:** pending\n";
+        let names = parse(split);
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names[0].starts_with("first"), "{names:?}");
+        assert!(names[1].starts_with("third"), "{names:?}");
+        let title = |text: &str| {
+            let names = parse(text);
+            assert_eq!(names.len(), 1, "{text}: {names:?}");
+            assert!(names[0].starts_with("Title"), "{text}: {names:?}");
+        };
+        title("# Title\n\n- first\n- second\n");
+        title("# Title\n\n- first\n  - status: open\n- second\n");
+        assert!(
+            parse("# Title\n\n- **What:** a thing\n- **Status:** resolved\n").is_empty(),
+            "one item whose fields are bullets"
+        );
+        let several = format!("{split}\n# Another\n\n- fourth\n");
+        let names = parse(&several);
+        assert_eq!(names.len(), 2, "each of several headings is one: {names:?}");
+        assert!(names[1].starts_with("Another"), "{names:?}");
+    }
+
+    #[test]
+    fn a_heading_whose_children_only_record_its_closure_is_one_entry() {
+        let text = |status: &str, child: &str| {
+            format!("### Fix login\n\n- **Status:** {status}\n\n#### {child}\n\n- The cookie is renewed.\n- Covered by a test.\n")
+        };
+        for child in ["Resolution (2026-11-01)", "**Resolved: v1.2**", "Closure"] {
+            assert!(parse(&text("resolved", child)).is_empty(), "{child}");
+            let open = parse(&text("open", child));
+            assert_eq!(open.len(), 1, "{child}: {open:?}");
+            assert!(open[0].contains("The cookie is renewed."), "{open:?}");
+        }
+        let real = parse(&text("resolved", "Resolved \u{2014} 2 blockers still open"));
+        assert_eq!(real.len(), 1, "a real child is an entry: {real:?}");
+        assert!(real[0].starts_with("Resolved"), "{real:?}");
+    }
+
+    #[test]
     fn the_items_are_unresolved_deferred() {
         let lines = ["- one"];
         let items = parse_deferred_items(&lines).expect("within the fence budget");
