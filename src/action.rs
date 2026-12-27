@@ -494,6 +494,12 @@ pub enum Action {
         run_id: String,
         from: crate::oneoff::resume::ResumeFrom,
     },
+    /// The startup cleanup scan is done with a project that has run folders. While it was at
+    /// a run it held that run's land lock, which a listing takes for a landing, so the list
+    /// is read again.
+    OneoffScanned {
+        alias: String,
+    },
     /// The startup cleanup scan of the one-off run directories finished (quick
     /// 261103-o2r, D-B): `summary` is the one status line (`None` when it did nothing),
     /// `warnings` what it kept or could not do (logged).
@@ -638,6 +644,7 @@ impl Action {
             Self::OneoffCommandRequested { .. } => "OneoffCommandRequested",
             Self::OneoffDiscardRefused { .. } => "OneoffDiscardRefused",
             Self::OneoffResumeRequested { .. } => "OneoffResumeRequested",
+            Self::OneoffScanned { .. } => "OneoffScanned",
             Self::OneoffRecycled { .. } => "OneoffRecycled",
             Self::OneoffCommandDone { .. } => "OneoffCommandDone",
             Self::OneoffViewerOpen { .. } => "OneoffViewerOpen",
