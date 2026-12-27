@@ -10,7 +10,7 @@
 //! Nothing here names the agent.
 
 use super::merge::MIN_RESOLVER_BUDGET_USD;
-use super::store::{BranchState, OneoffView};
+use super::store::{asked_again, BranchState, OneoffView};
 use super::{cancel::StopKind, AgentOutcome};
 
 /// Where the new run's clone starts (`--from`).
@@ -107,10 +107,16 @@ pub fn resume_refusal(view: &OneoffView) -> Result<(), String> {
         }
         None => return Err("the run has no outcome yet".to_owned()),
     }
+    if let Some(why) = record.unknown_work() {
+        return Err(format!(
+            "nobody knows yet what the run made: {}",
+            asked_again(why)
+        ));
+    }
     if record.head.is_none() {
         return Err("the run has no recorded head to resume from".to_owned());
     }
-    if record.commits.unwrap_or(0) > 0
+    if record.commits.is_some_and(|n| n > 0)
         && !matches!(record.branch_state(), BranchState::Tracked { .. })
     {
         return Err(

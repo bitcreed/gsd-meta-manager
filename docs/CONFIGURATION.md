@@ -654,8 +654,18 @@ checks that it equals the recorded head, and records it as `tracked_branch` in
 that name that points elsewhere is never overwritten: nothing is fetched and
 `tracking_note` says so. A run with no commits, a planted finding or no head gets no
 branch and a `tracking_note` saying why. With a planted finding no git runs in the clone
-at all, so the record has no head, commit count or changed files either, and `discard` is
-the only way on. A tracking failure never fails the run.
+at all, so the record has no head, commit count or changed files either. Every scan looks for
+the finding again, reading files only: once it is gone the run is settled, otherwise `discard`
+is the only way on. A tracking failure never fails the run, and the next scan tries again.
+
+"No commits" and "the work branch is gone" are recorded only when git said so. When git fails or
+runs out of time while the run is settled, the head, the commit count and the changed files stay
+as they were, `unsettled` in `run.json` has the reason, and `task status` prints it as `branch:
+none (git gave no answer: <why>; the next `task list` asks again)`. Every scan asks again until
+there is an answer. Until then the run is not landed, pushed, resumed, slimmed or aged out, and
+each of these gives the reason. A run whose commits nobody counted is shown with `commits not
+counted`. An older record that has no head or no count is settled the same way while its clone is
+there; when the clone is gone, the mark goes too and `tracking_note` says so.
 `task status` prints `branch: gsd-oneoff/<run-id> @ <sha12>` while the branch is
 tracked, with the reason behind it when a landing could not delete it, and `branch: none
 (<why>)` once a landing, a later scan or a discard removed it.
@@ -672,9 +682,13 @@ run that needs it) and does the following.
   (outcome `crashed`, a synthesized `failed` report unless the agent left a valid one, a
   warning). Its commits beyond the base are tracked as `gsd-oneoff/<run-id>` through the
   same planted-file gate and tracking as a normal finish, and only then is its clone
-  removed, when nothing else in it is lost. A planted finding or a refused tracking keeps the clone and records the reason
-  in `tracking_note`; after a planted finding nothing is read from the clone, so the run
-  has no recorded head or commit count and only `discard` is left. A lock that cannot be probed, a held land lock, an active or
+  removed, when nothing else in it is lost. A planted finding, a refused tracking or a git that
+  gives no answer keeps the clone and records the reason in `tracking_note`; while a planted
+  finding is there nothing is read from the clone, so the run has no recorded head or commit
+  count. A crashed run's kept clone is judged again at every scan and goes as soon as nothing in
+  it would be lost, unless another run continues the crashed one: then a landing in that chain
+  decides. A clone that cannot be looked at is not taken for a missing one: the run is left
+  alone, with a warning. A lock that cannot be probed, a held land lock, an active or
   unprobeable scope, or a process that works in the clone each mean the run is not touched at
   all; the scan warns about the scope and names the process, and a later scan recovers the run
   once they have ended. A crashed run can be
@@ -689,8 +703,8 @@ run that needs it) and does the following.
   discard or scan sees to that before anything else, and it never replaces a `work` that holds
   something. A `work.removing` is deleted without another look. A run directory goes the same
   way, as `<run-id>.aside` and `<run-id>.removing`, and a run's branch is renamed to
-  `gsd-oneoff/<run-id>.aside` before it is checked and deleted. A finished run that nothing landed keeps its clone: that is the unmerged work,
-  and a resumed run is not slimmed before a run in its chain lands. A free `run.lock` of
+  `gsd-oneoff/<run-id>.aside` before it is checked and deleted. A finished run that did not crash and that nothing landed keeps its clone: that is the
+  unmerged work, and a resumed run is not slimmed before a run in its chain lands. A free `run.lock` of
   every finished run is removed first, whatever else happens to the run. Stale `.tmp*`
   files, stop requests and `inbox/` of finished runs are removed, and the resolver clone of an unlanded run's failed attempt is removed only
   when nothing in it is lost. The tracked branch of a

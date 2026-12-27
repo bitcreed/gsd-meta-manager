@@ -62,20 +62,22 @@ use super::cancel::{
 };
 use super::inbox::{ensure_inbox, pause_outcome_since, InjectionKind, InjectionOutcome};
 use super::land::{
-    git_relevant_planted, landing_in_progress, push_in_progress, take_land_lock, track_branch,
+    git_relevant_planted, landing_in_progress, push_in_progress, ref_commits_with, take_land_lock,
+    track_branch, tracked_ref,
 };
 use super::merge::{clean_text, MIN_RESOLVER_BUDGET_USD};
 use super::occupants::Run;
-use super::removal::{judge, Authority, Cleared, Subject};
+use super::removal::{judge, may_ask_git, Authority, Cleared, Subject};
 use super::report::{read_validated, ReportStatus};
 use super::resolve::{merge_master_into_run, ResumeMergeJob};
 use super::resume::{ResumeFrom, ResumeSpec};
 use super::runtime::{AgentRuntime, HostEnd};
 use super::session::{grace_from_env, idle_settle_from_env, Supervisor};
 use super::store::{
-    live_lock_path, mint_run_id, oneoff_root, project_dir_for, project_dir_in, read_record,
-    resolve_run, rfc3339, run_lock_path, summary_path_from, synthesize, valid_oneoff_run_id,
-    write_record, RecordStatus, ReportSource, RunPick, RunRecord, SandboxRecord, MAX_CHANGED_FILES,
+    asked_again, live_lock_path, mint_run_id, oneoff_root, project_dir_for, project_dir_in,
+    read_record, resolve_run, rfc3339, run_lock_path, summary_path_from, synthesize,
+    valid_oneoff_run_id, write_record, RecordStatus, ReportSource, RunPick, RunRecord,
+    SandboxRecord, MAX_CHANGED_FILES,
 };
 use super::stream::spend_of_file;
 use super::todos::{valid_todo_file_name, PENDING_REL};
@@ -1169,14 +1171,117 @@ fn finalize(
     record.ended_at = Some(rfc3339(Utc::now()));
 }
 
+/// What git says about the work in a run's clone ([`read_work`]).
+struct Work {
+    /// The tip of the work branch.
+    head: String,
+    /// How many commits the run made; `None` when no base is recorded to count from.
+    commits: Option<u32>,
+    /// The status letter and the path of every file that differs from the base.
+    changes: Vec<(char, String)>,
+    /// The clone's HEAD is at `head`.
+    at_tip: bool,
+}
+
+/// Read what the run made in its clone `work`: its branch `branch_ref`, since `base`. `None`
+/// when git says that there is no such branch. Everything or an error: a git that fails, runs
+/// out of time or gives half an answer leaves nothing known.
+fn read_work(work: &Path, branch_ref: &str, base: Option<&str>) -> Result<Option<Work>, String> {
+    let git = |args: &[&str]| push::git_in_clone(work, args, READ_BUDGET);
+    let ask = |args: &[&str]| {
+        may_ask_git(args[0])?;
+        Ok::<_, String>(git(args))
+    };
+    // I-9: only the tip of the work branch is recorded and landed.
+    let Some(head) = ref_commits_with(&git, &[branch_ref])?.remove(0) else {
+        return Ok(None);
+    };
+    let (mut commits, mut changes) = (None, Vec::new());
+    if let Some(base) = base {
+        let counted = ask(&["rev-list", "--count", &format!("{base}..{head}")])?;
+        let count = counted.stdout.parse().ok().filter(|_| counted.success);
+        let no_count = || format!("could not count the run's commits: {}", counted.last_error);
+        commits = Some(count.ok_or_else(no_count)?);
+        let diff = ask(&["diff", "--name-status", "--no-renames", "-z", base, &head])?;
+        changes = parse_name_status(&diff.stdout)
+            .filter(|_| diff.success)
+            .ok_or_else(|| format!("could not list the changed files: {}", diff.last_error))?;
+    }
+    let current = ask(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+    if !current.success && !current.last_error.is_empty() {
+        return Err(format!(
+            "could not read the clone's HEAD: {}",
+            current.last_error
+        ));
+    }
+    Ok(Some(Work {
+        at_tip: current.success && current.stdout == head,
+        head,
+        commits,
+        changes,
+    }))
+}
+
+/// The output of `git diff --name-status --no-renames -z`: a status and a path, each with a
+/// NUL behind it. `None` when it is cut off.
+fn parse_name_status(text: &str) -> Option<Vec<(char, String)>> {
+    let mut changes = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (status, after) = rest.split_once('\0')?;
+        let (path, after) = after.split_once('\0')?;
+        changes.push((status.chars().next()?, path.to_owned()));
+        rest = after;
+    }
+    Some(changes)
+}
+
+/// What [`settle_work`] warns about. A later settling says it again or takes it out.
+fn too_many_files(count: usize) -> String {
+    format!("{count}{FILES_CUT} {MAX_CHANGED_FILES} are recorded")
+}
+
+/// What follows the count in [`too_many_files`].
+const FILES_CUT: &str = " files changed; only the first";
+
+fn head_elsewhere(run_id: &str) -> String {
+    format!(
+        "the clone's HEAD is not the tip of {BRANCH_PREFIX}{run_id}; only the branch tip is \
+         recorded"
+    )
+}
+
+fn branch_gone(run_id: &str) -> String {
+    let reference = tracked_ref(run_id);
+    format!("the work branch {reference} is gone; nothing can be landed")
+}
+
+/// Replace what an earlier settling warned about with `now`. Unchanged warnings keep their
+/// place.
+fn warn_instead(record: &mut RunRecord, run_id: &str, now: Vec<String>) {
+    let of_settling = |line: &String| {
+        line.contains(FILES_CUT) || *line == head_elsewhere(run_id) || *line == branch_gone(run_id)
+    };
+    let before = record.warnings.iter().filter(|line| of_settling(line));
+    if before.eq(&now) {
+        return;
+    }
+    record.warnings.retain(|line| !of_settling(line));
+    record.warnings.extend(now);
+}
+
 /// Derive the work facts of a run from its clone and track its branch in the project:
 /// the planted-file gate first (file reads only). With a git-relevant finding nothing
 /// else happens: no git runs in the clone, the head and the commits stay unrecorded and
 /// the `tracking_note` says so. Otherwise the tip, the commit count, the changed files
 /// and the SUMMARY path are read with hardened git, and `track_branch` runs for a run
-/// with commits. A tracking failure is a `tracking_note`, never an error. Used by
-/// `finalize` and by crash recovery (quick 261103-o2r, D-B); the caller sets `status` and
-/// `ended_at`.
+/// with commits. A tracking failure is a `tracking_note`, never an error.
+///
+/// The facts are written all or not at all. When git gives no answer to one of the reads,
+/// `unsettled` says why, and the scan calls this again for the same record.
+///
+/// Used by `finalize`, by crash recovery and by the scan (quick 261103-o2r, D-B); the caller
+/// sets `status` and `ended_at`.
 pub(crate) fn settle_work(
     project: &Path,
     run_dir: &Path,
@@ -1190,88 +1295,71 @@ pub(crate) fn settle_work(
     // `upload-pack` inside the agent's repository).
     let planted_findings = git_relevant_planted(run_dir, work).len();
     if planted_findings > 0 {
+        record.unsettled = None;
         record.tracking_note = Some(format!(
             "{planted_findings} git-relevant planted finding(s) in the clone; it was not \
              read or tracked"
         ));
         return;
     }
-    // I-9: only the tip of the work branch is recorded and landed.
-    let branch_ref = format!("refs/heads/{BRANCH_PREFIX}{}", run_id);
-    let head = push::git_in_clone(
-        work,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{branch_ref}^{{commit}}"),
-        ],
-        READ_BUDGET,
-    );
-    if head.success && push::is_hex_sha(&head.stdout) {
-        let head = head.stdout;
-        if let Some(base) = record.base.clone() {
-            let range = format!("{base}..{head}");
-            let count = push::git_in_clone(work, &["rev-list", "--count", &range], READ_BUDGET);
-            record.commits = count.stdout.trim().parse().ok().filter(|_| count.success);
-            let diff = push::git_in_clone(
-                work,
-                &["diff", "--name-status", "--no-renames", "-z", &base, &head],
-                READ_BUDGET,
-            );
-            let mut changes: Vec<(char, String)> = Vec::new();
-            if diff.success {
-                let mut fields = diff.stdout.split('\0').filter(|f| !f.is_empty());
-                while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
-                    let letter = status.chars().next().unwrap_or('?');
-                    changes.push((letter, path.to_owned()));
-                }
-            }
-            record.summary_path = match mode {
-                Mode::Quick => summary_path_from(&changes),
-                Mode::Fast => None,
-            };
-            if changes.len() > MAX_CHANGED_FILES {
-                record.warnings.push(format!(
-                    "{} files changed; only the first {MAX_CHANGED_FILES} are recorded",
-                    changes.len()
-                ));
-            }
-            record.changed_files = changes
-                .into_iter()
-                .take(MAX_CHANGED_FILES)
-                .map(|(_, path)| clean_text(&path, 512))
-                .collect();
+    let found = match read_work(work, &tracked_ref(run_id), record.base.as_deref()) {
+        Ok(found) => found,
+        Err(why) => {
+            let why = clean_text(&push::redact_urls(&why), 300);
+            record.unsettled = Some(why);
+            record.tracking_note = record.unknown_work().map(asked_again);
+            // Nobody knows that any more.
+            let gone = branch_gone(run_id);
+            record.warnings.retain(|line| *line != gone);
+            return;
         }
-        let current = push::git_in_clone(
-            work,
-            &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-            READ_BUDGET,
-        );
-        if current.success && current.stdout != head {
-            record.warnings.push(format!(
-                "the clone's HEAD is not the tip of {BRANCH_PREFIX}{}; only the branch tip is recorded",
-                run_id
-            ));
+    };
+    record.unsettled = None;
+    let Some(found) = found else {
+        if record.commits.is_none() {
+            // Without a count this is no head to land.
+            record.head = None;
         }
-        record.head = Some(head.clone());
-        // C-05, C-06: the branch is tracked in the project only for a run with commits.
-        // A tracking failure is never a run failure.
-        if record.commits.unwrap_or(0) == 0 {
-            record.tracking_note = Some("the run made no commits; no branch tracked".to_owned());
-        } else {
-            match track_branch(project, work, run_id, &head) {
-                Ok(reference) => record.tracked_branch = Some(reference),
-                Err(note) => record.tracking_note = Some(clean_text(&note, 400)),
-            }
-        }
-    } else {
         record.tracking_note =
             Some("no head: the work branch is gone; no branch tracked".to_owned());
-        record.warnings.push(format!(
-            "the work branch {branch_ref} is gone; nothing can be landed"
-        ));
+        warn_instead(record, run_id, vec![branch_gone(run_id)]);
+        return;
+    };
+    let mut warnings = Vec::new();
+    if found.changes.len() > MAX_CHANGED_FILES {
+        warnings.push(too_many_files(found.changes.len()));
     }
+    if !found.at_tip {
+        warnings.push(head_elsewhere(run_id));
+    }
+    warn_instead(record, run_id, warnings);
+    record.summary_path = match mode {
+        Mode::Quick => summary_path_from(&found.changes),
+        Mode::Fast => None,
+    };
+    record.changed_files = found
+        .changes
+        .into_iter()
+        .take(MAX_CHANGED_FILES)
+        .map(|(_, path)| clean_text(&path, 512))
+        .collect();
+    record.commits = found.commits;
+    record.head = Some(found.head.clone());
+    // C-05, C-06: the branch is tracked in the project only for a run with commits.
+    // A tracking failure is never a run failure.
+    record.tracking_note = match record.commits {
+        None => Some(
+            "no base is recorded: the run's commits were not counted; no branch tracked".to_owned(),
+        ),
+        Some(0) => Some("the run made no commits; no branch tracked".to_owned()),
+        Some(_) => match track_branch(project, work, run_id, &found.head) {
+            Ok(reference) => {
+                record.tracked_branch = Some(reference);
+                None
+            }
+            Err(note) => Some(clean_text(&note, 400)),
+        },
+    };
 }
 
 /// The argv the detached parent re-executes this binary with.

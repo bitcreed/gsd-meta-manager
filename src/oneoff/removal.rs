@@ -460,6 +460,26 @@ pub(crate) fn give_names_back(run_dir: &Path) {
     }
 }
 
+/// Whether the run folder or attempt dir `holder` has a clone, by its own name. The answer is
+/// no only when nothing is there: what cannot be looked at, or is no directory, is an error.
+pub(crate) fn has_clone(holder: &Path) -> Result<bool, String> {
+    has_folder(&holder.join(WORK_DIR))
+}
+
+/// [`has_clone`], where one that could not get its name back after it was set aside counts too.
+pub(crate) fn has_clone_by_any_name(holder: &Path) -> Result<bool, String> {
+    Ok(has_folder(&holder.join(WORK_DIR))? || has_folder(&holder.join(ASIDE_DIR))?)
+}
+
+fn has_folder(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(format!("{} is not a directory", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("could not look at {}: {e}", path.display())),
+    }
+}
+
 /// Delete the folder `dir` when there is no file in it at any depth. Returns the files (or
 /// links, or anything else that is no folder) in it otherwise, `None` when nothing is there
 /// any more.

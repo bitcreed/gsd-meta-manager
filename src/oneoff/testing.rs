@@ -107,7 +107,52 @@ pub(crate) fn commit(dir: &Path, name: &str, text: &str) -> String {
     git(dir, &["rev-parse", "HEAD"])
 }
 
+/// Something that is out of the way until [`Hidden::back`].
+pub(crate) struct Hidden {
+    at: PathBuf,
+    held: PathBuf,
+}
+
+impl Hidden {
+    pub(crate) fn back(self) {
+        fs::rename(self.held, self.at).unwrap();
+    }
+}
+
+/// Every way in which git gives no answer about the clone of a run, by what does not answer.
+pub(crate) const UNANSWERED: [&str; 3] = ["the base", "the head", "the work branch"];
+
 impl World {
+    /// Move the file `at` out of the project and its clones.
+    pub(crate) fn hide(&self, at: PathBuf) -> Hidden {
+        let held = tempfile::NamedTempFile::new_in(self.root.path()).unwrap();
+        let held = held.into_temp_path().keep().unwrap();
+        fs::rename(&at, &held).unwrap();
+        Hidden { at, held }
+    }
+
+    /// Hide the loose object `id` of the repository `dir`. Its refs are still listed, and
+    /// whatever has to read the object fails.
+    pub(crate) fn hide_object(&self, dir: &Path, id: &str) -> Hidden {
+        self.hide(dir.join(".git/objects").join(&id[..2]).join(&id[2..]))
+    }
+
+    /// Take away git's answer about `what` ([`UNANSWERED`]) in the clone of the run `id`,
+    /// which is at `head` and started from the project's `main`.
+    pub(crate) fn unanswered(&self, what: &str, id: &str, head: &str) -> Hidden {
+        let work = self.clone_of(id);
+        match what {
+            "the base" => self.hide_object(&work, &self.main()),
+            "the head" => self.hide_object(&work, head),
+            _ => {
+                let reference = work.join(format!(".git/refs/heads/{BRANCH_PREFIX}{id}"));
+                let hidden = self.hide(reference.clone());
+                fs::write(reference, "").unwrap();
+                hidden
+            }
+        }
+    }
+
     /// A project whose `main` holds `a.txt` and a `.gitignore` with `ignore` in it.
     pub(crate) fn with_ignore(ignore: &str) -> World {
         let root = tempfile::TempDir::new().unwrap();

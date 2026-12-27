@@ -51,15 +51,15 @@ use crate::launcher::push::{
 use super::cancel::StopKind;
 use super::occupants::Run;
 use super::removal::{
-    finish_run_removals, give_names_back, judge, may_ask_git, nobody_works_in, own_branch,
-    refuse_a_used_branch, remove_host_file, step, Authority, Cleared, Subject,
+    finish_run_removals, give_names_back, has_clone, judge, may_ask_git, nobody_works_in,
+    own_branch, refuse_a_used_branch, remove_host_file, step, Authority, Cleared, Subject,
 };
 use super::runtime::AgentRuntime;
 use super::store::{
-    load_view, project_dir_for, resume_predecessors, rfc3339, write_record, LandFailure,
-    LandTarget, Landing, LandingKind, LockSeen, MergeHow, OneoffView, RecordStatus, RunPick,
-    RunRecord, MAX_CHANGED_FILES, MAX_RESUME_CHAIN, NOTE_ALREADY_GONE, NOTE_DELETED_AFTER_LANDING,
-    NOTE_DELETED_BY_DISCARD,
+    list_command, load_view, project_dir_for, resume_predecessors, rfc3339, write_record,
+    LandFailure, LandTarget, Landing, LandingKind, LockSeen, MergeHow, OneoffView, RecordStatus,
+    RunPick, RunRecord, MAX_CHANGED_FILES, MAX_RESUME_CHAIN, NOTE_ALREADY_GONE,
+    NOTE_DELETED_AFTER_LANDING, NOTE_DELETED_BY_DISCARD,
 };
 use super::BRANCH_PREFIX;
 use super::LAND_LOCK_FILE;
@@ -293,6 +293,24 @@ fn with_headless_note(why: String, record: &RunRecord) -> String {
     }
 }
 
+/// Refuse to go by the record of a finished run while nobody knows what the run made.
+fn refuse_unknown_work(record: &RunRecord) -> Result<(), String> {
+    if let Some(why) = record.unknown_work() {
+        return Err(format!(
+            "nobody knows yet what the run made: {why}; `{}` asks again",
+            list_command(&record.alias)
+        ));
+    }
+    if record.head.is_some() && record.commits.is_none() {
+        return Err(match record.base {
+            None => "the run's commits cannot be counted: no base is recorded",
+            Some(_) => "the run's commits were never counted, and its clone was removed",
+        }
+        .to_owned());
+    }
+    Ok(())
+}
+
 /// The changed paths the merge confirmation calls out (I-10).
 pub fn sensitive_paths(paths: &[String]) -> Vec<String> {
     let runtime = AgentRuntime::default();
@@ -465,10 +483,21 @@ pub(crate) fn ref_commits(
     project: &Path,
     references: &[&str],
 ) -> Result<Vec<Option<String>>, String> {
+    ref_commits_with(&|args| git_in(project, args), references)
+}
+
+/// Runs git with these arguments: in the project, or in a clone an agent wrote.
+pub(crate) type RunsGit<'a> = &'a dyn Fn(&[&str]) -> push::GitRun;
+
+/// [`ref_commits`] of the repository in which `git` runs.
+pub(crate) fn ref_commits_with(
+    git: RunsGit<'_>,
+    references: &[&str],
+) -> Result<Vec<Option<String>>, String> {
     may_ask_git("for-each-ref")?;
     let mut args = vec!["for-each-ref", "--format=%(objectname) %(refname)"];
     args.extend_from_slice(references);
-    let listed = git_in(project, &args);
+    let listed = git(&args);
     // A pattern also matches refs below `<reference>/`.
     let commit = |reference: &&str| {
         listed.stdout.lines().find_map(|line| {
@@ -1291,7 +1320,7 @@ pub(crate) fn choose_source(facts: &SourceFacts<'_>, clone: &Path) -> Result<Run
 fn run_source(project: &Path, view: &OneoffView, head: &str) -> Result<RunSource, String> {
     let record = &view.record;
     let clone = view.run_dir.join(WORK_DIR);
-    let clone_present = fs::symlink_metadata(&clone).is_ok_and(|m| m.file_type().is_dir());
+    let clone_present = has_clone(&view.run_dir)?;
     let merged_into = record
         .landed
         .iter()
@@ -1345,9 +1374,13 @@ fn merge_locked(
     super::cancel::clear_request(&first_view.run_dir.join(super::LAND_DIR));
     let (_, view) = view_of(project, run_id)?;
     let record = &view.record;
+    let live = view.live.may_be_live();
+    if !live {
+        refuse_unknown_work(record)?;
+    }
     let head = record.head.clone();
     let mut facts = MergeFacts {
-        live: view.live.may_be_live(),
+        live,
         finished_with_head: record.status == RecordStatus::Finished && head.is_some(),
         commits: record.commits.unwrap_or(0),
         planted: 0,
@@ -1792,13 +1825,14 @@ fn push_locked(
     if view.live.may_be_live() {
         return Err("the run is still live; stop it or wait for it to finish".to_owned());
     }
+    refuse_unknown_work(record)?;
     if record.status != RecordStatus::Finished || record.head.is_none() {
         return Err(with_headless_note(
             "the run has no recorded head to push".to_owned(),
             record,
         ));
     }
-    if record.commits.unwrap_or(0) == 0 {
+    if record.commits == Some(0) {
         return Err("the run made no commits; there is nothing to push".to_owned());
     }
     let mirror = mirror_path(driver_root, project);
