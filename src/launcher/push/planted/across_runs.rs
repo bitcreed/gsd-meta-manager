@@ -177,6 +177,24 @@ fn copy_entry(from: &Snapshot, to: &mut Snapshot, key: &str) {
     copy(&from.files, &mut to.files);
     copy(&from.git_entries, &mut to.git_entries);
     copy_git_dir(from, to, key);
+    match from.linked.get(key) {
+        None => {
+            to.linked.remove(key);
+        }
+        Some(led_to) => {
+            // What a config that is a link leads to has no change of its own when `to` never
+            // said what that was.
+            if to.linked.insert(key.to_owned(), led_to.clone()).is_none() {
+                for key in led_to {
+                    if let Some(entry) = from.git_entries.get(key) {
+                        to.git_entries
+                            .entry(key.clone())
+                            .or_insert_with(|| entry.clone());
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Add the git directory `key` lies in to those of `to`.
@@ -768,5 +786,47 @@ mod tests {
         assert_eq!(of("git-config-key:alias.st shared"), Some(".git/config"));
         let lines: Vec<Finding> = found.iter().map(|found| found.finding.clone()).collect();
         assert_eq!(findings(Some(&base), &look, &w.project), lines);
+    }
+
+    #[test]
+    fn the_content_of_a_linked_config_stays_open_until_it_is_accepted() {
+        let w = World::new();
+        w.write("shared.cfg", CONFIG);
+        w.remove(".git/config");
+        let config = w.project.join(".git/config");
+        std::os::unix::fs::symlink("../shared.cfg", config).expect("link");
+        w.run("r1", |w| w.write("shared.cfg", OTHER_CONFIG));
+        assert_eq!(w.open(), ["include:shared.cfg"]);
+        w.begin("r2");
+        assert!(!w.stops("r2").is_empty());
+        w.accept("r2");
+        assert_eq!(w.stops("r2"), [""; 0]);
+        w.settle("r2");
+        assert_eq!(w.begin("r3").open, 0);
+        assert_eq!(w.stops("r3"), [""; 0]);
+    }
+
+    #[test]
+    fn a_linked_config_the_baseline_did_not_read_is_accepted_once() {
+        let w = World::new();
+        w.write("shared.cfg", CONFIG);
+        w.remove(".git/config");
+        let config = w.project.join(".git/config");
+        std::os::unix::fs::symlink("../shared.cfg", config).expect("link");
+        let mut older = snapshot(&w.project);
+        older.linked.clear();
+        older.git_entries.remove("include:shared.cfg");
+        let state_dir = run_state_dir_in(&w.root(), &w.project, "r1");
+        save_baseline_if_absent(&state_dir, &older).expect("baseline");
+        w.begin("r1");
+        assert_eq!(w.open(), [".git/config"]);
+        w.settle("r1");
+        let said = ["git-config-key:symlinked-config .git/config"];
+        assert_eq!(w.stops("r1"), said);
+        assert_eq!(w.accept("r1"), said);
+        assert_eq!(w.stops("r1"), [""; 0]);
+        assert_eq!(w.begin("r2").open, 0);
+        w.write("shared.cfg", OTHER_CONFIG);
+        assert!(!w.stops("r2").is_empty(), "compared by its content now");
     }
 }

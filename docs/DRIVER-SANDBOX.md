@@ -202,7 +202,8 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
   the expected type, and with content that fits. Examples are objects, refs, logs, the index, `HEAD`,
   `packed-refs`, `FETCH_HEAD`, lock and temporary files, git-lfs's objects and GSD's notes. A `config`,
   a hook, a pointer that leads out of the repository it belongs to, a link, an entry that cannot be
-  read and any name the launcher does not know are findings.
+  read and any name the launcher does not know are findings. A link is compared by its target. A git
+  config that is a link is compared by its content as well, with everything that includes.
 - **A new submodule or worktree:** the `config` git writes for a submodule, and the `config.worktree` of
   a linked worktree, stop the push only for a key that is not known to be harmless, or when the file
   cannot be read in full. `core.worktree` is accepted only when it names the submodule's own folder in
