@@ -749,6 +749,25 @@ gsd-core v1.26.0 adds `workflow.post_merge_gate` (#5822), an enum with the defau
 | `git.allow_default_branch_commits` | v1.13.0 |
 | `git.protected_branches` | v1.12.0 |
 
+**Global saves go through `gsd-tools config-save-defaults` (since v1.26.0,
+aa6e745ab, #5681 / PR #6127).** An edit in the Global view is one call with a JSON
+patch of only what changed (`config_set::plan_save_defaults`); this build does not
+write `$GSD_HOME/.gsd/defaults.json` itself. gsd-core merges the patch, keeps the JSON
+type of a value, removes a key for `null` together with a section that becomes empty,
+and leaves every other key alone, unmodelled ones included. It keeps one spelling of a
+twin: saving `commit_docs` removes a stored `planning.commit_docs`. What it does not take:
+
+- The nine search-provider keys: dropped and listed in `skipped`, with exit 0. So their
+  rows are read-only in the Global view, and the planner refuses every secret path.
+- `context_profile` and flat `sub_repos` (`Unknown config key`, from `config-set` too),
+  and dotted keys.
+- `agent_skills` and `autopause` as a whole; `agent_skills.<type>` works one by one.
+- `review.reviewer_instances` and one whole instance: only the fields `cli`, `model` and
+  `agent` of an instance can be removed, and an instance goes with its last field.
+
+`tests/config_set_roundtrip.rs` pins the merge, the skipped set and these refusals
+against the installed oracle.
+
 **`parallelization` (quick task 261201-89l).** One JSON path in two shapes: a
 boolean, or an object whose `enabled` holds it (`src/config-loader.cts:229-230`,
 the `CONFIG_KEY_ALIASES` entry at `:253`). The loader resolves it at `:1217-1222`:
@@ -769,7 +788,7 @@ both be present in one file, so this build treats them as one setting.
   carry no built-in default, and they are saved inside the object. Setting one on
   a boolean `b` makes `{"enabled": b, "<member>": v}`; clearing one removes only
   that member. The two integer rows cycle 1 to 10 and wrap to 1 (I-89l-2).
-- Every save that changes the key is one `config-set parallelization <true |
+- Every project save that changes the key is one `config-set parallelization <true |
   false | the whole object as compact JSON | null>` (I-89l-3,
   `config_set::ATOMIC_KEYS`). `config-set` refuses every `parallelization.<member>`
   path with `Unknown config key` (`assertKnownConfigKey`, `src/config.cts:184-190`),
@@ -779,11 +798,15 @@ both be present in one file, so this build treats them as one setting.
   "plan_level":false}` leaves `"parallelization": false`. It has no value check
   either, so a number, a string or `{"enabled":"yes"}` is stored as given.
   `tests/config_set_roundtrip.rs` pins both facts against the installed oracle.
+- A global save names only the changed member in its `config-save-defaults` patch:
+  gsd-core merges it into a stored object, turns a stored boolean `b` into
+  `{"enabled": b, "<member>": v}`, sets only `enabled` when a boolean meets an object,
+  and takes `null` for a member and for the whole key.
 - A value that is neither a boolean nor an object this build can read is
   `Malformed` (I-89l-4): a number, a string, an array, or an object whose known
   member has the wrong type. All seven rows are read-only, the `parallelization`
   row carries a static malformed flag, `x` on it removes the whole value (the
-  one repair path), and a save writes the value back verbatim.
+  one repair path), and a save of another key leaves it alone.
 - Until this item the field was a plain `Option<bool>`, so a file carrying the
   object form made the whole `config.json` (project or `$GSD_HOME/.gsd/defaults.json`)
   fail to parse: the tab drew no rows and could not save. The sync record's

@@ -110,14 +110,15 @@ leaves on disk and changes GSD files only through GSD's own commands.
 | `/gsd-progress`, `/gsd-manager` | One project, from inside a Claude session. This app covers every registered project from outside any session |
 | `claude-orchestration` backend | Runs one project's phase waves in parallel inside a single Claude session; complementary, and read like any other run |
 | Runtimes | Claude Code and Codex sessions are detected (Linux). The experimental driver launcher runs Claude in a sandbox ([docs/DRIVER-SANDBOX.md](docs/DRIVER-SANDBOX.md)); Codex is detected, never driven |
-| gsd-tools | Your own gsd-core install, never one a project ships: next-command suggestions, owner-inbox acknowledgements, Config-tab project saves, and `config set` / `config unset` |
+| gsd-tools | Your own gsd-core install, never one a project ships: next-command suggestions, owner-inbox acknowledgements, Config-tab saves (project and global), and `config set` / `config unset` |
 | gsd-pi | Not supported: it keeps project state in its own `.gsd/` directory and database, not `.planning/` |
 
-**What it writes:** `.planning/config.json` only through your gsd-tools
-`config-set`, for one project (Config tab) or for all (`a` on the Config tab,
-`config set` and `config unset`); `$GSD_HOME/.gsd/defaults.json` under GSD's installer lock (gsd-core has
-no command for it); its own queue (`.planning/meta-manager/QUEUE.md`), config and
-log; and, for the experimental driver and one-off tasks, their run directories
+**What it writes:** GSD's config files only through your gsd-tools:
+`.planning/config.json` with `config-set`, for one project (Config tab) or for all
+(`a` on the Config tab, `config set` and `config unset`), and the global
+`$GSD_HOME/.gsd/defaults.json` with `config-save-defaults` (GSD 1.26.0 or newer); its
+own queue (`.planning/meta-manager/QUEUE.md`), config and log; and, for the
+experimental driver and one-off tasks, their run directories
 ([docs/CONFIGURATION.md](docs/CONFIGURATION.md#one-off-tasks)).
 
 **What it never touches:** session transcripts, the GSD install, or `ROADMAP.md`,

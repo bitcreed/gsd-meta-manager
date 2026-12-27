@@ -990,15 +990,19 @@ fn config_save_defaults_skips_exactly_the_search_keys() {
     }
 }
 
-/// The refusals the Config tab forestalls in the Global view.
+/// The Config tab forestalls these in the Global view or never sends them, except for
+/// `context_profile`, where it shows gsd-core's refusal.
 #[test]
-fn config_save_defaults_refuses_what_the_tab_refuses() {
+fn config_save_defaults_refuses_what_the_sync_record_lists() {
     let Some(oracle) = Oracle::resolve() else {
         return;
     };
     let home = tempfile::tempdir().unwrap();
     for patch in [
+        r#"{"context_profile":"dev"}"#,
         r#"{"sub_repos":null}"#,
+        r#"{"workflow.research":true}"#,
+        r#"{"autopause":null}"#,
         r#"{"agent_skills":null}"#,
         r#"{"agent_skills":{"a b":null}}"#,
         r#"{"review":{"reviewer_instances":null}}"#,
