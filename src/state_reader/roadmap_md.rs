@@ -2,7 +2,8 @@ use super::owner_items::markdown::split_table_row;
 use super::phase_identity::{custom_fold, is_clean_id, is_custom_shaped, ScanMode};
 use super::phase_num::{phase_key, PhaseIdConvention, PhaseNum};
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::{LazyLock, OnceLock};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2144,10 +2145,93 @@ fn locate_phase_section(
     Some((heading_line, lines.join("\n")))
 }
 
+/// The phase a Progress table's Phase cell names.
+#[derive(Debug, PartialEq, Eq)]
+struct ProgressPhase {
+    /// The id as written (`3`, `03`, `3.1`).
+    id: String,
+    /// The cell names the phase itself. A plan row (`3-01`) and a cell read only by its
+    /// leading number (`3) C`) do not: they decide about a phase no other row names.
+    names_itself: bool,
+}
+
+/// `stripPhaseCellDecoration`: a Phase cell without markdown. A link is its text (an empty
+/// one a space), `**`, `__` and `~~` go, and so does a single `*` or `_` at the start, after
+/// the id, or between a number and its name.
+fn strip_phase_cell_decoration(cell: &str) -> String {
+    static LINK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[([^\]\[]*)\]\([^()]*\)").unwrap());
+    static STAR_JOIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^((?i:Phase[ \t]+)?[0-9]+(?:[.-][0-9]+)*)\*([A-Za-z])").unwrap()
+    });
+    static AFTER_ID: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"([0-9.:])[*_]+(\s|$)").unwrap());
+    let text = LINK.replace_all(cell.trim(), |caps: &regex::Captures<'_>| {
+        if caps[1].trim().is_empty() {
+            " ".to_string()
+        } else {
+            caps[1].to_string()
+        }
+    });
+    let text = text.replace("**", "").replace("__", "").replace("~~", "");
+    let text = STAR_JOIN.replace(text.trim(), "$1 $2");
+    let text = text.trim_start_matches(['*', '_']);
+    AFTER_ID.replace_all(text, "$1$2").trim().to_string()
+}
+
+/// The phase id at the start of a Progress table's Phase cell (`parseProgressPhaseCell`,
+/// gsd-core #6643): `3`, `3.`, `3:`, `Phase 3: C`, `**3.** C` and `[3. C](#p3)` are phase 3,
+/// `2FA` and `01-setup` ids of their own. An id is matched whole, so `3.1` is not `3`; under
+/// [`PhaseIdConvention::MilestonePrefixed`] it may carry one `-NN` part. Any other cell that
+/// starts with a digit is read by that number, and `None` is a cell without an id (`AUTH`).
+fn progress_phase_id(cell: &str, convention: PhaseIdConvention) -> Option<ProgressPhase> {
+    static PATTERNS: [LazyLock<[Regex; 3]>; 2] = [
+        LazyLock::new(|| phase_cell_patterns("")),
+        LazyLock::new(|| phase_cell_patterns("(?:-[0-9]+)?")),
+    ];
+    static CUSTOM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?i:Phase[ \t]+)?([0-9][0-9A-Za-z_-]{0,62}[0-9A-Za-z_])[.:]?(?:\s|$)")
+            .unwrap()
+    });
+    static PLAN_TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\p{Pd}[0-9]").unwrap());
+    let prefixed = convention == PhaseIdConvention::MilestonePrefixed;
+    let [whole, token, leading] = &*PATTERNS[usize::from(prefixed)];
+    let text = strip_phase_cell_decoration(cell);
+    // The longest id of the convention, then a dash and a number: a plan of that phase.
+    let is_plan_row = token
+        .find(&text)
+        .is_some_and(|id| PLAN_TAIL.is_match(&text[id.end()..]));
+    let named = whole
+        .captures(&text)
+        .or_else(|| {
+            CUSTOM
+                .captures(&text)
+                .filter(|caps| caps[1].bytes().any(|b| b.is_ascii_alphabetic()))
+        })
+        .map(|caps| caps[1].to_string());
+    let names_itself = named.is_some() && !is_plan_row;
+    named
+        .or_else(|| leading.captures(&text).map(|caps| caps[1].to_string()))
+        .map(|id| ProgressPhase { id, names_itself })
+}
+
+/// The patterns of [`progress_phase_id`] with `sub` after the leading digits: a whole id
+/// ended by a separator or a space, an id at the start of the cell, a leading number.
+fn phase_cell_patterns(sub: &str) -> [Regex; 3] {
+    let id = format!(r"[0-9]+{sub}[A-Za-z]?(?:\.[0-9]+)*");
+    [
+        format!(r"^(?i:Phase[ \t]+)?({id})[.:]?(?:\s|$)"),
+        format!(r"^(?i:Phase\s+)?{id}"),
+        format!(r"^([0-9]+{sub}(?:\.[0-9]+)*)"),
+    ]
+    .map(|pattern| Regex::new(&pattern).unwrap())
+}
+
 /// Returns true when a `## Progress` table Phase cell is a backlog sentinel
 /// (`Phase 0` / `Phase 999` / `999.x`) that must not be counted. The cell may
-/// carry a trailing label (e.g. `999. Backlog`), so only the leading token is
-/// inspected.
+/// carry a label and markdown (`Phase 999: Ice`, `**999.** Ice`), so its id
+/// ([`progress_phase_id`]) decides, or its first word where it has none. Bracket
+/// cells are read by their own rule.
 fn is_progress_sentinel(phase_cell: &str, convention: PhaseIdConvention) -> bool {
     // Under bracket a cell may lead with its `[CODE.MM]` tag (`[GSD.999] 01. Ice`,
     // the display form): the tag's milestone decides, as it does for a heading.
@@ -2174,6 +2258,15 @@ fn is_progress_sentinel(phase_cell: &str, convention: PhaseIdConvention) -> bool
                     ));
                 }
             }
+        }
+    }
+    if convention != PhaseIdConvention::Bracket {
+        if let Some(ProgressPhase { id, .. }) = progress_phase_id(phase_cell, convention) {
+            // An id that is no number (`999-ice`) is judged by its leading one.
+            let digits = id.bytes().take_while(u8::is_ascii_digit).count();
+            return is_sentinel_phase(&id)
+                || (PhaseNum::parse(&id).is_none()
+                    && matches!(id[..digits].parse::<u32>(), Ok(0 | 999)));
         }
     }
     let token = phase_cell
@@ -2221,34 +2314,84 @@ pub(super) fn atx_heading(line: &str) -> Option<(usize, String)> {
 /// Every reader of this file that skips fenced code asks this one mask, and so does the
 /// title of a backlog item's `.md` file.
 pub(super) fn fenced_line_mask(lines: &[&str]) -> Vec<bool> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let delim = RE.get_or_init(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})(.*)$").unwrap());
-    let mut open: Option<(char, usize)> = None;
+    let mut open: Option<FenceDelimiter<'_>> = None;
     lines
         .iter()
-        .map(|raw| {
-            let line = raw.strip_suffix('\r').unwrap_or(raw);
-            let Some(caps) = delim.captures(line) else {
+        .map(|line| {
+            let Some(delimiter) = FenceDelimiter::of(line) else {
                 return open.is_some();
             };
-            let run = &caps[1];
-            let ch = run.chars().next().unwrap_or('`');
-            match open {
-                None => {
-                    if ch == '`' && caps[2].contains('`') {
-                        return false;
-                    }
-                    open = Some((ch, run.len()));
-                }
-                Some((open_ch, open_len)) => {
-                    if ch == open_ch && run.len() >= open_len && caps[2].trim().is_empty() {
-                        open = None;
-                    }
-                }
+            match &open {
+                None if !delimiter.can_open() => return false,
+                None => open = Some(delimiter),
+                Some(opener) if delimiter.closes(opener) => open = None,
+                Some(_) => {}
             }
             true
         })
         .collect()
+}
+
+/// A line that is a code-fence delimiter by its shape (see [`fenced_line_mask`]).
+struct FenceDelimiter<'a> {
+    mark: char,
+    length: usize,
+    tail: &'a str,
+}
+
+impl<'a> FenceDelimiter<'a> {
+    fn of(raw: &'a str) -> Option<Self> {
+        static RE: OnceLock<Regex> = OnceLock::new();
+        let re = RE.get_or_init(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})(.*)$").unwrap());
+        let caps = re.captures(raw.strip_suffix('\r').unwrap_or(raw))?;
+        let (run, tail) = (caps.get(1)?.as_str(), caps.get(2)?.as_str());
+        Some(FenceDelimiter {
+            mark: run.chars().next()?,
+            length: run.len(),
+            tail,
+        })
+    }
+
+    fn can_open(&self) -> bool {
+        self.mark != '`' || !self.tail.contains('`')
+    }
+
+    fn closes(&self, opener: &FenceDelimiter<'_>) -> bool {
+        self.mark == opener.mark && self.length >= opener.length && self.tail.trim().is_empty()
+    }
+}
+
+/// Per line: whether it is inside an HTML comment (`hiddenLineStarts`, gsd-core #7265). A
+/// comment opens on a line whose first text is `<!--`, so one quoted in prose or in a
+/// closed code fence opens nothing. A stray opener must not hide what follows: a comment
+/// that is never closed covers its own line, and a fence that is never closed ends the
+/// pass.
+fn html_comment_mask(lines: &[&str]) -> Vec<bool> {
+    let mut hidden = vec![false; lines.len()];
+    let last_end = lines.iter().rposition(|line| line.contains("-->"));
+    let mut in_comment = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if in_comment || line.trim().starts_with("<!--") {
+            hidden[i] = true;
+            let mut rest = line;
+            while let Some(at) = rest.find(if in_comment { "-->" } else { "<!--" }) {
+                rest = &rest[at + if in_comment { 3 } else { 4 }..];
+                in_comment = !in_comment;
+            }
+            in_comment &= last_end.is_some_and(|end| i < end);
+        } else if let Some(opener) = FenceDelimiter::of(line).filter(FenceDelimiter::can_open) {
+            let close = (i + 1..lines.len())
+                .find(|&at| FenceDelimiter::of(lines[at]).is_some_and(|d| d.closes(&opener)));
+            match close {
+                Some(at) => i = at,
+                None => break,
+            }
+        }
+        i += 1;
+    }
+    hidden
 }
 
 /// gsd-core's `isProgressHeadingTitle` (`src/roadmap-progress.cts`): the title
@@ -2288,12 +2431,13 @@ fn normalize_milestone_token(value: &str) -> String {
 /// Parse the authoritative Progress table from ROADMAP.md content, for the
 /// current milestone.
 ///
-/// **Which table (gsd-core #5761, `src/roadmap-progress.cts`).** The section is
-/// the first level-2 ATX heading outside fenced code whose title starts with the
-/// word `Progress` (`## Progress`, `## Progress Tracker`, `## Progress (v2.1)`;
-/// not `## Progression`, `### Progress`, `# Progress`, or a 4-space-indented
-/// heading), ending at the next level-1/2 heading outside fenced code. The table
-/// is the first one in that section whose header holds `Phase` and `Plans
+/// **Which table (gsd-core #5761, `src/roadmap-progress.cts`).** A Progress section
+/// is a level-2 ATX heading outside fenced code and HTML comments whose title
+/// starts with the word `Progress` (`## Progress`, `## Progress Tracker`,
+/// `## Progress (v2.1)`; not `## Progression`, `### Progress`, `# Progress`, or a
+/// 4-space-indented heading), ending at the next level-1/2 heading outside fenced
+/// code. Of several, [`current_progress_section`] takes the current milestone's. The
+/// table is the first one in that section whose header holds `Phase` and `Plans
 /// Complete`; a table without them (a milestone summary table, say) is skipped.
 /// A section with no such table gives `None` and never falls through to a later
 /// table (#2012). A document with no Progress heading also gives `None`: upstream
@@ -2320,6 +2464,12 @@ fn normalize_milestone_token(value: &str) -> String {
 /// - a resolved milestone the table has no row for: `None`, so the caller keeps
 ///   the STATE.md counts rather than a foreign milestone's (upstream's
 ///   `deriveProgressFromRoadmap` yields nulls for the same case).
+///
+/// **Phases, not rows (gsd-core #7455).** Rows whose cells name one phase
+/// ([`progress_phase_id`], so `3` and `03`) count once, and the phase is complete
+/// when every row that names it is; plan rows (`3-01`) decide only about a phase
+/// without a row of its own. A cell without an id counts as a phase of its own. The
+/// plan totals are the sum over all counted rows.
 ///
 /// Pure: takes `&str`, returns `Option<RoadmapProgress>`, mutates nothing.
 ///
@@ -2373,67 +2523,23 @@ pub fn roadmap_progress_in(
     convention: PhaseIdConvention,
 ) -> Option<RoadmapProgress> {
     let lines: Vec<&str> = content.lines().collect();
-
-    // #5761: the section is the first level-2 heading outside fenced code whose
-    // title starts with the word `Progress`; it ends at the next level-1/2
-    // heading outside fenced code. No such heading: no table (I-1).
-    let fenced = fenced_line_mask(&lines);
-    let heading_at = |i: usize| -> Option<(usize, String)> {
-        if fenced[i] {
-            None
-        } else {
-            atx_heading(lines[i])
-        }
-    };
-    let start = (0..lines.len()).find(|&i| {
-        heading_at(i).is_some_and(|(level, title)| level == 2 && is_progress_heading_title(&title))
-    })?;
-    let end = (start + 1..lines.len())
-        .find(|&i| heading_at(i).is_some_and(|(level, _)| level <= 2))
-        .unwrap_or(lines.len());
-    let scope = &lines[(start + 1)..end];
-
-    // A markdown table header row is a `|`-delimited line immediately followed
-    // by a delimiter row (`| --- | ... |`).
-    let is_row = |l: &str| l.trim().starts_with('|');
-    let is_delimiter = |l: &str| {
-        let t = l.trim();
-        t.starts_with('|')
-            && t.contains('-')
-            && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
-    };
-
-    // The Progress table is the first table in the section whose header holds
-    // both `Phase` and `Plans Complete` (case-insensitive, I-5). A table
-    // without them is skipped and the scan goes on; a section with none yields
-    // `None` and never reaches past its own end (#2012 decoy avoidance). The
-    // probe reads the section's lines as they are, fenced ones included (I-6),
-    // as upstream `findTableWithColumns` does.
-    let mut found = None;
-    for k in 0..scope.len() {
-        if !(is_row(scope[k]) && k + 1 < scope.len() && is_delimiter(scope[k + 1])) {
-            continue;
-        }
-        let headers = split_table_row(scope[k]);
-        let col = |name: &str| headers.iter().position(|h| h.eq_ignore_ascii_case(name));
-        if let (Some(phase_col), Some(plans_col)) = (col("Phase"), col("Plans Complete")) {
-            found = Some((k, headers, phase_col, plans_col));
-            break;
-        }
-    }
-    let (header_idx, headers, phase_col, plans_col) = found?;
-    let col = |name: &str| headers.iter().position(|h| h.eq_ignore_ascii_case(name));
-
-    let status_col = col("Status");
-    let milestone_col = col("Milestone");
-
     // #5165: the wanted milestone, STATE.md's first, else the roadmap's own.
-    let mut want = normalize_milestone_token(state_milestone);
-    if want.is_empty() {
-        want = active_milestone(content)
-            .map(|name| normalize_milestone_token(&name))
-            .unwrap_or_default();
-    }
+    let wanted = if normalize_milestone_token(state_milestone).is_empty() {
+        active_milestone(content).unwrap_or_default()
+    } else {
+        state_milestone.to_string()
+    };
+    let want = normalize_milestone_token(&wanted);
+    let section = current_progress_section(content, &lines, &wanted, convention)?;
+    let scope = &lines[section];
+    let ProgressTable {
+        header_idx,
+        columns,
+        phase_col,
+        plans_col,
+        status_col,
+        milestone_col,
+    } = progress_table(scope)?;
     let slice = milestone_col.filter(|_| !want.is_empty());
 
     static PLANS: OnceLock<Regex> = OnceLock::new();
@@ -2441,13 +2547,15 @@ pub fn roadmap_progress_in(
 
     let mut progress = RoadmapProgress::default();
     let mut matched_milestone = false;
+    // Per phase, whether its rows are complete: the ones that name it, then the others.
+    let mut phases: BTreeMap<(String, String), [Vec<bool>; 2]> = BTreeMap::new();
 
     for l in scope.iter().skip(header_idx + 2) {
-        if !is_row(l) {
+        if !is_table_row(l) {
             break; // table ended
         }
         let cells = split_table_row(l);
-        if cells.len() < headers.len() {
+        if cells.len() < columns {
             continue;
         }
         if let Some(mc) = slice {
@@ -2465,14 +2573,29 @@ pub fn roadmap_progress_in(
         if phase_cell.is_empty() || is_progress_sentinel(phase_cell, convention) {
             continue;
         }
-        progress.total_phases += 1;
-
-        if let Some(sc) = status_col {
-            if let Some(status) = cells.get(sc) {
-                let status = status.trim();
-                if is_complete_status_cell(status) {
-                    progress.completed_phases += 1;
-                }
+        let complete = status_col
+            .and_then(|sc| cells.get(sc))
+            .is_some_and(|status| is_complete_status_cell(status));
+        // Bracket ids are qualified by their own tag and are counted row by row.
+        let phase = (convention != PhaseIdConvention::Bracket)
+            .then(|| progress_phase_id(phase_cell, convention))
+            .flatten();
+        match phase {
+            Some(phase) => {
+                // Without a slice the rows of several milestones stand side by side, and
+                // each milestone has its own phase 1.
+                let milestone = milestone_col
+                    .filter(|_| slice.is_none())
+                    .and_then(|column| cells.get(column))
+                    .map(|cell| normalize_milestone_token(cell))
+                    .unwrap_or_default();
+                let key = phase_key(&phase.id).to_ascii_lowercase();
+                phases.entry((milestone, key)).or_default()[usize::from(!phase.names_itself)]
+                    .push(complete);
+            }
+            None => {
+                progress.total_phases += 1;
+                progress.completed_phases += u32::from(complete);
             }
         }
 
@@ -2487,7 +2610,138 @@ pub fn roadmap_progress_in(
     if slice.is_some() && !matched_milestone {
         return None;
     }
+    for [own, others] in phases.values() {
+        let judges = if own.is_empty() { others } else { own };
+        progress.total_phases += 1;
+        progress.completed_phases += u32::from(judges.iter().all(|complete| *complete));
+    }
     Some(progress)
+}
+
+/// The line ranges below each Progress heading: level 2, titled `Progress…`, outside
+/// fenced code and HTML comments, up to the next level-1/2 heading outside fenced code.
+fn progress_sections(lines: &[&str]) -> Vec<Range<usize>> {
+    let fenced = fenced_line_mask(lines);
+    let commented = html_comment_mask(lines);
+    let heading_at = |i: usize| -> Option<(usize, String)> {
+        if fenced[i] {
+            None
+        } else {
+            atx_heading(lines[i])
+        }
+    };
+    let bounds: Vec<(usize, bool)> = (0..lines.len())
+        .filter_map(|i| {
+            let (level, title) = heading_at(i).filter(|(level, _)| *level <= 2)?;
+            let progress = level == 2 && !commented[i] && is_progress_heading_title(&title);
+            Some((i, progress))
+        })
+        .collect();
+    bounds
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, progress))| *progress)
+        .map(|(n, (start, _))| start + 1..bounds.get(n + 1).map_or(lines.len(), |next| next.0))
+        .collect()
+}
+
+/// The Progress section that counts for the milestone `wanted` names (gsd-core #6920,
+/// #6643): the first one in that milestone's part of the roadmap when it holds a table,
+/// else the first whose table has a row of that milestone, else the first of all. The
+/// milestone's part runs from a heading that names it to the next one that names another
+/// ([`scan_milestones`]). The last fallback is gsdmm's own [inferred]: upstream counts
+/// nothing there, while this app would then show the STATE.md counts of the same table.
+fn current_progress_section(
+    content: &str,
+    lines: &[&str],
+    wanted: &str,
+    convention: PhaseIdConvention,
+) -> Option<Range<usize>> {
+    let sections = progress_sections(lines);
+    let want = normalize_milestone_token(wanted);
+    if sections.len() < 2 || want.is_empty() {
+        return sections.into_iter().next();
+    }
+    let (milestones, headings) = scan_milestones(content, convention, wanted);
+    let in_part = |section: &Range<usize>| {
+        headings
+            .iter()
+            .rev()
+            .find(|(line, _)| *line < section.start)
+            .and_then(|(_, at)| milestones.get(*at))
+            .is_some_and(|m| label_names_milestone(m.label.as_raw_for_logic_only(), wanted))
+    };
+    let names_it = |section: &Range<usize>| {
+        let scope = &lines[section.clone()];
+        let Some(table) = progress_table(scope) else {
+            return false;
+        };
+        let Some(column) = table.milestone_col else {
+            return false;
+        };
+        scope
+            .iter()
+            .skip(table.header_idx + 2)
+            .take_while(|line| is_table_row(line))
+            .any(|line| {
+                split_table_row(line)
+                    .get(column)
+                    .is_some_and(|cell| normalize_milestone_token(cell) == want)
+            })
+    };
+    let chosen = sections
+        .iter()
+        .find(|section| in_part(section))
+        .filter(|section| progress_table(&lines[(*section).clone()]).is_some())
+        .or_else(|| sections.iter().find(|section| names_it(section)))
+        .or_else(|| sections.first());
+    chosen.cloned()
+}
+
+fn is_table_row(line: &str) -> bool {
+    line.trim().starts_with('|')
+}
+
+/// Where a section's Progress table starts and what its columns are.
+struct ProgressTable {
+    /// The header's line in the section; the delimiter row follows it.
+    header_idx: usize,
+    columns: usize,
+    phase_col: usize,
+    plans_col: usize,
+    status_col: Option<usize>,
+    milestone_col: Option<usize>,
+}
+
+/// The first table of the section `scope` whose header holds both `Phase` and `Plans
+/// Complete` (case-insensitive, I-5). A table without them is skipped; a section with none
+/// yields `None` and never reaches past its own end (#2012 decoy avoidance). The probe
+/// reads the section's lines as they are, fenced ones included (I-6), as upstream
+/// `findTableWithColumns` does.
+fn progress_table(scope: &[&str]) -> Option<ProgressTable> {
+    let is_delimiter = |line: &str| {
+        let t = line.trim();
+        t.starts_with('|')
+            && t.contains('-')
+            && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+    };
+    (1..scope.len()).find_map(|next| {
+        // A header row is a `|`-delimited line immediately followed by a delimiter row.
+        let header_idx = next - 1;
+        if !is_table_row(scope[header_idx]) || !is_delimiter(scope[next]) {
+            return None;
+        }
+        let headers = split_table_row(scope[header_idx]);
+        let col = |name: &str| headers.iter().position(|h| h.eq_ignore_ascii_case(name));
+        Some(ProgressTable {
+            header_idx,
+            columns: headers.len(),
+            phase_col: col("Phase")?,
+            plans_col: col("Plans Complete")?,
+            status_col: col("Status"),
+            milestone_col: col("Milestone"),
+        })
+    })
 }
 
 // Compiled once, like every pattern of this file: compiling the milestone patterns
@@ -2858,6 +3112,16 @@ pub fn roadmap_milestones_in(
     mode: impl Into<ScanMode>,
     state_milestone: &str,
 ) -> Vec<RoadmapMilestone> {
+    scan_milestones(content, mode, state_milestone).0
+}
+
+/// [`roadmap_milestones_in`], and the line of every heading that names a milestone with
+/// that milestone's index, in roadmap order.
+fn scan_milestones(
+    content: &str,
+    mode: impl Into<ScanMode>,
+    state_milestone: &str,
+) -> (Vec<RoadmapMilestone>, Vec<(usize, usize)>) {
     let mode = mode.into();
     let convention = mode.convention;
     // The optional `(` reads sentriq's `## v0.11 Phases (4-7) — archived`.
@@ -2952,6 +3216,7 @@ pub fn roadmap_milestones_in(
     };
 
     let mut raw: Vec<(String, RoadmapMilestone)> = Vec::new();
+    let mut named_at: Vec<(usize, usize)> = Vec::new();
     let mut push = |label: String, line: &str, singular: bool| -> usize {
         let (mut first, mut last) = match RANGE.captures(line) {
             Some(caps) => (endpoint(&caps[1]), endpoint(&caps[2])),
@@ -3030,6 +3295,7 @@ pub fn roadmap_milestones_in(
             // A heading naming the open bracket milestone's own id continues it.
             if let (Some((id, _)), Some((open_id, open, at))) = (&bracket_heading, &scope_bracket) {
                 if id == open_id {
+                    named_at.push((idx, *at));
                     scope = Some((*open, *at));
                     continue;
                 }
@@ -3066,6 +3332,7 @@ pub fn roadmap_milestones_in(
                 let label = cut_label(text);
                 if !label.is_empty() {
                     let at = push(label, line, false);
+                    named_at.push((idx, at));
                     scope = Some((level, at));
                 }
                 continue;
@@ -3075,6 +3342,7 @@ pub fn roadmap_milestones_in(
                     let label = cut_label(text);
                     if !label.is_empty() {
                         let at = push(label, line, false);
+                        named_at.push((idx, at));
                         bracket_milestones.push((at, milestone));
                         scope = Some((level, at));
                         scope_bracket = Some((id, level, at));
@@ -3153,11 +3421,13 @@ pub fn roadmap_milestones_in(
 
     // Dedupe (PI-7): keep the first entry's label and position.
     let mut out: Vec<(String, RoadmapMilestone)> = Vec::new();
+    let mut kept_at: Vec<usize> = Vec::new();
     for (label, m) in raw {
-        match out
-            .iter_mut()
-            .find(|(seen, _)| same_milestone(seen, &label))
-        {
+        let seen = out
+            .iter()
+            .position(|(seen, _)| same_milestone(seen, &label));
+        kept_at.push(seen.unwrap_or(out.len()));
+        match seen.map(|at| &mut out[at]) {
             Some((_, kept)) => {
                 kept.in_progress |= m.in_progress;
                 if kept.first.is_none() {
@@ -3173,7 +3443,11 @@ pub fn roadmap_milestones_in(
             None => out.push((label, m)),
         }
     }
-    out.into_iter().map(|(_, m)| m).collect()
+    let headings = named_at
+        .into_iter()
+        .map(|(line, at)| (line, kept_at[at]))
+        .collect();
+    (out.into_iter().map(|(_, m)| m).collect(), headings)
 }
 
 #[cfg(test)]
@@ -4290,6 +4564,152 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
             | 2. Beta | 1/2 | In Progress | |\n";
         let p = roadmap_progress(content, "v1.1").expect("table parses");
         assert_eq!(counts(&p), (2, 1, 4, 3));
+    }
+
+    // ── Progress section and Phase cells of gsd-core 1.26.0 ────────────────
+
+    const PROGRESS_HEAD: &str =
+        "| Phase | Plans Complete | Status | Completed |\n| --- | --- | --- | --- |\n";
+
+    #[test]
+    fn progress_6920_reads_the_section_of_the_current_milestone() {
+        let content = format!(
+            "# Roadmap\n\n## v1.0 Alpha\n\n### Phase 1: A\n\n## Progress\n\n{PROGRESS_HEAD}\
+             | 1. A | 2/2 | Complete | x |\n| 2. B | 1/1 | Complete | x |\n\n\
+             ## v2.0 Beta\n\n### Phase 3: C\n\n## Progress\n\n{PROGRESS_HEAD}\
+             | 3. C | 1/4 | In Progress | |\n"
+        );
+        let p = roadmap_progress(&content, "v2.0").expect("v2.0 has a table");
+        assert_eq!(counts(&p), (1, 0, 4, 1));
+        let p = roadmap_progress(&content, "v1.0").expect("v1.0 has a table");
+        assert_eq!(counts(&p), (2, 2, 3, 3));
+        let p = roadmap_progress(&content, "v7.0").expect("the first section");
+        assert_eq!(counts(&p), (2, 2, 3, 3), "no section names it: the first");
+    }
+
+    #[test]
+    fn progress_6643_a_milestone_column_picks_the_section_that_names_it() {
+        let head = "| Phase | Milestone | Plans Complete | Status |\n| --- | --- | --- | --- |\n";
+        let content = format!(
+            "# Roadmap\n\n## Progress (old)\n\n{head}| 1. A | v1.0 | 2/2 | Complete |\n\n\
+             ## Progress (now)\n\n{head}| 2. B | v2.0 | 0/3 | Planned |\n"
+        );
+        let p = roadmap_progress(&content, "v2.0").expect("the second section");
+        assert_eq!(counts(&p), (1, 0, 3, 0));
+        assert_eq!(roadmap_progress(&content, "v3.0"), None, "named by no row");
+    }
+
+    #[test]
+    fn progress_7265_a_heading_in_an_html_comment_is_no_section() {
+        let decoy = format!("## Progress\n\n{PROGRESS_HEAD}| 9. Old | 9/9 | Complete | x |\n");
+        let real = format!("## Progress\n\n{PROGRESS_HEAD}| 1. New | 0/2 | Planned | |\n");
+        let p = roadmap_progress(&format!("<!--\n{decoy}-->\n\n{real}"), "").expect("the real one");
+        assert_eq!(counts(&p), (1, 0, 2, 0));
+        for unclosed in [
+            "<!-- a note\n\n",
+            "```\n<!--\n```\n\n",
+            "Prose <!-- quoted\n\n",
+        ] {
+            let p = roadmap_progress(&format!("{unclosed}{real}"), "").expect(unclosed);
+            assert_eq!(
+                counts(&p),
+                (1, 0, 2, 0),
+                "{unclosed:?} hides nothing below it"
+            );
+        }
+    }
+
+    #[test]
+    fn progress_6643_phase_cells_name_their_phase_in_every_spelling() {
+        let id = |cell: &str, convention| progress_phase_id(cell, convention).map(|p| p.id);
+        for cell in [
+            "3",
+            "3.",
+            "3:",
+            "3. C",
+            "Phase 3: C",
+            "**3.** C",
+            "**Phase 3:** C",
+            "[3. C](#p3)",
+            "~~3. C~~",
+            "3 - C",
+            "3) C",
+            "3[ ](#p3)C",
+            "*3* C",
+            "3*C",
+        ] {
+            assert_eq!(
+                id(cell, PhaseIdConvention::Legacy).as_deref(),
+                Some("3"),
+                "{cell}"
+            );
+        }
+        for (cell, want) in [
+            ("03. C", "03"),
+            ("3.1 X", "3.1"),
+            ("12A.1: X", "12A.1"),
+            ("2FA login", "2FA"),
+            ("01-setup", "01-setup"),
+        ] {
+            assert_eq!(
+                id(cell, PhaseIdConvention::Legacy).as_deref(),
+                Some(want),
+                "{cell}"
+            );
+        }
+        for cell in ["AUTH", "Foundation", "", "Phase", "M-2 X"] {
+            assert_eq!(id(cell, PhaseIdConvention::Legacy), None, "{cell}");
+        }
+        assert_eq!(
+            id("3-01 X", PhaseIdConvention::Legacy).as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            id("3-01 X", PhaseIdConvention::MilestonePrefixed).as_deref(),
+            Some("3-01")
+        );
+    }
+
+    #[test]
+    fn progress_6643_backlog_cells_are_never_counted_and_id_less_ones_are() {
+        let rows = [
+            "0",
+            "Phase 0",
+            "Phase 999: Ice",
+            "**999.** Ice",
+            "[999.1 Ice](#x)",
+            "999-ice",
+        ];
+        let table: String = rows
+            .iter()
+            .map(|cell| format!("| {cell} | 0/9 | Planned | |\n"))
+            .collect();
+        let content = format!(
+            "## Progress\n\n{PROGRESS_HEAD}{table}| AUTH | 1/1 | Complete | x |\n| Foundation | 0/1 | Planned | |\n"
+        );
+        let p = roadmap_progress(&content, "").expect("table parses");
+        assert_eq!(counts(&p), (2, 1, 2, 1));
+    }
+
+    #[test]
+    fn progress_7455_a_phase_in_several_rows_is_complete_when_all_of_them_are() {
+        let table = |rows: &str| {
+            let p = roadmap_progress(&format!("## Progress\n\n{PROGRESS_HEAD}{rows}"), "");
+            counts(&p.expect("table parses"))
+        };
+        let open = "| 3 | 1/1 | Complete | x |\n| 03 | 0/2 | In Progress | |\n";
+        assert_eq!(table(open), (1, 0, 3, 1));
+        assert_eq!(
+            table(&open.replace("In Progress", "Complete")),
+            (1, 1, 3, 1)
+        );
+        // A plan row decides nothing where the phase has a row of its own.
+        let plans = "| 3. C | 2/2 | Complete | x |\n| 3-01 | 0/1 | Planned | |\n";
+        assert_eq!(table(plans), (1, 1, 3, 2));
+        assert_eq!(
+            table("| 3-01 | 1/1 | Complete | |\n| 3-02 | 0/1 | Planned | |\n"),
+            (1, 0, 2, 1)
+        );
     }
 
     // ── quick 261103-em6: gsd-core #5761 Progress-section owner ────────────
@@ -6050,8 +6470,14 @@ Phases execute in numeric order: 15 → 15.2 → 15.2.1 → 15.3 → 16
                      | 3-01. Alpha | 1/1 | Complete | x |\n\
                      | 3-02. Beta | 0/2 | Not started | |\n\
                      | 999-01. Icebox | 0/0 | Backlog | |\n";
-        let p = roadmap_progress(table, "").expect("table parses");
+        let p = roadmap_progress_in(table, "", MP).expect("table parses");
         assert_eq!(counts(&p), (2, 1, 3, 1));
+        let p = roadmap_progress(table, "").expect("table parses");
+        assert_eq!(
+            counts(&p),
+            (1, 0, 3, 1),
+            "plans of phase 3 in every other project"
+        );
     }
 
     #[test]
