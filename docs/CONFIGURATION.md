@@ -497,7 +497,9 @@ pass `--into`), when the branch is checked out in another linked worktree of the
 project (`git worktree list` names it), when a rebase or a bisect in any worktree has yet
 to put the branch back (finish or abort it first), and when the branch's tip changed during
 the landing. A landing is recorded only once the branch was read back at the new commit.
-When git gives no
+When git updated a branch that is not checked out and only reading it back failed, the message
+says that the branch has the run's work and why it could not be read; landing the run again
+records it. When git gives no
 answer to one of these questions, the landing refuses with git's reason. A `run.json` written before the target was recorded (a legacy record) lands
 into the checked-out branch exactly as before. `task list` shows the target as `→
 <branch>`, `→ detached @<sha7>` or `→ checked-out branch (legacy)`, `task status` as a

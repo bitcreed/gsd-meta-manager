@@ -2139,7 +2139,10 @@ impl App {
                     OneoffCommand::Merge => {
                         let mut opts = crate::oneoff::land::LandOptions::new(egress_allow);
                         opts.user_stop = std::sync::Arc::clone(&flag);
-                        crate::oneoff::land::merge(&project, &id, &opts)
+                        answer.send(landing_answer(crate::oneoff::land::merge(
+                            &project, &id, &opts,
+                        )));
+                        return;
                     }
                     OneoffCommand::Push => match crate::launcher::config_dir::driver_root() {
                         Some(root) => {
@@ -4426,6 +4429,22 @@ impl OneoffAnswer {
 impl Drop for OneoffAnswer {
     fn drop(&mut self) {
         self.deliver();
+    }
+}
+
+/// What the status line says of a landing. One that moved the branch, or may have, was not
+/// refused.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn landing_answer(landed: Result<String, crate::oneoff::land::NotLanded>) -> String {
+    match landed {
+        Ok(done) => done.replace('\n', "; "),
+        Err(not_landed) => {
+            let ended = match not_landed.is_unrecorded {
+                true => "not recorded",
+                false => "refused",
+            };
+            format!("merge {ended}: {}", not_landed.why.replace('\n', "; "))
+        }
     }
 }
 
@@ -13394,6 +13413,25 @@ mod tests {
         assert_eq!(status_text(&app), "Updated: other");
         app.update(changed_state("third", "executing"));
         assert_eq!(status_text(&app), "Updated: third");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_landing_is_called_refused_only_when_the_branch_did_not_move() {
+        use crate::oneoff::land::NotLanded;
+        let answer = |why: &str, is_unrecorded| {
+            let why = why.to_owned();
+            landing_answer(Err(NotLanded { why, is_unrecorded }))
+        };
+        assert_eq!(
+            answer("the branch main was updated\nland it again", true),
+            "merge not recorded: the branch main was updated; land it again"
+        );
+        assert_eq!(
+            answer("the checkout has uncommitted changes", false),
+            "merge refused: the checkout has uncommitted changes"
+        );
+        assert_eq!(landing_answer(Ok("a\nb".to_owned())), "a; b");
     }
 
     #[test]

@@ -1173,7 +1173,7 @@ mod unix {
                 match land::LandOptions::with_signal_handlers(egress_allow) {
                     Ok(mut opts) => {
                         opts.into = into.clone();
-                        land::merge(&project, run_id, &opts)
+                        land::merge(&project, run_id, &opts).map_err(String::from)
                     }
                     Err(e) => Err(e),
                 }

@@ -2626,7 +2626,7 @@ mod tests {
 
     fn land(world: &World) -> Result<String, String> {
         let opts = super::super::land::LandOptions::new(Vec::new());
-        super::super::land::merge(&world.project, RUN, &opts)
+        super::super::land::merge(&world.project, RUN, &opts).map_err(String::from)
     }
 
     /// What the record says about the run's branch.

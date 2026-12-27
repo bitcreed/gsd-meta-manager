@@ -226,7 +226,7 @@ impl Scene {
             into: into.map(str::to_owned),
             ..LandOptions::new(Vec::new())
         };
-        let said = merge(project, RUN, &opts);
+        let said = merge(project, RUN, &opts).map_err(String::from);
         assert!(
             !was_clean || said.is_err() || is_clean(),
             "the checkout did not follow a landing in {into:?}: {:#?}",
