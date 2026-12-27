@@ -1,8 +1,9 @@
-//! Proof that nothing a run made is lost: every operation is killed at every step, and random
-//! sequences of what the agent, the owner and this program do are played.
+//! Proof that nothing a run made is lost: every operation is killed at every step, runs with a
+//! git that fails and with a writer at every step, and random sequences of what the agent, the
+//! owner and this program do are played.
 //!
-//! After each step every piece of work must be in a branch or tag of the project, or still be
-//! in the run's clone. A sequence is made from a seed. A failure names it, and
+//! After each step every piece of work must be in the project (in a branch or tag, or in its
+//! LFS store), or still be in the run's clone, which is then listed. A sequence is made from a seed. A failure names it, and
 //! `GSDMM_PROOF_SEED=<seed>` plays that one alone; `GSDMM_PROOF_RUNS=<n>` plays more of them.
 
 use std::cell::RefCell;
@@ -13,11 +14,12 @@ use std::rc::Rc;
 use chrono::{TimeDelta, Utc};
 
 use super::land::{discard, merge, LandOptions};
+use super::occupants::stand_in;
 use super::recycle::recycle_project;
 use super::removal::stops;
-use super::store::{read_record, rfc3339, RecordStatus};
-use super::testing::{commit, git, put, try_git, World, RUN};
-use super::{BRANCH_PREFIX, LAND_LOCK_FILE, RUN_FILE};
+use super::store::{read_listed, read_record, rfc3339, RecordStatus};
+use super::testing::{add_with_lfs, commit, commit_gitlink, git, put, try_git, World, RUN};
+use super::{ASIDE_DIR, ASIDE_SUFFIX, BRANCH_PREFIX, LAND_LOCK_FILE, RUN_FILE, WORK_DIR};
 
 /// A piece of the agent's work.
 #[derive(Debug, Clone)]
@@ -28,6 +30,15 @@ enum Work {
         name: String,
         text: String,
         blob: String,
+    },
+    /// An LFS object at this place below `lfs/objects`, with this text.
+    LfsObject {
+        at: String,
+        text: String,
+    },
+    Tag {
+        name: String,
+        object: String,
     },
 }
 
@@ -45,7 +56,8 @@ struct Scene {
     config: Option<String>,
 }
 
-/// A project that ignores its planning files. `main` cannot be rebased onto `side` without a
+/// A project that ignores its planning files, keeps `*.bin` in LFS and has a submodule that
+/// nobody checks out. `main` cannot be rebased onto `side` without a
 /// conflict, so a rebase stops half-way.
 fn model() -> World {
     let world = World::with_ignore("build/\ntarget/\n.planning/\n");
@@ -55,6 +67,8 @@ fn model() -> World {
     git(project, &["switch", "-q", "main"]);
     commit(project, "b.txt", "two\n");
     commit(project, "a.txt", "three\n");
+    commit(project, ".gitattributes", "*.bin filter=lfs -text\n");
+    commit_gitlink(project, "vendor/lib");
     git(project, &["branch", "elsewhere"]);
     world
 }
@@ -76,6 +90,16 @@ impl Scene {
         self.world.clone_of(RUN)
     }
 
+    /// The run's clone under every name that a kill can leave it with and that keeps it.
+    fn clones(&self) -> Vec<PathBuf> {
+        let folders = [RUN.to_owned(), format!("{RUN}{ASIDE_SUFFIX}")];
+        folders
+            .iter()
+            .flat_map(|id| [WORK_DIR, ASIDE_DIR].map(|name| self.world.dir(id).join(name)))
+            .filter(|clone| clone.exists())
+            .collect()
+    }
+
     fn unique(&mut self, what: &str) -> String {
         self.made += 1;
         format!("{what}{}", self.made)
@@ -94,6 +118,69 @@ impl Scene {
         self.work
             .retain(|w| !matches!(w, Work::File { name: old, .. } if *old == name));
         self.work.push(Work::File { name, text, blob });
+    }
+
+    /// The agent commits an image that is kept in LFS, and with `and_removes` a commit that
+    /// takes the file away again. The object is then all there is of it.
+    fn commit_image(&mut self, and_removes: bool) {
+        let (clone, name) = (self.clone(), self.unique("image") + ".bin");
+        let text = format!("{name}\n");
+        let at = add_with_lfs(&clone, &clone.join(".git"), &name, &text);
+        git(&clone, &["commit", "-qm", &name]);
+        if and_removes {
+            git(&clone, &["rm", "-q", &name]);
+            git(&clone, &["commit", "-qm", "without it"]);
+        }
+        self.did_commit(git(&clone, &["rev-parse", "HEAD"]));
+        self.work.push(Work::LfsObject { at, text });
+    }
+
+    fn tag(&mut self) {
+        let (clone, name) = (self.clone(), self.unique("v"));
+        git(&clone, &["tag", &name]);
+        let object = git(&clone, &["rev-parse", &name]);
+        self.work.push(Work::Tag { name, object });
+    }
+
+    /// Do `operation`, and write a file by the clone's path right before its step `n`.
+    /// Returns that step.
+    fn write_during(&mut self, n: usize, operation: impl FnOnce(&Scene)) -> Option<String> {
+        let name = format!("late/{}", self.unique("f"));
+        let text = self.unique("text ");
+        put(self.world.root.path(), "late", &text);
+        let blob = git(
+            self.world.root.path(),
+            &["hash-object", "--no-filters", "late"],
+        );
+        let at = Rc::new(RefCell::new(None));
+        let (clone, note, mut left) = (self.clone(), at.clone(), n);
+        let hook = {
+            let (name, text) = (name.clone(), text.clone());
+            move |step: &str| {
+                if left == 0 {
+                    put(&clone, &name, &text);
+                    note.replace(Some(step.to_owned()));
+                }
+                left = left.wrapping_sub(1);
+            }
+        };
+        stops::during(hook, || operation(self));
+        let step = at.take()?;
+        self.work.push(Work::File { name, text, blob });
+        Some(step)
+    }
+
+    /// Do `operation` while somebody works in the clone. Nothing may go.
+    fn while_occupied(&mut self, operation: impl FnOnce(&Scene)) {
+        let folders = [RUN.to_owned(), format!("{RUN}{ASIDE_SUFFIX}")];
+        let there = |scene: &Scene| {
+            let of = folders.iter().filter(|id| scene.world.dir(id).is_dir());
+            (scene.clones().len(), of.count())
+        };
+        let before = there(self);
+        let answer = || Err("somebody works there".to_owned());
+        stand_in::says(answer, || operation(self));
+        assert_eq!(there(self), before, "deleted: {:#?}", self.log);
     }
 
     // ----------------------------------------------------------- what the program does
@@ -141,21 +228,60 @@ impl Scene {
             }
             self.landings = record.landed.len();
         }
-        let clone = self.clone();
+        let clones = self.clones();
         let clone_has = |object: &str| {
-            clone.join(".git").is_dir() && try_git(&clone, &["cat-file", "-e", object]).success
+            let has = |clone: &PathBuf| try_git(clone, &["cat-file", "-e", object]).success;
+            clones
+                .iter()
+                .any(|clone| clone.join(".git").is_dir() && has(clone))
         };
+        if let Some(name) = self.unlisted() {
+            return Some(format!("{name} is not listed"));
+        }
+        let project = &self.world.project;
         let lost = self.work.iter().find(|work| match work {
             Work::Commit(commit) => !clone_has(commit) && !self.world.has(commit),
             Work::File { name, text, blob } => {
-                let on_disk = fs::read_to_string(clone.join(name));
-                on_disk.ok().as_ref() != Some(text) && !clone_has(blob) && {
+                let on_disk = |clone: &PathBuf| fs::read_to_string(clone.join(name)).ok();
+                let there = clones.iter().any(|c| on_disk(c).as_ref() == Some(text));
+                !there && !clone_has(blob) && {
                     let args = ["rev-list", "--objects", "--branches", "--tags"];
-                    !git(&self.world.project, &args).contains(blob)
+                    !git(project, &args).contains(blob)
                 }
+            }
+            Work::LfsObject { at, text } => {
+                let is_in = |git_dir: PathBuf| {
+                    let object = git_dir.join("lfs/objects").join(at);
+                    fs::read_to_string(object).is_ok_and(|found| found == *text)
+                };
+                !is_in(project.join(".git")) && !clones.iter().any(|c| is_in(c.join(".git")))
+            }
+            Work::Tag { name, object } => {
+                let tag = format!("refs/tags/{name}");
+                let has = |dir: &PathBuf| {
+                    let found = try_git(dir, &["rev-parse", "--verify", "--quiet", &tag]);
+                    dir.join(".git").is_dir() && found.success && found.stdout == *object
+                };
+                !has(project) && !clones.iter().any(has)
             }
         });
         lost.map(|work| format!("lost {work:?}"))
+    }
+
+    /// A clone in the run folder that the listing of the project's runs does not have.
+    fn unlisted(&self) -> Option<&'static str> {
+        let (runs, folders) = read_listed(&self.world.project);
+        if folders.iter().any(|folder| folder.id == RUN) {
+            return None;
+        }
+        let listed: Vec<&String> = runs
+            .iter()
+            .filter(|view| view.record.run_id == RUN)
+            .flat_map(|view| &view.clones)
+            .collect();
+        [WORK_DIR, ASIDE_DIR].into_iter().find(|name| {
+            self.world.dir(RUN).join(name).is_dir() && !listed.iter().any(|clone| clone == name)
+        })
     }
 
     fn check(&mut self, after: &str) {
@@ -176,6 +302,25 @@ fn leave_everything(scene: &mut Scene) {
     git(&clone, &["stash", "push", "-q", "--", "a.txt"]);
     let stash = git(&clone, &["rev-parse", "refs/stash"]);
     scene.did_commit(stash);
+    for (_, leave) in UNSHOWN {
+        leave(scene);
+    }
+}
+
+type Leave = (&'static str, fn(&mut Scene));
+
+/// Work that no listing of git's shows.
+const UNSHOWN: &[Leave] = &[
+    ("a file in a submodule", |s| s.write("vendor/lib/fix.c")),
+    ("a file in .git", |s| s.write(".git/sdd/progress.md")),
+    ("a tag", Scene::tag),
+];
+
+/// An image in LFS is committed and removed again before the run ends.
+fn with_an_image(scene: &mut Scene) {
+    scene.world.dead_run(RUN);
+    scene.commit_image(true);
+    scene.world.finish(RUN);
 }
 
 /// An operation: what comes before it, the operation, and a step it must get to.
@@ -198,6 +343,12 @@ const ROWS: &[Row] = &[
         finished,
         land,
         "fast-forward the checkout",
+    ),
+    (
+        "a landing with an LFS object",
+        with_an_image,
+        land,
+        "give the name back",
     ),
     (
         "a landing in a branch that is not checked out",
@@ -317,6 +468,9 @@ fn kill_at_every_step(model: &World, row: &Row, dirty: bool) -> Vec<String> {
     let scene = prepared();
     let steps = steps_of(|| operation(&scene));
     check(scene, "not killed");
+    let mut scene = prepared();
+    scene.while_occupied(operation);
+    check(scene, "somebody works there");
     for (n, (step, _)) in steps.iter().enumerate().filter(|(_, (_, worth))| *worth) {
         let scene = prepared();
         let killed = scene.kill(n, operation);
@@ -339,6 +493,88 @@ fn an_operation_that_is_killed_at_any_step_loses_nothing() {
             });
         }
     });
+}
+
+#[test]
+fn work_that_git_does_not_show_is_not_lost_by_any_operation() {
+    let model = &model();
+    std::thread::scope(|scope| {
+        for (name, before, operation, _) in ROWS {
+            scope.spawn(move || {
+                for (what, leave) in UNSHOWN {
+                    let mut scene = Scene::new(model);
+                    before(&mut scene);
+                    if !scene.clone().is_dir() {
+                        continue;
+                    }
+                    leave(&mut scene);
+                    operation(&scene);
+                    scene.check(&format!("{name} with {what}"));
+                    scene.scan();
+                    scene.check(&format!("{name} with {what}, and a scan"));
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_file_written_at_any_step_of_any_operation_is_not_lost() {
+    let model = &model();
+    std::thread::scope(|scope| {
+        for (name, before, operation, _) in ROWS {
+            scope.spawn(move || {
+                let mut scene = Scene::new(model);
+                before(&mut scene);
+                let steps = steps_of(|| operation(&scene));
+                for (n, (step, _)) in steps.iter().enumerate().filter(|(_, (_, worth))| *worth) {
+                    let mut scene = Scene::new(model);
+                    before(&mut scene);
+                    let at = scene.write_during(n, operation);
+                    assert_eq!(at.as_ref(), Some(step), "{name}: other steps");
+                    scene.check(&format!("{name}, written before {step:?}"));
+                    scene.scan();
+                    scene.check(&format!("{name}, written before {step:?}, and a scan"));
+                }
+            });
+        }
+    });
+}
+
+/// Do `operation` with a git that fails at its call `n`. Returns the command that failed.
+fn fail_at(n: usize, operation: impl FnOnce()) -> Option<String> {
+    let failed = Rc::new(RefCell::new(None));
+    let (note, mut left) = (failed.clone(), n);
+    let fails = move |command: &str| {
+        let is_it = left == 0;
+        if is_it {
+            note.replace(Some(command.to_owned()));
+        }
+        left = left.wrapping_sub(1);
+        is_it
+    };
+    stops::failing(fails, operation);
+    failed.take()
+}
+
+#[test]
+fn a_git_that_fails_at_any_call_of_a_landing_loses_nothing() {
+    let model = &model();
+    let mut failed = Vec::new();
+    for n in 0.. {
+        let mut scene = Scene::new(model);
+        finished(&mut scene);
+        let Some(command) = fail_at(n, || land(&scene)) else {
+            break;
+        };
+        scene.check(&format!("a landing whose git {command} fails (call {n})"));
+        scene.scan();
+        scene.check(&format!("a landing whose git {command} fails, and a scan"));
+        failed.push(command);
+    }
+    for command in ["for-each-ref", "rev-list", "status", "ls-files"] {
+        assert!(failed.iter().any(|f| f == command), "{command}: {failed:?}");
+    }
 }
 
 /// The owner's word covers the run he named and nothing else.
@@ -391,7 +627,23 @@ impl Dice {
 fn agent(scene: &mut Scene, dice: &mut Dice) -> &'static str {
     let clone = scene.clone();
     let name = scene.unique("f");
-    match dice.roll(10) {
+    match dice.roll(14) {
+        10 => {
+            scene.write(&format!("vendor/lib/{name}"));
+            "leaves a file in the directory of a submodule"
+        }
+        11 => {
+            scene.write(&format!(".git/sdd/{name}.md"));
+            "leaves a file in .git"
+        }
+        12 => {
+            scene.tag();
+            "tags its commit"
+        }
+        13 => {
+            scene.commit_image(dice.roll(2) == 0);
+            "commits an image in LFS"
+        }
         0 | 1 => {
             let made = commit(&clone, &name, "x\n");
             scene.did_commit(made);
@@ -455,7 +707,22 @@ fn owner(scene: &mut Scene, dice: &mut Dice) -> &'static str {
         fs::write(config, whole).unwrap();
         return "the owner repairs his git configuration";
     }
-    match dice.roll(9) {
+    match dice.roll(11) {
+        9 => {
+            for clone in scene.clones() {
+                let tags = "refs/tags/*:refs/tags/*";
+                try_git(&project, &["fetch", "-q", clone.to_str().unwrap(), tags]);
+            }
+            "the owner fetches the tags of the clone"
+        }
+        10 => {
+            for work in &scene.work {
+                if let Work::LfsObject { at, text } = work {
+                    put(&project.join(".git/lfs/objects"), at, text);
+                }
+            }
+            "the owner fetches the LFS objects"
+        }
         0 | 1 => {
             try_git(&project, &["switch", "-q", "main"]);
             try_git(&project, &["rebase", "-q", "side"]);
@@ -498,7 +765,26 @@ fn program(scene: &mut Scene, dice: &mut Dice) -> String {
         0 => dice.roll(12),
         _ => usize::MAX,
     };
-    match dice.roll(10) {
+    let operation = |scene: &Scene, is_scan: bool| match is_scan {
+        true => scene.scan(),
+        false => land(scene),
+    };
+    match dice.roll(15) {
+        10 | 11 => {
+            let (is_scan, at) = (dice.roll(2) == 0, dice.roll(25));
+            let failed = fail_at(at, || operation(scene, is_scan));
+            format!("a scan ({is_scan}) or a landing, whose git fails at {failed:?}")
+        }
+        12 | 13 => {
+            let (is_scan, at) = (dice.roll(2) == 0, dice.roll(12));
+            let step = scene.write_during(at, |scene| operation(scene, is_scan));
+            format!("a scan ({is_scan}) or a landing, with a write before {step:?}")
+        }
+        14 => {
+            let is_scan = dice.roll(2) == 0;
+            scene.while_occupied(|scene| operation(scene, is_scan));
+            format!("a scan ({is_scan}) or a landing, while somebody works there")
+        }
         0..=4 => format!("a scan, killed before {:?}", scene.kill(n, Scene::scan)),
         5..=7 => format!("a landing, killed before {:?}", scene.kill(n, land)),
         8 => {
@@ -558,6 +844,9 @@ fn play(model: &World, seed: u64) {
     let mut scene = Scene::new(model);
     scene.log.push(format!("GSDMM_PROOF_SEED={seed}"));
     for _ in 0..12 {
+        if scene.world.dir(&format!("{RUN}{ASIDE_SUFFIX}")).exists() {
+            scene.scan();
+        }
         let run_is_there = scene.world.dir(RUN).is_dir();
         let did = if !run_is_there && scene.config.is_none() {
             // Whatever became of the run before, its work was looked at.

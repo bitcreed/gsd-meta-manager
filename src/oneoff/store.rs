@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use super::cancel::{StopKind, StopRecord};
 use super::merge::clean_text;
 use super::report::{Report, ReportStatus, MAX_HEADLINE};
-use super::{AgentOutcome, Mode, TaskSpec, RUN_ID_PREFIX};
+use super::{AgentOutcome, Mode, TaskSpec, ASIDE_SUFFIX, RUN_ID_PREFIX};
 
 /// The record schema version.
 pub const RECORD_SCHEMA: u32 = 1;
@@ -229,6 +229,7 @@ pub struct Pruned {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptClone {
     /// Its place in the run's folder: `work`, or `land/<n>/work` for a conflict resolver's.
+    /// One that could not get its name back after it was set aside is `work.aside` there.
     pub clone: String,
     pub reason: String,
 }
@@ -537,6 +538,14 @@ pub fn valid_oneoff_run_id(id: &str) -> bool {
     RUN_ID_RE.is_match(id)
 }
 
+/// When the run `id` was started, as its id says.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn started_at_of(id: &str) -> Option<chrono::DateTime<Utc>> {
+    let stamp = id.get("oneoff-".len().."oneoff-YYYYMMDD-HHMMSS".len())?;
+    let at = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok()?;
+    Some(at.and_utc())
+}
+
 /// `text` cut to `max` characters, with control characters replaced by spaces.
 fn fit(text: &str, max: usize) -> String {
     let cleaned = clean_text(text, usize::MAX);
@@ -692,7 +701,9 @@ impl OneoffView {
             "nobody has checked yet that everything in it is saved elsewhere"
         };
         let reason = |clone: &String| {
-            let recorded = self.record.kept.iter().find(|kept| kept.clone == *clone);
+            // The reason names both when the name of a clone that was set aside is taken.
+            let name = clone.strip_suffix(ASIDE_SUFFIX).unwrap_or(clone);
+            let recorded = self.record.kept.iter().find(|kept| kept.clone == name);
             recorded.map_or(not_looked_at, |kept| kept.reason.as_str())
         };
         self.clones
@@ -858,7 +869,8 @@ mod fs_store {
     };
     use crate::oneoff::removal::{is_real_dir, step};
     use crate::oneoff::{
-        KEPT_SUMMARY_FILE, LAND_DIR, LAND_LOCK_FILE, LOCK_FILE, RUN_FILE, RUN_LOCK_FILE, WORK_DIR,
+        ASIDE_DIR, KEPT_SUMMARY_FILE, LAND_DIR, LAND_LOCK_FILE, LOCK_FILE, RUN_FILE, RUN_LOCK_FILE,
+        WORK_DIR,
     };
 
     /// `dirs::data_local_dir()/gsd-meta-manager/oneoff`, or `None` without a data dir.
@@ -967,11 +979,11 @@ mod fs_store {
         Some(project_dir_in(&oneoff_root()?, &canonical))
     }
 
-    /// `<run_dir>/work/<rel>` when `rel` has the SUMMARY shape and names a regular
-    /// file (never a symlink) whose canonical path sits under the canonical clone.
-    pub fn verified_summary(run_dir: &Path, rel: &str) -> Option<PathBuf> {
+    /// `<work>/<rel>` when `rel` has the SUMMARY shape and names a regular file (never a
+    /// symlink) whose canonical path sits under the canonical clone `work`, otherwise the
+    /// copy in `run_dir`.
+    pub fn verified_summary(run_dir: &Path, work: &Path, rel: &str) -> Option<PathBuf> {
         summary_path_from(&[('A', rel.to_owned())])?;
-        let work = run_dir.join(WORK_DIR);
         let candidate = work.join(rel);
         let Ok(meta) = fs::symlink_metadata(&candidate) else {
             // o2r D-A: with the clone gone the slimmed run keeps a copy of its SUMMARY.
@@ -981,7 +993,7 @@ mod fs_store {
             return None;
         }
         let canonical = fs::canonicalize(&candidate).ok()?;
-        let root = fs::canonicalize(&work).ok()?;
+        let root = fs::canonicalize(work).ok()?;
         canonical.starts_with(&root).then_some(candidate)
     }
 
@@ -1014,7 +1026,7 @@ mod fs_store {
         let summary_file = record
             .summary_path
             .as_deref()
-            .and_then(|rel| verified_summary(&run_dir, rel));
+            .and_then(|rel| verified_summary(&run_dir, &run_dir.join(WORK_DIR), rel));
         let landing = landing_held(&run_dir);
         let land_attempts = land_attempts_of(&run_dir);
         let clones = clones_in(&run_dir, &land_attempts);
@@ -1152,13 +1164,13 @@ mod fs_store {
         found
     }
 
-    /// The clones in `run_dir`: its own and those of the resolver `attempts`.
+    /// The clones in `run_dir`: its own and those of the resolver `attempts`, each under the
+    /// names it has. Two are there when the name of one that was set aside was taken again.
     fn clones_in(run_dir: &Path, attempts: &[u32]) -> Vec<String> {
-        let own = std::iter::once(WORK_DIR.to_owned());
-        let of_attempts = attempts
-            .iter()
-            .map(|n| format!("{LAND_DIR}/{n}/{WORK_DIR}"));
-        own.chain(of_attempts)
+        let of_attempts = attempts.iter().map(|n| format!("{LAND_DIR}/{n}/"));
+        std::iter::once(String::new())
+            .chain(of_attempts)
+            .flat_map(|at| [WORK_DIR, ASIDE_DIR].map(|name| format!("{at}{name}")))
             .filter(|clone| is_real_dir(&run_dir.join(clone)))
             .collect()
     }
@@ -1362,28 +1374,42 @@ mod fs_store {
             let rel = ".planning/quick/261103-abc-x/261103-abc-SUMMARY.md";
             let dir = root.path().join("work/.planning/quick/261103-abc-x");
             fs::create_dir_all(&dir).unwrap();
-            assert_eq!(verified_summary(root.path(), rel), None, "missing");
+            assert_eq!(
+                verified_summary(root.path(), &root.path().join(WORK_DIR), rel),
+                None,
+                "missing"
+            );
             fs::write(dir.join("261103-abc-SUMMARY.md"), "s").unwrap();
             assert_eq!(
-                verified_summary(root.path(), rel),
+                verified_summary(root.path(), &root.path().join(WORK_DIR), rel),
                 Some(root.path().join("work").join(rel))
             );
             fs::remove_file(dir.join("261103-abc-SUMMARY.md")).unwrap();
             let outside = root.path().join("secret.txt");
             fs::write(&outside, "x").unwrap();
             std::os::unix::fs::symlink(&outside, dir.join("261103-abc-SUMMARY.md")).unwrap();
-            assert_eq!(verified_summary(root.path(), rel), None, "symlink");
-            assert_eq!(verified_summary(root.path(), "../secret.txt"), None);
+            assert_eq!(
+                verified_summary(root.path(), &root.path().join(WORK_DIR), rel),
+                None,
+                "symlink"
+            );
+            assert_eq!(
+                verified_summary(root.path(), &root.path().join(WORK_DIR), "../secret.txt"),
+                None
+            );
         }
 
         #[test]
         fn a_slimmed_run_offers_its_kept_summary_copy() {
             let root = TempDir::new().unwrap();
             let rel = ".planning/quick/261103-abc-x/261103-abc-SUMMARY.md";
-            assert_eq!(verified_summary(root.path(), rel), None);
+            assert_eq!(
+                verified_summary(root.path(), &root.path().join(WORK_DIR), rel),
+                None
+            );
             fs::write(root.path().join("summary.md"), "kept").unwrap();
             assert_eq!(
-                verified_summary(root.path(), rel),
+                verified_summary(root.path(), &root.path().join(WORK_DIR), rel),
                 Some(root.path().join("summary.md"))
             );
             // A symlink at the kept path is not offered.
@@ -1391,7 +1417,10 @@ mod fs_store {
             let outside = root.path().join("secret.txt");
             fs::write(&outside, "x").unwrap();
             std::os::unix::fs::symlink(&outside, root.path().join("summary.md")).unwrap();
-            assert_eq!(verified_summary(root.path(), rel), None);
+            assert_eq!(
+                verified_summary(root.path(), &root.path().join(WORK_DIR), rel),
+                None
+            );
         }
 
         use crate::driver::lock::acquire_at;

@@ -49,8 +49,10 @@ use crate::launcher::push::{
 };
 
 use super::cancel::StopKind;
+use super::occupants::Run;
 use super::removal::{
-    finish_run_removals, judge, remove_host_file, step, Authority, Cleared, Subject,
+    finish_run_removals, give_names_back, judge, may_ask_git, nobody_works_in, own_branch,
+    refuse_a_used_branch, remove_host_file, step, Authority, Cleared, Subject,
 };
 use super::runtime::AgentRuntime;
 use super::store::{
@@ -194,7 +196,7 @@ fn take_lock_as(run_dir: &Path, holder: &str) -> Result<LandLock, String> {
 }
 
 /// Take the land lock with `acquire`, again when the file it locked is not at the path any
-/// more.
+/// more. A clone that a holder before set aside, and was killed, gets its name back.
 fn take_lock_with(
     run_dir: &Path,
     mut acquire: impl FnMut(&Path) -> Result<RunLock, LockError>,
@@ -203,6 +205,7 @@ fn take_lock_with(
     for _ in 0..LAND_LOCK_REOPENS {
         let lock = acquire(&path).map_err(land_lock_refusal)?;
         if lock.is_at(&path) {
+            give_names_back(run_dir);
             return Ok(LandLock { path, lock });
         }
         // The holder before us unlinked the file this descriptor was opened on; locking
@@ -211,17 +214,9 @@ fn take_lock_with(
     Err("land lock: the lock file kept changing under the take".to_owned())
 }
 
-/// Take the land lock of the run without waiting: `None` when it is held or cannot be
-/// taken (quick 261103-pd7, D-03, the scan).
+/// [`take_land_lock`] without waiting: `None` when it is held or cannot be taken.
 pub(crate) fn try_land_lock(run_dir: &Path, run_id: &str) -> Option<LandLock> {
-    let path = land_lock_path(run_dir);
-    for _ in 0..LAND_LOCK_REOPENS {
-        let lock = acquire_at(&path, run_id, std::process::id()).ok()?;
-        if lock.is_at(&path) {
-            return Some(LandLock { path, lock });
-        }
-    }
-    None
+    take_lock_with(run_dir, |path| acquire_at(path, run_id, std::process::id())).ok()
 }
 
 fn land_lock_refusal(e: LockError) -> String {
@@ -462,21 +457,33 @@ pub(crate) fn tracked_ref(run_id: &str) -> String {
 /// is no such ref. A git that fails, or prints a warning instead of an answer (a broken
 /// ref), is an error: whoever asks keeps or refuses, and never takes it for "no such ref".
 pub(crate) fn ref_commit(project: &Path, reference: &str) -> Result<Option<String>, String> {
-    let listed = git_in(
-        project,
-        &[
-            "for-each-ref",
-            "--format=%(objectname) %(refname)",
-            reference,
-        ],
-    );
-    // The pattern also matches refs below `<reference>/`.
-    let found = listed.stdout.lines().find_map(|line| {
-        let (sha, name) = line.split_once(' ')?;
-        (name == reference && push::is_hex_sha(sha)).then(|| sha.to_owned())
-    });
-    if !listed.success || (found.is_none() && !listed.last_error.is_empty()) {
-        return Err(format!("could not read {reference}: {}", listed.last_error));
+    Ok(ref_commits(project, &[reference])?.remove(0))
+}
+
+/// [`ref_commit`] for each of `references`, from one answer.
+pub(crate) fn ref_commits(
+    project: &Path,
+    references: &[&str],
+) -> Result<Vec<Option<String>>, String> {
+    may_ask_git("for-each-ref")?;
+    let mut args = vec!["for-each-ref", "--format=%(objectname) %(refname)"];
+    args.extend_from_slice(references);
+    let listed = git_in(project, &args);
+    // A pattern also matches refs below `<reference>/`.
+    let commit = |reference: &&str| {
+        listed.stdout.lines().find_map(|line| {
+            let (sha, name) = line.split_once(' ')?;
+            (name == *reference && push::is_hex_sha(sha)).then(|| sha.to_owned())
+        })
+    };
+    let found: Vec<Option<String>> = references.iter().map(commit).collect();
+    let missing = found.iter().any(Option::is_none);
+    if !listed.success || (missing && !listed.last_error.is_empty()) {
+        return Err(format!(
+            "could not read {}: {}",
+            references.join(" or "),
+            listed.last_error
+        ));
     }
     Ok(found)
 }
@@ -494,7 +501,7 @@ pub(crate) fn track_branch(
     head: &str,
 ) -> Result<String, String> {
     let reference = tracked_ref(run_id);
-    if let Some(existing) = ref_commit(project, &reference)? {
+    if let Some(existing) = own_branch(project, run_id)? {
         return if existing == head {
             Ok(reference)
         } else {
@@ -867,6 +874,7 @@ fn held_in(git_dir: &Path) -> Result<Vec<(String, UseKind)>, String> {
 /// checked out, or held by an unfinished rebase or bisect. What cannot be read is an error,
 /// never "none": moving or deleting a branch a worktree uses would desync that worktree.
 pub(crate) fn branches_in_use(project: &Path) -> Result<Vec<BranchUse>, String> {
+    may_ask_git("worktree")?;
     let mut listed = git_in(project, &["worktree", "list", "--porcelain", "-z"]);
     if !listed.success {
         listed = git_in(project, &["worktree", "list", "--porcelain"]);
@@ -1295,8 +1303,7 @@ fn run_source(project: &Path, view: &OneoffView, head: &str) -> Result<RunSource
             run_id: &record.run_id,
             pruned_note: record.pruned.as_ref().map(|p| p.note.as_str()),
             clone_present,
-            tracked_at_head: ref_commit(project, &tracked_ref(&record.run_id))?.as_deref()
-                == Some(head),
+            tracked_at_head: own_branch(project, &record.run_id)?.as_deref() == Some(head),
             merged_into,
         },
         &clone,
@@ -1695,7 +1702,7 @@ pub(crate) fn delete_tracked_branch_after_landing(
 ) -> TrackedDelete {
     let left =
         |why: &str| TrackedDelete::Left(format!("the tracked branch was not deleted: {why}"));
-    match ref_commit(project, &tracked_ref(run_id)) {
+    match own_branch(project, run_id) {
         Err(why) => return left(&why),
         Ok(found) if found.as_deref() != Some(head) => return TrackedDelete::Absent,
         Ok(_) => {}
@@ -1893,32 +1900,54 @@ pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
         .ok_or_else(|| "no one-off directory for this project".to_owned())?;
     let run_dir = project_dir.join(run_id);
     if let Err(pick @ RunPick::NotFound(_)) = load_view(&project_dir, run_id) {
-        // A discard that was cut short left the rest under another name.
+        // A discard that was cut short left the folder, or the rest of it, under another name.
         let (finished, failed) =
             finish_run_removals(&project_dir, |dir, id| take_land_lock(dir, id).ok());
         if finished.iter().any(|id| id == run_id) {
             return Ok(format!("discarded {run_id}"));
         }
-        let failed = failed.into_iter().find(|line| line.starts_with(run_id));
-        return Err(failed.unwrap_or_else(|| pick.detail()));
+        if let Some(failed) = failed.into_iter().find(|line| line.starts_with(run_id)) {
+            return Err(failed);
+        }
+        if fs::symlink_metadata(&run_dir).is_err() {
+            return Err(pick.detail());
+        }
     }
-    let subject = Subject::RunDir {
-        project_dir: &project_dir,
-        id: run_id,
-        record: None,
-    };
-    let cleared = judge(project, subject, Authority::Discard)?;
-    // Held through the removal; its drop copes with the vanished file.
+    // Held through the removal; its drop copes with the vanished file. Declared before the
+    // folder is set aside, so that it is released after the folder has its name back.
     let _land_lock = take_land_lock(&run_dir, run_id)?;
-    // The branch goes first, and its fate is recorded before the folder goes, so a removal
-    // that fails half-way leaves no stale ref in run.json.
-    let mut lines = match load_view(&project_dir, run_id) {
-        Ok(view) => discard_branch(project, &view)?,
+    let view = match load_view(&project_dir, run_id) {
+        Ok(view) if view.live.may_be_live() => {
+            return Err("the run is still live; stop it first".to_owned());
+        }
+        Ok(view) => Some(view),
         Err(RunPick::Unreadable(..)) => {
             refuse_a_starting_run(&project_dir, run_id)?;
-            branch_left_behind(project, run_id)
+            None
         }
         Err(pick) => return Err(pick.detail()),
+    };
+    let run = Run {
+        id: run_id,
+        record: view.as_ref().map(|view| &view.record),
+    };
+    let in_the_way = |why| format!("{why}; nothing was discarded. Try again once it has ended");
+    nobody_works_in(project, run, &run_dir).map_err(in_the_way)?;
+    let subject = Subject::RunDir {
+        project_dir: &project_dir,
+        run,
+    };
+    let nothing = |why: String| format!("{why}; nothing was discarded");
+    let cleared = judge(project, subject, Authority::Discard).map_err(nothing)?;
+    // The branch goes first, and its fate is recorded before the folder goes, so a removal
+    // that fails half-way leaves no stale ref in run.json.
+    let branch = match &view {
+        Some(view) => discard_branch(project, &view.record, &cleared.path()),
+        None => Ok(branch_left_behind(project, run_id)),
+    };
+    let mut lines = match branch {
+        Ok(lines) => lines,
+        Err(why) => return Err(nothing(cleared.keep(why))),
     };
     cleared.remove()?;
     lines.insert(0, format!("discarded {run_id}"));
@@ -1926,48 +1955,47 @@ pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
 }
 
 /// Delete the tracked branch of a run that is discarded, while it still points at the
-/// recorded head, and record what became of it. Returns the lines to print; an error means
-/// nothing was discarded.
-fn discard_branch(project: &Path, view: &OneoffView) -> Result<Vec<String>, String> {
-    if view.live.may_be_live() {
-        return Err("the run is still live; stop it first".to_owned());
-    }
-    let run_id = view.record.run_id.as_str();
-    let Some(head) = view.record.head.as_deref() else {
+/// recorded head, and record in `run_dir` what became of it. Returns the lines to print. An
+/// error means that nothing was deleted.
+fn discard_branch(
+    project: &Path,
+    record: &RunRecord,
+    run_dir: &Path,
+) -> Result<Vec<String>, String> {
+    let run_id = record.run_id.as_str();
+    let Some(head) = record.head.as_deref() else {
         return Ok(branch_left_behind(project, run_id));
     };
-    let found = ref_commit(project, &tracked_ref(run_id))
-        .map_err(|why| format!("{why}; nothing was discarded"))?;
-    let Some(found) = found else {
+    let Some(found) = own_branch(project, run_id)? else {
         return Ok(Vec::new());
     };
-    let subject = Subject::TrackedBranch {
-        run_id,
-        head,
-        landed_in: None,
+    let used = |why| format!("the run's branch {why}");
+    refuse_a_used_branch(project, run_id, None).map_err(used)?;
+    let deleted = if found == head {
+        let subject = Subject::TrackedBranch {
+            run_id,
+            head,
+            landed_in: None,
+        };
+        judge(project, subject, Authority::Discard).and_then(Cleared::remove)
+    } else {
+        Err("it no longer points at the run's head".to_owned())
     };
-    let cleared = judge(project, subject, Authority::Discard)
-        .map_err(|why| format!("the run's branch {why}; nothing was discarded"))?;
-    let mut updated = view.record.clone();
-    let line = match cleared.remove() {
+    let mut updated = record.clone();
+    let line = match deleted {
         Ok(()) => {
             updated.tracked_branch = None;
             updated.tracking_note = Some(NOTE_DELETED_BY_DISCARD.to_owned());
             format!("deleted branch {BRANCH_PREFIX}{run_id}")
         }
         Err(why) => {
-            let why = if found == head {
-                why
-            } else {
-                "it no longer points at the run's head".to_owned()
-            };
             updated.tracking_note = Some(format!("left by discard: {why}"));
             format!("left branch {BRANCH_PREFIX}{run_id}: {why}")
         }
     };
     let mut lines = vec![line];
     lines.extend(write_or_say(
-        &view.run_dir,
+        run_dir,
         &updated,
         "could not record the branch's fate",
     ));
@@ -1977,7 +2005,7 @@ fn discard_branch(project: &Path, view: &OneoffView) -> Result<Vec<String>, Stri
 /// What is said of the branch of a run whose head nobody recorded: it stays.
 fn branch_left_behind(project: &Path, run_id: &str) -> Vec<String> {
     let name = format!("{BRANCH_PREFIX}{run_id}");
-    match ref_commit(project, &tracked_ref(run_id)) {
+    match own_branch(project, run_id) {
         Ok(None) => Vec::new(),
         Ok(Some(_)) => vec![format!(
             "left branch {name}: the run's head is not recorded; delete it in the project with \
@@ -1993,10 +2021,8 @@ fn refuse_a_starting_run(project_dir: &Path, run_id: &str) -> Result<(), String>
     if super::store::live_seen(project_dir, &run_dir) != LockSeen::Free {
         return Err("the run is still live; stop it first".to_owned());
     }
-    let started = run_id
-        .get("oneoff-".len().."oneoff-YYYYMMDD-HHMMSS".len())
-        .and_then(|stamp| chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").ok());
-    let old = started.is_some_and(|at| Utc::now() - at.and_utc() > START_GRACE);
+    let started = super::store::started_at_of(run_id);
+    let old = started.is_some_and(|at| Utc::now() - at > START_GRACE);
     if !old {
         return Err("the run may still be starting; try again in two minutes".to_owned());
     }
@@ -2807,19 +2833,23 @@ mod tests {
                 discard(&project, RUN).unwrap();
             });
             let run_dir = world.dir(RUN);
-            let whole = run_dir.is_dir();
-            if whole {
-                // Not begun: still a listed run with everything in it.
-                assert_eq!(world.record(RUN).head, Some(head), "{killed:?}");
-                assert_eq!(testing::git(&work, &["status", "--porcelain"]), "");
-            }
+            // Not begun: at most set aside, so it is a listed run again after the scan.
+            let whole = run_dir.is_dir() || world.runs.join(format!("{RUN}.aside")).is_dir();
             for _ in 0..2 {
                 let report = crate::oneoff::recycle::recycle_project(&world.project);
                 assert!(report.warnings.len() < 2, "{killed:?}: {report:?}");
             }
             assert_eq!(work.is_dir(), whole, "{killed:?}");
             assert_eq!(run_dir.is_dir(), whole, "{killed:?}");
-            if !whole {
+            if whole {
+                assert_eq!(world.record(RUN).head, Some(head.clone()), "{killed:?}");
+                assert_eq!(testing::git(&work, &["status", "--porcelain"]), "");
+                let deleted = ["write run.json", "mark the run folder as cleared"];
+                let branch = !killed
+                    .as_deref()
+                    .is_some_and(|step| deleted.contains(&step));
+                assert_eq!(world.tracked(RUN), branch.then_some(head), "{killed:?}");
+            } else {
                 assert_eq!(world.tracked(RUN), None, "{killed:?}: the branch is back");
                 let left: Vec<_> = fs::read_dir(&world.runs).unwrap().collect();
                 assert!(left.is_empty(), "{killed:?}: {left:?}");
@@ -2830,9 +2860,11 @@ mod tests {
             }
         }
         for step in [
+            "set the run folder aside",
+            "set the run's branch aside",
             "delete the run's branch",
             "write run.json",
-            "set the run folder aside",
+            "mark the run folder as cleared",
             "delete .git",
             "delete run.json",
         ] {
@@ -2841,6 +2873,37 @@ mod tests {
                 "{step} not reached: {seen:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_discard_that_fails_after_the_branch_went_leaves_no_stale_ref() {
+        use std::os::unix::fs::PermissionsExt;
+        let world = World::new();
+        world.finished_run(RUN);
+        let runs = world.runs.clone();
+        let mode = |dir: &Path, mode| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let lock_up = move |step: &str| {
+            if step == "mark the run folder as cleared" {
+                mode(&runs, 0o500);
+            }
+        };
+        let discarded = stops::during(lock_up, || discard(&world.project, RUN));
+        mode(&world.runs, 0o700);
+        if discarded.is_ok() {
+            return; // a superuser is not stopped by a read-only folder
+        }
+        assert_eq!(world.tracked(RUN), None, "the branch is gone");
+        crate::oneoff::recycle::recycle_project(&world.project);
+        let record = world.record(RUN);
+        assert_eq!(record.tracked_branch, None);
+        assert_eq!(
+            record.tracking_note.as_deref(),
+            Some(NOTE_DELETED_BY_DISCARD)
+        );
+        assert!(discard(&world.project, RUN).is_ok());
+        assert!(!world.dir(RUN).exists());
     }
 
     #[test]

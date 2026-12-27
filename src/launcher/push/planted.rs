@@ -37,7 +37,7 @@ use sha2::{Digest, Sha256};
 use crate::launcher::sandbox::GUARD_RO_REL;
 use crate::text::render_for_terminal;
 
-mod plain;
+pub(crate) mod plain;
 
 use plain::{is_git_directory, Kind};
 

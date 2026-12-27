@@ -365,10 +365,17 @@ calls `launcher::run::launch`.
   after the target ref was read back at the commit.
 - *Removal* (`removal.rs`): the one rule for deleting a run's work. `judge` takes a clone, a run
   folder or a run's branch, and an authority: proof that nothing in it is lost, or the owner's
-  discard. It returns a token that only it can make, and only that token deletes. A deletion starts
-  with one rename, so one that was cut short is recognized and finished by the next scan. The scan
-  (`recycle.rs`), the landings and `discard` all go through it, and `run.json` keeps the reason for
-  a clone that stayed (`kept`).
+  discard. It renames first (`.aside`), then proves, and returns a token that only it can make and
+  that alone deletes, after a second rename (`.removing`). So what is written by the old path in
+  the meantime is never part of what goes. The token gives the name back when it is dropped, and
+  whoever takes the run's land lock next does so after a kill. The scan (`recycle.rs`), the
+  landings and `discard` all go through it, and `run.json` keeps the reason for a clone that
+  stayed (`kept`). `unshown.rs` is the part of the proof for what no listing of git's shows: files
+  in `.git` that are not git's own (one list, shared with the planted-file check:
+  `launcher/push/planted/plain.rs`), files in the directories of submodules, LFS objects, and
+  tracked files whose bytes differ from the commit. `occupants.rs` says whether a scope of the run
+  is active or a process works in a clone (`/proc` on Linux, `lsof` on macOS); an answer that is
+  not whole keeps the clone.
 - *TUI surfaces:* `ui/screens/oneoff.rs` (todo picker, task entry, run list with e / m / p / D /
   x / z / u / d / v / r actions) and `oneoff_viewer.rs` (live stream viewer with a composer). Both
   read only the view cache and dispatch `Action`s; all file and git reads run in `App`.

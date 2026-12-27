@@ -52,6 +52,8 @@ pub mod land;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod launch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod occupants;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod recycle;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod removal;
@@ -61,6 +63,8 @@ mod removal_proof;
 pub mod resolve;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) mod testing;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unshown;
 
 /// The environment variable that names the report directory inside the sandbox.
 pub const REPORT_DIR_ENV: &str = "GSDMM_ONEOFF_REPORT_DIR";
@@ -74,6 +78,12 @@ pub const STREAM_FILE: &str = "stream.jsonl";
 pub const LAUNCH_LOG: &str = "launch.log";
 /// The private clone the agent works in.
 pub const WORK_DIR: &str = "work";
+/// What a name ends with while the clone, run folder or branch it stands for is set aside,
+/// so that it can be proved before it is deleted.
+pub(crate) const ASIDE_SUFFIX: &str = ".aside";
+/// The name a clone has while it is set aside.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const ASIDE_DIR: &str = "work.aside";
 /// The one directory of the run dir the sandbox may write besides the clone.
 pub const REPORT_SUBDIR: &str = "report";
 /// The LEGACY per-project lock of runs made before quick 261103-hx7. It is probed (for
