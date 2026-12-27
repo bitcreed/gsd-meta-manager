@@ -1606,6 +1606,8 @@ pub async fn load_diff_stat(project_path: &Path, hash: &str) -> anyhow::Result<G
     Ok(stat)
 }
 
+#[cfg(all(test, unix))]
+pub(crate) use tests::CommandRepo;
 #[cfg(test)]
 pub(crate) use tests::{git_ok, repo_with_commit};
 

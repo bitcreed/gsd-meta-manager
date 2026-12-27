@@ -808,7 +808,8 @@ fn partial_clone(folder: &Path, filter: &str) -> PathBuf {
     let code = format!(
         r#"{LAYOUT_FUNCTIONS}
         mkdir ../lib; cd ../lib; new; commits
-        mkdir .planning; echo first > .planning/a; git add .planning; git commit -q -m plan
+        mkdir .planning; echo first > .planning/a; echo later > dir/side.txt
+        git add .planning dir; git commit -q -m plan
         echo second > .planning/a; git commit -q -a -m "plan again"
         git config uploadpack.allowFilter true; git config uploadpack.allowAnySHA1InWant true
         cd ../project; git clone -q --filter={filter} "file://$(cd ../lib; pwd)" ."#
@@ -867,6 +868,24 @@ fn a_tree_a_partial_clone_lacks_is_an_error_of_the_filtered_log() {
     assert_ne!(files_below(&objects), before, "plain git fetches it");
     let log = block_on(load_git_log(&project, true, 50)).expect("now it is there");
     assert_eq!(subjects(&log), ["plan again", "plan"]);
+}
+
+#[test]
+fn the_diff_of_a_merge_a_partial_clone_lacks_is_an_error_that_names_the_object() {
+    use gsd_meta_manager::oneoff::land::merge_diff;
+    let name = "the_diff_of_a_merge_a_partial_clone_lacks_is_an_error_that_names_the_object";
+    let Some(folder) = in_an_environment_of_its_own(name) else {
+        return;
+    };
+    let project = partial_clone(&folder, "blob:none");
+    let objects = project.join(".git/objects");
+    // The merge brought this file, and HEAD has another version of it.
+    let merge = git_says(&project, &["rev-parse", "HEAD~2"]);
+    let lacked = git_says(&project, &["rev-parse", "HEAD~2:dir/side.txt"]);
+    let before = files_below(&objects);
+    let error = merge_diff(&project, merge.trim(), &[]).unwrap_err();
+    assert!(error.contains(lacked.trim()), "{error}");
+    assert_eq!(files_below(&objects), before, "nothing was fetched");
 }
 
 #[test]
