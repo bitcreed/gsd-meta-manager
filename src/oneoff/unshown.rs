@@ -415,13 +415,18 @@ mod tests {
         merge(&world.project, RUN, &LandOptions::new(Vec::new())).unwrap()
     }
 
-    /// `leave` puts something into the clone of a finished run, and the landing keeps the
-    /// clone and gives `reason`.
-    fn stays(leave: impl FnOnce(&Path), reason: &str) {
+    /// `leave` puts something into the clone of a finished run once the landing has read the
+    /// clone and is about to set it aside. The landing keeps the clone and gives `reason`.
+    fn stays(leave: fn(&Path), reason: &str) {
         let world = World::new();
         let (work, _) = world.finished_run(RUN);
-        leave(&work);
-        let said = land(&world);
+        let at = work.clone();
+        let hook = move |step: &str| {
+            if step == "set the clone aside" {
+                leave(&at);
+            }
+        };
+        let said = stops::during(hook, || land(&world));
         assert!(work.is_dir(), "gone: {said}");
         assert!(said.contains(reason), "{said}");
     }
@@ -490,6 +495,7 @@ mod tests {
         run(&["update-server-info"]);
         fs::create_dir_all(w.join(".git/unknown/empty")).unwrap();
         assert_eq!(refuse_files_in_git_dirs(&w), Ok(()));
+        fs::remove_dir_all(w.join(".git/unknown")).unwrap();
         // What was amended, stashed and noted is in no branch until git forgets it.
         run(&["update-ref", "-d", "refs/notes/commits"]);
         run(&["reflog", "expire", "--expire=now", "--all"]);
