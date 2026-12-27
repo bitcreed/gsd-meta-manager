@@ -1,14 +1,18 @@
-//! Plan the `gsd-tools config-set` calls that save one Config-tab edit
-//! (quick 261116-kft).
+//! Plan the gsd-tools calls that save one Config-tab edit.
 //!
 //! # Why this exists
 //!
 //! GSD files are read-only for this tool: every change goes through gsd-tools or
-//! a GSD command (AGENTS.md, PROJECT.md, commit cf7a246c). The Config tab used to
-//! write `.planning/config.json` itself, replicating gsd-core's lock. It now
-//! diffs the config before and after the edit and asks gsd-core's own writer,
-//! `config-set <key.path> <value>`, to make each changed leaf. This module is the
-//! pure half of that: no I/O and no process. The caller runs the calls.
+//! a GSD command (AGENTS.md). The Config tab diffs the config before and after the
+//! edit, and gsd-core's own writers make each changed leaf:
+//!
+//! - a project's `.planning/config.json`: one `config-set <key.path> <value>` per
+//!   leaf ([`plan_config_set`]);
+//! - `$GSD_HOME/.gsd/defaults.json`: one `config-save-defaults <JSON patch>` with
+//!   every changed leaf, `null` for a cleared one ([`plan_save_defaults`]).
+//!
+//! This module is the pure half of that: no I/O and no process. The caller runs
+//! the calls.
 //!
 //! # The value parser this replicates (gsd-core 1.21.0)
 //!
@@ -33,14 +37,20 @@
 //! key segment starting with `-` is refused ([`RefusalReason::FlagShaped`],
 //! [`RefusalReason::KeyPath`]).
 //!
+//! None of this applies to a `config-save-defaults` patch: its values keep their
+//! JSON type, and it is one argument that starts with `{`.
+//!
 //! No refusal and no `Debug` output carries a value: a value may be an API key.
+//! A patch never holds one: gsd-core does not keep the search-provider keys as
+//! global defaults, and arguments are readable by other local processes.
 //!
 //! # Atomic keys
 //!
-//! `parallelization` is planned as one whole value (`true`/`false`, the compact
-//! JSON of the object, or `null`), never as `parallelization.<member>` calls:
-//! upstream refuses those, and its boolean write over an object drops the
-//! members (see [`ATOMIC_KEYS`], quick task 261201-89l).
+//! `config-set` gets `parallelization` as one whole value (`true`/`false`, the
+//! compact JSON of the object, or `null`), never as `parallelization.<member>`
+//! calls: upstream refuses those, and its boolean write over an object drops the
+//! members (see [`ATOMIC_KEYS`]). A patch names only the changed member, because
+//! `config-save-defaults` merges it into the stored object.
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -49,11 +59,16 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::config_json::GsdConfig;
+use super::config_secrets::{is_secret_key, redact_json_for_display};
 
 /// The largest integer a JS number holds exactly (2^53).
 const JS_SAFE_INTEGER: f64 = 9_007_199_254_740_992.0;
 
-/// One `gsd-tools` invocation that makes one changed leaf.
+/// The gsd-tools verb that changes `$GSD_HOME/.gsd/defaults.json` (gsd-core 1.26.0).
+pub const SAVE_DEFAULTS: &str = "config-save-defaults";
+
+/// One `gsd-tools` invocation: one changed leaf of a project's config, or every
+/// changed leaf of the global defaults.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ConfigSetCall {
     /// `config-set <key> <arg>`.
@@ -68,24 +83,32 @@ pub enum ConfigSetCall {
     /// `config-set-model-profile <profile>`: gsd-core validates the profile
     /// against its known list and lowercases it.
     ModelProfile { profile: String },
+    /// `config-save-defaults <patch>`: gsd-core merges the nested object into the
+    /// global defaults; a `null` removes its key.
+    SaveDefaults { patch: Value },
 }
 
 impl ConfigSetCall {
-    /// The dotted config path this call changes or asks about.
+    /// The dotted config path this call changes or asks about; the verb for a patch,
+    /// which can change several.
     pub fn key(&self) -> &str {
         match self {
             ConfigSetCall::Set { key, .. }
             | ConfigSetCall::Unset { key }
             | ConfigSetCall::CheckUnset { key } => key,
             ConfigSetCall::ModelProfile { .. } => "model_profile",
+            ConfigSetCall::SaveDefaults { .. } => SAVE_DEFAULTS,
         }
     }
 
-    /// The value this call stores, when it stores one.
+    /// The one value this call stores, if it does. None for a patch, which holds no
+    /// secret to cut out of a message.
     pub fn value(&self) -> Option<&str> {
         match self {
             ConfigSetCall::Set { arg, .. } => Some(arg),
-            ConfigSetCall::Unset { .. } | ConfigSetCall::CheckUnset { .. } => None,
+            ConfigSetCall::Unset { .. }
+            | ConfigSetCall::CheckUnset { .. }
+            | ConfigSetCall::SaveDefaults { .. } => None,
             ConfigSetCall::ModelProfile { profile } => Some(profile),
         }
     }
@@ -106,6 +129,9 @@ impl ConfigSetCall {
             ConfigSetCall::ModelProfile { profile } => {
                 vec!["config-set-model-profile".to_owned(), profile.clone()]
             }
+            ConfigSetCall::SaveDefaults { patch } => {
+                vec![SAVE_DEFAULTS.to_owned(), patch.to_string()]
+            }
         }
     }
 }
@@ -118,6 +144,7 @@ impl std::fmt::Debug for ConfigSetCall {
             ConfigSetCall::Unset { key } => write!(f, "Unset({key})"),
             ConfigSetCall::CheckUnset { key } => write!(f, "CheckUnset({key})"),
             ConfigSetCall::ModelProfile { .. } => f.write_str("ModelProfile(<value>)"),
+            ConfigSetCall::SaveDefaults { .. } => f.write_str("SaveDefaults(<patch>)"),
         }
     }
 }
@@ -141,6 +168,10 @@ pub enum RefusalReason {
     Nul,
     /// gsd-tools would store the value as another JSON type.
     Coerced { stored_as: &'static str },
+    /// The value holds an integer JavaScript cannot represent exactly.
+    Inexact,
+    /// The key holds an API key, which gsd-core does not keep as a global default.
+    NotAGlobalDefault,
 }
 
 impl ConfigSetRefusal {
@@ -148,15 +179,21 @@ impl ConfigSetRefusal {
     pub fn reason_text(&self) -> String {
         match &self.reason {
             RefusalReason::Serialize => "the config could not be serialized".to_owned(),
-            RefusalReason::KeyPath => {
-                "this key path cannot be passed to gsd-tools config-set".to_owned()
-            }
+            RefusalReason::KeyPath => "this key path cannot be passed to gsd-tools".to_owned(),
             RefusalReason::FlagShaped => {
                 "the value starts with '-', which gsd-tools would read as a flag".to_owned()
             }
             RefusalReason::Nul => "the value contains a NUL byte".to_owned(),
             RefusalReason::Coerced { stored_as } => {
                 format!("gsd-tools config-set would store this value as a {stored_as}, not as text")
+            }
+            RefusalReason::Inexact => {
+                "the number is too large for gsd-tools to store exactly".to_owned()
+            }
+            RefusalReason::NotAGlobalDefault => {
+                "GSD does not keep API keys as global defaults; set it in a project, or use \
+                 the <PROVIDER>_API_KEY variable or the file $GSD_HOME/.gsd/<provider>_api_key"
+                    .to_owned()
             }
         }
     }
@@ -257,13 +294,102 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
     }
 }
 
-/// The ordered gsd-tools calls that turn `before` into `after`, or why the edit
+/// One changed leaf: the value it gets, or none when its key goes.
+struct Leaf {
+    path: Vec<String>,
+    value: Option<Value>,
+}
+
+/// Where the diff stops descending into an object.
+struct Whole {
+    /// Always one value.
+    always: &'static [&'static str],
+    /// One value when the key goes.
+    unsetting: &'static [&'static str],
+}
+
+/// The ordered `config-set` calls that turn `before` into `after`, or why the edit
 /// cannot be sent. The first refusal aborts the whole plan: never a partial one.
 pub fn plan_config_set(
     before: &GsdConfig,
     after: &GsdConfig,
 ) -> Result<Vec<ConfigSetCall>, ConfigSetRefusal> {
-    let serialize_refusal = || ConfigSetRefusal {
+    let whole = Whole {
+        always: ATOMIC_KEYS,
+        unsetting: WHOLE_VALUE_KEYS,
+    };
+    changed_leaves(before, after, &whole)?
+        .iter()
+        .map(|leaf| plan_leaf(&leaf.path, leaf.value.as_ref()))
+        .collect()
+}
+
+/// The `config-save-defaults` call that turns the global defaults `before` into
+/// `after`: none when nothing changed, or why the edit cannot be sent.
+pub fn plan_save_defaults(
+    before: &GsdConfig,
+    after: &GsdConfig,
+) -> Result<Vec<ConfigSetCall>, ConfigSetRefusal> {
+    let whole = Whole {
+        always: &[],
+        unsetting: DEFAULTS_WHOLE_VALUE_KEYS,
+    };
+    let leaves = changed_leaves(before, after, &whole)?;
+    let mut patch = serde_json::Map::new();
+    for leaf in &leaves {
+        let key = leaf.path.join(".");
+        let refuse = |reason| ConfigSetRefusal {
+            key: key.clone(),
+            reason,
+        };
+        // gsd-core knows its keys by dotted path, so a dot inside a segment names another.
+        if leaf.path.iter().any(|s| s.is_empty() || s.contains('.')) {
+            return Err(refuse(RefusalReason::KeyPath));
+        }
+        let value = leaf.value.as_ref().unwrap_or(&Value::Null);
+        if is_secret_key(&key) || redact_json_for_display(&key, value) != *value {
+            return Err(refuse(RefusalReason::NotAGlobalDefault));
+        }
+        // Unequal to itself only when it holds a number JavaScript cannot.
+        if !json_equal(value, value) {
+            return Err(refuse(RefusalReason::Inexact));
+        }
+        insert_at(&mut patch, &leaf.path, value.clone());
+    }
+    if patch.is_empty() {
+        return Ok(Vec::new());
+    }
+    let patch = Value::Object(patch);
+    Ok(vec![ConfigSetCall::SaveDefaults { patch }])
+}
+
+/// Put `value` at `path`, making the objects on the way. No leaf of a diff lies below
+/// another one, so nothing is written over.
+fn insert_at(object: &mut serde_json::Map<String, Value>, path: &[String], value: Value) {
+    match path {
+        [] => {}
+        [last] => {
+            object.insert(last.clone(), value);
+        }
+        [first, rest @ ..] => {
+            let inner = object
+                .entry(first.clone())
+                .or_insert_with(|| Value::Object(Default::default()));
+            if let Value::Object(inner) = inner {
+                insert_at(inner, rest, value);
+            }
+        }
+    }
+}
+
+/// Every leaf in which `after` differs from `before`, in the order of the keys, and then
+/// the nulls taken out of the file.
+fn changed_leaves(
+    before: &GsdConfig,
+    after: &GsdConfig,
+    whole: &Whole,
+) -> Result<Vec<Leaf>, ConfigSetRefusal> {
+    let serialize_refusal = |_| ConfigSetRefusal {
         key: String::new(),
         reason: RefusalReason::Serialize,
     };
@@ -271,43 +397,43 @@ pub fn plan_config_set(
         .explicit_nulls
         .iter()
         .filter(|path| !after.explicit_nulls.contains(path));
-    let before = serde_json::to_value(before).map_err(|_| serialize_refusal())?;
-    let after = serde_json::to_value(after).map_err(|_| serialize_refusal())?;
-    let mut calls = Vec::new();
-    let mut path = Vec::new();
-    walk(&mut path, Some(&before), Some(&after), &mut calls)?;
+    let before = serde_json::to_value(before).map_err(serialize_refusal)?;
+    let after = serde_json::to_value(after).map_err(serialize_refusal)?;
+    let mut leaves = Vec::new();
+    walk(
+        &mut Vec::new(),
+        Some(&before),
+        Some(&after),
+        whole,
+        &mut leaves,
+    );
     for null in cleared_nulls {
-        clear_null(null, &after, &mut calls)?;
+        clear_null(null, &after, whole, &mut leaves);
     }
-    Ok(calls)
+    Ok(leaves)
 }
 
-/// Add the call that takes the `null` at the dotted path `null` out of the file, unless a
-/// call in `out` already writes there or the key has a value now.
-fn clear_null(
-    null: &str,
-    after: &Value,
-    out: &mut Vec<ConfigSetCall>,
-) -> Result<(), ConfigSetRefusal> {
-    let whole = ATOMIC_KEYS
+/// Add the leaf that takes the `null` at the dotted path `null` out of the file, unless a
+/// leaf in `out` already writes there or the key has a value now.
+fn clear_null(null: &str, after: &Value, whole: &Whole, out: &mut Vec<Leaf>) {
+    let atomic = whole
+        .always
         .iter()
         .find(|key| null.split('.').next() == Some(**key));
-    let key = whole.copied().unwrap_or(null);
-    if out.iter().any(|call| call.key() == key) {
-        return Ok(());
-    }
+    let key = atomic.copied().unwrap_or(null);
     let path: Vec<String> = key.split('.').map(str::to_owned).collect();
-    let value = present(path.iter().try_fold(after, |at, name| at.get(name)));
-    match whole {
-        // Written without its null member, and not at all when nothing else is in it.
-        Some(_) => {
-            let members = value.filter(|v| !v.as_object().is_some_and(serde_json::Map::is_empty));
-            out.push(plan_leaf(&path, members)?);
-        }
-        None if value.is_none() => out.push(plan_leaf(&path, None)?),
-        None => {}
+    if out.iter().any(|leaf| path.starts_with(&leaf.path)) {
+        return;
     }
-    Ok(())
+    let value = present(path.iter().try_fold(after, |at, name| at.get(name)));
+    if atomic.is_some() {
+        // Written without its null member, and not at all when nothing else is in it.
+        let members = value.filter(|v| !v.as_object().is_some_and(serde_json::Map::is_empty));
+        let value = members.cloned();
+        out.push(Leaf { path, value });
+    } else if value.is_none() {
+        out.push(Leaf { path, value: None });
+    }
 }
 
 /// To the walk, `null` and absent are the same; [`clear_null`] tells them apart.
@@ -338,6 +464,20 @@ const WHOLE_VALUE_KEYS: &[&str] = &[
     "workflow.security_block_on",
 ];
 
+/// [`WHOLE_VALUE_KEYS`] of `config-save-defaults`, which also removes `parallelization` as
+/// one key.
+const DEFAULTS_WHOLE_VALUE_KEYS: &[&str] = &[
+    "git.protected_branches",
+    "hooks.secret_read_exempt",
+    "parallelization",
+    "planning.sub_repos",
+    "review.default_reviewers",
+    "review.max_prompt_tokens_per_reviewer",
+    "workflow.code_review_depth_overrides",
+    "workflow.security_asvs_level",
+    "workflow.security_block_on",
+];
+
 /// gsd-core refuses the bare key and accepts `agent_skills.<type>`, one level deep.
 const SKILLS_KEY: &str = "agent_skills";
 
@@ -345,8 +485,9 @@ fn walk(
     path: &mut Vec<String>,
     before: Option<&Value>,
     after: Option<&Value>,
-    out: &mut Vec<ConfigSetCall>,
-) -> Result<(), ConfigSetRefusal> {
+    whole: &Whole,
+    out: &mut Vec<Leaf>,
+) {
     let before = present(before);
     let after = present(after);
     let (b_obj, a_obj) = (
@@ -358,17 +499,17 @@ fn walk(
         // Every type, one a `null` stands for included. An empty map stays: gsd-core reads
         // it like an absent key.
         for name in types.keys().collect::<BTreeSet<_>>() {
+            let mut path = path.clone();
             path.push(name.clone());
-            let key = checked_key(path);
-            path.pop();
-            out.push(ConfigSetCall::Unset { key: key? });
+            out.push(Leaf { path, value: None });
         }
-        return Ok(());
+        return;
     }
-    let atomic = path.len() == 1 && ATOMIC_KEYS.contains(&path[0].as_str())
-        || unsetting && WHOLE_VALUE_KEYS.contains(&path.join(".").as_str());
+    let key = path.join(".");
+    let atomic = path.len() == 1 && whole.always.contains(&key.as_str())
+        || unsetting && whole.unsetting.contains(&key.as_str());
     let recurse = match (before, after) {
-        (None, None) => return Ok(()),
+        (None, None) => return,
         (Some(_), Some(_)) => b_obj.is_some() && a_obj.is_some(),
         (Some(_), None) => b_obj.is_some_and(|o| !o.is_empty()),
         (None, Some(_)) => a_obj.is_some(),
@@ -381,24 +522,26 @@ fn walk(
             .collect();
         for k in keys {
             path.push(k.clone());
-            let r = walk(
+            walk(
                 path,
                 b_obj.and_then(|o| o.get(k)),
                 a_obj.and_then(|o| o.get(k)),
+                whole,
                 out,
             );
             path.pop();
-            r?;
         }
-        return Ok(());
+        return;
     }
     if let (Some(b), Some(a)) = (before, after) {
         if json_equal(b, a) {
-            return Ok(());
+            return;
         }
     }
-    out.push(plan_leaf(path, after)?);
-    Ok(())
+    out.push(Leaf {
+        path: path.clone(),
+        value: after.cloned(),
+    });
 }
 
 /// The one call that sets `key` (a dotted path) to `value`, or unsets it when there is
@@ -663,6 +806,195 @@ mod tests {
             args(&plan_config_set(&after, &changed).unwrap()),
             vec![sv(&["config-set-model-profile", "budget"])]
         );
+    }
+
+    /// The patch of one edit of the global defaults `text`, or none.
+    fn patch_of(text: &str, edit: impl FnOnce(&mut GsdConfig)) -> Option<Value> {
+        let before = parse_gsd_config(text).unwrap();
+        let mut after = before.clone();
+        edit(&mut after);
+        let calls = plan_save_defaults(&before, &after).unwrap();
+        assert!(calls.len() <= 1, "{calls:?}");
+        let call = calls.first()?;
+        assert_eq!((call.key(), call.value()), (SAVE_DEFAULTS, None));
+        let args = call.args();
+        assert_eq!((args.len(), args[0].as_str()), (2, SAVE_DEFAULTS));
+        Some(serde_json::from_str(&args[1]).expect("the argument is JSON"))
+    }
+
+    fn defaults_refusal(text: &str, edit: impl FnOnce(&mut GsdConfig)) -> ConfigSetRefusal {
+        let before = parse_gsd_config(text).unwrap();
+        let mut after = before.clone();
+        edit(&mut after);
+        plan_save_defaults(&before, &after).unwrap_err()
+    }
+
+    #[test]
+    fn a_defaults_patch_holds_only_what_changed() {
+        let text = r#"{"mode":"yolo","commit_docs":true,"brand_new":{"a":1},
+            "workflow":{"research":true,"verifier":true}}"#;
+        assert_eq!(patch_of(text, |_| ()), None);
+        assert_eq!(
+            patch_of(text, |c| c.commit_docs = Some(false)),
+            Some(json!({"commit_docs": false}))
+        );
+        assert_eq!(
+            patch_of(text, |c| c.workflow.as_mut().unwrap().research = None),
+            Some(json!({"workflow": {"research": null}}))
+        );
+        assert_eq!(
+            patch_of(text, |c| {
+                c.commit_docs = None;
+                c.workflow.as_mut().unwrap().plan_check = Some(false);
+            }),
+            Some(json!({"commit_docs": null, "workflow": {"plan_check": false}}))
+        );
+        // A section that goes gives its leaves, not one null for all of it.
+        assert_eq!(
+            patch_of(text, |c| c.workflow = None),
+            Some(json!({"workflow": {"research": null, "verifier": null}}))
+        );
+        assert_eq!(
+            patch_of(r#"{"workflow":{"research":null}}"#, |c| c
+                .explicit_nulls
+                .clear()),
+            Some(json!({"workflow": {"research": null}}))
+        );
+    }
+
+    #[test]
+    fn a_defaults_patch_keeps_the_json_type_of_a_value() {
+        for text in ["12", "true", "-x", "--cwd", "null", "[1]", "a\0b"] {
+            assert_eq!(
+                patch_of("{}", |c| c.response_language = Some(text.into())),
+                Some(json!({ "response_language": text }))
+            );
+        }
+        assert_eq!(
+            patch_of("{}", |c| c.context_window = Some(400_000)),
+            Some(json!({"context_window": 400_000}))
+        );
+        let refusal = defaults_refusal("{}", |c| {
+            c.git.get_or_insert_with(Default::default).commit_timeout_ms =
+                Some(9_007_199_254_740_993_u64.into())
+        });
+        assert_eq!(refusal.key, "git.commit_timeout_ms");
+        assert_eq!(refusal.reason, RefusalReason::Inexact);
+    }
+
+    #[test]
+    fn a_defaults_patch_names_the_changed_parallelization_member() {
+        let object = r#"{"parallelization":{"enabled":true,"plan_level":true}}"#;
+        assert_eq!(
+            patch_of(object, |c| assert!(
+                c.set_parallelization_enabled(Some(false))
+            )),
+            Some(json!({"parallelization": {"enabled": false}}))
+        );
+        assert_eq!(
+            patch_of(r#"{"parallelization":false}"#, |c| {
+                c.parallelization_block_mut().unwrap().task_level = Some(true)
+            }),
+            Some(json!({"parallelization": {"enabled": false, "task_level": true}}))
+        );
+        assert_eq!(
+            patch_of(object, |c| c.parallelization = None),
+            Some(json!({"parallelization": null}))
+        );
+        // The null of a member, alone and beside the whole key.
+        let null = r#"{"parallelization":{"enabled":null,"plan_level":true}}"#;
+        assert_eq!(
+            patch_of(null, |c| c.explicit_nulls.clear()),
+            Some(json!({"parallelization": {"enabled": null}}))
+        );
+        assert_eq!(
+            patch_of(null, |c| {
+                c.explicit_nulls.clear();
+                c.parallelization = None;
+            }),
+            Some(json!({"parallelization": null}))
+        );
+    }
+
+    #[test]
+    fn a_defaults_patch_clears_a_map_the_way_gsd_core_takes_it() {
+        assert_eq!(
+            patch_of(
+                r#"{"agent_skills":{"gsd-planner":["skills/x"],"-x":[],"gone":null}}"#,
+                |c| c.agent_skills = None
+            ),
+            Some(json!({"agent_skills": {"gsd-planner": null, "-x": null, "gone": null}}))
+        );
+        assert_eq!(
+            patch_of(
+                r#"{"review":{"reviewer_instances":{"a":{"cli":"codex"},"b":{"cli":"x","model":"y"}}}}"#,
+                |c| c.review.as_mut().unwrap().reviewer_instances = None
+            ),
+            Some(json!({"review": {"reviewer_instances": {
+                "a": {"cli": null}, "b": {"cli": null, "model": null}
+            }}}))
+        );
+        assert_eq!(
+            patch_of(
+                r#"{"review":{"max_prompt_tokens_per_reviewer":{"claude":1,"nope":2}}}"#,
+                |c| c.review = None
+            ),
+            Some(json!({"review": {"max_prompt_tokens_per_reviewer": null}}))
+        );
+    }
+
+    #[test]
+    fn a_defaults_patch_never_carries_an_api_key() {
+        use crate::state_reader::config_secrets::SECRET_CONFIG_KEYS;
+        let secret = "sk-very-secret";
+        for key in SECRET_CONFIG_KEYS {
+            let stored = json!({ *key: secret }).to_string();
+            let nulled = json!({ *key: null }).to_string();
+            let with_key = |c: &mut GsdConfig| *c = parse_gsd_config(&stored).unwrap();
+            let without = |c: &mut GsdConfig| *c = parse_gsd_config("{}").unwrap();
+            for refusal in [
+                defaults_refusal("{}", with_key),
+                defaults_refusal(&stored, without),
+                defaults_refusal(&nulled, |c| c.explicit_nulls.clear()),
+            ] {
+                assert_eq!(refusal.key, *key);
+                assert_eq!(refusal.reason, RefusalReason::NotAGlobalDefault);
+                let shown = format!("{refusal:?} {}", refusal.reason_text());
+                assert!(!shown.contains(secret), "{shown}");
+                assert!(shown.contains("_API_KEY"), "{shown}");
+            }
+        }
+        // By name, by the first segment, and inside a value that is sent whole.
+        for (before, after) in [
+            ("{}", r#"{"client_secret":"x"}"#),
+            ("{}", r#"{"jina":{"0":"x"}}"#),
+            (r#"{"extra":1}"#, r#"{"extra":{"api_key":"x"}}"#),
+        ] {
+            let (before, after): (Value, Value) = (
+                serde_json::from_str(before).unwrap(),
+                serde_json::from_str(after).unwrap(),
+            );
+            let config = |value: &Value| GsdConfig {
+                extra: value.as_object().unwrap().clone(),
+                ..Default::default()
+            };
+            let refusal = plan_save_defaults(&config(&before), &config(&after)).unwrap_err();
+            assert_eq!(refusal.reason, RefusalReason::NotAGlobalDefault, "{after}");
+        }
+        let call = ConfigSetCall::SaveDefaults {
+            patch: json!({"response_language": "hidden"}),
+        };
+        assert!(!format!("{call:?}").contains("hidden"));
+    }
+
+    #[test]
+    fn a_defaults_patch_refuses_a_segment_with_a_dot() {
+        for bad in ["a.b", ""] {
+            let refusal = defaults_refusal("{}", |c| {
+                c.extra.insert(bad.to_owned(), json!("v"));
+            });
+            assert_eq!(refusal.reason, RefusalReason::KeyPath, "{bad:?}");
+        }
     }
 
     #[test]

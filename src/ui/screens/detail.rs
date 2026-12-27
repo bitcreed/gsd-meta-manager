@@ -12823,7 +12823,7 @@ fn build_defaults_entries(
     // command, and never edit one of these from memory.
     let (v, k) = opt_bool(pwf.and_then(|w| w.context_coverage_gate));
     push(cat, "workflow.context_coverage_gate", v, k, false, ConfigHelp::new(
-        "Requires each recorded decision to be traceable into a plan and then into built work; off skips both gates silently.",
+        "Requires each recorded decision to be traceable into a plan and then built work; off skips both gates and discuss-phase's decision-format check.",
     ).since("v1.01.0"));
     let (v, k) = opt_bool(pwf.and_then(|w| w.context_drift_precheck));
     push(cat, "workflow.context_drift_precheck", v, k, false, ConfigHelp::new(
@@ -13018,6 +13018,17 @@ fn build_defaults_entries(
     push(cat, "workflow.test_gate_timeout", v, k, false, ConfigHelp::new(
         "Seconds the regression test gate may run before it aborts; the default is 600, and watch mode trips it.",
     ));
+    let (v, k) = opt_enum(
+        pwf.and_then(|w| w.post_merge_gate.as_deref()),
+        &["always", "on_merge"],
+    );
+    push(cat, "workflow.post_merge_gate", v, k, false, ConfigHelp::with_choices(
+        "When execute-phase runs the build and test gate after a wave; a gate it skips prints one line that names the reason.",
+        &[
+            ("always", "after every wave, the default"),
+            ("on_merge", "not when worktrees are off and the wave merged nothing"),
+        ],
+    ).since("v1.26.0"));
     let (v, k) = opt_str(pwf.and_then(|w| w.code_review_command.as_deref()));
     push(cat, "workflow.code_review_command", v, k, false, ConfigHelp::new(
         "External review command fed the diff on stdin; it must print JSON with a verdict of APPROVED or REVISE.",
@@ -13242,6 +13253,10 @@ fn build_defaults_entries(
     push(cat, "serply_search", v, k, false, ConfigHelp::new(
         "Serply web-search API key for research (hidden), or true/false to override detecting SERPLY_API_KEY / $GSD_HOME/.gsd/serply_api_key; x unsets.",
     ).since("v1.24.0"));
+    let (v, k) = opt_secret(config.keenable_search.as_ref());
+    push(cat, "keenable_search", v, k, false, ConfigHelp::new(
+        "Keenable web-search API key for research (hidden), or true/false to override detecting KEENABLE_API_KEY / $GSD_HOME/.gsd/keenable_api_key; x unsets.",
+    ).since("v1.26.0"));
     // gsd-core v1.25.0 (#7005, 455f1a639, quick task 261212-fpx, I-fpx-2): a
     // keyless provider toggle, NOT a secret slot (WebRouter needs no API key).
     let (v, k) = opt_bool(config.webrouter_search);
@@ -14263,6 +14278,7 @@ fn builtin_default_for_key(key: &str) -> Option<&'static str> {
         "workflow.security_asvs_level" => "1",
         "context_window" => "200000",
         "workflow.context_guard_mode" => "warn",
+        "workflow.post_merge_gate" => "always",
         "plan_review.source_grounding_authority" => "grep",
         "code_review_depth" | "granularity" => "standard",
         "workflow.security_block_on" => "high",
@@ -14805,6 +14821,28 @@ fn apply_global_layer(
     }
 }
 
+/// The help of a search-provider row in the Global view. Static, so nothing out of a
+/// config file reaches a [`ConfigHelp`].
+const GLOBAL_SEARCH_KEY_HELP: &str =
+    "GSD keeps no API keys as global defaults: set it in a project (g), as <PROVIDER>_API_KEY or in $GSD_HOME/.gsd/<provider>_api_key.";
+
+/// gsd-core's writer of the global defaults neither sets nor clears the search-provider
+/// keys, so their rows only show what the file holds.
+fn lock_search_rows(entries: &mut [ConfigEntry]) {
+    for entry in entries.iter_mut() {
+        if is_search_row(entry) {
+            entry.kind = ConfigValueKind::ReadOnly;
+            entry.help.summary = GLOBAL_SEARCH_KEY_HELP;
+        }
+    }
+}
+
+/// Is this the typed row of a search provider's API key?
+fn is_search_row(entry: &ConfigEntry) -> bool {
+    entry.category != PASSTHROUGH_CATEGORY
+        && crate::state_reader::config_secrets::SECRET_CONFIG_KEYS.contains(&entry.key.as_ref())
+}
+
 /// Build defaults entries respecting the cache's edit target.
 ///
 /// When target=Project: the project config; an unset row whose path gsd-core
@@ -14819,7 +14857,7 @@ fn apply_global_layer(
 /// with or without a global file (I-89j-5). Finally a project `commit_docs`
 /// that resolves `null` clears the built-in default of both unset rows
 /// ([`apply_project_commit_docs_null`]). When target=Global: defaults_user_config is primary
-/// with no fallback.
+/// with no fallback, and the search-provider rows are read-only ([`lock_search_rows`]).
 fn entries_for_cache(cache: &super::ProjectViewCache) -> Vec<ConfigEntry> {
     use super::DefaultsEditTarget;
     let primary = match cache.defaults_edit_target {
@@ -14846,6 +14884,8 @@ fn entries_for_cache(cache: &super::ProjectViewCache) -> Vec<ConfigEntry> {
             // command rows' scope still follow the project alone (I-fpx-4/5).
             apply_autopause_layers(&mut entries, project, cache.defaults_user_config.as_ref());
         }
+    } else {
+        lock_search_rows(&mut entries);
     }
     entries
 }
@@ -15257,6 +15297,7 @@ enum PersistOutcome {
     /// The edit was applied (and written, when the scope has a file).
     Applied,
     /// gsd-tools reported success, but the file could not be read back.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     Unverified,
     /// The key was not recognised or the edit changed nothing; nothing written.
     NotApplied,
@@ -15344,9 +15385,9 @@ fn persist_active_config(
         let path = config_write_path(target, project_path.as_deref(), user_path.as_deref());
         let (outcome, fresh, status) = match (path, project_path) {
             (Some(_), Some(root)) if target == super::DefaultsEditTarget::Project => {
-                save_to_project(&root, &active, mutate)
+                save_project_config(&root, &active, mutate)
             }
-            (Some(path), _) => save_to_defaults(&path, &active, mutate),
+            (Some(path), root) => save_global_config(&path, root.as_deref(), &active, mutate),
             (None, _) if mutate(&mut active) => (PersistOutcome::Applied, Some(active), None),
             (None, _) => (PersistOutcome::NotApplied, None, None),
         };
@@ -15385,52 +15426,6 @@ type Saved = (
     Option<String>,
 );
 
-/// The project's config is changed by the user's own gsd-tools (`config-set`), never
-/// written here.
-fn save_to_project(
-    root: &std::path::Path,
-    active: &crate::state_reader::config_json::GsdConfig,
-    mutate: impl FnOnce(&mut crate::state_reader::config_json::GsdConfig) -> bool,
-) -> Saved {
-    match save_project_config(root, active, mutate) {
-        ProjectSave::Saved { fresh, changed } => {
-            let label = if changed {
-                "Config saved"
-            } else {
-                "Config unchanged"
-            };
-            let outcome = if changed && fresh.is_none() {
-                PersistOutcome::Unverified
-            } else {
-                PersistOutcome::Applied
-            };
-            (outcome, fresh, Some(label.to_string()))
-        }
-        ProjectSave::NotApplied => (PersistOutcome::NotApplied, None, None),
-        ProjectSave::Failed { status, fresh } => (PersistOutcome::Failed, fresh, Some(status)),
-    }
-}
-
-/// gsd-core has no writer for `defaults.json`, so the edit is applied to a FRESH read
-/// inside the installer lock and written atomically
-/// ([`crate::state_reader::config_write`], 261116-kft D-02).
-fn save_to_defaults(
-    path: &std::path::Path,
-    active: &crate::state_reader::config_json::GsdConfig,
-    mutate: impl FnOnce(&mut crate::state_reader::config_json::GsdConfig) -> bool,
-) -> Saved {
-    use crate::state_reader::config_write::{update_global_defaults, LockPolicy};
-    match update_global_defaults(path, LockPolicy::tui(), active, mutate) {
-        Ok(Some(fresh)) => (
-            PersistOutcome::Applied,
-            Some(fresh),
-            Some("Defaults saved".to_string()),
-        ),
-        Ok(None) => (PersistOutcome::NotApplied, None, None),
-        Err(err) => (PersistOutcome::Failed, None, Some(err.status_text())),
-    }
-}
-
 /// Let `set` change the configs behind the Config tab. Rows can come and go with them, so
 /// the cursor and an editor that was opened meanwhile stay on their key; an editor whose
 /// key is gone closes.
@@ -15456,158 +15451,262 @@ pub(super) fn adopt_config(
     snap_defaults_selection(cache);
 }
 
-/// The whole-edit budget for a project save's gsd-tools children (D-07,
-/// [INFERRED I-kft-3]): one `config-set` takes about 150 ms (node startup).
+/// How long the gsd-tools children of one edit may take together: one takes about 150 ms.
+/// `config-save-defaults` would wait up to 30 s for its lock, but quitting waits for a
+/// save under way.
 const CONFIG_SET_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// What [`save_project_config`] did. Off Linux/macOS only `Failed` is built.
+/// A config file of GSD, and how the user's own gsd-tools is run to change it. It is never
+/// written here.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
-enum ProjectSave {
-    /// Every planned call succeeded (or there was none: `changed` is false).
-    /// `fresh` is the config re-read from disk, when it parsed.
-    Saved {
-        fresh: Option<crate::state_reader::config_json::GsdConfig>,
-        changed: bool,
-    },
-    /// The edit closure changed nothing it recognised; nothing ran.
-    NotApplied,
-    /// Refused or failed; `status` is the status line, `fresh` the config on
-    /// disk afterwards when it parsed.
-    Failed {
-        status: String,
-        fresh: Option<crate::state_reader::config_json::GsdConfig>,
-    },
+struct ConfigFile {
+    /// What the status line calls it.
+    label: &'static str,
+    path: std::path::PathBuf,
+    /// The folder gsd-tools runs in; the project itself for a project's config.
+    cwd: std::path::PathBuf,
+    /// The `GSD_HOME` of the child, for the global defaults only.
+    gsd_home: Option<String>,
+    plan: fn(
+        &crate::state_reader::config_json::GsdConfig,
+        &crate::state_reader::config_json::GsdConfig,
+    ) -> Result<
+        Vec<crate::state_reader::config_set::ConfigSetCall>,
+        crate::state_reader::config_set::ConfigSetRefusal,
+    >,
 }
 
-/// Save one project-scope Config-tab edit through gsd-tools (quick 261116-kft), within
-/// [`CONFIG_SET_BUDGET`].
+impl ConfigFile {
+    fn of_project(root: &std::path::Path) -> Self {
+        Self {
+            label: "Config",
+            path: root.join(".planning").join("config.json"),
+            cwd: root.to_path_buf(),
+            gsd_home: None,
+            plan: crate::state_reader::config_set::plan_config_set,
+        }
+    }
+
+    /// The global defaults at `path`, the file the tab loaded. The child gets that file's
+    /// home as `GSD_HOME`, so that neither a project nor a changed environment can send the
+    /// save elsewhere, and runs there; in the project only while there is no such folder.
+    fn of_defaults(
+        path: &std::path::Path,
+        project: Option<&std::path::Path>,
+    ) -> Result<Self, &'static str> {
+        const NO_HOME: &str = "the path of the defaults file is unusable";
+        let path = std::path::absolute(path).map_err(|_| NO_HOME)?;
+        let home = path
+            .ends_with(".gsd/defaults.json")
+            .then(|| path.ancestors().nth(2))
+            .flatten()
+            .ok_or(NO_HOME)?
+            .to_path_buf();
+        let gsd_home = home.to_str().ok_or("the GSD home is not a UTF-8 path")?;
+        let gsd_home = Some(gsd_home.to_string());
+        let cwd = if home.is_dir() {
+            home
+        } else {
+            project.unwrap_or(std::path::Path::new("/")).to_path_buf()
+        };
+        Ok(Self {
+            label: DEFAULTS_LABEL,
+            path,
+            cwd,
+            gsd_home,
+            plan: crate::state_reader::config_set::plan_save_defaults,
+        })
+    }
+}
+
+const DEFAULTS_LABEL: &str = "Defaults";
+
+fn not_saved(
+    label: &str,
+    reason: &str,
+    fresh: Option<crate::state_reader::config_json::GsdConfig>,
+) -> Saved {
+    let status = format!("{label} NOT saved: {reason}");
+    (PersistOutcome::Failed, fresh, Some(status))
+}
+
+/// Save one edit of the config of the project at `root`.
 fn save_project_config(
     root: &std::path::Path,
     cached: &crate::state_reader::config_json::GsdConfig,
     mutate: impl FnOnce(&mut crate::state_reader::config_json::GsdConfig) -> bool,
-) -> ProjectSave {
-    save_project_config_within(root, cached, CONFIG_SET_BUDGET, mutate)
+) -> Saved {
+    let file = ConfigFile::of_project(root);
+    save_config_file(&file, cached, CONFIG_SET_BUDGET, mutate)
 }
 
-/// Off Linux/macOS the bounded runner does not exist: refuse before any I/O.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn save_project_config_within(
-    _root: &std::path::Path,
-    _cached: &crate::state_reader::config_json::GsdConfig,
-    _budget: std::time::Duration,
-    _mutate: impl FnOnce(&mut crate::state_reader::config_json::GsdConfig) -> bool,
-) -> ProjectSave {
-    ProjectSave::Failed {
-        status: "Config NOT saved: running gsd-tools is not supported on this platform".to_string(),
-        fresh: None,
+/// Save one edit of the global defaults at `path`, made in the tab of `project`.
+fn save_global_config(
+    path: &std::path::Path,
+    project: Option<&std::path::Path>,
+    cached: &crate::state_reader::config_json::GsdConfig,
+    mutate: impl FnOnce(&mut crate::state_reader::config_json::GsdConfig) -> bool,
+) -> Saved {
+    match ConfigFile::of_defaults(path, project) {
+        Ok(file) => save_config_file(&file, cached, CONFIG_SET_BUDGET, mutate),
+        Err(reason) => not_saved(DEFAULTS_LABEL, reason, None),
     }
 }
 
-/// Read and parse `<root>/.planning/config.json` with the bounded reader.
-/// `Ok(None)` when the file is absent; `Err` carries the refusal status.
+/// Off Linux and macOS the bounded runner does not exist: refuse before any I/O.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn save_config_file(
+    file: &ConfigFile,
+    _cached: &crate::state_reader::config_json::GsdConfig,
+    _budget: std::time::Duration,
+    _mutate: impl FnOnce(&mut crate::state_reader::config_json::GsdConfig) -> bool,
+) -> Saved {
+    let reason = "running gsd-tools is not supported on this platform";
+    not_saved(file.label, reason, None)
+}
+
+/// Read and parse a config file with the bounded reader. `Ok(None)` when the file is
+/// absent; `Err` says why it cannot be used.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn read_project_config(
+pub(crate) fn read_config_file(
     path: &std::path::Path,
 ) -> Result<Option<crate::state_reader::config_json::GsdConfig>, String> {
-    use crate::state_reader::config_json::parse_gsd_config;
-    use crate::state_reader::config_write::{read_bounded, CONFIG_READ_CAP};
-    const UNPARSEABLE: &str =
-        "Config NOT saved: the file on disk no longer parses — press r to reload";
-    match read_bounded(path, CONFIG_READ_CAP, true) {
+    use crate::state_reader::config_json::{parse_gsd_config, read_bounded, CONFIG_READ_CAP};
+    match read_bounded(path, CONFIG_READ_CAP) {
         Ok(bytes) => String::from_utf8(bytes)
             .ok()
             .and_then(|text| parse_gsd_config(&text))
             .map(Some)
-            .ok_or_else(|| UNPARSEABLE.to_string()),
+            .ok_or_else(|| "the file on disk no longer parses — press r to reload".to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("Config NOT saved: {}", e.kind())),
+        Err(e) => Err(e.kind().to_string()),
     }
 }
 
 /// The reason a gsd-tools child gave: its last stderr line, else its first
-/// stdout line. A secret value is replaced by `<redacted>` BEFORE the cap and
-/// the escape (D-06: gsd-core echoes some keys in plaintext).
+/// stdout line. The folder `home` is cut from the paths in it, and a secret value is
+/// replaced by `<redacted>`, BEFORE the cap and the escape: a gsd-core before 1.26.0
+/// prints some keys in clear.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn gsd_tools_reason(stderr_line: &str, stdout: &[u8], secret: Option<&str>) -> String {
+fn gsd_tools_reason(
+    stderr_line: &str,
+    stdout: &[u8],
+    secret: Option<&str>,
+    home: Option<&str>,
+) -> String {
     const REASON_CAP: usize = 120;
     let stdout = String::from_utf8_lossy(stdout);
     let raw = Some(stderr_line.trim())
         .filter(|l| !l.is_empty())
         .or_else(|| stdout.lines().map(str::trim).find(|l| !l.is_empty()))
         .unwrap_or("gsd-tools failed without a message");
-    let redacted = match secret {
-        Some(value) if !value.is_empty() => raw.replace(value, "<redacted>"),
-        _ => raw.to_string(),
-    };
-    let capped: String = redacted.chars().take(REASON_CAP).collect();
+    let mut reason = raw.to_string();
+    if let Some(value) = secret.filter(|value| !value.is_empty()) {
+        reason = reason.replace(value, "<redacted>");
+    }
+    let home = home.map(|home| home.trim_end_matches('/'));
+    if let Some(home) = home.filter(|home| !home.is_empty()) {
+        reason = reason.replace(&format!("{home}/"), "");
+    }
+    let capped: String = reason.chars().take(REASON_CAP).collect();
     shown(&capped)
 }
 
+/// Did `config-save-defaults` save every key of the patch? It exits 0 also when it left
+/// some out. `Err` says why the save does not count.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn save_project_config_within(
-    root: &std::path::Path,
+fn check_saved_defaults(stdout: &[u8]) -> Result<(), String> {
+    let answer: serde_json::Value = serde_json::from_slice(stdout).unwrap_or_default();
+    let skipped = answer["skipped"].as_array();
+    let Some(skipped) = skipped.filter(|_| answer["saved"] == true) else {
+        return Err(
+            "gsd-tools gave an answer this build cannot read; nothing is confirmed — press r to reload"
+                .to_string(),
+        );
+    };
+    if skipped.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<_> = skipped
+        .iter()
+        .map(|key| key.as_str().unwrap_or("?"))
+        .collect();
+    let keys: String = keys.join(", ").chars().take(80).collect();
+    Err(format!("GSD keeps no global default for {}", shown(&keys)))
+}
+
+/// What a `config-save-defaults` that exited with an error says when the file was written
+/// all the same.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn saved_but(stderr_line: &str) -> Option<&str> {
+    let rest = stderr_line.trim().strip_prefix("Error: Saved ")?;
+    Some(rest.split_once(", but: ")?.1)
+}
+
+/// Apply one edit to a fresh read of `file` and let gsd-tools make the changes, all within
+/// `budget`. The config of a file that is absent is `cached`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn save_config_file(
+    file: &ConfigFile,
     cached: &crate::state_reader::config_json::GsdConfig,
     budget: std::time::Duration,
     mutate: impl FnOnce(&mut crate::state_reader::config_json::GsdConfig) -> bool,
-) -> ProjectSave {
-    use crate::state_reader::config_set::plan_config_set;
-    let fail = |status: String, fresh| ProjectSave::Failed { status, fresh };
-    if owner_actions::active_workstream_is_set(root) {
-        return fail(
-            "Config NOT saved: an active workstream is set (.planning/active-workstream), so gsd-tools would write that workstream's config, not this one"
-                .to_string(),
-            None,
-        );
+) -> Saved {
+    let label = file.label;
+    if file.gsd_home.is_none() && owner_actions::active_workstream_is_set(&file.cwd) {
+        let reason = "an active workstream is set (.planning/active-workstream), so gsd-tools would write that workstream's config, not this one";
+        return not_saved(label, reason, None);
     }
-    let path = root.join(".planning").join("config.json");
-    let (base, from_disk) = match read_project_config(&path) {
+    let (base, from_disk) = match read_config_file(&file.path) {
         Ok(Some(c)) => (c, true),
         Ok(None) => (cached.clone(), false),
-        Err(status) => return fail(status, None),
+        Err(reason) => return not_saved(label, &reason, None),
     };
     let disk = || from_disk.then(|| base.clone());
     let mut edited = base.clone();
     if !mutate(&mut edited) {
-        return ProjectSave::NotApplied;
+        return (PersistOutcome::NotApplied, None, None);
     }
-    let plan = match plan_config_set(&base, &edited) {
+    let plan = match (file.plan)(&base, &edited) {
         Ok(plan) => plan,
         Err(refusal) => {
-            return fail(
-                format!(
-                    "Config NOT saved: {}: {}",
-                    shown(&refusal.key),
-                    refusal.reason_text()
-                ),
-                disk(),
-            )
+            let reason = format!("{}: {}", shown(&refusal.key), refusal.reason_text());
+            return not_saved(label, &reason, disk());
         }
     };
     if plan.is_empty() {
-        return ProjectSave::Saved {
-            fresh: disk(),
-            changed: false,
-        };
+        let status = format!("{label} unchanged");
+        return (PersistOutcome::Applied, disk(), Some(status));
     }
-    let ran = run_config_calls(root, &plan, budget);
-    let fresh = read_project_config(&path).ok().flatten();
+    let ran = run_config_calls_with(&file.cwd, file.gsd_home.as_deref(), &plan, budget);
+    let fresh = read_config_file(&file.path).ok().flatten();
     match ran {
-        Ok(()) => ProjectSave::Saved {
-            fresh,
-            changed: true,
-        },
-        Err((0, reason)) => fail(format!("Config NOT saved: {reason}"), fresh),
-        Err((done, reason)) => fail(
-            format!(
-                "Config partly saved ({done} of {} changes): {reason}",
+        Ok(warning) => {
+            let (outcome, unread) = match fresh {
+                Some(_) => (PersistOutcome::Applied, None),
+                None => (
+                    PersistOutcome::Unverified,
+                    Some("the file could not be read again — press r to reload".to_string()),
+                ),
+            };
+            let status = match warning.or(unread) {
+                Some(but) => format!("{label} saved, but: {but}"),
+                None => format!("{label} saved"),
+            };
+            (outcome, fresh, Some(status))
+        }
+        Err((0, reason)) => not_saved(label, &reason, fresh),
+        Err((done, reason)) => {
+            let status = format!(
+                "{label} partly saved ({done} of {} changes): {reason}",
                 plan.len()
-            ),
-            fresh,
-        ),
+            );
+            (PersistOutcome::Failed, fresh, Some(status))
+        }
     }
 }
 
-/// Run the planned gsd-tools calls in the project at `root`, all within `budget`. The
+/// Run the planned `config-set` calls in the project at `root`, all within `budget`. The
 /// error is how many calls had succeeded and why the next one did not; the value of a
 /// secret key is cut out of it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -15615,9 +15714,23 @@ pub(crate) fn run_config_calls(
     root: &std::path::Path,
     plan: &[crate::state_reader::config_set::ConfigSetCall],
     budget: std::time::Duration,
-) -> Result<(), (usize, String)> {
+) -> Result<Option<String>, (usize, String)> {
+    run_config_calls_with(root, None, plan, budget)
+}
+
+/// [`run_config_calls`] in the folder `cwd`, with `gsd_home` as `GSD_HOME` when given. `Ok`
+/// carries gsd-tools' warning about a save that did happen.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn run_config_calls_with(
+    cwd: &std::path::Path,
+    gsd_home: Option<&str>,
+    plan: &[crate::state_reader::config_set::ConfigSetCall],
+    budget: std::time::Duration,
+) -> Result<Option<String>, (usize, String)> {
     use crate::bounded_output::BoundedFailure as F;
+    use crate::state_reader::config_json::GSD_HOME_ENV;
     use crate::state_reader::config_secrets::is_secret_key;
+    use crate::state_reader::config_set::ConfigSetCall;
     let Some(launcher) = owner_actions::resolve_launcher() else {
         return Err((0, owner_actions::GSD_TOOLS_NOT_FOUND.to_string()));
     };
@@ -15627,8 +15740,14 @@ pub(crate) fn run_config_calls(
         return Err((0, "node not found on PATH".to_string()));
     }
 
+    let env: Vec<_> = gsd_home
+        .map(|home| (GSD_HOME_ENV, home))
+        .into_iter()
+        .collect();
+    let mut warning = None;
     let deadline = std::time::Instant::now() + budget;
     for (done, call) in plan.iter().enumerate() {
+        let saves_defaults = matches!(call, ConfigSetCall::SaveDefaults { .. });
         let secret = if is_secret_key(call.key()) {
             call.value()
         } else {
@@ -15636,8 +15755,13 @@ pub(crate) fn run_config_calls(
         };
         let timed_out = || {
             format!(
-                "gsd-tools timed out after {} s; nothing is confirmed — press r to reload",
-                budget.as_secs()
+                "gsd-tools timed out after {} s; {}nothing is confirmed — press r to reload",
+                budget.as_secs(),
+                if saves_defaults {
+                    "a GSD install or another save may hold the lock; "
+                } else {
+                    ""
+                }
             )
         };
         let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -15646,31 +15770,58 @@ pub(crate) fn run_config_calls(
         }
         let mut argv = launcher.prefix_args.clone();
         argv.extend(call.args());
-        match owner_actions::run_gsd_tools(&launcher.program, &argv, root, left) {
-            Ok((true, _, _)) => {
-                tracing::info!(key = %call.key(), "config-set done");
-            }
+        let reason = match owner_actions::run_gsd_tools(&launcher.program, &argv, cwd, &env, left) {
+            Ok((true, stdout, _)) => match check_answer(call, &stdout) {
+                Ok(()) => {
+                    tracing::info!(key = %call.key(), "gsd-tools saved a setting");
+                    continue;
+                }
+                Err(reason) => reason,
+            },
             Ok((false, stdout, stderr_line)) => {
-                let reason = gsd_tools_reason(&stderr_line, &stdout, secret);
-                tracing::warn!(key = %call.key(), %reason, "config-set failed");
-                return Err((done, reason));
+                if let Some(but) = saved_but(&stderr_line).filter(|_| saves_defaults) {
+                    let but = gsd_tools_reason(but, b"", None, gsd_home);
+                    tracing::warn!(key = %call.key(), %but, "gsd-tools saved with a warning");
+                    warning = Some(but);
+                    continue;
+                }
+                if saves_defaults && stderr_line.contains(UNKNOWN_SAVE_DEFAULTS) {
+                    "global defaults need GSD 1.26.0 or newer; update GSD".to_string()
+                } else {
+                    gsd_tools_reason(&stderr_line, &stdout, secret, gsd_home)
+                }
             }
-            Err(f) => {
-                let reason = match f {
-                    F::TimedOut => timed_out(),
-                    F::Spawn(kind) | F::Sink(kind) => {
-                        format!("could not start gsd-tools ({kind}); nothing was run")
-                    }
-                    F::Io(kind) => format!(
-                        "lost gsd-tools while it ran ({kind}); nothing is confirmed — press r to reload"
-                    ),
-                };
-                tracing::warn!(key = %call.key(), ?f, "config-set did not finish");
-                return Err((done, reason));
+            Err(F::TimedOut) => timed_out(),
+            Err(F::Spawn(kind) | F::Sink(kind)) => {
+                format!("could not start gsd-tools ({kind}); nothing was run")
             }
-        }
+            Err(F::Io(kind)) => format!(
+                "lost gsd-tools while it ran ({kind}); nothing is confirmed — press r to reload"
+            ),
+        };
+        tracing::warn!(key = %call.key(), %reason, "gsd-tools did not save a setting");
+        return Err((done, reason));
     }
-    Ok(())
+    Ok(warning)
+}
+
+/// What a gsd-core before 1.26.0 answers to `config-save-defaults`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const UNKNOWN_SAVE_DEFAULTS: &str = "Unknown command: config-save-defaults";
+
+/// Did a call that exited 0 do what it was for? Only the answer of
+/// `config-save-defaults` can say no.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_answer(
+    call: &crate::state_reader::config_set::ConfigSetCall,
+    stdout: &[u8],
+) -> Result<(), String> {
+    match call {
+        crate::state_reader::config_set::ConfigSetCall::SaveDefaults { .. } => {
+            check_saved_defaults(stdout)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Returns the list of selectable values for an entry's kind, or empty if the
@@ -16348,6 +16499,13 @@ fn set_config_value(
                 .human_verify_mode = Some(value.to_string());
             true
         }
+        "workflow.post_merge_gate" => {
+            config
+                .workflow
+                .get_or_insert_with(WorkflowConfig::default)
+                .post_merge_gate = Some(value.to_string());
+            true
+        }
         "plan_review.source_grounding_authority" => {
             config
                 .plan_review
@@ -16587,6 +16745,7 @@ fn set_secret_value(
         "perplexity" => &mut config.perplexity,
         "jina" => &mut config.jina,
         "serply_search" => &mut config.serply_search,
+        "keenable_search" => &mut config.keenable_search,
         _ => return false,
     };
     *slot = Some(match trimmed {
@@ -16688,6 +16847,10 @@ fn clear_setting(config: &mut crate::state_reader::config_json::GsdConfig, key: 
         }
         "serply_search" => {
             config.serply_search = None;
+            true
+        }
+        "keenable_search" => {
+            config.keenable_search = None;
             true
         }
         "runtime" => {
@@ -17000,6 +17163,13 @@ fn clear_setting(config: &mut crate::state_reader::config_json::GsdConfig, key: 
                 .workflow
                 .get_or_insert_with(WorkflowConfig::default)
                 .test_gate_timeout = None;
+            true
+        }
+        "workflow.post_merge_gate" => {
+            config
+                .workflow
+                .get_or_insert_with(WorkflowConfig::default)
+                .post_merge_gate = None;
             true
         }
         "workflow.code_review_command" => {
@@ -18008,6 +18178,7 @@ mod tests {
             "perplexity": false,
             "jina": true,
             "serply_search": false,
+            "keenable_search": false,
             "webrouter_search": false,
             "runtime": "claude",
             "context_profile": "dev",
@@ -18086,6 +18257,7 @@ mod tests {
                 "specless_probe_fallback": true,
                 "assumption_delta": true,
                 "test_gate_timeout": 600,
+                "post_merge_gate": "always",
                 "context_guard_mode": "warn",
                 "plan_drift_precheck": true,
                 "plan_chunked": false,
@@ -18215,7 +18387,7 @@ mod tests {
     /// carrying such a key would make this number a property of the fixture
     /// rather than of the tab. [`populated_gsd_config`] is therefore kept free
     /// of unmodelled keys, and the pass-through rows have their own fixture.
-    const DEFAULTS_OPTION_COUNT: usize = 173;
+    const DEFAULTS_OPTION_COUNT: usize = 175;
 
     #[test]
     fn every_config_entry_carries_a_non_empty_summary() {
@@ -18314,7 +18486,7 @@ mod tests {
         }
 
         assert_eq!(
-            enum_entries, 17,
+            enum_entries, 18,
             "the Defaults tab's Enum-kinded option count changed; each one needs a per-value \
              explanation"
         );
@@ -19707,6 +19879,15 @@ mod tests {
         ("autopause.context_command", "string"),
     ];
 
+    /// MEASURED key-cell diff v1.25.0..v1.26.0 of upstream `docs/CONFIGURATION.md`
+    /// (+2 / -0 cells, both `validKeys` entries): 2e111d42a (#5822 / PR #6671),
+    /// `workflow.post_merge_gate`, an enum; and 9f523b404 (#6563 / PR #6649),
+    /// `keenable_search`, a search-provider slot that holds an API key.
+    const RESYNCED_KEYS_1_26_0: &[(&str, &str)] = &[
+        ("workflow.post_merge_gate", "enum"),
+        ("keenable_search", "secret"),
+    ];
+
     /// The real top-level gsd-core keys that were still pass-through after the
     /// release-1.15.0 re-sync, promoted to typed rows by quick task
     /// 260926-jnf — MEASURED against `upstream/release-1.15.0` (the 260926-gtk
@@ -19931,6 +20112,12 @@ mod tests {
             RESYNCED_KEYS_1_25_0.len(),
             10,
             "the v1.25.0 delta was MEASURED at +10 / -0 keys; re-measure against \
+             gsd-core and update docs/GSD-CORE-SYNC.md in the SAME commit"
+        );
+        assert_eq!(
+            RESYNCED_KEYS_1_26_0.len(),
+            2,
+            "the v1.26.0 delta was MEASURED at +2 / -0 keys; re-measure against \
              gsd-core and update docs/GSD-CORE-SYNC.md in the SAME commit"
         );
         assert_eq!(
@@ -20322,6 +20509,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn post_merge_gate_and_keenable_search_are_typed_rows() {
+        use crate::state_reader::config_json::{parse_gsd_config, serialize_gsd_config};
+        use crate::state_reader::config_secrets::MASKED_SECRET;
+        const GATE: &str = "workflow.post_merge_gate";
+        const KEENABLE: &str = "keenable_search";
+        let mut config = parse_gsd_config(
+            r#"{"workflow":{"post_merge_gate":"on_merge"},"keenable_search":"KNB-SECRET-M6N7"}"#,
+        )
+        .unwrap();
+        let entries = build_defaults_entries(&config);
+        let pos = |key: &str| {
+            let mut at = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.key.as_ref() == key)
+                .map(|(i, _)| i);
+            let found = at.next().unwrap_or_else(|| panic!("no {key} row"));
+            assert_eq!(at.next(), None, "more than one {key} row");
+            found
+        };
+        let gate = &entries[pos(GATE)];
+        assert!(
+            matches!(gate.kind, ConfigValueKind::Enum(options) if options == ["always", "on_merge"]),
+            "{:?}",
+            gate.kind
+        );
+        assert_eq!(
+            (gate.category, gate.value.as_str()),
+            ("Execution", "on_merge")
+        );
+        assert_eq!(gate.help.since, "v1.26.0");
+        assert_eq!(pos(GATE), pos("workflow.test_gate_timeout") + 1);
+
+        let keenable = &entries[pos(KEENABLE)];
+        assert!(matches!(keenable.kind, ConfigValueKind::Secret));
+        assert_eq!(
+            (keenable.category, keenable.value.as_str()),
+            ("Features", MASKED_SECRET)
+        );
+        assert_eq!(keenable.help.since, "v1.26.0");
+        assert_eq!(pos(KEENABLE), pos("serply_search") + 1);
+        assert_eq!(pos("webrouter_search"), pos(KEENABLE) + 1);
+
+        assert!(set_config_value(&mut config, GATE, "always"));
+        assert!(set_secret_value(&mut config, KEENABLE, "NEW-KEY"));
+        let saved: serde_json::Value =
+            serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
+        assert_eq!(
+            saved.pointer("/workflow/post_merge_gate").unwrap(),
+            "always"
+        );
+        assert_eq!(saved[KEENABLE], "NEW-KEY");
+        assert!(clear_config_value(&mut config, GATE));
+        assert!(clear_config_value(&mut config, KEENABLE));
+        let entries = build_defaults_entries(&config);
+        let row = |key: &str| entries.iter().find(|e| e.key.as_ref() == key).unwrap();
+        for (key, default) in [(GATE, Some("always")), (KEENABLE, None)] {
+            assert!(matches!(row(key).kind, ConfigValueKind::Unset(_)), "{key}");
+            assert_eq!(row(key).builtin_default, default, "{key}");
+        }
+    }
+
     /// gsd-core v1.25.0 (quick task 261212-fpx): `git.commit_timeout_ms`,
     /// `webrouter_search` and the eight `autopause.*` keys are typed rows with
     /// every set / clear / step arm, none of them secret.
@@ -20382,7 +20632,7 @@ mod tests {
         let web = &entries[pos("webrouter_search")];
         assert!(matches!(web.kind, ConfigValueKind::Bool));
         assert_eq!(web.category, "Features");
-        assert_eq!(pos("webrouter_search"), pos("serply_search") + 1);
+        assert_eq!(pos("webrouter_search"), pos("keenable_search") + 1);
 
         let first = pos("autopause.enabled");
         assert_eq!(first, pos("refactor.trigger_strict") + 1);
@@ -20643,6 +20893,7 @@ mod tests {
         RESYNCED_KEYS_1_23_0,
         RESYNCED_KEYS_1_24_0,
         RESYNCED_KEYS_1_25_0,
+        RESYNCED_KEYS_1_26_0,
         PROMOTED_TOP_LEVEL_KEYS,
         PROMOTED_SMALL_BLOCK_KEYS,
     ];
@@ -28198,7 +28449,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_rejected_autopause_command_says_why() {
         use crate::state_reader::config_json::parse_gsd_config;
@@ -28229,8 +28480,13 @@ mod tests {
             );
             assert_eq!(std::fs::read(&file).unwrap(), before);
         }
+        force_fake_gsd_tools(&gsd_tools_saving_defaults("{}"));
         assert_eq!(save("x".repeat(4096)), "Defaults saved");
-        assert_ne!(std::fs::read(&file).unwrap(), before);
+        let ran = argv_log(home_td.path()).unwrap();
+        assert!(
+            ran.starts_with(r#"config-save-defaults {"autopause":{"guard_command":"xxx"#),
+            "{ran}"
+        );
     }
 
     fn sparse_gsd_config() -> crate::state_reader::config_json::GsdConfig {
@@ -28350,6 +28606,7 @@ mod tests {
 
     /// Select the `commit_docs` row and flip it through the dropdown
     /// (Enter, Down, Enter), exactly as an operator would.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn flip_commit_docs(screen: &mut DetailScreen, ctx: &mut AppContext) {
         let idx = entries_for_cache(&ctx.view_cache[TEST_ALIAS])
             .iter()
@@ -28371,6 +28628,7 @@ mod tests {
             .unwrap_or_default()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn commit_docs_in(file: &std::path::Path) -> Option<bool> {
         let text = std::fs::read_to_string(file).unwrap();
         let config = crate::state_reader::config_json::parse_gsd_config(&text);
@@ -28388,6 +28646,7 @@ mod tests {
 
     /// The keys return at once with "Saving". The answer changes the project it was for and
     /// leaves the one on screen, its cursor included, alone.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn a_setting_is_saved_in_the_background_for_the_project_it_was_changed_in() {
         use crate::state_reader::config_json::parse_gsd_config;
@@ -28401,6 +28660,14 @@ mod tests {
             cache.defaults_user_config = global.clone();
         }
         let mut rx = crate::background::testing::connect(&mut ctx);
+        // The launcher is forced per thread, so on the one that writes.
+        let _ = ctx.run_in_background(Job::write("force the launcher"), || {
+            force_fake_gsd_tools(&gsd_tools_saving_defaults(r#"{"commit_docs":false}"#));
+            Box::new(|_| ScreenAction::None)
+        });
+        crate::background::testing::next_done(&mut rx)
+            .await
+            .apply(&mut ctx);
         let saved = |ctx: &AppContext, alias: &str| {
             let cache = &ctx.view_cache[alias];
             cache.defaults_user_config.as_ref().unwrap().commit_docs
@@ -28537,7 +28804,8 @@ mod tests {
             c.model_profile = "quality".into();
             true
         });
-        assert!(matches!(out, ProjectSave::Saved { changed: true, .. }));
+        assert_eq!(out.0, PersistOutcome::Applied);
+        assert_eq!(out.2.as_deref(), Some("Config saved"));
         assert_eq!(
             argv_log(root).as_deref(),
             Some("config-set-model-profile quality\n")
@@ -28565,13 +28833,9 @@ mod tests {
 
         // A failing child that echoes the value: the status is redacted.
         force_fake_gsd_tools(r#"echo "Error: bad key $3 for $2" >&2; exit 1"#);
-        match save_project_config(root, &cached, set) {
-            ProjectSave::Failed { status, .. } => {
-                assert!(status.contains("<redacted>"), "{status}");
-                assert!(!status.contains(secret), "{status}");
-            }
-            _ => panic!("expected a failure"),
-        }
+        let status = failed(save_project_config(root, &cached, set));
+        assert!(status.contains("<redacted>"), "{status}");
+        assert!(!status.contains(secret), "{status}");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -28586,20 +28850,12 @@ mod tests {
             true
         };
         std::fs::write(root.join(".planning/active-workstream"), "ws1\n").unwrap();
-        match save_project_config(root, &cached, flip) {
-            ProjectSave::Failed { status, .. } => {
-                assert!(status.contains("an active workstream is set"), "{status}")
-            }
-            _ => panic!("expected the workstream refusal"),
-        }
+        let status = failed(save_project_config(root, &cached, flip));
+        assert!(status.contains("an active workstream is set"), "{status}");
         std::fs::remove_file(root.join(".planning/active-workstream")).unwrap();
         std::fs::write(root.join(".planning/config.json"), "{not json").unwrap();
-        match save_project_config(root, &cached, flip) {
-            ProjectSave::Failed { status, .. } => {
-                assert!(status.contains("no longer parses"), "{status}")
-            }
-            _ => panic!("expected the parse refusal"),
-        }
+        let status = failed(save_project_config(root, &cached, flip));
+        assert!(status.contains("no longer parses"), "{status}");
         assert_eq!(argv_log(root), None, "no child ran");
     }
 
@@ -28610,19 +28866,15 @@ mod tests {
         let root = proj_td.path();
         let cached = disk_config(root);
         force_fake_gsd_tools(r#"echo "$*" >> argv.log"#);
-        match save_project_config(root, &cached, |c| {
+        let status = failed(save_project_config(root, &cached, |c| {
             c.phase_naming = Some("12".into());
             true
-        }) {
-            ProjectSave::Failed { status, .. } => {
-                assert!(
-                    status.starts_with("Config NOT saved: phase_naming: "),
-                    "{status}"
-                );
-                assert!(!status.contains("12"), "{status}");
-            }
-            _ => panic!("expected the coercion refusal"),
-        }
+        }));
+        assert!(
+            status.starts_with("Config NOT saved: phase_naming: "),
+            "{status}"
+        );
+        assert!(!status.contains("12"), "{status}");
         assert_eq!(argv_log(root), None);
     }
 
@@ -28641,50 +28893,304 @@ mod tests {
         force_fake_gsd_tools(
             r#"echo "$*" >> argv.log; if [ "$2" = response_language ]; then echo 'Error: nope' >&2; exit 1; fi; printf '{"mode":"yolo","commit_docs":false}' > .planning/config.json"#,
         );
-        match save_project_config(root, &cached, two) {
-            ProjectSave::Failed { status, fresh } => {
-                assert_eq!(status, "Config partly saved (1 of 2 changes): Error: nope");
-                assert!(same_config(&fresh.unwrap(), &disk_config(root)));
-            }
-            _ => panic!("expected a partial save"),
-        }
+        let saved = save_project_config(root, &cached, two);
+        assert!(same_config(saved.1.as_ref().unwrap(), &disk_config(root)));
+        assert_eq!(
+            failed(saved),
+            "Config partly saved (1 of 2 changes): Error: nope"
+        );
 
         force_fake_gsd_tools("exec sleep 30");
         let started = std::time::Instant::now();
-        match save_project_config_within(root, &cached, std::time::Duration::from_secs(1), |c| {
+        let file = ConfigFile::of_project(root);
+        let status = failed(save_config_file(&file, &cached, ONE_SECOND, |c| {
             c.commit_docs = Some(true);
             c.parallelization =
                 Some(crate::state_reader::config_json::ParallelizationSetting::Flag(false));
             true
-        }) {
-            ProjectSave::Failed { status, .. } => {
-                assert!(status.contains("timed out after 1 s"), "{status}")
-            }
-            _ => panic!("expected a timeout"),
-        }
+        }));
+        assert!(status.contains("timed out after 1 s"), "{status}");
+        assert!(!status.contains("lock"), "{status}");
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
-    #[test]
-    fn config_save_global_defaults_refuses_while_the_installer_lock_is_live() {
-        let (mut ctx, mut screen, _proj_td, home_td) = config_save_fixture();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const ONE_SECOND: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// The status line of a save that has to have failed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn failed(saved: Saved) -> String {
+        assert_eq!(saved.0, PersistOutcome::Failed, "{:?}", saved.2);
+        saved.2.expect("a failure has a status")
+    }
+
+    /// A gsd-tools that logs what it was run with to `argv.log` in its GSD home (its
+    /// arguments, that home and its folder) and leaves `after` as the global defaults.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn gsd_tools_saving_defaults(after: &str) -> String {
+        format!(
+            r#"printf '%s\n' "$*" "$GSD_HOME" "$(pwd -P)" >> "$GSD_HOME/argv.log"
+mkdir -p "$GSD_HOME/.gsd"
+printf '%s' '{after}' > "$GSD_HOME/.gsd/defaults.json"
+echo '{{"saved":true,"created":false,"skipped":[]}}'"#
+        )
+    }
+
+    /// [`global_save_fixture`] in the Global view.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn global_view_fixture() -> (AppContext, DetailScreen, tempfile::TempDir) {
+        let (mut ctx, mut screen, home_td) = global_save_fixture();
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.defaults_user_config =
+            crate::state_reader::config_json::parse_gsd_config(r#"{"commit_docs":true}"#);
         press(&mut screen, &mut ctx, KeyCode::Char('g'));
-        let gsd_dir = home_td.path().join(".gsd");
-        std::fs::create_dir_all(&gsd_dir).unwrap();
-        let lock = gsd_dir.join("gsd-install-migration.lock");
-        let body = "{\"pid\":1,\"acquiredAt\":\"2026-10-19T00:00:00.000Z\"}\n";
-        std::fs::write(&lock, body).unwrap();
+        (ctx, screen, home_td)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_global_save_is_one_patch_for_the_home_the_tab_loaded() {
+        use crate::state_reader::config_json::parse_gsd_config;
+        let (mut ctx, mut screen, proj_td, home_td) = config_save_fixture();
+        // Decides nothing for the global file.
+        std::fs::write(proj_td.path().join(".planning/active-workstream"), "ws1\n").unwrap();
+        let project_file = proj_td.path().join(".planning/config.json");
+        let project_bytes = std::fs::read(&project_file).unwrap();
+        let file = home_td.path().join(".gsd/defaults.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // On disk there is more than the tab has loaded.
+        std::fs::write(&file, r#"{"commit_docs":true,"brand_new":1}"#).unwrap();
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.defaults_user_config = parse_gsd_config(r#"{"commit_docs":true}"#);
+        press(&mut screen, &mut ctx, KeyCode::Char('g'));
+        let after = r#"{"commit_docs":false,"brand_new":1}"#;
+        force_fake_gsd_tools(&gsd_tools_saving_defaults(after));
 
         flip_commit_docs(&mut screen, &mut ctx);
 
-        assert!(
-            !gsd_dir.join("defaults.json").exists(),
-            "the defaults file is not created"
+        assert_eq!(status_text(&ctx), "Defaults saved");
+        let home = home_td.path();
+        assert_eq!(
+            argv_log(home).unwrap(),
+            format!(
+                "config-save-defaults {{\"commit_docs\":false}}\n{}\n{}\n",
+                home.display(),
+                home.canonicalize().unwrap().display()
+            )
         );
-        assert_eq!(std::fs::read_to_string(&lock).unwrap(), body);
-        let status = status_text(&ctx);
-        assert!(status.contains("Defaults NOT saved"), "{status}");
-        assert!(status.contains("pid 1"), "{status}");
+        assert_eq!(std::fs::read(&project_file).unwrap(), project_bytes);
+        let shown = ctx.view_cache[TEST_ALIAS].defaults_user_config.as_ref();
+        assert!(same_config(
+            shown.unwrap(),
+            &parse_gsd_config(after).unwrap()
+        ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_global_save_that_did_not_happen_says_why() {
+        for (script, reason) in [
+            (
+                "echo 'Error: Unknown command: config-save-defaults' >&2; exit 1",
+                "global defaults need GSD 1.26.0 or newer; update GSD",
+            ),
+            (
+                r#"echo '{"saved":true,"created":false,"skipped":["commit_docs"]}'"#,
+                "GSD keeps no global default for commit_docs",
+            ),
+            (
+                "echo saved",
+                "gsd-tools gave an answer this build cannot read; nothing is confirmed — press r to reload",
+            ),
+            (
+                r#"echo '{"saved":false,"skipped":[]}'"#,
+                "gsd-tools gave an answer this build cannot read; nothing is confirmed — press r to reload",
+            ),
+            (
+                r#"echo "Error: Refusing to overwrite $GSD_HOME/.gsd/defaults.json: it is not valid JSON. Fix or remove it, then save again." >&2; exit 1"#,
+                "Error: Refusing to overwrite .gsd/defaults.json: it is not valid JSON. Fix or remove it, then save again.",
+            ),
+            (
+                r"printf 'Error: \033[31mr\342\200\256ed' >&2; exit 1",
+                "Error: [31mrU+202Eed",
+            ),
+        ] {
+            let (mut ctx, mut screen, home_td) = global_view_fixture();
+            force_fake_gsd_tools(script);
+            flip_commit_docs(&mut screen, &mut ctx);
+            assert_eq!(status_text(&ctx), format!("Defaults NOT saved: {reason}"));
+            let shown = ctx.view_cache[TEST_ALIAS].defaults_user_config.as_ref();
+            assert_eq!(shown.unwrap().commit_docs, Some(true), "{script}");
+            let file = home_td.path().join(".gsd/defaults.json");
+            assert_eq!(commit_docs_in(&file), Some(true), "{script}");
+        }
+
+        let (mut ctx, mut screen, _home_td) = global_view_fixture();
+        owner_actions::force_launcher(None);
+        flip_commit_docs(&mut screen, &mut ctx);
+        assert_eq!(
+            status_text(&ctx),
+            format!("Defaults NOT saved: {}", owner_actions::GSD_TOOLS_NOT_FOUND)
+        );
+
+        let (mut ctx, mut screen, home_td) = global_view_fixture();
+        std::fs::write(home_td.path().join(".gsd/defaults.json"), "{not json").unwrap();
+        force_fake_gsd_tools(&gsd_tools_saving_defaults("{}"));
+        flip_commit_docs(&mut screen, &mut ctx);
+        assert_eq!(
+            status_text(&ctx),
+            "Defaults NOT saved: the file on disk no longer parses — press r to reload"
+        );
+        assert_eq!(argv_log(home_td.path()), None, "nothing ran");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_global_save_with_a_warning_is_reported_as_saved() {
+        let (mut ctx, mut screen, _home_td) = global_view_fixture();
+        force_fake_gsd_tools(
+            r#"printf '{"commit_docs":false}' > "$GSD_HOME/.gsd/defaults.json"
+echo "Error: Saved $GSD_HOME/.gsd/defaults.json, but: cannot remove $GSD_HOME/.gsd/x.lock." >&2; exit 1"#,
+        );
+        flip_commit_docs(&mut screen, &mut ctx);
+        assert_eq!(
+            status_text(&ctx),
+            "Defaults saved, but: cannot remove .gsd/x.lock."
+        );
+        let shown = ctx.view_cache[TEST_ALIAS].defaults_user_config.as_ref();
+        assert_eq!(shown.unwrap().commit_docs, Some(false));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_save_whose_file_cannot_be_read_again_says_so() {
+        let (mut ctx, mut screen, _home_td) = global_view_fixture();
+        force_fake_gsd_tools(&gsd_tools_saving_defaults("{not json"));
+        flip_commit_docs(&mut screen, &mut ctx);
+        assert_eq!(
+            status_text(&ctx),
+            "Defaults saved, but: the file could not be read again — press r to reload"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_global_save_that_waits_for_the_lock_times_out_and_names_it() {
+        let (_ctx, _screen, home_td) = global_view_fixture();
+        let path = home_td.path().join(".gsd/defaults.json");
+        let before = std::fs::read(&path).unwrap();
+        force_fake_gsd_tools("exec sleep 30");
+        let started = std::time::Instant::now();
+        let file = ConfigFile::of_defaults(&path, None).unwrap();
+        let status = failed(save_config_file(
+            &file,
+            &Default::default(),
+            ONE_SECOND,
+            |c| {
+                c.commit_docs = Some(false);
+                true
+            },
+        ));
+        assert!(
+            status.starts_with("Defaults NOT saved: gsd-tools timed out after 1 s; "),
+            "{status}"
+        );
+        assert!(status.contains("may hold the lock"), "{status}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_defaults_file_decides_the_home_and_the_folder_of_its_save() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::{Path, PathBuf};
+        let td = tempfile::TempDir::new().unwrap();
+        let project = Path::new("/some/project");
+        let of = |path: &Path| ConfigFile::of_defaults(path, Some(project)).map_err(str::to_owned);
+
+        let there = of(&td.path().join(".gsd/defaults.json")).unwrap();
+        assert_eq!(there.gsd_home.as_deref(), td.path().to_str());
+        assert_eq!(there.cwd, td.path());
+
+        // A GSD home that does not exist yet is still the one gsd-tools gets.
+        let home = td.path().join("new");
+        let new = of(&home.join(".gsd/defaults.json")).unwrap();
+        assert_eq!(new.gsd_home.as_deref(), home.to_str());
+        assert_eq!(new.cwd, project);
+
+        let relative = of(Path::new("rel/.gsd/defaults.json")).unwrap();
+        let home = std::env::current_dir().unwrap().join("rel");
+        assert_eq!(relative.gsd_home.as_deref(), home.to_str());
+
+        let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xff/.gsd/defaults.json"));
+        assert!(of(&odd).err().unwrap().contains("UTF-8"));
+        assert!(of(Path::new("/defaults.json")).is_err());
+    }
+
+    #[test]
+    fn the_search_rows_are_read_only_in_the_global_view_only() {
+        use super::super::DefaultsEditTarget;
+        use crate::state_reader::config_secrets::{MASKED_SECRET, SECRET_CONFIG_KEYS};
+        let stored: serde_json::Map<String, serde_json::Value> = SECRET_CONFIG_KEYS
+            .iter()
+            .map(|key| (key.to_string(), "SECRET-Z9".into()))
+            .collect();
+        let stored = serde_json::Value::Object(stored).to_string();
+        for text in [stored.as_str(), "{}"] {
+            let mut cache = crate::ui::screens::ProjectViewCache {
+                defaults_config: crate::state_reader::config_json::parse_gsd_config(text),
+                defaults_user_config: crate::state_reader::config_json::parse_gsd_config(text),
+                ..Default::default()
+            };
+            let project = entries_for_cache(&cache);
+            cache.defaults_edit_target = DefaultsEditTarget::Global;
+            let global = entries_for_cache(&cache);
+            for key in SECRET_CONFIG_KEYS {
+                let row = |rows: &[ConfigEntry]| {
+                    let row = rows.iter().find(|e| e.key.as_ref() == *key);
+                    row.cloned().unwrap()
+                };
+                let (project, global) = (row(&project), row(&global));
+                assert!(project.kind.opens_text_prompt(), "{key}");
+                assert!(matches!(global.kind, ConfigValueKind::ReadOnly), "{key}");
+                assert_eq!(global.help.summary, GLOBAL_SEARCH_KEY_HELP);
+                assert_ne!(project.help.summary, GLOBAL_SEARCH_KEY_HELP);
+                let value = if text == "{}" {
+                    "(unset)"
+                } else {
+                    MASKED_SECRET
+                };
+                assert_eq!(
+                    (project.value.as_str(), global.value.as_str()),
+                    (value, value)
+                );
+            }
+        }
+        assert!(GLOBAL_SEARCH_KEY_HELP.chars().count() <= 160);
+    }
+
+    #[test]
+    fn a_search_key_of_the_global_file_is_neither_edited_nor_removed() {
+        let (mut ctx, mut screen, home_td) = global_save_fixture();
+        let file = home_td.path().join(".gsd/defaults.json");
+        let text = r#"{"jina":"SECRET-J1","brave_search":null}"#;
+        std::fs::write(&file, text).unwrap();
+        let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+        cache.defaults_user_config = crate::state_reader::config_json::parse_gsd_config(text);
+        press(&mut screen, &mut ctx, KeyCode::Char('g'));
+        for (key, expected) in [
+            ("jina", "jina stays set: GSD keeps no API keys as global defaults; delete it from $GSD_HOME/.gsd/defaults.json by hand"),
+            ("keenable_search", "keenable_search is unset"),
+            ("brave_search", "brave_search is unset"),
+        ] {
+            park_config_cursor(&mut ctx, key);
+            press(&mut screen, &mut ctx, KeyCode::Enter);
+            assert_eq!(ctx.view_cache[TEST_ALIAS].defaults_editing, None, "{key}");
+            press(&mut screen, &mut ctx, KeyCode::Char('x'));
+            assert_eq!(status_text(&ctx), expected);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        }
     }
 
     // --- quick 260927-t3s: `g` switches the Config scope ------------------
@@ -28803,6 +29309,8 @@ mod tests {
         );
 
         // A global-scope edit: the unset row's chooser opens on `true`.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        force_fake_gsd_tools(&gsd_tools_saving_defaults(r#"{"commit_docs":true}"#));
         let idx = commit_docs_idx(&ctx);
         ctx.view_cache
             .get_mut(TEST_ALIAS)
@@ -29624,6 +30132,15 @@ mod tests {
         config.jina = Some(ApiKeySetting::Key("JNA-SECRET-G7H8".to_string()));
         // gsd-core v1.24.0 (quick task 261130-mh5): the serply_search slot.
         config.serply_search = Some(ApiKeySetting::Key("SRP-SECRET-I9J0".to_string()));
+        config.keenable_search = Some(ApiKeySetting::Key("KNB-SECRET-R1S2".to_string()));
+        // Rows this build does not model, spelled as paths below a search key.
+        for (key, value) in [
+            ("keenable_search.value", "KNV-SECRET-T3U4"),
+            ("jina.0", "JNZ-SECRET-V5W6"),
+        ] {
+            config.extra.insert(key.to_string(), value.into());
+        }
+        assert!(!format!("{:?}", config.keenable_search).contains("SECRET"));
         let entries = build_defaults_entries(&config);
         for key in [
             "tavily_search",
@@ -29631,6 +30148,9 @@ mod tests {
             "perplexity",
             "jina",
             "serply_search",
+            "keenable_search",
+            "keenable_search.value",
+            "jina.0",
         ] {
             let row = entries
                 .iter()
@@ -29657,7 +30177,13 @@ mod tests {
             text.contains("perplexity"),
             "ARRIVAL: a promoted row was not drawn:\n{text}"
         );
-        for leak in ["SECRET-", "Q7Z9", "A1B2", "C3D4", "E5F6", "G7H8", "I9J0"] {
+        assert!(
+            text.contains("keenable_search.value"),
+            "ARRIVAL: a pass-through row was not drawn:\n{text}"
+        );
+        for leak in [
+            "SECRET-", "Q7Z9", "A1B2", "C3D4", "E5F6", "G7H8", "I9J0", "R1S2", "T3U4", "V5W6",
+        ] {
             assert!(!text.contains(leak), "the render leaked {leak:?}:\n{text}");
         }
     }

@@ -826,7 +826,7 @@ pub const DIRECTION_READ_MAX_BYTES: u64 = 1 << 20;
 /// A missing name stays [`std::io::ErrorKind::NotFound`].
 ///
 /// Callers read, size-check and `(dev, ino)`-check the returned handle and never
-/// re-open the path. Same precedent as `config_write::read_bounded`.
+/// re-open the path. Same precedent as `config_json::read_bounded`.
 pub fn open_run_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let not_regular = |what: &str| {
         std::io::Error::new(

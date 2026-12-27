@@ -1,23 +1,16 @@
 //! Which gsd-core config keys hold SECRETS, and the masking every Config-tab
-//! surface applies to them (quick task 260926-jnf).
+//! surface applies to them.
 //!
 //! **Pure functions only.** Nothing here reads a file or draws a cell; the
 //! Config tab builds every `ConfigEntry.value` for a secret-classified path
 //! from these helpers, so no render, prefill or status path can reach the raw
 //! value by construction (T-jnf-01).
 //!
-//! **Provenance of the explicit list (INFERRED I-3).** Upstream gsd-core
-//! disagrees with itself: its code (`src/secrets.cts`, `SECRET_CONFIG_KEYS`)
-//! lists three keys — `brave_search`, `firecrawl`, `exa_search` — while its
-//! `docs/CONFIGURATION.md` "Search API keys" table documents SEVEN as "Masked
-//! in display", adding `tavily_search`, `ref_search`, `perplexity` and `jina`.
-//! This build honours the documented promise: all seven are secret here.
-//!
-//! An eighth, `serply_search` (gsd-core v1.24.0, #4942), is secret here too:
-//! it is an API-key slot of that same "Search API keys" table (eight rows at
-//! v1.24.0, seven "Masked in display"), but its row carries no masking claim
-//! and its name trips no [`SECRET_NAME_MARKERS`] entry, so without an explicit
-//! entry a stored key would be drawn in clear (quick task 261130-mh5, I-mh5-2).
+//! **The explicit list** is gsd-core's own: `SECRET_CONFIG_KEYS` in its
+//! `src/secrets.cts` and the "Search API keys" table of its
+//! `docs/CONFIGURATION.md` name the same nine provider slots. A key field is
+//! top-level only, and everything stored inside one is the key too, so a path is
+//! secret by its first segment: `jina.0` is, `agent_skills.jina` is not.
 //!
 //! **The name heuristic (INFERRED I-4)** covers keys this build does not model
 //! — pass-through rows and members inside read-only JSON values — by a
@@ -34,11 +27,8 @@
 
 use serde_json::Value;
 
-/// The config keys whose value IS an API key (or a `true`/`false` override of
-/// the provider's auto-detection) — upstream code's three plus upstream docs'
-/// four (INFERRED I-3), plus `serply_search` (gsd-core v1.24.0, #4942: an
-/// API-key slot of the same table with no masking claim and no heuristic
-/// marker; INFERRED I-mh5-2).
+/// The top-level config keys whose value IS an API key (or a `true`/`false`
+/// override of the provider's auto-detection): gsd-core's `SECRET_CONFIG_KEYS`.
 pub const SECRET_CONFIG_KEYS: &[&str] = &[
     "brave_search",
     "firecrawl",
@@ -48,6 +38,7 @@ pub const SECRET_CONFIG_KEYS: &[&str] = &[
     "perplexity",
     "jina",
     "serply_search",
+    "keenable_search",
 ];
 
 /// Keys whose names trip [`SECRET_NAME_MARKERS`] but which hold budgets or
@@ -87,10 +78,11 @@ pub const UNSET_LABEL: &str = "(unset)";
 
 /// Is `path` (a full dotted config path) a secret-bearing key?
 ///
-/// The explicit list first, then the measured exemptions, then the name
-/// heuristic.
+/// The explicit list first, by the path's first segment as gsd-core does, then
+/// the measured exemptions, then the name heuristic.
 pub fn is_secret_key(path: &str) -> bool {
-    if SECRET_CONFIG_KEYS.contains(&path) {
+    let first = path.split('.').next().unwrap_or(path);
+    if SECRET_CONFIG_KEYS.contains(&first) {
         return true;
     }
     let exempt = NON_SECRET_CONFIG_KEYS.iter().any(|key| {
@@ -182,8 +174,8 @@ mod tests {
     fn the_secret_key_lists_are_pinned() {
         assert_eq!(
             SECRET_CONFIG_KEYS.len(),
-            8,
-            "upstream code (3) + upstream docs table (5, incl. serply_search)"
+            9,
+            "gsd-core's SECRET_CONFIG_KEYS and its \"Search API keys\" table"
         );
         assert_eq!(
             NON_SECRET_CONFIG_KEYS.len(),
@@ -206,6 +198,17 @@ mod tests {
             "client_secret",
         ] {
             assert!(is_secret_key(key), "`{key}` trips the secret heuristic");
+        }
+    }
+
+    #[test]
+    fn a_path_below_a_search_key_is_secret_and_the_name_further_down_is_not() {
+        for key in SECRET_CONFIG_KEYS {
+            assert!(is_secret_key(&format!("{key}.value")), "{key}");
+        }
+        assert!(is_secret_key("jina.0"));
+        for key in ["agent_skills.jina", "jinac", "x.brave_search"] {
+            assert!(!is_secret_key(key), "{key}");
         }
     }
 

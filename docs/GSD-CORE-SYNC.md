@@ -1,18 +1,18 @@
 # gsd-core config sync record
 
-**Config surface synced against gsd-core `v1.25.0`**
-(`5365a9354b15c454167748b730aa17e7079d4d76`, `package.json` 1.25.0, tagged
-2026-12-12) **on 2026-12-12. Conformance oracle / `GSD_CORE_SYNCED_VERSION`
-pinned at `1.25.0`**, the latest version published on npm.
+**Config surface synced against gsd-core `v1.26.0`**
+(`c155d2a20a4fab25fece28eb36655259b918cd8d`, `package.json` 1.26.0, tagged
+2026-12-26) **on 2026-12-26. Conformance oracle / `GSD_CORE_SYNCED_VERSION`
+pinned at `1.26.0`**, the latest version published on npm.
 
 `src/state_reader/config_json.rs` carries the machine-readable copy of those
 values as three constants, which at this sync all name the same release:
 
 | Constant | Value | What it means |
 |---|---|---|
-| `GSD_CORE_SYNCED_VERSION` | `1.25.0` | The **conformance-oracle pin**: the latest gsd-core release published on npm at or below the synced commit. `scripts/install-conformance-oracle.sh` greps this declaration and runs `npm install @opengsd/gsd-core@<version>` — in the publish job (`.github/workflows/release.yml`) and inside `./scripts/pre-tag-check.sh --container`. The floor of the installed-GSD comparison's in-sync range. |
-| `GSD_CORE_SYNCED_COMMIT` | `v1.25.0` | The tree the config surface was diffed against, as `git describe --tags --always` spells it. |
-| `GSD_CORE_SYNCED_TREE_VERSION` | `1.25.0` | The `package.json` version of that tree. The ceiling of the installed-GSD comparison's in-sync range (quick task 260926-j0a). |
+| `GSD_CORE_SYNCED_VERSION` | `1.26.0` | The **conformance-oracle pin**: the latest gsd-core release published on npm at or below the synced commit. `scripts/install-conformance-oracle.sh` greps this declaration and runs `npm install @opengsd/gsd-core@<version>` — in the publish job (`.github/workflows/release.yml`) and inside `./scripts/pre-tag-check.sh --container`. The floor of the installed-GSD comparison's in-sync range. |
+| `GSD_CORE_SYNCED_COMMIT` | `v1.26.0` | The tree the config surface was diffed against, as `git describe --tags --always` spells it. |
+| `GSD_CORE_SYNCED_TREE_VERSION` | `1.26.0` | The `package.json` version of that tree. The ceiling of the installed-GSD comparison's in-sync range (quick task 260926-j0a). |
 
 This file is the human-readable half: the full key inventory, per-key status,
 and the exact commands that produced it, so the *next* sync starts from a
@@ -47,17 +47,16 @@ it, and nothing below checks out a branch there.
 
 **Measure against a REF, never the working tree.** The local checkout's HEAD is
 whatever branch someone last worked on (at the time of writing: the `next`
-branch at `v1.24.0-112-gbc63f5476`, which carries `v1.24.0` but does NOT contain
-the `v1.25.0` tag: `git merge-base --is-ancestor v1.25.0 HEAD` exits 1, so it is
-112 commits past `v1.24.0` on a line that the release tag is not part of) — not
+branch at `v1.24.0-112-gbc63f5476`, which contains neither the `v1.25.0` nor the
+`v1.26.0` tag: `git merge-base --is-ancestor v1.26.0 HEAD` exits 1) — not
 the sync target. A
 plain `cat "$CORE/docs/CONFIGURATION.md"` or `node -p require(package.json)`
 measures the wrong tree.
 
 ```bash
 CORE=~/projects/oss/gsd-core
-REF=v1.26.0                          # the sync target: the next release tag
-PREV=v1.25.0                         # the previous GSD_CORE_SYNCED_COMMIT
+REF=v1.27.0                          # the sync target: the next release tag
+PREV=v1.26.0                         # the previous GSD_CORE_SYNCED_COMMIT
 
 # 1. The baseline constants.
 git -C "$CORE" describe --tags --always "$REF"   # -> GSD_CORE_SYNCED_COMMIT
@@ -99,8 +98,8 @@ CORE="$S/core.git"        # then run steps 1-5; remove "$S" afterwards
 ```
 
 The v1.21.0 sync measured this way (the sibling checkout had no `v1.21.0`
-tag); the v1.22.0 through v1.25.0 syncs did not need a clone, because the
-sibling checkout carried each tag (it carries `v1.25.0` as a tag, though its
+tag); the v1.22.0 through v1.26.0 syncs did not need a clone, because the
+sibling checkout carried each tag (it carries `v1.26.0` as a tag, though its
 HEAD does not contain it).
 
 **Step 5's needle is the DOTTED key, not the leaf name.** A leaf like `enabled`
@@ -501,27 +500,29 @@ classification and masking live in `src/state_reader/config_secrets.rs`; every
 `ConfigEntry.value` for a secret-classified path is built from its helpers, so
 no render, prompt prefill, status message or log line can reach the raw value.
 
-**The explicit list — 8 keys, and upstream disagrees with itself.**
+**The explicit list — 9 keys**, all search-provider slots: `brave_search`,
+`firecrawl`, `exa_search`, `tavily_search`, `ref_search`, `perplexity`, `jina`,
+`serply_search`, `keenable_search`. Since v1.26.0 (b8dc07b14, #7417 / PR #7480)
+gsd-core's code (`SECRET_CONFIG_KEYS` in `src/secrets.cts`) and its docs (the
+"Search API keys" table of CONFIGURATION.md, every row "Masked in display")
+name the same nine; before, the code listed three. This build masked the
+documented ones all along.
 
-| Source at `ec81d0d` | Keys |
-|---|---|
-| Code: `src/secrets.cts` `SECRET_CONFIG_KEYS` | `brave_search`, `firecrawl`, `exa_search` (3) |
-| Docs: CONFIGURATION.md "Search API keys" table, each "Masked in display" | the 3 above plus `tavily_search`, `ref_search`, `perplexity`, `jina` (7) |
-| Docs at v1.24.0: the same table holds eight rows, seven "Masked in display" | the 7 above plus `serply_search`, whose row carries no masking claim |
+A path is secret by its **first segment**, the rule of gsd-core's `isSecretKey`:
+key fields are top-level only and a value held inside one is the key too, so
+`keenable_search.value` and `jina.0` are masked and `agent_skills.jina` is not.
 
-This build honours the documented promise: all seven are secret here
-(INFERRED I-3), and `serply_search` (gsd-core v1.24.0, #4942) is the eighth
-(INFERRED I-mh5-2, quick task 261130-mh5): an API-key slot of that table with no
-masking claim upstream and no heuristic marker in its name, so leaving it
-pass-through would draw a stored key in clear. Each is typed `string | boolean | null`: a string is the API
-key; `true`/`false` override auto-detection from `<X>_API_KEY` or
-`~/.gsd/<x>_api_key`. Before 260926-jnf, `brave_search`/`firecrawl`/`exa_search`
-were typed `Option<bool>`, so a project that stored its key the documented way
-failed to parse as a whole (and the serde error quoted the key into the log).
-All seven now share one untagged `ApiKeySetting { Flag(bool), Key(String) }`
-with a hand-written `Debug` that prints `Key(<redacted>)`.
+Each slot is typed `string | boolean | null`: a string is the API key;
+`true`/`false` override auto-detection from `<X>_API_KEY` or
+`$GSD_HOME/.gsd/<x>_api_key`. All nine share one untagged
+`ApiKeySetting { Flag(bool), Key(String) }` with a hand-written `Debug` that
+prints `Key(<redacted>)`, so a stored key neither fails the parse nor reaches the
+log.
 
-Re-diffed at v1.25.0 (261212-fpx): `src/secrets.cts` and the "Search API keys" table are unchanged, the heuristic matches the same 6 upstream cells (all exempt), and none of the ten new keys holds a secret; `webrouter_search` is a keyless provider toggle and the `autopause.*_command` strings are commands, shown in full (I-fpx-2, I-fpx-4).
+Re-diffed at v1.26.0: `SECRET_CONFIG_KEYS` grew from 3 to 9 keys, `config-set`
+masks all nine in its output, the "Search API keys" table gained `keenable_search`
+and marks `serply_search` as masked, and the heuristic matches the same 6 upstream
+cells (all exempt). `workflow.post_merge_gate` holds no secret.
 
 **The name heuristic** covers keys this build does not model — pass-through
 rows and members nested inside read-only JSON values. A full dotted path is
@@ -576,25 +577,25 @@ in another value, is displayed like any other value (T-jnf-07, accepted).
 
 ## Modelled
 
-Every key `build_defaults_entries` pushes a row for, in display order. **173
+Every key `build_defaults_entries` pushes a row for, in display order. **175
 rows**: **51** carry a `since` measured at the 1.14.0 re-sync (260916-vqw
 measured 57; six were retired at 261012-jqb), **2** carry `v1.15.0` (added by
 260926-gtk, measured against the v1.15.0 tag at 261012-jqb), **7** carry a
 `since` measured when quick task 260926-jnf promoted them, **2** carry
 `v1.16.0` (261012-jqb), **1** carries `v1.6.0`, measured at 261019-guw, **1**
 carries `v1.19.0` (261027-184), **2** carry `v1.10.0`, measured when quick task
-261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), **10** carry `v1.25.0` (261212-fpx), **6** carry `v1.01.0`, measured when quick task 261201-89l promoted them, **13** carry a `since` measured when quick task 261201-89m promoted them, and the **72** without one predate this record
+261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), **10** carry `v1.25.0` (261212-fpx), **2** carry `v1.26.0` (261226-t20), **6** carry `v1.01.0`, measured when quick task 261201-89l promoted them, **13** carry a `since` measured when quick task 261201-89m promoted them, and the **72** without one predate this record
 and were not retro-measured.
 
-`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 173
+`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 175
 (132 -> 139 at 260926-jnf, 139 -> 135 at 261012-jqb, 135 -> 136 at 261027-184,
-136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5, 144 -> 150 at 261201-89l, 150 -> 163 at 261201-89m, 163 -> 173 at 261212-fpx),
+136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5, 144 -> 150 at 261201-89l, 150 -> 163 at 261201-89m, 163 -> 173 at 261212-fpx, 173 -> 175 at 261226-t20),
 `RESYNCED_KEYS` / `RESYNCED_KEYS_1_15_0` / `RESYNCED_KEYS_1_16_0` /
 `RESYNCED_KEYS_1_19_0` / `PROMOTED_PLANNER_KEYS_1_20_0` /
 `PROMOTED_PARALLELIZATION_KEYS` / `RESYNCED_KEYS_1_21_0` /
 `RESYNCED_KEYS_1_22_0` / `RESYNCED_KEYS_1_23_0` /
-`RESYNCED_KEYS_1_24_0` / `RESYNCED_KEYS_1_25_0` / `PROMOTED_TOP_LEVEL_KEYS` /
-`PROMOTED_SMALL_BLOCK_KEYS` pin the thirteen key lists,
+`RESYNCED_KEYS_1_24_0` / `RESYNCED_KEYS_1_25_0` / `RESYNCED_KEYS_1_26_0` /
+`PROMOTED_TOP_LEVEL_KEYS` / `PROMOTED_SMALL_BLOCK_KEYS` pin the fourteen key lists,
 `REMOVED_KEYS_1_16_0` pins the six retired ones, and three coverage assertions
 refuse a row with no `ConfigHelp`.
 
@@ -654,6 +655,7 @@ refuse a row with no `ConfigHelp`.
 | `workflow.windows_enforce` | |
 | `workflow.mvp_mode` | |
 | `workflow.test_gate_timeout` | |
+| `workflow.post_merge_gate` | v1.26.0 |
 | `workflow.code_review_command` | |
 | `workflow.security_asvs_level` | |
 | `workflow.security_block_on` | |
@@ -680,6 +682,8 @@ gsd-core v1.22.0 registered `workflow.cross_runtime_execution` (#6302) as an opt
 gsd-core v1.23.0 registers `workflow.deep_verify` and `workflow.deep_verify_all_phases` through the deep-verify capability (`capabilities/deep-verify/capability.json`, #3858), both default `false`; the second has no effect without the first (261124-fox).
 
 gsd-core v1.24.0 registers `workflow.advisor_prefilter` through the advisor-prefilter capability (`capabilities/advisor-prefilter/capability.json`, #4795), default `false`, consulted at `verify:post` and `ship:pre`; each consult sends the session transcript to the advisor model (261130-mh5).
+
+gsd-core v1.26.0 adds `workflow.post_merge_gate` (#5822), an enum with the default `always`: `on_merge` skips the build and test gate after a wave when `workflow.use_worktrees` reads `false` and the wave merged nothing. `config-set` refuses any other value.
 
 ### Docs & Output
 
@@ -712,6 +716,7 @@ gsd-core v1.24.0 registers `workflow.advisor_prefilter` through the advisor-pref
 | `perplexity` | v1.4.0 |
 | `jina` | v1.4.0 |
 | `serply_search` | v1.24.0 |
+| `keenable_search` | v1.26.0 |
 | `webrouter_search` | v1.25.0 |
 
 ### Model & Pipeline
@@ -744,6 +749,25 @@ gsd-core v1.24.0 registers `workflow.advisor_prefilter` through the advisor-pref
 | `git.allow_default_branch_commits` | v1.13.0 |
 | `git.protected_branches` | v1.12.0 |
 
+**Global saves go through `gsd-tools config-save-defaults` (since v1.26.0,
+aa6e745ab, #5681 / PR #6127).** An edit in the Global view is one call with a JSON
+patch of only what changed (`config_set::plan_save_defaults`); this build does not
+write `$GSD_HOME/.gsd/defaults.json` itself. gsd-core merges the patch, keeps the JSON
+type of a value, removes a key for `null` together with a section that becomes empty,
+and leaves every other key alone, unmodelled ones included. It keeps one spelling of a
+twin: saving `commit_docs` removes a stored `planning.commit_docs`. What it does not take:
+
+- The nine search-provider keys: dropped and listed in `skipped`, with exit 0. So their
+  rows are read-only in the Global view, and the planner refuses every secret path.
+- `context_profile` and flat `sub_repos` (`Unknown config key`, from `config-set` too),
+  and dotted keys.
+- `agent_skills` and `autopause` as a whole; `agent_skills.<type>` works one by one.
+- `review.reviewer_instances` and one whole instance: only the fields `cli`, `model` and
+  `agent` of an instance can be removed, and an instance goes with its last field.
+
+`tests/config_set_roundtrip.rs` pins the merge, the skipped set and these refusals
+against the installed oracle.
+
 **`parallelization` (quick task 261201-89l).** One JSON path in two shapes: a
 boolean, or an object whose `enabled` holds it (`src/config-loader.cts:229-230`,
 the `CONFIG_KEY_ALIASES` entry at `:253`). The loader resolves it at `:1217-1222`:
@@ -764,7 +788,7 @@ both be present in one file, so this build treats them as one setting.
   carry no built-in default, and they are saved inside the object. Setting one on
   a boolean `b` makes `{"enabled": b, "<member>": v}`; clearing one removes only
   that member. The two integer rows cycle 1 to 10 and wrap to 1 (I-89l-2).
-- Every save that changes the key is one `config-set parallelization <true |
+- Every project save that changes the key is one `config-set parallelization <true |
   false | the whole object as compact JSON | null>` (I-89l-3,
   `config_set::ATOMIC_KEYS`). `config-set` refuses every `parallelization.<member>`
   path with `Unknown config key` (`assertKnownConfigKey`, `src/config.cts:184-190`),
@@ -774,11 +798,15 @@ both be present in one file, so this build treats them as one setting.
   "plan_level":false}` leaves `"parallelization": false`. It has no value check
   either, so a number, a string or `{"enabled":"yes"}` is stored as given.
   `tests/config_set_roundtrip.rs` pins both facts against the installed oracle.
+- A global save names only the changed member in its `config-save-defaults` patch:
+  gsd-core merges it into a stored object, turns a stored boolean `b` into
+  `{"enabled": b, "<member>": v}`, sets only `enabled` when a boolean meets an object,
+  and takes `null` for a member and for the whole key.
 - A value that is neither a boolean nor an object this build can read is
   `Malformed` (I-89l-4): a number, a string, an array, or an object whose known
   member has the wrong type. All seven rows are read-only, the `parallelization`
   row carries a static malformed flag, `x` on it removes the whole value (the
-  one repair path), and a save writes the value back verbatim.
+  one repair path), and a save of another key leaves it alone.
 - Until this item the field was a plain `Option<bool>`, so a file carrying the
   object form made the whole `config.json` (project or `$GSD_HOME/.gsd/defaults.json`)
   fail to parse: the tab drew no rows and could not save. The sync record's
@@ -791,8 +819,10 @@ both be present in one file, so this build treats them as one setting.
   under a project boolean or malformed value, which replaces the global object
   whole (a project `null` does the same since quick task 261201-aoy: the loader
   then uses the built-in `true`). The six rows join `GLOBAL_LAYER_ROWS` (20 -> 26). A malformed global value
-  contributes nothing (I-89l-9, accepted: the loader would pass a mistyped
-  `enabled` through unvalidated). `NULL_BARRIER_SECTIONS` is unchanged
+  contributes nothing. gsd-core v1.26.0 agrees for a value that is neither a
+  boolean nor an object (`isUnreadGlobalDefault`); only an object with a mistyped
+  `enabled` still differs, which the loader passes through unvalidated (I-89l-9,
+  accepted). `NULL_BARRIER_SECTIONS` is unchanged
   (`CONTEXT.md:416`: the flat spelling is a legitimate boolean, I-89l-6).
 - `since` is `v1.01.0` for all six, measured by step 5 (all six first appear in
   d20fa8a9f, #1089; I-89l-7). `PROMOTED_PARALLELIZATION_KEYS` pins them as a
