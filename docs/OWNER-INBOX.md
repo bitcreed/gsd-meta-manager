@@ -36,6 +36,12 @@ A UAT and a VERIFICATION file of one phase are one entry. Archived milestones,
 acknowledged files, pending todos and work older than `preferences.owner.fold_days`
 (default 90) are folded away but still counted.
 
+The first word of its status closes an entry: `status: resolved 2026-11-27 (see 03-02)`
+is closed, `resolved-pending`, `not resolved` and `**resolved**` are open. In a table
+that word is read in the column headed Status, Result or State; any other cell closes
+its row only when it holds the word alone. Archives with a suffixed version, such as
+`milestones/v1.0-rc1-phases/`, are read like the others.
+
 ## Where it shows
 
 **Dashboard (100 columns and wider).** A `You` column between Status and Progress shows

@@ -1,5 +1,5 @@
 //! `*-VERIFICATION.md` files: the status gate and the open checks a verifier left for
-//! a human, ported from gsd-core 1.21.0 (`reportStatusOf`, `parseVerificationItems`,
+//! a human, ported from gsd-core 1.26.0 (`reportStatusOf`, `parseVerificationItems`,
 //! `parseHumanVerificationItems`, `parseVerificationGapsItems`,
 //! `normalizeHumanVerificationEntry`).
 //!
@@ -14,7 +14,10 @@
 use serde_yml::{Mapping, Value};
 
 use super::uat::{categorize_item, js_space, js_trim, line_terminator};
-use super::{frontmatter, markdown, AuditItem, Category, EntryFields, Origin};
+use super::{
+    frontmatter, leading_status_keyword, markdown, status_column, AuditItem, Category, EntryFields,
+    Origin,
+};
 use crate::state_reader::phase_identity::depad;
 
 /// What the `status` key of a report says about reading it.
@@ -101,14 +104,11 @@ fn entry_fields(entry: &Mapping) -> EntryFields {
     }
 }
 
-/// `frontmatterEntryStatus`: the trimmed lower-cased `status` string, `None` when
-/// absent, blank or not a string.
+/// `frontmatterEntryStatus`: the first word of the `status` string, `None` when absent,
+/// blank or not a string.
 fn entry_status(entry: &Mapping) -> Option<String> {
     match entry.get("status")? {
-        Value::String(text) => {
-            let trimmed = js_trim(text);
-            (!trimmed.is_empty()).then(|| trimmed.to_lowercase())
-        }
+        Value::String(text) => (!js_trim(text).is_empty()).then(|| leading_status_keyword(text)),
         _ => None,
     }
 }
@@ -238,8 +238,24 @@ fn ws_then_rest(after: &str) -> Option<&str> {
     (skipped.chars().count() >= 2 && !line_terminator(ch)).then(|| &skipped[last..])
 }
 
+/// Whether every cell has the shape `:?-+:?`, as a row under a header does.
+fn is_dash_row(cells: &[String]) -> bool {
+    cells.iter().all(|cell| {
+        let text = js_trim(cell);
+        let text = text.strip_prefix(':').unwrap_or(text);
+        let text = text.strip_suffix(':').unwrap_or(text);
+        !text.is_empty() && text.bytes().all(|b| b == b'-')
+    })
+}
+
 /// The numbered, bulleted and tabular items of a `## Human Verification` section,
 /// plus its `### N. Name` headings followed by a bold-led paragraph.
+///
+/// A row is closed by the first word of its status cell, or by any other cell after the
+/// description that reads exactly `pass` or `resolved`, so a note such as `Pass rate
+/// drops` closes nothing. The status column is the one the header above the row names:
+/// a row after the first numbered one is no header, and a line outside the table ends
+/// both.
 fn body_items(lines: &[&str]) -> Vec<AuditItem> {
     let Some(section) = markdown::collect_section(
         lines,
@@ -250,6 +266,8 @@ fn body_items(lines: &[&str]) -> Vec<AuditItem> {
     };
     let mut items = Vec::new();
     let body_lines: Vec<&str> = section.body.split('\n').collect();
+    let mut result_column: Option<usize> = None;
+    let mut saw_data_row = false;
     for line in &body_lines {
         let trimmed = js_trim(line);
         let mut table = None;
@@ -260,7 +278,13 @@ fn body_items(lines: &[&str]) -> Vec<AuditItem> {
                 && cells[0].bytes().all(|b| b.is_ascii_digit())
             {
                 table = Some(cells);
+                saw_data_row = true;
+            } else if !saw_data_row && !is_dash_row(&cells) {
+                result_column = status_column(&cells);
             }
+        } else {
+            result_column = None;
+            saw_data_row = false;
         }
         let bullet = line.strip_prefix(['-', '*']).and_then(ws_then_rest);
         let numbered = {
@@ -272,8 +296,12 @@ fn body_items(lines: &[&str]) -> Vec<AuditItem> {
                 .map(|rest| (&line[..digits], rest))
         };
         if let Some(cells) = table {
-            let passed = cells.iter().skip(2).any(|cell| {
-                cell.eq_ignore_ascii_case("pass") || cell.eq_ignore_ascii_case("resolved")
+            let passed = cells.iter().enumerate().skip(2).any(|(index, cell)| {
+                if Some(index) == result_column {
+                    matches!(leading_status_keyword(cell).as_str(), "pass" | "resolved")
+                } else {
+                    cell.eq_ignore_ascii_case("pass") || cell.eq_ignore_ascii_case("resolved")
+                }
             });
             if !passed {
                 items.push(human_needed(
@@ -483,5 +511,53 @@ mod tests {
         let text = "## Human Verification\n\n- 0123456789\n- 01234567890\n";
         let items = parse(text, "human_needed");
         assert_eq!(names(&items), ["01234567890"]);
+    }
+
+    #[test]
+    fn frontmatter_entries_close_on_the_first_word_of_their_status() {
+        let text = |status: &str| {
+            format!("---\nhuman_verification:\n  - test: a\n    status: \"{status}\"\ngaps:\n  - truth: b\n    status: \"{status}\"\n---\n")
+        };
+        for closed in [
+            "resolved 2026-11-27 \u{2014} abc",
+            "Resolved, see 3",
+            "resolved: x",
+        ] {
+            assert!(parse(&text(closed), "gaps_found").is_empty(), "{closed}");
+        }
+        for open in [
+            "resolved-pending",
+            "not resolved",
+            "resolved.",
+            "**resolved**",
+        ] {
+            assert_eq!(parse(&text(open), "gaps_found").len(), 2, "{open}");
+        }
+    }
+
+    #[test]
+    fn a_body_row_closes_on_its_status_column_or_on_an_exact_cell() {
+        let text = |table: &str| format!("## Human Verification\n\n{table}");
+        for head in ["Status", "Result", "State", "**Status**"] {
+            let table = format!(
+                "| # | Check | {head} | Notes |\n|---|---|---|---|\n| 1 | dated | pass (2026-11-02) | x |\n| 2 | noted | failed | Pass rate drops |\n| 3 | near | passed | resolved. |\n| 4 | exact | | resolved |\n"
+            );
+            assert_eq!(
+                names(&parse(&text(&table), "human_needed")),
+                ["noted", "near"],
+                "{head}"
+            );
+        }
+        let no_column = "| # | Check | Notes |\n|---|---|---|\n| 1 | dated | pass (2026-11-02) |\n";
+        assert_eq!(parse(&text(no_column), "human_needed").len(), 1);
+    }
+
+    #[test]
+    fn the_status_column_lasts_as_long_as_its_table() {
+        let text = "## Human Verification\n\n| # | Check | Result |\n|---|---|---|\n| 1 | first | open |\n| x | y | z |\n| 2 | after a loose row | pass (now) |\n\n| 3 | another table | pass (now) |\n";
+        assert_eq!(
+            names(&parse(text, "human_needed")),
+            ["first", "another table"]
+        );
     }
 }

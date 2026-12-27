@@ -11,7 +11,9 @@
 //!   directory and that directory stays inside the canonical planning tree (upstream's
 //!   `isReportContained`, bounded to the tree so a symlinked `phases/` or
 //!   `workstreams/` cannot lead out): a symlink that stays inside is followed, one
-//!   that escapes makes the file absent;
+//!   that escapes makes the file absent. The `deferred-items.md` of an active phase may
+//!   resolve anywhere inside the planning tree (gsd-core #7419), an archived one stays
+//!   in its phase directory like every report;
 //! - the open is non-blocking (a FIFO cannot park the reader), the handle must be a
 //!   regular file, and at most [`READ_CAP`] bytes are read, so a larger file is
 //!   marked unreadable instead of being parsed or reported clean.
@@ -75,6 +77,15 @@ pub(super) fn contained(root_real: &Path, phase_dir: &Path, file: &Path) -> Opti
     let real_dir = phase_dir.canonicalize().ok()?;
     let real_file = file.canonicalize().ok()?;
     (real_dir.starts_with(root_real) && real_file.starts_with(&real_dir)).then_some(real_file)
+}
+
+/// The canonical path of an active phase's `deferred-items.md`, which may be a link to
+/// another file of the planning tree `root_real`; the phase directory itself stays in
+/// the tree as in [`contained`].
+fn contained_in_tree(root_real: &Path, phase_dir: &Path, file: &Path) -> Option<PathBuf> {
+    let real_dir = phase_dir.canonicalize().ok()?;
+    let real_file = file.canonicalize().ok()?;
+    (real_dir.starts_with(root_real) && real_file.starts_with(root_real)).then_some(real_file)
 }
 
 /// A regular file opened for reading, its size within the cap.
@@ -323,7 +334,11 @@ fn read_audit(
     kind: AuditKind,
 ) -> Option<AuditFile> {
     let path = target.path.join(file_name);
-    let real = contained(root_real, &target.path, &path)?;
+    let real = if kind == AuditKind::Deferred && target.scope == Scope::Current {
+        contained_in_tree(root_real, &target.path, &path)?
+    } else {
+        contained(root_real, &target.path, &path)?
+    };
     let mut audit = AuditFile {
         rel_path: posix_relative(root, &path),
         kind,
@@ -400,15 +415,21 @@ pub(crate) fn subdirectories(path: &Path) -> Vec<String> {
     names
 }
 
-/// The version of a `v<digits and dots>-phases` directory name, as numeric segments
-/// (`compareArchiveVersionDesc`); `None` for any other name.
+/// The version of a `v<digit>...-phases` directory name, as the numeric segments of
+/// `^v([\d.]+)` (`compareArchiveVersionDesc`); `None` for any other name. A suffixed
+/// version (`v1.0-rc1-phases`) is an archive too and sorts with the version it suffixes
+/// (gsd-core #7253).
 fn archive_version(name: &str) -> Option<Vec<f64>> {
     let version = name.strip_prefix('v')?.strip_suffix("-phases")?;
-    if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    if !version.starts_with(|c: char| c.is_ascii_digit()) || version.contains(uat::line_terminator)
+    {
         return None;
     }
+    let numeric = version
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .map_or(version, |end| &version[..end]);
     Some(
-        version
+        numeric
             .split('.')
             .map(|segment| segment.parse::<f64>().unwrap_or(0.0))
             .collect(),
@@ -430,7 +451,8 @@ fn compare_versions_desc(a: &[f64], b: &[f64]) -> std::cmp::Ordering {
 }
 
 /// `listArchiveVersionDirs` for one planning tree: `(label, directory holding the
-/// phase directories)`, flat `vX.Y-phases` directories newest first, then
+/// phase directories)`, flat `vX.Y-phases` directories (suffixed ones
+/// included) newest first, then
 /// `ws-*` directories (their phase directories one level down, under `phases/`) by
 /// name, descending.
 fn archive_dirs(tree: &Path) -> Vec<(String, PathBuf)> {
@@ -557,10 +579,14 @@ pub(super) fn scan_planning(
             .iter()
             .filter(|name| is_verification_name(name) && is_phase_artifact(name, &target.dir))
             .map(|name| (name, AuditKind::Verification));
-        let deferred = names
-            .iter()
-            .filter(|name| name.as_str() == DEFERRED_NAME)
-            .map(|name| (name, AuditKind::Deferred));
+        // Asked of the disk, not of the listing: a file system that ignores case answers
+        // for `DEFERRED-ITEMS.md` as well.
+        let deferred_name = DEFERRED_NAME.to_owned();
+        let deferred = target
+            .path
+            .join(DEFERRED_NAME)
+            .exists()
+            .then_some((&deferred_name, AuditKind::Deferred));
         for (name, kind) in uats.chain(verifications).chain(deferred) {
             if let Some(file) = read_audit(cache, root, &root_real, state, &target, name, kind) {
                 if seen.insert(file.rel_path.clone()) {
@@ -1687,5 +1713,90 @@ mod tests {
             .map(|file| (file.phase_dir.as_str(), file.phase.as_str()))
             .collect();
         assert_eq!(read, [("XR-02-beta", "02")]);
+    }
+
+    #[test]
+    fn an_archive_with_a_suffixed_version_is_read_and_sorts_with_its_number() {
+        let dir = project();
+        let milestones = dir.path().join(".planning/milestones");
+        for name in [
+            "v1.0-rc1-phases",
+            "v1.10-phases",
+            "v1.9-phases",
+            "vnext-phases",
+            "1.0-phases",
+            "ws-a-2026-01-01/phases",
+            "ws-b-2026-01-01/phases",
+        ] {
+            write(&milestones.join(name).join("01-alpha/01-UAT.md"), ROW);
+        }
+        let labels: Vec<String> = archived_targets(&dir.path().join(".planning"))
+            .into_iter()
+            .map(|target| match target.scope {
+                Scope::Archived { label, .. } => label,
+                Scope::Current => unreachable!("only archives are listed"),
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "v1.10",
+                "v1.9",
+                "v1.0-rc1",
+                "ws-b-2026-01-01",
+                "ws-a-2026-01-01"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_active_deferred_file_may_link_inside_the_planning_tree_only() {
+        use std::os::unix::fs::symlink;
+        let dir = project();
+        let planning = dir.path().join(".planning");
+        let outside = tempfile::tempdir().unwrap();
+        write(&outside.path().join("elsewhere.md"), "- secret\n");
+        write(&planning.join("shared/deferred.md"), "- shared item\n");
+        let phase = planning.join("phases/01-alpha");
+        std::fs::create_dir_all(&phase).unwrap();
+        let link = phase.join("deferred-items.md");
+
+        symlink(planning.join("shared/deferred.md"), &link).unwrap();
+        let files = scan_of(dir.path());
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].items[0].name, "shared item");
+        assert_eq!(
+            files[0].rel_path,
+            ".planning/phases/01-alpha/deferred-items.md"
+        );
+
+        std::fs::remove_file(&link).unwrap();
+        symlink(outside.path().join("elsewhere.md"), &link).unwrap();
+        assert!(scan_of(dir.path()).is_empty(), "outside the planning tree");
+
+        // A report stays in its own phase directory, linked inside the tree or not.
+        std::fs::remove_file(&link).unwrap();
+        write(&planning.join("shared/uat.md"), ROW);
+        symlink(planning.join("shared/uat.md"), phase.join("01-UAT.md")).unwrap();
+        assert!(scan_of(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_archived_deferred_file_stays_in_its_phase_directory() {
+        use std::os::unix::fs::symlink;
+        let dir = project();
+        let planning = dir.path().join(".planning");
+        write(&planning.join("shared/deferred.md"), "- shared item\n");
+        let phase = planning.join("milestones/v1.0-phases/01-alpha");
+        write(&phase.join("notes.md"), "- own item\n");
+        let link = phase.join("deferred-items.md");
+        symlink(planning.join("shared/deferred.md"), &link).unwrap();
+        assert!(scan_of(dir.path()).is_empty(), "{:?}", scan_of(dir.path()));
+
+        std::fs::remove_file(&link).unwrap();
+        symlink(phase.join("notes.md"), &link).unwrap();
+        assert_eq!(scan_of(dir.path())[0].items[0].name, "own item");
     }
 }
