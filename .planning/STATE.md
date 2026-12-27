@@ -6,10 +6,10 @@ current_phase: 39
 current_phase_name: Check actions through GSD
 status: verifying
 stopped_at: v2.7.1 released (release commit + annotated tag v2.7.1, pushed; tag push publishes to crates.io) — Fast startup and responsive UI, interim release inside the Owner Inbox milestone (v2.8.0); Phase 39 ready to verify
-last_updated: "2026-12-27T22:18:59.853Z"
+last_updated: "2026-12-27T23:26:20.100Z"
 last_activity: 2026-12-22
 last_activity_desc: v2.7.1 released — Fast startup and responsive UI (staged loading, non-blocking UI thread, no self-triggered reloads); interim release inside the Owner Inbox milestone (v2.8.0); position stays Phase 39 (verifying)
-state_head: bec303c79e5d4caaeddcbc63c7c680bf0a9b7f5d
+state_head: e1dcf48b866cf9377b81fc46a99dc2f1c064a6e5
 progress:
   total_phases: 7
   completed_phases: 1
@@ -275,6 +275,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261226-ljd | Review findings round 3, set 4: a failing git leaves a run unsettled, and landing checks its target and survives an interrupt | 2026-12-27 | 2a994340 | .planning/quick/261226-ljd-review-findings-round-3-set-4-a-failing-git-leaves-a-run-uns |
 | 261226-rfe | review findings round 3, set 5: git reads of a project use gsdmm's own settings | 2026-12-27 | ef12bddd | .planning/quick/261226-rfe-review-findings-round-3-set-5-git-reads-of-a-project-use-gsd |
 | 261226-rff | review findings round 3, set 6: the planted-file comparison holds across runs, and a landing runs the hooks the project had | 2026-12-27 | bec303c7 | .planning/quick/261226-rff-review-findings-round-3-set-6-the-planted-file-baseline-hold |
+| 261227-o2m | review findings round 3, set 7b: a kept one-off clone always has a way to be discarded, and the proof counts the refs of every worktree | 2026-12-28 | e1dcf48b | .planning/quick/261227-o2m-review-findings-round-3-set-7b-a-kept-one-off-clone-always-h |
 
 ## Deferred Items
 
