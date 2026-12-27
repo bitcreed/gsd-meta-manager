@@ -1351,9 +1351,9 @@ pub fn result_lines(view: &OneoffView) -> Vec<Line<'static>> {
         None => lines.push(Line::from("Status:    no report yet")),
     }
     lines.push(Line::from(format!(
-        "Host:      outcome {}, {} commit(s), SUMMARY {}",
+        "Host:      outcome {}, {}, SUMMARY {}",
         record.outcome.as_ref().map_or("pending", |o| o.word()),
-        record.commits.unwrap_or(0),
+        record.commits_text(),
         if record.summary_path.is_some() {
             "present"
         } else {

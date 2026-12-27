@@ -21,9 +21,10 @@
 //!    `git merge --ff-only` lands it (C-17). A moved target redoes the whole merge in a
 //!    new attempt dir, at most [`MAX_LAND_ATTEMPTS`] in total (C-18).
 //!
-//! The user's tree changes only at that last step. Every failure leaves the checkout
-//! and the tracked branch as they were, keeps every attempt dir and records
-//! `land_failure` in `run.json` (D-07, I-15). Agent facts come only from
+//! The user's tree changes only at that last step. Every failure leaves the tracked branch
+//! as it was, keeps every attempt dir and records `land_failure` in `run.json`. The checkout
+//! is as it was too, unless the last step was cut short ([`Forwarded::HalfDone`]) or git is
+//! still at it after a second Ctrl-C. Agent facts come only from
 //! [`AgentRuntime`]; this file names none.
 
 use std::fs;
@@ -41,9 +42,9 @@ use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
 use super::cancel::{read_request, StopKind};
 use super::land::{
-    clear_tracking_after_landing, fast_forward_checkout, git_relevant_planted, landed_warning,
-    record_already_landed, ref_commit, tracked_ref, update_target, write_or_say, Forwarded,
-    LandOptions, Target,
+    checked_out_branch, clear_tracking_after_landing, fast_forward_checkout, git_relevant_planted,
+    is_ancestor, is_in, landed_warning, one_line, record_already_landed, ref_commit, tracked_ref,
+    update_target, write_or_say, Forwarded, LandOptions, Target,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
 use super::merge::{
@@ -93,6 +94,8 @@ enum Step {
     Moved,
     /// Nothing landed, and trying again cannot help.
     Failed(String),
+    /// The last step was cut short ([`Forwarded::HalfDone`]); the text says what to do.
+    HalfDone(String),
     /// The user stopped, killed or paused the landing (klf, C-13, C-14, I-15): nothing
     /// landed and no further attempt starts.
     Stopped(StopKind),
@@ -180,10 +183,13 @@ pub(crate) fn claim_attempt(run_dir: &Path) -> Result<(u32, PathBuf), String> {
 pub(crate) fn merge_identity(project: &Path) -> Result<(String, String), String> {
     let read = |key: &str| {
         let got = pgit(project, &["config", key]);
-        (got.success && !got.stdout.is_empty() && !got.stdout.chars().any(char::is_control))
-            .then_some(got.stdout)
+        if !got.success && !got.last_error.is_empty() {
+            return Err(format!("could not read {key}: {}", got.last_error));
+        }
+        let usable = !got.stdout.is_empty() && !got.stdout.chars().any(char::is_control);
+        Ok((got.success && usable).then_some(got.stdout))
     };
-    match (read("user.name"), read("user.email")) {
+    match (read("user.name")?, read("user.email")?) {
         (Some(name), Some(email)) => Ok((name, email)),
         _ => Err("git has no user.name/user.email for this project".to_owned()),
     }
@@ -348,6 +354,7 @@ pub(crate) fn land_by_merge(
     let mut attempts: Vec<String> = Vec::new();
     let mut conflicted: Vec<String> = Vec::new();
 
+    let mut half_done = false;
     let failure = 'tries: {
         for _ in 0..MAX_LAND_ATTEMPTS {
             match attempt(&land, &mut record, &mut attempts, &mut conflicted) {
@@ -386,6 +393,10 @@ pub(crate) fn land_by_merge(
                 }
                 Step::Moved => {}
                 Step::Failed(reason) => break 'tries (reason, None),
+                Step::HalfDone(text) => {
+                    half_done = true;
+                    break 'tries (text, None);
+                }
                 Step::Stopped(kind) => break 'tries (stopped_line(kind), Some(kind)),
             }
         }
@@ -398,6 +409,8 @@ pub(crate) fn land_by_merge(
     let (failure, stop) = failure;
     let reason = match stop {
         Some(kind) => stop_reason(kind).to_owned(),
+        // Its commands are of no use when they are cut.
+        None if half_done => one_line(&failure),
         None => clean_text(&failure, 400),
     };
     record.land_failure = Some(LandFailure {
@@ -413,7 +426,11 @@ pub(crate) fn land_by_merge(
     } else {
         format!(" ({} kept under land/)", attempts.join(", "))
     };
-    let said = if stop.is_some() { failure } else { reason };
+    let said = if stop.is_some() || half_done {
+        failure
+    } else {
+        reason
+    };
     let mut lines = vec![format!("{said}{kept}")];
     lines.extend(unrecorded);
     Err(lines.join("\n"))
@@ -505,8 +522,12 @@ fn attempt(
     // The target branch and its tip, read again for every attempt. A checked-out target
     // is the checkout's current branch; any other is read from its ref (o2r, D-C).
     let tip = if land.checked_out {
-        if push::head_branch(project).as_deref() != Some(land.target_branch) {
-            return fail("the checkout switched branches; nothing was merged".to_owned());
+        match checked_out_branch(project) {
+            Ok(Some(branch)) if branch == land.target_branch => {}
+            Ok(_) => {
+                return fail("the checkout switched branches; nothing was merged".to_owned());
+            }
+            Err(why) => return fail(why),
         }
         let Some(tip) = rev_of(&pgit(
             project,
@@ -529,8 +550,10 @@ fn attempt(
         }
     };
     // pd7 D-02: the target moved onto the head while the landing ran.
-    if pgit(project, &["merge-base", "--is-ancestor", land.head, &tip]).success {
-        return Step::AlreadyLanded { tip };
+    match is_in(project, land.head, &tip) {
+        Ok(true) => return Step::AlreadyLanded { tip },
+        Ok(false) => {}
+        Err(why) => return fail(why),
     }
     let (name, email) = match merge_identity(project) {
         Ok(identity) => identity,
@@ -736,6 +759,7 @@ fn attempt(
             complaint,
         },
         Ok(Forwarded::Stopped(kind)) => Step::Stopped(kind),
+        Ok(Forwarded::HalfDone(text)) => Step::HalfDone(text),
         Ok(Forwarded::Moved) => {
             log_line(&dir, "the target moved; starting a new attempt");
             Step::Moved
@@ -783,14 +807,11 @@ pub(crate) fn merge_master_into_run(
     let work = job.work;
     let (name, email) =
         merge_identity(job.project).map_err(|why| failed(why, Vec::new(), Vec::new()))?;
-    if push::git_in_clone(
-        work,
-        &["merge-base", "--is-ancestor", job.tip, "HEAD"],
-        push::GIT_QUICK,
-    )
-    .success
-    {
-        return Ok(None);
+    let git = |args: &[&str]| push::git_in_clone(work, args, push::GIT_QUICK);
+    match is_ancestor(&git, job.tip, "HEAD") {
+        Ok(true) => return Ok(None),
+        Ok(false) => {}
+        Err(why) => return Err(failed(why, Vec::new(), Vec::new())),
     }
     let subject = format!(
         "Merge {} into one-off {} (resume {})",
@@ -1063,14 +1084,16 @@ fn resolve_conflicts(
     let report = match read_validated(&report_file) {
         Ok(report) => report,
         Err(why) => {
-            return Err(if report_file.symlink_metadata().is_err() {
+            let looked = report_file.symlink_metadata();
+            let is_missing = matches!(looked, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+            return Err(if is_missing {
                 "the resolver wrote no report".to_owned()
             } else {
                 format!(
                     "the resolver's report was refused: {}",
                     clean_text(&why, 200)
                 )
-            })
+            });
         }
     };
     if report.status != ReportStatus::Done {

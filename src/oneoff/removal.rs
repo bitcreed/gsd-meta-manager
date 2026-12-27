@@ -38,7 +38,8 @@ use std::time::Duration;
 use crate::launcher::push::{self, planted};
 
 use super::land::{
-    branches_in_use, planted_findings, ref_commits, scan_base, tracked_ref, BranchUse, UseKind,
+    branches_in_use, is_in, is_run_branch, planted_findings, real_branch, ref_commit, ref_commits,
+    scan_base, tracked_ref, BranchUse, UseKind,
 };
 use super::merge::clean_text;
 use super::occupants::{refuse_occupants, Run};
@@ -84,7 +85,7 @@ pub(crate) enum Subject<'a> {
     /// The run folder `<project_dir>/<run-id>`.
     RunDir { project_dir: &'a Path, run: Run<'a> },
     /// The run's branch in the project, at `head`. With proof, `landed_in` names the branch
-    /// that must contain it.
+    /// that must contain it, or a symbolic ref to it. That is never a run's branch.
     TrackedBranch {
         run_id: &'a str,
         head: &'a str,
@@ -290,8 +291,14 @@ pub(crate) fn judge(
                 (Authority::Proof, None) => {
                     return Err("no branch is known that has its work".to_owned())
                 }
-                (Authority::Proof, target) => target,
+                (Authority::Proof, Some(name)) => Some(real_branch(project, name)?),
             };
+            let target = target.as_deref();
+            if let Some(target) = target.filter(|target| is_run_branch(target)) {
+                return Err(format!(
+                    "{target} is a run's branch, and those do not keep another's work"
+                ));
+            }
             if own_branch(project, run_id)?.is_none() {
                 return Err(format!("{BRANCH_PREFIX}{run_id} is not in the project"));
             }
@@ -308,13 +315,10 @@ pub(crate) fn judge(
                     return Err(format!("{BRANCH_PREFIX}{run_id} is not at the run's head"));
                 }
                 if let Some(target) = target {
-                    let args = [
-                        "merge-base",
-                        "--is-ancestor",
-                        head,
-                        &format!("refs/heads/{target}"),
-                    ];
-                    if !project_says(project, &args)? {
+                    if ref_commit(project, &format!("refs/heads/{target}"))?.is_none() {
+                        return Err(format!("{target} is not in the project"));
+                    }
+                    if !is_in(project, head, &format!("refs/heads/{target}"))? {
                         return Err(format!("the run's head is not in {target}"));
                     }
                 }
@@ -374,9 +378,11 @@ impl Cleared {
             } => {
                 step("delete the run's branch");
                 let reference = format!("{}{ASIDE_SUFFIX}", tracked_ref(run_id));
-                let args = ["update-ref", "-d", &reference, head];
+                // Without `--no-deref` the branch that a symbolic ref ends at would go.
+                let args = ["update-ref", "--no-deref", "-d", &reference, head];
                 let deleted = push::git_in(project, &args, push::GIT_QUICK);
-                if deleted.success {
+                // git can fail after it deleted a ref: the refs say whether it is gone.
+                if deleted.success || branch_names(project, run_id) == Ok([None, None]) {
                     self.settled = true;
                     return Ok(());
                 }
@@ -457,6 +463,26 @@ pub(crate) fn give_names_back(run_dir: &Path) {
         if let Err(e) = give_back(&holder.join(WORK_DIR)) {
             tracing::warn!("{e}");
         }
+    }
+}
+
+/// Whether the run folder or attempt dir `holder` has a clone, by its own name. The answer is
+/// no only when nothing is there: what cannot be looked at, or is no directory, is an error.
+pub(crate) fn has_clone(holder: &Path) -> Result<bool, String> {
+    has_folder(&holder.join(WORK_DIR))
+}
+
+/// [`has_clone`], where one that could not get its name back after it was set aside counts too.
+pub(crate) fn has_clone_by_any_name(holder: &Path) -> Result<bool, String> {
+    Ok(has_folder(&holder.join(WORK_DIR))? || has_folder(&holder.join(ASIDE_DIR))?)
+}
+
+fn has_folder(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(format!("{} is not a directory", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("could not look at {}: {e}", path.display())),
     }
 }
 
@@ -1322,12 +1348,13 @@ pub(super) fn fields(text: &str) -> impl Iterator<Item = &str> {
     text.split('\0').filter(|field| !field.is_empty())
 }
 
-/// The paths of `git status --porcelain=v2 -z` output without renames. Every entry begins
+/// The paths of `git status --porcelain=v2 -z` output without renames and ignored files. Every entry begins
 /// with its kind, so trimming the answer takes nothing from a name. One of another form is
 /// named as it is.
-fn status_names(text: &str) -> Vec<&str> {
+pub(super) fn status_names(text: &str) -> Vec<&str> {
     let name = |entry: &'_ str| -> Option<usize> {
         let fields_before = match entry.split_once(' ')?.0 {
+            "?" => 1,
             "1" => 8,
             "u" => 10,
             _ => return None,
@@ -1550,10 +1577,19 @@ pub(super) fn with_private_folder<T>(
 /// one.
 pub(crate) fn finish_clone_removal(holder: &Path) -> io::Result<bool> {
     let aside = holder.join(REMOVING_DIR);
-    if fs::symlink_metadata(&aside).is_err() {
+    if !is_there(&aside)? {
         return Ok(false);
     }
     remove_tree(&aside).map(|()| true)
+}
+
+/// Whether something is at `path`. Only a clear "not there" is a no.
+pub(super) fn is_there(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Finish what was cut short with the run folders under `project_dir`: one that was set
@@ -1565,7 +1601,15 @@ pub(crate) fn finish_run_removals<L>(
     lock: impl Fn(&Path, &str) -> Option<L>,
 ) -> (Vec<String>, Vec<String>) {
     let (mut done, mut failed) = (Vec::new(), Vec::new());
-    for entry in fs::read_dir(project_dir).into_iter().flatten().flatten() {
+    let entries = match fs::read_dir(project_dir) {
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            failed.push(format!("could not read {}: {e}", project_dir.display()));
+            None
+        }
+    };
+    for entry in entries.into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let aside = name.strip_suffix(ASIDE_SUFFIX);
         let Some(id) = aside.or_else(|| name.strip_suffix(REMOVING_SUFFIX)) else {
@@ -1603,7 +1647,7 @@ pub(crate) fn finish_run_removals<L>(
 /// Delete a run folder that was set aside: its record last but for the lock, so that what is
 /// left of it can still be told.
 fn remove_run_tree(dir: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(dir).is_err() {
+    if !is_there(dir)? {
         return Ok(());
     }
     make_dirs_writable(dir)?;

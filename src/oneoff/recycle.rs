@@ -27,23 +27,23 @@ use crate::driver::lock::{probe_at, LockProbe};
 use crate::launcher::push;
 
 use super::land::{
-    clear_tracking_after_landing, git_relevant_planted, held_by, land_lock_path,
-    record_already_landed, recorded_branch, ref_commit, scan_base, take_land_lock, track_branch,
-    tracked_ref, try_land_lock,
+    clear_tracking_after_landing, git_relevant_planted, held_by, is_in, is_run_branch,
+    land_lock_path, record_already_landed, recorded_branch, ref_commit, ref_commits_with,
+    scan_base, take_land_lock, track_branch, tracked_ref, try_land_lock,
 };
 use super::launch::settle_work;
 use super::occupants::{probe_scope, refuse_scope, Run, ScopeState};
 use super::removal::{
-    finish_clone_removal, finish_run_removals, give_branches_back, is_real_dir, judge,
-    nobody_works_in, remove_host_file, remove_litter, run_branch, step, written_meanwhile,
-    Authority, Cleared, Subject, REMOVING_DIR,
+    finish_clone_removal, finish_run_removals, give_branches_back, has_clone,
+    has_clone_by_any_name, is_real_dir, judge, nobody_works_in, remove_host_file, remove_litter,
+    run_branch, step, written_meanwhile, Authority, Cleared, Subject, REMOVING_DIR,
 };
 use super::report::read_validated;
 use super::store::{
-    project_dir_for, read_record, read_runs_in, read_view, resume_predecessors, resume_successors,
-    rfc3339, run_ids_newest_first, synthesize, verified_summary, write_record, KeptClone,
-    LandingKind, LiveState, OneoffView, Pruned, RecordStatus, ReportSource, RunRecord,
-    NOTE_DELETED_AFTER_LANDING,
+    asked_again, project_dir_for, read_record, read_runs_in, read_view, resume_predecessors,
+    resume_successors, rfc3339, run_ids_newest_first, synthesize, verified_summary, write_record,
+    KeptClone, LandingKind, LiveState, OneoffView, Pruned, RecordStatus, ReportSource, RunRecord,
+    NOTE_DELETED_AFTER_LANDING, NOTE_DELETED_BY_DISCARD,
 };
 use super::stream::spend_of_file;
 use super::{
@@ -184,14 +184,6 @@ fn slim_report_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether there is a clone in `holder`, also one that could not get its name back after it
-/// was set aside.
-fn has_clone_in(holder: &Path) -> bool {
-    [WORK_DIR, ASIDE_DIR]
-        .iter()
-        .any(|name| fs::symlink_metadata(holder.join(name)).is_ok())
-}
-
 /// The clone in `holder` of the run with this `record`.
 fn clone_of<'a>(holder: &'a Path, record: &'a RunRecord) -> Subject<'a> {
     Subject::Clone {
@@ -209,7 +201,7 @@ fn clone_of<'a>(holder: &'a Path, record: &'a RunRecord) -> Subject<'a> {
 fn remove_clone_in(project: &Path, holder: &Path, record: &RunRecord) -> Result<bool, String> {
     let had_rest = finish_clone_removal(holder)
         .map_err(|e| format!("remove {}: {e}", holder.join(REMOVING_DIR).display()))?;
-    if !has_clone_in(holder) {
+    if !has_clone_by_any_name(holder)? {
         return Ok(had_rest);
     }
     judge(project, clone_of(holder, record), Authority::Proof)?.remove()?;
@@ -343,15 +335,21 @@ fn slim_keeps(run_dir: &Path, name: &str) -> bool {
     }
 }
 
-/// Whether the run dir holds anything a finished slim would have removed.
+/// Whether the run dir holds anything a finished slim would have removed, or may do so.
 fn has_leftovers(run_dir: &Path) -> bool {
-    has_clone_in(run_dir)
+    has_clone_by_any_name(run_dir) != Ok(false)
         || fs::symlink_metadata(run_dir.join(REMOVING_DIR)).is_ok()
         || fs::read_dir(run_dir)
             .into_iter()
             .flatten()
             .flatten()
             .any(|entry| !slim_keeps(run_dir, &entry.file_name().to_string_lossy()))
+}
+
+/// Why the file at `path`, which is there, cannot be opened.
+fn unreadable(path: &Path) -> Option<io::Error> {
+    let e = fs::File::open(path).err()?;
+    (e.kind() != io::ErrorKind::NotFound).then_some(e)
 }
 
 /// [`slim_run`]'s work. The caller holds the run's land lock. `require_landing` demands a
@@ -380,7 +378,14 @@ pub(crate) fn slim_locked(
     // The run's clone is deleted only when nothing in it is lost. It is set aside first, and
     // gets its name back when anything before the deletion fails.
     let holder = run_dir.as_path();
-    let cleared = if has_clone_in(holder) {
+    let has_clone = match has_clone_by_any_name(holder) {
+        Ok(has_clone) => has_clone,
+        Err(why) => return SlimOutcome::Kept(why),
+    };
+    let cleared = if has_clone {
+        if let Some(why) = record.unknown_work() {
+            return SlimOutcome::Kept(why);
+        }
         match judge(project, clone_of(holder, record), Authority::Proof) {
             Ok(cleared) => Some(cleared),
             Err(why) => return SlimOutcome::Kept(why),
@@ -398,7 +403,11 @@ pub(crate) fn slim_locked(
     // Nothing is derived from the stream after the cut: fold the spend first (T-o2r-10).
     let mut updated = record.clone();
     if updated.spend_usd.is_none() {
-        updated.spend_usd = Some(spend_of_file(&run_dir.join(STREAM_FILE)));
+        let stream = run_dir.join(STREAM_FILE);
+        if let Some(e) = unreadable(&stream) {
+            return give_up(cleared, format!("could not read {STREAM_FILE}: {e}"));
+        }
+        updated.spend_usd = Some(spend_of_file(&stream));
     }
     if let Some(clone) = cleared.as_ref().map(Cleared::path) {
         if let Err(e) = keep_summary(view, &clone) {
@@ -450,8 +459,27 @@ pub(crate) fn slim_locked(
         .map(|l| l.attempts.clone())
         .unwrap_or_default();
     let land = run_dir.join(LAND_DIR);
-    if fs::symlink_metadata(&land).is_ok_and(|m| m.file_type().is_dir()) {
-        for entry in fs::read_dir(&land).into_iter().flatten().flatten() {
+    let attempts = match fs::symlink_metadata(&land) {
+        Ok(meta) if meta.file_type().is_dir() => fs::read_dir(&land).map(Some),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let attempts = match attempts {
+        Ok(attempts) => attempts,
+        Err(e) => {
+            // Nobody knows which resolver clones are there: what was noted of them stands.
+            let mut noted = record.kept.clone();
+            noted.retain(|kept| kept.clone != WORK_DIR);
+            noted.extend(kept);
+            return match note_kept(run_dir, &updated.kept, noted) {
+                Ok(()) => failed(&format!("read {LAND_DIR}"), e),
+                Err(why) => SlimOutcome::Skipped(format!("read {LAND_DIR}: {e}; {why}")),
+            };
+        }
+    };
+    if let Some(attempts) = attempts {
+        for entry in attempts.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_attempt = name.parse::<u32>().is_ok()
@@ -713,7 +741,9 @@ pub fn recycle_project(project: &Path) -> RecycleReport {
 
 /// A run with a valid record: recover it when it is dead, otherwise put a finished one
 /// in order. A run whose successor has not landed keeps its clone and branch (qqm I-03); one
-/// whose head a landing in its chain contains is closed out like a landed run.
+/// whose head a landing in its chain contains is closed out like a landed run. What git did
+/// not answer about a finished run is asked again first, and a crashed run's clone is judged
+/// every time, like that of a landed one.
 fn tend_run(project: &Path, project_dir: &Path, view: &OneoffView, report: &mut RecycleReport) {
     let id = view.record.run_id.clone();
     let run_dir = &view.run_dir;
@@ -733,6 +763,10 @@ fn tend_run(project: &Path, project_dir: &Path, view: &OneoffView, report: &mut 
     }
     // qqm I-06: a finished run needs no run lock, whatever else happens to it below.
     clear_stale_run_lock(run_dir, report);
+    let Some(settled) = settle_again(project, project_dir, view, report) else {
+        return;
+    };
+    let mut view = &settled;
     if let Some(branch) = contained_candidate(project_dir, &view.record) {
         if tend_contained(project, project_dir, &id, &branch, report) {
             return;
@@ -744,17 +778,141 @@ fn tend_run(project: &Path, project_dir: &Path, view: &OneoffView, report: &mut 
         report.note_slim(&id, landed, slim_run(project, &id, &note));
         return;
     }
+    let slimmed;
+    if is_crashed_with_a_clone(view) {
+        let Some(lock) = try_land_lock(run_dir, &id) else {
+            return;
+        };
+        slim_crashed(project, project_dir, &id, report);
+        drop(lock);
+        let Some(now) = read_view(project_dir, &id) else {
+            return;
+        };
+        slimmed = now;
+        view = &slimmed;
+    }
     tidy_finished(project, view, report);
+}
+
+/// Whether the scan judges the clone of a run that did not land: its launcher died, and no
+/// other run continues it.
+fn is_crashed_with_a_clone(view: &OneoffView) -> bool {
+    matches!(view.record.outcome, Some(AgentOutcome::Crashed { .. }))
+        && view.record.landed.is_empty()
+        && view.record.pruned.is_none()
+        && view.record.resumed_by.is_none()
+        && has_clone_by_any_name(&view.run_dir) != Ok(false)
+}
+
+/// Slim the finished run `id` whose launcher died. The caller holds its land lock.
+fn slim_crashed(project: &Path, project_dir: &Path, id: &str, report: &mut RecycleReport) {
+    let Some(view) = read_view(project_dir, id).filter(|v| v.live == LiveState::Finished) else {
+        return;
+    };
+    let slim = slim_or_note(project, &view, "removed after crash recovery", false);
+    report.note_slim(id, false, slim);
+}
+
+/// Whether something about the work of a finished run is missing in its `record` that its
+/// clone may tell: git gave no answer, or it said that there is nothing to land, or the
+/// project has no branch with the work.
+fn is_worth_settling_again(record: &RunRecord) -> bool {
+    record.status == RecordStatus::Finished
+        && record.pruned.is_none()
+        && record.landed.is_empty()
+        && (record.unknown_work().is_some()
+            || record.head.is_none()
+            || match record.commits {
+                None => true,
+                Some(n) => {
+                    // The owner's discard deleted that branch.
+                    let by_the_owner =
+                        record.tracking_note.as_deref() == Some(NOTE_DELETED_BY_DISCARD);
+                    n > 0 && record.tracked_branch.is_none() && !by_the_owner
+                }
+            })
+}
+
+/// Settle the finished run of `view` again when that may tell more ([`settle_work`]), under its
+/// land lock. Returns the view to go on with; `None` leaves the run to the next scan, because
+/// its lock is held or its folder cannot be read.
+fn settle_again(
+    project: &Path,
+    project_dir: &Path,
+    view: &OneoffView,
+    report: &mut RecycleReport,
+) -> Option<OneoffView> {
+    let (run_dir, id) = (&view.run_dir, view.record.run_id.as_str());
+    let has_nothing_to_tell = has_clone_by_any_name(run_dir) == Ok(false);
+    if !is_worth_settling_again(&view.record)
+        || (has_nothing_to_tell && view.record.unknown_work().is_none())
+    {
+        return Some(view.clone());
+    }
+    let lock = try_land_lock(run_dir, id)?;
+    let before = read_view(project_dir, id).filter(|v| v.live == LiveState::Finished)?;
+    if !is_worth_settling_again(&before.record) {
+        drop(lock);
+        return read_view(project_dir, id);
+    }
+    let mut record = before.record.clone();
+    // The lock gave a clone that was set aside its name back, or that name is taken.
+    match (has_clone(run_dir), has_clone_by_any_name(run_dir)) {
+        (Ok(true), _) => {
+            let work = run_dir.join(WORK_DIR);
+            settle_work(project, run_dir, &work, id, record.mode, &mut record);
+        }
+        (Ok(false), Ok(false)) if record.unknown_work().is_some() => {
+            let head = record.head.as_deref().map_or_else(String::new, |head| {
+                format!("; its branch was at {}", &head[..head.len().min(12)])
+            });
+            record.tracking_note = Some(format!(
+                "the clone was gone before git said what the run made{head}"
+            ));
+            record.unsettled = None;
+            if record.commits.is_none() {
+                // Without a count this is no head to land.
+                record.head = None;
+            }
+        }
+        (Err(why), _) | (_, Err(why)) => {
+            report.warnings.push(format!("{id}: {why}"));
+            return None;
+        }
+        (Ok(false), Ok(_)) => {}
+    }
+    if record != before.record {
+        if let Err(e) = write_record(run_dir, &record) {
+            report
+                .warnings
+                .push(format!("{id}: could not record what git said: {e}"));
+            return None;
+        }
+        let (was, now) = (before.record.unknown_work(), record.unknown_work());
+        match now {
+            Some(why) if was.as_ref() != Some(&why) => report
+                .warnings
+                .push(format!("{id}: not settled: {}", asked_again(why))),
+            None if was.is_some() => report
+                .warnings
+                .push(format!("{id}: settled now: {}", record.commits_text())),
+            _ => {}
+        }
+    }
+    drop(lock);
+    read_view(project_dir, id)
 }
 
 /// The branch a finished run's head may already be in, if the scan should look (pure,
 /// quick 261103-pd7, D-03): a finished run with commits and a recorded head, not paused,
 /// not continued by another run, with no landing that put its work on the target, and a
-/// recorded target branch. A detached or legacy target has no branch to look in.
+/// recorded target branch that is no run's own. A detached or legacy target has no branch to
+/// look in.
 pub(crate) fn already_landed_candidate(record: &RunRecord) -> Option<String> {
     if record.status != RecordStatus::Finished
         || record.head.is_none()
-        || record.commits.unwrap_or(0) == 0
+        || record.unknown_work().is_some()
+        || !record.commits.is_some_and(|n| n > 0)
         || record.resumed_by.is_some()
         || matches!(record.outcome, Some(AgentOutcome::Paused))
         || record.landed.iter().any(|l| l.kind.puts_work_on_target())
@@ -762,7 +920,7 @@ pub(crate) fn already_landed_candidate(record: &RunRecord) -> Option<String> {
         return None;
     }
     match record.land_target() {
-        super::store::LandTarget::Branch(branch) => Some(branch),
+        super::store::LandTarget::Branch(branch) => Some(branch).filter(|b| !is_run_branch(b)),
         super::store::LandTarget::Detached { .. } | super::store::LandTarget::Legacy => None,
     }
 }
@@ -773,13 +931,15 @@ pub(crate) fn already_landed_candidate(record: &RunRecord) -> Option<String> {
 /// in its chain (`successors`, in chain order) with such a landing. Returns the branch of
 /// the first such landing's latest entry, when it is a plausible branch name. Every link is
 /// confirmed from both sides. A pause and a commit count of 0 do not disqualify the run: once
-/// the chain has landed, its clone is as dead as any landed run's. A push puts nothing on a
-/// project branch and so never qualifies.
+/// the chain has landed, its clone is as dead as any landed run's. One that git has yet to
+/// tell about does not qualify. A push puts nothing on a
+/// project branch and so never qualifies, nor does a landing in a run's own branch.
 pub(crate) fn successor_landing_branch(
     record: &RunRecord,
     successors: &[RunRecord],
 ) -> Option<String> {
     if record.status != RecordStatus::Finished
+        || record.unknown_work().is_some()
         || record.head.is_none()
         || record.landed.iter().any(|l| l.kind.puts_work_on_target())
     {
@@ -795,7 +955,7 @@ pub(crate) fn successor_landing_branch(
             .landed
             .iter()
             .rev()
-            .find(|l| l.kind.puts_work_on_target())
+            .find(|l| l.kind.puts_work_on_target() && !is_run_branch(&l.detail))
         {
             return push::plausible_branch(&landing.detail).then(|| landing.detail.clone());
         }
@@ -863,22 +1023,21 @@ fn tend_contained(
         Ok((target, tip))
     });
     let (target, tip) = match read {
-        Ok((target, Some(tip))) => (target, tip),
-        Ok((_, None)) => return false,
+        Ok((target, Some(tip))) if !is_run_branch(&target) => (target, tip),
+        Ok(_) => return false,
         // Nothing is known about the project's branches: this run waits for the next scan.
         Err(why) => {
             report.warnings.push(format!("{id}: {why}"));
             return true;
         }
     };
-    if !push::git_in(
-        project,
-        &["merge-base", "--is-ancestor", &head, &tip],
-        push::GIT_QUICK,
-    )
-    .success
-    {
-        return false;
+    match is_in(project, &head, &tip) {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(why) => {
+            report.warnings.push(format!("{id}: {why}"));
+            return true;
+        }
     }
     match held_by(project, &target) {
         Ok(None) => {}
@@ -1015,7 +1174,19 @@ fn tidy_finished(project: &Path, view: &OneoffView, report: &mut RecycleReport) 
     }
     let mut kept: Vec<KeptClone> = view.record.kept.clone();
     kept.retain(|kept| kept.clone == WORK_DIR);
-    for entry in fs::read_dir(&land).into_iter().flatten().flatten() {
+    let attempts = match fs::read_dir(&land) {
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            report
+                .warnings
+                .push(format!("{id}: could not read {}: {e}", land.display()));
+            // Nobody knows which resolver clones are there: what was noted of them stands.
+            kept.clone_from(&view.record.kept);
+            None
+        }
+    };
+    for entry in attempts.into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.parse::<u32>().is_err() || !is_real_dir(&entry.path()) {
             continue;
@@ -1059,6 +1230,23 @@ fn recover_dead(project: &Path, project_dir: &Path, id: &str, report: &mut Recyc
         report.warnings.push(format!("{id}: left alone: {why}"));
         return;
     }
+    // The lock gave a clone that was set aside its name back, or that name is taken.
+    let clone = match (has_clone(&run_dir), has_clone_by_any_name(&run_dir)) {
+        (Ok(true), _) => true,
+        (Ok(false), Ok(false)) => false,
+        (Err(why), _) | (_, Err(why)) => {
+            report.warnings.push(format!("{id}: left alone: {why}"));
+            return;
+        }
+        (Ok(false), Ok(true)) => {
+            let aside = run_dir.join(ASIDE_DIR);
+            report.warnings.push(format!(
+                "{id}: left alone: its clone is at {}",
+                aside.display()
+            ));
+            return;
+        }
+    };
     let mut record = view.record.clone();
     let was = if record.status == RecordStatus::Preparing {
         "preparing"
@@ -1090,10 +1278,15 @@ fn recover_dead(project: &Path, project_dir: &Path, id: &str, report: &mut Recyc
     record
         .warnings
         .push("the launcher died before the run finished; recovered by a later scan".to_owned());
-    record.spend_usd =
-        Some(record.spend_usd.unwrap_or(0.0) + spend_of_file(&run_dir.join(STREAM_FILE)));
-    let work = run_dir.join(WORK_DIR);
-    if fs::symlink_metadata(&work).is_ok_and(|m| m.file_type().is_dir()) {
+    let stream = run_dir.join(STREAM_FILE);
+    if let Some(e) = unreadable(&stream) {
+        record.warnings.push(format!(
+            "its stream could not be read, so its spend is not counted: {e}"
+        ));
+    }
+    record.spend_usd = Some(record.spend_usd.unwrap_or(0.0) + spend_of_file(&stream));
+    if clone {
+        let work = run_dir.join(WORK_DIR);
         settle_work(project, &run_dir, &work, id, record.mode, &mut record);
     } else {
         record.tracking_note = Some("no clone: nothing to track".to_owned());
@@ -1105,11 +1298,7 @@ fn recover_dead(project: &Path, project_dir: &Path, id: &str, report: &mut Recyc
         return;
     }
     report.recovered += 1;
-    let Some(view) = read_view(project_dir, id) else {
-        return;
-    };
-    let slim = slim_or_note(project, &view, "removed after crash recovery", false);
-    report.note_slim(id, false, slim);
+    slim_crashed(project, project_dir, id, report);
     drop(lock);
 }
 
@@ -1149,11 +1338,11 @@ fn tend_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recycl
         dir.join(LAND_LOCK_FILE),
         project_dir.join(super::LOCK_FILE),
     ];
-    // The legacy per-project lock judges only a dir without a run lock of its own.
-    let judged = if fs::symlink_metadata(&locks[0]).is_ok() {
-        &locks[..2]
-    } else {
-        &locks[1..2]
+    // Older versions held one lock per project instead of a run lock: it judges a dir without
+    // a run lock of its own.
+    let judged = match fs::symlink_metadata(&locks[0]) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => &locks[1..],
+        _ => &locks[..2],
     };
     if !judged.iter().all(|l| lock_is_free(l)) {
         return;
@@ -1188,7 +1377,11 @@ fn remove_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recy
             .push(format!("{id}: kept the orphan dir: {why}"));
     };
     let work = dir.join(WORK_DIR);
-    if is_real_dir(&work) {
+    let has_clone = match has_clone(&dir) {
+        Ok(has_clone) => has_clone,
+        Err(why) => return keep(&why),
+    };
+    if has_clone {
         let findings = git_relevant_planted(&dir, &work);
         if !findings.is_empty() {
             return keep(&format!(
@@ -1196,19 +1389,13 @@ fn remove_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recy
                 findings.len()
             ));
         }
-        let reference = tracked_ref(id);
-        let tip = push::git_in_clone(
-            &work,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{reference}^{{commit}}"),
-            ],
-            push::GIT_QUICK,
-        );
-        if tip.success && push::is_hex_sha(&tip.stdout) && !in_a_branch(project, &tip.stdout) {
-            match track_branch(project, &work, id, &tip.stdout) {
+        let git = |args: &[&str]| push::git_in_clone(&work, args, push::GIT_QUICK);
+        let tip = match ref_commits_with(&git, &[&tracked_ref(id)]) {
+            Ok(found) => found.into_iter().next().flatten(),
+            Err(why) => return keep(&why),
+        };
+        if let Some(tip) = tip.filter(|tip| !in_a_branch(project, tip)) {
+            match track_branch(project, &work, id, &tip) {
                 Ok(_) => report.orphans_preserved += 1,
                 Err(why) => return keep(&why),
             }
@@ -1258,7 +1445,8 @@ fn age_out(project: &Path, project_dir: &Path, report: &mut RecycleReport) {
             // git is asked last, and only about a record that could go.
             let clean = past_retention(age_days, rank)
                 && !v.landing
-                && !has_clone_in(&v.run_dir)
+                && v.record.unsettled.is_none()
+                && has_clone_by_any_name(&v.run_dir) == Ok(false)
                 && has_no_branch(&id);
             Aging {
                 run_id: id,
@@ -1612,6 +1800,7 @@ mod tests {
         record.status = RecordStatus::Finished;
         record.base = Some(base.to_owned());
         record.head = Some(base.to_owned());
+        record.commits = Some(0);
         record.landed.push(super::super::store::Landing::plain(
             LandingKind::Merged,
             "2026-11-03T10:00:00Z".to_owned(),
@@ -2389,5 +2578,557 @@ mod tests {
             assert!(world.dir(RUN).is_dir(), "{what}: {report:?}");
             assert_eq!(report.aged_out, 0, "{what}");
         }
+    }
+
+    fn land(world: &World) -> Result<String, String> {
+        let opts = super::super::land::LandOptions::new(Vec::new());
+        super::super::land::merge(&world.project, RUN, &opts)
+    }
+
+    /// What the record says about the run's branch.
+    fn said_of_the_branch(record: &RunRecord) -> String {
+        let note = record.tracking_note.as_deref().unwrap_or_default();
+        format!("{note}\n{}", record.warnings.join("\n"))
+    }
+
+    #[test]
+    fn a_run_that_git_gave_no_answer_about_is_settled_by_the_next_scan_and_lands() {
+        for what in testing::UNANSWERED {
+            for crashed in [true, false] {
+                let world = World::new();
+                let work = world.dead_run(RUN);
+                let head = testing::commit(&work, "agent.txt", "agent\n");
+                let hidden = world.unanswered(what, RUN, &head);
+                if crashed {
+                    recycle_project(&world.project);
+                } else {
+                    world.finish(RUN);
+                }
+                let said = said_of_the_branch(&world.record(RUN));
+                let at = format!("{what}, crashed {crashed}: {said}");
+                assert!(!said.contains("no commits"), "{at}");
+                assert!(!said.contains("gone"), "{at}");
+                assert!(work.is_dir(), "{at}");
+                let why = land(&world).expect_err("nobody knows what the run made");
+                // A ref file that is not plain data stops the look before any git.
+                let reason = match what {
+                    "the work branch" => "planted finding",
+                    _ => "git gave no answer: could not count the run's commits: fatal: ",
+                };
+                assert!(why.contains(reason), "{at}: {why}");
+                hidden.back();
+                recycle_project(&world.project);
+                let record = world.record(RUN);
+                let at = format!("{what}, crashed {crashed}: {}", said_of_the_branch(&record));
+                assert_eq!(record.head.as_ref(), Some(&head), "{at}");
+                assert_eq!(record.commits, Some(1), "{at}");
+                assert_eq!(record.changed_files, ["agent.txt"], "{at}");
+                assert_eq!(world.tracked(RUN), Some(head.clone()), "{at}");
+                let landed = land(&world);
+                assert!(landed.is_ok(), "{at}: {landed:?}");
+                assert_eq!(world.main(), head, "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_record_without_a_head_or_a_count_is_settled_by_one_scan() {
+        type Old = fn(&mut RunRecord);
+        let olds: [(&str, Old); 2] = [
+            ("the work branch is gone", |r| {
+                r.head = None;
+                r.commits = None;
+                r.tracking_note =
+                    Some("no head: the work branch is gone; no branch tracked".to_owned());
+                r.warnings.push(format!(
+                    "the work branch refs/heads/{BRANCH_PREFIX}{RUN} is gone; nothing can be landed"
+                ));
+            }),
+            ("no commits", |r| {
+                r.commits = None;
+                r.tracking_note = Some("the run made no commits; no branch tracked".to_owned());
+            }),
+        ];
+        for (what, old) in olds {
+            let world = World::new();
+            let (_, head) = world.finished_run(RUN);
+            let branch = format!("{BRANCH_PREFIX}{RUN}");
+            testing::git(&world.project, &["branch", "-D", &branch]);
+            world.edit(RUN, |r| {
+                r.tracked_branch = None;
+                r.warnings.push("somebody else's warning".to_owned());
+                old(r);
+            });
+            recycle_project(&world.project);
+            let record = world.record(RUN);
+            assert_eq!(record.head, Some(head.clone()), "{what}");
+            assert_eq!(record.commits, Some(1), "{what}");
+            assert_eq!(world.tracked(RUN), Some(head), "{what}");
+            assert_eq!(record.warnings, ["somebody else's warning"], "{what}");
+            assert_eq!(record.tracking_note, None, "{what}");
+            land(&world).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_run_whose_finding_is_gone_is_settled_by_the_scan() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        let head = testing::commit(&work, "agent.txt", "agent\n");
+        testing::put(&work, ".gitattributes", "* text=auto\n");
+        recycle_project(&world.project);
+        let record = world.record(RUN);
+        assert_eq!(record.head, None, "the clone was read");
+        // Nothing in the clone is written, and no git reads it, while the finding is there.
+        let object = world.hide_object(&work, &head);
+        recycle_project(&world.project);
+        assert_eq!(world.record(RUN), record);
+        object.back();
+        fs::remove_file(work.join(".gitattributes")).unwrap();
+        recycle_project(&world.project);
+        assert_eq!(world.record(RUN).commits, Some(1));
+        assert_eq!(world.tracked(RUN), Some(head));
+        assert!(!work.exists(), "a crashed run's clone holds nothing now");
+    }
+
+    #[test]
+    fn a_finished_run_whose_tracking_failed_gets_its_branch_from_the_scan() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        let head = testing::commit(&work, "agent.txt", "agent\n");
+        let branch = format!("{BRANCH_PREFIX}{RUN}");
+        testing::git(&world.project, &["branch", &branch, "main"]);
+        world.finish(RUN);
+        assert_eq!(world.record(RUN).tracked_branch, None);
+        testing::git(&world.project, &["branch", "-D", &branch]);
+        recycle_project(&world.project);
+        assert_eq!(world.tracked(RUN), Some(head.clone()));
+        assert_eq!(world.record(RUN).tracked_branch, Some(tracked_ref(RUN)));
+        assert_eq!(world.record(RUN).tracking_note, None);
+        assert!(work.is_dir(), "it has not landed");
+        // A tracking that is still refused does not block the landing.
+        testing::git(&world.project, &["branch", "-f", &branch, "main"]);
+        world.edit(RUN, |r| r.tracked_branch = None);
+        recycle_project(&world.project);
+        assert!(said_of_the_branch(&world.record(RUN)).contains("not overwritten"));
+        land(&world).unwrap();
+        assert_eq!(world.main(), head);
+    }
+
+    #[test]
+    fn a_crashed_runs_kept_clone_goes_as_soon_as_nothing_in_it_would_be_lost() {
+        for successor in [false, true] {
+            let world = World::new();
+            let work = world.dead_run(RUN);
+            testing::commit(&work, "agent.txt", "agent\n");
+            testing::put(&work, "notes.txt", "notes\n");
+            recycle_project(&world.project);
+            assert!(work.is_dir());
+            if successor {
+                let next = "oneoff-20260101-110000";
+                world.dead_run(next);
+                world.finish(next);
+                world.edit(next, |r| r.resumed_from = Some(RUN.to_owned()));
+                world.edit(RUN, |r| r.resumed_by = Some(next.to_owned()));
+            }
+            recycle_project(&world.project);
+            assert!(work.is_dir(), "the file is still there");
+            fs::remove_file(work.join("notes.txt")).unwrap();
+            let report = recycle_project(&world.project);
+            assert_eq!(work.is_dir(), successor, "{report:?}");
+            assert_eq!(world.record(RUN).pruned.is_none(), successor);
+        }
+    }
+
+    /// The commands git is asked with while a run is settled in its clone.
+    const READS: [&str; 4] = ["for-each-ref", "rev-list", "diff", "rev-parse"];
+
+    #[test]
+    fn a_git_that_fails_at_any_read_leaves_the_run_unsettled() {
+        for command in READS {
+            for crashed in [true, false] {
+                let world = World::new();
+                let work = world.dead_run(RUN);
+                let head = testing::commit(&work, "agent.txt", "agent\n");
+                let mut left = 1;
+                // The first call with it: the reads of the clone come before the project's.
+                let fails = move |asked: &str| {
+                    let fails = asked == command && left > 0;
+                    left -= i32::from(fails);
+                    fails
+                };
+                stops::failing(fails, || {
+                    if crashed {
+                        let id = RUN;
+                        let mut report = RecycleReport::default();
+                        recover_dead(&world.project, &world.runs, id, &mut report);
+                        assert_eq!(report.recovered, 1, "{report:?}");
+                    } else {
+                        world.finish(RUN);
+                    }
+                });
+                let record = world.record(RUN);
+                let at = format!("{command}, crashed {crashed}: {record:?}");
+                let why = format!("git {command} failed because a test wants it to");
+                assert_eq!(record.unsettled, Some(why.clone()), "{at}");
+                assert_eq!((&record.head, record.commits), (&None, None), "{at}");
+                let note = format!("git gave no answer: {why}; the next `task list` asks again");
+                assert_eq!(record.tracking_note, Some(note), "{at}");
+                assert!(work.is_dir(), "{at}");
+                let refused = land(&world).unwrap_err();
+                assert!(refused.contains(&why), "{refused}");
+                assert!(
+                    refused.contains("`gsd-meta-manager task list p` asks again"),
+                    "{refused}"
+                );
+                let report = recycle_project(&world.project);
+                assert!(
+                    report
+                        .warnings
+                        .contains(&format!("{RUN}: settled now: 1 commit(s)")),
+                    "{report:?}"
+                );
+                assert_eq!(world.record(RUN).unsettled, None);
+                assert_eq!(world.tracked(RUN), Some(head));
+                land(&world).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_that_stays_open_changes_the_record_once() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        let head = testing::commit(&work, "agent.txt", "agent\n");
+        let _hidden = world.unanswered("the base", RUN, &head);
+        let first = recycle_project(&world.project);
+        let file = world.dir(RUN).join(RUN_FILE);
+        let written = fs::read(&file).unwrap();
+        let times = || fs::metadata(&file).unwrap().modified().unwrap();
+        let at = times();
+        for _ in 0..2 {
+            let report = recycle_project(&world.project);
+            assert!(
+                !report.warnings.iter().any(|w| w.contains("settled")),
+                "{report:?}"
+            );
+            assert_eq!(fs::read(&file).unwrap(), written);
+            assert_eq!(times(), at, "it was written again");
+        }
+        assert_eq!(first.recovered, 1);
+        let record = world.record(RUN);
+        let mut once = record.warnings.clone();
+        once.dedup();
+        assert_eq!(record.warnings, once);
+        assert!(
+            record.kept[0].reason.contains("git gave no answer"),
+            "{record:?}"
+        );
+        assert!(work.is_dir());
+    }
+
+    #[test]
+    fn a_missing_branch_and_no_commits_are_recorded_as_such_after_a_clean_answer() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        testing::git(&work, &["switch", "-q", "--detach"]);
+        let branch = format!("{BRANCH_PREFIX}{RUN}");
+        testing::git(&work, &["branch", "-D", &branch]);
+        testing::put(&work, "notes.txt", "notes\n");
+        recycle_project(&world.project);
+        let gone = world.record(RUN);
+        assert!(said_of_the_branch(&gone).contains("is gone; nothing can be landed"));
+        assert_eq!((&gone.unsettled, &gone.head), (&None, &None));
+        for _ in 0..2 {
+            recycle_project(&world.project);
+            assert_eq!(world.record(RUN), gone);
+        }
+
+        let world = World::new();
+        world.dead_run(RUN);
+        world.finish(RUN);
+        let none = world.record(RUN);
+        assert_eq!(none.commits, Some(0));
+        assert_eq!(
+            none.tracking_note.as_deref(),
+            Some("the run made no commits; no branch tracked")
+        );
+        recycle_project(&world.project);
+        assert_eq!(world.record(RUN), none);
+    }
+
+    #[test]
+    fn a_crashed_run_without_a_base_does_not_claim_that_there_were_no_commits() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        world.edit(RUN, |r| {
+            r.status = RecordStatus::Preparing;
+            r.base = None;
+            r.dispatch_tip = None;
+        });
+        recycle_project(&world.project);
+        let record = world.record(RUN);
+        let said = said_of_the_branch(&record);
+        assert!(said.contains("no base is recorded"), "{said}");
+        assert_eq!(record.unknown_work(), None);
+        assert!(!work.exists(), "nothing in it would be lost");
+        let why = land(&world).unwrap_err();
+        assert!(why.contains("no base is recorded"), "{why}");
+    }
+
+    #[test]
+    fn an_unsettled_run_keeps_its_clone_and_its_record() {
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        let why = "could not count the run's commits: x";
+        world.edit(RUN, |r| {
+            r.unsettled = Some(why.to_owned());
+            r.outcome = Some(AgentOutcome::Stopped);
+            r.ended_at = Some("2020-01-01T00:00:00Z".to_owned());
+        });
+        let view = read_view(&world.runs, RUN).unwrap();
+        let kept = slim_locked(&world.project, &view, "n", false);
+        assert_eq!(
+            kept,
+            SlimOutcome::Kept(format!("git gave no answer: {why}"))
+        );
+        let refused = super::super::resume::resume_refusal(&view).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+        let root = world.root.path();
+        let refused = super::super::land::push(&world.project, "p", RUN, root).unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+        // Its clone is gone from the disk, and so is the branch: it does not age out before
+        // a scan took the mark away.
+        fs::remove_dir_all(&work).unwrap();
+        let branch = format!("{BRANCH_PREFIX}{RUN}");
+        testing::git(&world.project, &["branch", "-D", &branch]);
+        let mut report = RecycleReport::default();
+        age_out(&world.project, &world.runs, &mut report);
+        assert_eq!(report.aged_out, 0);
+        let settled = settle_again(&world.project, &world.runs, &view, &mut report).unwrap();
+        assert_eq!(settled.record.unsettled, None);
+        let note = settled.record.tracking_note.unwrap();
+        assert!(
+            note.contains("the clone was gone before git said"),
+            "{note}"
+        );
+        age_out(&world.project, &world.runs, &mut report);
+        assert_eq!(report.aged_out, 1, "{report:?}");
+    }
+
+    #[test]
+    fn an_unsettled_successor_still_stands_for_its_predecessor() {
+        let world = World::new();
+        world.finished_run(RUN);
+        let next = "oneoff-20260101-110000";
+        world.dead_run(next);
+        world.edit(next, |r| {
+            r.status = RecordStatus::Finished;
+            r.resumed_from = Some(RUN.to_owned());
+            r.unsettled = Some("x".to_owned());
+        });
+        world.edit(RUN, |r| r.resumed_by = Some(next.to_owned()));
+        let blocks = || read_view(&world.runs, RUN).unwrap().successor_blocks;
+        assert!(blocks());
+        world.edit(next, |r| r.unsettled = None);
+        assert!(!blocks(), "it ended without a head");
+    }
+
+    #[test]
+    fn a_clone_that_cannot_be_looked_at_is_not_taken_for_a_missing_one() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        let elsewhere = world.root.path().join("elsewhere");
+        fs::rename(&work, &elsewhere).unwrap();
+        fs::write(&work, "in the way\n").unwrap();
+        let before = world.record(RUN);
+        let report = recycle_project(&world.project);
+        assert_eq!(report.recovered, 0, "{report:?}");
+        assert!(
+            report.warnings[0].contains("is not a directory"),
+            "{report:?}"
+        );
+        assert_eq!(world.record(RUN), before);
+        fs::remove_file(&work).unwrap();
+        fs::rename(&elsewhere, &work).unwrap();
+        testing::commit(&work, "agent.txt", "agent\n");
+        world.finish(RUN);
+        fs::rename(&work, &elsewhere).unwrap();
+        fs::write(&work, "in the way\n").unwrap();
+        let why = land(&world).unwrap_err();
+        assert!(why.contains("is not a directory"), "{why}");
+        world.edit(RUN, |r| {
+            r.ended_at = Some("2020-01-01T00:00:00Z".to_owned());
+            r.landed.clear();
+        });
+        let branch = format!("{BRANCH_PREFIX}{RUN}");
+        testing::git(&world.project, &["branch", "-D", &branch]);
+        assert_eq!(recycle_project(&world.project).aged_out, 0);
+        assert!(world.dir(RUN).is_dir());
+    }
+
+    #[test]
+    fn a_later_settling_takes_back_what_the_one_before_warned_about() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        testing::commit(&work, "agent.txt", "agent\n");
+        testing::git(&work, &["switch", "-q", "--detach", "HEAD~1"]);
+        world.finish(RUN);
+        let elsewhere = world.record(RUN);
+        assert_eq!(elsewhere.warnings.len(), 1, "{elsewhere:?}");
+        assert!(elsewhere.warnings[0].contains("only the branch tip is recorded"));
+        world.finish(RUN);
+        assert_eq!(world.record(RUN).warnings, elsewhere.warnings);
+        let branch = format!("{BRANCH_PREFIX}{RUN}");
+        testing::git(&work, &["switch", "-q", &branch]);
+        world.finish(RUN);
+        assert_eq!(world.record(RUN).warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_scan_that_git_gives_no_answer_leaves_the_landing_to_the_next_one() {
+        let world = World::new();
+        let (work, head) = world.finished_run(RUN);
+        testing::git(&world.project, &["merge", "-q", "--ff-only", &head]);
+        let fails = |command: &str| command == "merge-base";
+        let report = stops::failing(fails, || recycle_project(&world.project));
+        assert!(
+            report.warnings.iter().any(|w| w.contains("merge-base")),
+            "{report:?}"
+        );
+        assert!(world.record(RUN).landed.is_empty());
+        assert!(work.is_dir());
+        recycle_project(&world.project);
+        assert_eq!(world.record(RUN).landed.len(), 1);
+        assert!(!work.exists());
+    }
+
+    #[test]
+    fn an_orphan_whose_branch_cannot_be_read_is_kept_and_says_why() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        let head = testing::commit(&work, "agent.txt", "agent\n");
+        fs::remove_file(world.dir(RUN).join(RUN_FILE)).unwrap();
+        world.make_old(RUN);
+        let hidden = world.unanswered("the work branch", RUN, &head);
+        let report = recycle_project(&world.project);
+        let (_, why) = &report.kept_folders[0];
+        assert!(!why.is_empty(), "{report:?}");
+        assert!(work.is_dir());
+        assert_eq!(world.tracked(RUN), None);
+        hidden.back();
+        world.make_old(RUN);
+        let report = recycle_project(&world.project);
+        assert_eq!(report.orphans_removed, 1, "{report:?}");
+        assert_eq!(world.tracked(RUN), Some(head));
+    }
+
+    #[test]
+    fn a_stream_that_cannot_be_read_is_no_spend_of_zero() {
+        let world = World::new();
+        world.dead_run(RUN);
+        // A link to itself can neither be opened nor called missing.
+        let stream = world.dir(RUN).join(STREAM_FILE);
+        std::os::unix::fs::symlink(&stream, &stream).unwrap();
+        recycle_project(&world.project);
+        let warnings = world.record(RUN).warnings;
+        assert!(
+            warnings.iter().any(|w| w.contains("spend is not counted")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn what_was_noted_of_resolver_clones_stands_while_their_folder_cannot_be_read() {
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        testing::put(&work, "new.txt", "x\n");
+        fs::write(world.dir(RUN).join(LAND_DIR), "no folder").unwrap();
+        world.edit(RUN, |r| r.kept = vec![kept_clone("land/1/work", "a file")]);
+        let report = recycle_project(&world.project);
+        assert!(
+            report.warnings.iter().any(|w| w.contains("could not read")),
+            "{report:?}"
+        );
+        let kept = world.record(RUN).kept;
+        assert!(kept.iter().any(|k| k.clone == "land/1/work"), "{kept:?}");
+    }
+
+    #[test]
+    fn a_run_in_the_branch_behind_its_recorded_symbolic_ref_is_found() {
+        let world = World::new();
+        let (work, head) = world.finished_run(RUN);
+        let args = ["symbolic-ref", "refs/heads/master", "refs/heads/main"];
+        testing::git(&world.project, &args);
+        world.edit(RUN, |r| r.dispatch_branch = Some("master".to_owned()));
+        testing::git(&world.project, &["merge", "-q", "--ff-only", &head]);
+        recycle_project(&world.project);
+        let landed = world.record(RUN).landed;
+        assert_eq!(landed.len(), 1);
+        assert_eq!(landed[0].detail, "main");
+        assert!(!work.exists());
+        assert_eq!(world.tracked(RUN), None);
+    }
+
+    #[test]
+    fn an_orphan_without_a_run_lock_stays_while_the_project_lock_is_held() {
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        fs::remove_file(world.dir(RUN).join(RUN_FILE)).unwrap();
+        world.make_old(RUN);
+        let path = world.runs.join(super::super::LOCK_FILE);
+        let held = crate::driver::lock::acquire_at(&path, RUN, std::process::id()).unwrap();
+        recycle_project(&world.project);
+        assert!(work.is_dir(), "it went while the lock was held");
+        drop(held);
+        // A process another test starts has the lock's file open until it runs its program.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !lock_is_free(&path) {
+            assert!(std::time::Instant::now() < deadline, "the lock is free");
+            std::thread::yield_now();
+        }
+        recycle_project(&world.project);
+        assert!(!world.dir(RUN).exists(), "it stays after the lock is free");
+    }
+
+    #[test]
+    fn a_landed_run_whose_stream_or_attempts_cannot_be_read_is_not_done_with() {
+        use std::os::unix::fs::PermissionsExt;
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        testing::put(&work, "in-the-way.txt", "x\n");
+        land(&world).unwrap();
+        fs::remove_file(work.join("in-the-way.txt")).unwrap();
+        // A link to itself can neither be opened nor called missing.
+        let stream = world.dir(RUN).join(STREAM_FILE);
+        std::os::unix::fs::symlink(&stream, &stream).unwrap();
+        world.edit(RUN, |r| r.spend_usd = None);
+        let slim = || slim_run(&world.project, RUN, "again");
+        let SlimOutcome::Skipped(why) = slim() else {
+            panic!("slimmed without the spend");
+        };
+        assert!(why.contains(STREAM_FILE), "{why}");
+        assert!(work.is_dir(), "the clone went");
+        assert_eq!(world.record(RUN).spend_usd, None);
+        fs::remove_file(&stream).unwrap();
+
+        let attempts = world.dir(RUN).join(LAND_DIR);
+        fs::create_dir_all(attempts.join("1")).unwrap();
+        world.edit(RUN, |r| r.kept = vec![kept_clone("land/1/work", "a file")]);
+        let mode = |mode| fs::set_permissions(&attempts, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        let slimmed = slim();
+        let is_superuser = fs::read_dir(&attempts).is_ok();
+        mode(0o700);
+        if is_superuser {
+            return;
+        }
+        assert!(
+            matches!(&slimmed, SlimOutcome::Skipped(why) if why.contains(LAND_DIR))
+                || matches!(&slimmed, SlimOutcome::Kept(why) if why.contains(LAND_DIR)),
+            "{slimmed:?}"
+        );
+        let kept = world.record(RUN).kept;
+        assert!(kept.iter().any(|k| k.clone == "land/1/work"), "{kept:?}");
     }
 }

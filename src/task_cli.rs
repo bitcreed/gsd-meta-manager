@@ -376,9 +376,9 @@ mod unix {
             lines.push(format!("followups: {}", list(&report.followups)));
         }
         lines.push(format!(
-            "host:      outcome {}, {} commit(s), SUMMARY {}",
+            "host:      outcome {}, {}, SUMMARY {}",
             record.outcome.as_ref().map_or("pending", |o| o.word()),
-            record.commits.unwrap_or(0),
+            record.commits_text(),
             if record.summary_path.is_some() {
                 "present"
             } else {
@@ -697,12 +697,12 @@ mod unix {
             ""
         };
         format!(
-            "{}  {:<9}  {}  {:<8}  {} commit(s)  → {}  branch {}  landed {}{resumed}{clone}",
+            "{}  {:<9}  {}  {:<8}  {}  → {}  branch {}  landed {}{resumed}{clone}",
             shown(&record.run_id),
             view.live.as_str(),
             record.mode.as_str(),
             result,
-            record.commits.unwrap_or(0),
+            record.commits_text(),
             shown(&record.land_target_text()),
             match record.branch_state() {
                 BranchState::Tracked { .. } => "yes",
