@@ -14,6 +14,7 @@ use super::store::{
     project_dir_for, read_record, rfc3339, set_test_root, write_record, RecordStatus, RunRecord,
 };
 use super::{AgentOutcome, Mode, TaskSpec, BRANCH_PREFIX, WORK_DIR};
+use crate::launcher::process::run_bounded_with_stderr;
 use crate::launcher::push::{self, planted};
 
 /// The run most tests use.
@@ -107,6 +108,15 @@ pub(crate) fn commit(dir: &Path, name: &str, text: &str) -> String {
     git(dir, &["rev-parse", "HEAD"])
 }
 
+/// The commands in the lines of `text`, a failed landing's, that say how to undo it.
+pub(crate) fn printed_commands(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| !line.starts_with("to finish it"))
+        .flat_map(|line| line.split('`').skip(1).step_by(2))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Something that is out of the way until [`Hidden::back`].
 #[must_use]
 pub(crate) struct Hidden {
@@ -158,6 +168,46 @@ impl World {
                 hidden
             }
         }
+    }
+
+    /// Have the project pipe the files `pattern` names through a script when it checks them
+    /// out. The first time, the script does `cut` before it passes the text on, with git as
+    /// `$PPID`.
+    pub(crate) fn pipe_checkouts(&self, pattern: &str, cut: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = self.root.path().join("smudge.sh");
+        let first = self.root.path().join("first");
+        let text = format!(
+            "#!/bin/sh\nif [ -e '{0}' ]; then rm '{0}'; {cut}; fi\nexec cat\n",
+            first.display()
+        );
+        fs::write(&first, "").unwrap();
+        fs::write(&script, text).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let attributes = format!("{pattern} filter=cut\n");
+        put(&self.project, ".git/info/attributes", &attributes);
+        for (key, value) in [
+            ("smudge", script.to_str().unwrap()),
+            ("clean", "cat"),
+            ("required", "true"),
+        ] {
+            let key = format!("filter.cut.{key}");
+            git(&self.project, &["config", &key, value]);
+        }
+    }
+
+    /// Run `command` in a shell as the owner does, from another folder.
+    pub(crate) fn type_in(&self, command: &str) {
+        let home = self.root.path();
+        let env = [
+            ("HOME", home.to_str().unwrap()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ];
+        let args = ["-c".into(), command.into()];
+        let budget = Duration::from_secs(60);
+        let ended = run_bounded_with_stderr("sh", &args, Some(home), &env, budget);
+        let (out, line) = ended.unwrap_or_else(|| panic!("{command}: did not end"));
+        assert!(out.status.success(), "{command}: {line}");
     }
 
     /// A project whose `main` holds `a.txt` and a `.gitignore` with `ignore` in it.

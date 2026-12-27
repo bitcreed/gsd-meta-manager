@@ -24,7 +24,10 @@
 //! contains its head and no worktree uses it, and only while it still points at that head
 //! ([`delete_tracked_branch_after_landing`]).
 //!
-//! Every refusal changes nothing in the checkout.
+//! Every refusal changes nothing in the checkout. The one thing that can leave it half updated
+//! is a fast-forward that ends before its branch moved: its filter failed or something killed
+//! git. The answer and the record then say how to undo that; nothing here undoes it, because
+//! an edit the owner made meanwhile may be among it ([`fast_forward_checkout`]).
 //!
 //! Nothing here or in [`super::resolve`] prints: the TUI runs both in its own process,
 //! where stderr is the screen. What the user must know is a line of the returned message.
@@ -34,15 +37,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 
 use crate::driver::lock::{
     acquire_at, acquire_at_with_retry, probe_at, read_holder_at, LockProbe, RunLock,
 };
+use crate::driverctl::serve::stop_escalated;
 use crate::error::LockError;
-use crate::launcher::process::run_bounded_with_stderr;
+use crate::launch_target::shell_word;
+use crate::launcher::process::{run_undisturbed, Undisturbed};
 use crate::launcher::push::{
     self, check_destination, dest_ref, mirror_path, pinned_push_url, planted, push_tip, TipPush,
     TipPushed,
@@ -51,8 +56,9 @@ use crate::launcher::push::{
 use super::cancel::StopKind;
 use super::occupants::Run;
 use super::removal::{
-    finish_run_removals, give_names_back, has_clone, judge, may_ask_git, nobody_works_in,
-    own_branch, refuse_a_used_branch, remove_host_file, step, Authority, Cleared, Subject,
+    finish_run_removals, give_names_back, has_clone, is_garbled, is_there, judge, may_ask_git,
+    nobody_works_in, own_branch, refuse_a_used_branch, remove_host_file, status_names, step,
+    Authority, Cleared, Subject,
 };
 use super::runtime::AgentRuntime;
 use super::store::{
@@ -78,8 +84,12 @@ const SENSITIVE_FILES: &[&str] = &[
     "AGENTS.md",
 ];
 
-/// The budget of the user's own `git merge --ff-only`.
+/// How long the user's own `git merge --ff-only` runs before the branch is looked at: once
+/// that moved, whatever git still does is not waited for.
 const MERGE_BUDGET: Duration = Duration::from_secs(300);
+
+/// How often a second Ctrl-C is looked for while that merge runs.
+const MERGE_POLL: Duration = Duration::from_millis(200);
 
 /// How long a second landing of the same run waits for the land lock before refusing.
 const LAND_LOCK_WAIT: Duration = Duration::from_millis(250);
@@ -93,7 +103,8 @@ pub struct LandOptions {
     /// the TUI for a hard stop or a kill, through the flag it keeps per landing in
     /// `App::oneoff_landings`. Quitting the TUI sets it too and waits for the answer: a
     /// landing stops before the target moves, and finishes once it is being moved. When
-    /// the TUI is ended during that wait, the resolver ends with it.
+    /// the TUI is ended during that wait, the resolver ends with it, and a git that is
+    /// updating the checkout finishes by itself.
     pub user_stop: Arc<AtomicBool>,
     /// `--into <branch>`: land into this existing local branch instead of the run's
     /// recorded dispatch branch (quick 261103-o2r, D-C).
@@ -1216,7 +1227,7 @@ pub(crate) fn update_target(
     }
 }
 
-/// How [`fast_forward_checkout`] ended when it did not fail.
+/// How [`fast_forward_checkout`] ended when it did not fail before it touched the checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Forwarded {
     /// The branch was read at the new commit. The line says what git complained about.
@@ -1225,6 +1236,9 @@ pub(crate) enum Forwarded {
     Moved,
     /// The user asked for a stop before the merge began; nothing was merged.
     Stopped(StopKind),
+    /// git was cut short: the branch is where it was, and the checkout is not. The text has a
+    /// few lines that say what is half done and how to undo or finish it.
+    HalfDone(String),
 }
 
 /// The most files in the way that a refusal names.
@@ -1290,7 +1304,7 @@ fn files_in_the_way(project: &Path, tip: &str, new: &str) -> Result<Vec<String>,
                 .stdout
                 .split('\0')
                 .filter(|p| !p.is_empty())
-                .map(|p| super::merge::clean_text(p, 200)),
+                .map(str::to_owned),
         );
     }
     Ok(found)
@@ -1300,8 +1314,12 @@ fn files_in_the_way(project: &Path, tip: &str, new: &str) -> Result<Vec<String>,
 /// descendant `new` with the user's own git, hooks included. The branch's merge options
 /// cannot turn it into a merge that leaves the branch where it was.
 ///
+/// git is not cut off half-way: neither Ctrl-C nor a time limit ends it. It is left to itself
+/// when the branch is at `new` and a hook does not end, and after a second Ctrl-C.
+///
 /// Afterwards the branch alone decides: it is read, and unless it is at `new` nothing
-/// landed, whatever git's exit status was. `Err` says why trying again cannot help.
+/// landed, whatever git's exit status was. When git ended by itself or was killed, what it
+/// left in the checkout is looked at ([`Leftovers`]). `Err` says why trying again cannot help.
 pub(crate) fn fast_forward_checkout(
     project: &Path,
     branch: &str,
@@ -1319,17 +1337,10 @@ pub(crate) fn fast_forward_checkout(
     }
     let in_the_way = files_in_the_way(project, tip, new)?;
     if !in_the_way.is_empty() {
-        let more = in_the_way.len().saturating_sub(NAMED_OBSTACLES);
-        let mut named = in_the_way;
-        named.truncate(NAMED_OBSTACLES);
-        let more = match more {
-            0 => String::new(),
-            n => format!(" and {n} more"),
-        };
         return Err(format!(
             "the landing would overwrite files in the checkout that git does not track: \
-             {}{more}; move them away first; nothing was merged",
-            named.join(", ")
+             {}; move them away first; nothing was merged",
+            some_names(&in_the_way)
         ));
     }
     if let Some(kind) = stop() {
@@ -1350,34 +1361,265 @@ pub(crate) fn fast_forward_checkout(
     .map(OsString::from)
     .collect();
     step("fast-forward the checkout");
-    let complaint = match run_bounded_with_stderr(
-        "git",
-        &args,
-        None,
-        &[("GIT_TERMINAL_PROMPT", "0")],
-        MERGE_BUDGET,
-    ) {
-        Some((out, _)) if out.status.success() => None,
-        Some((_, line)) => Some(format!("failed: {}", push::redact_urls(&line))),
-        None => Some("did not finish".to_owned()),
+    let began = Instant::now();
+    let mut look_at = merge_budget();
+    // Asked every MERGE_POLL while git runs.
+    let mut may_leave = || {
+        if stop_escalated() {
+            return true;
+        }
+        if began.elapsed() < look_at {
+            return false;
+        }
+        look_at += merge_budget();
+        ref_commit(project, &reference).is_ok_and(|at| at.as_deref() == Some(new))
     };
-    let found = ref_commit(project, &reference)
-        .map_err(|why| format!("{why}; it may have landed, and nothing was recorded"))?;
-    if found.as_deref() == Some(new) {
+    let env = [("GIT_TERMINAL_PROMPT", "0")];
+    let ended = run_undisturbed("git", &args, &env, MERGE_POLL, &mut may_leave);
+    let is_left = matches!(ended, Undisturbed::Left);
+    let complaint = match ended {
+        Undisturbed::Ended { status, .. } if status.success() => None,
+        Undisturbed::Ended {
+            status,
+            stderr_line,
+        } => Some(match stderr_line.as_str() {
+            "" => format!("failed: {status}"),
+            line => format!("failed: {}", push::redact_urls(line)),
+        }),
+        Undisturbed::NotStarted(why) => Some(format!("did not start: {why}")),
+        Undisturbed::Left => Some("is still at work, for example in a hook".to_owned()),
+    };
+    let found = ref_commit(project, &reference);
+    if found.as_ref().is_ok_and(|at| at.as_deref() == Some(new)) {
         return Ok(Forwarded::Landed(complaint.map(|why| {
             format!("warning: {branch} was advanced, but git merge {why}")
         })));
     }
+    // Whatever the branch says now, git may still move it.
+    if is_left {
+        return Err(format!(
+            "git merge is still at work on {branch}, so the landing is not recorded yet. The \
+             next `task list` or landing records it once {branch} has the run's work"
+        ));
+    }
+    let found =
+        found.map_err(|why| format!("{why}; it may have landed, and nothing was recorded"))?;
     if found.as_deref() != Some(tip) {
         return Ok(Forwarded::Moved);
     }
+    let left = Leftovers::of(project, branch, tip, new);
+    if left.is_half_done() {
+        let why = complaint.unwrap_or_else(|| "did not advance the branch".to_owned());
+        return Ok(Forwarded::HalfDone(
+            left.advice(project, branch, tip, &why).join("\n"),
+        ));
+    }
+    let locks = left.locks.unwrap_or_default();
+    let locks = match locks.first() {
+        Some(lock) => format!("; {} is there", lock.display()),
+        None => String::new(),
+    };
     Err(match complaint {
-        Some(why) => format!("git merge --ff-only {why}"),
+        Some(why) => format!("git merge --ff-only {why}{locks}"),
         None => format!(
             "git merge --ff-only did not advance {branch} (did the checkout switch branches?); \
              nothing was recorded"
         ),
     })
+}
+
+/// [`MERGE_BUDGET`], or what a test set.
+#[cfg(not(test))]
+fn merge_budget() -> Duration {
+    MERGE_BUDGET
+}
+
+#[cfg(test)]
+fn merge_budget() -> Duration {
+    tests::BUDGET.get().unwrap_or(MERGE_BUDGET)
+}
+
+/// The most files a command that undoes a landing names.
+const NAMED_IN_A_COMMAND: usize = 100;
+
+/// The first of `names` as they are shown, and how many more there are.
+fn some_names(names: &[String]) -> String {
+    let mut shown: Vec<String> = names
+        .iter()
+        .take(NAMED_OBSTACLES)
+        .map(|name| super::merge::clean_text(name, 200))
+        .collect();
+    if names.len() > NAMED_OBSTACLES {
+        shown.push(format!("and {} more", names.len() - NAMED_OBSTACLES));
+    }
+    shown.join(", ")
+}
+
+/// `text` as a word of a command, `None` when the word would not be the text.
+fn exact_word(text: &str) -> Option<String> {
+    let is_shown = crate::text::render_for_terminal(text).to_string() == text;
+    (is_shown && !is_garbled(text)).then(|| shell_word(text))
+}
+
+/// `rm` for `paths`, in backquotes, and what has to be said of those it cannot name.
+fn delete_command(paths: &[PathBuf]) -> String {
+    let named = |path: &PathBuf| path.to_str().and_then(exact_word);
+    let (words, unnamed): (Vec<_>, Vec<_>) = paths.iter().map(named).partition(Option::is_some);
+    let more = words.len().saturating_sub(NAMED_IN_A_COMMAND) + unnamed.len();
+    let words: Vec<String> = words
+        .into_iter()
+        .flatten()
+        .take(NAMED_IN_A_COMMAND)
+        .collect();
+    let mut said = Vec::new();
+    if !words.is_empty() {
+        said.push(format!("`rm -f -- {}`", words.join(" ")));
+    }
+    if more > 0 {
+        said.push(format!("{more} more whose names are not in a command here"));
+    }
+    said.join(", and ")
+}
+
+/// What a fast-forward that was cut short left in the checkout. Each part is an error when it
+/// could not be read.
+struct Leftovers {
+    /// The files that are neither as they were nor as a commit has them.
+    files: Result<Vec<String>, String>,
+    /// Of those, the ones that a .gitignore covers: `git stash` leaves them.
+    ignored: Result<Vec<String>, String>,
+    /// git's lock files.
+    locks: Result<Vec<PathBuf>, String>,
+}
+
+impl Leftovers {
+    /// Look at the checkout `project`, which was clean on `branch` at `tip` before git began
+    /// to take it to `new`. Only the files the landing changes are looked for: an edit the
+    /// owner made meanwhile elsewhere is his.
+    fn of(project: &Path, branch: &str, tip: &str, new: &str) -> Leftovers {
+        let status = git_in(
+            project,
+            &[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--no-renames",
+                "--untracked-files=all",
+            ],
+        );
+        let changed: Result<Vec<String>, String> = match status.success {
+            true => Ok(status_names(&status.stdout)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()),
+            false => Err(format!("git status failed: {}", status.last_error)),
+        };
+        let (touched, is_whole) = landed_paths(project, tip, new);
+        let is_touched = |name: &String| {
+            !is_whole || touched.contains(&super::merge::clean_text(name, MAX_LANDED_PATH))
+        };
+        // Before the landing began none of these was there.
+        let ignored = files_in_the_way(project, tip, new).map(|mut there| {
+            let is_changed =
+                |name: &String| changed.as_ref().is_ok_and(|changed| changed.contains(name));
+            there.retain(|name| is_touched(name) && !is_changed(name));
+            there
+        });
+        let files = changed.map(|mut files| {
+            files.retain(is_touched);
+            files.extend(ignored.iter().flatten().cloned());
+            files
+        });
+        Leftovers {
+            files,
+            ignored,
+            locks: locks_in(project, branch),
+        }
+    }
+
+    /// Whether the checkout is, or may be, neither the old one nor the new one.
+    fn is_half_done(&self) -> bool {
+        let is_clean = |read: &Result<Vec<String>, String>| read == &Ok(Vec::new());
+        !is_clean(&self.files) || !is_clean(&self.ignored)
+    }
+
+    /// What is half done after git `why`, how to undo it, and how to finish it.
+    fn advice(&self, project: &Path, branch: &str, tip: &str, why: &str) -> Vec<String> {
+        let state = match &self.files {
+            Ok(files) => format!(
+                "the checkout, which was clean, is half updated, {} file(s): {}",
+                files.len(),
+                some_names(files)
+            ),
+            Err(e) => format!("the checkout may be half updated and could not be read ({e})"),
+        };
+        let mut lines = vec![format!(
+            "git merge --ff-only {}. It was cut short: {branch} is still at {}, and {state}",
+            super::merge::clean_text(why, 400),
+            &tip[..tip.len().min(12)]
+        )];
+        let if_alone = "if no other git is at work in the project";
+        match &self.locks {
+            Ok(locks) if locks.is_empty() => {}
+            Ok(locks) => lines.push(format!(
+                "to undo it, first delete git's lock files, {if_alone}: {}",
+                delete_command(locks)
+            )),
+            Err(e) => lines.push(format!(
+                "to undo it, first delete git's lock files (index.lock, HEAD.lock and the \
+                 branch's), {if_alone}; they could not be looked for: {e}"
+            )),
+        }
+        let (place, git) = match project.to_str().and_then(exact_word) {
+            Some(word) => (String::new(), format!("git -C {word}")),
+            None => (" (in the project's folder)".to_owned(), "git".to_owned()),
+        };
+        let then = if lines.len() > 1 {
+            "then"
+        } else {
+            "to undo it,"
+        };
+        lines.push(format!(
+            "{then} put the half-done state away{place}: `{git} stash push --include-untracked`"
+        ));
+        match &self.ignored {
+            Ok(names) if names.is_empty() => {}
+            Ok(names) => {
+                let paths: Vec<PathBuf> = names.iter().map(|name| project.join(name)).collect();
+                lines.push(format!(
+                    "then delete what the landing added and a .gitignore covers, which is not \
+                     in the stash: {}",
+                    delete_command(&paths)
+                ));
+            }
+            Err(e) => lines.push(format!(
+                "then delete what the landing added and a .gitignore covers, which is not in \
+                 the stash; it could not be listed: {e}"
+            )),
+        }
+        lines.push(format!(
+            "to finish it, undo it and land the run again; `{git} stash drop`{place} removes the \
+             half-done state once a look at the stash shows nothing of yours"
+        ));
+        lines
+    }
+}
+
+/// git's lock files that a merge into `branch` of `project` can leave behind.
+fn locks_in(project: &Path, branch: &str) -> Result<Vec<PathBuf>, String> {
+    let branch_lock = format!("refs/heads/{branch}.lock");
+    let mut found = Vec::new();
+    for name in ["index.lock", "HEAD.lock", &branch_lock] {
+        let asked = git_in(project, &["rev-parse", "--git-path", name]);
+        if !asked.success || asked.stdout.is_empty() {
+            return Err(format!("git rev-parse failed: {}", asked.last_error));
+        }
+        let path = project.join(&asked.stdout);
+        if is_there(&path).map_err(|e| format!("{}: {e}", path.display()))? {
+            found.push(path);
+        }
+    }
+    Ok(found)
 }
 
 /// Where a landing takes the run's work from (quick 261103-o2r, D-A).
@@ -1635,6 +1877,7 @@ fn merge_locked(
                 ))
             }
             Forwarded::Stopped(kind) => return Err(record_stop(&view, kind)),
+            Forwarded::HalfDone(text) => return Err(record_half_done(&view, &text)),
         }
     } else {
         if let Some(kind) = stop() {
@@ -1700,6 +1943,31 @@ fn record_stop(view: &OneoffView, kind: StopKind) -> String {
         "the stop could not be recorded",
     ));
     lines.join("\n")
+}
+
+/// Record that the fast-forward was cut short. `text` says what is half done. Returns the
+/// lines to print.
+fn record_half_done(view: &OneoffView, text: &str) -> String {
+    let mut record = view.record.clone();
+    record.land_failure = Some(LandFailure {
+        at: rfc3339(Utc::now()),
+        reason: one_line(text),
+        conflicted: Vec::new(),
+        attempts: Vec::new(),
+        stop: None,
+    });
+    let mut lines = vec![text.to_owned()];
+    lines.extend(write_or_say(
+        &view.run_dir,
+        &record,
+        "the failure could not be recorded",
+    ));
+    lines.join("\n")
+}
+
+/// The lines of `text` as one, for the record.
+pub(crate) fn one_line(text: &str) -> String {
+    text.lines().collect::<Vec<_>>().join("; ")
 }
 
 /// The agent's commits in this landing (quick 261103-qqm, I-05): the sum, over the landed
@@ -3428,5 +3696,201 @@ mod tests {
             let work = testing::try_git(&world.project, &["rev-parse", "refs/heads/work"]);
             assert_eq!(work.stdout, head, "discards: {discards}");
         }
+    }
+
+    /// A finished run whose landing adds, changes and removes files and adds an ignored
+    /// one, in a project that pipes `m.txt` through a script ([`World::pipe_checkouts`]). The
+    /// names have a quote, a blank and a dash at the start in them.
+    fn with_a_filter(cut: &str) -> (World, String) {
+        let world = World::new();
+        let project = &world.project;
+        for name in ["b it's.txt", "gone.txt", "m.txt", "z.txt"] {
+            testing::commit(project, name, "old\n");
+        }
+        let work = world.dead_run(RUN);
+        testing::git(&work, &["rm", "-q", "gone.txt"]);
+        for name in ["-a new.txt", "b it's.txt", "c c.local", "m.txt", "z.txt"] {
+            testing::put(&work, name, "new\n");
+        }
+        testing::git(&work, &["add", "-f", "--", "c c.local"]);
+        let head = testing::commit(&work, "z.txt", "new\n");
+        world.finish(RUN);
+        world.pipe_checkouts("m.txt", cut);
+        (world, head)
+    }
+
+    /// What is in the checkout of `world`, by name.
+    fn checkout(world: &World) -> std::collections::BTreeMap<String, String> {
+        fs::read_dir(&world.project)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .map(|entry| {
+                let text = fs::read_to_string(entry.path()).unwrap();
+                (entry.file_name().into_string().unwrap(), text)
+            })
+            .collect()
+    }
+
+    fn status_of(world: &World) -> String {
+        testing::git(&world.project, &["status", "--porcelain"])
+    }
+
+    #[test]
+    fn a_fast_forward_that_is_cut_short_says_how_to_undo_it_and_then_lands() {
+        let kill_from_a_hook = "exit 0";
+        for (case, cut) in [
+            ("ended by TERM", "kill -TERM $PPID"),
+            ("ended by KILL", "kill -KILL $PPID"),
+            ("the filter fails", "exit 1"),
+            ("ended before the branch moves", kill_from_a_hook),
+        ] {
+            for diverged in [false, true] {
+                let case = format!("{case}, diverged {diverged}");
+                let (world, head) = with_a_filter(cut);
+                let hook = world.project.join(".git/hooks/reference-transaction");
+                if cut == kill_from_a_hook {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::remove_file(world.root.path().join("first")).unwrap();
+                    let text = "#!/bin/sh\nif [ \"$1\" = prepared ] && grep -q refs/heads/main; \
+                                then kill -KILL $PPID; fi\n";
+                    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+                    fs::write(&hook, text).unwrap();
+                    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                if diverged {
+                    testing::commit(&world.project, "x.txt", "the owner's\n");
+                }
+                let (main, before) = (world.main(), checkout(&world));
+                let why = land(&world).expect_err(&case);
+                let _ = fs::remove_file(&hook);
+                assert_eq!(world.main(), main, "{case}");
+                assert_ne!(checkout(&world), before, "{case}: nothing was half done");
+                assert!(why.contains("half updated"), "{case}: {why}");
+                assert!(why.contains("land the run again"), "{case}: {why}");
+                let record = world.record(RUN);
+                assert!(record.landed.is_empty(), "{case}");
+                let reason = record.land_failure.expect("recorded").reason;
+                let commands = testing::printed_commands(&why);
+                assert!(!commands.is_empty(), "{case}: {why}");
+                for command in &commands {
+                    assert!(reason.contains(command.as_str()), "{case}: {reason}");
+                    world.type_in(command);
+                }
+                assert_eq!(status_of(&world), "", "{case}: {why}");
+                assert_eq!(checkout(&world), before, "{case}: {why}");
+                assert_eq!(world.main(), main, "{case}");
+                let said = land(&world);
+                assert!(said.is_ok(), "{case}: {said:?}");
+                assert_eq!(status_of(&world), "", "{case}");
+                assert!(is_in(&world.project, &head, &world.main()).unwrap());
+                let new = "new\n".to_owned();
+                assert_eq!(checkout(&world).get("c c.local"), Some(&new), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_edit_of_the_owner_during_a_broken_landing_is_in_the_stash() {
+        let (world, _) = with_a_filter("echo mine >\"$OWNER\"; kill -KILL $PPID");
+        let script = world.root.path().join("smudge.sh");
+        let owners = world.project.join("z.txt");
+        let text = fs::read_to_string(&script).unwrap();
+        fs::write(&script, text.replace("$OWNER", owners.to_str().unwrap())).unwrap();
+        let why = land(&world).expect_err("git was killed");
+        for command in testing::printed_commands(&why) {
+            world.type_in(&command);
+        }
+        assert_eq!(fs::read_to_string(&owners).unwrap(), "old\n");
+        let kept = testing::git(&world.project, &["show", "stash@{0}:z.txt"]);
+        assert_eq!(kept, "mine");
+    }
+
+    #[test]
+    fn a_merge_that_changed_nothing_gives_its_reason_and_no_advice() {
+        let (world, _) = with_a_filter("exit 0");
+        let lock = world.project.join(".git/index.lock");
+        let put_lock = lock.clone();
+        let locks = move |step: &str| {
+            if step == "fast-forward the checkout" {
+                fs::write(&put_lock, "").unwrap();
+            }
+        };
+        let before = checkout(&world);
+        let why = stops::during(locks, || land(&world)).expect_err("the index is locked");
+        assert!(why.contains("index.lock"), "{why}");
+        assert!(!why.contains("stash"), "{why}");
+        assert_eq!(checkout(&world), before);
+        fs::remove_file(lock).unwrap();
+        assert!(land(&world).is_ok());
+    }
+
+    thread_local! {
+        /// Stands in for `MERGE_BUDGET`.
+        pub(super) static BUDGET: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn a_landing_whose_hook_does_not_end_is_recorded() {
+        use std::os::unix::fs::PermissionsExt;
+        let world = World::new();
+        let (_, head) = world.finished_run(RUN);
+        let (go, done) = (world.root.path().join("go"), world.root.path().join("done"));
+        let hook = world.project.join(".git/hooks/post-merge");
+        let text = format!(
+            "#!/bin/sh\nwhile [ -d '{}' ] && [ ! -e '{}' ]; do sleep 0.02; done\necho >'{}'\n",
+            world.root.path().display(),
+            go.display(),
+            done.display()
+        );
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, text).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        BUDGET.set(Some(Duration::from_millis(50)));
+        let said = land(&world);
+        BUDGET.set(None);
+        fs::write(&go, "").unwrap();
+        let end = Instant::now() + Duration::from_secs(60);
+        while !done.exists() {
+            assert!(Instant::now() < end, "the hook was not left running");
+            std::thread::yield_now();
+        }
+        let said = said.expect("the branch is there");
+        assert!(said.contains("still at work"), "{said}");
+        assert_eq!(world.main(), head);
+        assert_eq!(world.record(RUN).landed.len(), 1);
+    }
+
+    #[test]
+    fn a_name_that_a_command_cannot_hold_is_counted_and_not_named() {
+        let names = ["/p/plain.txt", "/p/it's", "/p/line\nbreak", "/p/\u{fffd}"];
+        let paths: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
+        let said = delete_command(&paths);
+        assert!(said.starts_with("`rm -f -- /p/plain.txt "), "{said}");
+        assert!(
+            said.ends_with("and 2 more whose names are not in a command here"),
+            "{said}"
+        );
+        let many = vec![PathBuf::from("/p/a"); NAMED_IN_A_COMMAND + 3];
+        assert!(delete_command(&many).contains("and 3 more"));
+    }
+
+    #[test]
+    fn a_checkout_that_cannot_be_read_after_a_broken_landing_is_not_called_clean() {
+        let world = World::new();
+        let (_, head) = world.finished_run(RUN);
+        let main = world.main();
+        let index = world.hide(world.project.join(".git/index"));
+        fs::write(world.project.join(".git/index"), "no index").unwrap();
+        let left = Leftovers::of(&world.project, "main", &main, &head);
+        assert!(left.is_half_done());
+        let said = left
+            .advice(&world.project, "main", &main, "was ended")
+            .join("\n");
+        assert!(said.contains("could not be read"), "{said}");
+        assert!(said.contains("stash push"), "{said}");
+        index.back();
+        assert!(!Leftovers::of(&world.project, "main", &main, &head).is_half_done());
     }
 }

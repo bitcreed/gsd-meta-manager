@@ -493,7 +493,8 @@ no `--into` is given, when the recorded branch was deleted since (the message sa
 pass `--into`), when the branch is checked out in another linked worktree of the
 project (`git worktree list` names it), when a rebase or a bisect in any worktree has yet
 to put the branch back (finish or abort it first), and when the branch's tip changed during
-the landing. A landing is recorded only once the branch was read back at the new commit. When git gives no
+the landing. A landing is recorded only once the branch was read back at the new commit.
+When git gives no
 answer to one of these questions, the landing refuses with git's reason. A `run.json` written before the target was recorded (a legacy record) lands
 into the checked-out branch exactly as before. `task list` shows the target as `→
 <branch>`, `→ detached @<sha7>` or `→ checked-out branch (legacy)`, `task status` as a
@@ -501,7 +502,7 @@ into the checked-out branch exactly as before. `task list` shows the target as `
 three ways it lands, recorded as `how` in `run.json` and shown by `task status`:
 
 - `ff`: your branch is behind the head, so your own `git merge --ff-only` runs, hooks
-  included. The message counts the commits your branch advanced by, which exceeds the
+  included (see "While the checkout is updated" below). The message counts the commits your branch advanced by, which exceeds the
   agent's count for a `--from master` resume (the host's merge commit is the only commit
   the agent did not make). The agent's count spans the whole resume chain, because the runs
   the landed run continued were the agent's too, and the message names it when the two
@@ -537,7 +538,7 @@ moving". A dirty checkout at the last step refuses and keeps the resolved merge 
 attempt dir. On any failure nothing lands, the tracked branch stays, every attempt dir
 is kept, and `run.json` `land_failure` (reason, conflicted files, attempts) says why; a
 later success clears it. A stop that arrives before the last step ends the landing there;
-one that arrives later changes nothing any more. A landing is never a rebase. One landing of a run runs at a
+one that arrives later changes nothing any more (a second Ctrl-C is described below). A landing is never a rebase. One landing of a run runs at a
 time (`<run-dir>/land.lock`), and a push or a `discard` takes the same lock: while one of them
 runs, any other, a slim and a resume of that run refuse. A push holds it until the push is
 recorded, a `discard` until the run dir is gone.
@@ -549,6 +550,21 @@ commit that brought the head in, the target's tip when it was found), clears
 `land_failure`, deletes the tracked branch and slims the run like any landing. A second
 `merge` of that run refuses, saying where the work is. Binaries older than this change
 cannot read an `already-landed` record in `run.json`.
+
+**While the checkout is updated.** The `git merge --ff-only` that updates your checkout runs
+to its end: it has a process group of its own, so Ctrl-C does not reach it, and no time limit
+ends it. Its hooks and filters cannot read from the terminal. A second Ctrl-C ends
+`task land merge` and leaves git to finish alone; the next `task list` or landing then records
+the run as already landed. When your branch has the work and a hook still runs after five
+minutes, the landing is recorded with a warning and the hook runs on. When git ends before it
+moved your branch (a filter failed, or something killed it), the checkout can be half updated.
+The landing then changes nothing more. Its message and `land_failure` say which files differ
+and print the commands that undo it: delete git's lock files if no other git is at work in the
+project, `git stash push --include-untracked`, and `rm` for the files the landing added that a
+`.gitignore` covers. The stash has what you edited meanwhile, except in those ignored files; look
+at them before you delete them if you did. To finish the landing, undo it, land the run again, and drop the stash once you have seen that nothing of
+yours is in it. A name with control or invisible characters is counted and left out of the commands.
+
 `task land merge` blocks until it ends and Ctrl-C stops a resolver; the TUI runs it off
 the render thread. Changed paths under `.claude/`, `.github/`, `.husky/` or named
 `.gitattributes`, `.gitmodules`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, `AGENTS.md`

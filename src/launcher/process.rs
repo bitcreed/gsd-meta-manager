@@ -8,7 +8,7 @@
 //! outside its sandbox. The agent is reached only through `bwrap` (or, in 28-04,
 //! the explicit degraded spawn).
 //!
-//! Nine shapes (the piped sibling of the first is [`spawn_launch_child_piped`]):
+//! Ten shapes, counting the piped sibling of the first ([`spawn_launch_child_piped`]):
 //!
 //! * [`spawn_launch_child`], the long-lived driver child: a process-group leader
 //!   with stdin `/dev/null` (no TTY, no `tmux`), stdout and stderr into ONE pipe
@@ -27,6 +27,8 @@
 //!   line cap, after which the child is killed and reaped (klf: the merge diff).
 //! * [`run_to_file`], a host command whose stdout goes straight into a file the
 //!   caller opened, never through this process's memory (klf: the full diff).
+//! * [`run_undisturbed`], a host command that must not be cut off half-way: neither the
+//!   terminal's signals nor a time limit end it (the fast-forward of the user's checkout).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -695,9 +697,194 @@ pub fn run_to_file(
     Some((status, stderr_line_of(&mut sink)))
 }
 
+/// How [`run_undisturbed`] ended.
+#[derive(Debug)]
+pub enum Undisturbed {
+    /// The program ended. The line is the last one of its stderr
+    /// (see [`run_bounded_with_stderr`]).
+    Ended {
+        status: ExitStatus,
+        stderr_line: String,
+    },
+    /// It is still running, and this process waits for it no more.
+    Left,
+    /// It was not started, with the reason.
+    NotStarted(String),
+}
+
+/// What `sh` does for [`run_undisturbed`]: with TTIN and TTOU ignored, a program in a
+/// background process group that reads the terminal gets an error instead of being stopped
+/// for good. The program inherits that.
+const UNDISTURBED: &str = "trap '' TTIN TTOU; exec \"$@\"";
+
+/// The name `sh` has in its own messages, which tells them from the program's.
+const UNDISTURBED_NAME: &str = "gsd-meta-manager-start";
+
+/// The command [`run_undisturbed`] starts.
+fn undisturbed_command(program: &str, args: &[OsString], extra_env: &[(&str, &str)]) -> Command {
+    let mut full: Vec<OsString> = ["-c", UNDISTURBED, UNDISTURBED_NAME, program]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    full.extend_from_slice(args);
+    let mut cmd = host_command("sh", &full, None, GIT_REPO_ENV, extra_env);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .process_group(0);
+    cmd
+}
+
+/// Run a host command to its end. It has a process group of its own, so Ctrl-C in the
+/// terminal does not reach it, and it is never killed.
+///
+/// Whenever it ran for another `span`, `may_leave` says whether to go on without it. It then
+/// runs on, and a thread collects its exit. Its stdin and stdout are the null device, its
+/// environment is the host's without the variables that select a repository.
+pub fn run_undisturbed(
+    program: &str,
+    args: &[OsString],
+    extra_env: &[(&str, &str)],
+    span: Duration,
+    may_leave: &mut dyn FnMut() -> bool,
+) -> Undisturbed {
+    let mut cmd = undisturbed_command(program, args, extra_env);
+    let started = tempfile::tempfile().and_then(|sink| {
+        let child = cmd.stderr(sink.try_clone()?).spawn()?;
+        Ok((child, sink))
+    });
+    let (mut child, mut sink) = match started {
+        Ok(started) => started,
+        Err(e) => return Undisturbed::NotStarted(e.to_string()),
+    };
+    let status = loop {
+        match wait_until(&mut child, std::time::Instant::now() + span) {
+            Ok(Some(status)) => break status,
+            Ok(None) if !may_leave() => {}
+            // An error leaves nobody to wait for; the program may still run.
+            Ok(None) | Err(_) => {
+                std::thread::spawn(move || child.wait());
+                return Undisturbed::Left;
+            }
+        }
+    };
+    let stderr_line = stderr_line_of(&mut sink);
+    // `sh` ends with one of these when it could not replace itself with the program.
+    if matches!(status.code(), Some(126 | 127)) {
+        let own_name = stderr_line.strip_prefix(UNDISTURBED_NAME);
+        if let Some(why) = own_name.and_then(|rest| rest.strip_prefix(": ")) {
+            return Undisturbed::NotStarted(why.to_owned());
+        }
+    }
+    Undisturbed::Ended {
+        status,
+        stderr_line,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run the shell `script`, whose `$1` is `dir`, undisturbed. It is asked every 20 ms
+    /// whether `script` may be left.
+    fn undisturbed(script: &str, dir: &Path, may_leave: &mut dyn FnMut() -> bool) -> Undisturbed {
+        let mut args = sh(script);
+        args.extend([OsString::from("sh"), dir.into()]);
+        run_undisturbed("sh", &args, &[], Duration::from_millis(20), may_leave)
+    }
+
+    #[test]
+    fn an_undisturbed_child_is_not_stopped_by_the_terminal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = "echo $$ >\"$1/pid\"; kill -TTIN $$; kill -TTOU $$; echo last >&2; exit 7";
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let mut is_late = || std::time::Instant::now() > end;
+        match undisturbed(script, dir.path(), &mut is_late) {
+            Undisturbed::Ended {
+                status,
+                stderr_line,
+            } => assert_eq!((status.code(), &*stderr_line), (Some(7), "last")),
+            other => {
+                let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap_or_default();
+                let kill = ["-KILL".into(), pid.trim().into()];
+                run_bounded("kill", &kill, None, &[], Duration::from_secs(20));
+                panic!("stopped by a signal of the terminal: {other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_undisturbed_child_leads_a_process_group_of_its_own() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = "[ \"$(ps -o pgid= -p $$ | tr -d ' ')\" = $$ ]";
+        let done = undisturbed(script, dir.path(), &mut || false);
+        assert!(
+            matches!(done, Undisturbed::Ended { status, .. } if status.success()),
+            "{done:?}"
+        );
+    }
+
+    #[test]
+    fn an_undisturbed_child_is_waited_for_until_it_may_be_left() {
+        let script =
+            "echo $$ >\"$1/pid\"; while [ -d \"$1\" ] && [ ! -e \"$1/go\" ]; do sleep 0.02; done; \
+                      echo done >\"$1/done\"";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let go = dir.path().join("go");
+        let mut asked = 0;
+        let waited = undisturbed(script, dir.path(), &mut || {
+            asked += 1;
+            if asked == 5 {
+                std::fs::write(&go, "").expect("write");
+            }
+            false
+        });
+        assert!(matches!(waited, Undisturbed::Ended { .. }), "{waited:?}");
+        assert!(asked >= 5, "asked {asked} times");
+        assert!(dir.path().join("done").exists());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let is_up = dir.path().join("pid");
+        let left = undisturbed(script, dir.path(), &mut || is_up.exists());
+        assert!(matches!(left, Undisturbed::Left), "{left:?}");
+        assert!(!dir.path().join("done").exists());
+        std::fs::write(dir.path().join("go"), "").expect("write");
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while !dir.path().join("done").exists() {
+            assert!(std::time::Instant::now() < end, "it was not left running");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_started_is_told_from_one_that_fails() {
+        let span = Duration::from_secs(20);
+        let none = run_undisturbed("no-such-program", &[], &[], span, &mut || false);
+        assert!(
+            matches!(&none, Undisturbed::NotStarted(why) if why.contains("no-such-program")),
+            "{none:?}"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let failed = undisturbed("echo not found >&2; exit 127", dir.path(), &mut || false);
+        assert!(matches!(failed, Undisturbed::Ended { .. }), "{failed:?}");
+    }
+
+    #[test]
+    fn an_undisturbed_program_and_its_arguments_are_no_script() {
+        let args = [OsString::from("merge"), OsString::from("$(x) \"; y")];
+        let cmd = undisturbed_command("git", &args, &[("GIT_TERMINAL_PROMPT", "0")]);
+        let given: Vec<_> = cmd.get_args().collect();
+        let script = ["-c", UNDISTURBED, UNDISTURBED_NAME, "git"];
+        assert_eq!(given[..4], script);
+        assert_eq!(given[4..], args);
+        for name in GIT_REPO_ENV {
+            assert_eq!(set_by(&cmd, name), Some(None), "{name}");
+        }
+        assert_eq!(
+            set_by(&cmd, "GIT_TERMINAL_PROMPT"),
+            Some(Some("0".as_ref()))
+        );
+    }
 
     /// A token-shaped secret, assembled at runtime so this file holds no literal.
     const SECRET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";

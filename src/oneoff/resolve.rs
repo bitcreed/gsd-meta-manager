@@ -21,9 +21,10 @@
 //!    `git merge --ff-only` lands it (C-17). A moved target redoes the whole merge in a
 //!    new attempt dir, at most [`MAX_LAND_ATTEMPTS`] in total (C-18).
 //!
-//! The user's tree changes only at that last step. Every failure leaves the checkout
-//! and the tracked branch as they were, keeps every attempt dir and records
-//! `land_failure` in `run.json` (D-07, I-15). Agent facts come only from
+//! The user's tree changes only at that last step. Every failure leaves the tracked branch
+//! as it was, keeps every attempt dir and records `land_failure` in `run.json`. The checkout
+//! is as it was too, unless the last step was cut short ([`Forwarded::HalfDone`]) or git is
+//! still at it after a second Ctrl-C. Agent facts come only from
 //! [`AgentRuntime`]; this file names none.
 
 use std::fs;
@@ -42,7 +43,7 @@ use crate::state_reader::driver_frontmatter::read_run_file_capped;
 use super::cancel::{read_request, StopKind};
 use super::land::{
     checked_out_branch, clear_tracking_after_landing, fast_forward_checkout, git_relevant_planted,
-    is_ancestor, is_in, landed_warning, record_already_landed, ref_commit, tracked_ref,
+    is_ancestor, is_in, landed_warning, one_line, record_already_landed, ref_commit, tracked_ref,
     update_target, write_or_say, Forwarded, LandOptions, Target,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
@@ -93,6 +94,8 @@ enum Step {
     Moved,
     /// Nothing landed, and trying again cannot help.
     Failed(String),
+    /// The last step was cut short ([`Forwarded::HalfDone`]); the text says what to do.
+    HalfDone(String),
     /// The user stopped, killed or paused the landing (klf, C-13, C-14, I-15): nothing
     /// landed and no further attempt starts.
     Stopped(StopKind),
@@ -351,6 +354,7 @@ pub(crate) fn land_by_merge(
     let mut attempts: Vec<String> = Vec::new();
     let mut conflicted: Vec<String> = Vec::new();
 
+    let mut half_done = false;
     let failure = 'tries: {
         for _ in 0..MAX_LAND_ATTEMPTS {
             match attempt(&land, &mut record, &mut attempts, &mut conflicted) {
@@ -389,6 +393,10 @@ pub(crate) fn land_by_merge(
                 }
                 Step::Moved => {}
                 Step::Failed(reason) => break 'tries (reason, None),
+                Step::HalfDone(text) => {
+                    half_done = true;
+                    break 'tries (text, None);
+                }
                 Step::Stopped(kind) => break 'tries (stopped_line(kind), Some(kind)),
             }
         }
@@ -401,6 +409,8 @@ pub(crate) fn land_by_merge(
     let (failure, stop) = failure;
     let reason = match stop {
         Some(kind) => stop_reason(kind).to_owned(),
+        // Its commands are of no use when they are cut.
+        None if half_done => one_line(&failure),
         None => clean_text(&failure, 400),
     };
     record.land_failure = Some(LandFailure {
@@ -416,7 +426,11 @@ pub(crate) fn land_by_merge(
     } else {
         format!(" ({} kept under land/)", attempts.join(", "))
     };
-    let said = if stop.is_some() { failure } else { reason };
+    let said = if stop.is_some() || half_done {
+        failure
+    } else {
+        reason
+    };
     let mut lines = vec![format!("{said}{kept}")];
     lines.extend(unrecorded);
     Err(lines.join("\n"))
@@ -745,6 +759,7 @@ fn attempt(
             complaint,
         },
         Ok(Forwarded::Stopped(kind)) => Step::Stopped(kind),
+        Ok(Forwarded::HalfDone(text)) => Step::HalfDone(text),
         Ok(Forwarded::Moved) => {
             log_line(&dir, "the target moved; starting a new attempt");
             Step::Moved

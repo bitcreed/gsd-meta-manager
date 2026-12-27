@@ -4046,3 +4046,134 @@ fn run_lock_is_removed_when_a_run_ends() {
     let (id, _) = quick_run(&fx);
     assert!(!run_dir(&fx, &id).join("run.lock").exists());
 }
+
+/// A landing in a process group of its own, as a terminal starts it, that was
+/// interrupted while git checks files out.
+struct SlowLanding {
+    fx: Fixture,
+    id: String,
+    head: String,
+    child: std::process::Child,
+}
+
+impl SlowLanding {
+    /// The project's checkout pipes the run's summary through a script that waits for
+    /// [`SlowLanding::go_on`]. The landing is started and git waits there.
+    fn start() -> SlowLanding {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        let fx = fixture();
+        let (id, status) = quick_run(&fx);
+        let head = status["record"]["head"].as_str().unwrap().to_owned();
+        let script = fx.scratch.path().join("smudge.sh");
+        let rec = fx.rec_dir().display().to_string();
+        // It ends with the folder of the test, too.
+        let text = format!(
+            "#!/bin/sh\ntouch '{rec}/smudging'\n\
+             while [ -d '{rec}' ] && [ ! -e '{rec}/go' ]; do sleep 0.05; done\nexec cat\n"
+        );
+        fs::write(&script, text).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let attributes = format!("{SUMMARY} filter=slow\n");
+        fs::create_dir_all(fx.project().join(".git/info")).unwrap();
+        fs::write(fx.project().join(".git/info/attributes"), attributes).unwrap();
+        let smudge = script.to_str().unwrap();
+        git(fx.project(), &["config", "filter.slow.smudge", smudge]);
+        let child = task(&fx, &["land", "merge", ALIAS, &id])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let landing = SlowLanding {
+            fx,
+            id,
+            head,
+            child,
+        };
+        let smudging = landing.fx.rec_dir().join("smudging");
+        assert!(
+            wait_until(Duration::from_secs(60), || smudging.exists()),
+            "git never checked the summary out"
+        );
+        landing
+    }
+
+    /// What Ctrl-C does: INT for every process of the landing's group.
+    fn interrupt(&self) {
+        let group = format!("-{}", self.child.id());
+        let _ = Command::new("kill")
+            .args(["-INT", "--", &group])
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    fn go_on(&self) {
+        fs::write(self.fx.rec_dir().join("go"), "").unwrap();
+    }
+
+    fn main(&self) -> String {
+        git_text(self.fx.project(), &["rev-parse", "refs/heads/main"])
+    }
+
+    fn assert_whole_checkout(&self) {
+        assert_eq!(self.main(), self.head);
+        let status = git_text(self.fx.project(), &["status", "--porcelain"]);
+        assert_eq!(status, "");
+        assert!(self.fx.project().join(SUMMARY).exists());
+    }
+}
+
+#[test]
+fn ctrl_c_does_not_cut_a_fast_forward_short() {
+    let mut landing = SlowLanding::start();
+    landing.interrupt();
+    landing.go_on();
+    let mut ended = None;
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            ended = landing.child.try_wait().unwrap();
+            ended.is_some()
+        }),
+        "the landing did not end"
+    );
+    landing.assert_whole_checkout();
+    assert_eq!(ended.unwrap().code(), Some(0));
+    let record = &status_of_run(&landing.fx, &landing.id)["record"];
+    assert_eq!(record["landed"][0]["how"], "ff", "{record}");
+}
+
+#[test]
+fn a_second_ctrl_c_leaves_git_to_finish_and_the_scan_records_the_landing() {
+    let mut landing = SlowLanding::start();
+    let before = landing.main();
+    // Two that arrive at once count as one, so it goes on until the landing has ended.
+    let mut ended = None;
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            landing.interrupt();
+            ended = landing.child.try_wait().unwrap();
+            ended.is_some()
+        }),
+        "the landing did not end"
+    );
+    assert_eq!(ended.unwrap().code(), Some(1));
+    let mut said = String::new();
+    let stderr = landing.child.stderr.as_mut().unwrap();
+    std::io::Read::read_to_string(stderr, &mut said).unwrap();
+    assert!(said.contains("still at work"), "{said}");
+    assert_eq!(landing.main(), before);
+    let record = &status_of_run(&landing.fx, &landing.id)["record"];
+    assert_eq!(record["landed"], serde_json::json!([]), "{record}");
+
+    landing.go_on();
+    assert!(
+        wait_until(Duration::from_secs(60), || landing.main() == landing.head),
+        "git did not finish"
+    );
+    landing.assert_whole_checkout();
+    let list = run(&landing.fx, &["list", ALIAS]);
+    assert_eq!(list.status.code(), Some(0), "{list:?}");
+    let record = &status_of_run(&landing.fx, &landing.id)["record"];
+    assert_eq!(record["landed"][0]["kind"], "already-landed", "{record}");
+}

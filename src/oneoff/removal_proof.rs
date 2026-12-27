@@ -19,7 +19,8 @@ use super::recycle::recycle_project;
 use super::removal::stops;
 use super::store::{read_listed, read_record, rfc3339, RecordStatus};
 use super::testing::{
-    add_with_lfs, commit, commit_gitlink, git, put, try_git, World, OF_ANOTHER_RUN, RUN, UNANSWERED,
+    add_with_lfs, commit, commit_gitlink, git, printed_commands, put, try_git, World,
+    OF_ANOTHER_RUN, RUN, UNANSWERED,
 };
 use super::{ASIDE_DIR, ASIDE_SUFFIX, BRANCH_PREFIX, LAND_LOCK_FILE, RUN_FILE, WORK_DIR};
 
@@ -864,7 +865,8 @@ fn program(scene: &mut Scene, dice: &mut Dice) -> String {
         true => scene.scan(),
         false => land(scene),
     };
-    match dice.roll(19) {
+    match dice.roll(21) {
+        19 | 20 => cut_short(scene, dice),
         15 | 16 => {
             let own = format!("{BRANCH_PREFIX}{RUN}");
             let into = [&own, OF_ANOTHER_RUN, "alias", "alias", "elsewhere"][dice.roll(5)];
@@ -914,6 +916,38 @@ fn program(scene: &mut Scene, dice: &mut Dice) -> String {
             format!("a discard, killed before {killed:?}: {said:?}")
         }
     }
+}
+
+/// A landing whose fast-forward of the checkout is cut short. The owner then does what the
+/// message says, or only deletes the lock of the git that is gone.
+fn cut_short(scene: &mut Scene, dice: &mut Dice) -> String {
+    let project = scene.world.project.clone();
+    let landings = || scene.world.record(RUN).landed.len();
+    if read_record(&scene.world.dir(RUN)).is_err() || scene.config.is_some() {
+        return "no landing: the record or the configuration cannot be read".to_owned();
+    }
+    let (before, main) = (landings(), scene.world.main());
+    let how = ["kill -KILL $PPID", "kill -TERM $PPID", "exit 1"][dice.roll(3)];
+    scene.world.pipe_checkouts("*", how);
+    let said = scene.land();
+    let first = scene.world.root.path().join("first");
+    let was_cut = !first.exists();
+    if was_cut {
+        let why = said.as_ref().expect_err("git was cut short");
+        assert_eq!(landings(), before, "recorded as landed: {:#?}", scene.log);
+        assert_eq!(scene.world.main(), main, "{:#?}", scene.log);
+        if dice.roll(2) == 0 {
+            for command in printed_commands(why) {
+                scene.world.type_in(&command);
+            }
+            let status = git(&project, &["status", "--porcelain"]);
+            assert_eq!(status, "", "{why}: {:#?}", scene.log);
+        }
+        let _ = fs::remove_file(project.join(".git/index.lock"));
+    }
+    git(&project, &["config", "--remove-section", "filter.cut"]);
+    fs::remove_file(project.join(".git/info/attributes")).unwrap();
+    format!("a landing, cut short {was_cut} by {how}: {said:?}")
 }
 
 /// The record ages or breaks. Returns what.

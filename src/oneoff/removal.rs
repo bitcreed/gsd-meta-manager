@@ -1348,12 +1348,13 @@ pub(super) fn fields(text: &str) -> impl Iterator<Item = &str> {
     text.split('\0').filter(|field| !field.is_empty())
 }
 
-/// The paths of `git status --porcelain=v2 -z` output without renames. Every entry begins
+/// The paths of `git status --porcelain=v2 -z` output without renames and ignored files. Every entry begins
 /// with its kind, so trimming the answer takes nothing from a name. One of another form is
 /// named as it is.
-fn status_names(text: &str) -> Vec<&str> {
+pub(super) fn status_names(text: &str) -> Vec<&str> {
     let name = |entry: &'_ str| -> Option<usize> {
         let fields_before = match entry.split_once(' ')?.0 {
+            "?" => 1,
             "1" => 8,
             "u" => 10,
             _ => return None,
@@ -1583,7 +1584,7 @@ pub(crate) fn finish_clone_removal(holder: &Path) -> io::Result<bool> {
 }
 
 /// Whether something is at `path`. Only a clear "not there" is a no.
-fn is_there(path: &Path) -> io::Result<bool> {
+pub(super) fn is_there(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
