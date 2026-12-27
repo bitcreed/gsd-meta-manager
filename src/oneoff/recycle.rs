@@ -346,6 +346,12 @@ fn has_leftovers(run_dir: &Path) -> bool {
             .any(|entry| !slim_keeps(run_dir, &entry.file_name().to_string_lossy()))
 }
 
+/// Why the file at `path`, which is there, cannot be opened.
+fn unreadable(path: &Path) -> Option<io::Error> {
+    let e = fs::File::open(path).err()?;
+    (e.kind() != io::ErrorKind::NotFound).then_some(e)
+}
+
 /// [`slim_run`]'s work. The caller holds the run's land lock. `require_landing` demands a
 /// recorded merge or push (a landed run), or a slim that already began (`pruned` is set);
 /// crash recovery passes `false`.
@@ -397,7 +403,11 @@ pub(crate) fn slim_locked(
     // Nothing is derived from the stream after the cut: fold the spend first (T-o2r-10).
     let mut updated = record.clone();
     if updated.spend_usd.is_none() {
-        updated.spend_usd = Some(spend_of_file(&run_dir.join(STREAM_FILE)));
+        let stream = run_dir.join(STREAM_FILE);
+        if let Some(e) = unreadable(&stream) {
+            return give_up(cleared, format!("could not read {STREAM_FILE}: {e}"));
+        }
+        updated.spend_usd = Some(spend_of_file(&stream));
     }
     if let Some(clone) = cleared.as_ref().map(Cleared::path) {
         if let Err(e) = keep_summary(view, &clone) {
@@ -449,8 +459,27 @@ pub(crate) fn slim_locked(
         .map(|l| l.attempts.clone())
         .unwrap_or_default();
     let land = run_dir.join(LAND_DIR);
-    if fs::symlink_metadata(&land).is_ok_and(|m| m.file_type().is_dir()) {
-        for entry in fs::read_dir(&land).into_iter().flatten().flatten() {
+    let attempts = match fs::symlink_metadata(&land) {
+        Ok(meta) if meta.file_type().is_dir() => fs::read_dir(&land).map(Some),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let attempts = match attempts {
+        Ok(attempts) => attempts,
+        Err(e) => {
+            // Nobody knows which resolver clones are there: what was noted of them stands.
+            let mut noted = record.kept.clone();
+            noted.retain(|kept| kept.clone != WORK_DIR);
+            noted.extend(kept);
+            return match note_kept(run_dir, &updated.kept, noted) {
+                Ok(()) => failed(&format!("read {LAND_DIR}"), e),
+                Err(why) => SlimOutcome::Skipped(format!("read {LAND_DIR}: {e}; {why}")),
+            };
+        }
+    };
+    if let Some(attempts) = attempts {
+        for entry in attempts.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_attempt = name.parse::<u32>().is_ok()
@@ -1250,12 +1279,10 @@ fn recover_dead(project: &Path, project_dir: &Path, id: &str, report: &mut Recyc
         .warnings
         .push("the launcher died before the run finished; recovered by a later scan".to_owned());
     let stream = run_dir.join(STREAM_FILE);
-    if let Some(e) = fs::File::open(&stream).err() {
-        if e.kind() != io::ErrorKind::NotFound {
-            record.warnings.push(format!(
-                "its stream could not be read, so its spend is not counted: {e}"
-            ));
-        }
+    if let Some(e) = unreadable(&stream) {
+        record.warnings.push(format!(
+            "its stream could not be read, so its spend is not counted: {e}"
+        ));
     }
     record.spend_usd = Some(record.spend_usd.unwrap_or(0.0) + spend_of_file(&stream));
     if clone {
@@ -1313,10 +1340,9 @@ fn tend_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recycl
     ];
     // Older versions held one lock per project instead of a run lock: it judges a dir without
     // a run lock of its own.
-    let judged = if fs::symlink_metadata(&locks[0]).is_ok() {
-        &locks[..2]
-    } else {
-        &locks[1..]
+    let judged = match fs::symlink_metadata(&locks[0]) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => &locks[1..],
+        _ => &locks[..2],
     };
     if !judged.iter().all(|l| lock_is_free(l)) {
         return;
@@ -3055,7 +3081,54 @@ mod tests {
         recycle_project(&world.project);
         assert!(work.is_dir(), "it went while the lock was held");
         drop(held);
+        // A process another test starts has the lock's file open until it runs its program.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !lock_is_free(&path) {
+            assert!(std::time::Instant::now() < deadline, "the lock is free");
+            std::thread::yield_now();
+        }
         recycle_project(&world.project);
         assert!(!world.dir(RUN).exists(), "it stays after the lock is free");
+    }
+
+    #[test]
+    fn a_landed_run_whose_stream_or_attempts_cannot_be_read_is_not_done_with() {
+        use std::os::unix::fs::PermissionsExt;
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        testing::put(&work, "in-the-way.txt", "x\n");
+        land(&world).unwrap();
+        fs::remove_file(work.join("in-the-way.txt")).unwrap();
+        // A link to itself can neither be opened nor called missing.
+        let stream = world.dir(RUN).join(STREAM_FILE);
+        std::os::unix::fs::symlink(&stream, &stream).unwrap();
+        world.edit(RUN, |r| r.spend_usd = None);
+        let slim = || slim_run(&world.project, RUN, "again");
+        let SlimOutcome::Skipped(why) = slim() else {
+            panic!("slimmed without the spend");
+        };
+        assert!(why.contains(STREAM_FILE), "{why}");
+        assert!(work.is_dir(), "the clone went");
+        assert_eq!(world.record(RUN).spend_usd, None);
+        fs::remove_file(&stream).unwrap();
+
+        let attempts = world.dir(RUN).join(LAND_DIR);
+        fs::create_dir_all(attempts.join("1")).unwrap();
+        world.edit(RUN, |r| r.kept = vec![kept_clone("land/1/work", "a file")]);
+        let mode = |mode| fs::set_permissions(&attempts, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        let slimmed = slim();
+        let is_superuser = fs::read_dir(&attempts).is_ok();
+        mode(0o700);
+        if is_superuser {
+            return;
+        }
+        assert!(
+            matches!(&slimmed, SlimOutcome::Skipped(why) if why.contains(LAND_DIR))
+                || matches!(&slimmed, SlimOutcome::Kept(why) if why.contains(LAND_DIR)),
+            "{slimmed:?}"
+        );
+        let kept = world.record(RUN).kept;
+        assert!(kept.iter().any(|k| k.clone == "land/1/work"), "{kept:?}");
     }
 }

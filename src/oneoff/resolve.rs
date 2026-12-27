@@ -1069,14 +1069,16 @@ fn resolve_conflicts(
     let report = match read_validated(&report_file) {
         Ok(report) => report,
         Err(why) => {
-            return Err(if report_file.symlink_metadata().is_err() {
+            let looked = report_file.symlink_metadata();
+            let is_missing = matches!(looked, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+            return Err(if is_missing {
                 "the resolver wrote no report".to_owned()
             } else {
                 format!(
                     "the resolver's report was refused: {}",
                     clean_text(&why, 200)
                 )
-            })
+            });
         }
     };
     if report.status != ReportStatus::Done {

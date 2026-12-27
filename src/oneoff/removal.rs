@@ -1576,10 +1576,19 @@ pub(super) fn with_private_folder<T>(
 /// one.
 pub(crate) fn finish_clone_removal(holder: &Path) -> io::Result<bool> {
     let aside = holder.join(REMOVING_DIR);
-    if fs::symlink_metadata(&aside).is_err() {
+    if !is_there(&aside)? {
         return Ok(false);
     }
     remove_tree(&aside).map(|()| true)
+}
+
+/// Whether something is at `path`. Only a clear "not there" is a no.
+fn is_there(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Finish what was cut short with the run folders under `project_dir`: one that was set
@@ -1591,7 +1600,15 @@ pub(crate) fn finish_run_removals<L>(
     lock: impl Fn(&Path, &str) -> Option<L>,
 ) -> (Vec<String>, Vec<String>) {
     let (mut done, mut failed) = (Vec::new(), Vec::new());
-    for entry in fs::read_dir(project_dir).into_iter().flatten().flatten() {
+    let entries = match fs::read_dir(project_dir) {
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            failed.push(format!("could not read {}: {e}", project_dir.display()));
+            None
+        }
+    };
+    for entry in entries.into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let aside = name.strip_suffix(ASIDE_SUFFIX);
         let Some(id) = aside.or_else(|| name.strip_suffix(REMOVING_SUFFIX)) else {
@@ -1629,7 +1646,7 @@ pub(crate) fn finish_run_removals<L>(
 /// Delete a run folder that was set aside: its record last but for the lock, so that what is
 /// left of it can still be told.
 fn remove_run_tree(dir: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(dir).is_err() {
+    if !is_there(dir)? {
         return Ok(());
     }
     make_dirs_writable(dir)?;
