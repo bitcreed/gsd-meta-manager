@@ -210,6 +210,9 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
   a linked worktree, stop the push only for a key that is not known to be harmless, or when the file
   cannot be read in full. `core.worktree` is accepted only when it names the submodule's own folder in
   the project, reached without links.
+  The remotes and branches in such a config may name a server or a path outside the project. An address
+  that leads into the project, or that cannot be resolved, is a finding, unless the project's own
+  `.git/config` has the same one as the address of a submodule.
 - **The rest of the checkout:** new repositories, new or changed nested `.git` entries, a folder that can
   no longer be listed, and the files named above that lie outside the git directories. When the
   project's own folder is laid out as a repository, its entries that belong to one are compared like

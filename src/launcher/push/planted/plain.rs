@@ -12,12 +12,12 @@
 //! Entries that are only sound in relation to the project (a `config`, a `commondir`, the
 //! alternates, a hook) are never plain data; [`super::findings`] judges them.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileType};
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -593,7 +593,8 @@ fn has_no_control(line: &[u8]) -> bool {
 
 /// The keys git, git-lfs and the user's ordinary commands leave in the config of a new
 /// submodule or a new worktree, none of which runs a program: the section, whether the key
-/// has a subsection, and the names in lowercase. `core.worktree` is judged by the caller.
+/// has a subsection, and the names in lowercase. `core.worktree` is judged by the caller, and
+/// so is where the address of a remote leads, see [`address`].
 const PLAIN_KEYS: &[(&str, bool, &[&str])] = &[
     (
         "core",
@@ -702,6 +703,67 @@ fn is_ordinary_address(value: &str) -> bool {
         && !value
             .split_once("::")
             .is_some_and(|(helper, _)| helper.chars().all(is_scheme))
+}
+
+/// Where the address of a remote leads, by its text alone.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Address {
+    Server,
+    /// To this path on this machine. A relative one starts at the folder git runs in.
+    Path(PathBuf),
+    /// To a path on this machine that depends on more than the text.
+    Unclear,
+}
+
+/// Read `text` as git reads an address: `<scheme>://` and a colon in front of the first slash
+/// name a server, except for `file://`, and everything else is a path.
+pub(super) fn address(text: &str) -> Address {
+    let is_scheme = |text: &str| {
+        text.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    };
+    if let Some((scheme, rest)) = text.split_once("://") {
+        if is_scheme(scheme) {
+            if !scheme.eq_ignore_ascii_case("file") {
+                return Address::Server;
+            }
+            // What stands where a server would is a folder for git.
+            let path = [b"/".to_vec(), without_escapes(rest)].concat();
+            return if path.contains(&0) {
+                Address::Unclear
+            } else {
+                Address::Path(OsString::from_vec(path).into())
+            };
+        }
+    }
+    if text
+        .find([':', '/'])
+        .is_some_and(|at| text[at..].starts_with(':'))
+    {
+        return Address::Server;
+    }
+    if text.starts_with('~') || text.contains(|c: char| c.is_control()) {
+        return Address::Unclear;
+    }
+    Address::Path(text.into())
+}
+
+/// `text` with each `%` and two hex digits replaced by the byte they stand for.
+fn without_escapes(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = text.as_bytes();
+    while let Some((first, more)) = rest.split_first() {
+        let digit = |at: usize| char::from(*more.get(at)?).to_digit(16);
+        let byte = match (first, digit(0), digit(1)) {
+            (b'%', Some(high), Some(low)) => u8::try_from(high * 16 + low).ok(),
+            _ => None,
+        };
+        out.push(byte.unwrap_or(*first));
+        rest = if byte.is_some() { &more[2..] } else { more };
+    }
+    out
 }
 
 /// Whether `name` is one of a hook git never starts.
@@ -1132,6 +1194,36 @@ pub(super) mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("mode");
         if File::open(&path).is_err() {
             assert!(!judged());
+        }
+    }
+
+    #[test]
+    fn an_address_leads_where_git_takes_it() {
+        for text in [
+            "https://example.invalid/x.git",
+            "ssh://git@example.invalid/x",
+            "git+ssh://example.invalid/x",
+            "git@example.invalid:x/y.git",
+            "example.invalid:/x",
+        ] {
+            assert_eq!(address(text), Address::Server, "{text}");
+        }
+        for (text, path) in [
+            ("/a/b", "/a/b"),
+            ("../a", "../a"),
+            ("a", "a"),
+            ("./a:b", "./a:b"),
+            ("a/b://c", "a/b://c"),
+            ("file:///a/b", "//a/b"),
+            ("file://a/b", "/a/b"),
+            ("FILE:///a", "//a"),
+            ("file:///%61/%2e%2E/b%", "//a/../b%"),
+            ("/%61", "/%61"),
+        ] {
+            assert_eq!(address(text), Address::Path(path.into()), "{text}");
+        }
+        for text in ["~/a", "~user/a", "file:///a%00b", "a\tb"] {
+            assert_eq!(address(text), Address::Unclear, "{text}");
         }
     }
 

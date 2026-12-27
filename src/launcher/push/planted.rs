@@ -1190,6 +1190,23 @@ impl<'a> Checkout<'a> {
         (is_free || names_it()).then_some(place)
     }
 
+    /// Whether the absolute `path` leads to a place that is neither the project's folder nor in
+    /// it. The folders above that place are also compared as folders, so another spelling of
+    /// the project's path counts as the same.
+    fn is_outside(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        let id = |path: &Path| fs::metadata(path).map(|meta| (meta.dev(), meta.ino()));
+        let (Some(place), Ok(project)) = (resolved(path), id(&self.root)) else {
+            return false;
+        };
+        !place.starts_with(&self.root)
+            && place.ancestors().all(|folder| match id(folder) {
+                Ok(id) => id != project,
+                Err(e) => is_absence(&e),
+            })
+    }
+
     /// [`Self::submodule_place`] for the value git reads from the config of `git_dir`.
     fn submodule_place_in(&self, git_dir: &Path) -> Option<PathBuf> {
         let Some(Ok(text)) = read_config_through_links(&git_dir.join("config")) else {
@@ -1199,6 +1216,36 @@ impl<'a> Checkout<'a> {
         let key = keys.iter().rev().find(|key| key.is_worktree())?;
         self.submodule_place(git_dir, &key.value)
     }
+}
+
+/// The absolute `path` with every link resolved, as far as it exists. `None` when nobody can say
+/// where it leads: a link leads to nothing or in a circle, a folder that is not there is left
+/// again, or the answer depends on the process that asks, as below `/proc`.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let mut place = PathBuf::from("/");
+    let mut is_gone = false;
+    for part in path.components() {
+        match part {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir if is_gone => return None,
+            Component::ParentDir => {
+                place.pop();
+            }
+            Component::Normal(name) => {
+                place.push(name);
+                match fs::symlink_metadata(&place) {
+                    Ok(_) => place = fs::canonicalize(&place).ok()?,
+                    Err(e) if is_absence(&e) => is_gone = true,
+                    Err(_) => return None,
+                }
+                if ["/proc", "/dev"].iter().any(|top| place.starts_with(top)) {
+                    return None;
+                }
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    Some(place)
 }
 
 /// Record the files directly in the folders that the `core.hooksPath` of a repository's
@@ -2384,16 +2431,104 @@ impl<'a> Judge<'a> {
             _ => return self.push_change(path, Change::Created),
         };
         let place = self.place(path);
-        let others: Vec<String> = parse_config(&text)
+        let git_dir = place.as_ref().map(|place| self.path_of(place.key));
+        let keys = parse_config(&text);
+        let others: Vec<String> = keys
             .iter()
             .filter(|key| {
-                !plain::is_plain_key(key) && !self.is_own_worktree_key(place.as_ref(), key)
+                if self.is_own_worktree_key(place.as_ref(), key) {
+                    return false;
+                }
+                !plain::is_plain_key(key)
+                    || self.leads_into_the_project(git_dir.as_deref(), &keys, key)
             })
             .map(ConfigKey::full)
             .collect();
         for key in others {
             self.push(path, FindingKind::GitConfigKey(key));
         }
+    }
+
+    /// Whether `key` of `keys`, the config of a new submodule or worktree at `git_dir`, makes
+    /// git send to or fetch from a place in the project.
+    ///
+    /// Such a place is plain in one case: when it is the address of a submodule in the
+    /// project's own config, from where git copies it. That config is compared itself, and
+    /// `.gitmodules` is a tracked file and not asked.
+    fn leads_into_the_project(
+        &self,
+        git_dir: Option<&Path>,
+        keys: &[ConfigKey],
+        key: &ConfigKey,
+    ) -> bool {
+        let is_remote = |name: &str| {
+            keys.iter().any(|key| {
+                (key.section.as_str(), key.name.as_str()) == ("remote", "url")
+                    && key.sub.as_deref() == Some(name)
+                    && !key.value.is_empty()
+            })
+        };
+        let mut addresses = Vec::new();
+        match (key.section.as_str(), key.name.as_str()) {
+            ("remote", "url") if self.is_address_of_a_submodule(&key.value) => {}
+            ("remote", "url" | "pushurl") | ("branch", "remote" | "pushremote") => {
+                let is_judged_there =
+                    key.section == "branch" && (key.value == "." || is_remote(&key.value));
+                if !is_judged_there {
+                    addresses.extend([without_comment(&key.value), &key.value]);
+                }
+            }
+            _ => {}
+        }
+        // git takes the name of a remote without an address for one.
+        let name = key.sub.as_deref().unwrap_or_default();
+        if key.section == "remote" && key.name != "url" && !is_remote(name) {
+            addresses.push(name);
+        }
+        addresses
+            .into_iter()
+            .any(|text| !text.is_empty() && !self.is_elsewhere(git_dir, text))
+    }
+
+    /// Whether `text` is, to the letter, the address of a submodule in the project's own config.
+    fn is_address_of_a_submodule(&self, text: &str) -> bool {
+        let Some(Ok(config)) = read_config(&self.path_of(".git/config")) else {
+            return false;
+        };
+        parse_config(&config).iter().any(|key| {
+            (key.section.as_str(), key.name.as_str()) == ("submodule", "url")
+                && key.sub.is_some()
+                && key.value == text
+        })
+    }
+
+    /// Whether the address `text` leads to a server or to a path outside the project, however
+    /// git opens it: from the folder of the submodule or from its git directory, and also with
+    /// the ending `.git`. What cannot be resolved is not known to.
+    fn is_elsewhere(&self, git_dir: Option<&Path>, text: &str) -> bool {
+        let path = match plain::address(text) {
+            plain::Address::Server => return true,
+            plain::Address::Unclear => return false,
+            plain::Address::Path(path) => path,
+        };
+        let starts = if path.is_absolute() {
+            vec![PathBuf::new()]
+        } else {
+            let folder = git_dir.and_then(|dir| self.checkout.submodule_place_in(dir));
+            let (Some(git_dir), Some(folder)) = (git_dir, folder) else {
+                return false;
+            };
+            vec![folder, git_dir.to_path_buf()]
+        };
+        // Without a slash at the end.
+        let path: PathBuf = path.components().collect();
+        let mut with_ending = path.clone().into_os_string();
+        with_ending.push(".git");
+        let both = [path, PathBuf::from(with_ending)];
+        starts
+            .iter()
+            .flat_map(|start| both.iter().map(move |path| start.join(path)))
+            .all(|path| self.checkout.is_outside(&path))
     }
 
     // ------------------------------------------------ without a baseline
@@ -4899,6 +5034,153 @@ mod tests {
             let key = format!("git-config-key:core.worktree {SUB}/config");
             assert_eq!(found.contains(&key), !is_own, "{at}: {found:?}");
             assert_eq!(found.is_empty(), is_own, "{at}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn the_remotes_of_a_new_submodule_lead_to_no_place_in_the_project() {
+        const CONFIG: &str = ".git/modules/lib/config";
+        let outside = tempfile::tempdir().expect("outside");
+        let out = fs::canonicalize(outside.path()).expect("path");
+        let dir = fixture();
+        let project = fs::canonicalize(dir.path()).expect("path");
+        let p = project.as_path();
+        write_git_dir(p, "data/x.git", PLAIN);
+        symlink(p, out.join("link")).expect("link");
+        symlink(p.join("data/x.git"), out.join("other.git")).expect("link");
+        symlink("gone", out.join("nothing")).expect("link");
+        let base = snapshot(p);
+        write_submodule(p, ".git/modules/lib", "lib");
+        let own = fs::read_to_string(p.join(CONFIG)).expect("config");
+        let judged = |more: &str| {
+            write(p, CONFIG, &format!("{own}{more}"));
+            let found = findings(Some(&base), &snapshot(p), p);
+            assert!(found.iter().all(Finding::is_git_relevant), "{found:?}");
+            kinds(&found)
+        };
+        let (p_, out_) = (p.display(), out.display());
+        let name = p.file_name().expect("name").to_string_lossy();
+
+        // Each key with an address in every notation.
+        type Config = fn(&str) -> String;
+        let keys: [(&str, Config); 4] = [
+            ("remote.origin.url", |to| {
+                format!("[remote \"origin\"]\n\turl = {to}\n")
+            }),
+            ("remote.origin.pushurl", |to| {
+                format!(
+                    "[remote \"origin\"]\n\turl = https://example.invalid/x\n\tpushurl = {to}\n"
+                )
+            }),
+            ("branch.main.remote", |to| {
+                format!("[branch \"main\"]\n\tremote = {to}\n")
+            }),
+            ("branch.main.pushremote", |to| {
+                format!("[branch \"main\"]\n\tpushRemote = {to}\n")
+            }),
+        ];
+        let inside = [
+            format!("{p_}/data/x.git"),
+            format!("{p_}/data/x"),
+            format!("{p_}/none/there"),
+            format!("{p_}"),
+            format!("{p_}/"),
+            format!("/{p_}//data/./x.git"),
+            format!("{p_}/../{name}/data/x.git"),
+            format!("file://{p_}/data/x.git"),
+            format!(
+                "file://{}/data/%78.git",
+                p_.to_string().replace("tmp", "%74mp")
+            ),
+            format!("{out_}/link/data/x.git"),
+            format!("{out_}/other"),
+            "../data/x.git".to_owned(),
+            "../data/x.git # a comment".to_owned(),
+            "\"../data/x.git\"".to_owned(),
+            "data".to_owned(),
+            "./a:b".to_owned(),
+            "a/b://c".to_owned(),
+            "..".to_owned(),
+            // Only from the git directory.
+            "../../../data/x.git".to_owned(),
+            // Where these lead is not known.
+            "~/x.git".to_owned(),
+            format!("{out_}/nothing"),
+            format!("{out_}/none/../../x"),
+            "/proc/self/cwd/x".to_owned(),
+        ];
+        for (key, config) in keys {
+            let finding = [format!("git-config-key:{key} {CONFIG}")];
+            for to in &inside {
+                assert_eq!(judged(&config(to)), finding, "{key} = {to}");
+            }
+            for to in [
+                "https://example.invalid/x.git".to_owned(),
+                "ssh://git@example.invalid/x.git".to_owned(),
+                "git@example.invalid:x/y.git".to_owned(),
+                format!("{out_}"),
+                format!("{out_}/none/x.git"),
+                format!("file://{out_}/x.git"),
+                format!("{p_}-more/x.git"),
+                format!("{}x.git", "../".repeat(20)),
+                String::new(),
+            ] {
+                assert_eq!(judged(&config(&to)), [""; 0], "{key} = {to}");
+            }
+        }
+
+        // For a branch: this repository, and a remote with an address of its own.
+        let remote = "[remote \"up\"]\n\turl = https://example.invalid/x\n\tfetch = +a:b\n";
+        for to in [".", "up"] {
+            let more = format!("{remote}[branch \"main\"]\n\tremote = {to}\n\tpushRemote = {to}\n");
+            assert_eq!(judged(&more), [""; 0], "{to}");
+        }
+        // The name of a remote without one is an address.
+        for name in ["origin", "../data/x.git"] {
+            let more = format!("[remote \"{name}\"]\n\tfetch = +a:b\n");
+            let finding = format!("git-config-key:remote.{name}.fetch {CONFIG}");
+            assert_eq!(judged(&more), [finding]);
+        }
+        // An address that is written in another way.
+        for key in ["insteadOf", "pushInsteadOf"] {
+            let more = format!("[url \"{p_}/data/\"]\n\t{key} = https://example.invalid/\n");
+            let found = judged(&more);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].starts_with("git-config-key:url."), "{found:?}");
+        }
+    }
+
+    #[test]
+    fn an_address_from_the_project_s_own_config_is_plain_for_the_remote_of_a_submodule() {
+        const CONFIG: &str = ".git/modules/lib/config";
+        let dir = fixture();
+        let project = fs::canonicalize(dir.path()).expect("path");
+        let p = project.as_path();
+        let kept = format!("{}/data/x.git", p.display());
+        let own = format!("{PLAIN}[submodule \"lib\"]\n\turl = {kept}\n");
+        write(p, ".git/config", &own);
+        write(
+            p,
+            ".gitmodules",
+            "[submodule \"lib\"]\n\turl = ../data/y.git\n",
+        );
+        let base = snapshot(p);
+        write_submodule(p, ".git/modules/lib", "lib");
+        let config = fs::read_to_string(p.join(CONFIG)).expect("config");
+        for (key, to, is_plain) in [
+            ("url", kept.clone(), true),
+            ("url", format!("{kept}/"), false),
+            ("url", "../data/y.git".to_owned(), false),
+            ("pushurl", kept.clone(), false),
+        ] {
+            let more =
+                format!("[remote \"origin\"]\n\turl = https://example.invalid/x\n\t{key} = {to}\n");
+            write(p, CONFIG, &format!("{config}{more}"));
+            let want = match is_plain {
+                true => Vec::new(),
+                false => vec![format!("git-config-key:remote.origin.{key} {CONFIG}")],
+            };
+            assert_eq!(kinds(&findings(Some(&base), &snapshot(p), p)), want, "{to}");
         }
     }
 

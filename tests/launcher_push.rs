@@ -2940,6 +2940,44 @@ fn work_with_submodules_lists_nothing() {
     assert_eq!(blocking_findings(&base, &project), [""; 0]);
 }
 
+#[test]
+fn a_submodule_the_project_itself_keeps_lists_nothing() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let root = fs::canonicalize(scratch.path()).expect("canonical");
+    let project = project_with_history(&root, &[]);
+    let (library_path, _) = library(&root, "library");
+    git(&project, &["init", "--quiet", "--bare", "kept/lib.git"]);
+    let url = project.join("kept/lib.git").display().to_string();
+    git(&library_path, &["push", "--quiet", &url, "main"]);
+    git(
+        &project.join("kept/lib.git"),
+        &["symbolic-ref", "HEAD", "refs/heads/main"],
+    );
+    add_submodule(&project, &url, "libs/one");
+    let steps: &[Step] = &[("submodule update in a new worktree", |p| {
+        git(
+            p,
+            &["worktree", "add", "--quiet", "-b", "side", "trees/side"],
+        );
+        let side = p.join("trees/side");
+        git_with_files(&side, &["submodule", "--quiet", "update", "--init"]);
+        let url = git(&side.join("libs/one"), &["config", "remote.origin.url"]);
+        assert_eq!(Path::new(&url), p.join("kept/lib.git"));
+    })];
+    let base = planted::snapshot(&project);
+    assert_steps_list_nothing(&project, steps);
+    // An address the project does not have.
+    let other = project.join("kept").display().to_string();
+    git(
+        &project.join("trees/side/libs/one"),
+        &["config", "remote.origin.url", &other],
+    );
+    assert_eq!(
+        blocking_findings(&base, &project),
+        ["git-config-key:remote.origin.url .git/worktrees/side/modules/libs/one/config"]
+    );
+}
+
 // ---------------------------------------------------------------- repositories in the project
 
 /// `COMMIT_AND_END` with `work` after its commit.
