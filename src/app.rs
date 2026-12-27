@@ -2150,7 +2150,9 @@ impl App {
                         }
                         None => Err("no per-user data directory is available".to_owned()),
                     },
-                    OneoffCommand::Discard => crate::oneoff::land::discard(&project, &id),
+                    OneoffCommand::Discard => {
+                        crate::oneoff::land::discard(&project, &id, &[]).map_err(|no| no.why)
+                    }
                     OneoffCommand::Stop => stop_with(StopKind::Hard, StopTarget::Run),
                     OneoffCommand::Kill => stop_with(StopKind::Kill, StopTarget::Run),
                     OneoffCommand::Pause => stop_with(StopKind::Pause, StopTarget::Run),

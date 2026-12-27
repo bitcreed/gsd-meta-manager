@@ -3281,6 +3281,23 @@ impl Sleeper {
         Sleeper(sleep.arg("300").current_dir(dir).spawn().unwrap())
     }
 
+    /// One that works in `dir` and that no other process of the same user can look at,
+    /// because nobody may read its program.
+    #[cfg(target_os = "linux")]
+    fn unreadable(dir: &Path) -> Sleeper {
+        let bin = dir.join("unreadable-bin");
+        fs::create_dir(&bin).unwrap();
+        // The name of the file is the one it is called by: some systems have one program for
+        // all tools. `cp` writes it, so that no process of this test has it open for writing.
+        let program = bin.join("sleep");
+        for (tool, args) in [("cp", ["-L", "/bin/sleep"]), ("chmod", ["--", "0111"])] {
+            let done = Command::new(tool).args(args).arg(&program).status();
+            assert!(done.unwrap().success(), "{tool}");
+        }
+        let mut sleep = Command::new(program);
+        Sleeper(sleep.arg("300").current_dir(dir).spawn().unwrap())
+    }
+
     fn pid(&self) -> String {
         self.0.id().to_string()
     }
@@ -3308,15 +3325,20 @@ fn discard_changes_nothing_while_the_run_may_still_be_at_work() {
         let unit = unit.as_str().unwrap().to_owned();
         let branch = branch_head(fx.project(), &id);
         assert_eq!(branch.is_some(), !crashed);
-        let refused = |why: &str| {
-            let out = run(&fx, &["land", "discard", ALIAS, &id]);
-            assert_eq!(out.status.code(), Some(1), "{why}: {out:?}");
-            let said = String::from_utf8_lossy(&out.stderr);
-            assert!(said.contains(why), "{why}: {said}");
-            assert!(said.contains("nothing was discarded"), "{said}");
-            assert_eq!(fs::read(dir.join("run.json")).unwrap(), record, "{why}");
-            assert!(dir.join("work/.git").is_dir(), "{why}");
-            assert_eq!(branch_head(fx.project(), &id), branch, "{why}");
+        let refused = |why: &str, sleeper: &Sleeper| {
+            // The owner's word does not cover any of this.
+            let word = format!("sleep (pid {})", sleeper.pid());
+            for flag in [&[][..], &["--unrelated-process", &word]] {
+                let out = run(&fx, &[&["land", "discard", ALIAS, &id], flag].concat());
+                assert_eq!(out.status.code(), Some(1), "{why}: {out:?}");
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert!(said.contains(why), "{why}: {said}");
+                assert!(said.contains("nothing was discarded"), "{said}");
+                assert!(!said.contains("--unrelated-process"), "{said}");
+                assert_eq!(fs::read(dir.join("run.json")).unwrap(), record, "{why}");
+                assert!(dir.join("work/.git").is_dir(), "{why}");
+                assert_eq!(branch_head(fx.project(), &id), branch, "{why}");
+            }
         };
 
         // The stand-in for systemctl takes a scope for active while this process lives.
@@ -3326,24 +3348,77 @@ fn discard_changes_nothing_while_the_run_may_still_be_at_work() {
         let before = fs::read(&of_scope).unwrap();
         let sleeper = Sleeper::in_dir(fx.scratch.path());
         fs::write(&of_scope, sleeper.pid()).unwrap();
-        refused(&format!("the run's scope {unit} is still active"));
-        drop(sleeper);
+        refused(&format!("the run's scope {unit} is still active"), &sleeper);
         fs::write(&of_scope, before).unwrap();
 
         let systemctl = fx.shims().join("systemctl");
         let whole = fs::read(&systemctl).unwrap();
         fs::write(&systemctl, "#!/bin/sh\nexit 1\n").unwrap();
-        refused(&format!("cannot tell whether the run's scope {unit}"));
+        refused(
+            &format!("cannot tell whether the run's scope {unit}"),
+            &sleeper,
+        );
+        drop(sleeper);
         fs::write(&systemctl, whole).unwrap();
 
         let sleeper = Sleeper::in_dir(&dir.join("work"));
-        refused(&format!("sleep (pid {}) works in", sleeper.pid()));
+        refused(&format!("sleep (pid {}) works in", sleeper.pid()), &sleeper);
         drop(sleeper);
         let out = run(&fx, &["land", "discard", ALIAS, &id]);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         assert!(!dir.exists());
         assert_eq!(branch_head(fx.project(), &id), None);
     }
+}
+
+/// Other processes of the machine can be unreadable as well, and new ones can come up between
+/// two commands: what the refusal prints says which.
+#[cfg(target_os = "linux")]
+#[test]
+fn discard_goes_on_with_the_owners_word_about_a_process_nobody_can_look_at() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("not tested: a superuser can look at every process");
+        return;
+    }
+    let fx = fixture();
+    let (id, _) = quick_run(&fx);
+    let dir = run_dir(&fx, &id);
+    let file = dir.join("run.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    record["scope_unit"] = Value::Null;
+    fs::write(&file, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    let before = fs::read(&file).unwrap();
+    let branch = branch_head(fx.project(), &id);
+    assert!(branch.is_some());
+
+    let sleeper = Sleeper::unreadable(fx.scratch.path());
+    let who = format!("sleep (pid {})", sleeper.pid());
+    let mut out = run(&fx, &["land", "discard", ALIAS, &id]);
+    for _ in 0..10 {
+        if out.status.success() {
+            break;
+        }
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(said.contains("cannot tell whether "), "{said}");
+        assert!(said.contains("nothing was discarded"), "{said}");
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert!(dir.join("work/.git").is_dir());
+        assert_eq!(branch_head(fx.project(), &id), branch);
+        let command = said
+            .lines()
+            .find_map(|line| Some(&line[line.find("gsd-meta-manager task land discard")?..]))
+            .unwrap_or_else(|| panic!("no command in {said}"));
+        assert!(
+            command.contains(&format!("--unrelated-process '{who}'")),
+            "{said}"
+        );
+        out = paste(&fx, command);
+    }
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(alive(&sleeper.pid()));
+    assert!(!dir.exists());
+    assert_eq!(branch_head(fx.project(), &id), None);
 }
 
 #[test]

@@ -1235,8 +1235,10 @@ fn recover_dead(project: &Path, project_dir: &Path, id: &str, report: &mut Recyc
         id,
         record: Some(&view.record),
     };
-    if let Err(why) = nobody_works_in(project, run, &run_dir) {
-        report.warnings.push(format!("{id}: left alone: {why}"));
+    if let Err(in_use) = nobody_works_in(project, run, &run_dir, &[]) {
+        report
+            .warnings
+            .push(format!("{id}: left alone: {}", in_use.why));
         return;
     }
     // The lock gave a clone that was set aside its name back, or that name is taken.
@@ -2458,6 +2460,39 @@ mod tests {
                 "1 untracked file(s) in the clone: log.txt"
             );
         }
+    }
+
+    /// A landing and a scan do not ask the owner.
+    #[test]
+    fn a_process_nobody_can_look_at_keeps_what_goes_without_a_question() {
+        let there = &["agent (pid 21)", "ssh-agent (pid 22)"];
+        let why = "cannot tell whether agent (pid 21) and ssh-agent (pid 22) work in the run's \
+                   clone";
+        let world = World::new();
+        let work = world.dead_run(RUN);
+        let file = world.dir(RUN).join(RUN_FILE);
+        let record = fs::read(&file).unwrap();
+        let scan = || recycle_project(&world.project);
+        let report = stand_in::unreadable(there, scan);
+        assert_eq!(report.warnings, [format!("{RUN}: left alone: {why}")]);
+        assert_eq!(fs::read(&file).unwrap(), record);
+        assert!(work.is_dir());
+
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        let opts = super::super::land::LandOptions::new(Vec::new());
+        let landing = || super::super::land::merge(&world.project, RUN, &opts);
+        let said = stand_in::unreadable(there, landing).unwrap();
+        assert!(said.contains(why), "{said}");
+        let kept = || {
+            let kept = world.record(RUN).kept;
+            assert_eq!(kept.len(), 1, "{kept:?}");
+            assert_eq!(kept[0].reason, why);
+            assert!(work.is_dir());
+        };
+        kept();
+        stand_in::unreadable(there, || recycle_project(&world.project));
+        kept();
     }
 
     #[test]

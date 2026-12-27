@@ -382,7 +382,8 @@ calls `launcher::run::launch`.
   `launcher/push/planted/plain.rs`), files in the directories of submodules, LFS objects, and
   tracked files whose bytes differ from the commit. `occupants.rs` says whether a scope of the run
   is active or a process works in a clone (`/proc` on Linux, `lsof` on macOS); an answer that is
-  not whole keeps the clone.
+  not whole keeps the clone. A process that cannot be looked at counts as one that may work there,
+  unless the owner has named it in a discard: only that authority can carry his word.
 - *TUI surfaces:* `ui/screens/oneoff.rs` (todo picker, task entry, run list with e / m / p / D /
   x / z / u / d / v / r actions) and `oneoff_viewer.rs` (live stream viewer with a composer). Both
   read only the view cache and dispatch `Action`s; all file and git reads run in `App`.

@@ -663,7 +663,7 @@ fn a_killed_discard_loses_nothing_of_the_other_runs() {
         scene
     };
     let discard_other = |scene: &Scene| {
-        discard(&scene.world.project, OTHER).unwrap();
+        discard(&scene.world.project, OTHER, &[]).unwrap();
     };
     let scene = prepared();
     let steps = steps_of(|| discard_other(&scene));
@@ -907,8 +907,8 @@ fn program(scene: &mut Scene, dice: &mut Dice) -> String {
             format!("a landing during a switch: {said:?}")
         }
         _ => {
-            let mut said = Err(String::new());
-            let killed = stops::before(n, || said = discard(&scene.world.project, RUN));
+            let mut said = Err(String::new().into());
+            let killed = stops::before(n, || said = discard(&scene.world.project, RUN, &[]));
             if killed.is_some() || said.is_ok() {
                 // The owner gave it up.
                 scene.work.clear();

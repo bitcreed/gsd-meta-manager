@@ -9,7 +9,8 @@
 //! `task land discard`.
 //!
 //! For both, no scope or process of the run may still work in a clone ([`refuse_occupants`]):
-//! that is asked before the rename, and after it once more.
+//! that is asked before the rename, and after it once more. Only the owner's discard can say
+//! that a process nobody can look at has nothing to do with the run.
 //!
 //! What counts as proof for a clone is in [`prove_clone`]. Whatever cannot be answered (a
 //! git that fails, a timeout, a warning in place of an answer, an unreadable file) keeps the
@@ -42,7 +43,7 @@ use super::land::{
     scan_base, tracked_ref, BranchUse, UseKind,
 };
 use super::merge::clean_text;
-use super::occupants::{refuse_occupants, Run};
+use super::occupants::{refuse_occupants, InUse, Run};
 use super::store::valid_oneoff_run_id;
 use super::unshown;
 use super::{ASIDE_DIR, ASIDE_SUFFIX, BRANCH_PREFIX, LAND_DIR, LAND_LOCK_FILE, RUN_FILE, WORK_DIR};
@@ -95,11 +96,15 @@ pub(crate) enum Subject<'a> {
 
 /// Why something may be deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Authority {
+pub(crate) enum Authority<'a> {
     /// Everything in it must be proved to be in the project.
     Proof,
     /// The owner asked for exactly this deletion.
-    Discard,
+    Discard {
+        /// The processes nobody can look at that have nothing to do with the run, by the
+        /// owner's word: each by its name and pid, as a refusal named it.
+        unrelated: &'a [String],
+    },
 }
 
 /// Something that was set aside and that [`judge`] allowed to delete.
@@ -202,8 +207,14 @@ fn aside_of(name: &Path) -> PathBuf {
 }
 
 /// `Err` with the reason when a scope or a process of `run` may still work in one of the
-/// clones of the run folder `dir`.
-pub(crate) fn nobody_works_in(project: &Path, run: Run<'_>, dir: &Path) -> Result<(), String> {
+/// clones of the run folder `dir`. `unrelated` is the owner's word, as in
+/// [`Authority::Discard`].
+pub(crate) fn nobody_works_in(
+    project: &Path,
+    run: Run<'_>,
+    dir: &Path,
+    unrelated: &[String],
+) -> Result<(), InUse> {
     let clones: Vec<(PathBuf, PathBuf)> = clones_in(dir)?
         .into_iter()
         .map(|(holder, name)| {
@@ -211,7 +222,7 @@ pub(crate) fn nobody_works_in(project: &Path, run: Run<'_>, dir: &Path) -> Resul
             (holder, clone)
         })
         .collect();
-    refuse_occupants(project, run, &clones)
+    refuse_occupants(project, run, &clones, unrelated)
 }
 
 /// Set `subject` aside and decide whether it may be deleted. `Err` is the reason to keep it;
@@ -219,8 +230,12 @@ pub(crate) fn nobody_works_in(project: &Path, run: Run<'_>, dir: &Path) -> Resul
 pub(crate) fn judge(
     project: &Path,
     subject: Subject<'_>,
-    authority: Authority,
+    authority: Authority<'_>,
 ) -> Result<Cleared, String> {
+    let unrelated = match authority {
+        Authority::Proof => &[][..],
+        Authority::Discard { unrelated } => unrelated,
+    };
     let cleared = |what| Cleared {
         what,
         settled: false,
@@ -233,7 +248,8 @@ pub(crate) fn judge(
                 return Err("the run's clone is not a directory".to_owned());
             }
             let nobody_works_at = |clone: &Path| {
-                refuse_occupants(project, run, &[(holder.to_path_buf(), clone.to_path_buf())])
+                let clones = [(holder.to_path_buf(), clone.to_path_buf())];
+                refuse_occupants(project, run, &clones, unrelated).map_err(|in_use| in_use.why)
             };
             nobody_works_at(&name)?;
             let set_aside = SetAside::take(name, "set the clone aside")?;
@@ -242,7 +258,7 @@ pub(crate) fn judge(
                 nobody_works_at(&clone.now)?;
                 match authority {
                     Authority::Proof => prove_clone(project, holder, &clone, base),
-                    Authority::Discard => Ok(()),
+                    Authority::Discard { .. } => Ok(()),
                 }
             })
         }
@@ -253,7 +269,10 @@ pub(crate) fn judge(
                 give_back(&name)?;
             }
             check_run_dir(project_dir, id)?;
-            nobody_works_in(project, run, &name)?;
+            let nobody_works_below = |dir: &Path| {
+                nobody_works_in(project, run, dir, unrelated).map_err(|in_use| in_use.why)
+            };
+            nobody_works_below(&name)?;
             let set_aside = SetAside::take(name, "set the run folder aside")?;
             let now = set_aside.now();
             let moved = |inside: &Path| set_aside.moved(inside);
@@ -268,9 +287,10 @@ pub(crate) fn judge(
             });
             cleared(What::RunDir(set_aside)).when(|| {
                 let clones = clones?;
-                nobody_works_in(project, run, &now)?;
-                if authority == Authority::Discard {
-                    return Ok(());
+                nobody_works_below(&now)?;
+                match authority {
+                    Authority::Discard { .. } => return Ok(()),
+                    Authority::Proof => {}
                 }
                 if record.is_some() && run_branch(project, id)?.is_some() {
                     return Err(format!("{BRANCH_PREFIX}{id} is still in the project"));
@@ -287,7 +307,7 @@ pub(crate) fn judge(
             landed_in,
         } => {
             let target = match (authority, landed_in) {
-                (Authority::Discard, _) => None,
+                (Authority::Discard { .. }, _) => None,
                 (Authority::Proof, None) => {
                     return Err("no branch is known that has its work".to_owned())
                 }
@@ -2690,7 +2710,7 @@ mod tests {
             ("a landing", land),
             ("a scan", |world| format!("{:?}", scan(world))),
             ("a discard", |world| {
-                super::super::land::discard(&world.project, RUN).unwrap()
+                super::super::land::discard(&world.project, RUN, &[]).unwrap()
             }),
         ];
         for (what, next) in next {
@@ -2752,7 +2772,7 @@ mod tests {
         assert!(!names.contains(&LAND_LOCK_FILE.to_owned()), "{names:?}");
 
         fs::rename(world.dir(RUN), &aside).unwrap();
-        let said = super::super::land::discard(&world.project, RUN).unwrap();
+        let said = super::super::land::discard(&world.project, RUN, &[]).unwrap();
         assert!(said.contains("discarded"), "{said}");
         assert_eq!(fs::read_dir(&world.runs).unwrap().count(), 0);
         assert_eq!(world.tracked(RUN), None);
@@ -2819,7 +2839,7 @@ mod tests {
             ("a landing", |world| drop(land(world)), false),
             (
                 "a discard",
-                |world| drop(super::super::land::discard(&world.project, RUN).unwrap()),
+                |world| drop(super::super::land::discard(&world.project, RUN, &[]).unwrap()),
                 false,
             ),
         ];

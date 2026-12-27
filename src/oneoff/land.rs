@@ -56,7 +56,7 @@ use crate::launcher::push::{
 
 use super::cancel::StopKind;
 use super::hooks::{ForMerge, MERGE_ENV};
-use super::occupants::Run;
+use super::occupants::{InUse, Run};
 use super::removal::{
     finish_run_removals, give_names_back, has_clone, is_garbled, is_there, judge, may_ask_git,
     nobody_works_in, own_branch, refuse_a_used_branch, remove_host_file, status_names, step,
@@ -2343,13 +2343,37 @@ fn push_locked(
 /// is still starting: the folder is there before its lock.
 const START_GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
 
+/// Why [`discard`] deleted nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotDiscarded {
+    /// The reason, for the user.
+    pub why: String,
+    /// When nothing but processes that cannot be looked at is in the way: all of them, each
+    /// by its name and pid. A discard that is given these goes on, when the owner says that
+    /// none of them has anything to do with the run. Empty for every other reason.
+    pub unreadable: Vec<String>,
+}
+
+impl From<String> for NotDiscarded {
+    fn from(why: String) -> Self {
+        NotDiscarded {
+            why,
+            unreadable: Vec::new(),
+        }
+    }
+}
+
 /// Delete the run's folder, clone included, and its branch, once the run is not live: the
 /// owner's word is the authority, so nothing has to be in the project. A folder whose record
 /// is missing or cannot be read goes too; its branch then stays, because nobody knows the
 /// head it should be at.
-pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
+///
+/// `unrelated` are processes that a refusal named ([`NotDiscarded::unreadable`]) and that have
+/// nothing to do with the run by the owner's word. A scope or a process that certainly works
+/// in a clone is in the way whatever is in it.
+pub fn discard(project: &Path, run_id: &str, unrelated: &[String]) -> Result<String, NotDiscarded> {
     if !super::store::valid_oneoff_run_id(run_id) {
-        return Err(format!("{run_id:?} is not a one-off run id"));
+        return Err(format!("{run_id:?} is not a one-off run id").into());
     }
     let project_dir = project_dir_for(project)
         .ok_or_else(|| "no one-off directory for this project".to_owned())?;
@@ -2362,10 +2386,10 @@ pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
             return Ok(format!("discarded {run_id}"));
         }
         if let Some(failed) = failed.into_iter().find(|line| line.starts_with(run_id)) {
-            return Err(failed);
+            return Err(failed.into());
         }
         if fs::symlink_metadata(&run_dir).is_err() {
-            return Err(pick.detail());
+            return Err(pick.detail().into());
         }
     }
     // Held through the removal; its drop copes with the vanished file. Declared before the
@@ -2373,36 +2397,47 @@ pub fn discard(project: &Path, run_id: &str) -> Result<String, String> {
     let _land_lock = take_land_lock(&run_dir, run_id)?;
     let view = match load_view(&project_dir, run_id) {
         Ok(view) if view.live.may_be_live() => {
-            return Err("the run is still live; stop it first".to_owned());
+            return Err("the run is still live; stop it first".to_owned().into());
         }
         Ok(view) => Some(view),
         Err(RunPick::Unreadable(..)) => {
             refuse_a_starting_run(&project_dir, run_id)?;
             None
         }
-        Err(pick) => return Err(pick.detail()),
+        Err(pick) => return Err(pick.detail().into()),
     };
     let run = Run {
         id: run_id,
         record: view.as_ref().map(|view| &view.record),
     };
-    let in_the_way = |why| format!("{why}; nothing was discarded. Try again once it has ended");
-    nobody_works_in(project, run, &run_dir).map_err(in_the_way)?;
+    nobody_works_in(project, run, &run_dir, unrelated).map_err(|in_use| {
+        let InUse { why, unreadable } = in_use;
+        let then = if unreadable.is_empty() {
+            ". Try again once it has ended"
+        } else {
+            ""
+        };
+        NotDiscarded {
+            why: format!("{why}; nothing was discarded{then}"),
+            unreadable,
+        }
+    })?;
+    let authority = Authority::Discard { unrelated };
     let subject = Subject::RunDir {
         project_dir: &project_dir,
         run,
     };
     let nothing = |why: String| format!("{why}; nothing was discarded");
-    let cleared = judge(project, subject, Authority::Discard).map_err(nothing)?;
+    let cleared = judge(project, subject, authority).map_err(nothing)?;
     // The branch goes first, and its fate is recorded before the folder goes, so a removal
     // that fails half-way leaves no stale ref in run.json.
     let branch = match &view {
-        Some(view) => discard_branch(project, &view.record, &cleared.path()),
+        Some(view) => discard_branch(project, &view.record, &cleared.path(), authority),
         None => Ok(branch_left_behind(project, run_id)),
     };
     let mut lines = match branch {
         Ok(lines) => lines,
-        Err(why) => return Err(nothing(cleared.keep(why))),
+        Err(why) => return Err(nothing(cleared.keep(why)).into()),
     };
     cleared.remove()?;
     lines.insert(0, format!("discarded {run_id}"));
@@ -2416,6 +2451,7 @@ fn discard_branch(
     project: &Path,
     record: &RunRecord,
     run_dir: &Path,
+    authority: Authority<'_>,
 ) -> Result<Vec<String>, String> {
     let run_id = record.run_id.as_str();
     let Some(head) = record.head.as_deref() else {
@@ -2432,7 +2468,7 @@ fn discard_branch(
             head,
             landed_in: None,
         };
-        judge(project, subject, Authority::Discard).and_then(Cleared::remove)
+        judge(project, subject, authority).and_then(Cleared::remove)
     } else {
         Err("it no longer points at the run's head".to_owned())
     };
@@ -3023,6 +3059,7 @@ mod tests {
         );
     }
 
+    use crate::oneoff::occupants::stand_in;
     use crate::oneoff::removal::stops;
     use crate::oneoff::testing::{self, World, OF_ANOTHER_RUN, RUN};
 
@@ -3033,7 +3070,9 @@ mod tests {
         let config = world.project.join(".git/config");
         let good = fs::read_to_string(&config).unwrap();
         fs::write(&config, "[broken").unwrap();
-        let why = discard(&world.project, RUN).expect_err("the branch cannot be read");
+        let why = discard(&world.project, RUN, &[])
+            .expect_err("the branch cannot be read")
+            .why;
         fs::write(&config, good).unwrap();
         assert!(why.contains("nothing was discarded"), "{why}");
         assert!(work.is_dir());
@@ -3277,7 +3316,7 @@ mod tests {
                 None => fs::remove_file(&file).unwrap(),
                 Some(text) => fs::write(&file, text).unwrap(),
             }
-            let said = discard(&world.project, RUN).unwrap();
+            let said = discard(&world.project, RUN, &[]).unwrap();
             assert!(!world.dir(RUN).exists(), "{said}");
             assert_eq!(world.tracked(RUN), Some(head), "no recorded head: it stays");
             assert!(
@@ -3295,7 +3334,7 @@ mod tests {
             let (work, head) = world.finished_run(RUN);
             let project = world.project.clone();
             let killed = stops::before(n, || {
-                discard(&project, RUN).unwrap();
+                discard(&project, RUN, &[]).unwrap();
             });
             let run_dir = world.dir(RUN);
             // Not begun: at most set aside, so it is a listed run again after the scan.
@@ -3354,7 +3393,7 @@ mod tests {
                 mode(&runs, 0o500);
             }
         };
-        let discarded = stops::during(lock_up, || discard(&world.project, RUN));
+        let discarded = stops::during(lock_up, || discard(&world.project, RUN, &[]));
         mode(&world.runs, 0o700);
         if discarded.is_ok() {
             return; // a superuser is not stopped by a read-only folder
@@ -3367,7 +3406,7 @@ mod tests {
             record.tracking_note.as_deref(),
             Some(NOTE_DELETED_BY_DISCARD)
         );
-        assert!(discard(&world.project, RUN).is_ok());
+        assert!(discard(&world.project, RUN, &[]).is_ok());
         assert!(!world.dir(RUN).exists());
     }
 
@@ -3377,9 +3416,63 @@ mod tests {
         world.finished_run(RUN);
         let aside = world.runs.join(format!("{RUN}.removing"));
         fs::rename(world.dir(RUN), &aside).unwrap();
-        assert_eq!(discard(&world.project, RUN), Ok(format!("discarded {RUN}")));
+        let said = discard(&world.project, RUN, &[]);
+        assert_eq!(said, Ok(format!("discarded {RUN}")));
         assert!(!aside.exists());
-        assert!(discard(&world.project, RUN).is_err(), "nothing is left");
+        let again = discard(&world.project, RUN, &[]);
+        assert!(again.is_err(), "nothing is left");
+    }
+
+    #[test]
+    fn discard_goes_on_when_every_process_nobody_can_look_at_is_named() {
+        let world = World::new();
+        let (work, head) = world.finished_run(RUN);
+        let file = world.dir(RUN).join(crate::oneoff::RUN_FILE);
+        let record = fs::read(&file).unwrap();
+        let (one, other) = ("agent (pid 21)", "my shell (pid 22)");
+        let with = |unrelated: &[&str]| {
+            let unrelated: Vec<String> = unrelated.iter().map(|&name| name.to_owned()).collect();
+            stand_in::unreadable(&[one, other], || discard(&world.project, RUN, &unrelated))
+        };
+        for (unrelated, who) in [
+            (&[][..], format!("{one} and {other} work")),
+            (&[other], format!("{one} works")),
+            (&["agent (pid 22)", other], format!("{one} works")),
+        ] {
+            let why =
+                format!("cannot tell whether {who} in the run's clone; nothing was discarded");
+            let unreadable = vec![one.to_owned(), other.to_owned()];
+            assert_eq!(with(unrelated), Err(NotDiscarded { why, unreadable }));
+            assert!(work.is_dir());
+            assert_eq!(fs::read(&file).unwrap(), record);
+            assert_eq!(world.tracked(RUN), Some(head.clone()));
+        }
+        with(&[other, one]).unwrap();
+        assert!(!world.dir(RUN).exists());
+        assert_eq!(world.tracked(RUN), None);
+    }
+
+    /// The owner's word is as good after the folder was set aside as before, and covers
+    /// nobody who came in between.
+    #[test]
+    fn a_process_that_comes_during_a_discard_is_in_the_way_unless_it_is_named() {
+        let world = World::new();
+        let (work, _) = world.finished_run(RUN);
+        let word = ["agent (pid 21)".to_owned()];
+        let discarded = stand_in::unreadable(&["agent (pid 21)"], || {
+            let comes = |step: &str| {
+                if step == "set the run folder aside" {
+                    stand_in::add_unreadable("new (pid 23)");
+                }
+            };
+            stops::during(comes, || discard(&world.project, RUN, &word))
+        });
+        let refused = discarded.unwrap_err();
+        assert_eq!(
+            refused.why,
+            "cannot tell whether new (pid 23) works in the run's clone; nothing was discarded"
+        );
+        assert!(work.is_dir(), "it has its name back");
     }
 
     #[test]
@@ -3387,7 +3480,7 @@ mod tests {
         let world = World::new();
         let id = crate::oneoff::store::mint_run_id(Utc::now());
         fs::create_dir(world.dir(&id)).unwrap();
-        let why = discard(&world.project, &id).unwrap_err();
+        let why = discard(&world.project, &id, &[]).unwrap_err().why;
         assert!(why.contains("starting"), "{why}");
         assert!(world.dir(&id).is_dir());
     }
@@ -3730,7 +3823,7 @@ mod tests {
             testing::git(&world.project, &["branch", "work", &head]);
             alias(&world, &own, "refs/heads/work");
             if discards {
-                let said = discard(&world.project, RUN).unwrap();
+                let said = discard(&world.project, RUN, &[]).unwrap();
                 assert!(said.contains(&format!("left branch {own}")), "{said}");
             } else {
                 let done = delete_tracked_branch_after_landing(&world.project, RUN, &head, "main");

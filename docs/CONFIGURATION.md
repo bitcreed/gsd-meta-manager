@@ -262,7 +262,7 @@ branch|master] [--budget <usd>] [--detach] [--unsandboxed]`; `task send <project
 `task attach <project> [--run-id <id>] [--no-input]` (prints the same rendered lines as the live
 view, follows until the run is finished and drained, and turns each line you type
 into a message; `--no-input` only follows); `task land merge|push|discard <project>
-<run-id>`.
+<run-id>`, with `[--unrelated-process <process>]...` for `discard`.
 The defaults are the ones shown above (the same as `driver launch`). `task` is not
 gated by this variable: the flag is a discovery gate, as it is for `driver`.
 
@@ -641,7 +641,13 @@ out in the project or in a linked worktree, or a rebase or a bisect has yet to p
 nothing. The same goes while the run may still be at work: when its systemd scope is active or
 does not answer, or when a process works in one of its clones, `discard` says which scope or
 which process (`sleep (pid 4711) works in the run's clone`) and that nothing was discarded; end
-it and discard again. The folder is set aside (see "Cleanup and recovery") before the branch
+it and discard again. A process that cannot be looked at may work there as well, unless it was
+started before the run or the run had a scope that is gone. When only such processes are in the
+way, `discard` names up to three of them, says how many more there are, and prints a command with
+`--unrelated-process '<name> (pid <n>)'` for each one. With that flag you declare that the process
+has nothing to do with the run. It covers exactly the processes it names: `discard` still refuses
+because of a scope, a process that certainly works in a clone, a look at the processes that is not
+whole, or a process that cannot be looked at and is not named. The folder is set aside (see "Cleanup and recovery") before the branch
 goes, so a discard that cannot begin leaves both. It also removes a run dir whose record is missing or cannot be read, once no lock
 in it is held and its run id is more than two minutes old; a `gsd-oneoff/<run-id>` branch
 then stays, because its head was not recorded, and the output names the command that deletes
@@ -801,6 +807,8 @@ deletes a clone, a resolver clone or a run dir only when all of this holds:
 - No scope of the run is active, each one that was recorded answers, and no process of yours
   works in the clone, runs from it or has a file in it open. A process that is gone within two
   seconds is waited for. This is asked before the clone is set aside and once more after that.
+  A process that cannot be looked at and may be of the run counts as one that works in the
+  clone. Only an explicit discard can carry your word that it has nothing to do with the run.
 - The planted-file gate is clean, and no other git repository and no worktree outside the
   clone hangs on it.
 - The clone's `.git`, and that of each worktree in it, has no file but what git, git-lfs and
