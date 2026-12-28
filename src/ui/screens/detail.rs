@@ -7526,6 +7526,7 @@ impl DetailScreen {
                 roadmap_view::RoadmapView {
                     model: &model,
                     cursor,
+                    line_below: ctx.scan_line(alias),
                 },
                 roadmap_area,
                 &mut view_state,
@@ -7540,6 +7541,7 @@ impl DetailScreen {
                 len: model.rows.len(),
             });
             self.record_fold_marks(view_state.fold_marks);
+            self.scan_line_drawn.set(view_state.scan_line_drawn);
         } else {
             let block = Block::default().borders(Borders::ALL);
             let paragraph =
@@ -42222,6 +42224,9 @@ mod tests {
         let below: Vec<&str> = text.lines().skip(list.rect.bottom().into()).collect();
         assert!(below[0].contains(LINE), "{text}");
         assert!(below[1].contains("ws v0.13.1 Store Listing"), "{text}");
+        let buffer = render_detail_buffer(&screen, &ctx, 160, 40);
+        let cell = &buffer[(list.rect.x + 4, list.rect.bottom())];
+        assert_eq!((cell.symbol(), cell.fg), ("W", Color::DarkGray));
 
         press(&mut screen, &mut ctx, KeyCode::PageUp);
         render_detail_to_text_at(&screen, &ctx, 160, 40);
@@ -42246,6 +42251,34 @@ mod tests {
         let next = text.lines().nth(empty + 1).unwrap_or_default();
         assert!(next.contains(LINE), "{text}");
         assert!(screen.animates());
+    }
+
+    #[test]
+    fn scan_line_is_no_target_of_the_roadmap_cursor() {
+        const LINE: &str = "Waiting to scan worktrees \u{2026}";
+        let (mut screen, mut ctx) = three_phase_roadmap(&[]);
+        await_first_scan(&mut ctx);
+        let cursor = |c: &AppContext| c.view_cache[TEST_ALIAS].roadmap_cursor.clone();
+        let text = render_detail_to_text(&screen, &ctx);
+        let list = mouse_list(&screen);
+        assert_eq!(line_with(&text, LINE), usize::from(list.rect.bottom()));
+        assert!(screen.animates());
+
+        press(&mut screen, &mut ctx, KeyCode::Char('G'));
+        assert_eq!(cursor(&ctx), Some(phase_target("3")));
+        press(&mut screen, &mut ctx, KeyCode::Char('g'));
+        let first = cursor(&ctx);
+        assert_ne!(first, Some(phase_target("3")));
+        render_detail_to_text(&screen, &ctx);
+        mouse_click(&mut screen, &mut ctx, list.rect.x + 6, list.rect.bottom());
+        assert_eq!(cursor(&ctx), first, "a click on the scan line");
+        mouse_click(
+            &mut screen,
+            &mut ctx,
+            list.rect.x + 6,
+            list.rect.bottom() - 1,
+        );
+        assert_eq!(cursor(&ctx), Some(phase_target("3")), "the last row");
     }
 
     /// Everything the placeholder line shows is third-party text.

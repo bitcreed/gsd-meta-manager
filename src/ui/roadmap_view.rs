@@ -94,6 +94,9 @@ const DOT: &str = " \u{00B7} ";
 pub struct RoadmapView<'a> {
     pub model: &'a RoadmapModel,
     pub cursor: Option<&'a CursorTarget>,
+    /// Drawn right below the last listed row. It is no row: the cursor, the page size and
+    /// the mouse do not know it, and a list with room for one row only is drawn without it.
+    pub line_below: Option<Line<'static>>,
 }
 
 /// Scroll state of the list pane.
@@ -113,6 +116,8 @@ pub struct RoadmapViewState {
     /// index and the rect of the two-cell `"{glyph} "` span it drew, measured
     /// from the spans `row_line` built rather than re-derived ([inferred I-3]).
     pub fold_marks: Vec<(usize, Rect)>,
+    /// Out: whether [`RoadmapView::line_below`] was drawn.
+    pub scan_line_drawn: bool,
 }
 
 /// Per-render lane styling context (quick 261006-ujx): the phase under the
@@ -708,6 +713,8 @@ impl RoadmapView<'_> {
         // there is one, takes the pane's last row.
         let note = self.model.notes.first().filter(|_| inner.height > 2);
         let body = usize::from(inner.height).saturating_sub(2 + usize::from(note.is_some()));
+        let line_below = self.line_below.as_ref().filter(|_| body > 1);
+        let body = body - usize::from(line_below.is_some());
         state.list_rows = u16::try_from(body).unwrap_or(u16::MAX);
         // The `clamp_scroll` idiom: never past the tail, then the cursor row.
         let mut offset = state.offset.min(self.model.rows.len().saturating_sub(body));
@@ -737,7 +744,12 @@ impl RoadmapView<'_> {
         // The mouse's rects (quick 260926-kes): the body rows the loop below
         // draws, and each band row's fold glyph at the column its spans put
         // it — so a click maps onto what is drawn, never onto a constant.
-        let body_rows = u16::try_from(body).unwrap_or(u16::MAX);
+        // With a line below them it ends at the last row drawn.
+        let body_rows = match line_below {
+            Some(_) => body.min(self.model.rows.len() - offset),
+            None => body,
+        };
+        let body_rows = u16::try_from(body_rows).unwrap_or(u16::MAX);
         let body_y = inner.y.saturating_add(2).min(inner.bottom());
         state.list_body = Rect::new(inner.x, body_y, inner.width, body_rows);
 
@@ -754,6 +766,10 @@ impl RoadmapView<'_> {
                 }
             }
             lines.push(line);
+        }
+        if let Some(line) = line_below {
+            lines.push(fit(line.spans.clone(), w));
+            state.scan_line_drawn = true;
         }
         Paragraph::new(lines).render(list_area, buf);
     }
@@ -1544,6 +1560,7 @@ impl StatefulWidget for RoadmapView<'_> {
         // Nothing is listed on the two early returns: no stale mouse rects.
         state.list_body = Rect::default();
         state.fold_marks.clear();
+        state.scan_line_drawn = false;
         if area.is_empty() {
             state.list_rows = 0;
             return;
@@ -1554,7 +1571,12 @@ impl StatefulWidget for RoadmapView<'_> {
             let block = pane_block().title_top(Line::from(" Roadmap "));
             let inner = block.inner(area);
             block.render(area, buf);
-            Paragraph::new(Span::styled(EMPTY, dim())).render(inner, buf);
+            let mut lines = vec![Line::from(Span::styled(EMPTY, dim()))];
+            if let Some(line) = self.line_below.filter(|_| inner.height > 1) {
+                lines.push(fit(line.spans, usize::from(inner.width)));
+                state.scan_line_drawn = true;
+            }
+            Paragraph::new(lines).render(inner, buf);
             return;
         }
         let cursor = self.model.resolve_cursor(self.cursor);
@@ -1565,8 +1587,11 @@ impl StatefulWidget for RoadmapView<'_> {
             LANE_CAP_WIDE
         };
         // Rows the list wants whole: its model rows, the Start-now and
-        // header lines, the Notes line and the two borders.
-        let want = self.model.rows.len() + 4 + usize::from(!self.model.notes.is_empty());
+        // header lines, the Notes line, the line below them and the two borders.
+        let want = self.model.rows.len()
+            + 4
+            + usize::from(!self.model.notes.is_empty())
+            + usize::from(self.line_below.is_some());
         let (list, detail) = panes_for(area, u16::try_from(want).unwrap_or(u16::MAX));
         self.render_list(list, buf, state, cursor.as_ref(), cap);
         self.render_detail(detail, buf, cursor.as_ref(), stacked);
@@ -1666,9 +1691,26 @@ mod tests {
         h: u16,
         state: &mut RoadmapViewState,
     ) -> Buffer {
+        render_above(None, model, cursor, w, h, state)
+    }
+
+    /// [`render`] with `line_below` under the rows.
+    fn render_above(
+        line_below: Option<&str>,
+        model: &RoadmapModel,
+        cursor: Option<&CursorTarget>,
+        w: u16,
+        h: u16,
+        state: &mut RoadmapViewState,
+    ) -> Buffer {
         let area = Rect::new(0, 0, w, h);
         let mut buf = Buffer::empty(area);
-        StatefulWidget::render(RoadmapView { model, cursor }, area, &mut buf, state);
+        let view = RoadmapView {
+            model,
+            cursor,
+            line_below: line_below.map(|text| Line::from(Span::styled(text.to_string(), dim()))),
+        };
+        StatefulWidget::render(view, area, &mut buf, state);
         buf
     }
 
@@ -2254,6 +2296,7 @@ mod tests {
             RoadmapView {
                 model: &model,
                 cursor: None,
+                line_below: None,
             },
             Rect::new(0, 0, 0, 0),
             &mut buf,
@@ -2261,6 +2304,103 @@ mod tests {
         );
         assert!(state.list_body.is_empty());
         assert!(state.fold_marks.is_empty());
+    }
+
+    const SCAN_LINE: &str = "  | Scanning worktrees";
+
+    /// The screen row the line below the list is on.
+    fn scan_row(buf: &Buffer) -> Option<u16> {
+        let rows = rect_text(buf, buf.area);
+        let row = rows.iter().position(|row| row.contains(SCAN_LINE))?;
+        Some(u16::try_from(row).unwrap())
+    }
+
+    /// Phases in a row, and two that need each other, which gives the list a Notes line.
+    fn with_a_note() -> RoadmapModel {
+        let spec: Spec<'_> = &[
+            ("1", "One", &[], D, None),
+            ("2", "Two", &["1"], C, None),
+            ("3", "Three", &["2"], F, None),
+            ("4", "Four", &["3"], F, None),
+            ("5", "Five", &["4"], F, None),
+            ("6", "Six", &["5"], F, None),
+            ("7", "Seven", &["8"], F, None),
+            ("8", "Eight", &["7"], F, None),
+        ];
+        let model = build(spec, &[], &Extras::default());
+        assert_eq!(model.notes.len(), 1, "{:?}", model.notes);
+        model
+    }
+
+    #[test]
+    fn scan_line_sits_below_the_last_listed_row() {
+        let model = with_a_note();
+        let rows = u16::try_from(model.rows.len()).unwrap();
+        let below = |cursor: &str, w, h, state: &mut RoadmapViewState| {
+            let cursor = phase(cursor);
+            render_above(Some(SCAN_LINE), &model, Some(&cursor), w, h, state)
+        };
+        // The last height is just enough for the stacked list, its line and the smallest
+        // detail pane.
+        for (w, h) in [(120, 40), (80, 40), (80, rows + 6 + 6)] {
+            let mut state = RoadmapViewState::default();
+            let buf = below("2", w, h, &mut state);
+            assert!(state.scan_line_drawn);
+            assert_eq!(state.list_body.height, rows, "{w}x{h}: all rows are listed");
+            assert_eq!(scan_row(&buf), Some(state.list_body.bottom()), "{w}x{h}");
+            let x = state.list_body.x + 2;
+            let cell = buf.cell((x, state.list_body.bottom())).expect("a cell");
+            assert_eq!(cell.fg, Color::DarkGray);
+        }
+        for (w, h) in [(120, 9), (80, 15)] {
+            for cursor in ["1", "8"] {
+                let at = format!("{w}x{h}, phase {cursor}");
+                let mut state = RoadmapViewState::default();
+                let buf = below(cursor, w, h, &mut state);
+                assert!(state.list_body.height < rows, "{at}: longer than the pane");
+                let row = scan_row(&buf).unwrap_or_else(|| panic!("{at}: no line"));
+                assert_eq!(row, state.list_body.bottom(), "{at}");
+                let text = rect_text(&buf, buf.area);
+                assert!(
+                    text[usize::from(row) + 1].contains("Notes"),
+                    "{at}: {text:#?}"
+                );
+                let target = model.row_of(&phase(cursor)).unwrap();
+                let shown = state.offset..state.offset + usize::from(state.list_rows);
+                assert!(shown.contains(&target), "{at}: {shown:?}");
+            }
+        }
+
+        let mut state = RoadmapViewState::default();
+        let empty = RoadmapModel::default();
+        let buf = render_above(Some(SCAN_LINE), &empty, None, 80, 24, &mut state);
+        assert!(rect_text(&buf, buf.area)[1].contains(EMPTY));
+        assert_eq!(scan_row(&buf), Some(2));
+        assert!(state.scan_line_drawn);
+        // One row inside the borders: the message keeps it.
+        let buf = render_above(Some(SCAN_LINE), &empty, None, 80, 3, &mut state);
+        assert!(rect_text(&buf, buf.area)[1].contains(EMPTY));
+        assert!(!state.scan_line_drawn);
+    }
+
+    #[test]
+    fn scan_line_is_outside_the_roadmap_list_body() {
+        let model = with_a_note();
+        let cursor = phase("2");
+        for (w, h) in [(120, 9), (80, 15)] {
+            let [mut with, mut without] = [(); 2].map(|()| RoadmapViewState::default());
+            render(&model, Some(&cursor), w, h, &mut without);
+            render_above(Some(SCAN_LINE), &model, Some(&cursor), w, h, &mut with);
+            assert_eq!(with.list_rows, without.list_rows - 1, "{w}x{h}");
+            assert_eq!(with.list_body.height, with.list_rows, "{w}x{h}");
+        }
+        // The borders, the two head lines and the Notes line leave one row.
+        let mut state = RoadmapViewState::default();
+        let buf = render_above(Some(SCAN_LINE), &model, Some(&cursor), 120, 6, &mut state);
+        assert_eq!((state.list_rows, state.list_body.height), (1, 1));
+        assert_eq!(scan_row(&buf), None);
+        assert!(!state.scan_line_drawn);
+        assert!(rect_text(&buf, state.list_body)[0].contains("Two"));
     }
 
     /// Quick 260927-gi9 (I-7): the reported shape. Shipped v1 lists no
@@ -2713,6 +2853,7 @@ mod tests {
                 RoadmapView {
                     model: &model,
                     cursor: Some(&cursor),
+                    line_below: None,
                 },
                 inner,
                 &mut buf,
@@ -3033,6 +3174,7 @@ mod tests {
         let cols = RoadmapView {
             model: &model,
             cursor: None,
+            line_below: None,
         }
         .columns(80, LANE_CAP_WIDE);
         let mark = |k| lane_cell(&buf, 120, 30, k, cols.lane + 1);
@@ -3087,6 +3229,7 @@ mod tests {
         let view = RoadmapView {
             model: &model,
             cursor: None,
+            line_below: None,
         };
         let w = 80;
         let cols = view.columns(w, LANE_CAP_WIDE);

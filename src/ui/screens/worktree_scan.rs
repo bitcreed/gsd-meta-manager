@@ -12,7 +12,7 @@
 use super::settle_pending::spinner;
 use super::AppContext;
 use ratatui::style::{Color, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -103,7 +103,8 @@ impl ScanStep {
 /// The line for `step`, with the spinner's frame at `elapsed`.
 fn step_line(step: ScanStep, elapsed: Duration) -> Line<'static> {
     let text = format!("  {} {}", spinner(elapsed), step.text());
-    Line::styled(text, Style::default().fg(Color::DarkGray))
+    // On the span: both lists cut the line to their width, which keeps only span styles.
+    Line::from(Span::styled(text, Style::default().fg(Color::DarkGray)))
 }
 
 impl AppContext {
@@ -153,7 +154,7 @@ mod tests {
                 line.to_string(),
                 format!("  {frame} Scanning worktrees \u{2026}")
             );
-            assert_eq!(line.style.fg, Some(Color::DarkGray));
+            assert_eq!(line.spans[0].style.fg, Some(Color::DarkGray));
         }
     }
 

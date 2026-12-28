@@ -9764,6 +9764,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_line_shows_on_the_roadmap_until_the_first_result() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = obs_app(dir.path());
+        open_two_phases(&mut app, OBS_ALIAS, DetailSubView::RoadmapViz);
+        assert!(render_top_screen(&app).contains(WAITING));
+        assert!(tick_redraws(&mut app));
+
+        twenty_ticks(&mut app);
+        app.needs_redraw = false;
+        app.update(Action::AgentsScanned {
+            per_project: Vec::new(),
+        });
+        assert!(app.needs_redraw);
+        assert!(!has_scan_line(&app));
+        assert!(!tick_redraws(&mut app));
+    }
+
+    #[tokio::test]
     async fn scan_line_goes_when_the_scan_panicked() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut app, _rx) = obs_app(dir.path());

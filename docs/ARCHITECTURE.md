@@ -527,8 +527,10 @@ Rendering is **opt-in** rather than every-frame:
   `app.needs_redraw = true` after any state mutation that affects display.
 - The loop reconciles `ctx.needs_redraw` into `app.needs_redraw` before each `pump`, draws
   if set, then clears the flag.
-- The 250ms tick exists only to expire status messages and drive periodic polling (new Claude
-  sessions, launcher markers and the agents scan, every 20 ticks ≈ 5s) — not to drive rendering.
+- The 250ms tick expires status messages and drives periodic polling (new Claude sessions,
+  launcher markers and the agents scan, every 20 ticks ≈ 5s). It repaints only while something on
+  screen moves on its own: the heartbeat age of a live launcher run, the badge of a pending settle
+  or the worktree scan line.
 
 This avoids burning CPU on a 60fps render loop when nothing has changed, which matters for
 a long-running dashboard that may sit idle for hours between events.
