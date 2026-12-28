@@ -15,6 +15,7 @@ use super::{AppContext, Screen, ScreenAction};
 use crate::action::Action;
 use crate::agents::adapters::ChildAgent;
 use crate::agents::waves::{AgentView, WaveRow};
+use crate::agents::worktree_phases::WorktreePhase;
 use crate::agents::worktree_plans::WorktreePlans;
 use crate::agents::AgentLiveness;
 use crate::app::{classify_status, DetailSubView, StatusCategory};
@@ -1482,8 +1483,7 @@ impl DetailScreen {
                 )
             }
             DetailSubView::Pipeline => {
-                let state = ctx.project_states.get(&self.alias);
-                let phase = state.and_then(|state| Some(state.scoped_phases().get(row)?.key()));
+                let phase = listed_phases(ctx, &self.alias).get(row).map(PhaseRow::key);
                 let inner = match self.focus {
                     DetailFocus::Pane => {
                         let waves = self.selected_waves(ctx);
@@ -1884,11 +1884,10 @@ impl DetailScreen {
     ///   sub-view, through [`switch_to_sub_view`] — an index would name only
     ///   the Docs tab, D-B04); on a build phase it explains
     ///   that the phase is a planned placeholder with no Phases entry, and on
-    ///   a shipped phase that it shipped in an earlier milestone, on a
-    ///   phase that only a linked worktree holds that it is not merged; on a
-    ///   GSD phase it opens the Phases tab with that phase selected — the
-    ///   index found by `phase_key`, the tab by [`tab_index`], never a literal
-    ///   (T-24-15).
+    ///   a shipped phase that it shipped in an earlier milestone; on any other
+    ///   phase, one that only a linked worktree holds included, it opens the
+    ///   Phases tab with that phase selected: the row found by its key among
+    ///   [`phase_rows`], the tab by [`tab_index`], never a literal (T-24-15).
     fn roadmap_activate(&mut self, code: KeyCode, ctx: &mut AppContext) -> ScreenAction {
         use roadmap_graph::{BandKey, CursorTarget};
         let Some((model, cursor)) = self.roadmap_model_and_cursor(ctx) else {
@@ -1936,18 +1935,19 @@ impl DetailScreen {
             }
             CursorTarget::Phase(key) => key,
         };
-        let Some(state) = ctx.project_states.get(&self.alias) else {
-            return ScreenAction::None;
-        };
         // The key is a SCOPED key: a workstream's phase is found by its
         // workstream and its number, never by number alone — v0.13's Phase 16
         // is not the project's Phase 16.
-        if let Some(index) = state.scoped_phases().iter().position(|p| p.key() == key) {
+        let rows = listed_phases(ctx, &self.alias);
+        if let Some(index) = rows.iter().position(|row| row.key() == key) {
             let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
             cache.pipeline_selected = index;
             cache.roadmap_cursor = Some(CursorTarget::Phase(key));
             return switch_to_tab(&self.alias, tab_index(&DetailSubView::Pipeline), ctx);
         }
+        let Some(state) = ctx.project_states.get(&self.alias) else {
+            return ScreenAction::None;
+        };
         let scoped_key = state_reader::workstreams::scoped_phase_key;
         // The id is third-party text: escaped before it reaches the status
         // line (T-24-17).
@@ -1975,15 +1975,8 @@ impl DetailScreen {
                 "Phase {} shipped in an earlier milestone — it has no Phases entry",
                 shown_phase(state, &shipped.number)
             )),
-            // What no roadmap of the project lists was found on a linked worktree.
             None => {
-                ScreenAction::SetStatusMessage(match model.phases.iter().find(|p| p.key == key) {
-                    Some(p) if p.status == roadmap_graph::PhaseStatus::Unmerged => format!(
-                        "Phase {} exists only on a worktree: merge it to open it here",
-                        shown(&p.id)
-                    ),
-                    _ => format!("Phase {} has no Phases entry", shown(&key)),
-                })
+                ScreenAction::SetStatusMessage(format!("Phase {} has no Phases entry", shown(&key)))
             }
         }
     }
@@ -1994,14 +1987,12 @@ impl DetailScreen {
     /// the scans' caches. `None` without a project state, a phase or an
     /// inference for the selected phase.
     fn selected_waves(&self, ctx: &AppContext) -> Option<(WavesModel, Vec<WavesRow>)> {
-        let state = ctx.project_states.get(&self.alias)?;
-        let entries = state.scoped_phases();
+        let entries = listed_phases(ctx, &self.alias);
         let cache = ctx.view_cache.get(&self.alias);
         let selected = selected_row(&DetailSubView::Pipeline, &self.alias, ctx);
         let entry = entries.get(selected)?;
-        let phase = entry.phase;
-        let view = agent_view_of(entry, ctx, &self.alias);
-        let (inf, worktree) = browsed_inference(entry.owner, view, &phase.number)?;
+        let number = entry.number();
+        let (inf, worktree) = entry.browsed()?;
         // The phase the pane calls active is the phase its OWN roadmap works:
         // the project's active phase, or a workstream's focus (live claim,
         // else its most advanced real unfinished phase, else the established
@@ -2014,12 +2005,15 @@ impl DetailScreen {
         };
         let active = active_id.is_some_and(|id| {
             if crate::state_reader::phase_num::PhaseNum::parse(&id).is_some() {
-                crate::state_reader::phase_num::same_phase(&id, &phase.number)
+                crate::state_reader::phase_num::same_phase(&id, number)
             } else {
-                entry.owner.identity.same(&id, &phase.number)
+                entry.owner.identity.same(&id, number)
             }
         });
-        let mut model = waves_model_with(&phase.number, inf, view, active, &entry.owner.identity);
+        let mut model = waves_model_with(number, inf, entry.view, active, &entry.owner.identity);
+        model.worktree_only = entry
+            .worktree_only()
+            .map(|wp| wp.short_ref.shown().to_string());
         if let Some(ws) = entry.workstream {
             // The fold toggles and the cursor are keyed by `phase_key`: scoped,
             // so v0.13's Phase 16 does not fold the project's.
@@ -2189,17 +2183,18 @@ impl DetailScreen {
         ctx: &mut AppContext,
     ) -> ScreenAction {
         use crate::state_reader::phase_num::phase_key;
-        let Some(state) = ctx.project_states.get(&self.alias) else {
+        if !ctx.project_states.contains_key(&self.alias) {
             return ctx.not_loaded(&self.alias);
-        };
+        }
         let wanted = phase_key(&plan.phase.to_string());
         // The phase is found by (workstream, number): an agent's plan was
         // resolved to its scope at scan time (quick 261023-05i), so the
         // project's Phase 16 and a workstream's Phase 16 are never confused.
-        let Some(index) = state.scoped_phases().iter().position(|p| {
-            p.workstream.map(|ws| ws.name.as_str()) == workstream
-                && phase_key(&p.phase.number) == wanted
-        }) else {
+        let rows = listed_phases(ctx, &self.alias);
+        let Some(index) = rows
+            .iter()
+            .position(|p| p.workstream_name() == workstream && phase_key(p.number()) == wanted)
+        else {
             return ScreenAction::SetStatusMessage(format!(
                 "Plan {} is not a phase in this project",
                 plan.label()
@@ -2901,9 +2896,7 @@ impl DetailScreen {
     /// state, or no state at all): no cursor to draw, so never a focus target
     /// (quick 261118-tm6).
     fn phase_list_empty(&self, ctx: &AppContext) -> bool {
-        ctx.project_states
-            .get(&self.alias)
-            .is_none_or(|s| s.scoped_phase_count() == 0)
+        listed_phases(ctx, &self.alias).is_empty()
     }
 
     /// Make the last frame's empty-list landing real (quick 261118-tm6): the
@@ -4023,32 +4016,26 @@ pub(crate) fn roadmap_model_at(
         .collect();
     let shipped_count = shipped_nodes.len();
 
-    // Worktree-only phases (todo 2026-10-01): ghost nodes for phases a linked
-    // worktree holds and main's roadmap does not. Main stays authoritative — a
-    // key main already lists is skipped. Owned strings, borrowed by the nodes.
-    let held_main: std::collections::HashSet<String> = held
-        .iter()
-        .cloned()
-        .chain(state.shipped_phases.iter().map(|p| phase_key(&p.number)))
-        .collect();
-    let ghosts: Vec<GhostNode> = ghosts_of(view, &held_main);
+    // Ghost nodes for the phases a linked worktree holds and main's roadmap does
+    // not. Owned strings, borrowed by the nodes.
+    let ghost_facts = |owner, view| -> Vec<GhostNode> {
+        worktree_only_phases(owner, view)
+            .into_iter()
+            .map(|g| {
+                let badge = format!("[{} @{}]", g.stage.label(), g.short_ref.shown());
+                let plans = (g.plans_total > 0).then_some((g.plans_done, g.plans_total));
+                (g.id.clone(), g.name.shown().to_string(), badge, plans)
+            })
+            .collect()
+    };
+    let ghosts = ghost_facts(state, view);
     let ghost_count = ghosts.len();
-    // The same for each workstream, against its own roadmap and shipped
-    // history and its own nested view (quick 261023-05i). Parallel to
+    // The same for each workstream, from its own nested view. Parallel to
     // `state.workstreams`.
     let ws_ghosts: Vec<Vec<GhostNode>> = state
         .workstreams
         .iter()
-        .map(|ws| {
-            let held: std::collections::HashSet<String> = ws
-                .state
-                .roadmap_entries()
-                .iter()
-                .map(|(p, _)| phase_key(&p.number))
-                .chain(ws.state.shipped_phases.iter().map(|p| phase_key(&p.number)))
-                .collect();
-            ghosts_of(view.and_then(|v| v.workstreams.get(&ws.name)), &held)
-        })
+        .map(|ws| ghost_facts(&ws.state, scope_view(view, Some(ws))))
         .collect();
     let ghost_nodes: Vec<roadmap_graph::ListNode<'_>> = ghosts
         .iter()
@@ -4344,26 +4331,151 @@ fn phase_badge_and_counts(
     )
 }
 
-/// The ghost nodes (id, name, badge, counts) of `view`'s worktree-only phases
-/// whose keys are not in `held_main` (the roadmap and shipped history of the
-/// scope that owns them). Main stays authoritative: a key main lists is
-/// skipped.
-fn ghosts_of(
-    view: Option<&AgentView>,
-    held_main: &std::collections::HashSet<String>,
-) -> Vec<GhostNode> {
-    view.map(|v| {
-        v.worktree_phases
-            .iter()
-            .filter(|g| !held_main.contains(&crate::state_reader::phase_num::phase_key(&g.id)))
-            .map(|g| {
-                let badge = format!("[{} @{}]", g.stage.label(), g.short_ref.shown());
-                let plans = (g.plans_total > 0).then_some((g.plans_done, g.plans_total));
-                (g.id.clone(), g.name.shown().to_string(), badge, plans)
-            })
-            .collect()
-    })
-    .unwrap_or_default()
+/// The agents scan's view as it applies to one scope of the project whose view is
+/// `view`: the project reads its own, a workstream its nested entry
+/// ([`AgentView::workstreams`]), or none.
+///
+/// The views key worktree plans, unmerged work and worktree-only phases by bare phase
+/// number, so the project's view handed to a workstream's `Phase 16` would attribute
+/// the project's Phase 16 to it, and the reverse.
+fn scope_view<'a>(
+    view: Option<&'a AgentView>,
+    workstream: Option<&state_reader::workstreams::WorkstreamState>,
+) -> Option<&'a AgentView> {
+    match workstream {
+        None => view,
+        Some(ws) => view?.workstreams.get(&ws.name),
+    }
+}
+
+/// The phases of one scope that only a linked worktree holds: those of the scope's own
+/// `view` whose key neither the roadmap nor the shipped history of `owner` has. Main
+/// stays authoritative. The Roadmap and the Phases tab both list exactly these.
+fn worktree_only_phases<'a>(
+    owner: &state_reader::ProjectState,
+    view: Option<&'a AgentView>,
+) -> Vec<&'a WorktreePhase> {
+    use crate::state_reader::phase_num::phase_key;
+    // This runs on every frame, and most views hold none.
+    let Some(view) = view.filter(|v| !v.worktree_phases.is_empty()) else {
+        return Vec::new();
+    };
+    let entries = owner.roadmap_entries();
+    let listed = entries.iter().map(|(p, _)| *p);
+    let held: std::collections::HashSet<String> = listed
+        .chain(&owner.shipped_phases)
+        .map(|p| phase_key(&p.number))
+        .collect();
+    view.worktree_phases
+        .iter()
+        .filter(|g| !held.contains(&phase_key(&g.id)))
+        .collect()
+}
+
+/// Where a row of the Phases tab comes from.
+#[derive(Debug, Clone, Copy)]
+enum PhaseSource<'a> {
+    /// The scope's own ROADMAP lists it.
+    Listed(&'a state_reader::roadmap_md::RoadmapPhase),
+    /// Only a linked worktree holds it.
+    Worktree(&'a WorktreePhase),
+}
+
+/// One row of the Phases tab: a phase of the project or of a parallel workstream.
+///
+/// A phase that only a worktree holds exists HERE and in the [`AgentView`], never in
+/// [`state_reader::ProjectState`] or its `phase_disk_statuses`: the driver's router and
+/// gates read those, so unmerged work on a branch cannot steer a run in main.
+#[derive(Debug, Clone, Copy)]
+struct PhaseRow<'a> {
+    /// The workstream the phase belongs to; `None` for the project's own.
+    workstream: Option<&'a state_reader::workstreams::WorkstreamState>,
+    /// The state the phase is read against. A workstream's phase numbers mean nothing
+    /// to the project's evidence.
+    owner: &'a state_reader::ProjectState,
+    /// The agent view of the same scope ([`scope_view`]).
+    view: Option<&'a AgentView>,
+    source: PhaseSource<'a>,
+}
+
+impl<'a> PhaseRow<'a> {
+    /// The phase id, RAW: a key and a command argument, escaped where it is drawn.
+    fn number(&self) -> &'a str {
+        match self.source {
+            PhaseSource::Listed(phase) => &phase.number,
+            PhaseSource::Worktree(phase) => &phase.id,
+        }
+    }
+
+    /// The phase name, escaped. A worktree-only phase is named by its directory slug.
+    fn name(&self) -> String {
+        match self.source {
+            PhaseSource::Listed(phase) => shown(&phase.name),
+            PhaseSource::Worktree(phase) => phase.name.shown().to_string(),
+        }
+    }
+
+    /// The phase's identity across the project and its workstreams.
+    fn key(&self) -> String {
+        state_reader::workstreams::scoped_phase_key(self.workstream_name(), self.number())
+    }
+
+    /// The owning workstream's directory name, `None` for the project's own.
+    fn workstream_name(&self) -> Option<&'a str> {
+        self.workstream.map(|ws| ws.name.as_str())
+    }
+
+    /// The scan's entry when only a linked worktree holds the phase.
+    fn worktree_only(&self) -> Option<&'a WorktreePhase> {
+        match self.source {
+            PhaseSource::Listed(_) => None,
+            PhaseSource::Worktree(phase) => Some(phase),
+        }
+    }
+
+    /// What the tab browses for this phase, and the worktree it came from
+    /// ([`browsed_inference`]). A worktree-only phase never reads main's statuses.
+    fn browsed(&self) -> Option<(&'a DiskInference, Option<&'a WorktreePlans>)> {
+        match self.source {
+            PhaseSource::Listed(phase) => browsed_inference(self.owner, self.view, &phase.number),
+            PhaseSource::Worktree(phase) => {
+                let plans = self.view?.worktree_plans_for(&phase.id)?;
+                Some((&plans.inference, Some(plans)))
+            }
+        }
+    }
+}
+
+/// Every phase the Phases tab lists, in list order: the project's own, then each
+/// workstream's, and in each scope behind the roadmap's phases those that only a linked
+/// worktree holds.
+fn phase_rows<'a>(
+    state: &'a state_reader::ProjectState,
+    view: Option<&'a AgentView>,
+) -> Vec<PhaseRow<'a>> {
+    let mut rows = Vec::new();
+    for (workstream, owner) in state.scopes() {
+        let view = scope_view(view, workstream);
+        let listed = owner.phases.iter().map(PhaseSource::Listed);
+        let held = worktree_only_phases(owner, view);
+        rows.extend(
+            listed
+                .chain(held.into_iter().map(PhaseSource::Worktree))
+                .map(|source| PhaseRow {
+                    workstream,
+                    owner,
+                    view,
+                    source,
+                }),
+        );
+    }
+    rows
+}
+
+/// [`phase_rows`] of the project `alias`; empty while its state is not loaded.
+fn listed_phases<'a>(ctx: &'a AppContext, alias: &str) -> Vec<PhaseRow<'a>> {
+    let state = ctx.project_states.get(alias);
+    state.map_or_else(Vec::new, |s| phase_rows(s, ctx.agent_views.get(alias)))
 }
 
 /// The label of a workstream's Roadmap band: the roadmap's own heading for the
@@ -4653,11 +4765,9 @@ fn roadmap_summary_lines(
 /// Roadmap too.
 fn share_pipeline_selection(ctx: &mut AppContext, alias: &str) {
     let row = selected_row(&DetailSubView::Pipeline, alias, ctx);
-    let state = ctx.project_states.get(alias);
     // The scoped key: a workstream's phase is a different cursor target from
     // the project's same-numbered one.
-    let key = state.and_then(|state| Some(state.scoped_phases().get(row)?.key()));
-    if let Some(key) = key {
+    if let Some(key) = listed_phases(ctx, alias).get(row).map(PhaseRow::key) {
         let cache = ctx.view_cache.entry(alias.to_string()).or_default();
         cache.roadmap_cursor = Some(roadmap_graph::CursorTarget::Phase(key));
     }
@@ -4673,7 +4783,7 @@ fn list_len(view: &DetailSubView, alias: &str, ctx: &AppContext) -> usize {
     let milestone = |key: &str| ctx.archive_cache.get(alias, key);
     match view {
         DetailSubView::RoadmapViz | DetailSubView::Defaults | DetailSubView::Driver => 0,
-        DetailSubView::Pipeline => state.map_or(0, |s| s.scoped_phase_count()),
+        DetailSubView::Pipeline => listed_phases(ctx, alias).len(),
         DetailSubView::Queue => state.map_or(0, |s| s.queued_actions.len()),
         DetailSubView::Sessions => ctx.sessions_of(alias).len(),
         DetailSubView::Agents => ctx.agent_views.get(alias).map_or(0, agent_list_len),
@@ -7868,7 +7978,7 @@ impl DetailScreen {
                 // next event makes that real (`take_owner_landing`).
                 let landing = self.focus == DetailFocus::Content
                     && !model.stops.is_empty()
-                    && state.scoped_phase_count() == 0;
+                    && self.phase_list_empty(ctx);
                 self.owner_landing.set(landing);
                 let cursor = if landing {
                     Some(0)
@@ -7954,15 +8064,16 @@ impl DetailScreen {
         }
 
         // The project's own phases, then each parallel workstream's: the list
-        // the selection index addresses (`ProjectState::scoped_phases`).
-        let entries = state.scoped_phases();
-        // A workstream whose roadmap lists no phases has no row to select, so
-        // it is named by a dim placeholder line under the phase rows instead
-        // (quick 261023-05l, I-5, I-6).
+        // the selection addresses.
+        let entries = phase_rows(state, ctx.agent_views.get(alias));
+        // A workstream whose roadmap lists no phases and that no worktree holds
+        // one for has no row to select, so it is named by a dim placeholder line
+        // under the phase rows instead.
+        let has_row = |name: &str| entries.iter().any(|e| e.workstream_name() == Some(name));
         let empty_workstreams: Vec<Line<'static>> = state
             .workstreams
             .iter()
-            .filter(|ws| ws.state.roadmap_entries().is_empty())
+            .filter(|ws| ws.state.roadmap_entries().is_empty() && !has_row(&ws.name))
             .map(empty_workstream_line)
             .collect();
         if entries.is_empty() {
@@ -7983,22 +8094,21 @@ impl DetailScreen {
         {
             if let Some((model, rows)) = self.selected_waves(ctx) {
                 let entry = &entries[selected_index];
-                let phase = entry.phase;
                 let parts =
                     Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
                 let crumb = format!(
                     "\u{2039} {}{} {}",
                     workstream_prefix(entry),
-                    shown(&entry.owner.identity.phase_label(&phase.number)),
-                    shown(&phase.name)
+                    shown(&entry.owner.identity.phase_label(entry.number())),
+                    entry.name()
                 );
-                frame.render_widget(
-                    Paragraph::new(Span::styled(
-                        fit_cells(&crumb, area.width as usize),
-                        Style::default().fg(Color::DarkGray),
-                    )),
-                    parts[0],
-                );
+                let crumb = vec![Span::styled(crumb, Style::default().fg(Color::DarkGray))];
+                let cols = area.width as usize;
+                let crumb = match entry.worktree_only() {
+                    None => fit_spans(crumb, cols),
+                    Some(held) => with_worktree_mark(crumb, held, cols),
+                };
+                frame.render_widget(Paragraph::new(crumb), parts[0]);
                 self.render_waves_pane(frame, parts[1], ctx, &model, &rows);
                 return;
             }
@@ -8012,6 +8122,13 @@ impl DetailScreen {
 
         let selected = selected_index;
 
+        // The block's inner area is computed BEFORE the block moves into the
+        // `List`: it is the rect the phase rows occupy, the click target.
+        let list_block = Block::default().borders(Borders::RIGHT).title(" Phases ");
+        let list_inner = list_block.inner(left_area);
+        // What the two cells of the `> ` marker leave of a row.
+        let row_cells = usize::from(list_inner.width).saturating_sub(2);
+
         // Left pane: phase list. A workstream's phase leads with its workstream
         // tag (`ws v0.14 P26: …`, the dashboard's own vocabulary) in the
         // workstream colour (UI-SPEC: Magenta = workstream cue); the words, not
@@ -8021,33 +8138,29 @@ impl DetailScreen {
             .map(|entry| {
                 // The `Nw` marker follows the pane: a worktree-held phase shows
                 // its worktree plans' waves (quick 261014-0jv). Memory only.
-                let label = phase_list_label_with(
-                    entry.phase,
+                let label = Span::raw(phase_list_label_with(
+                    entry.number(),
+                    &entry.name(),
                     &entry.owner.identity,
-                    browsed_inference(
-                        entry.owner,
-                        agent_view_of(entry, ctx, alias),
-                        &entry.phase.number,
-                    )
-                    .map(|(inf, _)| inf),
-                );
-                match entry.workstream {
-                    None => ListItem::new(label),
-                    Some(_) => ListItem::new(Line::from(vec![
+                    entry.browsed().map(|(inf, _)| inf),
+                ));
+                let spans = match entry.workstream {
+                    None => vec![label],
+                    Some(_) => vec![
                         Span::styled(
                             workstream_prefix(entry),
                             Style::default().fg(Color::Magenta),
                         ),
-                        Span::raw(label),
-                    ])),
-                }
+                        label,
+                    ],
+                };
+                ListItem::new(match entry.worktree_only() {
+                    None => Line::from(spans),
+                    Some(held) => with_worktree_mark(spans, held, row_cells),
+                })
             })
             .collect();
 
-        // The block's inner area is computed BEFORE the block moves into the
-        // `List`: it is the rect the phase rows occupy, the click target.
-        let list_block = Block::default().borders(Borders::RIGHT).title(" Phases ");
-        let list_inner = list_block.inner(left_area);
         // One cursor on screen (quick 261118-tm6): while the Owner block has the
         // keyboard the list keeps its selection (the right pane still shows that
         // phase) but draws no `> ` marker, so the block's is the only one.
@@ -8113,8 +8226,11 @@ impl DetailScreen {
         // the agents scan's view (D-04). A workstream's phase is read against
         // the workstream's own state, whose numbers are the ones it uses.
         let entry = &entries[selected];
-        let phase = entry.phase;
-        let inference = entry.owner.phase_disk_statuses.get(&phase.number);
+        let number = entry.number();
+        let inference = match entry.worktree_only() {
+            None => entry.owner.phase_disk_statuses.get(number),
+            Some(_) => entry.browsed().map(|(inf, _)| inf),
+        };
 
         let right_block = Block::default().borders(Borders::NONE).title(" Phases ");
         let inner = right_block.inner(right_area);
@@ -8127,16 +8243,18 @@ impl DetailScreen {
         let cols = inner.width as usize;
         let stage_statuses = derive_all_stage_statuses(inf);
         let mut head: Vec<Line> = Vec::new();
-        // `phase.number` is the RAW key into `phase_disk_statuses`; only this
-        // row is read.
         head.push(Line::from(fit_cells(
             &format!(
                 "  Phase {}: {}",
-                shown_phase(entry.owner, &phase.number),
-                shown(&phase.name)
+                shown_phase(entry.owner, number),
+                entry.name()
             ),
             cols,
         )));
+        if let Some(held) = entry.worktree_only() {
+            let only = vec![Span::raw("  only on worktree")];
+            head.push(with_worktree_mark(only, held, cols));
+        }
         // Which workstream the phase belongs to: its tag and milestone name,
         // then the directory — the name `/gsd-workstreams` and `--ws` take.
         if let Some(ws) = entry.workstream {
@@ -8147,7 +8265,7 @@ impl DetailScreen {
         // The Verify line (quick 260926-gtn): present only when the report is
         // present and not passed, so the Waves pane simply starts one row
         // lower when it is drawn.
-        let (hint_phase, launchable) = hint_token(entry.owner, &phase.number);
+        let (hint_phase, launchable) = hint_token(entry.owner, number);
         if let Some(mut spans) = verification_hint_spans(inf, &hint_phase, entry.workstream_name())
         {
             // A phase with no command spelling still shows the hint as text, and
@@ -9700,10 +9818,28 @@ pub(super) fn build_pipeline_line(
 /// that separates it from `P26: …`), and nothing at all for the project's own
 /// phases — whose rows are therefore byte-for-byte what they were before
 /// workstreams were listed.
-fn workstream_prefix(entry: &state_reader::workstreams::ScopedPhase<'_>) -> String {
+fn workstream_prefix(entry: &PhaseRow<'_>) -> String {
     entry.workstream.map_or_else(String::new, |ws| {
         format!("{} ", shown(&crate::app::workstream_tag(ws)))
     })
+}
+
+/// `spans` with the ` @ref` mark of a phase only the worktree `held` names holds, in at
+/// most `cols` cells and in the colour the Roadmap gives unmerged phases. The text is cut
+/// before the mark, so the mark shows in a narrow list too. A ref is as long as its
+/// branch name, so it is cut in turn where it would leave no room for the phase id.
+fn with_worktree_mark(
+    spans: Vec<Span<'static>>,
+    held: &WorktreePhase,
+    cols: usize,
+) -> Line<'static> {
+    const TEXT_CELLS: usize = 12;
+    let mark = format!(" @{}", held.short_ref.shown());
+    let mark = fit_cells(&mark, cols.saturating_sub(TEXT_CELLS));
+    let mark = Span::styled(mark, Style::default().fg(Color::Cyan));
+    let mut line = fit_spans(spans, cols - mark.width());
+    line.spans.push(mark);
+    line
 }
 
 /// The Phases tab's workstream line for a selected workstream phase:
@@ -9778,7 +9914,8 @@ fn phase_list_label(
     inf: Option<&DiskInference>,
 ) -> String {
     phase_list_label_with(
-        phase,
+        &phase.number,
+        &shown(&phase.name),
         &state_reader::phase_identity::IdentityContext::default(),
         inf,
     )
@@ -9787,17 +9924,15 @@ fn phase_list_label(
 /// [`phase_list_label`] for a project with an identity (D-17): a bracket phase
 /// reads `[GSD.02] 05: Real work`, a custom one `AUTH: Login`, both without the
 /// `P` that marks a phase number (quick 261201-nhc). A numeric phase is the
-/// established label (`P19: gitsafe`), byte for byte.
+/// established label (`P19: gitsafe`), byte for byte. `number` is the raw id, `name`
+/// is already escaped ([`PhaseRow::name`]).
 fn phase_list_label_with(
-    phase: &crate::state_reader::roadmap_md::RoadmapPhase,
+    number: &str,
+    name: &str,
     identity: &state_reader::phase_identity::IdentityContext,
     inf: Option<&DiskInference>,
 ) -> String {
-    let mut label = format!(
-        "{}: {}",
-        shown(&identity.phase_label(&phase.number)),
-        shown(&phase.name)
-    );
+    let mut label = format!("{}: {name}", shown(&identity.phase_label(number)));
     let numbered = inf
         .map(|inf| inf.plan_waves.iter().filter(|w| w.wave.is_some()).count())
         .unwrap_or(0);
@@ -10333,6 +10468,9 @@ struct WavesModel {
     /// `find_phase_dir` searches and which workstream the printed `/gsd-…`
     /// hints name.
     workstream: Option<String>,
+    /// The escaped `@ref` of the worktree when it alone holds the phase, plans or not;
+    /// `None` for every phase main lists.
+    worktree_only: Option<String>,
 }
 
 /// Where a worktree-sourced Waves pane got its plans (quick 261014-0jv).
@@ -10357,26 +10495,6 @@ impl WavesWorktree {
             others: wp.others,
             phase_dir: wp.phase_dir.clone(),
         }
-    }
-}
-
-/// The agents scan's view as it applies to one listed phase: each scope reads
-/// its own view (quick 261023-05i).
-///
-/// A project phase gets the project's view; a workstream phase gets that
-/// workstream's nested view ([`AgentView::workstreams`]), or none. The views
-/// key worktree plans and unmerged work by bare phase number, so the project's
-/// view handed to a workstream's `Phase 16` would attribute the project's
-/// Phase 16 worktree plans to it, and the reverse.
-fn agent_view_of<'a>(
-    entry: &state_reader::workstreams::ScopedPhase<'_>,
-    ctx: &'a AppContext,
-    alias: &str,
-) -> Option<&'a AgentView> {
-    let view = ctx.agent_views.get(alias)?;
-    match entry.workstream {
-        None => Some(view),
-        Some(ws) => view.workstreams.get(&ws.name),
     }
 }
 
@@ -10633,6 +10751,7 @@ fn waves_model_with(
         no_live_agents,
         worktree: None,
         workstream: None,
+        worktree_only: None,
     }
 }
 
@@ -10687,8 +10806,12 @@ impl WavesRow {
 }
 
 /// Whether wave `index` is expanded by default ([inferred I-4]), before the
-/// operator's toggles.
+/// operator's toggles. Work that is finished but only on a worktree is not history yet,
+/// so its waves are open.
 fn wave_expanded_by_default(model: &WavesModel, index: usize) -> bool {
+    if model.worktree_only.is_some() {
+        return true;
+    }
     let wave = &model.waves[index];
     match model.shape {
         WavesShape::Complete => false,
@@ -31086,23 +31209,13 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_worktree_only_phase_says_where_it_is() {
-        use crate::agents::worktree_phases::{WorktreePhase, WorktreeStage};
-        for (id, named) in [("13", "13"), ("13-x\u{1b}[31m", "13-x")] {
+    fn enter_on_a_worktree_only_phase_opens_it() {
+        for id in ["13", "13-x\u{1b}[31m"] {
             let mut ctx = test_ctx();
             ctx.project_states
                 .insert(TEST_ALIAS.to_string(), fixture_state("sentriq"));
             let view = AgentView {
-                worktree_phases: vec![WorktreePhase {
-                    id: id.to_string(),
-                    name: Untrusted::from_untrusted_source("new-work".to_string()),
-                    stage: WorktreeStage::Researched,
-                    plans_done: 0,
-                    plans_total: 0,
-                    worktree: std::path::PathBuf::from("/x"),
-                    short_ref: Untrusted::from_untrusted_source("a8f61b1".to_string()),
-                    state: crate::agents::unmerged::UnmergedState::AwaitingMerge,
-                }],
+                worktree_phases: vec![worktree_only_phase(id)],
                 ..AgentView::default()
             };
             ctx.agent_views.insert(TEST_ALIAS.to_string(), view);
@@ -31110,18 +31223,14 @@ mod tests {
                 .insert(TEST_ALIAS.to_string(), DetailSubView::RoadmapViz);
             let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
             let key = crate::state_reader::phase_num::phase_key(id);
-            cache.roadmap_cursor = Some(roadmap_graph::CursorTarget::Phase(key));
+            cache.roadmap_cursor = Some(roadmap_graph::CursorTarget::Phase(key.clone()));
 
             let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
-            let action = screen.handle_key(KeyCode::Enter, KeyModifiers::NONE, &mut ctx);
-            let ScreenAction::SetStatusMessage(said) = action else {
-                panic!("Enter gave no answer for {id:?}");
-            };
-            assert!(said.starts_with(&format!("Phase {named}")), "{said}");
-            assert!(said.contains("only on a worktree"), "{said}");
-            assert!(!said.contains('\u{1b}'), "{said:?}");
-            let view = &ctx.detail_sub_view_per_project[TEST_ALIAS];
-            assert_eq!(*view, DetailSubView::RoadmapViz);
+            press(&mut screen, &mut ctx, KeyCode::Enter);
+            assert_eq!(stored_view(&ctx), DetailSubView::Pipeline, "{id:?}");
+            assert_eq!(selected_phase_key(&ctx), key);
+            let text = render_detail_to_text(&screen, &ctx);
+            assert!(!text.contains('\u{1b}'), "{text:?}");
         }
     }
 
@@ -39681,6 +39790,215 @@ mod tests {
         assert!(!text.contains("2w"), "{text}");
     }
 
+    // ── phases that only a linked worktree holds ─────────────────────────
+
+    /// Phase `id`, `new-work`, that only the worktree `lanes` holds, without plans.
+    fn worktree_only_phase(id: &str) -> WorktreePhase {
+        WorktreePhase {
+            id: id.to_string(),
+            name: Untrusted::from_untrusted_source("new-work".to_string()),
+            stage: crate::agents::worktree_phases::WorktreeStage::Context,
+            plans_done: 0,
+            plans_total: 0,
+            worktree: std::path::PathBuf::from("/wt/lanes"),
+            short_ref: Untrusted::from_untrusted_source("lanes".to_string()),
+            state: crate::agents::unmerged::UnmergedState::AwaitingMerge,
+        }
+    }
+
+    /// The key of the phase the Phases tab has selected.
+    fn selected_phase_key(ctx: &AppContext) -> String {
+        let row = selected_row(&DetailSubView::Pipeline, TEST_ALIAS, ctx);
+        listed_phases(ctx, TEST_ALIAS)[row].key()
+    }
+
+    /// Main lists phase 41 alone; the worktree `lanes` holds phase 42 with four finished
+    /// plans in four waves, its files below `phase_dir`.
+    fn worktree_only_ctx(phase_dir: &std::path::Path) -> AppContext {
+        let main = waves_inference(&[("41-01", None, Some(1))], &[]);
+        let mut ctx = waves_ctx(vec![("41", "Before", main)], "41");
+        let plans: Vec<(&str, Option<&str>, Option<u32>)> = vec![
+            ("42-01", Some("First"), Some(1)),
+            ("42-02", Some("Second"), Some(2)),
+            ("42-03", Some("Third"), Some(3)),
+            ("42-04", Some("Fourth"), Some(4)),
+        ];
+        let mut held = worktree_plans_entry(waves_inference(
+            &plans,
+            &["42-01", "42-02", "42-03", "42-04"],
+        ));
+        held.key = "42".to_string();
+        held.phase_dir = phase_dir.to_path_buf();
+        let view = AgentView {
+            worktree_phases: vec![worktree_only_phase("42")],
+            worktree_plans: vec![held],
+            ..AgentView::default()
+        };
+        ctx.agent_views.insert(TEST_ALIAS.to_string(), view);
+        ctx
+    }
+
+    #[test]
+    fn both_tabs_list_the_same_worktree_only_phases() {
+        let (_td, _screen, mut ctx) = sentriq_workstreams_detail(DetailSubView::Pipeline);
+        // Each scope also has entries whose keys its roadmap, planned or shipped
+        // phases hold.
+        let state = ctx.project_states.get_mut(TEST_ALIAS).unwrap();
+        state.planned_phases = vec![phase_fixture("18", "Planned")];
+        state.shipped_phases = vec![phase_fixture("9", "Shipped")];
+        let ws14 = state.workstreams.iter_mut().find(|ws| ws.name == WS14);
+        let ws14 = &mut ws14.expect("the workstream").state;
+        ws14.planned_phases = vec![phase_fixture("30", "Planned")];
+        ws14.shipped_phases = vec![phase_fixture("8", "Shipped")];
+        let holding = |ids: &[&str]| AgentView {
+            worktree_phases: ids.iter().map(|id| worktree_only_phase(id)).collect(),
+            ..AgentView::default()
+        };
+        let nested = vec![(WS14, holding(&["26", "29", "30", "8"]))];
+        let view = view_with_workstreams(holding(&["16", "17", "18", "9"]), nested);
+
+        let state = &ctx.project_states[TEST_ALIAS];
+        let rows = phase_rows(state, Some(&view));
+        let held = |row: &&PhaseRow| row.worktree_only().is_some();
+        let held: Vec<String> = rows.iter().filter(held).map(PhaseRow::key).collect();
+        let in_ws14 = format!("{WS14}/29");
+        assert_eq!(held, ["17", in_ws14.as_str()]);
+
+        let model = roadmap_model_for(state, None, true, Some(&view));
+        let unmerged = |p: &&roadmap_graph::PhaseFacts| {
+            p.status == roadmap_graph::PhaseStatus::Unmerged && p.badge.is_some()
+        };
+        let drawn: Vec<&str> = model
+            .phases
+            .iter()
+            .filter(unmerged)
+            .map(|p| p.key.as_str())
+            .collect();
+        assert_eq!(held, drawn);
+
+        // Each sits behind the phases of its own scope, and no key is there twice.
+        let keys: Vec<String> = rows.iter().map(PhaseRow::key).collect();
+        assert_eq!(keys[..3], ["15", "16", "17"]);
+        assert_eq!(keys[3], format!("{WS13}/16"));
+        assert_eq!(keys.last(), Some(&in_ws14));
+        let distinct: std::collections::HashSet<&String> = keys.iter().collect();
+        assert_eq!(distinct.len(), keys.len(), "{keys:?}");
+    }
+
+    /// The rows are the project's phases, then each workstream's in name order, every one
+    /// with a distinct key: v0.13's Phase 16 is not the project's. For a project without
+    /// workstreams they are exactly its phases.
+    #[test]
+    fn phase_rows_list_the_project_then_each_workstream() {
+        let (_td, _screen, ctx) = sentriq_workstreams_detail(DetailSubView::Pipeline);
+        let rows = listed_phases(&ctx, TEST_ALIAS);
+        assert_eq!(rows.len(), 2 + 7 + 6);
+        let keys: Vec<String> = rows.iter().map(PhaseRow::key).collect();
+        let distinct: std::collections::HashSet<&String> = keys.iter().collect();
+        assert_eq!(distinct.len(), keys.len(), "{keys:?}");
+        assert_eq!(&keys[..2], ["15", "16"]);
+        assert_eq!(keys[2], "v0-13-public-beta/16");
+        assert_eq!(keys[8], "v0-13-public-beta/22");
+        assert_eq!(keys[9], "v0-14-voice-assistant/23");
+        assert_eq!(keys[14], "v0-14-voice-assistant/28");
+
+        // Each is read against the state that owns it.
+        assert!(rows[0].workstream.is_none());
+        assert_eq!(rows[2].workstream_name(), Some("v0-13-public-beta"));
+        assert_eq!(rows[2].owner.milestone, "v0.13");
+        assert_eq!(rows[0].owner.milestone, "v0.12");
+        assert!(rows[2].owner.phase_disk_statuses.contains_key("16"));
+
+        let none = || waves_inference(&[], &[]);
+        let flat = waves_ctx(vec![("1", "A", none()), ("2", "B", none())], "1");
+        let rows = listed_phases(&flat, TEST_ALIAS);
+        let numbers: Vec<&str> = rows.iter().map(PhaseRow::number).collect();
+        assert_eq!(numbers, ["1", "2"]);
+        assert!(rows.iter().all(|row| row.workstream.is_none()));
+        assert!(listed_phases(&flat, "another").is_empty());
+    }
+
+    #[test]
+    fn a_worktree_only_phase_browses_like_any_other() {
+        use super::super::WavesCursor;
+        let holder = tempfile::tempdir().expect("holder tempdir");
+        let phase_dir = holder.path().join(".planning/phases/42-new-work");
+        std::fs::create_dir_all(&phase_dir).expect("holder dir");
+        for plan in ["42-01", "42-02", "42-03", "42-04"] {
+            std::fs::write(phase_dir.join(format!("{plan}-PLAN.md")), "").expect("plan");
+        }
+        let mut ctx = worktree_only_ctx(&phase_dir);
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        let draw = |screen: &DetailScreen, ctx: &AppContext| {
+            render_detail_to_text_at(screen, ctx, 140, 30)
+        };
+        press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        assert_eq!(selected_phase_key(&ctx), "42");
+        let text = draw(&screen, &ctx);
+        assert!(text.contains("P42: new-work  4w @lanes"), "{text}");
+        assert!(text.contains("only on worktree @lanes"), "{text}");
+
+        let cursor = |ctx: &AppContext| ctx.view_cache[TEST_ALIAS].waves_cursor.clone();
+        press(&mut screen, &mut ctx, KeyCode::Right);
+        assert_eq!(screen.focus, DetailFocus::Pane);
+        press(&mut screen, &mut ctx, KeyCode::Char('g'));
+        assert_eq!(cursor(&ctx), Some(WavesCursor::Wave(Some(1))));
+
+        // Every wave is open, finished or not; Enter on a header folds it and back.
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        let text = draw(&screen, &ctx);
+        assert!(!text.contains("42-01"), "{text}");
+        assert!(text.contains("42-02"), "{text}");
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        assert!(draw(&screen, &ctx).contains("42-01"));
+        press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        assert_eq!(cursor(&ctx), Some(WavesCursor::Plan("42-01".to_string())));
+
+        let third = WavesCursor::Plan("42-03".to_string());
+        draw(&screen, &ctx);
+        let rows = screen.regions().waves_rows.clone();
+        let row = rows.iter().find(|row| row.target == third).expect("a row");
+        mouse_click(&mut screen, &mut ctx, row.rect.x + 2, row.rect.y);
+        assert_eq!(cursor(&ctx), Some(third));
+        match press_for_action(&mut screen, &mut ctx, KeyCode::Char('e')) {
+            ScreenAction::SuspendAndEdit(path, _) => {
+                assert_eq!(path, phase_dir.join("42-03-PLAN.md"));
+            }
+            _ => panic!("expected an edit"),
+        }
+    }
+
+    #[test]
+    fn a_worktree_only_phase_is_listed_where_main_lists_none() {
+        let mut ctx = worktree_only_ctx(std::path::Path::new("/wt/lanes/42"));
+        let state = crate::state_reader::ProjectState::default();
+        ctx.project_states.insert(TEST_ALIAS.to_string(), state);
+        ctx.owner_digests.insert(TEST_ALIAS.to_string(), sample());
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        let text = render_detail_to_text_at(&screen, &ctx, 120, 40);
+        assert!(!text.contains("No phases found"), "{text}");
+        assert!(text.contains("> P42: new-work"), "{text}");
+        assert_eq!(text.matches("> ").count(), 1, "one cursor:\n{text}");
+        press(&mut screen, &mut ctx, KeyCode::Right);
+        assert_eq!(screen.focus, DetailFocus::Pane);
+    }
+
+    #[test]
+    fn an_agents_plan_on_a_worktree_only_phase_opens_it() {
+        let mut ctx = worktree_only_ctx(std::path::Path::new("/wt/lanes/42"));
+        let agent = agent_row("/wt/lanes", AgentLiveness::Live, Some("42-01"));
+        ctx.agent_views.get_mut(TEST_ALIAS).unwrap().agents = vec![agent];
+        ctx.detail_sub_view_per_project
+            .insert(TEST_ALIAS.to_string(), DetailSubView::Agents);
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        assert_eq!(stored_view(&ctx), DetailSubView::Pipeline);
+        assert_eq!(selected_phase_key(&ctx), "42");
+        assert_eq!(screen.focus, DetailFocus::Pane);
+        let plan = super::super::WavesCursor::Plan("42-01".to_string());
+        assert_eq!(ctx.view_cache[TEST_ALIAS].waves_cursor, Some(plan));
+    }
+
     // ── quick 261014-0jv: the Roadmap counts and `@ref` badge ────────────
 
     /// Phase 15 with one of two worktree plans summarized (`Executing 1/2`).
@@ -40187,20 +40505,21 @@ mod tests {
         let (_td, custom) = custom_identity_state("Ready to plan", &[]);
         let auth = custom.roadmap_phase("AUTH").unwrap();
         assert_eq!(
-            phase_list_label_with(auth, &custom.identity, None),
+            phase_list_label_with(&auth.number, &auth.name, &custom.identity, None),
             "AUTH: Login"
         );
         let (_td, bracket) = bracket_identity_state(&[]);
         let real = bracket.roadmap_phase("GSD.02-05").unwrap();
         assert_eq!(
-            phase_list_label_with(real, &bracket.identity, None),
+            phase_list_label_with(&real.number, &real.name, &bracket.identity, None),
             "[GSD.02] 05: Real work"
         );
         // The numeric label is the two-argument one, byte for byte.
         let phase = phase_fixture("19", "gitsafe");
         assert_eq!(
             phase_list_label_with(
-                &phase,
+                &phase.number,
+                &phase.name,
                 &state_reader::phase_identity::IdentityContext::default(),
                 None
             ),
@@ -42486,11 +42805,7 @@ mod tests {
         let (_td, mut screen, mut ctx) = sentriq_workstreams_detail(DetailSubView::Agents);
         two_16_01_agents_ctx(&mut ctx);
         let view = ctx.agent_views[TEST_ALIAS].clone();
-        let opened = |ctx: &AppContext| {
-            let state = &ctx.project_states[TEST_ALIAS];
-            let selected = ctx.view_cache[TEST_ALIAS].pipeline_selected;
-            state.scoped_phases()[selected].key()
-        };
+        let opened = selected_phase_key;
         for (path, want) in [
             ("/wt/agent-ws16", format!("{WS13}/16")),
             ("/wt/agent-root16", "16".to_string()),
