@@ -2019,9 +2019,7 @@ impl DetailScreen {
             }
         });
         let mut model = waves_model_with(number, inf, entry.view, active, &entry.owner.identity);
-        model.worktree_only = entry
-            .worktree_only()
-            .map(|wp| wp.short_ref.shown().to_string());
+        model.worktree_only = entry.held_ref().map(|r| r.shown().to_string());
         if let Some(ws) = entry.workstream {
             // The fold toggles and the cursor are keyed by `phase_key`: scoped,
             // so v0.13's Phase 16 does not fold the project's.
@@ -4026,8 +4024,18 @@ pub(crate) fn roadmap_model_at(
         worktree_only_phases(owner, view)
             .into_iter()
             .map(|g| {
-                let badge = format!("[{} @{}]", g.stage.label(), g.short_ref.shown());
-                let plans = (g.plans_total > 0).then_some((g.plans_done, g.plans_total));
+                let held = holder_of(view, g);
+                let (stage, plans) = match held.inference {
+                    Some(inf) => (
+                        disk_stage_label(inf),
+                        Some((inf.summary_count.min(inf.plan_count), inf.plan_count)),
+                    ),
+                    None => (
+                        g.stage.label().to_string(),
+                        (g.plans_total > 0).then_some((g.plans_done, g.plans_total)),
+                    ),
+                };
+                let badge = format!("[{stage} @{}]", held.short_ref.shown());
                 (g.id.clone(), g.name.shown().to_string(), badge, plans)
             })
             .collect()
@@ -4376,6 +4384,31 @@ fn worktree_only_phases<'a>(
         .collect()
 }
 
+/// The worktree a worktree-only phase is shown from.
+struct Holder<'a> {
+    /// Its `@ref`, untrusted.
+    short_ref: &'a Untrusted,
+    /// Its plans; `None` while no worktree has any.
+    inference: Option<&'a DiskInference>,
+}
+
+/// Of several worktrees holding `phase`, the one whose plans are read
+/// ([`AgentView::worktree_plans_for`]), so that the `@ref`, stage and counts shown belong
+/// to the plans listed; without plans, the one with the most advanced copy. `view` is that
+/// of the phase's own scope.
+fn holder_of<'a>(view: Option<&'a AgentView>, phase: &'a WorktreePhase) -> Holder<'a> {
+    match view.and_then(|v| v.worktree_plans_for(&phase.id)) {
+        Some(plans) => Holder {
+            short_ref: &plans.short_ref,
+            inference: Some(&plans.inference),
+        },
+        None => Holder {
+            short_ref: &phase.short_ref,
+            inference: None,
+        },
+    }
+}
+
 /// Where a row of the Phases tab comes from.
 #[derive(Debug, Clone, Copy)]
 enum PhaseSource<'a> {
@@ -4435,6 +4468,12 @@ impl<'a> PhaseRow<'a> {
             PhaseSource::Listed(_) => None,
             PhaseSource::Worktree(phase) => Some(phase),
         }
+    }
+
+    /// The `@ref` of a phase only a linked worktree holds ([`holder_of`]).
+    fn held_ref(&self) -> Option<&'a Untrusted> {
+        self.worktree_only()
+            .map(|phase| holder_of(self.view, phase).short_ref)
     }
 
     /// What the tab browses for this phase, and the worktree it came from
@@ -6623,12 +6662,12 @@ impl Screen for DetailScreen {
                 if current_view == DetailSubView::Pipeline {
                     let row = selected_row(&current_view, &self.alias, ctx);
                     let entry = listed_phases(ctx, &self.alias).get(row).copied();
-                    if let Some((entry, held)) = entry.and_then(|e| Some((e, e.worktree_only()?))) {
+                    if let Some((entry, held)) = entry.and_then(|e| Some((e, e.held_ref()?))) {
                         let said = format!(
                             "Phase {} is only on worktree @{}: merge it before you queue a \
                              command for it",
                             shown_phase(entry.owner, entry.number()),
-                            held.short_ref.shown()
+                            held.shown()
                         );
                         ctx.needs_redraw = true;
                         return ScreenAction::SetStatusMessage(said);
@@ -8183,7 +8222,7 @@ impl DetailScreen {
                 );
                 let crumb = vec![Span::styled(crumb, Style::default().fg(Color::DarkGray))];
                 let cols = area.width as usize;
-                let crumb = match entry.worktree_only() {
+                let crumb = match entry.held_ref() {
                     None => fit_spans(crumb, cols),
                     Some(held) => with_worktree_mark(crumb, held, cols),
                 };
@@ -8233,7 +8272,7 @@ impl DetailScreen {
                         label,
                     ],
                 };
-                ListItem::new(match entry.worktree_only() {
+                ListItem::new(match entry.held_ref() {
                     None => Line::from(spans),
                     Some(held) => with_worktree_mark(spans, held, row_cells),
                 })
@@ -8316,7 +8355,7 @@ impl DetailScreen {
         let inner = right_block.inner(right_area);
         frame.render_widget(right_block, right_area);
 
-        let held = entry.worktree_only();
+        let held = entry.worktree_only().zip(entry.held_ref());
         if inference.is_none() && held.is_none() {
             frame.render_widget(Paragraph::new("  No disk data"), inner);
             return;
@@ -8331,7 +8370,7 @@ impl DetailScreen {
             ),
             cols,
         )));
-        if let Some(held) = held {
+        if let Some((held, held_ref)) = held {
             // Without plans nothing of the phase was read, so the stage its file names
             // give stands in for the ladder.
             let stage = match inference {
@@ -8340,7 +8379,7 @@ impl DetailScreen {
             };
             let stage = Span::raw(stage);
             let only = vec![Span::raw("  only on worktree")];
-            let mut line = with_worktree_mark(only, held, cols.saturating_sub(stage.width()));
+            let mut line = with_worktree_mark(only, held_ref, cols.saturating_sub(stage.width()));
             line.spans.push(stage);
             head.push(line);
         }
@@ -9937,13 +9976,9 @@ fn workstream_prefix(entry: &PhaseRow<'_>) -> String {
 /// most `cols` cells and in the colour the Roadmap gives unmerged phases. The text is cut
 /// before the mark, so the mark shows in a narrow list too. A ref is as long as its
 /// branch name, so it is cut in turn where it would leave no room for the phase id.
-fn with_worktree_mark(
-    spans: Vec<Span<'static>>,
-    held: &WorktreePhase,
-    cols: usize,
-) -> Line<'static> {
+fn with_worktree_mark(spans: Vec<Span<'static>>, held: &Untrusted, cols: usize) -> Line<'static> {
     const TEXT_CELLS: usize = 12;
-    let mark = format!(" @{}", held.short_ref.shown());
+    let mark = format!(" @{}", held.shown());
     let mark = fit_cells(&mark, cols.saturating_sub(TEXT_CELLS));
     let mark = Span::styled(mark, Style::default().fg(Color::Cyan));
     let mut line = fit_spans(spans, cols - mark.width());
@@ -39938,6 +39973,10 @@ mod tests {
         ));
         held.key = "42".to_string();
         held.phase_dir = phase_dir.to_path_buf();
+        // The same worktree as the phase entry's.
+        held.worktree = std::path::PathBuf::from("/wt/lanes");
+        held.worktree_name = Untrusted::from_untrusted_source("lanes".to_string());
+        held.short_ref = Untrusted::from_untrusted_source("lanes".to_string());
         let view = AgentView {
             worktree_phases: vec![worktree_only_phase("42")],
             worktree_plans: vec![held],
@@ -40226,6 +40265,76 @@ mod tests {
         assert!(text.contains("> P42: Merged"), "{text}");
     }
 
+    /// Two worktrees hold the phase and the two scans pick different ones: what is shown
+    /// comes from the worktree whose plans are read.
+    #[test]
+    fn a_worktree_only_phase_names_the_worktree_its_plans_come_from() {
+        let held_by = |key: &str| {
+            let mut held = worktree_plans_entry(worktree_plans_inference());
+            held.key = key.to_string();
+            held.worktree_name = Untrusted::from_untrusted_source("lanes-b".to_string());
+            held.branch = Some(Untrusted::from_untrusted_source("phase-b".to_string()));
+            held.short_ref = Untrusted::from_untrusted_source("phase-b".to_string());
+            held
+        };
+        let holding = |id: &str| AgentView {
+            worktree_phases: vec![worktree_only_phase(id)],
+            worktree_plans: vec![held_by(id)],
+            ..AgentView::default()
+        };
+        let check = |screen: &DetailScreen, ctx: &AppContext, id: &str| {
+            let text = render_detail_to_text_at(screen, ctx, 160, 40);
+            assert!(text.contains("2w @phase-b"), "{text}");
+            assert!(text.contains("only on worktree @phase-b"), "{text}");
+            assert!(
+                text.contains("plans in worktree lanes-b (phase-b)"),
+                "{text}"
+            );
+            assert!(!text.contains("@lanes"), "{text}");
+            let model = roadmap_model_for(
+                &ctx.project_states[TEST_ALIAS],
+                None,
+                true,
+                ctx.agent_views.get(TEST_ALIAS),
+            );
+            let row = model.phases.iter().find(|f| f.id == id).expect("a ghost");
+            assert_eq!(row.badge.as_deref(), Some("[Executing 1/2 @phase-b]"));
+            assert_eq!(row.plans, Some((1, 2)));
+        };
+
+        // The project's own phase.
+        let mut ctx = worktree_only_ctx(std::path::Path::new("/wt/lanes/42"));
+        ctx.agent_views
+            .insert(TEST_ALIAS.to_string(), holding("42"));
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        check(&screen, &ctx, "42");
+        ctx.config.projects.insert(
+            TEST_ALIAS.to_string(),
+            crate::config::RegisteredProject {
+                path: std::path::PathBuf::from("/nowhere"),
+                added: "2026-12-27".to_string(),
+                driver_opt_in: None,
+                extra: Default::default(),
+            },
+        );
+        let ScreenAction::SetStatusMessage(said) =
+            press_for_action(&mut screen, &mut ctx, KeyCode::Char('e'))
+        else {
+            panic!("no refusal");
+        };
+        assert!(said.contains("only on worktree @phase-b:"), "{said}");
+
+        // A workstream's phase.
+        let (_td, screen, mut ctx) = sentriq_workstreams_detail(DetailSubView::Pipeline);
+        let view = view_with_workstreams(AgentView::default(), vec![(WS14, holding("29"))]);
+        ctx.agent_views.insert(TEST_ALIAS.to_string(), view);
+        let key = format!("{WS14}/29");
+        let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
+        cache.pipeline_key = Some(key.clone());
+        check(&screen, &ctx, "29");
+    }
+
     /// [`worktree_only_ctx`] with a phase 42 that has no plans yet, held by a branch
     /// `sample-tracker`, and selected.
     fn worktree_only_without_plans() -> (DetailScreen, AppContext) {
@@ -40361,6 +40470,7 @@ mod tests {
             view.worktree_phases[0].name = hostile("n");
             view.worktree_phases[0].short_ref = hostile("r");
             view.worktree_plans[0].key = crate::state_reader::phase_num::phase_key(&id);
+            view.worktree_plans[0].short_ref = hostile("r");
             if !with_plans {
                 view.worktree_plans.clear();
             }
