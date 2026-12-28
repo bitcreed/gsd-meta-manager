@@ -920,6 +920,8 @@ pub struct DetailScreen {
     /// (quick 260926-dyf, [inferred I-12]). A fresh offset per frame would
     /// scroll a clicked row out from under the pointer.
     phase_list_offset: Cell<usize>,
+    /// Whether the last frame drew the worktree scan line, whose spinner moves on its own.
+    scan_line_drawn: Cell<bool>,
     sessions_offset: Cell<usize>,
     agents_offset: Cell<usize>,
     /// First visible row of the Docs › Files list and of each Docs ›
@@ -1336,6 +1338,7 @@ impl DetailScreen {
             focus: DetailFocus::Content,
             regions: std::cell::RefCell::default(),
             phase_list_offset: Cell::new(0),
+            scan_line_drawn: Cell::new(false),
             sessions_offset: Cell::new(0),
             agents_offset: Cell::new(0),
             browser_list_offset: Cell::new(0),
@@ -1359,6 +1362,7 @@ impl DetailScreen {
     /// Record the frame's tab bar and content rects and clear the rest — the
     /// first write of every frame, on both render paths ([inferred I-17]).
     fn reset_regions(&self, tab_bar: Rect, content: Rect) {
+        self.scan_line_drawn.set(false);
         *self.regions.borrow_mut() = DetailRegions {
             tab_bar,
             sub_tab_strip: None,
@@ -5167,6 +5171,10 @@ impl Screen for DetailScreen {
         Some(&self.alias)
     }
 
+    fn animates(&self) -> bool {
+        self.scan_line_drawn.get()
+    }
+
     fn handle_key(
         &mut self,
         code: KeyCode,
@@ -8133,16 +8141,22 @@ impl DetailScreen {
         // one for has no row to select, so it is named by a dim placeholder line
         // under the phase rows instead.
         let has_row = |name: &str| entries.iter().any(|e| e.workstream_name() == Some(name));
-        let empty_workstreams: Vec<Line<'static>> = state
+        let empty_workstreams = state
             .workstreams
             .iter()
             .filter(|ws| ws.state.roadmap_entries().is_empty() && !has_row(&ws.name))
-            .map(empty_workstream_line)
-            .collect();
+            .map(empty_workstream_line);
+        // The scan line comes first, where the phases it announces will appear.
+        let scan_line = ctx.scan_line(alias);
+        let scans = scan_line.is_some();
+        let lines_below: Vec<Line<'static>> =
+            scan_line.into_iter().chain(empty_workstreams).collect();
         if entries.is_empty() {
             let block = Block::default().borders(Borders::ALL).title(" Phases ");
+            self.scan_line_drawn
+                .set(scans && block.inner(area).height > 1);
             let mut lines = vec![Line::from("  No phases found")];
-            lines.extend(empty_workstreams);
+            lines.extend(lines_below);
             let msg = Paragraph::new(lines).block(block);
             frame.render_widget(msg, area);
             return;
@@ -8244,16 +8258,16 @@ impl DetailScreen {
         // (quick 260926-dyf, [inferred I-12]).
         let mut list_state = ListState::default().with_offset(self.phase_list_offset.get());
         list_state.select(Some(selected));
-        let list_rect = if empty_workstreams.is_empty() {
+        let list_rect = if lines_below.is_empty() {
             frame.render_stateful_widget(list.block(list_block), left_area, &mut list_state);
             list_inner
         } else {
-            // The placeholder lines sit BELOW the list's own rect: outside the
+            // These lines sit BELOW the list's own rect: outside the
             // List widget and outside the recorded click region, so the
             // selection index and the mouse mapping address phases only. They
             // take at most all but one row, so the list always keeps a row.
             frame.render_widget(list_block, left_area);
-            let lines = u16::try_from(empty_workstreams.len())
+            let lines = u16::try_from(lines_below.len())
                 .unwrap_or(u16::MAX)
                 .min(list_inner.height.saturating_sub(1));
             let rows = u16::try_from(entries.len())
@@ -8267,7 +8281,8 @@ impl DetailScreen {
             .split(list_inner);
             frame.render_stateful_widget(list, parts[0], &mut list_state);
             let width = usize::from(parts[1].width);
-            let shown_lines: Vec<Line> = empty_workstreams
+            self.scan_line_drawn.set(scans && !parts[1].is_empty());
+            let shown_lines: Vec<Line> = lines_below
                 .into_iter()
                 .take(usize::from(lines))
                 .map(|line| fit_spans(line.spans, width))
@@ -42178,6 +42193,59 @@ mod tests {
         // A click on the list's first row still selects it.
         mouse_click(&mut screen, &mut ctx, list.rect.x + 3, list.rect.y);
         assert_eq!(selected(&ctx), 0);
+    }
+
+    /// Make a first scan of the shown project outstanding: it is registered, and a scan
+    /// could answer.
+    fn await_first_scan(ctx: &mut AppContext) {
+        let project = crate::ui::screens::tests::ctx_with_aliases(&[TEST_ALIAS]);
+        ctx.config.projects = project.config.projects;
+        ctx.event_tx = Some(tokio::sync::mpsc::unbounded_channel().0);
+    }
+
+    #[test]
+    fn scan_line_is_no_row_of_the_phases_list() {
+        const LINE: &str = "Waiting to scan worktrees \u{2026}";
+        let (_td, mut screen, mut ctx) =
+            sentriq_with_empty_workstream_detail(DetailSubView::Pipeline);
+        await_first_scan(&mut ctx);
+        let selected = |c: &AppContext| c.view_cache[TEST_ALIAS].pipeline_selected;
+        for _ in 0..40 {
+            press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        }
+        assert_eq!(selected(&ctx), 2 + 7 + 6 - 1);
+
+        let text = render_detail_to_text_at(&screen, &ctx, 160, 40);
+        let list = mouse_list(&screen);
+        assert_eq!(list.len, 2 + 7 + 6);
+        assert_eq!(usize::from(list.rect.height), list.len);
+        let below: Vec<&str> = text.lines().skip(list.rect.bottom().into()).collect();
+        assert!(below[0].contains(LINE), "{text}");
+        assert!(below[1].contains("ws v0.13.1 Store Listing"), "{text}");
+
+        press(&mut screen, &mut ctx, KeyCode::PageUp);
+        render_detail_to_text_at(&screen, &ctx, 160, 40);
+        mouse_click(&mut screen, &mut ctx, list.rect.x + 3, list.rect.bottom());
+        assert_eq!(selected(&ctx), 0, "a click on the scan line");
+
+        // The narrowest usual terminal has room for the whole line.
+        let text = render_detail_to_text_at(&screen, &ctx, 80, 24);
+        assert!(text.contains(LINE), "{text}");
+        assert!(screen.animates());
+
+        // A list of one row keeps its phase.
+        let text = render_detail_to_text_at(&screen, &ctx, 160, 6);
+        assert_eq!(mouse_list(&screen).rect.height, 1);
+        assert!(!text.contains(LINE), "{text}");
+        assert!(!screen.animates());
+
+        let state = crate::state_reader::ProjectState::default();
+        ctx.project_states.insert(TEST_ALIAS.to_string(), state);
+        let text = render_detail_to_text_at(&screen, &ctx, 160, 40);
+        let empty = line_with(&text, "No phases found");
+        let next = text.lines().nth(empty + 1).unwrap_or_default();
+        assert!(next.contains(LINE), "{text}");
+        assert!(screen.animates());
     }
 
     /// Everything the placeholder line shows is third-party text.

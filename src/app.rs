@@ -10,7 +10,7 @@ use crate::ui::screens::normal::NormalScreen;
 use crate::ui::screens::{AppContext, Screen, ScreenAction};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::widgets::TableState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -1143,7 +1143,7 @@ impl App {
             inbox_view: crate::ui::screens::inbox::InboxViewState::default(),
             settle_pending: Default::default(),
             agent_views: HashMap::new(),
-            agents_scan_in_flight: false,
+            agents_scans: Default::default(),
             sort_mode: crate::ui::screens::SortMode::default(),
             watcher: None,
             last_refresh: HashMap::new(),
@@ -2844,7 +2844,7 @@ impl App {
     /// At most one resolution runs at a time: `in_flight` is set with the
     /// spawn and cleared first in the handler, and `catch_unwind` makes the send
     /// unconditional, so a wedged tmux or herdr CLI delays the next result but
-    /// can never stack blocking threads (the `agents_scan_in_flight` pattern).
+    /// can never stack blocking threads (the `AgentsScans` pattern).
     pub fn dispatch_session_locations(&mut self) {
         if self.ctx.session_locations.in_flight {
             return;
@@ -3056,6 +3056,12 @@ impl App {
                     self.needs_redraw = true;
                 }
 
+                // The same for what the top screen's last frame drew: the worktree scan
+                // line. A screen without it is not repainted.
+                if self.screen_stack.last().is_some_and(|top| top.animates()) {
+                    self.needs_redraw = true;
+                }
+
                 // The trailing edge of the 500 ms re-parse dedup (WR-06): a write
                 // the dedup dropped is re-parsed on the first tick after its window.
                 self.flush_pending_reparses(std::time::Instant::now());
@@ -3098,18 +3104,16 @@ impl App {
                     // detached thread, because on a busy box it takes long enough
                     // that the runtime's wait for a blocking task would keep `q`
                     // from ending the process for many seconds (quick 261222-ih3).
-                    // The in-flight flag is set with the spawn and cleared by the
-                    // `AgentsScanned` handler, so a slow scan can never stack
-                    // up behind itself; the closure ALWAYS sends, an empty
-                    // result after a panic, so the flag cannot stick
-                    // (RESEARCH Pitfall 6).
+                    // At most one scan runs (see `AgentsScans`); the closure
+                    // ALWAYS sends, an empty result after a panic, so a scan
+                    // cannot stay running.
                     //
                     // The process probe rides this same task, once per poll
                     // (quick 260926-06g): it is built INSIDE the catch_unwind,
                     // so a panic while building it still yields the empty
                     // result and the send. Off Linux it answers "unknown" to
                     // everything and the scan is mtime-only.
-                    if !self.ctx.agents_scan_in_flight {
+                    if !self.ctx.agents_scans.is_running() {
                         if let Some(ref tx) = self.ctx.event_tx {
                             let tx: UnboundedSender<Action> = tx.clone();
                             let projects: Vec<(String, PathBuf)> = self
@@ -3119,7 +3123,8 @@ impl App {
                                 .iter()
                                 .map(|(alias, project)| (alias.clone(), project.path.clone()))
                                 .collect();
-                            self.ctx.agents_scan_in_flight = spawn_detached("agents", move || {
+                            let covered = projects.clone();
+                            let started = spawn_detached("agents", move || {
                                 let now = std::time::SystemTime::now();
                                 let per_project =
                                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3133,6 +3138,9 @@ impl App {
                                     .unwrap_or_default();
                                 let _ = tx.send(Action::AgentsScanned { per_project });
                             });
+                            if started {
+                                self.ctx.agents_scans.begin(covered);
+                            }
                         }
                     }
 
@@ -3452,19 +3460,32 @@ impl App {
             // already-parsed `ProjectState`, never at render time. `AgentView`
             // carries the scan instant, so a project with agents compares
             // unequal on every scan and redraws once per scan: that is what
-            // advances the age column. A fleet with no agents never redraws
-            // from this arm, because its map stays empty.
+            // advances the age column. A fleet with no agents redraws from this
+            // arm for a project's first result only, which takes the scan line
+            // away; after that its map stays empty.
             Action::AgentsScanned { per_project } => {
                 // First and unconditionally: whatever the payload holds, the
-                // scan that was in flight has ended (RESEARCH Pitfall 6).
-                self.ctx.agents_scan_in_flight = false;
+                // scan that was running has ended and has answered for every
+                // project it covered. One that got another path meanwhile was
+                // not covered: its answer is about the old folder.
+                let mut moved: HashSet<String> = HashSet::new();
+                for (alias, path) in self.ctx.agents_scans.finish() {
+                    if self.ctx.is_registered_at(&alias, &path) {
+                        if self.ctx.agents_scans.mark_answered(&alias) {
+                            self.needs_redraw = true;
+                        }
+                    } else {
+                        moved.insert(alias);
+                    }
+                }
 
                 let default_state = crate::state_reader::ProjectState::default();
                 let mut views: HashMap<String, crate::agents::waves::AgentView> = HashMap::new();
                 for (alias, agents) in per_project {
                     // Registered aliases only: a project unregistered while the
-                    // scan ran must not come back through its result.
-                    if !self.ctx.config.projects.contains_key(&alias) {
+                    // scan ran must not come back through its result, nor one
+                    // that points to another folder now.
+                    if moved.contains(&alias) || !self.ctx.config.projects.contains_key(&alias) {
                         continue;
                     }
                     // No entry for a project with nothing to show, so its
@@ -4202,6 +4223,10 @@ impl App {
             .retain_aliases(|alias| registered.contains_key(alias));
         self.ctx
             .change_tracker
+            .retain(|alias| registered.contains_key(alias));
+        // The backstop for `forget_project` here too.
+        self.ctx
+            .agents_scans
             .retain(|alias| registered.contains_key(alias));
     }
 
@@ -8181,6 +8206,7 @@ mod tests {
                 crate::state_reader::owner_items::OwnerDigest::default(),
             );
             app.ctx.owner_digest_failed.insert(alias.to_string());
+            app.ctx.agents_scans.mark_answered(alias);
             app.ctx.loads.pending.insert(alias.to_string());
             app.ctx.loads.failed.insert(alias.to_string());
             app.ctx.loads.unranked.insert(alias.to_string());
@@ -8238,7 +8264,8 @@ mod tests {
             // registry does not hold — the replacement is its prune, so an
             // unregistered alias cannot outlive the next scan (AGENT-05).
             agent_views: _,
-            agents_scan_in_flight: _,
+            // Holds alias-keyed marks: pruned, asserted below.
+            agents_scans,
 
             // Not alias-keyed at all: scalars, handles and single values.
             // `experimental` is the startup-resolved
@@ -8283,6 +8310,8 @@ mod tests {
         } = &app.ctx;
 
         assert!(!view_cache.contains_key(GONE), "view_cache leaked");
+        assert!(!agents_scans.has_answered(GONE), "agents_scans leaked");
+        assert!(agents_scans.has_answered(OBS_ALIAS));
         assert!(!last_refresh.contains_key(GONE), "last_refresh leaked");
         assert!(!archive_cache.has_alias(GONE), "archive_cache leaked");
         assert!(
@@ -9519,13 +9548,13 @@ mod tests {
             app.update(Action::Tick);
         }
         assert!(
-            !app.ctx.agents_scan_in_flight,
+            !app.ctx.agents_scans.is_running(),
             "no scan before the 20th tick: the scan has no timer of its own"
         );
         app.update(Action::Tick);
         assert!(
-            app.ctx.agents_scan_in_flight,
-            "the 20th tick sets the flag before the spawn"
+            app.ctx.agents_scans.is_running(),
+            "the 20th tick starts the scan"
         );
 
         let scan = next_agents_scan(&mut rx, std::time::Duration::from_secs(5))
@@ -9545,8 +9574,8 @@ mod tests {
 
         app.update(scan);
         assert!(
-            !app.ctx.agents_scan_in_flight,
-            "the handler clears the flag"
+            !app.ctx.agents_scans.is_running(),
+            "the handler ends the scan"
         );
         assert!(
             app.ctx.agent_views.is_empty(),
@@ -9558,7 +9587,7 @@ mod tests {
     async fn no_second_agents_scan_spawns_while_one_is_in_flight() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut app, mut rx) = obs_app(dir.path());
-        app.ctx.agents_scan_in_flight = true;
+        app.ctx.agents_scans.begin(Vec::new());
 
         for _ in 0..20 {
             app.update(Action::Tick);
@@ -9570,21 +9599,24 @@ mod tests {
                 .is_none(),
             "a scan already in flight must not be joined by a second one"
         );
-        assert!(app.ctx.agents_scan_in_flight, "only the handler clears it");
+        assert!(
+            app.ctx.agents_scans.is_running(),
+            "only the handler ends it"
+        );
     }
 
     #[test]
-    fn the_agents_scan_handler_clears_the_in_flight_flag_for_an_empty_result() {
+    fn the_agents_scan_handler_ends_the_scan_for_an_empty_result() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut app, _rx) = obs_app(dir.path());
-        app.ctx.agents_scan_in_flight = true;
+        app.ctx.agents_scans.begin(Vec::new());
 
         // What the blocking closure sends after a panic.
         app.update(Action::AgentsScanned {
             per_project: Vec::new(),
         });
 
-        assert!(!app.ctx.agents_scan_in_flight);
+        assert!(!app.ctx.agents_scans.is_running());
         assert!(app.ctx.agent_views.is_empty());
     }
 
@@ -9650,6 +9682,208 @@ mod tests {
 
         assert!(app.ctx.agent_views.is_empty());
         assert!(app.needs_redraw, "the row reverts, so the frame repaints");
+    }
+
+    // ── The worktree scan line ─────────────────────────────────────────
+
+    const WAITING: &str = "Waiting to scan worktrees \u{2026}";
+    const SCANNING: &str = "Scanning worktrees \u{2026}";
+
+    /// Give `alias` a roadmap of two phases and open it on `tab`, above whatever is open.
+    fn open_two_phases(app: &mut App, alias: &str, tab: DetailSubView) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let roadmap = "# Roadmap\n\n## Phases\n\n- [ ] **Phase 5: Beta** - a\n\
+                       - [ ] **Phase 6: Later** - b\n";
+        std::fs::write(dir.path().join("ROADMAP.md"), roadmap).expect("roadmap");
+        let state = crate::state_reader::parse_project_state(dir.path());
+        app.ctx.project_states.insert(alias.to_string(), state);
+        let screen = crate::ui::screens::detail::DetailScreen::opened_on(
+            alias.to_string(),
+            tab,
+            &mut app.ctx,
+        );
+        app.screen_stack.push(Box::new(screen));
+    }
+
+    /// The row right below the last phase of the Phases list.
+    fn row_below_the_phases(app: &App) -> String {
+        let drawn = render_top_screen(app);
+        let last = drawn.lines().position(|row| row.contains("P6: Later"));
+        let last = last.unwrap_or_else(|| panic!("no last phase:\n{drawn}"));
+        drawn.lines().nth(last + 1).unwrap_or_default().to_string()
+    }
+
+    fn has_scan_line(app: &App) -> bool {
+        let drawn = render_top_screen(app);
+        drawn.contains("to scan worktrees") || drawn.contains("Scanning ")
+    }
+
+    /// Whether the next tick asks for a redraw of the frame that is on screen now.
+    fn tick_redraws(app: &mut App) -> bool {
+        render_top_screen(app);
+        app.needs_redraw = false;
+        app.update(Action::Tick);
+        app.needs_redraw
+    }
+
+    fn twenty_ticks(app: &mut App) {
+        for _ in 0..20 {
+            app.update(Action::Tick);
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_line_shows_below_the_phases_until_the_first_result() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, mut rx) = obs_app(dir.path());
+        open_two_phases(&mut app, OBS_ALIAS, DetailSubView::Pipeline);
+        let row = row_below_the_phases(&app);
+        assert!(row.contains(WAITING), "{row:?}");
+
+        twenty_ticks(&mut app);
+        let answer = next_agents_scan(&mut rx, std::time::Duration::from_secs(60))
+            .await
+            .expect("the scan answers");
+        let row = row_below_the_phases(&app);
+        assert!(row.contains(SCANNING), "{row:?}");
+
+        app.needs_redraw = false;
+        app.update(answer);
+        assert!(app.needs_redraw, "the line has to leave the screen");
+        assert!(!has_scan_line(&app));
+        assert!(app.ctx.agent_views.is_empty(), "nothing to show, no view");
+
+        twenty_ticks(&mut app);
+        assert!(app.ctx.agents_scans.is_running(), "a rescan runs");
+        assert!(!has_scan_line(&app));
+    }
+
+    #[tokio::test]
+    async fn scan_line_goes_when_the_scan_panicked() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = obs_app(dir.path());
+        open_two_phases(&mut app, OBS_ALIAS, DetailSubView::Pipeline);
+        twenty_ticks(&mut app);
+        assert!(has_scan_line(&app));
+
+        app.needs_redraw = false;
+        app.update(Action::AgentsScanned {
+            per_project: Vec::new(),
+        });
+        assert!(app.needs_redraw);
+        assert!(!has_scan_line(&app));
+    }
+
+    #[tokio::test]
+    async fn scan_line_needs_an_event_sender() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = obs_app(dir.path());
+        open_two_phases(&mut app, OBS_ALIAS, DetailSubView::Pipeline);
+        assert!(has_scan_line(&app), "control arm: with a sender");
+
+        app.ctx.event_tx = None;
+        assert!(!has_scan_line(&app));
+        assert!(!tick_redraws(&mut app));
+    }
+
+    #[tokio::test]
+    async fn scan_line_comes_back_for_an_added_or_moved_project() {
+        const OTHER: &str = "other";
+        let dirs = [(); 3].map(|()| tempfile::tempdir().expect("temp dir"));
+        let [old, new, other] = dirs.each_ref().map(|dir| dir.path());
+        let (mut app, _rx) = obs_app(old);
+        let answer = |app: &mut App| {
+            app.update(Action::AgentsScanned {
+                per_project: Vec::new(),
+            });
+        };
+        // The line on the Phases tab of `alias`, whose state the adoption may have dropped.
+        let shows = |app: &mut App, alias: &str| {
+            open_two_phases(app, alias, DetailSubView::Pipeline);
+            let shows = has_scan_line(app);
+            app.screen_stack.pop();
+            shows
+        };
+        twenty_ticks(&mut app);
+        answer(&mut app);
+        assert!(!shows(&mut app, OBS_ALIAS));
+
+        // A new alias, and the same one removed and added again.
+        let without = app.ctx.config.clone();
+        let mut with = without.clone();
+        let entry = registered(other, "2026-01-01");
+        with.projects.insert(OTHER.to_string(), entry);
+        for _ in 0..2 {
+            app.ctx.adopt_config(with.clone());
+            assert!(shows(&mut app, OTHER));
+            assert!(!shows(&mut app, OBS_ALIAS), "it has had its answer");
+            twenty_ticks(&mut app);
+            answer(&mut app);
+            assert!(!shows(&mut app, OTHER));
+            app.ctx.adopt_config(without.clone());
+        }
+
+        // Another path, while a scan of the old one runs.
+        app.update(live_executor_scan(OBS_ALIAS));
+        assert!(app.ctx.agent_views.contains_key(OBS_ALIAS));
+        twenty_ticks(&mut app);
+        move_project_to(&mut app, new);
+        assert!(
+            !app.ctx.agent_views.contains_key(OBS_ALIAS),
+            "the old path's view goes at once"
+        );
+        open_two_phases(&mut app, OBS_ALIAS, DetailSubView::Pipeline);
+        assert!(row_below_the_phases(&app).contains(WAITING));
+        app.update(live_executor_scan(OBS_ALIAS));
+        assert!(row_below_the_phases(&app).contains(WAITING));
+        assert!(!app.ctx.agent_views.contains_key(OBS_ALIAS));
+
+        twenty_ticks(&mut app);
+        app.update(live_executor_scan(OBS_ALIAS));
+        assert!(!has_scan_line(&app));
+        assert!(app.ctx.agent_views.contains_key(OBS_ALIAS));
+    }
+
+    #[tokio::test]
+    async fn scan_line_repaints_on_the_tick_only_while_it_is_drawn() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = obs_app(dir.path());
+        assert!(!tick_redraws(&mut app), "the dashboard");
+
+        open_two_phases(&mut app, OBS_ALIAS, DetailSubView::Pipeline);
+        assert!(tick_redraws(&mut app), "the line is on screen");
+
+        let help = crate::ui::screens::help::HelpScreen::new();
+        app.screen_stack.push(Box::new(help));
+        assert!(!tick_redraws(&mut app), "the help is on top");
+        app.screen_stack.pop();
+
+        let tabs = &mut app.ctx.detail_sub_view_per_project;
+        tabs.insert(OBS_ALIAS.to_string(), DetailSubView::Backlog);
+        assert!(!tick_redraws(&mut app), "another tab");
+        let tabs = &mut app.ctx.detail_sub_view_per_project;
+        tabs.insert(OBS_ALIAS.to_string(), DetailSubView::Pipeline);
+        assert!(tick_redraws(&mut app));
+
+        // A focused Waves pane takes the whole tab of a narrow terminal.
+        let state = app.ctx.project_states.get_mut(OBS_ALIAS).expect("a state");
+        let inference = wave_state().phase_disk_statuses["13"].clone();
+        state.phase_disk_statuses.insert("5".to_string(), inference);
+        let narrow_tick = |app: &mut App| {
+            render_top_screen_at(app, 80, 24);
+            app.needs_redraw = false;
+            app.update(Action::Tick);
+            app.needs_redraw
+        };
+        assert!(narrow_tick(&mut app), "the list is beside the pane");
+        press(&mut app, KeyCode::Right);
+        assert!(!render_top_screen_at(&app, 80, 24).contains("P6: Later"));
+        assert!(!narrow_tick(&mut app), "no list, no line");
+        press(&mut app, KeyCode::Left);
+        assert!(narrow_tick(&mut app));
+
+        app.ctx.agents_scans.mark_answered(OBS_ALIAS);
+        assert!(!tick_redraws(&mut app), "the first result is in");
     }
 
     // ── Mouse (quick 260926-dyf) ────────────────────────────────────────
