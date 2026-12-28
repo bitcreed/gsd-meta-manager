@@ -3478,10 +3478,14 @@ impl App {
                     // workstream's own lists (quick 261023-05i): a scan entry
                     // exists only when one of them is non-empty, and the
                     // dashboard cell reads the project's view alone (I-5).
+                    // A phase only a worktree holds is something to show even
+                    // without plans or agents: on the Roadmap, on the Phases tab
+                    // and in the dashboard's Status cell.
                     if agents.rows.is_empty()
                         && agents.worktreeless.is_empty()
                         && agents.unmerged.is_empty()
                         && agents.worktree_plans.is_empty()
+                        && agents.worktree_phases.is_empty()
                         && agents.workstreams.is_empty()
                     {
                         continue;
@@ -3503,6 +3507,9 @@ impl App {
                         rows = views.values().map(|v| v.agents.len()).sum::<usize>(),
                         "agents scan applied",
                     );
+                    // The rows of the Phases tab come from the views: its
+                    // selection is held by phase before they change.
+                    crate::ui::screens::detail::hold_phase_selections(&mut self.ctx);
                     self.ctx.agent_views = views;
                     self.needs_redraw = true;
                 }
@@ -9309,6 +9316,179 @@ mod tests {
             before,
             "the dashboard row must be byte-identical"
         );
+    }
+
+    /// A scan whose only find is a phase a worktree holds without plans gives the alias a
+    /// view: the Roadmap, the Phases tab and the Status cell show it.
+    #[tokio::test]
+    async fn a_worktree_phase_only_scan_gets_a_view() {
+        use crate::agents::worktree_phases::{WorktreePhase, WorktreeStage};
+        use crate::text::Untrusted;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut app, _rx) = obs_app(dir.path());
+        app.ctx
+            .project_states
+            .insert(OBS_ALIAS.to_string(), wave_state());
+        let phase = WorktreePhase {
+            id: "42".to_string(),
+            name: Untrusted::from_untrusted_source("the-sample-record".into()),
+            stage: WorktreeStage::Context,
+            plans_done: 0,
+            plans_total: 0,
+            worktree: PathBuf::from("/nonexistent/period"),
+            short_ref: Untrusted::from_untrusted_source("sample-tracker".into()),
+            state: crate::agents::unmerged::UnmergedState::AwaitingMerge,
+        };
+        let agents = crate::agents::ProjectAgents {
+            worktree_phases: vec![phase.clone()],
+            scanned_at: Some(std::time::SystemTime::UNIX_EPOCH),
+            ..Default::default()
+        };
+        app.update(Action::AgentsScanned {
+            per_project: vec![(OBS_ALIAS.to_string(), agents)],
+        });
+        app.ctx.recompute_filtered_aliases();
+
+        let view = app.ctx.agent_views.get(OBS_ALIAS);
+        let view = view.expect("a worktree-only phase alone must give the alias a view");
+        assert_eq!(view.worktree_phases, vec![phase]);
+        let screen = render_top_screen(&app);
+        assert!(screen.contains("1 wt phase"), "{screen}");
+    }
+
+    /// Main's roadmap stops at phase 41 and a linked worktree holds phase 42 with four
+    /// plans and four summaries: from the scan's own detectors to the drawn screen, Enter
+    /// on the Roadmap opens phase 42 on the Phases tab with all four plans.
+    #[tokio::test]
+    async fn enter_on_a_worktree_only_phase_lists_its_plans() {
+        use crate::agents::{worktree_phases, worktree_plans, worktrees, ProjectAgents};
+        use crate::text::Untrusted;
+
+        let main = tempfile::tempdir().expect("main");
+        let planning = main.path().join(".planning");
+        std::fs::create_dir_all(planning.join("phases")).expect("main phases");
+        let roadmap = "# Roadmap\n\n## Phases\n\n- [x] **Phase 40: One** - a\n\
+                       - [ ] **Phase 41: Two** - b\n";
+        std::fs::write(planning.join("ROADMAP.md"), roadmap).expect("roadmap");
+        let holder = tempfile::tempdir().expect("holder");
+        let phase_dir = holder.path().join(".planning/phases/42-the-sample-record");
+        std::fs::create_dir_all(&phase_dir).expect("holder phase");
+        for n in 1..=4 {
+            let plan = format!("---\nwave: {n}\n---\n\n<objective>\nStep {n}\n</objective>\n");
+            std::fs::write(phase_dir.join(format!("42-0{n}-PLAN.md")), plan).expect("plan");
+            let summary = phase_dir.join(format!("42-0{n}-SUMMARY.md"));
+            std::fs::write(summary, "---\nstatus: complete\n---\n").expect("summary");
+        }
+        let core = worktrees::CoreScan {
+            main_worktree: Some(main.path().to_path_buf()),
+            base_sha: None,
+            worktrees: vec![worktrees::CoreWorktree {
+                path: holder.path().to_path_buf(),
+                branch: Some(Untrusted::from_untrusted_source("sample-tracker".into())),
+                locked: None,
+                prunable: false,
+                agent_pattern: false,
+                agent_id: None,
+                branch_plan: None,
+                ledger_plans: Vec::new(),
+            }],
+            project_rel: PathBuf::new(),
+        };
+        let agents = ProjectAgents {
+            worktree_phases: worktree_phases::detect(&core, &[], main.path()),
+            worktree_plans: worktree_plans::detect(&core, main.path()),
+            scanned_at: Some(std::time::SystemTime::UNIX_EPOCH),
+            ..Default::default()
+        };
+
+        let (mut app, _rx) = obs_app(main.path());
+        let before = crate::state_reader::parse_project_state(&planning);
+        let state = before.clone();
+        app.ctx.project_states.insert(OBS_ALIAS.to_string(), state);
+        let screen = crate::ui::screens::detail::DetailScreen::opened_on(
+            OBS_ALIAS.to_string(),
+            DetailSubView::RoadmapViz,
+            &mut app.ctx,
+        );
+        app.screen_stack.push(Box::new(screen));
+        app.update(Action::AgentsScanned {
+            per_project: vec![(OBS_ALIAS.to_string(), agents)],
+        });
+        press(&mut app, KeyCode::Char('G'));
+        press(&mut app, KeyCode::Enter);
+
+        let drawn = render_top_screen_at(&app, 140, 40);
+        assert!(drawn.contains("Phase 42: the-sample-record"), "{drawn}");
+        let row = drawn.lines().find(|line| line.contains("> P42:"));
+        let row = row.unwrap_or_else(|| panic!("no selected row:\n{drawn}"));
+        assert!(row.contains("@sample-tracker"), "{drawn}");
+        assert!(
+            drawn.contains("only on worktree @sample-tracker"),
+            "{drawn}"
+        );
+        for plan in ["42-01", "42-02", "42-03", "42-04"] {
+            assert!(drawn.contains(plan), "{plan} is missing:\n{drawn}");
+        }
+        assert_eq!(app.ctx.project_states[OBS_ALIAS], before);
+    }
+
+    /// The first row is selected before any key is pressed. A scan that puts another phase
+    /// above it leaves the selection where it was.
+    #[tokio::test]
+    async fn a_scan_that_adds_a_row_keeps_an_untouched_selection() {
+        use crate::agents::worktree_phases::{WorktreePhase, WorktreeStage};
+        use crate::state_reader::{parse_project_state, workstreams::WorkstreamState};
+        use crate::text::Untrusted;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let roadmap = "# Roadmap\n\n## Phases\n\n- [ ] **Phase 5: Beta** - a\n\
+                       - [ ] **Phase 6: Later** - b\n";
+        std::fs::write(dir.path().join("ROADMAP.md"), roadmap).expect("roadmap");
+        let (mut app, _rx) = obs_app(dir.path());
+        let state = crate::state_reader::ProjectState {
+            workstreams: vec![WorkstreamState {
+                name: "v2".to_string(),
+                state: parse_project_state(dir.path()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        app.ctx.project_states.insert(OBS_ALIAS.to_string(), state);
+        let screen = crate::ui::screens::detail::DetailScreen::opened_on(
+            OBS_ALIAS.to_string(),
+            DetailSubView::Pipeline,
+            &mut app.ctx,
+        );
+        app.screen_stack.push(Box::new(screen));
+        let selected = |app: &App| {
+            let drawn = render_top_screen(app);
+            let row = drawn.lines().find(|line| line.contains("> "));
+            row.unwrap_or_else(|| panic!("no selected row:\n{drawn}"))
+                .to_string()
+        };
+        assert!(selected(&app).contains("P5: Beta"));
+
+        let agents = crate::agents::ProjectAgents {
+            worktree_phases: vec![WorktreePhase {
+                id: "42".to_string(),
+                name: Untrusted::from_untrusted_source("new-work".into()),
+                stage: WorktreeStage::Context,
+                plans_done: 0,
+                plans_total: 0,
+                worktree: PathBuf::from("/nonexistent/lanes"),
+                short_ref: Untrusted::from_untrusted_source("lanes".into()),
+                state: crate::agents::unmerged::UnmergedState::AwaitingMerge,
+            }],
+            scanned_at: Some(std::time::SystemTime::UNIX_EPOCH),
+            ..Default::default()
+        };
+        app.update(Action::AgentsScanned {
+            per_project: vec![(OBS_ALIAS.to_string(), agents)],
+        });
+        let drawn = render_top_screen(&app);
+        assert!(drawn.contains("P42: new-work"), "{drawn}");
+        assert!(selected(&app).contains("P5: Beta"), "{drawn}");
     }
 
     /// Wait up to five seconds for an `AgentsScanned`, draining every other
