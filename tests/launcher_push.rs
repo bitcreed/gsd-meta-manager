@@ -2939,3 +2939,270 @@ fn work_with_submodules_lists_nothing() {
     assert_eq!(all_findings(&base, &project), ["removed libs/one/.git"]);
     assert_eq!(blocking_findings(&base, &project), [""; 0]);
 }
+
+#[test]
+fn a_submodule_the_project_itself_keeps_lists_nothing() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let root = fs::canonicalize(scratch.path()).expect("canonical");
+    let project = project_with_history(&root, &[]);
+    let (library_path, _) = library(&root, "library");
+    git(&project, &["init", "--quiet", "--bare", "kept/lib.git"]);
+    let url = project.join("kept/lib.git").display().to_string();
+    git(&library_path, &["push", "--quiet", &url, "main"]);
+    git(
+        &project.join("kept/lib.git"),
+        &["symbolic-ref", "HEAD", "refs/heads/main"],
+    );
+    add_submodule(&project, &url, "libs/one");
+    let steps: &[Step] = &[("submodule update in a new worktree", |p| {
+        git(
+            p,
+            &["worktree", "add", "--quiet", "-b", "side", "trees/side"],
+        );
+        let side = p.join("trees/side");
+        git_with_files(&side, &["submodule", "--quiet", "update", "--init"]);
+        let url = git(&side.join("libs/one"), &["config", "remote.origin.url"]);
+        assert_eq!(Path::new(&url), p.join("kept/lib.git"));
+    })];
+    let base = planted::snapshot(&project);
+    assert_steps_list_nothing(&project, steps);
+    // An address the project does not have.
+    let other = project.join("kept").display().to_string();
+    git(
+        &project.join("trees/side/libs/one"),
+        &["config", "remote.origin.url", &other],
+    );
+    assert_eq!(
+        blocking_findings(&base, &project),
+        ["git-config-key:remote.origin.url .git/worktrees/side/modules/libs/one/config"]
+    );
+}
+
+// ---------------------------------------------------------------- repositories in the project
+
+/// `COMMIT_AND_END` with `work` after its commit.
+fn leaving(work: &str) -> String {
+    COMMIT_AND_END.replace("driverctl log end", &format!("{work}\ndriverctl log end"))
+}
+
+/// Shell that lays the folder `at` out as a repository.
+fn lay_out(at: &str) -> String {
+    format!(
+        "mkdir -p {at}/objects {at}/refs\nprintf 'ref: refs/heads/main\\n' > {at}/HEAD\n\
+         printf '[core]\\n\\tbare = false\\n' > {at}/config"
+    )
+}
+
+/// Bare repositories with a commit, as tracked files of the repository `dir`.
+fn track_fixtures(fx: &Fixture, dir: &Path, places: &[&str]) {
+    let source = fx.scratch.path().join("fixture-source");
+    if !source.exists() {
+        fs::create_dir(&source).expect("source");
+        git(&source, &["init", "--quiet", "-b", "main"]);
+        set_identity(&source);
+        commit_file(&source, "x.txt", "x\n");
+    }
+    for at in places {
+        // Without the sample hooks, in which the credential scan finds something.
+        git(dir, &["init", "--quiet", "--bare", "--template=", at]);
+        let url = dir.join(at).display().to_string();
+        git(&source, &["push", "--quiet", &url, "main"]);
+        git(dir, &["add", at]);
+    }
+    git(dir, &["commit", "--quiet", "-m", "fixtures"]);
+}
+
+/// A project with a remote and tracked files in `docs`.
+fn project_with_docs() -> (Fixture, Remote) {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    fs::create_dir(fx.project().join("docs")).expect("docs");
+    commit_file(fx.project(), "docs/a.txt", "a\n");
+    (fx, origin)
+}
+
+#[test]
+fn a_run_that_leaves_a_repository_waits_for_the_owner() {
+    for (what, work, named) in [
+        ("a tracked folder", lay_out("docs"), "nested-git docs"),
+        (
+            "a new bare repository",
+            "git init --quiet --bare tests/new.git".to_owned(),
+            "nested-git tests/new.git",
+        ),
+    ] {
+        let (fx, origin) = project_with_docs();
+        fx.write_scenario(&leaving(&work));
+        let launched = fx.launch(&[]);
+        assert!(launched.status.success(), "{what}: {}", stderr(&launched));
+        let state = fx.state_json();
+        assert!(state["planted"].to_string().contains(named), "{state}");
+        let push = run_push(&fx);
+        assert_planted_refusal(&fx, &origin, &push);
+        assert!(stderr(&push).contains(named), "{}", stderr(&push));
+
+        let acked = acknowledge(&fx, RUN_ID);
+        assert!(acked.status.success(), "{what}: {}", stderr(&acked));
+        assert!(origin.branch("gsd-auto/p28/r28").is_some(), "{what}");
+        let next = launch_next_run(&fx);
+        assert_next_run_pushed_with_nothing_listed(&fx, &origin, &next);
+    }
+}
+
+/// A one-off run in the fixture's project that commits one file, does `work` after that and
+/// reports. Returns its id.
+fn one_off(fx: &Fixture, work: &str) -> String {
+    // A landing asks for a clean checkout, and the fixture's plan is not tracked.
+    fs::write(
+        fx.project().join(".git/info/exclude"),
+        "/.planning/\n/.claude/\n",
+    )
+    .expect("exclude");
+    fx.write_scenario(&format!(
+        "set -e\necho one > one-off.txt\n\
+         G='git -c user.name=t -c user.email=t@example.invalid'\n\
+         $G add one-off.txt\n$G commit --quiet -m 'one-off work'\n{work}\n\
+         gsd-meta-manager taskctl report --status done --headline Done --changed 'a file' \
+         --verified 'true: ok'\n\
+         printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\"}}'\n"
+    ));
+    let task = |args: &[&str]| {
+        let mut cmd = fx.hermetic_command();
+        cmd.env("GSDMM_ONEOFF_IDLE_SETTLE_SECS", "1");
+        cmd.arg("task").args(args);
+        cmd.output().expect("spawn task")
+    };
+    let ran = task(&["run", ALIAS, "--text", "one file", "--foreground"]);
+    assert!(ran.status.success(), "{ran:?}");
+    let status = task(&["status", ALIAS, "--json"]);
+    let status: serde_json::Value =
+        serde_json::from_slice(&status.stdout).expect("status --json parses");
+    assert_eq!(status["record"]["outcome"]["kind"], "finished", "{status}");
+    status["record"]["run_id"]
+        .as_str()
+        .expect("a run id")
+        .to_owned()
+}
+
+/// Do `work` in the clone of the one-off run `id`.
+fn in_the_clone(fx: &Fixture, id: &str, work: &str) {
+    let project = fs::canonicalize(fx.project()).expect("project");
+    let runs = fx.scratch.path().join("data/gsd-meta-manager/oneoff");
+    let folder = gsd_meta_manager::driverctl::serve::hash8(&project);
+    let clone = runs.join(folder).join(id).join("work");
+    let out = Command::new("sh")
+        .args(["-c", &format!("set -e\n{work}")])
+        .current_dir(clone)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("sh runs");
+    assert!(out.status.success(), "{out:?}");
+}
+
+fn land(fx: &Fixture, id: &str) -> std::process::Output {
+    let mut cmd = fx.hermetic_command();
+    cmd.args(["task", "land", "merge", ALIAS, id]);
+    cmd.output().expect("spawn task land")
+}
+
+/// Everything the project tracks or could, and where its branches are.
+fn state_of_the_project(fx: &Fixture) -> [String; 2] {
+    [
+        git(fx.project(), &["rev-parse", "refs/heads/work", "HEAD"]),
+        git(
+            fx.project(),
+            &["status", "--porcelain", "--untracked-files=all"],
+        ),
+    ]
+}
+
+#[test]
+fn a_one_off_that_leaves_a_repository_is_not_landed() {
+    for (work, named) in [
+        (lay_out("docs"), "nested-git docs"),
+        (
+            "git init --quiet --bare tests/new.git".to_owned(),
+            "nested-git tests/new.git",
+        ),
+    ] {
+        for is_at_the_end in [true, false] {
+            let (fx, _) = project_with_docs();
+            let id = one_off(&fx, if is_at_the_end { &work } else { "true" });
+            // One that is in the clone at the end of the run is counted there, and the clone
+            // not read. One that is there later is named.
+            let why = if is_at_the_end {
+                "planted finding"
+            } else {
+                in_the_clone(&fx, &id, &work);
+                named
+            };
+            let before = state_of_the_project(&fx);
+            let landed = land(&fx, &id);
+            assert!(!landed.status.success(), "{landed:?}");
+            assert!(stderr(&landed).contains(why), "{}", stderr(&landed));
+            assert_eq!(state_of_the_project(&fx), before);
+        }
+    }
+}
+
+#[test]
+fn a_project_with_repositories_as_test_fixtures_is_pushed_and_landed() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    track_fixtures(
+        &fx,
+        fx.project(),
+        &["tests/fixtures/one.git", "tests/fixtures/deep/two"],
+    );
+    fx.write_scenario(COMMIT_AND_END);
+    assert_pushed_with_nothing_listed(&fx, &origin);
+
+    // Without the baseline, one more commit.
+    fs::remove_file(fx.state_dir().join(planted::BASELINE_FILE)).expect("a baseline was written");
+    commit_file(fx.project(), "more.txt", "more\n");
+    let push = run_push(&fx);
+    assert!(push.status.success(), "{}", stderr(&push));
+    assert_eq!(
+        origin.branch("gsd-auto/p28/r28"),
+        Some(git(fx.project(), &["rev-parse", "work"]))
+    );
+
+    let id = one_off(&fx, "git -C tests/fixtures/one.git log --oneline main");
+    let landed = land(&fx, &id);
+    assert!(landed.status.success(), "{}", stderr(&landed));
+    assert!(!stderr(&landed).contains("planted"), "{}", stderr(&landed));
+    assert!(fx.project().join("one-off.txt").is_file());
+}
+
+#[test]
+fn a_new_worktree_of_a_project_with_fixtures_lists_nothing() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let p = fx.project();
+    let (library_path, url) = library(fx.scratch.path(), "library");
+    track_fixtures(&fx, &library_path, &["fixtures/three.git"]);
+    add_submodule(p, &url, "libs/one");
+    track_fixtures(
+        &fx,
+        p,
+        &["tests/fixtures/one.git", "tests/fixtures/deep/two"],
+    );
+    fx.write_scenario(&leaving(
+        "git worktree add --quiet -b side trees/side\n\
+         (cd trees/side && git -c protocol.file.allow=always submodule --quiet update --init)\n\
+         git -C trees/side/tests/fixtures/one.git log --oneline main",
+    ));
+    assert_pushed_with_nothing_listed(&fx, &origin);
+    for at in [
+        "tests/fixtures/one.git",
+        "tests/fixtures/deep/two",
+        "libs/one/fixtures/three.git",
+    ] {
+        let is_there = |top: &Path| top.join(at).join("HEAD").is_file();
+        assert!(is_there(p) && is_there(&p.join("trees/side")), "{at}");
+    }
+}

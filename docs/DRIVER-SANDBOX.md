@@ -195,31 +195,49 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
 
 **After every launch**, the launcher compares the checkout with what it recorded before the launch.
 
-- **Git directories, in full:** the project's own, and those of its linked worktrees, of nested
-  repositories and of submodules at any depth, whether they were cloned before the run or during it.
-  Everything new or changed there is a finding unless it is **plain data**: what git, git-lfs, GSD and
+- **Git directories, in full:** the project's own, those of its linked worktrees and submodules, and
+  every other folder in the project that git would take for a repository, whatever its name and at any
+  depth: a nested repository, a bare one, or one kept as a test fixture. They are all judged by one
+  rule. Everything new or changed there is a finding unless it is **plain data**: what git, git-lfs, GSD and
   Claude Code write in the course of ordinary work, each at its own place, a regular file or folder of
   the expected type, and with content that fits. Examples are objects, refs, logs, the index, `HEAD`,
-  `packed-refs`, `FETCH_HEAD`, lock and temporary files, git-lfs's objects and GSD's notes. A `config`,
-  a hook, a pointer that leads out of the repository it belongs to, a link, an entry that cannot be
-  read and any name the launcher does not know are findings. A link is compared by its target. A git
-  config that is a link is compared by its content as well, with everything that includes.
+  `packed-refs`, `FETCH_HEAD`, lock and temporary files, git-lfs's objects and GSD's notes. The files
+  git-lfs keeps for a while may have any name, but not an execute bit. A `config`, a hook, a pointer
+  that leads out of the repository it belongs to, a link, an entry that cannot be read and any name the
+  launcher does not know are findings. A link is compared by its target. A git config that is a link is
+  compared by its content as well, with everything that includes.
 - **A new submodule or worktree:** the `config` git writes for a submodule, and the `config.worktree` of
   a linked worktree, stop the push only for a key that is not known to be harmless, or when the file
   cannot be read in full. `core.worktree` is accepted only when it names the submodule's own folder in
   the project, reached without links.
-- **The rest of the checkout:** new or changed nested `.git` entries, a folder that can no longer be
-  listed, a project folder that has become laid out as a repository itself, and the files named above
-  that lie outside the git directories. Changed files in a folder that `core.hooksPath` names inside
-  the project are listed and do not stop the push, because such hooks are often tracked files.
+  The remotes and branches in such a config may name a server or a path outside the project. An address
+  that leads into the project, or that cannot be resolved, is a finding, unless the project's own
+  `.git/config` has the same one as the address of a submodule.
+- **The rest of the checkout:** new repositories, new or changed nested `.git` entries, a folder that can
+  no longer be listed, and the files named above that lie outside the git directories. When the
+  project's own folder is laid out as a repository, its entries that belong to one are compared like
+  those of any other; the rest of it is the project's own files. Changed files in a folder that
+  `core.hooksPath` names inside the project are listed and do not stop the push, because such hooks are
+  often tracked files.
 - **Keys that run programs:** every git config that is new or changed is searched for keys that execute
   programs (`fsmonitor`, `hooksPath`, `sshCommand`, `pager`, `editor`, `alias`, `filter.`, `textconv`,
   `credential`, `include` and the like).
 
 The comparison reads files only and never runs git. Findings are recorded on the run as `planted`,
 logged, and shown on the Driver tab as `PLANTED <n>` in the warning style. What is only gone is listed,
-but does not stop the push. Without earlier records to compare with, every config is searched, and a
-pointer that leaves the project's own git directory is a finding.
+but does not stop the push.
+
+**Repositories that belong to the project** list nothing. How the launcher knows them:
+
+- One that was there at launch has the same entries as before the launch. Test fixtures that are bare
+  repositories, for example, stay quiet until something in them changes that is not plain data.
+- One that git checked out in a new linked worktree of the project, because the project tracks its files,
+  has the same entries as the one at the same place of the project's folder before the launch, and no key
+  that runs a program. One with anything else in it is new.
+- Without earlier records to compare with, its age is unknown and is not asked for. Every config is
+  searched for keys that run programs, and a pointer that leads out of the repository it belongs to is
+  a finding, as for the project's own git directory. An ordinary config has no such key. Where a
+  record does not cover a folder, that folder is judged in this way as well.
 
 **The comparison holds across runs.** What a run left in a git directory stays a finding for the runs
 after it, so their pushes wait for it as well, also when the launcher of that run was killed before it
@@ -293,11 +311,12 @@ plain-data keys of the project's configuration. Two things follow:
 - Nothing is fetched. In a partial clone, a commit whose objects are not there is an error in the Git
   tab. `git show <commit>` in a shell fetches them.
 
-**Large checkouts.** The walk of the checkout visits at most 1,000,000 directory entries, and the walk of
-its git directories has a budget of its own of the same size. What exceeds one of them is scanned only
-in part. That is reported as `scan-truncated` and parks
-the push when the same walk was complete at launch (the agent made the checkout that large). When that
-walk was already incomplete at launch, the finding is `scan-incomplete`: it is listed, but it does
+**Large checkouts.** Three walks look at the project: one at its git directories, one at the checkout, and
+one at build and dependency folders (`target`, `node_modules`, `.venv`, `venv`, `__pycache__`) with
+whatever repositories are in them. Each visits at most 1,000,000 directory entries. Build and dependency
+folders come last, so a large one never shortens the other two walks. What exceeds a limit is scanned
+only in part. That is reported as `scan-truncated` and parks the push when the same walk was complete at
+launch (the agent made the checkout that large). When that walk was already incomplete at launch, the finding is `scan-incomplete`: it is listed, but it does
 not block the push, because every push of such a project would otherwise need `--ack-planted` and
 the flag would become routine. A plant in the unvisited part of such a checkout is not detected.
 
@@ -331,9 +350,9 @@ keep the driver usable on arbitrary projects. Each is its own entry.
   accepted loss, not a bug.
 - **Worktree-pointer and nested-repo planting is detected but not prevented.** A ro-bind cannot
   close this class: the agent legitimately creates worktrees and nested repositories. The guard
-  flags them after the run and push refuses on git-relevant ones. Nested repositories under
-  skipped build directories (`target`, `node_modules`, `.venv`, `venv`, `__pycache__`) are not
-  scanned.
+  flags them after the run and push refuses on git-relevant ones. That includes repositories in
+  build and dependency folders. Only what a walk does not reach within its limit is not scanned, and
+  the guard says when that happens.
 - **The credential scan has limits.** An object over 1 MiB, a binary one and whatever comes after the
   64 MiB budget are not read. The push goes on and says how much was left out. The first push of a
   long history to an empty remote is the usual case for the budget.
