@@ -6,10 +6,10 @@ current_phase: 39
 current_phase_name: Check actions through GSD
 status: verifying
 stopped_at: v2.7.1 released (release commit + annotated tag v2.7.1, pushed; tag push publishes to crates.io) — Fast startup and responsive UI, interim release inside the Owner Inbox milestone (v2.8.0); Phase 39 ready to verify
-last_updated: "2026-12-28T01:18:11.382Z"
+last_updated: "2026-12-28T01:25:27.187Z"
 last_activity: 2026-12-22
 last_activity_desc: v2.7.1 released — Fast startup and responsive UI (staged loading, non-blocking UI thread, no self-triggered reloads); interim release inside the Owner Inbox milestone (v2.8.0); position stays Phase 39 (verifying)
-state_head: c86f5ea736e8689c2ce7fa9a45da34603b2f3c8f
+state_head: 72968369dfdd7b8d4dc11a660b42b719b194bea1
 progress:
   total_phases: 7
   completed_phases: 1
@@ -278,6 +278,7 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261227-o2m | review findings round 3, set 7b: a kept one-off clone always has a way to be discarded, and the proof counts the refs of every worktree | 2026-12-28 | e1dcf48b | .planning/quick/261227-o2m-review-findings-round-3-set-7b-a-kept-one-off-clone-always-h |
 | 261227-qrx | Bug: a phase that exists only on a linked worktree (not in main's ROADMAP) must open in the Phases tab with its waves and plans, with selection staying stable when ghost rows come and go, and the AgentsScanned gate keeping a view that has only worktree phases | 2026-12-27 | e455fa7d | .planning/quick/261227-qrx-bug-a-phase-that-exists-only-on-a-linked-worktree-not-in-mai |
 | 261227-qry | Feature: a dim animated 'Scanning worktrees' line below the phase entries on the Roadmap and Phases lists while the project's first worktree scan result is outstanding | 2026-12-27 | 1bc636ac | .planning/quick/261227-qry-feature-a-dim-animated-scanning-worktrees-line-below-the-pha |
+| 3 | Worktree-only phase shows the @ref, stage and counts of the worktree its plans come from | 2026-12-27 | 72968369 | — |
 
 ## Deferred Items
 
