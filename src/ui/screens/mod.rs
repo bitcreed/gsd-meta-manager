@@ -30,6 +30,7 @@ pub mod session_open;
 pub mod settle_pending;
 pub mod settle_popup;
 mod text_prompt;
+pub mod worktree_scan;
 
 /// The render-surface census and its behavioural probe (CR-01).
 ///
@@ -370,6 +371,11 @@ pub trait Screen: RenderAdjudicated {
     ///
     /// Only then does the answer close it and go on with the run.
     fn waits_for_new_run(&self, _alias: &str, _slug: &str) -> bool {
+        false
+    }
+    /// Whether the last frame drew something that moves on its own, so that each tick has
+    /// to draw again.
+    fn animates(&self) -> bool {
         false
     }
     /// One mouse input, already filtered and double-click-classified by `App`
@@ -1579,16 +1585,8 @@ pub struct AppContext {
     ///   [`AgentView::summary_forms`](crate::agents::waves::AgentView::summary_forms)
     ///   and the view's fields only.
     pub agent_views: HashMap<String, crate::agents::waves::AgentView>,
-    /// Whether an agents scan is running in the background (RESEARCH
-    /// Pitfall 6).
-    ///
-    /// Set on the `Action::Tick` path **with** the start of its thread, and
-    /// cleared — first thing, unconditionally — by the `AgentsScanned`
-    /// handler. While it is set no second scan is spawned, so a slow scan (a
-    /// cold page cache, a fleet of worktrees) can never stack up behind
-    /// itself. The blocking closure always sends a result, an empty one after
-    /// a panic, so the flag cannot stick.
-    pub agents_scan_in_flight: bool,
+    /// The running agents scan, and the projects that had a first result.
+    pub agents_scans: worktree_scan::AgentsScans,
     /// How the dashboard orders its rows (D-25, OBS-07).
     ///
     /// [`SortMode::Alphabetical`] is the default and that is load-bearing — see
@@ -2456,6 +2454,9 @@ impl AppContext {
         // The handler refuses a first fill for an alias that already holds a digest.
         self.owner_digests.remove(alias);
         self.owner_digest_failed.remove(alias);
+        // Another path has its own worktrees: neither the old ones nor their answer count.
+        self.agents_scans.forget(alias);
+        self.agent_views.remove(alias);
 
         // `App::prune_driver_maps` is the backstop for a removal that does not come
         // through here. It never fires for an alias that got another path, because that
@@ -3120,7 +3121,7 @@ mod tests {
             inbox_view: inbox::InboxViewState::default(),
             settle_pending: Default::default(),
             agent_views: HashMap::new(),
-            agents_scan_in_flight: false,
+            agents_scans: Default::default(),
             sort_mode: SortMode::default(),
             watcher: None,
             last_refresh: HashMap::new(),
