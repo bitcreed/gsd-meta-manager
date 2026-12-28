@@ -211,7 +211,8 @@ expanded along with the next one; later waves show as header rows.
 a phase not started yet (`not started`, every wave open), a completed phase
 (one merged row), plans with no `wave:` metadata (a flat
 `Plans (no wave metadata)` list) and no plans at all
-(`No plans yet — /gsd-plan-phase N`). Below 100 columns, focusing the pane
+(`No plans yet — /gsd-plan-phase N`; a phase that only a worktree holds names
+that worktree instead of a command). Below 100 columns, focusing the pane
 widens it to the full width under a one-line breadcrumb.
 
 ### What the counts mean
@@ -230,6 +231,11 @@ widens it to the full width under a one-line breadcrumb.
   than an hour newer than the handoff's `timestamp` (the file's mtime when it has
   none); when every handoff is stale the detail view shows a dimmed "Stale
   HANDOFF ignored" hint instead of a pause badge.
+- **Worktree-only phases.** A phase that main's roadmap does not list but a linked
+  git worktree holds is on the Roadmap and the Phases tab with an `@<ref>` mark.
+  It opens like any other phase, with its plans from the worktree and every wave
+  open. `e` on it does not queue a command until it is merged, because a queued
+  command runs in main; `e` on one of its plans opens the worktree's file.
 - **Worktree-only plans.** Plans that exist only in a linked git worktree (main's
   phase directory is empty or absent) still show in the Waves pane, titled
   `plans in worktree <name> (<branch>)`, and count on the Roadmap with an `@<ref>`

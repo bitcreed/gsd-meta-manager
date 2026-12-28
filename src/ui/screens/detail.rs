@@ -1983,14 +1983,20 @@ impl DetailScreen {
     /// the ONE derivation the render and the pane keys share (quick
     /// 260926-2l4). Memory only: `phase_disk_statuses` and `agent_views` are
     /// the scans' caches. `None` without a project state, a phase or an
-    /// inference for the selected phase.
+    /// inference for a selected phase that main lists.
     fn selected_waves(&self, ctx: &AppContext) -> Option<(WavesModel, Vec<WavesRow>)> {
         let entries = listed_phases(ctx, &self.alias);
         let cache = ctx.view_cache.get(&self.alias);
         let selected = selected_row(&DetailSubView::Pipeline, &self.alias, ctx);
         let entry = entries.get(selected)?;
         let number = entry.number();
-        let (inf, worktree) = entry.browsed()?;
+        let nothing_read = DiskInference::default();
+        let (inf, worktree) = match entry.browsed() {
+            Some(browsed) => browsed,
+            // No plans yet: a pane without rows, which says where the phase is.
+            None if entry.worktree_only().is_some() => (&nothing_read, None),
+            None => return None,
+        };
         // The phase the pane calls active is the phase its OWN roadmap works:
         // the project's active phase, or a workstream's focus (live claim,
         // else its most advanced real unfinished phase, else the established
@@ -5106,7 +5112,9 @@ crate::ui::screens::adjudicate_screen!(
      selected phase's name, goal and external dependency ids, and its box \
      list draws each `RoadmapPhase`'s number, name and description; Pipeline (the tab labelled Phases) \
      draws the current phase name, status \
-     and the HANDOFF pause context; Queue draws each `QueuedAction::command` \
+     and the HANDOFF pause context, and for a phase that only a linked worktree \
+     holds its directory's id and slug and the branch or folder name of that \
+     worktree; Queue draws each `QueuedAction::command` \
      from `queue.md`; Backlog draws a `999.*` directory's number and \
      description in its collapsed state and that directory's NAME (through \
      `Block::title`) plus the item's `ROADMAP.md` entry and the BODY of every \
@@ -6600,6 +6608,23 @@ impl Screen for DetailScreen {
                         Ok(path) => ScreenAction::SuspendAndEdit(path, None),
                         Err(msg) => ScreenAction::SetStatusMessage(msg.to_string()),
                     };
+                }
+
+                // A queued command runs in main, which does not have a phase that only
+                // a worktree holds.
+                if current_view == DetailSubView::Pipeline {
+                    let row = selected_row(&current_view, &self.alias, ctx);
+                    let entry = listed_phases(ctx, &self.alias).get(row).copied();
+                    if let Some((entry, held)) = entry.and_then(|e| Some((e, e.worktree_only()?))) {
+                        let said = format!(
+                            "Phase {} is only on worktree @{}: merge it before you queue a \
+                             command for it",
+                            shown_phase(entry.owner, entry.number()),
+                            held.short_ref.shown()
+                        );
+                        ctx.needs_redraw = true;
+                        return ScreenAction::SetStatusMessage(said);
+                    }
                 }
 
                 let alias = self.alias.clone();
@@ -8274,12 +8299,12 @@ impl DetailScreen {
         let inner = right_block.inner(right_area);
         frame.render_widget(right_block, right_area);
 
-        let Some(inf) = inference else {
+        let held = entry.worktree_only();
+        if inference.is_none() && held.is_none() {
             frame.render_widget(Paragraph::new("  No disk data"), inner);
             return;
-        };
+        }
         let cols = inner.width as usize;
-        let stage_statuses = derive_all_stage_statuses(inf);
         let mut head: Vec<Line> = Vec::new();
         head.push(Line::from(fit_cells(
             &format!(
@@ -8289,32 +8314,49 @@ impl DetailScreen {
             ),
             cols,
         )));
-        if let Some(held) = entry.worktree_only() {
+        if let Some(held) = held {
+            // Without plans nothing of the phase was read, so the stage its file names
+            // give stands in for the ladder.
+            let stage = match inference {
+                Some(_) => String::new(),
+                None => format!(" \u{b7} {}", held.stage.label()),
+            };
+            let stage = Span::raw(stage);
             let only = vec![Span::raw("  only on worktree")];
-            head.push(with_worktree_mark(only, held, cols));
+            let mut line = with_worktree_mark(only, held, cols.saturating_sub(stage.width()));
+            line.spans.push(stage);
+            head.push(line);
         }
         // Which workstream the phase belongs to: its tag and milestone name,
         // then the directory — the name `/gsd-workstreams` and `--ws` take.
         if let Some(ws) = entry.workstream {
             head.push(fit_spans(workstream_line_spans(ws), cols));
         }
-        head.push(build_pipeline_line(inf, &stage_statuses));
-        head.extend(stage_block_lines(inf, &stage_statuses, cols));
-        // The Verify line (quick 260926-gtn): present only when the report is
-        // present and not passed, so the Waves pane simply starts one row
-        // lower when it is drawn.
-        let (hint_phase, launchable) = hint_token(entry.owner, number);
-        if let Some(mut spans) = verification_hint_spans(inf, &hint_phase, entry.workstream_name())
-        {
-            // A phase with no command spelling still shows the hint as text, and
-            // says why it must not be run as written (D-12).
-            if !launchable && spans.iter().any(|s| s.content.contains("/gsd-")) {
-                spans.push(Span::styled(
-                    NOT_COMMAND_SAFE,
-                    Style::default().fg(Color::DarkGray),
-                ));
+        if let Some(inf) = inference {
+            let stage_statuses = derive_all_stage_statuses(inf);
+            head.push(build_pipeline_line(inf, &stage_statuses));
+            head.extend(stage_block_lines(inf, &stage_statuses, cols));
+            // The Verify line (quick 260926-gtn): present only when the report is
+            // present and not passed, so the Waves pane simply starts one row
+            // lower when it is drawn.
+            let (hint_phase, launchable) = hint_token(entry.owner, number);
+            let hint = verification_hint_spans(inf, &hint_phase, entry.workstream_name());
+            if let Some(mut spans) = hint {
+                if held.is_some() {
+                    // The label and the status word. The remedy behind them is for
+                    // main, which does not have this phase.
+                    spans.truncate(2);
+                }
+                // A phase with no command spelling still shows the hint as text, and
+                // says why it must not be run as written (D-12).
+                if !launchable && spans.iter().any(|s| s.content.contains("/gsd-")) {
+                    spans.push(Span::styled(
+                        NOT_COMMAND_SAFE,
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                head.push(fit_spans(spans, cols));
             }
-            head.push(fit_spans(spans, cols));
         }
         // External-job indicator: distinguish a legitimately blocked phase
         // (waiting on an async job) from a stuck one.
@@ -8371,6 +8413,18 @@ impl DetailScreen {
         }
         let cells = inner.width as usize;
         let dim = Style::default().fg(Color::DarkGray);
+        if let (WavesShape::NoPlans, Some(at)) = (model.shape, &model.worktree_only) {
+            // No command: it would run in main, which does not have the phase.
+            let text = format!("No plans yet: this phase is only on worktree @{at}");
+            let text = Paragraph::new(text)
+                .style(dim)
+                .wrap(Wrap { trim: true })
+                .block(Block::new().padding(Padding::horizontal(2)));
+            frame.render_widget(text, inner);
+            self.waves_viewport_rows.set(inner.height);
+            self.record_waves(area, Vec::new(), focused);
+            return;
+        }
         if model.shape == WavesShape::NoPlans {
             // The number is third-party text: escaped (T-2l4-01). It is spelled
             // the way gsd-core accepts it for the scope's own identity (D-12);
@@ -40153,6 +40207,175 @@ mod tests {
         assert_eq!(selected_phase_key(&ctx), "42");
         let text = render_detail_to_text(&screen, &ctx);
         assert!(text.contains("> P42: Merged"), "{text}");
+    }
+
+    /// [`worktree_only_ctx`] with a phase 42 that has no plans yet, held by a branch
+    /// `sample-tracker`, and selected.
+    fn worktree_only_without_plans() -> (DetailScreen, AppContext) {
+        let mut ctx = worktree_only_ctx(std::path::Path::new("/wt/lanes/42"));
+        let view = ctx.agent_views.get_mut(TEST_ALIAS).unwrap();
+        view.worktree_plans.clear();
+        view.worktree_phases[0].short_ref =
+            Untrusted::from_untrusted_source("sample-tracker".to_string());
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        (screen, ctx)
+    }
+
+    #[test]
+    fn a_worktree_only_phase_without_plans_says_where_it_is() {
+        let (mut screen, mut ctx) = worktree_only_without_plans();
+        let text = render_detail_to_text_at(&screen, &ctx, 140, 30);
+        for want in [
+            "Phase 42: new-work",
+            "only on worktree @sample-tracker \u{b7} context",
+            "No plans yet: this phase is only on worktree @sample-tracker",
+        ] {
+            assert!(text.contains(want), "{want:?} is missing:\n{text}");
+        }
+        for unwanted in ["/gsd-", "No disk data"] {
+            assert!(!text.contains(unwanted), "{unwanted:?}:\n{text}");
+        }
+        let text = render_detail_to_text_at(&screen, &ctx, 80, 24);
+        let row = drawn_row(&text, "> P42:");
+        assert!(row.contains("@sample-tracker"), "{text}");
+        assert!(!text.contains("/gsd-"), "{text}");
+
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        assert_eq!(screen.focus, DetailFocus::Pane);
+        let spot = screen.spot(&ctx);
+        for key in [
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+            KeyCode::PageDown,
+            KeyCode::PageUp,
+            KeyCode::Char('g'),
+            KeyCode::Char('G'),
+            KeyCode::Enter,
+        ] {
+            let action = press_for_action(&mut screen, &mut ctx, key);
+            assert!(matches!(action, ScreenAction::None), "{key:?}");
+            assert_eq!(screen.spot(&ctx), spot, "{key:?}");
+        }
+        // Below the side-by-side width the focused pane has the whole tab: the text is
+        // wrapped, not cut.
+        let text = render_detail_to_text_at(&screen, &ctx, 44, 24);
+        assert!(text.contains("No plans yet"), "{text}");
+        assert!(text.contains("worktree @sample-tracker"), "{text}");
+        press(&mut screen, &mut ctx, KeyCode::Esc);
+        assert_eq!(screen.focus, DetailFocus::Content);
+    }
+
+    #[test]
+    fn a_worktree_only_phase_with_gaps_names_no_command() {
+        let with_gaps = |inf: &mut DiskInference| {
+            inf.verification_status = VerificationStatus::GapsFound;
+            inf.has_verification = true;
+        };
+        let mut ctx = worktree_only_ctx(std::path::Path::new("/wt/lanes/42"));
+        let state = ctx.project_states.get_mut(TEST_ALIAS).unwrap();
+        with_gaps(state.phase_disk_statuses.get_mut("41").unwrap());
+        let view = ctx.agent_views.get_mut(TEST_ALIAS).unwrap();
+        with_gaps(&mut view.worktree_plans[0].inference);
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        let text = render_detail_to_text_at(&screen, &ctx, 140, 30);
+        assert!(text.contains("/gsd-plan-phase 41 --gaps"), "{text}");
+        press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        let text = render_detail_to_text_at(&screen, &ctx, 140, 30);
+        assert!(text.contains("Verify: gaps_found"), "{text}");
+        assert!(!text.contains("/gsd-"), "{text}");
+    }
+
+    #[test]
+    fn enqueue_is_refused_on_a_worktree_only_phase() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let press_e = |screen: &mut DetailScreen, ctx: &mut AppContext| {
+            let project = crate::config::RegisteredProject {
+                path: dir.path().to_path_buf(),
+                added: "2026-12-27".to_string(),
+                driver_opt_in: None,
+                extra: Default::default(),
+            };
+            ctx.config.projects.insert(TEST_ALIAS.to_string(), project);
+            ctx.input_buffer = "typed".to_string();
+            press_for_action(screen, ctx, KeyCode::Char('e'))
+        };
+        let refused = |action: ScreenAction, ctx: &AppContext, at: &str| {
+            let ScreenAction::SetStatusMessage(said) = action else {
+                panic!("no refusal {at}");
+            };
+            assert_eq!(
+                said,
+                format!(
+                    "Phase 42 is only on worktree {at}: merge it before you queue a command for it"
+                )
+            );
+            assert_eq!(ctx.input_buffer, "typed");
+        };
+
+        let mut ctx = worktree_only_ctx(std::path::Path::new("/wt/lanes/42"));
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        let listed = press_e(&mut screen, &mut ctx);
+        assert!(matches!(listed, ScreenAction::Push(_)), "main lists 41");
+        press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        refused(press_e(&mut screen, &mut ctx), &ctx, "@lanes");
+
+        let (mut screen, mut ctx) = worktree_only_without_plans();
+        refused(press_e(&mut screen, &mut ctx), &ctx, "@sample-tracker");
+        press(&mut screen, &mut ctx, KeyCode::Enter);
+        assert_eq!(screen.focus, DetailFocus::Pane);
+        refused(press_e(&mut screen, &mut ctx), &ctx, "@sample-tracker");
+    }
+
+    #[test]
+    fn hostile_worktree_only_text_reaches_no_cell_unescaped() {
+        const HOSTILE: &str = "\u{202E}x\u{1b}[31m";
+        let clean = |text: &str, at: &str| {
+            for bad in ['\u{1b}', '\u{202E}'] {
+                assert!(!text.contains(bad), "{bad:?} at {at}:\n{text:?}");
+            }
+        };
+        let hostile = |text: &str| Untrusted::from_untrusted_source(format!("{text}{HOSTILE}"));
+        let id = format!("42{HOSTILE}");
+        for with_plans in [true, false] {
+            let mut ctx = worktree_only_ctx(std::path::Path::new("/wt/lanes/42"));
+            let view = ctx.agent_views.get_mut(TEST_ALIAS).unwrap();
+            view.worktree_phases[0].id = id.clone();
+            view.worktree_phases[0].name = hostile("n");
+            view.worktree_phases[0].short_ref = hostile("r");
+            view.worktree_plans[0].key = crate::state_reader::phase_num::phase_key(&id);
+            if !with_plans {
+                view.worktree_plans.clear();
+            }
+            let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+            press(&mut screen, &mut ctx, KeyCode::Char('j'));
+            for tab in [DetailSubView::Pipeline, DetailSubView::RoadmapViz] {
+                ctx.detail_sub_view_per_project
+                    .insert(TEST_ALIAS.to_string(), tab.clone());
+                for focus in [DetailFocus::Content, DetailFocus::Pane] {
+                    screen.focus = focus;
+                    for width in [60, 100, 160] {
+                        let text = render_detail_to_text_at(&screen, &ctx, width, 30);
+                        clean(&text, &format!("{tab:?}, {width} columns"));
+                        // What is escaped is still drawn, so the text did get here.
+                        assert!(width < 160 || text.contains("U+202E"), "{text}");
+                    }
+                }
+            }
+            ctx.detail_sub_view_per_project
+                .insert(TEST_ALIAS.to_string(), DetailSubView::Pipeline);
+            screen.focus = DetailFocus::Content;
+            let action = press_for_action(&mut screen, &mut ctx, KeyCode::Char('e'));
+            let ScreenAction::SetStatusMessage(said) = action else {
+                panic!("no refusal");
+            };
+            clean(&said, "the refusal");
+            assert_eq!(
+                said.matches("U+202E").count(),
+                2,
+                "the id and the ref: {said}"
+            );
+        }
     }
 
     // ── quick 261014-0jv: the Roadmap counts and `@ref` badge ────────────
