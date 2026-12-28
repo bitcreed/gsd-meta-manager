@@ -1940,9 +1940,7 @@ impl DetailScreen {
         // is not the project's Phase 16.
         let rows = listed_phases(ctx, &self.alias);
         if let Some(index) = rows.iter().position(|row| row.key() == key) {
-            let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-            cache.pipeline_selected = index;
-            cache.roadmap_cursor = Some(CursorTarget::Phase(key));
+            select_phase(ctx, &self.alias, index);
             return switch_to_tab(&self.alias, tab_index(&DetailSubView::Pipeline), ctx);
         }
         let Some(state) = ctx.project_states.get(&self.alias) else {
@@ -2037,6 +2035,7 @@ impl DetailScreen {
     fn focus_waves_pane(&mut self, ctx: &mut AppContext) -> ScreenAction {
         self.focus = DetailFocus::Pane;
         ctx.needs_redraw = true;
+        select_shown_phase(ctx, &self.alias);
         if let Some((model, rows)) = self.selected_waves(ctx) {
             let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
             if cache.waves_cursor.is_none() {
@@ -2200,10 +2199,7 @@ impl DetailScreen {
                 plan.label()
             ));
         };
-        let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
-        cache.pipeline_selected = index;
-        cache.waves_cursor = None;
-        share_pipeline_selection(ctx, &self.alias);
+        select_phase(ctx, &self.alias, index);
         let action = switch_to_tab(&self.alias, tab_index(&DetailSubView::Pipeline), ctx);
         let identity = ctx.project_states.get(&self.alias).map(|state| {
             crate::state_reader::owner_items::scope_state(state, workstream)
@@ -3088,17 +3084,15 @@ impl DetailScreen {
         };
         let row = selected_row(view, &self.alias, ctx);
         let row = row.saturating_add_signed(delta).min(last);
+        if *view == DetailSubView::Pipeline {
+            return select_phase(ctx, &self.alias, row);
+        }
         let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
         if let Some(stored) = stored_row(view, cache) {
             *stored = row;
         }
-        match view {
-            DetailSubView::GitHistory => cache.close_git_commit_detail(),
-            DetailSubView::Pipeline => {
-                cache.waves_cursor = None;
-                share_pipeline_selection(ctx, &self.alias);
-            }
-            _ => {}
+        if *view == DetailSubView::GitHistory {
+            cache.close_git_commit_detail();
         }
     }
 
@@ -4760,16 +4754,52 @@ fn roadmap_summary_lines(
     vec![first, second]
 }
 
-/// Point the Roadmap cursor at the Phases tab's selected phase (D-B03): the
-/// two tabs share one selected phase, so moving it on Phases moves it on the
-/// Roadmap too.
-fn share_pipeline_selection(ctx: &mut AppContext, alias: &str) {
-    let row = selected_row(&DetailSubView::Pipeline, alias, ctx);
+/// Select row `row` of the Phases tab's list. The only place that sets this selection:
+/// the phase's key goes with its row, the Waves cursor belonged to the phase before, and
+/// the Roadmap's cursor moves along, because the two tabs share one selected phase.
+fn select_phase(ctx: &mut AppContext, alias: &str, row: usize) {
     // The scoped key: a workstream's phase is a different cursor target from
     // the project's same-numbered one.
-    if let Some(key) = listed_phases(ctx, alias).get(row).map(PhaseRow::key) {
-        let cache = ctx.view_cache.entry(alias.to_string()).or_default();
-        cache.roadmap_cursor = Some(roadmap_graph::CursorTarget::Phase(key));
+    let key = listed_phases(ctx, alias).get(row).map(PhaseRow::key);
+    let cache = ctx.view_cache.entry(alias.to_string()).or_default();
+    cache.pipeline_selected = row;
+    cache.waves_cursor = None;
+    if let Some(key) = &key {
+        cache.roadmap_cursor = Some(roadmap_graph::CursorTarget::Phase(key.clone()));
+    }
+    cache.pipeline_key = key;
+}
+
+/// Select the phase the Phases tab shows where the selected one has left the list. For a
+/// step into its Waves pane: the user works on what he sees, and the phase that comes back
+/// must not replace it under him.
+fn select_shown_phase(ctx: &mut AppContext, alias: &str) {
+    let row = selected_row(&DetailSubView::Pipeline, alias, ctx);
+    let shown = listed_phases(ctx, alias).get(row).map(PhaseRow::key);
+    let held = ctx
+        .view_cache
+        .get(alias)
+        .and_then(|c| c.pipeline_key.as_ref());
+    if shown.is_some() && held.is_some_and(|held| Some(held) != shown.as_ref()) {
+        select_phase(ctx, alias, row);
+    }
+}
+
+/// Hold the phase that is selected now by its key in every project whose detail screen was
+/// opened, for a selection no key has made yet. Called before the agent views change: they
+/// add and remove rows, and an index alone would then name another phase.
+pub(crate) fn hold_phase_selections(ctx: &mut AppContext) {
+    let opened: Vec<String> = ctx.detail_sub_view_per_project.keys().cloned().collect();
+    for alias in opened {
+        let cache = ctx.view_cache.get(&alias);
+        if cache.is_some_and(|c| c.pipeline_key.is_some()) {
+            continue;
+        }
+        let row = selected_row(&DetailSubView::Pipeline, &alias, ctx);
+        let key = listed_phases(ctx, &alias).get(row).map(PhaseRow::key);
+        if key.is_some() {
+            ctx.view_cache.entry(alias).or_default().pipeline_key = key;
+        }
     }
 }
 
@@ -4810,12 +4840,17 @@ fn list_len(view: &DetailSubView, alias: &str, ctx: &AppContext) -> usize {
 }
 
 /// The selected row of the list on `view`, clamped to the rows it has now: the list may
-/// have shrunk since the last key. The render and every key read the row here.
+/// have shrunk since the last key. The render and every key read the row here. On the
+/// Phases tab it is the row of the selected phase, wherever that is in the list now.
 pub(super) fn selected_row(view: &DetailSubView, alias: &str, ctx: &AppContext) -> usize {
     use crate::archive::ArchiveDepth;
     let stored = ctx.view_cache.get(alias).map_or(0, |c| match view {
         DetailSubView::RoadmapViz | DetailSubView::Defaults | DetailSubView::Driver => 0,
-        DetailSubView::Pipeline => c.pipeline_selected,
+        DetailSubView::Pipeline => {
+            let is_selected = |row: &PhaseRow| Some(row.key()) == c.pipeline_key;
+            let row = listed_phases(ctx, alias).iter().position(is_selected);
+            row.unwrap_or(c.pipeline_selected)
+        }
         DetailSubView::Queue => c.queue_selected,
         DetailSubView::Sessions => c.sessions_selected,
         DetailSubView::Agents => c.agents_selected,
@@ -4832,15 +4867,18 @@ pub(super) fn selected_row(view: &DetailSubView, alias: &str, ctx: &AppContext) 
     stored.min(list_len(view, alias, ctx).saturating_sub(1))
 }
 
-/// Where the cache keeps the selected row of the list on `view`, if it has one.
+/// Where the cache keeps the selected row of the list on `view`, if it has one that a key
+/// sets alone. The Phases tab's goes through [`select_phase`].
 fn stored_row<'a>(
     view: &DetailSubView,
     cache: &'a mut super::ProjectViewCache,
 ) -> Option<&'a mut usize> {
     use crate::archive::ArchiveDepth;
     Some(match view {
-        DetailSubView::RoadmapViz | DetailSubView::Defaults | DetailSubView::Driver => return None,
-        DetailSubView::Pipeline => &mut cache.pipeline_selected,
+        DetailSubView::RoadmapViz
+        | DetailSubView::Pipeline
+        | DetailSubView::Defaults
+        | DetailSubView::Driver => return None,
         DetailSubView::Queue => &mut cache.queue_selected,
         DetailSubView::Sessions => &mut cache.sessions_selected,
         DetailSubView::Agents => &mut cache.agents_selected,
@@ -6955,6 +6993,7 @@ impl DetailScreen {
             }
             ClickTarget::WavesRow(cursor) => {
                 self.focus = DetailFocus::Pane;
+                select_shown_phase(ctx, &self.alias);
                 ctx.view_cache
                     .entry(self.alias.clone())
                     .or_default()
@@ -7032,6 +7071,7 @@ impl DetailScreen {
             }
             ClickTarget::WavesPane => {
                 self.focus = DetailFocus::Pane;
+                select_shown_phase(ctx, &self.alias);
                 ctx.needs_redraw = true;
                 ScreenAction::None
             }
@@ -7083,15 +7123,13 @@ impl DetailScreen {
                 }
                 MouseArm::None
             }
+            DetailSubView::Pipeline => {
+                select_phase(ctx, &self.alias, index);
+                enter
+            }
             _ => {
                 let cache = ctx.view_cache.entry(self.alias.clone()).or_default();
                 match current_view {
-                    // What `move_row` does.
-                    DetailSubView::Pipeline => {
-                        cache.pipeline_selected = index;
-                        cache.waves_cursor = None;
-                        share_pipeline_selection(ctx, &self.alias);
-                    }
                     DetailSubView::Sessions => cache.sessions_selected = index,
                     DetailSubView::Agents => cache.agents_selected = index,
                     // Docs › Files: a drill-down list, so Enter enters a
@@ -36768,6 +36806,7 @@ mod tests {
                 for (key, delta) in keys {
                     let cache = ctx.view_cache.entry(TEST_ALIAS.to_string()).or_default();
                     *row(cache) = from;
+                    cache.pipeline_key = None;
                     cache.waves_cursor = Some(crate::ui::screens::WavesCursor::Wave(None));
                     screen.focus = DetailFocus::Content;
                     press(&mut screen, &mut ctx, key);
@@ -36852,10 +36891,9 @@ mod tests {
                 ),
                 |ctx, n| {
                     ctx.project_states = mouse_phases_ctx(n).project_states;
-                    ctx.view_cache
-                        .get_mut(TEST_ALIAS)
-                        .unwrap()
-                        .pipeline_selected = 4;
+                    let cache = ctx.view_cache.get_mut(TEST_ALIAS).unwrap();
+                    cache.pipeline_selected = 4;
+                    cache.pipeline_key = None;
                 },
             ),
             ("Queue", (queue_screen, queue_ctx), |ctx, n| {
@@ -39997,6 +40035,124 @@ mod tests {
         assert_eq!(screen.focus, DetailFocus::Pane);
         let plan = super::super::WavesCursor::Plan("42-01".to_string());
         assert_eq!(ctx.view_cache[TEST_ALIAS].waves_cursor, Some(plan));
+    }
+
+    #[test]
+    fn the_phase_selection_stays_on_its_phase_when_rows_come_and_go() {
+        let (_td, mut screen, mut ctx) = sentriq_workstreams_detail(DetailSubView::Pipeline);
+        let draw = |screen: &DetailScreen, ctx: &AppContext| {
+            render_detail_to_text_at(screen, ctx, 160, 60)
+        };
+        press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        press(&mut screen, &mut ctx, KeyCode::Right);
+        press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        let selected = format!("{WS13}/16");
+        let plan = super::super::WavesCursor::Plan("16-02".to_string());
+        let before = screen.spot(&ctx);
+        let unmoved = |screen: &DetailScreen, ctx: &AppContext, when: &str| {
+            assert_eq!(selected_phase_key(ctx), selected, "{when}");
+            assert_eq!(screen.spot(ctx), before, "{when}");
+            let cursor = &ctx.view_cache[TEST_ALIAS].waves_cursor;
+            assert_eq!(cursor.as_ref(), Some(&plan), "{when}");
+            let text = draw(screen, ctx);
+            assert!(text.contains("> ws v0.13 P16:"), "{when}:\n{text}");
+        };
+        unmoved(&screen, &ctx, "at first");
+
+        let above = AgentView {
+            worktree_phases: vec![worktree_only_phase("17")],
+            ..AgentView::default()
+        };
+        ctx.agent_views
+            .insert(TEST_ALIAS.to_string(), above.clone());
+        unmoved(&screen, &ctx, "with a row more above it");
+        ctx.agent_views.remove(TEST_ALIAS);
+        unmoved(&screen, &ctx, "with that row gone");
+
+        ctx.agent_views.insert(TEST_ALIAS.to_string(), above);
+        press(&mut screen, &mut ctx, KeyCode::Left);
+        press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        assert_eq!(selected_phase_key(&ctx), format!("{WS13}/17"));
+        draw(&screen, &ctx);
+        let list = mouse_list(&screen);
+        for (row, key) in [(2, "17"), (3, selected.as_str())] {
+            mouse_click(&mut screen, &mut ctx, list.rect.x + 3, list.rect.y + row);
+            assert_eq!(selected_phase_key(&ctx), key);
+        }
+    }
+
+    #[test]
+    fn a_vanished_worktree_only_selection_stays_in_bounds_and_comes_back() {
+        let with_main = || worktree_only_ctx(std::path::Path::new("/wt/lanes/42"));
+        let without_main = || {
+            let mut ctx = with_main();
+            let state = crate::state_reader::ProjectState::default();
+            ctx.project_states.insert(TEST_ALIAS.to_string(), state);
+            ctx
+        };
+        let draw = |screen: &DetailScreen, ctx: &AppContext| render_detail_to_text(screen, ctx);
+        for key in [
+            None,
+            Some(KeyCode::Char('j')),
+            Some(KeyCode::Char('k')),
+            Some(KeyCode::Enter),
+            Some(KeyCode::Char('e')),
+        ] {
+            let mut ctx = with_main();
+            let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+            press(&mut screen, &mut ctx, KeyCode::Char('j'));
+            assert_eq!(selected_phase_key(&ctx), "42");
+            let view = ctx.agent_views.remove(TEST_ALIAS).expect("the view");
+            let text = draw(&screen, &ctx);
+            assert!(text.contains("> P41:"), "{text}");
+            if let Some(key) = key {
+                press(&mut screen, &mut ctx, key);
+                assert_eq!(selected_phase_key(&ctx), "41", "{key:?}");
+                draw(&screen, &ctx);
+            }
+            ctx.agent_views.insert(TEST_ALIAS.to_string(), view);
+            // `j` moved to the phase that was drawn, and Enter took its pane.
+            let taken = matches!(key, Some(KeyCode::Char('j') | KeyCode::Enter));
+            let expected = if taken { "41" } else { "42" };
+            assert_eq!(selected_phase_key(&ctx), expected, "back after {key:?}");
+
+            // The same where the list has become empty.
+            let mut ctx = without_main();
+            let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+            press(&mut screen, &mut ctx, KeyCode::Char('j'));
+            let view = ctx.agent_views.remove(TEST_ALIAS).expect("the view");
+            assert!(draw(&screen, &ctx).contains("No phases found"));
+            if let Some(key) = key {
+                press(&mut screen, &mut ctx, key);
+                draw(&screen, &ctx);
+            }
+            ctx.agent_views.insert(TEST_ALIAS.to_string(), view);
+            assert_eq!(selected_phase_key(&ctx), "42", "{key:?}");
+        }
+    }
+
+    #[test]
+    fn a_merged_worktree_phase_stays_selected() {
+        let mut ctx = worktree_only_ctx(std::path::Path::new("/wt/lanes/42"));
+        let mut screen = DetailScreen::new(TEST_ALIAS.to_string());
+        press(&mut screen, &mut ctx, KeyCode::Char('j'));
+        assert_eq!(selected_phase_key(&ctx), "42");
+        // Main lists it now, among others, and the view still holds it.
+        let plans = |plan: &str| waves_inference(&[(plan, None, Some(1))], &[]);
+        let phases = vec![
+            ("40", "Earlier", plans("40-01")),
+            ("41", "Before", plans("41-01")),
+            ("42", "Merged", plans("42-01")),
+        ];
+        let merged = waves_ctx(phases, "42");
+        ctx.project_states = merged.project_states;
+        let rows = listed_phases(&ctx, TEST_ALIAS);
+        let keys: Vec<String> = rows.iter().map(PhaseRow::key).collect();
+        assert_eq!(keys, ["40", "41", "42"]);
+        assert_eq!(selected_phase_key(&ctx), "42");
+        let text = render_detail_to_text(&screen, &ctx);
+        assert!(text.contains("> P42: Merged"), "{text}");
     }
 
     // ── quick 261014-0jv: the Roadmap counts and `@ref` badge ────────────

@@ -3507,6 +3507,9 @@ impl App {
                         rows = views.values().map(|v| v.agents.len()).sum::<usize>(),
                         "agents scan applied",
                     );
+                    // The rows of the Phases tab come from the views: its
+                    // selection is held by phase before they change.
+                    crate::ui::screens::detail::hold_phase_selections(&mut self.ctx);
                     self.ctx.agent_views = views;
                     self.needs_redraw = true;
                 }
@@ -9428,6 +9431,64 @@ mod tests {
             assert!(drawn.contains(plan), "{plan} is missing:\n{drawn}");
         }
         assert_eq!(app.ctx.project_states[OBS_ALIAS], before);
+    }
+
+    /// The first row is selected before any key is pressed. A scan that puts another phase
+    /// above it leaves the selection where it was.
+    #[tokio::test]
+    async fn a_scan_that_adds_a_row_keeps_an_untouched_selection() {
+        use crate::agents::worktree_phases::{WorktreePhase, WorktreeStage};
+        use crate::state_reader::{parse_project_state, workstreams::WorkstreamState};
+        use crate::text::Untrusted;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let roadmap = "# Roadmap\n\n## Phases\n\n- [ ] **Phase 5: Beta** - a\n\
+                       - [ ] **Phase 6: Later** - b\n";
+        std::fs::write(dir.path().join("ROADMAP.md"), roadmap).expect("roadmap");
+        let (mut app, _rx) = obs_app(dir.path());
+        let state = crate::state_reader::ProjectState {
+            workstreams: vec![WorkstreamState {
+                name: "v2".to_string(),
+                state: parse_project_state(dir.path()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        app.ctx.project_states.insert(OBS_ALIAS.to_string(), state);
+        let screen = crate::ui::screens::detail::DetailScreen::opened_on(
+            OBS_ALIAS.to_string(),
+            DetailSubView::Pipeline,
+            &mut app.ctx,
+        );
+        app.screen_stack.push(Box::new(screen));
+        let selected = |app: &App| {
+            let drawn = render_top_screen(app);
+            let row = drawn.lines().find(|line| line.contains("> "));
+            row.unwrap_or_else(|| panic!("no selected row:\n{drawn}"))
+                .to_string()
+        };
+        assert!(selected(&app).contains("P5: Beta"));
+
+        let agents = crate::agents::ProjectAgents {
+            worktree_phases: vec![WorktreePhase {
+                id: "42".to_string(),
+                name: Untrusted::from_untrusted_source("new-work".into()),
+                stage: WorktreeStage::Context,
+                plans_done: 0,
+                plans_total: 0,
+                worktree: PathBuf::from("/nonexistent/lanes"),
+                short_ref: Untrusted::from_untrusted_source("lanes".into()),
+                state: crate::agents::unmerged::UnmergedState::AwaitingMerge,
+            }],
+            scanned_at: Some(std::time::SystemTime::UNIX_EPOCH),
+            ..Default::default()
+        };
+        app.update(Action::AgentsScanned {
+            per_project: vec![(OBS_ALIAS.to_string(), agents)],
+        });
+        let drawn = render_top_screen(&app);
+        assert!(drawn.contains("P42: new-work"), "{drawn}");
+        assert!(selected(&app).contains("P5: Beta"), "{drawn}");
     }
 
     /// Wait up to five seconds for an `AgentsScanned`, draining every other

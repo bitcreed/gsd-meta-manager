@@ -1044,7 +1044,14 @@ pub struct ProjectViewCache {
     /// The raw hash of the commit the pane waits for, while its load runs. It is only
     /// compared, never drawn.
     pub pending_commit_detail: Option<String>,
+    /// The row the Phases tab's selected phase was on when it was selected. Used while
+    /// [`Self::pipeline_key`] is `None` or names a phase that is not in the list.
     pub pipeline_selected: usize,
+    /// The scoped key of the Phases tab's selected phase: phases that only a worktree
+    /// holds enter and leave the list with every scan, and the selection stays on its
+    /// phase. Kept while the phase is out of the list, so that it is selected again when
+    /// it is back. `None` until a key, a click or the first scan sets it.
+    pub pipeline_key: Option<String>,
     /// The Phases tab's Waves-pane cursor (quick 260926-2l4, [inferred I-6]):
     /// a row IDENTITY, never an index, so it survives refreshes and folds.
     /// `None` until the pane is entered; cleared whenever the phase selection
