@@ -4,13 +4,13 @@
   "created_at": "2026-12-28T00:16:40.594Z",
   "options": {},
   "base_revision": "24fc37b7e1eedf030abe39e3737977f211111acb",
-  "head_revision": null,
+  "head_revision": "c86f5ea736e8689c2ce7fa9a45da34603b2f3c8f",
   "items": [
     {
       "quick_id": "261227-qrx",
       "client_id": null,
       "description": "Bug: a phase that exists only on a linked worktree (not in main's ROADMAP) must open in the Phases tab with its waves and plans, with selection staying stable when ghost rows come and go, and the AgentsScanned gate keeping a view that has only worktree phases",
-      "status": "pending",
+      "status": "complete",
       "depends_on": [],
       "planned_files": [
         "src/app.rs",
@@ -26,7 +26,7 @@
       "dispatched_branch": null,
       "dispatched_base": null,
       "wave": 0,
-      "commit": null,
+      "commit": "e455fa7d",
       "failure_reason": null,
       "planned": true,
       "merged": false,
@@ -37,7 +37,7 @@
       "quick_id": "261227-qry",
       "client_id": null,
       "description": "Feature: a dim animated 'Scanning worktrees' line below the phase entries on the Roadmap and Phases lists while the project's first worktree scan result is outstanding",
-      "status": "pending",
+      "status": "complete",
       "depends_on": [
         "261227-qrx"
       ],
@@ -60,7 +60,7 @@
       "dispatched_branch": null,
       "dispatched_base": null,
       "wave": 1,
-      "commit": null,
+      "commit": "1bc636ac",
       "failure_reason": null,
       "planned": true,
       "merged": false,
