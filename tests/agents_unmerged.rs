@@ -316,6 +316,7 @@ fn the_guarded_scan_carries_unmerged_work_to_the_summary_forms() {
         &[("demo".to_string(), root.clone())],
         &NoProcessProbe,
         SystemTime::now(),
+        &Default::default(),
     );
     assert_eq!(scans.len(), 1);
     let view = waves::derive(&scans[0].1, &ProjectState::default());

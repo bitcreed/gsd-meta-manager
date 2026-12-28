@@ -7,7 +7,7 @@
 //! "No agent view" does not mean "not scanned", because a project with nothing to show
 //! has none. So [`AgentsScans`] keeps the projects that had an answer in a set of its own.
 //!
-//! The line holds fixed words only, never a name from a project.
+//! The line holds fixed words and numbers only, never a name from a project.
 
 use super::settle_pending::spinner;
 use super::AppContext;
@@ -15,6 +15,8 @@ use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// The running agents scan, and the projects a scan has answered for.
@@ -35,6 +37,9 @@ pub struct AgentsScans {
 struct RunningScan {
     /// The projects the scan covers, with the paths they had when it started.
     projects: Vec<(String, PathBuf)>,
+    /// The position in `projects` the scan is at, counted from 1. The scan's thread
+    /// writes it; 0 until it reaches the first project.
+    position: Arc<AtomicUsize>,
 }
 
 impl AgentsScans {
@@ -42,9 +47,9 @@ impl AgentsScans {
         self.running.is_some()
     }
 
-    /// A scan of `projects` was started.
-    pub(crate) fn begin(&mut self, projects: Vec<(String, PathBuf)>) {
-        self.running = Some(RunningScan { projects });
+    /// A scan of `projects` was started, which writes to `position` where it is.
+    pub(crate) fn begin(&mut self, projects: Vec<(String, PathBuf)>, position: Arc<AtomicUsize>) {
+        self.running = Some(RunningScan { projects, position });
     }
 
     /// The running scan has ended. Returns the projects it covered.
@@ -78,13 +83,19 @@ pub(crate) enum ScanStep {
     Waiting,
     /// The scan is at this project.
     ThisProject,
+    /// The scan is at another project, before this one's turn or after it: the results of
+    /// all projects arrive together.
+    OtherProject { position: usize, total: usize },
 }
 
 impl ScanStep {
-    fn text(self) -> &'static str {
+    fn text(self) -> String {
         match self {
-            Self::Waiting => "Waiting to scan worktrees \u{2026}",
-            Self::ThisProject => "Scanning worktrees \u{2026}",
+            Self::Waiting => "Waiting to scan worktrees \u{2026}".to_owned(),
+            Self::ThisProject => "Scanning worktrees \u{2026}".to_owned(),
+            Self::OtherProject { position, total } => {
+                format!("Scanning other projects ({position} of {total}) \u{2026}")
+            }
         }
     }
 }
@@ -103,16 +114,21 @@ impl AppContext {
         if self.event_tx.is_none() || self.agents_scans.has_answered(alias) {
             return None;
         }
+        let Some(scan) = &self.agents_scans.running else {
+            return Some(ScanStep::Waiting);
+        };
         // A scan of a folder the alias had before is not one of this project.
-        let running = self.agents_scans.running.as_ref();
-        let covered = running.is_some_and(|scan| {
-            let mut projects = scan.projects.iter();
-            projects.any(|(other, at)| other == alias && at == path)
-        });
-        Some(if covered {
-            ScanStep::ThisProject
-        } else {
-            ScanStep::Waiting
+        let mut projects = scan.projects.iter();
+        let own = projects.position(|(other, at)| other == alias && at == path);
+        let position = scan.position.load(Ordering::Relaxed);
+        Some(match own {
+            None => ScanStep::Waiting,
+            Some(_) if position == 0 => ScanStep::Waiting,
+            Some(index) if position == index + 1 => ScanStep::ThisProject,
+            Some(_) => ScanStep::OtherProject {
+                position,
+                total: scan.projects.len(),
+            },
         })
     }
 
@@ -138,6 +154,39 @@ mod tests {
                 format!("  {frame} Scanning worktrees \u{2026}")
             );
             assert_eq!(line.style.fg, Some(Color::DarkGray));
+        }
+    }
+
+    #[test]
+    fn scan_line_names_the_step_that_runs() {
+        let aliases = ["first", "mine", "last"];
+        let mut ctx = crate::ui::screens::tests::ctx_with_aliases(&aliases);
+        ctx.event_tx = Some(tokio::sync::mpsc::unbounded_channel().0);
+        let text = |ctx: &AppContext| {
+            let line = ctx.scan_line("mine").expect("no result yet").to_string();
+            // Without the spaces and the frame.
+            line.chars().skip(4).collect::<String>()
+        };
+        let waiting = "Waiting to scan worktrees \u{2026}";
+        assert_eq!(text(&ctx), waiting, "no scan runs");
+
+        let path = |alias: &str| ctx.config.projects[alias].path.clone();
+        let all = aliases.map(|alias| (alias.to_owned(), path(alias)));
+        let mut moved = all.clone();
+        moved[1].1 = PathBuf::from("/nonexistent/before");
+        let without = [all[0].clone(), all[2].clone()];
+        for (projects, position, want) in [
+            (&all[..], 0, waiting),
+            (&all[..], 1, "Scanning other projects (1 of 3) \u{2026}"),
+            (&all[..], 2, "Scanning worktrees \u{2026}"),
+            (&all[..], 3, "Scanning other projects (3 of 3) \u{2026}"),
+            (&moved[..], 2, waiting),
+            (&moved[..], 3, waiting),
+            (&without[..], 2, waiting),
+        ] {
+            let at = Arc::new(AtomicUsize::new(position));
+            ctx.agents_scans.begin(projects.to_vec(), at);
+            assert_eq!(text(&ctx), want, "{projects:?} at {position}");
         }
     }
 }

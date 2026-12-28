@@ -12,6 +12,8 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -3124,6 +3126,8 @@ impl App {
                                 .map(|(alias, project)| (alias.clone(), project.path.clone()))
                                 .collect();
                             let covered = projects.clone();
+                            let position = Arc::new(AtomicUsize::new(0));
+                            let at = Arc::clone(&position);
                             let started = spawn_detached("agents", move || {
                                 let now = std::time::SystemTime::now();
                                 let per_project =
@@ -3133,13 +3137,14 @@ impl App {
                                             &projects,
                                             probe.as_ref(),
                                             now,
+                                            &at,
                                         )
                                     }))
                                     .unwrap_or_default();
                                 let _ = tx.send(Action::AgentsScanned { per_project });
                             });
                             if started {
-                                self.ctx.agents_scans.begin(covered);
+                                self.ctx.agents_scans.begin(covered, position);
                             }
                         }
                     }
@@ -9587,7 +9592,7 @@ mod tests {
     async fn no_second_agents_scan_spawns_while_one_is_in_flight() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut app, mut rx) = obs_app(dir.path());
-        app.ctx.agents_scans.begin(Vec::new());
+        app.ctx.agents_scans.begin(Vec::new(), Default::default());
 
         for _ in 0..20 {
             app.update(Action::Tick);
@@ -9609,7 +9614,7 @@ mod tests {
     fn the_agents_scan_handler_ends_the_scan_for_an_empty_result() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut app, _rx) = obs_app(dir.path());
-        app.ctx.agents_scans.begin(Vec::new());
+        app.ctx.agents_scans.begin(Vec::new(), Default::default());
 
         // What the blocking closure sends after a panic.
         app.update(Action::AgentsScanned {
