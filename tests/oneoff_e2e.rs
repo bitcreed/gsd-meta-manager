@@ -972,6 +972,59 @@ fn a_clone_that_lacks_objects_starts_no_command_it_names() {
     }
 }
 
+/// The one thing about a clone that still keeps git from reading it.
+#[test]
+fn a_clone_whose_git_data_is_in_another_place_is_not_read() {
+    let fx = fixture();
+    let origin = with_origin(&fx);
+    let (id, status) = quick_run(&fx);
+    let head = status["record"]["head"].as_str().unwrap();
+    let own = run_dir(&fx, &id).join("work/.git");
+    let elsewhere = fx.scratch.path().join("elsewhere.git");
+    fs::rename(&own, &elsewhere).unwrap();
+    fs::write(&own, format!("gitdir: {}\n", elsewhere.display())).unwrap();
+    let refs = git_text(fx.project(), &["for-each-ref"]);
+    for verb in ["merge", "push"] {
+        let out = run(&fx, &["land", verb, ALIAS, &id]);
+        assert_eq!(out.status.code(), Some(1), "{verb}: {out:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.contains("the clone cannot be read: "),
+            "{verb}: {said}"
+        );
+        assert!(
+            said.contains("its git data is not its own"),
+            "{verb}: {said}"
+        );
+    }
+    assert_eq!(git_text(fx.project(), &["for-each-ref"]), refs);
+    assert_eq!(git_text(&origin, &["for-each-ref"]), "");
+
+    // Nor does the scan read it, for a run it has to settle.
+    git(
+        fx.project(),
+        &["branch", "-q", "-D", &format!("gsd-oneoff/{id}")],
+    );
+    let file = run_dir(&fx, &id).join("run.json");
+    let mut record: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    record["tracked_branch"] = Value::Null;
+    fs::write(&file, serde_json::to_string(&record).unwrap()).unwrap();
+    assert_eq!(run(&fx, &["list", ALIAS]).status.code(), Some(0));
+    let record = status_of_run(&fx, &id)["record"].clone();
+    let why = record["unsettled"].as_str().unwrap_or_default();
+    assert!(why.contains("its git data is not its own"), "{record}");
+    assert_eq!(branch_head(fx.project(), &id), None);
+
+    // With its own git data it is read and lands.
+    fs::remove_file(&own).unwrap();
+    fs::rename(&elsewhere, &own).unwrap();
+    assert_eq!(run(&fx, &["list", ALIAS]).status.code(), Some(0));
+    assert_eq!(branch_head(fx.project(), &id).as_deref(), Some(head));
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    assert_eq!(git_text(fx.project(), &["rev-parse", "main"]), head);
+}
+
 #[test]
 fn a_landing_goes_on_past_findings_and_names_them() {
     let fx = fixture();
