@@ -10,7 +10,7 @@
       "quick_id": "261227-o2l",
       "client_id": null,
       "description": "Review findings round 3, set 7a: the planted-file check judges every repository of the project by one rule",
-      "status": "pending",
+      "status": "complete",
       "depends_on": [],
       "planned_files": [
         "src/launcher/push/planted.rs",
@@ -25,7 +25,7 @@
       "dispatched_branch": null,
       "dispatched_base": null,
       "wave": 0,
-      "commit": null,
+      "commit": "885b7ec2",
       "failure_reason": null,
       "planned": false,
       "merged": false,
