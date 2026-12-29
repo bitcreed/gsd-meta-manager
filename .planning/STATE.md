@@ -6,10 +6,10 @@ current_phase: 39
 current_phase_name: Check actions through GSD
 status: verifying
 stopped_at: v2.7.1 released (release commit + annotated tag v2.7.1, pushed; tag push publishes to crates.io) — Fast startup and responsive UI, interim release inside the Owner Inbox milestone (v2.8.0); Phase 39 ready to verify
-last_updated: "2026-12-28T01:25:27.187Z"
+last_updated: "2026-12-29T00:37:59.498Z"
 last_activity: 2026-12-22
 last_activity_desc: v2.7.1 released — Fast startup and responsive UI (staged loading, non-blocking UI thread, no self-triggered reloads); interim release inside the Owner Inbox milestone (v2.8.0); position stays Phase 39 (verifying)
-state_head: 72968369dfdd7b8d4dc11a660b42b719b194bea1
+state_head: 166c770fc475b7596fb5a0baf25040a2de7f24dd
 progress:
   total_phases: 7
   completed_phases: 1
@@ -279,6 +279,9 @@ Older entries (Phase 19 T-19-* rows, Phase 21 round-13 gaps, Phase 26 risks, 31-
 | 261227-qrx | Bug: a phase that exists only on a linked worktree (not in main's ROADMAP) must open in the Phases tab with its waves and plans, with selection staying stable when ghost rows come and go, and the AgentsScanned gate keeping a view that has only worktree phases | 2026-12-27 | e455fa7d | .planning/quick/261227-qrx-bug-a-phase-that-exists-only-on-a-linked-worktree-not-in-mai |
 | 261227-qry | Feature: a dim animated 'Scanning worktrees' line below the phase entries on the Roadmap and Phases lists while the project's first worktree scan result is outstanding | 2026-12-27 | 1bc636ac | .planning/quick/261227-qry-feature-a-dim-animated-scanning-worktrees-line-below-the-pha |
 | 3 | Worktree-only phase shows the @ref, stage and counts of the worktree its plans come from | 2026-12-27 | 72968369 | — |
+| 261226-t20 | Sync gsdmm config surface and baseline to gsd-core v1.26.0: new and changed config keys, defaults, secret masking, loader and config-set semantics, the three constants, README compatibility note, sync record header, oracle pin certification | 2026-12-28 | 348000f0 | .planning/quick/261226-t20-sync-gsdmm-config-surface-and-baseline-to-gsd-core-v1-26-0-n |
+| 261226-t21 | Re-port gsdmm .planning readers and agent and session conventions against gsd-core v1.26.0: milestone percent, total_phases, planned status, blocked and halted plans, verification status, phase resolver, finished-milestone state, quick ids | 2026-12-28 | 4fd8e813 | .planning/quick/261226-t21-re-port-gsdmm-planning-readers-and-agent-and-session-convent |
+| 261226-t22 | Audit gsdmm routing, settle and gsd-tools usage against gsd-core v1.26.0 (strict argument checking, find-phase, init.quick, capability list), write the v1.26.0 sync record delta and archive the v1.25.0 delta | 2026-12-28 | 54df29b1 | .planning/quick/261226-t22-audit-gsdmm-routing-settle-and-gsd-tools-usage-against-gsd-c |
 
 ## Deferred Items
 
