@@ -33,6 +33,7 @@
 //! launcher spawn file. Synchronous, like the rest of the launcher: never call it
 //! from an `async fn`.
 
+pub(crate) mod agent_clone;
 mod history;
 pub mod planted;
 mod remote;
@@ -44,6 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+pub(crate) use agent_clone::git_in_clone;
 use anyhow::Context;
 use chrono::{SecondsFormat, Utc};
 use regex::Regex;
@@ -284,6 +286,17 @@ pub(crate) struct GitRun {
     pub(crate) last_error: String,
 }
 
+impl GitRun {
+    /// The failed run of a call for which git was not run.
+    fn not_run(why: &str) -> GitRun {
+        GitRun {
+            success: false,
+            stdout: String::new(),
+            last_error: redact_captured(why),
+        }
+    }
+}
+
 /// `args` with [`GIT_HARDENING`] in front of them.
 fn hardened_git_args(args: Vec<OsString>) -> Vec<OsString> {
     let mut full = os(GIT_HARDENING);
@@ -419,7 +432,7 @@ impl GitCall<'_> {
 ///
 /// The error is the failed run of a read whose folder could not be made: git is not run.
 /// A call with `more_env` is for the mirror or for a clone an agent wrote, not for a
-/// project.
+/// project; a clone's folder comes with that environment ([`agent_clone`]).
 fn git_call<'a>(
     args: Vec<OsString>,
     more_env: &[(&'a str, &'a str)],
@@ -432,13 +445,7 @@ fn git_call<'a>(
     let project = read_project(&args).filter(|_| more_env.is_empty());
     let (settings, settings_env) = match project.map(project_settings).transpose() {
         Ok(made) => made.map_or((None, Vec::new()), |(made, env)| (Some(made), env)),
-        Err(error) => {
-            return Err(GitRun {
-                success: false,
-                stdout: String::new(),
-                last_error: redact_captured(&format!("{error:#}")),
-            })
-        }
+        Err(error) => return Err(GitRun::not_run(&format!("{error:#}"))),
     };
     Ok(GitCall {
         args: hardened_git_args(args),
@@ -564,29 +571,6 @@ pub(crate) fn git_in(dir: &Path, args: &[&str], budget: Duration) -> GitRun {
     let mut full = vec![OsString::from("-C"), dir.as_os_str().to_owned()];
     full.extend(os(args));
     git(full, budget)
-}
-
-/// The environment of a read in a clone a sandboxed agent wrote: [`MIRROR_ONLY_ENV`], and
-/// git fetches no missing object on demand.
-const AGENT_CLONE_ENV: &[(&str, &str)] = &[
-    ("GIT_CONFIG_GLOBAL", "/dev/null"),
-    ("GIT_CONFIG_SYSTEM", "/dev/null"),
-    ("GIT_CONFIG_NOSYSTEM", "1"),
-    ("GIT_NO_LAZY_FETCH", "1"),
-];
-
-/// `git -C <dir> <args...>` in a clone a sandboxed agent wrote: hardened, the host's
-/// global and system configuration off, lazy fetches off ([`AGENT_CLONE_ENV`]). The one
-/// wrapper for such clones.
-///
-/// It is the second line of defense. git older than 2.45 ignores `GIT_NO_LAZY_FETCH`, so
-/// the planted-file gate ([`planted`]) runs before the first call in a clone an agent has
-/// written to, and a clone with a git-relevant finding is not read at all. A read of the
-/// user's own project fetches nothing either: its folder ([`HostGitDir`]) names no remote.
-pub(crate) fn git_in_clone(dir: &Path, args: &[&str], budget: Duration) -> GitRun {
-    let mut full = vec![OsString::from("-C"), dir.as_os_str().to_owned()];
-    full.extend(os(args));
-    git_with_env(full, budget, AGENT_CLONE_ENV)
 }
 
 // ---------------------------------------------------------------- the mirror
@@ -1904,9 +1888,15 @@ mod tests {
         ] {
             assert_eq!(names(other, &[]), common, "{other:?}");
         }
-        let clone: Vec<&str> = AGENT_CLONE_ENV.iter().map(|(name, _)| *name).collect();
+        let clone: Vec<&str> = agent_clone::AGENT_CLONE_ENV
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
         let wanted = [&common[..], &clone].concat();
-        assert_eq!(names(&["rev-parse", "HEAD"], AGENT_CLONE_ENV), wanted);
+        assert_eq!(
+            names(&["rev-parse", "HEAD"], agent_clone::AGENT_CLONE_ENV),
+            wanted
+        );
         let mirror = [
             OsString::from("--git-dir"),
             root.into_os_string(),
@@ -2208,25 +2198,6 @@ mod tests {
                 "a {scope:?} scope reached a mirror-only call: {line}"
             );
         }
-    }
-
-    #[test]
-    fn a_clone_read_never_fetches_lazily_and_a_project_read_still_may() {
-        let repo = tempfile::tempdir().expect("repo");
-        git_ok(repo.path(), &["init", "--quiet"]);
-        let show = [
-            "-c",
-            "alias.show-env=!echo \"lazy=${GIT_NO_LAZY_FETCH-unset}\"",
-            "show-env",
-        ];
-        let clone = git_in_clone(repo.path(), &show, GIT_QUICK);
-        assert!(clone.success, "{}", clone.last_error);
-        assert_eq!(clone.stdout, "lazy=1");
-        let project = git_in(repo.path(), &show, GIT_QUICK);
-        assert!(project.success, "{}", project.last_error);
-        assert_eq!(project.stdout, "lazy=unset");
-        // Everything a mirror-only call switches off is off here too.
-        assert!(MIRROR_ONLY_ENV.iter().all(|v| AGENT_CLONE_ENV.contains(v)));
     }
 
     #[test]
