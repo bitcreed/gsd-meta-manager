@@ -803,16 +803,10 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
         return Err(io_error("seed the per-run config directory", e));
     }
 
-    // What the push at the end of the run is compared with, before any driver of this run
-    // exists. When the project's record cannot be written, the next run could not be compared
-    // with the state before this one, so this one does not start.
-    match across_runs::begin(&root, &project, &run_id) {
-        Ok(begun) => report_begun(&begun, &opts.alias, &run_id),
-        Err(e) => {
-            session.close();
-            return Err(io_error("record the state of the project", e));
-        }
-    }
+    // What the checkout is compared with after the run: as it is before any driver of this
+    // run exists.
+    let begun = across_runs::begin(&root, &project, &run_id);
+    report_begun(&begun, &opts.alias, &run_id);
 
     // D-24, D-25 (RESEARCH §4): pin the push mirror and record the branch and start
     // commit of the run, host side, before any sandbox of this launch exists.
@@ -869,26 +863,21 @@ pub fn launch(opts: LaunchOptions) -> Result<LaunchSummary, LauncherError> {
     }
 }
 
-/// Say what [`across_runs::begin`] found that the owner has to know.
+/// Say what [`across_runs::begin`] could not do. Neither ends the launch.
 fn report_begun(begun: &Begun, alias: &str, run_id: &str) {
     if let Some(why) = &begun.unusable {
         eprintln!(
-            "driver launch: the record of what is normal in this project cannot be used ({why}); \
-             everything the planted-file check looks at counts as new"
-        );
-    }
-    if begun.open > 0 {
-        eprintln!(
-            "driver launch: {} planted finding(s) that an earlier run left are not accepted yet, \
-             and the push of this run waits for them; inspect them, then accept them after the \
-             run with `gsd-meta-manager driver push {alias} {run_id} --ack-planted`",
-            begun.open
+            "driver launch: warning: the record of what driver runs left changed in this project \
+             cannot be used ({why}). The run goes on. Until you accept what is there now, no hook \
+             of the project starts when a one-off run is landed. Once this run is finished, look \
+             at the project's git files, then accept them with `gsd-meta-manager driver push \
+             {alias} {run_id} --ack-planted`"
         );
     }
     if let Err(e) = &begun.baseline {
         eprintln!(
-            "driver launch: could not record the planted-file baseline ({e}); the push will run \
-             in strict mode"
+            "driver launch: warning: the state of the project at launch could not be saved ({e}); \
+             the planted-file check has nothing to compare this run with"
         );
     }
 }

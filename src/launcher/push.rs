@@ -2157,7 +2157,7 @@ mod tests {
         let may_complete_itself = || planted_in(&ctx).1;
         assert!(!may_complete_itself(), "without a baseline");
 
-        across_runs::begin(&ctx.driver_root, &project, "r").expect("begin");
+        across_runs::begin(&ctx.driver_root, &project, "r");
         across_runs::settle(&ctx.driver_root, &project, "r").expect("settle");
         assert!(may_complete_itself(), "compared and clean");
 

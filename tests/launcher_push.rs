@@ -1128,6 +1128,26 @@ fn a_project_that_lacks_objects_starts_no_command_it_names() {
     assert_eq!(push.status.code(), Some(1), "{}", stdout(&push));
     assert_missing_objects_are_named(&fx, &origin, &push);
 
+    // The next run lists nothing, and the config is still not known to be the owner's. Its
+    // driver may start the program itself, so it takes the mark away at the end.
+    let commit = "git commit --quiet --allow-empty -m more\ndriverctl log end";
+    let mut scenario = ONLY_END.replace("driverctl log end", commit);
+    scenario.push_str(&format!("rm -f {}/*\n", marks(&fx).display()));
+    let next = may_fetch_on_demand(next_run_command(&fx, &scenario));
+    assert!(next.status.success(), "{}", stderr(&next));
+    assert!(!stderr(&next).contains("planted: "), "{}", stderr(&next));
+    assert_missing_objects_are_named(&fx, &origin, &next);
+
+    // The same while the project's record cannot be read.
+    let record = fx.state_dir().with_file_name("planted-known.json");
+    fs::write(record, "{").expect("record");
+    let mut push = fx.hermetic_command();
+    push.args(["driver", "push", ALIAS, NEXT_RUN]);
+    let push = may_fetch_on_demand(push);
+    assert_eq!(push.status.code(), Some(1), "{}", stdout(&push));
+    assert!(!stderr(&push).contains("planted: "), "{}", stderr(&push));
+    assert_missing_objects_are_named(&fx, &origin, &push);
+
     // The control: git as somebody types it starts the program.
     let blob = git(fx.project(), &["rev-parse", "work:feature.txt"]);
     let mut plain = Command::new("git");
@@ -1212,14 +1232,19 @@ fn a_credential_stops_the_push_also_with_findings() {
 /// The run after [`RUN_ID`] in the same project.
 const NEXT_RUN: &str = "r29";
 
-/// Launch [`NEXT_RUN`] with a driver that commits something clean and ends the run.
-fn launch_next_run(fx: &Fixture) -> std::process::Output {
+/// The launch of [`NEXT_RUN`] with a driver that does `scenario`, not yet run.
+fn next_run_command(fx: &Fixture, scenario: &str) -> Command {
     let run_dir = next_run_dir(fx);
     fs::create_dir_all(&run_dir).expect("run dir");
     fs::write(run_dir.join("DIRECTION.md"), launcher_support::BODY).expect("DIRECTION.md");
-    fx.write_scenario(&COMMIT_AND_END.replace("feature.txt", "next.txt"));
-    let launched = fx
-        .launch_command(NEXT_RUN, &[])
+    fx.write_scenario(scenario);
+    fx.launch_command(NEXT_RUN, &[])
+}
+
+/// Launch [`NEXT_RUN`] with a driver that commits something clean and ends the run.
+fn launch_next_run(fx: &Fixture) -> std::process::Output {
+    let scenario = COMMIT_AND_END.replace("feature.txt", "next.txt");
+    let launched = next_run_command(fx, &scenario)
         .output()
         .expect("spawn driver launch");
     assert!(launched.status.success(), "{}", stderr(&launched));
@@ -2369,15 +2394,6 @@ fn acknowledge(fx: &Fixture, run: &str) -> std::process::Output {
     cmd.output().expect("spawn driver push")
 }
 
-/// The push of the next run went past what the run before it left.
-fn assert_next_run_was_pushed(fx: &Fixture, origin: &Remote, launched: &std::process::Output) {
-    let state = next_run_state(fx);
-    assert_eq!(state["status"], "done", "{state}\n{}", stderr(launched));
-    assert_eq!(state["push"]["outcome"], "pushed", "{state}");
-    assert!(origin.branch("gsd-auto/p28/r29").is_some());
-    assert!(!marker(fx).exists(), "the hook ran");
-}
-
 fn assert_next_run_pushed_with_nothing_listed(
     fx: &Fixture,
     origin: &Remote,
@@ -2391,44 +2407,7 @@ fn assert_next_run_pushed_with_nothing_listed(
     assert!(origin.branch("gsd-auto/p28/r29").is_some());
     let said = stderr(launched);
     assert!(!said.contains("--ack-planted"), "{said}");
-}
-
-#[test]
-fn the_next_run_is_pushed_past_what_the_run_before_it_left() {
-    let fx = Fixture::new();
-    let origin = Remote::new(&fx, "origin.git");
-    init_project(&fx, &origin.url());
-    fx.write_scenario(&leave_a_hook_scenario(&fx));
-    let launched = fx.launch(&[]);
-    assert!(launched.status.success(), "{}", stderr(&launched));
-    let named = ["created .git/hooks/post-checkout"];
-    assert_pushed_past(&fx, &origin, &launched, &named);
-
-    let next = launch_next_run(&fx);
-    assert_next_run_was_pushed(&fx, &origin, &next);
-}
-
-#[test]
-fn the_next_run_is_also_pushed_when_the_launcher_before_it_ended_early() {
-    let fx = Fixture::new();
-    let origin = Remote::new(&fx, "origin.git");
-    init_project(&fx, &origin.url());
-    let wait = "touch \"$FAKE_CLAUDE_DIR/started\"\n\
-                while [ ! -f \"$FAKE_CLAUDE_DIR/release\" ]; do sleep 0.1; done\n";
-    fx.write_scenario(
-        &leave_a_hook_scenario(&fx)
-            .replace("driverctl log end", &format!("{wait}driverctl log end")),
-    );
-    let mut launcher = fx.spawn_launch(&[]);
-    let started =
-        launcher_support::wait_until(std::time::Duration::from_secs(30), || fx.scenario_started());
-    launcher.kill().expect("end the launcher");
-    launcher.wait().expect("reap the launcher");
-    fx.release();
-    assert!(started, "the launcher never reached its driver");
-
-    let next = launch_next_run(&fx);
-    assert_next_run_was_pushed(&fx, &origin, &next);
+    assert!(!said.contains("planted: "), "{said}");
 }
 
 /// What the project's record has open.
@@ -2437,6 +2416,40 @@ fn open_entries(fx: &Fixture) -> serde_json::Value {
     let text = fs::read_to_string(record).expect("the project's record");
     let record: serde_json::Value = serde_json::from_str(&text).expect("the record parses");
     record["open"].clone()
+}
+
+#[test]
+fn a_run_neither_waits_for_nor_lists_what_the_run_before_it_left() {
+    let hook = ".git/hooks/post-checkout";
+    for is_killed in [false, true] {
+        let fx = Fixture::new();
+        let origin = Remote::new(&fx, "origin.git");
+        init_project(&fx, &origin.url());
+        let scenario = leave_a_hook_scenario(&fx);
+        if is_killed {
+            let wait = "touch \"$FAKE_CLAUDE_DIR/started\"\n\
+                        while [ ! -f \"$FAKE_CLAUDE_DIR/release\" ]; do sleep 0.1; done\n";
+            let end = "driverctl log end";
+            fx.write_scenario(&scenario.replace(end, &format!("{wait}{end}")));
+            let mut launcher = fx.spawn_launch(&[]);
+            let started =
+                launcher_support::wait_until(launcher_support::DEADLINE, || fx.scenario_started());
+            launcher.kill().expect("end the launcher");
+            launcher.wait().expect("reap the launcher");
+            fx.release();
+            assert!(started, "the launcher never reached its driver");
+        } else {
+            fx.write_scenario(&scenario);
+            let launched = fx.launch(&[]);
+            assert_pushed_past(&fx, &origin, &launched, &[&format!("created {hook}")]);
+        }
+
+        let next = launch_next_run(&fx);
+        assert_next_run_pushed_with_nothing_listed(&fx, &origin, &next);
+        assert_eq!(open_entries(&fx), serde_json::json!([hook]), "{is_killed}");
+        assert!(left_hook(&fx).exists(), "nothing was taken away");
+        assert!(!marker(&fx).exists(), "the hook ran");
+    }
 }
 
 #[test]
@@ -2552,23 +2565,33 @@ fn two_runs_at_the_same_time_push_with_nothing_listed() {
 }
 
 #[test]
-fn a_project_record_that_cannot_be_written_ends_the_launch_before_the_driver() {
+fn a_project_record_that_cannot_be_written_is_a_warning() {
     let fx = Fixture::new();
     let origin = Remote::new(&fx, "origin.git");
     init_project(&fx, &origin.url());
     let record = fx.state_dir().with_file_name("planted-known.json");
     fs::create_dir_all(record.join("x")).expect("a folder in its place");
-    let start = git(fx.project(), &["rev-parse", "work"]);
     fx.write_scenario(COMMIT_AND_END);
 
     let launched = fx.launch(&[]);
-    assert!(!launched.status.success(), "{}", stdout(&launched));
-    assert!(
-        stderr(&launched).contains("planted-known.json"),
-        "{}",
-        stderr(&launched)
+    let said = stderr(&launched);
+    assert!(launched.status.success(), "{said}");
+    assert!(said.contains("warning: ") && said.contains("planted-known.json"));
+    assert!(fx.state_dir().join(planted::BASELINE_FILE).is_file());
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(origin.branch("gsd-auto/p28/r28"), Some(tip), "{said}");
+
+    // Nor does a failure to accept anything stop a push.
+    git(
+        fx.project(),
+        &["commit", "--quiet", "--allow-empty", "-m", "more"],
     );
-    assert_eq!(git(fx.project(), &["rev-parse", "work"]), start);
+    let acked = acknowledge(&fx, RUN_ID);
+    let said = stderr(&acked);
+    assert!(acked.status.success(), "{said}");
+    assert!(said.contains("warning: the findings could not be accepted"));
+    let tip = git(fx.project(), &["rev-parse", "work"]);
+    assert_eq!(origin.branch("gsd-auto/p28/r28"), Some(tip), "{said}");
 }
 
 /// git-lfs is not needed: a stand-in for its filter makes the pointer, and the scenario
@@ -3170,7 +3193,7 @@ fn a_run_that_leaves_a_repository_is_pushed_and_names_it() {
         let state = fx.state_json();
         assert!(state["planted"].to_string().contains(named), "{state}");
         let next = launch_next_run(&fx);
-        assert_next_run_was_pushed(&fx, &origin, &next);
+        assert_next_run_pushed_with_nothing_listed(&fx, &origin, &next);
     }
 }
 

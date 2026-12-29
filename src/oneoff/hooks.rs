@@ -1747,7 +1747,7 @@ mod tests {
                 let world = World::new();
                 plain(&world);
                 let (root, project) = (world.driver_root(), world.project.clone());
-                across_runs::begin(&root, &project, "drv").unwrap();
+                across_runs::begin(&root, &project, "drv");
                 left(&world);
                 if is_compared && !why.contains("could not") {
                     across_runs::settle(&root, &project, "drv").unwrap();
