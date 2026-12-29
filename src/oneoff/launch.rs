@@ -1288,6 +1288,11 @@ fn warn_instead(record: &mut RunRecord, run_id: &str, now: Vec<String>) {
     record.warnings.extend(now);
 }
 
+/// The end of the `tracking_note` of a run whose clone was left unread because of planted
+/// files; the number of findings stands before it.
+pub(crate) const UNREAD_FOR_PLANTED: &str =
+    "git-relevant planted finding(s) in the clone; it was not read or tracked";
+
 /// Derive the work facts of a run from its clone and track its branch in the project:
 /// the planted-file gate first (file reads only). With a git-relevant finding nothing
 /// else happens: no git runs in the clone, the head and the commits stay unrecorded and
@@ -1314,10 +1319,7 @@ pub(crate) fn settle_work(
     let planted_findings = git_relevant_planted(run_dir, work).len();
     if planted_findings > 0 {
         record.unsettled = None;
-        record.tracking_note = Some(format!(
-            "{planted_findings} git-relevant planted finding(s) in the clone; it was not \
-             read or tracked"
-        ));
+        record.tracking_note = Some(format!("{planted_findings} {UNREAD_FOR_PLANTED}"));
         return;
     }
     let found = match read_work(work, &tracked_ref(run_id), record.base.as_deref()) {

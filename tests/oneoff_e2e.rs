@@ -255,6 +255,11 @@ fn a_merge_is_refused_on_a_dirty_checkout() {
         String::from_utf8_lossy(&dirty.stderr).contains("untracked"),
         "{dirty:?}"
     );
+    // The way out of planted files is no way out of this.
+    assert!(
+        !String::from_utf8_lossy(&dirty.stderr).contains("to keep the work"),
+        "{dirty:?}"
+    );
     assert_eq!(git_text(fx.project(), &["rev-parse", "HEAD"]), before);
     // Nothing was merged, so the tracked branch stays.
     assert!(branch_head(fx.project(), &id).is_some());
@@ -703,6 +708,51 @@ fn a_refused_landing_names_the_planted_files() {
             .any(|l| l.starts_with("task land merge:") && l.contains(".gitattributes")),
         "{stderr}"
     );
+    // The way out keeps the work: the clone, the command that looks again, and only then
+    // the command that gives the work up.
+    let clone = run_dir(&fx, &id).join("work");
+    let list = format!("gsd-meta-manager task list {ALIAS}");
+    let discard = format!("gsd-meta-manager task land discard {ALIAS} {id}");
+    let way_out = stderr
+        .lines()
+        .find(|l| l.contains(clone.to_str().unwrap()))
+        .unwrap_or_else(|| panic!("no way out: {stderr}"));
+    assert!(way_out.find(&list) < way_out.find(&discard), "{way_out}");
+    assert!(way_out.contains(&list), "{way_out}");
+
+    // Following it lands the work.
+    fs::remove_file(clone.join(".gitattributes")).unwrap();
+    assert_eq!(run(&fx, &["list", ALIAS]).status.code(), Some(0));
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+}
+
+#[test]
+fn a_landing_after_the_planted_files_went_names_the_command_that_looks_again() {
+    let fx = fixture();
+    // The run ends with a planted file, so its clone is not read and it has no head.
+    fx.write_scenario(
+        "printf 'x\\n' > made.txt\ngit add made.txt\ngit commit -q -m made\n\
+         printf '* filter=planted\\n' > .gitattributes\n\
+         printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\"}'\n",
+    );
+    let out = run(&fx, &["run", ALIAS, "--text", "plants", "--foreground"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let record = &status(&fx)["record"];
+    assert!(record["head"].is_null(), "{record}");
+    let id = record["run_id"].as_str().unwrap().to_owned();
+
+    fs::remove_file(run_dir(&fx, &id).join("work/.gitattributes")).unwrap();
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(1), "{merged:?}");
+    let stderr = String::from_utf8_lossy(&merged.stderr);
+    let list = format!("gsd-meta-manager task list {ALIAS}");
+    assert!(stderr.contains(&list), "{stderr}");
+    assert!(!stderr.contains("discard"), "{stderr}");
+
+    assert_eq!(run(&fx, &["list", ALIAS]).status.code(), Some(0));
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
 }
 
 #[test]

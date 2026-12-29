@@ -64,9 +64,9 @@ use super::removal::{
 };
 use super::runtime::AgentRuntime;
 use super::store::{
-    list_command, load_view, project_dir_for, resume_predecessors, rfc3339, write_record,
-    LandFailure, LandTarget, Landing, LandingKind, LockSeen, MergeHow, OneoffView, RecordStatus,
-    RunPick, RunRecord, MAX_CHANGED_FILES, MAX_RESUME_CHAIN, NOTE_ALREADY_GONE,
+    discard_command, list_command, load_view, project_dir_for, resume_predecessors, rfc3339,
+    write_record, LandFailure, LandTarget, Landing, LandingKind, LockSeen, MergeHow, OneoffView,
+    RecordStatus, RunPick, RunRecord, MAX_CHANGED_FILES, MAX_RESUME_CHAIN, NOTE_ALREADY_GONE,
     NOTE_DELETED_AFTER_LANDING, NOTE_DELETED_BY_DISCARD,
 };
 use super::BRANCH_PREFIX;
@@ -277,7 +277,7 @@ pub fn merge_decision(facts: &MergeFacts) -> Result<(), String> {
     }
     if facts.planted > 0 {
         return Err(format!(
-            "{} git-relevant planted finding(s) in the run's clone; it is not landed (discard it)",
+            "{} git-relevant planted finding(s) in the run's clone; it is not landed",
             facts.planted
         ));
     }
@@ -456,24 +456,34 @@ fn planted_in_clone(view: &OneoffView) -> Vec<planted::Finding> {
     git_relevant_planted(&view.run_dir, &view.run_dir.join(WORK_DIR))
 }
 
-/// [`planted_in_clone`] where the run still has a clone to look at, else empty. It only adds
-/// names to a refusal that stands without them.
-fn planted_in_clone_present(view: &OneoffView) -> Vec<planted::Finding> {
-    match has_clone(&view.run_dir) {
-        Ok(true) => planted_in_clone(view),
-        _ => Vec::new(),
+/// `reason` followed by the planted findings behind it, a bounded number of lines, and by the
+/// way out that keeps the run's work. Without a finding the refusal has another cause and
+/// stays as it is.
+fn with_planted(reason: String, found: &[planted::Finding], view: &OneoffView) -> String {
+    if found.is_empty() {
+        return reason;
     }
-}
-
-/// `reason` followed by the planted findings behind it, a bounded number of lines.
-fn with_planted(reason: String, found: &[planted::Finding]) -> String {
     let mut lines = vec![reason];
     lines.extend(
         planted::render_bounded(found)
             .iter()
             .map(|line| format!("planted: {line}")),
     );
+    lines.push(format!(
+        "to keep the work: look at these entries in {}, delete or restore those you do not need, \
+         run `{}`, then try again; `{}` gives the work up",
+        view.run_dir.join(WORK_DIR).display(),
+        list_command(&view.record.alias),
+        discard_command(&view.record.alias, &view.record.run_id),
+    ));
     lines.join("\n")
+}
+
+/// Whether the record still says that the clone was left unread because of planted files. The
+/// next scan reads the clone once they are gone.
+fn unread_for_planted(record: &RunRecord) -> bool {
+    let note = record.tracking_note.as_deref().unwrap_or_default();
+    note.ends_with(super::launch::UNREAD_FOR_PLANTED)
 }
 
 /// Write the record, or log why it could not be written and return that as a line for the
@@ -1826,10 +1836,18 @@ fn merge_locked(
     merge_decision(&facts).map_err(|why| {
         let why = with_headless_note(why, record);
         // A finished run without a head may have left its clone unread because of planted
-        // files: name them. Looking at the clone reads files only.
+        // files: name them. Looking at the clone reads files only. Without a clone there is
+        // nothing to add.
         let is_headless = record.status == RecordStatus::Finished && record.head.is_none();
-        match planted_in_clone_present(&view) {
-            found if is_headless && !found.is_empty() => with_planted(why, &found),
+        if !is_headless || !matches!(has_clone(&view.run_dir), Ok(true)) {
+            return why;
+        }
+        match planted_in_clone(&view) {
+            found if !found.is_empty() => with_planted(why, &found, &view),
+            _ if unread_for_planted(record) => format!(
+                "{why}\nthe planted entries are gone: run `{}`, then try again",
+                list_command(&record.alias)
+            ),
             _ => why,
         }
     })?;
@@ -1902,7 +1920,7 @@ fn merge_locked(
         }
         facts.dirty = !status.stdout.is_empty();
     }
-    merge_decision(&facts).map_err(|reason| with_planted(reason, &planted_found))?;
+    merge_decision(&facts).map_err(|reason| with_planted(reason, &planted_found, &view))?;
 
     let source_path = match &source {
         RunSource::Clone(path) => path.clone(),
@@ -2342,11 +2360,10 @@ fn push_locked(
             let found = planted_in_clone(&view);
             if !found.is_empty() {
                 let reason = format!(
-                    "{} git-relevant planted finding(s) in the run's clone; nothing was pushed \
-                     (discard it)",
+                    "{} git-relevant planted finding(s) in the run's clone; nothing was pushed",
                     found.len()
                 );
-                return Err(with_planted(reason, &found));
+                return Err(with_planted(reason, &found, &view));
             }
             path.clone()
         }

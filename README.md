@@ -142,7 +142,8 @@ line are never undone. The format, preferences and environment variables are in
   `/proc`, so no running sessions are found, and features built on them (Sessions
   tab, auto-registration, switching to a session) have nothing to act on.
 - **Windows:** builds (checked in CI) but is not exercised at runtime; saving
-  defaults and the driver launcher are unavailable.
+  defaults, the driver launcher, the Git tab and the commit and change counts of
+  agent worktrees are unavailable.
 
 Codex detection is best-effort and resume is Claude-only. The experimental driver's
 sandbox is Linux-only (`bwrap` under a systemd user scope); see

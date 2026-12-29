@@ -486,9 +486,12 @@ named or recorded or checked out: those are the runs' own, and they go once thei
 another branch. When that branch is the one your checkout has checked out, the checkout must
 be clean (a detached HEAD, a dirty tree, a file of yours, ignored or not, where the landing
 would add one, a live run, no head, no commits or a
-git-relevant planted file in the clone each refuse and change nothing; `discard` is the
-way out of a planted file). When it is NOT checked out, your working tree, your index
-and your checked-out branch are never touched and a dirty tree is no obstacle: a
+git-relevant planted file in the clone each refuse and change nothing). A refusal for planted
+files lists them, also those in build and dependency folders such as `target`, `node_modules`
+and `.venv`. To keep the work, delete or restore in the clone what you do not need, run
+`task list <alias>` and land again; `discard` gives the work up. When the branch is NOT
+checked out, your working tree, your index and your checked-out branch are never touched and
+a dirty tree is no obstacle: a
 fast-forward is `git update-ref refs/heads/<branch> <new> <old>` with the expected old
 value, and a merge commit is made in the private land clone and then moved the same
 way. It refuses, changing nothing, when the run was dispatched on a detached HEAD and
@@ -720,8 +723,9 @@ that name that points elsewhere is never overwritten: nothing is fetched and
 `tracking_note` says so. A run with no commits, a planted finding or no head gets no
 branch and a `tracking_note` saying why. With a planted finding no git runs in the clone
 at all, so the record has no head, commit count or changed files either. Every scan looks for
-the finding again, reading files only: once it is gone the run is settled, otherwise `discard`
-is the only way on. A tracking failure never fails the run, and the next scan tries again.
+the finding again, reading files only: once you deleted or restored it in the clone, the next
+`task list` settles the run and it can be landed. A tracking failure never fails the run, and
+the next scan tries again.
 
 "No commits" and "the work branch is gone" are recorded only when git said so. When git fails or
 runs out of time while the run is settled, the head, the commit count and the changed files stay
