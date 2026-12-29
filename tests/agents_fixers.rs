@@ -266,6 +266,30 @@ fn finding_ids_dedupe_across_worktrees_and_main() {
     );
 }
 
+#[test]
+fn a_fixer_whose_commits_cannot_be_read_leaves_the_fixed_count_unknown() {
+    let Some((_tmp, root)) = review_repo(Some(REVIEW_48)) else {
+        return;
+    };
+    let a = add_agent_worktree(&root, FIXER_A);
+    let b = add_agent_worktree(&root, FIXER_B);
+    commit(&a, "fix(12): WR-08 on a");
+    commit(&b, "fix(12): CR-02 on b");
+    let agents = scan(&root, Scripted::fixer());
+    assert_eq!(counts(&agents), Some((2, Some(2), Some(48))));
+
+    // A worktree with a configuration of its own is not read.
+    let own = root.join(format!(".git/worktrees/{FIXER_B}/config.worktree"));
+    std::fs::write(own, "").expect("fixture write");
+    let agents = scan(&root, Scripted::fixer());
+    assert_eq!(counts(&agents), Some((2, None, Some(48))));
+    let view = derive(&agents, &ProjectState::default());
+    assert_eq!(
+        view.summary_forms().first().map(String::as_str),
+        Some("2 fixers")
+    );
+}
+
 /// WR-04: a `*-REVIEW-FIX.md` left by an earlier run, or by `--auto`
 /// iteration 1, no longer hides the count of a run that is still going —
 /// whether the run is over is the running-fixer gate's call. (Until WR-04 this

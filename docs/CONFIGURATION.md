@@ -213,7 +213,9 @@ the popup), `e` opens its SUMMARY.md from the clone in `$EDITOR`, `m` merges it,
 pushes it, `D` discards it (a capital D: `d` is the merge diff now), `x` stops it
 (SIGTERM, then SIGKILL after 10 s), `X` kills it at once and `z` pauses it (a live run);
 each of those asks first, and a merge is refused while a landing of the same run is
-already in progress. The same three keys work in the run's summary and in both live
+already in progress. When a discard was refused because of processes that cannot be looked at, a
+second `D` on that run names each of them, and `y` then declares that none of them has anything
+to do with it. The same three keys work in the run's summary and in both live
 views (the run's and its resolver's); on a run that is not live but whose landing is
 running they act on the landing's conflict resolver instead, and the confirmation says
 so. When the state of a run could not be read, they say that instead of asking. `u` resumes a paused, stopped or killed run (it asks `b` to start from its branch
@@ -262,7 +264,7 @@ branch|master] [--budget <usd>] [--detach] [--unsandboxed]`; `task send <project
 `task attach <project> [--run-id <id>] [--no-input]` (prints the same rendered lines as the live
 view, follows until the run is finished and drained, and turns each line you type
 into a message; `--no-input` only follows); `task land merge|push|discard <project>
-<run-id>`.
+<run-id>`, with `[--unrelated-process <process>]...` for `discard`.
 The defaults are the ones shown above (the same as `driver launch`). `task` is not
 gated by this variable: the flag is a discovery gate, as it is for `driver`.
 
@@ -428,7 +430,8 @@ agent itself and is exact: it stays the real limit.
 **Where runs live.** `<data dir>/gsd-meta-manager/oneoff/<hash8 of the
 project path>/<run-id>/` (`~/.local/share/...` on Linux): `run.lock` (the run's own
 lock, see "Several at once"), `run.json` (the host's record), `stream.jsonl` (the agent's stream-json output, credential-redacted),
-`launch.log`, `injections.jsonl` and `inbox/` (host-only, see above), `report/report.json`, `land/<n>/` (the attempts of a merge landing, see "Landing") with `land.lock`, the per-run config dir and `work/`, a
+`launch.log`, `injections.jsonl` and `inbox/` (host-only, see above), `project-hooks.json` (the
+hooks your project had when the run was started, see "Hooks at a landing"), `report/report.json`, `land/<n>/` (the attempts of a merge landing, see "Landing") with `land.lock`, the per-run config dir and `work/`, a
 `git clone --no-hardlinks` of the project on branch `gsd-oneoff/<run-id>`. The
 clone copies the whole object store, so each run costs about the repository's
 size on disk until it lands (a merge landing or a push) or is discarded: a successful
@@ -436,7 +439,7 @@ landing then removes the clone and the resolver clones, when nothing in them is 
 "What is never deleted unasked"), the per-run config dir and every
 other bulky or temporary file, and keeps a small record (under 1 MB) so `task list` and
 the TUI still show the run. The record keeps `run.json` (with `pruned {at, note}` and
-the spend folded in), `report/report.json`, `injections.jsonl`, a copy of the run's
+the spend folded in), `project-hooks.json`, `report/report.json`, `injections.jsonl`, a copy of the run's
 SUMMARY.md as `summary.md` (the TUI's SUMMARY view opens it), the last 256 KiB of
 `stream.jsonl` cut at a line boundary behind a `{"type":"gsdmm_truncated",...}` marker
 line, the last 64 KiB of `launch.log`, and the small files of the resolver attempts the
@@ -476,7 +479,11 @@ host. A run without a valid report gets one synthesized from its outcome.
 was dispatched (`dispatch_branch` in `run.json`, with `dispatch_tip` and
 `dispatch_detached`; a resume inherits them), not in whatever is checked out now.
 `task land merge ... --into <branch>` lands into another existing local branch
-instead. When that branch is the one your checkout has checked out, the checkout must
+instead. A name that is a symbolic ref (`master` for `main`) counts as the branch it ends at:
+that branch is checked, moved and recorded, and the output says which one it is. A symbolic
+ref that ends at a tag or a remote branch is refused, and so is a branch below `gsd-oneoff/`,
+named or recorded or checked out: those are the runs' own, and they go once their work is in
+another branch. When that branch is the one your checkout has checked out, the checkout must
 be clean (a detached HEAD, a dirty tree, a file of yours, ignored or not, where the landing
 would add one, a live run, no head, no commits or a
 git-relevant planted file in the clone each refuse and change nothing; `discard` is the
@@ -489,14 +496,19 @@ no `--into` is given, when the recorded branch was deleted since (the message sa
 pass `--into`), when the branch is checked out in another linked worktree of the
 project (`git worktree list` names it), when a rebase or a bisect in any worktree has yet
 to put the branch back (finish or abort it first), and when the branch's tip changed during
-the landing. A landing is recorded only once the branch was read back at the new commit. A `run.json` written before the target was recorded (a legacy record) lands
+the landing. A landing is recorded only once the branch was read back at the new commit.
+When git updated a branch that is not checked out and only reading it back failed, the message
+says that the branch has the run's work and why it could not be read; landing the run again
+records it. When git gives no
+answer to one of these questions, the landing refuses with git's reason. A `run.json` written before the target was recorded (a legacy record) lands
 into the checked-out branch exactly as before. `task list` shows the target as `→
 <branch>`, `→ detached @<sha7>` or `→ checked-out branch (legacy)`, `task status` as a
 `target:` line, and the TUI as a `Target:` line and in the merge question. There are
 three ways it lands, recorded as `how` in `run.json` and shown by `task status`:
 
-- `ff`: your branch is behind the head, so your own `git merge --ff-only` runs, hooks
-  included. The message counts the commits your branch advanced by, which exceeds the
+- `ff`: your branch is behind the head, so your own `git merge --ff-only` runs, with the
+  hooks your project had when the run was started (see "Hooks at a landing" and "While the
+  checkout is updated" below). The message counts the commits your branch advanced by, which exceeds the
   agent's count for a `--from master` resume (the host's merge commit is the only commit
   the agent did not make). The agent's count spans the whole resume chain, because the runs
   the landed run continued were the agent's too, and the message names it when the two
@@ -525,14 +537,14 @@ planted-file gate on the land clone is clean, the report is a valid `done` with 
 run's head, the tree is clean and no conflict marker (`<<<<<<<` or `>>>>>>>` at the
 start of a line) is left in the conflicted files. Then it fetches the merge commit into
 your project and, while your checkout is still clean, on the same branch and at the
-same tip, runs your own `git merge --ff-only` on it: your tree changes only at that
-last step. If the branch moved in the meantime the whole merge is redone on the new tip
+same tip, runs your own `git merge --ff-only` on it, with the same hooks as for `ff`: your
+tree changes only at that last step. If the branch moved in the meantime the whole merge is redone on the new tip
 in a new attempt dir, at most 3 attempts in total, then it refuses with "the target kept
 moving". A dirty checkout at the last step refuses and keeps the resolved merge in its
 attempt dir. On any failure nothing lands, the tracked branch stays, every attempt dir
 is kept, and `run.json` `land_failure` (reason, conflicted files, attempts) says why; a
 later success clears it. A stop that arrives before the last step ends the landing there;
-one that arrives later changes nothing any more. A landing is never a rebase. One landing of a run runs at a
+one that arrives later changes nothing any more (a second Ctrl-C is described below). A landing is never a rebase. One landing of a run runs at a
 time (`<run-dir>/land.lock`), and a push or a `discard` takes the same lock: while one of them
 runs, any other, a slim and a resume of that run refuse. A push holds it until the push is
 recorded, a `discard` until the run dir is gone.
@@ -544,6 +556,51 @@ commit that brought the head in, the target's tip when it was found), clears
 `land_failure`, deletes the tracked branch and slims the run like any landing. A second
 `merge` of that run refuses, saying where the work is. Binaries older than this change
 cannot read an `already-landed` record in `run.json`.
+
+**Hooks at a landing.** The final `git merge --ff-only` starts a hook of your project only when
+it is the one the project had when the run was started. `project-hooks.json` in the run dir has
+what is compared: the folder git takes hooks from (`.git/hooks` or `core.hooksPath`), each hook's
+content, its executable bit and the place a link leads to, and the same for the other files in
+that folder, because a hook may use them. When the folder is named `_`, as husky's is, the folder
+above it is compared too. A hook does not run
+
+- when it is new or changed since then, or the planted-file check of a driver run had an open
+  finding for it at that time (see `docs/DRIVER-SANDBOX.md`),
+- when the landed commits add, change or remove it, a link it is reached by, or a file its folder
+  has besides hooks,
+- when its text names another hook that does not run, or
+- when one cannot tell: the run has no usable record (a run started before there was one), the
+  folder is another one, a git config is changed by the landed commits or had an open finding, or
+  the folder has more than 1000 files or 128 MiB.
+
+The landing goes on without it. Its message, `hooks_not_run` in `run.json` and `task status` name
+each hook that a fast-forward starts and that did not run (`post-merge`, `post-index-change`,
+`reference-transaction`, `pre-auto-gc`), with the reason. Look at it, and run it yourself if you
+want what it does. The other hooks run: git then gets a folder in the run dir with one small
+script for each of them that starts the original by its own path. The folder is removed after the
+merge, or an hour later when a hook was left running.
+
+The same holds for hooks that your git config defines (`hook.<name>.command`, git 2.54 and later):
+one starts when its settings and the files its command names are as they were, and the landed
+commits change none of these files. That goes for the final merge and for every other git command
+with which the launcher writes to your project for a run (the fetch of its branch, moving a branch
+that is not checked out, renaming and deleting the run's branch). Those start no hook of the hooks
+folder.
+
+**While the checkout is updated.** The `git merge --ff-only` that updates your checkout runs
+to its end: it has a process group of its own, so Ctrl-C does not reach it, and no time limit
+ends it. Its hooks and filters cannot read from the terminal. A second Ctrl-C ends
+`task land merge` and leaves git to finish alone; the next `task list` or landing then records
+the run as already landed. When your branch has the work and a hook still runs after five
+minutes, the landing is recorded with a warning and the hook runs on. When git ends before it
+moved your branch (a filter failed, or something killed it), the checkout can be half updated.
+The landing then changes nothing more. Its message and `land_failure` say which files differ
+and print the commands that undo it: delete git's lock files if no other git is at work in the
+project, `git stash push --include-untracked`, and `rm` for the files the landing added that a
+`.gitignore` covers. The stash has what you edited meanwhile, except in those ignored files; look
+at them before you delete them if you did. To finish the landing, undo it, land the run again, and drop the stash once you have seen that nothing of
+yours is in it. A name with control or invisible characters is counted and left out of the commands.
+
 `task land merge` blocks until it ends and Ctrl-C stops a resolver; the TUI runs it off
 the render thread. Changed paths under `.claude/`, `.github/`, `.husky/` or named
 `.gitattributes`, `.gitmodules`, `.envrc`, `.mcp.json`, `.vscode/tasks.json`, `AGENTS.md`
@@ -569,7 +626,8 @@ agent may have changed the checkout since. So after a change of remote, or when 
 refused with `no push URL was pinned`, set the remote, delete that directory and launch
 again. The next launch reads the URL from the checkout, so look at `git remote -v` first.
 A driver run that was launched before the change then reports the edited `.git/config` as
-planted; look at it and push with `driver push <alias> <run-id> --ack-planted`.
+planted; look at it and push once with `driver push <alias> <run-id> --ack-planted`, which
+accepts the change for that run and the ones after it.
 
 After a push the run's clone is removed when `gsd-oneoff/<run-id>` (or any branch of the
 project) holds its commits and nothing else in it is lost;
@@ -587,13 +645,20 @@ out in the project or in a linked worktree, or a rebase or a bisect has yet to p
 nothing. The same goes while the run may still be at work: when its systemd scope is active or
 does not answer, or when a process works in one of its clones, `discard` says which scope or
 which process (`sleep (pid 4711) works in the run's clone`) and that nothing was discarded; end
-it and discard again. The folder is set aside (see "Cleanup and recovery") before the branch
+it and discard again. A process that cannot be looked at may work there as well, unless it was
+started before the run or the run had a scope that is gone. When only such processes are in the
+way, `discard` names up to three of them, says how many more there are, and prints a command with
+`--unrelated-process '<name> (pid <n>)'` for each one. With that flag you declare that the process
+has nothing to do with the run. It covers exactly the processes it names: `discard` still refuses
+because of a scope, a process that certainly works in a clone, a look at the processes that is not
+whole, or a process that cannot be looked at and is not named. The folder is set aside (see "Cleanup and recovery") before the branch
 goes, so a discard that cannot begin leaves both. It also removes a run dir whose record is missing or cannot be read, once no lock
 in it is held and its run id is more than two minutes old; a `gsd-oneoff/<run-id>` branch
 then stays, because its head was not recorded, and the output names the command that deletes
 it. A discard that was cut short is finished by the next one or the next scan. A landing that succeeds
 deletes the tracked branch, whatever is checked out, once it has checked that the branch
-the run landed in contains the run's head: the work is then reachable from there. A branch
+the run landed in is not below `gsd-oneoff/` and contains the run's head: the work is then
+reachable from there. A branch
 that a worktree has checked out, or that a rebase or a bisect has yet to put back, stays.
 
 Every landing records the git range it advanced your branch over, as `range` in
@@ -654,8 +719,18 @@ checks that it equals the recorded head, and records it as `tracked_branch` in
 that name that points elsewhere is never overwritten: nothing is fetched and
 `tracking_note` says so. A run with no commits, a planted finding or no head gets no
 branch and a `tracking_note` saying why. With a planted finding no git runs in the clone
-at all, so the record has no head, commit count or changed files either, and `discard` is
-the only way on. A tracking failure never fails the run.
+at all, so the record has no head, commit count or changed files either. Every scan looks for
+the finding again, reading files only: once it is gone the run is settled, otherwise `discard`
+is the only way on. A tracking failure never fails the run, and the next scan tries again.
+
+"No commits" and "the work branch is gone" are recorded only when git said so. When git fails or
+runs out of time while the run is settled, the head, the commit count and the changed files stay
+as they were, `unsettled` in `run.json` has the reason, and `task status` prints it as `branch:
+none (git gave no answer: <why>; the next `task list` asks again)`. Every scan asks again until
+there is an answer. Until then the run is not landed, pushed, resumed, slimmed or aged out, and
+each of these gives the reason. A run whose commits nobody counted is shown with `commits not
+counted`. An older record that has no head or no count is settled the same way while its clone is
+there; when the clone is gone, the mark goes too and `tracking_note` says so.
 `task status` prints `branch: gsd-oneoff/<run-id> @ <sha12>` while the branch is
 tracked, with the reason behind it when a landing could not delete it, and `branch: none
 (<why>)` once a landing, a later scan or a discard removed it.
@@ -672,9 +747,13 @@ run that needs it) and does the following.
   (outcome `crashed`, a synthesized `failed` report unless the agent left a valid one, a
   warning). Its commits beyond the base are tracked as `gsd-oneoff/<run-id>` through the
   same planted-file gate and tracking as a normal finish, and only then is its clone
-  removed, when nothing else in it is lost. A planted finding or a refused tracking keeps the clone and records the reason
-  in `tracking_note`; after a planted finding nothing is read from the clone, so the run
-  has no recorded head or commit count and only `discard` is left. A lock that cannot be probed, a held land lock, an active or
+  removed, when nothing else in it is lost. A planted finding, a refused tracking or a git that
+  gives no answer keeps the clone and records the reason in `tracking_note`; while a planted
+  finding is there nothing is read from the clone, so the run has no recorded head or commit
+  count. A crashed run's kept clone is judged again at every scan and goes as soon as nothing in
+  it would be lost, unless another run continues the crashed one: then a landing in that chain
+  decides. A clone that cannot be looked at is not taken for a missing one: the run is left
+  alone, with a warning. A lock that cannot be probed, a held land lock, an active or
   unprobeable scope, or a process that works in the clone each mean the run is not touched at
   all; the scan warns about the scope and names the process, and a later scan recovers the run
   once they have ended. A crashed run can be
@@ -689,8 +768,8 @@ run that needs it) and does the following.
   discard or scan sees to that before anything else, and it never replaces a `work` that holds
   something. A `work.removing` is deleted without another look. A run directory goes the same
   way, as `<run-id>.aside` and `<run-id>.removing`, and a run's branch is renamed to
-  `gsd-oneoff/<run-id>.aside` before it is checked and deleted. A finished run that nothing landed keeps its clone: that is the unmerged work,
-  and a resumed run is not slimmed before a run in its chain lands. A free `run.lock` of
+  `gsd-oneoff/<run-id>.aside` before it is checked and deleted. A finished run that did not crash and that nothing landed keeps its clone: that is the
+  unmerged work, and a resumed run is not slimmed before a run in its chain lands. A free `run.lock` of
   every finished run is removed first, whatever else happens to the run. Stale `.tmp*`
   files, stop requests and `inbox/` of finished runs are removed, and the resolver clone of an unlanded run's failed attempt is removed only
   when nothing in it is lost. The tracked branch of a
@@ -705,14 +784,17 @@ run that needs it) and does the following.
   branch that holds its head; every link of the chain must be confirmed from both sides
   (`resumed_by` and `resumed_from`) and a walk follows at most 32 links. The scan takes the
   land lock without waiting and skips a run whose lock is held. A plain run with a
-  detached or legacy target, a target branch that is gone or no commits is left alone, and
+  detached or legacy target, a target branch that is gone or a run's own, or no commits is
+  left alone, and
   so are a paused run that no landed successor continues and a run whose successors have
   not landed (discarded, failed or only pushed).
-- *Orphans.* A directory named like a run id with no `run.json`, with no lock held
+- *Orphans.* A directory named like a run id with no `run.json`, with no lock held (its own
+  `run.lock` and `land.lock`, and without a `run.lock` also the project's `oneoff.lock`, which
+  older versions used)
   and untouched for more than an hour (the daemon creates its directory before its lock)
-  has its clone's commits preserved as `gsd-oneoff/<dirname>` first (same gate; a finding
-  keeps the directory and warns) and is then removed when nothing else in it is lost. A
-  directory whose `run.json` is
+  has its clone's commits preserved as `gsd-oneoff/<dirname>` first (same gate; a finding, or
+  a branch of the clone that git cannot read, keeps the directory and warns) and is then
+  removed when nothing else in it is lost. A directory whose `run.json` is
   there but cannot be read (damaged, or written by a newer version) is not an orphan: it
   stays until you discard it, with a warning that names the file. Other entries are never
   touched.
@@ -729,6 +811,8 @@ deletes a clone, a resolver clone or a run dir only when all of this holds:
 - No scope of the run is active, each one that was recorded answers, and no process of yours
   works in the clone, runs from it or has a file in it open. A process that is gone within two
   seconds is waited for. This is asked before the clone is set aside and once more after that.
+  A process that cannot be looked at and may be of the run counts as one that works in the
+  clone. Only an explicit discard can carry your word that it has nothing to do with the run.
 - The planted-file gate is clean, and no other git repository and no worktree outside the
   clone hangs on it.
 - The clone's `.git`, and that of each worktree in it, has no file but what git, git-lfs and
@@ -737,7 +821,9 @@ deletes a clone, a resolver clone or a run dir only when all of this holds:
 - No directory that git takes for a submodule has a file in it: git lists none of those.
 - Every commit in the clone is in a branch or tag of the project: those of every branch, tag,
   detached HEAD, linked worktree and stash, and also those only a reflog still names, such
-  as an amended commit. A project branch that a rebase or a bisect has yet to put back does
+  as an amended commit. The refs that belong to one worktree alone count for every worktree of
+  the clone, also for one whose folder is gone: `refs/worktree`, `refs/bisect` and
+  `refs/rewritten`. A project branch that a rebase or a bisect has yet to put back does
   not count.
 - The project has every tag of the clone, under the same name and at the same object.
 - Every LFS object of the clone is in `lfs/objects` of the project's git directory, with the

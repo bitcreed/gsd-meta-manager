@@ -433,7 +433,7 @@ fn elapsed_text(elapsed: Duration) -> String {
 }
 
 /// The frame for `elapsed`: one step every [`FRAME_MS`].
-fn spinner(elapsed: Duration) -> &'static str {
+pub(crate) fn spinner(elapsed: Duration) -> &'static str {
     let step = usize::try_from(elapsed.as_millis() / FRAME_MS % 4).unwrap_or(0);
     FRAMES[step]
 }

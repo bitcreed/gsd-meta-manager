@@ -42,7 +42,7 @@ Integration test files, grouped by area (counts are deliberately not listed; the
 
 | Area | Files | Focus |
 |------|-------|-------|
-| State reading and registry | `state_reader_test.rs`, `state_reader_gsd_home.rs`, `registry_test.rs`, `registry_worktree_guard.rs` | Frontmatter, `ROADMAP.md` / `STATE.md` / `QUEUE.md` parsing, `GSD_HOME` rooting of the global defaults, `add_project` / `remove_project` / `list_projects`, worktree guard, CLI end to end |
+| State reading and registry | `state_reader_test.rs`, `state_reader_gsd_home.rs`, `registry_test.rs`, `registry_worktree_guard.rs`, `git_reads.rs` | Frontmatter, `ROADMAP.md` / `STATE.md` / `QUEUE.md` parsing, `GSD_HOME` rooting of the global defaults, `add_project` / `remove_project` / `list_projects`, worktree guard, CLI end to end; the settings and answers of git reads per repository layout |
 | Agents | `agents_claude.rs`, `agents_fixers.rs`, `agents_process.rs`, `agents_scan.rs`, `agents_unmerged.rs`, `agents_waves.rs`, `agents_workstreams.rs`, `agents_worktree_plans.rs` | Agent/worktree scanning against throwaway git repositories built with `tests/common` |
 | Driver | `driver_new.rs`, `driver_prompt.rs`, `driver_router_table.rs`, `driver_router_conformance.rs`, `driver_tab_launch_e2e.rs` | `driver new`/`check`/`launch`, the master prompt and its goldens, the decision router and its conformance oracle |
 | driverctl | `driverctl_client.rs`, `driverctl_frontmatter.rs`, `driverctl_liveness.rs`, `driverctl_lock_race.rs`, `driverctl_race.rs`, `driverctl_reconcile.rs`, `driverctl_replay.rs`, `driverctl_serve.rs`, `driverctl_stop_guard.rs`, `driverctl_store.rs` | The run store, serve loop, client, lock races, liveness, reconcile and replay |
@@ -113,6 +113,8 @@ The ignored tests fall into these groups:
 - **Live launcher tests** (`tests/launcher_live_*.rs`, one in `tests/launcher_egress.rs`) — need a working
   `bwrap`, a user systemd and/or network; some need a stored token and spend a few cents on Haiku
   (the reason string states the amount).
+- **Git reads after a sandbox** — one test in `tests/git_reads.rs` needs a working `bwrap` and nothing
+  else. The same table runs without a sandbox in the default suite.
 - **Paid prompt-acceptance cases** (`tests/prompt_acceptance.rs`) — only call
   `scripts/prompt-acceptance.sh`, which stays behind its own consent, pre-registration and ledger gates.
 - **On-demand reads of real files** — `tests/state_reader_test.rs` reads the file named by

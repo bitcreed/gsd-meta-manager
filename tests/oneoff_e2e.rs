@@ -2714,6 +2714,40 @@ fn assert_tracked_branch_deleted(fx: &Fixture, id: &str, record: &Value) {
 }
 
 #[test]
+fn a_landing_runs_the_hooks_from_the_start_of_the_run_and_names_the_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture();
+    let noted = |name: &str| fx.scratch.path().join(format!("{name}-ran"));
+    let hook = |name: &str| {
+        let path = fx.project().join(".git/hooks").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            format!("#!/bin/sh\n: >'{}'\n", noted(name).display()),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    hook("post-merge");
+    let (id, _) = quick_run(&fx);
+    let record = run_dir(&fx, &id).join("project-hooks.json");
+    let mode = fs::metadata(&record).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    hook("reference-transaction");
+
+    let merged = run(&fx, &["land", "merge", ALIAS, &id]);
+    assert_eq!(merged.status.code(), Some(0), "{merged:?}");
+    assert!(noted("post-merge").exists(), "{merged:?}");
+    assert!(!noted("reference-transaction").exists(), "{merged:?}");
+    let why = "reference-transaction: it was not there when the run was started";
+    let said = texts(&merged);
+    assert!(said.contains(&format!("did not run: {why}")), "{said}");
+    assert!(record.exists(), "a slimmed run keeps it");
+    let shown = texts(&run(&fx, &["status", ALIAS, "--run-id", &id]));
+    assert!(shown.contains(&format!("hook not run: {why}")), "{shown}");
+}
+
+#[test]
 fn a_run_lands_into_the_dispatch_branch_and_its_clone_is_slimmed() {
     let fx = fixture();
     let (id, status) = quick_run(&fx);
@@ -3247,6 +3281,23 @@ impl Sleeper {
         Sleeper(sleep.arg("300").current_dir(dir).spawn().unwrap())
     }
 
+    /// One that works in `dir` and that no other process of the same user can look at,
+    /// because nobody may read its program.
+    #[cfg(target_os = "linux")]
+    fn unreadable(dir: &Path) -> Sleeper {
+        let bin = dir.join("unreadable-bin");
+        fs::create_dir(&bin).unwrap();
+        // The name of the file is the one it is called by: some systems have one program for
+        // all tools. `cp` writes it, so that no process of this test has it open for writing.
+        let program = bin.join("sleep");
+        for (tool, args) in [("cp", ["-L", "/bin/sleep"]), ("chmod", ["--", "0111"])] {
+            let done = Command::new(tool).args(args).arg(&program).status();
+            assert!(done.unwrap().success(), "{tool}");
+        }
+        let mut sleep = Command::new(program);
+        Sleeper(sleep.arg("300").current_dir(dir).spawn().unwrap())
+    }
+
     fn pid(&self) -> String {
         self.0.id().to_string()
     }
@@ -3274,15 +3325,20 @@ fn discard_changes_nothing_while_the_run_may_still_be_at_work() {
         let unit = unit.as_str().unwrap().to_owned();
         let branch = branch_head(fx.project(), &id);
         assert_eq!(branch.is_some(), !crashed);
-        let refused = |why: &str| {
-            let out = run(&fx, &["land", "discard", ALIAS, &id]);
-            assert_eq!(out.status.code(), Some(1), "{why}: {out:?}");
-            let said = String::from_utf8_lossy(&out.stderr);
-            assert!(said.contains(why), "{why}: {said}");
-            assert!(said.contains("nothing was discarded"), "{said}");
-            assert_eq!(fs::read(dir.join("run.json")).unwrap(), record, "{why}");
-            assert!(dir.join("work/.git").is_dir(), "{why}");
-            assert_eq!(branch_head(fx.project(), &id), branch, "{why}");
+        let refused = |why: &str, sleeper: &Sleeper| {
+            // The owner's word does not cover any of this.
+            let word = format!("sleep (pid {})", sleeper.pid());
+            for flag in [&[][..], &["--unrelated-process", &word]] {
+                let out = run(&fx, &[&["land", "discard", ALIAS, &id], flag].concat());
+                assert_eq!(out.status.code(), Some(1), "{why}: {out:?}");
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert!(said.contains(why), "{why}: {said}");
+                assert!(said.contains("nothing was discarded"), "{said}");
+                assert!(!said.contains("--unrelated-process"), "{said}");
+                assert_eq!(fs::read(dir.join("run.json")).unwrap(), record, "{why}");
+                assert!(dir.join("work/.git").is_dir(), "{why}");
+                assert_eq!(branch_head(fx.project(), &id), branch, "{why}");
+            }
         };
 
         // The stand-in for systemctl takes a scope for active while this process lives.
@@ -3292,24 +3348,77 @@ fn discard_changes_nothing_while_the_run_may_still_be_at_work() {
         let before = fs::read(&of_scope).unwrap();
         let sleeper = Sleeper::in_dir(fx.scratch.path());
         fs::write(&of_scope, sleeper.pid()).unwrap();
-        refused(&format!("the run's scope {unit} is still active"));
-        drop(sleeper);
+        refused(&format!("the run's scope {unit} is still active"), &sleeper);
         fs::write(&of_scope, before).unwrap();
 
         let systemctl = fx.shims().join("systemctl");
         let whole = fs::read(&systemctl).unwrap();
         fs::write(&systemctl, "#!/bin/sh\nexit 1\n").unwrap();
-        refused(&format!("cannot tell whether the run's scope {unit}"));
+        refused(
+            &format!("cannot tell whether the run's scope {unit}"),
+            &sleeper,
+        );
+        drop(sleeper);
         fs::write(&systemctl, whole).unwrap();
 
         let sleeper = Sleeper::in_dir(&dir.join("work"));
-        refused(&format!("sleep (pid {}) works in", sleeper.pid()));
+        refused(&format!("sleep (pid {}) works in", sleeper.pid()), &sleeper);
         drop(sleeper);
         let out = run(&fx, &["land", "discard", ALIAS, &id]);
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         assert!(!dir.exists());
         assert_eq!(branch_head(fx.project(), &id), None);
     }
+}
+
+/// Other processes of the machine can be unreadable as well, and new ones can come up between
+/// two commands: what the refusal prints says which.
+#[cfg(target_os = "linux")]
+#[test]
+fn discard_goes_on_with_the_owners_word_about_a_process_nobody_can_look_at() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("not tested: a superuser can look at every process");
+        return;
+    }
+    let fx = fixture();
+    let (id, _) = quick_run(&fx);
+    let dir = run_dir(&fx, &id);
+    let file = dir.join("run.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    record["scope_unit"] = Value::Null;
+    fs::write(&file, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+    let before = fs::read(&file).unwrap();
+    let branch = branch_head(fx.project(), &id);
+    assert!(branch.is_some());
+
+    let sleeper = Sleeper::unreadable(fx.scratch.path());
+    let who = format!("sleep (pid {})", sleeper.pid());
+    let mut out = run(&fx, &["land", "discard", ALIAS, &id]);
+    for _ in 0..10 {
+        if out.status.success() {
+            break;
+        }
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(said.contains("cannot tell whether "), "{said}");
+        assert!(said.contains("nothing was discarded"), "{said}");
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert!(dir.join("work/.git").is_dir());
+        assert_eq!(branch_head(fx.project(), &id), branch);
+        let command = said
+            .lines()
+            .find_map(|line| Some(&line[line.find("gsd-meta-manager task land discard")?..]))
+            .unwrap_or_else(|| panic!("no command in {said}"));
+        assert!(
+            command.contains(&format!("--unrelated-process '{who}'")),
+            "{said}"
+        );
+        out = paste(&fx, command);
+    }
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(alive(&sleeper.pid()));
+    assert!(!dir.exists());
+    assert_eq!(branch_head(fx.project(), &id), None);
 }
 
 #[test]
@@ -4045,4 +4154,135 @@ fn run_lock_is_removed_when_a_run_ends() {
     let fx = fixture();
     let (id, _) = quick_run(&fx);
     assert!(!run_dir(&fx, &id).join("run.lock").exists());
+}
+
+/// A landing in a process group of its own, as a terminal starts it, that was
+/// interrupted while git checks files out.
+struct SlowLanding {
+    fx: Fixture,
+    id: String,
+    head: String,
+    child: std::process::Child,
+}
+
+impl SlowLanding {
+    /// The project's checkout pipes the run's summary through a script that waits for
+    /// [`SlowLanding::go_on`]. The landing is started and git waits there.
+    fn start() -> SlowLanding {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        let fx = fixture();
+        let (id, status) = quick_run(&fx);
+        let head = status["record"]["head"].as_str().unwrap().to_owned();
+        let script = fx.scratch.path().join("smudge.sh");
+        let rec = fx.rec_dir().display().to_string();
+        // It ends with the folder of the test, too.
+        let text = format!(
+            "#!/bin/sh\ntouch '{rec}/smudging'\n\
+             while [ -d '{rec}' ] && [ ! -e '{rec}/go' ]; do sleep 0.05; done\nexec cat\n"
+        );
+        fs::write(&script, text).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let attributes = format!("{SUMMARY} filter=slow\n");
+        fs::create_dir_all(fx.project().join(".git/info")).unwrap();
+        fs::write(fx.project().join(".git/info/attributes"), attributes).unwrap();
+        let smudge = script.to_str().unwrap();
+        git(fx.project(), &["config", "filter.slow.smudge", smudge]);
+        let child = task(&fx, &["land", "merge", ALIAS, &id])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let landing = SlowLanding {
+            fx,
+            id,
+            head,
+            child,
+        };
+        let smudging = landing.fx.rec_dir().join("smudging");
+        assert!(
+            wait_until(Duration::from_secs(60), || smudging.exists()),
+            "git never checked the summary out"
+        );
+        landing
+    }
+
+    /// What Ctrl-C does: INT for every process of the landing's group.
+    fn interrupt(&self) {
+        let group = format!("-{}", self.child.id());
+        let _ = Command::new("kill")
+            .args(["-INT", "--", &group])
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    fn go_on(&self) {
+        fs::write(self.fx.rec_dir().join("go"), "").unwrap();
+    }
+
+    fn main(&self) -> String {
+        git_text(self.fx.project(), &["rev-parse", "refs/heads/main"])
+    }
+
+    fn assert_whole_checkout(&self) {
+        assert_eq!(self.main(), self.head);
+        let status = git_text(self.fx.project(), &["status", "--porcelain"]);
+        assert_eq!(status, "");
+        assert!(self.fx.project().join(SUMMARY).exists());
+    }
+}
+
+#[test]
+fn ctrl_c_does_not_cut_a_fast_forward_short() {
+    let mut landing = SlowLanding::start();
+    landing.interrupt();
+    landing.go_on();
+    let mut ended = None;
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            ended = landing.child.try_wait().unwrap();
+            ended.is_some()
+        }),
+        "the landing did not end"
+    );
+    landing.assert_whole_checkout();
+    assert_eq!(ended.unwrap().code(), Some(0));
+    let record = &status_of_run(&landing.fx, &landing.id)["record"];
+    assert_eq!(record["landed"][0]["how"], "ff", "{record}");
+}
+
+#[test]
+fn a_second_ctrl_c_leaves_git_to_finish_and_the_scan_records_the_landing() {
+    let mut landing = SlowLanding::start();
+    let before = landing.main();
+    // Two that arrive at once count as one, so it goes on until the landing has ended.
+    let mut ended = None;
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            landing.interrupt();
+            ended = landing.child.try_wait().unwrap();
+            ended.is_some()
+        }),
+        "the landing did not end"
+    );
+    assert_eq!(ended.unwrap().code(), Some(1));
+    let mut said = String::new();
+    let stderr = landing.child.stderr.as_mut().unwrap();
+    std::io::Read::read_to_string(stderr, &mut said).unwrap();
+    assert!(said.contains("still at work"), "{said}");
+    assert_eq!(landing.main(), before);
+    let record = &status_of_run(&landing.fx, &landing.id)["record"];
+    assert_eq!(record["landed"], serde_json::json!([]), "{record}");
+
+    landing.go_on();
+    assert!(
+        wait_until(Duration::from_secs(60), || landing.main() == landing.head),
+        "git did not finish"
+    );
+    landing.assert_whole_checkout();
+    let list = run(&landing.fx, &["list", ALIAS]);
+    assert_eq!(list.status.code(), Some(0), "{list:?}");
+    let record = &status_of_run(&landing.fx, &landing.id)["record"];
+    assert_eq!(record["landed"][0]["kind"], "already-landed", "{record}");
 }

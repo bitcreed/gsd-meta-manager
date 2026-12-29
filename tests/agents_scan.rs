@@ -15,10 +15,12 @@
 
 mod common;
 
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use common::git;
@@ -27,6 +29,7 @@ use gsd_meta_manager::agents::worktrees::BranchPlan;
 use gsd_meta_manager::agents::{
     scan_project_with, scan_projects_guarded, AgentLiveness, ProjectAgents,
 };
+use gsd_meta_manager::session_detector::{PidObservation, ProcessProbe};
 use gsd_meta_manager::text::Untrusted;
 use tempfile::TempDir;
 
@@ -646,6 +649,7 @@ fn a_projects_scan_is_sorted_by_alias_and_isolates_failures() {
         &projects,
         &gsd_meta_manager::session_detector::NoProcessProbe,
         SystemTime::now(),
+        &Default::default(),
     );
     let aliases: Vec<&str> = scans.iter().map(|(alias, _)| alias.as_str()).collect();
     assert_eq!(
@@ -664,6 +668,49 @@ fn a_projects_scan_is_sorted_by_alias_and_isolates_failures() {
         1,
         "charlie's agent row is unaffected"
     );
+}
+
+/// Notes where the scan says it is, each time a row asks about processes.
+#[derive(Default)]
+struct PositionProbe {
+    position: AtomicUsize,
+    seen: RefCell<Vec<usize>>,
+}
+
+impl PositionProbe {
+    fn note(&self) {
+        let position = self.position.load(Ordering::Relaxed);
+        self.seen.borrow_mut().push(position);
+    }
+}
+
+impl ProcessProbe for PositionProbe {
+    fn observe(&self, _pid: u32) -> PidObservation {
+        self.note();
+        PidObservation::Unknown
+    }
+
+    fn codex_cwds(&self) -> Option<&[PathBuf]> {
+        self.note();
+        None
+    }
+}
+
+#[test]
+fn scan_line_position_is_the_project_being_scanned() {
+    let (Some((_tmp_a, with_agent)), Some((_tmp_b, plain))) = (agents_fixture(), plain_repo())
+    else {
+        return;
+    };
+    let agent = ("agent".to_string(), with_agent);
+    let plain = ("plain".to_string(), plain);
+    for (projects, want) in [([plain.clone(), agent.clone()], 2), ([agent, plain], 1)] {
+        let probe = PositionProbe::default();
+        scan_projects_guarded(&projects, &probe, SystemTime::now(), &probe.position);
+        let seen = probe.seen.borrow();
+        assert!(!seen.is_empty(), "the agent row asks the probe");
+        assert!(seen.iter().all(|at| *at == want), "{want}: {seen:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------

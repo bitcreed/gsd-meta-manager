@@ -7,7 +7,7 @@
 //! [`git_ops::commits_ahead`], [`git_ops::dirty_count`] and
 //! [`git_ops::worktree_log_subjects`]. All of them carry `--no-optional-locks` plus
 //! `GIT_OPTIONAL_LOCKS=0` (D-B02), and the last three read only a worktree that belongs
-//! to the project's own repository (`git_ops::git_worktree_command`). A live agent owns these worktrees; a read
+//! to the project's own repository (`git_ops::git_worktree_read`). A live agent owns these worktrees; a read
 //! that refreshed one of their indexes would be the observer perturbing the run
 //! it observes.
 //!
@@ -548,7 +548,7 @@ const COMMIT_SCOPE_SUBJECTS: u32 = 50;
 /// newest first — the input to the commit-scope attribution tier
 /// (`waves::commit_scope_plan`).
 ///
-/// Empty for a `prunable` worktree (its directory is gone), and whenever
+/// `None` for a `prunable` worktree (its directory is gone), and whenever
 /// `git_ops::worktree_log_subjects` refuses the worktree (it is not `project_root`'s
 /// own) or the range (a base that is not a full hex sha never reaches argv), or git
 /// fails.
@@ -556,9 +556,9 @@ pub(crate) fn commit_subjects(
     project_root: &Path,
     worktree: &CoreWorktree,
     base_sha: &str,
-) -> Vec<String> {
+) -> Option<Vec<String>> {
     if worktree.prunable {
-        return Vec::new();
+        return None;
     }
     git_ops::worktree_log_subjects(
         project_root,

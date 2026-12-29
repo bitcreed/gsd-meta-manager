@@ -377,8 +377,9 @@ pub enum DriverAction {
         project: String,
         /// The run id: `.planning/meta-manager/drivers/<run-id>`
         run_id: String,
-        /// Push even though planted git files were found in the checkout, after
-        /// you inspected them
+        /// Accept the planted git files that were found in the checkout, after you
+        /// inspected them: they stop no push of this run or a later one any more, also
+        /// when nothing can be pushed now
         #[arg(long)]
         ack_planted: bool,
     },
@@ -760,6 +761,10 @@ pub enum LandAction {
         project: String,
         /// The run id (`task status` shows it)
         run_id: String,
+        /// A process that the refusal named, as it printed it, that has nothing to do with
+        /// this run (can be given several times)
+        #[arg(long, value_name = "PROCESS", allow_hyphen_values = true)]
+        unrelated_process: Vec<String>,
     },
 }
 
@@ -1129,6 +1134,31 @@ mod tests {
         };
         assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
         assert_eq!(err.exit_code(), 2, "argparse parity: usage errors exit 2");
+    }
+
+    #[test]
+    fn discard_takes_any_number_of_unrelated_processes() {
+        let processes = |rest: &[&str]| {
+            let args = [&["task", "land", "discard", "p", "oneoff-x"], rest].concat();
+            match checked(&args).expect("parses").command {
+                Some(Commands::Task {
+                    action:
+                        TaskAction::Land {
+                            action:
+                                LandAction::Discard {
+                                    unrelated_process, ..
+                                },
+                        },
+                }) => unrelated_process,
+                _ => panic!("not a discard"),
+            }
+        };
+        assert_eq!(processes(&[]), [""; 0]);
+        let flag = "--unrelated-process";
+        assert_eq!(
+            processes(&[flag, "my shell (pid 7)", flag, "-x (pid 8)"]),
+            ["my shell (pid 7)", "-x (pid 8)"]
+        );
     }
 
     // ── The read-only `next` hint (Phase 29, D-20) ───────────────────────

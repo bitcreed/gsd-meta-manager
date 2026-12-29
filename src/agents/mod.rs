@@ -51,6 +51,7 @@ pub mod worktrees;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use adapters::{AdapterReport, AgentAdapter, ChildAgent, CoreSnapshot, Enrichment};
@@ -489,7 +490,7 @@ pub fn scan_project_with_probe(
             let plan = waves::attribute_with(identity, description, branch_plan, None, None)
                 .or_else(|| {
                     let scope = base_sha
-                        .map(|base| worktrees::commit_subjects(project_root, wt, base))
+                        .and_then(|base| worktrees::commit_subjects(project_root, wt, base))
                         .and_then(|subjects| waves::commit_scope_plan_with(identity, &subjects));
                     waves::attribute_with(
                         identity,
@@ -658,10 +659,15 @@ pub fn scan_project_with_probe(
 /// and every project's rows consult it through [`scan_project_with_probe`]. Its
 /// memo means one read per distinct lock pid per scan. [`NoProcessProbe`]
 /// gives the mtime-only scan.
+///
+/// `position` tells other threads where the scan is: the position in `projects` of the
+/// project being scanned, counted from 1. A 0 from the caller stands until the first one is
+/// reached, and the last position stays when the scan is done.
 pub fn scan_projects_guarded(
     projects: &[(String, PathBuf)],
     probe: &dyn ProcessProbe,
     now: SystemTime,
+    position: &AtomicUsize,
 ) -> Vec<(String, ProjectAgents)> {
     let adapters = catch_unwind(adapters::registered_adapters).unwrap_or_else(|_| {
         tracing::warn!("constructing the agent adapters panicked; scanning with none");
@@ -669,7 +675,10 @@ pub fn scan_projects_guarded(
     });
     let mut scans: Vec<(String, ProjectAgents)> = projects
         .iter()
-        .map(|(alias, path)| {
+        .enumerate()
+        .map(|(index, (alias, path))| {
+            // `Relaxed`: the number is only shown, nothing else is read by it.
+            position.store(index + 1, Ordering::Relaxed);
             let scan = catch_unwind(AssertUnwindSafe(|| {
                 scan_project_with_probe(path, &adapters, probe, now)
             }))

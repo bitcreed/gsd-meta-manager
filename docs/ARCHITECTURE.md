@@ -363,6 +363,13 @@ calls `launcher::run::launch`.
   A per-run `land.lock` admits one landing at a time. `land::fast_forward_checkout` is the one
   function that moves a checked-out branch, for both kinds of merge, and a landing is recorded only
   after the target ref was read back at the commit.
+- *Hooks* (`hooks.rs`): which hooks of the project git may start for a run. `record` writes
+  `<run-dir>/project-hooks.json` before the first sandbox of the run. `ForMerge` compares it with
+  the project right before the final fast-forward: the user's own merge runs unchanged while every
+  hook is proved to be the recorded one and the landed commits touch none, and otherwise with a
+  hooks folder of its own in the run dir. `git_for_run` is the hardened git for everything else
+  that writes to the project; it switches off the hooks of the git config that are not proved. What
+  cannot be proved does not start, is named, and never stops the landing.
 - *Removal* (`removal.rs`): the one rule for deleting a run's work. `judge` takes a clone, a run
   folder or a run's branch, and an authority: proof that nothing in it is lost, or the owner's
   discard. It renames first (`.aside`), then proves, and returns a token that only it can make and
@@ -375,7 +382,8 @@ calls `launcher::run::launch`.
   `launcher/push/planted/plain.rs`), files in the directories of submodules, LFS objects, and
   tracked files whose bytes differ from the commit. `occupants.rs` says whether a scope of the run
   is active or a process works in a clone (`/proc` on Linux, `lsof` on macOS); an answer that is
-  not whole keeps the clone.
+  not whole keeps the clone. A process that cannot be looked at counts as one that may work there,
+  unless the owner has named it in a discard: only that authority can carry his word.
 - *TUI surfaces:* `ui/screens/oneoff.rs` (todo picker, task entry, run list with e / m / p / D /
   x / z / u / d / v / r actions) and `oneoff_viewer.rs` (live stream viewer with a composer). Both
   read only the view cache and dispatch `Action`s; all file and git reads run in `App`.
@@ -435,6 +443,7 @@ src/
 │   ├── config_json.rs       Parse `.planning/config.json` (GSD project config)
 │   ├── config_set.rs        Plan the gsd-tools calls for a Config-tab save, project and global
 │   ├── config_secrets.rs, gsd_install.rs
+│   ├── git_host_dir.rs      The folder a git read takes its settings from
 │   └── git_ops.rs           Shell out to git for history, diffs and worktree facts
 ├── launcher/                sandboxed driver launcher: run, sandbox, egress/, auth, push, stop, ...
 ├── driverctl/               run store, socket server, LOG grammar, counters, stop guard
@@ -442,7 +451,7 @@ src/
 ├── driver_templates/        `driver new` templates and the DIRECTION lint
 ├── envelope/                push branch policy, PR ledger, credential-shape scan
 ├── journal/                 identity-path predicate, change classifier, digests, redactor, log tail
-├── oneoff/                  one-off runs: launch, session, inbox, stream, cancel, resume,
+├── oneoff/                  one-off runs: launch, hooks, session, inbox, stream, cancel, resume,
 │                            land, resolve, merge, store, report, runtime, prompt, todos
 └── ui/
     ├── mod.rs               ui::render entry point — delegates to top screen
@@ -472,6 +481,19 @@ keeps each layer independently testable. `lib.rs` exposes every module publicly 
 integration test suite under `tests/` can drive the same code paths the binary uses. Source-walking
 guard tests (`async_blocking_guard`, `ui_thread_blocking_guard`, `late_answer_guard`, `spawn_seam_guard`, `oneoff_runtime_seam_guard`,
 `agents_scan`) enforce the architectural boundaries above mechanically.
+
+**Git reads use the settings of the user and of the program.** For each read of a project or of
+one of its worktrees, `git_host_dir.rs` makes a folder in the temporary directory and names it in
+`GIT_COMMON_DIR`; it is deleted when git has ended. Its configuration holds only the project's keys
+that are on the list `COPIED_KEYS`: plain data that an answer depends on, such as the object format,
+`core.fileMode` or `core.excludesFile`. Beside it are copies of `shallow` and of `info/exclude`,
+`info/attributes` and `info/grafts`. HEAD, the index, the refs and the objects are the project's own.
+The launcher and the one-offs read a project the same way (`PROJECT_READS` in `launcher/push.rs`).
+Four commands ask the repository itself: `worktree list`, `rev-parse` for its directories, `config`
+and `remote`. None of them starts a program, and `git_ops.rs` lists its questions in one closed enum.
+A read that gets no folder does not run git: an unknown repository extension, an unreadable file in
+the git directory and any project on Windows give an error in the Git tab and `?` as a count. The
+steps that land a one-off are the user's own git in his project, with the project's settings.
 
 ## Concurrency Model
 
@@ -505,8 +527,10 @@ Rendering is **opt-in** rather than every-frame:
   `app.needs_redraw = true` after any state mutation that affects display.
 - The loop reconciles `ctx.needs_redraw` into `app.needs_redraw` before each `pump`, draws
   if set, then clears the flag.
-- The 250ms tick exists only to expire status messages and drive periodic polling (new Claude
-  sessions, launcher markers and the agents scan, every 20 ticks ≈ 5s) — not to drive rendering.
+- The 250ms tick expires status messages and drives periodic polling (new Claude sessions,
+  launcher markers and the agents scan, every 20 ticks ≈ 5s). It repaints only while something on
+  screen moves on its own: the heartbeat age of a live launcher run, the badge of a pending settle
+  or the worktree scan line.
 
 This avoids burning CPU on a 60fps render loop when nothing has changed, which matters for
 a long-running dashboard that may sit idle for hours between events.

@@ -475,6 +475,17 @@ pub enum Action {
         alias: String,
         run_id: Option<String>,
         command: crate::oneoff::OneoffCommand,
+        /// For a discard: the processes nobody can look at that have nothing to do with the
+        /// run, by the owner's word. Empty for every other command.
+        unrelated: Vec<String>,
+    },
+    /// A discard ended, sent before its [`Action::OneoffCommandDone`]: the processes nobody
+    /// can look at that it was refused for, empty when there were none. The next `D` on the
+    /// run asks about them.
+    OneoffDiscardRefused {
+        alias: String,
+        run_id: String,
+        unreadable: Vec<String>,
     },
     /// `u` then `b` or `M` (quick 261103-klf, C-01): continue a paused, stopped or killed
     /// run as a NEW run, from its branch or after merging the checkout's branch in.
@@ -482,6 +493,12 @@ pub enum Action {
         alias: String,
         run_id: String,
         from: crate::oneoff::resume::ResumeFrom,
+    },
+    /// The startup cleanup scan is done with a project that has run folders. While it was at
+    /// a run it held that run's land lock, which a listing takes for a landing, so the list
+    /// is read again.
+    OneoffScanned {
+        alias: String,
     },
     /// The startup cleanup scan of the one-off run directories finished (quick
     /// 261103-o2r, D-B): `summary` is the one status line (`None` when it did nothing),
@@ -625,7 +642,9 @@ impl Action {
             Self::OneoffRunRequested { .. } => "OneoffRunRequested",
             Self::OneoffRunStarted { .. } => "OneoffRunStarted",
             Self::OneoffCommandRequested { .. } => "OneoffCommandRequested",
+            Self::OneoffDiscardRefused { .. } => "OneoffDiscardRefused",
             Self::OneoffResumeRequested { .. } => "OneoffResumeRequested",
+            Self::OneoffScanned { .. } => "OneoffScanned",
             Self::OneoffRecycled { .. } => "OneoffRecycled",
             Self::OneoffCommandDone { .. } => "OneoffCommandDone",
             Self::OneoffViewerOpen { .. } => "OneoffViewerOpen",

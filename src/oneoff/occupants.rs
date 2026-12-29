@@ -4,6 +4,11 @@
 //! look only reads: no process is signaled. An answer that is not whole is no answer, and
 //! then the clone stays. To know that a look at the processes sees anything at all, this
 //! process holds the clones open meanwhile and has to find itself.
+//!
+//! A process that cannot be looked at counts as one that may work there. The owner can say
+//! that it has nothing to do with the run, by the text that [`shown`] gives it. That covers
+//! nothing else: not a scope, not a process that certainly works in a clone, not a look that
+//! is not whole.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -17,6 +22,7 @@ use chrono::{DateTime, Utc};
 use crate::driverctl::serve::hash8;
 use crate::launcher::process::run_bounded;
 use crate::session_detector::parse_stat_starttime;
+use crate::text::render_for_terminal;
 
 use super::launch::scope_unit;
 use super::merge::clean_text;
@@ -35,6 +41,28 @@ const PATIENCE: Duration = Duration::from_secs(2);
 
 /// The pause between two looks.
 const LOOK_POLL: Duration = Duration::from_millis(50);
+
+/// How many processes that cannot be looked at a reason names.
+const NAMED: usize = 3;
+
+/// Why the clones of a run cannot go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InUse {
+    /// The reason, for the user.
+    pub(crate) why: String,
+    /// When nothing but processes that cannot be looked at is in the way: all of them, as
+    /// [`shown`], those the owner has already named too. Empty for every other reason.
+    pub(crate) unreadable: Vec<String>,
+}
+
+impl From<String> for InUse {
+    fn from(why: String) -> Self {
+        InUse {
+            why,
+            unreadable: Vec::new(),
+        }
+    }
+}
 
 /// The run whose clones are asked about.
 #[derive(Clone, Copy)]
@@ -204,8 +232,9 @@ impl Suspects {
 }
 
 /// `Err` when a process works in one of `clones` and does not leave within [`PATIENCE`], or
-/// when nobody can tell.
-fn refuse_processes(run: Run<'_>, clones: &[PathBuf]) -> Result<(), String> {
+/// when nobody can tell. One that cannot be looked at is left out when the owner has named it
+/// in `unrelated`.
+fn refuse_processes(run: Run<'_>, clones: &[PathBuf], unrelated: &[String]) -> Result<(), InUse> {
     if clones.is_empty() {
         return Ok(());
     }
@@ -222,43 +251,85 @@ fn refuse_processes(run: Run<'_>, clones: &[PathBuf]) -> Result<(), String> {
         had_a_scope: run.record.is_some_and(|record| record.scope_unit.is_some()),
         started: started_at_of(run.id),
     };
-    let deadline = Instant::now() + PATIENCE;
+    let look = || who_is_in(&folders, &suspects).map_err(unknown);
+    wait_until_nobody_is_there(look, unrelated, PATIENCE)
+}
+
+/// Ask `look` until nobody is there who counts, for as long as `patience`.
+fn wait_until_nobody_is_there(
+    mut look: impl FnMut() -> Looked,
+    unrelated: &[String],
+    patience: Duration,
+) -> Result<(), InUse> {
+    let deadline = Instant::now() + patience;
     let mut before: HashSet<(u32, Option<u64>)> = HashSet::new();
     loop {
-        let people = who_is_in(&folders, &suspects).map_err(unknown)?;
-        if people.is_empty() {
+        let people = look()?;
+        let counts = |person: &&Person| person.is_certain || !unrelated.contains(&shown(person));
+        let counted: Vec<&Person> = people.iter().filter(counts).collect();
+        if counted.is_empty() {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            let (stayed, new): (Vec<_>, Vec<_>) = people
-                .into_iter()
+            let (stayed, new): (Vec<&Person>, Vec<&Person>) = counted
+                .iter()
+                .copied()
                 .partition(|person| before.contains(&(person.pid, person.start)));
-            return Err(reason(if stayed.is_empty() { &new } else { &stayed }));
+            let there = if stayed.is_empty() { new } else { stayed };
+            if there.iter().any(|person| person.is_certain) {
+                return Err(reason(&there).into());
+            }
+            // The owner is asked about all of them at once, so none is left for a next time.
+            let is_unreadable = |person: &&Person| !person.is_certain;
+            let named: Vec<&Person> = counted.into_iter().filter(is_unreadable).collect();
+            return Err(InUse {
+                why: reason(&named),
+                unreadable: people.iter().filter(is_unreadable).map(shown).collect(),
+            });
         }
-        before.extend(people.iter().map(|person| (person.pid, person.start)));
+        before.extend(counted.iter().map(|person| (person.pid, person.start)));
         std::thread::sleep(LOOK_POLL);
     }
 }
 
+/// What stands for a process, in a reason and in the owner's word about it: its name, cut and
+/// with everything spelled out that a terminal would not show, and its pid.
+fn shown(person: &Person) -> String {
+    let name = clean_text(&person.name, 60);
+    format!("{} (pid {})", render_for_terminal(&name), person.pid)
+}
+
 /// Why `people` are in the way.
-fn reason(people: &[Person]) -> String {
-    let certain: Vec<&Person> = people.iter().filter(|p| p.is_certain).collect();
-    let shown = |person: &Person| {
-        let name = clean_text(&person.name, 60);
-        format!("{name} (pid {})", person.pid)
-    };
-    match (certain.as_slice(), people) {
-        ([only], _) => format!("{} works in the run's clone", shown(only)),
-        ([first, more @ ..], _) => format!(
+fn reason(people: &[&Person]) -> String {
+    let certain: Vec<&Person> = people.iter().copied().filter(|p| p.is_certain).collect();
+    match certain.as_slice() {
+        [only] => format!("{} works in the run's clone", shown(only)),
+        [first, more @ ..] => format!(
             "{} works in the run's clone, and {} more",
             shown(first),
             more.len()
         ),
-        ([], [first, ..]) => format!(
-            "cannot tell whether {} works in the run's clone",
-            shown(first)
+        [] => {
+            let names: Vec<String> = people.iter().map(|person| shown(person)).collect();
+            cannot_tell_about(&names)
+        }
+    }
+}
+
+/// The reason that names processes nobody can look at, each as [`shown`].
+fn cannot_tell_about(names: &[String]) -> String {
+    let (named, more) = names.split_at(names.len().min(NAMED));
+    match (named, more.len()) {
+        ([], _) => "cannot tell who works in the run's clone".to_owned(),
+        ([only], _) => format!("cannot tell whether {only} works in the run's clone"),
+        ([first @ .., last], 0) => format!(
+            "cannot tell whether {} and {last} work in the run's clone",
+            first.join(", ")
         ),
-        ([], []) => "cannot tell who works in the run's clone".to_owned(),
+        (named, more) => format!(
+            "cannot tell whether {} and {more} more work in the run's clone",
+            named.join(", ")
+        ),
     }
 }
 
@@ -447,13 +518,16 @@ fn people_in_lsof(text: &str, folders: &[PathBuf], me: u32) -> Looked {
 
 /// `Err` with the reason when a scope or a process of `run` may still work in its clones.
 /// Each comes with the folder it is in. The run's clones need not have their own names.
+/// `unrelated` are the processes, as a refusal named them, that have nothing to do with the
+/// run by the owner's word.
 pub(crate) fn refuse_occupants(
     project: &Path,
     run: Run<'_>,
     clones: &[(PathBuf, PathBuf)],
-) -> Result<(), String> {
+    unrelated: &[String],
+) -> Result<(), InUse> {
     #[cfg(test)]
-    if let Some(answer) = stand_in::answer() {
+    if let Some(answer) = stand_in::answer(unrelated) {
         return answer;
     }
     let holders: Vec<&Path> = clones.iter().map(|(holder, _)| holder.as_path()).collect();
@@ -463,7 +537,7 @@ pub(crate) fn refuse_occupants(
         .map(|(_, clone)| clone.clone())
         .filter(|clone| super::removal::is_real_dir(clone))
         .collect();
-    refuse_processes(run, &folders)
+    refuse_processes(run, &folders, unrelated)
 }
 
 /// What a test makes [`refuse_occupants`] answer. Nobody works in the clones of a test
@@ -471,6 +545,7 @@ pub(crate) fn refuse_occupants(
 /// on the machine.
 #[cfg(test)]
 pub(crate) mod stand_in {
+    use super::{cannot_tell_about, InUse};
     use std::cell::RefCell;
 
     type Answer = Box<dyn FnMut() -> Result<(), String>>;
@@ -479,6 +554,7 @@ pub(crate) mod stand_in {
         Nobody,
         Real,
         Says(Answer),
+        Unreadable(Vec<String>),
     }
 
     thread_local! {
@@ -486,11 +562,23 @@ pub(crate) mod stand_in {
     }
 
     /// `None` when the test wants the real look.
-    pub(super) fn answer() -> Option<Result<(), String>> {
+    pub(super) fn answer(unrelated: &[String]) -> Option<Result<(), InUse>> {
         MODE.with_borrow_mut(|mode| match mode {
             Mode::Nobody => Some(Ok(())),
             Mode::Real => None,
-            Mode::Says(answer) => Some(answer()),
+            Mode::Says(answer) => Some(answer().map_err(InUse::from)),
+            Mode::Unreadable(there) => {
+                let mut left = there.clone();
+                left.retain(|name| !unrelated.contains(name));
+                Some(if left.is_empty() {
+                    Ok(())
+                } else {
+                    Err(InUse {
+                        why: cannot_tell_about(&left),
+                        unreadable: there.clone(),
+                    })
+                })
+            }
         })
     }
 
@@ -518,6 +606,21 @@ pub(crate) mod stand_in {
         work: impl FnOnce() -> T,
     ) -> T {
         with(Mode::Says(Box::new(answer)), work)
+    }
+
+    /// Run `work` while the processes `there`, each with its name and pid, cannot be looked
+    /// at and nothing else is in the way.
+    pub(crate) fn unreadable<T>(there: &[&str], work: impl FnOnce() -> T) -> T {
+        let there = there.iter().map(|&name| name.to_owned()).collect();
+        with(Mode::Unreadable(there), work)
+    }
+
+    /// One more for the rest of the work of [`unreadable`].
+    pub(crate) fn add_unreadable(name: &str) {
+        MODE.with_borrow_mut(|mode| match mode {
+            Mode::Unreadable(there) => there.push(name.to_owned()),
+            _ => panic!("only during `unreadable`"),
+        });
     }
 }
 
@@ -715,6 +818,7 @@ mod tests {
             start: None,
             is_certain,
         };
+        let reason = |people: &[Person]| reason(&people.iter().collect::<Vec<_>>());
         let works = "sl eep (pid 1) works in the run's clone";
         assert_eq!(reason(&[person(7, false), person(1, true)]), works);
         assert_eq!(
@@ -727,6 +831,121 @@ mod tests {
         );
     }
 
+    /// The refusal for the processes 21 and up, which nobody can look at, with the owner's
+    /// word about `unrelated`.
+    fn ask_about(names: &[&str], unrelated: &[&str]) -> Result<(), InUse> {
+        let folder = Path::new("/runs/r/work");
+        let table = Table::new(folder);
+        for (pid, name) in (21..).zip(names) {
+            table.add(pid, name, 2000, Path::new("/"));
+            table.lock_up(pid);
+        }
+        ask_table(&table, unrelated)
+    }
+
+    fn ask_table(table: &Table, unrelated: &[&str]) -> Result<(), InUse> {
+        let unrelated: Vec<String> = unrelated.iter().map(|&name| name.to_owned()).collect();
+        let look = || table.look(Path::new("/runs/r/work"), &unscoped());
+        wait_until_nobody_is_there(look, &unrelated, Duration::ZERO)
+    }
+
+    #[test]
+    fn a_process_nobody_can_look_at_is_left_out_by_its_name_and_pid() {
+        if rustix::process::getuid().is_root() {
+            return; // nothing is unreadable for a superuser
+        }
+        let refusal = |why: &str, unreadable: &[&str]| {
+            Err(InUse {
+                why: why.to_owned(),
+                unreadable: unreadable.iter().map(|&name| name.to_owned()).collect(),
+            })
+        };
+        let (a, b) = ("agent (pid 21)", "my shell (pid 22)");
+        let both = &["agent", "my shell"];
+        assert_eq!(ask_about(both, &[a, b]), Ok(()));
+        assert_eq!(ask_about(both, &[b, "gone (pid 7)", a]), Ok(()));
+        assert_eq!(
+            ask_about(both, &[a]),
+            refusal(
+                "cannot tell whether my shell (pid 22) works in the run's clone",
+                &[a, b]
+            )
+        );
+        let about_both = "cannot tell whether agent (pid 21) and my shell (pid 22) work in the \
+                          run's clone";
+        for nothing in [
+            &[][..],
+            &["agent (pid 22)", "my shell (pid 21)"],
+            &["agent"],
+        ] {
+            assert_eq!(ask_about(both, nothing), refusal(about_both, &[a, b]));
+        }
+        // A name is spelled out the same way in the refusal and in the owner's word.
+        let hidden = "xU+202Ey (pid 21)";
+        assert_eq!(
+            ask_about(&["x\u{202e}y"], &[]),
+            refusal(
+                &format!("cannot tell whether {hidden} works in the run's clone"),
+                &[hidden]
+            )
+        );
+        assert_eq!(ask_about(&["x\u{202e}y"], &[hidden]), Ok(()));
+    }
+
+    #[test]
+    fn a_refusal_names_three_processes_and_lists_them_all() {
+        if rustix::process::getuid().is_root() {
+            return; // nothing is unreadable for a superuser
+        }
+        let refused = ask_about(&["a", "b", "c", "d", "e"], &["b (pid 22)"]).unwrap_err();
+        assert_eq!(
+            refused.why,
+            "cannot tell whether a (pid 21), c (pid 23), d (pid 24) and 1 more work in the \
+             run's clone"
+        );
+        let all = [
+            "a (pid 21)",
+            "b (pid 22)",
+            "c (pid 23)",
+            "d (pid 24)",
+            "e (pid 25)",
+        ];
+        assert_eq!(refused.unreadable, all);
+    }
+
+    #[test]
+    fn nothing_but_a_process_nobody_can_look_at_is_left_out() {
+        let folder = Path::new("/runs/r/work");
+        let table = Table::new(folder);
+        table.add(21, "there", 2000, folder);
+        table.add(22, "agent", 2000, Path::new("/"));
+        table.lock_up(22);
+        let named = &["there (pid 21)", "agent (pid 22)"];
+        let there = "there (pid 21) works in the run's clone".to_owned();
+        assert_eq!(ask_table(&table, named), Err(there.into()));
+        // A look that is not whole.
+        fs::remove_dir_all(table.dir(ME)).unwrap();
+        let refused = ask_table(&table, named).unwrap_err();
+        assert!(refused.why.contains("did not find"), "{refused:?}");
+        assert_eq!(refused.unreadable, [""; 0]);
+    }
+
+    #[test]
+    fn a_scope_refuses_whatever_the_owner_says_of_processes() {
+        let world = World::new();
+        world.dead_run(crate::oneoff::testing::RUN);
+        let mut record = world.record(crate::oneoff::testing::RUN);
+        record.scope_unit = Some("another.scope".to_owned());
+        let run = Run {
+            id: crate::oneoff::testing::RUN,
+            record: Some(&record),
+        };
+        let word = ["sleep (pid 21)".to_owned()];
+        let refused = stand_in::real(|| refuse_occupants(&world.project, run, &[], &word));
+        let why = "cannot tell whether the run's scope another.scope is still active";
+        assert_eq!(refused, Err(why.to_owned().into()));
+    }
+
     #[test]
     fn the_real_look_finds_a_child_and_not_this_program() {
         const ID: &str = "oneoff-20260101-100000";
@@ -737,22 +956,27 @@ mod tests {
             id: ID,
             record: None,
         };
-        let look = || refuse_processes(run, std::slice::from_ref(&clone));
-        assert_eq!(look(), Ok(()));
+        let look =
+            |unrelated: &[String]| refuse_processes(run, std::slice::from_ref(&clone), unrelated);
+        assert_eq!(look(&[]), Ok(()));
         let worker = world.worker(&clone, None);
-        let why = look().unwrap_err();
-        let who = format!("sh (pid {}) works in the run's clone", worker.pid);
-        assert_eq!(why, who);
+        let word = format!("sh (pid {})", worker.pid);
+        let who = InUse::from(format!("{word} works in the run's clone"));
+        assert_eq!(look(&[]), Err(who.clone()));
+        assert_eq!(look(&[word]), Err(who.clone()));
         // A renamed folder is still the one it works in.
         let aside = world.root.path().join("clone.aside");
         fs::rename(&clone, &aside).unwrap();
         assert_eq!(
-            refuse_processes(run, std::slice::from_ref(&aside)),
+            refuse_processes(run, std::slice::from_ref(&aside), &[]),
             Err(who)
         );
         drop(worker);
-        assert_eq!(refuse_processes(run, &[aside]), Ok(()));
-        assert!(refuse_processes(run, &[clone]).is_err(), "nothing is there");
+        assert_eq!(refuse_processes(run, &[aside], &[]), Ok(()));
+        assert!(
+            refuse_processes(run, &[clone], &[]).is_err(),
+            "nothing is there"
+        );
     }
 
     #[test]

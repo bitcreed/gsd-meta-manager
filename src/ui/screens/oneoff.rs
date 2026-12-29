@@ -133,6 +133,9 @@ enum OneoffMode {
         prompt: Vec<String>,
         command: OneoffCommand,
         run_id: String,
+        /// The processes the question names, which `y` declares to have nothing to do with
+        /// the run. Only a discard has any.
+        unrelated: Vec<String>,
         /// Where `n` and Esc return to.
         from: AskFrom,
     },
@@ -339,6 +342,7 @@ impl OneoffScreen {
                 prompt,
                 command,
                 run_id,
+                unrelated: Vec::new(),
                 from: AskFrom::Viewer,
             },
         )
@@ -567,6 +571,7 @@ impl OneoffScreen {
             prompt,
             command,
             run_id: run_id.clone(),
+            unrelated: Vec::new(),
             from: if from_list {
                 AskFrom::List
             } else {
@@ -600,13 +605,17 @@ impl OneoffScreen {
                 ScreenAction::None
             }
             KeyCode::Char('D') => {
-                self.mode = ask(
-                    OneoffCommand::Discard,
-                    vec![format!(
-                        "Discard {id}? Its clone and its tracked branch are deleted, with every \
-                         commit that is not merged or pushed and every uncommitted file."
-                    )],
-                );
+                let refused = ctx.view_cache.get(&self.alias);
+                let refused = refused.and_then(|cache| cache.oneoff_unreadable.as_ref());
+                let processes = match refused {
+                    Some((run, processes)) if *run == run_id => processes.clone(),
+                    _ => Vec::new(),
+                };
+                let prompt = discard_prompt(&id, &processes);
+                self.mode = ask(OneoffCommand::Discard, prompt);
+                if let OneoffMode::Ask { unrelated, .. } = &mut self.mode {
+                    *unrelated = processes;
+                }
                 ScreenAction::None
             }
             KeyCode::Char('v') => {
@@ -721,6 +730,7 @@ impl OneoffScreen {
         let OneoffMode::Ask {
             command,
             run_id,
+            unrelated,
             from,
             ..
         } = &self.mode
@@ -733,6 +743,7 @@ impl OneoffScreen {
                     alias: self.alias.clone(),
                     run_id: Some(run_id.clone()),
                     command: *command,
+                    unrelated: unrelated.clone(),
                 };
                 super::driver_confirm::dispatch(ctx, action, &self.alias);
                 ScreenAction::Pop
@@ -1038,6 +1049,26 @@ impl OneoffScreen {
             }
         }
     }
+}
+
+/// The question before the run `id`, already escaped, is discarded. `processes` are those that
+/// the last discard was refused for because nobody can look at them. Each stands there whole:
+/// `y` is the owner's word about exactly these.
+fn discard_prompt(id: &str, processes: &[String]) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Discard {id}? Its clone and its tracked branch are deleted, with every \
+         commit that is not merged or pushed and every uncommitted file."
+    )];
+    if !processes.is_empty() {
+        lines.push("It could not be told whether these processes work in the run's clone:".into());
+        lines.extend(
+            processes
+                .iter()
+                .map(|process| format!("  {}", escaped(process))),
+        );
+        lines.push("With y you declare that none of them has anything to do with this run.".into());
+    }
+    lines
 }
 
 /// The rows `lines` take once wrapped to `width` cells.
@@ -1351,9 +1382,9 @@ pub fn result_lines(view: &OneoffView) -> Vec<Line<'static>> {
         None => lines.push(Line::from("Status:    no report yet")),
     }
     lines.push(Line::from(format!(
-        "Host:      outcome {}, {} commit(s), SUMMARY {}",
+        "Host:      outcome {}, {}, SUMMARY {}",
         record.outcome.as_ref().map_or("pending", |o| o.word()),
-        record.commits.unwrap_or(0),
+        record.commits_text(),
         if record.summary_path.is_some() {
             "present"
         } else {
@@ -1737,6 +1768,7 @@ pub(crate) mod tests {
             },
             range: None,
             target_tip: None,
+            hooks_not_run: Vec::new(),
         }
     }
 
@@ -2370,6 +2402,100 @@ pub(crate) mod tests {
                 ..
             }) => assert_eq!(run_id.as_deref(), Some(NEWEST)),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Remember that the discard of `run` was refused because of `processes`.
+    fn set_unreadable(ctx: &mut AppContext, run: &str, processes: &[&str]) {
+        let processes = processes.iter().map(|&p| p.to_owned()).collect();
+        let cache = ctx.view_cache.entry(ALIAS.to_owned()).or_default();
+        cache.oneoff_unreadable = Some((run.to_owned(), processes));
+    }
+
+    #[test]
+    fn a_discard_asks_about_the_processes_it_was_refused_for() {
+        const PROCESSES: [&str; 5] = [
+            "agent (pid 7)",
+            "my shell (pid 8)",
+            "x\u{202e}y (pid 9)",
+            "d (pid 10)",
+            "e (pid 11)",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, mut rx) = ctx_with_project(dir.path());
+        set_runs(&mut ctx, three_runs());
+        set_unreadable(&mut ctx, MIDDLE, &PROCESSES);
+        for in_summary in [false, true] {
+            let ask = |ctx: &mut AppContext| {
+                let mut screen = OneoffScreen::list(ALIAS.to_owned());
+                key(&mut screen, ctx, KeyCode::Char('j'));
+                if in_summary {
+                    key(&mut screen, ctx, KeyCode::Enter);
+                }
+                key(&mut screen, ctx, KeyCode::Char('D'));
+                screen
+            };
+            let screen = ask(&mut ctx);
+            let text = render_text(&screen, &ctx);
+            for shown in ["agent (pid 7)", "my shell (pid 8)", "xU+202Ey (pid 9)"] {
+                assert!(text.contains(shown), "{text}");
+            }
+            assert!(
+                text.contains("d (pid 10)") && text.contains("e (pid 11)"),
+                "{text}"
+            );
+            assert!(
+                text.contains("none of them has anything to do with"),
+                "{text}"
+            );
+            assert!(text.contains(&format!("Discard {MIDDLE}?")), "{text}");
+            for code in [KeyCode::Char('n'), KeyCode::Esc] {
+                let mut screen = ask(&mut ctx);
+                key(&mut screen, &mut ctx, code);
+                assert!(rx.try_recv().is_err(), "nothing is sent");
+            }
+            let mut screen = ask(&mut ctx);
+            // What `y` sends is what was shown, whatever became known in the meantime.
+            set_unreadable(&mut ctx, MIDDLE, &["later (pid 12)"]);
+            key(&mut screen, &mut ctx, KeyCode::Char('y'));
+            set_unreadable(&mut ctx, MIDDLE, &PROCESSES);
+            match rx.try_recv() {
+                Ok(Action::OneoffCommandRequested {
+                    command: OneoffCommand::Discard,
+                    run_id,
+                    unrelated,
+                    ..
+                }) => {
+                    assert_eq!(run_id.as_deref(), Some(MIDDLE));
+                    assert_eq!(unrelated, PROCESSES);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_discard_of_the_refused_run_names_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, mut rx) = ctx_with_project(dir.path());
+        set_runs(&mut ctx, three_runs());
+        set_unreadable(&mut ctx, MIDDLE, &["agent (pid 7)"]);
+        // Down to the run, the key, and whether it is asked about there.
+        for (down, code) in [(2, 'D'), (1, 'p')] {
+            let mut screen = OneoffScreen::list(ALIAS.to_owned());
+            for _ in 0..down {
+                key(&mut screen, &mut ctx, KeyCode::Char('j'));
+            }
+            key(&mut screen, &mut ctx, KeyCode::Char(code));
+            let text = render_text(&screen, &ctx);
+            assert!(!text.contains("agent (pid 7)"), "{text}");
+            key(&mut screen, &mut ctx, KeyCode::Char('y'));
+            match rx.try_recv() {
+                Ok(Action::OneoffCommandRequested { unrelated, .. }) => {
+                    assert_eq!(unrelated, [""; 0], "{code}");
+                }
+                other => panic!("{other:?}"),
+            }
         }
     }
 

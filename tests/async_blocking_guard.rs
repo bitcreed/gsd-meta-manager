@@ -133,6 +133,7 @@ const BLOCKING_HELPERS: &[&str] = &[
     "scan_worktree(",
     "record_and_check(",
     "git_read_raw(",
+    "git_project_read(",
     "read_owner_digest(",
 ];
 

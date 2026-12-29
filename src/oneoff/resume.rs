@@ -10,7 +10,7 @@
 //! Nothing here names the agent.
 
 use super::merge::MIN_RESOLVER_BUDGET_USD;
-use super::store::{BranchState, OneoffView};
+use super::store::{asked_again, BranchState, OneoffView};
 use super::{cancel::StopKind, AgentOutcome};
 
 /// Where the new run's clone starts (`--from`).
@@ -107,10 +107,16 @@ pub fn resume_refusal(view: &OneoffView) -> Result<(), String> {
         }
         None => return Err("the run has no outcome yet".to_owned()),
     }
+    if let Some(why) = record.unknown_work() {
+        return Err(format!(
+            "nobody knows yet what the run made: {}",
+            asked_again(why)
+        ));
+    }
     if record.head.is_none() {
         return Err("the run has no recorded head to resume from".to_owned());
     }
-    if record.commits.unwrap_or(0) > 0
+    if record.commits.is_some_and(|n| n > 0)
         && !matches!(record.branch_state(), BranchState::Tracked { .. })
     {
         return Err(
@@ -175,7 +181,9 @@ mod io {
     use std::path::Path;
 
     use super::super::land::{self, take_land_lock, LandOptions};
-    use super::super::launch::{claim_new_run, run_detached, run_foreground, OneoffOptions};
+    use super::super::launch::{
+        branch_and_tip, claim_new_run, run_detached, run_foreground, OneoffOptions,
+    };
     use super::super::store::{
         load_view, project_dir_for, read_view, resolve_run, write_record, RunPick,
     };
@@ -248,12 +256,7 @@ mod io {
                     // from taking it, so what the view reads as "landing" is this lock.
                     old.landing = false;
                     resume_refusal(&old)?;
-                    if from == ResumeFrom::Master
-                        && !matches!(
-                            crate::launcher::push::current_branch_and_sha(&project),
-                            Some((Some(_), _))
-                        )
-                    {
+                    if from == ResumeFrom::Master && branch_and_tip(&project)?.0.is_none() {
                         return Err(
                             "the checkout's HEAD is detached; check out a branch to merge first"
                                 .to_owned(),

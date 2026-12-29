@@ -943,6 +943,7 @@ mod tests {
                 RoadmapView {
                     model: &model,
                     cursor: Some(&cursor),
+                    line_below: None,
                 },
                 area,
                 &mut buffer,

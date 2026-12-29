@@ -27,6 +27,54 @@ pub fn git(dir: &Path, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// Give the test `name` a process of its own whose home, configuration and temporary
+/// folders are inside one throwaway folder, and which reads no system git configuration.
+///
+/// `Some(folder)` in that process: run the test there. `None` in the process that started
+/// it, once the test has passed there: return.
+pub fn in_an_environment_of_its_own(name: &str) -> Option<PathBuf> {
+    const FOLDER: &str = "GSD_META_MANAGER_TEST_FOLDER";
+    if let Some(folder) = std::env::var_os(FOLDER) {
+        return Some(folder.into());
+    }
+    let folder = tempfile::tempdir().expect("a throwaway folder");
+    let root = folder.path().canonicalize().expect("its real path");
+    let mut test = Command::new(std::env::current_exe().expect("this test program"));
+    test.args(["--exact", name, "--include-ignored", "--nocapture"])
+        .env(FOLDER, &root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL");
+    for (variable, sub) in [
+        ("HOME", "home"),
+        ("XDG_CONFIG_HOME", "home/.config"),
+        ("XDG_DATA_HOME", "home/.local/share"),
+        ("XDG_STATE_HOME", "home/.local/state"),
+        ("XDG_CACHE_HOME", "home/.cache"),
+        ("CLAUDE_CONFIG_DIR", "home/.claude"),
+        ("TMPDIR", "tmp"),
+    ] {
+        let path = root.join(sub);
+        std::fs::create_dir_all(&path).expect("create a folder of the environment");
+        test.env(variable, path);
+    }
+    std::fs::write(
+        root.join("home/.gitconfig"),
+        "[user]\n\tname = t\n\temail = t@example.invalid\n\
+         [init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n",
+    )
+    .expect("write the git configuration");
+    let out = test.output().expect("start this test program");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    print!("{stdout}");
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{name} in its own environment: {}\n{stdout}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    None
+}
+
 /// The folder of phase `name` in the repository at `repo`: `.planning/phases/<name>`,
 /// or `.planning/milestones/*-phases/<name>` once its milestone is archived. The same
 /// rule as `phase_dir` in `scripts/launcher-acceptance.sh`.

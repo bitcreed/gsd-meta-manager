@@ -202,7 +202,8 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
   the expected type, and with content that fits. Examples are objects, refs, logs, the index, `HEAD`,
   `packed-refs`, `FETCH_HEAD`, lock and temporary files, git-lfs's objects and GSD's notes. A `config`,
   a hook, a pointer that leads out of the repository it belongs to, a link, an entry that cannot be
-  read and any name the launcher does not know are findings.
+  read and any name the launcher does not know are findings. A link is compared by its target. A git
+  config that is a link is compared by its content as well, with everything that includes.
 - **A new submodule or worktree:** the `config` git writes for a submodule, and the `config.worktree` of
   a linked worktree, stop the push only for a key that is not known to be harmless, or when the file
   cannot be read in full. `core.worktree` is accepted only when it names the submodule's own folder in
@@ -220,6 +221,14 @@ logged, and shown on the Driver tab as `PLANTED <n>` in the warning style. What 
 but does not stop the push. Without earlier records to compare with, every config is searched, and a
 pointer that leaves the project's own git directory is a finding.
 
+**The comparison holds across runs.** What a run left in a git directory stays a finding for the runs
+after it, so their pushes wait for it as well, also when the launcher of that run was killed before it
+could compare. It is settled when you accept it (see below) or when the entry is as it was before the
+run. What you change yourself while no run is open is normal for the next run. The launcher keeps the
+project's normal state, and what is still open, in `planted-known.json` beside the push mirror, outside
+every sandbox. When that file cannot be read, everything that is not plain data counts as new and is
+listed once more; when it cannot be written, the launch ends before the agent starts.
+
 A run that ends in the middle of a rebase, a bisect or a series of picks leaves files that are not plain
 data, so its push waits for you.
 
@@ -234,7 +243,10 @@ explicitly:
 gsd-meta-manager driver push <project> <run-id> --ack-planted
 ```
 
-A push that then goes through gives the run the status and reason it had before the refusal.
+That accepts what is listed, as it is at that moment, for good: neither a second push, nor a relaunch,
+nor a later run asks about it again, and an entry that changes once more is a new finding. It also
+counts when there is nothing to push or no remote to push to. A push that then goes through gives the
+run the status and reason it had before the refusal.
 
 Push also runs its own git commands with `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
 The steps that check out the agent's commits (the credential-scan worktree) additionally run with
@@ -270,6 +282,16 @@ The dashboard reads an agent worktree only when the worktree's `.git` file leads
 own git directory and the worktree has no git configuration of its own (`config.worktree`, which git
 reads only in a repository that sets `extensions.worktreeConfig`). Otherwise its commit and change
 counts show `?`.
+
+The dashboard's git reads use your git settings, those of the program, and a fixed list of
+plain-data keys of the project's configuration. Two things follow:
+
+- A filter that only the project's own configuration defines (`filter.<name>.*`, as
+  `git lfs install --local` writes it) is not run, so the change count is `~?`. Define the filter in
+  your own configuration instead (`git config --global`, `git lfs install`), and remove it from the
+  project's, to get the count.
+- Nothing is fetched. In a partial clone, a commit whose objects are not there is an error in the Git
+  tab. `git show <commit>` in a shell fetches them.
 
 **Large checkouts.** The walk of the checkout visits at most 1,000,000 directory entries, and the walk of
 its git directories has a budget of its own of the same size. What exceeds one of them is scanned only

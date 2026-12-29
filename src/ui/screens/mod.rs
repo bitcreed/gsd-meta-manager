@@ -30,6 +30,7 @@ pub mod session_open;
 pub mod settle_pending;
 pub mod settle_popup;
 mod text_prompt;
+pub mod worktree_scan;
 
 /// The render-surface census and its behavioural probe (CR-01).
 ///
@@ -370,6 +371,11 @@ pub trait Screen: RenderAdjudicated {
     ///
     /// Only then does the answer close it and go on with the run.
     fn waits_for_new_run(&self, _alias: &str, _slug: &str) -> bool {
+        false
+    }
+    /// Whether the last frame drew something that moves on its own, so that each tick has
+    /// to draw again.
+    fn animates(&self) -> bool {
         false
     }
     /// One mouse input, already filtered and double-click-classified by `App`
@@ -1044,7 +1050,14 @@ pub struct ProjectViewCache {
     /// The raw hash of the commit the pane waits for, while its load runs. It is only
     /// compared, never drawn.
     pub pending_commit_detail: Option<String>,
+    /// The row the Phases tab's selected phase was on when it was selected. Used while
+    /// [`Self::pipeline_key`] is `None` or names a phase that is not in the list.
     pub pipeline_selected: usize,
+    /// The scoped key of the Phases tab's selected phase: phases that only a worktree
+    /// holds enter and leave the list with every scan, and the selection stays on its
+    /// phase. Kept while the phase is out of the list, so that it is selected again when
+    /// it is back. `None` until a key, a click or the first scan sets it.
+    pub pipeline_key: Option<String>,
     /// The Phases tab's Waves-pane cursor (quick 260926-2l4, [inferred I-6]):
     /// a row IDENTITY, never an index, so it survives refreshes and folds.
     /// `None` until the pane is entered; cleared whenever the phase selection
@@ -1295,6 +1308,10 @@ pub struct ProjectViewCache {
     /// The merge diff the `T` list's `d` asked for, keyed by the run it belongs to
     /// (`Action::OneoffDiffLoaded`); never shown for another run (I-22).
     pub oneoff_diff: Option<(String, Result<Vec<String>, String>)>,
+    /// The run whose last discard was refused because of nothing but processes that cannot
+    /// be looked at, and those processes (`Action::OneoffDiscardRefused`). `D` on that run
+    /// names them and asks whether they have anything to do with it.
+    pub oneoff_unreadable: Option<(String, Vec<String>)>,
     /// The live viewer's bounded line buffer (quick 261103-gt1), filled by
     /// `Action::OneoffStreamBatch` from the background tail.
     pub oneoff_stream: Option<oneoff_viewer::OneoffStream>,
@@ -1568,16 +1585,8 @@ pub struct AppContext {
     ///   [`AgentView::summary_forms`](crate::agents::waves::AgentView::summary_forms)
     ///   and the view's fields only.
     pub agent_views: HashMap<String, crate::agents::waves::AgentView>,
-    /// Whether an agents scan is running in the background (RESEARCH
-    /// Pitfall 6).
-    ///
-    /// Set on the `Action::Tick` path **with** the start of its thread, and
-    /// cleared — first thing, unconditionally — by the `AgentsScanned`
-    /// handler. While it is set no second scan is spawned, so a slow scan (a
-    /// cold page cache, a fleet of worktrees) can never stack up behind
-    /// itself. The blocking closure always sends a result, an empty one after
-    /// a panic, so the flag cannot stick.
-    pub agents_scan_in_flight: bool,
+    /// The running agents scan, and the projects that had a first result.
+    pub agents_scans: worktree_scan::AgentsScans,
     /// How the dashboard orders its rows (D-25, OBS-07).
     ///
     /// [`SortMode::Alphabetical`] is the default and that is load-bearing — see
@@ -1795,8 +1804,9 @@ impl AppContext {
     /// [`Action::PlanningGitignoreProbed`] (quick task 261201-89j).
     ///
     /// The probe is [`crate::state_reader::git_ops::planning_dir_gitignored`]
-    /// under its budget; a missing channel (tests) returns silently, so the
-    /// cache keeps `None` and the Project view shows no rung.
+    /// under its budget. Without an answer nothing is sent, and a missing channel
+    /// (tests) returns silently: the cache then keeps `None` and the Project view
+    /// shows no rung.
     pub fn schedule_planning_gitignore_probe(&self, alias: &str, project_root: &std::path::Path) {
         let Some(tx) = &self.event_tx else {
             return;
@@ -1805,8 +1815,9 @@ impl AppContext {
         let alias = alias.to_string();
         let root = project_root.to_path_buf();
         let _ = spawn_detached("gitignore", move || {
-            let ignored = crate::state_reader::git_ops::planning_dir_gitignored(&root);
-            let _ = tx.send(Action::PlanningGitignoreProbed { alias, ignored });
+            if let Some(ignored) = crate::state_reader::git_ops::planning_dir_gitignored(&root) {
+                let _ = tx.send(Action::PlanningGitignoreProbed { alias, ignored });
+            }
         });
     }
 
@@ -2443,6 +2454,9 @@ impl AppContext {
         // The handler refuses a first fill for an alias that already holds a digest.
         self.owner_digests.remove(alias);
         self.owner_digest_failed.remove(alias);
+        // Another path has its own worktrees: neither the old ones nor their answer count.
+        self.agents_scans.forget(alias);
+        self.agent_views.remove(alias);
 
         // `App::prune_driver_maps` is the backstop for a removal that does not come
         // through here. It never fires for an alias that got another path, because that
@@ -3107,7 +3121,7 @@ mod tests {
             inbox_view: inbox::InboxViewState::default(),
             settle_pending: Default::default(),
             agent_views: HashMap::new(),
-            agents_scan_in_flight: false,
+            agents_scans: Default::default(),
             sort_mode: SortMode::default(),
             watcher: None,
             last_refresh: HashMap::new(),

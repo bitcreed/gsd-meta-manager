@@ -157,6 +157,10 @@ pub struct Landing {
     /// 261103-pd7); `None` for every other landing.
     #[serde(default)]
     pub target_tip: Option<String>,
+    /// The hooks of the project that a fast-forward of the checkout did not run, each with
+    /// the reason.
+    #[serde(default)]
+    pub hooks_not_run: Vec<String>,
 }
 
 impl Landing {
@@ -172,6 +176,7 @@ impl Landing {
             attempts: Vec::new(),
             range: None,
             target_tip: None,
+            hooks_not_run: Vec::new(),
         }
     }
 }
@@ -350,6 +355,11 @@ pub struct RunRecord {
     /// nowhere else. A clone that is on disk but not named here was not looked at.
     #[serde(default)]
     pub kept: Vec<KeptClone>,
+    /// Why git gave no answer about the run's work when the run was settled. What the record
+    /// says of head, commits and changed files is not known to be true then, and the next
+    /// scan asks again.
+    #[serde(default)]
+    pub unsettled: Option<String>,
 }
 
 impl RunRecord {
@@ -410,6 +420,30 @@ impl RunRecord {
             dispatch_detached: false,
             pruned: None,
             kept: Vec::new(),
+            unsettled: None,
+        }
+    }
+
+    /// Why nobody knows yet what the run made, `None` when that is known. Whoever wants to
+    /// land, push, resume or delete its work waits for the next scan then. An older record of
+    /// a run that has not landed can have a head and a base without a count.
+    pub fn unknown_work(&self) -> Option<String> {
+        if let Some(why) = &self.unsettled {
+            return Some(format!("git gave no answer: {why}"));
+        }
+        let not_counted = self.head.is_some()
+            && self.commits.is_none()
+            && self.base.is_some()
+            && self.pruned.is_none()
+            && self.landed.is_empty();
+        not_counted.then(|| "its commits were not counted".to_owned())
+    }
+
+    /// How many commits the run made, for people.
+    pub fn commits_text(&self) -> String {
+        match self.commits {
+            Some(n) => format!("{n} commit(s)"),
+            None => "commits not counted".to_owned(),
         }
     }
 
@@ -454,6 +488,11 @@ impl RunRecord {
     /// field.
     pub fn branch_state(&self) -> BranchState {
         let landed = self.landed.iter().any(|l| l.kind.puts_work_on_target());
+        if let (None, Some(why)) = (&self.tracked_branch, self.unknown_work()) {
+            return BranchState::Untracked {
+                note: asked_again(why),
+            };
+        }
         match &self.tracked_branch {
             Some(_) if landed && self.tracking_note.is_none() => BranchState::Gone {
                 why: "deleted after landing".to_owned(),
@@ -491,6 +530,11 @@ impl RunRecord {
             .find(|l| l.kind == LandingKind::Pushed)
             .and_then(|l| l.detail.split_whitespace().nth(1).map(str::to_owned))
     }
+}
+
+/// `why` nobody knows yet what a run made, and when that is asked again.
+pub(crate) fn asked_again(why: String) -> String {
+    format!("{why}; the next `task list` asks again")
 }
 
 /// `now` as RFC 3339 to the second.
@@ -735,6 +779,12 @@ pub fn status_command(alias: &str, run_id: &str) -> String {
     )
 }
 
+/// The command that lists the runs of `alias` and scans them first, to be pasted into a shell.
+pub fn list_command(alias: &str) -> String {
+    let alias = crate::launch_target::shell_word(alias);
+    format!("gsd-meta-manager task list {alias}")
+}
+
 /// The command that removes the run `run_id` of `alias`, to be pasted into a shell.
 pub fn discard_command(alias: &str, run_id: &str) -> String {
     use crate::launch_target::shell_word;
@@ -743,6 +793,17 @@ pub fn discard_command(alias: &str, run_id: &str) -> String {
         shell_word(alias),
         shell_word(run_id)
     )
+}
+
+/// [`discard_command`] with the owner's word that the processes `unrelated`, each by its name
+/// and pid as the refusal named it, have nothing to do with the run.
+pub fn discard_despite_command(alias: &str, run_id: &str, unrelated: &[String]) -> String {
+    let mut command = discard_command(alias, run_id);
+    for process in unrelated {
+        command.push_str(" --unrelated-process ");
+        command.push_str(&crate::launch_target::shell_word(process));
+    }
+    command
 }
 
 /// The newest runs the Driver tab reads and lists. An older run is listed too while it
@@ -784,7 +845,8 @@ impl RunCounts {
 }
 
 /// The counts of `runs` (pure). A run is *to land* when it is not live, has a head and
-/// commits, has no merge landing recorded and is not being landed right now.
+/// commits, or nobody knows yet whether it has, has no merge landing recorded and is not
+/// being landed right now.
 pub fn run_counts(runs: &[OneoffView]) -> RunCounts {
     let mut counts = RunCounts {
         running: 0,
@@ -797,8 +859,8 @@ pub fn run_counts(runs: &[OneoffView]) -> RunCounts {
             counts.running += 1;
         } else if view.landing {
             counts.landing += 1;
-        } else if view.record.head.is_some()
-            && view.record.commits.unwrap_or(0) > 0
+        } else if (view.record.unknown_work().is_some()
+            || view.record.head.is_some() && view.record.commits.is_some_and(|n| n > 0))
             // klf C-09: a run another run continues is landed through its successor.
             && view.record.resumed_by.is_none()
             && !view
@@ -1046,7 +1108,8 @@ mod fs_store {
     /// Whether the run that `old` was resumed as still stands for it, so that `old` cannot
     /// be resumed again (I-18). It does while it starts, runs or holds work. It does not
     /// once it is gone, failed its resume merge or finished without a recorded head: such
-    /// a run can be neither landed nor resumed, and must not strand its predecessor.
+    /// a run can be neither landed nor resumed, and must not strand its predecessor. While
+    /// git has yet to say whether there is a head, it does.
     ///
     /// A successor whose record cannot be read blocks as long as its directory exists,
     /// because a new run claims its directory before it writes the record. That ends by
@@ -1070,7 +1133,9 @@ mod fs_store {
                     .resume_merge
                     .as_ref()
                     .is_some_and(|m| m.failure.is_some());
-                let ended_empty = next.status == RecordStatus::Finished && next.head.is_none();
+                let ended_empty = next.status == RecordStatus::Finished
+                    && next.head.is_none()
+                    && next.unsettled.is_none();
                 !merge_failed && !ended_empty
             }
             Err(_) => fs::symlink_metadata(&run_dir).is_ok(),
@@ -1921,6 +1986,14 @@ pub(crate) mod tests {
             discard_command("p", id),
             format!("gsd-meta-manager task land discard p {id}")
         );
+        let processes = ["bash (pid 7)", "it's (pid 8)"].map(str::to_owned);
+        assert_eq!(
+            discard_despite_command("p", id, &processes),
+            format!(
+                "gsd-meta-manager task land discard p {id} --unrelated-process 'bash (pid 7)' \
+                 --unrelated-process 'it'\\''s (pid 8)'"
+            )
+        );
         assert_eq!(
             status_command("my app", id),
             format!("gsd-meta-manager task status 'my app' --run-id {id}")
@@ -1964,6 +2037,7 @@ pub(crate) mod tests {
             attempts: vec!["land/1".to_owned()],
             range: Some("aaa..abc".to_owned()),
             target_tip: None,
+            hooks_not_run: vec!["post-merge: x".to_owned()],
         });
         let text = serde_json::to_string(&full).unwrap();
         assert!(text.contains(r#""how":"resolved""#), "{text}");
@@ -2186,6 +2260,38 @@ pub(crate) mod tests {
                 note: String::new()
             }
         );
+    }
+
+    #[test]
+    fn a_count_that_is_not_known_is_never_a_zero() {
+        let mut view = view_of(LiveState::Finished, 2, false, false);
+        view.record.commits = Some(0);
+        assert_eq!(view.record.commits_text(), "0 commit(s)");
+        assert_eq!(view.record.unknown_work(), None);
+        assert_eq!(run_counts(std::slice::from_ref(&view)).to_land, 0);
+        view.record.commits = None;
+        assert_eq!(view.record.commits_text(), "commits not counted");
+        assert_eq!(view.record.unknown_work(), None, "no base to count from");
+        view.record.base = Some("b".repeat(40));
+        let why = "its commits were not counted";
+        assert_eq!(view.record.unknown_work().as_deref(), Some(why));
+        assert_eq!(run_counts(std::slice::from_ref(&view)).to_land, 1);
+        // An older settling wrote that there were none.
+        view.record.tracking_note = Some("the run made no commits; no branch tracked".to_owned());
+        let note = format!("{why}; the next `task list` asks again");
+        let shown = BranchState::Untracked { note };
+        assert_eq!(view.record.branch_state(), shown);
+        view.record.unsettled = Some("x".to_owned());
+        let why = view.record.unknown_work();
+        assert_eq!(why.as_deref(), Some("git gave no answer: x"));
+    }
+
+    #[test]
+    fn a_record_without_the_reason_reads_as_settled() {
+        let mut json = serde_json::to_value(record()).unwrap();
+        json.as_object_mut().unwrap().remove("unsettled").unwrap();
+        let read: RunRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(read.unsettled, None);
     }
 
     #[test]
