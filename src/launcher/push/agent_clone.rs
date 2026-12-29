@@ -10,7 +10,7 @@
 //!
 //! What an agent put into the clone does not fail a call, with three exceptions:
 //!
-//! * git data that is not the clone's own ([`own_git_data`]): a command would read or write
+//! * git data that is not the clone's own ([`own_clone_data`]): a command would read or write
 //!   files in another place;
 //! * a list of submodules that cannot be read: git itself does not work with it either;
 //! * for `merge` alone, changed files together with a repository at the place of a recorded
@@ -24,9 +24,10 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
+use super::own_git::{own_git_data, Accepted, Leads, OwnGitData, Whose};
 use super::{git_with_env, os, project_settings, subcommand_at, GitRun, GIT_QUICK};
 use crate::state_reader::git_host_dir::HostGitDir;
 
@@ -57,6 +58,9 @@ const CLONE_SETTINGS: &[&str] = &[
     "maintenance.auto=false",
     "-c",
     "gc.auto=0",
+    // It may name a pack by a path.
+    "-c",
+    "core.multiPackIndex=false",
 ];
 
 /// The option of every `ls-remote` and `fetch` whose source is a repository an agent wrote.
@@ -65,10 +69,16 @@ const CLONE_SETTINGS: &[&str] = &[
 /// reaches no other repository, for example for an object it lacks, and starts none of the
 /// programs a transport would.
 ///
-/// It serves the repository a `.git` leads to, also when that is another one. Where the
-/// source has to be a clone of its own, check it with [`own_git_data`] first.
+/// It serves exactly the git directory that is the source
+/// ([`super::own_git::UPLOAD_PACK_OF_PROJECT`]), and follows what leads out of that one. So
+/// take the directory from [`own_clone_data`], or from
+/// [`own_project_data`](super::own_git::own_project_data).
 pub(crate) const UPLOAD_PACK_WITHOUT_PROTOCOL: &str =
-    "--upload-pack=GIT_ALLOW_PROTOCOL= git-upload-pack";
+    "--upload-pack=GIT_ALLOW_PROTOCOL= git -c core.multiPackIndex=false upload-pack --strict";
+
+/// What the launcher put into a clone that leads out of its git data, beside the clone in its
+/// holder folder, which the sandbox does not let the agent write.
+pub(crate) const CLONE_RECORD_FILE: &str = "own-git.json";
 
 /// The subcommands that read only git data. They do not look at the files of a submodule, so
 /// they need no list of the submodules.
@@ -134,9 +144,10 @@ struct CloneCall {
 
 impl CloneCall {
     fn prepare(dir: &Path, more_env: &[(&str, &str)]) -> Result<CloneCall, String> {
-        let clone = own_git_data(dir)?;
-        let (settings, mut env) = project_settings(&clone).map_err(|e| format!("{e:#}"))?;
-        let clone = clone
+        let own = own_clone_data(dir)?;
+        let (settings, mut env) = project_settings(&own.root).map_err(|e| format!("{e:#}"))?;
+        let clone = own
+            .root
             .to_str()
             .ok_or("the path of the clone is not valid UTF-8")?
             .to_owned();
@@ -284,75 +295,26 @@ fn unreadable_list(why: &str) -> String {
     format!("could not read the clone's list of submodules (.gitmodules): {why}")
 }
 
-/// The canonical path of the clone at `dir`, when its git data is its own: a command in it
-/// then reads and writes no git data in another place. The error names what is not.
+/// The clone at `clone`, when its git data is its own: a command in it then reads and writes no
+/// git data in another place. The error names the entry that leads there, and the way out.
 ///
-/// `.git` is a real directory without a `commondir`, and HEAD a file in it. Nothing directly
-/// in `.git` is a link, because a command writes files there under many names and git writes
-/// some of them through a link; `hooks` may be one, no command uses it. Nothing below `refs`,
-/// `logs` and `reftable` is a link, and no folder directly in `objects`.
-///
-/// Reads files only. What cannot be looked at is an error.
-pub(crate) fn own_git_data(dir: &Path) -> Result<PathBuf, String> {
-    let clone = fs::canonicalize(dir).map_err(|e| format!("could not read the clone: {e}"))?;
-    // The agent chose the names.
-    let shown = |path: &Path| {
-        let path = path.strip_prefix(&clone).unwrap_or(path);
-        path.to_string_lossy().escape_debug().to_string()
-    };
-    let unreadable = |path: &Path, e: std::io::Error| {
-        format!("could not look at {} in the clone: {e}", shown(path))
-    };
-    let not_own = |path: &Path, is: &str| {
-        Err(format!(
-            "{} in the clone is {is}, so its git data is not its own and git is not run there",
-            shown(path)
-        ))
-    };
-    let kind_of = |path: &Path| {
-        let found = fs::symlink_metadata(path).map_err(|e| unreadable(path, e))?;
-        Ok::<_, String>(found.file_type())
-    };
+/// The record beside the clone says what the launcher put into it. Without one nothing may
+/// lead out of it. Reads files only.
+pub(crate) fn own_clone_data(clone: &Path) -> Result<OwnGitData, String> {
+    let clone = fs::canonicalize(clone).map_err(|e| format!("could not read the clone: {e}"))?;
+    let accepted = Accepted::Only(recorded_leads(&clone)?);
+    own_git_data(&clone, Whose::Clone, &accepted)
+}
 
-    let git_dir = clone.join(".git");
-    if !kind_of(&git_dir)?.is_dir() {
-        return not_own(&git_dir, "not a directory");
+/// The record beside `clone`, a canonical path. It has no leads when there is no record.
+fn recorded_leads(clone: &Path) -> Result<Leads, String> {
+    let record = clone.with_file_name(CLONE_RECORD_FILE);
+    let unusable = |why: String| format!("could not read {}: {why}", record.display());
+    match fs::read(&record) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| unusable(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Leads::new()),
+        Err(e) => Err(unusable(e.to_string())),
     }
-    let commondir = git_dir.join("commondir");
-    match fs::symlink_metadata(&commondir) {
-        Ok(_) => return not_own(&commondir, "the name of another git directory"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(unreadable(&commondir, e)),
-    }
-
-    let mut folders = vec![git_dir.clone()];
-    while let Some(folder) = folders.pop() {
-        for entry in fs::read_dir(&folder).map_err(|e| unreadable(&folder, e))? {
-            let entry = entry.map_err(|e| unreadable(&folder, e))?;
-            let path = entry.path();
-            let kind = entry.file_type().map_err(|e| unreadable(&path, e))?;
-            let name = entry.file_name();
-            let on_top = folder == git_dir;
-            if kind.is_symlink() && !(on_top && name == "hooks") {
-                return not_own(&path, "a link");
-            }
-            let to_walk = ["refs", "logs", "reftable", "objects"];
-            let walked = if on_top {
-                to_walk.iter().any(|walk| name.eq_ignore_ascii_case(walk))
-            } else {
-                let inside = folder.strip_prefix(&git_dir).unwrap_or(&folder);
-                !inside.as_os_str().eq_ignore_ascii_case("objects")
-            };
-            if walked && kind.is_dir() {
-                folders.push(path);
-            }
-        }
-    }
-    let head = git_dir.join("HEAD");
-    if !kind_of(&head)?.is_file() {
-        return not_own(&head, "not a file");
-    }
-    Ok(clone)
 }
 
 /// `git -C <dir> <args...>` with the clone's own configuration, without the host's and
@@ -377,6 +339,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsStr;
     use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
     use std::time::SystemTime;
 
     use super::super::{git_in, GIT_QUICK, MIRROR_ONLY_ENV};
@@ -792,7 +755,8 @@ mod tests {
         let clone = planted.clone_dir();
         plain_ok(&planted.top, &["init", "--quiet", "--bare", "receiver.git"]);
         let receiver = planted.top.join("receiver.git");
-        let from = clone.to_str().expect("path");
+        let git_dir = clone.join(".git");
+        let from = git_dir.to_str().expect("path");
         let side = plain_ok(&clone, &["rev-parse", "refs/heads/side"]);
 
         let lookup = ["ls-remote", UPLOAD_PACK_WITHOUT_PROTOCOL, from];
@@ -887,7 +851,8 @@ mod tests {
         plain_with(&partial.clone, &show, &lazy);
         assert!(partial.asked(), "the control");
 
-        let from = partial.clone.to_str().expect("path");
+        let git_dir = partial.clone.join(".git");
+        let from = git_dir.to_str().expect("path");
         let read = |command: &str, option: Option<&str>, what: &str| {
             let mut args = os(&["-C", partial.receiver().to_str().expect("path"), command]);
             args.extend(option.map(OsString::from));

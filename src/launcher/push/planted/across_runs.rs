@@ -24,6 +24,11 @@
 //! knows nothing: everything that is not plain data is open then. So does a record that a
 //! launch could not write, because the list lacks that run; an empty file in the run's state
 //! folder says so ([`UNLISTED_FILE`]) until a record is written.
+//!
+//! The record also says which entries may lead out of the project's git data
+//! ([`super::super::own_git`]). A lead that appeared while a run was on the list stays refused
+//! as long as it is there, in later runs too, and no flag accepts it. One that appeared while
+//! none was is the owner's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -34,6 +39,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use super::super::own_git::{leads_of, leads_of_a_linked_worktree, Accepted, Lead, Leads, Whose};
 use super::{
     config_digest, entry_of, folders_above, found, is_absence, key_path, load_baseline, lossy_key,
     save_baseline_if_absent, snapshot, standing_configs, written_in, Checkout, Entry, Finding,
@@ -41,7 +47,9 @@ use super::{
 };
 use crate::driver::lock::{acquire_at_with_retry, probe_at, run_lock_path, LockProbe, RunLock};
 use crate::driverctl::serve::{hash8, DRIVERS_REL};
+use crate::driverctl::store::{RunState, STATE_FILE};
 use crate::launcher::config_dir::run_state_dir_in;
+use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
 /// The record, in the project's folder of the driver root.
 pub(crate) const RECORD_FILE: &str = "planted-known.json";
@@ -65,6 +73,64 @@ struct Known {
     open: BTreeSet<String>,
     /// The ids of the runs that were not compared yet.
     runs: BTreeSet<String>,
+    /// What leads out of the git data. A record from before there was one has none.
+    #[serde(default)]
+    own: Option<OwnRecord>,
+}
+
+/// The entries that lead out of the project's git data and were there at the last look.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct OwnRecord {
+    /// The owner's.
+    accepted: Leads,
+    /// They appeared while a run was on the list, or nobody can say when.
+    left_by_runs: Leads,
+    /// What the entries of those are. While one is the same, it is what a run left, also when
+    /// it leads to another place because a folder on the way changed.
+    #[serde(default)]
+    left_as: BTreeMap<String, Entry>,
+}
+
+impl OwnRecord {
+    /// The record of a project for which only `accepted` is known to be the owner's.
+    fn of(project: &Path, leads: &Leads, accepted: Leads) -> OwnRecord {
+        let mut own = OwnRecord {
+            accepted,
+            ..OwnRecord::default()
+        };
+        own.advance(project, leads, true);
+        own
+    }
+
+    /// Whether `lead` is not the owner's.
+    fn is_left(&self, project: &Path, lead: &Lead) -> bool {
+        let is_the_same = |left: &Entry| *left == entry_of(&key_path(project, &lead.entry));
+        !self.accepted.contains(lead)
+            && (self.left_by_runs.contains(lead)
+                || self.left_as.get(&lead.entry).is_some_and(is_the_same))
+    }
+
+    /// The `leads` that are the owner's while no run is on the list.
+    fn of_the_owner(&self, project: &Path, leads: &Leads) -> Leads {
+        let is_his = |lead: &&Lead| !self.is_left(project, lead);
+        leads.iter().filter(is_his).cloned().collect()
+    }
+
+    /// Take `leads`, those that are there now. What is new was left by a run, or is the
+    /// owner's, as `after_a_run` says. What is gone counts as new when it comes back.
+    fn advance(&mut self, project: &Path, leads: &Leads, after_a_run: bool) {
+        self.accepted = if after_a_run {
+            leads.intersection(&self.accepted).cloned().collect()
+        } else {
+            self.of_the_owner(project, leads)
+        };
+        self.left_by_runs = leads.difference(&self.accepted).cloned().collect();
+        let as_it_is = |lead: &Lead| {
+            let entry = entry_of(&key_path(project, &lead.entry));
+            (lead.entry.clone(), entry)
+        };
+        self.left_as = self.left_by_runs.iter().map(as_it_is).collect();
+    }
 }
 
 /// What reading the record came to.
@@ -73,6 +139,14 @@ enum Loaded {
     /// It is there and cannot be used, for this reason.
     Unusable(String),
     Usable(Known),
+}
+
+/// What reading the record came to, once it is used up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WasRead {
+    Missing,
+    Unusable,
+    Usable,
 }
 
 impl Known {
@@ -84,6 +158,7 @@ impl Known {
             normal,
             open: BTreeSet::new(),
             runs: BTreeSet::new(),
+            own: None,
         }
     }
 
@@ -123,6 +198,47 @@ impl Known {
         }
         self.normal = normal;
         self.open = open;
+    }
+
+    /// Compare what leads out of the project's git data now with the record, as
+    /// [`OwnRecord::advance`] does. `was_read` says whether the record was there and usable.
+    ///
+    /// When a part of the git data cannot be read this is an error, and the record stays as it
+    /// was. No run may be taken off the list then, because nothing was compared.
+    fn advance_own(
+        &mut self,
+        driver_root: &Path,
+        project: &Path,
+        after_a_run: bool,
+        was_read: WasRead,
+    ) -> io::Result<()> {
+        let leads = leads_of(project, Whose::Project).map_err(io::Error::other)?;
+        let own = self.own.take();
+        let mut own = own.unwrap_or_else(|| self.first_own(driver_root, project, &leads, was_read));
+        own.advance(project, &leads, after_a_run);
+        self.own = Some(own);
+        Ok(())
+    }
+
+    /// The [`OwnRecord`] when there is none yet.
+    fn first_own(
+        &self,
+        driver_root: &Path,
+        project: &Path,
+        leads: &Leads,
+        was_read: WasRead,
+    ) -> OwnRecord {
+        let accepted = match was_read {
+            WasRead::Missing if !had_runs(driver_root, project) => leads.clone(),
+            WasRead::Missing | WasRead::Unusable => {
+                proved_by_baselines(driver_root, project, leads)
+            }
+            WasRead::Usable => {
+                let snapshots = std::slice::from_ref(&self.normal);
+                proved(project, leads, snapshots, &self.open)
+            }
+        };
+        OwnRecord::of(project, leads, accepted)
     }
 
     /// Whether an open entry kept `key` from being seen at an earlier look: the limit of a
@@ -298,29 +414,7 @@ impl Record {
     }
 
     fn load(&self) -> Loaded {
-        if !self.unlisted.is_empty() {
-            let runs: Vec<&str> = self.unlisted.iter().map(String::as_str).collect();
-            return Loaded::Unusable(format!(
-                "{}: it could not be written when these runs were launched: {}",
-                self.path.display(),
-                runs.join(", ")
-            ));
-        }
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Loaded::Missing,
-            Err(e) => return Loaded::Unusable(format!("{}: {e}", self.path.display())),
-        };
-        match serde_json::from_slice::<Known>(&bytes) {
-            Ok(mut known)
-                if known.version == Known::VERSION && known.normal.version == Snapshot::VERSION =>
-            {
-                known.normal = known.normal.named_by_place(&mut known.open);
-                Loaded::Usable(known)
-            }
-            Ok(_) => Loaded::Unusable(format!("{}: unknown version", self.path.display())),
-            Err(e) => Loaded::Unusable(format!("{}: {e}", self.path.display())),
-        }
+        load_from(&self.path, &self.unlisted)
     }
 
     /// Replace the record as a whole. No run is unlisted after that, because `known` lists the
@@ -339,6 +433,167 @@ impl Record {
         }
         Ok(())
     }
+}
+
+/// The record at `path`, which the runs in `unlisted` are not in.
+fn load_from(path: &Path, unlisted: &BTreeSet<String>) -> Loaded {
+    if !unlisted.is_empty() {
+        let runs: Vec<&str> = unlisted.iter().map(String::as_str).collect();
+        return Loaded::Unusable(format!(
+            "{}: it could not be written when these runs were launched: {}",
+            path.display(),
+            runs.join(", ")
+        ));
+    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Loaded::Missing,
+        Err(e) => return Loaded::Unusable(format!("{}: {e}", path.display())),
+    };
+    match serde_json::from_slice::<Known>(&bytes) {
+        Ok(mut known)
+            if known.version == Known::VERSION && known.normal.version == Snapshot::VERSION =>
+        {
+            known.normal = known.normal.named_by_place(&mut known.open);
+            Loaded::Usable(known)
+        }
+        Ok(_) => Loaded::Unusable(format!("{}: unknown version", path.display())),
+        Err(e) => Loaded::Unusable(format!("{}: {e}", path.display())),
+    }
+}
+
+/// The record of the project as it is now, without its lock: it is replaced as a whole.
+fn load_unlocked(driver_root: &Path, project: &Path) -> Loaded {
+    let folder = Record::folder(driver_root, project);
+    match unlisted_in(&folder) {
+        Ok(unlisted) => load_from(&folder.join(RECORD_FILE), &unlisted),
+        Err(e) if e.kind() == ErrorKind::NotFound => Loaded::Missing,
+        Err(e) => Loaded::Unusable(format!("{}: {e}", folder.display())),
+    }
+}
+
+/// The names of the folders in `folder`. None when it is not there.
+fn folders_in(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut folders = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            folders.push(entry.path());
+        }
+    }
+    Ok(folders)
+}
+
+/// Whether a driver was ever launched for the run in `run_dir`. An error when its state cannot
+/// be read.
+fn was_launched(run_dir: &Path) -> io::Result<bool> {
+    let bytes = match read_run_file_capped(&run_dir.join(STATE_FILE)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let state: RunState = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    Ok(state.connections.iter().any(|c| c.role == "launcher"))
+}
+
+/// Whether a driver run ever worked in the project. What cannot be read counts as one.
+fn had_runs(driver_root: &Path, project: &Path) -> bool {
+    let has_none = |folder: &Path, is_one: fn(&Path) -> io::Result<bool>| {
+        folders_in(folder).is_ok_and(|runs| runs.iter().all(|run| matches!(is_one(run), Ok(false))))
+    };
+    let has_a_baseline =
+        |state_dir: &Path| match fs::symlink_metadata(state_dir.join(BASELINE_FILE)) {
+            Ok(_) => Ok(true),
+            Err(e) if is_absence(&e) => Ok(false),
+            Err(e) => Err(e),
+        };
+    !(has_none(&project.join(DRIVERS_REL), was_launched)
+        && has_none(&Record::folder(driver_root, project), has_a_baseline))
+}
+
+/// The `leads` that were there before every run of the project: each run that was launched has a
+/// baseline, and each baseline shows them ([`proved`]).
+fn proved_by_baselines(driver_root: &Path, project: &Path, leads: &Leads) -> Leads {
+    let baselines = || {
+        let mut snapshots = Vec::new();
+        for state_dir in folders_in(&Record::folder(driver_root, project))? {
+            if fs::symlink_metadata(state_dir.join(BASELINE_FILE)).is_ok() {
+                let unusable = || io::Error::other("a baseline cannot be used");
+                snapshots.push(load_baseline(&state_dir)?.ok_or_else(unusable)?);
+            }
+        }
+        for run_dir in folders_in(&project.join(DRIVERS_REL))? {
+            let id = run_dir.file_name().unwrap_or_default().to_string_lossy();
+            let baseline = run_state_dir_in(driver_root, project, &id).join(BASELINE_FILE);
+            if was_launched(&run_dir)? && fs::symlink_metadata(baseline).is_err() {
+                return Err(io::Error::other("a run has no baseline"));
+            }
+        }
+        Ok(snapshots)
+    };
+    let snapshots = baselines().unwrap_or_default();
+    proved(project, leads, &snapshots, &BTreeSet::new())
+}
+
+/// The `leads` that are known to be the owner's without a record of them: those whose entry is
+/// the same in each of the `snapshots`, of which there is at least one, and not `open`, and
+/// those of a checkout that is a linked worktree of a repository outside it.
+fn proved(project: &Path, leads: &Leads, snapshots: &[Snapshot], open: &BTreeSet<String>) -> Leads {
+    let of_a_worktree = leads_of_a_linked_worktree(project);
+    // Behind a pointer file the entries are recorded as if they were in `.git`.
+    let own_git_dir = Checkout::new(project).own_git_dir();
+    let own_git_dir = own_git_dir.map(|dir| super::path_key(&dir) + "/");
+    let recorded_as = |lead: &Lead| {
+        let inside = own_git_dir
+            .as_deref()
+            .and_then(|dir| lead.entry.strip_prefix(dir));
+        inside.map_or_else(|| lead.entry.clone(), |inside| format!(".git/{inside}"))
+    };
+    let was_there = |lead: &Lead| {
+        let key = recorded_as(lead);
+        let now = entry_of(&key_path(project, &lead.entry));
+        matches!(now, Entry::File(_) | Entry::Symlink(_))
+            && !open.contains(&key)
+            && !snapshots.is_empty()
+            && snapshots.iter().all(|snap| snap.entry(&key) == Some(&now))
+    };
+    let is_proved = |lead: &&Lead| of_a_worktree.contains(lead) || was_there(lead);
+    leads.iter().filter(is_proved).cloned().collect()
+}
+
+/// What may lead out of the git data of `project`, a canonical path, now. Reads only.
+///
+/// While a run is on the list, only what was accepted before it. Otherwise everything except
+/// what runs left. Where nothing is proved the answer says so by accepting less, and the check
+/// that asks then names the entry.
+pub(crate) fn accepted_in(driver_root: &Path, project: &Path) -> Accepted {
+    let (known, was_read) = match load_unlocked(driver_root, project) {
+        Loaded::Missing if !had_runs(driver_root, project) => return Accepted::Everything,
+        Loaded::Missing => (Known::nothing(), WasRead::Missing),
+        Loaded::Unusable(_) => (Known::nothing(), WasRead::Unusable),
+        Loaded::Usable(known) => (known, WasRead::Usable),
+    };
+    let accepted = match (&known.own, known.runs.is_empty()) {
+        (Some(own), false) => own.accepted.clone(),
+        (own, _) => match leads_of(project, Whose::Project) {
+            Ok(leads) => match own {
+                Some(own) => own.of_the_owner(project, &leads),
+                None => {
+                    known
+                        .first_own(driver_root, project, &leads, was_read)
+                        .accepted
+                }
+            },
+            // The check meets the same error and says it.
+            Err(_) => Leads::new(),
+        },
+    };
+    Accepted::Only(accepted)
 }
 
 /// The runs in the project's `folder` that have an [`UNLISTED_FILE`].
@@ -421,13 +676,16 @@ fn list_run(
         Ok(record) => record,
         Err(e) => return (look_at(project), Err(e)),
     };
-    let (known, after_a_run, unusable) = match record.load() {
+    let (known, after_a_run, unusable, was_read) = match record.load() {
         Loaded::Usable(known) => {
             let after_a_run = !known.runs.is_empty();
-            (Some(known), after_a_run, None)
+            (Some(known), after_a_run, None, WasRead::Usable)
         }
-        Loaded::Unusable(why) => (Some(record.known_anew()), true, Some(why)),
-        Loaded::Missing => (known_to(state_dir), true, None),
+        Loaded::Unusable(why) => {
+            let anew = record.known_anew();
+            (Some(anew), true, Some(why), WasRead::Unusable)
+        }
+        Loaded::Missing => (known_to(state_dir), true, None, WasRead::Missing),
     };
     // Before the look: what a run does until its lock is free is seen by it then.
     let over: Vec<String> = known
@@ -447,8 +705,12 @@ fn list_run(
         }
         None => Known::new(look.clone()),
     };
-    for id in &over {
-        known.runs.remove(id);
+    // The launch asks for the git data right after this and says what cannot be read.
+    let compared = known.advance_own(driver_root, project, after_a_run, was_read);
+    if compared.is_ok() {
+        for id in &over {
+            known.runs.remove(id);
+        }
     }
     known.runs.insert(run_id.to_owned());
     let saved = record.save(&known);
@@ -459,16 +721,23 @@ fn list_run(
 /// off the list. After an error it stays there, and the next launch compares it.
 pub(crate) fn settle(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<()> {
     let record = Record::lock(driver_root, project, run_id)?;
-    let mut known = match record.load() {
-        Loaded::Usable(known) => known,
-        Loaded::Unusable(_) => record.known_anew(),
+    let (mut known, was_read) = match record.load() {
+        Loaded::Usable(known) => (known, WasRead::Usable),
+        Loaded::Unusable(_) => (record.known_anew(), WasRead::Unusable),
         Loaded::Missing => {
-            known_to(&run_state_dir_in(driver_root, project, run_id)).unwrap_or_else(Known::nothing)
+            let state_dir = run_state_dir_in(driver_root, project, run_id);
+            let known = known_to(&state_dir).unwrap_or_else(Known::nothing);
+            (known, WasRead::Missing)
         }
     };
     known.advance(&look_at(project), project, true);
-    known.runs.remove(run_id);
-    record.save(&known)
+    let compared = known.advance_own(driver_root, project, true, was_read);
+    match &compared {
+        Ok(()) => known.runs.remove(run_id),
+        Err(_) => known.runs.insert(run_id.to_owned()),
+    };
+    record.save(&known)?;
+    compared
 }
 
 /// What is open in a project now ([`open_in`]).
@@ -550,15 +819,16 @@ pub(crate) fn open_in(driver_root: &Path, project: &Path, run_id: &str) -> io::R
 ///
 /// These entries go into the project's normal state as they are now. One that a run changes
 /// once more is open again. The run's own baseline stays as it is, so the run still lists
-/// what it left.
+/// what it left. An entry that leads out of the project's git data is not accepted by this: it
+/// is only compared, as [`settle`] does.
 pub(crate) fn accept(driver_root: &Path, project: &Path, run_id: &str) -> io::Result<Vec<Finding>> {
     let record = Record::lock(driver_root, project, run_id)?;
-    let (mut known, after_a_run) = match record.load() {
+    let (mut known, after_a_run, was_read) = match record.load() {
         Loaded::Usable(known) => {
             let after_a_run = !known.runs.is_empty();
-            (known, after_a_run)
+            (known, after_a_run, WasRead::Usable)
         }
-        Loaded::Unusable(_) => (record.known_anew(), true),
+        Loaded::Unusable(_) => (record.known_anew(), true, WasRead::Unusable),
         // Nothing is open without a record, and the next launch starts from what is there then.
         Loaded::Missing => return Ok(Vec::new()),
     };
@@ -571,7 +841,10 @@ pub(crate) fn accept(driver_root: &Path, project: &Path, run_id: &str) -> io::Re
         copy_entry(&look, &mut known.normal, &key);
         known.open.remove(&key);
     }
-    known.runs.remove(run_id);
+    let compared = known.advance_own(driver_root, project, after_a_run, was_read);
+    if compared.is_ok() {
+        known.runs.remove(run_id);
+    }
     record.save(&known)?;
 
     let mut findings: Vec<Finding> = found.into_iter().map(|found| found.finding).collect();
@@ -678,6 +951,126 @@ mod tests {
             fs::create_dir_all(&folder).expect("run dir");
             acquire_at(&run_lock_path(&folder), run, 1).expect("lock")
         }
+    }
+
+    const ALTERNATES: &str = ".git/objects/info/alternates";
+
+    /// The entries that lead out of the project's git data and are not the owner's.
+    fn refused(w: &World) -> Vec<String> {
+        let leads = leads_of(&w.project, Whose::Project).expect("readable");
+        match accepted_in(&w.root(), &w.project) {
+            Accepted::Everything => Vec::new(),
+            Accepted::Only(accepted) => {
+                let left = leads.difference(&accepted);
+                left.map(|lead| lead.entry.clone()).collect()
+            }
+        }
+    }
+
+    /// Say in the run's state that a driver was launched for it.
+    fn was_launched_once(w: &World, run: &str) {
+        let connection = serde_json::json!({"conn_id": "c", "role": "launcher"});
+        let state = serde_json::json!({"run_id": run, "connections": [connection]});
+        w.write(
+            &format!("{DRIVERS_REL}/{run}/{STATE_FILE}"),
+            &state.to_string(),
+        );
+    }
+
+    #[test]
+    fn a_project_without_runs_may_have_everything() {
+        let w = World::new();
+        w.write(ALTERNATES, "/x\n");
+        assert_eq!(accepted_in(&w.root(), &w.project), Accepted::Everything);
+        assert!(!w.root().exists(), "a reader creates nothing");
+        w.begin("r1");
+        assert_eq!(refused(&w), [""; 0]);
+        w.settle("r1");
+        assert_eq!(refused(&w), [""; 0]);
+    }
+
+    #[test]
+    fn a_lead_a_run_leaves_stays_refused_until_it_is_gone() {
+        let w = World::new();
+        w.begin("r1");
+        w.write(ALTERNATES, "/x\n");
+        assert_eq!(refused(&w), [ALTERNATES], "while the run is on the list");
+        w.settle("r1");
+        w.accept("r1");
+        w.run("r2", |_| {});
+        w.begin("r3");
+        assert_eq!(refused(&w), [ALTERNATES]);
+        w.settle("r3");
+        assert_eq!(refused(&w), [ALTERNATES]);
+        w.remove(ALTERNATES);
+        w.run("r4", |_| {});
+        // Then it is the owner's.
+        w.write(ALTERNATES, "/x\n");
+        assert_eq!(refused(&w), [""; 0]);
+        w.run("r5", |_| {});
+        assert_eq!(refused(&w), [""; 0]);
+    }
+
+    #[test]
+    fn a_lead_of_a_run_that_was_not_compared_is_not_the_owner_s() {
+        let w = World::new();
+        w.begin("killed");
+        w.write(ALTERNATES, "/x\n");
+        assert_eq!(refused(&w), [ALTERNATES]);
+        w.run("r2", |_| {});
+        assert_eq!(refused(&w), [ALTERNATES]);
+    }
+
+    #[test]
+    fn a_run_s_link_is_refused_also_when_it_leads_to_another_place_later() {
+        let w = World::new();
+        let folder = w.project.join("docs");
+        w.write("a/x", "");
+        w.write("b/x", "");
+        std::os::unix::fs::symlink("a", &folder).expect("link");
+        let entry = ".git/refs/heads/x";
+        w.run("r1", |w| {
+            fs::create_dir_all(w.project.join(".git/refs/heads")).expect("folder");
+            std::os::unix::fs::symlink("../../../docs/x", w.project.join(entry)).expect("link");
+        });
+        assert_eq!(refused(&w), [entry]);
+        fs::remove_file(&folder).expect("remove");
+        assert_eq!(refused(&w), [entry], "it leads nowhere");
+        std::os::unix::fs::symlink("b", &folder).expect("link");
+        assert_eq!(refused(&w), [entry]);
+        w.run("r2", |_| {});
+        assert_eq!(refused(&w), [entry]);
+    }
+
+    #[test]
+    fn git_data_that_cannot_be_read_keeps_the_run_on_the_list() {
+        let w = World::new();
+        w.begin("r1");
+        fs::create_dir(w.project.join(".git/commondir")).expect("folder");
+        assert!(settle(&w.root(), &w.project, "r1").is_err());
+        assert!(w.known().runs.contains("r1"));
+    }
+
+    #[test]
+    fn without_a_record_of_leads_only_what_a_baseline_shows_is_the_owner_s() {
+        let w = World::new();
+        w.write(ALTERNATES, "/x\n");
+        was_launched_once(&w, "r1");
+        w.write("other/x", "");
+        w.run("r1", |w| w.write(".git/commondir", "../other\n"));
+        let forget = |w: &World| {
+            let mut known = w.known();
+            known.own = None;
+            fs::write(w.record(), serde_json::to_vec(&known).expect("json")).expect("write");
+        };
+        forget(&w);
+        assert_eq!(refused(&w), [".git/commondir"]);
+        fs::write(w.record(), "{").expect("a record that cannot be used");
+        assert_eq!(refused(&w), [".git/commondir"]);
+        fs::remove_file(w.record()).expect("remove");
+        assert_eq!(refused(&w), [".git/commondir"]);
+        fs::remove_file(w.state_dir("r1").join(BASELINE_FILE)).expect("remove");
+        assert_eq!(refused(&w), [".git/commondir", ALTERNATES]);
     }
 
     #[test]

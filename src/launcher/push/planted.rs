@@ -503,7 +503,7 @@ fn hash_file(path: &Path) -> io::Result<String> {
 }
 
 /// Whether an error says that there is nothing at a path.
-fn is_absence(error: &io::Error) -> bool {
+pub(super) fn is_absence(error: &io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
@@ -642,7 +642,7 @@ fn key_path(project: &Path, key: &str) -> PathBuf {
 }
 
 /// `key` as text for a reader: names that are not UTF-8 in their lossy form only.
-fn lossy_key(key: &str) -> String {
+pub(super) fn lossy_key(key: &str) -> String {
     key.split('/')
         .map(|part| part.split('\0').next().unwrap_or(part))
         .collect::<Vec<_>>()
@@ -1581,13 +1581,13 @@ pub fn snapshot_with_limit(project: &Path, limit: usize) -> Snapshot {
 
 /// One key of a git config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ConfigKey {
+pub(super) struct ConfigKey {
     /// Lowercase.
     section: String,
     sub: Option<String>,
     /// Lowercase.
     name: String,
-    value: String,
+    pub(super) value: String,
 }
 
 impl ConfigKey {
@@ -1599,7 +1599,7 @@ impl ConfigKey {
     }
 
     /// Whether it is `core.worktree`.
-    fn is_worktree(&self) -> bool {
+    pub(super) fn is_worktree(&self) -> bool {
         self.sub.is_none() && self.section == "core" && self.name == "worktree"
     }
 
@@ -1717,7 +1717,7 @@ fn parse_header(line: &str) -> Option<(String, Option<String>, &str)> {
 
 /// Every key of a git config text. A line that does not parse is skipped: this is
 /// a detector, not git.
-fn parse_config(text: &str) -> Vec<ConfigKey> {
+pub(super) fn parse_config(text: &str) -> Vec<ConfigKey> {
     parse_config_lines(text).0
 }
 

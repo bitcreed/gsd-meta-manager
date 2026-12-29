@@ -52,10 +52,11 @@ use crate::driverctl::serve::stop_escalated;
 use crate::error::LockError;
 use crate::launch_target::shell_word;
 use crate::launcher::process::{run_undisturbed, Undisturbed};
-use crate::launcher::push::agent_clone::{own_git_data, UPLOAD_PACK_WITHOUT_PROTOCOL};
+use crate::launcher::push::agent_clone::{own_clone_data, UPLOAD_PACK_WITHOUT_PROTOCOL};
+use crate::launcher::push::own_git::own_project_data;
 use crate::launcher::push::{
-    self, check_destination, dest_ref, mirror_path, pinned_push_url, planted, push_tip, TipPush,
-    TipPushed,
+    self, check_destination, dest_ref, mirror_path, pinned_push_url, planted, push_tip, NotServed,
+    TipPush, TipPushed,
 };
 
 use super::cancel::StopKind;
@@ -661,15 +662,15 @@ pub(crate) fn checked_out_branch(project: &Path) -> Result<Option<String>, Strin
     Err(no_answer("the checkout is on a branch", &last))
 }
 
-/// How a fetch names a run clone or land clone as its source: an option and the path, the last
-/// arguments before the refspec. Every fetch from such a clone takes them from here.
+/// How a fetch names a run clone or land clone as its source: an option and the git directory,
+/// the last arguments before the refspec. Every fetch from such a clone takes them from here.
 ///
 /// A fetch starts a git in its source, which reads the configuration there. With the option
 /// that git has no transport, so it starts nothing the clone names. It would follow a `.git`
 /// that leads to another repository, so the git data has to be the clone's own.
 pub(crate) fn from_agent_clone(clone: &Path) -> Result<[OsString; 2], String> {
-    let clone = own_git_data(clone).map_err(not_readable)?;
-    Ok([UPLOAD_PACK_WITHOUT_PROTOCOL.into(), clone.into()])
+    let own = own_clone_data(clone).map_err(not_readable)?;
+    Ok([UPLOAD_PACK_WITHOUT_PROTOCOL.into(), own.git_dir.into()])
 }
 
 fn not_readable(why: String) -> String {
@@ -2392,11 +2393,11 @@ fn push_locked(
     let source = run_source(project, &view, &head)?;
     let findings = note_findings_in_source(&mut view, &source);
     let record = &view.record;
-    let work = match &source {
-        // `push_tip` gives the git in the clone no transport. Whether the git data is the
-        // clone's own it does not ask.
-        RunSource::Clone(clone) => own_git_data(clone).map_err(not_readable)?,
-        RunSource::Tracked => project.to_path_buf(),
+    let own_git = || match &source {
+        RunSource::Clone(clone) => own_clone_data(clone)
+            .map_err(not_readable)
+            .map_err(NotServed::git_data),
+        RunSource::Tracked => own_project_data(driver_root, project).map_err(NotServed::git_data),
     };
     let branch = format!("{BRANCH_PREFIX}{run_id}");
     let prior = record.last_pushed_sha();
@@ -2407,7 +2408,7 @@ fn push_locked(
     let pushed = push_tip(&TipPush {
         mirror: &mirror,
         url: &url,
-        checkout: &work,
+        source: &own_git,
         may_complete_itself: false,
         branch: &branch,
         private_ref: &private_ref,
@@ -2448,7 +2449,8 @@ fn push_locked(
                 found.rendered.trim_end()
             ))
         }
-        TipPushed::FetchFailed { detail }
+        TipPushed::NotServed(NotServed { detail, .. })
+        | TipPushed::FetchFailed { detail }
         | TipPushed::ScanFailed { detail }
         | TipPushed::PushFailed { detail } => return Err(detail),
     };
