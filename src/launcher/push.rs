@@ -1049,8 +1049,10 @@ pub(crate) struct TipPush<'a> {
     pub url: &'a str,
     /// The repository the tip is fetched from (the driven checkout, or a one-off clone).
     pub checkout: &'a Path,
-    /// Whether that repository may first fetch objects it does not have, as its own config
-    /// says. No matter for git 2.45 and later, where it never does.
+    /// Whether the git on that side may use a transport, for example to fetch an object it
+    /// does not have, as its own config says. `false` where an agent wrote the repository:
+    /// both reads of it, the lookup of the branch and the fetch, then start nothing there
+    /// ([`agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL`]).
     pub may_complete_itself: bool,
     /// The branch whose tip is pushed (already [`plausible_branch`]).
     pub branch: &'a str,
@@ -1323,19 +1325,41 @@ const SHALLOW_REFUSED: &str = "the project was cloned without its whole history,
     (`git fetch --unshallow <url>`), push the project's branch to the remote, then push the run \
     again";
 
+/// `git --git-dir <mirror> <command...> <checkout> <what>`: a read of the checkout, which
+/// gets no transport unless it may complete itself.
+fn read_of_the_checkout(req: &TipPush<'_>, command: &[&str], what: String) -> Vec<OsString> {
+    let mut args = vec!["--git-dir".into(), req.mirror.as_os_str().to_owned()];
+    args.extend(os(command));
+    if !req.may_complete_itself {
+        args.push(agent_clone::UPLOAD_PACK_WITHOUT_PROTOCOL.into());
+    }
+    args.push(req.checkout.as_os_str().to_owned());
+    args.push(what.into());
+    args
+}
+
+/// The arguments of the lookup in [`checkout_tip`].
+fn lookup_args(req: &TipPush<'_>) -> Vec<OsString> {
+    read_of_the_checkout(req, &["ls-remote"], format!("refs/heads/{}", req.branch))
+}
+
+/// The arguments of the fetch in [`fetch_tip`].
+fn fetch_args(req: &TipPush<'_>) -> Vec<OsString> {
+    let command = [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--update-shallow",
+    ];
+    let refspec = format!("+refs/heads/{}:{}", req.branch, req.private_ref);
+    read_of_the_checkout(req, &command, refspec)
+}
+
 /// The commit `branch` points to in the checkout, as git there names it.
 fn checkout_tip(req: &TipPush<'_>) -> Result<String, String> {
     let reference = format!("refs/heads/{}", req.branch);
-    let listed = git(
-        vec![
-            "--git-dir".into(),
-            req.mirror.as_os_str().to_owned(),
-            "ls-remote".into(),
-            req.checkout.as_os_str().to_owned(),
-            reference.as_str().into(),
-        ],
-        GIT_FETCH,
-    );
+    let listed = git(lookup_args(req), GIT_FETCH);
     if !listed.success {
         return Err(listed.last_error);
     }
@@ -1355,22 +1379,7 @@ fn checkout_tip(req: &TipPush<'_>) -> Result<String, String> {
 /// `--update-shallow` git leaves the ref as it was and still exits 0.
 fn fetch_tip(req: &TipPush<'_>, tip: &str) -> Result<(), String> {
     let branch = req.branch;
-    let mut args: Vec<OsString> = vec![
-        "--git-dir".into(),
-        req.mirror.as_os_str().to_owned(),
-        "fetch".into(),
-        "--quiet".into(),
-        "--no-tags".into(),
-        "--no-recurse-submodules".into(),
-        "--update-shallow".into(),
-    ];
-    if !req.may_complete_itself {
-        // Without a protocol it may use, that side reaches no other repository.
-        args.push("--upload-pack=GIT_ALLOW_PROTOCOL= git-upload-pack".into());
-    }
-    args.push(req.checkout.as_os_str().to_owned());
-    args.push(format!("+refs/heads/{branch}:{}", req.private_ref).into());
-    let fetch = git(args, GIT_FETCH);
+    let fetch = git(fetch_args(req), GIT_FETCH);
     if !fetch.success {
         return Err(format!(
             "could not fetch branch {branch} from the checkout: {}",
@@ -2084,6 +2093,40 @@ mod tests {
             matches!(pushed, TipPushed::FetchFailed { .. }),
             "{pushed:?}"
         );
+    }
+
+    #[test]
+    fn both_reads_of_a_push_ask_no_other_repository() {
+        let partial = agent_clone::PartialClone::new();
+        let mirror = partial.receiver();
+        let run = |may_complete_itself: bool, args: fn(&TipPush<'_>) -> Vec<OsString>| {
+            let req = TipPush {
+                mirror: &mirror,
+                url: "file:///nowhere",
+                checkout: &partial.clone,
+                may_complete_itself,
+                branch: "main",
+                private_ref: "refs/gsdmm/r",
+                dest: RUN_REF,
+                start_sha: None,
+                scan_base: None,
+                prior_pushed_sha: None,
+                scan_dir: &mirror.with_file_name("scan"),
+            };
+            let run = git_with_env(args(&req), GIT_QUICK, &[("GIT_NO_LAZY_FETCH", "0")]);
+            (run, partial.asked())
+        };
+        let (lookup, asked) = run(false, lookup_args);
+        assert!(!asked, "{}", lookup.last_error);
+        assert!(
+            lookup.stdout.contains("refs/heads/main"),
+            "{}",
+            lookup.stdout
+        );
+        let (fetch, asked) = run(false, fetch_args);
+        assert!(!asked && !fetch.success, "{}", fetch.last_error);
+        assert!(run(true, lookup_args).1, "the control");
+        assert!(run(true, fetch_args).1, "the control");
     }
 
     #[test]

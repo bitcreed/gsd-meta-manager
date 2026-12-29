@@ -16,6 +16,8 @@
 //! * for `merge` alone, changed files together with a repository at the place of a recorded
 //!   submodule commit ([`CloneCall::refuse_a_merge_that_looks_into_repositories`]).
 //!
+//! A lookup or a fetch from such a clone passes [`UPLOAD_PACK_WITHOUT_PROTOCOL`].
+//!
 //! The proof that a clone may be deleted has a call of its own
 //! ([`git_for_the_removal_proof`]).
 
@@ -57,6 +59,17 @@ const CLONE_SETTINGS: &[&str] = &[
     "gc.auto=0",
 ];
 
+/// The option of every `ls-remote` and `fetch` whose source is a repository an agent wrote.
+///
+/// The git on that side reads the repository's own configuration. Without a transport it
+/// reaches no other repository, for example for an object it lacks, and starts none of the
+/// programs a transport would.
+///
+/// It serves the repository a `.git` leads to, also when that is another one. Where the
+/// source has to be a clone of its own, check it with [`own_git_data`] first.
+pub(crate) const UPLOAD_PACK_WITHOUT_PROTOCOL: &str =
+    "--upload-pack=GIT_ALLOW_PROTOCOL= git-upload-pack";
+
 /// The subcommands that read only git data. They do not look at the files of a submodule, so
 /// they need no list of the submodules.
 const READS_ONLY_GIT_DATA: &[&str] = &[
@@ -80,7 +93,8 @@ const LISTS_CHANGES_AT_THE_END: &[&str] = &["checkout", "switch"];
 /// `git -C <dir> <args...>` in a clone a sandboxed agent wrote: hardened, with the settings
 /// of the program's own folder, without the host's configuration and without a transport.
 ///
-/// `checkout` and `switch` are quiet.
+/// `checkout` and `switch` are quiet. `config` is about that folder, not about the clone's
+/// own configuration.
 ///
 /// When the folder cannot be made, and in the three cases the module's doc lists, the
 /// command is not run and the result is a failed run with the reason.
@@ -353,6 +367,9 @@ pub(crate) fn git_for_the_removal_proof(dir: &Path, args: &[&str], budget: Durat
     full.extend(os(args));
     git_with_env(full, budget, AGENT_CLONE_ENV)
 }
+
+#[cfg(test)]
+pub(super) use tests::PartialClone;
 
 #[cfg(test)]
 mod tests {
@@ -767,6 +784,127 @@ mod tests {
         let run = plain_with(&control, &args, &traced);
         assert!(run.success, "{}", run.last_error);
         assert!(maintains(&trace));
+    }
+
+    #[test]
+    fn a_lookup_and_a_fetch_from_a_clone_start_nothing() {
+        let planted = PlantedClone::new();
+        let clone = planted.clone_dir();
+        plain_ok(&planted.top, &["init", "--quiet", "--bare", "receiver.git"]);
+        let receiver = planted.top.join("receiver.git");
+        let from = clone.to_str().expect("path");
+        let side = plain_ok(&clone, &["rev-parse", "refs/heads/side"]);
+
+        let lookup = ["ls-remote", UPLOAD_PACK_WITHOUT_PROTOCOL, from];
+        let run = git_in(&receiver, &lookup, GIT_QUICK);
+        let line = format!("{side}\trefs/heads/side");
+        assert!(run.stdout.lines().any(|l| l == line), "{}", run.last_error);
+        assert_eq!(planted.programs.ran(), names(&[]));
+
+        let refspec = "refs/heads/side:refs/heads/side";
+        let fetch = ["fetch", UPLOAD_PACK_WITHOUT_PROTOCOL, from, refspec];
+        let run = git_in(&receiver, &fetch, GIT_QUICK);
+        assert!(run.success, "{}", run.last_error);
+        assert_eq!(planted.programs.ran(), names(&[]));
+        assert_eq!(plain_ok(&receiver, &["rev-parse", "side"]), side);
+
+        plain(&clone, &["status"]);
+        let wanted = names(&["fsmonitor", "clean", "included", "process"]);
+        assert!(wanted.is_subset(&planted.programs.ran()), "the control");
+    }
+
+    /// A partial clone that lacks the blob of a file in `main` and the tag object behind
+    /// `v1`. Its remote has an `ssh` address, and `core.sshCommand` names a program.
+    pub(in crate::launcher::push) struct PartialClone {
+        _dir: tempfile::TempDir,
+        top: PathBuf,
+        pub(in crate::launcher::push) clone: PathBuf,
+        programs: Programs,
+        lost: String,
+    }
+
+    impl PartialClone {
+        pub(in crate::launcher::push) fn new() -> PartialClone {
+            let dir = tempfile::tempdir().expect("dir");
+            let top = dir.path().canonicalize().expect("path");
+            let programs = Programs::new(&top, &[("ssh", "exit 1")]);
+            plain_ok(&top, &["init", "--quiet", "-b", "main", "clone"]);
+            let clone = top.join("clone");
+            write(&clone, "file", "file\n");
+            plain_ok(&clone, &["add", "file"]);
+            plain_ok(&clone, &["commit", "--quiet", "-m", "first"]);
+            plain_ok(&clone, &["tag", "-a", "-m", "one", "v1"]);
+            let lost = plain_ok(&clone, &["rev-parse", "HEAD:file"]);
+            for object in [&lost, &plain_ok(&clone, &["rev-parse", "v1"])] {
+                let (folder, name) = object.split_at(2);
+                let object = clone.join(".git/objects").join(folder).join(name);
+                fs::remove_file(object).expect("a loose object");
+            }
+            for (key, value) in [
+                ("core.repositoryFormatVersion", "1"),
+                ("extensions.partialClone", "origin"),
+                ("remote.origin.promisor", "true"),
+                ("remote.origin.url", "ssh://host.invalid/repository"),
+                ("core.sshCommand", &programs.command("ssh")),
+            ] {
+                plain_ok(&clone, &["config", key, value]);
+            }
+            PartialClone {
+                _dir: dir,
+                top,
+                clone,
+                programs,
+                lost,
+            }
+        }
+
+        /// A new bare repository to fetch into.
+        pub(in crate::launcher::push) fn receiver(&self) -> PathBuf {
+            let receiver = tempfile::Builder::new()
+                .prefix("receiver")
+                .tempdir_in(&self.top);
+            let receiver = receiver.expect("folder").keep();
+            plain_ok(&receiver, &["init", "--quiet", "--bare"]);
+            receiver
+        }
+
+        /// Whether the clone asked its remote since the last call.
+        pub(in crate::launcher::push) fn asked(&self) -> bool {
+            self.programs.ran().contains("ssh")
+        }
+    }
+
+    /// With `GIT_NO_LAZY_FETCH=0` git fetches on demand, as one does that does not know the
+    /// variable.
+    #[test]
+    fn a_missing_object_is_fetched_from_nowhere() {
+        let lazy = [("GIT_NO_LAZY_FETCH", "0")];
+        let partial = PartialClone::new();
+        let show = ["cat-file", "-p", &partial.lost];
+        let run = git_in_clone_with(&partial.clone, &show, &lazy, GIT_QUICK);
+        assert!(!partial.asked(), "{}", run.last_error);
+        assert!(!run.success && !run.last_error.is_empty());
+        plain_with(&partial.clone, &show, &lazy);
+        assert!(partial.asked(), "the control");
+
+        let from = partial.clone.to_str().expect("path");
+        let read = |command: &str, option: Option<&str>, what: &str| {
+            let mut args = os(&["-C", partial.receiver().to_str().expect("path"), command]);
+            args.extend(option.map(OsString::from));
+            args.extend(os(&[from, what]));
+            let run = git_with_env(args, GIT_QUICK, &lazy);
+            (run, partial.asked())
+        };
+        let option = Some(UPLOAD_PACK_WITHOUT_PROTOCOL);
+        let (run, asked) = read("ls-remote", option, "refs/heads/main");
+        assert!(!asked && run.success, "{}", run.last_error);
+        assert!(run.stdout.ends_with("\trefs/heads/main"), "{}", run.stdout);
+        let refspec = "refs/heads/main:refs/heads/main";
+        let (run, asked) = read("fetch", option, refspec);
+        assert!(!asked && !run.success, "{}", run.last_error);
+        assert!(!run.last_error.is_empty());
+        assert!(read("ls-remote", None, "refs/heads/main").1, "the control");
+        assert!(read("fetch", None, refspec).1, "the control");
     }
 
     /// Every file below `dir` with its content, and where every link leads.
