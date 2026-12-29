@@ -3207,7 +3207,7 @@ fn one_off(fx: &Fixture, work: &str) -> String {
     )
     .expect("exclude");
     fx.write_scenario(&format!(
-        "set -e\necho one > one-off.txt\n\
+        "set -e\necho one >> one-off.txt\n\
          G='git -c user.name=t -c user.email=t@example.invalid'\n\
          $G add one-off.txt\n$G commit --quiet -m 'one-off work'\n{work}\n\
          gsd-meta-manager taskctl report --status done --headline Done --changed 'a file' \
@@ -3236,6 +3236,37 @@ fn land(fx: &Fixture, id: &str) -> std::process::Output {
     let mut cmd = fx.hermetic_command();
     cmd.args(["task", "land", "merge", ALIAS, id]);
     cmd.output().expect("spawn task land")
+}
+
+#[test]
+fn a_hook_a_driver_run_left_runs_at_no_landing_until_it_is_accepted() {
+    let fx = Fixture::new();
+    let origin = Remote::new(&fx, "origin.git");
+    init_project(&fx, &origin.url());
+    let hook = marking_program(&fx, "post-merge", "");
+    fx.write_scenario(&leaving(&format!(
+        "mkdir -p .git/hooks\ncp {} .git/hooks/post-merge",
+        hook.display()
+    )));
+    let launched = fx.launch(&[]);
+    let left = ["created .git/hooks/post-merge"];
+    assert_pushed_past(&fx, &origin, &launched, &left);
+
+    let how = "driver push <alias> <run-id> --ack-planted";
+    let landed = land(&fx, &one_off(&fx, "true"));
+    assert!(landed.status.success(), "{}", stderr(&landed));
+    let said = stdout(&landed) + &stderr(&landed);
+    assert!(said.contains("did not run: post-merge"), "{said}");
+    assert!(said.contains(how), "{said}");
+    assert_eq!(marks_left(&fx), [""; 0]);
+
+    let acked = acknowledge(&fx, RUN_ID);
+    assert!(acked.status.success(), "{}", stderr(&acked));
+    let landed = land(&fx, &one_off(&fx, "true"));
+    assert!(landed.status.success(), "{}", stderr(&landed));
+    let said = stdout(&landed) + &stderr(&landed);
+    assert!(!said.contains("did not run"), "{said}");
+    assert_eq!(marks_left(&fx), ["post-merge"]);
 }
 
 #[test]
