@@ -28,9 +28,9 @@ use crate::launcher::push;
 
 use super::hooks::{RECORD_FILE as HOOKS_FILE, SCRIPTS_PREFIX};
 use super::land::{
-    clear_tracking_after_landing, git_relevant_planted, held_by, is_in, is_run_branch,
-    land_lock_path, record_already_landed, recorded_branch, ref_commit, ref_commits_with,
-    scan_base, take_land_lock, track_branch, tracked_ref, try_land_lock,
+    clear_tracking_after_landing, held_by, is_in, is_run_branch, land_lock_path,
+    record_already_landed, recorded_branch, ref_commit, ref_commits_with, scan_base,
+    take_land_lock, track_branch, tracked_ref, try_land_lock,
 };
 use super::launch::settle_work;
 use super::occupants::{probe_scope, refuse_scope, Run, ScopeState};
@@ -675,7 +675,10 @@ impl RecycleReport {
             (self.orphans_preserved, "tracked the work of {} orphan(s)"),
             (self.stale_files, "removed {} stale file(s)"),
             (self.aged_out, "aged out {} old record(s)"),
-            (self.kept_clones, "kept {} clone(s) with unpreserved work"),
+            (
+                self.kept_clones,
+                "kept {} clone(s) that could not be checked or hold something that is nowhere else",
+            ),
         ]
         .iter()
         .filter(|(n, _)| *n > 0)
@@ -1323,10 +1326,10 @@ fn newest_mtime(paths: &[PathBuf]) -> Option<SystemTime> {
 
 /// A run-id-named directory without a `run.json` (I-10): left alone while any lock in it
 /// is held or it is younger than an hour; otherwise its work is preserved as
-/// `gsd-oneoff/<dirname>` (behind the planted-file gate) and the directory removed. A
-/// directory whose work cannot be preserved is kept and a warning says why. A directory
-/// that has a `run.json` this build cannot read is a run, not an orphan: nothing in it is
-/// touched, and a warning names the file.
+/// `gsd-oneoff/<dirname>` and the directory removed. A directory whose work cannot be
+/// preserved, or whose clone cannot be checked for more of it, is kept and a warning says why.
+/// A directory that has a `run.json` this build cannot read is a run, not an orphan: nothing in
+/// it is touched, and a warning names the file.
 fn tend_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut RecycleReport) {
     let dir = project_dir.join(id);
     if !fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir()) {
@@ -1393,13 +1396,6 @@ fn remove_orphan(project: &Path, project_dir: &Path, id: &str, report: &mut Recy
         Err(why) => return keep(&why),
     };
     if has_clone {
-        let findings = git_relevant_planted(&dir, &work);
-        if !findings.is_empty() {
-            return keep(&format!(
-                "{} git-relevant planted finding(s) in its clone",
-                findings.len()
-            ));
-        }
         let git = |args: &[&str]| push::git_in_clone(&work, args, push::GIT_QUICK);
         let tip = match ref_commits_with(&git, &[&tracked_ref(id)]) {
             Ok(found) => found.into_iter().next().flatten(),
@@ -1591,7 +1587,7 @@ mod tests {
                 &clone.display().to_string(),
             ],
         );
-        // A baseline of the clone, so the planted gate runs in normal (not strict) mode.
+        // Without a baseline the entries every clone has would count as new.
         push::planted::save_baseline_if_absent(&run_dir, &push::planted::snapshot(&clone)).unwrap();
         (root, project, run_dir, clone, base)
     }
@@ -1632,11 +1628,12 @@ mod tests {
         let (_root, project, run_dir, clone, base) = fixture();
         fs::write(clone.join(".gitattributes"), "* filter=x\n").unwrap();
         let why = clone_preserved(&project, &run_dir, &clone, Some(&base)).unwrap_err();
-        assert!(why.contains("planted"), "{why}");
+        assert!(why.contains("1 git-relevant planted finding(s)"), "{why}");
+        assert!(why.contains("created .gitattributes"), "{why}");
     }
 
     #[test]
-    fn settling_a_clone_with_a_finding_records_nothing_from_it() {
+    fn settling_a_clone_with_a_finding_reads_it_and_notes_the_finding() {
         let (_root, project, run_dir, clone, base) = fixture();
         let mut record = super::super::store::tests::record();
         record.base = Some(base);
@@ -1650,19 +1647,24 @@ mod tests {
         git(&clone, &["commit", "-qm", "work"]);
         fs::write(clone.join(".gitattributes"), "* text=auto\n").unwrap();
         settle_work(&project, &run_dir, &clone, &id, Mode::Quick, &mut record);
-        assert_eq!(record.head, None, "the clone was read");
-        assert_eq!(record.commits, None);
-        assert!(record.changed_files.is_empty(), "{record:?}");
-        assert_eq!(record.tracked_branch, None);
-        assert_eq!(ref_commit(&project, &tracked_ref(&id)), Ok(None));
-        let note = record.tracking_note.clone().unwrap_or_default();
-        assert!(note.contains("planted"), "{note}");
-        // The same clone without the finding is read and tracked.
+        let head = git(&clone, &["rev-parse", "HEAD"]);
+        assert_eq!(record.head.as_ref(), Some(&head));
+        assert_eq!(record.commits, Some(1));
+        assert_eq!(record.changed_files, ["b.txt"]);
+        assert_eq!(record.tracked_branch, Some(tracked_ref(&id)));
+        assert_eq!(record.tracking_note, None);
+        assert_eq!(ref_commit(&project, &tracked_ref(&id)), Ok(Some(head)));
+        let [note] = &record.warnings[..] else {
+            panic!("{:?}", record.warnings);
+        };
+        assert!(note.contains("created .gitattributes"), "{note}");
+        // Settling again changes nothing, and without the file the note goes.
+        let before = record.clone();
+        settle_work(&project, &run_dir, &clone, &id, Mode::Quick, &mut record);
+        assert_eq!(record, before);
         fs::remove_file(clone.join(".gitattributes")).unwrap();
         settle_work(&project, &run_dir, &clone, &id, Mode::Quick, &mut record);
-        assert!(record.head.is_some());
-        assert_eq!(record.commits, Some(1));
-        assert_eq!(record.tracked_branch, Some(tracked_ref(&id)));
+        assert_eq!(record.warnings, [""; 0]);
     }
 
     #[test]
@@ -2654,9 +2656,8 @@ mod tests {
                 assert!(!said.contains("gone"), "{at}");
                 assert!(work.is_dir(), "{at}");
                 let why = land(&world).expect_err("nobody knows what the run made");
-                // A ref file that is not plain data stops the look before any git.
                 let reason = match what {
-                    "the work branch" => "planted finding",
+                    "the work branch" => "git gave no answer: could not read ",
                     _ => "git gave no answer: could not count the run's commits: fatal: ",
                 };
                 assert!(why.contains(reason), "{at}: {why}");
@@ -2715,23 +2716,21 @@ mod tests {
     }
 
     #[test]
-    fn a_run_whose_finding_is_gone_is_settled_by_the_scan() {
+    fn a_run_with_a_finding_is_settled_once_and_its_clone_goes_after_the_finding() {
         let world = World::new();
         let work = world.dead_run(RUN);
         let head = testing::commit(&work, "agent.txt", "agent\n");
         testing::put(&work, ".gitattributes", "* text=auto\n");
         recycle_project(&world.project);
         let record = world.record(RUN);
-        assert_eq!(record.head, None, "the clone was read");
-        // Nothing in the clone is written, and no git reads it, while the finding is there.
-        let object = world.hide_object(&work, &head);
+        assert_eq!(record.head.as_ref(), Some(&head));
+        assert_eq!(record.commits, Some(1));
+        assert_eq!(world.tracked(RUN), Some(head));
+        assert!(work.is_dir(), "it cannot be checked");
         recycle_project(&world.project);
         assert_eq!(world.record(RUN), record);
-        object.back();
         fs::remove_file(work.join(".gitattributes")).unwrap();
         recycle_project(&world.project);
-        assert_eq!(world.record(RUN).commits, Some(1));
-        assert_eq!(world.tracked(RUN), Some(head));
         assert!(!work.exists(), "a crashed run's clone holds nothing now");
     }
 

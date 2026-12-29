@@ -815,14 +815,18 @@ fn prove_clone(
     refuse_other_repositories(&clone.now, &worktrees)?;
     unshown::refuse_files_in_git_dirs(&clone.now)?;
     let snapshot = planted::snapshot(&clone.now);
-    let findings = planted_findings(holder, &clone.now, &snapshot)
+    let findings: Vec<String> = planted_findings(holder, &clone.now, &snapshot)
         .iter()
         .filter(|finding| !names_an_own_worktree(finding, &clone.now, &worktrees))
-        .count();
-    if findings > 0 {
+        .map(planted::Finding::render)
+        .collect();
+    if !findings.is_empty() {
+        let named: Vec<&str> = findings.iter().map(String::as_str).collect();
         return Err(format!(
-            "{findings} git-relevant planted finding(s) in the clone; its commits cannot be \
-             checked safely"
+            "{} git-relevant planted finding(s) in the clone ({}); it stays, because it cannot \
+             be checked while they are there",
+            named.len(),
+            some_of(&named)
         ));
     }
     refuse_partial(&snapshot)?;
@@ -1450,17 +1454,22 @@ pub(super) fn refuse_files(names: &[&str], what: &str, place: &str) -> Result<()
 
 /// The first of `names`, and how many more there are.
 pub(super) fn some_of(names: &[&str]) -> String {
+    first_of(names, NAMED)
+}
+
+/// The first `count` of `names`, and how many more there are.
+pub(super) fn first_of(names: &[&str], count: usize) -> String {
     let mut shown: Vec<String> = names
         .iter()
-        .take(NAMED)
+        .take(count)
         .map(|name| match clean_text(name, 100) {
             // Without quotes a blank at either end could not be seen.
             shown if name.trim() != *name => format!("\"{shown}\""),
             shown => shown,
         })
         .collect();
-    if names.len() > NAMED {
-        shown.push(format!("+{} more", names.len() - NAMED));
+    if names.len() > count {
+        shown.push(format!("+{} more", names.len() - count));
     }
     shown.join(", ")
 }

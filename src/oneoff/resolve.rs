@@ -12,10 +12,10 @@
 //!    goes to ONE sandboxed resolver session that shares the run's session runner
 //!    ([`super::launch::run_sandboxed_session`]), with the run's remaining budget and a
 //!    15 minute wall clock (C-22, C-24);
-//! 3. the host never trusts the resolver's report alone (C-15): the planted-file gate on
-//!    the land clone, a valid `done` report with a `--verified` item, HEAD's parents
-//!    exactly `[target tip, run head]`, a clean tree and no conflict marker left in the
-//!    conflicted files;
+//! 3. the host never trusts the resolver's report alone (C-15): a valid `done` report with a
+//!    `--verified` item, HEAD's parents exactly `[target tip, run head]`, a clean tree and no
+//!    conflict marker left in the conflicted files. What the session left for git to act on is
+//!    a note in the message and the record; no git that runs here starts it;
 //! 4. the merge commit is fetched into the project and, while the checkout is still
 //!    clean, on the same branch and at the target tip, the user's own
 //!    `git merge --ff-only` lands it (C-17). A moved target redoes the whole merge in a
@@ -27,7 +27,6 @@
 //! target branch has or may get the work and could not be read ([`Forwarded::Unrecorded`]).
 //! Agent facts come only from [`AgentRuntime`]; this file names none.
 
-use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -43,9 +42,11 @@ use crate::state_reader::driver_frontmatter::read_run_file_capped;
 
 use super::cancel::{read_request, StopKind};
 use super::land::{
-    checked_out_branch, clear_tracking_after_landing, fast_forward_checkout, git_relevant_planted,
-    is_ancestor, is_in, landed_warning, one_line, record_already_landed, ref_commit, status_in,
-    tracked_ref, update_target, write_or_say, Forwarded, LandOptions, NotLanded, Target,
+    checked_out_branch, clear_tracking_after_landing, fast_forward_checkout, fetch_from,
+    findings_lines, from_agent_clone, git_relevant_planted, is_ancestor, is_in, landed_warning,
+    no_baseline, note_findings, one_line, record_already_landed, ref_commit, status_in,
+    tracked_ref, update_target, write_or_say, Forwarded, LandOptions, NotLanded, RunSource, Target,
+    RUN_CLONE,
 };
 use super::launch::{run_sandboxed_session, SessionEvent, SessionSpec};
 use super::merge::{
@@ -86,6 +87,8 @@ struct Merged {
     complaint: Option<String>,
     /// The hooks of the project that did not run, each with the reason.
     hooks_not_run: Vec<String>,
+    /// What to say about the entries the resolver left in the land clone.
+    findings: Vec<String>,
 }
 
 /// What one attempt came to.
@@ -321,8 +324,8 @@ struct Land<'a> {
     /// `update-ref` with the expected old value and the working tree is never touched.
     checked_out: bool,
     /// Where the run's work is fetched from: the run's clone, or the project itself when
-    /// the clone was removed and `gsd-oneoff/<id>` holds the work (o2r, D-A).
-    source: &'a Path,
+    /// the clone was removed and `gsd-oneoff/<id>` holds the work.
+    source: &'a RunSource,
     opts: &'a LandOptions,
 }
 
@@ -336,13 +339,12 @@ impl Land<'_> {
 /// Land the run's `head` into `target_branch` of `project` with a merge commit, a
 /// resolver session resolving conflicts when there are any. `view` is the finished,
 /// landable run; the caller holds the run's land lock and has made every precondition
-/// check (the checkout is clean and on `target_branch` when `target.checked_out`, the
-/// planted gate is clean when the work comes from the run's clone).
+/// check (the checkout is clean and on `target_branch` when `target.checked_out`).
 pub(crate) fn land_by_merge(
     project: &Path,
     view: &OneoffView,
     target: &Target,
-    source: &Path,
+    source: &RunSource,
     opts: &LandOptions,
 ) -> Result<String, NotLanded> {
     let mut record = view.record.clone();
@@ -447,6 +449,7 @@ fn landed(
         tip,
         complaint,
         hooks_not_run,
+        findings,
     } = merged;
     let hooks = super::hooks::message(&hooks_not_run);
     let mut extra_line = None;
@@ -500,7 +503,7 @@ fn landed(
     lines.extend(unrecorded);
     // Everything the merge brought into the branch, the resolver's edits included.
     lines.extend(landed_warning(land.project, record, &tip, &merge_sha));
-    lines.extend(complaint.into_iter().chain(hooks));
+    lines.extend(complaint.into_iter().chain(hooks).chain(findings));
     lines.join("\n")
 }
 
@@ -603,27 +606,19 @@ fn attempt(
         ));
     }
 
-    // The run's branch, from the run's own clone; the planted gate on that clone has
-    // passed before the landing started.
+    // The run's branch. This git needs a transport and reads the configuration of the land
+    // clone, which no session has written to yet.
     let reference = tracked_ref(land.run_id);
-    let fetch = push::git(
-        vec![
-            "-C".into(),
-            work.as_os_str().to_owned(),
-            "fetch".into(),
-            "--quiet".into(),
-            "--no-tags".into(),
-            "--no-recurse-submodules".into(),
-            land.source.as_os_str().to_owned(),
-            format!("{reference}:{reference}").into(),
-        ],
-        push::GIT_FETCH,
-    );
+    let not_fetched = |why: &str| fail(format!("could not fetch the run's branch: {why}"));
+    let from = match land.source.fetch_args(project) {
+        Ok(from) => from,
+        Err(why) => return not_fetched(&why),
+    };
+    let mut args = vec!["-C".into(), work.as_os_str().to_owned()];
+    args.extend(fetch_from(from, &format!("{reference}:{reference}")));
+    let fetch = push::git(args, push::GIT_FETCH);
     if !fetch.success {
-        return fail(format!(
-            "could not fetch the run's branch: {}",
-            fetch.last_error
-        ));
+        return not_fetched(&fetch.last_error);
     }
     if rev_of(&push::git_in_clone(
         &work,
@@ -666,6 +661,7 @@ fn attempt(
     );
     let how;
     let names;
+    let mut findings = Vec::new();
     if merge.success {
         let head_now = rev_of(&push::git_in_clone(
             &work,
@@ -709,12 +705,15 @@ fn attempt(
             user_stop: &land.opts.user_stop,
             control: &control,
         };
-        if let Err(why) = resolve_conflicts(&job, record, n, &dir, &work, &found) {
+        match resolve_conflicts(&job, record, n, &dir, &work, &found) {
+            Ok(left) => findings = findings_lines(&label, &left),
             // A stop the user asked for explains the failure better than the session's.
-            return match land.stop_wanted() {
-                Some(kind) => Step::Stopped(kind),
-                None => fail(why),
-            };
+            Err(why) => {
+                return match land.stop_wanted() {
+                    Some(kind) => Step::Stopped(kind),
+                    None => fail(why),
+                }
+            }
         }
         how = MergeHow::Resolved;
         names = found;
@@ -766,6 +765,7 @@ fn attempt(
             tip,
             complaint,
             hooks_not_run,
+            findings,
         }),
         Ok(Forwarded::Stopped(kind)) => Step::Stopped(kind),
         Ok(Forwarded::HalfDone(text)) => Step::HalfDone(text),
@@ -798,9 +798,9 @@ pub(crate) struct ResumeMergeJob<'a> {
 /// Merge the checkout's tip into the old head inside the new run's clone, with parents
 /// `[old head, tip]` (quick 261103-klf, C-11, I-20). `Ok(None)`: the tip is already in
 /// the old head, nothing to merge. `Ok(Some(..))`: a host-made merge commit, or ONE
-/// resolver attempt whose result the host re-checked (planted gate, valid `done` report
-/// with `--verified`, exact parents, clean tree, no markers). `Err(..)`: the failure is
-/// set and the caller ends the run before the agent session.
+/// resolver attempt whose result the host re-checked (valid `done` report with `--verified`,
+/// exact parents, clean tree, no markers). `Err(..)`: the failure is set and the caller ends
+/// the run before the agent session.
 #[allow(clippy::result_large_err)]
 pub(crate) fn merge_master_into_run(
     job: &ResumeMergeJob<'_>,
@@ -948,7 +948,8 @@ pub(crate) fn merge_master_into_run(
     }))
 }
 
-/// The resolver session of one attempt and the host's checks on what it left.
+/// The resolver session of one attempt and the host's checks on what it left. Returns what
+/// the planted-file check finds of it, which is also noted in `record` and stops nothing.
 fn resolve_conflicts(
     job: &ResolveJob<'_>,
     record: &mut RunRecord,
@@ -956,7 +957,7 @@ fn resolve_conflicts(
     dir: &Path,
     work: &Path,
     names: &[String],
-) -> Result<(), String> {
+) -> Result<Vec<planted::Finding>, String> {
     let tip = job.tip;
     // Such a file cannot be checked afterwards, so no budget is spent on it.
     if let Some(why) = undecodable(names) {
@@ -968,12 +969,17 @@ fn resolve_conflicts(
         .unwrap_or_else(|| spend_of_file(&job.run_dir.join(STREAM_FILE)));
     let budget = resolver_budget(record.max_budget_usd, spent)?;
 
-    // The planted baseline of the land clone, before any sandbox exists.
-    if let Err(e) = planted::save_baseline_if_absent(dir, &planted::snapshot(work)) {
-        log_line(
-            dir,
-            &format!("no planted-file baseline ({e}); the gate runs in strict mode"),
-        );
+    // The clone as it is before the session, with what the merge brought in. The clone of a
+    // resumed run is that run's own, so this is its baseline: what the resolver writes there
+    // is a finding of the run.
+    let (place, holder) = match job.direction {
+        Direction::IntoTarget => (format!("{LAND_DIR}/{n}"), dir),
+        Direction::IntoRun => (RUN_CLONE.to_owned(), job.run_dir),
+    };
+    if let Err(e) = planted::save_baseline_if_absent(holder, &planted::snapshot(work)) {
+        let said = no_baseline(&place, &e);
+        log_line(dir, &said);
+        record.warnings.push(said);
     }
 
     // I-11: the resolver never runs unsandboxed.
@@ -1055,6 +1061,9 @@ fn resolve_conflicts(
         Err(_) => spend_of_file(&dir.join(STREAM_FILE)),
     };
     record.spend_usd = Some(spent + session_spend);
+    // However the session ended. Reads files only.
+    let findings = git_relevant_planted(holder, work);
+    note_findings(record, &place, &findings);
     // No message to join here; the end of the attempt writes the record again.
     let _ = persist(job.run_dir, record);
     let session = session.map_err(|e| format!("the resolver session could not run: {e}"))?;
@@ -1082,14 +1091,7 @@ fn resolve_conflicts(
         }
     }
 
-    // C-15, in this order. The planted gate reads files only.
-    let planted_found = git_relevant_planted(dir, work);
-    if !planted_found.is_empty() {
-        return Err(format!(
-            "{} git-relevant planted finding(s) in the land clone; nothing was merged",
-            planted_found.len()
-        ));
-    }
+    // C-15, in this order.
     let report_file = report_dir.join(REPORT_FILE);
     let report = match read_validated(&report_file) {
         Ok(report) => report,
@@ -1130,13 +1132,18 @@ fn resolve_conflicts(
     }
     let status = push::git_in_clone(
         work,
-        &["status", "--porcelain", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+        ],
         push::GIT_QUICK,
     );
     if !status.success || !status.stdout.is_empty() {
         return Err("the resolver left uncommitted or untracked changes".to_owned());
     }
-    Ok(())
+    Ok(findings)
 }
 
 /// The final step (C-17, C-19, I-14): fetch the merge commit into the project, re-check
@@ -1158,24 +1165,12 @@ fn fast_forward(
             pinned.last_error
         ));
     }
-    let fetch = super::hooks::git_for_run(
-        project,
-        land.run_id,
-        &[
-            "fetch".into(),
-            "--quiet".into(),
-            "--no-tags".into(),
-            "--no-recurse-submodules".into(),
-            OsString::from(work),
-            MERGE_REF.into(),
-        ],
-        push::GIT_FETCH,
-    );
+    let not_fetched = |why: &str| format!("could not fetch the merge commit: {why}");
+    let from = from_agent_clone(work).map_err(|why| not_fetched(&why))?;
+    let args = fetch_from(from, MERGE_REF);
+    let fetch = super::hooks::git_for_run(project, land.run_id, &args, push::GIT_FETCH);
     if !fetch.success {
-        return Err(format!(
-            "could not fetch the merge commit: {}",
-            fetch.last_error
-        ));
+        return Err(not_fetched(&fetch.last_error));
     }
     if rev_of(&pgit(
         project,

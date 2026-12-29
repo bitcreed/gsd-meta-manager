@@ -1,11 +1,10 @@
 //! Landing a finished one-off: merge, push or discard (C-18..C-21, I-4, I-10, I-11).
 //!
 //! * **merge** lands the recorded head in the user's checkout, only when the checkout is
-//!   clean and on a branch, and only after the planted-file gate found nothing
-//!   git-relevant in the clone (the fetch starts `upload-pack` inside the agent's
-//!   repository). The fetch is hardened. When the checkout's HEAD is an ancestor of the
-//!   head it is the user's own `git merge --ff-only`, with the hooks the project had when
-//!   the run was started ([`super::hooks`], C-19). Otherwise
+//!   clean and on a branch. The fetch from the run's clone starts nothing the clone names
+//!   ([`from_agent_clone`]). When the checkout's HEAD is an ancestor of the head it is the
+//!   user's own `git merge --ff-only`, with the hooks the project had when the run was started
+//!   ([`super::hooks`], C-19). Otherwise
 //!   the merge is made in a private clone and, when it conflicts, resolved by a sandboxed
 //!   agent session ([`super::resolve`], quick 261103-hx7, D-04, D-05); the checkout
 //!   changes only at the final fast-forward. A per-run land lock admits one landing of a
@@ -20,10 +19,14 @@
 //!   removes a folder whose record is missing or cannot be read; the branch then stays.
 //!
 //! Quick 261103-hx7: the daemon tracks every finished run that made commits as
-//! `refs/heads/gsd-oneoff/<run-id>` in the project ([`track_branch`], after the same
-//! planted-file gate). After a landing the branch is deleted, once the target branch
-//! contains its head and no worktree uses it, and only while it still points at that head
-//! ([`delete_tracked_branch_after_landing`]).
+//! `refs/heads/gsd-oneoff/<run-id>` in the project ([`track_branch`]). After a landing the
+//! branch is deleted, once the target branch contains its head and no worktree uses it, and
+//! only while it still points at that head ([`delete_tracked_branch_after_landing`]).
+//!
+//! What the planted-file check finds in a clone is a note, in the message
+//! ([`findings_lines`]) and in the record ([`note_findings`]). It stops nothing: new files are
+//! part of normal work, and no git that runs here starts what a clone names. A clone whose git
+//! data is not its own is not read at all.
 //!
 //! Every refusal changes nothing in the checkout. The one thing that can leave it half updated
 //! is a fast-forward that ends before its branch moved: its filter failed or something killed
@@ -49,6 +52,7 @@ use crate::driverctl::serve::stop_escalated;
 use crate::error::LockError;
 use crate::launch_target::shell_word;
 use crate::launcher::process::{run_undisturbed, Undisturbed};
+use crate::launcher::push::agent_clone::{own_git_data, UPLOAD_PACK_WITHOUT_PROTOCOL};
 use crate::launcher::push::{
     self, check_destination, dest_ref, mirror_path, pinned_push_url, planted, push_tip, TipPush,
     TipPushed,
@@ -58,15 +62,15 @@ use super::cancel::StopKind;
 use super::hooks::{ForMerge, MERGE_ENV};
 use super::occupants::{InUse, Run};
 use super::removal::{
-    finish_run_removals, give_names_back, has_clone, is_garbled, is_there, judge, may_ask_git,
-    nobody_works_in, own_branch, refuse_a_used_branch, remove_host_file, status_names, step,
-    Authority, Cleared, Subject,
+    finish_run_removals, first_of, give_names_back, has_clone, is_garbled, is_there, judge,
+    may_ask_git, nobody_works_in, own_branch, refuse_a_used_branch, remove_host_file, status_names,
+    step, Authority, Cleared, Subject,
 };
 use super::runtime::AgentRuntime;
 use super::store::{
-    discard_command, list_command, load_view, project_dir_for, resume_predecessors, rfc3339,
-    write_record, LandFailure, LandTarget, Landing, LandingKind, LockSeen, MergeHow, OneoffView,
-    RecordStatus, RunPick, RunRecord, MAX_CHANGED_FILES, MAX_RESUME_CHAIN, NOTE_ALREADY_GONE,
+    list_command, load_view, project_dir_for, resume_predecessors, rfc3339, write_record,
+    LandFailure, LandTarget, Landing, LandingKind, LockSeen, MergeHow, OneoffView, RecordStatus,
+    RunPick, RunRecord, MAX_CHANGED_FILES, MAX_RESUME_CHAIN, NOTE_ALREADY_GONE,
     NOTE_DELETED_AFTER_LANDING, NOTE_DELETED_BY_DISCARD,
 };
 use super::BRANCH_PREFIX;
@@ -249,8 +253,6 @@ pub struct MergeFacts {
     /// The run is finished and its head was recorded.
     pub finished_with_head: bool,
     pub commits: u32,
-    /// Git-relevant planted findings in the clone.
-    pub planted: usize,
     /// `git status --porcelain` printed something.
     pub dirty: bool,
     /// The landing target is the branch the project's checkout has checked out (quick
@@ -275,12 +277,6 @@ pub fn merge_decision(facts: &MergeFacts) -> Result<(), String> {
     if facts.commits == 0 {
         return Err("the run made no commits; there is nothing to merge".to_owned());
     }
-    if facts.planted > 0 {
-        return Err(format!(
-            "{} git-relevant planted finding(s) in the run's clone; it is not landed",
-            facts.planted
-        ));
-    }
     if facts.target_checked_out && facts.dirty {
         return Err(
             "the checkout has uncommitted or untracked changes; commit or stash them first"
@@ -295,13 +291,22 @@ pub fn merge_decision(facts: &MergeFacts) -> Result<(), String> {
     Ok(())
 }
 
-/// `why`, with the record's `tracking_note` when a finished run has no head: the note
-/// says why nothing was read from its clone.
-fn with_headless_note(why: String, record: &RunRecord) -> String {
-    match &record.tracking_note {
-        Some(note) if record.status == RecordStatus::Finished && record.head.is_none() => {
-            format!("{why} ({note})")
-        }
+/// `why`, with what is known about it when a finished run has no head: the record's
+/// `tracking_note`, and, while the clone is there, the command that looks at it again.
+fn with_headless_note(why: String, view: &OneoffView) -> String {
+    let record = &view.record;
+    if record.status != RecordStatus::Finished || record.head.is_some() {
+        return why;
+    }
+    let why = match &record.tracking_note {
+        Some(note) => format!("{why} ({note})"),
+        None => why,
+    };
+    match has_clone(&view.run_dir) {
+        Ok(true) => format!(
+            "{why}\n`{}` looks at the run's clone again",
+            list_command(&record.alias)
+        ),
         _ => why,
     }
 }
@@ -431,8 +436,8 @@ fn view_of(project: &Path, run_id: &str) -> Result<(PathBuf, OneoffView), String
 }
 
 /// Git-relevant planted findings in `work` against the baseline saved in `run_dir`
-/// (strict without one). File reads only, so it may run before any git touches the
-/// clone (quick 261103-hx7, C-05).
+/// (strict without one). File reads only. They are a note; only the automatic removal of a
+/// clone goes by them ([`super::removal`]).
 pub(crate) fn git_relevant_planted(run_dir: &Path, work: &Path) -> Vec<planted::Finding> {
     planted_findings(run_dir, work, &planted::snapshot(work))
 }
@@ -450,40 +455,68 @@ pub(crate) fn planted_findings(
         .collect()
 }
 
-/// Git-relevant planted findings in the clone against its launch baseline (strict
-/// without one). File reads only.
-fn planted_in_clone(view: &OneoffView) -> Vec<planted::Finding> {
-    git_relevant_planted(&view.run_dir, &view.run_dir.join(WORK_DIR))
-}
+/// What a note calls a run's own clone. The clone of a landing attempt is `land/<n>`.
+pub(crate) const RUN_CLONE: &str = "the run's clone";
 
-/// `reason` followed by the planted findings behind it, a bounded number of lines, and by the
-/// way out that keeps the run's work. Without a finding the refusal has another cause and
-/// stays as it is.
-fn with_planted(reason: String, found: &[planted::Finding], view: &OneoffView) -> String {
+/// How a note begins, in a message and in the record. The place and the count follow.
+const NOTE_OF_FINDINGS: &str = "entries that git could act on in ";
+
+/// How many findings the line in the record names.
+const MAX_NOTED: usize = 10;
+
+/// The lines of a message about what was `found` in `place`, none without a finding.
+pub(crate) fn findings_lines(place: &str, found: &[planted::Finding]) -> Vec<String> {
     if found.is_empty() {
-        return reason;
+        return Vec::new();
     }
-    let mut lines = vec![reason];
-    lines.extend(
-        planted::render_bounded(found)
-            .iter()
-            .map(|line| format!("planted: {line}")),
-    );
-    lines.push(format!(
-        "to keep the work: look at these entries in {}, delete or restore those you do not need, \
-         run `{}`, then try again; `{}` gives the work up",
-        view.run_dir.join(WORK_DIR).display(),
-        list_command(&view.record.alias),
-        discard_command(&view.record.alias, &view.record.run_id),
-    ));
-    lines.join("\n")
+    let mut lines = vec![format!(
+        "note: {NOTE_OF_FINDINGS}{place}: {} new or changed; nothing here starts them",
+        found.len()
+    )];
+    let named = planted::render_bounded(found);
+    lines.extend(named.iter().map(|line| format!("planted: {line}")));
+    lines
 }
 
-/// Whether the record still says that the clone was left unread because of planted files. The
-/// next scan reads the clone once they are gone.
-fn unread_for_planted(record: &RunRecord) -> bool {
-    let note = record.tracking_note.as_deref().unwrap_or_default();
-    note.ends_with(super::launch::UNREAD_FOR_PLANTED)
+/// Keep one line about what was `found` in `place` among the warnings of `record`, none
+/// without a finding. A line that says the same stays where it is, so that a scan has nothing
+/// to write.
+pub(crate) fn note_findings(record: &mut RunRecord, place: &str, found: &[planted::Finding]) {
+    let start = format!("{NOTE_OF_FINDINGS}{place}: ");
+    let now = (!found.is_empty()).then(|| {
+        let names: Vec<String> = found.iter().map(planted::Finding::render).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        format!(
+            "{start}{} new or changed ({}); nothing here starts them",
+            found.len(),
+            first_of(&names, MAX_NOTED)
+        )
+    });
+    let of_place = |line: &&String| line.starts_with(&start);
+    if record.warnings.iter().filter(of_place).eq(&now) {
+        return;
+    }
+    record.warnings.retain(|line| !line.starts_with(&start));
+    record.warnings.extend(now);
+}
+
+/// Says that the state of `place` before a session could not be saved.
+pub(crate) fn no_baseline(place: &str, why: &std::io::Error) -> String {
+    format!(
+        "the state of {place} at the start could not be saved ({why}), so every entry there \
+         that git could act on counts as new"
+    )
+}
+
+/// Note in the record of `view` what is in the clone the landing reads, and return the lines
+/// for its message. Reads files only. The project itself is no clone of an agent's.
+fn note_findings_in_source(view: &mut OneoffView, source: &RunSource) -> Vec<String> {
+    let RunSource::Clone(clone) = source else {
+        return Vec::new();
+    };
+    let found = git_relevant_planted(&view.run_dir, clone);
+    note_findings(&mut view.record, RUN_CLONE, &found);
+    findings_lines(RUN_CLONE, &found)
 }
 
 /// Write the record, or log why it could not be written and return that as a line for the
@@ -628,12 +661,40 @@ pub(crate) fn checked_out_branch(project: &Path) -> Result<Option<String>, Strin
     Err(no_answer("the checkout is on a branch", &last))
 }
 
+/// How a fetch names a run clone or land clone as its source: an option and the path, the last
+/// arguments before the refspec. Every fetch from such a clone takes them from here.
+///
+/// A fetch starts a git in its source, which reads the configuration there. With the option
+/// that git has no transport, so it starts nothing the clone names. It would follow a `.git`
+/// that leads to another repository, so the git data has to be the clone's own.
+pub(crate) fn from_agent_clone(clone: &Path) -> Result<[OsString; 2], String> {
+    let clone = own_git_data(clone).map_err(not_readable)?;
+    Ok([UPLOAD_PACK_WITHOUT_PROTOCOL.into(), clone.into()])
+}
+
+fn not_readable(why: String) -> String {
+    format!("the clone cannot be read: {why}")
+}
+
+/// The arguments of a hardened fetch of `refspec` from `source`, the arguments that name it.
+pub(crate) fn fetch_from(
+    source: impl IntoIterator<Item = OsString>,
+    refspec: &str,
+) -> Vec<OsString> {
+    let options = ["--quiet", "--no-tags", "--no-recurse-submodules"];
+    let mut args: Vec<OsString> = vec!["fetch".into()];
+    args.extend(options.map(OsString::from));
+    args.extend(source);
+    args.push(refspec.into());
+    args
+}
+
 /// Track the run's `head` in `project` as `refs/heads/gsd-oneoff/<run-id>` so that
 /// `git branch --no-merged` shows unmerged work (quick 261103-hx7, D-02, C-06).
 ///
 /// `Ok(ref)` when the branch was made or already pointed at `head`; `Err(note)` says why
 /// not. A branch that points elsewhere is never overwritten (the refspec has no `+`),
-/// and the fetch is the hardened one. The caller has already run the planted-file gate.
+/// and the fetch starts nothing that the clone names ([`from_agent_clone`]).
 pub(crate) fn track_branch(
     project: &Path,
     work: &Path,
@@ -651,25 +712,16 @@ pub(crate) fn track_branch(
             ))
         };
     }
+    let not_fetched = |why: &str| {
+        let why = push::redact_urls(why);
+        format!("could not fetch the run's branch into the project: {why}")
+    };
+    let source = from_agent_clone(work).map_err(|why| not_fetched(&why))?;
     step("track the run's branch");
-    let fetch = super::hooks::git_for_run(
-        project,
-        run_id,
-        &[
-            "fetch".into(),
-            "--quiet".into(),
-            "--no-tags".into(),
-            "--no-recurse-submodules".into(),
-            OsString::from(work),
-            format!("{reference}:{reference}").into(),
-        ],
-        push::GIT_FETCH,
-    );
+    let args = fetch_from(source, &format!("{reference}:{reference}"));
+    let fetch = super::hooks::git_for_run(project, run_id, &args, push::GIT_FETCH);
     if !fetch.success {
-        return Err(format!(
-            "could not fetch the run's branch into the project: {}",
-            push::redact_urls(&fetch.last_error)
-        ));
+        return Err(not_fetched(&fetch.last_error));
     }
     match ref_commit(project, &reference)? {
         Some(sha) if sha == head => Ok(reference),
@@ -1714,10 +1766,22 @@ fn locks_in(project: &Path, branch: &str) -> Result<Vec<PathBuf>, String> {
 /// Where a landing takes the run's work from (quick 261103-o2r, D-A).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RunSource {
-    /// The run's own clone, behind the planted-file gate.
+    /// The run's own clone, which an agent wrote.
     Clone(PathBuf),
     /// The clone was removed: `refs/heads/gsd-oneoff/<id>` in the project holds the work.
     Tracked,
+}
+
+impl RunSource {
+    /// How a fetch names this source: [`from_agent_clone`], or only the path of `project`.
+    /// That one is the user's own repository. It may be a partial clone, which has to be able
+    /// to complete itself, and its git data may be in another place, as that of a worktree is.
+    pub(crate) fn fetch_args(&self, project: &Path) -> Result<Vec<OsString>, String> {
+        match self {
+            RunSource::Clone(clone) => from_agent_clone(clone).map(Vec::from),
+            RunSource::Tracked => Ok(vec![project.into()]),
+        }
+    }
 }
 
 /// What [`choose_source`] looks at.
@@ -1816,7 +1880,7 @@ fn merge_locked(
     let _land_lock = take_land_lock(&first_view.run_dir, run_id)?;
     // klf I-09: a stop request left by an earlier landing must not stop this one.
     super::cancel::clear_request(&first_view.run_dir.join(super::LAND_DIR));
-    let (_, view) = view_of(project, run_id)?;
+    let (_, mut view) = view_of(project, run_id)?;
     let record = &view.record;
     let live = view.live.may_be_live();
     if !live {
@@ -1827,30 +1891,12 @@ fn merge_locked(
         live,
         finished_with_head: record.status == RecordStatus::Finished && head.is_some(),
         commits: record.commits.unwrap_or(0),
-        planted: 0,
         dirty: false,
         target_checked_out: true,
         branch: Some(String::new()),
         ancestor: true,
     };
-    merge_decision(&facts).map_err(|why| {
-        let why = with_headless_note(why, record);
-        // A finished run without a head may have left its clone unread because of planted
-        // files: name them. Looking at the clone reads files only. Without a clone there is
-        // nothing to add.
-        let is_headless = record.status == RecordStatus::Finished && record.head.is_none();
-        if !is_headless || !matches!(has_clone(&view.run_dir), Ok(true)) {
-            return why;
-        }
-        match planted_in_clone(&view) {
-            found if !found.is_empty() => with_planted(why, &found, &view),
-            _ if unread_for_planted(record) => format!(
-                "{why}\nthe planted entries are gone: run `{}`, then try again",
-                list_command(&record.alias)
-            ),
-            _ => why,
-        }
-    })?;
+    merge_decision(&facts).map_err(|why| with_headless_note(why, &view))?;
     let head = head.unwrap_or_default();
 
     // D-C: where to land, looked up in the project.
@@ -1880,9 +1926,9 @@ fn merge_locked(
     facts.branch = checkout_branch;
 
     // pd7 D-02: a head the target already contains is recorded as landed. This reads only
-    // the project's own objects (a head never fetched fails the ancestry test), so it
-    // needs neither the clone nor the planted gate, and a dirty checkout does not block it:
-    // nothing in the checkout changes.
+    // the project's own objects (a head never fetched fails the ancestry test), so it does
+    // not need the clone, and a dirty checkout does not block it: nothing in the checkout
+    // changes.
     if !target.branch.is_empty()
         && !view
             .record
@@ -1907,12 +1953,9 @@ fn merge_locked(
 
     // D-A: the run's clone, or, once it was removed, the tracked branch.
     let source = run_source(project, &view, &head)?;
-    // I-4: the planted gate reads files only, and runs before any git touches the clone.
-    let planted_found = match source {
-        RunSource::Clone(_) => planted_in_clone(&view),
-        RunSource::Tracked => Vec::new(),
-    };
-    facts.planted = planted_found.len();
+    // Before the fetch, so that every later write of the record has the note.
+    let findings = note_findings_in_source(&mut view, &source);
+    let record = &view.record;
     if target.checked_out {
         let status = status_in(project, run_id);
         if !status.success {
@@ -1920,28 +1963,16 @@ fn merge_locked(
         }
         facts.dirty = !status.stdout.is_empty();
     }
-    merge_decision(&facts).map_err(|reason| with_planted(reason, &planted_found, &view))?;
+    merge_decision(&facts)?;
 
-    let source_path = match &source {
-        RunSource::Clone(path) => path.clone(),
-        RunSource::Tracked => project.to_path_buf(),
-    };
-    let branch_ref = tracked_ref(run_id);
-    let fetch = super::hooks::git_for_run(
-        project,
-        run_id,
-        &[
-            "fetch".into(),
-            "--quiet".into(),
-            "--no-tags".into(),
-            "--no-recurse-submodules".into(),
-            OsString::from(&source_path),
-            branch_ref.into(),
-        ],
-        push::GIT_FETCH,
-    );
+    let not_fetched = |why: &str| format!("could not fetch the run's branch: {why}");
+    let from = source
+        .fetch_args(project)
+        .map_err(|why| not_fetched(&why))?;
+    let args = fetch_from(from, &tracked_ref(run_id));
+    let fetch = super::hooks::git_for_run(project, run_id, &args, push::GIT_FETCH);
     if !fetch.success {
-        return Err(format!("could not fetch the run's branch: {}", fetch.last_error).into());
+        return Err(not_fetched(&fetch.last_error).into());
     }
     let fetched = git_in(
         project,
@@ -1963,8 +1994,11 @@ fn merge_locked(
         if is_in(project, &head, &tip)? {
             return Err(format!("the run already landed in {branch}; nothing to merge").into());
         }
-        let message = super::resolve::land_by_merge(project, &view, &target, &source_path, opts)?;
-        return Ok((said(message), branch));
+        let mut lines = vec![super::resolve::land_by_merge(
+            project, &view, &target, &source, opts,
+        )?];
+        lines.extend(findings);
+        return Ok((said(lines.join("\n")), branch));
     }
 
     let stop = || super::resolve::stop_wanted(&view.run_dir, &opts.user_stop);
@@ -2035,6 +2069,7 @@ fn merge_locked(
     }
     lines.extend(write_or_say(&view.run_dir, &updated, LANDING_NOT_RECORDED));
     lines.extend(landed_warning(project, record, &tip, &head));
+    lines.extend(findings);
     Ok((said(lines.join("\n")), branch))
 }
 
@@ -2325,7 +2360,7 @@ fn push_locked(
     let (_, first_view) = view_of(project, run_id)?;
     // The record is read again under the lock, so nothing a landing wrote is overwritten.
     let _land_lock = take_push_lock(&first_view.run_dir, run_id)?;
-    let (_, view) = view_of(project, run_id)?;
+    let (_, mut view) = view_of(project, run_id)?;
     let record = &view.record;
     if view.live.may_be_live() {
         return Err("the run is still live; stop it or wait for it to finish".to_owned());
@@ -2334,7 +2369,7 @@ fn push_locked(
     if record.status != RecordStatus::Finished || record.head.is_none() {
         return Err(with_headless_note(
             "the run has no recorded head to push".to_owned(),
-            record,
+            &view,
         ));
     }
     if record.commits == Some(0) {
@@ -2352,21 +2387,15 @@ fn push_locked(
     }
     check_destination(&dest, alias).map_err(|reason| format!("{dest} is refused: {reason}"))?;
     // o2r D-A: the run's clone, or, once it was removed, the project's tracked branch
-    // (the same branch name; the work was gated before that branch was made).
+    // (the same branch name).
     let head = record.head.clone().unwrap_or_default();
     let source = run_source(project, &view, &head)?;
+    let findings = note_findings_in_source(&mut view, &source);
+    let record = &view.record;
     let work = match &source {
-        RunSource::Clone(path) => {
-            let found = planted_in_clone(&view);
-            if !found.is_empty() {
-                let reason = format!(
-                    "{} git-relevant planted finding(s) in the run's clone; nothing was pushed",
-                    found.len()
-                );
-                return Err(with_planted(reason, &found, &view));
-            }
-            path.clone()
-        }
+        // `push_tip` gives the git in the clone no transport. Whether the git data is the
+        // clone's own it does not ask.
+        RunSource::Clone(clone) => own_git_data(clone).map_err(not_readable)?,
         RunSource::Tracked => project.to_path_buf(),
     };
     let branch = format!("{BRANCH_PREFIX}{run_id}");
@@ -2388,7 +2417,7 @@ fn push_locked(
         prior_pushed_sha: prior.as_deref(),
         scan_dir: &scan_dir,
     });
-    match pushed {
+    let (mut lines, dest) = match pushed {
         TipPushed::Pushed { sha, not_scanned } => {
             let unrecorded = record_landing(
                 &view,
@@ -2401,26 +2430,30 @@ fn push_locked(
             let mut lines = vec![format!("pushed {} to {dest}", &sha[..sha.len().min(12)])];
             lines.extend(unrecorded);
             lines.extend(not_scanned.warning());
-            Ok((lines.join("\n"), Some(dest)))
+            (lines, Some(dest))
         }
-        TipPushed::AlreadyPushed => Ok((
-            format!("already pushed: {dest} has this run's head"),
-            Some(dest),
-        )),
-        TipPushed::NothingToPush => Ok((
-            "nothing to push: the branch is at its start".to_owned(),
-            None,
-        )),
+        TipPushed::AlreadyPushed => {
+            let said = format!("already pushed: {dest} has this run's head");
+            (vec![said], Some(dest))
+        }
+        TipPushed::NothingToPush => {
+            let said = "nothing to push: the branch is at its start".to_owned();
+            (vec![said], None)
+        }
         // The report names file, line and rule, never the secret.
-        TipPushed::SecretFound(found) => Err(format!(
-            "{}\n{}",
-            found.refusal(),
-            found.rendered.trim_end()
-        )),
+        TipPushed::SecretFound(found) => {
+            return Err(format!(
+                "{}\n{}",
+                found.refusal(),
+                found.rendered.trim_end()
+            ))
+        }
         TipPushed::FetchFailed { detail }
         | TipPushed::ScanFailed { detail }
-        | TipPushed::PushFailed { detail } => Err(detail),
-    }
+        | TipPushed::PushFailed { detail } => return Err(detail),
+    };
+    lines.extend(findings);
+    Ok((lines.join("\n"), dest))
 }
 
 /// How long after its start a run folder without a readable record is taken for a run that
@@ -2654,12 +2687,54 @@ mod tests {
             live: false,
             finished_with_head: true,
             commits: 2,
-            planted: 0,
             dirty: false,
             target_checked_out: true,
             branch: Some("main".to_owned()),
             ancestor: true,
         }
+    }
+
+    #[test]
+    fn findings_are_a_bounded_note_for_each_place() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let hooks = dir.path().join("work/.git/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let work = dir.path().join("work");
+        planted::save_baseline_if_absent(dir.path(), &planted::snapshot(&work)).unwrap();
+        for n in 0..500 {
+            fs::write(hooks.join(format!("{n:03}{}", "x".repeat(200))), "").unwrap();
+        }
+        let found = git_relevant_planted(dir.path(), &work);
+        assert_eq!(found.len(), 500);
+        assert!(findings_lines(RUN_CLONE, &[]).is_empty());
+        let lines = findings_lines(RUN_CLONE, &found[..2]);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains("2 new or changed"), "{lines:?}");
+        let second = "planted: created .git/hooks/001x";
+        assert!(lines[2].starts_with(second), "{lines:?}");
+        let lines = findings_lines(RUN_CLONE, &found);
+        assert_eq!(lines.len(), 1 + planted::MAX_RECORDED);
+        assert!(lines.last().unwrap().ends_with(" more"), "{lines:?}");
+
+        let mut record = crate::oneoff::store::tests::record();
+        record.warnings = vec!["another warning".to_owned()];
+        note_findings(&mut record, RUN_CLONE, &[]);
+        assert_eq!(record.warnings, ["another warning"]);
+        note_findings(&mut record, RUN_CLONE, &found[..1]);
+        note_findings(&mut record, "land/1", &found);
+        note_findings(&mut record, "land/10", &found[..1]);
+        let notes = record.warnings.clone();
+        assert_eq!(notes.len(), 4, "{notes:?}");
+        assert!(notes[2].contains("500 new or changed"), "{}", notes[2]);
+        assert!(notes[2].len() < 100 * (MAX_NOTED + 3), "{}", notes[2]);
+        // The same again changes nothing, not even the order.
+        note_findings(&mut record, RUN_CLONE, &found[..1]);
+        assert_eq!(record.warnings, notes);
+        note_findings(&mut record, "land/1", &found[..1]);
+        assert_eq!(record.warnings.len(), 4);
+        note_findings(&mut record, "land/1", &[]);
+        note_findings(&mut record, RUN_CLONE, &[]);
+        assert_eq!(record.warnings, [notes[0].clone(), notes[3].clone()]);
     }
 
     #[test]
@@ -2683,11 +2758,6 @@ mod tests {
         };
         assert!(merge_decision(&elsewhere).is_ok());
         // The other refusals still apply.
-        let planted = MergeFacts {
-            planted: 1,
-            ..elsewhere.clone()
-        };
-        assert!(merge_decision(&planted).unwrap_err().contains("planted"));
         let live = MergeFacts {
             live: true,
             ..elsewhere
@@ -2830,13 +2900,6 @@ mod tests {
                     ..ok_facts()
                 },
                 "detached",
-            ),
-            (
-                MergeFacts {
-                    planted: 1,
-                    ..ok_facts()
-                },
-                "planted",
             ),
             (
                 MergeFacts {
