@@ -5161,6 +5161,25 @@ mod tests {
     }
 
     #[test]
+    fn a_place_in_the_project_is_known_by_the_folder_and_not_by_its_spelling() {
+        let outside = tempfile::tempdir().expect("outside");
+        let out = fs::canonicalize(outside.path()).expect("path");
+        let dir = fixture();
+        let p = fs::canonicalize(dir.path()).expect("path");
+        // As on a file system that takes two spellings for one name: no resolved path starts
+        // with this one, which is the same folder.
+        symlink(&p, out.join("spelling")).expect("link");
+        let checkout = Checkout {
+            project: &p,
+            root: out.join("spelling"),
+        };
+        for inside in ["", "data/x.git", ".git/config"] {
+            assert!(!checkout.is_outside(&p.join(inside)), "{inside:?}");
+        }
+        assert!(checkout.is_outside(&out.join("x.git")));
+    }
+
+    #[test]
     fn an_address_from_the_project_s_own_config_is_plain_for_the_remote_of_a_submodule() {
         const CONFIG: &str = ".git/modules/lib/config";
         let dir = fixture();
