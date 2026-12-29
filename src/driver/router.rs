@@ -129,6 +129,11 @@ pub const REASON_GATE_STATE_ERROR: &str = "gate_state_error";
 pub const REASON_GATE_DEFERRED_VERIFICATION: &str = "gate_deferred_verification";
 /// G14-adjacent: the target has summaries but fewer than its plan count.
 pub const REASON_GATE_PHASE_PARTIAL: &str = "gate_phase_partial";
+/// The target's discussion was set aside undecided (`*-CONTEXT-DRAFT.md`, no
+/// CONTEXT.md). gsd-core's `next.md`, `manager.md` and `autonomous.md` (v1.26.0)
+/// send such a phase back to an interactive discussion, also when research or plans
+/// are on disk, and end an unattended chain there (`DISCUSS STOPPED`).
+pub const REASON_GATE_CONTEXT_DRAFT: &str = "gate_context_draft";
 
 /// Why the router refused to choose a command.
 ///
@@ -179,6 +184,8 @@ pub enum RouterReason {
     GateDeferredVerification,
     /// G14-adjacent.
     GatePhasePartial,
+    /// An undecided discussion.
+    GateContextDraft,
 }
 
 impl RouterReason {
@@ -205,6 +212,7 @@ impl RouterReason {
             RouterReason::GateStateError => REASON_GATE_STATE_ERROR,
             RouterReason::GateDeferredVerification => REASON_GATE_DEFERRED_VERIFICATION,
             RouterReason::GatePhasePartial => REASON_GATE_PHASE_PARTIAL,
+            RouterReason::GateContextDraft => REASON_GATE_CONTEXT_DRAFT,
         }
     }
 
@@ -232,6 +240,7 @@ impl RouterReason {
         RouterReason::GateStateError,
         RouterReason::GateDeferredVerification,
         RouterReason::GatePhasePartial,
+        RouterReason::GateContextDraft,
     ];
 }
 
@@ -597,6 +606,10 @@ pub fn is_goal_met(inference: &DiskInference) -> bool {
 /// 5. **G13 phase-directory blocking `.continue-here.md`.**
 /// 6. **G7 outstanding UAT on the target.**
 /// 7. **G15 the target named in STATE.md's Deferred Verification table.**
+/// 8. **An undecided discussion**, for a target this table would otherwise move
+///    forward. `init.manager` says nothing about the draft, but the workflows that
+///    act on its answer (`next.md` Route 2, `manager.md`, `autonomous.md`) ask the
+///    user first, and an unattended run has nobody to ask.
 ///
 /// # What the detail carries, and what it never carries
 ///
@@ -689,6 +702,16 @@ fn gate_for(
             RouterReason::GateDeferredVerification,
             target_phase.to_string(),
         ));
+    }
+
+    // 8. The undecided discussion. A phase past planning keeps its own answer: its
+    //    draft is a leftover, and no row below would move it.
+    if inference.has_context_draft
+        && RULE_TABLE
+            .iter()
+            .any(|row| row.observed == inference.status)
+    {
+        return Some((RouterReason::GateContextDraft, target_phase.to_string()));
     }
 
     None
@@ -1868,6 +1891,58 @@ mod tests {
         );
     }
 
+    /// Phase `20` at `status` with an undecided discussion draft.
+    fn drafted(status: DiskStatus) -> ProjectState {
+        let mut state = state_with(&["20"], &[]);
+        state.phase_disk_statuses.insert(
+            "20".to_string(),
+            DiskInference {
+                status,
+                has_context_draft: true,
+                ..Default::default()
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn an_undecided_discussion_parks_wherever_a_rule_would_move_forward() {
+        for row in RULE_TABLE {
+            assert_eq!(
+                decide(&drafted(row.observed), "20"),
+                Decision::Park {
+                    reason: RouterReason::GateContextDraft,
+                    detail: "20".to_string(),
+                },
+                "{:?}",
+                row.observed
+            );
+        }
+        // A finished phase keeps its answer: the draft is a leftover.
+        let mut done = drafted(DiskStatus::Complete);
+        done.phase_disk_statuses
+            .get_mut("20")
+            .unwrap()
+            .verification_status = VerificationStatus::Passed;
+        assert_eq!(decide(&done, "20"), Decision::GoalMet);
+    }
+
+    /// Two directories hold the number, so nothing was read from either. gsd-core's
+    /// `init.manager` offers to discuss such a phase, never to plan or execute it.
+    #[test]
+    fn a_number_several_directories_hold_is_discussed_and_never_executed() {
+        let mut state = state_with(&["20"], &[("20", DiskStatus::NoDirectory)]);
+        state
+            .phase_disk_statuses
+            .get_mut("20")
+            .unwrap()
+            .ambiguous_dirs = 2;
+        match decide(&state, "20") {
+            Decision::Run { command, .. } => assert_eq!(command, "/gsd-discuss-phase 20"),
+            other => panic!("upstream discusses such a phase, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_uat_status_outside_the_outstanding_set_is_not_a_gate() {
         let mut state = state_with(&["20"], &[]);
@@ -2244,6 +2319,8 @@ mod tests {
         let mut deferred = state_with(&["20"], &[("20", DiskStatus::Discussed)]);
         deferred.deferred_verification_phases = vec!["20".to_string()];
         record(decide(&deferred, "20"));
+
+        record(decide(&drafted(DiskStatus::Researched), "20"));
 
         let mut dependency = state_with(&[], &[]);
         dependency.phases = vec![phase("19", &[]), phase("20", &["19"])];
