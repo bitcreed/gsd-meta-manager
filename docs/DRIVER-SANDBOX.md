@@ -201,11 +201,11 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
   rule. Everything new or changed there is a finding unless it is **plain data**: what git, git-lfs, GSD and
   Claude Code write in the course of ordinary work, each at its own place, a regular file or folder of
   the expected type, and with content that fits. Examples are objects, refs, logs, the index, `HEAD`,
-  `packed-refs`, `FETCH_HEAD`, lock and temporary files, git-lfs's objects and GSD's notes. The files
-  git-lfs keeps for a while may have any name, but not an execute bit. A `config`, a hook, a pointer
-  that leads out of the repository it belongs to, a link, an entry that cannot be read and any name the
-  launcher does not know are findings. A link is compared by its target. A git config that is a link is
-  compared by its content as well, with everything that includes.
+  `packed-refs`, `FETCH_HEAD`, lock and temporary files, git-lfs's objects, the ids `git subtree split`
+  keeps, and GSD's notes. The files git-lfs keeps for a while may have any name, but not an execute
+  bit. A `config`, a hook, a pointer that leads out of the repository it belongs to, a link, an entry
+  that cannot be read and any name the launcher does not know are findings. A link is compared by its
+  target. A git config that is a link is compared by its content as well, with everything that includes.
 - **A new submodule or worktree:** the `config` git writes for a submodule, and the `config.worktree` of
   a linked worktree, stop the push only for a key that is not known to be harmless, or when the file
   cannot be read in full. `core.worktree` is accepted only when it names the submodule's own folder in
@@ -213,6 +213,8 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
   The remotes and branches in such a config may name a server or a path outside the project. An address
   that leads into the project, or that cannot be resolved, is a finding, unless the project's own
   `.git/config` has the same one as the address of a submodule.
+- **A worktree that was moved** lists only its old `.git` file, as removed, when its git directory names
+  the new one in the project and that one leads back to it. Any other change of that pointer is a finding.
 - **The rest of the checkout:** new repositories, new or changed nested `.git` entries, a folder that can
   no longer be listed, and the files named above that lie outside the git directories. When the
   project's own folder is laid out as a repository, its entries that belong to one are compared like

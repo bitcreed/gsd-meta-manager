@@ -2777,6 +2777,21 @@ const STEPS: &[Step] = &[
         );
         commit_file(&p.join("trees/side"), "side.txt", "side\n");
     }),
+    ("git subtree split", |p| {
+        let programs = PathBuf::from(git(p, &["--exec-path"]));
+        if !programs.join("git-subtree").is_file() {
+            eprintln!("this git has no subtree command");
+            return;
+        }
+        for dir in [p, &p.join("trees/side")] {
+            fs::create_dir_all(dir.join("part")).expect("folder");
+            commit_file(dir, "part/a.txt", "one\n");
+            commit_file(dir, "part/a.txt", "two\n");
+            git(dir, &["subtree", "split", "--prefix=part"]);
+            let git_dir = PathBuf::from(git(dir, &["rev-parse", "--absolute-git-dir"]));
+            assert!(git_dir.join("subtree-cache").is_dir(), "it is left behind");
+        }
+    }),
     ("worktree lock", |p| {
         git(p, &["worktree", "lock", "--reason", "busy", "trees/side"]);
         git(p, &["worktree", "unlock", "trees/side"]);
@@ -2859,6 +2874,30 @@ fn work_that_was_not_finished_waits_for_the_user() {
     assert!(
         found.contains(&"created .git/rebase-merge".to_owned()),
         "{found:?}"
+    );
+}
+
+#[test]
+fn a_worktree_that_was_moved_does_not_stop_a_push() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let project = project_with_history(&fs::canonicalize(scratch.path()).expect("canonical"), &[]);
+    git(
+        &project,
+        &["worktree", "add", "--quiet", "-b", "side", "trees/side"],
+    );
+    let base = planted::snapshot(&project);
+    git(&project, &["worktree", "move", "trees/side", "trees/moved"]);
+    let moved = project.join("trees/moved");
+    commit_file(&moved, "side.txt", "side\n");
+    assert_eq!(all_findings(&base, &project), ["removed trees/side/.git"]);
+    assert_eq!(blocking_findings(&base, &project), [""; 0]);
+    // The git directory names a file that is gone, and another one leads to it.
+    fs::create_dir(project.join("trees/copy")).expect("folder");
+    fs::copy(moved.join(".git"), project.join("trees/copy/.git")).expect("copy");
+    fs::remove_file(moved.join(".git")).expect("remove");
+    assert_eq!(
+        blocking_findings(&base, &project),
+        ["worktree-pointer .git/worktrees/side/gitdir"]
     );
 }
 

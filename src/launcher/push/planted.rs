@@ -1144,6 +1144,14 @@ impl<'a> Checkout<'a> {
         target.is_some() && target == repository
     }
 
+    /// Whether the `gitdir` of the worktree directory `git_dir` leads to a file in the project
+    /// that leads back to `git_dir`, both without links: the `.git` of its checkout.
+    fn is_own_gitdir(&self, git_dir: &Path) -> bool {
+        let file = self.pointer_target(&git_dir.join("gitdir"), b"");
+        let back = file.and_then(|file| self.pointer_target(&file, b"gitdir: "));
+        back.is_some() && back == fs::canonicalize(git_dir).ok()
+    }
+
     /// The config of the directory the `commondir` of `git_dir` names, links in the path
     /// resolved, as the findings name it.
     fn lent_config(&self, git_dir: &Path) -> Option<String> {
@@ -2400,7 +2408,9 @@ impl<'a> Judge<'a> {
                 }
             }
             (Owner::Worktree, "gitdir") => {
-                if is_there && !(is_new && names_a_gitfile(&self.path_of(path))) {
+                // git writes the new place of a worktree that was moved.
+                let is_own = || is_new || self.checkout.is_own_gitdir(&self.path_of(git_dir));
+                if is_there && !(names_a_gitfile(&self.path_of(path)) && is_own()) {
                     self.push(path, FindingKind::WorktreePointer);
                 }
             }
@@ -5327,6 +5337,61 @@ mod tests {
             };
             assert_eq!(blocking(&base, p)[0], want, "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_changed_pointer_of_a_worktree_leads_to_a_git_file_that_leads_back() {
+        const PATH: &str = ".git/worktrees/w/gitdir";
+        let outside = tempfile::tempdir().expect("outside");
+        let out = fs::canonicalize(outside.path()).expect("path");
+        let dir = fixture();
+        let p = &fs::canonicalize(dir.path()).expect("path");
+        let own = format!("gitdir: {}/.git/worktrees/w\n", p.display());
+        write(p, PATH, &format!("{}/before/.git\n", p.display()));
+        write(p, "moved/.git", &own);
+        write(p, "relative/.git", "gitdir: ../.git/worktrees/w\n");
+        write(p, "moved/git", &own);
+        write(p, "elsewhere/.git", "gitdir: ../.git/worktrees/x\n");
+        write(p, "no-pointer/.git", "x\n");
+        fs::create_dir_all(p.join("folder/.git")).expect("folder");
+        write(&out, ".git", &own);
+        symlink("moved", p.join("link")).expect("link");
+        fs::create_dir(p.join("linked")).expect("folder");
+        symlink("../moved/.git", p.join("linked/.git")).expect("link");
+        let base = snapshot(p);
+        for (text, blocks) in [
+            (format!("{}/moved/.git\n", p.display()), false),
+            ("../../../moved/.git\n".to_owned(), false),
+            ("../../../relative/.git\n".to_owned(), false),
+            ("../../../moved/git\n".to_owned(), true),
+            ("../../../elsewhere/.git\n".to_owned(), true),
+            ("../../../no-pointer/.git\n".to_owned(), true),
+            ("../../../folder/.git\n".to_owned(), true),
+            ("../../../gone/.git\n".to_owned(), true),
+            ("../../../link/.git\n".to_owned(), true),
+            ("../../../linked/.git\n".to_owned(), true),
+            (format!("{}/.git\n", out.display()), true),
+            (
+                "../../../moved/.git\n../../../moved/.git\n".to_owned(),
+                true,
+            ),
+            (String::new(), true),
+        ] {
+            write(p, PATH, &text);
+            let want: &[&str] = if blocks {
+                &["worktree-pointer .git/worktrees/w/gitdir"]
+            } else {
+                &[]
+            };
+            let found = kinds(&findings(Some(&base), &snapshot(p), p));
+            assert_eq!(found, want, "{text:?}");
+        }
+        remove(&p.join(PATH));
+        symlink("../../../moved/.git", p.join(PATH)).expect("link");
+        assert_eq!(
+            blocking(&base, p)[0],
+            ["worktree-pointer .git/worktrees/w/gitdir"]
+        );
     }
 
     #[test]

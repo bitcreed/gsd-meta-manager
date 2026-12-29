@@ -49,8 +49,12 @@ enum Content {
     Ids,
     /// Nothing, or one id.
     IdOrEmpty,
+    /// One id.
+    Id,
     /// One id, whole or abbreviated.
     ShortId,
+    /// The line `1`.
+    One,
     /// Nothing, or an id and a tab at the start.
     IdAndTab,
     /// Nothing, or two ids at the start.
@@ -234,6 +238,14 @@ const PLAIN: &[Row] = &[
     file("lfs/logs/<name>.log", R, Content::Any),
     file("lfs/lockcache.db", R, Content::Any),
     folder("branches", R),
+    // git subtree keeps what it looked up under the number of its process.
+    folder("subtree-cache", BOTH),
+    folder("subtree-cache/<n>", BOTH),
+    file("subtree-cache/<n>/<id>", BOTH, Content::Id),
+    file("subtree-cache/<n>/latest_old", BOTH, Content::Id),
+    file("subtree-cache/<n>/latest_new", BOTH, Content::Id),
+    folder("subtree-cache/<n>/notree", BOTH),
+    file("subtree-cache/<n>/notree/<id>", BOTH, Content::One),
     folder("hooks", BOTH),
     // git starts a hook by its exact name, and none ends like this.
     file("hooks/<name>.sample", BOTH, Content::Any),
@@ -502,6 +514,8 @@ fn is_sound(content: Content, path: &Path) -> bool {
         Content::IdOrEmpty => whole(path, |text| {
             text.is_empty() || one_line(text).is_some_and(is_id)
         }),
+        Content::Id => whole(path, |text| one_line(text).is_some_and(is_id)),
+        Content::One => whole(path, |text| one_line(text) == Some(b"1")),
         Content::ShortId => whole(path, |text| {
             one_line(text)
                 .is_some_and(|line| (4..=64).contains(&line.len()) && line.iter().all(is_hex))
@@ -907,6 +921,16 @@ pub(super) mod tests {
         ] {
             add(name, "RW", &ids, &no_ids);
         }
+        for name in [ID, LONG, "latest_old", "latest_new"] {
+            let place = format!("subtree-cache/12/{name}");
+            add(&place, "RW", &[id, LONG], &["", "x\n", "0a1b\n", twice]);
+        }
+        add(
+            &format!("subtree-cache/12/notree/{ID}"),
+            "RW",
+            &["1\n"],
+            &["", "11\n", "1\n1\n", id],
+        );
         add(&format!("sharedindex.{ID}"), "RW", &["DIRC\0"], &["", "x"]);
         add("sharedindex_aB3dE6", "RW", &["", "DIRC\0"], &["x"]);
         for name in [
@@ -998,6 +1022,9 @@ pub(super) mod tests {
             "refs/heads",
             "refs/remotes/origin/a",
             "reftable",
+            "subtree-cache",
+            "subtree-cache/12",
+            "subtree-cache/12/notree",
         ] {
             add(folder, "RW", &[], &[]);
         }
@@ -1124,6 +1151,11 @@ pub(super) mod tests {
             "info/grafts",
             "rr-cache/x/preimage",
             "lfs/x",
+            "subtree-cache/x",
+            "subtree-cache/1x/latest_old",
+            "subtree-cache/12/latest",
+            "subtree-cache/12/0a1b",
+            "subtree-cache/12/notree/x",
             "modules/x",
             "worktrees/x",
             "config",
