@@ -1,4 +1,4 @@
-//! The UAT row parser and `categorize_item`, ported from gsd-core 1.21.0's
+//! The UAT row parser and `categorize_item`, ported from gsd-core 1.26.0's
 //! `uat.cjs` (`parseUatItemsWithStats`, `categorizeItem`).
 //!
 //! Rows are column-0 `### N.` headings found fence-aware (through
@@ -10,7 +10,7 @@
 //! JavaScript's character classes are reproduced where they decide an outcome:
 //! `\w` is ASCII, `\s` is [`js_space`], and `.` excludes four line terminators.
 
-use super::{markdown, AuditItem, Category, Origin};
+use super::{leading_status_keyword, markdown, AuditItem, Category, Origin};
 use crate::state_reader::phase_identity::depad;
 
 /// What one parse of a UAT body produced.
@@ -662,14 +662,14 @@ fn gaps_section_body(lines: &[&str]) -> Option<String> {
 
 /// One GFM table of a section body: its header row, if a delimiter row followed it,
 /// and its data rows.
-struct GapsTable {
-    header: Option<Vec<String>>,
-    rows: Vec<Vec<String>>,
+pub(super) struct GapsTable {
+    pub(super) header: Option<Vec<String>>,
+    pub(super) rows: Vec<Vec<String>>,
 }
 
 /// `collectTableRows`: a header is the row a delimiter row follows, a prose or blank
 /// line ends the table, a headerless table keeps every row.
-fn collect_table_rows(body: &str) -> Vec<GapsTable> {
+pub(super) fn collect_table_rows(body: &str) -> Vec<GapsTable> {
     let mut tables = Vec::new();
     let mut current: Option<GapsTable> = None;
     let mut pending: Option<Vec<String>> = None;
@@ -766,7 +766,7 @@ fn parse_gaps_table_items(body: &str) -> Vec<AuditItem> {
             };
             let status_column = columns.as_ref().and_then(|c| c.status);
             let raw_status = at(status_column);
-            if raw_status.eq_ignore_ascii_case("resolved") {
+            if leading_status_keyword(&raw_status) == "resolved" {
                 continue;
             }
             if status_column.is_none()
@@ -833,7 +833,7 @@ fn read_gaps(lines: &[&str]) -> GapsReading {
     for entry in split_gaps_entries(&body) {
         let fields = gap_fields(&entry);
         let raw_status = fields.status.as_deref().filter(|s| !s.is_empty());
-        let resolved = raw_status.is_some_and(|s| s.to_lowercase() == "resolved");
+        let resolved = raw_status.is_some_and(|s| leading_status_keyword(s) == "resolved");
         if resolved {
             reading
                 .resolved_tests
@@ -1300,5 +1300,40 @@ mod tests {
         let text = "## Gaps\n| truth | status |\n|---|---|\n| tabled | failed |\n\n- truth: bulleted\n  status: failed\n";
         let origins: Vec<_> = gap_summary(text).into_iter().map(|g| g.0).collect();
         assert_eq!(origins, [Origin::Gap, Origin::GapTable]);
+    }
+
+    #[test]
+    fn a_gap_closes_on_the_first_word_of_its_status() {
+        let row = "### 7. A row\nresult: issue\n\n## Gaps\n\n";
+        for closed in [
+            "resolved 2026-11-27 \u{2014} abc",
+            "\"Resolved, see 3\"",
+            "resolved: x",
+        ] {
+            let text = format!("{row}- truth: a gap\n  status: {closed}\n  test: 7\n");
+            assert!(
+                parse_uat_items_with_stats(&text).items.is_empty(),
+                "{closed}: gap and row are closed"
+            );
+        }
+        for open in [
+            "resolved-pending",
+            "not resolved",
+            "resolved.",
+            "**resolved**",
+        ] {
+            let text = format!("{row}- truth: a gap\n  status: {open}\n  test: 7\n");
+            assert_eq!(parse_uat_items_with_stats(&text).items.len(), 2, "{open}");
+        }
+    }
+
+    #[test]
+    fn a_gap_table_reads_its_status_column_by_the_first_word_only() {
+        let text = "## Gaps\n\n| Gap | Status | Notes |\n|--|--|--|\n| a | resolved (2026-11-27) | x |\n| b | failed | resolved |\n\n| Gap | Notes |\n|--|--|\n| Resolved paths | resolved later |\n| d | Resolved |\n";
+        let names: Vec<String> = gap_summary(text)
+            .into_iter()
+            .map(|(_, _, name, _)| name)
+            .collect();
+        assert_eq!(names, ["b", "Resolved paths"]);
     }
 }

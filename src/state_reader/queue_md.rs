@@ -426,7 +426,7 @@ fn status_key(status: &str) -> String {
         .to_lowercase()
 }
 
-/// True for the milestone-level terminal statuses gsd-core v1.25.0 reads as
+/// True for the milestone-level terminal statuses gsd-core v1.26.0 reads as
 /// `completed` (#6176): `awaiting next milestone`, `milestone complete`,
 /// `all phases complete` and `<one token> milestone complete`. Anchored on the
 /// whole key, as upstream's `STATUS_EXACT_TOKENS` / `STATUS_ANCHORED_PATTERNS`
@@ -443,7 +443,15 @@ fn is_milestone_terminal_key(key: &str) -> bool {
         .is_some_and(|version| !version.is_empty() && !version.contains(' '))
 }
 
-/// smart-entry's `complete` situation actions (`actionsFor`, v1.25.0), in its
+/// True for a phase that has its plans and has not started: gsd-core v1.26.0's
+/// `planned` token (#7130), which is `planned` itself and `ready to execute`.
+/// Matched on the whole key, as upstream's `STATUS_EXACT_TOKENS` is, so prose such
+/// as `Phase planned` is not one.
+fn is_planned_key(key: &str) -> bool {
+    matches!(key, "planned" | "ready to execute")
+}
+
+/// smart-entry's `complete` situation actions (`actionsFor`, v1.26.0), in its
 /// order. Fixed literals: the status text only selects this branch.
 const MILESTONE_TERMINAL_SUGGESTIONS: [&str; 4] = [
     "/gsd-new-milestone",
@@ -455,11 +463,13 @@ const MILESTONE_TERMINAL_SUGGESTIONS: [&str; 4] = [
 /// Keyword-heuristic suggestions derived from the project's status string.
 ///
 /// The original `suggest_next_commands` body, kept as the fallback path when
-/// smart-entry is unavailable, plus the #6176 milestone-terminal branch (gsd-core
-/// v1.25.0 reads `Awaiting next milestone` as completed, so smart-entry
-/// recommends `/gsd-new-milestone`; this fallback follows it).
+/// smart-entry is unavailable, plus two statuses that gsd-core v1.26.0 matches as a
+/// whole: a finished milestone (#6176, `Awaiting next milestone`) gets
+/// `/gsd-new-milestone` first, and a planned phase (#7130) gets the execute command.
+/// A planned phase has nothing to verify yet, so no verify command is offered.
 fn keyword_suggestions(state: &super::ProjectState) -> Vec<String> {
-    if is_milestone_terminal_key(&status_key(&state.status)) {
+    let key = status_key(&state.status);
+    if is_milestone_terminal_key(&key) {
         return MILESTONE_TERMINAL_SUGGESTIONS
             .iter()
             .map(|c| (*c).to_string())
@@ -486,7 +496,11 @@ fn keyword_suggestions(state: &super::ProjectState) -> Vec<String> {
 
     let mut suggestions = Vec::new();
 
-    if status_lower.contains("ready to plan") || status_lower.contains("idle") {
+    if is_planned_key(&key) {
+        if let Some(next_phase) = &next_phase {
+            suggestions.push(format!("/gsd-execute-phase {}", next_phase));
+        }
+    } else if status_lower.contains("ready to plan") || status_lower.contains("idle") {
         if let Some(next_phase) = &next_phase {
             suggestions.push(format!("/gsd-discuss-phase {}", next_phase));
             suggestions.push(format!("/gsd-plan-phase {}", next_phase));
@@ -657,12 +671,16 @@ mod tests {
     }
 
     fn custom_suggestions(roadmap_id: &str, state_id: &str) -> Vec<String> {
+        custom_suggestions_at(roadmap_id, state_id, "Ready to plan")
+    }
+
+    fn custom_suggestions_at(roadmap_id: &str, state_id: &str, status: &str) -> Vec<String> {
         let roadmap = format!(
             "# Roadmap\n\n## Phases\n\n- [ ] **Phase {roadmap_id}: Login** - a\n\n\
              ### Phase {roadmap_id}: Login\n\n**Goal**: g\n"
         );
         let state =
-            format!("---\nstatus: Ready to plan\ncurrent_phase: \"{state_id}\"\n---\n\n# State\n");
+            format!("---\nstatus: {status}\ncurrent_phase: \"{state_id}\"\n---\n\n# State\n");
         let td = identity_project(&[
             (
                 "config.json",
@@ -829,6 +847,73 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(keyword_suggestions(&state), ["/gsd-progress", "/gsd-quick"]);
+    }
+
+    fn suggestions_for(status: &str) -> Vec<String> {
+        keyword_suggestions(&super::super::ProjectState {
+            status: status.to_string(),
+            completed_phases: 2,
+            total_phases: 5,
+            ..Default::default()
+        })
+    }
+
+    /// #7130 (gsd-core v1.26.0): a planned phase is executed next, not discussed or
+    /// planned again.
+    #[test]
+    fn keyword_planned_status_gets_the_execute_command() {
+        for status in [
+            "planned",
+            "Planned",
+            "Ready to execute",
+            "ready  to   execute",
+        ] {
+            assert_eq!(
+                suggestions_for(status),
+                ["/gsd-execute-phase 3", "/gsd-quick"],
+                "status {status:?}"
+            );
+        }
+    }
+
+    /// The match is on the whole status, so prose around it keeps its suggestions.
+    #[test]
+    fn keyword_planned_branch_does_not_widen() {
+        let fallback = [
+            "/gsd-discuss-phase 3",
+            "/gsd-plan-phase 3",
+            "/gsd-execute-phase 3",
+            "/gsd-quick",
+        ];
+        for status in ["Phase planned", "Ready to execute phase 3", "whatever"] {
+            assert_eq!(suggestions_for(status), fallback, "status {status:?}");
+        }
+        assert_eq!(
+            suggestions_for("Ready to plan"),
+            ["/gsd-discuss-phase 3", "/gsd-plan-phase 3", "/gsd-quick"]
+        );
+        assert_eq!(
+            suggestions_for("executing"),
+            ["/gsd-execute-phase 3", "/gsd-verify-work 3", "/gsd-quick"]
+        );
+        assert_eq!(suggestions_for("complete"), ["/gsd-progress", "/gsd-quick"]);
+        assert_eq!(
+            suggestions_for("Awaiting next milestone"),
+            MILESTONE_TERMINAL_SUGGESTIONS
+        );
+    }
+
+    /// An id with no command spelling names no phase.
+    #[test]
+    fn keyword_planned_without_a_command_spelling_names_no_phase() {
+        assert_eq!(
+            custom_suggestions_at("AUTH$X", "AUTH$X", "planned"),
+            ["/gsd-quick"]
+        );
+        assert_eq!(
+            custom_suggestions_at("AUTH", "AUTH", "planned"),
+            ["/gsd-execute-phase AUTH", "/gsd-quick"]
+        );
     }
 
     #[test]

@@ -1,18 +1,22 @@
 //! `deferred-items.md`: the entries an executor logged as out of scope, ported from
-//! gsd-core 1.21.0 (`parseDeferredItemsWithStatus`, `splitGapsEntriesCore` with the
-//! deferred marker set, `splitDeferredHeadingEntriesDetailed`,
-//! `extractGapEntryFields`, `rawGapEntryText`, `parseDeferredTableItems`).
+//! gsd-core 1.26.0 (`parseDeferredItemsWithStatus`, `splitGapsEntriesCore` with the
+//! deferred marker set, `splitDeferredHeadingEntriesDetailed`, `bodyIsItemList`,
+//! `isClosureHeading`, `extractGapEntryFields`, `rawGapEntryText`,
+//! `parseDeferredTableItems`).
 //!
 //! The file has no template. An entry is a list item (`-`, `*`, `+` or `1.`), a
 //! heading with list items under it, or a table row; an entry whose `status:` field
-//! reads `resolved` is closed and everything else is an open item. Code fences are
-//! content, never entries or fields, and a thematic break ends the list.
+//! starts with the word `resolved` is closed and everything else is an open item. A lone
+//! title over items that each carry a status is no entry itself, and a heading whose
+//! child headings only record its closure is one entry with them (gsd-core #7046,
+//! #6239). Code fences are content, never entries or fields, and a thematic break ends
+//! the list.
 
 use std::collections::{BTreeSet, HashSet};
 
 use super::markdown::{self, scan_fenced_blocks};
-use super::uat::{js_space, js_trim, line_terminator};
-use super::{AuditItem, Category, Origin};
+use super::uat::{collect_table_rows, js_space, js_trim, line_terminator};
+use super::{leading_status_keyword, status_column, AuditItem, Category, Origin};
 
 /// Port of `parseDeferredItems`: every entry that is not resolved, as an item with
 /// result `unresolved`. `None` when the fence bookkeeping outgrew its work budget (a
@@ -30,8 +34,8 @@ pub(super) fn parse_deferred_items(lines: &[&str]) -> Option<Vec<AuditItem>> {
         if text.is_empty() {
             continue;
         }
-        let resolved =
-            entry_status(&entry).is_some_and(|status| status.to_lowercase() == "resolved");
+        let resolved = entry_status(&entry)
+            .is_some_and(|status| leading_status_keyword(&status) == "resolved");
         if !resolved {
             names.push(text);
         }
@@ -137,6 +141,21 @@ fn indent_of(indent: &str) -> usize {
     column
 }
 
+/// [`indent_of`] a whole line.
+fn line_indent(line: &str) -> usize {
+    indent_of(&line[..line.len() - line.trim_start_matches([' ', '\t']).len()])
+}
+
+/// The run level of a line: every indent at or shallower than the list's base is the
+/// one top level.
+fn level_of(line: &str, base: Option<usize>) -> usize {
+    let width = line_indent(line);
+    match base {
+        Some(base) if width <= base => base,
+        _ => width,
+    }
+}
+
 /// `^[ \t]*([-*+_])(?:[ \t]*\1){2,}[ \t]*$`.
 fn is_thematic_break(line: &str) -> bool {
     let rest = line.trim_start_matches([' ', '\t']);
@@ -211,21 +230,15 @@ fn deindented<'a>(lines: &[&'a str]) -> Vec<&'a str> {
 
 /// `scanFencesFrom`'s result.
 struct FenceScan {
-    /// The line the scan began at; it knew nothing about the lines before it.
-    start: usize,
     fenced: HashSet<usize>,
     openers: HashSet<usize>,
     unterminated_from: Option<usize>,
 }
 
 impl FenceScan {
-    /// Whether no fence is open going into `line`. A scan is a forward state machine,
-    /// so a scan begun earlier that is closed at `line` continues exactly as a scan
-    /// begun at `line` would: the one can stand in for the other.
-    fn closed_before(&self, line: usize) -> bool {
-        self.start <= line
-            && self.unterminated_from.is_none_or(|open| line <= open)
-            && (!self.fenced.contains(&line) || self.openers.contains(&line))
+    /// Whether `line` is fence content or a delimiter.
+    fn hides(&self, line: usize) -> bool {
+        self.fenced.contains(&line) || self.unterminated_from.is_some_and(|from| line >= from)
     }
 }
 
@@ -290,20 +303,19 @@ impl<'a> Fences<'a> {
         }
     }
 
-    /// `scanFencesFrom`: a scan that starts closed at `from`. `None` when the work
-    /// budget is spent.
-    fn scan_from(&self, from: usize) -> Option<FenceScan> {
+    /// `scanFencesFrom`: a scan of the lines `from..to` that starts closed at `from`.
+    /// `None` when the work budget is spent.
+    fn scan(&self, from: usize, to: usize) -> Option<FenceScan> {
         let mut scan = FenceScan {
-            start: from,
             fenced: HashSet::new(),
             openers: HashSet::new(),
             unterminated_from: None,
         };
-        let tail = self.deindented.get(from..).unwrap_or(&[]);
-        self.work.spend(tail.len())?;
+        let part = self.deindented.get(from..to).unwrap_or(&[]);
+        self.work.spend(part.len())?;
         #[cfg(test)]
-        count_fence_visits(tail.len());
-        for block in scan_fenced_blocks(tail) {
+        count_fence_visits(part.len());
+        for block in scan_fenced_blocks(part) {
             let open = block.open_line + from;
             scan.openers.insert(open);
             match block.close_line {
@@ -315,15 +327,6 @@ impl<'a> Fences<'a> {
             }
         }
         Some(scan)
-    }
-
-    /// Make `scan` valid for `from` onward: keep it when it is closed there (the
-    /// result would be the same), else scan afresh.
-    fn refresh(&self, scan: &mut FenceScan, from: usize) -> Option<()> {
-        if !scan.closed_before(from) {
-            *scan = self.scan_from(from)?;
-        }
-        Some(())
     }
 }
 
@@ -351,25 +354,18 @@ fn split_list_entries(lines: &[&str], work: &Work) -> Option<Vec<Entry>> {
     let mut current: Option<Entry> = None;
     let mut base_indent: Option<usize> = None;
     let mut runs = ListRuns::default();
-    let mut scan = fences.scan_from(0)?;
+    let mut scan = fences.scan(0, lines.len())?;
     let mut blank_seen = false;
     for (idx, raw) in lines.iter().enumerate() {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let level_of = |base: Option<usize>| {
-            let width = indent_of(&line[..line.len() - line.trim_start_matches([' ', '\t']).len()]);
-            match base {
-                Some(base) if width <= base => base,
-                _ => width,
-            }
-        };
         if scan.unterminated_from.is_some_and(|from| idx > from)
             && top_level_item_shape(line, base_indent)
         {
-            fences.refresh(&mut scan, idx)?;
+            scan = fences.scan(idx, lines.len())?;
         }
-        if scan.fenced.contains(&idx) || scan.unterminated_from.is_some_and(|from| idx >= from) {
+        if scan.hides(idx) {
             if scan.openers.contains(&idx) {
-                runs.ended_at(level_of(base_indent));
+                runs.ended_at(level_of(line, base_indent));
             }
             if let Some(entry) = current.as_mut() {
                 entry.lines.push(line.to_owned());
@@ -383,10 +379,10 @@ fn split_list_entries(lines: &[&str], work: &Work) -> Option<Vec<Entry>> {
             blank_seen = false;
             continue;
         }
-        let opener = match_list_opener(line, runs.at(level_of(base_indent)));
+        let opener = match_list_opener(line, runs.at(level_of(line, base_indent)));
         if let Some(indent) = opener {
             let base = *base_indent.get_or_insert(indent);
-            runs.opened(level_of(base_indent));
+            runs.opened(level_of(line, base_indent));
             if indent <= base {
                 entries.extend(current.take());
                 current = Some(Entry {
@@ -403,7 +399,7 @@ fn split_list_entries(lines: &[&str], work: &Work) -> Option<Vec<Entry>> {
             entry.opener.push(opener.is_some());
             let blank = js_trim(line).is_empty();
             if !blank && blank_seen && opener.is_none() {
-                runs.ended_at(level_of(base_indent));
+                runs.ended_at(level_of(line, base_indent));
             }
             blank_seen = opener.is_none() && blank;
         }
@@ -423,23 +419,183 @@ fn push_line(current: &mut Option<Entry>, pending: &mut Vec<String>, line: &str,
     }
 }
 
+/// What a heading does to the walk of [`split_heading_entries`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadingRole {
+    /// Opens an entry of its own.
+    Leaf,
+    /// Other entries sit under it: its headings, or the items of a title's list.
+    Container,
+    /// Records the closure of the heading above it and belongs to that entry.
+    Absorbed,
+}
+
+/// `isClosureHeading`: the word `Resolution`, `Resolved` or `Closure`, optionally with a
+/// colon or dash and a version or date after it, emphasis or code marks around it. Free
+/// text after the word makes it a heading of its own (`Resolved — 2 blockers still open`).
+fn is_closure_heading(text: &str) -> bool {
+    let text = text.trim_matches(['*', '_', '`']);
+    let Some(rest) = ["resolution", "resolved", "closure"]
+        .iter()
+        .find_map(|word| {
+            text.get(..word.len())
+                .filter(|head| head.eq_ignore_ascii_case(word))
+                .map(|_| &text[word.len()..])
+        })
+    else {
+        return false;
+    };
+    let rest = rest
+        .trim_start_matches(js_space)
+        .strip_prefix([':', '\u{2013}', '\u{2014}', '-'])
+        .unwrap_or(rest);
+    if rest.is_empty() {
+        return true;
+    }
+    let reference = rest.trim_start_matches(js_space);
+    let reference = reference.strip_prefix('(').unwrap_or(reference);
+    let reference = reference.strip_prefix(['v', 'V']).unwrap_or(reference);
+    let reference = reference.strip_suffix(')').unwrap_or(reference);
+    reference.starts_with(|c: char| c.is_ascii_digit())
+        && reference
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'/'))
+}
+
+/// `bodyIsItemList`: whether the lines `from..to` are a list of items rather than the
+/// fields of one: two or more top-level bullets, none of them a field line, at least two
+/// with a nested `status:` of their own. `None` when the work budget is spent.
+fn body_is_item_list(lines: &[&str], fences: &Fences<'_>, from: usize, to: usize) -> Option<bool> {
+    let scan = fences.scan(from, to)?;
+    let mut runs = ListRuns::default();
+    let mut blank_seen = false;
+    let mut body_base: Option<usize> = None;
+    let mut bullets: Vec<(usize, usize)> = Vec::new();
+    for (i, raw) in lines.iter().enumerate().take(to).skip(from) {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if scan.hides(i) {
+            if scan.openers.contains(&i) {
+                runs.ended_at(level_of(line, body_base));
+            }
+            continue;
+        }
+        if is_thematic_break(line) {
+            runs.clear();
+            blank_seen = false;
+            continue;
+        }
+        if line.trim_start_matches(js_space).starts_with('|') {
+            continue;
+        }
+        let blank = js_trim(line).is_empty();
+        if let Some(indent) = match_list_opener(line, runs.at(level_of(line, body_base))) {
+            body_base.get_or_insert(indent);
+            runs.opened(level_of(line, body_base));
+            bullets.push((i, line_indent(line)));
+        } else if blank_seen && !blank {
+            runs.ended_at(level_of(line, body_base));
+        }
+        blank_seen = blank;
+    }
+    let shallowest = bullets.iter().map(|(_, indent)| *indent).min();
+    let top: Vec<usize> = bullets
+        .iter()
+        .filter(|(_, indent)| Some(*indent) == shallowest)
+        .map(|(line, _)| *line)
+        .collect();
+    if top.len() < 2
+        || top
+            .iter()
+            .any(|line| field_of(lines[*line], true).is_some())
+    {
+        return Some(false);
+    }
+    let with_status = top
+        .iter()
+        .enumerate()
+        .filter(|(n, bullet)| {
+            let stop = top.get(n + 1).copied().unwrap_or(to);
+            (*bullet + 1..stop).any(|j| {
+                !scan.hides(j)
+                    && Some(line_indent(lines[j])) > shallowest
+                    && field_of(lines[j], true)
+                        .is_some_and(|(key, _)| key.eq_ignore_ascii_case("status"))
+            })
+        })
+        .count();
+    Some(with_status >= 2)
+}
+
+/// The role of every heading and the line its own text ends at: the next heading of any
+/// level, or the end of the body.
+///
+/// A heading with deeper headings under it is a container, unless its direct children
+/// (the shallowest level below it) all only record its closure: then it is one entry and
+/// everything under it belongs to it. The walk over the deeper headings needs no budget:
+/// six heading levels bound it to a handful of visits per heading.
+fn heading_roles(
+    lines: &[&str],
+    headings: &[markdown::Heading],
+    fences: &Fences<'_>,
+) -> Option<std::collections::HashMap<usize, (HeadingRole, usize)>> {
+    let mut roles = std::collections::HashMap::new();
+    let mut absorbing: Option<usize> = None;
+    for (i, heading) in headings.iter().enumerate() {
+        let level = heading.level;
+        let end = headings.get(i + 1).map_or(lines.len(), |next| next.line);
+        if absorbing.is_some_and(|above| level > above) {
+            roles.insert(heading.line, (HeadingRole::Absorbed, end));
+            continue;
+        }
+        absorbing = None;
+        let deeper = || {
+            headings[i + 1..]
+                .iter()
+                .take_while(|next| next.level > level)
+        };
+        let role = match deeper().map(|next| next.level).min() {
+            Some(child) => {
+                if deeper()
+                    .filter(|next| next.level == child)
+                    .all(|next| is_closure_heading(&next.text))
+                {
+                    absorbing = Some(level);
+                    HeadingRole::Leaf
+                } else {
+                    HeadingRole::Container
+                }
+            }
+            None if headings.len() == 1
+                && body_is_item_list(lines, fences, heading.line + 1, end)? =>
+            {
+                HeadingRole::Container
+            }
+            None => HeadingRole::Leaf,
+        };
+        roles.insert(heading.line, (role, end));
+    }
+    Some(roles)
+}
+
 /// `splitDeferredHeadingEntriesDetailed`: an entry per leaf heading that has a list
 /// item under it, plus the list-shaped entries of the text outside any leaf.
 /// `Ok(None)` (the outer `Some`) is "the body has no headings"; the outer `None` is a
 /// spent work budget.
+///
+/// Fences are scanned up to the next heading only, which keeps a body of many headings
+/// linear.
 fn split_heading_entries(lines: &[&str], work: &Work) -> Option<Option<Vec<Entry>>> {
     let headings = markdown::tokenize_headings(lines);
-    if headings.is_empty() {
+    let Some(first) = headings.first() else {
         return Some(None);
-    }
+    };
     let fences = Fences::new(lines, work);
-    let mut heading_at = std::collections::HashMap::new();
-    for (index, heading) in headings.iter().enumerate() {
-        let container = headings
-            .get(index + 1)
-            .is_some_and(|next| next.level > heading.level);
-        heading_at.insert(heading.line, (heading.text.clone(), container));
-    }
+    let roles = heading_roles(lines, &headings, &fences)?;
+    let texts: std::collections::HashMap<usize, &str> = headings
+        .iter()
+        .map(|heading| (heading.line, heading.text.as_str()))
+        .collect();
+    let mut entry_end = first.line;
     let mut entries = Vec::new();
     let mut current: Option<Entry> = None;
     let mut has_bullet = false;
@@ -447,7 +603,7 @@ fn split_heading_entries(lines: &[&str], work: &Work) -> Option<Option<Vec<Entry
     let mut runs = ListRuns::default();
     let mut blank_seen = false;
     let mut body_base: Option<usize> = None;
-    let mut scan = fences.scan_from(0)?;
+    let mut scan = fences.scan(0, entry_end)?;
 
     let flush_current =
         |entries: &mut Vec<Entry>, current: &mut Option<Entry>, has_bullet: &mut bool| {
@@ -476,39 +632,40 @@ fn split_heading_entries(lines: &[&str], work: &Work) -> Option<Option<Vec<Entry
     };
 
     for (i, raw) in lines.iter().enumerate() {
-        if let Some((text, container)) = heading_at.get(&i) {
-            flush_current(&mut entries, &mut current, &mut has_bullet);
-            flush_pending(&mut entries, &mut pending)?;
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some(&(role, end)) = roles.get(&i) {
+            if role != HeadingRole::Absorbed {
+                flush_current(&mut entries, &mut current, &mut has_bullet);
+                flush_pending(&mut entries, &mut pending)?;
+            }
             runs.clear();
             blank_seen = false;
             body_base = None;
-            fences.refresh(&mut scan, i + 1)?;
-            if !container {
-                current = Some(Entry {
-                    lines: vec![text.clone()],
-                    opener: vec![false],
-                    flagged: true,
-                });
-                has_bullet = false;
+            entry_end = end;
+            scan = fences.scan(i + 1, entry_end)?;
+            match role {
+                HeadingRole::Absorbed => push_line(&mut current, &mut pending, line, false),
+                HeadingRole::Leaf => {
+                    let text = texts.get(&i).copied().unwrap_or_default();
+                    current = Some(Entry {
+                        lines: vec![text.to_owned()],
+                        opener: vec![false],
+                        flagged: true,
+                    });
+                    has_bullet = false;
+                }
+                HeadingRole::Container => {}
             }
             continue;
         }
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let level_of = |base: Option<usize>| {
-            let width = indent_of(&line[..line.len() - line.trim_start_matches([' ', '\t']).len()]);
-            match base {
-                Some(base) if width <= base => base,
-                _ => width,
-            }
-        };
         if scan.unterminated_from.is_some_and(|from| i > from)
             && top_level_item_shape(line, body_base)
         {
-            fences.refresh(&mut scan, i)?;
+            scan = fences.scan(i, entry_end)?;
         }
-        if scan.fenced.contains(&i) || scan.unterminated_from.is_some_and(|from| i >= from) {
+        if scan.hides(i) {
             if scan.openers.contains(&i) {
-                runs.ended_at(level_of(body_base));
+                runs.ended_at(level_of(line, body_base));
             }
             push_line(&mut current, &mut pending, line, false);
             continue;
@@ -523,14 +680,14 @@ fn split_heading_entries(lines: &[&str], work: &Work) -> Option<Option<Vec<Entry
             continue;
         }
         if current.is_some() {
-            let opener = match_list_opener(line, runs.at(level_of(body_base)));
+            let opener = match_list_opener(line, runs.at(level_of(line, body_base)));
             push_line(&mut current, &mut pending, line, opener.is_some());
             if let Some(indent) = opener {
                 has_bullet = true;
                 body_base.get_or_insert(indent);
-                runs.opened(level_of(body_base));
+                runs.opened(level_of(line, body_base));
             } else if blank_seen && !js_trim(line).is_empty() {
-                runs.ended_at(level_of(body_base));
+                runs.ended_at(level_of(line, body_base));
             }
             blank_seen = js_trim(line).is_empty();
         } else {
@@ -657,54 +814,35 @@ fn raw_entry_text(entry: &Entry) -> String {
 // Tables
 // ---------------------------------------------------------------------------------
 
-/// `collectTableRows` + `parseDeferredTableItems`: the rows of every pipe table
-/// (header and delimiter excluded when there is a delimiter row) whose cells do not
-/// read `resolved`, `done` or `pass`, joined with ` — `.
+/// `parseDeferredTableItems`: the open data rows of every pipe table, their cells joined
+/// with ` — `. A row is closed when the first word of its status cell is `resolved`,
+/// `done` or `pass`, or when any other cell reads exactly one of them, so a description
+/// such as `Done when X lands` closes nothing.
 fn table_items(body: &str) -> Vec<String> {
-    let mut tables: Vec<Vec<Vec<String>>> = Vec::new();
-    let mut rows: Option<Vec<Vec<String>>> = None;
-    let mut pending: Option<Vec<String>> = None;
-    for raw in body.split('\n') {
-        let line = js_trim(raw.strip_suffix('\r').unwrap_or(raw));
-        if !line.starts_with('|') {
-            if let Some(cells) = pending.take() {
-                rows.get_or_insert_with(Vec::new).push(cells);
-            }
-            tables.extend(rows.take());
-            continue;
-        }
-        let cells = markdown::split_table_row(line);
-        if markdown::is_delimiter_row(&cells) {
-            rows.get_or_insert_with(Vec::new);
-            pending = None;
-            continue;
-        }
-        if let Some(previous) = pending.take() {
-            rows.get_or_insert_with(Vec::new).push(previous);
-        }
-        pending = Some(cells);
-    }
-    if let Some(cells) = pending.take() {
-        rows.get_or_insert_with(Vec::new).push(cells);
-    }
-    tables.extend(rows.take());
+    const CLOSED: [&str; 3] = ["resolved", "done", "pass"];
     let mut names = Vec::new();
-    for row in tables.into_iter().flatten() {
-        if row.iter().any(|cell| {
-            ["resolved", "done", "pass"]
+    for table in collect_table_rows(body) {
+        let status = table.header.as_deref().and_then(status_column);
+        for row in table.rows {
+            let closed = row.iter().enumerate().any(|(index, cell)| {
+                if Some(index) == status {
+                    CLOSED.contains(&leading_status_keyword(cell).as_str())
+                } else {
+                    CLOSED.iter().any(|word| cell.eq_ignore_ascii_case(word))
+                }
+            });
+            if closed {
+                continue;
+            }
+            let name = row
                 .iter()
-                .any(|word| cell.eq_ignore_ascii_case(word))
-        }) {
-            continue;
-        }
-        let name = row
-            .iter()
-            .filter(|cell| !cell.is_empty())
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(" \u{2014} ");
-        if !name.is_empty() {
-            names.push(name);
+                .filter(|cell| !cell.is_empty())
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" \u{2014} ");
+            if !name.is_empty() {
+                names.push(name);
+            }
         }
     }
     names
@@ -783,6 +921,62 @@ mod tests {
     }
 
     #[test]
+    fn a_table_reads_its_status_column_by_the_first_word_and_other_cells_whole() {
+        for head in ["Status", "Result", "State", "**Status**"] {
+            let text = format!(
+                "| Item | {head} | Notes |\n|--|--|--|\n| a | done in 03-02 | x |\n| b | resolved-pending | x |\n| c | not resolved | x |\n| d | open | Done when X lands |\n| e | open | done |\n"
+            );
+            let names = parse(&text);
+            assert_eq!(names.len(), 3, "{head}: {names:?}");
+            for (name, item) in names.iter().zip(["b", "c", "d"]) {
+                assert!(name.starts_with(item), "{head}: {name}");
+            }
+        }
+        let no_column = "| Item | Notes |\n|--|--|\n| a | done in 03-02 |\n| b | Resolved |\n";
+        assert_eq!(parse(no_column), ["a \u{2014} done in 03-02"]);
+    }
+
+    #[test]
+    fn a_lone_title_over_items_with_their_own_status_is_no_entry() {
+        let split = "# Phase 1 deferred items\n\n- first\n  - **Status:** open\n- second\n  - status: resolved, see 3\n- third\n  - **Status:** pending\n";
+        let names = parse(split);
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names[0].starts_with("first"), "{names:?}");
+        assert!(names[1].starts_with("third"), "{names:?}");
+        let title = |text: &str| {
+            let names = parse(text);
+            assert_eq!(names.len(), 1, "{text}: {names:?}");
+            assert!(names[0].starts_with("Title"), "{text}: {names:?}");
+        };
+        title("# Title\n\n- first\n- second\n");
+        title("# Title\n\n- first\n  - status: open\n- second\n");
+        assert!(
+            parse("# Title\n\n- **What:** a thing\n- **Status:** resolved\n").is_empty(),
+            "one item whose fields are bullets"
+        );
+        let several = format!("{split}\n# Another\n\n- fourth\n");
+        let names = parse(&several);
+        assert_eq!(names.len(), 2, "each of several headings is one: {names:?}");
+        assert!(names[1].starts_with("Another"), "{names:?}");
+    }
+
+    #[test]
+    fn a_heading_whose_children_only_record_its_closure_is_one_entry() {
+        let text = |status: &str, child: &str| {
+            format!("### Fix login\n\n- **Status:** {status}\n\n#### {child}\n\n- The cookie is renewed.\n- Covered by a test.\n")
+        };
+        for child in ["Resolution (2026-11-01)", "**Resolved: v1.2**", "Closure"] {
+            assert!(parse(&text("resolved", child)).is_empty(), "{child}");
+            let open = parse(&text("open", child));
+            assert_eq!(open.len(), 1, "{child}: {open:?}");
+            assert!(open[0].contains("The cookie is renewed."), "{open:?}");
+        }
+        let real = parse(&text("resolved", "Resolved \u{2014} 2 blockers still open"));
+        assert_eq!(real.len(), 1, "a real child is an entry: {real:?}");
+        assert!(real[0].starts_with("Resolved"), "{real:?}");
+    }
+
+    #[test]
     fn the_items_are_unresolved_deferred() {
         let lines = ["- one"];
         let items = parse_deferred_items(&lines).expect("within the fence budget");
@@ -832,28 +1026,36 @@ mod tests {
             parse_within_linear_fence_work(&text).is_none(),
             "the work budget marks the hostile file unreadable"
         );
+        // Under headings every scan ends at the next one, so the same shape is linear.
         let text = "# a\n\t```\n".repeat((1 << 20) / 9);
-        assert!(
-            parse_within_linear_fence_work(&text).is_none(),
-            "the work budget marks the hostile file unreadable"
-        );
+        assert!(parse_within_linear_fence_work(&text).is_some());
     }
 
     #[test]
-    fn reusing_a_closed_scan_matches_a_fresh_one() {
-        let text = "# h1\n- a\n```\n# not a heading\n```\n# h2\n- b\n";
-        let lines: Vec<&str> = text.split('\n').collect();
-        let work = Work::for_lines(lines.len());
-        let fences = Fences::new(&lines, &work);
-        let mut scan = fences.scan_from(0).expect("budget");
-        for from in 0..lines.len() {
-            let fresh = fences.scan_from(from).expect("budget");
-            fences.refresh(&mut scan, from).expect("budget");
-            for line in from..lines.len() {
-                assert_eq!(scan.fenced.contains(&line), fresh.fenced.contains(&line));
-                assert_eq!(scan.openers.contains(&line), fresh.openers.contains(&line));
-            }
-            assert_eq!(scan.unterminated_from, fresh.unterminated_from);
+    fn a_closure_heading_is_the_word_and_at_most_a_reference() {
+        for closure in [
+            "Resolution",
+            "RESOLVED:",
+            "Closure -",
+            "Resolution (2026-11-01)",
+            "Resolved 2026/11/01",
+            "**Resolved: v1.2**",
+            "Resolved: v1.2",
+            "`Closure \u{2014} 1.2`",
+        ] {
+            assert!(is_closure_heading(closure), "{closure}");
+        }
+        for other in [
+            "Resolved \u{2014} 2 blockers still open",
+            "Resolutions",
+            "Not resolved",
+            "Resolved by Anna",
+            "Resolved v",
+            "**Resolved:** v1.2",
+            "Resolved (now)",
+            "",
+        ] {
+            assert!(!is_closure_heading(other), "{other}");
         }
     }
 }

@@ -1,7 +1,7 @@
-//! Layer A for CONTEXT open questions: a port of gsd-core 1.21.0's
+//! Layer A for CONTEXT open questions: a port of gsd-core 1.26.0's
 //! `deriveOpenQuestions`, `deriveOpenQuestionsDigest` and `scanContextQuestions`
-//! (`audit.cjs` 197-262, 764-797, 943-1005) with `sanitizeForDisplay`
-//! (`security.cjs` 478-510), for the `audit-open` oracle (Phase 35, D-04, D-10).
+//! (`audit.cts`) with `sanitizeForDisplay` (`security.cts`), for the `audit-open` oracle
+//! (Phase 35, D-04, D-10).
 //!
 //! # Numbered facts
 //!
@@ -21,9 +21,10 @@
 //!    acknowledged.
 //! 4. **Which files.** Every real subdirectory of each tree's `phases/` (the root and
 //!    every workstream, no milestone filter) and every archived phase directory of
-//!    the root and all workstreams. Names containing `-CONTEXT` and ending in `.md`,
-//!    contained in their phase directory, read through the size cap. A file without
-//!    questions is omitted.
+//!    the root and all workstreams. Names containing `-CONTEXT` and ending in `.md`
+//!    (a `*-CONTEXT-DRAFT.md` too), read through the size cap. An active one may link to
+//!    another file of the planning tree, an archived one stays in its phase directory
+//!    ([`contained_by_scope`]). A file without questions is omitted.
 //! 5. **Fail-safe, beyond upstream.** A file that cannot be read stays in the list
 //!    marked unreadable (upstream skips it).
 
@@ -35,7 +36,7 @@ use serde_yml::{Mapping, Value};
 use sha2::{Digest, Sha256};
 
 use super::scan::{
-    archived_targets, contained, open_checked, phase_of_dir, posix_relative, read_text,
+    archived_targets, contained_by_scope, open_checked, phase_of_dir, posix_relative, read_text,
     subdirectories, Target,
 };
 use super::uat::js_trim;
@@ -445,7 +446,8 @@ fn scan_with(
         };
         for name in names {
             let path = target.path.join(&name);
-            let Some(real) = contained(&root_real, &target.path, &path) else {
+            let Some(real) = contained_by_scope(&root_real, &target.scope, &target.path, &path)
+            else {
                 continue;
             };
             let rel_path = posix_relative(project_root, &path);
@@ -709,16 +711,43 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_context_symlink_escaping_its_phase_dir_is_absent() {
+    fn a_context_link_may_stay_in_the_planning_tree_only_and_an_archived_one_in_its_phase() {
         let dir = project();
+        let planning = dir.path().join(".planning");
         write(&dir.path().join("outside/00-CONTEXT.md"), ONE);
-        std::fs::create_dir_all(dir.path().join(".planning/phases/01-alpha")).unwrap();
-        std::os::unix::fs::symlink(
-            dir.path().join("outside/00-CONTEXT.md"),
-            dir.path().join(".planning/phases/01-alpha/01-CONTEXT.md"),
-        )
-        .unwrap();
-        assert!(scan_of(dir.path()).is_empty());
+        write(&planning.join("shared/notes.md"), ONE);
+        for (phase, target, read) in [
+            (
+                "phases/01-alpha",
+                dir.path().join("outside/00-CONTEXT.md"),
+                false,
+            ),
+            ("phases/01-alpha", planning.join("shared/notes.md"), true),
+            (
+                "milestones/v0.9-phases/01-old",
+                planning.join("shared/notes.md"),
+                false,
+            ),
+        ] {
+            let phase_dir = planning.join(phase);
+            std::fs::create_dir_all(&phase_dir).unwrap();
+            let link = phase_dir.join("01-CONTEXT.md");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(
+                scan_of(dir.path()).len(),
+                usize::from(read),
+                "{phase} {target:?}"
+            );
+            std::fs::remove_file(&link).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_questions_of_an_unfinished_discussion_are_read() {
+        let dir = project();
+        let draft = ".planning/phases/01-alpha/01-CONTEXT-DRAFT.md";
+        write(&dir.path().join(draft), ONE);
+        assert_eq!(rels(&scan_of(dir.path())), [draft]);
     }
 
     #[test]

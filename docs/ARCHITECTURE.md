@@ -441,8 +441,8 @@ src/
 │   ├── disk_status.rs       Infer phase status from on-disk artifacts
 │   ├── plan_waves.rs, phase_num.rs, workstreams.rs, driver_frontmatter.rs
 │   ├── config_json.rs       Parse `.planning/config.json` (GSD project config)
-│   ├── config_set.rs        Plan the gsd-tools `config-set` calls for a Config-tab save
-│   ├── config_write.rs, config_secrets.rs, gsd_install.rs
+│   ├── config_set.rs        Plan the gsd-tools calls for a Config-tab save, project and global
+│   ├── config_secrets.rs, gsd_install.rs
 │   ├── git_host_dir.rs      The folder a git read takes its settings from
 │   └── git_ops.rs           Shell out to git for history, diffs and worktree facts
 ├── launcher/                sandboxed driver launcher: run, sandbox, egress/, auth, push, stop, ...

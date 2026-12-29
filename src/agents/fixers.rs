@@ -14,6 +14,8 @@
 //! * the phase's `NN-REVIEW.md` leading frontmatter, through the existing nested
 //!   reader [`disk_status::leading_frontmatter_nested_value`] (no second YAML
 //!   reader, D-C11), capped at [`REVIEW_READ_CAP`] bytes;
+//! * the finding headings of that review and of the phase's `NN-REVIEW-CARRIED.md`,
+//!   which holds the open findings of earlier review passes for the same fixers;
 //! * the entry NAMES of that phase's directory in the main worktree, the project's or a
 //!   workstream's;
 //! * commit subjects, through [`git_ops::worktree_log_subjects`] for a fixer's worktree
@@ -37,6 +39,7 @@ use regex::Regex;
 use super::workstream_scope::{self, ScopeIdentities};
 use super::{AgentLiveness, AgentRow};
 use crate::state_reader::phase_num::{same_phase, PhaseNum};
+use crate::state_reader::roadmap_md::fenced_line_mask;
 use crate::state_reader::{disk_status, git_ops};
 use crate::text::Untrusted;
 
@@ -50,7 +53,8 @@ const FIXER_SUBJECTS: u32 = 200;
 const MAIN_SUBJECTS: u32 = 300;
 
 /// At most this many bytes of a `*-REVIEW.md` are read (T-25-27). The leading
-/// frontmatter is at the top, so a truncated tail loses nothing that counts.
+/// frontmatter is at the top, so a truncated tail loses nothing that counts. A
+/// `*-REVIEW-CARRIED.md` has no total to go by, so a larger one is not read at all.
 pub const REVIEW_READ_CAP: u64 = 256 * 1024;
 
 /// One project's fix-run estimate, as of one scan.
@@ -70,9 +74,11 @@ pub struct FixerEstimate {
     /// The phase whose REVIEW.md the fixers are working through.
     pub phase: Option<PhaseNum>,
     /// Distinct finding ids named in that phase's `fix(NN…)` subjects that are
-    /// findings of its current REVIEW.md, never more than `total` (WR-04).
+    /// findings of its current REVIEW.md or carried over from an earlier pass, never
+    /// more than `total` (WR-04).
     pub fixed: Option<u32>,
-    /// `findings.total` from the phase's REVIEW.md frontmatter, verbatim.
+    /// `findings.total` from the phase's REVIEW.md frontmatter, plus the findings that
+    /// only its REVIEW-CARRIED.md lists.
     pub total: Option<u32>,
 }
 
@@ -94,7 +100,7 @@ fn finding_id_re() -> &'static Regex {
 /// the number.
 fn finding_heading_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?m)^###\s+(CR|BL|WR|IN)-(\d+)\b").expect("static regex"))
+    RE.get_or_init(|| Regex::new(r"^###\s+(CR|BL|WR|IN)-(\d+)\b").expect("static regex"))
 }
 
 /// A finding id with its number's padding dropped, so `WR-1` and `WR-01` are
@@ -177,8 +183,33 @@ fn is_active_fixer(row: &AgentRow) -> bool {
 /// `NN-UI-REVIEW.md`, and the eval review sorts first (`E` < `R`), so an
 /// eval-reviewed phase read its denominator from the wrong file.
 fn is_code_review_name(name: &str, phase: &PhaseNum) -> bool {
-    name.strip_suffix("-REVIEW.md")
+    is_phase_file(name, "-REVIEW.md", phase)
+}
+
+/// Whether `name` holds the findings that `phase` carries over from earlier review
+/// passes: exactly `<NN>-REVIEW-CARRIED.md`.
+fn is_carried_name(name: &str, phase: &PhaseNum) -> bool {
+    is_phase_file(name, "-REVIEW-CARRIED.md", phase)
+}
+
+/// Whether `name` is `<NN><suffix>` for `phase`, in any padding of `<NN>`.
+fn is_phase_file(name: &str, suffix: &str, phase: &PhaseNum) -> bool {
+    name.strip_suffix(suffix)
         .is_some_and(|stem| PhaseNum::parse(stem).is_some() && same_phase(stem, &phase.to_string()))
+}
+
+/// The files of `phase_dir` whose name `wanted` accepts, sorted. `None` when the
+/// directory cannot be listed.
+fn phase_files(phase_dir: &Path, wanted: impl Fn(&str) -> bool) -> Option<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(phase_dir).ok()? {
+        let entry = entry.ok()?;
+        if entry.file_name().to_str().is_some_and(&wanted) {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    Some(files)
 }
 
 /// Which REVIEW.md in the phase directory to read. Entry names only.
@@ -187,27 +218,44 @@ fn is_code_review_name(name: &str, phase: &PhaseNum) -> bool {
 /// by an earlier run, or by `--auto` iteration 1, hid the count for every later
 /// iteration. Whether the run is over is the running-fixer gate's call alone.
 fn review_file(phase_dir: &Path, phase: &PhaseNum) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(phase_dir).ok()?;
-    let mut reviews: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| is_code_review_name(name, phase))
-        })
-        .map(|entry| entry.path())
-        .collect();
-    reviews.sort();
-    reviews.into_iter().next()
+    phase_files(phase_dir, |name| is_code_review_name(name, phase))?
+        .into_iter()
+        .next()
 }
 
-/// What one REVIEW.md says the run is working through.
+/// What the run is working through: one REVIEW.md and the findings carried over to it.
 struct Review {
-    /// `findings.total` from the leading frontmatter.
+    /// `findings.total` from the leading frontmatter, plus the carried findings that the
+    /// review does not list.
     total: u32,
     /// The ids of its `### CR-/BL-/WR-/IN-NN` finding headings, padding dropped.
     findings: BTreeSet<(String, u32)>,
+}
+
+impl Review {
+    /// Add the findings of `content`, a REVIEW-CARRIED.md: gsd-core gives it to the same
+    /// fixers beside the review, so the run works through both (gsd-core #6699).
+    fn carry(&mut self, content: &str) {
+        for id in listed_findings(content) {
+            if self.findings.insert(id) {
+                self.total = self.total.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// The ids of the finding headings of `content` outside code fences: a finding's text may
+/// quote another report.
+fn listed_findings(content: &str) -> BTreeSet<(String, u32)> {
+    let lines: Vec<&str> = content.lines().collect();
+    let fenced = fenced_line_mask(&lines);
+    lines
+        .iter()
+        .zip(fenced)
+        .filter(|(_, fenced)| !fenced)
+        .filter_map(|(line, _)| finding_heading_re().captures(line))
+        .filter_map(|caps| Some((caps[1].to_string(), caps[2].parse().ok()?)))
+        .collect()
 }
 
 /// `findings.total` and the finding headings of `content`. A trailing
@@ -217,30 +265,45 @@ fn parse_review(content: &str) -> Option<Review> {
     let value = disk_status::leading_frontmatter_nested_value(content, "findings", "total")?;
     let value = value.split(" #").next().unwrap_or_default().trim();
     let total = value.trim_matches(['"', '\'']).parse::<u32>().ok()?;
-    let findings = finding_heading_re()
-        .captures_iter(content)
-        .filter_map(|caps| Some((caps[1].to_string(), caps[2].parse().ok()?)))
-        .collect();
-    Some(Review { total, findings })
+    Some(Review {
+        total,
+        findings: listed_findings(content),
+    })
 }
 
 /// The REVIEW.md at `path`, read through a [`REVIEW_READ_CAP`]-byte cap.
 fn read_review(path: &Path) -> Option<Review> {
-    let file = std::fs::File::open(path).ok()?;
+    let file = disk_status::open_regular_file(path).ok()?;
     let mut bytes = Vec::new();
     file.take(REVIEW_READ_CAP).read_to_end(&mut bytes).ok()?;
     parse_review(&String::from_utf8_lossy(&bytes))
 }
 
+/// The review that the fixers of `phase` work through, with its carried findings.
+///
+/// `None` when there is no readable review, and also when a carried file is there but
+/// cannot be read whole: a total without its findings would be too small. gsd-core never
+/// writes that file as a link, so a link counts as unreadable.
+fn phase_review(phase_dir: &Path, phase: &PhaseNum) -> Option<Review> {
+    let mut review = read_review(&review_file(phase_dir, phase)?)?;
+    for path in phase_files(phase_dir, |name| is_carried_name(name, phase))? {
+        if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        review.carry(&disk_status::read_text_file_capped(&path, REVIEW_READ_CAP).ok()?);
+    }
+    Some(review)
+}
+
 /// How many of the collected `ids` count as fixed findings of `review`.
 ///
-/// WR-04: the ids come from up to 300 of main's subjects with no lower bound,
-/// and a re-review renumbers from `CR-01`/`WR-01`, so an id fixed in an earlier
-/// review's run can be collected again. Only the ids that are findings of the
-/// current review count, padding-insensitively; and the answer never exceeds
-/// `total`, so `~52/48` cannot reach the Status cell. A review whose headings
-/// the cap cut off, or that has none, falls back to every collected id, still
-/// clamped [inferred].
+/// WR-04: the ids come from up to 300 of main's subjects with no lower bound, so they
+/// include the ones an earlier pass fixed. gsd-core numbers a later pass onward from the
+/// earlier ones, but a review of a version before that starts at `CR-01`/`WR-01` again,
+/// and its ids repeat. Only the findings that `review` lists count, padding-insensitively;
+/// and the answer never exceeds `total`, so `~52/48` cannot reach the Status cell. A
+/// review whose headings the cap cut off, or that has none, falls back to every collected
+/// id, still clamped [inferred].
 fn fixed_count(ids: &BTreeSet<String>, review: &Review) -> u32 {
     let keys: BTreeSet<(String, u32)> = ids.iter().filter_map(|id| id_key(id)).collect();
     let counted = if review.findings.is_empty() {
@@ -316,11 +379,12 @@ fn phase_dir(
 /// 5. `total` is `findings.total` from that directory's `NN-REVIEW.md` —
 ///    the code review itself, never `NN-EVAL-REVIEW.md` or `NN-UI-REVIEW.md`
 ///    ([`is_code_review_name`], WR-03). A `*-REVIEW-FIX.md` beside it does not
-///    matter: the gate in step 1 already says whether the run is over (WR-04).
+///    matter: the gate in step 1 already says whether the run is over (WR-04). The
+///    findings that only `NN-REVIEW-CARRIED.md` lists are added ([`phase_review`]).
 /// 6. `fixed` is the size of the union of [`finding_ids`] over every fixer's
 ///    subjects plus the main worktree's last 300 — an id fixed twice, on two
 ///    worktrees or on a worktree and main, counts once — kept to the findings
-///    that REVIEW.md lists and clamped to `total` ([`fixed_count`], WR-04).
+///    that those files list and clamped to `total` ([`fixed_count`], WR-04).
 /// 7. `fixed` and `total` are `Some` only when the total parsed, and `fixed` only when
 ///    git gave the subjects of every counted fixer and of the main worktree.
 ///
@@ -328,7 +392,7 @@ fn phase_dir(
 /// loaded it.
 ///
 /// **Assumption A7 (flagged for audit, not changed).** The denominator is
-/// `findings.total` verbatim (D-C12). It includes the `info` findings fixers
+/// `findings.total` verbatim (D-C12), plus the carried findings. It includes the `info` findings fixers
 /// often leave alone, so the estimate can read low — ttbook's run fixed 30 of
 /// 48 — where `critical + warning` might read truer.
 pub fn estimate(
@@ -410,10 +474,7 @@ pub fn estimate(
     let Some(phase_dir) = phase_dir(&planning, &phase, &fixers, workstreams, scopes) else {
         return Some(estimate);
     };
-    let Some(review) = review_file(&phase_dir, &phase)
-        .as_deref()
-        .and_then(read_review)
-    else {
+    let Some(review) = phase_review(&phase_dir, &phase) else {
         return Some(estimate);
     };
 
@@ -586,6 +647,28 @@ mod tests {
                 phase("12")
             };
             assert!(!is_code_review_name(other, &target), "{other}");
+        }
+    }
+
+    #[test]
+    fn carried_findings_join_the_review() {
+        let base = "---\nfindings:\n  total: 2\n---\n\n### CR-08: a\n\n### WR-09: b\n";
+        let mut review = parse_review(base).expect("the total parses");
+        review.carry(
+            "# Findings carried from earlier review passes\n\n### WR-07: old\n\n```\n### WR-55: quoted\n```\n\n### WR-9: listed in both\n",
+        );
+        assert_eq!(
+            review.total, 3,
+            "WR-07 joins; WR-09 is in the review already"
+        );
+        assert_eq!(fixed_count(&ids(&["WR-07", "CR-08", "WR-55"]), &review), 2);
+    }
+
+    #[test]
+    fn only_the_phases_own_carried_file_is_read() {
+        assert!(is_carried_name("05-REVIEW-CARRIED.md", &phase("5")));
+        for other in ["06-REVIEW-CARRIED.md", "05-REVIEW.md", "REVIEW-CARRIED.md"] {
+            assert!(!is_carried_name(other, &phase("5")), "{other}");
         }
     }
 

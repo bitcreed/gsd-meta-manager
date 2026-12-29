@@ -194,14 +194,24 @@ the `wave:` each PLAN.md declares. Every row shows a glyph and a state word —
 `✓ done`, `ǁ halted` (the plan's SUMMARY says `status: halted`, a designed
 stop that is not an ordinary finish), `► running`, `∆ unmerged` (finished in a
 worktree, not merged yet), `! stalled`, `◌ blocked` (waits on a halted plan
-upstream through `depends_on`), `∙ queued`, `◦ planned` (a phase that is not
-the active one) —
+upstream through `depends_on`, or its own SUMMARY says `status: blocked`),
+`∙ queued`, `◦ planned` (a phase that is not the active one) —
 then the plan id, its PLAN.md title and `act/est` tokens. The state comes
 from the running-agents scan for the active phase, and from the phase's own
 SUMMARY files otherwise; nothing is read from disk while the screen draws.
 The title counts halted plans apart from done ones (`plans 3/5 done · 1 halted`),
 and a phase's `Executing 2/3` fraction carries `ǁ1` when one of those plans
 halted, because a halted plan still counts as summarized.
+
+A yellow line above the ladder says why a phase is not ready to run. The Roadmap
+tab shows the same words as the phase's stage:
+
+- `Ambiguous: N directories`: N directories under `.planning/phases/` hold this
+  phase's number, so none of them is read. GSD refuses the number too, until you
+  rename or remove all but one.
+- `Discussion draft`: the phase has an `NN-CONTEXT-DRAFT.md` and no CONTEXT.md, so
+  its discussion was never finished, whatever research or plans are there. Finish
+  it with `/gsd-discuss-phase N`.
 
 Finished waves fold into one row, and consecutive ones merge
 (`w1–w10 ✓ 28/28 done`). The current wave is marked `▸`, drawn bold and

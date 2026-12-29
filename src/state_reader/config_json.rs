@@ -1,16 +1,15 @@
 use serde::{Deserialize, Serialize};
 
 /// The latest gsd-core release PUBLISHED ON NPM at or below
-/// [`GSD_CORE_SYNCED_COMMIT`] — MEASURED rather than remembered (quick tasks
-/// 260916-vqw ID-1/ID-4, 260926-gtk, 261012-kee, 261016-dx3, 261019-foc, 261027-184, 261103-f5i, 261105-e7u, 261113-fi0, 261119-ikn, 261124-fox, 261130-mh5, 261212-fpx).
+/// [`GSD_CORE_SYNCED_COMMIT`] — MEASURED rather than remembered.
 ///
 /// **It is the conformance-oracle pin.** `scripts/install-conformance-oracle.sh`
 /// greps this declaration and npm-installs `@opengsd/gsd-core@<this>` — in the
 /// publish job (`.github/workflows/release.yml`) and in
 /// `./scripts/pre-tag-check.sh --container`. It can only name a version that is
 /// on npm, so it lags [`GSD_CORE_SYNCED_TREE_VERSION`] whenever a sync targets
-/// an unpublished, untagged tree. At the v1.25.0 sync (261212-fpx) the target is
-/// a published tag, so all three constants name the same release.
+/// an unpublished, untagged tree. Here the target is a published tag, so all three
+/// constants name the same release.
 ///
 /// **What a future syncer does with the trio.** gsd-core adds config keys every
 /// release, and a key this build does not model is a key the Defaults tab
@@ -24,23 +23,23 @@ use serde::{Deserialize, Serialize};
 /// the local checkout's working-tree HEAD is not necessarily the sync target:
 ///
 /// ```text
-/// CORE=~/projects/oss/gsd-core REF=v1.25.0
+/// CORE=~/projects/oss/gsd-core REF=v1.26.0
 /// git -C "$CORE" describe --tags --always "$REF"   # -> GSD_CORE_SYNCED_COMMIT
 /// git -C "$CORE" show "$REF:package.json"          # -> GSD_CORE_SYNCED_TREE_VERSION
 /// npm view @opengsd/gsd-core version               # -> GSD_CORE_SYNCED_VERSION
 /// ```
-pub const GSD_CORE_SYNCED_VERSION: &str = "1.25.0";
+pub const GSD_CORE_SYNCED_VERSION: &str = "1.26.0";
 
 /// The exact gsd-core revision this build's config surface was synced
 /// against, as `git describe --tags --always` spells it.
 ///
-/// The `v1.25.0` release tag, full sha
-/// `5365a9354b15c454167748b730aa17e7079d4d76`. Because the target is a tag, the
+/// The `v1.26.0` release tag, full sha
+/// `c155d2a20a4fab25fece28eb36655259b918cd8d`. Because the target is a tag, the
 /// describe is the bare tag name and contains [`GSD_CORE_SYNCED_VERSION`]. A
 /// future sync to an untagged tree past the last published release gets a
 /// `vX.Y.Z-N-g<sha>` describe that names the older tag — still containing the
 /// oracle pin, which is what `the_gsd_core_sync_baseline_is_recorded` checks.
-pub const GSD_CORE_SYNCED_COMMIT: &str = "v1.25.0";
+pub const GSD_CORE_SYNCED_COMMIT: &str = "v1.26.0";
 
 /// The `package.json` version of the gsd-core tree at
 /// [`GSD_CORE_SYNCED_COMMIT`], measured with `git -C "$CORE" show
@@ -55,22 +54,16 @@ pub const GSD_CORE_SYNCED_COMMIT: &str = "v1.25.0";
 /// Named so that the declaration regex `scripts/install-conformance-oracle.sh`
 /// greps for [`GSD_CORE_SYNCED_VERSION`] cannot match it: that grep must keep
 /// matching exactly one line, the oracle pin.
-pub const GSD_CORE_SYNCED_TREE_VERSION: &str = "1.25.0";
+pub const GSD_CORE_SYNCED_TREE_VERSION: &str = "1.26.0";
 
 /// Every key of a parsed block that this build has no typed field for.
 ///
-/// **This is a DATA-LOSS repair, not a display feature** (T-VQW-02). The
-/// Defaults tab's save path is `serialize_gsd_config(&GsdConfig)` written
-/// straight over the operator's `.planning/config.json`, and serde drops what
-/// it did not parse — so before this field existed, toggling one checkbox
-/// silently deleted every gsd-core key this build does not model. Capturing the
-/// remainder makes the writer lossless. The save also never invents a key the
-/// file did not carry, neither a blank top-level one (gsd-core reads a null
-/// section as a barrier) nor a null inside a section: every `Option` field of a
-/// section needs `skip_serializing_if`, because gsd-core lets a null in
-/// `defaults.json` replace its own default when it creates a project. A new
-/// section needs a row in the test
-/// `a_section_serializes_only_the_keys_that_are_set`.
+/// The Config tab shows them as `Not modelled` rows, and a value that is saved as a
+/// whole (`parallelization`) keeps the members this build does not know. A save must
+/// not write a null the file did not carry either, because gsd-core lets a null in
+/// `defaults.json` replace its own default when it creates a project: every `Option`
+/// field of a section needs `skip_serializing_if`. A new section needs a row in the
+/// test `a_section_serializes_only_the_keys_that_are_set`.
 ///
 /// `#[serde(flatten)]` removes the CONSUMED keys before filling the map, so a
 /// typed field can never also appear here and the serialised output cannot
@@ -80,9 +73,8 @@ pub type ExtraKeys = serde_json::Map<String, serde_json::Value>;
 
 /// The value of one gsd-core search-provider slot (`brave_search`,
 /// `firecrawl`, `exa_search`, `tavily_search`, `ref_search`, `perplexity`,
-/// `jina`, `serply_search`) — upstream types each `string | boolean | null`
-/// (quick task 260926-jnf; `serply_search` since gsd-core v1.24.0, quick task
-/// 261130-mh5).
+/// `jina`, `serply_search`, `keenable_search`) — upstream types each
+/// `string | boolean | null`.
 ///
 /// - `Key(s)` — the provider's API KEY itself. SECRET.
 /// - `Flag(b)` — the legacy sentinel overriding auto-detection from the
@@ -289,6 +281,11 @@ pub struct GsdConfig {
     /// `$GSD_HOME/.gsd/serply_api_key` when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serply_search: Option<ApiKeySetting>,
+    /// A search-provider slot — see [`ApiKeySetting`]. May hold an API key.
+    /// gsd-core auto-detects it from `KEENABLE_API_KEY` or
+    /// `$GSD_HOME/.gsd/keenable_api_key` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keenable_search: Option<ApiKeySetting>,
     // --- gsd-core v1.25.0 (#7005, quick task 261212-fpx) ---
     /// The keyless WebRouter research provider toggle; off until true. It holds
     /// no API key, so it is NOT an [`ApiKeySetting`] and not secret (I-fpx-2).
@@ -336,9 +333,7 @@ pub struct GsdConfig {
     /// The top-level sections, among [`NULL_BARRIER_SECTIONS`], that the parsed
     /// text carried as an explicit JSON `null`. gsd-core v1.23.0 (#5096,
     /// `BLOCKED_SECTION_PROJECTIONS` in `src/config-loader.cts`) reads such a
-    /// null as an inheritance barrier, so a save must neither invent one nor
-    /// drop one the file really carries. Filled by [`parse_gsd_config`], honored
-    /// by [`serialize_gsd_config`] while the section is still unset.
+    /// null as an inheritance barrier. Filled by [`parse_gsd_config`].
     #[serde(skip)]
     pub null_barrier_sections: Vec<String>,
     /// The dotted paths the parsed text carried as an explicit JSON `null`:
@@ -348,8 +343,7 @@ pub struct GsdConfig {
     /// and `_getConfigValue` (`:116-127`) returns a present `null`. So the
     /// Project view shows no global value there. An edit that takes a path out
     /// makes [`plan_config_set`](crate::state_reader::config_set::plan_config_set)
-    /// unset it. [`serialize_gsd_config`] never reads the list; what it writes keeps
-    /// only [`GsdConfig::null_barrier_sections`].
+    /// unset it, and so does the plan for the global defaults.
     #[serde(skip)]
     pub explicit_nulls: Vec<String>,
     /// Top-level gsd-core keys this build does not model — see [`ExtraKeys`].
@@ -981,6 +975,9 @@ pub struct WorkflowConfig {
     pub assumption_delta: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_gate_timeout: Option<u32>,
+    /// When the build and test gate runs after a wave: `always` or `on_merge`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_merge_gate: Option<String>,
     // --- GSD 1.4–1.6 gates ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_guard_mode: Option<String>,
@@ -1206,19 +1203,13 @@ pub fn parse_error_summary(e: &serde_json::Error) -> String {
     format!("{category} at line {}, column {}", e.line(), e.column())
 }
 
-/// Serialize a GsdConfig back to pretty-printed JSON.
+/// A config as pretty-printed JSON, for tests: a save sends gsd-tools only what changed.
 ///
-/// A save never writes a top-level key the file did not carry (no invented
-/// `null`, no invented `""`): gsd-core v1.23.0 reads a null `workflow`, `git`,
-/// `planning`, `planner` or `review` as an inheritance barrier (#5096). The
-/// same holds inside a section: only its set keys are written, and a null the
-/// file carried there goes (see [`ExtraKeys`]). A
-/// barrier null the file really carried is recorded at parse time in
-/// [`GsdConfig::null_barrier_sections`] and written back while its section is
-/// still unset. That path goes through a `serde_json::Value`, so the output's
-/// key order follows `serde_json::Map` (sorted); every other save keeps the
-/// struct order.
-pub fn serialize_gsd_config(config: &GsdConfig) -> Result<String, serde_json::Error> {
+/// It holds no key the parsed file did not carry. The nulls of
+/// [`GsdConfig::null_barrier_sections`] are in it while their section is unset; the
+/// output is then sorted by key, else it has the struct order.
+#[cfg(test)]
+pub(crate) fn serialize_gsd_config(config: &GsdConfig) -> Result<String, serde_json::Error> {
     if config.null_barrier_sections.is_empty() {
         return serde_json::to_string_pretty(config);
     }
@@ -1231,10 +1222,11 @@ pub fn serialize_gsd_config(config: &GsdConfig) -> Result<String, serde_json::Er
     serde_json::to_string_pretty(&value)
 }
 
-/// The 26 top-level names gsd-core v1.23.0's `GLOBAL_DEFAULTS_RESOLUTION_KEYS`
-/// merges per key from `$GSD_HOME/.gsd/defaults.json` beneath a project config
-/// (unchanged at v1.24.0, `src/config-loader.cts:563`; unchanged at v1.25.0
-/// too, now `src/config-loader.cts:586`).
+/// The 26 top-level names gsd-core's `GLOBAL_DEFAULTS_RESOLUTION_KEYS`
+/// (`src/config-loader.cts:622` at v1.26.0) merges per key from
+/// `$GSD_HOME/.gsd/defaults.json` beneath a project config. A global
+/// `parallelization` that is neither a boolean nor an object is no setting
+/// there (`isUnreadGlobalDefault`).
 const GLOBAL_DEFAULTS_RESOLUTION_KEYS: &[&str] = &[
     "model_profile",
     "commit_docs",
@@ -1474,6 +1466,38 @@ fn user_defaults_path_from(
     Some(p)
 }
 
+/// The largest config file [`read_bounded`] accepts.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const CONFIG_READ_CAP: u64 = 4 * 1024 * 1024;
+
+/// Read the config file at `path`, which anything running in a project may have
+/// planted: `O_NONBLOCK`, so that a FIFO without a writer cannot hang the open, a
+/// regular-file check on the open handle, and no more than `cap` bytes. A link is
+/// followed: a user can keep the file elsewhere.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn read_bounded(path: &std::path::Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = i32::try_from(rustix::fs::OFlags::NONBLOCK.bits())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput, "open flags"))?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(Error::new(ErrorKind::InvalidData, "not a regular file"));
+    }
+    let mut raw = Vec::new();
+    file.take(cap + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > cap {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "file larger than the read cap",
+        ));
+    }
+    Ok(raw)
+}
+
 /// Read one of the two files behind the Config tab: a project's
 /// `.planning/config.json` or the global defaults file.
 ///
@@ -1495,6 +1519,37 @@ pub fn load_config_file(path: &std::path::Path) -> Result<Option<GsdConfig>, Str
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn read_bounded_reads_a_regular_file_up_to_the_cap_and_nothing_else() {
+        use std::io::ErrorKind;
+        let td = tempfile::TempDir::new().expect("temp dir");
+        let file = td.path().join("defaults.json");
+        std::fs::write(&file, "12345").unwrap();
+        assert_eq!(read_bounded(&file, 5).unwrap(), b"12345");
+        let link = td.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(read_bounded(&link, 5).unwrap(), b"12345");
+
+        let kind = |path: &std::path::Path, cap| read_bounded(path, cap).unwrap_err().kind();
+        assert_eq!(kind(&file, 4), ErrorKind::InvalidData);
+        assert_eq!(kind(td.path(), 5), ErrorKind::InvalidData);
+        assert_eq!(kind(&td.path().join("none"), 5), ErrorKind::NotFound);
+    }
+
+    // Linux-only: the FIFO helper needs mknodat, which macOS does not expose.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_bounded_does_not_wait_for_the_writer_of_a_fifo() {
+        let td = tempfile::TempDir::new().expect("temp dir");
+        let fifo = td.path().join("fifo");
+        let mode = rustix::fs::Mode::from_raw_mode(0o600);
+        let kind = rustix::fs::FileType::Fifo;
+        rustix::fs::mknodat(rustix::fs::CWD, &fifo, kind, mode, 0).expect("mkfifo");
+        let refused = read_bounded(&fifo, 5).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn load_config_file_tells_absent_parsed_and_unusable_apart() {
@@ -2234,10 +2289,8 @@ mod tests {
         }
     }
 
-    /// The repair for the live data-loss bug: the Defaults tab's save path is
-    /// `serialize_gsd_config` written straight over the operator's file, so a
-    /// key this build does not model used to be DELETED by toggling an
-    /// unrelated checkbox.
+    /// A key this build does not model must survive the parse, or a value saved as
+    /// a whole would lose it.
     ///
     /// The assertion is byte equality of two successive serialisations rather
     /// than a key spot-check, because a spot-check passes on a writer that
@@ -2951,6 +3004,32 @@ mod tests {
             !empty.contains("serply_search"),
             "an unset `serply_search` was invented on save"
         );
+    }
+
+    #[test]
+    fn post_merge_gate_and_keenable_search_are_typed_not_extra() {
+        let raw =
+            r#"{"keenable_search":"K-SECRET-P3P3","workflow":{"post_merge_gate":"on_merge"}}"#;
+        let config = parse_gsd_config(raw).expect("both keys parse");
+        assert_eq!(
+            config.keenable_search,
+            Some(ApiKeySetting::Key("K-SECRET-P3P3".to_string()))
+        );
+        let workflow = config.workflow.as_ref().unwrap();
+        assert_eq!(workflow.post_merge_gate.as_deref(), Some("on_merge"));
+        assert!(config.extra.is_empty() && workflow.extra.is_empty());
+        assert!(!format!("{config:?}").contains("K-SECRET"));
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&serialize_gsd_config(&config).unwrap()).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(saved["keenable_search"], expected["keenable_search"]);
+        assert_eq!(saved["workflow"], expected["workflow"]);
+
+        let empty = serialize_gsd_config(&parse_gsd_config(r#"{"workflow":{}}"#).unwrap()).unwrap();
+        for key in ["keenable_search", "post_merge_gate"] {
+            assert!(!empty.contains(key), "an unset `{key}` was invented");
+        }
     }
 
     /// gsd-core v1.25.0 (quick task 261212-fpx): `git.commit_timeout_ms`,

@@ -1,24 +1,24 @@
 # gsd-core config sync record
 
-**Config surface synced against gsd-core `v1.25.0`**
-(`5365a9354b15c454167748b730aa17e7079d4d76`, `package.json` 1.25.0, tagged
-2026-12-12) **on 2026-12-12. Conformance oracle / `GSD_CORE_SYNCED_VERSION`
-pinned at `1.25.0`**, the latest version published on npm.
+**Config surface synced against gsd-core `v1.26.0`**
+(`c155d2a20a4fab25fece28eb36655259b918cd8d`, `package.json` 1.26.0, tagged
+2026-12-26) **on 2026-12-26. Conformance oracle / `GSD_CORE_SYNCED_VERSION`
+pinned at `1.26.0`**, the latest version published on npm.
 
 `src/state_reader/config_json.rs` carries the machine-readable copy of those
 values as three constants, which at this sync all name the same release:
 
 | Constant | Value | What it means |
 |---|---|---|
-| `GSD_CORE_SYNCED_VERSION` | `1.25.0` | The **conformance-oracle pin**: the latest gsd-core release published on npm at or below the synced commit. `scripts/install-conformance-oracle.sh` greps this declaration and runs `npm install @opengsd/gsd-core@<version>` — in the publish job (`.github/workflows/release.yml`) and inside `./scripts/pre-tag-check.sh --container`. The floor of the installed-GSD comparison's in-sync range. |
-| `GSD_CORE_SYNCED_COMMIT` | `v1.25.0` | The tree the config surface was diffed against, as `git describe --tags --always` spells it. |
-| `GSD_CORE_SYNCED_TREE_VERSION` | `1.25.0` | The `package.json` version of that tree. The ceiling of the installed-GSD comparison's in-sync range (quick task 260926-j0a). |
+| `GSD_CORE_SYNCED_VERSION` | `1.26.0` | The **conformance-oracle pin**: the latest gsd-core release published on npm at or below the synced commit. `scripts/install-conformance-oracle.sh` greps this declaration and runs `npm install @opengsd/gsd-core@<version>` — in the publish job (`.github/workflows/release.yml`) and inside `./scripts/pre-tag-check.sh --container`. The floor of the installed-GSD comparison's in-sync range. |
+| `GSD_CORE_SYNCED_COMMIT` | `v1.26.0` | The tree the config surface was diffed against, as `git describe --tags --always` spells it. |
+| `GSD_CORE_SYNCED_TREE_VERSION` | `1.26.0` | The `package.json` version of that tree. The ceiling of the installed-GSD comparison's in-sync range (quick task 260926-j0a). |
 
 This file is the human-readable half: the full key inventory, per-key status,
 and the exact commands that produced it, so the *next* sync starts from a
 measured point instead of a blank slate.
 
-The last sync is [the v1.25.0 delta](#the-v1250-delta-quick-task-261212-fpz). The history of the
+The last sync is [the v1.26.0 delta](#the-v1260-delta-quick-task-261226-t22). The history of the
 syncs before it, their deltas and the finished follow-ups are in
 [GSD-CORE-SYNC-ARCHIVE.md](GSD-CORE-SYNC-ARCHIVE.md); a sync does not need them.
 
@@ -47,17 +47,16 @@ it, and nothing below checks out a branch there.
 
 **Measure against a REF, never the working tree.** The local checkout's HEAD is
 whatever branch someone last worked on (at the time of writing: the `next`
-branch at `v1.24.0-112-gbc63f5476`, which carries `v1.24.0` but does NOT contain
-the `v1.25.0` tag: `git merge-base --is-ancestor v1.25.0 HEAD` exits 1, so it is
-112 commits past `v1.24.0` on a line that the release tag is not part of) — not
+branch at `v1.24.0-112-gbc63f5476`, which contains neither the `v1.25.0` nor the
+`v1.26.0` tag: `git merge-base --is-ancestor v1.26.0 HEAD` exits 1) — not
 the sync target. A
 plain `cat "$CORE/docs/CONFIGURATION.md"` or `node -p require(package.json)`
 measures the wrong tree.
 
 ```bash
 CORE=~/projects/oss/gsd-core
-REF=v1.26.0                          # the sync target: the next release tag
-PREV=v1.25.0                         # the previous GSD_CORE_SYNCED_COMMIT
+REF=v1.27.0                          # the sync target: the next release tag
+PREV=v1.26.0                         # the previous GSD_CORE_SYNCED_COMMIT
 
 # 1. The baseline constants.
 git -C "$CORE" describe --tags --always "$REF"   # -> GSD_CORE_SYNCED_COMMIT
@@ -99,8 +98,8 @@ CORE="$S/core.git"        # then run steps 1-5; remove "$S" afterwards
 ```
 
 The v1.21.0 sync measured this way (the sibling checkout had no `v1.21.0`
-tag); the v1.22.0 through v1.25.0 syncs did not need a clone, because the
-sibling checkout carried each tag (it carries `v1.25.0` as a tag, though its
+tag); the v1.22.0 through v1.26.0 syncs did not need a clone, because the
+sibling checkout carried each tag (it carries `v1.26.0` as a tag, though its
 HEAD does not contain it).
 
 **Step 5's needle is the DOTTED key, not the leaf name.** A leaf like `enabled`
@@ -150,347 +149,278 @@ IS a real top-level key. The seven real keys of the 8 are promoted since
 
 ---
 
-## The v1.25.0 delta (quick task 261212-fpz)
+## The v1.26.0 delta (quick task 261226-t22)
 
-Measured on 2026-12-12 between `v1.24.0` and `v1.25.0`
-(`5365a9354b15c454167748b730aa17e7079d4d76`), against the tags in the sibling
-checkout, read-only: 138 commits (133 non-merge, 5 merges), 914 files (60512
-insertions, 15649 deletions). v1.24.0 is an ancestor of v1.25.0. npm
-`@opengsd/gsd-core` 1.25.0 is `latest` and its `gitHead` equals the tag sha. The
-installed `~/.claude/gsd-core/VERSION` is 1.25.0. The sync was three quick tasks
-of one batch (261212-fpw): **261212-fpx** (config keys and baseline),
-**261212-fpy** (the `.planning` readers and the agent and session conventions)
-and **261212-fpz** (the routing and gsd-tools audit, the settle parse and this
-record). Every upstream issue number of the 133 non-merge commit subjects is
-named below, in a block that ports it or in a `No gsdmm surface` block; all
-decisions are INFERRED, none made by a human.
+Measured on 2026-12-27 between `v1.25.0` and `v1.26.0`
+(`c155d2a20a4fab25fece28eb36655259b918cd8d`), against the tags in the sibling
+checkout, read-only: 195 commits (191 non-merge, 4 merges), 1364 files (161291
+insertions, 25224 deletions). v1.25.0 is an ancestor of v1.26.0. npm
+`@opengsd/gsd-core` 1.26.0 is `latest` and its `gitHead` equals the tag sha. The
+installed `~/.claude/gsd-core/VERSION` is 1.26.0. The sync was three quick tasks
+of one batch (261226-t1z): **261226-t20** (config keys, secrets, the Global
+writer and the baseline), **261226-t21** (the `.planning` readers and the agent
+conventions) and **261226-t22** (the routing, settle, acknowledge and gsd-tools
+audit, and this record). Every issue number of the 191 non-merge commit subjects
+is named below, as ported or as without gsdmm surface. All decisions are
+INFERRED, none made by a human.
 
-### 1. Baseline (261212-fpx, commit `e7970c24`)
+### 1. Baseline (261226-t20, commit `ef02a012`)
 
-`GSD_CORE_SYNCED_VERSION` `1.25.0`, `GSD_CORE_SYNCED_COMMIT` `v1.25.0` and
-`GSD_CORE_SYNCED_TREE_VERSION` `1.25.0` (they all name the same release), README's
-`**GSD compatibility:**` note and this file's header move together.
-`package.json` is 1.25.0 and tagged 2026-12-12. The oracle pin was certified
-by `scripts/install-conformance-oracle.sh` in a throwaway `HOME` (probe PASS;
-the config round trip and the router conformance both passed against
-`@opengsd/gsd-core@1.25.0`); the release-time obligation stays
-`./scripts/pre-tag-check.sh --container vX.Y.Z`. #6046 (`gsd_run` resolves the
-main checkout install before config homes and `PATH`) changes one launcher line
-in `next.md`, `progress.md` and `manager.md` and in
-`gsd-core/references/gsd-run-resolver.md` (a `_gsd_main` step for a linked
-worktree). This app's own resolver order (`src/state_reader/queue_md.rs`) is not
-changed (I-fpz-5): a registered worktree whose install lives only in its main
-checkout falls through to the user install, which `gsd-tools` shares.
+`GSD_CORE_SYNCED_VERSION` `1.26.0`, `GSD_CORE_SYNCED_COMMIT` `v1.26.0` and
+`GSD_CORE_SYNCED_TREE_VERSION` `1.26.0` name the same release; README's
+`**GSD compatibility:**` note and this file's header moved with them. The oracle
+pin was certified by `scripts/install-conformance-oracle.sh` in a throwaway `HOME`
+(probe PASS; `config_set_roundtrip` 17, `driver_router_conformance` 9 and
+`owner_audit_conformance` 3 passed against `@opengsd/gsd-core@1.26.0`). The
+release-time obligation stays `./scripts/pre-tag-check.sh --container vX.Y.Z`.
 
-### 2. Config keys (261212-fpx, commits `142d1d78`, `ed246e98`)
+### 2. Config keys (261226-t20, commits `ef02a012`, `ed5d889f`, `d1312f96`, `348000f0`)
 
-| Measurement | v1.24.0 | v1.25.0 | Change |
+| Measurement | v1.25.0 | v1.26.0 | Change |
 |---|---:|---:|---|
-| CONFIGURATION.md key cells (step 2) | 273 | 283 | **+10 / -0**. `git.commit_timeout_ms` (cad82f9e0, #5231 / PR #6969; integer 1..3600000, default 30000), `webrouter_search` (455f1a639, #7005 / PR #7054; boolean, not secret) and eight `autopause.*` keys (57966263c, #7026 / PR #7035); `since` `v1.25.0` for all ten |
-| `config-schema.manifest.json` | — | — | +2 `validKeys` |
-| `config-defaults.manifest.json` | — | — | +`git.commit_timeout_ms: 30000` |
-| capability manifests | — | — | the `autopause.*` keys are capability-registered (`capabilities/autopause/capability.json`); the claude capability drops the host behavior `skipCompactAgents` for `excludeSuffixes: [".compact.md"]` (3102e77c9, #6973 / PR #7008) |
-| `src/config-loader.cts` | — | — | `git.commit_timeout_ms` joins the git key list and an invalid value warns once on stderr (#5231); `GLOBAL_DEFAULTS_RESOLUTION_KEYS` (now `:586`) and `CONFIG_KEY_ALIASES` unchanged; the rest of the diff is the ProjectContext refactor |
-| `src/config.cts` | — | — | `config-set` validates `git.commit_timeout_ms` as an integer 1..3600000; `parseConfigArgValue`, `DECIMAL_LITERAL`, the `project_code` exception and `GLOBAL_FLAGS` untouched |
-| `src/secrets.cts` | — | — | **no diff**; the heuristic re-diff finds the same six cells, none of the ten new keys secret |
-| Existing keys whose default changed | — | — | none; `review.models.*` default text `null` -> `""` has no gsdmm text |
+| CONFIGURATION.md key cells (step 2) | 283 | 285 | **+2 / -0**: `workflow.post_merge_gate` (2e111d42a, #5822 / PR #6671) and `keenable_search` (9f523b404, #6563 / PR #6649) |
+| `config-schema.manifest.json` | — | — | +2 lines |
+| `config-defaults.manifest.json`, capability `configKeys` | — | — | no diff |
+| `src/config-loader.cts` | — | — | the 26 `GLOBAL_DEFAULTS_RESOLUTION_KEYS` and 21 `CONFIG_KEY_ALIASES` unchanged; a global `parallelization` that is neither boolean nor object counts as no setting |
+| `src/config.cts` | — | — | `config-save-defaults` is new (aa6e745ab, #5681 / PR #6127); `parseConfigArgValue`, `DECIMAL_LITERAL`, the `project_code` exception and `GLOBAL_FLAGS` untouched |
+| `src/secrets.cts` | 3 | 9 | b8dc07b14, #7417 / PR #7480: all nine search keys, matched by the first path segment |
+| Modelled rows | 173 | 175 | |
 
-Step 3 (`comm -23`) at the tree after this sync: 155 against the v1.24.0 key
-set and 155 against v1.25.0's (the ten new keys are rows here; 163 unique
-`push(cat, "…"` keys).
+Step 3 (`comm -23`) after this sync: 157 unmatched cells, also 157 against
+v1.25.0's set. No existing default changed. e1cfe45ea (#4882) changed the help of
+`workflow.context_coverage_gate`.
 
-**How this build models the change** (fpx, I-fpx-1..11, INFERRED):
+**What a user notices** (I-t20-4, I-t20-5, I-t20-6, I-t20-12):
 
-- `git.commit_timeout_ms` is a typed Number row (I-fpx-1), `webrouter_search` a
-  plain Bool, not secret (I-fpx-2), and the eight `autopause.*` keys a typed
-  `AutopauseConfig` block under a new `Autopause` category (I-fpx-3);
-  `DEFAULTS_OPTION_COUNT` goes 163 -> 173, pinned by `RESYNCED_KEYS_1_25_0`.
-- The four `*_command` keys are Global-only: upstream's reader
-  (`hooks/lib/autopause-shared.js`) reads a command only from the environment
-  `GSD_AUTOPAUSE_<KEY>` or the user defaults file and lists a project value as
-  `ignored`. The Project view shows them read-only as `(ignored) <v>` beside
-  `(global: ..)`, the Global view edits them (I-fpx-4, I-fpx-6, I-fpx-9: blank,
-  over 4096 characters or NUL refused). The non-command rows inherit the global
-  value by a post-pass (nested member before the flat `autopause.<key>`, first
-  layer where present decides; I-fpx-5), and the derived threshold default is
-  `100 - hooks.context_critical_threshold` (integer 0..99), else 75 (I-fpx-7).
-  Cycles stay inside upstream's ranges (I-fpx-8).
-- `x` is refused on every `Not modelled` row (I-fpx-10); no surface for
-  `skipCompactAgents`, `.compact.md` or the `review.models` defaults (I-fpx-11).
-- `config-set` probes against the installed 1.25.0: `git.commit_timeout_ms
-  60000` stored, `0`, `1.5` and `3600001` refused; `autopause.threshold_used_pct
-  1.5` and `500` stored (no range check); `autopause.guard_command true`
-  refused; `autopause.clear_command <text>` stored; `<key> null` deletes.
-- `config-set <key> null` in detail, for the Config tab's `x` (probed in a temp
-  project against 1.25.0): `cmdConfigSet` checks the key name, then deletes the
-  leaf before any typed value check. It leaves the parent object in place and
-  never stores a JSON `null`. So these 12 rows can be unset: `mode`,
-  `granularity`, `model_profile`, `agent_skills` (one call per
-  `agent_skills.<type>`, because the bare key is refused; `{}` stays),
-  `git.protected_branches`, `hooks.secret_read_exempt`, `planning.sub_repos`,
-  `review.default_reviewers`, `review.max_prompt_tokens_per_reviewer` (one call
-  for the whole key, because an unknown lane slug below it is refused),
-  `workflow.code_review_depth_overrides`, `workflow.security_asvs_level` and
-  `workflow.security_block_on`. gsd-core refuses `sub_repos null` and
-  `review.reviewer_instances null`, so `x` refuses both rows in a project;
-  `tests/config_set_roundtrip.rs` fails when a later gsd-core accepts one, and
-  the refusal can then go. `capabilities.strict_known_registries null` is
-  accepted, but `x` refuses it by choice: without the key every source is
-  allowed.
+- **A Global save now needs gsd-core 1.26.0 or newer.** The Config tab no longer
+  writes `$GSD_HOME/.gsd/defaults.json` itself; it runs one `gsd-tools
+  config-save-defaults` patch. With an older gsd-core nothing is written and the
+  status line says to update GSD. There is no fallback to a direct write.
+- **The nine search-key rows are read-only in the Global view.** This app could
+  store them there before; gsd-core keeps no API key as a global default. A key
+  already in the file stays there and still works, but `x` cannot remove it:
+  delete it by hand. New keys go into a project, `<X>_API_KEY` or
+  `$GSD_HOME/.gsd/<x>_api_key`.
+- **`x` on `review.reviewer_instances` in the Global view** removes the instances
+  field by field. It is refused when an instance has no field, a field other than
+  `cli`, `model` and `agent`, or a name gsd-core does not accept.
 
-### 3. `.planning` formats (261212-fpy, commits `e674c9a4`, `1203a0ef`)
+No surface: #7517 (98f9f4cf6; config writers and unreadable files,
+`.planning/.lock`), #7311 (7d8b43716; a dropped unknown-key warning), #7040
+(ab3c89e34; `--auto` keeps hand-edited sections), #7449 (2870b909b; the docs
+export), and `config-get --all`.
 
-- **Halted and blocked plans (#5823 / PR #6101, aad930d8a; #2830, ef823ca9d;
-  #3345, da7d4dac5, first in `v1.11.0`; I-fpy-1..4).** Ported. A SUMMARY with
-  `status: halted` stays a completion record (`summary_count`,
-  `summarized_plans` and `DiskStatus` count it, as upstream's counters do); a
-  `status: blocked` SUMMARY is no completion record. `depends_on` resolves in
-  upstream's three tiers over surviving plans, and `halt_propagation` is a port
-  of `computeHaltPropagation`. The Waves pane draws `ǁ halted` and `◌ blocked`
-  (the registry glyphs; `✗` is the crashed badge the flag-gated help test pins).
-- **YAML-null `current_phase` (#7010 / PR #7034, 349005533; I-fpy-5).** Ported:
-  `null`, `Null`, `NULL`, `~` or an empty value, bare or quoted, is no phase; only
-  `current_phase` is scoped, as upstream scopes it.
-- **Progress Status cell prose (#6170 / PR #6188, 83b92aad1; I-fpy-6).** Ported:
-  a leading `Complete` or `Completed`, then the end or a non-word character, counts
-  as complete; an exact `Done` keeps counting (a gsdmm extra).
-- **Pinned, no code change.** #6506 (bb2a0a23a, PR #7125): a
-  `| 15.2.1. Name | 0/0 | Not started |` row adds to the totals only and the
-  `Phases execute in numeric order:` line inside Progress is skipped; #5583
-  (06f677d16, PR #6970): `15 < 15.2 < 15.2.1 < 15.3 < 16`, headings and checklist
-  lines parse and `15.2.1-01-SUMMARY.md` pairs with `15.2.1-01-hotfix-PLAN.md`.
-  Both pass on the first run.
-- **#6176 (590287abe, PR #7021) reader side.** `Awaiting next milestone` was
-  already `state_md::is_milestone_terminal` and `app.rs` `classify_status`; the
-  routing side is area 4.
-- **No gsdmm surface (I-fpz-5).** #6531 (0fd8eff1d, PR #7059; BATCH.json schema 2:
-  `grep -rn BATCH.json src tests` has 0 matches, the item SUMMARYs still land in
-  `.planning/quick/<id>-<slug>/`); #6509 (4ca72e745, PR #7126; the `Also planned:`
-  line is a STATE.md body line never read, and the kept executing `current_phase`
-  reads as before); #6174 (859bc7f41, PR #6192; milestone-switch keeps custom
-  frontmatter keys and moves operator Current Position lines under Accumulated
-  Context, a writer-side change that keeps the template fields gsdmm reads);
-  #6168 (b9c2760a3, PR #6186; `state.advance-plan` leaves STATE.md untouched on a
-  refusal, a writer); #6388 (785438a43, PR #6549; plan execution loads only the
-  STATE.md sections it uses, a workflow); #6683 (337291bf0, PR #7083; the
-  new-project saved-defaults prompt).
+### 3. `.planning` formats (261226-t21)
 
-### 4. Workflow and routing (261212-fpz, commits `fdbce515`, `e20a2fe2`)
+Ported:
 
-**Router (#6176; I-fpz-1, I-fpz-2).** Smart-entry reads `Awaiting next milestone`
-through the shared status vocabulary (`normalizeStateStatus` -> `completed`, bare
-`done` excluded as `BARE_DONE_KEY`) and classifies `complete`, so the
-recommended action is `new-milestone` (measured on the installed 1.25.0:
-`situation` `complete`, `recommended` `new-milestone`, actions `new-milestone`,
-`extract-learnings`, `quick`, `progress`; `signals.status` `awaiting next
-milestone`). `queue_md` consumes smart-entry verbatim, so that path inherits the
-change with no code. The keyword fallback (`keyword_suggestions`, used when
-smart-entry is unavailable) gained a milestone-terminal branch: a status whose
-key (trimmed, lowercased, whitespace collapsed) is `awaiting next milestone`,
-`milestone complete`, `all phases complete` or `<one token> milestone complete`
-returns `/gsd-new-milestone`, `/gsd-extract-learnings`, `/gsd-quick`,
-`/gsd-progress` in upstream's order and names no phase. Phase-level completion
-and bare `done` keep the `/gsd-progress` branch. `src/init.cts` changed only
-through the ProjectContext refactors (#6931 11ffcb53b, #6934 a7a7a2617, #6935
-429c3ef92, #6937 4b8a176da, #6898 b1af5fe4a) and #7010; `next.md`, `progress.md`
-and `manager.md` changed only by the #6046 launcher line; neither smart-entry nor
-`/gsd-next` Gate 0 reads an autopause record, so a pending record never parks the
-router. `router::decide` needed no change (I-fpz-2): the five new `v1_25_`
-fixtures in `tests/driver_router_conformance.rs` agree with `query init.manager`
-(`v1_25_awaiting_next_milestone`, no upstream action; `v1_25_halted_summary`,
-`executed` and the `verify` gate, as for any SUMMARY, so a halted plan is not
-offered for execution again; `v1_25_decimal` and `v1_25_nested_decimal`,
-`01.1` and `01.1.1`, the same command; `v1_25_current_phase_null`, the same
-command). Run: 26 command comparisons, 8 declared divergences, 5 silent states,
-39 fixtures, no `SKIP` line.
+- **One phase resolver** (#7251 1bb4e9c37, #7252 897b70a0c, #7253 4f891d136, #7254
+  753d786bf, #6978 312cea6d6; `4150e84a`). Several live directories for one number
+  are no directory: the Roadmap and Phases tabs say `Ambiguous: N directories`.
+  Suffixed and `ws-*` archives are searched. gsd-core reports `no_directory` for
+  several *archived* candidates too; here the phase reads complete (I-t21-2).
+- **Blocked plans** (#7392 a6e9f2589; `4150e84a`): the Waves pane draws a plan whose
+  only SUMMARY says `status: blocked` as `blocked`.
+- **Undecided discussions** (#4882 e1cfe45ea; `4150e84a`): `Discussion draft` for a
+  `*-CONTEXT-DRAFT.md` without CONTEXT.md. The router side is in block 4.
+- **Owner statuses** (#7046 f4c721d55; `dda61293`, `4fd8e813`): UAT, VERIFICATION and
+  deferred entries close on the first word of their status. #6239 (9630b6539, in
+  upstream since v1.23.0) was ported with it.
+- **Audited archives and links** (#7419 beb17c906, #7253; `dda61293`, `214ba320`).
+- **Progress and counts** (#6920 cf414c2ad, #6643 3f89564ae, #7265 9b0488f1b, the row
+  rule of #7455 cf175ed47; `de5d9c77`): the current milestone's Progress section,
+  each phase once. #6785 (b2debe5ec) was right already and is pinned.
+- **`status: planned`** (#7130 da7c8b8ac; `de5d9c77`) stays Idle on the dashboard.
+- **Review ledger and earlier passes** (#7394 2824cec9b, #6699 a408c4466, #7304
+  3945835ca; `45636aed`): only the ledger's own table counts, and
+  `NN-REVIEW-CARRIED.md` joins the fix-run estimate.
+- **Debug statuses** (#7357 5e20f2622; `4fd8e813`): read alike already, pinned.
 
-**Settle (#6684 / PR #7080, cbe780613; I-fpz-3).** verify-work now takes only the
-first token of the text left after the `--ws` words as the phase argument and
-prints `Extra text after the phase argument was ignored.` for anything else.
-That made `the_installed_verify_work_still_parses_arguments_this_way` red against
-1.25.0 (the `sed | xargs` line is gone). `tests/owner_settle_oracle.rs` now pins
-the four lines byte for byte (`WS_PIPELINE`, `TXT_PIPELINE`, `PHASE_ARG_PIPELINE`,
-`NOTICE_PIPELINE`) and runs them verbatim: for every settle case the phase
-argument equals the command's own phase token, the workstream is the group's own,
-stderr is empty and the notice is printed (every settle launch carries an
-instruction after the phase). Every settle instruction ends with one fixed
-sentence (`PARSE_NOTICE_SENTENCE`, no interpolation, no ASCII quote) saying the
-notice concerns only the phase argument and the instruction still applies;
-Phase 39's pending human UAT is where that is exercised (Next-sync item 13). To keep the
-full argv view of the longest Move inside the 25 body rows of an 80x30 popup the
-stop clause lost its two example commands (`such as /gsd-secure-phase or
-/gsd-ui-review`). The module's quote rule stays for installs that still run
-the older `xargs` parse. **Other emitters.** #6684 changed eight workflows
-(eval-review, extract-learnings, new-milestone, secure-phase, ship, ui-review,
-validate-phase, verify-work). Only two of them are spelled by this app with
-arguments: `/gsd-verify-work <phase> [--ws NAME]` (the phase is the first token)
-and `/gsd-new-milestone [--ws NAME]` (measured: `--ws imaging` leaves
-`MILESTONE_ARG` empty under the new `awk` parse). No other emitter carries extra
-text.
+No surface, by reason:
 
-### 5. CLI verbs (261212-fpz; I-fpz-4)
+- STATE.md writers and validators: #7456, #7458, #7457, #5120, #7205, #6996, #6922.
+- The stored percentage, which is drawn nowhere: #7266 and the percent of #7455.
+- ROADMAP and requirement writers: #6956, #7119, #6651, #7319, #6985.
+- Report fingerprints, which are not read here: #6811, #6812, #6813, #6814.
+- `planning inspect` only: #6746.
+- SUMMARY `actuals.basis` and `coverage`, which are not read here: #7268, #6658.
+- Deferred and review prose, same names and grammar: #7420, #7422, #7064, #6915,
+  #5019, #4863 (two commits), #4811.
+- Planner and checker rules: #7131, #7291, #6710, #6993, #5438, #5995, #7162.
+- Verifier and run control: #7233, #6627, #7387, #7305, #7317, #7190.
+- `--ws` passed on between GSD's own commands: #7290, #7292, #7117, #7110, #7112,
+  #6964, #6968.
+- Which commit records a removed file: #7182, #7058.
+- #7111 (535d7f11b) archives a workstream's own quick tasks. **Known limit:** the
+  unmerged list reads quick tasks of the root scope only.
 
-`docs/CLI-SURFACE-MANIFEST.json` and `src/cli-surface.cts`: **no diff** between
-v1.24.0 and v1.25.0 (`cmp` identical). 98 declared verbs; `global.flags` 7 (`cwd`,
-`default`, `json-errors`, `pick`, `project-dir`, `raw`, `ws`) and
-`global.rejected` (`--version`, `-v`) unchanged; `undeclared` 136, still holding
-`smart-entry` and `init.manager`. The five CLI commits named for this sync touch
-nothing this repository sends: #6712 (9cb027145, PR #7078; `--pick` prints compact
-JSON: no `--pick` use under `src/`, `tests/` or `scripts/`, only a doc comment at
-`src/state_reader/config_set.rs:30`), #6713 (2e4c0ac2c, PR #6817; `review-lane plan`
-without `--json`: `tests/config_set_roundtrip.rs` sends none), #6542 (b544dd25b,
-PR #7002; `state prune --keep-recent`), #6278 (085af5413, PR #6289; a dotted
-`frontmatter set` field whose prefix is a map is refused) and the commit verbs
-(#6256, 0af80cdf2, PR #7061, `--` before the path; #5506, #6912). Every
-invocation this repository makes, run against the installed 1.25.0:
+### 4. Workflow and routing (261226-t22, commits `848b7cde`, `9922eeec`, `b717db0b`)
+
+**Suggestions (#7130; I-t22-1).** smart-entry reads `planned` and `Ready to execute`
+as `executing` (measured: `/gsd-progress --next`, `/gsd-execute-phase`, `/gsd-quick`,
+`/gsd-code-review`). Its answer is used verbatim. The keyword fallback, used when
+smart-entry is not available, gives `/gsd-execute-phase N` and `/gsd-quick` for
+exactly these two statuses; `Phase planned` and `Ready to plan` are as before.
+
+**Router (I-t22-2, I-t22-8).** `router::decide` agrees with `query init.manager` on
+the plain shapes, so the rule table did not change:
+
+| Fixture (`v1_26_…`) | Issue | `init.manager` | Router |
+|---|---|---|---|
+| `blocked_summary` | #7392 | `planned`, execute | the same command |
+| `partly_blocked` | #7392 | `partial`, nothing | parks |
+| `planned_status` | #7130 | `planned`, execute | the same command |
+| `ambiguous_directory` | #7252, #7253 | `no_directory`, discuss | the same command |
+| `all_phases_complete` | #6724 | `complete`, nothing | goal met |
+| `draft_empty`, `draft_researched`, `draft_planned` | #4882 | discuss, plan, execute | **parks**, `gate_context_draft` |
+| `draft_decided` | #4882 | `discussed`, plan | the same command |
+
+- *An ambiguous number.* `init.manager` recommends `/gsd-discuss-phase N`, and the
+  router follows it; it never plans or executes such a phase. The phase lookup of
+  that command then refuses the number (`init.phase-op`: `phase_found: false`,
+  `ambiguous_matches`), and so does `query init.verify-work`.
+- *A `*-CONTEXT-DRAFT.md` without CONTEXT.md* is a new gate. `init.manager` does not
+  look at it, but `next.md` (Route 2, before the plan and execute routes),
+  `manager.md` and `autonomous.md` return to the user, and an unattended chain ends
+  at `DISCUSS STOPPED`. A drive used to plan or execute such a phase. A finished
+  phase with a leftover draft is not affected.
+
+**The end of a milestone (#6724, 17f591601) needs no change.** The audit, the gap
+closure and the close are chosen inside GSD's own workflows through
+`milestone.next-step`. smart-entry's `complete` actions are identical at both tags,
+and this app emits neither `/gsd-complete-milestone` nor `/gsd-audit-milestone`.
+
+**Settle (I-t22-4).** The four pinned lines of `verify-work.md` are unchanged at
+1.26.0. Its new sentence, that a phase argument is what the arguments hold apart
+from `--ws <name>`, matches the command settle builds.
+
+**Acknowledge (#7419; I-t22-3, I-t22-9).** Two gaps closed:
+
+- A phase number that two directories share: `--phase` is then the directory's name,
+  which gsd-core matches exactly since 1.26.0; before, `A` was refused. The number
+  stays the usual form, because gsd-core up to 1.25.0 knows only that. With an older
+  gsd-core the shared case ends in `no phase directory found` and writes nothing.
+- An archived file of a workstream: gsd-core's label is `<workstream>/<version>`,
+  which this app refused as unsafe. It is accepted for the group's own workstream
+  only. Measured: `--archived-milestone alpha/v0.1 --ws alpha` exits 0, `v0.1` alone
+  exits 1.
+
+gsd-core also refuses to write through a link and takes only files the audit lists;
+its refusal is shown. #7357 makes an acknowledge of a padded status take effect.
+
+### 5. CLI verbs (261226-t22; I-t22-5)
+
+`docs/CLI-SURFACE-MANIFEST.json` declares 307 verbs (98 at v1.25.0; 209 added, none
+removed), the `undeclared` list is gone and `global` is identical. #6088 (d5e468aaf),
+#6089 (1b3d277d8) and #6090 (f1a446b1f) make every command refuse flags and words it
+does not declare. Every invocation of this repository was run by hand in a temp
+project against the installed 1.26.0, and each is accepted:
 
 | Where | Invocation | Result |
 |---|---|---|
-| `src/state_reader/queue_md.rs:234` | `smart-entry --json` (`GSD_RUNTIME=claude`); undeclared verb | exit 0, JSON `{situation, recommended, summary, signals, actions[]}`; `Awaiting next milestone` -> `complete` / `new-milestone` |
-| `src/state_reader/config_set.rs:87-98` | `config-set <key> <value>`, `config-set <key> null` | exit 0, `{updated, key, value}` (`unset` and `previousValue` for `null`); one positional, no preview flag |
-| `src/state_reader/config_set.rs:87-98` | `config-set-model-profile <profile>` | exit 0, `{updated, profile, previousProfile, agentToModelMap}`; an unknown profile exits 1 with `Error: Invalid profile` |
-| `src/ui/screens/owner_actions.rs:456` (`ACK_VERB`), argv from `:683` | `audit-open acknowledge --category … --milestone … [--slug|--phase|--file|--archived-milestone|--ws]` | exit 1 with `Error: …` on a bad category or a missing phase directory; the accepted shape is `tests/owner_acknowledge_roundtrip.rs` (4 passed). The v1.24.0 table missed this row |
-| `tests/launcher_live_isolation.rs:126` | `runtime-identity --raw` | exit 0, `{"packageName":"@opengsd/gsd-core","version":"1.25.0"}` |
-| `tests/driver_router_conformance.rs:177` (`ORACLE_VERB` at `:56`), `scripts/install-conformance-oracle.sh:247` (`ORACLE_VERB` at `:109`) | `query init.manager`; undeclared verb | exit 0, JSON with `recommended_actions` |
-| `tests/owner_audit_conformance.rs:117` (`ORACLE_VERB` at `:44`), `tests/owner_settle_oracle.rs:515` | `query audit-uat [--raw]` | exit 0 on a project with phases; exit 1 `No phases directory found` otherwise. The v1.24.0 table missed this row |
-| `tests/owner_open_conformance.rs:116` (`ORACLE_VERB` at `:46`) | `query audit-open` | exit 0, text report. The v1.24.0 table missed this row |
-| `tests/owner_settle_oracle.rs:336` | `query init.verify-work <phase> [--ws=<name>]` | exit 0, JSON with `phase_found`, `phase_number`. The v1.24.0 table missed this row |
-| `tests/config_set_roundtrip.rs:326` | `review-lane plan --selected <lanes>` | exit 0, JSON array of lanes (no `--json`, #6713) |
-| `tests/config_set_roundtrip.rs:442` | `config-set <key> <arg> --dry-run` | exit 0, `{dry_run, would_update, key, value}` |
-| PATH probes `gsd-tools --version` (`tests/config_set_roundtrip.rs:74`, `tests/owner_settle_oracle.rs:115`, `tests/owner_audit_conformance.rs:96`, `tests/owner_open_conformance.rs:95`, `tests/owner_acknowledge_roundtrip.rs:70`, `tests/driver_router_conformance.rs:137`) | `--version` | rejected flag (exit 1, `Unknown flag: --version`); the probes only check that a binary spawns |
+| `src/state_reader/queue_md.rs:237` | `smart-entry --json` (`GSD_RUNTIME=claude`) | exit 0, JSON `{situation, recommended, summary, signals, actions[]}`; one more word exits 1 (`unexpected positional argument`) |
+| `src/state_reader/config_set.rs:120` | `config-set <key> <value>` | exit 0, `{updated, key, value}` |
+| `src/state_reader/config_set.rs:123` | `config-set <key> null` | exit 0, adds `unset` and `previousValue` |
+| `src/state_reader/config_set.rs:126` | `config-set <key> null --dry-run` | exit 0, `{dry_run, would_unset, key, value}`; an unknown key exits 1 with `Unknown config key` |
+| `src/state_reader/config_set.rs:130` | `config-set-model-profile <profile>` | exit 0, `{updated, profile, previousProfile, agentToModelMap}`; an unknown profile exits 1 |
+| `src/state_reader/config_set.rs:133` | `config-save-defaults <JSON patch>` (new verb) | exit 0, `{saved, created, path, skipped[]}`; a search key is listed in `skipped` |
+| `src/ui/screens/owner_actions.rs:519` (`ACK_VERB`), argv from `ack_args` | `audit-open acknowledge --category … --milestone … [--slug\|--phase\|--file\|--archived-milestone\|--ws]` | exit 0, `{acknowledged, category, phase, file, …}`; an undeclared flag, a missing directory or a shared number exits 1 |
+| `tests/launcher_live_isolation.rs:126` (opt-in test, run by hand) | `runtime-identity --raw` | exit 0, `{"packageName":"@opengsd/gsd-core","version":"1.26.0"}` |
+| `tests/driver_router_conformance.rs:56`, `scripts/install-conformance-oracle.sh:109` | `query init.manager` | exit 0, JSON with `phases[]` and `recommended_actions[]` |
+| `tests/owner_audit_conformance.rs:44`, `tests/owner_settle_oracle.rs:515` | `query audit-uat [--raw]` | exit 0, JSON `{results[], …}` |
+| `tests/owner_open_conformance.rs:46` | `query audit-open` | exit 0, text report |
+| `tests/owner_settle_oracle.rs:336` | `query init.verify-work <phase> [--ws=<name>]` | exit 0, JSON; `phase_found: false` with `ambiguous_matches` for a shared number |
+| `tests/owner_settle_oracle.rs:527` | `phase uat-passed <phase> --uat-only` | exit 0 or 1 as the verdict, JSON `{phase, passed, uat_files, checks[]}` either way |
+| `tests/config_set_roundtrip.rs:449` | `review-lane plan --selected <lanes>` | exit 0, JSON array of lanes |
+| `tests/config_set_roundtrip.rs:565` | `config-set <key> <arg> --dry-run` | exit 0, `{dry_run, would_update, key, value}` |
+| PATH probes in the six oracle tests | `--version` | exit 1, `Unknown flag: --version`; the probes only check that a binary spawns |
 
-Gsd-tools-backed tests with the opt-out unset and `--nocapture`: `config_set_roundtrip`
-(7, including `review_prompt_cap_replica_agrees_with_review_lane_plan`),
-`owner_settle_oracle` (4), `owner_audit_conformance` (3), `owner_open_conformance`
-(3) and `owner_acknowledge_roundtrip` (4) all pass, with no `SKIP` line.
-`parseConfigArgValue`, `DECIMAL_LITERAL`, the `project_code` exception and
-`GLOBAL_FLAGS` have no diff, so the `config_set.rs` replica stays. **I-fpz-4:**
-the only oracle test that needed a fix was the #6684 pin of area 4. The CLI
-command surface: `commands/gsd` goes from 72 to 73 files (8 changed:
-`autopause.md` new, `discuss-phase`, `graphify`, `import`, `ns-manage`,
-`pause-work`, `phase`, `surface`); the `argument-hint` changes are
-`pause-work` `[--report] [--request-now | --keep-session] [--role <text>]`,
-`phase` `[--insert [--sibling] | --remove | --edit]` and the new `autopause`
-`[status | request | keep | logs]`. This app emits none of the new flags, and
-the slash flags it does emit (`--ws`, `--gaps`, `--role`, `--backlog`,
-`--advanced`; `--gaps-only` and `--next` are named by upstream only) are all
-still present. `uat.record-result` (#6390) is **not** in the v1.25.0 manifest:
-settle keeps the LLM route.
+Not sent by this repository, for the next reader: `find-phase` (new `--milestone`;
+`ambiguous_matches`, `searched_directories`), `init.quick` (new `--resume`),
+`capability list`. `uat.record-result` is not among the 307 verbs.
 
-### 6. Agents, worktrees and sessions (261212-fpy, commit `dfe70f01`)
+`config-set` stores a value with a leading dash as given (`-x`, `--foo`), except its
+own flags; the refusal in `config_set.rs` is wider than needed on purpose (I-t20-11).
 
-- **Autopause pending record (#7025 ADR-7025, PRs #7166 and #7030; #7026, #7027
-  PR #7041, #7028 PR #7063, #7029 PR #7072, #7164 PR #7165; I-fpy-7, I-fpy-8).**
-  Ported to the Owner Inbox only. `session_handoffs::autopause_pending_records`
-  reads `.planning/autopause/pending.<pid>.json` (bounded: positive pid without
-  leading zero, 64 names in byte order, regular non-symlink file of at most 4096
-  bytes, plain directories, only `role_id` and `created_at`); a fresh record (at
-  most 30 minutes, the default TTL; `autopause.pending_ttl_minutes` is not read)
-  for a role drops that role's `/gsd-resume-work --role` command (`autopause
-  resume in flight`) and is the group's first item. Stale, claimed, resumed,
-  malformed, oversize, symlinked and other-role records change nothing, and the
-  dashboard pause is unchanged. No record enters `ProjectState`, so
-  `DISCLOSED_PROMPT_INPUTS` needs no entry. `src/session-store.cts` has no diff;
-  `classifyHandoffName` and `sanitizeSessionId` agree with `session_handoffs.rs`.
-  #6796, #6797 and #6798 are the v1.24.0 grammar this agrees with.
-- **No gsdmm surface (fpy area f).** #6887 (cc7015bd2, PR #6895; compact agent
-  variants excluded at staging; `ls ~/.claude/agents | grep -c compact` is 0) and
-  #6973 (PR #7008, the claude capability's `excludeSuffixes`);
-  `src/launcher/home.rs` links the host agents dir whole,
-  `FIXER_AGENT_TYPE` is `gsd-code-fixer` exactly and `src/agents/worktrees.rs`
-  still reads `.claude/worktrees/agent-*` and `worktree-agent-*`. The only
-  isolation diff is `executor-isolation-dispatch.md` Pattern A (a `<workstream>`
-  tag in the executor prompt). #6178 (295da3b00, PR #6184; ADR-6178 execution
-  contexts for quick-task capability hooks) and #5318 (db8ff4a6d, PR #5396; gate
-  phase context as environment data) are workflow-side.
+**Slash commands.** `commands/gsd` has 73 files at both tags, 9 changed. Only
+`cleanup` (`[--ws <name>]`) and `review` (`[--plans <id,...> | --gaps |
+--unexecuted]`) changed their arguments, and this app emits neither. `/gsd-quick`
+now refuses a slug it used to strip, but only for `status` and `resume`. The commands
+and flags this app emits (`--ws`, `--gaps`, `--role`, `--backlog`, `--advanced`,
+`--next`) are all still accepted.
 
-### 7. Codex (261212-fpy, area g)
+### 6. Agents, worktrees and sessions (261226-t21, commit `888368ee`)
 
-No gsdmm surface. #5991 (1c8b505ba, PR #6559; duplicate markerless Codex agents
-tables) and #5329 (66d27978a, PR #5411; shared `omit` disabling Claude profiles)
-change a codex capability version, a codex install-tree fixture and the Claude
-compact-agent staging in `src/install-engine.cts`;
-`src/state_reader/gsd_install.rs` reads only `<config home>/gsd-core/VERSION`,
-unchanged upstream.
+- **Quick task ids (#6530, 89c5c2f92).** Ported: a quick task is its whole directory
+  name, so two tasks with one id are told apart.
+- No surface: worktree cleanup and dispatch (#6512, #6594, #6596, #6687, #6917, #7147,
+  #6049, #6919; the names `.claude/worktrees/agent-*` and `worktree-agent-*` are
+  unchanged), agent files (#6921, #6696, #6997, #6206), and sessions (#7314 49fe801cb,
+  #6208 5248fdc67; `src/session-store.cts` has no diff).
+
+### 7. Codex
+
+No gsdmm surface: #5992 (comments between a user's `[agents]` settings), #6903
+(include paths), #5951 and #5940 (dangling links), #5953 (uninstall). This app reads
+only `<config home>/gsd-core/VERSION` there.
 
 ### 8. TUI and docs
 
-On screen: the `Autopause` category and the ten typed rows (fpx), the
-`ǁ halted` and `◌ blocked` Waves states with their legend rows, `N halted` in the
-wave header and title and ` ǁN` on `Executing 2/3` (fpy), the Owner Inbox
-`autopause resume in flight` reason (fpy), and the settle popup's longer
-instruction (fpz). Docs: README's compatibility note (fpx), `GETTING-STARTED.md`
-(halted and blocked; the stale `∆ leftover` fixed to `∆ unmerged`),
-`OWNER-INBOX.md` (the autopause reason and the settle sentence) and
-`SCRIPTING.md` (fpy).
+On screen: `workflow.post_merge_gate` and `keenable_search`, the read-only search keys
+of the Global view, `Ambiguous: N directories`, `Discussion draft`, `blocked` in the
+Waves pane, and `A` on a shared phase number or an archived workstream file. Docs:
+README, `CONFIGURATION.md`, `ARCHITECTURE.md`, `GETTING-STARTED.md`, `OWNER-INBOX.md`.
 
-### No gsdmm surface (I-fpz-5)
+### No gsdmm surface (I-t22-7)
 
-Reasons by group; each number is named in this section so the next sync can see
-it was read, not skipped. INFERRED from the commit subjects and `git show
---stat`.
+The rest of the range, from each commit's changed paths.
 
-- **ADR-4908 and #6898 ProjectContext refactors and ratchets** (#6930 3e11483dd,
-  #6931, #6932 3cba8526b, #6933 461f6c01e, #6934, #6935 with d5f5d140d, #6936
-  231ccad85, #6937, #6897 7a0e537bc, #6898, #6045 1409c9ea5, #6047 693674323):
-  internal API reshaping of the library; the CLI surface manifest has no diff.
-- **The secret-read guard and shell-reading fixes** (#5267, #5523, #6242, #6282,
-  #6419, #6445, #6560, #6565, #6584, #6749, #6818, #6899, #6946, #6982): hook
-  and guard code that reads shell commands; no config key or file format.
-  #6748 (inert defaults on different lines) and #6602 (a warning when an
-  automated check pipes into `tail`, `head` or `grep`) are lint and planner
-  checks of the same kind.
-- **Windows, WSL, Kimi and Windsurf installer fixes** (#5888 WSL win32 probe,
-  #6522 Kimi uninstall, #6524 Windsurf `hooks.json`, #6953 `acquireLock`
-  waiting out `EPERM`, #5807 and #7102 test-chunk splits for Windows runs): the
-  installer's `<config home>/gsd-core/VERSION` path has no diff.
-- **CI-timeout budget and test-seam changes** (#4036 history updates, #4223,
-  #6958, #7122, #7148, #7155, #7158, #7167, #7170, #7174 ADR-7174 with PRs #7175
-  and #7180, #7179, #7184, #5427, #6939 changeset-fragment lint, #7047, #7048
-  `glob` / `minimatch` override, #7023 and #6963 dependency bumps): upstream's
-  own test and release plumbing.
-- **WebRouter MCP wiring beyond the config key** (#7005): the key is modelled in
-  area 2; the research-provider wiring is upstream's.
-- **Review-lane and antigravity** (#5491 87aca7034, #6482, #6488, #6474, #6235,
-  #6237, #6713): reviewer-lane behavior of `/gsd-code-review` and `/gsd-review`;
-  `review-lane plan` output is pinned by the round trip and unchanged.
-- **TDD gate fixes** (#5181, #6641, #6700, #6701): the RED-commit and citation
-  gates of the executor workflows.
-- **Planner, verify and summary tooling** (#6230 verify-work reads the commit
-  claim from the indented `actuals` field, #6233, #6236 and #7024 verify-summary
-  probes, #6256, #6409 planner stall watch, #6511 post-merge gate, #6542, #6278,
-  #6689 `applySurface`, #6692 classifier output file, #6698 and #4944
-  `requirements.ready-ids`, #6708 and #6709 roadmapper counts and numbering,
-  #6712, #6912, #6925, #6940 `extractLinks`, #6961 plan-structure, #7039 the
-  skills table, #6146 `gsd_read_state` confinement, #5506 retained `--auto`
-  backups, #6173 the ship-note commit): workflow and CLI internals. The two
-  verb pins that name a path this repository could send (`--pick`, `review-lane
-  plan`) are in area 5.
-- **`/gsd-autopause` and `pause-work --request-now` / `--keep-session`**: no
-  emitter here; the pending-record decision is fpy's (area 6).
-- **`/gsd-phase --insert --sibling`**: no emitter; the readers are fpy's #5583
-  and #6506 pins (area 3).
-- **#6390 not shipped**: `uat.record-result` is not in the v1.25.0 manifest, so
-  settle keeps the LLM route (Next-sync item 12).
-- **The release chores**: `chore: promote CHANGELOG for v1.25.0`, `chore: bump
-  version to 1.25.0 for release` and the two `sync next package version`
-  commits carry no number.
+- **The secret-read guard hook**: #7444, #5518, #6132, #7173, #6650, #6116, #6147,
+  #6138, #5779, #5945, #6142, and the tests #7257, #5512, #6202.
+- **The installer and other runtimes** (no change to where `VERSION` lies): #6052, #7472,
+  #7329, #7312, #6648, #6906, #6747, #7019, #6979, #6523, #5037, #5948, #5950, #5315,
+  #6331.
+- **Hooks beside this app's own**: #6810, #6816, #7081.
+- **Shipped prose, checkers and generated instruction files**: #7473, #7219, #7107,
+  #7129, #6884, #7113, #6995, #5178, #6693, #7151, #7150 (two commits).
+- **`state` arguments this app does not send**: #7011, #7116.
+- **Lint, CI and test plumbing**: #4036 (eight history updates), #5279, #7486, #7307,
+  #7264, #5798, #6951, #6991, #7248, #7149, #7298, #7156, #7069, #5182, #7299, #7287,
+  #7259, #6059, #7231, #7224, #7217, #7216.
+- **Documentation and registries**: #7503, #7482, #7373, #7140, #7433, #7440, #7431,
+  #6981, #6957, #7214, #7101.
+- **Three release commits** (812198098, c155d2a20, 81daea9ee: version bumps and the
+  CHANGELOG) carry no number.
 
 ### Decisions (INFERRED, none made by a human)
 
-- **I-fpz-1.** Only the keyword fallback needs #6176; the status key is
-  anchored on the whole key like upstream's exact tokens and anchored pattern, so
-  prose around it, phase-level completion and bare `done` stay on `/gsd-progress`.
-  fpy added no status-key helper, so `queue_md.rs` carries a private one.
-- **I-fpz-2.** `router::decide` is unchanged; it agreed with `init.manager` on all
-  five new fixtures, including the halted plan (declared as the `verify` gate).
-- **I-fpz-3.** The settle instruction gains the notice sentence (above); the
-  stop clause gives up its two example commands to keep the full view inside 80x30.
-  Reversible; unproven with a model until Phase 39's UAT.
-- **I-fpz-4.** No gsd-tools-backed test needed a fix except the #6684 pin.
-- **I-fpz-5.** The `No gsdmm surface` classification above.
-- **I-fpz-6.** Next-sync items 12 and 13 are added as re-checks; item 11's
-  re-check stays open (see there).
+- **I-t22-1.** Only the keyword fallback needs #7130, matched on the whole status. No
+  verify command is offered for a phase that has not run.
+- **I-t22-2.** The rule table is unchanged. An ambiguous number is discussed, as
+  `init.manager` recommends, not parked.
+- **I-t22-3.** Acknowledge sends the directory name only where the number is shared.
+  Yes is refused when the value differs from the one the popup showed.
+- **I-t22-4.** The settle pins and code are unchanged.
+- **I-t22-5.** The audit table above; no invocation or command needed a fix.
+- **I-t22-6.** No gsd-tools-backed test needed a changed assertion for 1.26.0.
+- **I-t22-7.** No change of the range was left between the two sibling tasks except the
+  draft gate and the workstream label.
+- **I-t22-8.** An undecided discussion parks the driver, also where `init.manager` would
+  discuss: the draft waits for a person's decision.
+- **I-t22-9.** An archived label may hold one slash, after the group's own workstream.
+- **261226-t20:** I-t20-1 (`post_merge_gate` is an enum of two values), I-t20-2
+  (`keenable_search` is a secret slot; first-segment rule), I-t20-3 (baseline and record
+  move together), I-t20-4 to I-t20-6 and I-t20-12 (above), I-t20-7 (the child gets the
+  loaded file's home as `GSD_HOME`), I-t20-8 (the budget stays 3 s although gsd-core
+  waits up to 30 s for its lock), I-t20-9 (`context_profile` keeps its row and shows
+  gsd-core's refusal), I-t20-10 (the no-surface list of block 2), I-t20-11 (values with a
+  leading dash stay refused).
+- **261226-t21:** I-t21-1 and I-t21-2 (ambiguous live and archived directories), I-t21-3
+  (`blocked` in the Waves pane), I-t21-4 (one leading-keyword rule), I-t21-5 and I-t21-6
+  (Progress sections and phase counting), I-t21-7 (no percentage), I-t21-8 (carried
+  findings), I-t21-9 (quick task names), I-t21-10 (an unknown ledger word counts as
+  open), I-t21-11 (where the notices are drawn), I-t21-12 (links of a CONTEXT document),
+  I-t21-13 (`**Resolved:** v1.2` is no closure heading).
 
 ---
 
@@ -501,27 +431,29 @@ classification and masking live in `src/state_reader/config_secrets.rs`; every
 `ConfigEntry.value` for a secret-classified path is built from its helpers, so
 no render, prompt prefill, status message or log line can reach the raw value.
 
-**The explicit list — 8 keys, and upstream disagrees with itself.**
+**The explicit list — 9 keys**, all search-provider slots: `brave_search`,
+`firecrawl`, `exa_search`, `tavily_search`, `ref_search`, `perplexity`, `jina`,
+`serply_search`, `keenable_search`. Since v1.26.0 (b8dc07b14, #7417 / PR #7480)
+gsd-core's code (`SECRET_CONFIG_KEYS` in `src/secrets.cts`) and its docs (the
+"Search API keys" table of CONFIGURATION.md, every row "Masked in display")
+name the same nine; before, the code listed three. This build masked the
+documented ones all along.
 
-| Source at `ec81d0d` | Keys |
-|---|---|
-| Code: `src/secrets.cts` `SECRET_CONFIG_KEYS` | `brave_search`, `firecrawl`, `exa_search` (3) |
-| Docs: CONFIGURATION.md "Search API keys" table, each "Masked in display" | the 3 above plus `tavily_search`, `ref_search`, `perplexity`, `jina` (7) |
-| Docs at v1.24.0: the same table holds eight rows, seven "Masked in display" | the 7 above plus `serply_search`, whose row carries no masking claim |
+A path is secret by its **first segment**, the rule of gsd-core's `isSecretKey`:
+key fields are top-level only and a value held inside one is the key too, so
+`keenable_search.value` and `jina.0` are masked and `agent_skills.jina` is not.
 
-This build honours the documented promise: all seven are secret here
-(INFERRED I-3), and `serply_search` (gsd-core v1.24.0, #4942) is the eighth
-(INFERRED I-mh5-2, quick task 261130-mh5): an API-key slot of that table with no
-masking claim upstream and no heuristic marker in its name, so leaving it
-pass-through would draw a stored key in clear. Each is typed `string | boolean | null`: a string is the API
-key; `true`/`false` override auto-detection from `<X>_API_KEY` or
-`~/.gsd/<x>_api_key`. Before 260926-jnf, `brave_search`/`firecrawl`/`exa_search`
-were typed `Option<bool>`, so a project that stored its key the documented way
-failed to parse as a whole (and the serde error quoted the key into the log).
-All seven now share one untagged `ApiKeySetting { Flag(bool), Key(String) }`
-with a hand-written `Debug` that prints `Key(<redacted>)`.
+Each slot is typed `string | boolean | null`: a string is the API key;
+`true`/`false` override auto-detection from `<X>_API_KEY` or
+`$GSD_HOME/.gsd/<x>_api_key`. All nine share one untagged
+`ApiKeySetting { Flag(bool), Key(String) }` with a hand-written `Debug` that
+prints `Key(<redacted>)`, so a stored key neither fails the parse nor reaches the
+log.
 
-Re-diffed at v1.25.0 (261212-fpx): `src/secrets.cts` and the "Search API keys" table are unchanged, the heuristic matches the same 6 upstream cells (all exempt), and none of the ten new keys holds a secret; `webrouter_search` is a keyless provider toggle and the `autopause.*_command` strings are commands, shown in full (I-fpx-2, I-fpx-4).
+Re-diffed at v1.26.0: `SECRET_CONFIG_KEYS` grew from 3 to 9 keys, `config-set`
+masks all nine in its output, the "Search API keys" table gained `keenable_search`
+and marks `serply_search` as masked, and the heuristic matches the same 6 upstream
+cells (all exempt). `workflow.post_merge_gate` holds no secret.
 
 **The name heuristic** covers keys this build does not model — pass-through
 rows and members nested inside read-only JSON values. A full dotted path is
@@ -576,25 +508,25 @@ in another value, is displayed like any other value (T-jnf-07, accepted).
 
 ## Modelled
 
-Every key `build_defaults_entries` pushes a row for, in display order. **173
+Every key `build_defaults_entries` pushes a row for, in display order. **175
 rows**: **51** carry a `since` measured at the 1.14.0 re-sync (260916-vqw
 measured 57; six were retired at 261012-jqb), **2** carry `v1.15.0` (added by
 260926-gtk, measured against the v1.15.0 tag at 261012-jqb), **7** carry a
 `since` measured when quick task 260926-jnf promoted them, **2** carry
 `v1.16.0` (261012-jqb), **1** carries `v1.6.0`, measured at 261019-guw, **1**
 carries `v1.19.0` (261027-184), **2** carry `v1.10.0`, measured when quick task
-261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), **10** carry `v1.25.0` (261212-fpx), **6** carry `v1.01.0`, measured when quick task 261201-89l promoted them, **13** carry a `since` measured when quick task 261201-89m promoted them, and the **72** without one predate this record
+261103-f5i promoted them, **1** carries `v1.21.0` (261113-fi0), **1** carries `v1.22.0` (261119-ikn), **2** carry `v1.23.0` (261124-fox), **2** carry `v1.24.0` (261130-mh5), **10** carry `v1.25.0` (261212-fpx), **2** carry `v1.26.0` (261226-t20), **6** carry `v1.01.0`, measured when quick task 261201-89l promoted them, **13** carry a `since` measured when quick task 261201-89m promoted them, and the **72** without one predate this record
 and were not retro-measured.
 
-`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 173
+`DEFAULTS_OPTION_COUNT` in `src/ui/screens/detail.rs` pins this count at 175
 (132 -> 139 at 260926-jnf, 139 -> 135 at 261012-jqb, 135 -> 136 at 261027-184,
-136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5, 144 -> 150 at 261201-89l, 150 -> 163 at 261201-89m, 163 -> 173 at 261212-fpx),
+136 -> 138 at 261103-f5i, 138 -> 139 at 261113-fi0, 139 -> 140 at 261119-ikn, 140 -> 142 at 261124-fox, 142 -> 144 at 261130-mh5, 144 -> 150 at 261201-89l, 150 -> 163 at 261201-89m, 163 -> 173 at 261212-fpx, 173 -> 175 at 261226-t20),
 `RESYNCED_KEYS` / `RESYNCED_KEYS_1_15_0` / `RESYNCED_KEYS_1_16_0` /
 `RESYNCED_KEYS_1_19_0` / `PROMOTED_PLANNER_KEYS_1_20_0` /
 `PROMOTED_PARALLELIZATION_KEYS` / `RESYNCED_KEYS_1_21_0` /
 `RESYNCED_KEYS_1_22_0` / `RESYNCED_KEYS_1_23_0` /
-`RESYNCED_KEYS_1_24_0` / `RESYNCED_KEYS_1_25_0` / `PROMOTED_TOP_LEVEL_KEYS` /
-`PROMOTED_SMALL_BLOCK_KEYS` pin the thirteen key lists,
+`RESYNCED_KEYS_1_24_0` / `RESYNCED_KEYS_1_25_0` / `RESYNCED_KEYS_1_26_0` /
+`PROMOTED_TOP_LEVEL_KEYS` / `PROMOTED_SMALL_BLOCK_KEYS` pin the fourteen key lists,
 `REMOVED_KEYS_1_16_0` pins the six retired ones, and three coverage assertions
 refuse a row with no `ConfigHelp`.
 
@@ -654,6 +586,7 @@ refuse a row with no `ConfigHelp`.
 | `workflow.windows_enforce` | |
 | `workflow.mvp_mode` | |
 | `workflow.test_gate_timeout` | |
+| `workflow.post_merge_gate` | v1.26.0 |
 | `workflow.code_review_command` | |
 | `workflow.security_asvs_level` | |
 | `workflow.security_block_on` | |
@@ -680,6 +613,8 @@ gsd-core v1.22.0 registered `workflow.cross_runtime_execution` (#6302) as an opt
 gsd-core v1.23.0 registers `workflow.deep_verify` and `workflow.deep_verify_all_phases` through the deep-verify capability (`capabilities/deep-verify/capability.json`, #3858), both default `false`; the second has no effect without the first (261124-fox).
 
 gsd-core v1.24.0 registers `workflow.advisor_prefilter` through the advisor-prefilter capability (`capabilities/advisor-prefilter/capability.json`, #4795), default `false`, consulted at `verify:post` and `ship:pre`; each consult sends the session transcript to the advisor model (261130-mh5).
+
+gsd-core v1.26.0 adds `workflow.post_merge_gate` (#5822), an enum with the default `always`: `on_merge` skips the build and test gate after a wave when `workflow.use_worktrees` reads `false` and the wave merged nothing. `config-set` refuses any other value.
 
 ### Docs & Output
 
@@ -712,6 +647,7 @@ gsd-core v1.24.0 registers `workflow.advisor_prefilter` through the advisor-pref
 | `perplexity` | v1.4.0 |
 | `jina` | v1.4.0 |
 | `serply_search` | v1.24.0 |
+| `keenable_search` | v1.26.0 |
 | `webrouter_search` | v1.25.0 |
 
 ### Model & Pipeline
@@ -744,6 +680,25 @@ gsd-core v1.24.0 registers `workflow.advisor_prefilter` through the advisor-pref
 | `git.allow_default_branch_commits` | v1.13.0 |
 | `git.protected_branches` | v1.12.0 |
 
+**Global saves go through `gsd-tools config-save-defaults` (since v1.26.0,
+aa6e745ab, #5681 / PR #6127).** An edit in the Global view is one call with a JSON
+patch of only what changed (`config_set::plan_save_defaults`); this build does not
+write `$GSD_HOME/.gsd/defaults.json` itself. gsd-core merges the patch, keeps the JSON
+type of a value, removes a key for `null` together with a section that becomes empty,
+and leaves every other key alone, unmodelled ones included. It keeps one spelling of a
+twin: saving `commit_docs` removes a stored `planning.commit_docs`. What it does not take:
+
+- The nine search-provider keys: dropped and listed in `skipped`, with exit 0. So their
+  rows are read-only in the Global view, and the planner refuses every secret path.
+- `context_profile` and flat `sub_repos` (`Unknown config key`, from `config-set` too),
+  and dotted keys.
+- `agent_skills` and `autopause` as a whole; `agent_skills.<type>` works one by one.
+- `review.reviewer_instances` and one whole instance: only the fields `cli`, `model` and
+  `agent` of an instance can be removed, and an instance goes with its last field.
+
+`tests/config_set_roundtrip.rs` pins the merge, the skipped set and these refusals
+against the installed oracle.
+
 **`parallelization` (quick task 261201-89l).** One JSON path in two shapes: a
 boolean, or an object whose `enabled` holds it (`src/config-loader.cts:229-230`,
 the `CONFIG_KEY_ALIASES` entry at `:253`). The loader resolves it at `:1217-1222`:
@@ -764,7 +719,7 @@ both be present in one file, so this build treats them as one setting.
   carry no built-in default, and they are saved inside the object. Setting one on
   a boolean `b` makes `{"enabled": b, "<member>": v}`; clearing one removes only
   that member. The two integer rows cycle 1 to 10 and wrap to 1 (I-89l-2).
-- Every save that changes the key is one `config-set parallelization <true |
+- Every project save that changes the key is one `config-set parallelization <true |
   false | the whole object as compact JSON | null>` (I-89l-3,
   `config_set::ATOMIC_KEYS`). `config-set` refuses every `parallelization.<member>`
   path with `Unknown config key` (`assertKnownConfigKey`, `src/config.cts:184-190`),
@@ -774,11 +729,15 @@ both be present in one file, so this build treats them as one setting.
   "plan_level":false}` leaves `"parallelization": false`. It has no value check
   either, so a number, a string or `{"enabled":"yes"}` is stored as given.
   `tests/config_set_roundtrip.rs` pins both facts against the installed oracle.
+- A global save names only the changed member in its `config-save-defaults` patch:
+  gsd-core merges it into a stored object, turns a stored boolean `b` into
+  `{"enabled": b, "<member>": v}`, sets only `enabled` when a boolean meets an object,
+  and takes `null` for a member and for the whole key.
 - A value that is neither a boolean nor an object this build can read is
   `Malformed` (I-89l-4): a number, a string, an array, or an object whose known
   member has the wrong type. All seven rows are read-only, the `parallelization`
   row carries a static malformed flag, `x` on it removes the whole value (the
-  one repair path), and a save writes the value back verbatim.
+  one repair path), and a save of another key leaves it alone.
 - Until this item the field was a plain `Option<bool>`, so a file carrying the
   object form made the whole `config.json` (project or `$GSD_HOME/.gsd/defaults.json`)
   fail to parse: the tab drew no rows and could not save. The sync record's
@@ -791,8 +750,10 @@ both be present in one file, so this build treats them as one setting.
   under a project boolean or malformed value, which replaces the global object
   whole (a project `null` does the same since quick task 261201-aoy: the loader
   then uses the built-in `true`). The six rows join `GLOBAL_LAYER_ROWS` (20 -> 26). A malformed global value
-  contributes nothing (I-89l-9, accepted: the loader would pass a mistyped
-  `enabled` through unvalidated). `NULL_BARRIER_SECTIONS` is unchanged
+  contributes nothing. gsd-core v1.26.0 agrees for a value that is neither a
+  boolean nor an object (`isUnreadGlobalDefault`); only an object with a mistyped
+  `enabled` still differs, which the loader passes through unvalidated (I-89l-9,
+  accepted). `NULL_BARRIER_SECTIONS` is unchanged
   (`CONTEXT.md:416`: the flat spelling is a legitimate boolean, I-89l-6).
 - `since` is `v1.01.0` for all six, measured by step 5 (all six first appear in
   d20fa8a9f, #1089; I-89l-7). `PROMOTED_PARALLELIZATION_KEYS` pins them as a
@@ -1028,7 +989,7 @@ Then, in priority order. An item keeps its number, because ROADMAP.md and
 REQUIREMENTS.md cite it; the missing numbers are finished and in the archive.
 
 **1.** **Re-measure the baseline trio** with step 1 against the next release tag
-(`REF=v1.26.0`, `PREV=v1.25.0`). If `GSD_CORE_SYNCED_COMMIT` already
+(`REF=v1.27.0`, `PREV=v1.26.0`). If `GSD_CORE_SYNCED_COMMIT` already
 matches the new REF, there is nothing else to do. If the target is an
 untagged tree past the last npm release, see "When the three disagree"
 above. After moving the oracle pin, re-run
@@ -1045,37 +1006,26 @@ then promote it.
 **Re-run `cargo test --test config_set_roundtrip`** against the new oracle
 (quick task 261116-kft). If `parseConfigArgValue`, `DECIMAL_LITERAL`, the
 `project_code` exception or `GLOBAL_FLAGS` changed, update the replica in
-`src/state_reader/config_set.rs`. Check whether gsd-core now has a writer
-for `defaults.json`; if so, route the Global scope through it and retire
-`config_write.rs`.
-**Done for v1.25.0 (quick tasks 261212-fpx and 261212-fpz).**
-- The baseline trio moved to `1.25.0` / `v1.25.0` / `1.25.0` at 261212-fpx
-  (`e7970c24`); the oracle pin was certified in a throwaway `HOME` and the
-  `pre-tag-check.sh --container` run is left to the release.
-- The secret re-diff: `src/secrets.cts` has no diff and the heuristic still
-  matches the same six cells, none of the ten new keys.
-- `cargo test --test config_set_roundtrip` passes against 1.25.0 (7 tests, no
-  `SKIP`); `parseConfigArgValue`, `DECIMAL_LITERAL`, the `project_code`
-  exception and `GLOBAL_FLAGS` have no diff, so the replica in
-  `src/state_reader/config_set.rs` stays.
-- The `defaults.json` writer check: there is none at v1.25.0. `src/config.cts`
-  writes it only through `defaultsRewrite` in new-project's plan (`:353`,
-  present at v1.24.0 too, `:347`), and `/gsd-autopause` only arms, reports and
-  lists; `config_write.rs` stays.
-- `context` stays pass-through: still contradictory, `docs/CONFIGURATION.md:204`
-  documents a free string ("Custom context string injected into every agent
-  prompt") while `src/config.cts:1197-1198` enforces the enum `dev`, `research`
-  and `review`. Decide it once the two agree.
-- Left to release: `./scripts/pre-tag-check.sh --container vX.Y.Z` certifies
-  the 1.25.0 oracle pin.
+`src/state_reader/config_set.rs`.
+**Re-check the Global writer:** `config-save-defaults` still skips exactly the nine
+search keys and refuses the same patches (`tests/config_set_roundtrip.rs`).
+**Done for v1.26.0 (quick tasks 261226-t20 and 261226-t22).** The trio moved to
+`1.26.0` / `v1.26.0` / `1.26.0` (`ef02a012`). `src/secrets.cts` went from three to
+nine keys and is matched by the first path segment. The `config-set` replica stays.
+gsd-core has a writer for `defaults.json` now, so `config_write.rs` is retired and
+that question is closed. `context` stays pass-through: `docs/CONFIGURATION.md:218`
+still documents a free string, `src/config.cts:1752-1753` still enforces `dev`,
+`research` and `review`.
+**Left to release:** `./scripts/pre-tag-check.sh --container vX.Y.Z` certifies the
+1.26.0 oracle pin.
 
 **5.** **Retro-measure `since` for the 72 rows that have none**, using step 5's
 command, if a reader ever needs the full history rather than the delta.
-Still open: v1.25.0 does not resolve it (the ten new rows carry a measured
+Still open: v1.26.0 does not resolve it (the two new rows carry a measured
 `since`).
 
 **6.** **Consider the label rename** described under "Known inconsistency" — as its
-own change, never folded into a sync. Still open: v1.25.0 does not resolve
+own change, never folded into a sync. Still open: v1.26.0 does not resolve
 it.
 
 **11.** **Per-session handoffs on the dashboard (deferred at 261130-mh5).**
@@ -1083,30 +1033,19 @@ The finished part is in the archive.
 **What remains.** A future sync re-checks whether `/gsd-resume-work` gains an
 argument that resumes another session's session or claimed handoff; until then
 the rows keep the reason. **Owner:** the next sync, as a re-check only.
-**Re-checked at v1.25.0 (quick task 261212-fpz):** `/gsd-resume-work` and
-`resume-project.md` have no argument change (only the #6046 launcher line).
-The new autopause SessionStart(clear) hook (`hooks/gsd-resume-hook.js`,
-ADR-7025) resumes only the paused ROLE's `latest` slot, for the one host
-process that has a fresh `pending.<host_pid>.json` written by its own Stop
-hook, and only with `autopause.enabled` on (default off): it claims
-`HANDOFF.latest.<role>.json` to `HANDOFF.claimed.<role>.<session>.json` and
-consumes it through `state session-resume --handoff <claimed> --session <own>
---role-id <role>`. With nothing addressed to its process it prints one line
-naming the unclaimed (latest, session, legacy) handoffs and reads none of them.
-So no resume path reaches another session's session or claimed handoff from a
-session this app starts, and the rows keep their reasons (`only the pausing
-session resumes it`, `claimed by another session`); the one new in-flight state
-is the pending record, shown as `autopause resume in flight` (261212-fpy).
-Kept open as a re-check for the next sync, because the hook is new surface.
+**Re-checked at v1.26.0 (quick task 261226-t22):** no argument change.
+`hooks/gsd-resume-hook.js` changed only for #7314, and `src/session-store.cts` has no
+diff, so no path reaches another session's session or claimed handoff. The rows keep
+their reasons. The v1.25.0 re-check, which describes the hook, is in the archive.
 
 **12.** **`uat.record-result` (#6390), a re-check only.** **Owner:** the next sync.
 Check whether gsd-core ships it (its manifest, `docs/CLI-SURFACE-MANIFEST.json`).
-It is not in v1.25.0, so settle keeps launching a verify-work session with a
+It is not in v1.26.0 (307 declared verbs), so settle keeps launching a verify-work session with a
 plain-language instruction (39 D-07). If it ships, settle moves to it and
 gsd-core's own recorder replaces the LLM route.
 
 **13.** **The #6684 notice sentence (I-fpz-3), a re-check only.** **Owner:** Phase 39
-UAT. Exercise one settle launch under gsd-core 1.25.0 and check that the
+UAT. Exercise one settle launch under gsd-core 1.26.0 and check that the
 launched agent still applies the instruction after verify-work prints `Extra
 text after the phase argument was ignored.`, i.e. that
 `owner_settle::PARSE_NOTICE_SENTENCE` keeps launched agents applying it. If

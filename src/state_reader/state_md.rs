@@ -271,7 +271,8 @@ pub fn is_milestone_terminal(status: &str) -> bool {
 
 /// ADR-2207: true when `status` is the intermediate `All phases complete`
 /// state — every phase is done but the milestone has NOT been terminated
-/// (the project awaits `/gsd:complete-milestone`). Case-insensitive.
+/// (the project awaits its audit, `/gsd-audit-milestone`, then
+/// `/gsd-complete-milestone`). Case-insensitive.
 pub fn is_all_phases_complete(status: &str) -> bool {
     status.to_lowercase().contains("all phases complete")
 }

@@ -10,9 +10,10 @@
 //! **The signal is path-level (I-1).** A plan is unmerged when a linked
 //! worktree's `.planning/phases/*/` holds its `*-SUMMARY.md` and main's
 //! `.planning/phases/*/` and `.planning/milestones/*-phases/*/` do not. A quick
-//! task is unmerged when a worktree's `.planning/quick/<id>-*/` holds a
-//! `*-SUMMARY.md` and no main quick dir with that id does (I-5), neither in
-//! `.planning/quick/` nor in the archive `.planning/milestones/*-quick/`. Commit
+//! task is unmerged when a worktree's `.planning/quick/<id>-<slug>/` holds a
+//! `*-SUMMARY.md` and main's dir of the same name does not (I-5), neither in
+//! `.planning/quick/` nor in the archive `.planning/milestones/*-quick/`. The whole
+//! name is compared, because two sessions can draw the same id (gsd-core #6530). Commit
 //! ancestry is never consulted: a squash- or rebase-merged branch stays
 //! "ahead" of main forever, while a SUMMARY that reached main — however it got
 //! there — clears the item.
@@ -23,7 +24,7 @@
 //! **Known limits (I-6).** A SUMMARY main deleted outright (rather than
 //! archiving it) still flags in a stale worktree, and a renumbered phase whose
 //! key collides with an archived one reads as merged, unless the directories
-//! name their milestones.
+//! name their milestones. A quick dir renamed on main reads as unmerged.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -42,7 +43,8 @@ pub const LABEL_UNMERGED: &str = "unmerged";
 /// ([`UnmergedState::InProgress`], I-13).
 pub const LABEL_ACTIVE: &str = "active";
 
-/// What finished on a worktree: a plan, or a quick task by its `YYMMDD-xxx` id.
+/// What finished on a worktree: a plan, or a quick task by the name of its directory,
+/// `YYMMDD-xxx-<slug>`. That name comes from the project and no surface draws it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UnmergedKey {
     Plan(PlanRef),
@@ -129,20 +131,17 @@ fn bracket_summary_plan(name: &str, key: &str) -> Option<PlanRef> {
     })
 }
 
-/// The `YYMMDD-xxx` id a quick dir name starts with: six digits, a dash, three
-/// `[a-z0-9]`, then the end or a dash (I-5). Anything else is not a quick id.
-fn quick_id(dir_name: &str) -> Option<&str> {
+/// Whether a quick dir name starts with a `YYMMDD-xxx` id: six digits, a dash, three
+/// `[a-z0-9]`, then the end or a dash (I-5).
+fn is_quick_dir(dir_name: &str) -> bool {
     let b = dir_name.as_bytes();
-    if b.len() < 10 {
-        return None;
-    }
-    let ok = b[..6].iter().all(u8::is_ascii_digit)
+    b.len() >= 10
+        && b[..6].iter().all(u8::is_ascii_digit)
         && b[6] == b'-'
         && b[7..10]
             .iter()
             .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
-        && (b.len() == 10 || b[10] == b'-');
-    ok.then(|| &dir_name[..10])
+        && (b.len() == 10 || b[10] == b'-')
 }
 
 /// Whether a quick dir holds any `*-SUMMARY.md`.
@@ -174,17 +173,17 @@ fn phase_keys(phases_root: &Path, out: &mut BTreeSet<UnmergedKey>, identity: &Id
     }
 }
 
-/// The ids of the quick tasks in `quick_root/<id>-*/` that hold a SUMMARY.
+/// The quick tasks in `quick_root/<id>-<slug>/` that hold a SUMMARY.
 fn quick_keys(quick_root: &Path, out: &mut BTreeSet<UnmergedKey>) {
     for (name, dir) in subdirs(quick_root) {
-        if let Some(id) = quick_id(&name).filter(|_| holds_summary(&dir)) {
-            out.insert(UnmergedKey::Quick(id.to_string()));
+        if is_quick_dir(&name) && holds_summary(&dir) {
+            out.insert(UnmergedKey::Quick(name));
         }
     }
 }
 
 /// Main's done keys: plan SUMMARYs under `phases/*/` and
-/// `milestones/*-phases/*/`, and quick ids whose dir under `quick/` or
+/// `milestones/*-phases/*/`, and the quick tasks whose dir under `quick/` or
 /// `milestones/*-quick/`, where gsd-core archives them, holds a SUMMARY (I-1, I-5,
 /// I-6).
 pub fn main_done_keys(main_planning: &Path) -> BTreeSet<UnmergedKey> {
@@ -210,7 +209,7 @@ pub fn main_done_keys_with(
 }
 
 /// A worktree's done keys that `main` does not hold, sorted and distinct.
-/// Only `phases/*/` and `quick/*/` are read; a quick dir whose id main already
+/// Only `phases/*/` and `quick/*/` are read; a quick dir that main already
 /// holds is skipped without listing it (I-5's cost prune).
 pub fn worktree_done_keys(wt_planning: &Path, main: &BTreeSet<UnmergedKey>) -> Vec<UnmergedKey> {
     worktree_done_keys_with(wt_planning, main, &IdentityContext::default())
@@ -225,14 +224,11 @@ pub fn worktree_done_keys_with(
     let mut keys = BTreeSet::new();
     phase_keys(&wt_planning.join("phases"), &mut keys, identity);
     for (name, dir) in subdirs(&wt_planning.join("quick")) {
-        let Some(id) = quick_id(&name) else {
-            continue;
-        };
-        let key = UnmergedKey::Quick(id.to_string());
-        if main.contains(&key) || keys.contains(&key) {
+        if !is_quick_dir(&name) {
             continue;
         }
-        if holds_summary(&dir) {
+        let key = UnmergedKey::Quick(name);
+        if !main.contains(&key) && holds_summary(&dir) {
             keys.insert(key);
         }
     }
@@ -425,13 +421,13 @@ mod tests {
     }
 
     #[test]
-    fn quick_ids_are_validated() {
-        assert_eq!(quick_id("260929-abc-slug"), Some("260929-abc"));
-        assert_eq!(quick_id("260929-a0c"), Some("260929-a0c"));
-        assert_eq!(quick_id("2609-abc"), None);
-        assert_eq!(quick_id("260929-ABC"), None);
-        assert_eq!(quick_id("260929-abcd"), None);
-        assert_eq!(quick_id("../../etc"), None);
+    fn quick_dir_names_are_validated() {
+        for name in ["260929-abc-slug", "260929-a0c"] {
+            assert!(is_quick_dir(name), "{name}");
+        }
+        for name in ["2609-abc", "260929-ABC", "260929-abcd", "../../etc"] {
+            assert!(!is_quick_dir(name), "{name}");
+        }
     }
 
     #[test]
@@ -603,6 +599,8 @@ mod tests {
         touch("wt/phases/04-y/04-03-SUMMARY.md");
         touch("wt/quick/260929-abc-a/260929-abc-SUMMARY.md");
         touch("wt/quick/260929-def-b/260929-def-SUMMARY.md");
+        // Another task that drew the id of one main has done.
+        touch("wt/quick/260929-abc-other/260929-abc-SUMMARY.md");
         touch("wt/quick/260901-aaa-x/260901-aaa-SUMMARY.md");
         touch("wt/quick/260901-bbb-y/260901-bbb-SUMMARY.md");
         touch("wt/quick-batches/260929-ghi/260929-ghi-SUMMARY.md");
@@ -611,15 +609,16 @@ mod tests {
         assert!(main.contains(&UnmergedKey::Plan(PlanRef::from_id("13-01").unwrap())));
         assert!(main.contains(&UnmergedKey::Plan(PlanRef::from_id("04-03").unwrap())));
         assert!(!main.contains(&UnmergedKey::Plan(PlanRef::from_id("05-01").unwrap())));
-        assert!(main.contains(&UnmergedKey::Quick("260929-abc".into())));
-        assert!(!main.contains(&UnmergedKey::Quick("260929-def".into())));
+        assert!(main.contains(&UnmergedKey::Quick("260929-abc-a".into())));
+        assert!(!main.contains(&UnmergedKey::Quick("260929-def-b".into())));
 
         assert_eq!(
             worktree_done_keys(&tmp.path().join("wt"), &main),
             vec![
                 UnmergedKey::Plan(PlanRef::from_id("13-02").unwrap()),
-                UnmergedKey::Quick("260901-bbb".into()),
-                UnmergedKey::Quick("260929-def".into()),
+                UnmergedKey::Quick("260901-bbb-y".into()),
+                UnmergedKey::Quick("260929-abc-other".into()),
+                UnmergedKey::Quick("260929-def-b".into()),
             ]
         );
     }

@@ -2,7 +2,7 @@
 // Layer A of the owner-items reader against gsd-core's own `audit-uat`
 // (OWN-01, OWN-02, D-07, D-08, D-09).
 //
-// **What this file proves.** `owner_items::scan` is a port of gsd-core 1.21.0's
+// **What this file proves.** `owner_items::scan` is a port of gsd-core 1.26.0's
 // `cmdAuditUat`: which files it reads, how it parses their rows, how it categorizes
 // them. For every committed fixture under `tests/fixtures/owner/` this test runs the
 // real oracle and our reader over a copy of the same tree and requires the sorted
@@ -227,10 +227,16 @@ fn our_tuples(files: &[AuditFile]) -> Vec<Tuple> {
     out
 }
 
-/// The fixture whose Layer A item names are compared with the oracle's as well (D-16a):
+/// The fixtures whose Layer A item names are compared with the oracle's as well (D-16a):
 /// owner-facing naming lives only in Layer B, so Layer A must still print the
-/// flattened `test: ..., expected: ..., why_human: ...` strings upstream prints.
-const NAME_CHECKED: &str = "verification-human-mapping";
+/// flattened `test: ..., expected: ..., why_human: ...` strings upstream prints. The two
+/// others hold closed and open entries side by side, where equal counts alone would not
+/// show that the same ones are open.
+const NAME_CHECKED: [&str; 3] = [
+    "verification-human-mapping",
+    "status-leading-keyword",
+    "deferred-title-and-closure",
+];
 
 /// Sorted `(file, test, name)` of the oracle's items and ours.
 fn assert_names_equal(fixture: &str, files: &[AuditFile], results: &[Value]) {
@@ -377,7 +383,7 @@ fn ours_equals_the_oracle_on_every_owner_fixture() {
                     "fixture {name}: our items differ from the oracle's\n{}",
                     diff(&ours_tuples, &their_tuples)
                 );
-                if name == NAME_CHECKED {
+                if NAME_CHECKED.contains(&name.as_str()) {
                     assert_names_equal(&name, &files, &results);
                 }
                 let our_gaps = files

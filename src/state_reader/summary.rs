@@ -348,6 +348,28 @@ mod tests {
         assert!(!summary.state_md_unreadable);
     }
 
+    /// A roadmap that lists its phases in a table without a Progress section says nothing
+    /// about progress: the counts GSD wrote into STATE.md stand (gsd-core #6785).
+    #[test]
+    fn a_roadmap_with_only_a_phase_table_keeps_the_counts_of_state_md() {
+        let dir = tempfile::tempdir().unwrap();
+        let planning = dir.path().join(".planning");
+        std::fs::create_dir_all(&planning).unwrap();
+        std::fs::write(
+            planning.join("STATE.md"),
+            "---\nstatus: planned\nprogress:\n  total_phases: 5\n  completed_phases: 2\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            planning.join("ROADMAP.md"),
+            "# Roadmap\n\n## Phases\n\n| Phase | Goal | Status |\n|---|---|---|\n| 1 | A | Complete |\n| 2 | B | Planned |\n",
+        )
+        .unwrap();
+        let state = read_documents(&planning).state;
+        assert_eq!((state.total_phases, state.completed_phases), (5, 2));
+        assert_agrees(&planning);
+    }
+
     #[test]
     fn a_summary_agrees_on_the_ttbook_and_sentriq_shapes() {
         let dir = tempfile::tempdir().unwrap();

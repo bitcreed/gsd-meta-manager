@@ -1913,7 +1913,7 @@ mod tests {
             unmerged: vec![
                 plan_item("13-01", UnmergedState::InProgress),
                 unmerged_item(
-                    UnmergedKey::Quick("260929-abc".into()),
+                    UnmergedKey::Quick("260929-abc-slug".into()),
                     "/wt/q",
                     UnmergedState::AwaitingMerge,
                 ),

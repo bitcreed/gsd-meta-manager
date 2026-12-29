@@ -244,6 +244,10 @@ enum Upstream {
     /// implicit, because an undeclared divergence is indistinguishable from a
     /// bug — and because the arm fails if the divergence ever stops being one.
     VerifyGate,
+    /// Upstream's `init.manager` emits a forward command, and the workflows that act
+    /// on it stop first: the phase has an undecided `*-CONTEXT-DRAFT.md`. This router
+    /// parks under `gate_context_draft`.
+    DraftGate,
     /// Upstream emits no action at all for the target.
     ///
     /// Asserted rather than skipped: an upstream router that emits nothing is
@@ -483,6 +487,13 @@ fn summary(root: &Path, index: &str) {
     write(
         &phase_dir(root).join(format!("01-{index}-SUMMARY.md")),
         "---\nphase: 01\nstatus: complete\n---\n\n# Summary\n",
+    );
+}
+
+fn blocked_summary(root: &Path, index: &str) {
+    write(
+        &phase_dir(root).join(format!("01-{index}-SUMMARY.md")),
+        "---\nphase: 01\nstatus: blocked\n---\n\n# Summary\n",
     );
 }
 
@@ -1111,6 +1122,123 @@ const FIXTURES: &[Fixture] = &[
             );
         },
     },
+    // gsd-core v1.26.0. Every answer below was measured on the installed oracle.
+    //
+    // #7392: a SUMMARY with `status: blocked` is no completion record, so the
+    // plan is still open and is executed again.
+    Fixture {
+        name: "v1_26_blocked_summary",
+        target: TARGET,
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            skeleton(root);
+            plan(root, "01");
+            blocked_summary(root, "01");
+        },
+    },
+    // #7392: one plan done and one blocked is a partial phase, and nothing is offered.
+    Fixture {
+        name: "v1_26_partly_blocked",
+        target: TARGET,
+        upstream: Upstream::NoAction,
+        build: |root| {
+            skeleton(root);
+            plan(root, "01");
+            plan(root, "02");
+            blocked_summary(root, "01");
+            summary(root, "02");
+        },
+    },
+    // #7130: `planned` is a status of its own; the disk still decides the route.
+    Fixture {
+        name: "v1_26_planned_status",
+        target: TARGET,
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            skeleton(root);
+            plan(root, "01");
+            write(
+                &root.join(".planning/STATE.md"),
+                "---\nstatus: planned\n---\n\n# State\n",
+            );
+        },
+    },
+    // #7252, #7253: two directories hold the number, so neither one's plan counts.
+    // `init.manager` reads `no_directory` and offers to discuss the phase.
+    Fixture {
+        name: "v1_26_ambiguous_directory",
+        target: TARGET,
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            skeleton(root);
+            plan(root, "01");
+            write(
+                &root.join(".planning/phases/01-beta/01-01-PLAN.md"),
+                "---\nphase: 01\n---\n\n# Plan\n",
+            );
+        },
+    },
+    // #6724: a finished milestone is audited before it is closed. Workflows choose
+    // that route through `milestone.next-step`; `init.manager` offers no phase action.
+    Fixture {
+        name: "v1_26_all_phases_complete",
+        target: TARGET,
+        upstream: Upstream::NoAction,
+        build: |root| {
+            skeleton(root);
+            plan(root, "01");
+            summary(root, "01");
+            verification(root, "passed");
+            write(
+                &root.join(".planning/STATE.md"),
+                "---\nstatus: completed\n---\n\n# State\n\n## Current Position\n\n\
+                 Status: All phases complete\n",
+            );
+        },
+    },
+    // #4882: a discussion set aside undecided. `init.manager` reads only the other
+    // files (discuss, plan, execute); `next.md`, `manager.md` and `autonomous.md`
+    // return to the user first.
+    Fixture {
+        name: "v1_26_draft_empty",
+        target: TARGET,
+        upstream: Upstream::DraftGate,
+        build: |root| {
+            skeleton(root);
+            write(&phase_dir(root).join("01-CONTEXT-DRAFT.md"), "# Draft\n");
+        },
+    },
+    Fixture {
+        name: "v1_26_draft_researched",
+        target: TARGET,
+        upstream: Upstream::DraftGate,
+        build: |root| {
+            skeleton(root);
+            write(&phase_dir(root).join("01-CONTEXT-DRAFT.md"), "# Draft\n");
+            write(&phase_dir(root).join("01-RESEARCH.md"), "# Research\n");
+        },
+    },
+    Fixture {
+        name: "v1_26_draft_planned",
+        target: TARGET,
+        upstream: Upstream::DraftGate,
+        build: |root| {
+            skeleton(root);
+            write(&phase_dir(root).join("01-CONTEXT-DRAFT.md"), "# Draft\n");
+            plan(root, "01");
+        },
+    },
+    // A decided CONTEXT.md beside a leftover draft: the discussion is over.
+    Fixture {
+        name: "v1_26_draft_decided",
+        target: TARGET,
+        upstream: Upstream::SameCommand,
+        build: |root| {
+            skeleton(root);
+            write(&phase_dir(root).join("01-CONTEXT-DRAFT.md"), "# Draft\n");
+            write(&phase_dir(root).join("01-CONTEXT.md"), "# Context\n");
+        },
+    },
     // A tick on a phase of the current milestone is not a verification: the
     // phase has a `gaps_found` report, so its dependents wait.
     Fixture {
@@ -1313,6 +1441,28 @@ fn the_rust_rule_table_agrees_with_gsd_s_own_router_over_a_fixture_per_state() {
                         "fixture `{}`: upstream routes to `{command}` and this router must \
                          park at the gate rather than auto-selecting it (DRIVE-05). Got \
                          {other:?}",
+                        fixture.name
+                    ),
+                }
+                diverged += 1;
+            }
+            Upstream::DraftGate => {
+                let (_, command) = upstream.unwrap_or_else(|| {
+                    panic!(
+                        "fixture `{}` declares that `init.manager` overlooks the draft, and it \
+                         emitted nothing: the declaration is stale",
+                        fixture.name
+                    )
+                });
+                match &ours {
+                    Decision::Park { reason, .. } => assert_eq!(
+                        reason.as_str(),
+                        "gate_context_draft",
+                        "fixture `{}`: upstream offers `{command}`",
+                        fixture.name
+                    ),
+                    other => panic!(
+                        "fixture `{}`: an undecided discussion must park, got {other:?}",
                         fixture.name
                     ),
                 }
@@ -1657,6 +1807,28 @@ fn every_fixture_reaches_the_state_it_is_named_for() {
                         "current_phase_null" => "planned",
                         other => {
                             panic!("v1_25 fixture shape `{other}` has no expected state mapped")
+                        }
+                    })
+            })
+            .or_else(|| {
+                fixture
+                    .name
+                    .strip_prefix("v1_26_")
+                    .map(|shape| match shape {
+                        // A blocked SUMMARY completes nothing (#7392).
+                        "blocked_summary" => "planned",
+                        "partly_blocked" => "partial",
+                        "planned_status" => "planned",
+                        // Two directories, so none (#7252).
+                        "ambiguous_directory" => "no_directory",
+                        "all_phases_complete" => "complete",
+                        // A draft is not a CONTEXT.md (#4882).
+                        "draft_empty" => "empty",
+                        "draft_researched" => "researched",
+                        "draft_planned" => "planned",
+                        "draft_decided" => "discussed",
+                        other => {
+                            panic!("v1_26 fixture shape `{other}` has no expected state mapped")
                         }
                     })
             })
