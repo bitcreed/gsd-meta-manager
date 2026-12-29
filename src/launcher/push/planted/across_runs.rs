@@ -399,6 +399,10 @@ pub(crate) struct Open {
 }
 
 impl Open {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Whether `path` or a folder above it is an open entry.
     pub(crate) fn has(&self, path: &Path) -> bool {
         self.places().any(|place| {
