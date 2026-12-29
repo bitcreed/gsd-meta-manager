@@ -231,8 +231,9 @@ const EXTRA_PROMPT_VERSION: &str = "prompt_version";
 const EXTRA_PROTECTIONS_ABSENT: &str = "protections_absent";
 const EXTRA_EGRESS_ALLOW: &str = "egress_allow";
 const EXTRA_AUTH: &str = "auth";
-/// Planted paths the push step flagged: run-cumulative, so `begin_launch` leaves it
-/// alone and the launcher writes it with [`RunStore::set_launcher_list`].
+/// What the launcher found in the checkout after a launch, compared with the state before the
+/// run's first one. So `begin_launch` leaves it alone, and the launcher writes it with
+/// [`RunStore::set_launcher_list`].
 pub const EXTRA_PLANTED: &str = "planted";
 /// The count of inference requests the run's proxy forwarded: run-cumulative, written
 /// with [`RunStore::set_launcher_key`].

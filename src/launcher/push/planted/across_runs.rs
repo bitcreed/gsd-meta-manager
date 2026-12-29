@@ -377,7 +377,8 @@ pub(crate) struct Begun {
     /// Why the project's record could not be used or written. No hook of the project is
     /// proved then.
     pub unusable: Option<String>,
-    /// Whether the run has a baseline. Without one its push runs in strict mode.
+    /// Whether the run has a baseline. Without one its findings are those of strict mode, and
+    /// its push gives the git in the checkout no transport.
     pub baseline: io::Result<()>,
 }
 

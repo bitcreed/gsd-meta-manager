@@ -31,8 +31,8 @@
 //! (`setup-token` | `host-token`), `protections_absent` (the protections the launch
 //! lacked; an empty list `[]` is a real answer, "lacked nothing", and differs from an
 //! absent key, "not recorded"), `egress_allow` (the CONNECT allowlist the launch ran
-//! with), `inference_requests` (a count) and `planted` (the planted paths the push
-//! step flagged).
+//! with), `inference_requests` (a count) and `planted` (what the planted-file check
+//! found in the checkout after a launch).
 //!
 //! # Reading is tolerant, with one exception
 //!
@@ -416,8 +416,9 @@ pub struct DriverFrontmatter {
     /// How many inference requests the run's proxy forwarded (28.1); run-cumulative.
     #[serde(default)]
     pub inference_requests: Option<u64>,
-    /// Planted paths (driver-chosen strings) the push step flagged (28.1);
-    /// run-cumulative.
+    /// What the launcher found in the checkout after the last launch, compared with the state
+    /// before the first one: a line for each finding, with driver-chosen names, shown as
+    /// `PLANTED <n>`.
     #[serde(default)]
     pub planted: Option<Vec<String>>,
     #[serde(default)]

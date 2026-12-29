@@ -485,11 +485,11 @@ ref that ends at a tag or a remote branch is refused, and so is a branch below `
 named or recorded or checked out: those are the runs' own, and they go once their work is in
 another branch. When that branch is the one your checkout has checked out, the checkout must
 be clean (a detached HEAD, a dirty tree, a file of yours, ignored or not, where the landing
-would add one, a live run, no head, no commits or a
-git-relevant planted file in the clone each refuse and change nothing). A refusal for planted
-files lists them, also those in build and dependency folders such as `target`, `node_modules`
-and `.venv`. To keep the work, delete or restore in the clone what you do not need, run
-`task list <alias>` and land again; `discard` gives the work up. When the branch is NOT
+would add one, a live run, no head, no commits or a clone that cannot be read, see "Tracked
+branches" below, each refuse and change nothing). What the planted-file check finds in the clone
+(see [DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#planted-file-guard)) is no reason to refuse: the output
+lists it, a line among the `warnings` in `run.json` names it, and nothing the landing runs in or
+against the clone starts it. When the branch is NOT
 checked out, your working tree, your index and your checked-out branch are never touched and
 a dirty tree is no obstacle: a
 fast-forward is `git update-ref refs/heads/<branch> <new> <old>` with the expected old
@@ -534,17 +534,18 @@ three ways it lands, recorded as `how` in `run.json` and shown by `task status`:
   `<run-dir>/land/<n>/`, and its spend is added to the run's `spend_usd`. A conflicted
   landing needs the sandbox: the resolver never runs unsandboxed.
 
-The launcher never trusts the resolver's report alone. It lands the merge only when the
-planted-file gate on the land clone is clean, the report is a valid `done` with a
+The launcher never trusts the resolver's report alone. It lands the merge only when the report is a valid `done` with a
 `--verified` item, the merge commit's parents are exactly your branch's tip and the
 run's head, the tree is clean and no conflict marker (`<<<<<<<` or `>>>>>>>` at the
-start of a line) is left in the conflicted files. Then it fetches the merge commit into
+start of a line) is left in the conflicted files. What the planted-file check finds in the land
+clone is listed. An untracked file or repository in it is still a reason to refuse, because the tree
+is not clean then. Then it fetches the merge commit into
 your project and, while your checkout is still clean, on the same branch and at the
 same tip, runs your own `git merge --ff-only` on it, with the same hooks as for `ff`: your
 tree changes only at that last step. If the branch moved in the meantime the whole merge is redone on the new tip
 in a new attempt dir, at most 3 attempts in total, then it refuses with "the target kept
-moving". A dirty checkout at the last step refuses and keeps the resolved merge in its
-attempt dir. On any failure nothing lands, the tracked branch stays, every attempt dir
+moving". When the checkout is dirty at the last step, the landing refuses and keeps the resolved
+merge in its attempt dir. On any failure nothing lands, the tracked branch stays, every attempt dir
 is kept, and `run.json` `land_failure` (reason, conflicted files, attempts) says why; a
 later success clears it. A stop that arrives before the last step ends the landing there;
 one that arrives later changes nothing any more (a second Ctrl-C is described below). A landing is never a rebase. One landing of a run runs at a
@@ -567,20 +568,24 @@ content, its executable bit and the place a link leads to, and the same for the 
 that folder, because a hook may use them. When the folder is named `_`, as husky's is, the folder
 above it is compared too. A hook does not run
 
-- when it is new or changed since then, or the planted-file check of a driver run had an open
-  finding for it at that time (see `docs/DRIVER-SANDBOX.md`),
+- when it is new or changed since then, or the planted-file check had an open finding for it at
+  that time, because a driver run left it so,
 - when the landed commits add, change or remove it, a link it is reached by, or a file its folder
   has besides hooks,
 - when its text names another hook that does not run, or
 - when one cannot tell: the run has no usable record (a run started before there was one), the
+  record of what driver runs left open could not be read or written when the run was started, the
   folder is another one, a git config is changed by the landed commits or had an open finding, or
   the folder has more than 1000 files or 128 MiB.
 
 The landing goes on without it. Its message, `hooks_not_run` in `run.json` and `task status` name
 each hook that a fast-forward starts and that did not run (`post-merge`, `post-index-change`,
 `reference-transaction`, `pre-auto-gc`), with the reason. Look at it, and run it yourself if you
-want what it does. The other hooks run: git then gets a folder in the run dir with one small
-script for each of them that starts the original by its own path. The folder is removed after the
+want what it does. A hook that a driver run left behind starts again after you accepted it with
+`gsd-meta-manager driver push <alias> <run-id> --ack-planted`, with any finished driver run of the
+project; that counts for one-off runs started afterwards (see
+[DRIVER-SANDBOX.md](DRIVER-SANDBOX.md#planted-file-guard)). The other hooks run: git then gets a
+folder in the run dir with one small script for each of them that starts the original by its own path. The folder is removed after the
 merge, or an hour later when a hook was left running.
 
 The same holds for hooks that your git config defines (`hook.<name>.command`, git 2.54 and later):
@@ -613,8 +618,9 @@ continues and a resolver's edits included; the TUI's merge question covers the r
 files of the run and of the runs it continues. A `resolved` landing also prints
 `review it: git diff <merge>^1 <merge>`. `push` sends the head
 only to `refs/heads/gsd-auto/<alias>/<run-id>` from the launcher's pinned mirror after
-the credential scan; no pull request is opened, and a planted file refuses it too. The
-scan covers the files of the head and every commit the remote does not have yet, your own
+the credential scan; no pull request is opened. Findings of the planted-file check are listed and the
+push goes on. It refuses a live run, a run without a recorded head or commits, a clone that cannot be
+read, a project without a pinned push URL and a credential. The scan covers the files of the head and every commit the remote does not have yet, your own
 included, so a credential that a later commit removed still refuses the push, until the
 run's branch is rewritten. The remote is asked for its branches and tags first; when it
 does not answer, nothing is pushed. Objects over 1 MiB and what comes after 64 MiB are not
@@ -628,17 +634,18 @@ pushurl that is set but not usable pins nothing. The pin is never refreshed, bec
 agent may have changed the checkout since. So after a change of remote, or when a push is
 refused with `no push URL was pinned`, set the remote, delete that directory and launch
 again. The next launch reads the URL from the checkout, so look at `git remote -v` first.
-A driver run that was launched before the change then reports the edited `.git/config` as
-planted; look at it and push once with `driver push <alias> <run-id> --ack-planted`, which
-accepts the change for that run and the ones after it.
+A `driver push` of a run that was launched before the change then lists the edited `.git/config`
+and goes on. If you made the change while a driver run was open, it counts as left by that run, and no
+hook of the project starts at a landing until you accept it (see "Hooks at a landing").
 
 After a push the run's clone is removed when `gsd-oneoff/<run-id>` (or any branch of the
 project) holds its commits and nothing else in it is lost;
 a push-only run with no such branch keeps its clone and the output says so. A slimmed
 run still lands and pushes: with its clone gone, `merge` (the fast-forward and the
 resolver path alike) and a repeated `push` take the work from `gsd-oneoff/<run-id>` in
-the project once it points at the recorded head, with no planted-file gate (it ran
-before that branch was made). A `push` of a run that a merge landing already slimmed is
+the project once it points at the recorded head. That is your own repository, so no clone is
+looked at. The push gives git there no transport, so in a partial clone that lacks an object of the run
+it fails. A `push` of a run that a merge landing already slimmed is
 refused with "the run's clone was removed after it landed in <branch>; its work is in
 <branch>". `discard` deletes the run dir once the run is not live, with every commit and
 file in it, and the run's tracked branch
@@ -713,18 +720,24 @@ at the end of the array. `task status` prints the same about one run; for a run 
 cannot be read it exits 1 and says where the run dir is. Parallel `/gsd-quick` runs can mint the same quick id; nothing prevents
 that, and a later merge of their STATE.md rows is yours to resolve.
 
-**Tracked branches.** When a run finishes with commits and the planted-file gate
-(file reads, run before any git touches the clone) finds nothing git-relevant, the
+**Tracked branches.** When a run finishes with commits, the
 launcher fetches the clone's branch into your project as
 `refs/heads/gsd-oneoff/<run-id>` (hardened git, no tags, no submodule recursion),
 checks that it equals the recorded head, and records it as `tracked_branch` in
 `run.json`; `git branch --no-merged` then lists unmerged one-off work. A branch of
 that name that points elsewhere is never overwritten: nothing is fetched and
-`tracking_note` says so. A run with no commits, a planted finding or no head gets no
-branch and a `tracking_note` saying why. With a planted finding no git runs in the clone
-at all, so the record has no head, commit count or changed files either. Every scan looks for
-the finding again, reading files only: once you deleted or restored it in the clone, the next
-`task list` settles the run and it can be landed. A tracking failure never fails the run, and
+`tracking_note` says so. A run with no commits or no head gets no
+branch and a `tracking_note` saying why. A run with findings of the planted-file check is settled and
+tracked like any other, and a line among its `warnings` names them. None of them starts: git in
+the clone takes its settings from a folder of the launcher's, does not go into submodules or nested
+repositories, and has no transport.
+
+The launcher does not read a clone whose git data is not its own (`.git` is not a real directory or
+names another one, or something in it that git would read or write through is a link), whose list of
+submodules (`.gitmodules`) git cannot read, or whose git settings it cannot take over (a `config`,
+`shallow` or `info/` file that is not a regular file or is over 1 MiB, or an unknown repository
+extension). Such a run stays unsettled with the reason, as described below, and is not landed or pushed.
+A tracking failure never fails the run, and
 the next scan tries again.
 
 "No commits" and "the work branch is gone" are recorded only when git said so. When git fails or
@@ -733,7 +746,7 @@ as they were, `unsettled` in `run.json` has the reason, and `task status` prints
 none (git gave no answer: <why>; the next `task list` asks again)`. Every scan asks again until
 there is an answer. Until then the run is not landed, pushed, resumed, slimmed or aged out, and
 each of these gives the reason. A run whose commits nobody counted is shown with `commits not
-counted`. An older record that has no head or no count is settled the same way while its clone is
+counted`. A record that has no head or no count is settled the same way while its clone is
 there; when the clone is gone, the mark goes too and `tracking_note` says so.
 `task status` prints `branch: gsd-oneoff/<run-id> @ <sha12>` while the branch is
 tracked, with the reason behind it when a landing could not delete it, and `branch: none
@@ -749,13 +762,12 @@ run that needs it) and does the following.
   `land.lock` is free and whose systemd scope unit (when one is recorded, and equals the
   name rebuilt from the run id and the project) is not active is finished as `crashed`
   (outcome `crashed`, a synthesized `failed` report unless the agent left a valid one, a
-  warning). Its commits beyond the base are tracked as `gsd-oneoff/<run-id>` through the
-  same planted-file gate and tracking as a normal finish, and only then is its clone
-  removed, when nothing else in it is lost. A planted finding, a refused tracking or a git that
-  gives no answer keeps the clone and records the reason in `tracking_note`; while a planted
-  finding is there nothing is read from the clone, so the run has no recorded head or commit
-  count. A crashed run's kept clone is judged again at every scan and goes as soon as nothing in
-  it would be lost, unless another run continues the crashed one: then a landing in that chain
+  warning). Its commits beyond the base are tracked as `gsd-oneoff/<run-id>` as at a normal
+  finish, also with findings of the planted-file check, and only then is its clone
+  removed, when nothing else in it is lost. A refused tracking or a git that
+  gives no answer keeps the clone and records the reason in `tracking_note`. Findings keep the
+  clone too, because it cannot be checked while they are there. A crashed run's
+  kept clone is judged again at every scan and goes as soon as nothing in it would be lost, unless another run continues the crashed one: then a landing in that chain
   decides. A clone that cannot be looked at is not taken for a missing one: the run is left
   alone, with a warning. A lock that cannot be probed, a held land lock, an active or
   unprobeable scope, or a process that works in the clone each mean the run is not touched at
@@ -796,10 +808,10 @@ run that needs it) and does the following.
   `run.lock` and `land.lock`, and without a `run.lock` also the project's `oneoff.lock`, which
   older versions used)
   and untouched for more than an hour (the daemon creates its directory before its lock)
-  has its clone's commits preserved as `gsd-oneoff/<dirname>` first (same gate; a finding, or
-  a branch of the clone that git cannot read, keeps the directory and warns) and is then
-  removed when nothing else in it is lost. A directory whose `run.json` is
-  there but cannot be read (damaged, or written by a newer version) is not an orphan: it
+  has its clone's commits preserved as `gsd-oneoff/<dirname>` first, also with findings (a branch of
+  the clone that git cannot read keeps the directory and warns), and is then
+  removed when nothing else in it is lost. With findings the directory stays, with a warning. A
+  directory whose `run.json` is there but cannot be read (damaged, or written by a newer version) is not an orphan: it
   stays until you discard it, with a warning that names the file. Other entries are never
   touched.
 - *Retention.* Finished records age out after 30 days or beyond the newest 50 per
@@ -817,8 +829,10 @@ deletes a clone, a resolver clone or a run dir only when all of this holds:
   seconds is waited for. This is asked before the clone is set aside and once more after that.
   A process that cannot be looked at and may be of the run counts as one that works in the
   clone. Only an explicit discard can carry your word that it has nothing to do with the run.
-- The planted-file gate is clean, and no other git repository and no worktree outside the
-  clone hangs on it.
+- The planted-file check finds nothing in the clone that git could act on and saw all of it, and no
+  other git repository and no worktree outside the clone hangs on it. Only this removal depends on the
+  check: a run with findings lands, and its clone stays until they are gone or you discard the
+  run.
 - The clone's `.git`, and that of each worktree in it, has no file but what git, git-lfs and
   the tools the planted-file check knows write there themselves. A lock file, an object in
   `lost-found` and a patch that was being edited keep the clone as well.
