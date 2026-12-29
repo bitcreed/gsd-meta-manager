@@ -23,7 +23,9 @@ use gsd_meta_manager::state_reader::owner_items::{
     read_owner_digest, Kind, Lane, OwnerDigest, OwnerGroup,
 };
 use gsd_meta_manager::state_reader::{parse_project_state, ProjectState};
-use gsd_meta_manager::ui::screens::owner_actions::{ack_args, ack_target_for, ACK_ENV_REMOVE};
+use gsd_meta_manager::ui::screens::owner_actions::{
+    ack_args, ack_target_for, phase_dir_argument, AckTarget, ACK_ENV_REMOVE,
+};
 use tempfile::TempDir;
 
 const ALLOW_MISSING_ORACLE: &str = "GSD_META_MANAGER_ALLOW_MISSING_ORACLE";
@@ -225,6 +227,102 @@ fn a_workstream_group_acknowledges_with_ws() {
         lists(&after, &root_group.file, None),
         "the root file stays listed"
     );
+}
+
+/// The product's argv for `group`: its target, with the phase argument it finds on disk.
+fn argv_on_disk(root: &Path, group: &OwnerGroup) -> Vec<String> {
+    let (state, digest) = read(root);
+    let target = ack_target_for("demo", &state, &digest, group, false).expect("acknowledgeable");
+    let phase = phase_dir_argument(root, &target).expect("a phase argument");
+    ack_args(&AckTarget { phase, ..target })
+}
+
+/// Two directories share the number `03`: only the file the group names is marked, in the
+/// root and in a workstream.
+#[test]
+fn a_shared_phase_number_marks_only_the_named_directorys_file() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    for workstream in [None, Some("alpha")] {
+        let (_guard, root) = temp_project("workstreams");
+        let tree = match workstream {
+            None => ".planning/phases".to_owned(),
+            Some(ws) => format!(".planning/workstreams/{ws}/phases"),
+        };
+        std::fs::remove_dir_all(root.join(&tree)).unwrap();
+        // The scan lists the phases of the roadmap; the stream's already names 03.
+        if workstream.is_none() {
+            let roadmap = "# Roadmap\n\n## Phases\n\n- [ ] **Phase 3: Shared** - s\n\n\
+                           ### Phase 3: Shared\n\n**Goal**: g\n";
+            std::fs::write(root.join(".planning/ROADMAP.md"), roadmap).unwrap();
+        }
+        let files =
+            ["03-01-alpha", "03-02-beta"].map(|dir| format!("{tree}/{dir}/03-HUMAN-UAT.md"));
+        let uat = "---\nstatus: testing\n---\n\n# UAT\n\n## Tests\n\n### 1. Alpha\n\
+                   expected: works\nresult: pending\n";
+        for file in &files {
+            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            std::fs::write(root.join(file), uat).unwrap();
+        }
+        let (_, before) = read(&root);
+        let group = before
+            .groups
+            .iter()
+            .find(|g| g.file == files[1] && g.workstream.as_deref() == workstream)
+            .unwrap_or_else(|| panic!("{} is listed", files[1]));
+        let args = argv_on_disk(&root, group);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--phase", "03-02-beta"]),
+            "{args:?}"
+        );
+        oracle
+            .acknowledge(&root, &args)
+            .unwrap_or_else(|out| panic!("the writer refused {args:?}: {out}"));
+
+        let (_, after) = read(&root);
+        assert!(!lists(&after, &files[1], workstream), "{workstream:?}");
+        assert!(lists(&after, &files[0], workstream), "{workstream:?}");
+        assert_eq!(
+            after.hidden.acknowledged_files,
+            before.hidden.acknowledged_files + 1
+        );
+        assert_eq!(std::fs::read_to_string(root.join(&files[0])).unwrap(), uat);
+    }
+}
+
+/// gsd-core labels an archive below a workstream `<workstream>/<version>`.
+#[test]
+fn an_archived_workstream_group_acknowledges() {
+    let Some(oracle) = Oracle::resolve() else {
+        return;
+    };
+    let (_guard, root) = temp_project("workstreams");
+    let file = ".planning/workstreams/alpha/milestones/v0.1-phases/01-old/01-UAT.md";
+    std::fs::write(
+        root.join(file),
+        "---\nstatus: testing\n---\n\n# UAT\n\n## Tests\n\n### 1. Alpha\n\
+         expected: works\nresult: pending\n",
+    )
+    .unwrap();
+    let (_, before) = read(&root);
+    let group = before
+        .groups
+        .iter()
+        .find(|group| group.file == file)
+        .expect("the archived file is listed");
+    let args = argv_on_disk(&root, group);
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["--archived-milestone", "alpha/v0.1"]),
+        "{args:?}"
+    );
+    oracle
+        .acknowledge(&root, &args)
+        .unwrap_or_else(|out| panic!("the writer refused {args:?}: {out}"));
+    let (_, after) = read(&root);
+    assert!(!lists(&after, file, Some("alpha")));
 }
 
 #[test]

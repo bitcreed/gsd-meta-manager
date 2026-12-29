@@ -2171,6 +2171,7 @@ fn fixture_for(type_name: &str) -> Option<Fixture> {
                     rel_file: identity.to_string(),
                     items: 3,
                 },
+                phase_argument: Some(identity.to_string()),
                 key: super::inbox::InboxKey {
                     alias: identity.to_string(),
                     key: super::owner_block::GroupKey {

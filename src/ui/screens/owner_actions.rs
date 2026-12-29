@@ -602,6 +602,16 @@ fn is_flag_value(value: &str) -> bool {
     !value.is_empty() && !value.starts_with('-') && value.chars().all(crate::text::is_identity_char)
 }
 
+/// Whether `label` may become `--archived-milestone` for a group of `workstream`:
+/// gsd-core labels an archive below a workstream `<workstream>/<version>` (#7419), also
+/// under `--ws`. Only the group's own workstream may stand before the slash.
+fn is_archive_label(label: &str, workstream: Option<&str>) -> bool {
+    let version = workstream
+        .and_then(|ws| label.strip_prefix(ws)?.strip_prefix('/'))
+        .unwrap_or(label);
+    is_flag_value(version)
+}
+
 /// Resolve `group` of `alias` into the one file gsd-core would acknowledge, or the
 /// status line that says why nothing starts (UI-SPEC "Status line", D-14).
 ///
@@ -673,7 +683,7 @@ pub fn ack_target_for(
     let archived_milestone = match &group.scope {
         Scope::Current => None,
         Scope::Archived { label, .. } => {
-            if !is_flag_value(label) {
+            if !is_archive_label(label, group.workstream.as_deref()) {
                 return Err(refused("milestone label", label));
             }
             Some(label.clone())
@@ -714,7 +724,7 @@ pub fn ack_target_for(
 }
 
 /// The `--phase` value gsd-core's acknowledge matches a group's directory by
-/// (40 D-12, measured against the installed 1.24.0: the directory's leading numeric
+/// (40 D-12, measured against the installed 1.26.0: the directory's leading numeric
 /// token, else the **whole directory name**, never the identity). So a numeric group
 /// keeps its token, a milestone-prefixed `03-01-alpha` is `03`, a custom
 /// `CCM-AUTH-login` and a bracket `GSD.02-05-real-work` are their directory names;
@@ -722,7 +732,7 @@ pub fn ack_target_for(
 /// its directory name as well: `03` would name a `03-…` directory beside it.
 /// Re-validated with
 /// [`is_phase_argument`]; `Err` carries the value to name in the refusal. Two
-/// directories can share a token, which [`phase_dir_is_unique`] refuses.
+/// directories can share a token: [`phase_dir_argument`] then sends the name.
 fn ack_phase_token(state: &ProjectState, group: &OwnerGroup) -> Result<String, String> {
     if !is_phase_argument(&group.phase) {
         return Err(group.phase.clone());
@@ -742,29 +752,41 @@ fn ack_phase_token(state: &ProjectState, group: &OwnerGroup) -> Result<String, S
     }
 }
 
-/// Refuse `target` when another directory beside its phase directory has the same
-/// leading number: gsd-core finds the directory by that number alone and takes the
-/// first one it lists, which may not hold the file the popup names. A target without a
-/// phase (a debug session) is found by its name. Reads the disk.
-fn phase_dir_is_unique(root: &Path, target: &AckTarget) -> Result<(), String> {
-    if target.phase.is_none() {
-        return Ok(());
-    }
+/// The directory of `target`'s file and the ones beside it with the same leading
+/// number, which gsd-core's acknowledge cannot tell apart by that number. `None` for a
+/// target without a phase (a debug session), which is found by its name. Reads the disk.
+fn phase_dir_rivals<'a>(root: &Path, target: &'a AckTarget) -> Option<(&'a str, Vec<String>)> {
+    target.phase.as_ref()?;
     // `<root>/<tree>/<dir>/<file>`: the tree is `phases`, an archive or a workstream's.
-    let mut parts = target.rel_file.rsplitn(3, '/');
-    let (Some(file), Some(dir), Some(tree)) = (parts.next(), parts.next(), parts.next()) else {
-        return Ok(());
-    };
+    let mut parts = target.rel_file.rsplitn(3, '/').skip(1);
+    let (dir, tree) = (parts.next()?, parts.next()?);
     let token = dir_token(dir);
-    match subdirectories(&root.join(tree))
-        .into_iter()
-        .find(|other| other != dir && dir_token(other) == token)
-    {
-        Some(other) => Err(format!(
-            "Cannot acknowledge {file}: {dir} and {other} share the number {token}, and \
-             gsd-core tells phases apart by it alone"
-        )),
-        None => Ok(()),
+    let mut rivals = subdirectories(&root.join(tree));
+    rivals.retain(|other| other != dir && dir_token(other) == token);
+    Some((dir, rivals))
+}
+
+/// The `--phase` value to send for `target`, `None` for a debug session: the number
+/// while one directory has it, else the directory's own name, which gsd-core matches
+/// exactly since v1.26.0 (#7419). An older gsd-core finds no directory by that name and
+/// writes nothing; it knows only the number, so the number stays the usual form. A
+/// shared number whose directory name is no safe argument is refused. Reads the disk.
+pub fn phase_dir_argument(root: &Path, target: &AckTarget) -> Result<Option<String>, String> {
+    match phase_dir_rivals(root, target) {
+        Some((dir, rivals)) if !rivals.is_empty() => {
+            if is_phase_argument(dir) {
+                Ok(Some(dir.to_owned()))
+            } else {
+                Err(format!(
+                    "Cannot acknowledge {}: {dir} and {} share the number {}, and {dir} is not a \
+                     safe argument",
+                    target.name(),
+                    rivals.join(", "),
+                    dir_token(dir)
+                ))
+            }
+        }
+        _ => Ok(target.phase.clone()),
     }
 }
 
@@ -806,7 +828,11 @@ pub(crate) struct AckRequest {
     pub program: String,
     /// The launcher's prefix (the `.cjs` path), then [`ack_args`].
     pub argv: Vec<String>,
+    /// What the popup is about. Its `phase` is the directory's number; `argv` has
+    /// `phase_argument`.
     pub target: AckTarget,
+    /// The `--phase` value in `argv` ([`phase_dir_argument`]).
+    pub phase_argument: Option<String>,
     /// The group's identity, so Yes can find it again (T-37-20).
     pub key: InboxKey,
 }
@@ -1184,19 +1210,23 @@ pub(crate) fn ack_request(
         if active_workstream_is_set(&cwd) {
             with_workstream_set?;
         }
-        phase_dir_is_unique(&cwd, &target)?;
+        let phase_argument = phase_dir_argument(&cwd, &target)?;
         let launcher = resolve_launcher().ok_or_else(|| GSD_TOOLS_NOT_FOUND.to_owned())?;
         if launcher.program == "node" && !on_path(std::env::var_os("PATH").as_deref(), "node") {
             return Err("Cannot acknowledge: node not found on PATH".to_owned());
         }
         let mut argv = launcher.prefix_args;
-        argv.extend(ack_args(&target));
+        argv.extend(ack_args(&AckTarget {
+            phase: phase_argument.clone(),
+            ..target.clone()
+        }));
         Ok(AckRequest {
             alias,
             cwd,
             program: launcher.program,
             argv,
             target,
+            phase_argument,
             key,
         })
     })
@@ -1236,8 +1266,8 @@ pub(crate) fn ack_open(
 }
 
 /// Yes re-checks what the popup showed (T-37-20): the group, found again by its
-/// identity, must still resolve to the same target under the project's current
-/// state and active-workstream pointer. Only the item count may differ, because a
+/// identity, must still resolve to the same target and the same `--phase` value under
+/// the project's current state, directories and active-workstream pointer. Only the item count may differ, because a
 /// refresh while the popup is open can change it without changing the file.
 ///
 /// The answer reads the pointer file and the names beside the phase directory. It
@@ -1262,11 +1292,22 @@ pub(crate) fn ack_recheck(
     }
     let root = project.path.clone();
     let target = req.target.clone();
+    let shown = req.phase_argument.clone();
     Ok(move || {
         if active_workstream_is_set(&root) {
             with_workstream_set?;
         }
-        phase_dir_is_unique(&root, &target)
+        if phase_dir_argument(&root, &target)? == shown {
+            return Ok(());
+        }
+        Err(match phase_dir_rivals(&root, &target) {
+            Some((dir, rivals)) if !rivals.is_empty() => format!(
+                "{} now shares the number of {dir}; nothing acknowledged",
+                rivals.join(", ")
+            ),
+            _ => "The phase directories changed since the popup opened; nothing acknowledged"
+                .to_owned(),
+        })
     })
 }
 
@@ -2491,10 +2532,15 @@ mod tests {
         (dir, ctx, groups)
     }
 
-    /// gsd-core finds the directory by its leading number, so two that share it could
-    /// be mistaken for each other in every tree it searches.
+    fn phase_argument_of(argv: &[String]) -> &str {
+        let at = argv.iter().position(|a| a == "--phase").expect("--phase");
+        &argv[at + 1]
+    }
+
+    /// The number of two directories names neither, so each group sends its own
+    /// directory name, in every tree gsd-core searches.
     #[test]
-    fn an_acknowledge_that_could_hit_another_phase_is_refused() {
+    fn an_acknowledge_names_the_directory_where_two_share_the_number() {
         for tree in [
             ".planning/phases",
             ".planning/milestones/v1.0-phases",
@@ -2507,16 +2553,70 @@ mod tests {
                 let files = dirs.map(|dir| format!("{tree}/{dir}/HUMAN-UAT.md"));
                 let (_dir, ctx, groups) =
                     ack_project(&[(phases[0], &files[0]), (phases[1], &files[1])]);
-                for g in &groups {
-                    let refusal = ack_request_now(&ctx, "alder-api", g)
-                        .expect_err("two directories, one number");
-                    assert!(
-                        refusal.contains(dirs[0]) && refusal.contains(dirs[1]),
-                        "{refusal}"
+                for (g, dir) in groups.iter().zip(dirs) {
+                    let request = ack_request_now(&ctx, "alder-api", g).expect("a popup");
+                    assert_eq!(phase_argument_of(&request.argv), dir);
+                    let shown = request.command_line();
+                    assert!(shown.windows(2).any(|w| w == ["--phase", dir]), "{shown:?}");
+                    assert_eq!(
+                        ack_recheck(&ctx, &request, g).expect("still listed")(),
+                        Ok(())
                     );
-                    assert!(refusal.contains("HUMAN-UAT.md"), "{refusal}");
                 }
             }
+        }
+    }
+
+    /// A name that could be read as something else than one plain value is never sent.
+    #[test]
+    fn a_shared_number_with_an_unsafe_directory_name_is_refused() {
+        let (_dir, ctx, groups) = ack_project(&[
+            ("05", ".planning/phases/05-a b/HUMAN-UAT.md"),
+            ("05", ".planning/phases/05-c/HUMAN-UAT.md"),
+        ]);
+        let refusal = ack_request_now(&ctx, "alder-api", &groups[0]).expect_err("unsafe name");
+        for part in ["05-a b", "05-c", "HUMAN-UAT.md", "not a safe argument"] {
+            assert!(refusal.contains(part), "{refusal}");
+        }
+        let request = ack_request_now(&ctx, "alder-api", &groups[1]).expect("a safe name");
+        assert_eq!(phase_argument_of(&request.argv), "05-c");
+    }
+
+    /// The archived label of a workstream is `<workstream>/<version>`, for its own
+    /// groups only.
+    #[test]
+    fn an_archived_workstream_group_names_its_workstream_in_the_label() {
+        let state = ack_state("v2.0");
+        let target = |workstream: Option<&str>, label: &str| {
+            let mut g = ack_group(
+                Kind::Uat,
+                "01",
+                ".planning/workstreams/ws1/milestones/v0.1-phases/01-old/01-UAT.md",
+            );
+            g.workstream = workstream.map(str::to_owned);
+            g.scope = Scope::Archived {
+                label: label.to_owned(),
+                rank: 0,
+            };
+            ack_target_for("alder-api", &state, &OwnerDigest::default(), &g, false)
+        };
+        let args = ack_args(&target(Some("ws1"), "ws1/v0.1").expect("its own label"));
+        assert!(
+            args.ends_with(&["--archived-milestone", "ws1/v0.1", "--ws", "ws1"].map(str::to_owned)),
+            "{args:?}"
+        );
+        for (workstream, label) in [
+            (None, "ws1/v0.1"),
+            (Some("ws1"), "ws2/v0.1"),
+            (Some("ws1"), "ws1/v0/1"),
+            (Some("ws1"), "ws1/"),
+            (Some("ws1"), "ws1/--raw"),
+            (Some("ws1"), "ws1/v0 1"),
+        ] {
+            assert!(
+                target(workstream, label).is_err_and(|e| e.contains("not a safe milestone label")),
+                "{workstream:?} {label}"
+            );
         }
     }
 
@@ -2532,7 +2632,7 @@ mod tests {
         std::os::unix::fs::symlink(phases.join("03.1-x"), phases.join("03-02-link")).unwrap();
         for g in &groups {
             let request = ack_request_now(&ctx, "alder-api", g).expect("one directory");
-            assert_eq!(request.target.phase.as_deref(), Some("03"));
+            assert_eq!(phase_argument_of(&request.argv), "03");
         }
         // A debug session has no phase, whatever lies beside its folder.
         let debug = ack_group(Kind::Debug, "", ".planning/debug/slow-start.md");
@@ -2554,6 +2654,16 @@ mod tests {
         std::fs::create_dir_all(dir.path().join(".planning/phases/03-02-beta")).unwrap();
         let refusal = recheck().expect_err("two directories now");
         assert!(refusal.contains("03-02-beta"), "{refusal}");
+        // The other way round: the popup named the directory and its rival is gone.
+        let named = ack_request_now(&ctx, "alder-api", &groups[0]).expect("a popup");
+        assert_eq!(phase_argument_of(&named.argv), "03-01-alpha");
+        std::fs::remove_dir(dir.path().join(".planning/phases/03-02-beta")).unwrap();
+        let refusal = ack_recheck(&ctx, &named, &groups[0]).expect("still listed")()
+            .expect_err("the argument changed");
+        assert!(
+            refusal.contains("changed since the popup opened"),
+            "{refusal}"
+        );
     }
 
     #[test]

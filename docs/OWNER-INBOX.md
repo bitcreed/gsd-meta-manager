@@ -109,9 +109,12 @@ then `${CODEX_HOME:-~/.codex}/gsd-core`, then an absolute `PATH` entry named
 `gsd-tools`); a `gsd-tools.cjs` the project ships is never run. gsd-core writes
 `audit_acknowledged` into that file's frontmatter and does not commit. The marker is
 file-level (it hides every item of the file in every lane) and lapses by itself when
-the file changes. gsd-core finds the phase directory by its leading number, so `A`
-refuses when two directories of one folder share it (`05-a` and `05-b`, or
-`03-01-alpha` and `03-02-beta`): the marker could end up in the other phase's file.
+the file changes. `DIR` is the phase directory's leading number. When two directories
+of one folder share it (`05-a` and `05-b`, or `03-01-alpha` and `03-02-beta`), it is the
+directory's whole name, which gsd-core matches since 1.26.0; an older one finds no
+directory by that name and writes nothing. `A` refuses when such a name is not a plain
+argument (a space in it, for example), or when the directories changed while the popup
+was open. An archive of a workstream is named `V` = `<workstream>/<version>`.
 
 **`x` settle.** On a TEST or BLOCKED group it settles the whole phase; on one expanded
 check, that check. You pick an outcome (won't do, deferred permanently, or move to
