@@ -456,6 +456,15 @@ fn planted_in_clone(view: &OneoffView) -> Vec<planted::Finding> {
     git_relevant_planted(&view.run_dir, &view.run_dir.join(WORK_DIR))
 }
 
+/// [`planted_in_clone`] where the run still has a clone to look at, else empty. It only adds
+/// names to a refusal that stands without them.
+fn planted_in_clone_present(view: &OneoffView) -> Vec<planted::Finding> {
+    match has_clone(&view.run_dir) {
+        Ok(true) => planted_in_clone(view),
+        _ => Vec::new(),
+    }
+}
+
 /// `reason` followed by the planted findings behind it, a bounded number of lines.
 fn with_planted(reason: String, found: &[planted::Finding]) -> String {
     let mut lines = vec![reason];
@@ -1814,7 +1823,16 @@ fn merge_locked(
         branch: Some(String::new()),
         ancestor: true,
     };
-    merge_decision(&facts).map_err(|why| with_headless_note(why, record))?;
+    merge_decision(&facts).map_err(|why| {
+        let why = with_headless_note(why, record);
+        // A finished run without a head may have left its clone unread because of planted
+        // files: name them. Looking at the clone reads files only.
+        let is_headless = record.status == RecordStatus::Finished && record.head.is_none();
+        match planted_in_clone_present(&view) {
+            found if is_headless && !found.is_empty() => with_planted(why, &found),
+            _ => why,
+        }
+    })?;
     let head = head.unwrap_or_default();
 
     // D-C: where to land, looked up in the project.

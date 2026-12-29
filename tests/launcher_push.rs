@@ -3169,18 +3169,15 @@ fn a_one_off_that_leaves_a_repository_is_not_landed() {
         for is_at_the_end in [true, false] {
             let (fx, _) = project_with_docs();
             let id = one_off(&fx, if is_at_the_end { &work } else { "true" });
-            // One that is in the clone at the end of the run is counted there, and the clone
-            // not read. One that is there later is named.
-            let why = if is_at_the_end {
-                "planted finding"
-            } else {
+            // The refusal names it, whether it was in the clone at the end of the run or
+            // is there later.
+            if !is_at_the_end {
                 in_the_clone(&fx, &id, &work);
-                named
-            };
+            }
             let before = state_of_the_project(&fx);
             let landed = land(&fx, &id);
             assert!(!landed.status.success(), "{landed:?}");
-            assert!(stderr(&landed).contains(why), "{}", stderr(&landed));
+            assert!(stderr(&landed).contains(named), "{}", stderr(&landed));
             assert_eq!(state_of_the_project(&fx), before);
         }
     }
