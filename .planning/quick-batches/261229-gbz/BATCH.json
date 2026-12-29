@@ -1,0 +1,128 @@
+{
+  "schema_version": 2,
+  "batch_id": "261229-gbz",
+  "created_at": "2026-12-29T16:45:34.381Z",
+  "options": {},
+  "base_revision": "247b731b5bc101937d05a502783695e41c1a45ad",
+  "head_revision": null,
+  "items": [
+    {
+      "quick_id": "261229-gc0",
+      "client_id": null,
+      "description": "Clone git: every git the program runs in or against an agent-written clone or checkout starts nothing named there (settings from the program's own folder, no transport), proved by marker-file tests",
+      "status": "pending",
+      "depends_on": [],
+      "planned_files": [
+        "src/launcher/push/agent_clone.rs",
+        "src/launcher/push.rs",
+        "src/state_reader/git_host_dir.rs",
+        "src/oneoff/removal.rs",
+        "src/oneoff/testing.rs"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 0,
+      "commit": null,
+      "failure_reason": null,
+      "planned": true,
+      "merged": false,
+      "merge_in_flight": null,
+      "verifier_status": null
+    },
+    {
+      "quick_id": "261229-gc1",
+      "client_id": null,
+      "description": "Driver: planted-file findings are a notice for push and launch, not a stop; open entries are used only to decide which hooks may run at a landing",
+      "status": "pending",
+      "depends_on": [
+        "261229-gc0"
+      ],
+      "planned_files": [
+        "src/launcher/push.rs",
+        "src/launcher/run.rs",
+        "src/launcher/push/planted/across_runs.rs",
+        "src/oneoff/hooks.rs",
+        "src/cli.rs",
+        "src/driver_templates/assets/LOG.md",
+        "tests/launcher_push.rs",
+        "tests/launcher_e2e.rs"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 1,
+      "commit": null,
+      "failure_reason": null,
+      "planned": true,
+      "merged": false,
+      "merge_in_flight": null,
+      "verifier_status": null
+    },
+    {
+      "quick_id": "261229-gc2",
+      "client_id": null,
+      "description": "One-off runs: planted-file findings are a note and no longer stop settling, tracking, merge, push, orphan preserving or the resolver; unread finished runs are read by the next scan",
+      "status": "pending",
+      "depends_on": [
+        "261229-gc0"
+      ],
+      "planned_files": [
+        "src/oneoff/land.rs",
+        "src/oneoff/launch.rs",
+        "src/oneoff/resolve.rs",
+        "src/oneoff/recycle.rs",
+        "src/oneoff/removal.rs",
+        "src/oneoff/removal_proof.rs",
+        "tests/oneoff_e2e.rs"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 1,
+      "commit": null,
+      "failure_reason": null,
+      "planned": true,
+      "merged": false,
+      "merge_in_flight": null,
+      "verifier_status": null
+    },
+    {
+      "quick_id": "261229-gc3",
+      "client_id": null,
+      "description": "Docs, README and module comments say what the planted-file check does now, including the residual risks",
+      "status": "pending",
+      "depends_on": [
+        "261229-gc0",
+        "261229-gc1",
+        "261229-gc2"
+      ],
+      "planned_files": [
+        "docs/DRIVER-SANDBOX.md",
+        "docs/CONFIGURATION.md",
+        "docs/ARCHITECTURE.md",
+        "README.md",
+        "src/launcher/push/planted.rs",
+        "src/state_reader/driver_frontmatter.rs"
+      ],
+      "directory": null,
+      "worktree": null,
+      "dispatched_worktree": null,
+      "dispatched_branch": null,
+      "dispatched_base": null,
+      "wave": 2,
+      "commit": null,
+      "failure_reason": null,
+      "planned": true,
+      "merged": false,
+      "merge_in_flight": null,
+      "verifier_status": null
+    }
+  ]
+}
