@@ -1,3 +1,0 @@
-G1 NOT-REACHED no snapshot line in drift.log
-G2 NOT-REACHED no snapshot line in drift.log
-RESULT INCONCLUSIVE
