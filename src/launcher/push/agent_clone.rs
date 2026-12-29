@@ -5,19 +5,27 @@
 //! `config`, `config.worktree` and `hooks/`. HEAD, the index, the refs, the reflogs and the
 //! objects are the clone's, and so is everything the command changes.
 //!
-//! What an agent put into the clone does not fail a call, with one exception: git data that
-//! is not the clone's own ([`own_git_data`]). A command would then read or write files in
-//! another place.
+//! Nor does it start a git inside a submodule or a nested repository, which would use the
+//! configuration there ([`CloneCall::pass_over_submodules`]).
+//!
+//! What an agent put into the clone does not fail a call, with three exceptions:
+//!
+//! * git data that is not the clone's own ([`own_git_data`]): a command would read or write
+//!   files in another place;
+//! * a list of submodules that cannot be read: git itself does not work with it either;
+//! * for `merge` alone, changed files together with a repository at the place of a recorded
+//!   submodule commit ([`CloneCall::refuse_a_merge_that_looks_into_repositories`]).
 //!
 //! The proof that a clone may be deleted has a call of its own
 //! ([`git_for_the_removal_proof`]).
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{git_with_env, os, project_settings, GitRun};
+use super::{git_with_env, os, project_settings, subcommand_at, GitRun, GIT_QUICK};
 use crate::state_reader::git_host_dir::HostGitDir;
 
 /// The environment of git in a clone an agent wrote: that of a mirror-only call
@@ -38,7 +46,8 @@ const CLONE_SETTINGS: &[&str] = &[
     "-c",
     "submodule.recurse=false",
     // git starts another git in a submodule to look for changed files. With `dirty` it
-    // compares only the recorded commit, which `all` would leave out of a diff as well.
+    // compares only the recorded commit, which `all` would leave out of a diff as well. The
+    // `ignore` of a `.gitmodules` counts more; see `CloneCall::pass_over_submodules`.
     "-c",
     "diff.ignoreSubmodules=dirty",
     // Maintenance runs on after the command, when the folder with its settings is gone.
@@ -48,11 +57,33 @@ const CLONE_SETTINGS: &[&str] = &[
     "gc.auto=0",
 ];
 
+/// The subcommands that read only git data. They do not look at the files of a submodule, so
+/// they need no list of the submodules.
+const READS_ONLY_GIT_DATA: &[&str] = &[
+    "cat-file",
+    "config",
+    "for-each-ref",
+    "log",
+    "ls-files",
+    "merge-base",
+    "rev-list",
+    "rev-parse",
+    "symbolic-ref",
+    "update-ref",
+];
+
+/// The subcommands that end by listing the changed files, unless they are to be quiet. The
+/// list comes after they have written the files of another commit, so with a `.gitmodules`
+/// that nobody could read before.
+const LISTS_CHANGES_AT_THE_END: &[&str] = &["checkout", "switch"];
+
 /// `git -C <dir> <args...>` in a clone a sandboxed agent wrote: hardened, with the settings
 /// of the program's own folder, without the host's configuration and without a transport.
 ///
-/// When the clone's git data is not its own ([`own_git_data`]), or the folder cannot be
-/// made, git is not run and the result is a failed run with the reason.
+/// `checkout` and `switch` are quiet.
+///
+/// When the folder cannot be made, and in the three cases the module's doc lists, the
+/// command is not run and the result is a failed run with the reason.
 pub(crate) fn git_in_clone(dir: &Path, args: &[&str], budget: Duration) -> GitRun {
     git_in_clone_with(dir, args, &[], budget)
 }
@@ -64,7 +95,14 @@ fn git_in_clone_with(
     more_env: &[(&str, &str)],
     budget: Duration,
 ) -> GitRun {
-    match CloneCall::prepare(dir, more_env) {
+    let ready = CloneCall::prepare(dir, more_env).and_then(|call| {
+        call.pass_over_submodules(args)?;
+        if subcommand_at(args).is_some_and(|at| args[at] == "merge") {
+            call.refuse_a_merge_that_looks_into_repositories()?;
+        }
+        Ok(call)
+    });
+    match ready {
         Ok(call) => call.run(args, budget),
         Err(why) => GitRun::not_run(&why),
     }
@@ -77,7 +115,7 @@ struct CloneCall {
     env: Vec<(&'static str, String)>,
     more_env: Vec<(String, String)>,
     /// Deleted with this value, so git has to have ended by then.
-    _settings: HostGitDir,
+    settings: HostGitDir,
 }
 
 impl CloneCall {
@@ -97,20 +135,139 @@ impl CloneCall {
             clone,
             env,
             more_env: more_env.iter().map(owned).collect(),
-            _settings: settings,
+            settings,
         })
     }
 
     fn run(&self, args: &[&str], budget: Duration) -> GitRun {
         let mut full = os(&["-C", &self.clone]);
         full.extend(os(CLONE_SETTINGS));
-        full.extend(os(args));
+        let mut args = args.to_vec();
+        if let Some(at) = subcommand_at(&args) {
+            if LISTS_CHANGES_AT_THE_END.contains(&args[at]) {
+                args.insert(at + 1, "--quiet");
+            }
+        }
+        full.extend(os(&args));
         let mut env = AGENT_CLONE_ENV.to_vec();
         env.extend(self.env.iter().map(|(name, value)| (*name, value.as_str())));
         let more = self.more_env.iter();
         env.extend(more.map(|(name, value)| (name.as_str(), value.as_str())));
         git_with_env(full, budget, &env)
     }
+
+    /// Before a command that may look at the files of submodules: name in the folder every
+    /// submodule that a `.gitmodules` lists, so that git starts no git in it. For one that is
+    /// not listed there is no such setting, only `diff.ignoreSubmodules`.
+    fn pass_over_submodules(&self, args: &[&str]) -> Result<(), String> {
+        let subcommand = subcommand_at(args).map(|at| args[at]);
+        if subcommand.is_some_and(|name| READS_ONLY_GIT_DATA.contains(&name)) {
+            return Ok(());
+        }
+        let names = self.listed_submodules()?;
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let written = self.settings.pass_over_submodules(&names);
+        written.map_err(|e| format!("{e:#}"))
+    }
+
+    /// git reads `.gitmodules` from the working tree, else from the index, else from HEAD.
+    /// These are the names from all three.
+    fn listed_submodules(&self) -> Result<BTreeSet<String>, String> {
+        let mut names = BTreeSet::new();
+        let file = format!("{}/.gitmodules", self.clone);
+        match fs::metadata(&file) {
+            Ok(meta) if meta.is_file() => names.extend(self.names_in("--file", &file)?),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(unreadable_list(&e.to_string())),
+        }
+        for place in [":.gitmodules", "HEAD:.gitmodules"] {
+            let found = self.run(&["rev-parse", "--verify", "--quiet", place], GIT_QUICK);
+            if !found.success {
+                if found.last_error.is_empty() {
+                    continue;
+                }
+                return Err(unreadable_list(&found.last_error));
+            }
+            let kind = self.run(&["cat-file", "-t", &found.stdout], GIT_QUICK);
+            if !kind.success {
+                return Err(unreadable_list(&kind.last_error));
+            }
+            if kind.stdout == "blob" {
+                names.extend(self.names_in("--blob", &found.stdout)?);
+            }
+        }
+        Ok(names)
+    }
+
+    /// The names in one `.gitmodules`: what stands between `submodule.` and the last dot.
+    fn names_in(&self, option: &str, place: &str) -> Result<Vec<String>, String> {
+        let args = [
+            "config",
+            "--null",
+            "--name-only",
+            "--no-includes",
+            option,
+            place,
+            "--list",
+        ];
+        let listed = self.run(&args, GIT_QUICK);
+        if !listed.success {
+            return Err(unreadable_list(&listed.last_error));
+        }
+        // What is not UTF-8 arrives as this character. The setting would be for another name.
+        if listed.stdout.contains(char::REPLACEMENT_CHARACTER) {
+            return Err(unreadable_list("it has a name that is not valid UTF-8"));
+        }
+        let keys = listed.stdout.split('\0');
+        let names = keys.filter_map(|key| key.strip_prefix("submodule.")?.rsplit_once('.'));
+        Ok(names.map(|(name, _)| name.to_owned()).collect())
+    }
+
+    /// Where files are changed, `merge` first has `git stash create` save them, and that one
+    /// does not know `diff.ignoreSubmodules`: it starts a git in each repository at the place
+    /// of a recorded submodule commit. So there is no merge with both. A clone this program
+    /// has just made has neither.
+    fn refuse_a_merge_that_looks_into_repositories(&self) -> Result<(), String> {
+        let ask = |args: &[&str]| {
+            let run = self.run(args, GIT_QUICK);
+            let why = || format!("could not look for changed files: {}", run.last_error);
+            run.success.then_some(run.stdout).ok_or_else(why)
+        };
+        // With the moved commits of submodules, which count as a change there too.
+        if ask(&["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+            return Ok(());
+        }
+        let staged = ask(&["ls-files", "--stage", "-z"])?;
+        for entry in staged.split('\0') {
+            let Some((_, place)) = entry
+                .split_once('\t')
+                .filter(|_| entry.starts_with("160000 "))
+            else {
+                continue;
+            };
+            let no_repository = match fs::symlink_metadata(format!("{}/{place}/.git", self.clone)) {
+                // A place that is not UTF-8 arrives changed, so it was not looked at.
+                Err(e) if !place.contains(char::REPLACEMENT_CHARACTER) => {
+                    use std::io::ErrorKind::{NotADirectory, NotFound};
+                    matches!(e.kind(), NotFound | NotADirectory)
+                }
+                _ => false,
+            };
+            if !no_repository {
+                return Err(format!(
+                    "the clone has changed files and a repository of its own in {}; git would \
+                     look into that one first, so nothing was merged",
+                    place.escape_debug()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn unreadable_list(why: &str) -> String {
+    format!("could not read the clone's list of submodules (.gitmodules): {why}")
 }
 
 /// The canonical path of the clone at `dir`, when its git data is its own: a command in it
@@ -804,5 +961,307 @@ mod tests {
         assert_eq!(project.stdout, wanted);
         // Everything a mirror-only call switches off is off here too.
         assert!(MIRROR_ONLY_ENV.iter().all(|v| AGENT_CLONE_ENV.contains(v)));
+    }
+
+    /// Of the same size as the file in the last commit, so that git has to look into it.
+    const CHANGED: (&str, &str) = ("before\n", "after.\n");
+
+    /// A name with a quote and a backslash, as `.gitmodules` writes it.
+    const ODD_NAME: &str = "a=b \\\"q\\\" \\\\x";
+
+    fn one_submodule(name: &str) -> String {
+        format!("[submodule \"{name}\"]\n\tpath = sub\n\turl = ./sub\n\tignore = none\n")
+    }
+
+    /// A clone with repositories in it: `sub` and `nested`, whose commits are recorded, and
+    /// `loose`, which is untracked. Each has a changed file, and a filter and an fsmonitor
+    /// that write a name. The clone itself names no program.
+    ///
+    /// `main` is checked out, `side` merges into it cleanly, `other` conflicts with it, and
+    /// `listing` has a `.gitmodules` that names `sub`.
+    struct CloneWithRepositories {
+        _dir: tempfile::TempDir,
+        clone: PathBuf,
+        programs: Programs,
+    }
+
+    impl CloneWithRepositories {
+        /// `list` is the `.gitmodules` of `main`, without which there is none.
+        fn new(list: Option<&str>) -> CloneWithRepositories {
+            let dir = tempfile::tempdir().expect("dir");
+            let top = dir.path().canonicalize().expect("path");
+            let programs = Programs::new(
+                &top,
+                &[
+                    ("sub-clean", "cat"),
+                    ("sub-fsmonitor", "exit 1"),
+                    ("nested-clean", "cat"),
+                    ("nested-fsmonitor", "exit 1"),
+                    ("loose-clean", "cat"),
+                    ("loose-fsmonitor", "exit 1"),
+                ],
+            );
+            let clone = top.join("clone");
+            plain_ok(&top, &["init", "--quiet", "-b", "main", "clone"]);
+            let made = CloneWithRepositories {
+                _dir: dir,
+                clone,
+                programs,
+            };
+            let clone = &made.clone;
+            made.repository("sub");
+            made.repository("nested");
+            if let Some(list) = list {
+                write(clone, ".gitmodules", list);
+            }
+            write(clone, "file", "first\n");
+            write(clone, "changed", CHANGED.0);
+            made.commit("first");
+            plain_ok(clone, &["switch", "-qc", "side"]);
+            write(clone, "side", "side\n");
+            made.commit("side");
+            plain_ok(clone, &["switch", "-qc", "listing", "main"]);
+            write(clone, ".gitmodules", &one_submodule("listed"));
+            write(clone, "listing", "listing\n");
+            made.commit("listing");
+            plain_ok(clone, &["switch", "-qc", "other", "main"]);
+            write(clone, "file", "other\n");
+            made.commit("other");
+            plain_ok(clone, &["switch", "-q", "main"]);
+            write(clone, "file", "main\n");
+            made.commit("main");
+            made.repository("loose");
+            for name in ["sub", "nested", "loose"] {
+                made.plant(name);
+            }
+            made.programs.ran();
+            made
+        }
+
+        fn commit(&self, message: &str) {
+            plain_ok(&self.clone, &["add", "-A"]);
+            plain_ok(&self.clone, &["commit", "--quiet", "-m", message]);
+        }
+
+        fn repository(&self, name: &str) {
+            plain_ok(&self.clone, &["init", "--quiet", name]);
+            let inner = self.clone.join(name);
+            write(&inner, "file", CHANGED.0);
+            plain_ok(&inner, &["add", "file"]);
+            plain_ok(&inner, &["commit", "--quiet", "-m", "inner"]);
+        }
+
+        fn plant(&self, name: &str) {
+            let inner = self.clone.join(name);
+            write(&inner, ".git/info/attributes", "* filter=marked\n");
+            let of = |what: &str| self.programs.command(&format!("{name}-{what}"));
+            plain_ok(&inner, &["config", "filter.marked.clean", &of("clean")]);
+            plain_ok(&inner, &["config", "core.fsmonitor", &of("fsmonitor")]);
+            write(&inner, "file", CHANGED.1);
+            let time = SystemTime::now() - Duration::from_secs(3600);
+            let file = fs::File::options().write(true).open(inner.join("file"));
+            file.expect("file").set_modified(time).expect("time");
+        }
+
+        /// Plain git in the clone runs the filter of the submodule, also with the setting
+        /// for all submodules.
+        fn assert_plain_git_runs_the_filter(&self, args: &[&str]) {
+            self.programs.ran();
+            for settings in [&[][..], &["-c", "diff.ignoreSubmodules=dirty"]] {
+                plain(&self.clone, &[settings, args].concat());
+                let ran = self.programs.ran();
+                assert!(ran.contains("sub-clean"), "{settings:?} {args:?}: {ran:?}");
+            }
+        }
+
+        fn assert_nothing_runs(&self, steps: &[(&[&str], bool)]) {
+            self.programs.ran();
+            for (args, succeeds) in steps {
+                let run = in_clone(&self.clone, args);
+                assert_eq!(run.success, *succeeds, "{args:?}: {}", run.last_error);
+                assert_eq!(self.programs.ran(), names(&[]), "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_git_starts_in_a_submodule_or_a_nested_repository() {
+        for name in ["sub", ODD_NAME] {
+            let made = CloneWithRepositories::new(Some(&one_submodule(name)));
+            made.assert_plain_git_runs_the_filter(&["status"]);
+            plain(&made.clone, &["status"]);
+            let ran = made.programs.ran();
+            let wanted = names(&["sub-clean", "nested-clean"]);
+            assert!(wanted.is_subset(&ran), "{ran:?}");
+            plain(&made.clone.join("loose"), &["status"]);
+            assert!(made.programs.ran().contains("loose-clean"));
+
+            made.assert_nothing_runs(&[
+                (&["status", "--porcelain", "--untracked-files=all"], true),
+                (&["status"], true),
+                (&["diff"], true),
+                (&["diff", "HEAD"], true),
+                (&["diff", "--name-status", "main", "side"], true),
+                (&["switch", "-c", "work"], true),
+                (&["merge", "--no-ff", "--no-edit", "side"], true),
+            ]);
+            write(&made.clone, "changed", CHANGED.1);
+            made.assert_nothing_runs(&[
+                (&["switch", "-c", "again", "main"], true),
+                (&["checkout", "-B", "work", "main"], true),
+                (&["diff"], true),
+            ]);
+            write(&made.clone, "changed", CHANGED.0);
+            made.assert_nothing_runs(&[
+                (&["merge", "--no-ff", "--no-edit", "other"], false),
+                (&["status", "--porcelain"], true),
+            ]);
+            let unmerged = in_clone(&made.clone, &["ls-files", "-u"]).stdout;
+            assert!(unmerged.contains("file"), "{unmerged}");
+        }
+    }
+
+    const MERGE_SIDE: &[&str] = &["merge", "--no-ff", "--no-edit", "side"];
+
+    #[test]
+    fn a_merge_does_not_look_into_a_repository_for_changed_files() {
+        let without_ignore = one_submodule("sub").replace("\tignore = none\n", "");
+        for list in [None, Some(without_ignore), Some(one_submodule("sub"))] {
+            let list = list.as_deref();
+            let refused = |made: &CloneWithRepositories| {
+                made.assert_nothing_runs(&[(MERGE_SIDE, false)]);
+                let said = in_clone(&made.clone, MERGE_SIDE).last_error;
+                assert!(said.contains("so nothing was merged"), "{said}");
+                let setting = ["-c", "diff.ignoreSubmodules=dirty"];
+                plain(&made.clone, &[&setting, MERGE_SIDE].concat());
+                let ran = made.programs.ran();
+                assert!(ran.contains("nested-clean"), "the control: {ran:?}");
+            };
+            let made = CloneWithRepositories::new(list);
+            write(&made.clone, "changed", CHANGED.1);
+            refused(&made);
+
+            // Without the repositories the changed file is no reason, and it stays.
+            let made = CloneWithRepositories::new(list);
+            write(&made.clone, "changed", CHANGED.1);
+            for name in ["sub", "nested"] {
+                let place = made.clone.join(name);
+                fs::remove_dir_all(&place).expect("remove");
+                fs::create_dir(&place).expect("folder");
+            }
+            made.assert_nothing_runs(&[(MERGE_SIDE, true)]);
+            let changed = fs::read_to_string(made.clone.join("changed")).expect("file");
+            assert_eq!(changed, CHANGED.1);
+        }
+
+        // A submodule at another commit is a change as well.
+        let made = CloneWithRepositories::new(Some(&one_submodule("sub")));
+        plain_ok(&made.clone.join("sub"), &["commit", "-qam", "next"]);
+        made.assert_nothing_runs(&[(MERGE_SIDE, false)]);
+        plain_ok(&made.clone, &["add", "sub"]);
+        made.assert_nothing_runs(&[(MERGE_SIDE, false)]);
+        plain(&made.clone, MERGE_SIDE);
+        let ran = made.programs.ran();
+        assert!(ran.contains("nested-clean"), "the control: {ran:?}");
+    }
+
+    #[test]
+    fn a_list_of_submodules_counts_from_the_index_and_from_head_too() {
+        for only_in in ["index", "HEAD"] {
+            let made =
+                CloneWithRepositories::new((only_in == "HEAD").then_some(&one_submodule("sub")));
+            if only_in == "index" {
+                write(&made.clone, ".gitmodules", &one_submodule("sub"));
+                plain_ok(&made.clone, &["add", ".gitmodules"]);
+            } else {
+                plain_ok(&made.clone, &["rm", "--quiet", "--cached", ".gitmodules"]);
+            }
+            fs::remove_file(made.clone.join(".gitmodules")).expect("remove");
+            made.assert_plain_git_runs_the_filter(&["status"]);
+            made.assert_plain_git_runs_the_filter(&["diff"]);
+            made.assert_nothing_runs(&[
+                (&["status", "--porcelain"], true),
+                (&["diff"], true),
+                (&["switch", "-c", "work"], true),
+            ]);
+        }
+    }
+
+    /// `checkout` and `switch` write the `.gitmodules` of the other commit first and then
+    /// look for changed files.
+    #[test]
+    fn a_list_of_submodules_that_arrives_with_a_commit_starts_nothing() {
+        for args in [
+            &["switch", "listing"][..],
+            &["checkout", "-B", "work", "listing"],
+            &["merge", "--no-ff", "--no-edit", "listing"],
+        ] {
+            let made = CloneWithRepositories::new(None);
+            made.assert_nothing_runs(&[(args, true)]);
+            assert!(made.clone.join(".gitmodules").is_file());
+            if args[0] != "merge" {
+                let made = CloneWithRepositories::new(None);
+                let setting = ["-c", "diff.ignoreSubmodules=dirty"];
+                plain(&made.clone, &[&setting, args].concat());
+                assert!(made.programs.ran().contains("sub-clean"), "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_submodule_commit_is_still_listed() {
+        let made = CloneWithRepositories::new(Some(&one_submodule("sub")));
+        let clone = &made.clone;
+        plain_ok(&clone.join("sub"), &["commit", "-qam", "next"]);
+        let status = in_clone(clone, &["status", "--porcelain"]);
+        assert!(status.success, "{}", status.last_error);
+        let changed = "M sub";
+        assert!(
+            status.stdout.lines().any(|line| line.trim() == changed),
+            "{}",
+            status.stdout
+        );
+        plain_ok(clone, &["commit", "-qm", "next", "sub"]);
+        let diff = in_clone(clone, &["diff", "--name-status", "HEAD~1", "HEAD"]);
+        assert_eq!(diff.stdout, "M\tsub", "{}", diff.last_error);
+    }
+
+    #[test]
+    fn an_unreadable_list_of_submodules_fails_the_call() {
+        let made = CloneWithRepositories::new(None);
+        let list = made.clone.join(".gitmodules");
+        let status = || in_clone(&made.clone, &["status", "--porcelain"]);
+        assert!(status().success);
+        for (bytes, reason) in [
+            (&b"[submodule\n"[..], "config"),
+            (b"[submodule \"\xe4\"]\n\tignore = none\n", "UTF-8"),
+        ] {
+            fs::write(&list, bytes).expect("file");
+            for add in [false, true] {
+                if add {
+                    plain_ok(&made.clone, &["add", ".gitmodules"]);
+                    fs::remove_file(&list).expect("remove");
+                }
+                let run = status();
+                let said = run.last_error;
+                assert!(!run.success, "{reason}");
+                assert!(
+                    said.contains(".gitmodules") && said.contains(reason),
+                    "{said}"
+                );
+                assert_eq!(made.programs.ran(), names(&[]));
+            }
+            assert!(in_clone(&made.clone, &["rev-parse", "HEAD"]).success);
+            plain_ok(&made.clone, &["rm", "--quiet", "--cached", ".gitmodules"]);
+        }
+
+        symlink("nowhere", &list).expect("link");
+        assert!(status().success, "{}", status().last_error);
+        fs::remove_file(&list).expect("remove");
+        write(&made.clone, ".gitmodules/file", "a file\n");
+        assert!(status().success, "{}", status().last_error);
+        plain_ok(&made.clone, &["add", ".gitmodules"]);
+        plain_ok(&made.clone, &["commit", "--quiet", "-m", "folder"]);
+        assert!(status().success, "{}", status().last_error);
     }
 }

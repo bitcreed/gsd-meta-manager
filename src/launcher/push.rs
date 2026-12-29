@@ -360,18 +360,26 @@ fn read_project(args: &[OsString]) -> Option<&Path> {
     if flag != "-C" {
         return None;
     }
-    let mut words = rest.iter().map(|word| word.to_string_lossy());
-    let subcommand = loop {
-        let word = words.next()?;
-        if word == "-c" {
-            words.next();
-        } else if !word.starts_with('-') {
-            break word;
-        }
-    };
-    let asks_the_repository =
-        subcommand == "rev-parse" && words.any(|word| ASKS_THE_REPOSITORY.contains(&word.as_ref()));
-    (PROJECT_READS.contains(&subcommand.as_ref()) && !asks_the_repository).then_some(Path::new(dir))
+    let at = subcommand_at(rest)?;
+    let named = |word: &OsStr, list: &[&str]| list.iter().any(|name| word == *name);
+    let asks_the_repository = rest[at] == "rev-parse"
+        && rest[at + 1..]
+            .iter()
+            .any(|word| named(word, ASKS_THE_REPOSITORY));
+    (named(&rest[at], PROJECT_READS) && !asks_the_repository).then_some(Path::new(dir))
+}
+
+/// Where the subcommand stands in `words`, the arguments behind `-C <dir>`.
+fn subcommand_at(words: &[impl AsRef<OsStr>]) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        let word = words.get(at)?.as_ref();
+        at += match word.as_encoded_bytes() {
+            b"-c" => 2,
+            [b'-', ..] => 1,
+            _ => return Some(at),
+        };
+    }
 }
 
 /// Run `git` with `args` (they name their repository), within `budget`.
