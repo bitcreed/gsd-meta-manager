@@ -123,8 +123,9 @@ experimental driver and one-off tasks, their run directories
 
 **What it never touches:** session transcripts, the GSD install, or `ROADMAP.md`,
 `STATE.md` and phase artifacts (except through your `$EDITOR`). It never commits in
-your checkout; it pushes or fast-forwards only when you land an experimental driver
-or one-off run.
+your checkout. An experimental driver run pushes its commits to a branch of its own
+when it ends; apart from that, the app pushes or fast-forwards only when you push a
+driver run again or land a one-off run.
 
 ## Configuration
 

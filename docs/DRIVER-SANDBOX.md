@@ -207,7 +207,7 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
   that cannot be read and any name the launcher does not know are findings. A link is compared by its
   target. A git config that is a link is compared by its content as well, with everything that includes.
 - **A new submodule or worktree:** the `config` git writes for a submodule, and the `config.worktree` of
-  a linked worktree, stop the push only for a key that is not known to be harmless, or when the file
+  a linked worktree, are findings only for a key that is not known to be harmless, or when the file
   cannot be read in full. `core.worktree` is accepted only when it names the submodule's own folder in
   the project, reached without links.
   The remotes and branches in such a config may name a server or a path outside the project. An address
@@ -219,15 +219,19 @@ during normal work (`.planning/`, `CLAUDE.md`, `.claude/skills/`) stay writable.
   no longer be listed, and the files named above that lie outside the git directories. When the
   project's own folder is laid out as a repository, its entries that belong to one are compared like
   those of any other; the rest of it is the project's own files. Changed files in a folder that
-  `core.hooksPath` names inside the project are listed and do not stop the push, because such hooks are
-  often tracked files.
+  `core.hooksPath` names inside the project are listed only, because such hooks are often tracked files.
 - **Keys that run programs:** every git config that is new or changed is searched for keys that execute
   programs (`fsmonitor`, `hooksPath`, `sshCommand`, `pager`, `editor`, `alias`, `filter.`, `textconv`,
   `credential`, `include` and the like).
 
-The comparison reads files only and never runs git. Findings are recorded on the run as `planted`,
-logged, and shown on the Driver tab as `PLANTED <n>` in the warning style. What is only gone is listed,
-but does not stop the push.
+The comparison reads files only and never runs git. **Findings are a notice:** they are recorded on the
+run as `planted`, logged, and shown on the Driver tab as `PLANTED <n>` in the warning style. No launch,
+push or landing waits for them. Some of them **git could act on**: what is new or changed in a git
+directory and not plain data, a new repository or pointer, a config key that runs a program, the `.gitattributes` at the
+top of the project, a folder that can no longer be listed, and a checkout that became too large to look
+at in full. Only these decide anything: a push names them and gives the git in the project no transport
+(see below), and a hook among them does not start when a one-off run is landed. The other findings, among
+them everything that is only gone, are for you to read.
 
 **Repositories that belong to the project** list nothing. How the launcher knows them:
 
@@ -241,37 +245,58 @@ but does not stop the push.
   a finding, as for the project's own git directory. An ordinary config has no such key. Where a
   record does not cover a folder, that folder is judged in this way as well.
 
-**The comparison holds across runs.** What a run left in a git directory stays a finding for the runs
-after it, so their pushes wait for it as well, also when the launcher of that run was killed before it
-could compare. It is settled when you accept it (see below) or when the entry is as it was before the
-run. What you change yourself while no run is open is normal for the next run. The launcher keeps the
-project's normal state, and what is still open, in `planted-known.json` beside the push mirror, outside
-every sandbox. When that file cannot be read, everything that is not plain data counts as new and is
-listed once more; when it cannot be written, the launch ends before the agent starts.
+**What a run left is remembered.** A run is compared with the checkout as it was at the run's first
+launch, so what an earlier run left is not listed again. A later `driver push` of the run lists what
+changed since that launch, whoever changed it. What git could act on stays open in a record of the
+project, also when the launcher was killed before it could compare. It is settled when you accept it (see
+below) or when the entry is as it was before the run. What you change yourself while no run is open is
+normal for the next run. The record, `planted-known.json` beside the push mirror and outside every
+sandbox, decides which hooks start at a landing, and whether the git in the project gets a transport
+during a push. When it cannot be read, or a launch cannot write it, the launch warns and goes on.
+Everything git could act on then counts as open, so no hook of the project starts at a landing until you
+accept. When the launch cannot leave a note of that beside the run's other host-side state either, only
+its warning says so.
 
 A run that ends in the middle of a rebase, a bisect or a series of picks leaves files that are not plain
-data, so its push waits for you.
+data. They are listed like any other finding.
 
 Nothing is ever reverted automatically. Your files stay as the agent left them.
 
-**The push step refuses.** `gsd-meta-manager driver push` runs git on the host, in your project,
-so a planted git setting would run there. When the scan finds a git-relevant finding, push parks
-the run with a typed reason and pushes nothing. Inspect what was planted, then clear the park
-explicitly:
-
-```bash
-gsd-meta-manager driver push <project> <run-id> --ack-planted
-```
-
-That accepts what is listed, as it is at that moment, for good: neither a second push, nor a relaunch,
-nor a later run asks about it again, and an entry that changes once more is a new finding. It also
-counts when there is nothing to push or no remote to push to. A push that then goes through gives the
-run the status and reason it had before the refusal.
+**A push lists the findings and goes on.** The push at the end of a run and `gsd-meta-manager driver push`
+name the findings git could act on, log them as `push-planted`, and send the commits. That starts nothing
+the findings name. The push itself runs in the mirror the launcher owns. In your project it only looks up
+and fetches the recorded branch: `for-each-ref` takes its settings from a folder the launcher makes, and
+for `ls-remote` and `fetch` git starts `git-upload-pack` there, which starts no hook, filter or
+`core.fsmonitor` of the project. What it could start is a transport, to fetch an object the project
+lacks. It gets none while the run has such findings, an earlier run left something open, the run has no
+state from its launch to compare with, or the record cannot be used. So a push from a partial clone that
+lacks an object fails then, and says that `objects may be missing in the project if it is a partial
+clone`. Look at the findings, run `git fetch --refetch --no-filter <remote>` in the project, and push
+again.
 
 Push also runs its own git commands with `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
 The steps that check out the agent's commits (the credential-scan worktree) additionally run with
 your global and system git configuration switched off, so a committed `.gitattributes` cannot
 activate a filter driver you defined there (git-lfs, for example).
+
+**What still stops a push** has nothing to do with new files: a credential in what it would send (next
+paragraph), a destination outside `refs/heads/gsd-auto/<alias>/`, a run that is live or did not end as
+done, parked or stopped, no recorded branch (the first launch found a detached `HEAD`), no pinned push
+URL, a remote that does not answer or refuses the push, and commits that cannot be fetched from the
+project or read for the scan.
+
+**Accepting what runs left is optional** and is about hooks. Once you have looked at it:
+
+```bash
+gsd-meta-manager driver push <project> <run-id> --ack-planted
+```
+
+That accepts everything that is open in the project, as it is at that moment. Any driver run of the project
+that ended as done, parked or stopped will do. A hook among it starts again when a one-off run is landed
+that was started afterwards (see "Hooks at a landing" in
+[CONFIGURATION.md](CONFIGURATION.md#one-off-tasks)). It also counts when there is nothing to push or no
+remote to push to. An entry that a later run changes once more is open again. The run goes on listing what
+it left. When the decision cannot be saved, that is a warning, and the push goes on.
 
 **The push step scans for credentials.** Before anything is sent, two scans run in a mirror the
 launcher owns: one over the files of the tip, one over every commit and blob the push adds, commit
@@ -287,7 +312,8 @@ scan reads more instead, and what did arrive stays for the next push.
 
 A push sends every commit, so a credential that a later commit removed again still stops it, and so
 does one in the name of a file or folder. The refusal names the commit and the path, with a
-credential in the path replaced, and only rewriting the branch without that commit clears it. Each
+credential in the path replaced, and only rewriting the branch without that commit clears it. The run is
+parked until then; a push that goes through gives it back the status and reason it had before. Each
 scan reads objects of up to 1 MiB and 64 MiB in all, the history scan the commits of the run first
 and older ones after them. What a scan leaves unread does not block the push; it is reported as
 `not scanned: ...` with a count per reason, and recorded in `state.json` and in the `push` line of
@@ -317,10 +343,12 @@ plain-data keys of the project's configuration. Two things follow:
 one at build and dependency folders (`target`, `node_modules`, `.venv`, `venv`, `__pycache__`) with
 whatever repositories are in them. Each visits at most 1,000,000 directory entries. Build and dependency
 folders come last, so a large one never shortens the other two walks. What exceeds a limit is scanned
-only in part. That is reported as `scan-truncated` and parks the push when the same walk was complete at
-launch (the agent made the checkout that large). When that walk was already incomplete at launch, the finding is `scan-incomplete`: it is listed, but it does
-not block the push, because every push of such a project would otherwise need `--ack-planted` and
-the flag would become routine. A plant in the unvisited part of such a checkout is not detected.
+only in part. When the same walk was complete at launch, or nothing is known about the launch, that is
+reported as `scan-truncated`. When it was already incomplete at launch, the finding is `scan-incomplete`.
+Both are listed, and neither holds a push back. `scan-truncated` counts as something git could act on: the
+git in the project gets no transport, and while it is open no hook of the project starts at a landing.
+`scan-incomplete` decides nothing. In both cases the unvisited part of the checkout is not checked, so a
+plant there is not detected.
 
 ## Driver sandbox: residual risks
 
@@ -352,9 +380,26 @@ keep the driver usable on arbitrary projects. Each is its own entry.
   accepted loss, not a bug.
 - **Worktree-pointer and nested-repo planting is detected but not prevented.** A ro-bind cannot
   close this class: the agent legitimately creates worktrees and nested repositories. The guard
-  flags them after the run and push refuses on git-relevant ones. That includes repositories in
+  lists them after the run, and launches, pushes and landings go on. That includes repositories in
   build and dependency folders. Only what a walk does not reach within its limit is not scanned, and
   the guard says when that happens.
+- **A config or hook an agent left behind runs when you run git there yourself.** Nothing is reverted, in
+  your project or in a one-off run's clone that is still there. A git config, a hook, an `.envrc` or an
+  editor task from the agent can run as soon as you use git, a shell or an editor in that folder. A shell
+  prompt or an editor that runs git by itself is enough. Look at the findings first.
+- **A landing uses the git configuration of your checkout.** The last step of landing a one-off run in the
+  branch you have checked out is your own `git merge --ff-only`, with the filters, `core.fsmonitor` and
+  included files the configuration names, also those a driver run put there. The `git status` before it
+  uses the filters as well. Only hooks are held back, and of them only those the guard has open: a changed
+  hook in a folder of the project that `core.hooksPath` names is listed, but it counts as the project's own
+  for one-off runs started after the change.
+- **A push sends what git finds in the checkout.** That is the tip of the run's recorded branch, whoever
+  committed it, also when a link or a pointer that a run changed leads git to another repository. The
+  credential scan and the destination check apply to it as to any other push. Review the pushed branch
+  before you merge it.
+- **A fetch from a run's clone takes every object the clone's git can see.** That includes objects of
+  another repository on this machine that the clone's `objects/info/alternates` names. They are content;
+  the fetch starts nothing. Review the landed range.
 - **The credential scan has limits.** An object over 1 MiB, a binary one and whatever comes after the
   64 MiB budget are not read. The push goes on and says how much was left out. The first push of a
   long history to an empty remote is the usual case for the budget.

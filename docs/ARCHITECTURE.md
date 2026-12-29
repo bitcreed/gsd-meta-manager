@@ -324,7 +324,8 @@ process holds the per-run lock (`launcher.lock`, `flock`-based, no pid file), em
 `CLAUDE_CONFIG_DIR`, resolves the OAuth token and builds the sandbox argv. `launcher::sandbox`
 builds those command lines as pure functions; `launcher::egress` is the per-run egress server
 (policy in `egress::policy`); `launcher::process` is the single spawn file; `launcher::push`
-sends a finished run's branch tip to `refs/heads/gsd-auto/<alias>/<run-id>`; `launcher::stop`
+sends a finished run's branch tip to `refs/heads/gsd-auto/<alias>/<run-id>`, and lists and logs what
+the planted-file check (`push/planted.rs`) finds in the checkout without stopping; `launcher::stop`
 implements `driver stop`. Inside the sandbox the driver reaches the store only through the
 `driverctl` shim. `src/driver/` keeps the pure pieces: `direction` / `steer` (DIRECTION.md
 parsing and atomic edits), `router` (picks the next GSD command with no model call; the contract
@@ -354,7 +355,8 @@ calls `launcher::run::launch`.
 - *Resume* (`resume.rs`): never reopens a run; it starts a new run id whose clone begins at the old
   head (`--from branch`) or at a host-made merge of the checkout's tip into it (`--from master`,
   with a sandboxed resolver on conflict). The new session is fresh and primed with the old task,
-  report and commit log; the records link via `resumed_by` / `resumed_from`.
+  report and commit log; the records link via `resumed_by` / `resumed_from`. What the planted-file check
+  compares the clone with is taken before the first session that writes there, the resolver included.
 - *Landing* (`land.rs`, `resolve.rs`, `merge.rs`): merge, push or discard. A merge fast-forwards
   when possible; otherwise it is made in a private clone and conflicts go to one sandboxed resolver
   session, with the checkout changing only at the final fast-forward. `merge.rs` is the pure half
@@ -362,12 +364,15 @@ calls `launcher::run::launch`.
   per-file-summarized merge diff the TUI shows; `o` in that popup exports the full diff to a file).
   A per-run `land.lock` admits one landing at a time. `land::fast_forward_checkout` is the one
   function that moves a checked-out branch, for both kinds of merge, and a landing is recorded only
-  after the target ref was read back at the commit.
+  after the target ref was read back at the commit. What the planted-file check finds in a clone is a
+  note in the message and the record.
 - *Hooks* (`hooks.rs`): which hooks of the project git may start for a run. `record` writes
   `<run-dir>/project-hooks.json` before the first sandbox of the run. `ForMerge` compares it with
   the project right before the final fast-forward: the user's own merge runs unchanged while every
   hook is proved to be the recorded one and the landed commits touch none, and otherwise with a
-  hooks folder of its own in the run dir. `git_for_run` is the hardened git for everything else
+  hooks folder of its own in the run dir. `record` leaves out a hook that a driver run changed and the
+  owner has not accepted; the project's record of that is in `launcher/push/planted/across_runs.rs`.
+  `git_for_run` is the hardened git for everything else
   that writes to the project; it switches off the hooks of the git config that are not proved. What
   cannot be proved does not start, is named, and never stops the landing.
 - *Removal* (`removal.rs`): the one rule for deleting a run's work. `judge` takes a clone, a run
@@ -494,6 +499,17 @@ and `remote`. None of them starts a program, and `git_ops.rs` lists its question
 A read that gets no folder does not run git: an unknown repository extension, an unreadable file in
 the git directory and any project on Windows give an error in the Git tab and `?` as a count. The
 steps that land a one-off are the user's own git in his project, with the project's settings.
+
+**Git in a clone that an agent wrote goes through one function.** `git_in_clone`
+(`launcher/push/agent_clone.rs`) gives git the same kind of folder for its settings, no configuration of
+the host, no transport, and no way into a submodule or nested repository. It runs git only when the git
+data is the clone's own (`own_git_data`): a `.git` that leads elsewhere, or a link in it, would have
+the command read or write in another place. Every `ls-remote` and `fetch` from such a clone passes
+`UPLOAD_PACK_WITHOUT_PROTOCOL`, because the git that answers reads the clone's own configuration;
+without a transport it starts nothing named there. A driver push passes it for the checkout as well while
+anything is found or open, or the project's record of that cannot be used. The proof that a clone may be deleted has a call of its own,
+`git_for_the_removal_proof`: it also works in renamed clones and linked worktrees, and runs only after
+the planted-file check found nothing.
 
 ## Concurrency Model
 
