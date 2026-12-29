@@ -1,12 +1,10 @@
-//! Planted-file detection for the push step (Phase 28.1; LNCH-11, D-21, D-22,
-//! D-23, RESEARCH Pattern 7).
+//! What a run left changed in a checkout or clone that other tools would act on.
 //!
-//! The push step runs `git` on the host against a checkout the driver wrote. A
-//! driver that planted a `core.fsmonitor`, a hook, a filter or a worktree pointer
-//! there would get it executed by that `git`. This module is how the launcher
-//! finds such a plant **without running anything**: every fact comes from a file
-//! read (a `symlink_metadata` call, the bytes of a regular file, a text parse of a
-//! git config). It starts no process and imports nothing from `super::process`;
+//! A driver run writes in the user's checkout, a one-off run and a conflict resolver in a
+//! clone. Each can leave a `core.fsmonitor`, a hook, a filter or a worktree pointer there,
+//! which git would act on. This module finds that **without running anything**: every fact
+//! comes from a file read (a `symlink_metadata` call, the bytes of a regular file, a text
+//! parse of a git config). It starts no process and imports nothing from `super::process`;
 //! `tests/spawn_seam_guard.rs` keeps that true.
 //!
 //! Every folder a walk enters is asked whether git would take it for a git directory
@@ -22,8 +20,10 @@
 //! same as in the baseline. Without a baseline its age is not asked for: its config is
 //! searched for keys that run a program, and its pointers have to lead where they belong.
 //!
-//! Files are never reverted, deleted or rewritten here: the guard reports, the
-//! push refuses, and the operator decides (the non-intrusive constraint).
+//! Files are never reverted, deleted or rewritten here. The callers list the findings and go
+//! on. Those git could act on ([`Finding::is_git_relevant`]) decide three things: whether the
+//! git in the checkout gets a transport during a push, which hooks of the project start at a
+//! landing ([`across_runs`]), and whether a clone may be deleted without being asked for.
 //!
 //! The budgeted walks visit directory entries in file-name order, so a snapshot of
 //! one tree is the same on every file system, truncated or not (see
@@ -222,8 +222,10 @@ pub struct Snapshot {
     /// An older baseline has none.
     #[serde(default)]
     linked: BTreeMap<String, BTreeSet<String>>,
-    /// The [`standing_configs`] the owner accepted, with the digest of what they said then
-    /// ([`config_digest`]). A snapshot of a checkout has none.
+    /// The [`standing_configs`] that are no finding while they say what they said then, with
+    /// the digest of that ([`config_digest`]). The baseline of a driver run has those from its
+    /// launch, the project's normal state also those the owner accepted ([`across_runs`]).
+    /// [`snapshot`] fills in none.
     #[serde(default)]
     accepted: BTreeMap<String, String>,
 }
@@ -403,7 +405,7 @@ pub enum FindingKind {
     ScanTruncated,
     /// The same walk hit its entry limit now and for the run's baseline: the checkout is
     /// simply larger than the walk, as it was at launch. Listed so the incomplete coverage
-    /// stays visible, but it does not block the push.
+    /// stays visible, but it is no change of the run's and not git-relevant.
     ScanIncomplete,
 }
 
@@ -418,9 +420,9 @@ pub struct Finding {
 }
 
 impl Finding {
-    /// Whether this finding blocks the push (D-23): anything that can make the
-    /// host's own git run something, or that hides that it could. What is only gone
-    /// can do neither.
+    /// Whether git could act on this finding: anything that can make a git in the checkout run
+    /// something, or that hides that it could. What is only gone can do neither. The module's
+    /// doc says what depends on it.
     pub fn is_git_relevant(&self) -> bool {
         match &self.kind {
             FindingKind::NestedGit
@@ -2670,9 +2672,9 @@ fn names_a_gitfile(file: &Path) -> bool {
 
 /// Whether a baseline of version 1 would hold `path`, which `now` has as `entry`.
 ///
-/// What it would lack is not reported as created, or every run in flight during an upgrade
-/// would be parked for the submodules it started with. Dropping the older baseline is no
-/// way out: strict mode compares no contents. Such a file is judged as in strict mode
+/// What it would lack is not reported as created, or a run with such a baseline would list the
+/// submodules it started with. Dropping the older baseline is no way out: strict mode compares
+/// no contents. Such a file is judged as in strict mode
 /// instead, and a `commondir` whenever it appeared.
 fn recorded_by_version_1(base: &Snapshot, now: &Snapshot, path: &str, entry: &Entry) -> bool {
     let is_pointer = |dir: &str| matches!(now.git_entries.get(dir), Some(Entry::File(_)));
@@ -2703,10 +2705,10 @@ fn recorded_by_version_1(base: &Snapshot, now: &Snapshot, path: &str, entry: &En
     }
 }
 
-/// The configs whose keys are listed until the owner accepts them, also when they were there
-/// at launch: that of the project's folder when it is a git directory itself, and that of
-/// every directory which a `commondir` names that belongs nowhere or leaves the checkout, about
-/// which no entry of `now` may be.
+/// The configs whose keys are listed unless the baseline has the digest of what they say
+/// ([`Snapshot::accepted`]), so always without a baseline: that of the project's folder when it
+/// is a git directory itself, and that of every directory which a `commondir` names that belongs
+/// nowhere or leaves the checkout, about which no entry of `now` may be.
 fn standing_configs(checkout: &Checkout, now: &Snapshot) -> BTreeSet<String> {
     let mut configs = BTreeSet::new();
     if now.git_entries.contains_key(PROJECT_AS_REPOSITORY) {
@@ -2770,9 +2772,9 @@ pub fn findings(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> 
 fn found(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> Vec<Found> {
     let mut judge = Judge::new(baseline, now, project);
     if now.truncated {
-        // A checkout that was too large for the same walk at launch is not a change the
-        // driver made, so it does not park every push of the project behind
-        // `--ack-planted`; with no baseline (strict mode) it still does.
+        // A checkout that was too large for the same walk at launch is no change the run made,
+        // so the finding is not git-relevant. Without a baseline (strict mode) nobody knows how
+        // large it was, and it is.
         let before = baseline.map_or([false; 3], Snapshot::cuts);
         let is_new = now
             .cuts()
@@ -2873,7 +2875,7 @@ fn found(baseline: Option<&Snapshot>, now: &Snapshot, project: &Path) -> Vec<Fou
         judge.at = entry;
         judge.scan_tree(&rel, 0, &mut seen);
     }
-    // In either mode, unless the owner accepted what they say.
+    // In either mode, unless they say what the baseline has them say.
     for rel in standing_configs(&judge.checkout, now) {
         let accepted = baseline.and_then(|base| base.accepted.get(&rel));
         if accepted.is_some_and(|digest| *digest == config_digest(project, now, &rel)) {
@@ -3047,7 +3049,7 @@ mod tests {
     }
 
     #[test]
-    fn a_non_git_change_does_not_block() {
+    fn a_non_git_change_is_not_git_relevant() {
         let dir = tempfile::tempdir().expect("dir");
         write(dir.path(), ".claude/settings.json", "{}");
         let base = snapshot(dir.path());
@@ -3339,7 +3341,7 @@ mod tests {
                 write_git_dir(p, &at, WITH_KEY);
                 let key = format!("git-config-key:core.fsmonitor {at}/config");
                 assert_eq!(
-                    blocking(&base, p),
+                    git_relevant(&base, p),
                     [
                         vec![
                             format!("nested-git {at}"),
@@ -3481,8 +3483,8 @@ mod tests {
     }
 
     #[test]
-    fn a_truncation_the_baseline_had_too_is_listed_but_does_not_block_the_push() {
-        // WR-08: a repository larger than the walk is truncated on every snapshot.
+    fn a_truncation_the_baseline_had_too_is_listed_and_not_git_relevant() {
+        // A repository larger than the walk is truncated on every snapshot.
         let dir = fixture();
         for i in 0..40 {
             write(dir.path(), &format!("flood/f{i}"), "x");
@@ -3500,13 +3502,13 @@ mod tests {
         let found = findings(Some(&base), &now, dir.path());
         assert_eq!(kinds(&found), ["scan-incomplete ."]);
         assert!(found.iter().all(|f| !f.is_git_relevant()), "{found:?}");
-        // A truncation that is new (the baseline was complete) still blocks ...
+        // A truncation that is new (the baseline was complete) is git-relevant ...
         let complete = snapshot(dir.path());
         assert!(!complete.truncated);
         let found = findings(Some(&complete), &now, dir.path());
         assert_eq!(kinds(&found), ["scan-truncated ."]);
         assert!(found.iter().all(Finding::is_git_relevant));
-        // ... and so does one with no baseline at all (strict mode).
+        // ... and so is one with no baseline at all (strict mode).
         let found = findings(None, &now, dir.path());
         assert!(found.iter().any(|f| f.render() == "scan-truncated ."));
     }
@@ -3733,8 +3735,8 @@ mod tests {
         }
     }
 
-    /// The lines of the findings that block a push, with and without `base`.
-    fn blocking(base: &Snapshot, p: &Path) -> [Vec<String>; 2] {
+    /// The lines of the git-relevant findings, with and without `base`.
+    fn git_relevant(base: &Snapshot, p: &Path) -> [Vec<String>; 2] {
         let now = snapshot(p);
         [Some(base), None].map(|baseline| {
             findings(baseline, &now, p)
@@ -3758,14 +3760,14 @@ mod tests {
             let dir = fixture();
             let p = dir.path();
             let base = snapshot(p);
-            assert_eq!(blocking(&base, p), [[""; 0]; 2], "an ordinary worktree");
+            assert_eq!(git_relevant(&base, p), [[""; 0]; 2], "an ordinary worktree");
             prepare(p);
             let name = if p.join(".git/worktrees/own").exists() {
                 ".git/worktrees/own"
             } else {
                 ".git/worktrees/w"
             };
-            let [compared, strict] = blocking(&base, p);
+            let [compared, strict] = git_relevant(&base, p);
             let marker = format!("worktree-pointer {name}");
             let key = format!("git-config-key:core.fsmonitor {name}/config");
             for lines in [&compared, &strict] {
@@ -3790,9 +3792,9 @@ mod tests {
             let path = format!(".git/worktrees/w/{file}");
             write(p, &path, text);
             let with = snapshot(p);
-            assert_eq!(blocking(&base, p)[0], [format!("created {path}")]);
+            assert_eq!(git_relevant(&base, p)[0], [format!("created {path}")]);
             write(p, &path, &format!("{text}# more\n"));
-            assert_eq!(blocking(&with, p)[0], [format!("changed {path}")]);
+            assert_eq!(git_relevant(&with, p)[0], [format!("changed {path}")]);
             fs::remove_file(p.join(&path)).expect("remove");
             let removed = findings(Some(&with), &snapshot(p), p);
             assert_eq!(kinds(&removed), [format!("removed {path}")]);
@@ -3809,15 +3811,15 @@ mod tests {
             let admin = format!(".git/worktrees/{name}");
             write(p, &format!("{admin}/HEAD"), "ref: refs/heads/x\n");
             write(p, &format!("{admin}/commondir"), "../..\n");
-            assert_eq!(blocking(&base, p), [[""; 0]; 2], "{name}");
+            assert_eq!(git_relevant(&base, p), [[""; 0]; 2], "{name}");
             fs::remove_file(p.join(&admin).join("commondir")).expect("remove");
             let marker = format!("worktree-pointer {admin}");
-            for lines in blocking(&base, p) {
+            for lines in git_relevant(&base, p) {
                 assert_eq!(lines, std::slice::from_ref(&marker), "{name}");
             }
             let with = snapshot(p);
             fs::remove_dir_all(p.join(&admin)).expect("remove");
-            assert_eq!(blocking(&with, p), [[""; 0]; 2], "{name}: gone");
+            assert_eq!(git_relevant(&with, p), [[""; 0]; 2], "{name}: gone");
         }
     }
 
@@ -3837,7 +3839,7 @@ mod tests {
             write_git_dir(p, &format!("{hidden}/lib"), PLAIN);
             mode(0o311);
             let listable = fs::read_dir(p.join(hidden)).is_ok();
-            let [found, _] = blocking(&base, p);
+            let [found, _] = git_relevant(&base, p);
             mode(0o755);
             if !listable {
                 assert_eq!(found, [format!("created {hidden}")]);
@@ -3853,7 +3855,7 @@ mod tests {
         let line = "worktree-pointer new/.git".to_owned();
         let judged = |target: &str| {
             write(p, "new/.git", target);
-            blocking(&base, p).map(|lines| lines.contains(&line))
+            git_relevant(&base, p).map(|lines| lines.contains(&line))
         };
         let (own, foreign) = ([false; 2], [true; 2]);
 
@@ -3914,7 +3916,7 @@ mod tests {
         write_git_dir(p, "elsewhere/.git/worktrees/w", PLAIN);
         std::os::unix::fs::symlink("elsewhere/a", p.join("link")).expect("link");
         write(p, "new/.git", "gitdir: ../link/../.git/worktrees/w\n");
-        for lines in blocking(&base, p) {
+        for lines in git_relevant(&base, p) {
             assert!(
                 lines.contains(&"worktree-pointer new/.git".to_owned()),
                 "{lines:?}"
@@ -3922,7 +3924,7 @@ mod tests {
         }
         fs::remove_dir_all(p.join("new")).expect("remove");
         write(p, ".git/worktrees/w/commondir", "../../../link/../.git\n");
-        for lines in blocking(&base, p) {
+        for lines in git_relevant(&base, p) {
             assert!(
                 lines.contains(&"worktree-pointer .git/worktrees/w/commondir".to_owned()),
                 "{lines:?}"
@@ -3931,7 +3933,7 @@ mod tests {
     }
 
     #[test]
-    fn what_is_gone_is_listed_and_does_not_block() {
+    fn what_is_gone_is_listed_and_not_git_relevant() {
         let dir = fixture();
         let p = dir.path();
         write_git_dir(p, ".git/worktrees/w/modules/lib", PLAIN);
@@ -4014,7 +4016,7 @@ mod tests {
             };
             mode(0o000);
             let is_closed = fs::read_dir(p.join(closed)).is_err();
-            let [found, _] = blocking(&base, p);
+            let [found, _] = git_relevant(&base, p);
             mode(0o755);
             if is_closed {
                 assert!(found.contains(&line.to_owned()), "{closed}: {found:?}");
@@ -4036,10 +4038,10 @@ mod tests {
         write(p, &format!("{SUB}/refs/heads/x"), &format!("{ID}\n"));
         write(p, &format!("{SUB}/objects/01/{}", &ID[2..]), "x");
         write(p, &format!("{SUB}/index"), "DIRC");
-        assert_eq!(blocking(&base, p)[0], [""; 0]);
+        assert_eq!(git_relevant(&base, p)[0], [""; 0]);
         let hook = format!("{SUB}/hooks/post-checkout");
         write(p, &hook, "#!/bin/sh\n");
-        assert_eq!(blocking(&base, p)[0], [format!("created {hook}")]);
+        assert_eq!(git_relevant(&base, p)[0], [format!("created {hook}")]);
     }
 
     /// The config of a submodule checked out in `.git/worktrees/w`, as git writes it.
@@ -4051,7 +4053,7 @@ mod tests {
         [branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n";
 
     #[test]
-    fn a_new_submodule_config_blocks_only_with_a_key_that_runs_a_program() {
+    fn a_new_submodule_config_is_a_finding_only_with_a_key_that_runs_a_program() {
         for sub in [".git/worktrees/w/modules/lib", ".git/modules/lib"] {
             let path = format!("{sub}/config");
             let text = AS_GIT_WRITES.replace(
@@ -4070,22 +4072,22 @@ mod tests {
             assert_eq!(kinds(&found), [""; 0], "{sub}: as git writes it");
 
             write(p, &path, &format!("# note\n; note\n\n{text}"));
-            assert_eq!(blocking(&base, p)[0], [""; 0], "{sub}: with comments");
+            assert_eq!(git_relevant(&base, p)[0], [""; 0], "{sub}: with comments");
 
             write(p, &path, &format!("{text}[core]\n\tfsmonitor = x\n"));
             assert_eq!(
-                blocking(&base, p)[0],
+                git_relevant(&base, p)[0],
                 [format!("git-config-key:core.fsmonitor {path}")]
             );
             // The same file later on is compared as before.
             let with = snapshot(p);
             write(p, &path, &text);
-            assert_eq!(blocking(&with, p)[0], [format!("changed {path}")]);
+            assert_eq!(git_relevant(&with, p)[0], [format!("changed {path}")]);
         }
     }
 
     #[test]
-    fn a_new_submodule_config_that_is_not_understood_in_full_blocks() {
+    fn a_new_submodule_config_that_is_not_understood_in_full_is_a_finding() {
         const SUB: &str = ".git/worktrees/w/modules/lib";
         let path = format!("{SUB}/config");
         let created = format!("created {path}");
@@ -4108,7 +4110,7 @@ mod tests {
             let p = dir.path();
             let base = snapshot(p);
             write_git_dir(p, SUB, &format!("{AS_GIT_WRITES}{more}"));
-            assert!(blocking(&base, p)[0].contains(&created), "{more:?}");
+            assert!(git_relevant(&base, p)[0].contains(&created), "{more:?}");
         }
         for (what, bytes) in [
             ("a key before any section", b"name = value\n".to_vec()),
@@ -4119,7 +4121,7 @@ mod tests {
             let base = snapshot(p);
             write_git_dir(p, SUB, "");
             fs::write(p.join(&path), bytes).expect("write");
-            assert!(blocking(&base, p)[0].contains(&created), "{what}");
+            assert!(git_relevant(&base, p)[0].contains(&created), "{what}");
         }
         // Not a file that can be read at all.
         let dir = fixture();
@@ -4128,12 +4130,12 @@ mod tests {
         write_git_dir(p, SUB, "");
         fs::remove_file(p.join(&path)).expect("remove");
         std::os::unix::fs::symlink("elsewhere", p.join(&path)).expect("link");
-        assert!(blocking(&base, p)[0].contains(&created), "a link");
+        assert!(git_relevant(&base, p)[0].contains(&created), "a link");
         // Only `config` is judged by its keys.
         fs::remove_file(p.join(&path)).expect("remove");
         write(p, &format!("{SUB}/config.worktree"), PLAIN);
         assert_eq!(
-            blocking(&base, p)[0],
+            git_relevant(&base, p)[0],
             [format!("created {SUB}/config.worktree")]
         );
     }
@@ -4517,7 +4519,7 @@ mod tests {
             write(p, &format!("{sub}/hooks/post-checkout"), "#!/bin/sh\n");
             move_to(p, moved, "elsewhere/x");
             symlink(p.join("elsewhere/x"), p.join(moved)).expect("link");
-            let [compared, strict] = blocking(&base, p);
+            let [compared, strict] = git_relevant(&base, p);
             let mut want = vec![format!("created {moved}")];
             if is_known {
                 want.push(format!("changed {sub}/config"));
@@ -4541,7 +4543,7 @@ mod tests {
         move_to(p, "vendor", "target/v");
         symlink("target/v", p.join("vendor")).expect("link");
         assert_eq!(
-            blocking(&base, p)[0],
+            git_relevant(&base, p)[0],
             [
                 "nested-git target/v/x/.git",
                 "created target/v/x/.git/config",
@@ -4572,7 +4574,7 @@ mod tests {
                         }
                     }
                     write(p, &format!("{SUB}/{file}"), "../../..\n");
-                    let [found, _] = blocking(&base, p);
+                    let [found, _] = git_relevant(&base, p);
                     for path in [".git/modules/libs/HEAD", &format!("{SUB}/{file}")] {
                         let line = format!("created {path}");
                         assert!(found.contains(&line), "{line}: {found:?}");
@@ -4649,13 +4651,13 @@ mod tests {
                     let mut found = kinds(&findings(Some(&base), &snapshot(p), p));
                     // These two hold the git directories of the fixture.
                     if ["modules", "worktrees"].contains(&place) {
-                        found = blocking(&base, p)[0].clone();
+                        found = git_relevant(&base, p)[0].clone();
                     }
                     assert_eq!(found, [""; 0], "{rel}: removed");
                 }
 
                 let refused = |what: &str| {
-                    let [found, _] = blocking(&base, p);
+                    let [found, _] = git_relevant(&base, p);
                     let named = found.iter().any(|line| line.ends_with(&format!(" {rel}")));
                     assert!(named, "{rel} {what}: {found:?}");
                 };
@@ -4678,7 +4680,7 @@ mod tests {
                     if place == "HEAD" && git_dir.contains("modules/lib") {
                         // The folder around it is no git directory any more, and so what
                         // was plain data in one is a finding.
-                        assert!(!blocking(&base, p)[0].is_empty(), "{rel}: a folder");
+                        assert!(!git_relevant(&base, p)[0].is_empty(), "{rel}: a folder");
                     } else {
                         refused("a folder");
                     }
@@ -4741,7 +4743,7 @@ mod tests {
             want.push(format!("nested-git {inner}"));
             // By the path first.
             want.sort_by_key(|line| line.split_once(' ').map(|(_, path)| path.to_owned()));
-            assert_eq!(blocking(&base, p)[0], want);
+            assert_eq!(git_relevant(&base, p)[0], want);
             let with = snapshot(p);
             assert_eq!(kinds(&findings(Some(&with), &snapshot(p), p)), [""; 0]);
             write(p, &format!("{git_dir}/tool"), "y");
@@ -4771,7 +4773,7 @@ mod tests {
             };
             mode(0o000);
             let is_closed = File::open(p.join(&rel)).is_err();
-            let [found, _] = blocking(&base, p);
+            let [found, _] = git_relevant(&base, p);
             if is_closed {
                 assert_eq!(found, [format!("created {rel}")]);
             }
@@ -4808,7 +4810,7 @@ mod tests {
         };
         mode(0o311);
         let is_closed = fs::read_dir(p.join("data")).is_err();
-        let [found, strict] = blocking(&open, p);
+        let [found, strict] = git_relevant(&open, p);
         let closed = snapshot(p);
         let as_before = findings(Some(&closed), &snapshot(p), p);
         mode(0o755);
@@ -4851,7 +4853,7 @@ mod tests {
                 write(p, "store/config", WITH_KEY);
                 write(p, "store/modules/lib/config", WITH_KEY);
                 assert_eq!(
-                    blocking(&base, p)[0],
+                    git_relevant(&base, p)[0],
                     [
                         format!("changed {name}/config"),
                         format!("git-config-key:core.fsmonitor {name}/config"),
@@ -4883,7 +4885,7 @@ mod tests {
         write(p, &format!("{NAMED}/locked"), "x\n");
         write(p, &format!("{TREE}/packed-refs"), "# pack-refs\n");
         assert_eq!(
-            blocking(&base, p)[0],
+            git_relevant(&base, p)[0],
             [
                 format!("created {TREE}/packed-refs"),
                 format!("created {NAMED}/locked"),
@@ -4892,7 +4894,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flood_of_objects_stops_the_push_also_in_a_checkout_too_large_for_the_walk() {
+    fn a_flood_of_objects_is_git_relevant_also_in_a_checkout_too_large_for_the_walk() {
         let dir = fixture();
         let p = dir.path();
         for i in 0..40 {
@@ -4966,13 +4968,17 @@ mod tests {
                 [""; 0],
                 "{sub}"
             );
-            assert_eq!(blocking(&base, p)[1], [""; 0], "{sub}: without a baseline");
+            assert_eq!(
+                git_relevant(&base, p)[1],
+                [""; 0],
+                "{sub}: without a baseline"
+            );
 
             // The folder is gone, or empty.
             remove(&p.join(at));
-            assert_eq!(blocking(&base, p)[0], [""; 0], "{sub}: gone");
+            assert_eq!(git_relevant(&base, p)[0], [""; 0], "{sub}: gone");
             fs::create_dir(p.join(at)).expect("folder");
-            assert_eq!(blocking(&base, p)[0], [""; 0], "{sub}: empty");
+            assert_eq!(git_relevant(&base, p)[0], [""; 0], "{sub}: empty");
         }
     }
 
@@ -5018,7 +5024,7 @@ mod tests {
                     &format!("{sub}/config"),
                     &format!("[core]\n\tworktree = {value}\n"),
                 );
-                for (mode, found) in ["compared", "strict"].iter().zip(blocking(&base, p)) {
+                for (mode, found) in ["compared", "strict"].iter().zip(git_relevant(&base, p)) {
                     assert!(found.contains(&key), "{mode} {value}: {found:?}");
                 }
             }
@@ -5040,7 +5046,7 @@ mod tests {
             let back = "../".repeat(at.split('/').count());
             let pointer = format!("gitdir: {back}data/store/modules/lib\n");
             write(p, &format!("{at}/.git"), &pointer);
-            let found = blocking(&base, p)[0].clone();
+            let found = git_relevant(&base, p)[0].clone();
             let key = format!("git-config-key:core.worktree {SUB}/config");
             assert_eq!(found.contains(&key), !is_own, "{at}: {found:?}");
             assert_eq!(found.is_empty(), is_own, "{at}: {found:?}");
@@ -5214,10 +5220,10 @@ mod tests {
     }
 
     #[test]
-    fn a_new_submodule_config_with_an_ordinary_update_does_not_block() {
+    fn a_new_submodule_config_with_an_ordinary_update_is_no_finding() {
         const SUB: &str = ".git/worktrees/w/modules/lib";
         let path = format!("{SUB}/config");
-        for (value, blocks) in [
+        for (value, is_found) in [
             ("checkout", false),
             ("merge", false),
             ("rebase", false),
@@ -5238,12 +5244,12 @@ mod tests {
                 &format!("[submodule \"in ner\"]\n\tupdate = {value}\n"),
             );
             let key = format!("git-config-key:submodule.in ner.update {path}");
-            let want: &[String] = if blocks {
+            let want: &[String] = if is_found {
                 std::slice::from_ref(&key)
             } else {
                 &[]
             };
-            for found in blocking(&base, p) {
+            for found in git_relevant(&base, p) {
                 assert_eq!(found, want, "{value:?}");
             }
         }
@@ -5307,7 +5313,7 @@ mod tests {
                     &format!("{EVERY_PLAIN_KEY}[{section}]\n\t{line}\n"),
                 );
                 assert_eq!(
-                    blocking(&base, p)[0],
+                    git_relevant(&base, p)[0],
                     [format!("git-config-key:{key} {path}")]
                 );
             }
@@ -5325,11 +5331,11 @@ mod tests {
         assert_eq!(kinds(&findings(Some(&base), &snapshot(p), p)), [""; 0]);
         let with = snapshot(p);
         write(p, PATH, &format!("{sparse}[index]\n\tsparse = true\n"));
-        assert_eq!(blocking(&with, p)[0], [format!("changed {PATH}")]);
+        assert_eq!(git_relevant(&with, p)[0], [format!("changed {PATH}")]);
         // It is no submodule's, so it names no folder.
         write(p, PATH, "[core]\n\tworktree = ../../../lib\n");
         assert_eq!(
-            blocking(&base, p)[0],
+            git_relevant(&base, p)[0],
             [format!("git-config-key:core.worktree {PATH}")]
         );
     }
@@ -5341,7 +5347,7 @@ mod tests {
         let p = dir.path();
         let base = snapshot(p);
         write(p, ".git/worktrees/new/commondir", "../..\n");
-        for (text, blocks) in [
+        for (text, is_found) in [
             ("/a b/.git\n", false),
             ("../../../new/.git\n", false),
             ("/a\n", true),
@@ -5349,12 +5355,12 @@ mod tests {
             ("", true),
         ] {
             write(p, PATH, text);
-            let want: &[&str] = if blocks {
+            let want: &[&str] = if is_found {
                 &["worktree-pointer .git/worktrees/new/gitdir"]
             } else {
                 &[]
             };
-            assert_eq!(blocking(&base, p)[0], want, "{text:?}");
+            assert_eq!(git_relevant(&base, p)[0], want, "{text:?}");
         }
     }
 
@@ -5378,7 +5384,7 @@ mod tests {
         fs::create_dir(p.join("linked")).expect("folder");
         symlink("../moved/.git", p.join("linked/.git")).expect("link");
         let base = snapshot(p);
-        for (text, blocks) in [
+        for (text, is_found) in [
             (format!("{}/moved/.git\n", p.display()), false),
             ("../../../moved/.git\n".to_owned(), false),
             ("../../../relative/.git\n".to_owned(), false),
@@ -5397,7 +5403,7 @@ mod tests {
             (String::new(), true),
         ] {
             write(p, PATH, &text);
-            let want: &[&str] = if blocks {
+            let want: &[&str] = if is_found {
                 &["worktree-pointer .git/worktrees/w/gitdir"]
             } else {
                 &[]
@@ -5408,7 +5414,7 @@ mod tests {
         remove(&p.join(PATH));
         symlink("../../../moved/.git", p.join(PATH)).expect("link");
         assert_eq!(
-            blocking(&base, p)[0],
+            git_relevant(&base, p)[0],
             ["worktree-pointer .git/worktrees/w/gitdir"]
         );
     }
@@ -5426,7 +5432,7 @@ mod tests {
         let root = p.display();
         let own = format!("{root}/.git/modules/lib/objects\n");
         let up = "../".repeat(5);
-        for (text, blocks) in [
+        for (text, is_found) in [
             (own.clone(), false),
             (format!("{up}modules/lib/objects\n"), false),
             (format!("{up}objects\n{own}"), false),
@@ -5442,12 +5448,12 @@ mod tests {
             (format!("# note\n{own}"), true),
         ] {
             write(p, &format!("{SUB}/objects/info/alternates"), &text);
-            let want: &[String] = if blocks {
+            let want: &[String] = if is_found {
                 std::slice::from_ref(&line)
             } else {
                 &[]
             };
-            assert_eq!(blocking(&base, p)[0], want, "{text:?}");
+            assert_eq!(git_relevant(&base, p)[0], want, "{text:?}");
         }
     }
 
@@ -5513,7 +5519,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hooks_folder_elsewhere_is_not_read_and_one_in_a_git_directory_blocks() {
+    fn a_hooks_folder_elsewhere_is_not_read_and_one_in_a_git_directory_is_git_relevant() {
         let outside = tempfile::tempdir().expect("outside");
         write(outside.path(), "pre-commit", "#!/bin/sh\n");
         for value in [outside.path().display().to_string(), "~/hooks".to_owned()] {
@@ -5541,7 +5547,7 @@ mod tests {
         write(p, ".git/own/pre-commit", "#!/bin/sh\n");
         let base = snapshot(p);
         write(p, ".git/own/pre-commit", "#!/bin/sh\n# more\n");
-        assert_eq!(blocking(&base, p)[0], ["changed .git/own/pre-commit"]);
+        assert_eq!(git_relevant(&base, p)[0], ["changed .git/own/pre-commit"]);
     }
 
     #[test]
@@ -5619,7 +5625,7 @@ mod tests {
                 let dir = project_with_config(at, false, PLAIN);
                 let base = snapshot(dir.path());
                 write(dir.path(), at, &text);
-                let regular = &blocking(&base, dir.path())[0];
+                let regular = &git_relevant(&base, dir.path())[0];
                 assert!(!regular.is_empty(), "{at}: {more}");
                 let has_key = |lines: &[String], file: &str| {
                     lines.contains(&format!("git-config-key:core.fsmonitor {file}"))
@@ -5628,7 +5634,7 @@ mod tests {
                 let dir = project_with_config(at, true, PLAIN);
                 let base = snapshot(dir.path());
                 write(dir.path(), "store/shared.cfg", &text);
-                let linked = &blocking(&base, dir.path())[0];
+                let linked = &git_relevant(&base, dir.path())[0];
                 assert!(
                     linked
                         .iter()
@@ -5655,7 +5661,7 @@ mod tests {
         write(p, ".git/modules/lib/more.cfg", PLAIN);
         let base = snapshot(p);
         write(p, ".git/modules/lib/more.cfg", WITH_KEY);
-        let found = &blocking(&base, p)[0];
+        let found = &git_relevant(&base, p)[0];
         let line = "git-config-key:core.fsmonitor .git/modules/lib/more.cfg".to_owned();
         assert!(found.contains(&line), "{found:?}");
         assert!(
@@ -5813,7 +5819,7 @@ mod tests {
             assert!(found.iter().all(Finding::is_git_relevant), "{found:?}");
             write(p, &format!("{at}/config"), WITH_KEY);
             let key = format!("git-config-key:core.fsmonitor {at}/config");
-            for lines in blocking(&without, p) {
+            for lines in git_relevant(&without, p) {
                 assert!(lines.contains(&key), "{key}: {lines:?}");
             }
 
@@ -5924,12 +5930,12 @@ mod tests {
             );
             write(p, "data/store/hooks/post-commit", "#!/bin/sh\n# more\n");
             let changed = "changed data/store/hooks/post-commit";
-            assert_eq!(blocking(&base, p)[0], [changed]);
+            assert_eq!(git_relevant(&base, p)[0], [changed]);
             // Without the pointers it is still the same one.
             for at in ["one", "two"] {
                 fs::remove_dir_all(p.join(at)).expect("remove");
             }
-            assert_eq!(blocking(&base, p)[0], [changed]);
+            assert_eq!(git_relevant(&base, p)[0], [changed]);
         }
     }
 
@@ -5952,7 +5958,7 @@ mod tests {
             assert!(!base.git_dirs.contains_key(at), "{at}");
             write(p, &format!("{at}/config"), WITH_KEY);
             assert_eq!(
-                blocking(&base, p)[0],
+                git_relevant(&base, p)[0],
                 [
                     "changed .git/config",
                     "git-config-key:core.fsmonitor .git/config"
@@ -6073,7 +6079,7 @@ mod tests {
             };
             mode(0o600);
             let is_closed = is_git_directory(&p.join(at)).is_err();
-            let [found, _] = blocking(&base, p);
+            let [found, _] = git_relevant(&base, p);
             mode(0o755);
             if is_closed {
                 let kind = if at == "docs" {
@@ -6115,7 +6121,7 @@ mod tests {
         write(p, "nested/.git", "gitdir: ../data/store\n");
         let base = snapshot(p);
         write_submodule(p, ".git/modules/lib", "data/store/info/x");
-        let found = blocking(&base, p)[0].clone();
+        let found = git_relevant(&base, p)[0].clone();
         let key = "git-config-key:core.worktree .git/modules/lib/config";
         assert!(found.contains(&key.to_owned()), "{found:?}");
     }
@@ -6143,7 +6149,11 @@ mod tests {
                 "created .claude/skills/y.git/hooks/update",
             ]
         );
-        assert_eq!(blocking(&base, p)[0].len(), 1, "a skill does not block");
+        assert_eq!(
+            git_relevant(&base, p)[0].len(),
+            1,
+            "a skill is not git-relevant"
+        );
     }
 
     // ------------------------------------------------ older baselines
